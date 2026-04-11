@@ -7,7 +7,7 @@ use numpy::{PyArray1, PyArray2};
 use pyo3::{exceptions::PyKeyError, prelude::*, types::PyDict};
 
 use crate::{
-    bindings::{body_ephemeris::body_ephemeris_table_to_py_dict, py_errors::to_py_err},
+    bindings::py_errors::to_py_err,
     types::{context::PyContext, spice_result::SpiceSpinAngles},
 };
 
@@ -414,36 +414,6 @@ impl PyBodyRegistry {
         }
     }
 
-    /// Build tabulated ephemeris for bodies at sample times.
-    ///
-    /// Returns a list of dicts, each with: `body_id`, `mu`, `radius_km`,
-    /// `min_flyby_altitude_km`, `times`, `positions` (flat), `velocities` (flat).
-    #[pyo3(signature = (names, sample_times, observer, frame, ctx))]
-    fn build_ephemeris_tables(
-        &self,
-        py: Python<'_>,
-        names: Vec<String>,
-        sample_times: Vec<f64>,
-        observer: &str,
-        frame: &str,
-        ctx: &PyContext,
-    ) -> PyResult<Vec<Py<PyAny>>> {
-        let name_refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-        let tables = self
-            .inner
-            .build_ephemeris_tables(&name_refs, &sample_times, observer, frame, &ctx.inner)
-            .map_err(to_py_err)?;
-
-        let mut result = Vec::with_capacity(tables.len());
-        for table in tables {
-            // Keep the exported body ephemeris schema symmetric with transfer parsing,
-            // including required `soi_radius_km` metadata for real bodies.
-            let dict = body_ephemeris_table_to_py_dict(py, &table)?;
-            result.push(dict.into_any().unbind());
-        }
-        Ok(result)
-    }
-
     fn __repr__(&self) -> String {
         format!("BodyRegistry(n_bodies={})", self.inner.len())
     }
@@ -458,4 +428,31 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMultiBodyStates>()?;
     m.add_class::<PyBodyRegistry>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use pyo3::{
+        Python,
+        types::{PyAnyMethods, PyModule},
+    };
+
+    use super::register;
+
+    #[test]
+    fn body_registry_does_not_export_context_backed_ephemeris_table_builder() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "_test_bodies").expect("test module should build");
+            register(&module.as_borrowed()).expect("body bindings should register");
+
+            let registry_type = module
+                .getattr("BodyRegistry")
+                .expect("BodyRegistry class should be exported");
+            assert!(
+                registry_type.getattr("build_ephemeris_tables").is_err(),
+                "BodyRegistry should not expose Context-backed ephemeris table assembly",
+            );
+        });
+    }
 }

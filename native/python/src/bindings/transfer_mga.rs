@@ -159,6 +159,8 @@ pub(super) fn build_mga_solution(
     result: &MgaResult,
     sequence_body_ids: &[String],
     feasible: bool,
+    central_body: Option<&str>,
+    mu_central: Option<f64>,
 ) -> MgaSolution {
     let is_mgadsm = matches!(
         result.trajectory_model,
@@ -270,6 +272,8 @@ pub(super) fn build_mga_solution(
         .collect();
 
     MgaSolution {
+        central_body: central_body.map(ToOwned::to_owned),
+        mu_central,
         trajectory_model: match result.trajectory_model {
             native_core::transfers::mga::MgaTrajectoryModel::Mgadsm => "mgadsm".to_owned(),
             native_core::transfers::mga::MgaTrajectoryModel::Mga => "mga".to_owned(),

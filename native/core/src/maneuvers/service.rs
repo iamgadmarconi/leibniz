@@ -1,7 +1,7 @@
 use super::{impulsive, optimizer, primer, types::ManeuverPlan};
 /// Orchestration entry point for the maneuvers module.
 use crate::{
-    dynamics::DynamicsModel, errors::LeibnizResult, integrators::IntegratorConfig,
+    dynamics::PropagationDynamics, errors::LeibnizResult, integrators::IntegratorConfig,
     optimization::LocalSolver,
 };
 
@@ -37,7 +37,7 @@ impl ManeuverOrchestrator {
 
     /// Optimize a maneuver sequence to reach a target state with minimum delta-V.
     pub fn optimize(
-        model: &(dyn DynamicsModel + Sync),
+        model: &(dyn PropagationDynamics + Sync),
         y0: &[f64],
         target_state: &[f64],
         target_mask: &[bool],
@@ -60,7 +60,7 @@ impl ManeuverOrchestrator {
 
     /// Analyze a trajectory for fuel-optimality using primer vector theory.
     pub(crate) fn analyze_primer(
-        model: &(dyn DynamicsModel + Sync),
+        model: &(dyn PropagationDynamics + Sync),
         response: &crate::propagation::PropagationResponse,
         plan: &ManeuverPlan,
         spec: &primer::PrimerAnalysisSpec,
@@ -70,7 +70,7 @@ impl ManeuverOrchestrator {
 
     /// Iteratively optimize a trajectory using primer vector theory.
     pub(crate) fn optimize_primer(
-        model: &(dyn DynamicsModel + Sync),
+        model: &(dyn PropagationDynamics + Sync),
         y0: &[f64],
         initial_plan: &ManeuverPlan,
         t_span: [f64; 2],

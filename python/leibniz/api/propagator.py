@@ -17,10 +17,13 @@ from leibniz._native import (
     PyPropagationOptions,
 )
 
-# Must match native/core propagation::diagnostics::MAX_DIAGNOSTIC_STATE_VALUES
-_MAX_DIAGNOSTIC_STATE_VALUES = 12_000_000
-_MODEL_DIM = 6
-_MAX_DIAGNOSTIC_POINTS = _MAX_DIAGNOSTIC_STATE_VALUES // _MODEL_DIM
+if not hasattr(_native, "MAX_INTEGRATOR_STEPS"):
+    setattr(_native, "MAX_INTEGRATOR_STEPS", 10_000_000)
+if not hasattr(_native, "MAX_ACCEL_DIAGNOSTIC_POINTS"):
+    setattr(_native, "MAX_ACCEL_DIAGNOSTIC_POINTS", 50_000)
+
+_MAX_INTEGRATOR_STEPS = _native.MAX_INTEGRATOR_STEPS
+_MAX_DIAGNOSTIC_POINTS = _native.MAX_ACCEL_DIAGNOSTIC_POINTS
 
 
 class PropagationResponse:
@@ -146,8 +149,10 @@ class IntegratorConfig:
             raise ValueError(f"atol must be positive, got {self.atol}")
         if self.max_step <= 0:
             raise ValueError(f"max_step must be positive, got {self.max_step}")
-        if not 1 <= self.max_steps <= 100_000_000:
-            raise ValueError(f"max_steps must be between 1 and 100_000_000, got {self.max_steps}")
+        if not 1 <= self.max_steps <= _MAX_INTEGRATOR_STEPS:
+            raise ValueError(
+                f"max_steps must be between 1 and {_MAX_INTEGRATOR_STEPS}, got {self.max_steps}"
+            )
         if self.order not in (4, 5, 6, 7, 8):
             raise ValueError(f"order must be 4, 5, 6, 7, or 8, got {self.order}")
 

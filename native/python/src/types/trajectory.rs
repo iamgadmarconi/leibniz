@@ -19,16 +19,32 @@ pub struct Trajectory {
     pub(crate) inner: CoreTrajectory,
 }
 
-fn parse_state_layout(state_layout: Option<&str>) -> PyResult<StateLayout> {
-    match state_layout.unwrap_or("arbitrary") {
+fn parse_public_state_layout(state_layout: &str) -> PyResult<StateLayout> {
+    match state_layout {
         "translational6" => Ok(StateLayout::Translational6),
         "translational_mass7" => Ok(StateLayout::TranslationalMass7),
         "variational42" => Ok(StateLayout::Variational42),
         "hamiltonian6" => Ok(StateLayout::Hamiltonian6),
-        "arbitrary" => Ok(StateLayout::Arbitrary),
+        "arbitrary" => Err(pyo3::exceptions::PyValueError::new_err(
+            "state_layout 'arbitrary' is internal-only and is not accepted on the public Python trajectory API",
+        )),
         other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unknown state_layout '{other}'; expected one of translational6, translational_mass7, variational42, hamiltonian6, arbitrary"
+            "unknown state_layout '{other}'; expected one of translational6, translational_mass7, variational42, hamiltonian6"
         ))),
+    }
+}
+
+fn infer_public_state_layout(state_layout: Option<&str>, dim: usize) -> PyResult<StateLayout> {
+    match state_layout {
+        Some(state_layout) => parse_public_state_layout(state_layout),
+        None => match dim {
+            6 => Ok(StateLayout::Translational6),
+            7 => Ok(StateLayout::TranslationalMass7),
+            42 => Ok(StateLayout::Variational42),
+            other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "public trajectory construction requires an explicit supported state_layout for dim={other}; supported layouts are translational6, translational_mass7, variational42, hamiltonian6"
+            ))),
+        },
     }
 }
 
@@ -129,13 +145,13 @@ impl Trajectory {
 
         let states_flat: Vec<f64> = states.as_array().iter().copied().collect();
         validate_finite_slice("states", &states_flat)?;
-        let state_layout = parse_state_layout(state_layout)?;
+        let state_layout = infer_public_state_layout(state_layout, dim)?;
 
         let (origin, axes, units) = if state_layout == StateLayout::Hamiltonian6 {
             (
                 match central_body {
-                    Some(name) => FrameOrigin::CentralBody(name.to_string()),
-                    None => FrameOrigin::CentralBody("CANONICAL".to_string()),
+                    Some(name) => FrameOrigin::Opaque(name.to_string()),
+                    None => FrameOrigin::Opaque("CANONICAL".to_string()),
                 },
                 native_core::trajectory::FrameAxes::Unknown,
                 UnitSystem::Unknown,
@@ -618,7 +634,7 @@ impl Trajectory {
     // Serialization
     // ------------------------------------------------------------------
 
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("times", self.times(py))?;
         d.set_item("states", self.states(py)?)?;
@@ -841,7 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn constructor_defaults_state_layout_to_arbitrary_when_not_provided() {
+    fn constructor_defaults_six_state_rows_to_translational6_when_not_provided() {
         Python::initialize();
         Python::attach(|py| {
             let trajectory = trajectory_class(py);
@@ -857,7 +873,7 @@ mod tests {
                 .extract()
                 .expect("state_layout should be a string");
 
-            assert_eq!(state_layout, "arbitrary");
+            assert_eq!(state_layout, "translational6");
         });
     }
 
@@ -880,6 +896,25 @@ mod tests {
                 err.to_string().contains("state_layout"),
                 "error should mention state_layout, got: {err}"
             );
+        });
+    }
+
+    #[test]
+    fn constructor_rejects_public_arbitrary_state_layout() {
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let (times, states) = sample_arrays(py);
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("state_layout", "arbitrary")
+                .expect("kwargs should accept state_layout");
+
+            let err = trajectory
+                .call((times, states), Some(&kwargs))
+                .expect_err("constructor should reject public arbitrary layout");
+
+            assert!(err.to_string().contains("arbitrary"));
         });
     }
 
@@ -1013,6 +1048,11 @@ mod tests {
                 .expect("hamiltonian state should expose q")
                 .extract()
                 .expect("q should extract");
+            let frame: String = state
+                .getattr("frame")
+                .expect("hamiltonian state should expose frame")
+                .extract()
+                .expect("frame should extract");
             let p: Vec<f64> = state
                 .getattr("p")
                 .expect("hamiltonian state should expose p")
@@ -1021,6 +1061,7 @@ mod tests {
 
             assert_eq!(state_layout, "hamiltonian6");
             assert_eq!(frame_semantics, "hamiltonian_canonical");
+            assert_eq!(frame, "CANONICAL");
             assert_eq!(q, vec![4.0, 5.0, 6.0]);
             assert_eq!(p, vec![7.0, 8.0, 9.0]);
         });
@@ -1072,7 +1113,7 @@ mod tests {
                 .extract()
                 .expect("axes should extract");
 
-            assert_eq!(central_body, Some("CANONICAL".to_string()));
+            assert_eq!(central_body, None);
             assert_eq!(units, "unknown");
             assert_eq!(origin, "CANONICAL");
             assert_eq!(axes, "unknown");
@@ -1115,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn positions_and_velocities_reject_arbitrary_layout() {
+    fn positions_and_velocities_use_inferred_translational6_layout() {
         Python::initialize();
         Python::attach(|py| {
             let trajectory = trajectory_class(py);
@@ -1125,15 +1166,22 @@ mod tests {
                 .call1((times, states))
                 .expect("constructor without state_layout should succeed");
 
-            let positions_err = trajectory
+            let positions = trajectory
                 .getattr("positions")
-                .expect_err("positions should reject arbitrary layout");
-            let velocities_err = trajectory
+                .expect("positions should use inferred translational layout");
+            let velocities = trajectory
                 .getattr("velocities")
-                .expect_err("velocities should reject arbitrary layout");
+                .expect("velocities should use inferred translational layout");
 
-            assert!(positions_err.to_string().contains("state_layout"));
-            assert!(velocities_err.to_string().contains("state_layout"));
+            let positions = positions
+                .extract::<Vec<Vec<f64>>>()
+                .expect("positions should extract");
+            let velocities = velocities
+                .extract::<Vec<Vec<f64>>>()
+                .expect("velocities should extract");
+
+            assert_eq!(positions[0], vec![1.0, 2.0, 3.0]);
+            assert_eq!(velocities[0], vec![4.0, 5.0, 6.0]);
         });
     }
 }

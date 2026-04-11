@@ -740,6 +740,34 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn py_scenario_spec_canonicalizes_body_identity_before_core_conversion() {
+        let scenario = PyScenarioSpec::from_parts(
+            PyDynamicsSpec::two_body(),
+            Some(vec!["  Earth  ".into()]),
+            Some(0.0),
+            Some("EARTH".into()),
+            "J2000".into(),
+            None,
+        )
+        .expect("mixed-case symbolic scenario should build");
+
+        let core = scenario
+            .to_core_scenario()
+            .expect("mixed-case symbolic scenario should convert");
+
+        assert_eq!(
+            core.central_body()
+                .expect("central body should exist")
+                .as_str(),
+            "earth"
+        );
+        assert_eq!(
+            core.body_ids(),
+            &[CoreBodyId::new("earth").expect("canonical body id")]
+        );
+    }
+
     fn thruster(
         name: &str,
         position_b: [f64; 3],

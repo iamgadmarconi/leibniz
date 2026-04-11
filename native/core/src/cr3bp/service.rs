@@ -13,6 +13,7 @@ use crate::{
         },
     },
     context::Context,
+    coordinates::cr3bp::{primary_distance, secondary_distance},
     errors::{LeibnizError, LeibnizResult},
     events::SurfaceEvent,
     propagation::{
@@ -68,9 +69,9 @@ pub struct Cr3bpInitialConditionRequest {
     pub psi: f64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Cr3bpInitialConditionResult {
-    pub initial_state: [f64; 6],
+    pub initial_state: SpacecraftState,
     pub period_nd: Option<f64>,
     pub jacobi: f64,
 }
@@ -112,7 +113,7 @@ pub struct Cr3bpCenterManifoldRequest {
 #[derive(Debug, Clone)]
 pub struct Cr3bpCenterManifoldResult {
     pub prepared: PreparedCr3bpCenterManifold,
-    pub seed_state: [f64; 6],
+    pub seed_state: SpacecraftState,
 }
 
 #[derive(Debug, Clone)]
@@ -145,7 +146,27 @@ pub struct Cr3bpCenterManifoldLiftRequest {
 
 #[derive(Debug, Clone)]
 pub struct Cr3bpCenterManifoldLiftResult {
-    pub seed_state: [f64; 6],
+    pub seed_state: SpacecraftState,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cr3bpStateGeometryRequest {
+    pub system: Cr3bpDynamicSystem,
+    pub state: [f64; 6],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Cr3bpStateGeometryResult {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub r1: f64,
+    pub r2: f64,
+    pub mu: f64,
+    pub primary_surface_radius: Option<f64>,
+    pub secondary_surface_radius: Option<f64>,
+    pub inside_primary: Option<bool>,
+    pub inside_secondary: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -188,7 +209,7 @@ impl Cr3bpService {
                     request.psi,
                 )?;
                 Ok(Cr3bpInitialConditionResult {
-                    initial_state: state,
+                    initial_state: cr3bp_point_state(&request.system, state)?,
                     period_nd: None,
                     jacobi: crate::coordinates::cr3bp::energy_to_jacobi(
                         crate::coordinates::cr3bp::crtbp_energy(&state, request.system.mu),
@@ -207,7 +228,7 @@ impl Cr3bpService {
                     target_jacobi: request.target_jacobi,
                 })?;
                 Ok(Cr3bpInitialConditionResult {
-                    initial_state: corrected.initial_state,
+                    initial_state: cr3bp_point_state(&request.system, corrected.initial_state)?,
                     period_nd: Some(corrected.period_nd),
                     jacobi: corrected.jacobi,
                 })
@@ -315,7 +336,7 @@ impl Cr3bpService {
         )?;
         Ok(Cr3bpCenterManifoldResult {
             prepared,
-            seed_state,
+            seed_state: cr3bp_point_state(&request.system, seed_state)?,
         })
     }
 
@@ -369,12 +390,52 @@ impl Cr3bpService {
         )
         .ok_or_else(|| LeibnizError::ValueError("failed to lift center-manifold point".into()))?;
         Ok(Cr3bpCenterManifoldLiftResult {
-            seed_state: reduced_to_synodic(
-                request.system.mu,
-                request.libration_point,
-                reduced,
-                request.degree,
+            seed_state: cr3bp_point_state(
+                &request.system,
+                reduced_to_synodic(
+                    request.system.mu,
+                    request.libration_point,
+                    reduced,
+                    request.degree,
+                )?,
             )?,
+        })
+    }
+
+    pub fn state_geometry(
+        request: Cr3bpStateGeometryRequest,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<Cr3bpStateGeometryResult> {
+        let r1 = primary_distance(&request.state, request.system.mu);
+        let r2 = secondary_distance(&request.state, request.system.mu);
+        let (primary_surface_radius, secondary_surface_radius, inside_primary, inside_secondary) =
+            if let (Some(primary_radius), Some(secondary_radius)) = (
+                body_radius_km(&request.system.primary, ctx),
+                body_radius_km(&request.system.secondary, ctx),
+            ) {
+                let primary_surface = primary_radius / request.system.distance_scale_km;
+                let secondary_surface = secondary_radius / request.system.distance_scale_km;
+                (
+                    Some(primary_surface),
+                    Some(secondary_surface),
+                    Some(r1 <= primary_surface),
+                    Some(r2 <= secondary_surface),
+                )
+            } else {
+                (None, None, None, None)
+            };
+
+        Ok(Cr3bpStateGeometryResult {
+            x: request.state[0],
+            y: request.state[1],
+            z: request.state[2],
+            r1,
+            r2,
+            mu: request.system.mu,
+            primary_surface_radius,
+            secondary_surface_radius,
+            inside_primary,
+            inside_secondary,
         })
     }
 
@@ -572,13 +633,86 @@ fn reduced_to_synodic(
     ))
 }
 
+fn cr3bp_point_state(
+    system: &Cr3bpDynamicSystem,
+    state: [f64; 6],
+) -> LeibnizResult<SpacecraftState> {
+    SpacecraftState::from_state_vector(
+        TimeTag::Nondimensional(0.0),
+        FrameSpec::rotating_nondimensional(system.frame_name()),
+        StateLayout::Translational6,
+        state.to_vec(),
+    )
+}
+
+fn body_radius_km(name: &str, ctx: Context<'_>) -> Option<f64> {
+    ctx.bodies().get(name).map(|body| body.radius_km)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest, Cr3bpService};
-    use crate::cr3bp::{
-        Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
-        named_system,
+    use super::{
+        Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest, Cr3bpService,
+        Cr3bpStateGeometryRequest,
     };
+    use crate::{
+        bodies::global_body_registry,
+        context::Context,
+        cr3bp::{
+            Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
+            named_system,
+        },
+        errors::LeibnizResult,
+        spice::SpiceBackend,
+    };
+
+    struct NullSpice;
+
+    impl SpiceBackend for NullSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
 
     #[test]
     fn generate_initial_condition_service_supports_lissajous_and_periodic_seeds() {
@@ -602,6 +736,7 @@ mod tests {
         assert!(
             lissajous
                 .initial_state
+                .to_state_vector()
                 .iter()
                 .all(|value| value.is_finite())
         );
@@ -621,8 +756,39 @@ mod tests {
             psi: 0.0,
         })
         .expect("periodic request should run through the service boundary");
-        assert!(halo.initial_state.iter().all(|value| value.is_finite()));
+        assert!(
+            halo.initial_state
+                .to_state_vector()
+                .iter()
+                .all(|value| value.is_finite())
+        );
         assert!(halo.period_nd.is_some());
         assert!(halo.jacobi.is_finite());
+    }
+
+    #[test]
+    fn state_geometry_service_reports_body_surface_crossings() {
+        let system = Cr3bpDynamicSystem::from_static(
+            &named_system("earth_moon").expect("earth_moon should resolve"),
+        );
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(NullSpice));
+        let ctx = Context::new(spice, global_body_registry());
+        let secondary_center_state = [1.0 - system.mu, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+        let geometry = Cr3bpService::state_geometry(
+            Cr3bpStateGeometryRequest {
+                system: system.clone(),
+                state: secondary_center_state,
+            },
+            ctx,
+        )
+        .expect("state geometry should run through native-core ownership");
+
+        assert_eq!(geometry.x, secondary_center_state[0]);
+        assert_eq!(geometry.y, secondary_center_state[1]);
+        assert_eq!(geometry.z, secondary_center_state[2]);
+        assert!(geometry.r2.abs() < 1.0e-12);
+        assert_eq!(geometry.inside_secondary, Some(true));
+        assert!(geometry.secondary_surface_radius.is_some());
     }
 }

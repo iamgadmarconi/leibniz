@@ -16,8 +16,8 @@ use super::{
 /// the next so that each sub-problem starts from the output of the prior one.
 use crate::{
     dynamics::{
-        DynamicsModel, PropagationDynamics, TypedDynamicsAdapter, providers::ResolvedDynamicsData,
-        two_body::TwoBody,
+        DynamicsModel, PropagationDynamics, build_runtime_model_sync,
+        providers::ResolvedDynamicsData,
     },
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
@@ -411,30 +411,30 @@ fn propagate_with_model(
 pub(crate) fn build_dynamics_model(
     ctx: &PlanningContext,
 ) -> LeibnizResult<Box<dyn PropagationDynamics + Sync>> {
-    match ctx.dynamics_mode {
-        DynamicsMode::TwoBody { mu } => Ok(Box::new(TwoBody::new(mu))),
-        DynamicsMode::Cr3bp { .. } => match ctx.environment.dynamics() {
-            ResolvedDynamicsData::Cr3bp { .. } => {
-                let model_spec = ctx.environment.dynamics().to_model_spec()?;
-                Ok(Box::new(TypedDynamicsAdapter::new(
-                    crate::dynamics::cr3bp::from_spec(&model_spec)?,
-                )))
-            }
-            _ => Err(LeibnizError::validation(
-                "prepared planning context is missing canonical CR3BP runtime",
-            )),
-        },
-        DynamicsMode::NBody => {
-            let model = ctx
-                .build_nbody_model(ctx.epoch, ctx.planning_window.latest)?
-                .ok_or_else(|| {
-                    LeibnizError::validation(
-                        "prepared planning context is missing canonical n-body runtime",
-                    )
-                })?;
-            Ok(Box::new(model) as Box<dyn PropagationDynamics + Sync>)
+    let model_spec = match (&ctx.dynamics_mode, ctx.environment.dynamics()) {
+        (DynamicsMode::TwoBody { .. }, ResolvedDynamicsData::TwoBody { .. })
+        | (DynamicsMode::Cr3bp { .. }, ResolvedDynamicsData::Cr3bp { .. })
+        | (DynamicsMode::NBody, ResolvedDynamicsData::NBody(_)) => {
+            ctx.environment.dynamics().to_model_spec()?
         }
-    }
+        (DynamicsMode::TwoBody { .. }, _) => {
+            return Err(LeibnizError::validation(
+                "prepared planning context is missing canonical two-body runtime",
+            ));
+        }
+        (DynamicsMode::Cr3bp { .. }, _) => {
+            return Err(LeibnizError::validation(
+                "prepared planning context is missing canonical CR3BP runtime",
+            ));
+        }
+        (DynamicsMode::NBody, _) => {
+            return Err(LeibnizError::validation(
+                "prepared planning context is missing canonical n-body runtime",
+            ));
+        }
+    };
+
+    build_runtime_model_sync(&model_spec)
 }
 
 pub(crate) fn primer_analysis_mu(ctx: &PlanningContext) -> Option<f64> {

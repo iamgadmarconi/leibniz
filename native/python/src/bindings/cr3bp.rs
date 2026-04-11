@@ -1,11 +1,10 @@
 use native_core::{
     center_manifold::types::{CenterManifoldSeedingStrategy, CenterSectionCoord},
-    coordinates::cr3bp::{primary_distance, secondary_distance},
     cr3bp::{
         Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldMapRequest, Cr3bpCenterManifoldRequest,
         Cr3bpHeteroclinicConnectionsRequest, Cr3bpLibrationPointId, Cr3bpManifoldRequest,
-        Cr3bpOrbitFamilyRequest, Cr3bpOrbitFamilyTarget, Cr3bpService, Cr3bpZenith,
-        libration_points, list_named_systems,
+        Cr3bpOrbitFamilyRequest, Cr3bpOrbitFamilyTarget, Cr3bpService, Cr3bpStateGeometryRequest,
+        Cr3bpZenith, libration_points, list_named_systems,
         service::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest},
     },
 };
@@ -23,6 +22,7 @@ use crate::{
             Cr3bpLiftPointResult, Cr3bpManifoldResult, Cr3bpOrbitFamilyResult, Cr3bpStateGeometry,
             Cr3bpSystemInfo,
         },
+        spacecraft::PySpacecraftState,
         trajectory::Trajectory,
         transfer::PyTransferResult,
     },
@@ -53,12 +53,11 @@ fn cr3bp_system_info(system: PyCr3bpSystemInput) -> PyResult<Cr3bpSystemInfo> {
 #[pyfunction]
 #[pyo3(signature = (system, state, ctx))]
 fn cr3bp_state_geometry<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     system: PyCr3bpSystemInput,
     state: PyReadonlyArray1<'py, f64>,
     ctx: &PyContext,
 ) -> PyResult<Cr3bpStateGeometry> {
-    let ctx = ctx.inner;
     let system = system.to_core()?;
     let values = state.as_slice()?;
     if values.len() < 3 {
@@ -70,35 +69,24 @@ fn cr3bp_state_geometry<'py>(
     for (idx, value) in values.iter().take(6).enumerate() {
         full[idx] = *value;
     }
-    let r1 = primary_distance(&full, system.mu);
-    let r2 = secondary_distance(&full, system.mu);
-    let (primary_surface_radius, secondary_surface_radius, inside_primary, inside_secondary) =
-        if let (Some(primary_radius), Some(secondary_radius)) = (
-            body_radius_km(&system.primary, ctx.bodies()),
-            body_radius_km(&system.secondary, ctx.bodies()),
-        ) {
-            let primary_surface = primary_radius / system.distance_scale_km;
-            let secondary_surface = secondary_radius / system.distance_scale_km;
-            (
-                Some(primary_surface),
-                Some(secondary_surface),
-                Some(r1 <= primary_surface),
-                Some(r2 <= secondary_surface),
-            )
-        } else {
-            (None, None, None, None)
-        };
+    let request = Cr3bpStateGeometryRequest {
+        system,
+        state: full,
+    };
+    let geometry = py
+        .detach(move || Cr3bpService::state_geometry(request, ctx.inner))
+        .map_err(to_py_err)?;
     Ok(Cr3bpStateGeometry {
-        x: full[0],
-        y: full[1],
-        z: full[2],
-        r1,
-        r2,
-        mu: system.mu,
-        primary_surface_radius,
-        secondary_surface_radius,
-        inside_primary,
-        inside_secondary,
+        x: geometry.x,
+        y: geometry.y,
+        z: geometry.z,
+        r1: geometry.r1,
+        r2: geometry.r2,
+        mu: geometry.mu,
+        primary_surface_radius: geometry.primary_surface_radius,
+        secondary_surface_radius: geometry.secondary_surface_radius,
+        inside_primary: geometry.inside_primary,
+        inside_secondary: geometry.inside_secondary,
     })
 }
 
@@ -166,7 +154,7 @@ fn generate_cr3bp_initial_condition(
         family: family_name,
         libration_point: libration_point.index(),
         mu: system.mu,
-        initial_state: result.initial_state.to_vec(),
+        initial_state: PySpacecraftState::from_core_state(result.initial_state),
         period_nd: result.period_nd,
         jacobi: Some(result.jacobi),
     })
@@ -307,7 +295,7 @@ fn generate_cr3bp_center_manifold(
         degree,
         energy,
         section_coord: section_coord_label(section_coord).to_string(),
-        seed_state: result.seed_state.to_vec(),
+        seed_state: PySpacecraftState::from_core_state(result.seed_state),
         coefficients,
     })
 }
@@ -422,7 +410,7 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
         energy,
         section_coord: section_coord_label(section_coord).to_string(),
         point: vec![plane_point[0], plane_point[1]],
-        seed_state: result.seed_state.to_vec(),
+        seed_state: PySpacecraftState::from_core_state(result.seed_state),
     })
 }
 
@@ -640,10 +628,6 @@ fn coefficients_to_rows(
     rows
 }
 
-fn body_radius_km(name: &str, registry: &native_core::bodies::BodyRegistry) -> Option<f64> {
-    registry.get(name).map(|b| b.radius_km)
-}
-
 fn coord_component(axis: &str) -> PyResult<usize> {
     match axis.to_ascii_lowercase().as_str() {
         "x" => Ok(0),
@@ -695,6 +679,7 @@ mod tests {
         frames::FrameOrigin,
         spice::SpiceBackend,
     };
+    use numpy::PyArrayMethods;
 
     use super::*;
 
@@ -832,9 +817,17 @@ mod tests {
         assert_eq!(binding_result.family, "halo");
         assert_eq!(binding_result.libration_point, 1);
         assert_eq!(
-            binding_result.initial_state,
-            core_result.initial_state.to_vec()
+            binding_result.initial_state.state_vector(),
+            core_result.initial_state.to_state_vector()
         );
+        assert_eq!(binding_result.initial_state.state_layout, "translational6");
+        assert_eq!(
+            binding_result.initial_state.frame_semantics,
+            "rotating_nondimensional"
+        );
+        assert_eq!(binding_result.initial_state.time_tag, "nondimensional");
+        assert_eq!(binding_result.initial_state.epoch, Some(0.0));
+        assert_eq!(binding_result.initial_state.frame, system.frame_name());
         assert_eq!(binding_result.period_nd, core_result.period_nd);
         assert_eq!(binding_result.jacobi, Some(core_result.jacobi));
     }
@@ -861,7 +854,21 @@ mod tests {
         .expect("binding initial-condition call should accept typed dynamic systems");
 
         assert_eq!(result.system, "mars_phobos");
-        assert!(result.initial_state.iter().all(|value| value.is_finite()));
+        assert_eq!(result.initial_state.state_layout, "translational6");
+        assert_eq!(
+            result.initial_state.frame_semantics,
+            "rotating_nondimensional"
+        );
+        assert_eq!(result.initial_state.time_tag, "nondimensional");
+        assert_eq!(result.initial_state.epoch, Some(0.0));
+        assert_eq!(result.initial_state.frame, "MARS_PHOBOS_ROT");
+        assert!(
+            result
+                .initial_state
+                .state_vector()
+                .iter()
+                .all(|value| value.is_finite())
+        );
         assert_eq!(result.mu, 0.0007112 / (42828.375816 + 0.0007112));
     }
 
@@ -1040,6 +1047,135 @@ mod tests {
             assert_eq!(
                 binding_result.valid_axes,
                 vec!["q2".to_string(), "p2".to_string()]
+            );
+        });
+    }
+
+    #[test]
+    fn generate_cr3bp_center_manifold_returns_typed_seed_state_surface() {
+        Python::initialize();
+        Python::attach(|py| {
+            let binding_result = generate_cr3bp_center_manifold(
+                py,
+                crate::types::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
+                1,
+                4,
+                0.7,
+                "q3",
+            )
+            .expect("binding center-manifold call should succeed");
+
+            assert_eq!(binding_result.seed_state.state_layout, "translational6");
+            assert_eq!(
+                binding_result.seed_state.frame_semantics,
+                "rotating_nondimensional"
+            );
+            assert_eq!(binding_result.seed_state.time_tag, "nondimensional");
+            assert_eq!(binding_result.seed_state.epoch, Some(0.0));
+            assert_eq!(binding_result.seed_state.frame, "EARTH_MOON_ROT");
+            assert!(
+                binding_result
+                    .seed_state
+                    .state_vector()
+                    .iter()
+                    .all(|value| value.is_finite())
+            );
+        });
+    }
+
+    #[test]
+    fn cr3bp_state_geometry_matches_core_service_boundary() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let system = crate::types::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into());
+            let state = vec![1.0, 0.0, 0.0, 0.0, 0.1, 0.0];
+            let state_array = numpy::PyArray1::from_vec(py, state.clone());
+
+            let binding_result =
+                cr3bp_state_geometry(py, system.clone(), state_array.readonly(), &ctx)
+                    .expect("binding state-geometry call should succeed");
+
+            let core_result = Cr3bpService::state_geometry(
+                native_core::cr3bp::Cr3bpStateGeometryRequest {
+                    system: system.to_core().expect("system should resolve"),
+                    state: state
+                        .try_into()
+                        .expect("geometry test state should stay 6D"),
+                },
+                ctx.inner,
+            )
+            .expect("core state-geometry service should succeed");
+
+            assert_eq!(binding_result.x, core_result.x);
+            assert_eq!(binding_result.y, core_result.y);
+            assert_eq!(binding_result.z, core_result.z);
+            assert_eq!(binding_result.r1, core_result.r1);
+            assert_eq!(binding_result.r2, core_result.r2);
+            assert_eq!(binding_result.mu, core_result.mu);
+            assert_eq!(
+                binding_result.primary_surface_radius,
+                core_result.primary_surface_radius
+            );
+            assert_eq!(
+                binding_result.secondary_surface_radius,
+                core_result.secondary_surface_radius
+            );
+            assert_eq!(binding_result.inside_primary, core_result.inside_primary);
+            assert_eq!(
+                binding_result.inside_secondary,
+                core_result.inside_secondary
+            );
+        });
+    }
+
+    #[test]
+    fn lift_cr3bp_center_manifold_map_point_returns_typed_seed_state_surface() {
+        Python::initialize();
+        Python::attach(|py| {
+            let map_result = generate_cr3bp_center_manifold_map(
+                py,
+                crate::types::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
+                1,
+                4,
+                0.7,
+                "q3",
+                "q2",
+                "p2",
+                Some("axis_aligned"),
+                Some(6),
+                Some(2),
+            )
+            .expect("binding center-manifold map call should succeed");
+            let plane_point = map_result
+                .points
+                .first()
+                .expect("center-manifold map should return at least one point")
+                .clone();
+            let point = numpy::PyArray1::from_vec(py, plane_point);
+
+            let lifted = lift_cr3bp_center_manifold_map_point(
+                py,
+                crate::types::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
+                1,
+                4,
+                0.7,
+                "q3",
+                point.readonly(),
+            )
+            .expect("binding lift-point call should succeed");
+
+            assert_eq!(lifted.seed_state.state_layout, "translational6");
+            assert_eq!(lifted.seed_state.frame_semantics, "rotating_nondimensional");
+            assert_eq!(lifted.seed_state.time_tag, "nondimensional");
+            assert_eq!(lifted.seed_state.epoch, Some(0.0));
+            assert_eq!(lifted.seed_state.frame, "EARTH_MOON_ROT");
+            assert!(
+                lifted
+                    .seed_state
+                    .state_vector()
+                    .iter()
+                    .all(|value| value.is_finite())
             );
         });
     }

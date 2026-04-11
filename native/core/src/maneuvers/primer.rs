@@ -597,7 +597,7 @@ pub(crate) fn propagate_plan_response(
         primer_output_grid(plan, t_span, steps_per_segment),
         integrator,
     )?;
-    PropagationService::propagate_explicit_model_spec(request, model_spec)
+    PropagationService::propagate_with_model_spec(request, model_spec)
 }
 
 fn executed_impulsive_burns<'a>(

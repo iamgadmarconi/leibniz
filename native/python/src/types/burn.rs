@@ -43,6 +43,42 @@ pub(crate) fn parse_frame(s: &str) -> PyResult<CoreBurnFrame> {
     }
 }
 
+pub(crate) fn parse_frame_origin(
+    body: Option<&str>,
+    frame_origin: Option<&str>,
+) -> PyResult<FrameOriginRef> {
+    match frame_origin.map(|value| value.to_ascii_lowercase()) {
+        Some(origin) if origin == "central_body" => {
+            if body.is_some() {
+                return Err(PyValueError::new_err(
+                    "body and frame_origin='central_body' are mutually exclusive",
+                ));
+            }
+            Ok(FrameOriginRef::CentralBody)
+        }
+        Some(origin) if origin == "integration_origin" => {
+            if body.is_some() {
+                return Err(PyValueError::new_err(
+                    "body and frame_origin='integration_origin' are mutually exclusive",
+                ));
+            }
+            Ok(FrameOriginRef::IntegrationOrigin)
+        }
+        Some(origin) if origin == "body" => {
+            Ok(FrameOriginRef::Body(body.map(str::to_owned).ok_or_else(
+                || PyValueError::new_err("frame_origin='body' requires an explicit body"),
+            )?))
+        }
+        Some(other) => Err(PyValueError::new_err(format!(
+            "unknown frame_origin '{other}'; expected 'integration_origin', 'central_body', or 'body'"
+        ))),
+        None => Ok(match body {
+            Some(body) => FrameOriginRef::Body(body.to_owned()),
+            None => FrameOriginRef::IntegrationOrigin,
+        }),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // EventConditionKind (internal, not exposed to Python)
 // ---------------------------------------------------------------------------
@@ -394,23 +430,6 @@ impl PyBurnTrigger {
     pub(crate) fn to_core(&self) -> BurnTrigger {
         self.inner.clone()
     }
-
-    pub(crate) fn body_name(&self) -> Option<&str> {
-        let BurnTrigger::Event(trigger) = &self.inner else {
-            return None;
-        };
-
-        match &trigger.condition {
-            CoreEventCondition::ClosestApproach { body }
-            | CoreEventCondition::SoiEntry { body }
-            | CoreEventCondition::SoiExit { body } => body_name_from_ref(body),
-            CoreEventCondition::EclipseEntry { occulting_body, .. }
-            | CoreEventCondition::EclipseExit { occulting_body, .. } => {
-                body_name_from_ref(occulting_body)
-            }
-            _ => None,
-        }
-    }
 }
 
 #[pymethods]
@@ -453,13 +472,6 @@ impl PyBurnTrigger {
     }
 }
 
-fn body_name_from_ref(body: &EventBodyRef) -> Option<&str> {
-    match body {
-        EventBodyRef::Name(name) => Some(name.as_str()),
-        EventBodyRef::Index(_) => None,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // PyImpulsiveBurn
 // ---------------------------------------------------------------------------
@@ -485,45 +497,7 @@ impl PyImpulsiveBurn {
         frame_origin: Option<&str>,
     ) -> PyResult<Self> {
         let parsed_frame = parse_frame(frame)?;
-        let parsed_origin = match frame_origin.map(|value| value.to_ascii_lowercase()) {
-            Some(origin) if origin == "central_body" => {
-                if body.is_some() {
-                    return Err(PyValueError::new_err(
-                        "body and frame_origin='central_body' are mutually exclusive",
-                    ));
-                }
-                FrameOriginRef::CentralBody
-            }
-            Some(origin) if origin == "integration_origin" => {
-                if body.is_some() {
-                    return Err(PyValueError::new_err(
-                        "body and frame_origin='integration_origin' are mutually exclusive",
-                    ));
-                }
-                FrameOriginRef::IntegrationOrigin
-            }
-            Some(origin) if origin == "body" => FrameOriginRef::Body(
-                body.map(str::to_owned)
-                    .or_else(|| trigger.body_name().map(str::to_owned))
-                    .ok_or_else(|| {
-                        PyValueError::new_err(
-                            "frame_origin='body' requires an explicit body or body-backed trigger",
-                        )
-                    })?,
-            ),
-            Some(other) => {
-                return Err(PyValueError::new_err(format!(
-                    "unknown frame_origin '{other}'; expected 'integration_origin', 'central_body', or 'body'"
-                )));
-            }
-            None => match body {
-                Some(body) => FrameOriginRef::Body(body.to_owned()),
-                None => trigger
-                    .body_name()
-                    .map(|name| FrameOriginRef::Body(name.to_owned()))
-                    .unwrap_or(FrameOriginRef::IntegrationOrigin),
-            },
-        };
+        let parsed_origin = parse_frame_origin(body, frame_origin)?;
 
         Ok(Self {
             dv,
@@ -627,7 +601,7 @@ mod tests {
             .to_core_spec()
             .expect("event-trigger conversion should preserve symbolic body refs");
 
-        assert_eq!(spec.frame.origin, FrameOriginRef::Body("moon".into()));
+        assert_eq!(spec.frame.origin, FrameOriginRef::IntegrationOrigin);
         assert!(spec.epoch().is_none());
         match spec.trigger {
             BurnTrigger::Event(event) => match event.condition {
@@ -653,5 +627,20 @@ mod tests {
             }
             other => panic!("expected symbolic SOI entry trigger, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn event_triggered_burn_requires_explicit_body_when_frame_origin_requests_body() {
+        let trigger = PyEventTrigger::closest_approach("moon", None, None, None);
+        let err = PyImpulsiveBurn::new(
+            [0.0, 0.1, 0.0],
+            "lvlh",
+            PyBurnTrigger::event(trigger).expect("event trigger should build"),
+            None,
+            Some("body"),
+        )
+        .expect_err("frame_origin='body' should require an explicit body");
+
+        assert!(err.to_string().contains("explicit body"));
     }
 }

@@ -110,7 +110,7 @@ class TestTrajectoryMetadata:
         trajectory = _harmonic_oscillator_trajectory()
 
         assert trajectory.state_layout == "hamiltonian6"
-        assert trajectory.central_body == "CANONICAL"
+        assert trajectory.central_body is None
         assert trajectory.units == "unknown"
         assert trajectory.frame_info.origin == "CANONICAL"
         assert trajectory.frame_info.axes == "unknown"
@@ -192,7 +192,7 @@ class TestTrajectoryLayoutMatrix:
         np.testing.assert_allclose(trajectory.position_at(0.5), [7050.0, 10.5, 20.5], atol=1e-9)
         np.testing.assert_allclose(trajectory.velocity_at(0.5), [1.25, 7.25, 0.375], atol=1e-9)
 
-    def test_state_at_rejects_arbitrary_layout_without_explicit_materializer(self):
+    def test_state_at_defaults_six_state_trajectories_to_canonical_translational_layout(self):
         trajectory = _native.Trajectory(
             np.asarray([0.0, 1.0], dtype=np.float64),
             np.asarray(
@@ -204,11 +204,13 @@ class TestTrajectoryLayoutMatrix:
             ),
             central_body="earth",
             epoch_et=0.0,
-            state_layout="arbitrary",
         )
 
-        with pytest.raises(ValueError, match="Arbitrary|arbitrary"):
-            trajectory.state_at(0.5)
+        state = trajectory.state_at(0.5)
+
+        assert state.state_layout == "translational6"
+        np.testing.assert_allclose(state.position, [6995.0, 50.0, 0.0], atol=1e-9)
+        np.testing.assert_allclose(state.velocity, [-0.05, 7.495, 0.0], atol=1e-9)
 
     def test_variational42_diagnostics_use_layout_aware_translational_projection(self):
         trajectory = _native.Trajectory(
@@ -228,17 +230,24 @@ class TestTrajectoryLayoutMatrix:
         np.testing.assert_allclose(radius, [np.sqrt(7000.0**2 + 10.0**2 + 20.0**2)], atol=1e-9)
         np.testing.assert_allclose(speed, [np.sqrt(1.0**2 + 7.5**2 + 0.5**2)], atol=1e-9)
 
-    def test_arbitrary_layout_diagnostics_reject_translational_assumptions(self):
-        trajectory = _native.Trajectory(
-            np.asarray([0.0], dtype=np.float64),
-            np.asarray([[7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]], dtype=np.float64),
-            central_body="earth",
-            epoch_et=0.0,
-            state_layout="arbitrary",
-        )
+    def test_constructor_rejects_public_arbitrary_layout(self):
+        with pytest.raises(ValueError, match="arbitrary"):
+            _native.Trajectory(
+                np.asarray([0.0], dtype=np.float64),
+                np.asarray([[7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]], dtype=np.float64),
+                central_body="earth",
+                epoch_et=0.0,
+                state_layout="arbitrary",
+            )
 
-        with pytest.raises(ValueError, match="state_layout"):
-            trajectory.radius()
+    def test_constructor_rejects_unknown_dimension_without_supported_layout(self):
+        with pytest.raises(ValueError, match="state_layout|required|supported"):
+            _native.Trajectory(
+                np.asarray([0.0], dtype=np.float64),
+                np.asarray([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]], dtype=np.float64),
+                central_body="earth",
+                epoch_et=0.0,
+            )
 
 
 class TestTrajectoryDerived:

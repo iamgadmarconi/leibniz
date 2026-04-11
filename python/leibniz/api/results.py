@@ -202,6 +202,7 @@ class LambertTransferResult:
                     times_arr,
                     np.asarray(states_2d).reshape(-1, 6),
                     epoch_et=self._dep_epoch,
+                    state_layout="translational6",
                 )
             except KeyError:
                 pass
