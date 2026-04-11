@@ -1,6 +1,6 @@
 from typing import Optional
 
-from ..core.errors import NativeError, ValidationError
+from ..core.errors import NativeError
 from .context import Context
 from .planner import Planner
 from .propagator import PropagationResponse, Propagator
@@ -65,7 +65,7 @@ class Simulation:
         planner: Optional[Planner] = None,
     ) -> "Simulation":
         if sc.name in self._spacecraft:
-            raise ValidationError(f"Spacecraft '{sc.name}' already in simulation.")
+            raise ValueError(f"Spacecraft '{sc.name}' already in simulation.")
         self._spacecraft[sc.name] = sc
         self._states[sc.name] = state
         if planner is not None:
@@ -82,14 +82,14 @@ class Simulation:
 
     def set_planner(self, spacecraft_name: str, planner: Planner) -> "Simulation":
         if spacecraft_name not in self._spacecraft:
-            raise ValidationError(f"Spacecraft '{spacecraft_name}' not in simulation.")
+            raise ValueError(f"Spacecraft '{spacecraft_name}' not in simulation.")
         self._planners[spacecraft_name] = planner
         return self
 
     def get_spacecraft(self, name: str) -> Spacecraft:
         spacecraft = self._spacecraft.get(name)
         if spacecraft is None:
-            raise ValidationError(f"Spacecraft '{name}' not in simulation.")
+            raise ValueError(f"Spacecraft '{name}' not in simulation.")
         return spacecraft
 
     def get_planner(self, spacecraft_name: str) -> Optional[Planner]:
@@ -104,7 +104,7 @@ class Simulation:
     ) -> dict[str, PropagationResponse]:
         """Propagate all spacecraft and return canonical responses keyed by name."""
         if not self._spacecraft:
-            raise ValidationError("No spacecraft in simulation. Call add_spacecraft() first.")
+            raise ValueError("No spacecraft in simulation. Call add_spacecraft() first.")
 
         names = list(self._spacecraft.keys())
         spacecraft_list = list(self._spacecraft.values())

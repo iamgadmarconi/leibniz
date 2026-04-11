@@ -59,7 +59,7 @@ def _leo_state() -> SpacecraftState:
     return SpacecraftState.translational(LEO_STATE, frame="J2000", epoch=0.0)
 
 
-def _dummy_native_batch_result(num_points: int = 2):
+def _dummy_native_response(num_points: int = 2):
     trajectory = _native.Trajectory(
         np.array([0.0, 1.0], dtype=np.float64),
         np.array(
@@ -79,7 +79,6 @@ def _dummy_native_batch_result(num_points: int = 2):
         event=None,
         accel_diagnostics=None,
         maneuver_report=None,
-        resolved_maneuver_epochs=np.array([], dtype=np.float64),
         provider_cache_stats=SimpleNamespace(
             sun=None,
             central_body=None,
@@ -92,6 +91,11 @@ def _dummy_native_batch_result(num_points: int = 2):
             entries=0,
         ),
     )
+    return native_response
+
+
+def _dummy_native_batch_result(num_points: int = 2):
+    native_response = _dummy_native_response(num_points)
     return SimpleNamespace(
         results=[SimpleNamespace(response=native_response, error=None)],
         wall_time_ms=0.0,
@@ -119,23 +123,23 @@ class TestIntegratorConfig:
         assert cfg.order == 4
 
     def test_negative_rtol_raises(self):
-        with pytest.raises(ValidationError, match="rtol"):
+        with pytest.raises(ValueError, match="rtol"):
             IntegratorConfig(rtol=-1.0)
 
     def test_negative_atol_raises(self):
-        with pytest.raises(ValidationError, match="atol"):
+        with pytest.raises(ValueError, match="atol"):
             IntegratorConfig(atol=-1.0)
 
     def test_bad_max_step_raises(self):
-        with pytest.raises(ValidationError, match="max_step"):
+        with pytest.raises(ValueError, match="max_step"):
             IntegratorConfig(max_step=0.0)
 
     def test_bad_max_steps_raises(self):
-        with pytest.raises(ValidationError, match="max_steps"):
+        with pytest.raises(ValueError, match="max_steps"):
             IntegratorConfig(max_steps=0)
 
     def test_bad_order_raises(self):
-        with pytest.raises(ValidationError, match="order"):
+        with pytest.raises(ValueError, match="order"):
             IntegratorConfig(order=3)
 
 
@@ -146,7 +150,7 @@ class TestAccelDiagConfig:
         assert cfg.max_points == 4000
 
     def test_zero_max_points_raises(self):
-        with pytest.raises(ValidationError, match="max_points"):
+        with pytest.raises(ValueError, match="max_points"):
             AccelerationDiagnosticsConfig(max_points=0)
 
 
@@ -228,16 +232,15 @@ class TestPropagate:
 
         assert hasattr(result, "trajectory")
 
-    def test_uses_typed_batch_binding(self, monkeypatch):
+    def test_uses_typed_single_binding(self, monkeypatch):
         calls: dict[str, object] = {}
 
-        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
-            calls["requests"] = requests
+        def fake_propagate_typed(request, ctx):
+            calls["request"] = request
             calls["ctx"] = ctx
-            calls["max_threads"] = max_threads
-            return _dummy_native_batch_result()
+            return _dummy_native_response()
 
-        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+        monkeypatch.setattr(_native, "propagate_typed", fake_propagate_typed)
 
         result = Propagator().propagate(
             _leo_scenario(),
@@ -248,16 +251,14 @@ class TestPropagate:
             ctx=_ctx(),
         )
 
-        requests = calls["requests"]
         assert isinstance(result, PropagationResponse)
-        assert len(requests) == 1
-        assert not hasattr(_native, "PyPropagationRequest")
-        scenario_spec, spacecraft_spec, state, options, maneuver_plan = requests[0]
-        assert isinstance(scenario_spec, _native.PyScenarioSpec)
-        assert isinstance(spacecraft_spec, _native.PySpacecraftSpec)
-        assert isinstance(state, _native.PySpacecraftState)
-        assert isinstance(options, _native.PyPropagationOptions)
-        assert maneuver_plan is None
+        request = calls["request"]
+        assert isinstance(request, _native.PyPropagationRequest)
+        assert isinstance(request.scenario, _native.PyScenarioSpec)
+        assert isinstance(request.spacecraft, _native.PySpacecraftSpec)
+        assert isinstance(request.state, _native.PySpacecraftState)
+        assert isinstance(request.options, _native.PyPropagationOptions)
+        assert request.maneuver_plan is None
 
     def test_basic_two_body(self):
         result = Propagator().propagate(
@@ -332,7 +333,6 @@ class TestPropagate:
             total_delta_v_mps=120.0,
             unresolved_command_count=0,
         )
-        resolved_maneuver_epochs = np.array([120.0, 240.0], dtype=np.float64)
         provider_cache_stats = SimpleNamespace(
             sun=SimpleNamespace(hits=1, misses=2, evictions=0, entries=3),
             central_body=None,
@@ -340,20 +340,14 @@ class TestPropagate:
         )
         egm_cache_stats = SimpleNamespace(hits=4, misses=5, evictions=0, entries=6)
 
-        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
-            native_response = _dummy_native_batch_result().results[0].response
+        def fake_propagate_typed(request, ctx):
+            native_response = _dummy_native_response()
             native_response.maneuver_report = report
-            native_response.resolved_maneuver_epochs = resolved_maneuver_epochs
             native_response.provider_cache_stats = provider_cache_stats
             native_response.egm_cache_stats = egm_cache_stats
-            return SimpleNamespace(
-                results=[SimpleNamespace(response=native_response, error=None)],
-                wall_time_ms=0.0,
-                success_count=1,
-                failure_count=0,
-            )
+            return native_response
 
-        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+        monkeypatch.setattr(_native, "propagate_typed", fake_propagate_typed)
 
         result = Propagator().propagate(
             _leo_scenario(),
@@ -365,22 +359,14 @@ class TestPropagate:
         )
 
         assert result.maneuver_report is report
-        np.testing.assert_allclose(result.resolved_maneuver_epochs, resolved_maneuver_epochs)
+        assert not hasattr(result, "resolved_maneuver_epochs")
         assert result.provider_cache_stats is provider_cache_stats
         assert result.egm_cache_stats is egm_cache_stats
         assert not hasattr(result, "event_hit")
+        assert "resolved_maneuver_epochs" not in result.to_dict()
 
     def test_single_item_failure_preserves_native_error_type(self, monkeypatch):
-        monkeypatch.setattr(
-            _native,
-            "propagate_batch_typed",
-            lambda *args, **kwargs: SimpleNamespace(
-                results=[SimpleNamespace(response=None, error="native failure")],
-                wall_time_ms=0.0,
-                success_count=0,
-                failure_count=1,
-            ),
-        )
+        monkeypatch.setattr(_native, "propagate_typed", lambda *args, **kwargs: (_ for _ in ()).throw(NativeError("native failure")))
 
         with pytest.raises(NativeError, match="native failure"):
             Propagator().propagate(
@@ -395,8 +381,8 @@ class TestPropagate:
     def test_propagation_result_moves_step_counts_under_trajectory(self, monkeypatch):
         monkeypatch.setattr(
             _native,
-            "propagate_batch_typed",
-            lambda *args, **kwargs: _dummy_native_batch_result(),
+            "propagate_typed",
+            lambda *args, **kwargs: _dummy_native_response(),
         )
 
         result = Propagator().propagate(
@@ -438,14 +424,13 @@ class TestPropagateBatch:
         requests = calls["requests"]
         assert len(batch_result.results) == 2
         assert len(requests) == 2
-        assert not hasattr(_native, "PyPropagationRequest")
         for request in requests:
-            scenario_spec, spacecraft_spec, state, options, maneuver_plan = request
-            assert isinstance(scenario_spec, _native.PyScenarioSpec)
-            assert isinstance(spacecraft_spec, _native.PySpacecraftSpec)
-            assert isinstance(state, _native.PySpacecraftState)
-            assert isinstance(options, _native.PyPropagationOptions)
-            assert maneuver_plan is None
+            assert isinstance(request, _native.PyPropagationRequest)
+            assert isinstance(request.scenario, _native.PyScenarioSpec)
+            assert isinstance(request.spacecraft, _native.PySpacecraftSpec)
+            assert isinstance(request.state, _native.PySpacecraftState)
+            assert isinstance(request.options, _native.PyPropagationOptions)
+            assert request.maneuver_plan is None
 
     def test_batch_two_spacecraft(self):
         batch_result = Propagator().propagate_batch(
@@ -475,7 +460,7 @@ class TestPropagateBatch:
         assert batch_result.failure_count == 0
 
     def test_state_length_mismatch_raises(self):
-        with pytest.raises(ValidationError, match="states length"):
+        with pytest.raises(ValueError, match="states length"):
             Propagator().propagate_batch(
                 _leo_scenario(),
                 [_leo_spacecraft()],
@@ -485,7 +470,7 @@ class TestPropagateBatch:
             )
 
     def test_maneuver_plan_length_mismatch_raises(self):
-        with pytest.raises(ValidationError, match="maneuver_plans_per_spacecraft length"):
+        with pytest.raises(ValueError, match="maneuver_plans_per_spacecraft length"):
             Propagator().propagate_batch(
                 _leo_scenario(),
                 [_leo_spacecraft()],
@@ -520,8 +505,8 @@ class TestPropagateBatch:
         requests = calls["requests"]
         assert len(batch_result.results) == 1
         assert len(requests) == 1
-        assert not hasattr(_native, "PyPropagationRequest")
-        assert isinstance(requests[0][4], _native.PyManeuverPlan)
+        assert isinstance(requests[0], _native.PyPropagationRequest)
+        assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
 
     def test_batch_forwards_max_threads(self, monkeypatch):
         calls: dict[str, object] = {}
@@ -580,9 +565,9 @@ class TestDiagnosticsPolicy:
         calls: dict[str, object] = {}
         recorded: dict[str, object] = {}
 
-        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
-            calls["requests"] = requests
-            return _dummy_native_batch_result()
+        def fake_propagate_typed(request, ctx):
+            calls["request"] = request
+            return _dummy_native_response()
 
         original_to_native = IntegratorConfig.to_native
 
@@ -590,7 +575,7 @@ class TestDiagnosticsPolicy:
             recorded["max_steps_arg"] = max_steps
             return original_to_native(self, max_steps=max_steps)
 
-        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+        monkeypatch.setattr(_native, "propagate_typed", fake_propagate_typed)
         monkeypatch.setattr(IntegratorConfig, "to_native", tracking_to_native)
 
         propagator = Propagator(
@@ -606,7 +591,7 @@ class TestDiagnosticsPolicy:
             ctx=_ctx(),
         )
 
-        assert calls["requests"]
+        assert isinstance(calls["request"], _native.PyPropagationRequest)
         assert recorded["max_steps_arg"] is None
 
 class TestModelIntrospection:

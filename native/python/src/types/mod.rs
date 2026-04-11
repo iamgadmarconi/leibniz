@@ -14,6 +14,7 @@ pub mod maneuver_plan;
 pub mod objective_spec;
 pub mod objectives;
 pub mod propagation_options;
+pub mod propagation_request;
 pub mod result;
 pub mod scenario_spec;
 pub mod spacecraft;
@@ -90,6 +91,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<result::ObjectiveRecipeInfo>()?;
     m.add_class::<propagation_options::DiagnosticsConfig>()?;
     m.add_class::<propagation_options::PyPropagationOptions>()?;
+    m.add_class::<propagation_request::PyPropagationRequest>()?;
     m.add_class::<scenario_spec::PyDynamicsSpec>()?;
     m.add_class::<scenario_spec::PyScenarioSpec>()?;
     m.add_class::<scenario_spec::PyScenarioZonalHarmonics>()?;

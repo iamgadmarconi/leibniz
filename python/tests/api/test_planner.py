@@ -115,7 +115,6 @@ def _dummy_native_batch_result():
         event=None,
         accel_diagnostics=None,
         maneuver_report=None,
-        resolved_maneuver_epochs=np.array([], dtype=np.float64),
         provider_cache_stats=SimpleNamespace(sun=None, central_body=None, rotation=None),
         egm_cache_stats=SimpleNamespace(hits=0, misses=0, evictions=0, entries=0),
     )
@@ -252,11 +251,11 @@ class TestPlannerToPropagator:
     def test_planner_plan_flows_to_propagator_without_burn_conversion(self, monkeypatch):
         calls: dict[str, object] = {}
 
-        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
-            calls["requests"] = requests
-            return _dummy_native_batch_result()
+        def fake_propagate_typed(request, ctx):
+            calls["request"] = request
+            return _dummy_native_batch_result().results[0].response
 
-        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+        monkeypatch.setattr(_native, "propagate_typed", fake_propagate_typed)
 
         planner = Planner()
         planner.add_impulsive_burn(0.0, 0.1, 0.0, frame="vnb", epoch=3000.0)
@@ -272,11 +271,9 @@ class TestPlannerToPropagator:
             maneuver_plan=planner.maneuver_plan,
         )
 
-        requests = calls["requests"]
         assert hasattr(result, "trajectory")
-        assert len(requests) == 1
-        assert not hasattr(_native, "PyPropagationRequest")
-        assert isinstance(requests[0][4], _native.PyManeuverPlan)
+        assert isinstance(calls["request"], _native.PyPropagationRequest)
+        assert isinstance(calls["request"].maneuver_plan, _native.PyManeuverPlan)
 
     def test_add_command_accepts_native_canonical_command_objects(self):
         planner = Planner()

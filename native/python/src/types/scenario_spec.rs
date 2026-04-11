@@ -225,8 +225,8 @@ impl PyDynamicsSpec {
     }
 }
 
-#[pyclass]
-#[derive(Debug)]
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
 pub struct PyScenarioSpec {
     pub(crate) dynamics: PyDynamicsSpec,
     pub(crate) body_names: Vec<String>,

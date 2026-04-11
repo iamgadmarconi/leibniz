@@ -81,7 +81,6 @@ pub struct PropagationResponse {
     pub event: Option<EventOutcome>,
     pub maneuver_report: Option<ManeuverExecutionReport>,
     pub accel_diagnostics: Option<AccelDiagnostics>,
-    pub resolved_maneuver_epochs: Vec<f64>,
     pub provider_cache_stats: ProviderCacheStats,
     pub egm_cache_stats: CacheStats,
 }
@@ -485,24 +484,6 @@ fn build_maneuver_report(
     }
 }
 
-fn derive_resolved_maneuver_epochs(report: &ManeuverExecutionReport) -> Vec<f64> {
-    report
-        .outcomes
-        .iter()
-        .filter(|outcome| outcome.kind == ManeuverOutcomeKind::Impulsive)
-        .map(|outcome| {
-            if outcome.status == ManeuverOutcomeStatus::Executed {
-                outcome
-                    .executed_epoch_et
-                    .or(outcome.scheduled_epoch_et)
-                    .unwrap_or(f64::NAN)
-            } else {
-                f64::NAN
-            }
-        })
-        .collect()
-}
-
 pub struct PropagationService;
 
 impl PropagationService {
@@ -522,28 +503,11 @@ impl PropagationService {
         PreparedPropagation::from_request_with_context(validated, ctx)
     }
 
-    pub(crate) fn prepare_from_resolved(
-        request: PropagationRequest,
-        environment: ResolvedEnvironment,
-        model_spec: ModelSpec,
-    ) -> LeibnizResult<PreparedPropagation<'static>> {
-        PreparedPropagation::from_resolved(request, environment, model_spec)
-    }
-
     pub(crate) fn prepare_explicit_model_spec(
         request: PropagationRequest,
         model_spec: ModelSpec,
     ) -> LeibnizResult<PreparedPropagation<'static>> {
         PreparedPropagation::from_explicit_model_spec(request, model_spec)
-    }
-
-    pub(crate) fn propagate_from_resolved(
-        request: PropagationRequest,
-        environment: ResolvedEnvironment,
-        model_spec: ModelSpec,
-    ) -> LeibnizResult<PropagationResponse> {
-        let prepared = Self::prepare_from_resolved(request, environment, model_spec)?;
-        Self::run(prepared)
     }
 
     pub(crate) fn propagate_explicit_model_spec(
@@ -588,10 +552,6 @@ impl PropagationService {
                 let maneuver_report = (!prepared_maneuvers.is_empty()).then(|| {
                     build_maneuver_report(&prepared_maneuvers, &execution.command_outcomes)
                 });
-                let resolved_maneuver_epochs = maneuver_report
-                    .as_ref()
-                    .map(derive_resolved_maneuver_epochs)
-                    .unwrap_or_default();
                 let accel_diagnostics = collect_requested_accel_diagnostics(
                     diagnostics,
                     &execution.result,
@@ -617,7 +577,6 @@ impl PropagationService {
                     event,
                     maneuver_report,
                     accel_diagnostics,
-                    resolved_maneuver_epochs,
                     provider_cache_stats,
                     egm_cache_stats,
                 })
@@ -1591,7 +1550,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        ManeuverOutcomeStatus, PropagationService, should_resample_maneuver_output_to_grid,
+        ManeuverOutcomeStatus, PreparedPropagation, PropagationService,
+        should_resample_maneuver_output_to_grid,
     };
     use crate::{
         bodies::BodyRegistry,
@@ -2270,7 +2230,6 @@ mod tests {
             "explicit model-spec maneuver request should run through the canonical service",
         );
 
-        assert_eq!(response.resolved_maneuver_epochs, vec![60.0]);
         assert_eq!(
             response
                 .maneuver_report
@@ -2670,7 +2629,14 @@ mod tests {
 
         assert_eq!(response.trajectory.n_points(), 4);
         assert_eq!(response.trajectory.times(), [0.0, 120.0, 240.0, 360.0]);
-        assert_eq!(response.resolved_maneuver_epochs, vec![180.0]);
+        assert_eq!(
+            response
+                .maneuver_report
+                .expect("maneuver propagation should report execution")
+                .outcomes[0]
+                .executed_epoch_et,
+            Some(180.0)
+        );
     }
 
     #[test]
@@ -2704,7 +2670,14 @@ mod tests {
         let response = PropagationService::run(prepared)
             .expect("prepared impulsive maneuver propagation should still succeed");
 
-        assert_eq!(response.resolved_maneuver_epochs, vec![180.0]);
+        assert_eq!(
+            response
+                .maneuver_report
+                .expect("prepared impulsive maneuver propagation should report execution")
+                .outcomes[0]
+                .executed_epoch_et,
+            Some(180.0)
+        );
     }
 
     #[test]
@@ -2800,10 +2773,8 @@ mod tests {
             second_epoch > first_epoch + 0.5 * period,
             "matching event-triggered commands must keep distinct execution epochs"
         );
-        assert_eq!(
-            response.resolved_maneuver_epochs,
-            vec![first_epoch, second_epoch]
-        );
+        assert_eq!(report.outcomes[0].executed_epoch_et, Some(first_epoch));
+        assert_eq!(report.outcomes[1].executed_epoch_et, Some(second_epoch));
         assert!((report.total_delta_v_mps - 100.0).abs() < 1.0e-9);
     }
 
@@ -2885,7 +2856,8 @@ mod tests {
             .executed_epoch_et
             .expect("event-triggered command should execute");
         assert!(event_epoch > 60.0);
-        assert_eq!(response.resolved_maneuver_epochs, vec![60.0, event_epoch]);
+        assert_eq!(report.outcomes[0].executed_epoch_et, Some(60.0));
+        assert_eq!(report.outcomes[1].executed_epoch_et, Some(event_epoch));
     }
 
     #[test]
@@ -2977,12 +2949,8 @@ mod tests {
         assert_eq!(report.outcomes[1].command_index, 1);
         assert_eq!(report.outcomes[1].status, ManeuverOutcomeStatus::Skipped);
         assert_eq!(report.unresolved_command_count, 1);
-        assert!(
-            response
-                .resolved_maneuver_epochs
-                .iter()
-                .all(|epoch| epoch.is_nan())
-        );
+        assert_eq!(report.outcomes[0].executed_epoch_et, None);
+        assert_eq!(report.outcomes[1].executed_epoch_et, None);
     }
 
     #[test]
@@ -3067,7 +3035,7 @@ mod tests {
             first_epoch > 60.0,
             "event-triggered command should resolve after the later fixed epoch"
         );
-        assert!(response.resolved_maneuver_epochs[1].is_nan());
+        assert_eq!(report.outcomes[1].executed_epoch_et, None);
     }
 
     #[test]
@@ -3169,7 +3137,12 @@ mod tests {
             response.trajectory.metadata().state_layout,
             StateLayout::TranslationalMass7
         );
-        assert_eq!(response.resolved_maneuver_epochs, vec![60.0]);
+        let report = response
+            .maneuver_report
+            .expect("mixed maneuver propagation should expose the canonical maneuver report");
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.outcomes[0].executed_epoch_et, Some(0.0));
+        assert_eq!(report.outcomes[1].executed_epoch_et, Some(60.0));
     }
 
     #[test]
@@ -3362,7 +3335,7 @@ mod tests {
     }
 
     #[test]
-    fn propagate_from_resolved_runs_the_same_prepare_run_contract() {
+    fn prepared_from_resolved_runs_through_the_same_run_contract() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -3391,9 +3364,10 @@ mod tests {
             super::resolve_scenario(request.scenario_spec().as_ref(), &inputs.t_eval, ctx)
                 .expect("scenario should resolve");
 
-        let response =
-            PropagationService::propagate_from_resolved(request, environment, model_spec)
-                .expect("pre-resolved propagation should succeed");
+        let prepared = PreparedPropagation::from_resolved(request, environment, model_spec)
+            .expect("pre-resolved propagation should prepare");
+        let response = PropagationService::run(prepared)
+            .expect("pre-resolved propagation should succeed");
 
         assert_eq!(response.trajectory.n_points(), 3);
         assert_eq!(response.trajectory.dim(), 6);

@@ -14,7 +14,7 @@ from leibniz.api.propagator import Propagator
 from leibniz.api.scenario import Scenario
 from leibniz.api.simulation import Simulation
 from leibniz.api.spacecraft import Spacecraft, SpacecraftState
-from leibniz.core.errors import NativeError, ValidationError
+from leibniz.core.errors import NativeError
 
 
 MU_EARTH = 398600.4418
@@ -67,7 +67,6 @@ def _dummy_native_batch_results(
         event=None,
         accel_diagnostics=None,
         maneuver_report=maneuver_report,
-        resolved_maneuver_epochs=np.array([], dtype=np.float64),
         provider_cache_stats=SimpleNamespace(sun=None, central_body=None, rotation=None),
         egm_cache_stats=SimpleNamespace(hits=0, misses=0, evictions=0, entries=0),
     )
@@ -94,7 +93,7 @@ class TestSimulationSetup:
     def test_add_duplicate_raises(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
-        with pytest.raises(ValidationError, match="already in simulation"):
+        with pytest.raises(ValueError, match="already in simulation"):
             simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
 
     def test_add_spacecraft_many(self):
@@ -115,7 +114,7 @@ class TestSimulationSetup:
 
     def test_get_missing_spacecraft_raises(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
-        with pytest.raises(ValidationError, match="not in simulation"):
+        with pytest.raises(ValueError, match="not in simulation"):
             simulation.get_spacecraft("nonexistent")
 
     def test_repr(self):
@@ -127,7 +126,7 @@ class TestSimulationSetup:
 
     def test_run_no_spacecraft_raises(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
-        with pytest.raises(ValidationError, match="No spacecraft"):
+        with pytest.raises(ValueError, match="No spacecraft"):
             simulation.run(time_span=(0, 3600))
 
 
@@ -237,8 +236,8 @@ class TestSimulationWithBurns:
 
         requests = calls["requests"]
         assert len(requests) == 1
-        assert not hasattr(_native, "PyPropagationRequest")
-        assert isinstance(requests[0][4], _native.PyManeuverPlan)
+        assert isinstance(requests[0], _native.PyPropagationRequest)
+        assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
         assert captured_kwargs["sat"] is True
         assert responses["sat"].maneuver_report is report
         assert not hasattr(responses["sat"], "event_hit")
@@ -265,7 +264,7 @@ class TestSimulationWithBurns:
 
     def test_set_planner_missing_spacecraft_raises(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
-        with pytest.raises(ValidationError, match="not in simulation"):
+        with pytest.raises(ValueError, match="not in simulation"):
             simulation.set_planner("nonexistent", Planner())
 
 

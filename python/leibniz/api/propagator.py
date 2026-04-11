@@ -7,7 +7,6 @@ import numpy as np
 
 import leibniz._native as _native
 
-from ..core.errors import NativeError, ValidationError
 from .context import Context
 from .planner import ManeuverPlan
 from .scenario import Scenario
@@ -45,10 +44,6 @@ class PropagationResponse:
         return self._native_response.accel_diagnostics
 
     @property
-    def resolved_maneuver_epochs(self):
-        return self._native_response.resolved_maneuver_epochs
-
-    @property
     def provider_cache_stats(self):
         return self._native_response.provider_cache_stats
 
@@ -64,7 +59,6 @@ class PropagationResponse:
             "event": self.event,
             "maneuver_report": self.maneuver_report,
             "accel_diagnostics": self.accel_diagnostics,
-            "resolved_maneuver_epochs": self.resolved_maneuver_epochs,
             "provider_cache_stats": self.provider_cache_stats,
             "egm_cache_stats": self.egm_cache_stats,
         }
@@ -135,16 +129,6 @@ class BatchPropagationResponse:
     def __repr__(self) -> str:
         return repr(self._native_batch)
 
-
-def _batch_item_response(item):
-    return getattr(item, "response", None)
-
-
-def _batch_item_error(item) -> str | None:
-    error = getattr(item, "error", None)
-    return None if error is None else str(error)
-
-
 @dataclass
 class IntegratorConfig:
     method: str = "dop853"
@@ -157,15 +141,15 @@ class IntegratorConfig:
 
     def __post_init__(self) -> None:
         if self.rtol <= 0:
-            raise ValidationError(f"rtol must be positive, got {self.rtol}")
+            raise ValueError(f"rtol must be positive, got {self.rtol}")
         if self.atol <= 0:
-            raise ValidationError(f"atol must be positive, got {self.atol}")
+            raise ValueError(f"atol must be positive, got {self.atol}")
         if self.max_step <= 0:
-            raise ValidationError(f"max_step must be positive, got {self.max_step}")
+            raise ValueError(f"max_step must be positive, got {self.max_step}")
         if not 1 <= self.max_steps <= 100_000_000:
-            raise ValidationError(f"max_steps must be between 1 and 100_000_000, got {self.max_steps}")
+            raise ValueError(f"max_steps must be between 1 and 100_000_000, got {self.max_steps}")
         if self.order not in (4, 5, 6, 7, 8):
-            raise ValidationError(f"order must be 4, 5, 6, 7, or 8, got {self.order}")
+            raise ValueError(f"order must be 4, 5, 6, 7, or 8, got {self.order}")
 
     def to_native(self, *, max_steps: int | None = None) -> NativeIntegrator:
         native_max_steps = self.max_steps if max_steps is None else max_steps
@@ -188,9 +172,9 @@ class AccelerationDiagnosticsConfig:
 
     def __post_init__(self) -> None:
         if self.max_points < 1:
-            raise ValidationError(f"max_points must be >= 1, got {self.max_points}")
+            raise ValueError(f"max_points must be >= 1, got {self.max_points}")
         if self.max_points > _MAX_DIAGNOSTIC_POINTS:
-            raise ValidationError(
+            raise ValueError(
                 f"max_points {self.max_points} exceeds native buffer limit of {_MAX_DIAGNOSTIC_POINTS}"
             )
 
@@ -248,24 +232,16 @@ class Propagator:
         diagnostics: AccelerationDiagnosticsConfig | None = None,
         max_threads: int | None = None,
     ) -> PropagationResponse:
-        batch_result = self.propagate_batch(
+        request = self._build_native_request(
             scenario,
-            [spacecraft],
-            [state],
+            spacecraft,
+            state,
             time_span,
             num_points,
-            ctx=ctx,
-            maneuver_plans_per_spacecraft=[maneuver_plan] if maneuver_plan else None,
+            maneuver_plan=maneuver_plan,
             diagnostics=diagnostics,
-            max_threads=max_threads,
         )
-        result = _batch_item_response(batch_result.results[0])
-        if result is None:
-            error_msg = _batch_item_error(batch_result.results[0]) or (
-                f"Propagation failed for '{spacecraft.name}'"
-            )
-            raise NativeError(error_msg)
-        return result
+        return PropagationResponse(_native.propagate_typed(request, ctx.native))
 
     def propagate_batch(
         self,
@@ -281,13 +257,13 @@ class Propagator:
         max_threads: int | None = None,
     ) -> BatchPropagationResponse:
         if len(states) != len(spacecraft_list):
-            raise ValidationError(
+            raise ValueError(
                 f"states length ({len(states)}) != spacecraft_list length ({len(spacecraft_list)})"
             )
 
         maneuver_plans = maneuver_plans_per_spacecraft or [None] * len(spacecraft_list)
         if len(maneuver_plans) != len(spacecraft_list):
-            raise ValidationError(
+            raise ValueError(
                 f"maneuver_plans_per_spacecraft length ({len(maneuver_plans)}) "
                 f"!= spacecraft_list length ({len(spacecraft_list)})"
             )
@@ -306,24 +282,52 @@ class Propagator:
         scenario_spec = scenario.to_native_spec()
         requests = []
         for sc, state, maneuver_plan in zip(spacecraft_list, states, maneuver_plans):
-            native_spacecraft = sc.to_native_spec()
-            native_state = state.to_native_state()
             requests.append(
-                (
-                    scenario_spec,
-                    native_spacecraft,
-                    native_state,
-                    PyPropagationOptions(
+                _native.PyPropagationRequest(
+                    scenario=scenario_spec,
+                    spacecraft=sc.to_native_spec(),
+                    state=state.to_native_state(),
+                    options=PyPropagationOptions(
                         t_eval=t_eval,
                         integrator=integrator,
                         diagnostics=native_diag,
                     ),
-                    maneuver_plan.native if maneuver_plan is not None else None,
+                    maneuver_plan=maneuver_plan.native if maneuver_plan is not None else None,
                 )
             )
 
         return BatchPropagationResponse(
             _native.propagate_batch_typed(requests, ctx.native, max_threads)
+        )
+
+    def _build_native_request(
+        self,
+        scenario: Scenario,
+        spacecraft: Spacecraft,
+        state: SpacecraftState,
+        time_span: tuple[float, float],
+        num_points: int,
+        *,
+        maneuver_plan: ManeuverPlan | None,
+        diagnostics: AccelerationDiagnosticsConfig | None,
+    ):
+        diag_cfg = diagnostics or self._diagnostics
+        native_diag = None if diag_cfg is None else diag_cfg.to_native()
+        t_eval = (
+            [time_span[0]]
+            if num_points < 2
+            else np.linspace(time_span[0], time_span[1], num_points, dtype=np.float64).tolist()
+        )
+        return _native.PyPropagationRequest(
+            scenario=scenario.to_native_spec(),
+            spacecraft=spacecraft.to_native_spec(),
+            state=state.to_native_state(),
+            options=PyPropagationOptions(
+                t_eval=t_eval,
+                integrator=self._config.to_native(),
+                diagnostics=native_diag,
+            ),
+            maneuver_plan=maneuver_plan.native if maneuver_plan is not None else None,
         )
 
     # -- Introspection -------------------------------------------------------
