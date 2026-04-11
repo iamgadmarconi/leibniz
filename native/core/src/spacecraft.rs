@@ -23,10 +23,10 @@ fn has_duplicate_names<'a, T>(items: &'a [T], name_for: impl Fn(&'a T) -> &'a st
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhysicalProperties {
-    pub mass_kg: f64,
-    pub area_m2: f64,
-    pub cd: f64,
-    pub cr: f64,
+    mass_kg: f64,
+    area_m2: f64,
+    cd: f64,
+    cr: f64,
 }
 
 impl PhysicalProperties {
@@ -64,18 +64,52 @@ impl PhysicalProperties {
         }
         Ok(())
     }
+
+    pub fn mass_kg(&self) -> f64 {
+        self.mass_kg
+    }
+
+    pub fn area_m2(&self) -> f64 {
+        self.area_m2
+    }
+
+    pub fn cd(&self) -> f64 {
+        self.cd
+    }
+
+    pub fn cr(&self) -> f64 {
+        self.cr
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThrusterSpec {
-    pub name: String,
-    pub position_b: [f64; 3],
-    pub direction_b: [f64; 3],
-    pub max_thrust_n: f64,
-    pub isp_s: f64,
+    name: String,
+    position_b: [f64; 3],
+    direction_b: [f64; 3],
+    max_thrust_n: f64,
+    isp_s: f64,
 }
 
 impl ThrusterSpec {
+    pub fn new(
+        name: impl Into<String>,
+        position_b: [f64; 3],
+        direction_b: [f64; 3],
+        max_thrust_n: f64,
+        isp_s: f64,
+    ) -> LeibnizResult<Self> {
+        let spec = Self {
+            name: name.into(),
+            position_b,
+            direction_b,
+            max_thrust_n,
+            isp_s,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
     fn normalized_direction_b(&self) -> Option<[f64; 3]> {
         normalize3(self.direction_b)
     }
@@ -130,15 +164,44 @@ impl ThrusterSpec {
 
         (clamped_throttle * self.max_thrust_n) / (self.isp_s * STANDARD_GRAVITY_MPS2)
     }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn position_b(&self) -> [f64; 3] {
+        self.position_b
+    }
+
+    pub fn direction_b(&self) -> [f64; 3] {
+        self.direction_b
+    }
+
+    pub fn max_thrust_n(&self) -> f64 {
+        self.max_thrust_n
+    }
+
+    pub fn isp_s(&self) -> f64 {
+        self.isp_s
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FuelTank {
-    pub name: String,
-    pub fuel_mass_kg: f64,
+    name: String,
+    fuel_mass_kg: f64,
 }
 
 impl FuelTank {
+    pub fn new(name: impl Into<String>, fuel_mass_kg: f64) -> LeibnizResult<Self> {
+        let tank = Self {
+            name: name.into(),
+            fuel_mass_kg,
+        };
+        tank.validate()?;
+        Ok(tank)
+    }
+
     pub fn validate(&self) -> LeibnizResult<()> {
         if self.name.trim().is_empty() {
             return Err(LeibnizError::validation("fuel tank name must be non-empty"));
@@ -151,16 +214,38 @@ impl FuelTank {
 
         Ok(())
     }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn fuel_mass_kg(&self) -> f64 {
+        self.fuel_mass_kg
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PropulsionSystem {
-    pub tanks: Vec<FuelTank>,
-    pub thrusters: Vec<ThrusterSpec>,
-    pub thruster_tank_map: Vec<usize>,
+    tanks: Vec<FuelTank>,
+    thrusters: Vec<ThrusterSpec>,
+    thruster_tank_map: Vec<usize>,
 }
 
 impl PropulsionSystem {
+    pub fn new(
+        tanks: Vec<FuelTank>,
+        thrusters: Vec<ThrusterSpec>,
+        thruster_tank_map: Vec<usize>,
+    ) -> LeibnizResult<Self> {
+        let propulsion = Self {
+            tanks,
+            thrusters,
+            thruster_tank_map,
+        };
+        propulsion.validate()?;
+        Ok(propulsion)
+    }
+
     fn validate_throttle_count(&self, throttles: &[f64]) {
         assert_eq!(
             throttles.len(),
@@ -245,27 +330,49 @@ impl PropulsionSystem {
     pub fn total_fuel_mass(&self) -> f64 {
         self.tanks.iter().map(|tank| tank.fuel_mass_kg).sum()
     }
+
+    pub fn tanks(&self) -> &[FuelTank] {
+        &self.tanks
+    }
+
+    pub fn thrusters(&self) -> &[ThrusterSpec] {
+        &self.thrusters
+    }
+
+    pub fn thruster_tank_map(&self) -> &[usize] {
+        &self.thruster_tank_map
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PayloadSpec {
-    pub name: String,
+    name: String,
 }
 
 impl PayloadSpec {
+    pub fn new(name: impl Into<String>) -> LeibnizResult<Self> {
+        let payload = Self { name: name.into() };
+        payload.validate()?;
+        Ok(payload)
+    }
+
     pub fn validate(&self) -> LeibnizResult<()> {
         if self.name.trim().is_empty() {
             return Err(LeibnizError::validation("payload name must be non-empty"));
         }
         Ok(())
     }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spacecraft {
-    pub physical: PhysicalProperties,
-    pub propulsion: Option<PropulsionSystem>,
-    pub payloads: Vec<PayloadSpec>,
+    physical: PhysicalProperties,
+    propulsion: Option<PropulsionSystem>,
+    payloads: Vec<PayloadSpec>,
 }
 
 impl Spacecraft {
@@ -279,14 +386,16 @@ impl Spacecraft {
         Ok(spacecraft)
     }
 
-    pub fn with_propulsion(mut self, propulsion: PropulsionSystem) -> Self {
+    pub fn with_propulsion(mut self, propulsion: PropulsionSystem) -> LeibnizResult<Self> {
         self.propulsion = Some(propulsion);
-        self
+        self.validate()?;
+        Ok(self)
     }
 
-    pub fn with_payloads(mut self, payloads: Vec<PayloadSpec>) -> Self {
+    pub fn with_payloads(mut self, payloads: Vec<PayloadSpec>) -> LeibnizResult<Self> {
         self.payloads = payloads;
-        self
+        self.validate()?;
+        Ok(self)
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
@@ -298,6 +407,18 @@ impl Spacecraft {
             payload.validate()?;
         }
         Ok(())
+    }
+
+    pub fn physical(&self) -> &PhysicalProperties {
+        &self.physical
+    }
+
+    pub fn propulsion(&self) -> Option<&PropulsionSystem> {
+        self.propulsion.as_ref()
+    }
+
+    pub fn payloads(&self) -> &[PayloadSpec] {
+        &self.payloads
     }
 }
 
@@ -328,12 +449,13 @@ impl TimeTag {
 pub enum FrameSemantics {
     PhysicalCartesian,
     RotatingNondimensional,
+    HamiltonianCanonical,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameSpec {
-    pub name: String,
-    pub semantics: FrameSemantics,
+    name: String,
+    semantics: FrameSemantics,
 }
 
 impl FrameSpec {
@@ -351,6 +473,13 @@ impl FrameSpec {
         }
     }
 
+    pub fn hamiltonian(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            semantics: FrameSemantics::HamiltonianCanonical,
+        }
+    }
+
     fn validate(&self) -> LeibnizResult<()> {
         if self.name.trim().is_empty() {
             return Err(LeibnizError::validation(
@@ -359,19 +488,27 @@ impl FrameSpec {
         }
         Ok(())
     }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn semantics(&self) -> FrameSemantics {
+        self.semantics
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpacecraftState {
-    pub time: TimeTag,
-    pub frame: FrameSpec,
-    pub state_layout: StateLayout,
-    pub position: [f64; 3],
-    pub velocity: [f64; 3],
-    pub mass_kg: Option<f64>,
-    pub attitude: Option<[f64; 4]>,
-    pub angular_rate: Option<[f64; 3]>,
-    pub additional_state: Vec<f64>,
+    time: TimeTag,
+    frame: FrameSpec,
+    state_layout: StateLayout,
+    position: [f64; 3],
+    velocity: [f64; 3],
+    mass_kg: Option<f64>,
+    attitude: Option<[f64; 4]>,
+    angular_rate: Option<[f64; 3]>,
+    additional_state: Vec<f64>,
 }
 
 impl SpacecraftState {
@@ -418,26 +555,22 @@ impl SpacecraftState {
         Ok(state)
     }
 
-    pub fn arbitrary(
+    pub fn hamiltonian(
         time: TimeTag,
         frame: FrameSpec,
-        position: [f64; 3],
-        velocity: [f64; 3],
-        mass_kg: Option<f64>,
-        attitude: Option<[f64; 4]>,
-        angular_rate: Option<[f64; 3]>,
-        additional_state: Vec<f64>,
+        q: [f64; 3],
+        p: [f64; 3],
     ) -> LeibnizResult<Self> {
         let state = Self {
             time,
             frame,
-            state_layout: StateLayout::Arbitrary,
-            position,
-            velocity,
-            mass_kg,
-            attitude,
-            angular_rate,
-            additional_state,
+            state_layout: StateLayout::Hamiltonian6,
+            position: q,
+            velocity: p,
+            mass_kg: None,
+            attitude: None,
+            angular_rate: None,
+            additional_state: Vec::new(),
         };
         state.validate()?;
         Ok(state)
@@ -480,9 +613,33 @@ impl SpacecraftState {
                 spacecraft_state.validate()?;
                 Ok(spacecraft_state)
             }
-            StateLayout::Arbitrary => Err(LeibnizError::validation(
-                "Arbitrary state layout requires explicit SpacecraftState::arbitrary(...) construction",
-            )),
+            StateLayout::Hamiltonian6 => Self::hamiltonian(
+                time,
+                frame,
+                [state_vector[0], state_vector[1], state_vector[2]],
+                [state_vector[3], state_vector[4], state_vector[5]],
+            ),
+            StateLayout::Arbitrary => {
+                if state_vector.len() < 6 {
+                    return Err(LeibnizError::validation(format!(
+                        "Arbitrary state layout requires at least 6 encoded values, got {}",
+                        state_vector.len()
+                    )));
+                }
+                let spacecraft_state = Self {
+                    time,
+                    frame,
+                    state_layout: StateLayout::Arbitrary,
+                    position: [state_vector[0], state_vector[1], state_vector[2]],
+                    velocity: [state_vector[3], state_vector[4], state_vector[5]],
+                    mass_kg: None,
+                    attitude: None,
+                    angular_rate: None,
+                    additional_state: state_vector[6..].to_vec(),
+                };
+                spacecraft_state.validate()?;
+                Ok(spacecraft_state)
+            }
         }
     }
 
@@ -510,19 +667,16 @@ impl SpacecraftState {
                 state.extend_from_slice(&self.velocity);
                 state
             }
+            StateLayout::Hamiltonian6 => {
+                let mut state = Vec::with_capacity(6);
+                state.extend_from_slice(&self.position);
+                state.extend_from_slice(&self.velocity);
+                state
+            }
             StateLayout::Arbitrary => {
                 let mut state = Vec::with_capacity(self.arbitrary_dim());
                 state.extend_from_slice(&self.position);
                 state.extend_from_slice(&self.velocity);
-                if let Some(mass_kg) = self.mass_kg {
-                    state.push(mass_kg);
-                }
-                if let Some(attitude) = self.attitude {
-                    state.extend_from_slice(&attitude);
-                }
-                if let Some(angular_rate) = self.angular_rate {
-                    state.extend_from_slice(&angular_rate);
-                }
                 state.extend_from_slice(&self.additional_state);
                 state
             }
@@ -558,11 +712,59 @@ impl SpacecraftState {
         self.state_layout.expected_dim()
     }
 
+    pub fn time(&self) -> &TimeTag {
+        &self.time
+    }
+
+    pub fn frame(&self) -> &FrameSpec {
+        &self.frame
+    }
+
+    pub fn state_layout(&self) -> StateLayout {
+        self.state_layout
+    }
+
+    pub fn mass_kg(&self) -> Option<f64> {
+        self.mass_kg
+    }
+
+    pub fn attitude(&self) -> Option<[f64; 4]> {
+        self.attitude
+    }
+
+    pub fn angular_rate(&self) -> Option<[f64; 3]> {
+        self.angular_rate
+    }
+
+    pub fn additional_state(&self) -> &[f64] {
+        &self.additional_state
+    }
+
+    pub fn translational_components(&self) -> LeibnizResult<([f64; 3], [f64; 3])> {
+        match self.state_layout {
+            StateLayout::Translational6
+            | StateLayout::TranslationalMass7
+            | StateLayout::Variational42 => Ok((self.position, self.velocity)),
+            StateLayout::Hamiltonian6 => Err(LeibnizError::validation(
+                "Hamiltonian6 states do not expose translational position/velocity semantics",
+            )),
+            StateLayout::Arbitrary => Err(LeibnizError::validation(
+                "Arbitrary states do not expose translational position/velocity semantics",
+            )),
+        }
+    }
+
+    pub fn hamiltonian_coordinates(&self) -> LeibnizResult<([f64; 3], [f64; 3])> {
+        match self.state_layout {
+            StateLayout::Hamiltonian6 => Ok((self.position, self.velocity)),
+            _ => Err(LeibnizError::validation(
+                "Hamiltonian coordinates are only available for Hamiltonian6 states",
+            )),
+        }
+    }
+
     fn arbitrary_dim(&self) -> usize {
-        6 + usize::from(self.mass_kg.is_some())
-            + self.attitude.map_or(0, |_| 4)
-            + self.angular_rate.map_or(0, |_| 3)
-            + self.additional_state.len()
+        6 + self.additional_state.len()
     }
 
     fn validate_layout_fields(&self) -> LeibnizResult<()> {
@@ -610,7 +812,40 @@ impl SpacecraftState {
                     )));
                 }
             }
-            StateLayout::Arbitrary => {}
+            StateLayout::Hamiltonian6 => {
+                if self.mass_kg.is_some()
+                    || self.attitude.is_some()
+                    || self.angular_rate.is_some()
+                    || !self.additional_state.is_empty()
+                {
+                    return Err(LeibnizError::validation(
+                        "Hamiltonian6 only supports q1,q2,q3,p1,p2,p3 coordinates",
+                    ));
+                }
+            }
+            StateLayout::Arbitrary => {
+                if self.mass_kg.is_some() || self.attitude.is_some() || self.angular_rate.is_some()
+                {
+                    return Err(LeibnizError::validation(
+                        "Arbitrary states carry only an explicit raw state vector on the closed public path",
+                    ));
+                }
+            }
+        }
+
+        match (self.state_layout, self.frame.semantics()) {
+            (StateLayout::Hamiltonian6, FrameSemantics::HamiltonianCanonical) => {}
+            (StateLayout::Hamiltonian6, _) => {
+                return Err(LeibnizError::validation(
+                    "Hamiltonian6 requires FrameSemantics::HamiltonianCanonical",
+                ));
+            }
+            (_, FrameSemantics::HamiltonianCanonical) => {
+                return Err(LeibnizError::validation(
+                    "FrameSemantics::HamiltonianCanonical is reserved for Hamiltonian6 states",
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -855,25 +1090,33 @@ mod tests {
 
         let spacecraft = Spacecraft::new(physical_properties())
             .expect("spacecraft should build")
-            .with_propulsion(propulsion.clone());
+            .with_propulsion(propulsion.clone())
+            .expect("spacecraft should accept valid propulsion");
 
         assert_eq!(spacecraft.propulsion, Some(propulsion));
     }
 
     #[test]
     fn spacecraft_validate_catches_invalid_subsystem_specs() {
-        let spacecraft = Spacecraft::new(physical_properties())
+        let err = Spacecraft::new(physical_properties())
             .expect("spacecraft should build")
             .with_propulsion(PropulsionSystem {
                 tanks: vec![tank("main", 10.0)],
                 thrusters: vec![thruster("", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0, 200.0)],
                 thruster_tank_map: vec![0],
             })
+            .expect_err("invalid propulsion should fail during closed construction");
+
+        assert!(err.to_string().contains("thruster name"));
+
+        let err = Spacecraft::new(physical_properties())
+            .expect("spacecraft should build")
             .with_payloads(vec![PayloadSpec {
                 name: String::new(),
-            }]);
+            }])
+            .expect_err("invalid payload should fail during closed construction");
 
-        assert!(spacecraft.validate().is_err());
+        assert!(err.to_string().contains("payload name"));
     }
 
     #[test]
@@ -938,18 +1181,14 @@ mod tests {
     }
 
     #[test]
-    fn arbitrary_constructor_preserves_encoded_state_vector() {
-        let state = SpacecraftState::arbitrary(
+    fn arbitrary_layout_round_trips_through_explicit_state_vector_construction() {
+        let state = SpacecraftState::from_state_vector(
             TimeTag::RelativeSeconds(15.0),
             FrameSpec::physical("J2000"),
-            [7000.0, 1.0, -2.0],
-            [0.1, 7.4, -0.3],
-            None,
-            None,
-            None,
-            vec![9.0, 10.0],
+            crate::state_layout::StateLayout::Arbitrary,
+            vec![7000.0, 1.0, -2.0, 0.1, 7.4, -0.3, 9.0, 10.0],
         )
-        .expect("arbitrary state should build");
+        .expect("explicit arbitrary state should build");
 
         assert_eq!(
             state.state_layout,
@@ -963,35 +1202,26 @@ mod tests {
     }
 
     #[test]
-    fn arbitrary_constructor_supports_full_logical_state_surface() {
-        let state = SpacecraftState::arbitrary(
+    fn hamiltonian_constructor_round_trips_through_state_vector() {
+        let state = SpacecraftState::hamiltonian(
             TimeTag::RelativeSeconds(15.0),
-            FrameSpec::physical("BODY_FIXED"),
-            [7000.0, 1.0, -2.0],
-            [0.1, 7.4, -0.3],
-            Some(512.5),
-            Some([1.0, 0.0, 0.0, 0.0]),
-            Some([0.1, 0.2, 0.3]),
-            vec![9.0, 10.0],
+            FrameSpec::hamiltonian("CANONICAL"),
+            [1.0, 2.0, 3.0],
+            [4.0, 5.0, 6.0],
         )
-        .expect("full logical arbitrary state should build");
+        .expect("hamiltonian state should build");
 
         assert_eq!(
             state.state_layout,
-            crate::state_layout::StateLayout::Arbitrary
+            crate::state_layout::StateLayout::Hamiltonian6
         );
-        assert_eq!(state.mass_kg, Some(512.5));
-        assert_eq!(state.attitude, Some([1.0, 0.0, 0.0, 0.0]));
-        assert_eq!(state.angular_rate, Some([0.1, 0.2, 0.3]));
-        assert_eq!(state.additional_state, vec![9.0, 10.0]);
-        assert_eq!(
-            state.to_state_vector(),
-            vec![
-                7000.0, 1.0, -2.0, 0.1, 7.4, -0.3, 512.5, 1.0, 0.0, 0.0, 0.0, 0.1, 0.2, 0.3, 9.0,
-                10.0,
-            ]
-        );
-        assert_eq!(state.expected_dim(), None);
+        assert_eq!(state.to_state_vector(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let (q, p) = state
+            .hamiltonian_coordinates()
+            .expect("hamiltonian state should expose canonical coordinates");
+        assert_eq!(q, [1.0, 2.0, 3.0]);
+        assert_eq!(p, [4.0, 5.0, 6.0]);
+        assert_eq!(state.expected_dim(), Some(6));
     }
 
     #[test]
@@ -1045,16 +1275,20 @@ mod tests {
     }
 
     #[test]
-    fn from_state_vector_rejects_arbitrary_layout_without_explicit_decoder() {
-        let err = SpacecraftState::from_state_vector(
+    fn from_state_vector_decodes_hamiltonian_layout_explicitly() {
+        let state = SpacecraftState::from_state_vector(
             TimeTag::RelativeSeconds(0.0),
-            FrameSpec::physical("J2000"),
-            crate::state_layout::StateLayout::Arbitrary,
+            FrameSpec::hamiltonian("CANONICAL"),
+            crate::state_layout::StateLayout::Hamiltonian6,
             vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
         )
-        .expect_err("arbitrary raw vectors should require an explicit constructor");
+        .expect("hamiltonian raw vectors should decode explicitly");
 
-        assert!(err.to_string().contains("Arbitrary"));
+        assert_eq!(
+            state.state_layout,
+            crate::state_layout::StateLayout::Hamiltonian6
+        );
+        assert_eq!(state.to_state_vector(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
 
     #[test]

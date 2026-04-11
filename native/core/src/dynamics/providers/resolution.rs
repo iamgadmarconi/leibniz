@@ -21,7 +21,7 @@ use crate::{
     },
     errors::{LeibnizError, LeibnizResult},
     numerics::cmp::{eq_f64, eq_f64_array, eq_f64_array7, eq_f64_slice, eq_optional_arc_slice},
-    scenario::{BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec},
+    scenario::{AtmosphereModelId, BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec},
     spacecraft::Spacecraft,
     units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
 };
@@ -267,9 +267,9 @@ impl ResolvedPerturbationSpec {
             Self::Drag(spec) => PerturbationConfig::Drag {
                 body: spec.body.clone(),
                 drag: DragConfig {
-                    cd: spacecraft.physical.cd,
-                    area_m2: AreaM2::new(spacecraft.physical.area_m2),
-                    mass_kg: MassKg::new(spacecraft.physical.mass_kg),
+                    cd: spacecraft.physical().cd(),
+                    area_m2: AreaM2::new(spacecraft.physical().area_m2()),
+                    mass_kg: MassKg::new(spacecraft.physical().mass_kg()),
                     body_radius_km: spec.body_radius_km,
                     omega: spec.omega,
                 },
@@ -277,9 +277,9 @@ impl ResolvedPerturbationSpec {
             },
             Self::Srp(spec) => PerturbationConfig::Srp {
                 occulting_body: spec.body.clone(),
-                cr: spacecraft.physical.cr,
-                area_m2: AreaM2::new(spacecraft.physical.area_m2),
-                mass_kg: MassKg::new(spacecraft.physical.mass_kg),
+                cr: spacecraft.physical().cr(),
+                area_m2: AreaM2::new(spacecraft.physical().area_m2()),
+                mass_kg: MassKg::new(spacecraft.physical().mass_kg()),
                 occulting_body_radius_km: spec.occulting_body_radius_km,
                 sun_radius_km: spec.sun_radius_km,
                 eclipse_model: spec.eclipse_model,
@@ -881,7 +881,7 @@ fn resolve_perturbation(
                 body: decl.body.clone(),
                 body_radius_km,
                 omega,
-                atmosphere: decl.atmosphere.clone(),
+                atmosphere: resolve_drag_atmosphere_config(&body, decl.atmosphere_model)?,
             }))
         }
         PerturbationSpec::Srp(decl) => {
@@ -896,6 +896,30 @@ fn resolve_perturbation(
                 eclipse_model: decl.eclipse_model,
             }))
         }
+    }
+}
+
+fn resolve_drag_atmosphere_config(
+    body: &CelestialBody,
+    atmosphere_model: AtmosphereModelId,
+) -> LeibnizResult<AtmosphereConfig> {
+    let registry_atmosphere = body.physical.atmosphere.ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "drag perturbation body '{}' does not expose registered atmosphere metadata",
+            body.key
+        ))
+    })?;
+    let fallback = crate::atmosphere::ExponentialAtmosphereConfig {
+        rho0: registry_atmosphere.rho0,
+        h0: registry_atmosphere.h0_km,
+        scale_height: registry_atmosphere.scale_h_km,
+    };
+
+    match atmosphere_model {
+        AtmosphereModelId::Exponential => Ok(AtmosphereConfig::Exponential(fallback)),
+        AtmosphereModelId::Nrlmsis21 => AtmosphereConfig::nrlmsis21_from_inputs(
+            150.0, 150.0, 4.0, None, 1.0, 0.0, None, None, None, None, false, fallback,
+        ),
     }
 }
 
@@ -1186,8 +1210,8 @@ mod tests {
         },
         errors::{LeibnizError, LeibnizResult},
         scenario::{
-            BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec,
-            ScenarioSpec, SrpPerturbationDecl,
+            AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl,
+            PerturbationSpec, ScenarioSpec, SrpPerturbationDecl,
         },
         spice::SpiceBackend,
         validation::Validated,
@@ -1315,7 +1339,7 @@ mod tests {
             ],
             vec![PerturbationSpec::Drag(DragPerturbationDecl {
                 body: BodyId::new("moon").expect("body id should build"),
-                atmosphere: AtmosphereConfig::exponential(1.0e-9, 0.0, 50.0),
+                atmosphere_model: AtmosphereModelId::Exponential,
             })],
         )
         .expect("scenario should build")
@@ -1400,6 +1424,92 @@ mod tests {
     }
 
     #[test]
+    fn resolve_environment_derives_exponential_drag_runtime_from_body_registry_metadata() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            vec![PerturbationSpec::Drag(DragPerturbationDecl {
+                body: BodyId::new("earth").expect("body id should build"),
+                atmosphere_model: crate::scenario::AtmosphereModelId::Exponential,
+            })],
+        )
+        .expect("scenario should build");
+
+        let env = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
+            .expect("drag scenario should resolve");
+        let perturbation = env
+            .resolved_perturbations()
+            .first()
+            .expect("resolved perturbation should exist");
+        let earth = bodies
+            .get("earth")
+            .expect("earth should exist in the default registry");
+        let atmosphere = earth
+            .physical
+            .atmosphere
+            .expect("earth should expose exponential atmosphere metadata");
+
+        match perturbation {
+            ResolvedPerturbationSpec::Drag(spec) => match &spec.atmosphere {
+                AtmosphereConfig::Exponential(config) => {
+                    assert_eq!(spec.body.as_str(), "earth");
+                    assert!((config.rho0 - atmosphere.rho0).abs() < 1.0e-12);
+                    assert!((config.h0 - atmosphere.h0_km).abs() < 1.0e-12);
+                    assert!((config.scale_height - atmosphere.scale_h_km).abs() < 1.0e-12);
+                }
+                other => panic!("expected exponential runtime atmosphere, got {other:?}"),
+            },
+            other => panic!("expected resolved drag perturbation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_environment_derives_nrlmsis21_drag_runtime_from_declarative_selection() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            vec![PerturbationSpec::Drag(DragPerturbationDecl {
+                body: BodyId::new("earth").expect("body id should build"),
+                atmosphere_model: crate::scenario::AtmosphereModelId::Nrlmsis21,
+            })],
+        )
+        .expect("scenario should build");
+
+        let env = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
+            .expect("drag scenario should resolve");
+        let perturbation = env
+            .resolved_perturbations()
+            .first()
+            .expect("resolved perturbation should exist");
+
+        match perturbation {
+            ResolvedPerturbationSpec::Drag(spec) => match &spec.atmosphere {
+                AtmosphereConfig::Nrlmsis21(config) => {
+                    assert_eq!(spec.body.as_str(), "earth");
+                    assert_eq!(config.f107, 150.0);
+                    assert_eq!(config.f107a, 150.0);
+                    assert_eq!(config.ap, 4.0);
+                    assert!(!config.allow_fallback);
+                }
+                other => panic!("expected nrlmsis21 runtime atmosphere, got {other:?}"),
+            },
+            other => panic!("expected resolved drag perturbation, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn resolve_environment_rejects_incomplete_noncentral_perturbation_resolution() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
@@ -1415,7 +1525,7 @@ mod tests {
             ],
             vec![PerturbationSpec::Drag(DragPerturbationDecl {
                 body: BodyId::new("moon").expect("body id should build"),
-                atmosphere: AtmosphereConfig::exponential(1.0e-9, 0.0, 50.0),
+                atmosphere_model: AtmosphereModelId::Exponential,
             })],
         )
         .expect("scenario should build");

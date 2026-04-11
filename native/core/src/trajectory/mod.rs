@@ -231,6 +231,10 @@ impl Trajectory {
                 self.ensure_layout_dimension(StateLayout::Variational42, flat_state.len())?;
                 Ok(flat_state)
             }
+            StateLayout::Hamiltonian6 => {
+                self.ensure_layout_dimension(StateLayout::Hamiltonian6, flat_state.len())?;
+                Ok(flat_state)
+            }
             StateLayout::Arbitrary => Err(LeibnizError::validation(
                 "trajectory point queries require a concrete supported state layout, got Arbitrary",
             )),
@@ -448,6 +452,11 @@ impl Trajectory {
                     "dimensionalization for Variational42 trajectories is not yet supported; convert the translational prefix separately",
                 ));
             }
+            StateLayout::Hamiltonian6 => {
+                return Err(LeibnizError::validation(
+                    "dimensionalization requires translational state semantics, got Hamiltonian6",
+                ));
+            }
             StateLayout::Arbitrary => {
                 return Err(LeibnizError::validation(
                     "dimensionalization requires a known state layout, got Arbitrary",
@@ -526,6 +535,11 @@ impl Trajectory {
             StateLayout::Variational42 => {
                 return Err(LeibnizError::validation(
                     "frame conversion for Variational42 trajectories is not yet supported; convert the translational prefix separately",
+                ));
+            }
+            StateLayout::Hamiltonian6 => {
+                return Err(LeibnizError::validation(
+                    "frame conversion requires translational state semantics, got Hamiltonian6",
                 ));
             }
             StateLayout::Arbitrary => {
@@ -614,6 +628,11 @@ impl Trajectory {
             StateLayout::Variational42 => {
                 return Err(LeibnizError::validation(
                     "local orbital frame conversion for Variational42 trajectories is not yet supported; convert the translational prefix separately",
+                ));
+            }
+            StateLayout::Hamiltonian6 => {
+                return Err(LeibnizError::validation(
+                    "local orbital frame conversion requires translational state semantics, got Hamiltonian6",
                 ));
             }
             StateLayout::Arbitrary => {
@@ -884,6 +903,15 @@ impl Trajectory {
                     flat_state.to_vec(),
                 )
             }
+            StateLayout::Hamiltonian6 => {
+                self.ensure_layout_dimension(StateLayout::Hamiltonian6, flat_state.len())?;
+                SpacecraftState::hamiltonian(
+                    time,
+                    frame,
+                    [flat_state[0], flat_state[1], flat_state[2]],
+                    [flat_state[3], flat_state[4], flat_state[5]],
+                )
+            }
             StateLayout::Arbitrary => Err(LeibnizError::validation(
                 "typed trajectory state queries require a concrete supported state layout, got Arbitrary",
             )),
@@ -922,7 +950,9 @@ impl Trajectory {
     }
 
     fn materialized_frame_spec(&self) -> FrameSpec {
-        if self.units == UnitSystem::Nondimensional || self.frame.is_synodic() {
+        if self.metadata.state_layout == StateLayout::Hamiltonian6 {
+            FrameSpec::hamiltonian(self.frame.to_string())
+        } else if self.units == UnitSystem::Nondimensional || self.frame.is_synodic() {
             FrameSpec::rotating_nondimensional(self.frame.to_string())
         } else {
             FrameSpec::physical(self.frame.to_string())
@@ -1114,18 +1144,15 @@ mod tests {
         let state = traj
             .state_at(0.0)
             .expect("query at knot should materialize a spacecraft state");
+        let (position, velocity) = state
+            .translational_components()
+            .expect("translational state should expose position/velocity");
 
-        assert_eq!(state.state_layout, StateLayout::Translational6);
-        assert_eq!(state.position, [0.0, 1.0, 2.0]);
-        assert_eq!(state.velocity, [3.0, 4.0, 5.0]);
-        assert_eq!(state.time, TimeTag::EphemerisTime(0.0));
-        assert_eq!(
-            state.frame,
-            FrameSpec {
-                name: "j2000@earth".to_string(),
-                semantics: FrameSemantics::PhysicalCartesian,
-            }
-        );
+        assert_eq!(state.state_layout(), StateLayout::Translational6);
+        assert_eq!(position, [0.0, 1.0, 2.0]);
+        assert_eq!(velocity, [3.0, 4.0, 5.0]);
+        assert_eq!(state.time(), &TimeTag::EphemerisTime(0.0));
+        assert_eq!(state.frame(), &FrameSpec::physical("j2000@earth"));
         assert_eq!(state.to_state_vector(), traj.state_at_index(0).unwrap());
     }
 
@@ -1136,11 +1163,14 @@ mod tests {
         let state = traj
             .state_at(0.5)
             .expect("midpoint query should interpolate between knots");
+        let (position, velocity) = state
+            .translational_components()
+            .expect("translational state should expose position/velocity");
 
-        assert_eq!(state.state_layout, StateLayout::Translational6);
-        assert_eq!(state.position, [3.0, 4.0, 5.0]);
-        assert_eq!(state.velocity, [6.0, 7.0, 8.0]);
-        assert_eq!(state.time, TimeTag::EphemerisTime(0.5));
+        assert_eq!(state.state_layout(), StateLayout::Translational6);
+        assert_eq!(position, [3.0, 4.0, 5.0]);
+        assert_eq!(velocity, [6.0, 7.0, 8.0]);
+        assert_eq!(state.time(), &TimeTag::EphemerisTime(0.5));
         assert_eq!(state.to_state_vector(), vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
     }
 
@@ -1163,12 +1193,15 @@ mod tests {
         let state = traj
             .typed_state_at_index(1)
             .expect("knot lookup should decode the full logical state");
+        let (position, velocity) = state
+            .translational_components()
+            .expect("mass-extended state should expose translational prefix");
 
-        assert_eq!(state.state_layout, StateLayout::TranslationalMass7);
-        assert_eq!(state.position, [6995.0, 20.0, -7.0]);
-        assert_eq!(state.velocity, [-0.1, 7.3, -0.3]);
-        assert_eq!(state.mass_kg, Some(497.5));
-        assert_eq!(state.time, TimeTag::EphemerisTime(1.0));
+        assert_eq!(state.state_layout(), StateLayout::TranslationalMass7);
+        assert_eq!(position, [6995.0, 20.0, -7.0]);
+        assert_eq!(velocity, [-0.1, 7.3, -0.3]);
+        assert_eq!(state.mass_kg(), Some(497.5));
+        assert_eq!(state.time(), &TimeTag::EphemerisTime(1.0));
         assert_eq!(
             state.to_state_vector(),
             vec![6995.0, 20.0, -7.0, -0.1, 7.3, -0.3, 497.5]
@@ -1263,14 +1296,17 @@ mod tests {
         let state = traj
             .state_at(0.5)
             .expect("variational midpoint should materialize");
+        let (position, velocity) = state
+            .translational_components()
+            .expect("variational state should expose translational prefix");
 
-        assert_eq!(state.state_layout, StateLayout::Variational42);
-        assert_eq!(state.time, TimeTag::EphemerisTime(0.5));
-        assert_eq!(state.position, [57.0, 58.0, 59.0]);
-        assert_eq!(state.velocity, [60.0, 61.0, 62.0]);
-        assert_eq!(state.additional_state.len(), 36);
-        assert_eq!(state.additional_state[0], 21.0);
-        assert_eq!(state.additional_state[35], 56.0);
+        assert_eq!(state.state_layout(), StateLayout::Variational42);
+        assert_eq!(state.time(), &TimeTag::EphemerisTime(0.5));
+        assert_eq!(position, [57.0, 58.0, 59.0]);
+        assert_eq!(velocity, [60.0, 61.0, 62.0]);
+        assert_eq!(state.additional_state().len(), 36);
+        assert_eq!(state.additional_state()[0], 21.0);
+        assert_eq!(state.additional_state()[35], 56.0);
         assert_eq!(
             state.to_state_vector(),
             (21..=62).map(|value| value as f64).collect::<Vec<_>>()

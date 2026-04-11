@@ -17,7 +17,6 @@ class TwoBodyDynamics:
     """Keplerian two-body dynamics around a central body."""
 
     type: str = "two_body"
-    mu: Optional[float] = None
 
 
 @dataclass
@@ -34,9 +33,6 @@ class NBodyDynamics:
     """Full N-body gravitational dynamics."""
 
     type: str = "nbody"
-    bodies: list[str] = field(default_factory=list)
-    epoch: float = 0.0
-    frame: str = "ECLIPJ2000"
 
 
 @dataclass
@@ -83,8 +79,6 @@ class Scenario:
     @epoch.setter
     def epoch(self, value: Optional[float]) -> None:
         self._epoch = value
-        if isinstance(self._dynamics, NBodyDynamics) and value is not None:
-            self._dynamics.epoch = value
 
     @property
     def frame(self) -> str:
@@ -121,11 +115,6 @@ class Scenario:
         elif isinstance(self._dynamics, CR3BPDynamics):
             native_dynamics = _native.PyDynamicsSpec.cr3bp(self._dynamics.system, self._dynamics.mu)
         elif isinstance(self._dynamics, NBodyDynamics):
-            body_names = list(self._dynamics.bodies)
-            if self._epoch != self._dynamics.epoch:
-                raise ValidationError(
-                    "scenario epoch must match n-body dynamics epoch before native conversion."
-                )
             native_dynamics = _native.PyDynamicsSpec.nbody()
         elif isinstance(self._dynamics, HamiltonianDynamics):
             native_dynamics = _native.PyDynamicsSpec.hamiltonian(
@@ -159,8 +148,6 @@ class Scenario:
             self._body_names.append(key)
         if central:
             self._central_body = key
-        if isinstance(self._dynamics, NBodyDynamics) and key not in self._dynamics.bodies:
-            self._dynamics.bodies.append(key)
         return self
 
     def add_bodies(self, names: list[str]) -> Scenario:
@@ -202,16 +189,12 @@ class Scenario:
         self._dynamics = TwoBodyDynamics()
         return self
 
-    def set_nbody(self, *, frame: Optional[str] = None) -> Scenario:
+    def set_nbody(self) -> Scenario:
         if not self._body_names:
             raise ValidationError("Add at least one body before setting n-body dynamics.")
         if self._epoch is None:
             raise ValidationError("N-body dynamics requires an epoch on the scenario.")
-        self._dynamics = NBodyDynamics(
-            bodies=self.body_names,
-            epoch=self._epoch,
-            frame=frame or self._frame,
-        )
+        self._dynamics = NBodyDynamics()
         return self
 
     def set_cr3bp(self, system: str, *, mu: Optional[float] = None) -> Scenario:
@@ -263,14 +246,6 @@ class Scenario:
         body_name: str,
         *,
         atmosphere: str = "exponential",
-        f107: float | None = None,
-        f107a: float | None = None,
-        ap: float | None = None,
-        ap_history: list[float] | None = None,
-        weather_sample_times: list[float] | None = None,
-        f107_series: list[float] | None = None,
-        f107a_series: list[float] | None = None,
-        ap_series_flat: list[float] | None = None,
     ) -> Scenario:
         key = body_name.strip().lower()
         if key not in self._body_names:
@@ -278,28 +253,11 @@ class Scenario:
         self._set_perturbation(
             key,
             "drag",
-            _native.ScenarioAtmosphericDrag.declarative(
-                key,
-                atmosphere=atmosphere,
-                rho0=1.225,
-                h0=0.0,
-                scale_height=8.5,
-                f107=f107 if f107 is not None else 150.0,
-                f107a=f107a,
-                ap=ap if ap is not None else 4.0,
-                ap_history=ap_history,
-                epoch_day=1.0,
-                epoch_utsec=0.0,
-                weather_sample_times=weather_sample_times,
-                f107_series=f107_series,
-                f107a_series=f107a_series,
-                ap_series_flat=ap_series_flat,
-                allow_fallback=False,
-            ),
+            _native.ScenarioAtmosphericDrag.declarative(key, atmosphere=atmosphere),
         )
         return self
 
-    def add_srp(self, body_name: str, *, eclipse: str = "cylindrical") -> Scenario:
+    def add_srp(self, body_name: str, *, eclipse: str = "conical") -> Scenario:
         key = body_name.strip().lower()
         if key not in self._body_names:
             raise ValidationError(f"Body '{body_name}' not in scenario. Add it with add_body() first.")

@@ -1,12 +1,11 @@
 use std::collections::HashMap;
 
 use crate::{
-    atmosphere::AtmosphereConfig,
     cr3bp,
     dynamics::{Cr3bpScaling, ModelSpec, perturbations::srp::EclipseModel as SrpEclipseModel},
     errors::{LeibnizError, LeibnizResult},
     jit::JitSystem,
-    numerics::cmp::{eq_f64, eq_f64_array7, eq_hashmap_f64, eq_option_f64, eq_optional_arc_slice},
+    numerics::cmp::{eq_f64, eq_hashmap_f64, eq_option_f64},
     units::GravParam,
     validation::{Validatable, Validated},
 };
@@ -27,48 +26,6 @@ impl BodyId {
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-fn eq_exponential_atmosphere(
-    lhs: &crate::atmosphere::ExponentialAtmosphereConfig,
-    rhs: &crate::atmosphere::ExponentialAtmosphereConfig,
-) -> bool {
-    eq_f64(lhs.rho0, rhs.rho0)
-        && eq_f64(lhs.h0, rhs.h0)
-        && eq_f64(lhs.scale_height, rhs.scale_height)
-}
-
-fn eq_atmosphere(lhs: &AtmosphereConfig, rhs: &AtmosphereConfig) -> bool {
-    match (lhs, rhs) {
-        (AtmosphereConfig::Exponential(lhs), AtmosphereConfig::Exponential(rhs)) => {
-            eq_exponential_atmosphere(lhs, rhs)
-        }
-        (AtmosphereConfig::Nrlmsis21(lhs), AtmosphereConfig::Nrlmsis21(rhs)) => {
-            eq_f64(lhs.f107, rhs.f107)
-                && eq_f64(lhs.f107a, rhs.f107a)
-                && eq_f64(lhs.ap, rhs.ap)
-                && match (&lhs.ap_history, &rhs.ap_history) {
-                    (Some(lhs), Some(rhs)) => eq_f64_array7(lhs, rhs),
-                    (None, None) => true,
-                    _ => false,
-                }
-                && eq_f64(lhs.epoch_day, rhs.epoch_day)
-                && eq_f64(lhs.epoch_utsec, rhs.epoch_utsec)
-                && eq_optional_arc_slice(
-                    lhs.weather_sample_times.as_deref(),
-                    rhs.weather_sample_times.as_deref(),
-                )
-                && eq_optional_arc_slice(lhs.f107_series.as_deref(), rhs.f107_series.as_deref())
-                && eq_optional_arc_slice(lhs.f107a_series.as_deref(), rhs.f107a_series.as_deref())
-                && eq_optional_arc_slice(
-                    lhs.ap_series_flat.as_deref(),
-                    rhs.ap_series_flat.as_deref(),
-                )
-                && lhs.allow_fallback == rhs.allow_fallback
-                && eq_exponential_atmosphere(&lhs.fallback, &rhs.fallback)
-        }
-        _ => false,
     }
 }
 
@@ -291,6 +248,33 @@ impl DynamicsSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtmosphereModelId {
+    Exponential,
+    Nrlmsis21,
+}
+
+impl AtmosphereModelId {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "exponential" => Some(Self::Exponential),
+            "nrlmsis21" => Some(Self::Nrlmsis21),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Exponential => "exponential",
+            Self::Nrlmsis21 => "nrlmsis21",
+        }
+    }
+
+    pub fn supported_ids() -> &'static [&'static str] {
+        &["exponential", "nrlmsis21"]
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GravityPerturbationDecl {
     pub body: BodyId,
@@ -323,12 +307,12 @@ impl Eq for Egm2008PerturbationDecl {}
 #[derive(Debug, Clone)]
 pub struct DragPerturbationDecl {
     pub body: BodyId,
-    pub atmosphere: AtmosphereConfig,
+    pub atmosphere_model: AtmosphereModelId,
 }
 
 impl PartialEq for DragPerturbationDecl {
     fn eq(&self, other: &Self) -> bool {
-        self.body == other.body && eq_atmosphere(&self.atmosphere, &other.atmosphere)
+        self.body == other.body && self.atmosphere_model == other.atmosphere_model
     }
 }
 
@@ -622,11 +606,10 @@ impl Validatable for ScenarioSpec {
 #[cfg(test)]
 mod tests {
     use super::{
-        BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec,
-        ScenarioSpec, SrpPerturbationDecl,
+        AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl,
+        PerturbationSpec, ScenarioSpec, SrpPerturbationDecl,
     };
     use crate::{
-        atmosphere::AtmosphereConfig,
         dynamics::{ModelSpec, perturbations::srp::EclipseModel as SrpEclipseModel},
         units::GravParam,
     };
@@ -649,7 +632,7 @@ mod tests {
     fn drag(body_id: &str) -> PerturbationSpec {
         PerturbationSpec::Drag(DragPerturbationDecl {
             body: body(body_id),
-            atmosphere: AtmosphereConfig::exponential(1.225, 0.0, 8.5),
+            atmosphere_model: AtmosphereModelId::Exponential,
         })
     }
 
@@ -832,6 +815,22 @@ mod tests {
                 assert_eq!(decl.degree, 4);
             }
             other => panic!("expected declarative zonal gravity variant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn declarative_drag_perturbation_keeps_only_body_and_model_selection() {
+        let spec = PerturbationSpec::Drag(DragPerturbationDecl {
+            body: body("earth"),
+            atmosphere_model: AtmosphereModelId::Nrlmsis21,
+        });
+
+        match spec {
+            PerturbationSpec::Drag(decl) => {
+                assert_eq!(decl.body, body("earth"));
+                assert_eq!(decl.atmosphere_model, AtmosphereModelId::Nrlmsis21);
+            }
+            other => panic!("expected declarative drag variant, got {other:?}"),
         }
     }
 

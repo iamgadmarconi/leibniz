@@ -160,7 +160,8 @@ class TestNativeConversion:
         scenario = _leo_scenario()
 
         assert scenario.dynamics is not None
-        assert scenario.dynamics.mu is None
+        assert scenario.dynamics.type == "two_body"
+        assert not hasattr(scenario.dynamics, "mu")
 
     def test_scenario_perturbations_are_typed_wrappers(self):
         scenario = _leo_srp_scenario()
@@ -598,10 +599,12 @@ class TestCustomDynamics:
                 constants={},
             )
         )
-        state = SpacecraftState.arbitrary(
+        state = SpacecraftState.from_state_vector(
             [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             frame="J2000",
             time_value=0.0,
+            state_layout="arbitrary",
+            frame_semantics="physical_cartesian",
             time_tag="ephemeris_time",
         )
 
@@ -669,10 +672,12 @@ class TestDiagnosticsPolicy:
                 constants={},
             )
         )
-        state = SpacecraftState.arbitrary(
+        state = SpacecraftState.from_state_vector(
             [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             frame="J2000",
             time_value=0.0,
+            state_layout="arbitrary",
+            frame_semantics="physical_cartesian",
             time_tag="ephemeris_time",
         )
 

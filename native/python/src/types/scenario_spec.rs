@@ -1,13 +1,11 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use native_core::{
-    atmosphere::{
-        AtmosphereConfig, ExponentialAtmosphereConfig, WEATHER_AP_STRIDE, normalize_atmosphere_name,
-    },
     dynamics::perturbations::srp::EclipseModel as CoreEclipseModel,
     scenario::{
-        BodyId as CoreBodyId, DragPerturbationDecl as CoreDragPerturbationDecl,
-        DynamicsSpec as CoreDynamicsSpec, Egm2008PerturbationDecl as CoreEgm2008PerturbationDecl,
+        AtmosphereModelId as CoreAtmosphereModelId, BodyId as CoreBodyId,
+        DragPerturbationDecl as CoreDragPerturbationDecl, DynamicsSpec as CoreDynamicsSpec,
+        Egm2008PerturbationDecl as CoreEgm2008PerturbationDecl,
         GravityPerturbationDecl as CoreGravityPerturbationDecl,
         PerturbationSpec as CorePerturbationSpec, ScenarioSpec as CoreScenarioSpec,
         SrpPerturbationDecl as CoreSrpPerturbationDecl,
@@ -15,7 +13,7 @@ use native_core::{
     units::GravParam,
     validation::Validated,
 };
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::{FromPyObject, exceptions::PyValueError, prelude::*};
 
 #[cfg(test)]
 use crate::types::spacecraft::{PyFuelTankTransport, PyPropulsionTransport, PyThrusterTransport};
@@ -84,150 +82,39 @@ impl PyScenarioEgm2008 {
 #[derive(Debug, Clone)]
 pub struct PyScenarioAtmosphericDrag {
     pub(crate) body_name: String,
-    pub(crate) atmosphere: AtmosphereConfig,
+    pub(crate) atmosphere_model: CoreAtmosphereModelId,
 }
 
 #[pymethods]
 impl PyScenarioAtmosphericDrag {
     #[new]
-    #[pyo3(signature = (
-        body_name,
-        atmosphere = "exponential",
-        rho0 = 1.225,
-        h0 = 0.0,
-        scale_height = 8.5,
-        f107 = 150.0,
-        f107a = None,
-        ap = 4.0,
-        ap_history = None,
-        epoch_day = 1.0,
-        epoch_utsec = 0.0,
-        weather_sample_times = None,
-        f107_series = None,
-        f107a_series = None,
-        ap_series_flat = None,
-        allow_fallback = false
-    ))]
-    #[expect(clippy::too_many_arguments)]
-    fn new(
-        body_name: String,
-        atmosphere: &str,
-        rho0: f64,
-        h0: f64,
-        scale_height: f64,
-        f107: f64,
-        f107a: Option<f64>,
-        ap: f64,
-        ap_history: Option<Vec<f64>>,
-        epoch_day: f64,
-        epoch_utsec: f64,
-        weather_sample_times: Option<Vec<f64>>,
-        f107_series: Option<Vec<f64>>,
-        f107a_series: Option<Vec<f64>>,
-        ap_series_flat: Option<Vec<f64>>,
-        allow_fallback: bool,
-    ) -> PyResult<Self> {
-        Self::declarative(
-            &body_name,
-            atmosphere,
-            rho0,
-            h0,
-            scale_height,
-            f107,
-            f107a,
-            ap,
-            ap_history,
-            epoch_day,
-            epoch_utsec,
-            weather_sample_times,
-            f107_series,
-            f107a_series,
-            ap_series_flat,
-            allow_fallback,
-        )
+    #[pyo3(signature = (body_name, atmosphere = "exponential"))]
+    fn new(body_name: String, atmosphere: &str) -> PyResult<Self> {
+        Self::declarative(&body_name, atmosphere)
     }
 
     #[staticmethod]
-    #[pyo3(signature = (
-        body_name,
-        atmosphere = "exponential",
-        rho0 = 1.225,
-        h0 = 0.0,
-        scale_height = 8.5,
-        f107 = 150.0,
-        f107a = None,
-        ap = 4.0,
-        ap_history = None,
-        epoch_day = 1.0,
-        epoch_utsec = 0.0,
-        weather_sample_times = None,
-        f107_series = None,
-        f107a_series = None,
-        ap_series_flat = None,
-        allow_fallback = false
-    ))]
-    #[expect(clippy::too_many_arguments)]
-    fn declarative(
-        body_name: &str,
-        atmosphere: &str,
-        rho0: f64,
-        h0: f64,
-        scale_height: f64,
-        f107: f64,
-        f107a: Option<f64>,
-        ap: f64,
-        ap_history: Option<Vec<f64>>,
-        epoch_day: f64,
-        epoch_utsec: f64,
-        weather_sample_times: Option<Vec<f64>>,
-        f107_series: Option<Vec<f64>>,
-        f107a_series: Option<Vec<f64>>,
-        ap_series_flat: Option<Vec<f64>>,
-        allow_fallback: bool,
-    ) -> PyResult<Self> {
-        let atmosphere_name = normalize_atmosphere_name(atmosphere);
-        let atmosphere = if atmosphere_name == "nrlmsis21" {
-            let ap_history = if let Some(values) = ap_history {
-                if values.len() != WEATHER_AP_STRIDE {
-                    return Err(PyValueError::new_err("ap_history must have 7 elements"));
-                }
-                Some([
-                    values[0], values[1], values[2], values[3], values[4], values[5], values[6],
-                ])
-            } else {
-                None
-            };
-            AtmosphereConfig::nrlmsis21_from_inputs(
-                f107,
-                f107a.unwrap_or(f107),
-                ap,
-                ap_history,
-                epoch_day,
-                epoch_utsec,
-                weather_sample_times.map(Arc::<[f64]>::from),
-                f107_series.map(Arc::<[f64]>::from),
-                f107a_series.map(Arc::<[f64]>::from),
-                ap_series_flat.map(Arc::<[f64]>::from),
-                allow_fallback,
-                ExponentialAtmosphereConfig {
-                    rho0,
-                    h0,
-                    scale_height,
-                },
-            )
-            .map_err(|err| PyValueError::new_err(err.to_string()))?
-        } else {
-            AtmosphereConfig::exponential(rho0, h0, scale_height)
-        };
+    #[pyo3(signature = (body_name, atmosphere = "exponential"))]
+    fn declarative(body_name: &str, atmosphere: &str) -> PyResult<Self> {
+        let atmosphere_model = CoreAtmosphereModelId::parse(atmosphere).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "atmosphere must be one of {}, got '{atmosphere}'",
+                CoreAtmosphereModelId::supported_ids().join("|")
+            ))
+        })?;
 
         Ok(Self {
             body_name: body_name.to_ascii_lowercase(),
-            atmosphere,
+            atmosphere_model,
         })
     }
 
     fn __repr__(&self) -> String {
-        format!("ScenarioAtmosphericDrag(body={})", self.body_name)
+        format!(
+            "ScenarioAtmosphericDrag(body={}, atmosphere={})",
+            self.body_name,
+            self.atmosphere_model.as_str()
+        )
     }
 }
 
@@ -264,6 +151,14 @@ impl PyScenarioSolarRadiationPressure {
     fn __repr__(&self) -> String {
         format!("ScenarioSolarRadiationPressure(body={})", self.body_name)
     }
+}
+
+#[derive(Debug, Clone, FromPyObject)]
+pub(crate) enum PyScenarioPerturbationTransport {
+    Zonal(PyScenarioZonalHarmonics),
+    Egm2008(PyScenarioEgm2008),
+    Drag(PyScenarioAtmosphericDrag),
+    Srp(PyScenarioSolarRadiationPressure),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -350,7 +245,7 @@ pub struct PyScenarioSpec {
     pub(crate) epoch_et: Option<f64>,
     pub(crate) central_body: Option<String>,
     pub(crate) frame: String,
-    pub(crate) typed_perturbations: Vec<Py<PyAny>>,
+    pub(crate) typed_perturbations: Vec<PyScenarioPerturbationTransport>,
 }
 
 #[pymethods]
@@ -359,7 +254,6 @@ impl PyScenarioSpec {
     #[pyo3(signature = (
         dynamics,
         body_names = None,
-        nbody_epoch = None,
         epoch_et = None,
         central_body = None,
         frame = "J2000",
@@ -370,16 +264,14 @@ impl PyScenarioSpec {
         py: Python<'_>,
         dynamics: Py<PyDynamicsSpec>,
         body_names: Option<Vec<String>>,
-        nbody_epoch: Option<f64>,
         epoch_et: Option<f64>,
         central_body: Option<String>,
         frame: &str,
-        perturbations: Option<Vec<Py<PyAny>>>,
+        perturbations: Option<Vec<PyScenarioPerturbationTransport>>,
     ) -> PyResult<Self> {
         Self::from_parts(
             dynamics.borrow(py).clone(),
             body_names,
-            nbody_epoch,
             epoch_et,
             central_body,
             frame.to_string(),
@@ -402,35 +294,15 @@ impl PyScenarioSpec {
     }
 }
 
-fn canonical_scenario_epoch_et(
-    nbody_epoch: Option<f64>,
-    epoch_et: Option<f64>,
-) -> PyResult<Option<f64>> {
-    match (nbody_epoch, epoch_et) {
-        (Some(nbody_epoch), Some(epoch_et))
-            if !nbody_epoch.is_finite()
-                || !epoch_et.is_finite()
-                || (nbody_epoch - epoch_et).abs() > f64::EPSILON =>
-        {
-            Err(PyValueError::new_err(
-                "scenario uses a single canonical epoch_et; nbody_epoch and epoch_et must match when both are provided",
-            ))
-        }
-        (Some(nbody_epoch), Some(_)) | (Some(nbody_epoch), None) => Ok(Some(nbody_epoch)),
-        (None, epoch_et) => Ok(epoch_et),
-    }
-}
-
 impl PyScenarioSpec {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         dynamics: PyDynamicsSpec,
         body_names: Option<Vec<String>>,
-        nbody_epoch: Option<f64>,
         epoch_et: Option<f64>,
         central_body: Option<String>,
         frame: String,
-        perturbations: Option<Vec<Py<PyAny>>>,
+        perturbations: Option<Vec<PyScenarioPerturbationTransport>>,
     ) -> PyResult<Self> {
         if dynamics.is_nbody() {
             if body_names.as_ref().is_none_or(|names| names.is_empty()) {
@@ -479,8 +351,6 @@ impl PyScenarioSpec {
             return Err(PyValueError::new_err("scenario frame must be non-empty"));
         }
 
-        let epoch_et = canonical_scenario_epoch_et(nbody_epoch, epoch_et)?;
-
         Ok(Self {
             dynamics,
             body_names: body_names.unwrap_or_default(),
@@ -491,22 +361,18 @@ impl PyScenarioSpec {
         })
     }
 
-    pub(crate) fn clone_ref(&self, py: Python<'_>) -> Self {
+    pub(crate) fn clone_ref(&self) -> Self {
         Self {
             dynamics: self.dynamics.clone(),
             body_names: self.body_names.clone(),
             epoch_et: self.epoch_et,
             central_body: self.central_body.clone(),
             frame: self.frame.clone(),
-            typed_perturbations: self
-                .typed_perturbations
-                .iter()
-                .map(|payload| payload.clone_ref(py))
-                .collect(),
+            typed_perturbations: self.typed_perturbations.clone(),
         }
     }
 
-    pub(crate) fn to_core_scenario(&self, py: Python<'_>) -> PyResult<Validated<CoreScenarioSpec>> {
+    pub(crate) fn to_core_scenario(&self) -> PyResult<Validated<CoreScenarioSpec>> {
         let body_ids = self
             .body_names
             .iter()
@@ -520,7 +386,7 @@ impl PyScenarioSpec {
             .map(|name| CoreBodyId::new(name.clone()))
             .transpose()
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        let perturbations = extract_scenario_perturbations(py, &self.typed_perturbations)?;
+        let perturbations = extract_scenario_perturbations(&self.typed_perturbations)?;
 
         CoreScenarioSpec::new(
             self.dynamics.to_core()?,
@@ -654,49 +520,48 @@ impl PyDynamicsSpec {
 }
 
 fn extract_scenario_perturbations(
-    py: Python<'_>,
-    perturbations: &[Py<PyAny>],
+    perturbations: &[PyScenarioPerturbationTransport],
 ) -> PyResult<Vec<CorePerturbationSpec>> {
     let mut specs = Vec::with_capacity(perturbations.len());
     for payload in perturbations {
-        let payload = payload.bind(py);
-        if let Ok(spec) = payload.extract::<PyScenarioZonalHarmonics>() {
-            let body = CoreBodyId::new(spec.body_name)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?;
-            let decl = CoreGravityPerturbationDecl {
-                body,
-                degree: spec.degree,
-            };
-            specs.push(CorePerturbationSpec::ZonalGravity(decl));
-        } else if let Ok(spec) = payload.extract::<PyScenarioEgm2008>() {
-            let body = CoreBodyId::new(spec.body_name)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?;
-            let decl = CoreEgm2008PerturbationDecl {
-                body,
-                degree: spec.degree,
-                order: spec.order,
-            };
-            specs.push(CorePerturbationSpec::Egm2008(decl));
-        } else if let Ok(spec) = payload.extract::<PyScenarioAtmosphericDrag>() {
-            let body = CoreBodyId::new(spec.body_name)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?;
-            let decl = CoreDragPerturbationDecl {
-                body,
-                atmosphere: spec.atmosphere,
-            };
-            specs.push(CorePerturbationSpec::Drag(decl));
-        } else if let Ok(spec) = payload.extract::<PyScenarioSolarRadiationPressure>() {
-            let body = CoreBodyId::new(spec.body_name)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?;
-            let decl = CoreSrpPerturbationDecl {
-                body,
-                eclipse_model: spec.eclipse_model,
-            };
-            specs.push(CorePerturbationSpec::Srp(decl));
-        } else {
-            return Err(PyValueError::new_err(
-                "scenario perturbation must be one of: ScenarioZonalHarmonics, ScenarioEgm2008, ScenarioAtmosphericDrag, ScenarioSolarRadiationPressure",
-            ));
+        match payload {
+            PyScenarioPerturbationTransport::Zonal(spec) => {
+                let body = CoreBodyId::new(spec.body_name.clone())
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                let decl = CoreGravityPerturbationDecl {
+                    body,
+                    degree: spec.degree,
+                };
+                specs.push(CorePerturbationSpec::ZonalGravity(decl));
+            }
+            PyScenarioPerturbationTransport::Egm2008(spec) => {
+                let body = CoreBodyId::new(spec.body_name.clone())
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                let decl = CoreEgm2008PerturbationDecl {
+                    body,
+                    degree: spec.degree,
+                    order: spec.order,
+                };
+                specs.push(CorePerturbationSpec::Egm2008(decl));
+            }
+            PyScenarioPerturbationTransport::Drag(spec) => {
+                let body = CoreBodyId::new(spec.body_name.clone())
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                let decl = CoreDragPerturbationDecl {
+                    body,
+                    atmosphere_model: spec.atmosphere_model,
+                };
+                specs.push(CorePerturbationSpec::Drag(decl));
+            }
+            PyScenarioPerturbationTransport::Srp(spec) => {
+                let body = CoreBodyId::new(spec.body_name.clone())
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                let decl = CoreSrpPerturbationDecl {
+                    body,
+                    eclipse_model: spec.eclipse_model,
+                };
+                specs.push(CorePerturbationSpec::Srp(decl));
+            }
         }
     }
     Ok(specs)
@@ -734,39 +599,21 @@ mod tests {
     }
 
     #[test]
-    fn py_scenario_spec_rejects_conflicting_epoch_sources() {
-        Python::initialize();
-        let err = PyScenarioSpec::from_parts(
-            PyDynamicsSpec::nbody(),
-            Some(vec!["earth".into(), "moon".into()]),
-            Some(10.0),
-            Some(20.0),
-            Some("earth".into()),
-            "J2000".into(),
-            None,
-        )
-        .expect_err("conflicting scenario epochs should fail");
+    fn py_scenario_drag_constructor_extracts_declarative_core_spec() {
+        let payload = PyScenarioAtmosphericDrag::declarative("earth", "nrlmsis21")
+            .expect("constructor should validate and build");
 
-        assert!(
-            err.to_string().contains("single canonical epoch_et"),
-            "unexpected error: {err}"
-        );
-    }
+        let specs =
+            extract_scenario_perturbations(&[PyScenarioPerturbationTransport::Drag(payload)])
+                .expect("payload should convert to a declarative core perturbation spec");
 
-    #[test]
-    fn py_scenario_spec_promotes_nbody_epoch_alias_to_epoch_et() {
-        let spec = PyScenarioSpec::from_parts(
-            PyDynamicsSpec::nbody(),
-            Some(vec!["earth".into(), "moon".into()]),
-            Some(10.0),
-            None,
-            Some("earth".into()),
-            "J2000".into(),
-            None,
-        )
-        .expect("legacy nbody epoch alias should normalize");
-
-        assert_eq!(spec.epoch_et, Some(10.0));
+        match &specs[0] {
+            CorePerturbationSpec::Drag(decl) => {
+                assert_eq!(decl.body.as_str(), "earth");
+                assert_eq!(decl.atmosphere_model, CoreAtmosphereModelId::Nrlmsis21);
+            }
+            other => panic!("expected declarative drag spec, got {other:?}"),
+        }
     }
 
     #[test]
@@ -775,7 +622,6 @@ mod tests {
         let err = PyScenarioSpec::from_parts(
             PyDynamicsSpec::two_body(),
             Some(vec!["earth".into(), "moon".into()]),
-            None,
             Some(0.0),
             None,
             "J2000".into(),
@@ -789,7 +635,6 @@ mod tests {
 
         let err = PyScenarioSpec::from_parts(
             PyDynamicsSpec::two_body(),
-            None,
             None,
             Some(0.0),
             Some("earth".into()),
@@ -811,7 +656,6 @@ mod tests {
             None,
             None,
             None,
-            None,
             "EM_ROT".into(),
             None,
         )
@@ -825,47 +669,35 @@ mod tests {
 
     #[test]
     fn zonal_declarative_constructor_extracts_declarative_core_spec() {
-        Python::initialize();
-        Python::attach(|py| {
-            let payload = PyScenarioZonalHarmonics::declarative("earth", 4)
-                .expect("constructor should validate and build");
-            let payload = Py::new(py, payload)
-                .expect("payload should allocate")
-                .into_any();
-
-            let specs = extract_scenario_perturbations(py, &[payload])
+        let payload = PyScenarioZonalHarmonics::declarative("earth", 4)
+            .expect("constructor should validate and build");
+        let specs =
+            extract_scenario_perturbations(&[PyScenarioPerturbationTransport::Zonal(payload)])
                 .expect("payload should convert to core perturbation spec");
 
-            match &specs[0] {
-                CorePerturbationSpec::ZonalGravity(decl) => {
-                    assert_eq!(decl.body.as_str(), "earth");
-                    assert_eq!(decl.degree, 4);
-                }
-                other => panic!("expected declarative zonal gravity spec, got {other:?}"),
+        match &specs[0] {
+            CorePerturbationSpec::ZonalGravity(decl) => {
+                assert_eq!(decl.body.as_str(), "earth");
+                assert_eq!(decl.degree, 4);
             }
-        });
+            other => panic!("expected declarative zonal gravity spec, got {other:?}"),
+        }
     }
 
     #[test]
     fn zonal_constructor_is_declarative() {
-        Python::initialize();
-        Python::attach(|py| {
-            let payload =
-                PyScenarioZonalHarmonics::new("earth".into(), 3).expect("constructor should build");
-            let payload = Py::new(py, payload)
-                .expect("payload should allocate")
-                .into_any();
-
-            let specs = extract_scenario_perturbations(py, &[payload])
+        let payload =
+            PyScenarioZonalHarmonics::new("earth".into(), 3).expect("constructor should build");
+        let specs =
+            extract_scenario_perturbations(&[PyScenarioPerturbationTransport::Zonal(payload)])
                 .expect("payload should convert to core perturbation spec");
 
-            match &specs[0] {
-                CorePerturbationSpec::ZonalGravity(decl) => {
-                    assert_eq!(decl.degree, 3);
-                }
-                other => panic!("expected declarative zonal gravity spec, got {other:?}"),
+        match &specs[0] {
+            CorePerturbationSpec::ZonalGravity(decl) => {
+                assert_eq!(decl.degree, 3);
             }
-        });
+            other => panic!("expected declarative zonal gravity spec, got {other:?}"),
+        }
     }
 
     #[test]
@@ -873,7 +705,6 @@ mod tests {
         let scenario = PyScenarioSpec::from_parts(
             PyDynamicsSpec::two_body(),
             Some(vec!["earth".into()]),
-            None,
             Some(0.0),
             Some("earth".into()),
             "J2000".into(),
@@ -881,21 +712,18 @@ mod tests {
         )
         .expect("symbolic two-body scenario should build");
 
-        Python::initialize();
-        Python::attach(|py| {
-            let core = scenario
-                .to_core_scenario(py)
-                .expect("symbolic two-body scenario should convert");
-            let dynamics_debug = format!("{:?}", core.dynamics());
-            assert!(
-                dynamics_debug.contains("TwoBody"),
-                "expected two-body dynamics, got {dynamics_debug}"
-            );
-            assert!(
-                !dynamics_debug.contains("398600"),
-                "symbolic two-body DTO conversion should remain declarative until native preparation: {dynamics_debug}"
-            );
-        });
+        let core = scenario
+            .to_core_scenario()
+            .expect("symbolic two-body scenario should convert");
+        let dynamics_debug = format!("{:?}", core.dynamics());
+        assert!(
+            dynamics_debug.contains("TwoBody"),
+            "expected two-body dynamics, got {dynamics_debug}"
+        );
+        assert!(
+            !dynamics_debug.contains("398600"),
+            "symbolic two-body DTO conversion should remain declarative until native preparation: {dynamics_debug}"
+        );
     }
 
     #[test]
@@ -906,46 +734,85 @@ mod tests {
             None,
             None,
             None,
-            None,
             "CANONICAL".into(),
             None,
         )
         .expect("hamiltonian scenario should build");
 
-        Python::initialize();
-        Python::attach(|py| {
-            let core = scenario
-                .to_core_scenario(py)
-                .expect("hamiltonian scenario should convert");
-            assert!(matches!(
-                core.dynamics(),
-                CoreDynamicsSpec::Hamiltonian { .. }
-            ));
-        });
+        let core = scenario
+            .to_core_scenario()
+            .expect("hamiltonian scenario should convert");
+        assert!(matches!(
+            core.dynamics(),
+            CoreDynamicsSpec::Hamiltonian { .. }
+        ));
     }
 
     #[test]
     fn egm2008_constructor_is_declarative() {
-        Python::initialize();
-        Python::attach(|py| {
-            let payload = PyScenarioEgm2008::new("earth".into(), 8, Some(6))
-                .expect("constructor should build");
-            let payload = Py::new(py, payload)
-                .expect("payload should allocate")
-                .into_any();
-
-            let specs = extract_scenario_perturbations(py, &[payload])
+        let payload =
+            PyScenarioEgm2008::new("earth".into(), 8, Some(6)).expect("constructor should build");
+        let specs =
+            extract_scenario_perturbations(&[PyScenarioPerturbationTransport::Egm2008(payload)])
                 .expect("payload should convert to core perturbation spec");
 
-            match &specs[0] {
-                CorePerturbationSpec::Egm2008(decl) => {
-                    assert_eq!(decl.body.as_str(), "earth");
-                    assert_eq!(decl.degree, 8);
-                    assert_eq!(decl.order, Some(6));
-                }
-                other => panic!("expected declarative egm2008 spec, got {other:?}"),
+        match &specs[0] {
+            CorePerturbationSpec::Egm2008(decl) => {
+                assert_eq!(decl.body.as_str(), "earth");
+                assert_eq!(decl.degree, 8);
+                assert_eq!(decl.order, Some(6));
             }
-        });
+            other => panic!("expected declarative egm2008 spec, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn py_scenario_spec_transports_typed_perturbations_without_dynamic_pyany_extraction() {
+        let scenario = PyScenarioSpec::from_parts(
+            PyDynamicsSpec::two_body(),
+            Some(vec!["earth".into(), "sun".into()]),
+            Some(0.0),
+            Some("earth".into()),
+            "J2000".into(),
+            Some(vec![
+                PyScenarioPerturbationTransport::Zonal(
+                    PyScenarioZonalHarmonics::declarative("earth", 4)
+                        .expect("zonal perturbation should build"),
+                ),
+                PyScenarioPerturbationTransport::Drag(
+                    PyScenarioAtmosphericDrag::declarative("earth", "exponential")
+                        .expect("drag perturbation should build"),
+                ),
+                PyScenarioPerturbationTransport::Srp(
+                    PyScenarioSolarRadiationPressure::declarative("earth", "conical")
+                        .expect("srp perturbation should build"),
+                ),
+            ]),
+        )
+        .expect("scenario should build");
+
+        let core = scenario
+            .to_core_scenario()
+            .expect("typed perturbation transport should convert");
+        let perturbations = core.perturbations();
+
+        assert_eq!(perturbations.len(), 3);
+        assert!(matches!(
+            &perturbations[0],
+            CorePerturbationSpec::ZonalGravity(decl)
+                if decl.body.as_str() == "earth" && decl.degree == 4
+        ));
+        assert!(matches!(
+            &perturbations[1],
+            CorePerturbationSpec::Drag(decl)
+                if decl.body.as_str() == "earth"
+                    && decl.atmosphere_model == CoreAtmosphereModelId::Exponential
+        ));
+        assert!(matches!(
+            &perturbations[2],
+            CorePerturbationSpec::Srp(decl)
+                if decl.body.as_str() == "earth"
+        ));
     }
 
     fn thruster(
@@ -1002,35 +869,20 @@ mod tests {
 
         assert_eq!(
             propulsion,
-            CorePropulsionSystem {
-                thrusters: vec![
-                    CoreThrusterSpec {
-                        name: "RCS-1".into(),
-                        position_b: [0.5, 0.0, 0.0],
-                        direction_b: [0.0, 0.0, 1.0],
-                        max_thrust_n: 22.0,
-                        isp_s: 220.0,
-                    },
-                    CoreThrusterSpec {
-                        name: "RCS-2".into(),
-                        position_b: [-0.5, 0.0, 0.0],
-                        direction_b: [0.0, 0.0, 1.0],
-                        max_thrust_n: 18.0,
-                        isp_s: 215.0,
-                    },
+            CorePropulsionSystem::new(
+                vec![
+                    CoreFuelTank::new("main-tank", 50.0).expect("fuel tank should build"),
+                    CoreFuelTank::new("acs-tank", 8.0).expect("fuel tank should build"),
                 ],
-                tanks: vec![
-                    CoreFuelTank {
-                        name: "main-tank".into(),
-                        fuel_mass_kg: 50.0,
-                    },
-                    CoreFuelTank {
-                        name: "acs-tank".into(),
-                        fuel_mass_kg: 8.0,
-                    },
+                vec![
+                    CoreThrusterSpec::new("RCS-1", [0.5, 0.0, 0.0], [0.0, 0.0, 1.0], 22.0, 220.0)
+                        .expect("thruster should build"),
+                    CoreThrusterSpec::new("RCS-2", [-0.5, 0.0, 0.0], [0.0, 0.0, 1.0], 18.0, 215.0,)
+                        .expect("thruster should build"),
                 ],
-                thruster_tank_map: vec![0, 1],
-            }
+                vec![0, 1],
+            )
+            .expect("propulsion system should build")
         );
     }
 
@@ -1096,6 +948,9 @@ mod tests {
             vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0, 450.0],
             "J2000".into(),
             Some(0.0),
+            "translational_mass7",
+            "physical_cartesian",
+            "ephemeris_time",
         )
         .expect("7-element state should build");
 
@@ -1106,9 +961,9 @@ mod tests {
         assert_eq!(state.state_vector().len(), 7);
         assert_eq!(state.frame_semantics, "physical_cartesian");
         assert_eq!(state.time_tag, "ephemeris_time");
-        assert_eq!(core.mass_kg, Some(450.0));
-        assert_eq!(core.time, TimeTag::EphemerisTime(0.0));
-        assert_eq!(core.frame, CoreFrameSpec::physical("J2000"));
+        assert_eq!(core.mass_kg(), Some(450.0));
+        assert_eq!(core.time(), &TimeTag::EphemerisTime(0.0));
+        assert_eq!(core.frame(), &CoreFrameSpec::physical("J2000"));
         assert_eq!(core.to_state_vector(), state.state_vector());
     }
 

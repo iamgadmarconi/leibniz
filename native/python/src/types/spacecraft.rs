@@ -11,6 +11,7 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 
 const FRAME_SEMANTICS_PHYSICAL_CARTESIAN: &str = "physical_cartesian";
 const FRAME_SEMANTICS_ROTATING_NONDIMENSIONAL: &str = "rotating_nondimensional";
+const FRAME_SEMANTICS_HAMILTONIAN_CANONICAL: &str = "hamiltonian_canonical";
 const TIME_TAG_EPHEMERIS_TIME: &str = "ephemeris_time";
 const TIME_TAG_RELATIVE_SECONDS: &str = "relative_seconds";
 const TIME_TAG_NONDIMENSIONAL: &str = "nondimensional";
@@ -20,9 +21,10 @@ fn parse_state_layout_name(state_layout: &str) -> PyResult<StateLayout> {
         "translational6" => Ok(StateLayout::Translational6),
         "translational_mass7" => Ok(StateLayout::TranslationalMass7),
         "variational42" => Ok(StateLayout::Variational42),
+        "hamiltonian6" => Ok(StateLayout::Hamiltonian6),
         "arbitrary" => Ok(StateLayout::Arbitrary),
         other => Err(PyValueError::new_err(format!(
-            "state_layout must be one of translational6, translational_mass7, variational42, arbitrary; got '{other}'"
+            "state_layout must be one of translational6, translational_mass7, variational42, hamiltonian6, arbitrary; got '{other}'"
         ))),
     }
 }
@@ -32,6 +34,7 @@ pub(crate) fn state_layout_name(state_layout: StateLayout) -> &'static str {
         StateLayout::Translational6 => "translational6",
         StateLayout::TranslationalMass7 => "translational_mass7",
         StateLayout::Variational42 => "variational42",
+        StateLayout::Hamiltonian6 => "hamiltonian6",
         StateLayout::Arbitrary => "arbitrary",
     }
 }
@@ -40,6 +43,7 @@ fn frame_semantics_name(semantics: CoreFrameSemantics) -> &'static str {
     match semantics {
         CoreFrameSemantics::PhysicalCartesian => FRAME_SEMANTICS_PHYSICAL_CARTESIAN,
         CoreFrameSemantics::RotatingNondimensional => FRAME_SEMANTICS_ROTATING_NONDIMENSIONAL,
+        CoreFrameSemantics::HamiltonianCanonical => FRAME_SEMANTICS_HAMILTONIAN_CANONICAL,
     }
 }
 
@@ -49,8 +53,11 @@ fn parse_frame_spec(frame_name: &str, frame_semantics: &str) -> PyResult<CoreFra
         FRAME_SEMANTICS_ROTATING_NONDIMENSIONAL => Ok(CoreFrameSpec::rotating_nondimensional(
             frame_name.to_string(),
         )),
+        FRAME_SEMANTICS_HAMILTONIAN_CANONICAL => {
+            Ok(CoreFrameSpec::hamiltonian(frame_name.to_string()))
+        }
         other => Err(PyValueError::new_err(format!(
-            "frame_semantics must be one of {FRAME_SEMANTICS_PHYSICAL_CARTESIAN}, {FRAME_SEMANTICS_ROTATING_NONDIMENSIONAL}; got '{other}'"
+            "frame_semantics must be one of {FRAME_SEMANTICS_PHYSICAL_CARTESIAN}, {FRAME_SEMANTICS_ROTATING_NONDIMENSIONAL}, {FRAME_SEMANTICS_HAMILTONIAN_CANONICAL}; got '{other}'"
         ))),
     }
 }
@@ -108,14 +115,15 @@ impl PyThrusterSpec {
 }
 
 impl PyThrusterSpec {
-    fn to_core(&self) -> CoreThrusterSpec {
-        CoreThrusterSpec {
-            name: self.name.clone(),
-            position_b: self.position_b,
-            direction_b: self.direction_b,
-            max_thrust_n: self.max_thrust_n,
-            isp_s: self.isp_s,
-        }
+    fn to_core(&self) -> PyResult<CoreThrusterSpec> {
+        CoreThrusterSpec::new(
+            self.name.clone(),
+            self.position_b,
+            self.direction_b,
+            self.max_thrust_n,
+            self.isp_s,
+        )
+        .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 }
 
@@ -135,11 +143,9 @@ impl PyFuelTankSpec {
 }
 
 impl PyFuelTankSpec {
-    fn to_core(&self) -> CoreFuelTank {
-        CoreFuelTank {
-            name: self.name.clone(),
-            fuel_mass_kg: self.fuel_mass_kg,
-        }
+    fn to_core(&self) -> PyResult<CoreFuelTank> {
+        CoreFuelTank::new(self.name.clone(), self.fuel_mass_kg)
+            .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 }
 
@@ -168,12 +174,19 @@ impl PyPropulsionSpec {
 }
 
 impl PyPropulsionSpec {
-    fn to_core(&self) -> CorePropulsionSystem {
-        CorePropulsionSystem {
-            tanks: self.tanks.iter().map(PyFuelTankSpec::to_core).collect(),
-            thrusters: self.thrusters.iter().map(PyThrusterSpec::to_core).collect(),
-            thruster_tank_map: self.thruster_tank_map.clone(),
-        }
+    fn to_core(&self) -> PyResult<CorePropulsionSystem> {
+        let tanks = self
+            .tanks
+            .iter()
+            .map(PyFuelTankSpec::to_core)
+            .collect::<PyResult<Vec<_>>>()?;
+        let thrusters = self
+            .thrusters
+            .iter()
+            .map(PyThrusterSpec::to_core)
+            .collect::<PyResult<Vec<_>>>()?;
+        CorePropulsionSystem::new(tanks, thrusters, self.thruster_tank_map.clone())
+            .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 }
 
@@ -247,12 +260,7 @@ impl PySpacecraftSpec {
 
     pub(crate) fn to_core_propulsion(&self) -> PyResult<Option<CorePropulsionSystem>> {
         match &self.propulsion {
-            Some(propulsion) => {
-                let core = propulsion.to_core();
-                core.validate()
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                Ok(Some(core))
-            }
+            Some(propulsion) => Ok(Some(propulsion.to_core()?)),
             None => Ok(None),
         }
     }
@@ -263,16 +271,21 @@ impl PySpacecraftSpec {
         let mut spacecraft =
             CoreSpacecraft::new(physical).map_err(|err| PyValueError::new_err(err.to_string()))?;
         if let Some(propulsion) = self.to_core_propulsion()? {
-            spacecraft = spacecraft.with_propulsion(propulsion);
+            spacecraft = spacecraft
+                .with_propulsion(propulsion)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
         if !self.payloads.is_empty() {
-            spacecraft = spacecraft.with_payloads(
-                self.payloads
-                    .iter()
-                    .cloned()
-                    .map(|name| CorePayloadSpec { name })
-                    .collect(),
-            );
+            let payloads = self
+                .payloads
+                .iter()
+                .cloned()
+                .map(CorePayloadSpec::new)
+                .collect::<native_core::errors::LeibnizResult<Vec<_>>>()
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            spacecraft = spacecraft
+                .with_payloads(payloads)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
         spacecraft
             .validate()
@@ -305,9 +318,9 @@ impl PySpacecraftState {
         frame = "J2000",
         epoch = None,
         *,
-        state_layout = None,
-        frame_semantics = None,
-        time_tag = None,
+        state_layout,
+        frame_semantics,
+        time_tag,
         mass_kg = None,
         attitude = None,
         angular_rate = None,
@@ -317,9 +330,9 @@ impl PySpacecraftState {
         state_vector: Vec<f64>,
         frame: &str,
         epoch: Option<f64>,
-        state_layout: Option<&str>,
-        frame_semantics: Option<&str>,
-        time_tag: Option<&str>,
+        state_layout: &str,
+        frame_semantics: &str,
+        time_tag: &str,
         mass_kg: Option<f64>,
         attitude: Option<[f64; 4]>,
         angular_rate: Option<[f64; 3]>,
@@ -329,9 +342,9 @@ impl PySpacecraftState {
             state_vector,
             frame.to_string(),
             epoch,
-            state_layout.map(str::to_string),
-            frame_semantics.map(str::to_string),
-            time_tag.map(str::to_string),
+            state_layout.to_string(),
+            frame_semantics.to_string(),
+            time_tag.to_string(),
             mass_kg,
             attitude,
             angular_rate,
@@ -347,13 +360,55 @@ impl PySpacecraftState {
     }
 
     #[getter]
-    fn position(&self) -> Vec<f64> {
-        self.position.to_vec()
+    fn position(&self) -> PyResult<Vec<f64>> {
+        match self.state_layout.as_str() {
+            "translational6" | "translational_mass7" | "variational42" => {
+                Ok(self.position.to_vec())
+            }
+            "hamiltonian6" => Err(PyValueError::new_err(
+                "Hamiltonian6 states do not expose translational position semantics",
+            )),
+            _ => Err(PyValueError::new_err(
+                "arbitrary state transport does not expose translational position semantics",
+            )),
+        }
     }
 
     #[getter]
-    fn velocity(&self) -> Vec<f64> {
-        self.velocity.to_vec()
+    fn velocity(&self) -> PyResult<Vec<f64>> {
+        match self.state_layout.as_str() {
+            "translational6" | "translational_mass7" | "variational42" => {
+                Ok(self.velocity.to_vec())
+            }
+            "hamiltonian6" => Err(PyValueError::new_err(
+                "Hamiltonian6 states do not expose translational velocity semantics",
+            )),
+            _ => Err(PyValueError::new_err(
+                "arbitrary state transport does not expose translational velocity semantics",
+            )),
+        }
+    }
+
+    #[getter]
+    fn q(&self) -> PyResult<Vec<f64>> {
+        if self.state_layout == "hamiltonian6" {
+            Ok(self.position.to_vec())
+        } else {
+            Err(PyValueError::new_err(
+                "q coordinates are only available for hamiltonian6 states",
+            ))
+        }
+    }
+
+    #[getter]
+    fn p(&self) -> PyResult<Vec<f64>> {
+        if self.state_layout == "hamiltonian6" {
+            Ok(self.velocity.to_vec())
+        } else {
+            Err(PyValueError::new_err(
+                "p coordinates are only available for hamiltonian6 states",
+            ))
+        }
     }
 
     #[getter]
@@ -412,14 +467,17 @@ impl PySpacecraftState {
         state_vector: Vec<f64>,
         frame: String,
         epoch: Option<f64>,
+        state_layout: &str,
+        frame_semantics: &str,
+        time_tag: &str,
     ) -> PyResult<Self> {
         Self::from_constructed_parts(
             state_vector,
             frame,
             epoch,
-            None,
-            None,
-            None,
+            state_layout.to_string(),
+            frame_semantics.to_string(),
+            time_tag.to_string(),
             None,
             None,
             None,
@@ -431,9 +489,9 @@ impl PySpacecraftState {
         state_vector: Vec<f64>,
         frame: String,
         epoch: Option<f64>,
-        state_layout: Option<String>,
-        frame_semantics: Option<String>,
-        time_tag: Option<String>,
+        state_layout: String,
+        frame_semantics: String,
+        time_tag: String,
         mass_kg: Option<f64>,
         attitude: Option<[f64; 4]>,
         angular_rate: Option<[f64; 3]>,
@@ -487,31 +545,7 @@ impl PySpacecraftState {
             ));
         }
 
-        let inferred_layout = if mass_kg.is_some()
-            || attitude.is_some()
-            || angular_rate.is_some()
-            || !explicit_additional_state.is_empty()
-        {
-            "arbitrary"
-        } else {
-            match state_vector.len() {
-                6 => "translational6",
-                7 => "translational_mass7",
-                42 => "variational42",
-                _ => "arbitrary",
-            }
-        };
-        let state_layout = state_layout.unwrap_or_else(|| inferred_layout.to_string());
         let parsed_layout = parse_state_layout_name(&state_layout)?;
-
-        let default_time_tag = if epoch.is_some() {
-            TIME_TAG_EPHEMERIS_TIME
-        } else {
-            TIME_TAG_RELATIVE_SECONDS
-        };
-        let time_tag = time_tag.unwrap_or_else(|| default_time_tag.to_string());
-        let frame_semantics =
-            frame_semantics.unwrap_or_else(|| FRAME_SEMANTICS_PHYSICAL_CARTESIAN.to_string());
 
         let (position, velocity, mass_kg, attitude, angular_rate, additional_state) =
             match parsed_layout {
@@ -606,6 +640,31 @@ impl PySpacecraftState {
                         state_vector[..36].to_vec(),
                     )
                 }
+                StateLayout::Hamiltonian6 => {
+                    if mass_kg.is_some()
+                        || attitude.is_some()
+                        || angular_rate.is_some()
+                        || !explicit_additional_state.is_empty()
+                    {
+                        return Err(PyValueError::new_err(
+                            "hamiltonian6 only supports q1,q2,q3,p1,p2,p3 coordinates",
+                        ));
+                    }
+                    if state_vector.len() != 6 {
+                        return Err(PyValueError::new_err(format!(
+                            "hamiltonian6 requires exactly 6 state values, got {}",
+                            state_vector.len()
+                        )));
+                    }
+                    (
+                        [state_vector[0], state_vector[1], state_vector[2]],
+                        [state_vector[3], state_vector[4], state_vector[5]],
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                }
                 StateLayout::Arbitrary => {
                     if state_vector.len() < 6 {
                         return Err(PyValueError::new_err(format!(
@@ -613,26 +672,22 @@ impl PySpacecraftState {
                             state_vector.len()
                         )));
                     }
-                    let use_explicit_components = mass_kg.is_some()
+                    if mass_kg.is_some()
                         || attitude.is_some()
                         || angular_rate.is_some()
-                        || !explicit_additional_state.is_empty();
-                    if use_explicit_components && state_vector.len() != 6 {
+                        || !explicit_additional_state.is_empty()
+                    {
                         return Err(PyValueError::new_err(
-                            "arbitrary typed spacecraft state with explicit mass_kg, attitude, angular_rate, or additional_state requires exactly 6 translational state values",
+                            "arbitrary typed spacecraft state accepts only an explicit raw state vector on the closed public path",
                         ));
                     }
                     (
                         [state_vector[0], state_vector[1], state_vector[2]],
                         [state_vector[3], state_vector[4], state_vector[5]],
-                        mass_kg,
-                        attitude,
-                        angular_rate,
-                        if use_explicit_components {
-                            explicit_additional_state
-                        } else {
-                            state_vector[6..].to_vec()
-                        },
+                        None,
+                        None,
+                        None,
+                        state_vector[6..].to_vec(),
                     )
                 }
             };
@@ -653,24 +708,40 @@ impl PySpacecraftState {
     }
 
     pub(crate) fn from_core_state(state: CoreSpacecraftState) -> Self {
-        let native_core::spacecraft::FrameSpec { name, semantics } = state.frame;
-        let epoch = match &state.time {
+        let frame = state.frame().clone();
+        let semantics = frame.semantics();
+        let epoch = match state.time() {
             TimeTag::EphemerisTime(value)
             | TimeTag::RelativeSeconds(value)
             | TimeTag::Nondimensional(value) => Some(*value),
         };
+        let (position, velocity) = match state.state_layout() {
+            StateLayout::Hamiltonian6 => state
+                .hamiltonian_coordinates()
+                .expect("hamiltonian state should expose canonical coordinates"),
+            StateLayout::Arbitrary => {
+                let state_vector = state.to_state_vector();
+                (
+                    [state_vector[0], state_vector[1], state_vector[2]],
+                    [state_vector[3], state_vector[4], state_vector[5]],
+                )
+            }
+            _ => state
+                .translational_components()
+                .expect("supported fixed layout should expose translational components"),
+        };
         Self {
-            position: state.position,
-            velocity: state.velocity,
-            mass_kg: state.mass_kg,
-            attitude: state.attitude,
-            angular_rate: state.angular_rate,
-            additional_state: state.additional_state,
-            frame: name,
+            position,
+            velocity,
+            mass_kg: state.mass_kg(),
+            attitude: state.attitude(),
+            angular_rate: state.angular_rate(),
+            additional_state: state.additional_state().to_vec(),
+            frame: frame.name().to_string(),
             epoch,
-            state_layout: state_layout_name(state.state_layout).to_string(),
+            state_layout: state_layout_name(state.state_layout()).to_string(),
             frame_semantics: frame_semantics_name(semantics).to_string(),
-            time_tag: time_tag_name(&state.time).to_string(),
+            time_tag: time_tag_name(state.time()).to_string(),
         }
     }
 
@@ -698,24 +769,16 @@ impl PySpacecraftState {
                 state.extend_from_slice(&self.velocity);
                 state
             }
-            _ => {
-                let mut state = Vec::with_capacity(
-                    6 + usize::from(self.mass_kg.is_some())
-                        + self.attitude.map_or(0, |_| 4)
-                        + self.angular_rate.map_or(0, |_| 3)
-                        + self.additional_state.len(),
-                );
+            "hamiltonian6" => {
+                let mut state = Vec::with_capacity(6);
                 state.extend_from_slice(&self.position);
                 state.extend_from_slice(&self.velocity);
-                if let Some(mass_kg) = self.mass_kg {
-                    state.push(mass_kg);
-                }
-                if let Some(attitude) = self.attitude {
-                    state.extend_from_slice(&attitude);
-                }
-                if let Some(angular_rate) = self.angular_rate {
-                    state.extend_from_slice(&angular_rate);
-                }
+                state
+            }
+            _ => {
+                let mut state = Vec::with_capacity(6 + self.additional_state.len());
+                state.extend_from_slice(&self.position);
+                state.extend_from_slice(&self.velocity);
                 state.extend_from_slice(&self.additional_state);
                 state
             }
@@ -748,15 +811,15 @@ impl PySpacecraftState {
                 self.state_vector(),
             )
             .map_err(|err| PyValueError::new_err(err.to_string())),
-            StateLayout::Arbitrary => CoreSpacecraftState::arbitrary(
+            StateLayout::Hamiltonian6 => {
+                CoreSpacecraftState::hamiltonian(time, frame, self.position, self.velocity)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))
+            }
+            StateLayout::Arbitrary => CoreSpacecraftState::from_state_vector(
                 time,
                 frame,
-                self.position,
-                self.velocity,
-                self.mass_kg,
-                self.attitude,
-                self.angular_rate,
-                self.additional_state.clone(),
+                StateLayout::Arbitrary,
+                self.state_vector(),
             )
             .map_err(|err| PyValueError::new_err(err.to_string())),
         }
@@ -824,9 +887,9 @@ mod tests {
             .expect("explicit propulsion should convert")
             .expect("explicit propulsion should be present");
 
-        assert_eq!(propulsion.thrusters.len(), 2);
-        assert_eq!(propulsion.tanks.len(), 2);
-        assert_eq!(propulsion.thruster_tank_map, vec![0, 1]);
+        assert_eq!(propulsion.thrusters().len(), 2);
+        assert_eq!(propulsion.tanks().len(), 2);
+        assert_eq!(propulsion.thruster_tank_map(), &[0, 1]);
     }
 
     #[test]
@@ -901,17 +964,24 @@ mod tests {
             .expect("payload-bearing spacecraft should convert");
 
         assert_eq!(spec.payloads(), &["camera".to_string(), "sar".to_string()]);
-        assert_eq!(spacecraft.payloads.len(), 2);
-        assert_eq!(spacecraft.payloads[0].name, "camera");
-        assert_eq!(spacecraft.payloads[1].name, "sar");
+        assert_eq!(spacecraft.payloads().len(), 2);
+        assert_eq!(spacecraft.payloads()[0].name(), "camera");
+        assert_eq!(spacecraft.payloads()[1].name(), "sar");
     }
 
     #[test]
     fn py_spacecraft_state_accepts_mass_extended_state_vector() {
-        let state = PySpacecraftState::from_parts(
+        let state = PySpacecraftState::from_constructed_parts(
             vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0, 450.0],
             "J2000".into(),
             Some(0.0),
+            "translational_mass7".into(),
+            FRAME_SEMANTICS_PHYSICAL_CARTESIAN.into(),
+            TIME_TAG_EPHEMERIS_TIME.into(),
+            None,
+            None,
+            None,
+            None,
         )
         .expect("7-element state should build");
 
@@ -922,36 +992,52 @@ mod tests {
         assert_eq!(state.state_vector().len(), 7);
         assert_eq!(state.frame_semantics, "physical_cartesian");
         assert_eq!(state.time_tag, "ephemeris_time");
-        assert_eq!(core.mass_kg, Some(450.0));
+        assert_eq!(core.mass_kg(), Some(450.0));
         assert_eq!(core.to_state_vector(), state.state_vector());
     }
 
     #[test]
-    fn py_spacecraft_state_infers_arbitrary_layout_from_explicit_logical_fields() {
-        let state = PySpacecraftState::from_constructed_parts(
+    fn py_spacecraft_state_requires_explicit_semantics() {
+        let err = PySpacecraftState::from_constructed_parts(
             vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
             "BODY_FIXED".into(),
             Some(12.0),
+            String::new(),
+            String::new(),
+            String::new(),
             None,
-            Some(FRAME_SEMANTICS_PHYSICAL_CARTESIAN.into()),
-            Some(TIME_TAG_RELATIVE_SECONDS.into()),
-            Some(75.0),
-            Some([1.0, 0.0, 0.0, 0.0]),
-            Some([0.1, 0.2, 0.3]),
-            Some(vec![9.0, 10.0]),
+            None,
+            None,
+            None,
         )
-        .expect("explicit logical arbitrary state should build");
+        .expect_err("typed transport should reject inferred state semantics");
+
+        assert!(err.to_string().contains("state_layout"));
+    }
+
+    #[test]
+    fn py_spacecraft_state_round_trips_explicit_hamiltonian_transport() {
+        let state = PySpacecraftState::from_constructed_parts(
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "CANONICAL".into(),
+            Some(12.0),
+            "hamiltonian6".into(),
+            "hamiltonian_canonical".into(),
+            TIME_TAG_RELATIVE_SECONDS.into(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("explicit hamiltonian state should build");
 
         let core = state
             .to_core_state()
-            .expect("explicit logical arbitrary state should convert");
+            .expect("explicit hamiltonian state should convert");
 
-        assert_eq!(state.state_layout, "arbitrary");
-        assert_eq!(core.state_layout, StateLayout::Arbitrary);
-        assert_eq!(core.mass_kg, Some(75.0));
-        assert_eq!(core.attitude, Some([1.0, 0.0, 0.0, 0.0]));
-        assert_eq!(core.angular_rate, Some([0.1, 0.2, 0.3]));
-        assert_eq!(core.additional_state, vec![9.0, 10.0]);
+        assert_eq!(state.state_layout, "hamiltonian6");
+        assert_eq!(core.state_layout(), StateLayout::Hamiltonian6);
+        assert_eq!(state.state_vector(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
 
     #[test]
@@ -980,29 +1066,23 @@ mod tests {
     }
 
     #[test]
-    fn py_spacecraft_state_from_core_state_preserves_arbitrary_attitude_and_rates() {
-        let core = CoreSpacecraftState::arbitrary(
+    fn py_spacecraft_state_from_core_state_preserves_explicit_raw_arbitrary_tail() {
+        let core = CoreSpacecraftState::from_state_vector(
             TimeTag::RelativeSeconds(12.0),
             CoreFrameSpec::physical("BODY_FIXED"),
-            [1.0, 2.0, 3.0],
-            [4.0, 5.0, 6.0],
-            Some(75.0),
-            Some([1.0, 0.0, 0.0, 0.0]),
-            Some([0.1, 0.2, 0.3]),
-            vec![9.0, 10.0],
+            StateLayout::Arbitrary,
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 9.0, 10.0],
         )
         .expect("arbitrary core state should build");
 
         let state = PySpacecraftState::from_core_state(core);
 
         assert_eq!(state.state_layout, "arbitrary");
-        assert_eq!(state.mass_kg, Some(75.0));
+        assert_eq!(state.mass_kg, None);
         assert_eq!(state.additional_state, vec![9.0, 10.0]);
         assert_eq!(
             state.state_vector(),
-            vec![
-                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 75.0, 1.0, 0.0, 0.0, 0.0, 0.1, 0.2, 0.3, 9.0, 10.0,
-            ]
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 9.0, 10.0]
         );
     }
 }

@@ -58,10 +58,10 @@ class TestSpacecraftState:
         assert state.time_tag == "nondimensional"
         assert state.epoch == 0.25
 
-    def test_arbitrary_state_supports_custom_dynamics_layout(self):
-        state = SpacecraftState.arbitrary(
-            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
-            frame="J2000",
+    def test_hamiltonian_state_carries_canonical_coordinates(self):
+        state = SpacecraftState.hamiltonian(
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            frame="CANONICAL",
             time_value=0.0,
             time_tag="relative_seconds",
         )
@@ -69,51 +69,29 @@ class TestSpacecraftState:
         native = state.to_native_state()
 
         assert isinstance(native, _native.PySpacecraftState)
-        assert state.state_layout == "arbitrary"
-        assert state.additional_state == [7.0, 8.0]
+        assert state.state_layout == "hamiltonian6"
+        assert state.q == [1.0, 2.0, 3.0]
+        assert state.p == [4.0, 5.0, 6.0]
 
-    def test_arbitrary_state_preserves_mass_attitude_and_angular_rate(self):
-        state = SpacecraftState.arbitrary(
+    def test_hamiltonian_state_rejects_translational_alias_properties(self):
+        state = SpacecraftState.hamiltonian(
             [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
             frame="BODY_FIXED",
             time_value=12.0,
             time_tag="relative_seconds",
-            mass_kg=75.0,
-            attitude=[1.0, 0.0, 0.0, 0.0],
-            angular_rate=[0.1, 0.2, 0.3],
-            additional_state=[9.0, 10.0],
         )
 
         native = state.to_native_state()
         roundtrip = SpacecraftState.from_native(native)
 
         assert isinstance(native, _native.PySpacecraftState)
-        assert state.mass_kg == 75.0
-        assert state.attitude == [1.0, 0.0, 0.0, 0.0]
-        assert state.angular_rate == [0.1, 0.2, 0.3]
-        assert state.additional_state == [9.0, 10.0]
-        assert roundtrip.mass_kg == 75.0
-        assert roundtrip.attitude == [1.0, 0.0, 0.0, 0.0]
-        assert roundtrip.angular_rate == [0.1, 0.2, 0.3]
-        assert roundtrip.additional_state == [9.0, 10.0]
-        assert roundtrip.state_vector == [
-            1.0,
-            2.0,
-            3.0,
-            4.0,
-            5.0,
-            6.0,
-            75.0,
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            0.1,
-            0.2,
-            0.3,
-            9.0,
-            10.0,
-        ]
+        assert roundtrip.q == [1.0, 2.0, 3.0]
+        assert roundtrip.p == [4.0, 5.0, 6.0]
+        try:
+            _ = roundtrip.position
+            assert False, "hamiltonian state should not expose position"
+        except ValueError:
+            pass
 
 
 class TestSpacecraftSpec:
