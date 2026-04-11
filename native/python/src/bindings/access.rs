@@ -1,6 +1,12 @@
 use std::sync::Arc;
 
-use native_core::access::{self, AccessConstraint, StateProvider};
+use native_core::{
+    access::{
+        self, AccessConstraint, AccessEndpointSpec, AccessService, ElevationConstraint,
+        ScenarioAccessRequest, StateProvider,
+    },
+    scenario::BodyId,
+};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 
 use crate::types::{
@@ -9,8 +15,10 @@ use crate::types::{
         PyStateProvider,
     },
     context::PyContext,
-    coverage::{CoverageGrid, Sensor},
+    coverage::{CoverageGrid, GroundStation, Sensor},
     coverage_result::CoverageGridResult,
+    scenario_spec::PyScenarioSpec,
+    trajectory::Trajectory as PyTrajectory,
 };
 
 /// Compute access windows between an observer and a target.
@@ -56,6 +64,77 @@ fn compute_access_windows(
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     Ok(windows.into_iter().map(PyAccessWindow::from_core).collect())
+}
+
+fn absolute_time_span(trajectory: &native_core::trajectory::Trajectory) -> (f64, f64) {
+    let times = trajectory.times();
+    match trajectory.metadata().epoch_et {
+        Some(epoch_et) => (epoch_et + times[0], epoch_et + times[times.len() - 1]),
+        None => (times[0], times[times.len() - 1]),
+    }
+}
+
+/// Compute access windows between a trajectory and ground stations using the
+/// canonical scenario-backed native service boundary.
+#[pyfunction]
+#[pyo3(signature = (scenario, trajectory, stations, ctx, *, reference_body=None, time_span=None, sample_step_s=30.0, config=None))]
+#[expect(clippy::too_many_arguments)]
+fn compute_scenario_access_windows(
+    py: Python<'_>,
+    scenario: PyRef<'_, PyScenarioSpec>,
+    trajectory: &PyTrajectory,
+    stations: Vec<GroundStation>,
+    ctx: &PyContext,
+    reference_body: Option<&str>,
+    time_span: Option<(f64, f64)>,
+    sample_step_s: f64,
+    config: Option<PyAccessConfig>,
+) -> PyResult<Vec<Vec<PyAccessWindow>>> {
+    let scenario = scenario.clone_ref().to_core_scenario()?;
+    let trajectory = trajectory.inner.clone();
+    let resolved_body = reference_body
+        .map(BodyId::new)
+        .transpose()
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    let request_time_span = time_span.unwrap_or_else(|| absolute_time_span(&trajectory));
+    let config = config.map(|value| value.inner).unwrap_or_default();
+    let ctx = ctx.inner;
+
+    let window_sets = py
+        .detach(move || {
+            let body = resolved_body
+                .or_else(|| scenario.central_body().cloned())
+                .ok_or_else(|| {
+                    native_core::errors::LeibnizError::validation(
+                        "scenario-backed access requires reference_body or scenario central_body",
+                    )
+                })?;
+            let mut results = Vec::with_capacity(stations.len());
+            for station in stations {
+                let request = ScenarioAccessRequest {
+                    scenario: scenario.clone(),
+                    observer: AccessEndpointSpec::Trajectory(trajectory.clone()),
+                    target: AccessEndpointSpec::SurfacePoint {
+                        body: body.clone(),
+                        lat_deg: station.spec.lat_rad.to_degrees(),
+                        lon_deg: station.spec.lon_rad.to_degrees(),
+                        alt_km: station.spec.alt_km,
+                    },
+                    time_span: request_time_span,
+                    sample_step_s,
+                    config: config.clone(),
+                };
+                let elevation = ElevationConstraint::new(&station.spec);
+                results.push(AccessService::compute(&request, &[&elevation], ctx)?);
+            }
+            Ok::<_, native_core::errors::LeibnizError>(results)
+        })
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+
+    Ok(window_sets
+        .into_iter()
+        .map(|windows| windows.into_iter().map(PyAccessWindow::from_core).collect())
+        .collect())
 }
 
 /// Compute a coverage grid using access primitives.
@@ -127,6 +206,7 @@ fn compute_coverage_grid(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_access_windows, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_scenario_access_windows, m)?)?;
     m.add_function(wrap_pyfunction!(compute_coverage_grid, m)?)?;
     Ok(())
 }

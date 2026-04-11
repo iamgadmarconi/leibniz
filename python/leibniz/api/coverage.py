@@ -3,10 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+import leibniz._native as _native
 
 from ..groundstations import GroundStation
 from .context import Context
 from .instruments.instrument import Instrument
+from .scenario import Scenario
 
 
 @dataclass
@@ -24,20 +26,22 @@ class CoverageAnalyzer:
 
     Usage::
 
-        analyzer = CoverageAnalyzer(body_radius_km=6378.137, reference_body="earth")
+        analyzer = CoverageAnalyzer(reference_body="earth")
 
-        windows = analyzer.access_windows(trajectory, stations)
-        grid    = analyzer.coverage_grid(trajectory, instrument)
+        windows = analyzer.access_windows(trajectory, stations, scenario=scenario, ctx=ctx)
+        grid    = analyzer.coverage_grid(trajectory, instrument, scenario=scenario, ctx=ctx)
     """
 
     def __init__(
         self,
         *,
-        body_radius_km: float,
-        reference_body: str,
+        reference_body: str | None = None,
+        body_radius_km: float | None = None,
     ) -> None:
         self._body_radius_km = body_radius_km
-        self._reference_body = reference_body
+        self._reference_body = (
+            reference_body.strip().lower() if reference_body is not None else None
+        )
 
     # -- Access windows --------------------------------------------------------
 
@@ -46,6 +50,7 @@ class CoverageAnalyzer:
         trajectory,
         stations: list[GroundStation],
         *,
+        scenario: Scenario,
         ctx: Context,
         time_span: tuple[float, float] | None = None,
         sample_step_s: float = 30.0,
@@ -62,36 +67,15 @@ class CoverageAnalyzer:
         Returns:
             List of access window lists, one per station.
         """
-        from leibniz._native import (
-            AccessConstraint as NativeConstraint,
-            StateProvider as NativeProvider,
-            compute_access_windows,
+        return _native.compute_scenario_access_windows(
+            scenario.to_native_spec(),
+            trajectory,
+            [station.to_native() for station in stations],
+            ctx.native,
+            reference_body=self._reference_body,
+            time_span=time_span,
+            sample_step_s=sample_step_s,
         )
-
-        observer = NativeProvider.from_trajectory(trajectory)
-
-        if time_span is None:
-            time_span = observer.time_bounds()
-
-        results = []
-        for station in stations:
-            target = NativeProvider.ground_station(
-                id=station.id,
-                lat_deg=station.lat_deg,
-                lon_deg=station.lon_deg,
-                min_elevation_deg=station.min_elevation_deg,
-                alt_km=getattr(station, "alt_km", 0.0),
-                body=self._reference_body,
-                body_radius_km=self._body_radius_km,
-            )
-            native_gs = station.to_native()
-            constraint = NativeConstraint.elevation(station=native_gs)
-            windows = compute_access_windows(
-                observer, target, [constraint], time_span, ctx.native,
-                sample_step_s=sample_step_s,
-            )
-            results.append(windows)
-        return results
 
     # -- Coverage grid ---------------------------------------------------------
 
@@ -100,6 +84,7 @@ class CoverageAnalyzer:
         trajectory,
         instrument: Instrument,
         *,
+        scenario: Scenario,
         ctx: Context,
         time_span: tuple[float, float] | None = None,
         grid: CoverageGridConfig | None = None,
@@ -117,16 +102,7 @@ class CoverageAnalyzer:
         Returns:
             CoverageGridResult from native.
         """
-        from leibniz._native import (
-            CoverageGrid,
-            StateProvider as NativeProvider,
-            compute_coverage_grid,
-        )
-
-        observer = NativeProvider.from_trajectory(trajectory)
-
-        if time_span is None:
-            time_span = observer.time_bounds()
+        from leibniz._native import CoverageGrid
 
         cfg = grid or CoverageGridConfig()
         native_grid = CoverageGrid(
@@ -135,13 +111,13 @@ class CoverageAnalyzer:
             resolution_deg=cfg.resolution_deg,
         )
 
-        return compute_coverage_grid(
-            providers=[observer],
-            sensors=[instrument.to_native()],
-            body_name=self._reference_body,
-            body_radius_km=self._body_radius_km,
+        return _native.compute_scenario_coverage_grid(
+            scenario.to_native_spec(),
+            trajectory,
+            instrument.to_native(),
+            ctx.native,
+            reference_body=self._reference_body,
             time_span=time_span,
-            ctx=ctx.native,
             grid=native_grid,
             sample_step_s=sample_step_s,
         )
@@ -158,7 +134,7 @@ class CoverageAnalyzer:
         return compute_elevation_series(
             station=station.to_native(),
             positions=np.ascontiguousarray(positions_bf, dtype=np.float64),
-            body_radius_km=self._body_radius_km,
+            body_radius_km=self._required_body_radius_km(),
         )
 
     def footprint_raw(
@@ -176,7 +152,7 @@ class CoverageAnalyzer:
             sensor=instrument.to_native(),
             position=position_bf,
             velocity=velocity_bf,
-            body_radius_km=self._body_radius_km,
+            body_radius_km=self._required_body_radius_km(),
             epoch_s=epoch_s,
             n_boundary=n_boundary,
         )
@@ -195,7 +171,7 @@ class CoverageAnalyzer:
             positions=np.ascontiguousarray(positions_bf, dtype=np.float64),
             velocities=np.ascontiguousarray(velocities_bf, dtype=np.float64),
             times=np.asarray(times, dtype=np.float64),
-            body_radius_km=self._body_radius_km,
+            body_radius_km=self._required_body_radius_km(),
         )
 
     def footprint_series_raw(
@@ -217,9 +193,16 @@ class CoverageAnalyzer:
             positions=np.ascontiguousarray(positions_bf, dtype=np.float64),
             velocities=np.ascontiguousarray(velocities_bf, dtype=np.float64),
             times=np.asarray(times, dtype=np.float64),
-            body_radius_km=self._body_radius_km,
+            body_radius_km=self._required_body_radius_km(),
             stride=max(1, stride),
             n_boundary=n_boundary,
             frame_basis=np.ascontiguousarray(frame_basis, dtype=np.float64) if frame_basis is not None else None,
             body_center_ecl=np.ascontiguousarray(body_center_ecl, dtype=np.float64) if body_center_ecl is not None else None,
         )
+
+    def _required_body_radius_km(self) -> float:
+        if self._body_radius_km is None:
+            raise ValueError(
+                "body_radius_km is required for raw body-fixed coverage utilities"
+            )
+        return self._body_radius_km

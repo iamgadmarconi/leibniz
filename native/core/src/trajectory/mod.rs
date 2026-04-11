@@ -7,12 +7,6 @@
 //! Frame type definitions live in [`crate::frames`]; this module re-exports
 //! them for backward compatibility.
 
-// Re-export from frames module so existing `use trajectory::FrameOrigin` works.
-pub use crate::frames::{
-    Frame, FrameAxes, FrameOrigin, FrameTransform, FrameTransformService, InertialAxes,
-    LocalOrbitalType,
-};
-
 pub mod quantities;
 pub use quantities::{TrajectoryQuantities, compute_trajectory_quantities};
 
@@ -21,7 +15,10 @@ use crate::{
     coordinates::cr3bp::dimensionalize_trajectory,
     dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
     errors::{LeibnizError, LeibnizResult},
-    frames::{finite_difference_rotation_rate, rsw_basis_from_rv, vnb_basis_from_rv},
+    frames::{
+        Frame, FrameAxes, FrameOrigin, FrameTransformService, InertialAxes, LocalOrbitalType,
+        finite_difference_rotation_rate, rsw_basis_from_rv, vnb_basis_from_rv,
+    },
     numerics::{
         interpolation::{hermite_resample_matrix, resample_matrix},
         math::{add3, mul_mat3_vec3},
@@ -1081,6 +1078,17 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn source_does_not_reexport_frame_types_from_trajectory_namespace() {
+        let source = include_str!("mod.rs");
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            !production_source.contains("pub use crate::frames::{"),
+            "trajectory should own trajectory APIs, not re-export frame types/services",
+        );
     }
 
     #[test]

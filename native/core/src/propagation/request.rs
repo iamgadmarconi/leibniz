@@ -4,11 +4,11 @@ use super::{
 };
 use crate::{
     errors::{LeibnizError, LeibnizResult},
+    frames::FrameOrigin,
     integrators::{EventFn, IntegratorConfig, IntegratorMethod},
     maneuvers::types::ManeuverPlan,
     scenario::ScenarioSpec,
     spacecraft::{Spacecraft, SpacecraftState},
-    trajectory::FrameOrigin,
     validation::{Validatable, Validated, require_all_finite, require_strictly_increasing},
 };
 

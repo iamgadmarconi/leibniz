@@ -1,7 +1,6 @@
 pub mod accel_reframe;
 pub mod access;
 pub mod bodies;
-pub mod body_ephemeris;
 pub mod common;
 pub mod constellation;
 pub mod coverage;

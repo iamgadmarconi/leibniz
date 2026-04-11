@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import leibniz._native as _native
 import leibniz.api.transfers as transfers_module
 from leibniz.api.context import Context
 from leibniz.api.transfers import Transfer
@@ -10,6 +11,12 @@ def _ctx() -> Context:
 
 
 class TestTransferContext:
+    def test_native_module_does_not_export_legacy_raw_history_helpers(self):
+        assert not hasattr(transfers_module._native, "propagate_mga")
+        assert not hasattr(transfers_module._native, "KeplerArcSample")
+        assert not hasattr(transfers_module._native, "MgaPropagationResult")
+        assert not hasattr(transfers_module._native, "sample_two_body_kepler_arc")
+
     def test_create_transfer_without_hidden_context(self):
         transfer = Transfer("earth", "mars")
         assert not hasattr(transfer, "_ctx")
@@ -197,3 +204,50 @@ class TestTransferContext:
         assert result.sequence == ["earth", "mars"]
         assert result.launch_epoch == 12_345.0
         assert result.total_tof_days == 120.0
+
+    def test_enumerate_sequences_routes_through_native_transfer_boundary(self, monkeypatch):
+        ctx = _ctx()
+        captured: dict[str, object] = {}
+
+        def fake_enumerate_mga_sequences_native(
+            *,
+            departure_body,
+            arrival_body,
+            flyby_candidates,
+            max_flybys=2,
+            allow_resonant=False,
+            ctx,
+        ):
+            captured["departure_body"] = departure_body
+            captured["arrival_body"] = arrival_body
+            captured["flyby_candidates"] = flyby_candidates
+            captured["max_flybys"] = max_flybys
+            captured["allow_resonant"] = allow_resonant
+            captured["ctx"] = ctx
+            return SimpleNamespace(
+                sequences=[["earth", "mars"], ["earth", "venus", "mars"]],
+                count=2,
+            )
+
+        monkeypatch.setattr(
+            transfers_module._native,
+            "enumerate_mga_sequences_native",
+            fake_enumerate_mga_sequences_native,
+            raising=False,
+        )
+
+        result = Transfer("earth", "mars").enumerate_sequences(
+            ctx=ctx,
+            flyby_candidates=["venus"],
+            max_flybys=1,
+            allow_resonant=True,
+        )
+
+        assert captured["departure_body"] == "earth"
+        assert captured["arrival_body"] == "mars"
+        assert captured["flyby_candidates"] == ["venus"]
+        assert captured["max_flybys"] == 1
+        assert captured["allow_resonant"] is True
+        assert captured["ctx"] is ctx.native
+        assert result.sequences == [["earth", "mars"], ["earth", "venus", "mars"]]
+        assert result.count == 2

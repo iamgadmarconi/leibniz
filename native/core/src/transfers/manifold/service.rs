@@ -51,8 +51,9 @@ mod tests {
     use crate::{
         dynamics::context::{StateLayout, UnitSystem},
         events::SurfaceEvent,
+        frames::Frame,
         poincare::synodic::SynodicDetectionSpec,
-        trajectory::{Frame, Trajectory, TrajectoryMetadata},
+        trajectory::{Trajectory, TrajectoryMetadata},
         transfers::{
             manifold::types::{
                 ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions,

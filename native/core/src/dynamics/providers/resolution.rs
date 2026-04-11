@@ -309,6 +309,16 @@ pub(crate) struct ResolvedEnvironment {
     inner: Arc<ResolvedEnvironmentData>,
 }
 
+impl std::fmt::Debug for ResolvedEnvironment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedEnvironment")
+            .field("central_body_id", &self.inner.central_body_id)
+            .field("body_order", &self.inner.body_order)
+            .field("perturbation_count", &self.inner.perturbations.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct PerturbationRequirements {
     vector_bodies: HashSet<BodyId>,
@@ -316,6 +326,19 @@ struct PerturbationRequirements {
 }
 
 impl ResolvedEnvironment {
+    pub(crate) fn from_resolved_dynamics(dynamics: ResolvedDynamicsData) -> Self {
+        Self::new_with_handles(
+            dynamics,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn new(
         dynamics: ResolvedDynamicsData,
@@ -613,6 +636,20 @@ impl ResolvedEnvironment {
             }
         }
 
+        for body_id in scenario.environment_body_ids() {
+            self.validate_addressable_body(body_id, "scenario environment body")?;
+        }
+
+        for body_id in scenario.rotation_body_ids() {
+            self.validate_addressable_body(body_id, "scenario rotation body")?;
+            if self.rotation_provider(body_id).is_none() {
+                return Err(LeibnizError::validation(format!(
+                    "scenario rotation body '{}' is missing a resolved rotation provider",
+                    body_id.as_str()
+                )));
+            }
+        }
+
         for perturbation in &self.inner.perturbations {
             match perturbation {
                 ResolvedPerturbationSpec::Gravity(spec) => {
@@ -670,19 +707,9 @@ pub(crate) fn resolve_environment(
     t_eval: &[f64],
     ctx: &Context<'_>,
 ) -> LeibnizResult<ResolvedEnvironment> {
-    resolve_environment_with_rotation_bodies(scenario, t_eval, ctx, std::iter::empty())
-}
-
-pub(crate) fn resolve_environment_with_rotation_bodies<'a>(
-    scenario: &ScenarioSpec,
-    t_eval: &[f64],
-    ctx: &Context<'_>,
-    additional_rotation_bodies: impl IntoIterator<Item = &'a BodyId>,
-) -> LeibnizResult<ResolvedEnvironment> {
     let central_body = resolve_central_body(scenario, ctx)?;
     let central_body_id = scenario.central_body().cloned();
-    let requirements =
-        PerturbationRequirements::from_scenario(scenario, additional_rotation_bodies);
+    let requirements = PerturbationRequirements::from_scenario(scenario);
     validate_resolution_epoch(scenario, &requirements)?;
     let resolved_bodies = resolve_required_bodies(&requirements, ctx)?;
     let dynamics = resolve_dynamics_data(scenario, t_eval, ctx)?;
@@ -1178,10 +1205,7 @@ fn sample_times(t0: f64, tf: f64) -> Vec<f64> {
 }
 
 impl PerturbationRequirements {
-    fn from_scenario<'a>(
-        scenario: &ScenarioSpec,
-        additional_rotation_bodies: impl IntoIterator<Item = &'a BodyId>,
-    ) -> Self {
+    fn from_scenario(scenario: &ScenarioSpec) -> Self {
         let mut requirements = Self::default();
         let sun = BodyId::new("sun").expect("static body ids should always be valid");
 
@@ -1194,7 +1218,11 @@ impl PerturbationRequirements {
             }
         }
 
-        for body_id in additional_rotation_bodies {
+        for body_id in scenario.environment_body_ids() {
+            requirements.vector_bodies.insert(body_id.clone());
+        }
+
+        for body_id in scenario.rotation_body_ids() {
             requirements.rotation_bodies.insert(body_id.clone());
         }
 

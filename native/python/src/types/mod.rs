@@ -66,9 +66,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<transfer::PyTransferResult>()?;
     m.add_class::<transfer::DeltaVResult>()?;
     m.add_class::<transfer::PorkchopResult>()?;
-    m.add_class::<transfer::KeplerArcSample>()?;
     m.add_class::<transfer::MgaSequenceEnumResult>()?;
-    m.add_class::<transfer::MgaPropagationResult>()?;
     m.add_class::<transfer::MgaTransferPropagationResult>()?;
     m.add_class::<transfer::TisserandContour>()?;
     m.add_class::<transfer::TisserandBodyGrid>()?;

@@ -161,8 +161,9 @@ mod tests {
     use super::*;
     use crate::{
         dynamics::context::{StateLayout, UnitSystem},
+        frames::Frame,
         poincare::synodic::{SampleInterpolation, SynodicDetectionSpec},
-        trajectory::{Frame, Trajectory, TrajectoryMetadata},
+        trajectory::{Trajectory, TrajectoryMetadata},
     };
 
     fn trajectory(times: [f64; 2], states: [[f64; 6]; 2]) -> Trajectory {

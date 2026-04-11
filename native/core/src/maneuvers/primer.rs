@@ -18,7 +18,11 @@ use super::{
 /// shift burn times where d|p|/dt != 0.
 use crate::dynamics::DynamicsModel;
 use crate::{
-    dynamics::{ModelSpec, registered_model_spec},
+    dynamics::{
+        ModelSpec, NBodyEphemerisData,
+        providers::{ResolvedDynamicsData, ResolvedEnvironment},
+        registered_model_spec,
+    },
     errors::{LeibnizError, LeibnizResult},
     integrators::{self, IntegratorConfig},
     linalg,
@@ -26,7 +30,7 @@ use crate::{
     propagation::{
         DiagnosticsOptions, EventOptions, ManeuverExecutionReport, ManeuverOutcomeKind,
         ManeuverOutcomeStatus, NativeEventConfig, PropagationOptions, PropagationResponse,
-        PropagationService, request::PropagationRequest,
+        request::PropagationRequest,
     },
     scenario::{BodyId, DynamicsSpec, ScenarioSpec},
     spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
@@ -597,7 +601,56 @@ pub(crate) fn propagate_plan_response(
         primer_output_grid(plan, t_span, steps_per_segment),
         integrator,
     )?;
-    PropagationService::propagate_with_model_spec(request, model_spec)
+    propagate_primer_analysis_request(request, model_spec)
+}
+
+fn propagate_primer_analysis_request(
+    request: PropagationRequest,
+    model_spec: ModelSpec,
+) -> LeibnizResult<PropagationResponse> {
+    let environment = primer_analysis_environment(&model_spec);
+    crate::propagation::service::execute_resolved_request(request, environment, model_spec)
+}
+
+fn primer_analysis_environment(model_spec: &ModelSpec) -> ResolvedEnvironment {
+    let dynamics = match model_spec {
+        ModelSpec::TwoBody { mu } => ResolvedDynamicsData::TwoBody { mu: mu.raw() },
+        ModelSpec::Cr3bp { mu, scaling } => ResolvedDynamicsData::Cr3bp {
+            mass_ratio: mu.raw(),
+            scaling: *scaling,
+        },
+        ModelSpec::NBody {
+            central_mu,
+            mus,
+            positions,
+            sample_times,
+        } => {
+            let n_samples = sample_times.len();
+            let n_third_bodies = mus.len();
+            let mut all_positions_flat = vec![0.0; n_samples * 3];
+            all_positions_flat.extend_from_slice(positions.as_ref());
+            ResolvedDynamicsData::NBody(NBodyEphemerisData {
+                central_mu: *central_mu,
+                third_body_mus: mus.clone(),
+                third_body_positions_flat: positions.to_vec(),
+                sample_times_rel: sample_times.to_vec(),
+                n_third_bodies,
+                all_positions_flat,
+                all_n_bodies: n_third_bodies + 1,
+                body_ids: std::iter::once("analysis_central".to_string())
+                    .chain((0..n_third_bodies).map(|index| format!("analysis_body_{index}")))
+                    .collect(),
+                body_radii: vec![0.0; n_third_bodies + 1],
+                soi_radii: vec![0.0; n_third_bodies + 1],
+                sun_body_index: None,
+                central_body_index: Some(0),
+            })
+        }
+        ModelSpec::Hamiltonian { .. } | ModelSpec::Cr3bpVariational { .. } => {
+            ResolvedDynamicsData::None
+        }
+    };
+    ResolvedEnvironment::from_resolved_dynamics(dynamics)
 }
 
 fn executed_impulsive_burns<'a>(

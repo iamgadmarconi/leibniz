@@ -21,6 +21,28 @@ fn has_duplicate_names<'a, T>(items: &'a [T], name_for: impl Fn(&'a T) -> &'a st
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HamiltonianState6 {
+    q: [f64; 3],
+    p: [f64; 3],
+}
+
+impl HamiltonianState6 {
+    fn decode(state_vector: &[f64]) -> LeibnizResult<Self> {
+        let values: [f64; 6] = state_vector.try_into().map_err(|_| {
+            LeibnizError::validation(format!(
+                "Hamiltonian6 requires state vector length 6, got {}",
+                state_vector.len()
+            ))
+        })?;
+
+        Ok(Self {
+            q: [values[0], values[1], values[2]],
+            p: [values[3], values[4], values[5]],
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhysicalProperties {
     mass_kg: f64,
@@ -613,12 +635,10 @@ impl SpacecraftState {
                 spacecraft_state.validate()?;
                 Ok(spacecraft_state)
             }
-            StateLayout::Hamiltonian6 => Self::hamiltonian(
-                time,
-                frame,
-                [state_vector[0], state_vector[1], state_vector[2]],
-                [state_vector[3], state_vector[4], state_vector[5]],
-            ),
+            StateLayout::Hamiltonian6 => {
+                let state = HamiltonianState6::decode(&state_vector)?;
+                Self::hamiltonian(time, frame, state.q, state.p)
+            }
             StateLayout::Arbitrary => Err(LeibnizError::validation(
                 "Arbitrary state layout is internal-only and cannot be constructed via the public spacecraft state API",
             )),
@@ -1263,6 +1283,19 @@ mod tests {
             crate::state_layout::StateLayout::Hamiltonian6
         );
         assert_eq!(state.to_state_vector(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn from_state_vector_rejects_short_hamiltonian_layout_without_panicking() {
+        let err = SpacecraftState::from_state_vector(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::hamiltonian("CANONICAL"),
+            crate::state_layout::StateLayout::Hamiltonian6,
+            vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        )
+        .expect_err("short Hamiltonian6 vectors should fail validation");
+
+        assert!(err.to_string().contains("length 6"));
     }
 
     #[test]

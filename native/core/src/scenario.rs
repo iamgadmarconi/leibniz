@@ -288,6 +288,8 @@ pub struct ScenarioSpec {
     epoch_et: Option<f64>,
     central_body: Option<BodyId>,
     body_ids: Vec<BodyId>,
+    environment_body_ids: Vec<BodyId>,
+    rotation_body_ids: Vec<BodyId>,
     perturbations: Vec<PerturbationSpec>,
 }
 
@@ -298,6 +300,8 @@ impl PartialEq for ScenarioSpec {
             && eq_option_f64(self.epoch_et, other.epoch_et)
             && self.central_body == other.central_body
             && self.body_ids == other.body_ids
+            && self.environment_body_ids == other.environment_body_ids
+            && self.rotation_body_ids == other.rotation_body_ids
             && self.perturbations == other.perturbations
     }
 }
@@ -325,6 +329,8 @@ impl ScenarioSpec {
             epoch_et,
             central_body,
             body_ids,
+            environment_body_ids: Vec::new(),
+            rotation_body_ids: Vec::new(),
             perturbations,
         };
         <Self as Validatable>::validate(spec)
@@ -349,6 +355,15 @@ impl ScenarioSpec {
                     perturbation.body_id().as_str()
                 )));
             }
+        }
+        for body_id in &self.rotation_body_ids {
+            if self.body_ids.contains(body_id) || self.environment_body_ids.contains(body_id) {
+                continue;
+            }
+            return Err(LeibnizError::validation(format!(
+                "scenario rotation body '{}' must appear in body_ids or environment_body_ids",
+                body_id.as_str()
+            )));
         }
         if matches!(self.dynamics, DynamicsSpec::NBody) {
             if self.epoch_et.is_none() {
@@ -421,8 +436,41 @@ impl ScenarioSpec {
         &self.body_ids
     }
 
+    pub(crate) fn environment_body_ids(&self) -> &[BodyId] {
+        &self.environment_body_ids
+    }
+
+    pub(crate) fn rotation_body_ids(&self) -> &[BodyId] {
+        &self.rotation_body_ids
+    }
+
     pub fn perturbations(&self) -> &[PerturbationSpec] {
         &self.perturbations
+    }
+
+    pub(crate) fn with_environment_requirements<'a>(
+        &self,
+        environment_body_ids: impl IntoIterator<Item = &'a BodyId>,
+        rotation_body_ids: impl IntoIterator<Item = &'a BodyId>,
+    ) -> LeibnizResult<Validated<Self>> {
+        let mut spec = self.clone();
+
+        for body_id in environment_body_ids {
+            if !spec.body_ids.contains(body_id) && !spec.environment_body_ids.contains(body_id) {
+                spec.environment_body_ids.push(body_id.clone());
+            }
+        }
+
+        for body_id in rotation_body_ids {
+            if !spec.body_ids.contains(body_id) && !spec.environment_body_ids.contains(body_id) {
+                spec.environment_body_ids.push(body_id.clone());
+            }
+            if !spec.rotation_body_ids.contains(body_id) {
+                spec.rotation_body_ids.push(body_id.clone());
+            }
+        }
+
+        <Self as Validatable>::validate(spec)
     }
 
     pub(crate) fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
@@ -641,6 +689,29 @@ mod tests {
         different.perturbations = vec![gravity("earth"), drag("sun"), srp("earth")];
 
         assert_ne!(baseline, different);
+    }
+
+    #[test]
+    fn scenario_spec_can_declare_additional_environment_requirements() {
+        let scenario = ScenarioSpec::new(
+            two_body_dynamics(),
+            "J2000",
+            Some(0.0),
+            Some(body("earth")),
+            vec![body("earth"), body("moon")],
+            Vec::new(),
+        )
+        .expect("scenario should build")
+        .into_inner();
+
+        let enriched = scenario
+            .with_environment_requirements([body("sun")].iter(), [body("moon")].iter())
+            .expect("environment requirements should be tracked declaratively")
+            .into_inner();
+
+        assert_eq!(enriched.body_ids(), &[body("earth"), body("moon")]);
+        assert_eq!(enriched.environment_body_ids(), &[body("sun")]);
+        assert_eq!(enriched.rotation_body_ids(), &[body("moon")]);
     }
 
     #[test]

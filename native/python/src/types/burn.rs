@@ -106,10 +106,12 @@ pub(crate) enum EventConditionKind {
         body_name: String,
     },
     EclipseEntry {
-        body_name: String,
+        occulting_body_name: String,
+        sun_name: String,
     },
     EclipseExit {
-        body_name: String,
+        occulting_body_name: String,
+        sun_name: String,
     },
 }
 
@@ -169,13 +171,19 @@ impl PyEventTrigger {
             EventConditionKind::SoiExit { body_name } => CoreEventCondition::SoiExit {
                 body: EventBodyRef::name(body_name.clone()),
             },
-            EventConditionKind::EclipseEntry { body_name } => CoreEventCondition::EclipseEntry {
-                occulting_body: EventBodyRef::name(body_name.clone()),
-                sun: EventBodyRef::name("sun"),
+            EventConditionKind::EclipseEntry {
+                occulting_body_name,
+                sun_name,
+            } => CoreEventCondition::EclipseEntry {
+                occulting_body: EventBodyRef::name(occulting_body_name.clone()),
+                sun: EventBodyRef::name(sun_name.clone()),
             },
-            EventConditionKind::EclipseExit { body_name } => CoreEventCondition::EclipseExit {
-                occulting_body: EventBodyRef::name(body_name.clone()),
-                sun: EventBodyRef::name("sun"),
+            EventConditionKind::EclipseExit {
+                occulting_body_name,
+                sun_name,
+            } => CoreEventCondition::EclipseExit {
+                occulting_body: EventBodyRef::name(occulting_body_name.clone()),
+                sun: EventBodyRef::name(sun_name.clone()),
             },
         }
     }
@@ -272,9 +280,14 @@ impl PyEventTrigger {
             return Err(PyValueError::new_err("radius_km must be positive"));
         }
         let dir = match direction.to_ascii_lowercase().as_str() {
+            "either" => CrossingDirection::Either,
             "ascending" => CrossingDirection::Ascending,
             "descending" => CrossingDirection::Descending,
-            _ => CrossingDirection::Either,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown direction '{other}'; expected 'either', 'ascending', or 'descending'"
+                )));
+            }
         };
         Ok(Self::new_simple(
             EventConditionKind::Radius {
@@ -342,16 +355,18 @@ impl PyEventTrigger {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
+    #[pyo3(signature = (body, sun, *, occurrence=None, offset=None, window=None))]
     pub(crate) fn eclipse_entry(
         body: &str,
+        sun: &str,
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
     ) -> Self {
         Self::new_simple(
             EventConditionKind::EclipseEntry {
-                body_name: body.to_owned(),
+                occulting_body_name: body.to_owned(),
+                sun_name: sun.to_owned(),
             },
             occurrence,
             offset,
@@ -360,16 +375,18 @@ impl PyEventTrigger {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (body, *, occurrence=None, offset=None, window=None))]
+    #[pyo3(signature = (body, sun, *, occurrence=None, offset=None, window=None))]
     pub(crate) fn eclipse_exit(
         body: &str,
+        sun: &str,
         occurrence: Option<u32>,
         offset: Option<f64>,
         window: Option<[f64; 2]>,
     ) -> Self {
         Self::new_simple(
             EventConditionKind::EclipseExit {
-                body_name: body.to_owned(),
+                occulting_body_name: body.to_owned(),
+                sun_name: sun.to_owned(),
             },
             occurrence,
             offset,
@@ -398,11 +415,17 @@ impl PyEventTrigger {
             EventConditionKind::SoiExit { body_name, .. } => {
                 format!("SoiExit({body_name})")
             }
-            EventConditionKind::EclipseEntry { body_name } => {
-                format!("EclipseEntry({body_name})")
+            EventConditionKind::EclipseEntry {
+                occulting_body_name,
+                sun_name,
+            } => {
+                format!("EclipseEntry({occulting_body_name}, sun={sun_name})")
             }
-            EventConditionKind::EclipseExit { body_name } => {
-                format!("EclipseExit({body_name})")
+            EventConditionKind::EclipseExit {
+                occulting_body_name,
+                sun_name,
+            } => {
+                format!("EclipseExit({occulting_body_name}, sun={sun_name})")
             }
         };
         if self.occurrence > 1 {
@@ -626,6 +649,33 @@ mod tests {
                 assert_eq!(body, EventBodyRef::Name("moon".into()));
             }
             other => panic!("expected symbolic SOI entry trigger, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn radius_trigger_rejects_unknown_direction_strings() {
+        let err = PyEventTrigger::radius(7000.0, "sideways", None, None, None)
+            .expect_err("unknown radius directions should fail");
+
+        assert!(err.to_string().contains("direction"));
+    }
+
+    #[test]
+    fn eclipse_trigger_to_core_preserves_explicit_sun_reference() {
+        let trigger = PyEventTrigger::eclipse_entry("moon", "sun", None, None, None);
+        let core = trigger
+            .to_core_trigger()
+            .expect("eclipse trigger should preserve explicit symbolic body refs");
+
+        match core.condition {
+            CoreEventCondition::EclipseEntry {
+                occulting_body,
+                sun,
+            } => {
+                assert_eq!(occulting_body, EventBodyRef::Name("moon".into()));
+                assert_eq!(sun, EventBodyRef::Name("sun".into()));
+            }
+            other => panic!("expected eclipse-entry trigger, got {other:?}"),
         }
     }
 

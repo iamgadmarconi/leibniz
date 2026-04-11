@@ -1,5 +1,7 @@
 """Regression checks for frame transforms and ground tracks on propagated trajectories."""
 
+from types import SimpleNamespace
+
 import pytest
 import numpy as np
 
@@ -27,13 +29,17 @@ def _leo_state() -> SpacecraftState:
     return SpacecraftState.translational(LEO_STATE, frame="J2000", epoch=0.0)
 
 
-@pytest.fixture(scope="module")
-def leo_trajectory() -> _native.Trajectory:
-    scenario = (
+def _leo_scenario() -> Scenario:
+    return (
         Scenario(epoch=0.0)
         .add_body("earth", central=True)
         .set_two_body(body="earth")
     )
+
+
+@pytest.fixture(scope="module")
+def leo_trajectory() -> _native.Trajectory:
+    scenario = _leo_scenario()
     sc = Spacecraft("sat", mass_kg=500.0)
     prop = Propagator()
     result = prop.propagate(
@@ -212,10 +218,27 @@ class TestLvlhBasis:
 
 
 class TestGroundTrack:
-    def test_ground_track_returns_data(self, leo_trajectory):
+    def test_ground_track_returns_data(self, leo_trajectory, monkeypatch):
+        monkeypatch.setattr(
+            _native,
+            "compute_scenario_ground_track",
+            lambda *args, **kwargs: SimpleNamespace(sc_lat=[1.0], sc_lon=[2.0]),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            _native,
+            "compute_terminator",
+            lambda *args, **kwargs: None,
+            raising=False,
+        )
         frames = Frames("earth")
-        gt = frames.ground_track(leo_trajectory, ctx=_ctx())
+        gt = frames.ground_track(leo_trajectory, scenario=_leo_scenario(), ctx=_ctx())
         assert isinstance(gt, GroundTrack)
+        assert gt.latitudes == [1.0]
+        assert gt.longitudes == [2.0]
+
+    def test_native_module_hides_context_backed_ground_track_batch_helper(self):
+        assert not hasattr(_native, "compute_ground_tracks")
 
     def test_ground_track_default(self):
         gt = GroundTrack()

@@ -8,11 +8,9 @@
 
 use crate::{
     bodies::BodyRegistry,
-    dynamics::providers::{
-        ResolvedEnvironment, resolve_environment, resolve_environment_with_rotation_bodies,
-    },
+    dynamics::providers::{ResolvedEnvironment, resolve_environment},
     errors::LeibnizResult,
-    scenario::{BodyId, ScenarioSpec},
+    scenario::ScenarioSpec,
     spice::SpiceBackend,
 };
 
@@ -39,12 +37,12 @@ impl<'a> Context<'a> {
     }
 
     /// The SPICE ephemeris backend.
-    pub fn spice(&self) -> &dyn SpiceBackend {
+    pub fn spice(&self) -> &'a dyn SpiceBackend {
         self.spice
     }
 
     /// The celestial body registry.
-    pub fn bodies(&self) -> &BodyRegistry {
+    pub fn bodies(&self) -> &'a BodyRegistry {
         self.bodies
     }
 
@@ -55,14 +53,5 @@ impl<'a> Context<'a> {
         t_eval: &[f64],
     ) -> LeibnizResult<ResolvedEnvironment> {
         resolve_environment(scenario, t_eval, self)
-    }
-
-    pub(crate) fn resolve_environment_with_rotation_bodies<'b>(
-        &self,
-        scenario: &ScenarioSpec,
-        t_eval: &[f64],
-        rotation_bodies: impl IntoIterator<Item = &'b BodyId>,
-    ) -> LeibnizResult<ResolvedEnvironment> {
-        resolve_environment_with_rotation_bodies(scenario, t_eval, self, rotation_bodies)
     }
 }

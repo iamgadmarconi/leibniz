@@ -99,6 +99,7 @@ def _dummy_native_response(num_points: int = 2):
         ),
         central_body="earth",
         epoch_et=0.0,
+        state_layout="translational6",
     )
     if num_points != 2:
         trajectory = trajectory.resample(num_points)

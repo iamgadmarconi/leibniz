@@ -417,6 +417,7 @@ class Transfer:
             flyby_candidates=[c.strip().lower() for c in candidates],
             max_flybys=max_flybys,
             allow_resonant=allow_resonant,
+            ctx=ctx.native,
         )
 
         return MGASequenceEnumeration(

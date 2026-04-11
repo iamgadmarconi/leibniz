@@ -18,8 +18,7 @@ use crate::{
     integrators::{IntegratorConfig, IntegratorMethod},
     maneuvers::types::{BurnTrigger, FiniteBurnDuration, ManeuverCommand, ManeuverPlan},
     propagation::{
-        DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
-        PropagationRequest, PropagationService,
+        DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions, PropagationRequest,
     },
     scenario::{DynamicsSpec, ScenarioSpec},
     spacecraft::{Spacecraft, SpacecraftState, TimeTag},
@@ -181,7 +180,7 @@ fn materialize_prior_plan_state(
         DynamicsSpec::Hamiltonian { .. } => scenario.as_ref().to_model_spec()?,
         _ => base_context.environment.dynamics().to_model_spec()?,
     };
-    let response = PropagationService::propagate_with_resolved_environment(
+    let response = propagate_prior_plan_with_environment(
         request,
         base_context.environment.clone(),
         model_spec,
@@ -249,6 +248,14 @@ fn prior_plan_execution_request(
         options,
         prior_plan.clone(),
     )
+}
+
+fn propagate_prior_plan_with_environment(
+    request: PropagationRequest,
+    environment: ResolvedEnvironment,
+    model_spec: crate::dynamics::ModelSpec,
+) -> LeibnizResult<crate::propagation::PropagationResponse> {
+    crate::propagation::service::execute_resolved_request(request, environment, model_spec)
 }
 
 fn extract_executed_state(

@@ -10,28 +10,29 @@ use crate::{
 pub enum ModelId {
     TwoBody,
     Cr3bp,
-    Cr3bpVariational,
     NBody,
     Hamiltonian,
 }
 
 impl ModelId {
     pub fn as_str(self) -> &'static str {
-        ModelFactory::descriptor(self).id.as_registered_str()
+        self.as_registered_str()
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        ModelFactory::descriptors()
-            .iter()
-            .find(|descriptor| descriptor.id.as_registered_str() == value)
-            .map(|descriptor| descriptor.id)
+        match value {
+            "two_body" => Some(Self::TwoBody),
+            "cr3bp" => Some(Self::Cr3bp),
+            "n_body" => Some(Self::NBody),
+            "hamiltonian" => Some(Self::Hamiltonian),
+            _ => None,
+        }
     }
 
     const fn as_registered_str(self) -> &'static str {
         match self {
             Self::TwoBody => "two_body",
             Self::Cr3bp => "cr3bp",
-            Self::Cr3bpVariational => "cr3bp_variational",
             Self::NBody => "n_body",
             Self::Hamiltonian => "hamiltonian",
         }
@@ -47,7 +48,6 @@ pub struct ModelDescriptor {
     pub state_names: &'static [&'static str],
     pub description: &'static str,
     pub input_kind: ModelInputKind,
-    pub(crate) build: fn(&ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,15 +91,47 @@ pub(crate) enum ModelSpec {
     },
 }
 
-impl ModelSpec {
-    pub fn id(&self) -> ModelId {
+enum BuiltRuntimeModel {
+    TwoBody(two_body::TwoBody),
+    Cr3bp(cr3bp::Cr3bp),
+    Cr3bpVariational(cr3bp::Cr3bpVariational),
+    NBody(n_body::NBody),
+    Hamiltonian(hamiltonian::HamiltonianModel),
+}
+
+impl BuiltRuntimeModel {
+    fn into_runtime(self) -> Box<dyn super::PropagationDynamics> {
         match self {
-            Self::TwoBody { .. } => ModelId::TwoBody,
-            Self::Cr3bp { .. } => ModelId::Cr3bp,
-            Self::Cr3bpVariational { .. } => ModelId::Cr3bpVariational,
-            Self::NBody { .. } => ModelId::NBody,
-            Self::Hamiltonian { .. } => ModelId::Hamiltonian,
+            Self::TwoBody(model) => Box::new(TypedDynamicsAdapter::new(model)),
+            Self::Cr3bp(model) => Box::new(TypedDynamicsAdapter::new(model)),
+            Self::Cr3bpVariational(model) => Box::new(TypedDynamicsAdapter::new(model)),
+            Self::NBody(model) => Box::new(TypedDynamicsAdapter::new(model)),
+            Self::Hamiltonian(model) => Box::new(TypedDynamicsAdapter::new(model)),
         }
+    }
+
+    fn into_runtime_sync(self) -> Box<dyn super::PropagationDynamics + Sync> {
+        match self {
+            Self::TwoBody(model) => Box::new(TypedDynamicsAdapter::new(model)),
+            Self::Cr3bp(model) => Box::new(TypedDynamicsAdapter::new(model)),
+            Self::Cr3bpVariational(model) => Box::new(TypedDynamicsAdapter::new(model)),
+            Self::NBody(model) => Box::new(TypedDynamicsAdapter::new(model)),
+            Self::Hamiltonian(model) => Box::new(TypedDynamicsAdapter::new(model)),
+        }
+    }
+}
+
+fn build_registered_model(spec: &ModelSpec) -> LeibnizResult<BuiltRuntimeModel> {
+    match spec {
+        ModelSpec::TwoBody { .. } => Ok(BuiltRuntimeModel::TwoBody(two_body::from_spec(spec)?)),
+        ModelSpec::Cr3bp { .. } => Ok(BuiltRuntimeModel::Cr3bp(cr3bp::from_spec(spec)?)),
+        ModelSpec::Cr3bpVariational { .. } => Ok(BuiltRuntimeModel::Cr3bpVariational(
+            cr3bp::variational_from_spec(spec)?,
+        )),
+        ModelSpec::NBody { .. } => Ok(BuiltRuntimeModel::NBody(n_body::from_spec(spec)?)),
+        ModelSpec::Hamiltonian { .. } => Ok(BuiltRuntimeModel::Hamiltonian(
+            hamiltonian::from_spec(spec)?,
+        )),
     }
 }
 
@@ -107,10 +139,9 @@ pub struct ModelFactory;
 
 impl ModelFactory {
     fn registry() -> &'static [ModelDescriptor] {
-        const MODEL_DESCRIPTORS: [ModelDescriptor; 5] = [
+        const MODEL_DESCRIPTORS: [ModelDescriptor; 4] = [
             two_body::descriptor(),
             cr3bp::descriptor(),
-            cr3bp::variational_descriptor(),
             n_body::descriptor(),
             hamiltonian::descriptor(),
         ];
@@ -122,30 +153,20 @@ impl ModelFactory {
     }
 
     pub fn descriptor(id: ModelId) -> &'static ModelDescriptor {
-        Self::registry()
+        Self::descriptors()
             .iter()
             .find(|desc| desc.id == id)
             .expect("descriptor must exist for known model id")
     }
 
     pub(crate) fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
-        match spec {
-            ModelSpec::TwoBody { .. } => Ok(Box::new(TypedDynamicsAdapter::new(
-                two_body::from_spec(spec)?,
-            ))),
-            ModelSpec::Cr3bp { .. } => {
-                Ok(Box::new(TypedDynamicsAdapter::new(cr3bp::from_spec(spec)?)))
-            }
-            ModelSpec::Cr3bpVariational { .. } => Ok(Box::new(TypedDynamicsAdapter::new(
-                cr3bp::variational_from_spec(spec)?,
-            ))),
-            ModelSpec::NBody { .. } => Ok(Box::new(TypedDynamicsAdapter::new(n_body::from_spec(
-                spec,
-            )?))),
-            ModelSpec::Hamiltonian { .. } => Ok(Box::new(TypedDynamicsAdapter::new(
-                hamiltonian::from_spec(spec)?,
-            ))),
-        }
+        Ok(build_registered_model(spec)?.into_runtime())
+    }
+
+    pub(crate) fn build_sync(
+        spec: &ModelSpec,
+    ) -> LeibnizResult<Box<dyn super::PropagationDynamics + Sync>> {
+        Ok(build_registered_model(spec)?.into_runtime_sync())
     }
 }
 
@@ -160,14 +181,13 @@ mod tests {
     };
 
     #[test]
-    fn descriptors_cover_all_model_variants() {
+    fn descriptors_cover_only_first_class_public_model_families() {
         let descriptors = ModelFactory::descriptors();
-        let ids = descriptors.iter().map(|desc| desc.id).collect::<Vec<_>>();
-        assert!(ids.contains(&ModelId::TwoBody));
-        assert!(ids.contains(&ModelId::Cr3bp));
-        assert!(ids.contains(&ModelId::Cr3bpVariational));
-        assert!(ids.contains(&ModelId::NBody));
-        assert!(ids.contains(&ModelId::Hamiltonian));
+        let ids = descriptors
+            .iter()
+            .map(|desc| desc.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["two_body", "cr3bp", "n_body", "hamiltonian"]);
         assert_eq!(ModelFactory::descriptor(ModelId::NBody).dim, 6);
         assert_eq!(
             ModelFactory::descriptor(ModelId::NBody).input_kind,
@@ -185,6 +205,7 @@ mod tests {
                 .input_kind,
             ModelInputKind::ScalarParams
         );
+        assert_eq!(ModelId::parse("cr3bp_variational"), None);
     }
 
     #[test]
@@ -219,6 +240,43 @@ mod tests {
         ];
         for (spec, expected_dim) in specs {
             let model = ModelFactory::build(&spec).expect("model should build");
+            assert_eq!(model.dim(), expected_dim);
+        }
+    }
+
+    #[test]
+    fn build_sync_supports_first_class_and_internal_model_specs() {
+        let specs = [
+            (
+                ModelSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                6,
+            ),
+            (
+                ModelSpec::Cr3bp {
+                    mu: GravParam::new(0.0121505856),
+                    scaling: None,
+                },
+                6,
+            ),
+            (
+                ModelSpec::Cr3bpVariational {
+                    mu: GravParam::new(0.0121505856),
+                },
+                42,
+            ),
+            (
+                ModelSpec::Hamiltonian {
+                    jac_h: harmonic_oscillator_system().jac_h,
+                    clmo: harmonic_oscillator_system().clmo,
+                },
+                6,
+            ),
+        ];
+
+        for (spec, expected_dim) in specs {
+            let model = ModelFactory::build_sync(&spec).expect("sync model should build");
             assert_eq!(model.dim(), expected_dim);
         }
     }

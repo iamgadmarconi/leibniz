@@ -29,7 +29,6 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
         state_names: &["x", "y", "z", "vx", "vy", "vz"],
         description: "Central-body Keplerian + third-body perturbation dynamics with interpolated ephemeris.",
         input_kind: ModelInputKind::SampledEphemeris,
-        build,
     }
 }
 
@@ -65,10 +64,6 @@ pub(crate) fn build_spec(
         positions,
         sample_times,
     })
-}
-
-fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
-    Ok(Box::new(from_spec(spec)?))
 }
 
 pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<NBody> {

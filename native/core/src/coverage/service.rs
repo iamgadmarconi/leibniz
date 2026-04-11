@@ -1,15 +1,64 @@
 use crate::{
+    access::{self, StateProvider},
     context::Context,
-    coverage::{GroundTrack, GroundTrackRequest, GroundTrackService},
+    coverage::{
+        CoverageGridRequest, CoverageResult, GroundTrack, GroundTrackRequest, GroundTrackService,
+    },
     dynamics::providers::ResolvedEnvironment,
     errors::{LeibnizError, LeibnizResult},
     frames::FrameOrigin,
+    scenario::BodyId,
     trajectory::Trajectory,
 };
 
 pub struct CoverageService;
 
 impl CoverageService {
+    pub fn coverage_grid(
+        request: &CoverageGridRequest,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<CoverageResult> {
+        let reference_body = request
+            .reference_body
+            .as_ref()
+            .or(request.scenario.central_body())
+            .ok_or_else(|| LeibnizError::validation("coverage grid requires a reference body"))?;
+        require_body_in_scenario(reference_body, request.scenario.as_ref())?;
+        let scenario_epoch = request.scenario.epoch_et().ok_or_else(|| {
+            LeibnizError::validation(
+                "scenario-backed coverage grid requires scenario epoch_et to prepare runtime metadata",
+            )
+        })?;
+        let time_span = request
+            .time_span
+            .unwrap_or_else(|| absolute_trajectory_time_span(&request.trajectory));
+        let resolve_times = [time_span.0 - scenario_epoch, time_span.1 - scenario_epoch];
+        let environment_scenario = request
+            .scenario
+            .as_ref()
+            .with_environment_requirements(std::iter::empty(), std::iter::once(reference_body))?;
+        let environment = ctx.resolve_environment(environment_scenario.as_ref(), &resolve_times)?;
+        let resolved_body = environment.resolved_body(reference_body).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "coverage reference body '{}' is missing resolved body metadata",
+                reference_body.as_str()
+            ))
+        })?;
+        let assets: Vec<(Box<dyn StateProvider>, _)> =
+            vec![(Box::new(request.trajectory.clone()), request.sensor.clone())];
+
+        access::compute_coverage_grid(
+            &assets,
+            reference_body.as_str(),
+            resolved_body.radius_km,
+            &request.grid,
+            &[],
+            time_span,
+            request.sample_step_s,
+            &ctx,
+        )
+    }
+
     pub fn ground_track(
         request: &GroundTrackRequest,
         ctx: Context<'_>,
@@ -21,6 +70,7 @@ impl CoverageService {
             .ok_or_else(|| {
                 LeibnizError::validation("coverage ground track requires a reference body")
             })?;
+        require_body_in_scenario(reference_body, request.scenario.as_ref())?;
         let scenario_epoch = request.scenario.epoch_et().ok_or_else(|| {
             LeibnizError::validation(
                 "scenario-backed ground track requires scenario epoch_et to prepare a resolved environment",
@@ -36,11 +86,11 @@ impl CoverageService {
             trajectory_epoch + sample_times[0] - scenario_epoch,
             trajectory_epoch + sample_times[sample_times.len() - 1] - scenario_epoch,
         ];
-        let environment = ctx.resolve_environment_with_rotation_bodies(
-            request.scenario.as_ref(),
-            &resolve_times,
-            std::iter::once(reference_body),
-        )?;
+        let environment_scenario = request
+            .scenario
+            .as_ref()
+            .with_environment_requirements(std::iter::empty(), std::iter::once(reference_body))?;
+        let environment = ctx.resolve_environment(environment_scenario.as_ref(), &resolve_times)?;
         let body_fixed_states = trajectory_body_fixed_states(
             &request.trajectory,
             reference_body.as_str(),
@@ -51,6 +101,14 @@ impl CoverageService {
 
         GroundTrackService::from_body_fixed(Some(&body_fixed_states))
             .ok_or_else(|| LeibnizError::runtime("ground track computation returned no result"))
+    }
+}
+
+fn absolute_trajectory_time_span(trajectory: &Trajectory) -> (f64, f64) {
+    let times = trajectory.times();
+    match trajectory.metadata().epoch_et {
+        Some(epoch_et) => (epoch_et + times[0], epoch_et + times[times.len() - 1]),
+        None => (times[0], times[times.len() - 1]),
     }
 }
 
@@ -143,6 +201,23 @@ fn trajectory_body_fixed_states(
         .collect()
 }
 
+fn require_body_in_scenario(
+    body: &BodyId,
+    scenario: &crate::scenario::ScenarioSpec,
+) -> LeibnizResult<()> {
+    if scenario
+        .body_ids()
+        .iter()
+        .any(|candidate| candidate == body)
+    {
+        return Ok(());
+    }
+    Err(LeibnizError::validation(format!(
+        "coverage reference body '{}' must appear in scenario body_ids",
+        body.as_str()
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -151,9 +226,10 @@ mod tests {
         coverage::{CoverageService, GroundTrackRequest},
         dynamics::context::{StateLayout, UnitSystem},
         errors::{LeibnizError, LeibnizResult},
+        frames::Frame,
         scenario::{BodyId, DynamicsSpec, ScenarioSpec},
         spice::SpiceBackend,
-        trajectory::{Frame, Trajectory, TrajectoryMetadata},
+        trajectory::{Trajectory, TrajectoryMetadata},
     };
 
     #[derive(Clone, Copy)]
@@ -410,5 +486,23 @@ mod tests {
         assert_eq!(track.sc_lat.len(), request.trajectory.n_points());
         assert_eq!(track.sc_lon.len(), request.trajectory.n_points());
         assert_eq!(track.sc_r.len(), request.trajectory.n_points());
+    }
+
+    #[test]
+    fn coverage_service_rejects_reference_body_outside_scenario_body_ids() {
+        let ctx = test_context();
+        let request = GroundTrackRequest {
+            scenario: two_body_scenario(),
+            trajectory: sample_trajectory(),
+            reference_body: Some(body("mars")),
+        };
+
+        let err = CoverageService::ground_track(&request, ctx)
+            .expect_err("reference body outside scenario body_ids should fail");
+
+        assert!(
+            err.to_string().contains("scenario body_ids"),
+            "unexpected error: {err}"
+        );
     }
 }

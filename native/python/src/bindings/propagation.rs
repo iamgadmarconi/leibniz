@@ -1015,7 +1015,7 @@ mod tests {
 
             assert_eq!(
                 trajectory.frame().origin,
-                native_core::trajectory::FrameOrigin::SystemBarycenter {
+                native_core::frames::FrameOrigin::SystemBarycenter {
                     primary: "earth".into(),
                     secondary: "moon".into(),
                 }

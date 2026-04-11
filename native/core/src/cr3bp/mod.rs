@@ -40,8 +40,8 @@ mod service_boundary_tests {
         center_manifold::types::{CenterManifoldSeedingStrategy, CenterSectionCoord},
         context::Context,
         errors::{LeibnizError, LeibnizResult},
+        frames::{FrameAxes, FrameOrigin},
         spice::SpiceBackend,
-        trajectory::{FrameAxes, FrameOrigin},
     };
 
     #[derive(Clone, Copy)]

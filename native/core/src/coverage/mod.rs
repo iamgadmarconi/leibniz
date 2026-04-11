@@ -37,7 +37,7 @@ pub use grid::{
     compute_coverage_grid, compute_coverage_grid_multi,
 };
 pub use groundtrack::{GroundTrack, GroundTrackService, body_fixed_rotations, resample_positions};
-pub use request::GroundTrackRequest;
+pub use request::{CoverageGridRequest, GroundTrackRequest};
 pub use sensor::{
     FovGeometry, IlluminationRequirement, ObservationConstraints, PointingMode, SensorSpec,
 };

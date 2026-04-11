@@ -59,6 +59,7 @@ def _dummy_native_batch_results(
         ),
         central_body="earth",
         epoch_et=0.0,
+        state_layout="translational6",
     )
     if num_points != 2:
         trajectory = trajectory.resample(num_points)
@@ -291,11 +292,27 @@ class TestCanonicalResponseConsumers:
 
         assert transformed.n_points == 25
 
-    def test_ground_track_can_consume_simulation_response_trajectory(self):
+    def test_ground_track_can_consume_simulation_response_trajectory(self, monkeypatch):
+        monkeypatch.setattr(
+            _native,
+            "compute_scenario_ground_track",
+            lambda *args, **kwargs: SimpleNamespace(sc_lat=[1.0], sc_lon=[2.0]),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            _native,
+            "compute_terminator",
+            lambda *args, **kwargs: None,
+            raising=False,
+        )
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
 
         responses = simulation.run(time_span=(0, 3600), num_points=25)
-        ground_track = Frames("earth").ground_track(responses["sat"].trajectory, ctx=_ctx())
+        ground_track = Frames("earth").ground_track(
+            responses["sat"].trajectory,
+            scenario=simulation.scenario,
+            ctx=_ctx(),
+        )
 
         assert isinstance(ground_track, GroundTrack)

@@ -227,6 +227,7 @@ class EventTrigger:
     def eclipse_entry(
         cls,
         body: str,
+        sun: str,
         *,
         occurrence: int | None = None,
         offset: float | None = None,
@@ -235,6 +236,7 @@ class EventTrigger:
         return cls(
             _native.PyEventTrigger.eclipse_entry(
                 body,
+                sun,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -245,6 +247,7 @@ class EventTrigger:
     def eclipse_exit(
         cls,
         body: str,
+        sun: str,
         *,
         occurrence: int | None = None,
         offset: float | None = None,
@@ -253,6 +256,7 @@ class EventTrigger:
         return cls(
             _native.PyEventTrigger.eclipse_exit(
                 body,
+                sun,
                 occurrence=occurrence,
                 offset=offset,
                 window=window,
@@ -365,9 +369,6 @@ class ManeuverCommand:
         stop_trigger: EventTrigger | _native.PyEventTrigger | None = None,
         until_depletion: bool = False,
     ) -> ManeuverCommand:
-        _ = body
-        _ = frame_origin
-
         return cls(
             _native.PyManeuverCommand.finite(
                 thruster_throttles=list(thruster_throttles),
@@ -381,6 +382,8 @@ class ManeuverCommand:
                     None if stop_trigger is None else _unwrap_event_trigger(stop_trigger)
                 ),
                 until_depletion=until_depletion,
+                body=body,
+                frame_origin=frame_origin,
             )
         )
 

@@ -4,7 +4,7 @@ pub mod cache;
 pub mod catalog;
 pub mod context;
 pub mod cr3bp;
-pub mod hamiltonian;
+pub(crate) mod hamiltonian;
 pub mod n_body;
 pub mod nbody_builder;
 pub mod perturbations;
@@ -19,7 +19,6 @@ pub mod variational;
 pub(crate) use catalog::ModelSpec;
 pub use catalog::{ModelDescriptor, ModelFactory, ModelId, ModelInputKind};
 pub use context::{Cr3bpScaling, DynamicsContext, PerturbationTransform, StateLayout};
-pub use hamiltonian::HamiltonianModel;
 pub use nbody_builder::{NBodyBodySpec, NBodyEphemerisData, build_nbody_ephemeris_from_registry};
 use perturbations::AccelTermSample;
 pub(crate) use request::{DynamicsRequest, ManeuverForceSpec, build_n_body_model_spec};
@@ -67,35 +66,8 @@ pub trait PropagationDynamics: DynamicsModel + AccelDiagnosticsProvider {}
 
 impl<T> PropagationDynamics for T where T: DynamicsModel + AccelDiagnosticsProvider {}
 
-const PUBLIC_MODEL_DESCRIPTORS: [ModelDescriptor; 4] = [
-    two_body::descriptor(),
-    cr3bp::descriptor(),
-    n_body::descriptor(),
-    hamiltonian::descriptor(),
-];
-
 pub fn list_models() -> &'static [ModelDescriptor] {
-    &PUBLIC_MODEL_DESCRIPTORS
-}
-
-pub(crate) fn build_runtime_model_sync(
-    spec: &ModelSpec,
-) -> LeibnizResult<Box<dyn PropagationDynamics + Sync>> {
-    match spec {
-        ModelSpec::TwoBody { .. } => Ok(Box::new(TypedDynamicsAdapter::new(two_body::from_spec(
-            spec,
-        )?))),
-        ModelSpec::Cr3bp { .. } => Ok(Box::new(TypedDynamicsAdapter::new(cr3bp::from_spec(spec)?))),
-        ModelSpec::Cr3bpVariational { .. } => Ok(Box::new(TypedDynamicsAdapter::new(
-            cr3bp::variational_from_spec(spec)?,
-        ))),
-        ModelSpec::NBody { .. } => Ok(Box::new(TypedDynamicsAdapter::new(n_body::from_spec(
-            spec,
-        )?))),
-        ModelSpec::Hamiltonian { .. } => Ok(Box::new(TypedDynamicsAdapter::new(
-            hamiltonian::from_spec(spec)?,
-        ))),
-    }
+    ModelFactory::descriptors()
 }
 
 pub(crate) fn registered_model_spec(model: &dyn DynamicsModel) -> Option<ModelSpec> {
@@ -123,7 +95,7 @@ mod tests {
 
     use super::list_models;
     use crate::{
-        dynamics::{Cr3bpScaling, ModelSpec, build_runtime_model_sync},
+        dynamics::{Cr3bpScaling, ModelFactory, ModelSpec},
         polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
         units::GravParam,
     };
@@ -146,6 +118,21 @@ mod tests {
     }
 
     #[test]
+    fn source_keeps_hamiltonian_runtime_model_internal_to_dynamics() {
+        let source = include_str!("mod.rs");
+        let non_test_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            non_test_source.contains("pub(crate) mod hamiltonian;"),
+            "hamiltonian runtime module should stay crate-internal to dynamics",
+        );
+        assert!(
+            !non_test_source.contains("pub use hamiltonian::HamiltonianModel;"),
+            "hamiltonian runtime model should not be re-exported as a public dynamics seam",
+        );
+    }
+
+    #[test]
     fn public_model_list_exposes_only_first_class_dynamics_families() {
         let ids = list_models()
             .iter()
@@ -156,7 +143,26 @@ mod tests {
     }
 
     #[test]
-    fn sync_runtime_builder_constructs_first_class_runtime_models() {
+    fn public_model_list_uses_the_model_factory_registry() {
+        let descriptors = ModelFactory::descriptors();
+
+        assert_eq!(list_models().len(), descriptors.len());
+        assert_eq!(list_models().as_ptr(), descriptors.as_ptr());
+    }
+
+    #[test]
+    fn dynamics_module_does_not_define_a_parallel_sync_runtime_builder() {
+        let source = include_str!("mod.rs");
+        let needle = ["fn build_runtime_", "model_sync("].concat();
+
+        assert!(
+            !source.contains(&needle),
+            "sync runtime construction should live on the canonical ModelFactory seam",
+        );
+    }
+
+    #[test]
+    fn model_factory_build_sync_constructs_first_class_runtime_models() {
         let specs = [
             (
                 ModelSpec::TwoBody {
@@ -193,7 +199,7 @@ mod tests {
         ];
 
         for (spec, expected_dim) in specs {
-            let model = build_runtime_model_sync(&spec).expect("model should build");
+            let model = ModelFactory::build_sync(&spec).expect("model should build");
             assert_eq!(model.dim(), expected_dim);
         }
     }

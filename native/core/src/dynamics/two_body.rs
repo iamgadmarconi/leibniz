@@ -15,12 +15,7 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
         state_names: &["x", "y", "z", "vx", "vy", "vz"],
         description: "Keplerian two-body dynamics with gravitational parameter mu",
         input_kind: ModelInputKind::ScalarParams,
-        build,
     }
-}
-
-fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
-    Ok(Box::new(from_spec(spec)?))
 }
 
 pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<TwoBody> {
