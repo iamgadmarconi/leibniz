@@ -3,9 +3,9 @@ use native_core::{
     coordinates::cr3bp::{primary_distance, secondary_distance},
     cr3bp::{
         Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldMapRequest, Cr3bpCenterManifoldRequest,
-        Cr3bpHeteroclinicConnectionsRequest, Cr3bpLibrationPointId, Cr3bpManifoldDirection,
-        Cr3bpManifoldRequest, Cr3bpOrbitFamilyRequest, Cr3bpOrbitFamilyTarget, Cr3bpService,
-        Cr3bpZenith, libration_points, list_named_systems, named_system,
+        Cr3bpHeteroclinicConnectionsRequest, Cr3bpLibrationPointId, Cr3bpManifoldRequest,
+        Cr3bpOrbitFamilyRequest, Cr3bpOrbitFamilyTarget, Cr3bpService, Cr3bpZenith,
+        libration_points, list_named_systems,
         service::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest},
     },
 };
@@ -16,7 +16,7 @@ use crate::{
     bindings::common::to_py_err,
     types::{
         context::PyContext,
-        cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed},
+        cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed, PyCr3bpSystemInput},
         cr3bp_results::{
             Cr3bpCenterManifoldMapResult, Cr3bpCenterManifoldResult, Cr3bpCoefficientTerm,
             Cr3bpInitialConditionResult, Cr3bpLibrationPoint, Cr3bpLibrationPointSet,
@@ -29,15 +29,15 @@ use crate::{
 };
 
 #[pyfunction]
-fn cr3bp_mu_for_system(system_id: &str) -> PyResult<f64> {
-    Ok(named_system(system_id).map_err(to_py_err)?.mu)
+fn cr3bp_mu_for_system(system: PyCr3bpSystemInput) -> PyResult<f64> {
+    Ok(system.to_core()?.mu)
 }
 
 #[pyfunction]
-fn cr3bp_system_info(system_id: &str) -> PyResult<Cr3bpSystemInfo> {
-    let system = named_system(system_id).map_err(to_py_err)?;
+fn cr3bp_system_info(system: PyCr3bpSystemInput) -> PyResult<Cr3bpSystemInfo> {
+    let system = system.to_core()?;
     Ok(Cr3bpSystemInfo {
-        key: system.id.as_str().to_string(),
+        key: system.key(),
         primary: system.primary.to_string(),
         secondary: system.secondary.to_string(),
         mu_primary: system.mu_primary,
@@ -51,15 +51,15 @@ fn cr3bp_system_info(system_id: &str) -> PyResult<Cr3bpSystemInfo> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, state, ctx))]
+#[pyo3(signature = (system, state, ctx))]
 fn cr3bp_state_geometry<'py>(
     _py: Python<'py>,
-    system_id: &str,
+    system: PyCr3bpSystemInput,
     state: PyReadonlyArray1<'py, f64>,
     ctx: &PyContext,
 ) -> PyResult<Cr3bpStateGeometry> {
     let ctx = ctx.inner;
-    let system = named_system(system_id).map_err(to_py_err)?;
+    let system = system.to_core()?;
     let values = state.as_slice()?;
     if values.len() < 3 {
         return Err(PyValueError::new_err(
@@ -74,8 +74,8 @@ fn cr3bp_state_geometry<'py>(
     let r2 = secondary_distance(&full, system.mu);
     let (primary_surface_radius, secondary_surface_radius, inside_primary, inside_secondary) =
         if let (Some(primary_radius), Some(secondary_radius)) = (
-            body_radius_km(system.primary, ctx.bodies()),
-            body_radius_km(system.secondary, ctx.bodies()),
+            body_radius_km(&system.primary, ctx.bodies()),
+            body_radius_km(&system.secondary, ctx.bodies()),
         ) {
             let primary_surface = primary_radius / system.distance_scale_km;
             let secondary_surface = secondary_radius / system.distance_scale_km;
@@ -103,8 +103,8 @@ fn cr3bp_state_geometry<'py>(
 }
 
 #[pyfunction]
-fn generate_cr3bp_libration_points(system_id: &str) -> PyResult<Cr3bpLibrationPointSet> {
-    let system = named_system(system_id).map_err(to_py_err)?;
+fn generate_cr3bp_libration_points(system: PyCr3bpSystemInput) -> PyResult<Cr3bpLibrationPointSet> {
+    let system = system.to_core()?;
     let points = libration_points(system.mu).map_err(to_py_err)?;
     let typed_points = points
         .into_iter()
@@ -121,7 +121,7 @@ fn generate_cr3bp_libration_points(system_id: &str) -> PyResult<Cr3bpLibrationPo
         })
         .collect();
     Ok(Cr3bpLibrationPointSet {
-        system: system.id.as_str().to_string(),
+        system: system.key(),
         primary: system.primary.to_string(),
         secondary: system.secondary.to_string(),
         mu: system.mu,
@@ -130,9 +130,9 @@ fn generate_cr3bp_libration_points(system_id: &str) -> PyResult<Cr3bpLibrationPo
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, family, libration_point, amplitude_x=None, amplitude_y=None, amplitude_z=None, zenith="northern", target_jacobi=None, phi=0.0, psi=0.0))]
+#[pyo3(signature = (system, family, libration_point, amplitude_x=None, amplitude_y=None, amplitude_z=None, zenith="northern", target_jacobi=None, phi=0.0, psi=0.0))]
 fn generate_cr3bp_initial_condition(
-    system_id: &str,
+    system: PyCr3bpSystemInput,
     family: &str,
     libration_point: usize,
     amplitude_x: Option<f64>,
@@ -143,13 +143,13 @@ fn generate_cr3bp_initial_condition(
     phi: f64,
     psi: f64,
 ) -> PyResult<Cr3bpInitialConditionResult> {
-    let system = named_system(system_id).map_err(to_py_err)?;
+    let system = system.to_core()?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let family = parse_initial_condition_family(family).map_err(to_py_err)?;
     let zenith = parse_zenith(zenith)?;
     let family_name = family.as_str().to_string();
     let result = Cr3bpService::generate_initial_condition(Cr3bpInitialConditionRequest {
-        system,
+        system: system.clone(),
         family,
         libration_point,
         amplitude_x,
@@ -162,7 +162,7 @@ fn generate_cr3bp_initial_condition(
     })
     .map_err(to_py_err)?;
     Ok(Cr3bpInitialConditionResult {
-        system: system.id.as_str().to_string(),
+        system: system.key(),
         family: family_name,
         libration_point: libration_point.index(),
         mu: system.mu,
@@ -173,10 +173,10 @@ fn generate_cr3bp_initial_condition(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, seed, ctx, target_axis="auto", target_parameter=None, step_size=0.01, max_members=30, propagation_steps=1000))]
+#[pyo3(signature = (system, seed, ctx, target_axis="auto", target_parameter=None, step_size=0.01, max_members=30, propagation_steps=1000))]
 fn generate_cr3bp_orbit_family(
     py: Python<'_>,
-    system_id: &str,
+    system: PyCr3bpSystemInput,
     seed: &OrbitSeed,
     ctx: &PyContext,
     target_axis: &str,
@@ -185,12 +185,12 @@ fn generate_cr3bp_orbit_family(
     max_members: usize,
     propagation_steps: usize,
 ) -> PyResult<Cr3bpOrbitFamilyResult> {
-    let system = named_system(system_id).map_err(to_py_err)?;
-    let seed_request = seed.to_seed_request(system)?;
+    let system = system.to_core()?;
+    let seed_request = seed.to_seed_request(&system)?;
     let family = seed_request.family;
     let libration_point = seed_request.libration_point;
     let request = Cr3bpOrbitFamilyRequest {
-        system,
+        system: system.clone(),
         seed: seed_request,
         target: parse_orbit_family_target(target_axis)?,
         target_parameter,
@@ -209,7 +209,7 @@ fn generate_cr3bp_orbit_family(
         })
         .collect();
     Ok(Cr3bpOrbitFamilyResult {
-        system: system.id.as_str().to_string(),
+        system: system.key(),
         family: family.as_str().to_string(),
         libration_point: libration_point.index(),
         accepted_count: result.continuation.accepted_count,
@@ -221,22 +221,22 @@ fn generate_cr3bp_orbit_family(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, seed, config))]
+#[pyo3(signature = (system, seed, config))]
 fn generate_cr3bp_manifold(
     py: Python<'_>,
-    system_id: &str,
+    system: PyCr3bpSystemInput,
     seed: &OrbitSeed,
     config: &ManifoldConfig,
 ) -> PyResult<Cr3bpManifoldResult> {
-    let system = named_system(system_id).map_err(to_py_err)?;
-    let seed_request = seed.to_seed_request(system)?;
+    let system = system.to_core()?;
+    let seed_request = seed.to_seed_request(&system)?;
     let family = seed_request.family;
     let libration_point = seed_request.libration_point;
     let direction = config.parse_direction()?;
     let stable = config.stable;
     let direction_str = direction.as_str().to_string();
     let request = Cr3bpManifoldRequest {
-        system,
+        system: system.clone(),
         family,
         libration_point,
         amplitude_x: seed_request.amplitude_x,
@@ -264,7 +264,7 @@ fn generate_cr3bp_manifold(
         .map(|inner| Trajectory { inner })
         .collect();
     Ok(Cr3bpManifoldResult {
-        system: system.id.as_str().to_string(),
+        system: system.key(),
         family: family.as_str().to_string(),
         libration_point: libration_point.index(),
         stable,
@@ -275,20 +275,20 @@ fn generate_cr3bp_manifold(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, libration_point, degree=6, energy=0.7, section_coord="q3"))]
+#[pyo3(signature = (system, libration_point, degree=6, energy=0.7, section_coord="q3"))]
 fn generate_cr3bp_center_manifold(
     py: Python<'_>,
-    system_id: &str,
+    system: PyCr3bpSystemInput,
     libration_point: usize,
     degree: usize,
     energy: f64,
     section_coord: &str,
 ) -> PyResult<Cr3bpCenterManifoldResult> {
-    let system = named_system(system_id).map_err(to_py_err)?;
+    let system = system.to_core()?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let section_coord = parse_section_coord(section_coord)?;
     let request = Cr3bpCenterManifoldRequest {
-        system,
+        system: system.clone(),
         libration_point,
         degree,
         energy,
@@ -302,7 +302,7 @@ fn generate_cr3bp_center_manifold(
         result.prepared.runtime.tables(),
     );
     Ok(Cr3bpCenterManifoldResult {
-        system: system.id.as_str().to_string(),
+        system: system.key(),
         libration_point: libration_point.index(),
         degree,
         energy,
@@ -313,10 +313,10 @@ fn generate_cr3bp_center_manifold(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, libration_point, degree=6, energy=0.7, section_coord="q3", axis_x="p2", axis_y="q3", seeding_strategy=None, n_seeds=None, iterations=None))]
+#[pyo3(signature = (system, libration_point, degree=6, energy=0.7, section_coord="q3", axis_x="p2", axis_y="q3", seeding_strategy=None, n_seeds=None, iterations=None))]
 fn generate_cr3bp_center_manifold_map(
     py: Python<'_>,
-    system_id: &str,
+    system: PyCr3bpSystemInput,
     libration_point: usize,
     degree: usize,
     energy: f64,
@@ -327,11 +327,11 @@ fn generate_cr3bp_center_manifold_map(
     n_seeds: Option<usize>,
     iterations: Option<usize>,
 ) -> PyResult<Cr3bpCenterManifoldMapResult> {
-    let system = named_system(system_id).map_err(to_py_err)?;
+    let system = system.to_core()?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let section_coord = parse_section_coord(section_coord)?;
     let request = Cr3bpCenterManifoldMapRequest {
-        system,
+        system: system.clone(),
         libration_point,
         degree,
         energy,
@@ -373,7 +373,7 @@ fn generate_cr3bp_center_manifold_map(
         .map(|point| vec![point.plane_point[idx_x], point.plane_point[idx_y]])
         .collect::<Vec<_>>();
     Ok(Cr3bpCenterManifoldMapResult {
-        system: system.id.as_str().to_string(),
+        system: system.key(),
         libration_point: libration_point.index(),
         degree,
         energy,
@@ -389,14 +389,14 @@ fn generate_cr3bp_center_manifold_map(
 #[pyfunction]
 fn lift_cr3bp_center_manifold_map_point<'py>(
     py: Python<'py>,
-    system_id: &str,
+    system: PyCr3bpSystemInput,
     libration_point: usize,
     degree: usize,
     energy: f64,
     section_coord: &str,
     point: PyReadonlyArray1<'py, f64>,
 ) -> PyResult<Cr3bpLiftPointResult> {
-    let system = named_system(system_id).map_err(to_py_err)?;
+    let system = system.to_core()?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let section_coord = parse_section_coord(section_coord)?;
     let plane = point.as_slice()?;
@@ -405,7 +405,7 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
     }
     let plane_point = [plane[0], plane[1]];
     let request = Cr3bpCenterManifoldLiftRequest {
-        system,
+        system: system.clone(),
         libration_point,
         degree,
         energy,
@@ -416,7 +416,7 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
         .detach(move || Cr3bpService::lift_center_manifold_point(request))
         .map_err(to_py_err)?;
     Ok(Cr3bpLiftPointResult {
-        system: system.id.as_str().to_string(),
+        system: system.key(),
         libration_point: libration_point.index(),
         degree,
         energy,
@@ -427,62 +427,59 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, source_seed, target_seed, source_stable, source_direction, target_stable, target_direction, config, section, ctx))]
+#[pyo3(signature = (system, source_seed, target_seed, source_config, target_config, section, ctx))]
 fn generate_cr3bp_heteroclinic_connections(
     py: Python<'_>,
-    system_id: &str,
+    system: PyCr3bpSystemInput,
     source_seed: &OrbitSeed,
     target_seed: &OrbitSeed,
-    source_stable: bool,
-    source_direction: &str,
-    target_stable: bool,
-    target_direction: &str,
-    config: &ManifoldConfig,
+    source_config: &ManifoldConfig,
+    target_config: &ManifoldConfig,
     section: &HeteroclinicSectionConfig,
     ctx: &PyContext,
 ) -> PyResult<PyTransferResult> {
-    let system = named_system(system_id).map_err(to_py_err)?;
-    let source_seed_request = source_seed.to_seed_request(system)?;
-    let target_seed_request = target_seed.to_seed_request(system)?;
+    let system = system.to_core()?;
+    let source_seed_request = source_seed.to_seed_request(&system)?;
+    let target_seed_request = target_seed.to_seed_request(&system)?;
 
     // Extract all data from borrowed Python types before releasing the GIL
     let source_request = Cr3bpManifoldRequest {
-        system,
+        system: system.clone(),
         family: source_seed_request.family,
         libration_point: source_seed_request.libration_point,
         amplitude_x: source_seed_request.amplitude_x,
         amplitude_z: source_seed_request.amplitude_z,
         zenith: source_seed_request.zenith,
         target_jacobi: source_seed_request.target_jacobi,
-        stable: source_stable,
-        direction: parse_manifold_direction(source_direction)?,
-        step: config.step,
-        integration_fraction: config.integration_fraction,
-        eigenvector_index: config.eigenvector_index,
-        displacement: config.displacement,
-        dt: config.dt,
-        method: config.method_str(),
-        order: config.order,
-        propagation_steps: config.propagation_steps,
+        stable: source_config.stable,
+        direction: source_config.parse_direction()?,
+        step: source_config.step,
+        integration_fraction: source_config.integration_fraction,
+        eigenvector_index: source_config.eigenvector_index,
+        displacement: source_config.displacement,
+        dt: source_config.dt,
+        method: source_config.method_str(),
+        order: source_config.order,
+        propagation_steps: source_config.propagation_steps,
     };
     let target_request = Cr3bpManifoldRequest {
-        system,
+        system: system.clone(),
         family: target_seed_request.family,
         libration_point: target_seed_request.libration_point,
         amplitude_x: target_seed_request.amplitude_x,
         amplitude_z: target_seed_request.amplitude_z,
         zenith: target_seed_request.zenith,
         target_jacobi: target_seed_request.target_jacobi,
-        stable: target_stable,
-        direction: parse_manifold_direction(target_direction)?,
-        step: config.step,
-        integration_fraction: config.integration_fraction,
-        eigenvector_index: config.eigenvector_index,
-        displacement: config.displacement,
-        dt: config.dt,
-        method: config.method_str(),
-        order: config.order,
-        propagation_steps: config.propagation_steps,
+        stable: target_config.stable,
+        direction: target_config.parse_direction()?,
+        step: target_config.step,
+        integration_fraction: target_config.integration_fraction,
+        eigenvector_index: target_config.eigenvector_index,
+        displacement: target_config.displacement,
+        dt: target_config.dt,
+        method: target_config.method_str(),
+        order: target_config.order,
+        propagation_steps: target_config.propagation_steps,
     };
 
     let plane_coord0 = section.plane_coord0.clone();
@@ -536,16 +533,6 @@ fn parse_initial_condition_family(
     Ok(Cr3bpInitialConditionFamily::Periodic(
         native_core::cr3bp::Cr3bpPeriodicOrbitFamily::parse(value)?,
     ))
-}
-
-fn parse_manifold_direction(value: &str) -> PyResult<Cr3bpManifoldDirection> {
-    match value.to_ascii_lowercase().as_str() {
-        "positive" => Ok(Cr3bpManifoldDirection::Positive),
-        "negative" => Ok(Cr3bpManifoldDirection::Negative),
-        _ => Err(PyValueError::new_err(
-            "direction must be 'positive' or 'negative'",
-        )),
-    }
 }
 
 fn parse_section_coord(value: &str) -> PyResult<CenterSectionCoord> {
@@ -697,8 +684,8 @@ mod tests {
         context::Context,
         coordinates::cr3bp::rotating_to_inertial,
         cr3bp::{
-            Cr3bpCenterManifoldMapRequest as CoreCenterManifoldMapRequest, Cr3bpLibrationPointId,
-            Cr3bpOrbitFamilyRequest as CoreOrbitFamilyRequest,
+            Cr3bpCenterManifoldMapRequest as CoreCenterManifoldMapRequest, Cr3bpDynamicSystem,
+            Cr3bpLibrationPointId, Cr3bpOrbitFamilyRequest as CoreOrbitFamilyRequest,
             Cr3bpOrbitFamilyTarget as CoreOrbitFamilyTarget, Cr3bpPeriodicOrbitFamily,
             Cr3bpService, Cr3bpZenith, named_system,
             service::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest},
@@ -812,7 +799,7 @@ mod tests {
     #[test]
     fn generate_cr3bp_initial_condition_matches_core_service() {
         let binding_result = generate_cr3bp_initial_condition(
-            "earth_moon",
+            crate::types::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
             "halo",
             1,
             None,
@@ -825,9 +812,11 @@ mod tests {
         )
         .expect("binding initial-condition call should succeed");
 
-        let system = named_system("earth_moon").expect("earth_moon should resolve");
+        let system = Cr3bpDynamicSystem::from_static(
+            &named_system("earth_moon").expect("earth_moon should resolve"),
+        );
         let core_result = Cr3bpService::generate_initial_condition(Cr3bpInitialConditionRequest {
-            system,
+            system: system.clone(),
             family: Cr3bpInitialConditionFamily::Periodic(Cr3bpPeriodicOrbitFamily::Halo),
             libration_point: Cr3bpLibrationPointId::L1,
             amplitude_x: None,
@@ -851,6 +840,32 @@ mod tests {
     }
 
     #[test]
+    fn generate_cr3bp_initial_condition_accepts_typed_dynamic_system_input() {
+        let system = crate::types::cr3bp::PyCr3bpSystem {
+            inner: Cr3bpDynamicSystem::new("mars", "phobos", 42828.375816, 0.0007112, 9376.0)
+                .expect("dynamic system should build"),
+        };
+
+        let result = generate_cr3bp_initial_condition(
+            crate::types::cr3bp::PyCr3bpSystemInput::Typed(system),
+            "halo",
+            1,
+            None,
+            None,
+            Some(0.01),
+            "northern",
+            None,
+            0.0,
+            0.0,
+        )
+        .expect("binding initial-condition call should accept typed dynamic systems");
+
+        assert_eq!(result.system, "mars_phobos");
+        assert!(result.initial_state.iter().all(|value| value.is_finite()));
+        assert_eq!(result.mu, 0.0007112 / (42828.375816 + 0.0007112));
+    }
+
+    #[test]
     fn generate_cr3bp_orbit_family_matches_core_service() {
         Python::initialize();
         Python::attach(|py| {
@@ -867,7 +882,7 @@ mod tests {
 
             let binding_result = generate_cr3bp_orbit_family(
                 py,
-                "earth_moon",
+                crate::types::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
                 &seed,
                 &ctx,
                 "auto",
@@ -878,12 +893,14 @@ mod tests {
             )
             .expect("binding orbit-family call should succeed");
 
-            let system = named_system("earth_moon").expect("earth_moon should resolve");
+            let system = Cr3bpDynamicSystem::from_static(
+                &named_system("earth_moon").expect("earth_moon should resolve"),
+            );
             let core_result = Cr3bpService::generate_orbit_family(
                 CoreOrbitFamilyRequest {
-                    system,
+                    system: system.clone(),
                     seed: seed
-                        .to_seed_request(system)
+                        .to_seed_request(&system)
                         .expect("seed should convert to core request"),
                     target: CoreOrbitFamilyTarget::Auto,
                     target_parameter: None,
@@ -941,9 +958,16 @@ mod tests {
                 propagation_steps: 200,
             };
 
-            let binding_result = generate_cr3bp_manifold(py, "earth_moon", &seed, &config)
-                .expect("binding manifold call should succeed");
-            let system = named_system("earth_moon").expect("earth_moon should resolve");
+            let binding_result = generate_cr3bp_manifold(
+                py,
+                crate::types::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
+                &seed,
+                &config,
+            )
+            .expect("binding manifold call should succeed");
+            let system = Cr3bpDynamicSystem::from_static(
+                &named_system("earth_moon").expect("earth_moon should resolve"),
+            );
             let trajectory = &binding_result.trajectories[0].inner;
 
             assert_eq!(trajectory.units(), UnitSystem::Nondimensional);
@@ -984,7 +1008,7 @@ mod tests {
         Python::attach(|py| {
             let binding_result = generate_cr3bp_center_manifold_map(
                 py,
-                "earth_moon",
+                crate::types::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
                 1,
                 4,
                 0.7,
@@ -999,7 +1023,9 @@ mod tests {
 
             let core_result =
                 Cr3bpService::generate_center_manifold_map(CoreCenterManifoldMapRequest {
-                    system: named_system("earth_moon").expect("earth_moon should resolve"),
+                    system: Cr3bpDynamicSystem::from_static(
+                        &named_system("earth_moon").expect("earth_moon should resolve"),
+                    ),
                     libration_point: Cr3bpLibrationPointId::L1,
                     degree: 4,
                     energy: 0.7,

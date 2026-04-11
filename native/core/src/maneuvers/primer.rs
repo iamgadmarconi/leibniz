@@ -463,10 +463,13 @@ fn analysis_request(
             (
                 ScenarioSpec::new(
                     DynamicsSpec::Cr3bp {
-                        system: None,
-                        primary: Some(primary.clone()),
-                        secondary: Some(secondary.clone()),
-                        mu: Some(crate::units::GravParam::new(mu.raw())),
+                        system: crate::cr3bp::Cr3bpDynamicSystem::new(
+                            primary.as_str(),
+                            secondary.as_str(),
+                            1.0 - mu.raw(),
+                            mu.raw(),
+                            1.0,
+                        )?,
                     },
                     "ANALYSIS_CR3BP",
                     Some(0.0),

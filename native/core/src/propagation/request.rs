@@ -392,6 +392,7 @@ impl Validatable for PropagationRequest {
 mod tests {
     use super::*;
     use crate::{
+        cr3bp::Cr3bpDynamicSystem,
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand},
         polynomial::{IndexTables, algebra::C64, ops},
@@ -825,10 +826,7 @@ mod tests {
     fn scenario_backed_request_frame_origin_never_uses_unknown_names() {
         let scenario = ScenarioSpec::new(
             DynamicsSpec::Cr3bp {
-                system: Some("earth_moon".into()),
-                primary: None,
-                secondary: None,
-                mu: None,
+                system: Cr3bpDynamicSystem::named("earth_moon").expect("earth_moon should resolve"),
             },
             "EM_ROT",
             None,
@@ -1136,10 +1134,7 @@ mod tests {
         .expect("state should build");
         let scenario = ScenarioSpec::new(
             DynamicsSpec::Cr3bp {
-                system: Some("earth_moon".into()),
-                primary: None,
-                secondary: None,
-                mu: None,
+                system: Cr3bpDynamicSystem::named("earth_moon").expect("earth_moon should resolve"),
             },
             "EM_ROT",
             None,

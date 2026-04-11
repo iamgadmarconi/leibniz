@@ -6,7 +6,7 @@ use super::{
         CorrectedInitialCondition, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
         corrected_initial_condition,
     },
-    systems::Cr3bpSystemDescriptor,
+    systems::Cr3bpDynamicSystem,
 };
 use crate::{
     dynamics::{
@@ -45,9 +45,9 @@ impl Cr3bpManifoldDirection {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Cr3bpManifoldRequest {
-    pub system: Cr3bpSystemDescriptor,
+    pub system: Cr3bpDynamicSystem,
     pub family: Cr3bpPeriodicOrbitFamily,
     pub libration_point: Cr3bpLibrationPointId,
     pub amplitude_x: Option<f64>,
@@ -95,7 +95,7 @@ pub fn generate_manifold(request: Cr3bpManifoldRequest) -> LeibnizResult<Cr3bpMa
         request.system.mu,
         corrected.initial_state,
         &orbit_times,
-        request,
+        &request,
     )?;
     let monodromy = final_monodromy(&variational_samples)?;
     let eigenvector =
@@ -123,7 +123,7 @@ pub fn generate_manifold(request: Cr3bpManifoldRequest) -> LeibnizResult<Cr3bpMa
             perturbed,
             &branch_times,
             request.stable,
-            request,
+            &request,
         )?;
         trajectories.push(trajectory);
     }
@@ -187,7 +187,7 @@ fn sample_times(tf: f64, dt: f64) -> Vec<f64> {
     (0..=n).map(|i| tf * i as f64 / n as f64).collect()
 }
 
-fn integrator_config(request: Cr3bpManifoldRequest) -> IntegratorConfig {
+fn integrator_config(request: &Cr3bpManifoldRequest) -> IntegratorConfig {
     let method = match request.method {
         "fixed" => match request.order {
             4 => IntegratorMethod::Rk4,
@@ -213,7 +213,7 @@ fn propagate_variational_samples(
     mu: f64,
     initial_state: [f64; 6],
     t_eval: &[f64],
-    request: Cr3bpManifoldRequest,
+    request: &Cr3bpManifoldRequest,
 ) -> LeibnizResult<Vec<[f64; 42]>> {
     let prepared = crate::dynamics::cr3bp::prepare_variational_runtime(mu)?;
     let y0 = Cr3bpVariational::initial_state(&initial_state).to_vec();
@@ -235,7 +235,7 @@ fn propagate_branch(
     y0: [f64; 6],
     t_eval: &[f64],
     reversed_time: bool,
-    request: Cr3bpManifoldRequest,
+    request: &Cr3bpManifoldRequest,
 ) -> LeibnizResult<Trajectory> {
     if reversed_time {
         let model = TimeReversedCr3bp { mu };
@@ -269,7 +269,7 @@ fn propagate_branch(
 fn build_cr3bp_trajectory(
     result: IntegrationResult,
     model: &dyn DynamicsModel,
-    system: &Cr3bpSystemDescriptor,
+    system: &Cr3bpDynamicSystem,
 ) -> LeibnizResult<Trajectory> {
     let context = model.context();
     let frame = Frame::new(
@@ -412,25 +412,14 @@ impl AccelDiagnosticsProvider for TimeReversedCr3bp {}
 mod tests {
     use super::*;
     use crate::{
-        cr3bp::{Cr3bpSystemDescriptor, Cr3bpSystemId},
-        dynamics::context::UnitSystem,
-        state_layout::StateLayout,
+        cr3bp::Cr3bpDynamicSystem, dynamics::context::UnitSystem, state_layout::StateLayout,
     };
-
-    const MU: f64 = 0.012150585609624;
 
     #[test]
     fn manifold_generation_returns_canonical_trajectory_history() {
         let result = generate_manifold(Cr3bpManifoldRequest {
-            system: Cr3bpSystemDescriptor {
-                id: Cr3bpSystemId::EarthMoon,
-                primary: "earth",
-                secondary: "moon",
-                mu_primary: 398600.435507,
-                mu_secondary: 4902.800066,
-                mu: MU,
-                distance_scale_km: 384400.0,
-            },
+            system: Cr3bpDynamicSystem::new("earth", "moon", 398600.435507, 4902.800066, 384400.0)
+                .expect("dynamic system should build"),
             family: Cr3bpPeriodicOrbitFamily::Lyapunov,
             libration_point: Cr3bpLibrationPointId::L1,
             amplitude_x: Some(0.01),

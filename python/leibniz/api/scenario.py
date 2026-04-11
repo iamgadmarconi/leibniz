@@ -24,8 +24,7 @@ class CR3BPDynamics:
     """Circular Restricted Three-Body Problem dynamics."""
 
     type: str = "cr3bp"
-    system: str = "earth_moon"
-    mu: Optional[float] = None
+    system: str | _native.Cr3bpSystem = "earth_moon"
 
 
 @dataclass
@@ -104,7 +103,7 @@ class Scenario:
         if isinstance(self._dynamics, TwoBodyDynamics):
             native_dynamics = _native.PyDynamicsSpec.two_body()
         elif isinstance(self._dynamics, CR3BPDynamics):
-            native_dynamics = _native.PyDynamicsSpec.cr3bp(self._dynamics.system, self._dynamics.mu)
+            native_dynamics = _native.PyDynamicsSpec.cr3bp(self._dynamics.system)
         elif isinstance(self._dynamics, NBodyDynamics):
             native_dynamics = _native.PyDynamicsSpec.nbody()
         elif isinstance(self._dynamics, HamiltonianDynamics):
@@ -185,13 +184,19 @@ class Scenario:
         self._dynamics = NBodyDynamics()
         return self
 
-    def set_cr3bp(self, system: str, *, mu: Optional[float] = None) -> Scenario:
-        parts = [part.strip().lower() for part in system.split("_") if part.strip()]
-        if len(parts) == 2:
-            for body in parts:
-                if body not in self._body_names:
-                    self._body_names.append(body)
-        self._dynamics = CR3BPDynamics(system=system, mu=mu)
+    def set_cr3bp(self, system: str | _native.Cr3bpSystem) -> Scenario:
+        if isinstance(system, str):
+            parts = [part.strip().lower() for part in system.split("_") if part.strip()]
+            if len(parts) == 2:
+                for body in parts:
+                    if body not in self._body_names:
+                        self._body_names.append(body)
+        else:
+            for body in (system.primary, system.secondary):
+                key = body.strip().lower()
+                if key not in self._body_names:
+                    self._body_names.append(key)
+        self._dynamics = CR3BPDynamics(system=system)
         return self
 
     def set_hamiltonian(

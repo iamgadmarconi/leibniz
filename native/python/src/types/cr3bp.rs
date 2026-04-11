@@ -1,8 +1,121 @@
 use native_core::cr3bp::{
-    Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpPeriodicOrbitFamily, Cr3bpSystemDescriptor,
+    Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpPeriodicOrbitFamily,
     Cr3bpZenith, OrbitFamilySeedRequest,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
+
+#[pyclass(name = "Cr3bpSystem", from_py_object)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PyCr3bpSystem {
+    pub(crate) inner: Cr3bpDynamicSystem,
+}
+
+#[pymethods]
+impl PyCr3bpSystem {
+    #[new]
+    #[pyo3(signature = (primary, secondary, *, mu_primary, mu_secondary, distance_scale_km))]
+    fn new(
+        primary: &str,
+        secondary: &str,
+        mu_primary: f64,
+        mu_secondary: f64,
+        distance_scale_km: f64,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            inner: Cr3bpDynamicSystem::new(
+                primary,
+                secondary,
+                mu_primary,
+                mu_secondary,
+                distance_scale_km,
+            )
+            .map_err(|err| PyValueError::new_err(err.to_string()))?,
+        })
+    }
+
+    #[staticmethod]
+    fn named(system_id: &str) -> PyResult<Self> {
+        Ok(Self {
+            inner: Cr3bpDynamicSystem::named(system_id)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?,
+        })
+    }
+
+    #[getter]
+    fn key(&self) -> String {
+        self.inner.key()
+    }
+
+    #[getter]
+    fn primary(&self) -> &str {
+        &self.inner.primary
+    }
+
+    #[getter]
+    fn secondary(&self) -> &str {
+        &self.inner.secondary
+    }
+
+    #[getter]
+    fn named_id(&self) -> Option<&str> {
+        self.inner.named_id.map(|id| id.as_str())
+    }
+
+    #[getter]
+    fn mu_primary(&self) -> f64 {
+        self.inner.mu_primary
+    }
+
+    #[getter]
+    fn mu_secondary(&self) -> f64 {
+        self.inner.mu_secondary
+    }
+
+    #[getter]
+    fn mu(&self) -> f64 {
+        self.inner.mu
+    }
+
+    #[getter]
+    fn distance_scale_km(&self) -> f64 {
+        self.inner.distance_scale_km
+    }
+
+    #[getter]
+    fn time_scale_s(&self) -> f64 {
+        self.inner.time_scale_s()
+    }
+
+    #[getter]
+    fn velocity_scale_km_s(&self) -> f64 {
+        self.inner.velocity_scale_km_s()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Cr3bpSystem(key='{}', primary='{}', secondary='{}')",
+            self.inner.key(),
+            self.inner.primary,
+            self.inner.secondary,
+        )
+    }
+}
+
+#[derive(Debug, Clone, FromPyObject)]
+pub(crate) enum PyCr3bpSystemInput {
+    Named(String),
+    Typed(PyCr3bpSystem),
+}
+
+impl PyCr3bpSystemInput {
+    pub(crate) fn to_core(&self) -> PyResult<Cr3bpDynamicSystem> {
+        match self {
+            Self::Named(value) => Cr3bpDynamicSystem::named(value)
+                .map_err(|err| PyValueError::new_err(err.to_string())),
+            Self::Typed(system) => Ok(system.inner.clone()),
+        }
+    }
+}
 
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +227,7 @@ impl OrbitSeed {
 impl OrbitSeed {
     pub(crate) fn to_seed_request(
         &self,
-        system: Cr3bpSystemDescriptor,
+        system: &Cr3bpDynamicSystem,
     ) -> PyResult<OrbitFamilySeedRequest> {
         let libration_point = Cr3bpLibrationPointId::parse(self.libration_point)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;

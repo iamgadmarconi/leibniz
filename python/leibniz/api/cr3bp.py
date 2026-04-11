@@ -10,6 +10,7 @@ import leibniz._native as _native
 from .context import Context
 
 from leibniz._native import (
+    Cr3bpSystem,
     OrbitSeed,
     OrbitFamily,
     Zenith,
@@ -145,18 +146,22 @@ class CR3BP:
         manifold = cr3bp.manifold(family="halo", libration_point="L2")
     """
 
-    def __init__(self, system: str = "earth_moon") -> None:
-        self._system = system.strip().lower()
+    def __init__(self, system: str | Cr3bpSystem = "earth_moon") -> None:
+        self._system = system.strip().lower() if isinstance(system, str) else system
 
     # -- Properties ----------------------------------------------------------
 
     @property
     def system(self) -> str:
-        return self._system
+        return self._system if isinstance(self._system, str) else self._system.key
 
     @property
     def mu(self) -> float:
-        return _native.cr3bp_mu_for_system(self._system)
+        return (
+            _native.cr3bp_mu_for_system(self._system)
+            if isinstance(self._system, str)
+            else self._system.mu
+        )
 
     @property
     def system_info(self):
@@ -212,7 +217,7 @@ class CR3BP:
         step_size: float = 0.01,
         max_members: int = 30,
         propagation_steps: int = 1000,
-        ctx: Optional[Context] = None,
+        ctx: Context,
     ):
         """Compute a family of periodic orbits via numerical continuation."""
 
@@ -221,11 +226,10 @@ class CR3BP:
             amplitude_x, amplitude_y, amplitude_z,
             zenith, target_jacobi,
         )
-        native_ctx = (ctx or Context()).native
         return _native.generate_cr3bp_orbit_family(
             self._system,
             seed,
-            native_ctx,
+            ctx.native,
             target_axis, target_parameter,
             step_size, max_members, propagation_steps,
         )
@@ -366,16 +370,16 @@ class CR3BP:
             tgt_seed.amplitude_x, None, tgt_seed.amplitude_z,
             tgt_seed.zenith, tgt_seed.target_jacobi,
         )
-        native_config = _make_manifold_config(src_mfld)
+        native_source_config = _make_manifold_config(src_mfld)
+        native_target_config = _make_manifold_config(tgt_mfld)
         native_section = _make_section_config(sec, srch)
 
         return _native.generate_cr3bp_heteroclinic_connections(
             self._system,
             native_source_seed,
             native_target_seed,
-            src_mfld.stable, src_mfld.direction,
-            tgt_mfld.stable, tgt_mfld.direction,
-            native_config,
+            native_source_config,
+            native_target_config,
             native_section,
             ctx.native,
         )
