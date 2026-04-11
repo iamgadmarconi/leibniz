@@ -289,6 +289,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::types::{burn::PyBurnTrigger, maneuver_command::PyManeuverCommand};
 
     #[test]
     fn from_core_preserves_the_native_canonical_plan() {
@@ -329,5 +330,49 @@ mod tests {
         assert_eq!(py_result.total_delta_v, 0.2);
         assert!(py_result.converged);
         assert_eq!(py_result.steps[0].n_burns, 1);
+    }
+
+    #[test]
+    fn from_core_keeps_finite_commands_command_centric() {
+        let finite = PyManeuverCommand::finite(
+            vec![("main".to_string(), 0.75)],
+            PyBurnTrigger::epoch(30.0).expect("epoch trigger should build"),
+            "vnb",
+            "fixed",
+            Some([0.0, 1.0, 0.0]),
+            0.5,
+            Some(45.0),
+            None,
+            false,
+        )
+        .expect("finite command should build");
+        let plan = ManeuverPlan::new(vec![finite.inner.clone()])
+            .expect("plan should validate")
+            .into_inner();
+        let result = PlanningResult {
+            plan,
+            report: PlanningReport {
+                total_delta_v: 0.0,
+                converged: true,
+                recipe_used: "finite".into(),
+                steps_completed: Vec::new(),
+                diagnostics: None,
+                primer_refined: false,
+                element_targets: None,
+                capture_body: None,
+            },
+        };
+
+        let py_result = ObjectivePlanResult::from_core(&result);
+
+        assert_eq!(py_result.commands.len(), 1);
+        assert!(matches!(
+            py_result.commands[0].inner,
+            native_core::maneuvers::types::ManeuverCommand::Finite(_)
+        ));
+        assert!(
+            py_result.burns.is_empty(),
+            "finite commands should remain canonical commands, not be reconstructed as burns",
+        );
     }
 }

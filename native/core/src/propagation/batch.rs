@@ -580,8 +580,8 @@ mod tests {
             DynamicsSpec::Hamiltonian { jac_h, clmo },
             "CANONICAL",
             None,
-            Some(BodyId::new("earth").expect("body id should build")),
-            vec![BodyId::new("earth").expect("body id should build")],
+            None,
+            Vec::new(),
             Vec::new(),
         )
         .expect("scenario should build");
@@ -919,6 +919,33 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].indices, vec![0, 1]);
         assert_eq!(groups[0].t_span, [0.0, 0.2]);
+    }
+
+    #[test]
+    fn batch_runs_hamiltonian_requests_without_physical_body_origin_fallbacks() {
+        let requests = vec![hamiltonian_request(), hamiltonian_request()];
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+
+        let response = BatchPropagationService::run_with_parallelism(requests, ctx, Some(1))
+            .expect("Hamiltonian batch should succeed");
+
+        assert_eq!(response.success_count(), 2);
+        assert_eq!(response.failure_count(), 0);
+        for item in response.results {
+            let BatchItemResult::Ok(result) = item else {
+                panic!("Hamiltonian batch item should succeed");
+            };
+            assert_eq!(
+                result.trajectory.metadata().state_layout,
+                crate::state_layout::StateLayout::Hamiltonian6
+            );
+            assert_eq!(
+                result.trajectory.frame().origin,
+                crate::trajectory::FrameOrigin::CentralBody("CANONICAL".into())
+            );
+        }
     }
 
     #[test]

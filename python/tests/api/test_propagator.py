@@ -59,6 +59,34 @@ def _leo_state() -> SpacecraftState:
     return SpacecraftState.translational(LEO_STATE, frame="J2000", epoch=0.0)
 
 
+def _harmonic_oscillator_payload() -> tuple[list[list[list[float]]], list[list[int]]]:
+    return (
+        [
+            [[0.0], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            [[0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            [[0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            [[0.0], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0]],
+            [[0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            [[0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+        ],
+        [[0], [0, 1, 64, 4096, 262144, 16777216]],
+    )
+
+
+def _hamiltonian_scenario() -> Scenario:
+    jac_h, clmo = _harmonic_oscillator_payload()
+    return Scenario(frame="CANONICAL").set_hamiltonian(jac_h, clmo)
+
+
+def _hamiltonian_state(state_vector: list[float] | None = None) -> SpacecraftState:
+    return SpacecraftState.hamiltonian(
+        state_vector or [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        frame="CANONICAL",
+        time_value=0.0,
+        time_tag="relative_seconds",
+    )
+
+
 def _dummy_native_response(num_points: int = 2):
     trajectory = _native.Trajectory(
         np.array([0.0, 1.0], dtype=np.float64),
@@ -311,6 +339,56 @@ class TestPropagate:
         assert isinstance(result, PropagationResponse)
         assert result.trajectory.n_points == 60
         assert np.isfinite(np.asarray(result.trajectory.states)).all()
+
+    def test_hamiltonian_propagation_preserves_canonical_state_contract(self):
+        result = Propagator().propagate(
+            _hamiltonian_scenario(),
+            _leo_spacecraft(),
+            _hamiltonian_state(),
+            time_span=(0.0, 0.1),
+            num_points=3,
+            ctx=_ctx(),
+        )
+
+        assert isinstance(result, PropagationResponse)
+        assert result.trajectory.state_layout == "hamiltonian6"
+        assert result.trajectory.units == "unknown"
+        assert result.trajectory.frame_info.origin == "CANONICAL"
+        assert result.trajectory.frame_info.axes == "unknown"
+
+        state = result.trajectory.state_at(0.05)
+        assert state.state_layout == "hamiltonian6"
+        assert state.q[0] == pytest.approx(np.cos(0.05), rel=0.0, abs=1e-3)
+        assert state.p[0] == pytest.approx(-np.sin(0.05), rel=0.0, abs=1e-3)
+
+        with pytest.raises(ValueError, match="Hamiltonian6"):
+            _ = state.position
+        with pytest.raises(ValueError, match="Hamiltonian6|translational position/velocity semantics"):
+            result.trajectory.position_at(0.05)
+
+    def test_hamiltonian_batch_propagation_uses_canonical_batch_boundary(self):
+        result = Propagator().propagate_batch(
+            _hamiltonian_scenario(),
+            [_leo_spacecraft("h1"), _leo_spacecraft("h2")],
+            [
+                _hamiltonian_state(),
+                _hamiltonian_state([0.5, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            ],
+            time_span=(0.0, 0.1),
+            num_points=3,
+            ctx=_ctx(),
+            max_threads=1,
+        )
+
+        assert result.success_count == 2
+        assert result.failure_count == 0
+        assert all(item.is_ok() for item in result.results)
+        for item in result.results:
+            trajectory = item.response.trajectory
+            assert trajectory.state_layout == "hamiltonian6"
+            assert trajectory.units == "unknown"
+            assert trajectory.frame_info.origin == "CANONICAL"
+            assert trajectory.frame_info.axes == "unknown"
 
     def test_repr(self):
         assert "dop853" in repr(Propagator())

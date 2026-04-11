@@ -17,21 +17,18 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{IntegratorConfig, IntegratorMethod},
     maneuvers::types::{BurnTrigger, FiniteBurnDuration, ManeuverCommand, ManeuverPlan},
-    numerics::math::{orbital_period, split_pos_vel},
     propagation::{
         DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
         PropagationRequest, PropagationService,
     },
     scenario::{DynamicsSpec, ScenarioSpec},
     spacecraft::{Spacecraft, SpacecraftState, TimeTag},
-    transfers::kepler::ic2par_ta,
     validation::{Validatable, Validated},
 };
 
 const DEFAULT_EVENT_SEARCH_WINDOW_S: f64 = 86_400.0;
 const MIN_PREPARED_PLANNING_SPAN_S: f64 = 1.0;
 const DEFAULT_PLANNING_MAX_BURNS: u32 = 2;
-const PRIOR_PLAN_REPLAY_POST_COMMAND_EPS_S: f64 = 1.0e-6;
 
 pub struct PlanningService;
 
@@ -41,7 +38,7 @@ impl PlanningService {
         objective: &ManeuverObjective,
         constraints: &ObjectiveConstraints,
         scenario: &Validated<ScenarioSpec>,
-        spacecraft: &Spacecraft,
+        _spacecraft: &Spacecraft,
         initial_state: &SpacecraftState,
         prior_plan: &ManeuverPlan,
         ctx: Context<'_>,
@@ -69,74 +66,47 @@ impl PlanningService {
 
         let epoch = state_epoch.or(scenario.epoch_et()).unwrap_or(0.0);
         let time_origin_epoch = scenario.epoch_et().unwrap_or(epoch);
-        let planning_mu = planning_seed_mu(scenario, ctx)?;
-        let planning_window = derive_planning_window(
-            objective,
-            constraints,
-            prior_plan,
-            state,
-            epoch,
-            planning_mu,
-        );
+        let planning_window = derive_planning_window(objective, constraints, prior_plan, epoch);
         let resolve_times = planning_window_bounds(&planning_window);
         let environment = ctx.resolve_environment(scenario, &resolve_times)?;
         let (mu, dynamics_mode) = planning_dynamics_mode(scenario.dynamics(), &environment)?;
 
-        let integrator = planning_integrator();
-        let mut context = PreparedPlanningContext {
+        Ok(PreparedPlanningContext {
             state,
             epoch,
             mu,
             dynamics_mode,
-            integrator: integrator.clone(),
+            integrator: planning_integrator(),
             planning_window,
             time_origin_epoch,
             environment,
-        };
-
-        if !prior_plan.is_empty() {
-            prior_plan.clone().validate()?;
-            let (replayed_state, replayed_epoch) = replay_prior_plan(
-                scenario,
-                spacecraft,
-                initial_state,
-                prior_plan,
-                planning_window,
-                &integrator,
-                ctx,
-            )?;
-            context.state = replayed_state;
-            context.epoch = replayed_epoch;
-        }
-
-        Ok(context)
+        })
     }
-}
 
-fn planning_seed_mu(scenario: &Validated<ScenarioSpec>, ctx: Context<'_>) -> LeibnizResult<f64> {
-    match scenario.dynamics() {
-        DynamicsSpec::TwoBody | DynamicsSpec::NBody => {
-            let central_body = scenario
-                .central_body()
-                .ok_or_else(|| LeibnizError::validation("scenario central_body is required"))?;
-            let body = ctx.bodies().get(central_body.as_str()).ok_or_else(|| {
-                LeibnizError::validation(format!(
-                    "unknown central body '{}'",
-                    central_body.as_str()
-                ))
-            })?;
-            Ok(body.mu_km3_s2)
+    pub(crate) fn execution_context(
+        base_context: &PreparedPlanningContext,
+        scenario: &Validated<ScenarioSpec>,
+        spacecraft: &Spacecraft,
+        initial_state: &SpacecraftState,
+        prior_plan: &ManeuverPlan,
+    ) -> LeibnizResult<PreparedPlanningContext> {
+        if prior_plan.is_empty() {
+            return Ok(base_context.clone());
         }
-        DynamicsSpec::Cr3bp { system, mu, .. } => match (system.as_deref(), mu.as_ref()) {
-            (Some(system_id), _) => Ok(crate::cr3bp::named_system(system_id)?.mu),
-            (None, Some(mass_ratio)) => Ok(mass_ratio.raw()),
-            (None, None) => Err(LeibnizError::validation(
-                "cr3bp dynamics requires a system or mu",
-            )),
-        },
-        DynamicsSpec::Hamiltonian { .. } => Err(LeibnizError::validation(
-            "objective planning does not support hamiltonian scenario dynamics",
-        )),
+
+        prior_plan.clone().validate()?;
+        let (executed_state, executed_epoch) = materialize_prior_plan_state(
+            base_context,
+            scenario,
+            spacecraft,
+            initial_state,
+            prior_plan,
+        )?;
+
+        let mut context = base_context.clone();
+        context.state = executed_state;
+        context.epoch = executed_epoch;
+        Ok(context)
     }
 }
 
@@ -186,52 +156,48 @@ fn initial_state_epoch(initial_state: &SpacecraftState) -> f64 {
     }
 }
 
-fn replay_prior_plan(
+fn materialize_prior_plan_state(
+    base_context: &PreparedPlanningContext,
     scenario: &Validated<ScenarioSpec>,
     spacecraft: &Spacecraft,
     initial_state: &SpacecraftState,
     prior_plan: &ManeuverPlan,
-    planning_window: TimeWindow,
-    integrator: &IntegratorConfig,
-    ctx: Context<'_>,
 ) -> LeibnizResult<([f64; 6], f64)> {
     let start_epoch = initial_state_epoch(initial_state);
-    let has_event_trigger = prior_plan.commands().iter().any(|command| match command {
-        ManeuverCommand::Impulsive(burn) => matches!(burn.trigger, BurnTrigger::Event(_)),
-        ManeuverCommand::Finite(finite_burn) => {
-            matches!(finite_burn.trigger, BurnTrigger::Event(_))
-        }
-    });
-    let discovery_end = planning_window
+    let execution_end = base_context
+        .planning_window
         .latest
         .max(start_epoch + MIN_PREPARED_PLANNING_SPAN_S)
-        .max(
-            has_event_trigger
-                .then_some(start_epoch + DEFAULT_EVENT_SEARCH_WINDOW_S)
-                .unwrap_or(start_epoch),
-        );
-    let discovery = PropagationService::propagate(
-        prior_plan_replay_request(
-            scenario,
-            spacecraft,
-            initial_state,
-            prior_plan,
-            vec![start_epoch, discovery_end],
-            integrator.clone(),
-        )?,
-        ctx,
+        .max(start_epoch);
+    let request = prior_plan_execution_request(
+        base_context,
+        scenario,
+        spacecraft,
+        initial_state,
+        prior_plan,
+        vec![start_epoch, execution_end],
     )?;
-    let discovery_report = discovery.maneuver_report.as_ref().ok_or_else(|| {
-        LeibnizError::runtime("prior maneuver replay did not return a maneuver execution report")
+    let model_spec = match scenario.dynamics() {
+        DynamicsSpec::Hamiltonian { .. } => scenario.as_ref().to_model_spec()?,
+        _ => base_context.environment.dynamics().to_model_spec()?,
+    };
+    let prepared = crate::propagation::PreparedPropagation::from_resolved(
+        request,
+        base_context.environment.clone(),
+        model_spec,
+    )?;
+    let response = PropagationService::run_preserving_runtime_samples(prepared)?;
+    let report = response.maneuver_report.as_ref().ok_or_else(|| {
+        LeibnizError::runtime("prior maneuver execution did not return a maneuver execution report")
     })?;
-    if discovery_report
+    if report
         .outcomes
         .iter()
         .any(|outcome| outcome.completed_epoch_et.is_none())
     {
         return Err(LeibnizError::validation(format!(
-            "prior maneuver replay left unresolved commands: {:?}",
-            discovery_report
+            "prior maneuver execution left unresolved commands: {:?}",
+            report
                 .outcomes
                 .iter()
                 .filter(|outcome| outcome.completed_epoch_et.is_none())
@@ -240,52 +206,38 @@ fn replay_prior_plan(
         )));
     }
 
-    let replay_epoch = discovery_report
+    let executed_epoch = report
         .outcomes
         .iter()
         .filter_map(|outcome| outcome.completed_epoch_et)
         .max_by(|left, right| left.total_cmp(right))
         .ok_or_else(|| {
             LeibnizError::validation(
-                "prior maneuver replay did not execute any commands within the prepared planning window",
+                "prior maneuver execution did not execute any commands within the prepared planning window",
             )
         })?;
-    let materialize_end = replay_epoch + PRIOR_PLAN_REPLAY_POST_COMMAND_EPS_S;
-    let materialized = PropagationService::propagate(
-        prior_plan_replay_request(
-            scenario,
-            spacecraft,
-            initial_state,
-            prior_plan,
-            replay_materialization_grid(start_epoch, replay_epoch, materialize_end),
-            integrator.clone(),
-        )?,
-        ctx,
-    )?;
-    let replayed_state = extract_replayed_state(&materialized, replay_epoch)?;
+    let executed_state = extract_executed_state(&response, executed_epoch)?;
 
-    Ok((replayed_state, replay_epoch))
+    Ok((executed_state, executed_epoch))
 }
 
-fn prior_plan_replay_request(
+fn prior_plan_execution_request(
+    base_context: &PreparedPlanningContext,
     scenario: &Validated<ScenarioSpec>,
     spacecraft: &Spacecraft,
     initial_state: &SpacecraftState,
     prior_plan: &ManeuverPlan,
     t_eval: Vec<f64>,
-    integrator: IntegratorConfig,
 ) -> LeibnizResult<PropagationRequest> {
-    let mut replay_integrator = integrator;
-    let replay_span =
-        (t_eval[t_eval.len() - 1] - t_eval[0]).max(PRIOR_PLAN_REPLAY_POST_COMMAND_EPS_S);
-    let recommended_max_step = (replay_span / 200.0).max(1.0).min(120.0);
-    if !replay_integrator.max_step.is_finite() || replay_integrator.max_step > recommended_max_step
-    {
-        replay_integrator.max_step = recommended_max_step;
+    let mut integrator = base_context.integrator;
+    let execution_span = (t_eval[t_eval.len() - 1] - t_eval[0]).max(MIN_PREPARED_PLANNING_SPAN_S);
+    let recommended_max_step = (execution_span / 200.0).max(1.0).min(120.0);
+    if !integrator.max_step.is_finite() || integrator.max_step > recommended_max_step {
+        integrator.max_step = recommended_max_step;
     }
     let options = PropagationOptions::new(
         t_eval,
-        replay_integrator,
+        integrator,
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
         DiagnosticsOptions::default(),
     )?;
@@ -299,94 +251,48 @@ fn prior_plan_replay_request(
     )
 }
 
-fn translational_state_prefix(state: &[f64]) -> LeibnizResult<[f64; 6]> {
-    state
-        .get(..6)
-        .ok_or_else(|| {
-            LeibnizError::validation(
-                "prior maneuver replay requires a translational state with at least six components",
-            )
-        })?
-        .try_into()
-        .map_err(|_| {
-            LeibnizError::validation(
-                "prior maneuver replay requires a translational state with exactly six prefix components",
-            )
-        })
-}
-
-fn replay_materialization_grid(start_epoch: f64, replay_epoch: f64, replay_end: f64) -> Vec<f64> {
-    let mut t_eval = vec![start_epoch];
-    if (replay_epoch - start_epoch).abs() > f64::EPSILON {
-        t_eval.push(replay_epoch);
-    }
-    if (replay_end - replay_epoch).abs() > f64::EPSILON {
-        t_eval.push(replay_end);
-    }
-    t_eval
-}
-
-fn extract_replayed_state(
+fn extract_executed_state(
     response: &crate::propagation::PropagationResponse,
-    replay_epoch: f64,
+    executed_epoch: f64,
 ) -> LeibnizResult<[f64; 6]> {
-    const REPLAY_EPOCH_TOL_S: f64 = 1.0e-6;
+    const EXECUTED_EPOCH_TOL_S: f64 = 1.0e-6;
 
     let state_index = response
         .trajectory
         .times()
         .iter()
-        .position(|time| (*time - replay_epoch).abs() <= REPLAY_EPOCH_TOL_S)
+        .position(|time| (*time - executed_epoch).abs() <= EXECUTED_EPOCH_TOL_S)
         .ok_or_else(|| {
             LeibnizError::validation(format!(
-                "prior maneuver replay did not preserve a trajectory sample at epoch {replay_epoch}"
+                "prior maneuver execution did not preserve a trajectory sample at epoch {executed_epoch}"
             ))
         })?;
     let state = response.trajectory.typed_state_at_index(state_index)?;
     let (position, velocity) = state.translational_components()?;
-    let flat_state = [
+
+    Ok([
         position[0],
         position[1],
         position[2],
         velocity[0],
         velocity[1],
         velocity[2],
-    ];
-
-    translational_state_prefix(&flat_state)
+    ])
 }
 
 fn derive_planning_window(
     objective: &ManeuverObjective,
     constraints: &ObjectiveConstraints,
     prior_plan: &ManeuverPlan,
-    state: [f64; 6],
     epoch: f64,
-    mu: f64,
 ) -> TimeWindow {
-    let base_horizon = default_planning_horizon(state, mu, constraints.max_burns);
+    let base_horizon = default_planning_horizon(constraints.max_burns);
     let mut earliest = epoch;
     let mut latest = epoch + base_horizon;
 
-    extend_window_for_constraints(constraints, state, epoch, mu, &mut earliest, &mut latest);
-    extend_window_for_objective(
-        objective,
-        state,
-        epoch,
-        mu,
-        base_horizon,
-        &mut earliest,
-        &mut latest,
-    );
-    extend_window_for_prior_plan(
-        prior_plan,
-        state,
-        epoch,
-        mu,
-        base_horizon,
-        &mut earliest,
-        &mut latest,
-    );
+    extend_window_for_constraints(constraints, epoch, base_horizon, &mut earliest, &mut latest);
+    extend_window_for_objective(objective, epoch, base_horizon, &mut earliest, &mut latest);
+    extend_window_for_prior_plan(prior_plan, epoch, base_horizon, &mut earliest, &mut latest);
 
     if !latest.is_finite() || latest <= earliest {
         latest = earliest + MIN_PREPARED_PLANNING_SPAN_S;
@@ -397,9 +303,7 @@ fn derive_planning_window(
 
 fn extend_window_for_prior_plan(
     prior_plan: &ManeuverPlan,
-    state: [f64; 6],
     epoch: f64,
-    mu: f64,
     base_horizon: f64,
     earliest: &mut f64,
     latest: &mut f64,
@@ -407,19 +311,17 @@ fn extend_window_for_prior_plan(
     for command in prior_plan.commands() {
         match command {
             ManeuverCommand::Impulsive(burn) => {
-                extend_window_for_trigger(&burn.trigger, state, epoch, mu, 0.0, earliest, latest);
+                extend_window_for_trigger(&burn.trigger, epoch, 0.0, earliest, latest);
             }
             ManeuverCommand::Finite(finite_burn) => {
                 let extra_duration = match &finite_burn.duration {
                     FiniteBurnDuration::FixedSeconds(seconds) => *seconds,
-                    FiniteBurnDuration::UntilEvent(_) => event_search_horizon(state, mu, 1),
+                    FiniteBurnDuration::UntilEvent(_) => DEFAULT_EVENT_SEARCH_WINDOW_S,
                     FiniteBurnDuration::UntilDepletion => base_horizon,
                 };
                 extend_window_for_trigger(
                     &finite_burn.trigger,
-                    state,
                     epoch,
-                    mu,
                     extra_duration,
                     earliest,
                     latest,
@@ -431,9 +333,7 @@ fn extend_window_for_prior_plan(
 
 fn extend_window_for_trigger(
     trigger: &BurnTrigger,
-    state: [f64; 6],
     epoch: f64,
-    mu: f64,
     extra_duration: f64,
     earliest: &mut f64,
     latest: &mut f64,
@@ -445,10 +345,12 @@ fn extend_window_for_trigger(
         }
         BurnTrigger::Event(trigger) => {
             let window_start = trigger.window.map(|window| window[0]).unwrap_or(epoch);
+            let default_window_end =
+                epoch + DEFAULT_EVENT_SEARCH_WINDOW_S * (trigger.occurrence.max(1) as f64 + 1.0);
             let window_end = trigger
                 .window
                 .map(|window| window[1])
-                .unwrap_or_else(|| epoch + event_search_horizon(state, mu, trigger.occurrence));
+                .unwrap_or(default_window_end);
             *earliest = earliest.min(window_start + trigger.offset.min(0.0));
             *latest = latest.max(window_end + trigger.offset.max(0.0) + extra_duration.max(0.0));
         }
@@ -457,9 +359,8 @@ fn extend_window_for_trigger(
 
 fn extend_window_for_constraints(
     constraints: &ObjectiveConstraints,
-    state: [f64; 6],
     epoch: f64,
-    mu: f64,
+    base_horizon: f64,
     earliest: &mut f64,
     latest: &mut f64,
 ) {
@@ -471,7 +372,7 @@ fn extend_window_for_constraints(
     match &constraints.burn_timing {
         BurnTimingHint::Free => {}
         BurnTimingHint::AtEvent(_event) => {
-            *latest = latest.max(epoch + event_search_horizon(state, mu, 1));
+            *latest = latest.max(epoch + base_horizon);
         }
         BurnTimingHint::NearEpoch { epoch, tolerance_s } => {
             *earliest = earliest.min(epoch - tolerance_s);
@@ -486,9 +387,7 @@ fn extend_window_for_constraints(
 
 fn extend_window_for_objective(
     objective: &ManeuverObjective,
-    state: [f64; 6],
     epoch: f64,
-    mu: f64,
     base_horizon: f64,
     earliest: &mut f64,
     latest: &mut f64,
@@ -520,20 +419,14 @@ fn extend_window_for_objective(
                 *latest = latest.max(*target_epoch);
             }
             WaitCondition::Event { occurrence, .. } => {
-                *latest = latest.max(epoch + event_search_horizon(state, mu, *occurrence));
+                *latest = latest.max(
+                    epoch + DEFAULT_EVENT_SEARCH_WINDOW_S * ((*occurrence).max(1) as f64 + 1.0),
+                );
             }
         },
         ManeuverObjective::Sequence { objectives } => {
             for sub_objective in objectives {
-                extend_window_for_objective(
-                    sub_objective,
-                    state,
-                    epoch,
-                    mu,
-                    base_horizon,
-                    earliest,
-                    latest,
-                );
+                extend_window_for_objective(sub_objective, epoch, base_horizon, earliest, latest);
             }
         }
         ManeuverObjective::MultiBodyTour { legs } => {
@@ -546,40 +439,9 @@ fn extend_window_for_objective(
     }
 }
 
-fn default_planning_horizon(state: [f64; 6], mu: f64, max_burns: Option<u32>) -> f64 {
-    let period = orbital_period_from_state(state, mu).unwrap_or(DEFAULT_EVENT_SEARCH_WINDOW_S);
-    let burn_count = max_burns.unwrap_or(DEFAULT_PLANNING_MAX_BURNS) as f64;
-    let horizon = period * (burn_count + 2.0);
-    if horizon.is_finite() && horizon > 0.0 {
-        horizon
-    } else {
-        DEFAULT_EVENT_SEARCH_WINDOW_S
-    }
-}
-
-fn event_search_horizon(state: [f64; 6], mu: f64, occurrence: u32) -> f64 {
-    let period = orbital_period_from_state(state, mu).unwrap_or(DEFAULT_EVENT_SEARCH_WINDOW_S);
-    let horizon = period * (occurrence.max(1) as f64 + 1.0);
-    if horizon.is_finite() && horizon > 0.0 {
-        horizon
-    } else {
-        DEFAULT_EVENT_SEARCH_WINDOW_S
-    }
-}
-
-fn orbital_period_from_state(state: [f64; 6], mu: f64) -> Option<f64> {
-    if !mu.is_finite() || mu <= 0.0 {
-        return None;
-    }
-
-    let (r, v) = split_pos_vel(&state);
-    let elements = ic2par_ta(r, v, mu);
-    let sma = elements[0];
-    if sma.is_finite() && sma > 0.0 {
-        Some(orbital_period(sma.abs(), mu))
-    } else {
-        None
-    }
+fn default_planning_horizon(max_burns: Option<u32>) -> f64 {
+    let burn_count = max_burns.unwrap_or(DEFAULT_PLANNING_MAX_BURNS).max(1) as f64;
+    DEFAULT_EVENT_SEARCH_WINDOW_S * burn_count
 }
 
 fn planning_window_bounds(planning_window: &TimeWindow) -> [f64; 2] {

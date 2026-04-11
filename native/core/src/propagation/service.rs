@@ -519,6 +519,19 @@ impl PropagationService {
     }
 
     pub fn run(prepared: PreparedPropagation<'_>) -> LeibnizResult<PropagationResponse> {
+        Self::run_with_grid_resampling(prepared, true)
+    }
+
+    pub(crate) fn run_preserving_runtime_samples(
+        prepared: PreparedPropagation<'_>,
+    ) -> LeibnizResult<PropagationResponse> {
+        Self::run_with_grid_resampling(prepared, false)
+    }
+
+    fn run_with_grid_resampling(
+        prepared: PreparedPropagation<'_>,
+        resample_to_requested_grid: bool,
+    ) -> LeibnizResult<PropagationResponse> {
         run_observed(
             "propagation.run",
             || -> LeibnizResult<PropagationResponse> {
@@ -563,7 +576,9 @@ impl PropagationService {
                     epoch_et,
                     origin,
                 )?;
-                if should_resample_maneuver_output_to_grid(&trajectory, &t_eval) {
+                if resample_to_requested_grid
+                    && should_resample_maneuver_output_to_grid(&trajectory, &t_eval)
+                {
                     trajectory = trajectory.sample_at(&t_eval)?;
                 }
                 let provider_cache_stats = dynamics
@@ -2071,7 +2086,7 @@ mod tests {
     }
 
     #[test]
-    fn scenario_hamiltonian_path_accepts_missing_central_body_metadata() {
+    fn scenario_hamiltonian_path_uses_canonical_origin_when_body_metadata_is_opaque() {
         let system = harmonic_oscillator_system();
         let scenario = ScenarioSpec::new(
             DynamicsSpec::Hamiltonian {
@@ -2118,7 +2133,10 @@ mod tests {
         let response = PropagationService::propagate(request, ctx)
             .expect("scenario Hamiltonian propagation should succeed");
 
-        assert_eq!(response.trajectory.frame().origin, FrameOrigin::Sun);
+        assert_eq!(
+            response.trajectory.frame().origin,
+            FrameOrigin::CentralBody("CANONICAL".into())
+        );
         assert_eq!(
             response.trajectory.metadata().state_layout,
             StateLayout::Hamiltonian6
@@ -3366,8 +3384,8 @@ mod tests {
 
         let prepared = PreparedPropagation::from_resolved(request, environment, model_spec)
             .expect("pre-resolved propagation should prepare");
-        let response = PropagationService::run(prepared)
-            .expect("pre-resolved propagation should succeed");
+        let response =
+            PropagationService::run(prepared).expect("pre-resolved propagation should succeed");
 
         assert_eq!(response.trajectory.n_points(), 3);
         assert_eq!(response.trajectory.dim(), 6);

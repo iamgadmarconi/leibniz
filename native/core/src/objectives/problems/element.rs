@@ -13,7 +13,7 @@ use crate::{
     },
     numerics::math::{join_state, norm3, orbital_period, position, split_pos_vel},
     objectives::{
-        planner::build_dynamics_model,
+        planner::{build_dynamics_model, primer_analysis_mu},
         seeds::{seed_element_target, seed_element_target_gve, seed_multi_element_gve},
         types::{ElementTarget, OrbitalElement, PlanningContext, SolverStrategy, StepResult},
     },
@@ -784,7 +784,7 @@ pub fn solve_element_targeting_with_primer_loop(
     let period = orbital_period(el[0].abs(), ctx.mu);
 
     let analysis_spec = PrimerAnalysisSpec {
-        mu: Some(ctx.mu),
+        mu: primer_analysis_mu(ctx),
         steps_per_arc: 200,
         integrator,
         unit_tol: 1e-4,

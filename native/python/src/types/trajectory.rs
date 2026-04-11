@@ -131,24 +131,36 @@ impl Trajectory {
         validate_finite_slice("states", &states_flat)?;
         let state_layout = parse_state_layout(state_layout)?;
 
-        let origin = match central_body {
-            Some(name) => FrameOrigin::CentralBody(name.to_string()),
-            None => FrameOrigin::CentralBody("unknown".to_string()),
+        let (origin, axes, units) = if state_layout == StateLayout::Hamiltonian6 {
+            (
+                match central_body {
+                    Some(name) => FrameOrigin::CentralBody(name.to_string()),
+                    None => FrameOrigin::CentralBody("CANONICAL".to_string()),
+                },
+                native_core::trajectory::FrameAxes::Unknown,
+                UnitSystem::Unknown,
+            )
+        } else {
+            (
+                match central_body {
+                    Some(name) => FrameOrigin::CentralBody(name.to_string()),
+                    None => FrameOrigin::CentralBody("UNSPECIFIED".to_string()),
+                },
+                native_core::trajectory::FrameAxes::Inertial(
+                    native_core::trajectory::InertialAxes::J2000,
+                ),
+                UnitSystem::DimensionalKm,
+            )
         };
 
-        let frame = Frame::new(
-            origin,
-            native_core::trajectory::FrameAxes::Inertial(
-                native_core::trajectory::InertialAxes::J2000,
-            ),
-        );
+        let frame = Frame::new(origin, axes);
 
         let inner = CoreTrajectory::new(
             times_vec,
             states_flat,
             dim,
             frame,
-            UnitSystem::DimensionalKm,
+            units,
             TrajectoryMetadata {
                 epoch_et,
                 state_layout,
@@ -1011,6 +1023,59 @@ mod tests {
             assert_eq!(frame_semantics, "hamiltonian_canonical");
             assert_eq!(q, vec![4.0, 5.0, 6.0]);
             assert_eq!(p, vec![7.0, 8.0, 9.0]);
+        });
+    }
+
+    #[test]
+    fn hamiltonian_constructor_uses_canonical_unknown_metadata_without_body_fallbacks() {
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let times = PyArray1::from_vec(py, vec![0.0, 1.0]);
+            let states = PyArray2::from_vec2(
+                py,
+                &[
+                    vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    vec![0.5, 0.0, 0.0, -0.5, 0.0, 0.0],
+                ],
+            )
+            .expect("states should allocate");
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("state_layout", "hamiltonian6")
+                .expect("kwargs should accept state_layout");
+
+            let trajectory = trajectory
+                .call((times, states), Some(&kwargs))
+                .expect("constructor should accept hamiltonian6 layout");
+            let central_body: Option<String> = trajectory
+                .getattr("central_body")
+                .expect("trajectory should expose central_body getter")
+                .extract()
+                .expect("central_body should extract");
+            let units: String = trajectory
+                .getattr("units")
+                .expect("trajectory should expose units getter")
+                .extract()
+                .expect("units should extract");
+            let frame_info = trajectory
+                .getattr("frame_info")
+                .expect("trajectory should expose frame_info getter");
+            let origin: String = frame_info
+                .getattr("origin")
+                .expect("frame_info should expose origin getter")
+                .extract()
+                .expect("origin should extract");
+            let axes: String = frame_info
+                .getattr("axes")
+                .expect("frame_info should expose axes getter")
+                .extract()
+                .expect("axes should extract");
+
+            assert_eq!(central_body, Some("CANONICAL".to_string()));
+            assert_eq!(units, "unknown");
+            assert_eq!(origin, "CANONICAL");
+            assert_eq!(axes, "unknown");
         });
     }
 

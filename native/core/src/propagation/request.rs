@@ -185,7 +185,9 @@ impl PropagationRequest {
                 .scenario_spec()
                 .central_body()
                 .map(|body| FrameOrigin::CentralBody(body.as_str().to_string()))
-                .unwrap_or(FrameOrigin::Sun);
+                .unwrap_or_else(|| {
+                    FrameOrigin::CentralBody(self.scenario_spec().frame().to_string())
+                });
         }
         match self
             .scenario_spec()
@@ -950,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn hamiltonian_request_does_not_require_body_origin_metadata() {
+    fn hamiltonian_request_uses_canonical_origin_when_body_metadata_is_opaque() {
         let (jac_h, clmo) = harmonic_oscillator_payload();
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
@@ -979,7 +981,10 @@ mod tests {
         )
         .expect("hamiltonian request should build without central body metadata");
 
-        assert_eq!(request.frame_origin(), FrameOrigin::Sun);
+        assert_eq!(
+            request.frame_origin(),
+            FrameOrigin::CentralBody("CANONICAL".into())
+        );
     }
 
     #[test]
