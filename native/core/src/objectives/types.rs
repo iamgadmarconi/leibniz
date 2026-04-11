@@ -660,7 +660,7 @@ impl StepResult {
         final_epoch: f64,
         metadata: Option<TransferMetadata>,
     ) -> Self {
-        let delta_v = plan.total_delta_v();
+        let delta_v = plan.impulsive_delta_v_sum_km_s();
         Self {
             label: label.into(),
             plan,
@@ -689,15 +689,14 @@ impl StepResult {
         ))
     }
 
-    pub fn burn_count(&self) -> usize {
-        self.plan.impulsive_burns().count()
+    pub fn command_count(&self) -> usize {
+        self.plan.len()
     }
 }
 
 /// Structured report for objective planning.
 #[derive(Debug, Clone)]
 pub struct PlanningReport {
-    pub total_delta_v: f64,
     pub converged: bool,
     pub recipe_used: String,
     pub steps_completed: Vec<StepResult>,

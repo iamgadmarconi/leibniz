@@ -28,13 +28,14 @@ use pyo3::{
 };
 
 use super::transfer_mga::{
-    build_mga_solution, parse_custom_target_spec, parse_ephemeris_tables, sequence_from_indices,
+    build_mga_solution, parse_body_tables, parse_custom_target_spec, sequence_from_indices,
     sequence_from_names,
 };
 use crate::{
     bindings::{common::to_py_err, py_arrays::flat_to_pyarray2},
     types::{
         context::PyContext,
+        spacecraft::PySpacecraftState,
         transfer::{
             DeltaVResult, FlybyResult, KeplerArcSample, LambertSolution, LambertTransferSolution,
             MgaGlobalResult, MgaOptimizeResult, MgaPropagationResult, MgaSequenceEnumResult,
@@ -212,7 +213,10 @@ fn solve_lambert_transfer(
     ))
     .map_err(to_py_err)?;
     let result = py
-        .detach(move || TransferService::run_with_context(request, ctx.inner))
+        .detach(move || {
+            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            TransferService::run(prepared)
+        })
         .map_err(to_py_err)?;
     let payload = match result.outcome() {
         TransferOutcome::LambertBodyLookup(payload) => payload,
@@ -232,8 +236,12 @@ fn solve_lambert_transfer(
         path: path.as_str().to_owned(),
         branch: branch.as_str().to_owned(),
         revolutions,
-        departure_state: payload.departure_state,
-        arrival_state: payload.arrival_state,
+        departure_body: normalize_body_id(departure_body),
+        arrival_body: normalize_body_id(arrival_body),
+        departure_epoch: departure_et,
+        arrival_epoch: arrival_et,
+        departure_state: PySpacecraftState::from_core_state(payload.departure_state.clone()),
+        arrival_state: PySpacecraftState::from_core_state(payload.arrival_state.clone()),
         mu: payload.mu,
         central_body: payload.central_body.clone(),
     })
@@ -285,7 +293,10 @@ fn solve_porkchop_transfer<'py>(
     ))
     .map_err(to_py_err)?;
     let result = py
-        .detach(move || TransferService::run_with_context(request, ctx.inner))
+        .detach(move || {
+            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            TransferService::run(prepared)
+        })
         .map_err(to_py_err)?;
     let payload = match result.outcome() {
         TransferOutcome::LambertPorkchopBodyLookup(payload) => payload,
@@ -330,8 +341,9 @@ fn compute_flyby_transfer<'py>(
         beta,
     ))
     .map_err(to_py_err)?;
-    let result = TransferService::run_with_context(request, ctx.inner).map_err(to_py_err)?;
-    let flyby = match result.outcome() {
+    let prepared = TransferService::prepare_with_context(request, ctx.inner).map_err(to_py_err)?;
+    let result = TransferService::run(prepared).map_err(to_py_err)?;
+    let payload = match result.outcome() {
         TransferOutcome::FlybyBodyLookup(payload) => payload,
         other => {
             return Err(PyValueError::new_err(format!(
@@ -341,14 +353,18 @@ fn compute_flyby_transfer<'py>(
     };
 
     Ok(FlybyResult {
+        body: normalize_body_id(body),
+        v_inf_in: v_inf,
         v_inf_mag: norm3(v_inf),
-        v_inf_out: flyby.v_inf_out,
-        turning_angle_rad: flyby.turning_angle,
-        turning_angle_deg: flyby.turning_angle.to_degrees(),
-        eccentricity: flyby.eccentricity,
-        semi_major_axis_km: flyby.semi_major_axis,
-        periapsis_radius_km: flyby.periapsis_radius,
-        impact_parameter_km: flyby.impact_parameter,
+        v_inf_out: payload.result.v_inf_out,
+        turning_angle_rad: payload.result.turning_angle,
+        turning_angle_deg: payload.result.turning_angle.to_degrees(),
+        eccentricity: payload.result.eccentricity,
+        semi_major_axis_km: payload.result.semi_major_axis,
+        periapsis_radius_km: payload.result.periapsis_radius,
+        periapsis_altitude_km: payload.result.periapsis_radius - payload.body_radius_km,
+        impact_parameter_km: payload.result.impact_parameter,
+        beta_rad: beta,
     })
 }
 
@@ -371,7 +387,10 @@ fn compute_tisserand_grids_transfer<'py>(
     ))
     .map_err(to_py_err)?;
     let result = py
-        .detach(move || TransferService::run_with_context(request, ctx.inner))
+        .detach(move || {
+            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            TransferService::run(prepared)
+        })
         .map_err(to_py_err)?;
     let grids = match result.outcome() {
         TransferOutcome::TisserandBodyLookup(grids) => grids.as_slice(),
@@ -470,7 +489,7 @@ fn solve_lambert_porkchop<'py>(
 #[pyfunction]
 #[pyo3(signature = (
     body_indices,
-    ephemeris_tables,
+    body_tables,
     t0_bounds,
     launch_vinf_bounds,
     tof_bounds,
@@ -510,7 +529,7 @@ fn solve_lambert_porkchop<'py>(
 fn solve_mga_global<'py>(
     py: Python<'py>,
     body_indices: Vec<usize>,
-    ephemeris_tables: &Bound<'py, PyList>,
+    body_tables: &Bound<'py, PyList>,
     t0_bounds: [f64; 2],
     launch_vinf_bounds: [f64; 2],
     tof_bounds: [f64; 2],
@@ -547,7 +566,7 @@ fn solve_mga_global<'py>(
     mbh_perturb: f64,
     seed: u64,
 ) -> PyResult<MgaGlobalResult> {
-    let ephemeris = parse_ephemeris_tables(ephemeris_tables)?;
+    let ephemeris = parse_body_tables(body_tables)?;
     let custom_target = custom_target.map(parse_custom_target_spec).transpose()?;
     let (sequence, sequence_body_ids) = sequence_from_indices(
         body_indices,
@@ -637,7 +656,7 @@ fn solve_mga_global<'py>(
     let solutions: Vec<MgaSolution> = results
         .results
         .iter()
-        .map(|result| build_mga_solution(result, &sequence_body_ids, &ephemeris, result.feasible))
+        .map(|result| build_mga_solution(result, &sequence_body_ids, result.feasible))
         .collect();
 
     Ok(MgaGlobalResult {
@@ -731,7 +750,7 @@ fn enumerate_mga_sequences_native(
 #[pyfunction]
 #[pyo3(signature = (
     sequence,
-    ephemeris_tables,
+    body_tables,
     t0_bounds,
     launch_vinf_bounds,
     tof_bounds_days,
@@ -771,7 +790,7 @@ fn enumerate_mga_sequences_native(
 fn solve_mga<'py>(
     py: Python<'py>,
     sequence: Vec<String>,
-    ephemeris_tables: &Bound<'py, PyList>,
+    body_tables: &Bound<'py, PyList>,
     t0_bounds: [f64; 2],
     launch_vinf_bounds: [f64; 2],
     tof_bounds_days: [f64; 2],
@@ -808,7 +827,7 @@ fn solve_mga<'py>(
     mbh_perturb: f64,
     seed: u64,
 ) -> PyResult<MgaOptimizeResult> {
-    let ephemeris = parse_ephemeris_tables(ephemeris_tables)?;
+    let ephemeris = parse_body_tables(body_tables)?;
     let custom_target = custom_target.map(parse_custom_target_spec).transpose()?;
     let (sequence_spec, sequence_body_ids) = sequence_from_names(
         sequence,
@@ -918,7 +937,7 @@ fn solve_mga<'py>(
     let solutions: Vec<MgaSolution> = feasible_results
         .iter()
         .take(20)
-        .map(|r| build_mga_solution(r, &sequence_body_ids, &ephemeris, true))
+        .map(|r| build_mga_solution(r, &sequence_body_ids, true))
         .collect();
 
     Ok(MgaOptimizeResult {
@@ -1103,7 +1122,10 @@ fn solve_mga_transfer<'py>(
     })
     .map_err(to_py_err)?;
     let result = py
-        .detach(move || TransferService::run_with_context(request, ctx.inner))
+        .detach(move || {
+            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            TransferService::run(prepared)
+        })
         .map_err(to_py_err)?;
     let payload = match result.outcome() {
         TransferOutcome::MgaNamedSequence(payload) => payload,
@@ -1129,14 +1151,7 @@ fn solve_mga_transfer<'py>(
     let solutions = feasible_results
         .iter()
         .take(20)
-        .map(|candidate| {
-            build_mga_solution(
-                candidate,
-                payload.sequence_body_ids.as_slice(),
-                payload.ephemeris_tables.as_slice(),
-                true,
-            )
-        })
+        .map(|candidate| build_mga_solution(candidate, payload.sequence_body_ids.as_slice(), true))
         .collect::<Vec<_>>();
 
     Ok(MgaOptimizeResult {
@@ -1314,6 +1329,8 @@ fn compute_flyby<'py>(
     let result = unpowered_flyby(v_inf, r_p, beta, mu).map_err(to_py_err)?;
 
     Ok(FlybyResult {
+        body: String::new(),
+        v_inf_in: v_inf,
         v_inf_mag: norm3(v_inf),
         v_inf_out: result.v_inf_out,
         turning_angle_rad: result.turning_angle,
@@ -1321,7 +1338,9 @@ fn compute_flyby<'py>(
         eccentricity: result.eccentricity,
         semi_major_axis_km: result.semi_major_axis,
         periapsis_radius_km: result.periapsis_radius,
+        periapsis_altitude_km: f64::NAN,
         impact_parameter_km: result.impact_parameter,
+        beta_rad: beta,
     })
 }
 
@@ -1737,8 +1756,22 @@ mod tests {
 
             assert_eq!(result.central_body, "sun");
             assert!(result.mu.is_finite());
-            assert!(result.departure_state.iter().all(|value| value.is_finite()));
-            assert!(result.arrival_state.iter().all(|value| value.is_finite()));
+            assert_eq!(result.departure_state.state_layout, "translational6");
+            assert_eq!(result.arrival_state.state_layout, "translational6");
+            assert!(
+                result
+                    .departure_state
+                    .state_vector()
+                    .iter()
+                    .all(|value| value.is_finite())
+            );
+            assert!(
+                result
+                    .arrival_state
+                    .state_vector()
+                    .iter()
+                    .all(|value| value.is_finite())
+            );
         });
     }
 

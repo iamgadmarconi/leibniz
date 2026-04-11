@@ -1056,7 +1056,7 @@ pub(crate) fn optimize_primer(
         ));
     }
 
-    let initial_dv = initial_plan.total_delta_v();
+    let initial_dv = initial_plan.impulsive_delta_v_sum_km_s();
     let mut current_plan = initial_plan.clone();
     let mut best_plan = initial_plan.clone();
     let mut best_dv = initial_dv;
@@ -1110,7 +1110,7 @@ pub(crate) fn optimize_primer(
 
         // Improve
         let new_plan = improve_trajectory(&prepared_plan, &analysis)?;
-        let dv_new = new_plan.total_delta_v();
+        let dv_new = new_plan.impulsive_delta_v_sum_km_s();
         dv_history.push(dv_new);
 
         // Track best plan seen
@@ -1125,7 +1125,7 @@ pub(crate) fn optimize_primer(
         }
 
         // Check delta-v convergence
-        let dv_old = current_plan.total_delta_v();
+        let dv_old = current_plan.impulsive_delta_v_sum_km_s();
         if dv_old > 1.0e-15 && ((dv_old - dv_new) / dv_old).abs() < spec.dv_tol {
             current_plan = new_plan;
 
@@ -1173,7 +1173,7 @@ pub(crate) fn optimize_primer(
     });
 
     // Return the best plan seen during optimization.
-    let final_plan = if best_dv <= current_plan.total_delta_v() {
+    let final_plan = if best_dv <= current_plan.impulsive_delta_v_sum_km_s() {
         best_plan
     } else {
         current_plan
@@ -1551,7 +1551,7 @@ mod tests {
             .last()
             .and_then(|burn| burn.epoch())
             .unwrap();
-        let original_dv = plan.total_delta_v();
+        let original_dv = plan.impulsive_delta_v_sum_km_s();
 
         let spec = PrimerOptimizationSpec {
             analysis: test_analysis_spec(),
@@ -1571,9 +1571,9 @@ mod tests {
         );
         assert_eq!(result.plan.impulsive_burns().count(), 2);
         assert!(
-            (result.plan.total_delta_v() - original_dv).abs() < 0.1,
+            (result.plan.impulsive_delta_v_sum_km_s() - original_dv).abs() < 0.1,
             "delta-v should be unchanged: {} vs {original_dv}",
-            result.plan.total_delta_v()
+            result.plan.impulsive_delta_v_sum_km_s()
         );
     }
 }

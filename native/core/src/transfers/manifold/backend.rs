@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::numerics::math::{norm3, sub3};
+use crate::{
+    errors::LeibnizResult,
+    numerics::math::{norm3, sub3},
+    spacecraft::{FrameSpec, SpacecraftState, TimeTag},
+};
 
 /// Squared distance between two 2D points (for comparison with radius_squared).
 #[inline]
@@ -17,6 +21,10 @@ pub(crate) struct ManifoldConnectionsBackendRequest {
     pub target_points: Vec<[f64; 2]>,
     pub source_states: Vec<[f64; 6]>,
     pub target_states: Vec<[f64; 6]>,
+    pub source_times: Vec<f64>,
+    pub target_times: Vec<f64>,
+    pub source_frame_names: Vec<String>,
+    pub target_frame_names: Vec<String>,
     pub source_trajectory_indices: Vec<usize>,
     pub target_trajectory_indices: Vec<usize>,
     pub eps2d: f64,
@@ -44,12 +52,12 @@ struct RefinedPair {
 
 pub(crate) fn run_backend(
     request: &ManifoldConnectionsBackendRequest,
-) -> ManifoldConnectionsBackendResponse {
+) -> LeibnizResult<ManifoldConnectionsBackendResponse> {
     if request.source_points.is_empty() || request.target_points.is_empty() {
-        return ManifoldConnectionsBackendResponse {
+        return Ok(ManifoldConnectionsBackendResponse {
             candidates: Vec::new(),
             diagnostics: TransferDiagnostics::default(),
-        };
+        });
     }
 
     let pairs_arr = radius_pairs_2d(
@@ -58,18 +66,18 @@ pub(crate) fn run_backend(
         request.eps2d,
     );
     if pairs_arr.is_empty() {
-        return ManifoldConnectionsBackendResponse {
+        return Ok(ManifoldConnectionsBackendResponse {
             candidates: Vec::new(),
             diagnostics: TransferDiagnostics::default(),
-        };
+        });
     }
 
     let pairs = mutual_best_pairs(&pairs_arr, &request.source_points, &request.target_points);
     if pairs.is_empty() {
-        return ManifoldConnectionsBackendResponse {
+        return Ok(ManifoldConnectionsBackendResponse {
             candidates: Vec::new(),
             diagnostics: TransferDiagnostics::default(),
-        };
+        });
     }
 
     let source_nn = nearest_neighbor_2d(&request.source_points);
@@ -88,7 +96,7 @@ pub(crate) fn run_backend(
         let target_idx = pair[1];
         let refined_pair = refined[pair_index];
 
-        let (source_state, target_state, point2d) = if refined_pair.valid
+        let (source_state, target_state, source_time, target_time, point2d) = if refined_pair.valid
             && refined_pair.source_index0 != refined_pair.source_index1
             && refined_pair.target_index0 != refined_pair.target_index1
         {
@@ -103,12 +111,24 @@ pub(crate) fn run_backend(
                     &request.target_states[refined_pair.target_index1],
                     refined_pair.tval,
                 ),
+                lerp_scalar(
+                    request.source_times[refined_pair.source_index0],
+                    request.source_times[refined_pair.source_index1],
+                    refined_pair.sval,
+                ),
+                lerp_scalar(
+                    request.target_times[refined_pair.target_index0],
+                    request.target_times[refined_pair.target_index1],
+                    refined_pair.tval,
+                ),
                 refined_pair.point2d,
             )
         } else {
             (
                 request.source_states[source_idx],
                 request.target_states[target_idx],
+                request.source_times[source_idx],
+                request.target_times[target_idx],
                 request.source_points[source_idx],
             )
         };
@@ -127,12 +147,20 @@ pub(crate) fn run_backend(
             delta_v,
             point2d: Some(point2d),
             source: TransferArcSummary {
-                state: source_state.to_vec(),
+                state: spacecraft_state_from_section_hit(
+                    source_state,
+                    source_time,
+                    &request.source_frame_names[source_idx],
+                )?,
                 trajectory_index: request.source_trajectory_indices[source_idx],
                 sample_index: Some(source_idx),
             },
             target: TransferArcSummary {
-                state: target_state.to_vec(),
+                state: spacecraft_state_from_section_hit(
+                    target_state,
+                    target_time,
+                    &request.target_frame_names[target_idx],
+                )?,
                 trajectory_index: request.target_trajectory_indices[target_idx],
                 sample_index: Some(target_idx),
             },
@@ -145,10 +173,23 @@ pub(crate) fn run_backend(
     metadata.insert("pairs_considered".to_string(), pairs_arr.len());
     metadata.insert("accepted".to_string(), candidates.len());
 
-    ManifoldConnectionsBackendResponse {
+    Ok(ManifoldConnectionsBackendResponse {
         candidates,
         diagnostics: TransferDiagnostics { metadata },
-    }
+    })
+}
+
+fn spacecraft_state_from_section_hit(
+    state: [f64; 6],
+    time: f64,
+    frame_name: &str,
+) -> LeibnizResult<SpacecraftState> {
+    SpacecraftState::translational(
+        TimeTag::Nondimensional(time),
+        FrameSpec::rotating_nondimensional(frame_name.to_string()),
+        [state[0], state[1], state[2]],
+        [state[3], state[4], state[5]],
+    )
 }
 
 fn radius_pairs_2d(query: &[[f64; 2]], reference: &[[f64; 2]], radius: f64) -> Vec<[usize; 2]> {
@@ -343,6 +384,10 @@ fn lerp_state(start: &[f64; 6], end: &[f64; 6], alpha: f64) -> [f64; 6] {
     out
 }
 
+fn lerp_scalar(start: f64, end: f64, alpha: f64) -> f64 {
+    (1.0 - alpha) * start + alpha * end
+}
+
 fn velocity_delta_norm(source_state: &[f64; 6], target_state: &[f64; 6]) -> f64 {
     let v_src = [source_state[3], source_state[4], source_state[5]];
     let v_tgt = [target_state[3], target_state[4], target_state[5]];
@@ -367,13 +412,17 @@ mod tests {
                 [0.01, 0.0, 0.0, 0.0, 1.0 + 1.0e-9, 0.0],
                 [2.0, 0.0, 0.0, 0.0, 3.0, 0.0],
             ],
+            source_times: vec![0.0, 1.0],
+            target_times: vec![0.0, 1.0],
+            source_frame_names: vec!["EM_ROT".into(), "EM_ROT".into()],
+            target_frame_names: vec!["EM_ROT".into(), "EM_ROT".into()],
             source_trajectory_indices: vec![0, 0],
             target_trajectory_indices: vec![1, 1],
             eps2d: 0.05,
             delta_v_tol: 1.0e-3,
             ballistic_tol: 1.0e-6,
         };
-        let response = run_backend(&request);
+        let response = run_backend(&request).unwrap();
         assert_eq!(response.candidates.len(), 1);
         assert_eq!(response.candidates[0].kind, TransferKind::Ballistic);
         assert_eq!(

@@ -23,48 +23,12 @@ use crate::{
     dynamics::providers::ResolvedEnvironment,
     errors::{LeibnizError, LeibnizResult},
     scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+    spacecraft::{FrameSpec, SpacecraftState, TimeTag},
 };
 
 pub struct TransferService;
 
 impl TransferService {
-    pub(crate) fn run(request: TransferRequest) -> LeibnizResult<TransferResult> {
-        let prepared = Self::prepare(request)?;
-        prepared.run()
-    }
-
-    pub fn run_with_context(
-        request: TransferRequest,
-        ctx: Context<'_>,
-    ) -> LeibnizResult<TransferResult> {
-        let prepared = Self::prepare_with_context(request, ctx)?;
-        prepared.run()
-    }
-
-    pub(crate) fn prepare(request: TransferRequest) -> LeibnizResult<PreparedTransfer> {
-        request.validate()?;
-        let strategy = match request.strategy {
-            PreparedTransferRequest::ManifoldConnections(request) => {
-                PreparedTransferStrategy::ManifoldConnections(request)
-            }
-            PreparedTransferRequest::LambertTrajectoryLookup(request) => {
-                PreparedTransferStrategy::LambertTrajectoryLookup(
-                    prepare_lambert_trajectory_lookup(request)?,
-                )
-            }
-            PreparedTransferRequest::LambertBodyLookup(_)
-            | PreparedTransferRequest::LambertPorkchopBodyLookup(_)
-            | PreparedTransferRequest::FlybyBodyLookup(_)
-            | PreparedTransferRequest::TisserandBodyLookup(_)
-            | PreparedTransferRequest::MgaNamedSequence(_) => {
-                return Err(LeibnizError::validation(
-                    "transfer preparation for named-body, epoch, or context-backed workflows requires Context at the service boundary",
-                ));
-            }
-        };
-        Ok(PreparedTransfer { strategy })
-    }
-
     pub fn prepare_with_context(
         request: TransferRequest,
         ctx: Context<'_>,
@@ -105,6 +69,10 @@ impl TransferService {
         };
         Ok(PreparedTransfer { strategy })
     }
+
+    pub fn run(prepared: PreparedTransfer) -> LeibnizResult<TransferResult> {
+        prepared.run()
+    }
 }
 
 pub struct PreparedTransfer {
@@ -126,16 +94,16 @@ struct PreparedLambertBodyLookup {
     request: LambertRequest,
     central_body: String,
     mu: f64,
-    departure_state: [f64; 6],
-    arrival_state: [f64; 6],
+    departure_state: SpacecraftState,
+    arrival_state: SpacecraftState,
 }
 
 #[derive(Debug)]
 struct PreparedLambertTrajectoryLookup {
     request: LambertRequest,
     mu: f64,
-    departure_state: [f64; 6],
-    arrival_state: [f64; 6],
+    departure_state: SpacecraftState,
+    arrival_state: SpacecraftState,
 }
 
 #[derive(Debug)]
@@ -151,6 +119,7 @@ struct PreparedFlybyBodyLookup {
     periapsis_radius_km: f64,
     beta: f64,
     mu: f64,
+    body_radius_km: f64,
 }
 
 #[derive(Debug)]
@@ -165,7 +134,6 @@ struct PreparedTisserandBodyLookup {
 struct PreparedMgaNamedSequence {
     problem: MgaProblemDefinition,
     algorithm: MgaAlgorithmOptions,
-    ephemeris_tables: Vec<BodyEphemerisTable>,
     sequence_body_ids: Vec<String>,
     central_body: String,
     mu: f64,
@@ -217,7 +185,10 @@ impl PreparedTransfer {
                     prepared.beta,
                     prepared.mu,
                 )?;
-                Ok(TransferResult::with_flyby_body_lookup(result))
+                Ok(TransferResult::with_flyby_body_lookup(
+                    result,
+                    prepared.body_radius_km,
+                ))
             }
             PreparedTransferStrategy::TisserandBodyLookup(prepared) => Ok(
                 TransferResult::with_tisserand_body_lookup(compute_multi_body_grids(
@@ -230,7 +201,6 @@ impl PreparedTransfer {
             PreparedTransferStrategy::MgaNamedSequence(prepared) => {
                 Ok(TransferResult::with_mga_named_sequence(
                     optimize_problem_with_provider(&prepared.problem, &prepared.algorithm),
-                    prepared.ephemeris_tables,
                     prepared.sequence_body_ids,
                     prepared.central_body,
                     prepared.mu,
@@ -391,26 +361,26 @@ fn trajectory_relative_time(
     Ok(epoch_et - origin_epoch)
 }
 
+fn inertial_ephemeris_state(epoch_et: f64, state: [f64; 6]) -> LeibnizResult<SpacecraftState> {
+    SpacecraftState::translational(
+        TimeTag::EphemerisTime(epoch_et),
+        FrameSpec::physical("ECLIPJ2000"),
+        [state[0], state[1], state[2]],
+        [state[3], state[4], state[5]],
+    )
+}
+
 fn translational_state_at_epoch(
     trajectory: &crate::trajectory::Trajectory,
     epoch_et: f64,
     label: &str,
-) -> LeibnizResult<[f64; 6]> {
+) -> LeibnizResult<SpacecraftState> {
     let relative_time = trajectory_relative_time(trajectory, epoch_et)?;
-    let state = trajectory.state_at(relative_time).map_err(|error| {
+    trajectory.state_at(relative_time).map_err(|error| {
         LeibnizError::validation(format!(
             "{label} could not materialize a trajectory state at epoch {epoch_et}: {error}"
         ))
-    })?;
-    let (position, velocity) = state.translational_components()?;
-    Ok([
-        position[0],
-        position[1],
-        position[2],
-        velocity[0],
-        velocity[1],
-        velocity[2],
-    ])
+    })
 }
 
 fn prepare_lambert_body_lookup(
@@ -460,8 +430,8 @@ fn prepare_lambert_body_lookup(
         request: lambert_request,
         central_body,
         mu: central.mu_km3_s2,
-        departure_state,
-        arrival_state,
+        departure_state: inertial_ephemeris_state(request.departure_et, departure_state)?,
+        arrival_state: inertial_ephemeris_state(request.arrival_et, arrival_state)?,
     })
 }
 
@@ -478,9 +448,11 @@ fn prepare_lambert_trajectory_lookup(
         request.arrival_epoch_et,
         "arrival_trajectory",
     )?;
+    let (departure_position, _) = departure_state.translational_components()?;
+    let (arrival_position, _) = arrival_state.translational_components()?;
     let lambert_request = LambertRequest::from_spec(LambertSpec {
-        r1: [departure_state[0], departure_state[1], departure_state[2]],
-        r2: [arrival_state[0], arrival_state[1], arrival_state[2]],
+        r1: departure_position,
+        r2: arrival_position,
         tof_seconds: request.arrival_epoch_et - request.departure_epoch_et,
         revolutions: request.revolutions,
         mu: request.mu,
@@ -567,6 +539,7 @@ fn prepare_flyby_body_lookup(
             .unwrap_or_else(|| body.min_flyby_radius_km()),
         beta: request.beta,
         mu: body.mu_km3_s2,
+        body_radius_km: body.radius_km,
     })
 }
 
@@ -743,7 +716,6 @@ fn prepare_mga_named_sequence(
     Ok(PreparedMgaNamedSequence {
         problem,
         algorithm: request.algorithm,
-        ephemeris_tables,
         sequence_body_ids,
         central_body,
         mu: mu_central,
@@ -1026,33 +998,18 @@ mod tests {
             },
         });
 
-        let result = TransferService::run(TransferRequest::from_spec(spec).unwrap()).unwrap();
+        let prepared = TransferService::prepare_with_context(
+            TransferRequest::from_spec(spec).unwrap(),
+            test_context(),
+        )
+        .unwrap();
+        let result = TransferService::run(prepared).unwrap();
         assert_eq!(result.strategy, TransferStrategyId::ManifoldConnections);
         assert_eq!(result.candidates.len(), 1);
         assert_eq!(result.candidates[0].kind, TransferKind::Ballistic);
-    }
-
-    #[test]
-    fn named_body_lambert_requires_context_at_prepare_boundary() {
-        let request = TransferRequest::from_spec(TransferSpec::lambert_body_lookup(
-            "earth".into(),
-            "mars".into(),
-            0.0,
-            86_400.0,
-            None,
-            0,
-            true,
-            TransferPath::ShortWay,
-            MultiRevBranch::Right,
-        ))
-        .expect("named-body request should validate");
-
-        let err = TransferService::prepare(request).expect_err(
-            "named-body Lambert preparation should require Context at the service boundary",
-        );
-        assert!(
-            err.to_string().contains("Context"),
-            "unexpected error: {err}"
+        assert_eq!(
+            result.candidates[0].source.state.state_layout(),
+            StateLayout::Translational6
         );
     }
 
@@ -1071,7 +1028,10 @@ mod tests {
         ))
         .expect("named-body request should validate");
 
-        let result = TransferService::run_with_context(request, test_context())
+        let prepared = TransferService::prepare_with_context(request, test_context()).expect(
+            "named-body Lambert should prepare through the canonical transfer service boundary",
+        );
+        let result = TransferService::run(prepared)
             .expect("named-body Lambert should execute through TransferService");
 
         assert_eq!(result.strategy, TransferStrategyId::LambertBodyLookup);
@@ -1080,13 +1040,36 @@ mod tests {
                 assert_eq!(payload.central_body, "sun");
                 assert!(payload.mu.is_finite());
                 assert!(payload.solution.v1.iter().all(|value| value.is_finite()));
+                let (departure_position, departure_velocity) =
+                    payload.departure_state.translational_components().unwrap();
+                let (arrival_position, arrival_velocity) =
+                    payload.arrival_state.translational_components().unwrap();
+                assert_eq!(
+                    payload.departure_state.state_layout(),
+                    StateLayout::Translational6
+                );
+                assert_eq!(
+                    payload.arrival_state.state_layout(),
+                    StateLayout::Translational6
+                );
                 assert!(
                     payload
                         .departure_state
+                        .to_state_vector()
                         .iter()
                         .all(|value| value.is_finite())
                 );
-                assert!(payload.arrival_state.iter().all(|value| value.is_finite()));
+                assert!(
+                    payload
+                        .arrival_state
+                        .to_state_vector()
+                        .iter()
+                        .all(|value| value.is_finite())
+                );
+                assert_eq!(departure_position.len(), 3);
+                assert_eq!(departure_velocity.len(), 3);
+                assert_eq!(arrival_position.len(), 3);
+                assert_eq!(arrival_velocity.len(), 3);
             }
             other => panic!("expected named-body Lambert outcome, got {other:?}"),
         }
@@ -1107,7 +1090,9 @@ mod tests {
         ))
         .expect("named-body request should validate");
 
-        let result = TransferService::run_with_context(request, batch_only_context())
+        let prepared = TransferService::prepare_with_context(request, batch_only_context())
+            .expect("named-body Lambert should prepare through resolved-environment handles");
+        let result = TransferService::run(prepared)
             .expect("named-body Lambert should materialize departure and arrival states from the resolved environment");
 
         assert_eq!(result.strategy, TransferStrategyId::LambertBodyLookup);
@@ -1144,15 +1129,21 @@ mod tests {
         ))
         .expect("trajectory-backed Lambert request should validate");
 
-        let result = TransferService::run(request)
+        let prepared = TransferService::prepare_with_context(request, test_context())
+            .expect("trajectory-backed Lambert should prepare through the canonical transfer service boundary");
+        let result = TransferService::run(prepared)
             .expect("trajectory-backed Lambert should execute through TransferService");
 
         assert_eq!(result.strategy, TransferStrategyId::LambertTrajectoryLookup);
         match result.outcome() {
             TransferOutcome::LambertTrajectoryLookup(payload) => {
                 assert!(payload.mu.is_finite());
-                assert_eq!(payload.departure_state[..3], [100_000.0, 5_000.0, 0.0]);
-                assert_eq!(payload.arrival_state[..3], [10_000.0, 193_200.0, 0.0]);
+                let (departure_position, _) =
+                    payload.departure_state.translational_components().unwrap();
+                let (arrival_position, _) =
+                    payload.arrival_state.translational_components().unwrap();
+                assert_eq!(departure_position, [100_000.0, 5_000.0, 0.0]);
+                assert_eq!(arrival_position, [10_000.0, 193_200.0, 0.0]);
             }
             other => panic!("expected trajectory-backed Lambert outcome, got {other:?}"),
         }

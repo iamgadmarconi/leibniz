@@ -30,13 +30,7 @@ class TestTransferContext:
                 central_body="jupiter",
             )
 
-        class FakeLambertTransferResult:
-            def __init__(self, native, **kwargs):
-                self.native = native
-                self.kwargs = kwargs
-
         monkeypatch.setattr(transfers_module._native, "solve_lambert_transfer", fake_solve_lambert_transfer)
-        monkeypatch.setattr(transfers_module, "LambertTransferResult", FakeLambertTransferResult)
 
         result = (
             Transfer("earth", "mars")
@@ -47,7 +41,7 @@ class TestTransferContext:
 
         assert captured["ctx"] is ctx.native
         assert captured["kwargs"].get("central_body") is None
-        assert result.kwargs["cb_key"] == "jupiter"
+        assert result.central_body == "jupiter"
 
     def test_lambert_forwards_explicit_context(self, monkeypatch):
         ctx = _ctx()
@@ -58,15 +52,14 @@ class TestTransferContext:
             captured["arr"] = arr
             captured["ctx"] = native_ctx
             captured["kwargs"] = kwargs
-            return SimpleNamespace(mu=1.0, departure_state=[0.0] * 6, arrival_state=[0.0] * 6)
-
-        class FakeLambertTransferResult:
-            def __init__(self, native, **kwargs):
-                self.native = native
-                self.kwargs = kwargs
+            return SimpleNamespace(
+                mu=1.0,
+                departure_state=[0.0] * 6,
+                arrival_state=[0.0] * 6,
+                central_body="sun",
+            )
 
         monkeypatch.setattr(transfers_module._native, "solve_lambert_transfer", fake_solve_lambert_transfer)
-        monkeypatch.setattr(transfers_module, "LambertTransferResult", FakeLambertTransferResult)
 
         result = (
             Transfer("earth", "mars", central_body="sun")
@@ -77,7 +70,7 @@ class TestTransferContext:
 
         assert captured["ctx"] is ctx.native
         assert captured["kwargs"]["central_body"] == "sun"
-        assert result.kwargs["ctx"] is ctx.native
+        assert result.central_body == "sun"
 
     def test_optimize_mga_does_not_infer_central_body_in_python(self, monkeypatch):
         ctx = _ctx()

@@ -245,7 +245,7 @@ pub fn solve_capture_and_circularize(
         format!(
             "Capture + circularize ({} burns, Δv {:.3} km/s)",
             plan.impulsive_burns().count(),
-            plan.total_delta_v(),
+            plan.impulsive_delta_v_sum_km_s(),
         ),
         plan,
         sma_burn.final_state,
@@ -475,7 +475,7 @@ pub fn solve_multi_burn_insertion(
         format!(
             "Multi-burn insertion ({} burns, Δv {:.3} km/s)",
             plan.impulsive_burns().count(),
-            plan.total_delta_v(),
+            plan.impulsive_delta_v_sum_km_s(),
         ),
         plan,
         current_state,

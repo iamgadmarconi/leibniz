@@ -355,7 +355,7 @@ impl ManeuverPlan {
             .filter_map(ManeuverCommand::as_impulsive)
     }
 
-    pub fn total_delta_v(&self) -> f64 {
+    pub(crate) fn impulsive_delta_v_sum_km_s(&self) -> f64 {
         self.impulsive_burns()
             .map(ImpulsiveBurnSpec::magnitude)
             .sum()
@@ -610,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn maneuver_plan_new_validates_and_computes_total_delta_v() {
+    fn maneuver_plan_new_validates_and_computes_impulsive_delta_v_sum() {
         let validated = ManeuverPlan::new(vec![
             ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(10.0, [3.0, 4.0, 0.0])),
             ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(20.0, [0.0, 0.0, 12.0])),
@@ -618,7 +618,7 @@ mod tests {
         .expect("plan should validate");
         let plan = validated.into_inner();
 
-        assert_eq!(plan.total_delta_v(), 17.0);
+        assert_eq!(plan.impulsive_delta_v_sum_km_s(), 17.0);
     }
 
     #[test]
