@@ -3,14 +3,84 @@ use crate::{
         AccessConstraint, AccessEndpointSpec, AccessWindow, ScenarioAccessRequest, StateProvider,
         compute_access,
     },
-    bodies::CelestialBody,
     context::Context,
-    coverage::station::GroundStationSpec,
+    coverage::station::geodetic_to_ecef_spherical,
+    dynamics::{
+        perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
+        providers::ResolvedEnvironment,
+    },
     errors::{LeibnizError, LeibnizResult},
     scenario::{BodyId, ScenarioSpec},
 };
 
 pub struct AccessService;
+
+const SURFACE_POINT_VELOCITY_DT_S: f64 = 1.0;
+
+struct ResolvedBodyStateProvider {
+    provider: std::sync::Arc<EphemerisProvider>,
+    time_origin_epoch: f64,
+}
+
+impl StateProvider for ResolvedBodyStateProvider {
+    fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
+        Ok(self.provider.state_at(epoch_et - self.time_origin_epoch))
+    }
+
+    fn time_bounds(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+}
+
+struct ResolvedSurfacePointStateProvider {
+    body_provider: std::sync::Arc<EphemerisProvider>,
+    rotation_provider: std::sync::Arc<RotationProvider>,
+    lat_deg: f64,
+    lon_deg: f64,
+    alt_km: f64,
+    body_radius_km: f64,
+    time_origin_epoch: f64,
+}
+
+impl ResolvedSurfacePointStateProvider {
+    fn relative_inertial_position(&self, sample_time: f64) -> [f64; 3] {
+        let fixed = geodetic_to_ecef_spherical(
+            self.lat_deg.to_radians(),
+            self.lon_deg.to_radians(),
+            self.alt_km,
+            self.body_radius_km,
+        );
+        self.rotation_provider
+            .fixed_to_inertial(sample_time, &fixed)
+    }
+}
+
+impl StateProvider for ResolvedSurfacePointStateProvider {
+    fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
+        let sample_time = epoch_et - self.time_origin_epoch;
+        let body_state = self.body_provider.state_at(sample_time);
+        let rel_position = self.relative_inertial_position(sample_time);
+        let rel_before = self.relative_inertial_position(sample_time - SURFACE_POINT_VELOCITY_DT_S);
+        let rel_after = self.relative_inertial_position(sample_time + SURFACE_POINT_VELOCITY_DT_S);
+        let rel_velocity = [
+            (rel_after[0] - rel_before[0]) / (2.0 * SURFACE_POINT_VELOCITY_DT_S),
+            (rel_after[1] - rel_before[1]) / (2.0 * SURFACE_POINT_VELOCITY_DT_S),
+            (rel_after[2] - rel_before[2]) / (2.0 * SURFACE_POINT_VELOCITY_DT_S),
+        ];
+        Ok([
+            body_state[0] + rel_position[0],
+            body_state[1] + rel_position[1],
+            body_state[2] + rel_position[2],
+            body_state[3] + rel_velocity[0],
+            body_state[4] + rel_velocity[1],
+            body_state[5] + rel_velocity[2],
+        ])
+    }
+
+    fn time_bounds(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+}
 
 impl AccessService {
     pub fn compute(
@@ -18,8 +88,28 @@ impl AccessService {
         constraints: &[&dyn AccessConstraint],
         ctx: Context<'_>,
     ) -> LeibnizResult<Vec<AccessWindow>> {
-        let observer = resolve_endpoint(&request.observer, request.scenario.as_ref(), ctx)?;
-        let target = resolve_endpoint(&request.target, request.scenario.as_ref(), ctx)?;
+        let time_origin_epoch = request.scenario.epoch_et().ok_or_else(|| {
+            LeibnizError::validation(
+                "scenario-backed access requires scenario epoch_et to prepare a resolved environment",
+            )
+        })?;
+        let resolve_times = [
+            request.time_span.0 - time_origin_epoch,
+            request.time_span.1 - time_origin_epoch,
+        ];
+        let environment = ctx.resolve_environment(request.scenario.as_ref(), &resolve_times)?;
+        let observer = resolve_endpoint(
+            &request.observer,
+            request.scenario.as_ref(),
+            &environment,
+            time_origin_epoch,
+        )?;
+        let target = resolve_endpoint(
+            &request.target,
+            request.scenario.as_ref(),
+            &environment,
+            time_origin_epoch,
+        )?;
         compute_access(
             observer.as_ref(),
             target.as_ref(),
@@ -35,13 +125,22 @@ impl AccessService {
 fn resolve_endpoint(
     spec: &AccessEndpointSpec,
     scenario: &ScenarioSpec,
-    ctx: Context<'_>,
+    environment: &ResolvedEnvironment,
+    time_origin_epoch: f64,
 ) -> LeibnizResult<Box<dyn StateProvider>> {
     match spec {
         AccessEndpointSpec::Body(body) => {
             require_body_in_scenario(body, scenario)?;
-            let resolved = resolve_body(body, ctx)?;
-            Ok(Box::new(resolved))
+            let provider = environment.body_provider(body).cloned().ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "access endpoint body '{}' is missing a resolved ephemeris provider",
+                    body.as_str()
+                ))
+            })?;
+            Ok(Box::new(ResolvedBodyStateProvider {
+                provider,
+                time_origin_epoch,
+            }))
         }
         AccessEndpointSpec::Trajectory(trajectory) => Ok(Box::new(trajectory.clone())),
         AccessEndpointSpec::SurfacePoint {
@@ -51,18 +150,37 @@ fn resolve_endpoint(
             alt_km,
         } => {
             require_body_in_scenario(body, scenario)?;
-            let resolved = resolve_body(body, ctx)?;
-            let station = GroundStationSpec::new(
-                format!(
-                    "surface:{}:{lat_deg:.6}:{lon_deg:.6}:{alt_km:.3}",
+            let body_provider = environment.body_provider(body).cloned().ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "surface-point body '{}' is missing a resolved ephemeris provider",
                     body.as_str()
-                ),
-                *lat_deg,
-                *lon_deg,
-            )
-            .with_altitude(*alt_km)
-            .with_body(resolved.key, resolved.radius_km);
-            Ok(Box::new(station))
+                ))
+            })?;
+            let rotation_provider =
+                environment
+                    .rotation_provider(body)
+                    .cloned()
+                    .ok_or_else(|| {
+                        LeibnizError::validation(format!(
+                            "surface-point body '{}' is missing a resolved rotation provider",
+                            body.as_str()
+                        ))
+                    })?;
+            let resolved_body = environment.resolved_body(body).ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "surface-point body '{}' is missing resolved body metadata",
+                    body.as_str()
+                ))
+            })?;
+            Ok(Box::new(ResolvedSurfacePointStateProvider {
+                body_provider,
+                rotation_provider,
+                lat_deg: *lat_deg,
+                lon_deg: *lon_deg,
+                alt_km: *alt_km,
+                body_radius_km: resolved_body.radius_km,
+                time_origin_epoch,
+            }))
         }
     }
 }
@@ -79,13 +197,6 @@ fn require_body_in_scenario(body: &BodyId, scenario: &ScenarioSpec) -> LeibnizRe
         "access endpoint body '{}' must appear in scenario body_ids",
         body.as_str()
     )))
-}
-
-fn resolve_body(body: &BodyId, ctx: Context<'_>) -> LeibnizResult<CelestialBody> {
-    ctx.bodies()
-        .get(body.as_str())
-        .cloned()
-        .ok_or_else(|| LeibnizError::validation(format!("unknown body '{}'", body.as_str())))
 }
 
 #[cfg(test)]
@@ -119,6 +230,95 @@ mod tests {
                 2.0e-3,
                 -5.0e-4,
             ])
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct BatchOnlySpice;
+
+    impl SpiceBackend for BatchOnlySpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Err(LeibnizError::validation(
+                "access should not require direct pxform calls after environment resolution",
+            ))
+        }
+
+        fn pxform_batch(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            ets: &[f64],
+        ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+            Ok(vec![
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                ets.len()
+            ])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Err(LeibnizError::validation(
+                "access should not require direct spkezr calls after environment resolution",
+            ))
+        }
+
+        fn spkezr_batch(
+            &self,
+            target: &str,
+            ets: &[f64],
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<Vec<[f64; 6]>> {
+            ets.iter()
+                .map(|&et| {
+                    let target_state = MockSpice::absolute_state(target, et)?;
+                    let observer_state = MockSpice::absolute_state(observer, et)?;
+                    Ok([
+                        target_state[0] - observer_state[0],
+                        target_state[1] - observer_state[1],
+                        target_state[2] - observer_state[2],
+                        target_state[3] - observer_state[3],
+                        target_state[4] - observer_state[4],
+                        target_state[5] - observer_state[5],
+                    ])
+                })
+                .collect()
         }
     }
 
@@ -188,6 +388,13 @@ mod tests {
         Context::new(spice, bodies)
     }
 
+    fn batch_only_context() -> Context<'static> {
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(BatchOnlySpice));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        Context::new(spice, bodies)
+    }
+
     fn two_body_scenario() -> crate::validation::Validated<ScenarioSpec> {
         ScenarioSpec::new(
             DynamicsSpec::TwoBody,
@@ -220,6 +427,30 @@ mod tests {
 
         let windows = AccessService::compute(&request, &[&range], ctx)
             .expect("scenario-backed access should compute");
+
+        assert!(!windows.is_empty());
+    }
+
+    #[test]
+    fn scenario_access_service_uses_resolved_environment_runtime_handles() {
+        let ctx = batch_only_context();
+        let request = ScenarioAccessRequest {
+            scenario: two_body_scenario(),
+            observer: AccessEndpointSpec::SurfacePoint {
+                body: body("earth"),
+                lat_deg: 0.0,
+                lon_deg: 0.0,
+                alt_km: 0.0,
+            },
+            target: AccessEndpointSpec::Body(body("moon")),
+            time_span: (0.0, 600.0),
+            sample_step_s: 60.0,
+            config: AccessConfig::default(),
+        };
+        let range = RangeConstraint::new(1.0e9);
+
+        let windows = AccessService::compute(&request, &[&range], ctx)
+            .expect("scenario-backed access should resolve once and reuse environment handles");
 
         assert!(!windows.is_empty());
     }

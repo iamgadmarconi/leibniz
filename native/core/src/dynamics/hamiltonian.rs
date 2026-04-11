@@ -1,7 +1,9 @@
 use super::{
-    AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, PropagationDynamics,
+    AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, PropagationDynamics, TypedDynamics,
+    TypedDynamicsAdapter,
     catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
     context::{PerturbationTransform, StateFrame, UnitSystem},
+    state::HamiltonianState6,
 };
 use crate::{
     errors::{LeibnizError, LeibnizResult},
@@ -35,17 +37,21 @@ pub(crate) fn build_spec(
 }
 
 fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn PropagationDynamics>> {
+    Ok(Box::new(TypedDynamicsAdapter::new(from_spec(spec)?)))
+}
+
+pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<HamiltonianModel> {
     let ModelSpec::Hamiltonian { jac_h, clmo } = spec else {
         unreachable!("hamiltonian descriptor received non-hamiltonian spec")
     };
-    Ok(Box::new(HamiltonianModel::from_runtime_refs(jac_h, clmo)?))
+    HamiltonianModel::from_runtime_refs(jac_h, clmo)
 }
 
-/// Runtime adapter for canonical polynomial Hamiltonian systems.
+/// Typed dynamics implementation for canonical polynomial Hamiltonian systems.
 ///
 /// This mirrors the role of hiten's `HamiltonianSystem`: it owns precomputed
 /// gradient data and exposes the canonical equations
-/// `[dH/dp, -dH/dq]` through `DynamicsModel`.
+/// `[dH/dp, -dH/dq]` through the typed dynamics pipeline.
 ///
 /// Variational / STM propagation is intentionally left as a follow-up once the
 /// base runtime model is integrated and validated.
@@ -108,6 +114,13 @@ impl HamiltonianModel {
         &self.system
     }
 
+    pub(crate) fn model_spec(&self) -> ModelSpec {
+        ModelSpec::Hamiltonian {
+            jac_h: self.system.jac_h.clone(),
+            clmo: self.system.clmo.clone(),
+        }
+    }
+
     pub fn into_polynomial_system(self) -> PolynomialSystem {
         self.system
     }
@@ -135,7 +148,38 @@ impl HamiltonianModel {
     }
 }
 
+impl TypedDynamics for HamiltonianModel {
+    type State = HamiltonianState6;
+
+    fn name(&self) -> &'static str {
+        MODEL_NAME
+    }
+
+    fn rhs_typed(&self, _t: f64, state: &Self::State, dy: &mut [f64]) -> LeibnizResult<()> {
+        let rhs = self.canonical_rhs(&[
+            state.q[0], state.q[1], state.q[2], state.p[0], state.p[1], state.p[2],
+        ]);
+        dy[..STATE_DIM].copy_from_slice(&rhs);
+        Ok(())
+    }
+
+    fn context(&self) -> DynamicsContext {
+        DynamicsContext {
+            frame: StateFrame::Unknown,
+            units: UnitSystem::Unknown,
+            state_layout: StateLayout::Hamiltonian6,
+            perturbation_transform: PerturbationTransform::Unsupported {
+                reason: "hamiltonian dynamics does not support translational perturbation composition",
+            },
+        }
+    }
+}
+
 impl DynamicsModel for HamiltonianModel {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         MODEL_NAME
     }
@@ -159,14 +203,7 @@ impl DynamicsModel for HamiltonianModel {
     }
 
     fn context(&self) -> DynamicsContext {
-        DynamicsContext {
-            frame: StateFrame::Unknown,
-            units: UnitSystem::Unknown,
-            state_layout: StateLayout::Hamiltonian6,
-            perturbation_transform: PerturbationTransform::Unsupported {
-                reason: "hamiltonian dynamics does not support translational perturbation composition",
-            },
-        }
+        <Self as TypedDynamics>::context(self)
     }
 }
 

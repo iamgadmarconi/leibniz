@@ -11,17 +11,15 @@ use super::{
 use crate::{
     dynamics::{
         AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, DynamicsState,
-        PropagationDynamics, VariationalState42,
+        VariationalState42,
         cr3bp::{Cr3bp, Cr3bpVariational},
     },
     errors::{LeibnizError, LeibnizResult},
-    integrators::{IntegratorConfig, IntegratorMethod},
+    integrators::{IntegrationResult, IntegratorConfig, IntegratorMethod},
     linalg,
-    maneuvers::types::ManeuverPlan,
     numerics::math::{add_scaled6, mul_mat6_vec6, normalize6},
-    propagation,
-    propagation::{events::EventOptions, request::NativeEventConfig, service::PropagationService},
-    trajectory::Trajectory,
+    propagation::{self, EventOptions},
+    trajectory::{Frame, FrameAxes, FrameOrigin, Trajectory, TrajectoryMetadata},
     transfers::manifold::TrajectoryTimeDirection,
 };
 
@@ -217,21 +215,19 @@ fn propagate_variational_samples(
     t_eval: &[f64],
     request: Cr3bpManifoldRequest,
 ) -> LeibnizResult<Vec<[f64; 42]>> {
-    let model = Box::new(VariationalPropagationModel {
-        inner: Cr3bpVariational::new(mu),
-    });
+    let prepared = crate::dynamics::cr3bp::prepare_variational_runtime(mu)?;
     let y0 = Cr3bpVariational::initial_state(&initial_state).to_vec();
-    let prepared = PropagationService::prepare_custom_model(
-        model,
-        y0,
-        t_eval.to_vec(),
+    let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
+    let result = crate::integrators::dispatch(
         integrator_config(request),
-        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-        crate::propagation::diagnostics::DiagnosticsOptions::default(),
-        ManeuverPlan::default(),
+        &mut rhs,
+        &y0,
+        t_eval,
+        false,
+        None,
+        &EventOptions::default(),
     )?;
-    let result = PropagationService::run(prepared)?;
-    unpack_states::<42>(result.trajectory.states_flat())
+    unpack_states::<42>(&result.states_flat)
 }
 
 fn propagate_branch(
@@ -241,22 +237,65 @@ fn propagate_branch(
     reversed_time: bool,
     request: Cr3bpManifoldRequest,
 ) -> LeibnizResult<Trajectory> {
-    let model: Box<dyn PropagationDynamics> = if reversed_time {
-        Box::new(TimeReversedCr3bp { mu })
+    if reversed_time {
+        let model = TimeReversedCr3bp { mu };
+        let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
+        let result = crate::integrators::dispatch(
+            integrator_config(request),
+            &mut rhs,
+            &y0,
+            t_eval,
+            false,
+            None,
+            &EventOptions::default(),
+        )?;
+        build_cr3bp_trajectory(result, &model, &request.system)
     } else {
-        Box::new(Cr3bp::new(mu, None))
-    };
-    let prepared = PropagationService::prepare_custom_model(
-        model,
-        y0.to_vec(),
-        t_eval.to_vec(),
-        integrator_config(request),
-        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-        crate::propagation::diagnostics::DiagnosticsOptions::default(),
-        ManeuverPlan::default(),
-    )?;
-    let result = PropagationService::run(prepared)?;
-    Ok(result.trajectory)
+        let prepared = crate::dynamics::cr3bp::prepare_runtime(mu, None)?;
+        let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
+        let result = crate::integrators::dispatch(
+            integrator_config(request),
+            &mut rhs,
+            &y0,
+            t_eval,
+            false,
+            None,
+            &EventOptions::default(),
+        )?;
+        build_cr3bp_trajectory(result, prepared.model.as_ref(), &request.system)
+    }
+}
+
+fn build_cr3bp_trajectory(
+    result: IntegrationResult,
+    model: &dyn DynamicsModel,
+    system: &Cr3bpSystemDescriptor,
+) -> LeibnizResult<Trajectory> {
+    let context = model.context();
+    let frame = Frame::new(
+        FrameOrigin::SystemBarycenter {
+            primary: system.primary.to_string(),
+            secondary: system.secondary.to_string(),
+        },
+        FrameAxes::Synodic {
+            primary: system.primary.to_string(),
+            secondary: system.secondary.to_string(),
+        },
+    );
+    Trajectory::new(
+        result.times,
+        result.states_flat,
+        result.dim,
+        frame,
+        context.units,
+        TrajectoryMetadata {
+            epoch_et: None,
+            state_layout: context.state_layout,
+            accepted_steps: result.accepted_steps,
+            rejected_steps: result.rejected_steps,
+        },
+        Some(result.derivatives_flat),
+    )
 }
 
 fn final_monodromy(samples: &[[f64; 42]]) -> LeibnizResult<[f64; 36]> {
@@ -341,6 +380,10 @@ struct TimeReversedCr3bp {
 }
 
 impl DynamicsModel for TimeReversedCr3bp {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         "cr3bp_time_reversed"
     }
@@ -364,31 +407,6 @@ impl DynamicsModel for TimeReversedCr3bp {
 }
 
 impl AccelDiagnosticsProvider for TimeReversedCr3bp {}
-
-#[derive(Debug, Clone)]
-struct VariationalPropagationModel {
-    inner: Cr3bpVariational,
-}
-
-impl DynamicsModel for VariationalPropagationModel {
-    fn name(&self) -> &'static str {
-        self.inner.name()
-    }
-
-    fn dim(&self) -> usize {
-        self.inner.dim()
-    }
-
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-        self.inner.rhs(t, y, dy)
-    }
-
-    fn context(&self) -> DynamicsContext {
-        self.inner.context()
-    }
-}
-
-impl AccelDiagnosticsProvider for VariationalPropagationModel {}
 
 #[cfg(test)]
 mod tests {

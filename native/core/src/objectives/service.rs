@@ -137,9 +137,6 @@ fn planning_seed_mu(scenario: &Validated<ScenarioSpec>, ctx: Context<'_>) -> Lei
         DynamicsSpec::Hamiltonian { .. } => Err(LeibnizError::validation(
             "objective planning does not support hamiltonian scenario dynamics",
         )),
-        DynamicsSpec::Custom { .. } => Err(LeibnizError::validation(
-            "objective planning does not support custom scenario dynamics",
-        )),
     }
 }
 
@@ -162,9 +159,6 @@ fn planning_dynamics_mode(
         }
         (DynamicsSpec::Hamiltonian { .. }, _) => Err(LeibnizError::validation(
             "objective planning does not support hamiltonian scenario dynamics",
-        )),
-        (DynamicsSpec::Custom { .. }, _) => Err(LeibnizError::validation(
-            "objective planning does not support custom scenario dynamics",
         )),
         _ => Err(LeibnizError::runtime(
             "scenario-backed planner context could not resolve dynamics metadata",

@@ -1,11 +1,8 @@
-use std::collections::HashMap;
-
 use crate::{
     cr3bp,
     dynamics::{Cr3bpScaling, ModelSpec, perturbations::srp::EclipseModel as SrpEclipseModel},
     errors::{LeibnizError, LeibnizResult},
-    jit::JitSystem,
-    numerics::cmp::{eq_hashmap_f64, eq_option_f64},
+    numerics::cmp::eq_option_f64,
     units::GravParam,
     validation::{Validatable, Validated},
 };
@@ -43,10 +40,6 @@ pub enum DynamicsSpec {
         jac_h: Vec<Vec<Vec<f64>>>,
         clmo: Vec<Vec<u32>>,
     },
-    Custom {
-        equations: Vec<String>,
-        constants: HashMap<String, f64>,
-    },
 }
 
 impl PartialEq for DynamicsSpec {
@@ -76,16 +69,6 @@ impl PartialEq for DynamicsSpec {
                     )
             }
             (Self::NBody, Self::NBody) => true,
-            (
-                Self::Custom {
-                    equations: lhs_equations,
-                    constants: lhs_constants,
-                },
-                Self::Custom {
-                    equations: rhs_equations,
-                    constants: rhs_constants,
-                },
-            ) => lhs_equations == rhs_equations && eq_hashmap_f64(lhs_constants, rhs_constants),
             (
                 Self::Hamiltonian {
                     jac_h: lhs_jac_h,
@@ -138,22 +121,17 @@ impl DynamicsSpec {
             Self::Hamiltonian { jac_h, clmo } => {
                 crate::dynamics::request::build_hamiltonian_model_spec(jac_h.clone(), clmo.clone())
             }
-            Self::Custom { .. } => Err(LeibnizError::validation(
-                "custom scenario dynamics require PropagationService preparation",
-            )),
         }
     }
 
     pub fn expected_dim(&self) -> usize {
         match self {
             Self::TwoBody | Self::Cr3bp { .. } | Self::NBody | Self::Hamiltonian { .. } => 6,
-            Self::Custom { equations, .. } => equations.len(),
         }
     }
 
     fn scenario_perturbation_error(&self) -> Option<&'static str> {
         match self {
-            Self::Custom { .. } => Some("custom dynamics does not support scenario perturbations"),
             Self::Hamiltonian { .. } => {
                 Some("hamiltonian dynamics does not support scenario perturbations")
             }
@@ -215,34 +193,6 @@ impl DynamicsSpec {
             Self::NBody => Ok(()),
             Self::Hamiltonian { jac_h, clmo } => {
                 crate::polynomial::PolynomialSystem::validate_runtime_data(jac_h, clmo)
-            }
-            Self::Custom {
-                equations,
-                constants,
-            } => {
-                if equations.is_empty() {
-                    return Err(LeibnizError::validation(
-                        "custom dynamics requires at least one equation",
-                    ));
-                }
-                if equations.iter().any(|equation| equation.trim().is_empty()) {
-                    return Err(LeibnizError::validation(
-                        "custom dynamics equations must be non-empty",
-                    ));
-                }
-                if constants.keys().any(|name| name.trim().is_empty()) {
-                    return Err(LeibnizError::validation(
-                        "custom dynamics constant names must be non-empty",
-                    ));
-                }
-                if constants.values().any(|value| !value.is_finite()) {
-                    return Err(LeibnizError::validation(
-                        "custom dynamics constant values must be finite",
-                    ));
-                }
-
-                let expr_refs = equations.iter().map(String::as_str).collect::<Vec<_>>();
-                JitSystem::compile(&expr_refs, constants).map(|_| ())
             }
         }
     }
@@ -517,7 +467,7 @@ impl ScenarioSpec {
                     }
                 }
             }
-            DynamicsSpec::Hamiltonian { .. } | DynamicsSpec::Custom { .. } => {}
+            DynamicsSpec::Hamiltonian { .. } => {}
         }
         if !self.perturbations.is_empty()
             && let Some(message) = self.dynamics.scenario_perturbation_error()

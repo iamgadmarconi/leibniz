@@ -85,7 +85,17 @@ mod tests {
 
     #[test]
     fn build_many_rejects_srp_without_required_resolved_handles() {
-        let err = match build_many(&[srp_config()], &ResolvedEnvironment::unresolved()) {
+        let err = match build_many(
+            &[srp_config()],
+            &ResolvedEnvironment::new(
+                ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+                Some(earth_body()),
+                Vec::new(),
+                None,
+                None,
+                None,
+            ),
+        ) {
             Ok(_) => panic!("missing resolved providers should fail the SRP builder"),
             Err(err) => err,
         };

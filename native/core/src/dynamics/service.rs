@@ -8,7 +8,6 @@ use super::{
 };
 use crate::{
     errors::{LeibnizError, LeibnizResult},
-    jit::JitSystem,
     observability::run_observed,
     state_layout::StateLayout,
     validation::Validated,
@@ -16,7 +15,7 @@ use crate::{
 
 pub(crate) struct PreparedDynamics<'a> {
     pub model: Box<dyn PropagationDynamics + 'a>,
-    pub environment: ResolvedEnvironment,
+    pub environment: Option<ResolvedEnvironment>,
 }
 
 struct MassAugmentedDynamics {
@@ -44,6 +43,10 @@ impl MassAugmentedDynamics {
 }
 
 impl super::DynamicsModel for MassAugmentedDynamics {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         self.base.name()
     }
@@ -112,7 +115,15 @@ pub(crate) fn prepare_dynamics(
             state_layout,
         } = validated.into_inner();
         let base = align_state_layout(build_model(&model)?, state_layout)?;
-        let mut perturbations = build_many(&perturbations, &environment)?;
+        let mut perturbations = match (&perturbations[..], environment.as_ref()) {
+            ([], _) => Vec::new(),
+            (_, Some(environment)) => build_many(&perturbations, environment)?,
+            (_, None) => {
+                return Err(LeibnizError::validation(
+                    "symbolic perturbation preparation requires a resolved environment",
+                ));
+            }
+        };
         perturbations.extend(build_maneuver_force_perturbations(maneuver_forces)?);
         let model = compose_dynamics(base, perturbations)?;
         Ok(PreparedDynamics { model, environment })
@@ -148,21 +159,12 @@ fn build_maneuver_force_perturbations(
 }
 
 fn build_model(spec: &ModelSpec) -> LeibnizResult<Box<dyn PropagationDynamics>> {
-    match spec {
-        ModelSpec::Custom {
-            equations,
-            constants,
-        } => {
-            let expr_refs = equations.iter().map(String::as_str).collect::<Vec<_>>();
-            Ok(Box::new(JitSystem::compile(&expr_refs, constants)?))
-        }
-        _ => ModelFactory::build(spec),
-    }
+    ModelFactory::build(spec)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
+    use std::sync::Arc;
 
     use super::prepare_dynamics;
     use crate::{
@@ -276,7 +278,7 @@ mod tests {
 
     fn prepare(
         model: ModelSpec,
-        environment: ResolvedEnvironment,
+        environment: Option<ResolvedEnvironment>,
         perturbations: Vec<PerturbationConfig>,
         maneuver_forces: Vec<ManeuverForceSpec>,
         state_layout: StateLayout,
@@ -304,14 +306,14 @@ mod tests {
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-            ResolvedEnvironment::new(
+            Some(ResolvedEnvironment::new(
                 ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
                 Some(earth_body()),
                 Vec::new(),
                 None,
                 None,
                 None,
-            ),
+            )),
             Vec::new(),
             Vec::new(),
             StateLayout::Translational6,
@@ -328,12 +330,18 @@ mod tests {
         assert_eq!(
             prepared
                 .environment
+                .as_ref()
+                .expect("symbolic preparation should keep its resolved environment")
                 .central_body()
                 .map(|body| body.key.as_str()),
             Some("earth")
         );
         assert!(matches!(
-            prepared.environment.dynamics(),
+            prepared
+                .environment
+                .as_ref()
+                .expect("symbolic preparation should keep its resolved environment")
+                .dynamics(),
             ResolvedDynamicsData::TwoBody { mu } if (*mu - 398600.4418).abs() < 1.0e-9
         ));
     }
@@ -344,7 +352,7 @@ mod tests {
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-            ResolvedEnvironment::unresolved(),
+            None,
             Vec::new(),
             Vec::new(),
             StateLayout::Translational6,
@@ -353,7 +361,9 @@ mod tests {
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-            earth_environment_with_provider(ResolvedDynamicsData::TwoBody { mu: 398600.4418 }),
+            Some(earth_environment_with_provider(
+                ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            )),
             vec![zonal_perturbation()],
             Vec::new(),
             StateLayout::Translational6,
@@ -377,7 +387,7 @@ mod tests {
                 mu: GravParam::new(0.0121505856),
                 scaling: None,
             },
-            ResolvedEnvironment::new(
+            Some(ResolvedEnvironment::new(
                 ResolvedDynamicsData::Cr3bp {
                     mass_ratio: 0.0121505856,
                     scaling: None,
@@ -387,7 +397,7 @@ mod tests {
                 None,
                 None,
                 None,
-            ),
+            )),
             Vec::new(),
             Vec::new(),
             StateLayout::Translational6,
@@ -416,7 +426,7 @@ mod tests {
                     t_star: 375200.0,
                 }),
             },
-            ResolvedEnvironment::unresolved(),
+            None,
             Vec::new(),
             Vec::new(),
             StateLayout::Translational6,
@@ -429,13 +439,15 @@ mod tests {
                     t_star: 375200.0,
                 }),
             },
-            earth_environment_with_provider(ResolvedDynamicsData::Cr3bp {
-                mass_ratio: 0.0121505856,
-                scaling: Some(Cr3bpScaling {
-                    l_star: 384400.0,
-                    t_star: 375200.0,
-                }),
-            }),
+            Some(earth_environment_with_provider(
+                ResolvedDynamicsData::Cr3bp {
+                    mass_ratio: 0.0121505856,
+                    scaling: Some(Cr3bpScaling {
+                        l_star: 384400.0,
+                        t_star: 375200.0,
+                    }),
+                },
+            )),
             vec![zonal_perturbation()],
             Vec::new(),
             StateLayout::Translational6,
@@ -456,7 +468,7 @@ mod tests {
     fn prepares_nbody_without_perturbations_and_exposes_environment_data() {
         let prepared = prepare(
             nbody_model_spec(),
-            nbody_environment(),
+            Some(nbody_environment()),
             Vec::new(),
             Vec::new(),
             StateLayout::Translational6,
@@ -469,6 +481,8 @@ mod tests {
         );
         let nbody = prepared
             .environment
+            .as_ref()
+            .expect("n-body preparation should keep its resolved environment")
             .nbody_ephemeris()
             .expect("n-body preparation should keep ephemeris data");
 
@@ -481,14 +495,14 @@ mod tests {
     fn prepares_nbody_with_perturbations() {
         let base = prepare(
             nbody_model_spec(),
-            ResolvedEnvironment::unresolved(),
+            None,
             Vec::new(),
             Vec::new(),
             StateLayout::Translational6,
         );
         let prepared = prepare(
             nbody_model_spec(),
-            nbody_environment(),
+            Some(nbody_environment()),
             vec![zonal_perturbation()],
             Vec::new(),
             StateLayout::Translational6,
@@ -506,43 +520,32 @@ mod tests {
     }
 
     #[test]
-    fn prepares_custom_model_spec_without_bypassing_builder() {
+    fn prepares_registered_variational_model_spec_through_builder() {
         let prepared = prepare(
-            ModelSpec::Custom {
-                equations: vec!["y[2]".into(), "y[3]".into(), "-y[0]".into(), "-y[1]".into()],
-                constants: HashMap::new(),
+            ModelSpec::Cr3bpVariational {
+                mu: GravParam::new(0.0121505856),
             },
-            ResolvedEnvironment::unresolved(),
+            None,
             Vec::new(),
             Vec::new(),
-            StateLayout::Arbitrary,
+            StateLayout::Variational42,
         );
 
-        let dy = rhs(prepared.model.as_ref(), 0.0, &[1.0, 0.0, 0.0, 1.0]);
-
-        assert_eq!(prepared.model.dim(), 4);
-        assert_eq!(dy, vec![0.0, 1.0, -1.0, -0.0]);
-        assert!(matches!(
-            prepared.environment.dynamics(),
-            ResolvedDynamicsData::None
-        ));
+        assert_eq!(prepared.model.dim(), 42);
+        assert_eq!(
+            prepared.model.context().state_layout,
+            StateLayout::Variational42
+        );
+        assert!(prepared.environment.is_none());
     }
 
     #[test]
-    fn rejects_declaring_fixed_layout_for_arbitrary_six_state_custom_model() {
+    fn rejects_declaring_translational_layout_for_variational_family() {
         let validated = Validatable::validate(DynamicsRequest::new(
-            ModelSpec::Custom {
-                equations: vec![
-                    "y[3]".into(),
-                    "y[4]".into(),
-                    "y[5]".into(),
-                    "-y[0]".into(),
-                    "-y[1]".into(),
-                    "-y[2]".into(),
-                ],
-                constants: HashMap::new(),
+            ModelSpec::Cr3bpVariational {
+                mu: GravParam::new(0.0121505856),
             },
-            ResolvedEnvironment::unresolved(),
+            None,
             Vec::new(),
             Vec::new(),
             StateLayout::Translational6,
@@ -550,7 +553,7 @@ mod tests {
         .expect("dynamics request should validate");
 
         let err = match prepare_dynamics(validated) {
-            Ok(_) => panic!("arbitrary models should not relabel into Translational6"),
+            Ok(_) => panic!("variational family should not relabel into Translational6"),
             Err(err) => err,
         };
 
@@ -562,13 +565,12 @@ mod tests {
     }
 
     #[test]
-    fn maneuver_force_rejects_arbitrary_layout_models() {
+    fn maneuver_force_rejects_variational_layout_models() {
         let validated = Validatable::validate(DynamicsRequest::new(
-            ModelSpec::Custom {
-                equations: vec!["y[1]".into(), "-y[0]".into()],
-                constants: HashMap::new(),
+            ModelSpec::Cr3bpVariational {
+                mu: GravParam::new(0.0121505856),
             },
-            ResolvedEnvironment::unresolved(),
+            None,
             Vec::new(),
             vec![ManeuverForceSpec::Thrust(
                 super::super::request::ThrustForceConfig {
@@ -586,7 +588,7 @@ mod tests {
         .expect("dynamics request should validate");
 
         let err = match prepare_dynamics(validated) {
-            Ok(_) => panic!("arbitrary-layout maneuver force should be rejected"),
+            Ok(_) => panic!("variational-layout maneuver force should be rejected"),
             Err(err) => err,
         };
 
@@ -612,7 +614,7 @@ mod tests {
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-            ResolvedEnvironment::unresolved(),
+            None,
             Vec::new(),
             Vec::new(),
             StateLayout::TranslationalMass7,
@@ -621,7 +623,7 @@ mod tests {
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-            ResolvedEnvironment::unresolved(),
+            None,
             Vec::new(),
             vec![thrust_force],
             StateLayout::TranslationalMass7,
@@ -654,7 +656,7 @@ mod tests {
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-            ResolvedEnvironment::unresolved(),
+            None,
             Vec::new(),
             vec![ManeuverForceSpec::Thrust(
                 super::super::request::ThrustForceConfig {
@@ -695,7 +697,7 @@ mod tests {
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-            ResolvedEnvironment::unresolved(),
+            None,
             Vec::new(),
             Vec::new(),
             StateLayout::TranslationalMass7,
@@ -704,7 +706,7 @@ mod tests {
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-            ResolvedEnvironment::unresolved(),
+            None,
             Vec::new(),
             vec![thrust_force],
             StateLayout::TranslationalMass7,

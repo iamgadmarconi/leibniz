@@ -465,11 +465,8 @@ pub fn refine_with_primer(
     ctx: &PlanningContext,
     integrator: IntegratorConfig,
 ) -> PlanningResult {
-    use crate::{
-        maneuvers::primer::{PrimerAnalysisSpec, PrimerOptimizationSpec, primer_output_grid},
-        propagation::{
-            DiagnosticsOptions, EventOptions, PropagationService, request::NativeEventConfig,
-        },
+    use crate::maneuvers::primer::{
+        PrimerAnalysisSpec, PrimerOptimizationSpec, propagate_plan_response,
     };
 
     if result.plan.impulsive_burns().count() < 2 {
@@ -541,17 +538,14 @@ pub fn refine_with_primer(
     };
 
     // Phase 1: propagate and analyze — check if already optimal.
-    let response = match PropagationService::prepare_custom_model(
-        propagation_model,
-        ctx.state.to_vec(),
-        primer_output_grid(&plan, t_span, 200),
+    let response = match propagate_plan_response(
+        propagation_model.as_ref(),
+        &ctx.state,
+        &plan,
+        t_span,
         integrator,
-        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-        DiagnosticsOptions::default(),
-        plan.clone(),
-    )
-    .and_then(PropagationService::run)
-    {
+        200,
+    ) {
         Ok(response) => response,
         Err(e) => {
             tracing::debug!("primer refinement skipped: propagation failed: {e}");
@@ -714,7 +708,14 @@ mod tests {
                     latest: 10.0,
                 },
                 time_origin_epoch: 0.0,
-                environment: crate::dynamics::providers::ResolvedEnvironment::unresolved(),
+                environment: crate::dynamics::providers::ResolvedEnvironment::new(
+                    crate::dynamics::providers::ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                ),
             },
             IntegratorConfig {
                 method: IntegratorMethod::Dop853,

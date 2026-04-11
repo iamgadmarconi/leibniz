@@ -1,5 +1,5 @@
 use native_core::{
-    dynamics, jit,
+    dynamics,
     numerics::interpolation::resample_matrix,
     propagation::{
         BatchItemResult as CoreBatchItemResult, BatchPropagationService, PropagationRequest,
@@ -8,14 +8,11 @@ use native_core::{
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{
     prelude::*,
-    types::{PyDict, PyList, PyModule, PyTuple},
+    types::{PyList, PyModule, PyTuple},
 };
 
 use crate::{
-    bindings::{
-        common::{extract_params, to_py_err},
-        py_arrays::flat_to_pyarray2,
-    },
+    bindings::{common::to_py_err, py_arrays::flat_to_pyarray2},
     types::{
         context::PyContext,
         maneuver_plan::PyManeuverPlan,
@@ -74,15 +71,6 @@ fn list_models() -> PyResult<Vec<ModelInfo>> {
             input_kind: m.input_kind.as_str().to_string(),
         })
         .collect())
-}
-
-#[pyfunction]
-#[pyo3(signature = (equations, constants))]
-fn validate_equations(equations: Vec<String>, constants: &Bound<'_, PyDict>) -> PyResult<bool> {
-    let const_map = extract_params(constants)?;
-    let expr_refs: Vec<&str> = equations.iter().map(|s| s.as_str()).collect();
-    jit::JitSystem::compile(&expr_refs, &const_map).map_err(to_py_err)?;
-    Ok(true)
 }
 
 #[pyfunction]
@@ -209,7 +197,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(trajectory_derived_quantities, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_batch_typed, m)?)?;
     m.add_function(wrap_pyfunction!(list_models, m)?)?;
-    m.add_function(wrap_pyfunction!(validate_equations, m)?)?;
     Ok(())
 }
 
@@ -219,7 +206,6 @@ const EXPECTED_EXPORTS: &[&str] = &[
     "trajectory_derived_quantities",
     "propagate_batch_typed",
     "list_models",
-    "validate_equations",
 ];
 
 #[cfg(test)]
@@ -242,8 +228,6 @@ const REMOVED_LEGACY_EXPORT_PARTS: &[&[&str]] = &[
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use native_core::{
         bodies::BodyRegistry,
         context::Context,
@@ -439,43 +423,6 @@ mod tests {
             )
             .expect("state should build"),
             test_options(vec![0.0, 60.0, 120.0]),
-            None,
-        )
-    }
-
-    fn custom_request() -> PropagationTransport {
-        (
-            PyScenarioSpec::from_parts(
-                PyDynamicsSpec::custom(
-                    vec![
-                        "y[3]".into(),
-                        "y[4]".into(),
-                        "y[5]".into(),
-                        "-y[0]".into(),
-                        "-y[1]".into(),
-                        "-y[2]".into(),
-                    ],
-                    HashMap::new(),
-                ),
-                Some(vec!["earth".into()]),
-                Some(0.0),
-                Some("earth".into()),
-                "J2000".into(),
-                None,
-            )
-            .expect("custom scenario should build"),
-            PySpacecraftSpec::from_parts("custom".into(), 500.0, 10.0, 2.2, 1.2, None, None)
-                .expect("spacecraft should build"),
-            PySpacecraftState::from_core_state(
-                CoreSpacecraftState::from_state_vector(
-                    TimeTag::EphemerisTime(0.0),
-                    CoreFrameSpec::physical("J2000"),
-                    StateLayout::Arbitrary,
-                    vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                )
-                .expect("explicit custom raw state should build"),
-            ),
-            test_options(vec![0.0, 0.1, 0.2]),
             None,
         )
     }
@@ -942,27 +889,6 @@ mod tests {
                 !has_rejected_steps,
                 "top-level rejected_steps should move under trajectory metadata"
             );
-        });
-    }
-
-    #[test]
-    fn propagate_batch_typed_runs_custom_request() {
-        Python::initialize();
-        Python::attach(|py| {
-            let ctx = test_context();
-            let requests = vec![custom_request()];
-            let list = PyList::new(py, requests).unwrap();
-
-            let result =
-                propagate_batch_typed(py, &list, &ctx, Some(1)).expect("custom batch should run");
-
-            assert_eq!(result.success_count, 1);
-            assert_eq!(result.failure_count, 0);
-            let response = result.results[0]
-                .response
-                .as_ref()
-                .expect("custom propagation should succeed");
-            assert_eq!(response.trajectory.inner.dim(), 6);
         });
     }
 

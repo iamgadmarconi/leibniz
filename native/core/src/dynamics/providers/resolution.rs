@@ -367,7 +367,7 @@ impl ResolvedEnvironment {
         )
     }
 
-    pub(crate) fn new_with_handles(
+    fn new_with_handles(
         dynamics: ResolvedDynamicsData,
         central_body_id: Option<BodyId>,
         central_body: Option<CelestialBody>,
@@ -389,19 +389,6 @@ impl ResolvedEnvironment {
                 rotation_providers,
             }),
         }
-    }
-
-    pub(crate) fn unresolved() -> Self {
-        Self::new_with_handles(
-            ResolvedDynamicsData::None,
-            None,
-            None,
-            Vec::new(),
-            Vec::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-        )
     }
 
     pub(crate) fn dynamics(&self) -> &ResolvedDynamicsData {
@@ -487,6 +474,14 @@ impl ResolvedEnvironment {
 
     pub(crate) fn rotation_provider(&self, body: &BodyId) -> Option<&Arc<RotationProvider>> {
         self.inner.rotation_providers.get(body)
+    }
+
+    pub(crate) fn rotation_provider_by_name(&self, name: &str) -> Option<&Arc<RotationProvider>> {
+        self.inner
+            .rotation_providers
+            .iter()
+            .find(|(body_id, _)| body_id.as_str().eq_ignore_ascii_case(name))
+            .map(|(_, provider)| provider)
     }
 
     pub(crate) fn sun_provider(&self) -> Option<&Arc<EphemerisProvider>> {
@@ -592,10 +587,7 @@ impl ResolvedEnvironment {
         }
 
         if scenario.epoch_et().is_some()
-            && !matches!(
-                scenario.dynamics(),
-                DynamicsSpec::Custom { .. } | DynamicsSpec::Hamiltonian { .. }
-            )
+            && !matches!(scenario.dynamics(), DynamicsSpec::Hamiltonian { .. })
         {
             for body_id in scenario.body_ids() {
                 self.validate_addressable_body(body_id, "scenario body")?;
@@ -747,7 +739,6 @@ fn resolve_dynamics_data(
                 scaling,
             })
         }
-        DynamicsSpec::Custom { .. } => Ok(ResolvedDynamicsData::None),
         DynamicsSpec::Hamiltonian { .. } => Ok(ResolvedDynamicsData::None),
         DynamicsSpec::NBody => {
             let body_names: Vec<&str> = scenario
@@ -1157,6 +1148,7 @@ impl PerturbationRequirements {
 
         for body_id in scenario_body_ids {
             requirements.vector_bodies.insert(body_id.clone());
+            requirements.rotation_bodies.insert(body_id.clone());
         }
 
         for spec in specs {
@@ -1357,7 +1349,7 @@ mod tests {
         assert!(env.nbody_ephemeris().is_none());
         assert!(env.sun_provider().is_some());
         assert!(env.central_body_provider().is_some());
-        assert!(env.central_body_rotation().is_none());
+        assert!(env.central_body_rotation().is_some());
     }
 
     #[test]
@@ -1421,6 +1413,33 @@ mod tests {
         assert!(env.body_provider(&mars).is_some());
         assert!(env.rotation_provider(&mars).is_some());
         assert!(env.sun_provider().is_none());
+    }
+
+    #[test]
+    fn resolve_environment_materializes_rotation_handles_for_scenario_bodies() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![
+                BodyId::new("earth").expect("body id should build"),
+                BodyId::new("moon").expect("body id should build"),
+            ],
+            Vec::new(),
+        )
+        .expect("scenario should build");
+
+        let env = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
+            .expect("two-body environment should resolve");
+        let earth = BodyId::new("earth").expect("body id should build");
+        let moon = BodyId::new("moon").expect("body id should build");
+
+        assert!(env.rotation_provider(&earth).is_some());
+        assert!(env.rotation_provider(&moon).is_some());
     }
 
     #[test]
@@ -1556,7 +1575,7 @@ mod tests {
 
         assert!(sun_provider.is_some());
         assert!(central_body_provider.is_some());
-        assert!(central_body_rotation.is_none());
+        assert!(central_body_rotation.is_some());
     }
 
     #[test]
@@ -1578,18 +1597,6 @@ mod tests {
             .expect("cloned environment should expose n-body data");
 
         assert_eq!(original, duplicate);
-    }
-
-    #[test]
-    fn explicit_empty_environment_uses_unresolved_state() {
-        let env = ResolvedEnvironment::unresolved();
-
-        assert!(matches!(env.dynamics(), ResolvedDynamicsData::None));
-        assert!(env.central_body().is_none());
-        assert!(env.sun_provider().is_none());
-        assert!(env.central_body_provider().is_none());
-        assert!(env.central_body_rotation().is_none());
-        assert!(env.nbody_ephemeris().is_none());
     }
 
     #[test]
@@ -1696,7 +1703,7 @@ mod tests {
             .expect("earth should exist in the default registry");
 
         assert!(env.central_body_provider().is_some());
-        assert!(env.central_body_rotation().is_none());
+        assert!(env.central_body_rotation().is_some());
         assert!(env.sun_provider().is_none());
         match perturbation {
             ResolvedPerturbationSpec::Gravity(spec) => {

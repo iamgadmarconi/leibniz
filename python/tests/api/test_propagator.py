@@ -575,60 +575,6 @@ class TestPropagateBatch:
         assert not hasattr(batch_result, "errors")
 
 
-class TestCustomDynamics:
-    def test_routes_through_typed_batch_binding(self, monkeypatch):
-        calls: dict[str, object] = {}
-
-        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
-            calls["requests"] = requests
-            calls["ctx"] = ctx
-            calls["max_threads"] = max_threads
-            return _dummy_native_batch_result()
-
-        def fail_integrate_jit(*args, **kwargs):
-            raise AssertionError("integrate_jit should not be used for custom dynamics")
-
-        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
-        monkeypatch.setattr(_native, "integrate_jit", fail_integrate_jit, raising=False)
-
-        scenario = (
-            Scenario(epoch=0.0)
-            .add_body("earth", central=True)
-            .set_custom(
-                equations=["y[3]", "y[4]", "y[5]", "-y[0]", "-y[1]", "-y[2]"],
-                constants={},
-            )
-        )
-        state = SpacecraftState.from_state_vector(
-            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            frame="J2000",
-            time_value=0.0,
-            state_layout="arbitrary",
-            frame_semantics="physical_cartesian",
-            time_tag="ephemeris_time",
-        )
-
-        result = Propagator().propagate(
-            scenario,
-            Spacecraft("osc"),
-            state,
-            time_span=(0.0, 1.0),
-            num_points=2,
-            ctx=_ctx(),
-        )
-
-        requests = calls["requests"]
-        assert hasattr(result, "trajectory")
-        assert len(requests) == 1
-        assert not hasattr(_native, "PyPropagationRequest")
-        scenario_spec, spacecraft_spec, state_spec, options, maneuver_plan = requests[0]
-        assert isinstance(scenario_spec, _native.PyScenarioSpec)
-        assert isinstance(spacecraft_spec, _native.PySpacecraftSpec)
-        assert isinstance(state_spec, _native.PySpacecraftState)
-        assert isinstance(options, _native.PyPropagationOptions)
-        assert maneuver_plan is None
-
-
 class TestDiagnosticsPolicy:
     def test_python_does_not_clamp_max_steps_when_diagnostics_enabled(self, monkeypatch):
         calls: dict[str, object] = {}
@@ -663,46 +609,8 @@ class TestDiagnosticsPolicy:
         assert calls["requests"]
         assert recorded["max_steps_arg"] is None
 
-    def test_simple_harmonic_oscillator(self):
-        scenario = (
-            Scenario(epoch=0.0)
-            .add_body("earth", central=True)
-            .set_custom(
-                equations=["y[3]", "y[4]", "y[5]", "-y[0]", "-y[1]", "-y[2]"],
-                constants={},
-            )
-        )
-        state = SpacecraftState.from_state_vector(
-            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            frame="J2000",
-            time_value=0.0,
-            state_layout="arbitrary",
-            frame_semantics="physical_cartesian",
-            time_tag="ephemeris_time",
-        )
-
-        result = Propagator().propagate(
-            scenario,
-            Spacecraft("osc"),
-            state,
-            time_span=(0, 2 * np.pi),
-            num_points=200,
-            ctx=_ctx(),
-        )
-        assert result.trajectory.n_points == 200
-        states = np.asarray(result.trajectory.states)
-        np.testing.assert_allclose(states[0, :3], states[-1, :3], atol=0.05)
-
-
 class TestModelIntrospection:
     def test_list_models_returns_list(self):
         models = Propagator.list_models()
         assert isinstance(models, list)
         assert len(models) > 0
-
-    def test_validate_equations_valid(self):
-        Propagator.validate_equations(["y[3]", "y[4]", "y[5]", "-y[0]", "-y[1]", "-y[2]"])
-
-    def test_validate_equations_invalid(self):
-        with pytest.raises(Exception):
-            Propagator.validate_equations(["bad_syntax!!!"])

@@ -91,10 +91,7 @@ fn partition_by_scenario(requests: &[PropagationRequest]) -> Vec<ScenarioGroup> 
 
 fn shared_scenario(request: &PropagationRequest) -> Option<&ScenarioSpec> {
     let scenario = request.scenario_spec();
-    if matches!(
-        scenario.dynamics(),
-        DynamicsSpec::Custom { .. } | DynamicsSpec::Hamiltonian { .. }
-    ) {
+    if matches!(scenario.dynamics(), DynamicsSpec::Hamiltonian { .. }) {
         return None;
     }
     Some(scenario.as_ref())

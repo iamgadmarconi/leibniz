@@ -1,12 +1,19 @@
 use super::{
-    AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, StmPropagationOptions,
+    AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, PreparedDynamics,
+    StmPropagationOptions, TypedDynamicsAdapter,
     catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
     perturbations::AccelTermSample,
-    propagate_stm,
+    prepare_dynamics,
+    request::DynamicsRequest,
     state::{DynamicsState, TranslationalState6, TypedDynamics, VariationalState42},
     variational::augmented_rhs_from_typed,
 };
-use crate::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    errors::{LeibnizError, LeibnizResult},
+    state_layout::StateLayout,
+    units::GravParam,
+    validation::Validatable,
+};
 
 pub(crate) const fn descriptor() -> ModelDescriptor {
     ModelDescriptor {
@@ -22,7 +29,7 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
 }
 
 fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
-    Ok(Box::new(from_spec(spec)?))
+    Ok(Box::new(TypedDynamicsAdapter::new(from_spec(spec)?)))
 }
 
 pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bp> {
@@ -36,6 +43,73 @@ pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bp> {
     }
     let scaling = scaling.map(Cr3bpScaling::validate).transpose()?;
     Ok(Cr3bp::new(mu.raw(), scaling))
+}
+
+pub(crate) const fn variational_descriptor() -> ModelDescriptor {
+    ModelDescriptor {
+        id: ModelId::Cr3bpVariational,
+        display_name: "CR3BP Variational",
+        dim: 42,
+        param_names: &["mu"],
+        state_names: &[
+            "phi11", "phi12", "phi13", "phi14", "phi15", "phi16", "phi21", "phi22", "phi23",
+            "phi24", "phi25", "phi26", "phi31", "phi32", "phi33", "phi34", "phi35", "phi36",
+            "phi41", "phi42", "phi43", "phi44", "phi45", "phi46", "phi51", "phi52", "phi53",
+            "phi54", "phi55", "phi56", "phi61", "phi62", "phi63", "phi64", "phi65", "phi66", "x",
+            "y", "z", "vx", "vy", "vz",
+        ],
+        description: "CR3BP variational dynamics with a 6x6 STM and 6D rotating-frame base state.",
+        input_kind: ModelInputKind::ScalarParams,
+        build: build_variational,
+    }
+}
+
+fn build_variational(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
+    Ok(Box::new(TypedDynamicsAdapter::new(variational_from_spec(
+        spec,
+    )?)))
+}
+
+pub(crate) fn variational_from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bpVariational> {
+    let ModelSpec::Cr3bpVariational { mu } = spec else {
+        unreachable!("cr3bp variational descriptor received non-variational spec")
+    };
+    if !mu.is_finite() || mu.raw() <= 0.0 || mu.raw() >= 1.0 {
+        return Err(LeibnizError::ValueError(
+            "mu must be in the open interval (0, 1)".into(),
+        ));
+    }
+    Ok(Cr3bpVariational::new(mu.raw()))
+}
+
+pub(crate) fn prepare_runtime(
+    mu: f64,
+    scaling: Option<Cr3bpScaling>,
+) -> LeibnizResult<PreparedDynamics<'static>> {
+    let validated = Validatable::validate(DynamicsRequest::new(
+        ModelSpec::Cr3bp {
+            mu: GravParam::new(mu),
+            scaling,
+        },
+        None,
+        Vec::new(),
+        Vec::new(),
+        StateLayout::Translational6,
+    ))?;
+    prepare_dynamics(validated)
+}
+
+pub(crate) fn prepare_variational_runtime(mu: f64) -> LeibnizResult<PreparedDynamics<'static>> {
+    let validated = Validatable::validate(DynamicsRequest::new(
+        ModelSpec::Cr3bpVariational {
+            mu: GravParam::new(mu),
+        },
+        None,
+        Vec::new(),
+        Vec::new(),
+        StateLayout::Variational42,
+    ))?;
+    prepare_dynamics(validated)
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +279,12 @@ impl Cr3bpVariational {
         Self { mu }
     }
 
+    pub(crate) fn model_spec(&self) -> ModelSpec {
+        ModelSpec::Cr3bpVariational {
+            mu: crate::units::GravParam::new(self.mu),
+        }
+    }
+
     /// Build the 42-dimensional initial state with Φ(0) = I₆ and the
     /// given physical initial condition.
     pub fn initial_state(y0: &[f64; 6]) -> [f64; 42] {
@@ -237,6 +317,10 @@ impl TypedDynamics for Cr3bpVariational {
 }
 
 impl DynamicsModel for Cr3bpVariational {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         "cr3bp_variational"
     }
@@ -254,47 +338,28 @@ impl DynamicsModel for Cr3bpVariational {
     }
 }
 
+impl AccelDiagnosticsProvider for Cr3bpVariational {}
+
 // ---------------------------------------------------------------------------
-// STM propagation via fixed-step RK4  (translation of _compute_stm)
+// Variational propagation utilities over the canonical typed CR3BP family
 // ---------------------------------------------------------------------------
-
-/// Result of a state-transition-matrix propagation.
-pub struct StmResult {
-    /// Physical state at `tf`.
-    pub y_f: [f64; 6],
-    /// State transition matrix Φ(tf), row-major 6×6.
-    pub phi: [f64; 36],
-}
-
-/// Propagate the 42-dimensional variational system with a fixed-step RK4
-/// integrator from t = 0 to t = `tf`, returning Φ(tf) and the final state.
-///
-/// `steps` controls accuracy; 2 000 is a reasonable default for most CR3BP
-/// periodic orbits in nondimensional units.
-pub fn compute_stm(y0: &[f64; 6], tf: f64, mu: f64, steps: usize) -> LeibnizResult<StmResult> {
-    let variational = Cr3bpVariational::new(mu);
-    let state = propagate_stm(
-        &variational,
-        y0,
-        tf,
-        StmPropagationOptions {
-            method: crate::integrators::fixed_step::FixedStepMethod::Rk4,
-            steps,
-        },
-    )?;
-    let mut y_f = [0.0_f64; 6];
-    y_f.copy_from_slice(&state.state);
-
-    let mut phi = [0.0_f64; 36];
-    phi.copy_from_slice(&state.stm);
-
-    Ok(StmResult { y_f, phi })
-}
 
 /// Compute the monodromy matrix M = Φ(T) for a periodic orbit with the given
 /// initial state and period T. Uses 2 000 RK4 steps by default.
 pub fn compute_monodromy(y0: &[f64; 6], period: f64, mu: f64) -> LeibnizResult<[f64; 36]> {
-    Ok(compute_stm(y0, period, mu, 2000)?.phi)
+    let variational = Cr3bpVariational::new(mu);
+    let state = super::variational::propagate_variational_state42(
+        &variational,
+        y0,
+        period,
+        StmPropagationOptions {
+            method: crate::integrators::fixed_step::FixedStepMethod::Rk4,
+            steps: 2000,
+        },
+    )?;
+    let mut phi = [0.0_f64; 36];
+    phi.copy_from_slice(&state.stm);
+    Ok(phi)
 }
 
 /// Circular Restricted Three-Body Problem in the rotating frame.
@@ -315,6 +380,13 @@ pub struct Cr3bp {
 impl Cr3bp {
     pub fn new(mu: f64, scaling: Option<Cr3bpScaling>) -> Self {
         Self { mu, scaling }
+    }
+
+    pub(crate) fn model_spec(&self) -> ModelSpec {
+        ModelSpec::Cr3bp {
+            mu: crate::units::GravParam::new(self.mu),
+            scaling: self.scaling,
+        }
     }
 
     fn accel_term_samples(&self, y: &[f64]) -> Option<[AccelTermSample; 4]> {
@@ -391,6 +463,10 @@ impl TypedDynamics for Cr3bp {
 }
 
 impl DynamicsModel for Cr3bp {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         "cr3bp"
     }
@@ -427,7 +503,7 @@ impl AccelDiagnosticsProvider for Cr3bp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cr3bpVariational, StmPropagationOptions, propagate_stm};
+    use super::{Cr3bpVariational, StmPropagationOptions};
     use crate::{
         dynamics::{
             DynamicsModel, DynamicsState, StmPropagationResult, TypedDynamicsAdapter,
@@ -443,7 +519,7 @@ mod tests {
         let tf = 0.2;
         let steps = 48;
 
-        let bridge_result = propagate_stm(
+        let bridge_result = crate::dynamics::variational::propagate_variational_state42(
             &dynamics,
             &y0,
             tf,

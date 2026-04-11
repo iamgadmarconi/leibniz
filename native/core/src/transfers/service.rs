@@ -20,7 +20,9 @@ use super::{
 };
 use crate::{
     context::Context,
+    dynamics::providers::ResolvedEnvironment,
     errors::{LeibnizError, LeibnizResult},
+    scenario::{BodyId, DynamicsSpec, ScenarioSpec},
 };
 
 pub struct TransferService;
@@ -238,15 +240,6 @@ impl PreparedTransfer {
     }
 }
 
-fn resolve_body<'a>(
-    registry: &'a crate::bodies::BodyRegistry,
-    body_id: &str,
-) -> LeibnizResult<&'a crate::bodies::CelestialBody> {
-    registry
-        .get(body_id)
-        .ok_or_else(|| LeibnizError::validation(format!("body '{body_id}' not found in registry")))
-}
-
 fn resolve_central_body(
     request_central_body: Option<String>,
     departure_body: &str,
@@ -256,8 +249,136 @@ fn resolve_central_body(
     let registry = ctx.bodies();
     let central_body = request_central_body
         .unwrap_or_else(|| registry.infer_central_body(departure_body, arrival_body));
-    resolve_body(registry, &central_body)?;
+    registry.get(&central_body).ok_or_else(|| {
+        LeibnizError::validation(format!("body '{central_body}' not found in registry"))
+    })?;
     Ok(central_body)
+}
+
+fn resolved_body_from_environment<'a>(
+    environment: &'a ResolvedEnvironment,
+    body_id: &str,
+) -> LeibnizResult<&'a crate::bodies::CelestialBody> {
+    environment.resolved_body_by_name(body_id).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "body '{body_id}' is missing resolved environment metadata"
+        ))
+    })
+}
+
+fn state_from_environment(
+    environment: &ResolvedEnvironment,
+    time_origin_epoch: f64,
+    body_id: &str,
+    epoch_et: f64,
+) -> LeibnizResult<[f64; 6]> {
+    let provider = environment.body_provider_by_name(body_id).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "body '{body_id}' is missing a resolved ephemeris provider"
+        ))
+    })?;
+    Ok(provider.state_at(epoch_et - time_origin_epoch))
+}
+
+fn states_from_environment(
+    environment: &ResolvedEnvironment,
+    time_origin_epoch: f64,
+    body_id: &str,
+    epochs: &[f64],
+) -> LeibnizResult<Vec<[f64; 6]>> {
+    epochs
+        .iter()
+        .map(|&epoch| state_from_environment(environment, time_origin_epoch, body_id, epoch))
+        .collect()
+}
+
+fn resolve_span(
+    start_epoch_et: f64,
+    end_epoch_et: f64,
+    time_origin_epoch: f64,
+) -> LeibnizResult<[f64; 2]> {
+    if !start_epoch_et.is_finite() || !end_epoch_et.is_finite() {
+        return Err(LeibnizError::validation(
+            "transfer environment resolution requires finite epochs",
+        ));
+    }
+    let mut start_rel = start_epoch_et - time_origin_epoch;
+    let mut end_rel = end_epoch_et - time_origin_epoch;
+    if end_rel < start_rel {
+        std::mem::swap(&mut start_rel, &mut end_rel);
+    }
+    if (end_rel - start_rel).abs() <= f64::EPSILON {
+        end_rel = start_rel + 1.0;
+    }
+    Ok([start_rel, end_rel])
+}
+
+fn resolve_transfer_environment(
+    central_body: &str,
+    body_ids: &[&str],
+    time_origin_epoch: f64,
+    start_epoch_et: f64,
+    end_epoch_et: f64,
+    ctx: Context<'_>,
+) -> LeibnizResult<ResolvedEnvironment> {
+    let mut scenario_body_ids = Vec::new();
+    for body_id in body_ids
+        .iter()
+        .copied()
+        .chain(std::iter::once(central_body))
+    {
+        let normalized = body_id.trim().to_ascii_lowercase();
+        if scenario_body_ids
+            .iter()
+            .any(|existing: &BodyId| existing.as_str() == normalized)
+        {
+            continue;
+        }
+        scenario_body_ids.push(BodyId::new(normalized)?);
+    }
+
+    let scenario = ScenarioSpec::new(
+        DynamicsSpec::TwoBody,
+        "ECLIPJ2000",
+        Some(time_origin_epoch),
+        Some(BodyId::new(central_body.to_ascii_lowercase())?),
+        scenario_body_ids,
+        Vec::new(),
+    )?;
+    let resolve_times = resolve_span(start_epoch_et, end_epoch_et, time_origin_epoch)?;
+    ctx.resolve_environment(&scenario, &resolve_times)
+}
+
+fn build_ephemeris_tables_from_environment(
+    environment: &ResolvedEnvironment,
+    time_origin_epoch: f64,
+    names: &[&str],
+    sample_times: &[f64],
+) -> LeibnizResult<Vec<BodyEphemerisTable>> {
+    names
+        .iter()
+        .map(|&name| {
+            let body = resolved_body_from_environment(environment, name)?;
+            let states =
+                states_from_environment(environment, time_origin_epoch, name, sample_times)?;
+            let mut positions = Vec::with_capacity(states.len() * 3);
+            let mut velocities = Vec::with_capacity(states.len() * 3);
+            for state in &states {
+                positions.extend_from_slice(&state[..3]);
+                velocities.extend_from_slice(&state[3..]);
+            }
+            Ok(BodyEphemerisTable {
+                body_id: body.key.clone(),
+                mu: body.mu_km3_s2,
+                radius_km: body.radius_km,
+                soi_radius_km: environment.soi_radius_km_by_name(name).unwrap_or(0.0),
+                min_flyby_altitude_km: body.physical.min_flyby_altitude_km,
+                times: sample_times.to_vec(),
+                positions,
+                velocities,
+            })
+        })
+        .collect()
 }
 
 fn trajectory_relative_time(
@@ -296,19 +417,34 @@ fn prepare_lambert_body_lookup(
     request: LambertBodyLookupRequest,
     ctx: Context<'_>,
 ) -> LeibnizResult<PreparedLambertBodyLookup> {
-    let registry = ctx.bodies();
     let central_body = resolve_central_body(
         request.central_body,
         &request.departure_body,
         &request.arrival_body,
         ctx,
     )?;
-    let departure = resolve_body(registry, &request.departure_body)?;
-    let arrival = resolve_body(registry, &request.arrival_body)?;
-    let central = resolve_body(registry, &central_body)?;
-
-    let departure_state = departure.state_at(request.departure_et, central, "ECLIPJ2000", &ctx)?;
-    let arrival_state = arrival.state_at(request.arrival_et, central, "ECLIPJ2000", &ctx)?;
+    let time_origin_epoch = request.departure_et.min(request.arrival_et);
+    let environment = resolve_transfer_environment(
+        &central_body,
+        &[&request.departure_body, &request.arrival_body],
+        time_origin_epoch,
+        request.departure_et,
+        request.arrival_et,
+        ctx,
+    )?;
+    let central = resolved_body_from_environment(&environment, &central_body)?;
+    let departure_state = state_from_environment(
+        &environment,
+        time_origin_epoch,
+        &request.departure_body,
+        request.departure_et,
+    )?;
+    let arrival_state = state_from_environment(
+        &environment,
+        time_origin_epoch,
+        &request.arrival_body,
+        request.arrival_et,
+    )?;
     let lambert_request = LambertRequest::from_spec(LambertSpec {
         r1: [departure_state[0], departure_state[1], departure_state[2]],
         r2: [arrival_state[0], arrival_state[1], arrival_state[2]],
@@ -365,30 +501,44 @@ fn prepare_lambert_porkchop_body_lookup(
     request: LambertPorkchopBodyLookupRequest,
     ctx: Context<'_>,
 ) -> LeibnizResult<PreparedLambertPorkchopBodyLookup> {
-    let registry = ctx.bodies();
     let central_body = resolve_central_body(
         request.central_body,
         &request.departure_body,
         &request.arrival_body,
         ctx,
     )?;
-    let departure = resolve_body(registry, &request.departure_body)?;
-    let arrival = resolve_body(registry, &request.arrival_body)?;
-    let central = resolve_body(registry, &central_body)?;
+    let departure_start = *request
+        .departure_epochs
+        .first()
+        .ok_or_else(|| LeibnizError::validation("departure_epochs must be non-empty"))?;
+    let arrival_end = *request
+        .arrival_epochs
+        .last()
+        .ok_or_else(|| LeibnizError::validation("arrival_epochs must be non-empty"))?;
+    let time_origin_epoch = departure_start.min(arrival_end);
+    let environment = resolve_transfer_environment(
+        &central_body,
+        &[&request.departure_body, &request.arrival_body],
+        time_origin_epoch,
+        departure_start,
+        arrival_end,
+        ctx,
+    )?;
+    let central = resolved_body_from_environment(&environment, &central_body)?;
 
     Ok(PreparedLambertPorkchopBodyLookup {
         request: LambertPorkchopRequest {
-            departure_states: departure.states_at(
+            departure_states: states_from_environment(
+                &environment,
+                time_origin_epoch,
+                &request.departure_body,
                 &request.departure_epochs,
-                central,
-                "ECLIPJ2000",
-                &ctx,
             )?,
-            arrival_states: arrival.states_at(
+            arrival_states: states_from_environment(
+                &environment,
+                time_origin_epoch,
+                &request.arrival_body,
                 &request.arrival_epochs,
-                central,
-                "ECLIPJ2000",
-                &ctx,
             )?,
             departures: request.departure_epochs,
             arrivals: request.arrival_epochs,
@@ -407,7 +557,9 @@ fn prepare_flyby_body_lookup(
     request: FlybyBodyLookupRequest,
     ctx: Context<'_>,
 ) -> LeibnizResult<PreparedFlybyBodyLookup> {
-    let body = resolve_body(ctx.bodies(), &request.body)?;
+    let environment =
+        resolve_transfer_environment(&request.body, &[&request.body], 0.0, 0.0, 1.0, ctx)?;
+    let body = resolved_body_from_environment(&environment, &request.body)?;
     Ok(PreparedFlybyBodyLookup {
         v_inf_in: request.v_inf_in,
         periapsis_radius_km: request
@@ -422,9 +574,26 @@ fn prepare_tisserand_body_lookup(
     request: TisserandBodyLookupRequest,
     ctx: Context<'_>,
 ) -> LeibnizResult<PreparedTisserandBodyLookup> {
+    let central_body = resolve_central_body(
+        None,
+        request.body_names.first().ok_or_else(|| {
+            LeibnizError::validation("Tisserand body lookup requires at least one body")
+        })?,
+        request.body_names.last().ok_or_else(|| {
+            LeibnizError::validation("Tisserand body lookup requires at least one body")
+        })?,
+        ctx,
+    )?;
+    let body_name_refs = request
+        .body_names
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let environment =
+        resolve_transfer_environment(&central_body, &body_name_refs, 0.0, 0.0, 1.0, ctx)?;
     let mut body_specs = Vec::with_capacity(request.body_names.len());
     for body_name in request.body_names {
-        let body = resolve_body(ctx.bodies(), &body_name)?;
+        let body = resolved_body_from_environment(&environment, &body_name)?;
         if body.physical.semi_major_axis_km <= 0.0 {
             continue;
         }
@@ -481,9 +650,8 @@ fn prepare_mga_named_sequence(
     request: MgaNamedSequenceRequest,
     ctx: Context<'_>,
 ) -> LeibnizResult<PreparedMgaNamedSequence> {
-    let registry = ctx.bodies();
     let central_body = request.central_body.clone().unwrap_or_else(|| {
-        registry.infer_central_body(
+        ctx.bodies().infer_central_body(
             &request.sequence[0],
             request
                 .sequence
@@ -491,8 +659,6 @@ fn prepare_mga_named_sequence(
                 .expect("validated named-body MGA sequence must be non-empty"),
         )
     });
-    let central = resolve_body(registry, &central_body)?;
-    let mu_central = request.mu_central.unwrap_or(central.mu_km3_s2);
 
     let t_start = request.t0_bounds[0];
     let t_end = request.t0_bounds[0].max(request.t0_bounds[1]) + request.total_tof_upper_seconds;
@@ -518,12 +684,15 @@ fn prepare_mga_named_sequence(
         }
     }
 
-    let ephemeris_tables = registry.build_ephemeris_tables(
+    let environment =
+        resolve_transfer_environment(&central_body, &unique_bodies, t_start, t_start, t_end, ctx)?;
+    let central = resolved_body_from_environment(&environment, &central_body)?;
+    let mu_central = request.mu_central.unwrap_or(central.mu_km3_s2);
+    let ephemeris_tables = build_ephemeris_tables_from_environment(
+        &environment,
+        t_start,
         &unique_bodies,
         &sample_times,
-        &central_body,
-        "ECLIPJ2000",
-        &ctx,
     )?;
     let (sequence_spec, sequence_body_ids) =
         sequence_from_names(&request.sequence, &ephemeris_tables, custom_target_body_id)?;
@@ -715,8 +884,100 @@ mod tests {
         }
     }
 
+    struct BatchOnlySpice;
+
+    impl SpiceBackend for BatchOnlySpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Err(crate::errors::LeibnizError::validation(
+                "transfer preparation should consume resolved environment providers instead of direct spkezr lookups",
+            ))
+        }
+
+        fn spkezr_batch(
+            &self,
+            target: &str,
+            ets: &[f64],
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<Vec<[f64; 6]>> {
+            fn absolute_state(body: &str, et: f64) -> LeibnizResult<[f64; 6]> {
+                match body {
+                    "10" => Ok([0.0; 6]),
+                    "3" | "399" => Ok([100_000.0 + et, 5_000.0, 0.0, 0.0, 30.0, 0.0]),
+                    "4" | "499" => Ok([10_000.0, 150_000.0 + 0.5 * et, 0.0, -20.0, 0.0, 0.0]),
+                    other => Err(crate::errors::LeibnizError::validation(format!(
+                        "unsupported target {other}"
+                    ))),
+                }
+            }
+
+            ets.iter()
+                .map(|&et| {
+                    let target_state = absolute_state(target, et)?;
+                    let observer_state = absolute_state(observer, et)?;
+                    Ok([
+                        target_state[0] - observer_state[0],
+                        target_state[1] - observer_state[1],
+                        target_state[2] - observer_state[2],
+                        target_state[3] - observer_state[3],
+                        target_state[4] - observer_state[4],
+                        target_state[5] - observer_state[5],
+                    ])
+                })
+                .collect()
+        }
+    }
+
     fn test_context() -> Context<'static> {
         let spice: &'static dyn SpiceBackend = Box::leak(Box::new(MockSpice));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        Context::new(spice, bodies)
+    }
+
+    fn batch_only_context() -> Context<'static> {
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(BatchOnlySpice));
         let bodies: &'static BodyRegistry =
             Box::leak(Box::new(BodyRegistry::default_solar_system()));
         Context::new(spice, bodies)
@@ -829,6 +1090,27 @@ mod tests {
             }
             other => panic!("expected named-body Lambert outcome, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dispatches_named_body_lambert_through_resolved_environment_handles() {
+        let request = TransferRequest::from_spec(TransferSpec::lambert_body_lookup(
+            "earth".into(),
+            "mars".into(),
+            0.0,
+            86_400.0,
+            None,
+            0,
+            true,
+            TransferPath::ShortWay,
+            MultiRevBranch::Right,
+        ))
+        .expect("named-body request should validate");
+
+        let result = TransferService::run_with_context(request, batch_only_context())
+            .expect("named-body Lambert should materialize departure and arrival states from the resolved environment");
+
+        assert_eq!(result.strategy, TransferStrategyId::LambertBodyLookup);
     }
 
     #[test]

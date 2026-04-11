@@ -52,6 +52,12 @@ impl TwoBody {
         Self { mu }
     }
 
+    pub(crate) fn model_spec(&self) -> ModelSpec {
+        ModelSpec::TwoBody {
+            mu: crate::units::GravParam::new(self.mu),
+        }
+    }
+
     #[inline]
     fn gravity_accel(&self, position: [f64; 3]) -> [f64; 3] {
         let [x, y_pos, z] = position;
@@ -93,6 +99,10 @@ impl TypedDynamics for TwoBody {
 }
 
 impl DynamicsModel for TwoBody {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         "two_body"
     }

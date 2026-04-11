@@ -214,7 +214,14 @@ mod tests {
                 latest: 86_400.0,
             },
             time_origin_epoch: 0.0,
-            environment: crate::dynamics::providers::ResolvedEnvironment::unresolved(),
+            environment: crate::dynamics::providers::ResolvedEnvironment::new(
+                crate::dynamics::providers::ResolvedDynamicsData::TwoBody { mu },
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            ),
         }
     }
 

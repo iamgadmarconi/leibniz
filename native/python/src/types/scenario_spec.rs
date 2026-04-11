@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use native_core::{
     dynamics::perturbations::srp::EclipseModel as CoreEclipseModel,
     scenario::{
@@ -175,10 +173,6 @@ enum PyDynamicsPayload {
         jac_h: Vec<Vec<Vec<f64>>>,
         clmo: Vec<Vec<u32>>,
     },
-    Custom {
-        equations: Vec<String>,
-        constants: HashMap<String, f64>,
-    },
 }
 
 #[pyclass(from_py_object)]
@@ -219,12 +213,6 @@ impl PyDynamicsSpec {
     #[pyo3(name = "hamiltonian")]
     fn py_hamiltonian(jac_h: Vec<Vec<Vec<f64>>>, clmo: Vec<Vec<u32>>) -> Self {
         Self::hamiltonian(jac_h, clmo)
-    }
-
-    #[staticmethod]
-    #[pyo3(name = "custom")]
-    fn py_custom(equations: Vec<String>, constants: Option<HashMap<String, f64>>) -> Self {
-        Self::custom(equations, constants.unwrap_or_default())
     }
 
     #[getter]
@@ -439,22 +427,12 @@ impl PyDynamicsSpec {
         }
     }
 
-    pub(crate) fn custom(equations: Vec<String>, constants: HashMap<String, f64>) -> Self {
-        Self {
-            payload: PyDynamicsPayload::Custom {
-                equations,
-                constants,
-            },
-        }
-    }
-
     pub(crate) fn kind_name(&self) -> &'static str {
         match &self.payload {
             PyDynamicsPayload::TwoBody => "two_body",
             PyDynamicsPayload::Cr3bp { .. } => "cr3bp",
             PyDynamicsPayload::NBody => "nbody",
             PyDynamicsPayload::Hamiltonian { .. } => "hamiltonian",
-            PyDynamicsPayload::Custom { .. } => "custom",
         }
     }
 
@@ -507,13 +485,6 @@ impl PyDynamicsSpec {
             PyDynamicsPayload::Hamiltonian { jac_h, clmo } => CoreDynamicsSpec::Hamiltonian {
                 jac_h: jac_h.clone(),
                 clmo: clmo.clone(),
-            },
-            PyDynamicsPayload::Custom {
-                equations,
-                constants,
-            } => CoreDynamicsSpec::Custom {
-                equations: equations.clone(),
-                constants: constants.clone(),
             },
         })
     }

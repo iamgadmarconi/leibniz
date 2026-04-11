@@ -16,7 +16,6 @@ pub mod propagation;
 pub mod py_arrays;
 pub mod py_callbacks;
 pub mod py_errors;
-pub mod py_params;
 pub mod py_results;
 pub mod spice;
 pub mod transfer_mga;
