@@ -15,7 +15,10 @@ use super::{
 /// to the appropriate problem solver. State is threaded from one step to
 /// the next so that each sub-problem starts from the output of the prior one.
 use crate::{
-    dynamics::{DynamicsModel, PropagationDynamics, two_body::TwoBody},
+    dynamics::{
+        DynamicsModel, PropagationDynamics, TypedDynamicsAdapter, providers::ResolvedDynamicsData,
+        two_body::TwoBody,
+    },
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
     maneuvers::types::{ManeuverCommand, ManeuverPlan},
@@ -56,6 +59,8 @@ fn execute_step(
     integrator: IntegratorConfig,
     strategy: SolverStrategy,
 ) -> LeibnizResult<StepResult> {
+    ensure_step_supported(ctx, &step.kind)?;
+
     match &step.kind {
         StepKind::Coast { until } => execute_coast(until, ctx, integrator),
 
@@ -274,6 +279,21 @@ fn execute_step(
     }
 }
 
+fn ensure_step_supported(ctx: &PlanningContext, step: &StepKind) -> LeibnizResult<()> {
+    if matches!(ctx.dynamics_mode, DynamicsMode::Cr3bp { .. })
+        && !matches!(
+            step,
+            StepKind::Coast { .. } | StepKind::Scan { .. } | StepKind::MgaTour { .. }
+        )
+    {
+        return Err(LeibnizError::validation(
+            "CR3BP objective planning does not support translational orbit-targeting or transfer steps",
+        ));
+    }
+
+    Ok(())
+}
+
 /// Propagate (coast) until a condition is met. Returns the state at the
 /// condition without adding any burns.
 ///
@@ -333,41 +353,58 @@ fn coast_propagate(
     use crate::transfers::kepler::propagate_kep;
 
     match ctx.dynamics_mode {
-        DynamicsMode::NBody => {
-            if let Some(model) = ctx.build_nbody_model(ctx.epoch, ctx.epoch + dt)? {
-                let y0 = join_state(r, v);
-                let t_eval = [0.0, dt];
-                let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
-                let result = crate::integrators::dispatch(
-                    integrator,
-                    &mut rhs,
-                    &y0,
-                    &t_eval,
-                    false,
-                    None,
-                    &crate::propagation::EventOptions::default(),
-                )?;
-                let n = result.times.len();
-                let dim = 6;
-                let idx = (n - 1) * dim;
-                Ok((
-                    [
-                        result.states_flat[idx],
-                        result.states_flat[idx + 1],
-                        result.states_flat[idx + 2],
-                    ],
-                    [
-                        result.states_flat[idx + 3],
-                        result.states_flat[idx + 4],
-                        result.states_flat[idx + 5],
-                    ],
-                ))
-            } else {
-                Ok(propagate_kep(r, v, dt, ctx.mu))
-            }
+        DynamicsMode::TwoBody { .. } => Ok(propagate_kep(r, v, dt, ctx.mu)),
+        DynamicsMode::Cr3bp { .. } => {
+            let model = build_dynamics_model(ctx)?;
+            propagate_with_model(model.as_ref(), r, v, dt, integrator)
         }
-        _ => Ok(propagate_kep(r, v, dt, ctx.mu)),
+        DynamicsMode::NBody => {
+            let model = ctx
+                .build_nbody_model(ctx.epoch, ctx.epoch + dt)?
+                .ok_or_else(|| {
+                    LeibnizError::validation(
+                        "n-body coast propagation requires prepared n-body runtime",
+                    )
+                })?;
+            propagate_with_model(&model, r, v, dt, integrator)
+        }
     }
+}
+
+fn propagate_with_model(
+    model: &dyn DynamicsModel,
+    r: [f64; 3],
+    v: [f64; 3],
+    dt: f64,
+    integrator: IntegratorConfig,
+) -> LeibnizResult<([f64; 3], [f64; 3])> {
+    let y0 = join_state(r, v);
+    let t_eval = [0.0, dt];
+    let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
+    let result = crate::integrators::dispatch(
+        integrator,
+        &mut rhs,
+        &y0,
+        &t_eval,
+        false,
+        None,
+        &crate::propagation::EventOptions::default(),
+    )?;
+    let n = result.times.len();
+    let dim = 6;
+    let idx = (n - 1) * dim;
+    Ok((
+        [
+            result.states_flat[idx],
+            result.states_flat[idx + 1],
+            result.states_flat[idx + 2],
+        ],
+        [
+            result.states_flat[idx + 3],
+            result.states_flat[idx + 4],
+            result.states_flat[idx + 5],
+        ],
+    ))
 }
 
 /// Build a dynamics model from the planning context.
@@ -376,15 +413,34 @@ pub(crate) fn build_dynamics_model(
 ) -> LeibnizResult<Box<dyn PropagationDynamics + Sync>> {
     match ctx.dynamics_mode {
         DynamicsMode::TwoBody { mu } => Ok(Box::new(TwoBody::new(mu))),
-        DynamicsMode::Cr3bp { mu_star: _ } => {
-            // Use TwoBody as a fallback for optimization problems.
-            // CR3BP propagation will be used when the full service layer is involved.
-            Ok(Box::new(TwoBody::new(ctx.mu)))
-        }
-        DynamicsMode::NBody => match ctx.build_nbody_model(ctx.epoch, ctx.planning_window.latest) {
-            Ok(Some(model)) => Ok(Box::new(model) as Box<dyn PropagationDynamics + Sync>),
-            Ok(None) | Err(_) => Ok(Box::new(TwoBody::new(ctx.mu))),
+        DynamicsMode::Cr3bp { .. } => match ctx.environment.dynamics() {
+            ResolvedDynamicsData::Cr3bp { .. } => {
+                let model_spec = ctx.environment.dynamics().to_model_spec()?;
+                Ok(Box::new(TypedDynamicsAdapter::new(
+                    crate::dynamics::cr3bp::from_spec(&model_spec)?,
+                )))
+            }
+            _ => Err(LeibnizError::validation(
+                "prepared planning context is missing canonical CR3BP runtime",
+            )),
         },
+        DynamicsMode::NBody => {
+            let model = ctx
+                .build_nbody_model(ctx.epoch, ctx.planning_window.latest)?
+                .ok_or_else(|| {
+                    LeibnizError::validation(
+                        "prepared planning context is missing canonical n-body runtime",
+                    )
+                })?;
+            Ok(Box::new(model) as Box<dyn PropagationDynamics + Sync>)
+        }
+    }
+}
+
+pub(crate) fn primer_analysis_mu(ctx: &PlanningContext) -> Option<f64> {
+    match ctx.dynamics_mode {
+        DynamicsMode::TwoBody { .. } => Some(ctx.mu),
+        DynamicsMode::Cr3bp { .. } | DynamicsMode::NBody => None,
     }
 }
 
@@ -530,7 +586,7 @@ pub fn refine_with_primer(
     let t_span = [ctx.epoch, t_end];
 
     let analysis_spec = PrimerAnalysisSpec {
-        mu: Some(ctx.mu),
+        mu: primer_analysis_mu(ctx),
         steps_per_arc: 200,
         integrator,
         unit_tol: 1e-4,
@@ -611,8 +667,9 @@ pub fn refine_with_primer(
 
 #[cfg(test)]
 mod tests {
-    use super::{execute_step, merge_steps};
+    use super::{build_dynamics_model, execute_step, merge_steps};
     use crate::{
+        dynamics::context::StateFrame,
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         objectives::types::{
@@ -636,6 +693,45 @@ mod tests {
             final_state: [0.0; 6],
             final_epoch,
             metadata: None,
+        }
+    }
+
+    fn cr3bp_context() -> PreparedPlanningContext {
+        PreparedPlanningContext {
+            state: [0.8, 0.0, 0.05, 0.0, 0.2, 0.0],
+            epoch: 0.0,
+            mu: 0.0121505856,
+            dynamics_mode: DynamicsMode::Cr3bp {
+                mu_star: 0.0121505856,
+            },
+            integrator: IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 0,
+                rtol: 1.0e-10,
+                atol: 1.0e-12,
+                max_step: 3600.0,
+                min_step: 1.0e-6,
+                max_steps: 1000,
+            },
+            planning_window: TimeWindow {
+                earliest: 0.0,
+                latest: 10.0,
+            },
+            time_origin_epoch: 0.0,
+            environment: crate::dynamics::providers::ResolvedEnvironment::new(
+                crate::dynamics::providers::ResolvedDynamicsData::Cr3bp {
+                    mass_ratio: 0.0121505856,
+                    scaling: Some(crate::dynamics::Cr3bpScaling {
+                        l_star: 384400.0,
+                        t_star: 375200.0,
+                    }),
+                },
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            ),
         }
     }
 
@@ -731,5 +827,83 @@ mod tests {
         .expect_err("mga tour should remain unavailable");
 
         assert!(!err.to_string().contains("Python service layer"));
+    }
+
+    #[test]
+    fn build_dynamics_model_preserves_cr3bp_family_semantics() {
+        let model = build_dynamics_model(&cr3bp_context())
+            .expect("CR3BP planning should keep canonical CR3BP dynamics");
+
+        assert!(matches!(model.context().frame, StateFrame::Cr3bpRotating));
+    }
+
+    #[test]
+    fn build_dynamics_model_rejects_missing_nbody_runtime_instead_of_falling_back() {
+        let err = match build_dynamics_model(&PreparedPlanningContext {
+            state: [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            epoch: 0.0,
+            mu: 398600.4418,
+            dynamics_mode: DynamicsMode::NBody,
+            integrator: IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 0,
+                rtol: 1.0e-10,
+                atol: 1.0e-12,
+                max_step: 3600.0,
+                min_step: 1.0e-6,
+                max_steps: 1000,
+            },
+            planning_window: TimeWindow {
+                earliest: 0.0,
+                latest: 60.0,
+            },
+            time_origin_epoch: 0.0,
+            environment: crate::dynamics::providers::ResolvedEnvironment::new(
+                crate::dynamics::providers::ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            ),
+        }) {
+            Ok(_) => {
+                panic!("missing n-body runtime should fail instead of falling back to two-body")
+            }
+            Err(err) => err,
+        };
+
+        assert!(err.to_string().contains("n-body"));
+    }
+
+    #[test]
+    fn cr3bp_lambert_steps_are_rejected_instead_of_using_two_body_fallback() {
+        let err = execute_step(
+            &RecipeStep {
+                kind: StepKind::LambertArc {
+                    target_position: Some([0.9, 0.0, 0.05]),
+                    target_velocity: None,
+                    tof_bounds: [1.0, 2.0],
+                    max_revolutions: 0,
+                    prograde: true,
+                },
+                label: "lambert".to_string(),
+                constraints: StepConstraints::default(),
+            },
+            &cr3bp_context(),
+            IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 0,
+                rtol: 1.0e-10,
+                atol: 1.0e-12,
+                max_step: 3600.0,
+                min_step: 1.0e-6,
+                max_steps: 1000,
+            },
+            SolverStrategy::Auto,
+        )
+        .expect_err("CR3BP Lambert planning should reject two-body fallback execution");
+
+        assert!(err.to_string().to_ascii_lowercase().contains("cr3bp"));
     }
 }

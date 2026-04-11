@@ -304,7 +304,7 @@ class Planner:
             for burn in result.burns
         ]
         plan = ManeuverPlan(result.plan)
-        commands = list(getattr(result, "commands", getattr(result.plan, "commands", [])))
+        commands = list(result.commands)
         report = PlanningReport(
             commands=commands,
             burns=burns,
@@ -319,7 +319,7 @@ class Planner:
                 )
                 for step in result.steps
             ],
-            primer_refined=getattr(result, "primer_refined", False),
+            primer_refined=result.primer_refined,
         )
         return PlanningResult(plan=plan, report=report)
 

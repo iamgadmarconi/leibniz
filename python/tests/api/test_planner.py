@@ -165,6 +165,21 @@ class TestPlannerSolve:
         assert [command.kind for command in result.report.commands] == ["finite"]
         assert result.report.burns == []
 
+    def test_solve_requires_explicit_native_commands_field(self, monkeypatch):
+        native_result = _dummy_native_plan_result()
+        delattr(native_result, "commands")
+
+        monkeypatch.setattr(
+            _native,
+            "plan_objective",
+            lambda *args, **kwargs: native_result,
+        )
+
+        planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
+
+        with pytest.raises(AttributeError):
+            planner.solve(_leo_scenario(), _leo_spacecraft(), _leo_state(), ctx=_ctx())
+
     def test_solve_report_steps_keep_scalar_delta_v(self, monkeypatch):
         monkeypatch.setattr(
             _native,

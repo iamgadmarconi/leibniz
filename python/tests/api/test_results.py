@@ -23,6 +23,21 @@ def _leo_state() -> SpacecraftState:
     return SpacecraftState.translational(LEO_STATE, frame="J2000", epoch=0.0)
 
 
+def _harmonic_oscillator_trajectory() -> _native.Trajectory:
+    return _native.Trajectory(
+        np.asarray([0.0, 0.1], dtype=np.float64),
+        np.asarray(
+            [
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [np.cos(0.1), 0.0, 0.0, -np.sin(0.1), 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        epoch_et=None,
+        state_layout="hamiltonian6",
+    )
+
+
 @pytest.fixture(scope="module")
 def leo_trajectory() -> _native.Trajectory:
     scenario = (
@@ -91,6 +106,15 @@ class TestTrajectoryMetadata:
         assert leo_trajectory.accepted_steps >= 0
         assert leo_trajectory.rejected_steps >= 0
 
+    def test_hamiltonian_constructor_keeps_origin_and_units_opaque(self):
+        trajectory = _harmonic_oscillator_trajectory()
+
+        assert trajectory.state_layout == "hamiltonian6"
+        assert trajectory.central_body == "CANONICAL"
+        assert trajectory.units == "unknown"
+        assert trajectory.frame_info.origin == "CANONICAL"
+        assert trajectory.frame_info.axes == "unknown"
+
 
 class TestTrajectoryInterpolation:
     def test_state_at_midpoint(self, leo_trajectory):
@@ -126,6 +150,17 @@ class TestTrajectoryTypedStateQueries:
         assert state.additional_state == []
         np.testing.assert_allclose(state.position, state.state_vector[:3], atol=1e-9)
         np.testing.assert_allclose(state.velocity, state.state_vector[3:6], atol=1e-9)
+
+    def test_hamiltonian_state_at_preserves_q_and_p_coordinates(self):
+        trajectory = _harmonic_oscillator_trajectory()
+
+        state = trajectory.state_at(0.05)
+
+        assert state.state_layout == "hamiltonian6"
+        assert state.q[0] == pytest.approx((1.0 + np.cos(0.1)) / 2.0, rel=0.0, abs=1e-9)
+        assert state.p[0] == pytest.approx(-np.sin(0.1) / 2.0, rel=0.0, abs=1e-9)
+        with pytest.raises(ValueError, match="Hamiltonian6"):
+            _ = state.position
 
     def test_initial_and_final_state_return_typed_spacecraft_states(self, leo_trajectory):
         initial_state = leo_trajectory.initial_state()

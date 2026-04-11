@@ -109,7 +109,7 @@ fn list_available_recipes(
                     prior_plan,
                     ctx,
                 )?
-                .list_available_recipes(),
+                .list_available_recipes()?,
             )
         })
         .map_err(to_py_err)?;

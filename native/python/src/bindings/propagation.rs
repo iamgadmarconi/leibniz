@@ -1,10 +1,15 @@
 use native_core::{
     dynamics,
     numerics::interpolation::resample_matrix,
-    propagation::{BatchItemResult as CoreBatchItemResult, BatchPropagationService, PropagationService},
+    propagation::{
+        BatchItemResult as CoreBatchItemResult, BatchPropagationService, PropagationService,
+    },
 };
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::{prelude::*, types::{PyList, PyModule}};
+use pyo3::{
+    prelude::*,
+    types::{PyList, PyModule},
+};
 
 use crate::{
     bindings::{common::to_py_err, py_arrays::flat_to_pyarray2},
@@ -425,6 +430,43 @@ mod tests {
         .expect("request should build")
     }
 
+    fn hamiltonian_request() -> PyPropagationRequest {
+        let jac_h = vec![
+            vec![vec![0.0], vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            vec![vec![0.0], vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            vec![vec![0.0], vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            vec![vec![0.0], vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0]],
+            vec![vec![0.0], vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+            vec![vec![0.0], vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+        ];
+        let clmo = vec![vec![0], vec![0, 1, 64, 4096, 262144, 16777216]];
+
+        PyPropagationRequest::new(
+            PyScenarioSpec::from_parts(
+                PyDynamicsSpec::hamiltonian(jac_h, clmo),
+                None,
+                None,
+                None,
+                "CANONICAL".into(),
+                None,
+            )
+            .expect("scenario should build"),
+            test_spacecraft("hamiltonian"),
+            PySpacecraftState::from_parts(
+                vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "CANONICAL".into(),
+                Some(0.0),
+                "hamiltonian6",
+                "hamiltonian_canonical",
+                "relative_seconds",
+            )
+            .expect("state should build"),
+            test_options(vec![0.0, 0.05, 0.1]),
+            None,
+        )
+        .expect("request should build")
+    }
+
     #[test]
     fn register_exports_all_expected_functions() {
         Python::initialize();
@@ -811,6 +853,78 @@ mod tests {
                 .expect("expected knot state should be translational");
             assert_eq!(position, expected_position);
             assert_eq!(velocity, expected_velocity);
+        });
+    }
+
+    #[test]
+    fn propagate_batch_typed_preserves_hamiltonian_canonical_metadata_and_state_queries() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let requests = vec![hamiltonian_request(), hamiltonian_request()];
+            let list = PyList::new(py, requests).unwrap();
+
+            let result = propagate_batch_typed(py, &list, &ctx, Some(1))
+                .expect("typed Hamiltonian batch should run");
+
+            assert_eq!(result.success_count, 2);
+            assert_eq!(result.failure_count, 0);
+
+            let trajectory = result.results[0]
+                .response
+                .as_ref()
+                .expect("Hamiltonian batch item should succeed")
+                .trajectory
+                .clone();
+            let trajectory =
+                Py::new(py, trajectory).expect("trajectory should allocate as a Python object");
+            let state_layout: String = trajectory
+                .bind(py)
+                .getattr("state_layout")
+                .expect("trajectory should expose state_layout getter")
+                .extract()
+                .expect("state_layout should extract");
+            let units: String = trajectory
+                .bind(py)
+                .getattr("units")
+                .expect("trajectory should expose units getter")
+                .extract()
+                .expect("units should extract");
+            let frame_info = trajectory
+                .bind(py)
+                .getattr("frame_info")
+                .expect("trajectory should expose frame_info getter");
+            let origin: String = frame_info
+                .getattr("origin")
+                .expect("frame_info should expose origin getter")
+                .extract()
+                .expect("origin should extract");
+            let axes: String = frame_info
+                .getattr("axes")
+                .expect("frame_info should expose axes getter")
+                .extract()
+                .expect("axes should extract");
+            let state = trajectory
+                .bind(py)
+                .call_method1("state_at", (0.05f64,))
+                .expect("trajectory should expose typed Hamiltonian state_at");
+            let q: Vec<f64> = state
+                .getattr("q")
+                .expect("state should expose q coordinates")
+                .extract()
+                .expect("q should extract");
+            let p: Vec<f64> = state
+                .getattr("p")
+                .expect("state should expose p coordinates")
+                .extract()
+                .expect("p should extract");
+
+            assert_eq!(state_layout, "hamiltonian6");
+            assert_eq!(units, "unknown");
+            assert_eq!(origin, "CANONICAL");
+            assert_eq!(axes, "unknown");
+            assert_eq!(q.len(), 3);
+            assert_eq!(p.len(), 3);
         });
     }
 

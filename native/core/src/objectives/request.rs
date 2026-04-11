@@ -18,15 +18,21 @@ pub struct PlanningRequest {
     pub constraints: ObjectiveConstraints,
     pub strategy: SolverStrategy,
     pub prior_plan: ManeuverPlan,
+    scenario: Validated<ScenarioSpec>,
+    spacecraft: Spacecraft,
+    initial_state: SpacecraftState,
 }
 
 impl PlanningRequest {
-    pub fn new(
+    fn new(
         objective: ManeuverObjective,
         context: PlanningContext,
         constraints: ObjectiveConstraints,
         strategy: SolverStrategy,
         prior_plan: ManeuverPlan,
+        scenario: Validated<ScenarioSpec>,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
     ) -> Self {
         Self {
             objective,
@@ -34,6 +40,9 @@ impl PlanningRequest {
             constraints,
             strategy,
             prior_plan,
+            scenario,
+            spacecraft,
+            initial_state,
         }
     }
 
@@ -67,20 +76,30 @@ impl PlanningRequest {
             constraints,
             strategy,
             prior_plan,
+            scenario,
+            spacecraft,
+            initial_state,
         ))
     }
 
     pub fn plan(&self) -> LeibnizResult<PlanningResult> {
-        ObjectivePlanner::new().plan(
-            &self.objective,
-            &self.constraints,
-            self.strategy,
-            &self.context,
-        )
+        let context = self.execution_context()?;
+        ObjectivePlanner::new().plan(&self.objective, &self.constraints, self.strategy, &context)
     }
 
-    pub fn list_available_recipes(&self) -> Vec<RecipeInfo> {
-        ObjectivePlanner::new().list_available(&self.objective, &self.context)
+    pub fn list_available_recipes(&self) -> LeibnizResult<Vec<RecipeInfo>> {
+        let context = self.execution_context()?;
+        Ok(ObjectivePlanner::new().list_available(&self.objective, &context))
+    }
+
+    fn execution_context(&self) -> LeibnizResult<PlanningContext> {
+        PlanningService::execution_context(
+            &self.context,
+            &self.scenario,
+            &self.spacecraft,
+            &self.initial_state,
+            &self.prior_plan,
+        )
     }
 }
 
@@ -476,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn planning_request_advances_context_through_prior_burns() {
+    fn planning_request_execution_context_advances_through_prior_burns() {
         let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
             ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0]),
         )])
@@ -495,6 +514,9 @@ mod tests {
             context(),
         )
         .expect("typed planning request should build");
+        let execution_context = request
+            .execution_context()
+            .expect("prior-plan-aware execution context should build");
 
         let (expected_state, expected_epoch) = expected_impulsive_replay(
             two_body_scenario(),
@@ -504,12 +526,15 @@ mod tests {
             vec![0.0, 120.0],
         );
 
-        assert_epoch_close(request.context.epoch, expected_epoch);
-        assert_state_close(request.context.state, expected_state);
+        assert_eq!(request.context.epoch, 0.0);
+        assert_eq!(request.context.state, [6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]);
+        assert_epoch_close(execution_context.epoch, expected_epoch);
+        assert_state_close(execution_context.state, expected_state);
     }
 
     #[test]
-    fn planning_request_replays_body_origin_prior_burns_with_propagation_parity() {
+    fn planning_request_execution_context_replays_body_origin_prior_burns_with_propagation_parity()
+    {
         let mut burn = ImpulsiveBurnSpec::with_frame(10.0, [0.05, 0.0, 0.0], BurnFrame::Vnb);
         burn.frame.origin = FrameOriginRef::Body("moon".into());
         let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(burn)])
@@ -529,6 +554,9 @@ mod tests {
             context(),
         )
         .expect("body-origin prior plan should replay");
+        let execution_context = request
+            .execution_context()
+            .expect("body-origin prior-plan execution context should build");
 
         let (expected_state, expected_epoch) = expected_impulsive_replay(
             nbody_scenario(),
@@ -538,8 +566,8 @@ mod tests {
             vec![0.0, 120.0],
         );
 
-        assert_epoch_close(request.context.epoch, expected_epoch);
-        assert_state_close(request.context.state, expected_state);
+        assert_epoch_close(execution_context.epoch, expected_epoch);
+        assert_state_close(execution_context.state, expected_state);
     }
 
     #[test]
@@ -562,31 +590,38 @@ mod tests {
             context(),
         )
         .expect("prior-plan-aware typed planning request should build");
+        let execution_context = request
+            .execution_context()
+            .expect("prior-plan-aware execution context should build");
 
         assert!(
             request.context.planning_window.latest >= 100_000.0,
             "prior maneuver timing should expand the prepared planning window"
         );
-        assert!(
-            request.context.epoch >= 100_000.0,
-            "prior maneuver replay should advance the prepared context epoch"
+        assert_eq!(
+            request.context.epoch, 0.0,
+            "prepare should not replay prior maneuvers into the stored planning context"
         );
         assert!(
-            request
-                .context
+            execution_context.epoch >= 100_000.0,
+            "prior maneuver execution should advance the materialized execution epoch"
+        );
+        assert!(
+            execution_context
                 .body_state("moon", request.context.epoch)
                 .is_some(),
-            "prepared body access should span the replayed planning epoch"
+            "prepared body access should span the prior-plan execution epoch"
         );
         assert_ne!(
-            request.context.body_state("moon", 0.0),
-            request.context.body_state("moon", request.context.epoch),
-            "prior-plan-aware preparation must keep body motion available through replay"
+            execution_context.body_state("moon", 0.0),
+            execution_context.body_state("moon", execution_context.epoch),
+            "prior-plan-aware execution must keep body motion available through replay"
         );
     }
 
     #[test]
-    fn planning_request_replays_event_triggered_prior_burns_with_propagation_parity() {
+    fn planning_request_execution_context_replays_event_triggered_prior_burns_with_propagation_parity()
+     {
         let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
             ImpulsiveBurnSpec::event_triggered(
                 EventTrigger {
@@ -615,6 +650,9 @@ mod tests {
             context(),
         )
         .expect("event-triggered prior plan should replay");
+        let execution_context = request
+            .execution_context()
+            .expect("event-triggered prior-plan execution context should build");
 
         let (expected_state, expected_epoch) = expected_impulsive_replay(
             two_body_scenario(),
@@ -624,8 +662,8 @@ mod tests {
             vec![0.0, 50_000.0],
         );
 
-        assert_epoch_close(request.context.epoch, expected_epoch);
-        assert_state_close(request.context.state, expected_state);
+        assert_epoch_close(execution_context.epoch, expected_epoch);
+        assert_state_close(execution_context.state, expected_state);
     }
 
     #[test]
@@ -711,6 +749,39 @@ mod tests {
             spkezr_batch_calls.load(Ordering::SeqCst),
             2,
             "canonical planning preparation should resolve the scenario once",
+        );
+    }
+
+    #[test]
+    fn planning_request_execution_context_reuses_prepared_environment_for_prior_plan_advance() {
+        let (ctx, spkezr_batch_calls) = counting_context();
+        let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::with_frame(10.0, [0.05, 0.0, 0.0], BurnFrame::Vnb),
+        )])
+        .expect("prior plan should build")
+        .into_inner();
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Circularize {
+                at: CircularizeLocation::Optimal,
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            nbody_scenario(),
+            spacecraft(),
+            state(),
+            prior_plan,
+            ctx,
+        )
+        .expect("typed planning request should build");
+
+        let _ = request
+            .execution_context()
+            .expect("execution context should reuse the prepared environment");
+
+        assert_eq!(
+            spkezr_batch_calls.load(Ordering::SeqCst),
+            2,
+            "prior-plan execution should reuse the prepared environment instead of resolving again",
         );
     }
 
@@ -801,7 +872,7 @@ mod tests {
         .expect("prior plan should build")
         .into_inner();
 
-        let err = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
             ManeuverObjective::Circularize {
                 at: CircularizeLocation::Optimal,
             },
@@ -813,7 +884,10 @@ mod tests {
             prior_plan,
             context(),
         )
-        .expect_err("unresolved prior commands should fail");
+        .expect("planning request should still prepare a resolved runtime context");
+        let err = request.execution_context().expect_err(
+            "unresolved prior commands should fail during execution-context materialization",
+        );
 
         assert!(err.to_string().contains("unresolved"));
     }
