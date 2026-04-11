@@ -1,7 +1,5 @@
 use native_core::bodies::{
-    AtmosphereParams as CoreAtmosphereParams, BodyPhysicalData as CorePhysicalData,
-    BodyRegistry as CoreRegistry, CelestialBody as CoreBody,
-    MultiBodyStates as CoreMultiBodyStates,
+    BodyRegistry as CoreRegistry, CelestialBody as CoreBody, MultiBodyStates as CoreMultiBodyStates,
 };
 use numpy::{PyArray1, PyArray2};
 use pyo3::{exceptions::PyKeyError, prelude::*, types::PyDict};
@@ -264,83 +262,19 @@ impl PyMultiBodyStates {
 // PyBodyRegistry
 // ---------------------------------------------------------------------------
 
-/// Registry of known celestial bodies with physical parameters.
-///
-/// Populated from a static catalog (Sun, planets, major moons),
-/// extensible at runtime for asteroids/comets/custom bodies.
+/// Read-only view of the context-backed body registry.
 #[pyclass(name = "BodyRegistry")]
 pub struct PyBodyRegistry {
-    pub(crate) inner: CoreRegistry,
+    pub(crate) inner: &'static CoreRegistry,
 }
 
 #[pymethods]
 impl PyBodyRegistry {
-    /// Create a registry pre-populated with the default solar system.
-    #[new]
-    fn new() -> Self {
-        Self {
-            inner: CoreRegistry::default_solar_system(),
-        }
-    }
-
     /// Case-insensitive body lookup. Returns None if not found.
     fn get(&self, name: &str) -> Option<PyCelestialBody> {
         self.inner
             .get(name)
             .map(|b| PyCelestialBody { inner: b.clone() })
-    }
-
-    /// Register a custom body.
-    #[pyo3(signature = (key, name, naif_id, mu, radius_km, *, j2=0.0, j3=0.0, j4=0.0, pole_ra_deg=0.0, pole_dec_deg=0.0, rotation_rate=0.0, semi_major_axis_km=0.0, orbital_parent_key=None, min_flyby_altitude_km=200.0, atmo_rho0=0.0, atmo_h0=0.0, atmo_scale_h=0.0))]
-    #[expect(clippy::too_many_arguments)]
-    fn register(
-        &mut self,
-        key: &str,
-        name: &str,
-        naif_id: i32,
-        mu: f64,
-        radius_km: f64,
-        j2: f64,
-        j3: f64,
-        j4: f64,
-        pole_ra_deg: f64,
-        pole_dec_deg: f64,
-        rotation_rate: f64,
-        semi_major_axis_km: f64,
-        orbital_parent_key: Option<String>,
-        min_flyby_altitude_km: f64,
-        atmo_rho0: f64,
-        atmo_h0: f64,
-        atmo_scale_h: f64,
-    ) {
-        let atmosphere = if atmo_rho0 > 0.0 {
-            Some(CoreAtmosphereParams {
-                rho0: atmo_rho0,
-                h0_km: atmo_h0,
-                scale_h_km: atmo_scale_h,
-            })
-        } else {
-            None
-        };
-        self.inner.register(CoreBody {
-            key: key.to_ascii_lowercase(),
-            name: name.to_string(),
-            naif_id,
-            mu_km3_s2: mu,
-            radius_km,
-            physical: CorePhysicalData {
-                j2,
-                j3,
-                j4,
-                pole_ra_deg,
-                pole_dec_deg,
-                rotation_rate_rad_s: rotation_rate,
-                semi_major_axis_km,
-                orbital_parent_key,
-                min_flyby_altitude_km,
-                atmosphere,
-            },
-        });
     }
 
     /// Number of registered bodies.
@@ -452,6 +386,23 @@ mod tests {
             assert!(
                 registry_type.getattr("build_ephemeris_tables").is_err(),
                 "BodyRegistry should not expose Context-backed ephemeris table assembly",
+            );
+        });
+    }
+
+    #[test]
+    fn body_registry_does_not_export_registry_mutation() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "_test_bodies").expect("test module should build");
+            register(&module.as_borrowed()).expect("body bindings should register");
+
+            let registry_type = module
+                .getattr("BodyRegistry")
+                .expect("BodyRegistry class should be exported");
+            assert!(
+                registry_type.getattr("register").is_err(),
+                "context-backed body registry view should not expose detached mutation"
             );
         });
     }

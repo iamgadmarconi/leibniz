@@ -15,11 +15,12 @@ use crate::{
         cr3bp::{Cr3bp, Cr3bpVariational},
     },
     errors::{LeibnizError, LeibnizResult},
+    frames::{Frame, FrameAxes, FrameOrigin},
     integrators::{IntegrationResult, IntegratorConfig, IntegratorMethod},
     linalg,
     numerics::math::{add_scaled6, mul_mat6_vec6, normalize6},
     propagation::{self, EventOptions},
-    trajectory::{Frame, FrameAxes, FrameOrigin, Trajectory, TrajectoryMetadata},
+    trajectory::{Trajectory, TrajectoryMetadata},
     transfers::manifold::TrajectoryTimeDirection,
 };
 

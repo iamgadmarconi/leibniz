@@ -222,20 +222,7 @@ class SpacecraftState:
 
     @property
     def state_vector(self) -> list[float]:
-        state_layout = self.state_layout
-        if state_layout == "variational42":
-            return [
-                *self.additional_state,
-                *self.position,
-                *self.velocity,
-            ]
-        if state_layout == "hamiltonian6":
-            return [*self.q, *self.p]
-        values = [*self.position, *self.velocity]
-        if self.mass_kg is not None:
-            values.append(self.mass_kg)
-        values.extend(self.additional_state)
-        return values
+        return list(self._native_state.state_vector)
 
     def to_native_state(self) -> _native.PySpacecraftState:
         return self._native_state

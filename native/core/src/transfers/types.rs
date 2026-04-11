@@ -134,6 +134,44 @@ impl TransferSpec {
             },
         }
     }
+
+    pub fn mga_sequence_enumeration(
+        departure_body: String,
+        arrival_body: String,
+        flyby_candidates: Vec<String>,
+        max_flybys: usize,
+        allow_resonant: bool,
+    ) -> Self {
+        Self {
+            strategy: TransferStrategySpec::MgaSequenceEnumeration {
+                departure_body,
+                arrival_body,
+                flyby_candidates,
+                max_flybys,
+                allow_resonant,
+            },
+        }
+    }
+
+    pub fn mga_solution_propagation(
+        legs: Vec<MgaPropagationLegSpec>,
+        launch_epoch: f64,
+        total_tof_days: f64,
+        central_body: Option<String>,
+        mu_central: Option<f64>,
+        samples_per_leg: usize,
+    ) -> Self {
+        Self {
+            strategy: TransferStrategySpec::MgaSolutionPropagation {
+                legs,
+                launch_epoch,
+                total_tof_days,
+                central_body,
+                mu_central,
+                samples_per_leg,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +222,13 @@ pub enum TransferStrategySpec {
         n_vinf: usize,
         n_points: usize,
     },
+    MgaSequenceEnumeration {
+        departure_body: String,
+        arrival_body: String,
+        flyby_candidates: Vec<String>,
+        max_flybys: usize,
+        allow_resonant: bool,
+    },
     MgaNamedSequence {
         sequence: Vec<String>,
         t0_bounds: [f64; 2],
@@ -209,6 +254,14 @@ pub enum TransferStrategySpec {
         algorithm: super::mga::MgaAlgorithmOptions,
         mu_central: Option<f64>,
         ephemeris_n_samples: usize,
+    },
+    MgaSolutionPropagation {
+        legs: Vec<MgaPropagationLegSpec>,
+        launch_epoch: f64,
+        total_tof_days: f64,
+        central_body: Option<String>,
+        mu_central: Option<f64>,
+        samples_per_leg: usize,
     },
 }
 
@@ -270,11 +323,50 @@ pub struct FlybyBodyLookupTransferResult {
 }
 
 #[derive(Debug, Clone)]
+pub struct MgaSequenceEnumerationTransferResult {
+    pub departure_body: String,
+    pub arrival_body: String,
+    pub flyby_candidates: Vec<String>,
+    pub max_flybys: usize,
+    pub allow_resonant: bool,
+    pub sequences: Vec<Vec<String>>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct MgaNamedSequenceTransferResult {
     pub optimization: MgaOptimizationResult,
     pub sequence_body_ids: Vec<String>,
     pub central_body: String,
     pub mu: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NamedTrajectory {
+    pub body_id: String,
+    pub trajectory: Trajectory,
+}
+
+#[derive(Debug, Clone)]
+pub struct MgaSolutionPropagationTransferResult {
+    pub trajectory: Trajectory,
+    pub body_ephemeris: Vec<NamedTrajectory>,
+    pub sequence_body_ids: Vec<String>,
+    pub launch_epoch: f64,
+    pub total_tof_days: f64,
+    pub central_body: String,
+    pub mu: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MgaPropagationLegSpec {
+    pub departure_body: String,
+    pub arrival_body: String,
+    pub departure_epoch: f64,
+    pub arrival_epoch: f64,
+    pub dsm_epoch: Option<f64>,
+    pub departure_state: [f64; 6],
+    pub dsm_state_post: Option<[f64; 6]>,
 }
 
 #[derive(Debug, Clone)]
@@ -285,7 +377,9 @@ pub enum TransferOutcome {
     LambertPorkchopBodyLookup(LambertPorkchopBodyLookupTransferResult),
     FlybyBodyLookup(FlybyBodyLookupTransferResult),
     TisserandBodyLookup(Vec<TisserandGrid>),
+    MgaSequenceEnumeration(MgaSequenceEnumerationTransferResult),
     MgaNamedSequence(MgaNamedSequenceTransferResult),
+    MgaSolutionPropagation(MgaSolutionPropagationTransferResult),
 }
 
 #[derive(Debug, Clone)]
@@ -380,6 +474,29 @@ impl TransferResult {
         )
     }
 
+    pub(crate) fn with_mga_sequence_enumeration(
+        departure_body: String,
+        arrival_body: String,
+        flyby_candidates: Vec<String>,
+        max_flybys: usize,
+        allow_resonant: bool,
+        sequences: Vec<Vec<String>>,
+    ) -> Self {
+        let count = sequences.len();
+        Self::new(
+            TransferStrategyId::MgaSequenceEnumeration,
+            TransferOutcome::MgaSequenceEnumeration(MgaSequenceEnumerationTransferResult {
+                departure_body,
+                arrival_body,
+                flyby_candidates,
+                max_flybys,
+                allow_resonant,
+                sequences,
+                count,
+            }),
+        )
+    }
+
     pub(crate) fn with_mga_named_sequence(
         optimization: MgaOptimizationResult,
         sequence_body_ids: Vec<String>,
@@ -391,6 +508,29 @@ impl TransferResult {
             TransferOutcome::MgaNamedSequence(MgaNamedSequenceTransferResult {
                 optimization,
                 sequence_body_ids,
+                central_body,
+                mu,
+            }),
+        )
+    }
+
+    pub(crate) fn with_mga_solution_propagation(
+        trajectory: Trajectory,
+        body_ephemeris: Vec<NamedTrajectory>,
+        sequence_body_ids: Vec<String>,
+        launch_epoch: f64,
+        total_tof_days: f64,
+        central_body: String,
+        mu: f64,
+    ) -> Self {
+        Self::new(
+            TransferStrategyId::MgaSolutionPropagation,
+            TransferOutcome::MgaSolutionPropagation(MgaSolutionPropagationTransferResult {
+                trajectory,
+                body_ephemeris,
+                sequence_body_ids,
+                launch_epoch,
+                total_tof_days,
                 central_body,
                 mu,
             }),

@@ -6,7 +6,9 @@ pub enum TransferStrategyId {
     LambertPorkchopBodyLookup,
     FlybyBodyLookup,
     TisserandBodyLookup,
+    MgaSequenceEnumeration,
     MgaNamedSequence,
+    MgaSolutionPropagation,
 }
 
 impl TransferStrategyId {
@@ -18,7 +20,9 @@ impl TransferStrategyId {
             Self::LambertPorkchopBodyLookup => "lambert_porkchop_body_lookup",
             Self::FlybyBodyLookup => "flyby_body_lookup",
             Self::TisserandBodyLookup => "tisserand_body_lookup",
+            Self::MgaSequenceEnumeration => "mga_sequence_enumeration",
             Self::MgaNamedSequence => "mga_named_sequence",
+            Self::MgaSolutionPropagation => "mga_solution_propagation",
         }
     }
 }
@@ -33,7 +37,7 @@ pub struct TransferStrategyDescriptor {
 pub struct TransferStrategyRegistry;
 
 impl TransferStrategyRegistry {
-    const DESCRIPTORS: [TransferStrategyDescriptor; 7] = [
+    const DESCRIPTORS: [TransferStrategyDescriptor; 9] = [
         TransferStrategyDescriptor {
             id: TransferStrategyId::ManifoldConnections,
             display_name: "Manifold Connections",
@@ -65,9 +69,19 @@ impl TransferStrategyRegistry {
             description: "Context-backed Tisserand grid preparation for named-body transfer requests.",
         },
         TransferStrategyDescriptor {
+            id: TransferStrategyId::MgaSequenceEnumeration,
+            display_name: "Named-Body MGA Enumeration",
+            description: "Transfer-owned named-body MGA sequence enumeration over validated body identifiers.",
+        },
+        TransferStrategyDescriptor {
             id: TransferStrategyId::MgaNamedSequence,
             display_name: "Named-Body MGA",
             description: "Context-backed MGA transfer preparation for named-body sequence requests.",
+        },
+        TransferStrategyDescriptor {
+            id: TransferStrategyId::MgaSolutionPropagation,
+            display_name: "MGA Solution Propagation",
+            description: "Transfer-owned propagation and body-ephemeris materialization for solved MGA trajectories.",
         },
     ];
 
@@ -90,7 +104,7 @@ mod tests {
     #[test]
     fn descriptors_cover_known_transfer_strategies() {
         let descriptors = TransferStrategyRegistry::descriptors();
-        assert_eq!(descriptors.len(), 7);
+        assert_eq!(descriptors.len(), 9);
         assert_eq!(
             TransferStrategyRegistry::descriptor(TransferStrategyId::ManifoldConnections).id,
             TransferStrategyId::ManifoldConnections
@@ -116,8 +130,16 @@ mod tests {
             TransferStrategyId::TisserandBodyLookup
         );
         assert_eq!(
+            TransferStrategyRegistry::descriptor(TransferStrategyId::MgaSequenceEnumeration).id,
+            TransferStrategyId::MgaSequenceEnumeration
+        );
+        assert_eq!(
             TransferStrategyRegistry::descriptor(TransferStrategyId::MgaNamedSequence).id,
             TransferStrategyId::MgaNamedSequence
+        );
+        assert_eq!(
+            TransferStrategyRegistry::descriptor(TransferStrategyId::MgaSolutionPropagation).id,
+            TransferStrategyId::MgaSolutionPropagation
         );
     }
 }

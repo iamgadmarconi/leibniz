@@ -434,6 +434,7 @@ fn validate_trigger(index: usize, trigger: &BurnTrigger) -> LeibnizResult<()> {
                     "maneuver command {index} occurrence must be >= 1"
                 )));
             }
+            validate_event_condition(index, &trigger.condition)?;
             require_finite(
                 *&trigger.offset,
                 &format!("maneuver command {index} offset"),
@@ -450,6 +451,62 @@ fn validate_trigger(index: usize, trigger: &BurnTrigger) -> LeibnizResult<()> {
         }
     }
     Ok(())
+}
+
+fn validate_event_condition(index: usize, condition: &EventCondition) -> LeibnizResult<()> {
+    match condition {
+        EventCondition::Periapsis
+        | EventCondition::Apoapsis
+        | EventCondition::AscendingNode
+        | EventCondition::DescendingNode => {}
+        EventCondition::TrueAnomaly { angle_deg } => {
+            require_finite(
+                *angle_deg,
+                &format!("maneuver command {index} true anomaly target"),
+            )?;
+        }
+        EventCondition::Radius { radius_km, .. } => {
+            require_positive_finite(
+                *radius_km,
+                &format!("maneuver command {index} radius target"),
+            )?;
+        }
+        EventCondition::ClosestApproach { body }
+        | EventCondition::SoiEntry { body }
+        | EventCondition::SoiExit { body } => {
+            validate_event_body_ref(index, "body", body)?;
+        }
+        EventCondition::EclipseEntry {
+            occulting_body,
+            sun,
+        }
+        | EventCondition::EclipseExit {
+            occulting_body,
+            sun,
+        } => {
+            validate_event_body_ref(index, "occulting body", occulting_body)?;
+            validate_event_body_ref(index, "sun", sun)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_event_body_ref(
+    index: usize,
+    label: &str,
+    body_ref: &EventBodyRef,
+) -> LeibnizResult<()> {
+    match body_ref {
+        EventBodyRef::Index(_) => Ok(()),
+        EventBodyRef::Name(name) => {
+            if name.trim().is_empty() {
+                return Err(LeibnizError::validation(format!(
+                    "maneuver command {index} {label} must not be empty"
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn validate_frame_reference(index: usize, frame: &FrameReference) -> LeibnizResult<()> {
@@ -499,7 +556,8 @@ fn validate_finite_burn(index: usize, burn: &FiniteBurnSpec) -> LeibnizResult<()
             *seconds,
             &format!("maneuver command {index} finite burn duration"),
         )?,
-        FiniteBurnDuration::UntilEvent(_) | FiniteBurnDuration::UntilDepletion => {}
+        FiniteBurnDuration::UntilEvent(condition) => validate_event_condition(index, condition)?,
+        FiniteBurnDuration::UntilDepletion => {}
     }
 
     Ok(())
@@ -716,6 +774,70 @@ mod tests {
         .expect_err("event occurrence zero should fail");
 
         assert!(err.to_string().contains("occurrence"));
+    }
+
+    #[test]
+    fn maneuver_plan_validation_rejects_non_finite_true_anomaly_event_condition() {
+        let err = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::event_triggered(
+                EventTrigger {
+                    condition: EventCondition::TrueAnomaly {
+                        angle_deg: f64::NAN,
+                    },
+                    occurrence: 1,
+                    window: None,
+                    offset: 0.0,
+                },
+                [0.0, 0.1, 0.0],
+                BurnFrame::Inertial,
+            ),
+        )])
+        .expect_err("non-finite true-anomaly targets should fail");
+
+        assert!(err.to_string().contains("true anomaly"));
+    }
+
+    #[test]
+    fn maneuver_plan_validation_rejects_non_positive_radius_event_condition() {
+        let err = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::event_triggered(
+                EventTrigger {
+                    condition: EventCondition::Radius {
+                        radius_km: 0.0,
+                        direction: CrossingDirection::Either,
+                    },
+                    occurrence: 1,
+                    window: None,
+                    offset: 0.0,
+                },
+                [0.0, 0.1, 0.0],
+                BurnFrame::Inertial,
+            ),
+        )])
+        .expect_err("non-positive radius targets should fail");
+
+        assert!(err.to_string().contains("radius"));
+    }
+
+    #[test]
+    fn maneuver_plan_validation_rejects_empty_named_event_body_reference() {
+        let err = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::event_triggered(
+                EventTrigger {
+                    condition: EventCondition::SoiEntry {
+                        body: EventBodyRef::name("   "),
+                    },
+                    occurrence: 1,
+                    window: None,
+                    offset: 0.0,
+                },
+                [0.0, 0.1, 0.0],
+                BurnFrame::Inertial,
+            ),
+        )])
+        .expect_err("empty named body references should fail");
+
+        assert!(err.to_string().contains("body"));
     }
 
     #[test]

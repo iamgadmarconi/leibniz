@@ -1,4 +1,5 @@
 use native_core::coverage::{
+    CoverageGridRequest,
     batch::{CoverageBatchItem, CoverageBatchService},
     footprint::{self as core_footprint, FootprintConfig},
     grid::CoverageGridSpec,
@@ -10,9 +11,16 @@ use pyo3::{
     types::{PyDict, PyList, PyModule},
 };
 
-use crate::types::{
-    coverage::{CoverageGrid, GroundStation, Sensor},
-    coverage_result::{CoverageBatchResult, FootprintResult, FootprintSeriesResult, SwathResult},
+use crate::{
+    bindings::py_errors::to_py_err,
+    types::{
+        coverage::{CoverageGrid, GroundStation, Sensor},
+        coverage_result::{
+            CoverageBatchResult, FootprintResult, FootprintSeriesResult, SwathResult,
+        },
+        scenario_spec::PyScenarioSpec,
+        trajectory::Trajectory as PyTrajectory,
+    },
 };
 
 fn read_positions_2d(name: &str, arr: &PyReadonlyArray2<'_, f64>) -> PyResult<Vec<[f64; 3]>> {
@@ -178,6 +186,47 @@ fn compute_swath<'py>(
     Ok(SwathResult::from_core(strip))
 }
 
+#[pyfunction]
+#[pyo3(signature = (scenario, trajectory, sensor, ctx, *, reference_body=None, time_span=None, grid=None, sample_step_s=30.0))]
+fn compute_scenario_coverage_grid(
+    py: Python<'_>,
+    scenario: PyRef<'_, PyScenarioSpec>,
+    trajectory: &PyTrajectory,
+    sensor: Sensor,
+    ctx: &crate::types::context::PyContext,
+    reference_body: Option<&str>,
+    time_span: Option<(f64, f64)>,
+    grid: Option<CoverageGrid>,
+    sample_step_s: f64,
+) -> PyResult<crate::types::coverage_result::CoverageGridResult> {
+    let scenario = scenario.clone_ref().to_core_scenario()?;
+    let trajectory = trajectory.inner.clone();
+    let sensor = sensor.spec;
+    let reference_body = reference_body
+        .map(native_core::scenario::BodyId::new)
+        .transpose()
+        .map_err(to_py_err)?;
+    let grid = grid.map(|value| value.spec).unwrap_or_default();
+    let ctx = ctx.inner;
+
+    let result = py
+        .detach(move || {
+            let request = CoverageGridRequest {
+                scenario,
+                trajectory,
+                sensor,
+                reference_body,
+                grid,
+                time_span,
+                sample_step_s,
+            };
+            native_core::coverage::CoverageService::coverage_grid(&request, ctx)
+        })
+        .map_err(to_py_err)?;
+
+    Ok(crate::types::coverage_result::CoverageGridResult::from_core(&result))
+}
+
 fn parse_batch_item(_py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<CoverageBatchItem> {
     let positions: PyReadonlyArray2<'_, f64> = dict
         .get_item("positions")?
@@ -289,6 +338,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_footprint, m)?)?;
     m.add_function(wrap_pyfunction!(compute_footprint_series, m)?)?;
     m.add_function(wrap_pyfunction!(compute_swath, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_scenario_coverage_grid, m)?)?;
     m.add_function(wrap_pyfunction!(compute_sensor_coverage_batch, m)?)?;
     Ok(())
 }

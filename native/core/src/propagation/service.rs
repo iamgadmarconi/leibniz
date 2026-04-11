@@ -10,6 +10,7 @@ use crate::{
         providers::{ProviderCacheStats, ResolvedEnvironment},
     },
     errors::LeibnizResult,
+    frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     integrators::IntegrationResult,
     maneuvers::{
         event_conditions::{
@@ -22,7 +23,7 @@ use crate::{
         types::{FrameReference, ManeuverCommand, ManeuverPlan},
     },
     observability::run_observed,
-    trajectory::{Frame, FrameAxes, FrameOrigin, InertialAxes, Trajectory, TrajectoryMetadata},
+    trajectory::{Trajectory, TrajectoryMetadata},
     validation::{Validatable, Validated},
 };
 
@@ -618,14 +619,14 @@ impl PropagationService {
         PreparedPropagation::from_request_with_context(validated, ctx)
     }
 
-    pub(crate) fn prepare_with_model_spec(
+    fn prepare_with_model_spec(
         request: PropagationRequest,
         model_spec: ModelSpec,
     ) -> LeibnizResult<PreparedPropagation<'static>> {
         PreparedPropagation::from_model_spec(request, model_spec)
     }
 
-    pub(crate) fn propagate_with_model_spec(
+    fn propagate_with_model_spec(
         request: PropagationRequest,
         model_spec: ModelSpec,
     ) -> LeibnizResult<PropagationResponse> {
@@ -633,7 +634,7 @@ impl PropagationService {
         Self::run(prepared)
     }
 
-    pub(crate) fn propagate_with_resolved_environment(
+    fn propagate_with_resolved_environment(
         request: PropagationRequest,
         environment: ResolvedEnvironment,
         model_spec: ModelSpec,
@@ -1246,6 +1247,14 @@ impl PropagationService {
     }
 }
 
+pub(crate) fn execute_resolved_request(
+    request: PropagationRequest,
+    environment: ResolvedEnvironment,
+    model_spec: ModelSpec,
+) -> LeibnizResult<PropagationResponse> {
+    PropagationService::propagate_with_resolved_environment(request, environment, model_spec)
+}
+
 struct PreparedRequestParts {
     y0: Vec<f64>,
     state_layout: StateLayout,
@@ -1331,10 +1340,15 @@ impl<'a> PreparedPropagation<'a> {
         }
         let validated = Validatable::validate(request)?;
         let request = validated.into_inner();
+        if !request.maneuver_plan().is_empty() {
+            return Err(crate::errors::LeibnizError::validation(
+                "explicit model-spec propagation does not accept maneuver plans; use scenario-backed or resolved-environment preparation",
+            ));
+        }
         let origin = PreparedFrameOrigin::resolve(&request)?;
         let parts = Self::split_request(request, origin)?;
         let prepared = Self::prepare_explicit_dynamics(model_spec, Vec::new(), parts.state_layout)?;
-        let execution_plan = Self::compile_model_runtime_commands(&parts.maneuver_plan)?;
+        let execution_plan = PreparedExecutionPlan::new(Vec::new());
         Ok(Self::assemble(parts, prepared, execution_plan))
     }
 
@@ -1601,53 +1615,6 @@ impl<'a> PreparedPropagation<'a> {
         Ok(PreparedExecutionPlan::new(commands))
     }
 
-    fn compile_model_runtime_commands(
-        maneuver_plan: &ManeuverPlan,
-    ) -> LeibnizResult<PreparedExecutionPlan> {
-        let mut commands = Vec::with_capacity(maneuver_plan.len());
-        for (command_index, command) in maneuver_plan.commands().iter().enumerate() {
-            match command {
-                ManeuverCommand::Impulsive(burn) => {
-                    let trigger = match &burn.trigger {
-                        crate::maneuvers::types::BurnTrigger::Epoch(epoch) => {
-                            PreparedBurnTrigger::Epoch(*epoch)
-                        }
-                        crate::maneuvers::types::BurnTrigger::Event(_) => {
-                            return Err(crate::errors::LeibnizError::validation(format!(
-                                "explicit model-spec propagation without Context-backed preparation only supports epoch-triggered impulsive commands; maneuver command {command_index} is event-triggered"
-                            )));
-                        }
-                    };
-                    let frame_resolver = match &burn.frame.origin {
-                        crate::maneuvers::types::FrameOriginRef::IntegrationOrigin => {
-                            PreparedFrameResolver::Fixed([0.0; 6])
-                        }
-                        crate::maneuvers::types::FrameOriginRef::CentralBody
-                        | crate::maneuvers::types::FrameOriginRef::Body(_) => {
-                            return Err(crate::errors::LeibnizError::validation(format!(
-                                "explicit model-spec propagation without Context-backed preparation only supports integration-origin frame semantics; maneuver command {command_index} requires scenario-backed frame resolution"
-                            )));
-                        }
-                    };
-                    commands.push(PreparedRuntimeCommand::Impulsive(
-                        PreparedImpulsiveRuntime {
-                            command_index,
-                            burn: burn.clone(),
-                            trigger,
-                            frame_resolver,
-                        },
-                    ));
-                }
-                ManeuverCommand::Finite(_) => {
-                    return Err(crate::errors::LeibnizError::validation(format!(
-                        "explicit model-spec propagation does not support finite maneuver command {command_index} without scenario-backed preparation"
-                    )));
-                }
-            }
-        }
-        Ok(PreparedExecutionPlan::new(commands))
-    }
-
     fn assemble(
         parts: PreparedRequestParts,
         dynamics: PreparedDynamics<'a>,
@@ -1698,6 +1665,7 @@ mod tests {
         cr3bp::Cr3bpDynamicSystem,
         dynamics::{ModelSpec, PerturbationTransform, context::UnitSystem},
         errors::{LeibnizError, LeibnizResult},
+        frames::{Frame, FrameOrigin},
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::{
             BurnFrame, BurnTrigger, EventCondition, EventTrigger, FiniteBurnDuration,
@@ -1719,7 +1687,7 @@ mod tests {
         },
         spice::SpiceBackend,
         state_layout::StateLayout,
-        trajectory::{Frame, FrameOrigin, Trajectory, TrajectoryMetadata},
+        trajectory::{Trajectory, TrajectoryMetadata},
         units::GravParam,
     };
 
@@ -2262,8 +2230,8 @@ mod tests {
     }
 
     #[test]
-    fn explicit_model_spec_prepare_lowers_impulses_into_propagation_runtime() {
-        let prepared = PropagationService::prepare_with_model_spec(
+    fn explicit_model_spec_prepare_rejects_impulsive_maneuver_plans() {
+        let result = PropagationService::prepare_with_model_spec(
             explicit_two_body_request(
                 inertial_translational_state(),
                 impulsive_plan(vec![ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])]),
@@ -2272,16 +2240,16 @@ mod tests {
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-        )
-        .expect("explicit model-spec maneuver request should prepare");
+        );
 
-        assert_eq!(prepared.execution_plan.commands().len(), 1);
+        let err = match result {
+            Ok(_) => panic!("explicit model-spec prepare should reject maneuver plans"),
+            Err(err) => err.to_string(),
+        };
+
         assert!(
-            matches!(
-                prepared.execution_plan.commands()[0],
-                PreparedRuntimeCommand::Impulsive(_)
-            ),
-            "explicit model-spec prepare should lower impulsive commands into propagation runtime commands"
+            err.contains("does not accept maneuver plans"),
+            "unexpected error: {err}"
         );
     }
 
@@ -2317,7 +2285,7 @@ mod tests {
         };
 
         assert!(
-            err.contains("epoch-triggered impulsive commands") && err.contains("Context"),
+            err.contains("does not accept maneuver plans"),
             "unexpected error: {err}"
         );
     }
@@ -2344,36 +2312,28 @@ mod tests {
         };
 
         assert!(
-            err.contains("integration-origin frame") && err.contains("Context"),
+            err.contains("does not accept maneuver plans"),
             "unexpected error: {err}"
         );
     }
 
     #[test]
-    fn explicit_model_spec_preparation_runs_impulses_through_canonical_response() {
+    fn explicit_model_spec_preparation_without_maneuvers_runs_without_maneuver_report() {
         let prepared = PropagationService::prepare_with_model_spec(
             explicit_two_body_request(
                 inertial_translational_state(),
-                impulsive_plan(vec![ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])]),
+                ManeuverPlan::default(),
                 crate::maneuvers::segment::linspace(0.0, 120.0, 8),
             ),
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
         )
-        .expect("explicit model-spec maneuver request should prepare");
-        let response = PropagationService::run(prepared).expect(
-            "explicit model-spec maneuver request should run through the canonical service",
-        );
+        .expect("explicit model-spec request without maneuvers should prepare");
+        let response = PropagationService::run(prepared)
+            .expect("explicit model-spec request without maneuvers should run");
 
-        assert_eq!(
-            response
-                .maneuver_report
-                .expect("explicit model-spec maneuver run should report execution")
-                .outcomes[0]
-                .executed_epoch_et,
-            Some(60.0)
-        );
+        assert!(response.maneuver_report.is_none());
     }
 
     #[test]
@@ -2419,7 +2379,7 @@ mod tests {
         assert_eq!(response.trajectory.dim(), 6);
         assert!(matches!(
             response.trajectory.frame().origin,
-            crate::trajectory::FrameOrigin::SystemBarycenter { .. }
+            crate::frames::FrameOrigin::SystemBarycenter { .. }
         ));
     }
 
@@ -2464,7 +2424,7 @@ mod tests {
 
         assert_eq!(
             response.trajectory.frame().origin,
-            crate::trajectory::FrameOrigin::SystemBarycenter {
+            crate::frames::FrameOrigin::SystemBarycenter {
                 primary: "earth".into(),
                 secondary: "moon".into(),
             }
@@ -2724,7 +2684,7 @@ mod tests {
         assert_eq!(response.trajectory.metadata().epoch_et, Some(123.0));
         assert_eq!(
             response.trajectory.frame().origin,
-            crate::trajectory::FrameOrigin::CentralBody("moon".into())
+            crate::frames::FrameOrigin::CentralBody("moon".into())
         );
     }
 
@@ -3760,5 +3720,39 @@ mod tests {
         let exit_value = (eclipse_exit.func)(0.0, &spacecraft_state)
             .expect("prepared eclipse-exit trigger should evaluate");
         assert!(exit_value.is_finite());
+    }
+
+    #[test]
+    fn propagation_service_architecture_surface_is_canonical() {
+        let source = include_str!("service.rs");
+        let production_surface = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("service source should contain production code before tests");
+
+        assert!(
+            production_surface.contains("pub fn propagate("),
+            "propagation service should expose the canonical propagate entrypoint"
+        );
+        assert!(
+            production_surface.contains("pub fn prepare_with_context("),
+            "propagation service should expose the canonical prepare_with_context entrypoint"
+        );
+        assert!(
+            production_surface.contains("pub fn run("),
+            "propagation service should expose the canonical run entrypoint"
+        );
+        assert!(
+            !production_surface.contains("pub(crate) fn prepare_with_model_spec("),
+            "explicit model-spec preparation should not stay on the public service surface"
+        );
+        assert!(
+            !production_surface.contains("pub(crate) fn propagate_with_model_spec("),
+            "explicit model-spec execution should not stay on the public service surface"
+        );
+        assert!(
+            !production_surface.contains("pub(crate) fn propagate_with_resolved_environment("),
+            "resolved-environment execution should not stay on the public service surface"
+        );
     }
 }

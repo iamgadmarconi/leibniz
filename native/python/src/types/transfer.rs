@@ -141,7 +141,10 @@ pub struct LambertTransferSolution {
 impl LambertTransferSolution {
     #[getter]
     fn v_inf_departure(&self) -> Vec<f64> {
-        let departure_velocity = self.departure_state.velocity;
+        let departure_velocity = self
+            .departure_state
+            .translational_velocity()
+            .expect("Lambert departure states should remain translational");
         [
             self.v1[0] - departure_velocity[0],
             self.v1[1] - departure_velocity[1],
@@ -152,7 +155,10 @@ impl LambertTransferSolution {
 
     #[getter]
     fn v_inf_arrival(&self) -> Vec<f64> {
-        let arrival_velocity = self.arrival_state.velocity;
+        let arrival_velocity = self
+            .arrival_state
+            .translational_velocity()
+            .expect("Lambert arrival states should remain translational");
         [
             self.v2[0] - arrival_velocity[0],
             self.v2[1] - arrival_velocity[1],
@@ -263,7 +269,10 @@ pub struct LambertTrajectoryTransferSolution {
 impl LambertTrajectoryTransferSolution {
     #[getter]
     fn v_inf_departure(&self) -> Vec<f64> {
-        let departure_velocity = self.departure_state.velocity;
+        let departure_velocity = self
+            .departure_state
+            .translational_velocity()
+            .expect("Lambert departure states should remain translational");
         [
             self.v1[0] - departure_velocity[0],
             self.v1[1] - departure_velocity[1],
@@ -274,7 +283,10 @@ impl LambertTrajectoryTransferSolution {
 
     #[getter]
     fn v_inf_arrival(&self) -> Vec<f64> {
-        let arrival_velocity = self.arrival_state.velocity;
+        let arrival_velocity = self
+            .arrival_state
+            .translational_velocity()
+            .expect("Lambert arrival states should remain translational");
         [
             self.v2[0] - arrival_velocity[0],
             self.v2[1] - arrival_velocity[1],
@@ -841,41 +853,7 @@ impl PorkchopResult {
 }
 
 // ---------------------------------------------------------------------------
-// 2. KeplerArcSample
-// ---------------------------------------------------------------------------
-
-#[pyclass(from_py_object)]
-#[derive(Debug, Clone)]
-pub struct KeplerArcSample {
-    pub(crate) times: Vec<f64>,
-    pub(crate) states: Vec<Vec<f64>>,
-}
-
-#[pymethods]
-impl KeplerArcSample {
-    #[getter]
-    fn times(&self) -> Vec<f64> {
-        self.times.clone()
-    }
-    #[getter]
-    fn states(&self) -> Vec<Vec<f64>> {
-        self.states.clone()
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("times", self.times.clone())?;
-        d.set_item("states", self.states.clone())?;
-        Ok(d)
-    }
-
-    fn __repr__(&self) -> String {
-        format!("KeplerArcSample(n_points={})", self.times.len())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 3. MgaSequenceEnumResult
+// 2. MgaSequenceEnumResult
 // ---------------------------------------------------------------------------
 
 #[pyclass(from_py_object)]
@@ -935,56 +913,6 @@ impl MgaSequenceEnumResult {
 
     fn __repr__(&self) -> String {
         format!("MgaSequenceEnumResult(count={})", self.count)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 4. MgaPropagationResult
-// ---------------------------------------------------------------------------
-
-#[pyclass(from_py_object)]
-#[derive(Debug, Clone)]
-pub struct MgaPropagationResult {
-    pub(crate) times: Vec<f64>,
-    pub(crate) states: Vec<Vec<f64>>,
-    pub(crate) sequence: Vec<String>,
-    pub(crate) departure_state: Vec<f64>,
-}
-
-#[pymethods]
-impl MgaPropagationResult {
-    #[getter]
-    fn times(&self) -> Vec<f64> {
-        self.times.clone()
-    }
-    #[getter]
-    fn states(&self) -> Vec<Vec<f64>> {
-        self.states.clone()
-    }
-    #[getter]
-    fn sequence(&self) -> Vec<String> {
-        self.sequence.clone()
-    }
-    #[getter]
-    fn departure_state(&self) -> Vec<f64> {
-        self.departure_state.clone()
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        d.set_item("times", self.times.clone())?;
-        d.set_item("states", self.states.clone())?;
-        d.set_item("sequence", self.sequence.clone())?;
-        d.set_item("departure_state", self.departure_state.clone())?;
-        Ok(d)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "MgaPropagationResult(n_points={}, sequence={:?})",
-            self.times.len(),
-            self.sequence,
-        )
     }
 }
 

@@ -2,7 +2,7 @@ use super::{
     MultiRevBranch, TransferPath,
     manifold::{ManifoldConnectionsRequest, ManifoldConnectionsSpec},
     mga::{MgaAlgorithmOptions, MgaCustomTargetSpec, MgaMissionMode, MgaTrajectoryModel},
-    types::{TransferSpec, TransferStrategySpec},
+    types::{MgaPropagationLegSpec, TransferSpec, TransferStrategySpec},
 };
 use crate::{
     dynamics::context::UnitSystem,
@@ -28,7 +28,9 @@ pub(crate) enum PreparedTransferRequest {
     LambertPorkchopBodyLookup(LambertPorkchopBodyLookupRequest),
     FlybyBodyLookup(FlybyBodyLookupRequest),
     TisserandBodyLookup(TisserandBodyLookupRequest),
+    MgaSequenceEnumeration(MgaSequenceEnumerationRequest),
     MgaNamedSequence(MgaNamedSequenceRequest),
+    MgaSolutionPropagation(MgaSolutionPropagationRequest),
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +114,36 @@ pub(crate) struct MgaNamedSequenceRequest {
     pub algorithm: MgaAlgorithmOptions,
     pub mu_central: Option<f64>,
     pub ephemeris_n_samples: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MgaSequenceEnumerationRequest {
+    pub departure_body: String,
+    pub arrival_body: String,
+    pub flyby_candidates: Vec<String>,
+    pub max_flybys: usize,
+    pub allow_resonant: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MgaPropagationLegRequest {
+    pub departure_body: String,
+    pub arrival_body: String,
+    pub departure_epoch: f64,
+    pub arrival_epoch: f64,
+    pub dsm_epoch: Option<f64>,
+    pub departure_state: [f64; 6],
+    pub dsm_state_post: Option<[f64; 6]>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MgaSolutionPropagationRequest {
+    pub legs: Vec<MgaPropagationLegRequest>,
+    pub launch_epoch: f64,
+    pub total_tof_days: f64,
+    pub central_body: Option<String>,
+    pub mu_central: Option<f64>,
+    pub samples_per_leg: usize,
 }
 
 fn normalize_body_id(value: String) -> LeibnizResult<String> {
@@ -290,6 +322,73 @@ impl MgaNamedSequenceRequest {
     }
 }
 
+impl MgaSequenceEnumerationRequest {
+    fn validate(&self) -> LeibnizResult<()> {
+        Ok(())
+    }
+}
+
+impl MgaPropagationLegRequest {
+    fn validate(&self, index: usize) -> LeibnizResult<()> {
+        require_all_finite(
+            &self.departure_state,
+            &format!("legs[{index}].departure_state"),
+        )?;
+        if let Some(dsm_state_post) = self.dsm_state_post {
+            require_all_finite(&dsm_state_post, &format!("legs[{index}].dsm_state_post"))?;
+        }
+        if !self.departure_epoch.is_finite() || !self.arrival_epoch.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "legs[{index}] requires finite departure and arrival epochs"
+            )));
+        }
+        if self.arrival_epoch < self.departure_epoch {
+            return Err(LeibnizError::validation(format!(
+                "legs[{index}] arrival_epoch must be >= departure_epoch"
+            )));
+        }
+        if let Some(dsm_epoch) = self.dsm_epoch
+            && (!dsm_epoch.is_finite()
+                || dsm_epoch < self.departure_epoch
+                || dsm_epoch > self.arrival_epoch)
+        {
+            return Err(LeibnizError::validation(format!(
+                "legs[{index}] dsm_epoch must lie within the leg interval"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl MgaSolutionPropagationRequest {
+    fn validate(&self) -> LeibnizResult<()> {
+        if self.legs.is_empty() {
+            return Err(LeibnizError::validation(
+                "MGA transfer propagation requires at least one leg",
+            ));
+        }
+        if !self.launch_epoch.is_finite() {
+            return Err(LeibnizError::validation("launch_epoch must be finite"));
+        }
+        require_positive_finite(self.total_tof_days, "total_tof_days")?;
+        require_optional_positive_finite(self.mu_central, "mu_central")?;
+        if self.samples_per_leg == 0 {
+            return Err(LeibnizError::validation("samples_per_leg must be positive"));
+        }
+        for (index, leg) in self.legs.iter().enumerate() {
+            leg.validate(index)?;
+        }
+        for window in self.legs.windows(2) {
+            if window[0].arrival_body != window[1].departure_body {
+                return Err(LeibnizError::validation(
+                    "MGA propagation legs must form a continuous named-body sequence",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl TransferRequest {
     pub fn from_spec(spec: TransferSpec) -> LeibnizResult<Self> {
         let request = Self {
@@ -391,6 +490,22 @@ impl TransferRequest {
                     n_vinf,
                     n_points,
                 }),
+                TransferStrategySpec::MgaSequenceEnumeration {
+                    departure_body,
+                    arrival_body,
+                    flyby_candidates,
+                    max_flybys,
+                    allow_resonant,
+                } => PreparedTransferRequest::MgaSequenceEnumeration(MgaSequenceEnumerationRequest {
+                    departure_body: normalize_body_id(departure_body)?,
+                    arrival_body: normalize_body_id(arrival_body)?,
+                    flyby_candidates: flyby_candidates
+                        .into_iter()
+                        .map(normalize_body_id)
+                        .collect::<LeibnizResult<Vec<_>>>()?,
+                    max_flybys,
+                    allow_resonant,
+                }),
                 TransferStrategySpec::MgaNamedSequence {
                     sequence,
                     t0_bounds,
@@ -450,6 +565,44 @@ impl TransferRequest {
                     mu_central,
                     ephemeris_n_samples,
                 }),
+                TransferStrategySpec::MgaSolutionPropagation {
+                    legs,
+                    launch_epoch,
+                    total_tof_days,
+                    central_body,
+                    mu_central,
+                    samples_per_leg,
+                } => PreparedTransferRequest::MgaSolutionPropagation(MgaSolutionPropagationRequest {
+                    legs: legs
+                        .into_iter()
+                        .map(
+                            |MgaPropagationLegSpec {
+                                 departure_body,
+                                 arrival_body,
+                                 departure_epoch,
+                                 arrival_epoch,
+                                 dsm_epoch,
+                                 departure_state,
+                                 dsm_state_post,
+                             }| -> LeibnizResult<MgaPropagationLegRequest> {
+                                Ok(MgaPropagationLegRequest {
+                                    departure_body: normalize_body_id(departure_body)?,
+                                    arrival_body: normalize_body_id(arrival_body)?,
+                                    departure_epoch,
+                                    arrival_epoch,
+                                    dsm_epoch,
+                                    departure_state,
+                                    dsm_state_post,
+                                })
+                            },
+                        )
+                        .collect::<LeibnizResult<Vec<_>>>()?,
+                    launch_epoch,
+                    total_tof_days,
+                    central_body: central_body.map(normalize_body_id).transpose()?,
+                    mu_central,
+                    samples_per_leg,
+                }),
             },
         };
         request.validate()?;
@@ -464,7 +617,9 @@ impl TransferRequest {
             PreparedTransferRequest::LambertPorkchopBodyLookup(request) => request.validate(),
             PreparedTransferRequest::FlybyBodyLookup(request) => request.validate(),
             PreparedTransferRequest::TisserandBodyLookup(request) => request.validate(),
+            PreparedTransferRequest::MgaSequenceEnumeration(request) => request.validate(),
             PreparedTransferRequest::MgaNamedSequence(request) => request.validate(),
+            PreparedTransferRequest::MgaSolutionPropagation(request) => request.validate(),
         }
     }
 }

@@ -217,7 +217,8 @@ mod tests {
     use super::*;
     use crate::{
         dynamics::context::{StateLayout, UnitSystem},
-        trajectory::{Frame, Trajectory, TrajectoryMetadata},
+        frames::Frame,
+        trajectory::{Trajectory, TrajectoryMetadata},
     };
 
     fn sample_trajectory() -> Trajectory {

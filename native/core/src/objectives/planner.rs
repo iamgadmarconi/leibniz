@@ -15,10 +15,7 @@ use super::{
 /// to the appropriate problem solver. State is threaded from one step to
 /// the next so that each sub-problem starts from the output of the prior one.
 use crate::{
-    dynamics::{
-        DynamicsModel, PropagationDynamics, build_runtime_model_sync,
-        providers::ResolvedDynamicsData,
-    },
+    dynamics::{DynamicsModel, ModelFactory, PropagationDynamics, providers::ResolvedDynamicsData},
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
     maneuvers::types::{ManeuverCommand, ManeuverPlan},
@@ -434,7 +431,7 @@ pub(crate) fn build_dynamics_model(
         }
     };
 
-    build_runtime_model_sync(&model_spec)
+    ModelFactory::build_sync(&model_spec)
 }
 
 pub(crate) fn primer_analysis_mu(ctx: &PlanningContext) -> Option<f64> {

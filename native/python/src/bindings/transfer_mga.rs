@@ -1,32 +1,10 @@
 use native_core::{
     numerics::math::norm3,
-    transfers::mga::{BodyEphemerisTable, MgaCustomTargetSpec, MgaResult, SequenceSpec},
+    transfers::mga::{MgaCustomTargetSpec, MgaResult},
 };
-use pyo3::{
-    exceptions::PyValueError,
-    prelude::*,
-    types::{PyDict, PyList},
-};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
-use crate::{
-    bindings::body_ephemeris::py_dict_to_body_ephemeris_table,
-    types::transfer::{MgaDecisionVector, MgaLeg, MgaSolution, MgaSolutionFlyby},
-};
-
-pub(super) fn parse_ephemeris_tables(
-    py_list: &Bound<'_, PyList>,
-) -> PyResult<Vec<BodyEphemerisTable>> {
-    let mut tables = Vec::with_capacity(py_list.len());
-    for item in py_list.iter() {
-        let d: &Bound<'_, PyDict> = item.cast()?;
-        tables.push(py_dict_to_body_ephemeris_table(d)?);
-    }
-    Ok(tables)
-}
-
-pub(super) fn parse_body_tables(py_list: &Bound<'_, PyList>) -> PyResult<Vec<BodyEphemerisTable>> {
-    parse_ephemeris_tables(py_list)
-}
+use crate::types::transfer::{MgaDecisionVector, MgaLeg, MgaSolution, MgaSolutionFlyby};
 
 pub(super) fn parse_custom_target_spec(dict: &Bound<'_, PyDict>) -> PyResult<MgaCustomTargetSpec> {
     let body_id: String = dict
@@ -80,79 +58,6 @@ pub(super) fn parse_custom_target_spec(dict: &Bound<'_, PyDict>) -> PyResult<Mga
         radius_km,
         min_flyby_altitude_km,
     })
-}
-
-pub(super) fn sequence_from_names(
-    sequence: Vec<String>,
-    ephemeris: &[BodyEphemerisTable],
-    custom_target_body_id: Option<&str>,
-) -> PyResult<(SequenceSpec, Vec<String>)> {
-    let normalized: Vec<String> = sequence
-        .into_iter()
-        .map(|body| super::transfers::normalize_body_id(&body))
-        .collect();
-    if normalized.len() < 2 {
-        return Err(PyValueError::new_err(
-            "sequence must have at least 2 bodies",
-        ));
-    }
-
-    let mut index_by_body = std::collections::HashMap::with_capacity(ephemeris.len() + 1);
-    for (idx, table) in ephemeris.iter().enumerate() {
-        index_by_body.insert(super::transfers::normalize_body_id(&table.body_id), idx);
-    }
-    if let Some(custom_target_body_id) = custom_target_body_id {
-        index_by_body.insert(
-            super::transfers::normalize_body_id(custom_target_body_id),
-            ephemeris.len(),
-        );
-        index_by_body.insert("custom_target".to_string(), ephemeris.len());
-    }
-
-    let mut body_indices = Vec::with_capacity(normalized.len());
-    for body in &normalized {
-        let idx = index_by_body.get(body).copied().ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "sequence body '{body}' missing from ephemeris tables"
-            ))
-        })?;
-        body_indices.push(idx);
-    }
-
-    Ok((SequenceSpec { body_indices }, normalized))
-}
-
-pub(super) fn sequence_from_indices(
-    body_indices: Vec<usize>,
-    ephemeris: &[BodyEphemerisTable],
-    custom_target_body_id: Option<&str>,
-) -> PyResult<(SequenceSpec, Vec<String>)> {
-    if body_indices.len() < 2 {
-        return Err(PyValueError::new_err(
-            "sequence must have at least 2 bodies",
-        ));
-    }
-
-    let mut body_ids = Vec::with_capacity(body_indices.len());
-    for &idx in &body_indices {
-        if let Some(table) = ephemeris.get(idx) {
-            body_ids.push(super::transfers::normalize_body_id(&table.body_id));
-            continue;
-        }
-        if idx == ephemeris.len() && custom_target_body_id.is_some() {
-            body_ids.push(
-                custom_target_body_id
-                    .map(super::transfers::normalize_body_id)
-                    .unwrap_or_else(|| "custom_target".to_string()),
-            );
-            continue;
-        }
-        return Err(PyValueError::new_err(format!(
-            "sequence body index {idx} is out of range"
-        )));
-    }
-
-    Ok((SequenceSpec { body_indices }, body_ids))
 }
 
 pub(super) fn build_mga_solution(
@@ -302,35 +207,12 @@ pub(super) fn build_mga_solution(
 
 #[cfg(test)]
 mod tests {
-    use native_core::transfers::mga::BodyEphemerisTable;
     use pyo3::{
         Python,
-        types::{PyDict, PyDictMethods, PyList, PyListMethods},
+        types::{PyDict, PyDictMethods},
     };
 
-    use super::{parse_custom_target_spec, parse_ephemeris_tables, sequence_from_names};
-
-    #[test]
-    fn parse_ephemeris_tables_rejects_missing_soi_radius_km_for_real_bodies() {
-        Python::initialize();
-        Python::attach(|py| {
-            let table = PyDict::new(py);
-            table.set_item("body_id", "earth").unwrap();
-            table.set_item("mu", 398_600.4418).unwrap();
-            table.set_item("radius_km", 6_378.1366).unwrap();
-            table.set_item("min_flyby_altitude_km", 300.0).unwrap();
-
-            let tables = PyList::empty(py);
-            tables.append(&table).unwrap();
-
-            let err = parse_ephemeris_tables(&tables)
-                .expect_err("real body tables must require soi_radius_km");
-            assert!(
-                err.to_string().contains("soi_radius_km"),
-                "unexpected error: {err}"
-            );
-        });
-    }
+    use super::parse_custom_target_spec;
 
     #[test]
     fn parse_custom_target_spec_normalizes_body_id() {
@@ -354,32 +236,5 @@ mod tests {
             assert_eq!(spec.radius_km, 8.0);
             assert_eq!(spec.min_flyby_altitude_km, 9.0);
         });
-    }
-
-    #[test]
-    fn sequence_from_names_maps_custom_target_to_virtual_slot() {
-        let ephemeris = vec![BodyEphemerisTable {
-            body_id: "earth".into(),
-            mu: 398_600.4418,
-            radius_km: 6_378.1366,
-            soi_radius_km: 924_000.0,
-            min_flyby_altitude_km: 300.0,
-            times: vec![],
-            positions: vec![],
-            velocities: vec![],
-        }];
-
-        let (sequence, body_ids) = sequence_from_names(
-            vec!["earth".into(), "custom_target".into()],
-            &ephemeris,
-            Some("custom_target"),
-        )
-        .expect("custom target should resolve as a distinct sequence slot");
-
-        assert_eq!(
-            body_ids,
-            vec!["earth".to_string(), "custom_target".to_string()]
-        );
-        assert_eq!(sequence.body_indices, vec![0, 1]);
     }
 }

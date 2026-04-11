@@ -98,11 +98,11 @@ impl AccessService {
             request.time_span.1 - time_origin_epoch,
         ];
         let rotation_bodies = access_rotation_bodies(&request.observer, &request.target);
-        let environment = ctx.resolve_environment_with_rotation_bodies(
-            request.scenario.as_ref(),
-            &resolve_times,
-            rotation_bodies.iter(),
-        )?;
+        let environment_scenario = request
+            .scenario
+            .as_ref()
+            .with_environment_requirements(std::iter::empty(), rotation_bodies.iter())?;
+        let environment = ctx.resolve_environment(environment_scenario.as_ref(), &resolve_times)?;
         let observer = resolve_endpoint(
             &request.observer,
             request.scenario.as_ref(),

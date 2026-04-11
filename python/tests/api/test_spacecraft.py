@@ -25,6 +25,14 @@ class TestContext:
         assert isinstance(ctx.native, _native.Context)
         assert "Context" in repr(ctx)
 
+    def test_bodies_view_does_not_expose_registry_mutation(self):
+        ctx = Context()
+
+        registry = ctx.bodies()
+
+        assert registry.get("earth") is not None
+        assert not hasattr(registry, "register")
+
 
 class TestSpacecraftState:
     def test_translational_state_converts_to_native(self):

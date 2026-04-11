@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import leibniz._native as _native
+import leibniz.api.planner as planner_module
 from leibniz.api.context import Context
 from leibniz.api.objectives import (
     ManeuverObjective,
@@ -122,6 +123,7 @@ def _dummy_native_batch_result():
         ),
         central_body="earth",
         epoch_et=0.0,
+        state_layout="translational6",
     )
     native_response = SimpleNamespace(
         trajectory=trajectory,
@@ -290,6 +292,63 @@ class TestPlannerSolve:
         assert planner.commands[0].kind == "finite"
         assert isinstance(planner.commands[0], ManeuverCommand)
         assert isinstance(planner.maneuver_plan, ManeuverPlan)
+
+    def test_public_finite_command_forwards_frame_origin_metadata(self, monkeypatch):
+        captured: dict[str, object] = {}
+
+        class FakePyManeuverCommand:
+            @staticmethod
+            def finite(**kwargs):
+                captured["kwargs"] = kwargs
+                return SimpleNamespace(kind="finite", forwarded=kwargs)
+
+        monkeypatch.setattr(planner_module._native, "PyManeuverCommand", FakePyManeuverCommand)
+
+        command = ManeuverCommand.finite(
+            thruster_throttles=[("main", 0.4)],
+            trigger=BurnTrigger.epoch(45.0),
+            frame="vnb",
+            body="moon",
+            frame_origin="body",
+            guidance="velocity_aligned",
+            throttle=0.3,
+            duration_seconds=15.0,
+        )
+
+        assert captured["kwargs"]["body"] == "moon"
+        assert captured["kwargs"]["frame_origin"] == "body"
+        assert command.native.forwarded["body"] == "moon"
+        assert command.native.forwarded["frame_origin"] == "body"
+
+    def test_eclipse_trigger_forwards_explicit_sun_argument(self, monkeypatch):
+        captured: dict[str, object] = {}
+
+        class FakePyEventTrigger:
+            @staticmethod
+            def eclipse_entry(body, sun, **kwargs):
+                captured["body"] = body
+                captured["sun"] = sun
+                captured["kwargs"] = kwargs
+                return SimpleNamespace(kind="eclipse_entry", body=body, sun=sun, kwargs=kwargs)
+
+        monkeypatch.setattr(planner_module._native, "PyEventTrigger", FakePyEventTrigger)
+
+        trigger = EventTrigger.eclipse_entry(
+            "moon",
+            "sun",
+            occurrence=2,
+            offset=30.0,
+            window=(10.0, 20.0),
+        )
+
+        assert captured["body"] == "moon"
+        assert captured["sun"] == "sun"
+        assert captured["kwargs"] == {
+            "occurrence": 2,
+            "offset": 30.0,
+            "window": (10.0, 20.0),
+        }
+        assert trigger.native.sun == "sun"
 
     def test_public_maneuver_types_wrap_native_dtos(self):
         event = EventTrigger.periapsis()

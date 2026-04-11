@@ -192,7 +192,7 @@ class TestTrajectoryLayoutMatrix:
         np.testing.assert_allclose(trajectory.position_at(0.5), [7050.0, 10.5, 20.5], atol=1e-9)
         np.testing.assert_allclose(trajectory.velocity_at(0.5), [1.25, 7.25, 0.375], atol=1e-9)
 
-    def test_state_at_defaults_six_state_trajectories_to_canonical_translational_layout(self):
+    def test_state_at_uses_explicit_translational6_layout(self):
         trajectory = _native.Trajectory(
             np.asarray([0.0, 1.0], dtype=np.float64),
             np.asarray(
@@ -204,6 +204,7 @@ class TestTrajectoryLayoutMatrix:
             ),
             central_body="earth",
             epoch_et=0.0,
+            state_layout="translational6",
         )
 
         state = trajectory.state_at(0.5)

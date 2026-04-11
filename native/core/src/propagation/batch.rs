@@ -4,7 +4,9 @@ use rayon::prelude::*;
 
 use super::{
     request::PropagationRequest,
-    service::{PropagationResponse, PropagationService, resolve_scenario},
+    service::{
+        PropagationResponse, PropagationService, execute_resolved_request, resolve_scenario,
+    },
 };
 use crate::{
     context::Context,
@@ -122,11 +124,7 @@ fn run_work_item(work_item: BatchWorkItem, ctx: Context<'_>) -> (usize, BatchIte
             model_spec,
         } => (
             index,
-            match PropagationService::propagate_with_resolved_environment(
-                request,
-                environment,
-                model_spec,
-            ) {
+            match execute_resolved_request(request, environment, model_spec) {
                 Ok(response) => BatchItemResult::Ok(response),
                 Err(error) => BatchItemResult::Err(error),
             },
@@ -202,13 +200,6 @@ impl BatchPropagationService {
         max_threads: Option<usize>,
     ) -> LeibnizResult<BatchPropagationResponse> {
         Self::run_with_context_inner(requests, ctx, max_threads)
-    }
-
-    pub fn run_with_context(
-        requests: Vec<PropagationRequest>,
-        ctx: Context<'_>,
-    ) -> LeibnizResult<BatchPropagationResponse> {
-        Self::run_with_parallelism(requests, ctx, None)
     }
 
     fn run_with_context_inner(
@@ -727,8 +718,8 @@ mod tests {
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
 
-        let response =
-            BatchPropagationService::run_with_context(requests, ctx).expect("batch should succeed");
+        let response = BatchPropagationService::run_with_parallelism(requests, ctx, None)
+            .expect("batch should succeed");
 
         assert_eq!(response.results.len(), n);
         assert_eq!(response.success_count(), n);
@@ -762,7 +753,7 @@ mod tests {
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
 
-        let response = BatchPropagationService::run_with_context(vec![good, bad], ctx)
+        let response = BatchPropagationService::run_with_parallelism(vec![good, bad], ctx, None)
             .expect("batch itself should succeed");
 
         assert_eq!(response.results.len(), 2);
@@ -776,7 +767,7 @@ mod tests {
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
 
-        let response = BatchPropagationService::run_with_context(vec![], ctx)
+        let response = BatchPropagationService::run_with_parallelism(vec![], ctx, None)
             .expect("empty batch should succeed");
         assert_eq!(response.results.len(), 0);
     }
@@ -790,7 +781,7 @@ mod tests {
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
 
-        let err = BatchPropagationService::run_with_context(requests, ctx)
+        let err = BatchPropagationService::run_with_parallelism(requests, ctx, None)
             .expect_err("oversized batch should fail");
         assert!(err.to_string().contains("supported limit"));
     }
@@ -838,7 +829,7 @@ mod tests {
 
         let seq = BatchPropagationService::run_with_parallelism(make_requests(), ctx, Some(1))
             .expect("sequential should succeed");
-        let par = BatchPropagationService::run_with_context(make_requests(), ctx)
+        let par = BatchPropagationService::run_with_parallelism(make_requests(), ctx, None)
             .expect("parallel should succeed");
 
         for (s, p) in seq.results.iter().zip(par.results.iter()) {
@@ -945,7 +936,7 @@ mod tests {
             );
             assert_eq!(
                 result.trajectory.frame().origin,
-                crate::trajectory::FrameOrigin::Opaque("CANONICAL".into())
+                crate::frames::FrameOrigin::Opaque("CANONICAL".into())
             );
         }
     }
@@ -1089,5 +1080,23 @@ mod tests {
         assert_eq!(response.success_count(), 2);
         assert_eq!(response.failure_count(), 2);
         assert_eq!(spice.vector_batch_calls(), 1);
+    }
+
+    #[test]
+    fn batch_architecture_surface_is_canonical() {
+        let source = include_str!("batch.rs");
+        let production_surface = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("batch source should contain production code before tests");
+
+        assert!(
+            production_surface.contains("pub fn run_with_parallelism("),
+            "batch service should expose the canonical run_with_parallelism entrypoint"
+        );
+        assert!(
+            !production_surface.contains("pub fn run_with_context("),
+            "batch service should not expose a second public entrypoint"
+        );
     }
 }

@@ -1,14 +1,33 @@
-use super::{
-    transfer_scan::{body_elements, scan_body_transfer},
-    types::{CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind},
-};
+use super::types::{CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind};
 /// Recipes for Tier 3 objectives: body-relative maneuvers.
 use crate::errors::{LeibnizError, LeibnizResult};
 use crate::{
     numerics::math::{orbit_normal, split_pos_vel},
-    objectives::types::{ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext},
-    transfers::kepler::ic2par_ta,
+    objectives::types::{
+        ElementTarget, EpochRef, ManeuverObjective, OrbitalElement, PlanningContext,
+    },
+    transfers::{
+        kepler::ic2par_ta,
+        scan::{PlanningBodyTransferScanRequest, scan_state_to_body},
+    },
 };
+
+fn body_elements(
+    ctx: &PlanningContext,
+    body: &str,
+    epoch_ref: &EpochRef,
+) -> LeibnizResult<[f64; 6]> {
+    let table = ctx
+        .find_body(body)
+        .ok_or_else(|| LeibnizError::validation(format!("body '{body}' not found in ephemeris")))?;
+    let epoch = match epoch_ref {
+        EpochRef::Fixed(value) => *value,
+        EpochRef::AtManeuver => ctx.epoch,
+    };
+    let state = table.state_at(epoch);
+    let (r, v) = crate::numerics::math::split_pos_vel(&state);
+    Ok(ic2par_ta(r, v, ctx.mu))
+}
 
 // ---------------------------------------------------------------------------
 // MatchElement
@@ -240,7 +259,17 @@ impl Recipe for RendezvousRecipe {
             unreachable!()
         };
 
-        let scan = scan_body_transfer(ctx, body, window, true)?;
+        let scan = scan_state_to_body(PlanningBodyTransferScanRequest {
+            state: ctx.state,
+            epoch: ctx.epoch,
+            mu: ctx.mu,
+            body: body.clone(),
+            earliest_epoch: window.earliest,
+            latest_epoch: window.latest,
+            include_arrival_dv: true,
+            time_origin_epoch: ctx.time_origin_epoch,
+            environment: ctx.environment.clone(),
+        })?;
 
         let mut steps = Vec::new();
 
@@ -300,7 +329,17 @@ impl Recipe for FlybyRecipe {
         };
 
         // Flyby: minimize departure C3 only (no arrival velocity matching)
-        let scan = scan_body_transfer(ctx, body, window, false)?;
+        let scan = scan_state_to_body(PlanningBodyTransferScanRequest {
+            state: ctx.state,
+            epoch: ctx.epoch,
+            mu: ctx.mu,
+            body: body.clone(),
+            earliest_epoch: window.earliest,
+            latest_epoch: window.latest,
+            include_arrival_dv: false,
+            time_origin_epoch: ctx.time_origin_epoch,
+            environment: ctx.environment.clone(),
+        })?;
 
         let mut steps = Vec::new();
 
@@ -360,7 +399,17 @@ impl Recipe for OrbitInsertionRecipe {
         };
 
         // Include arrival dv in metric: lower v_inf → cheaper capture
-        let scan = scan_body_transfer(ctx, body, window, true)?;
+        let scan = scan_state_to_body(PlanningBodyTransferScanRequest {
+            state: ctx.state,
+            epoch: ctx.epoch,
+            mu: ctx.mu,
+            body: body.clone(),
+            earliest_epoch: window.earliest,
+            latest_epoch: window.latest,
+            include_arrival_dv: true,
+            time_origin_epoch: ctx.time_origin_epoch,
+            environment: ctx.environment.clone(),
+        })?;
 
         let mut steps = Vec::new();
 

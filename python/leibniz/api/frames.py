@@ -10,6 +10,7 @@ import numpy as np
 import leibniz._native as _native
 
 from .context import Context
+from .scenario import Scenario
 
 
 @dataclass
@@ -138,6 +139,7 @@ class Frames:
         self,
         trajectory: Any,
         *,
+        scenario: Scenario,
         ctx: Context,
         epoch_et: Optional[float] = None,
         n_curve_points: int = 181,
@@ -155,28 +157,33 @@ class Frames:
 
         sample_times = np.asarray(times, dtype=np.float64)
 
-        raw = _native.compute_terminator(
+        track = _native.compute_scenario_ground_track(
+            scenario.to_native_spec(),
+            trajectory,
+            ctx.native,
+            reference_body=self._reference_body,
+        )
+        terminator = _native.compute_terminator(
             reference_body=self._reference_body,
             sample_times=sample_times,
             ctx=ctx.native,
             n_curve_points=n_curve_points,
         )
 
-        if raw is None:
-            return GroundTrack()
-
-        latitudes = raw.lat
-        longitudes = raw.lon
-
+        latitudes = track.sc_lat
+        longitudes = track.sc_lon
         if hasattr(latitudes, "tolist"):
             latitudes = latitudes.tolist()
         if hasattr(longitudes, "tolist"):
             longitudes = longitudes.tolist()
 
-        return GroundTrack(
-            latitudes=latitudes,
-            longitudes=longitudes,
-        )
+        terminator_points = None
+        if terminator is not None:
+            term_lat = terminator.lat.tolist() if hasattr(terminator.lat, "tolist") else list(terminator.lat)
+            term_lon = terminator.lon.tolist() if hasattr(terminator.lon, "tolist") else list(terminator.lon)
+            terminator_points = list(zip(term_lat, term_lon, strict=False))
+
+        return GroundTrack(latitudes=latitudes, longitudes=longitudes, terminator=terminator_points)
 
     # -- Internal helpers ----------------------------------------------------
 

@@ -143,7 +143,7 @@ impl PyContext {
     /// Access the body registry.
     fn bodies(&self) -> PyBodyRegistry {
         PyBodyRegistry {
-            inner: self.inner.bodies().clone(),
+            inner: self.inner.bodies(),
         }
     }
 

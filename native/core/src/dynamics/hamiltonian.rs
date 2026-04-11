@@ -1,6 +1,5 @@
 use super::{
-    AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, PropagationDynamics, TypedDynamics,
-    TypedDynamicsAdapter,
+    AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, TypedDynamics,
     catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
     context::{PerturbationTransform, StateFrame, UnitSystem},
     state::HamiltonianState6,
@@ -24,7 +23,6 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
         state_names: &["q1", "q2", "q3", "p1", "p2", "p3"],
         description: "6D canonical [q, p] Hamiltonian dynamics built from typed polynomial gradient data.",
         input_kind: ModelInputKind::HamiltonianPolynomial,
-        build,
     }
 }
 
@@ -34,10 +32,6 @@ pub(crate) fn build_spec(
 ) -> LeibnizResult<ModelSpec> {
     PolynomialSystem::validate_runtime_data(&jac_h, &clmo)?;
     Ok(ModelSpec::Hamiltonian { jac_h, clmo })
-}
-
-fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn PropagationDynamics>> {
-    Ok(Box::new(TypedDynamicsAdapter::new(from_spec(spec)?)))
 }
 
 pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<HamiltonianModel> {
@@ -56,7 +50,7 @@ pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<HamiltonianModel> {
 /// Variational / STM propagation is intentionally left as a follow-up once the
 /// base runtime model is integrated and validated.
 #[derive(Debug, Clone)]
-pub struct HamiltonianModel {
+pub(crate) struct HamiltonianModel {
     system: PolynomialSystem,
     label: String,
 }

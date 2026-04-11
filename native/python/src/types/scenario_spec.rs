@@ -284,51 +284,6 @@ impl PyScenarioSpec {
         frame: String,
         perturbations: Option<Vec<PyScenarioPerturbationTransport>>,
     ) -> PyResult<Self> {
-        if dynamics.is_nbody() {
-            if body_names.as_ref().is_none_or(|names| names.is_empty()) {
-                return Err(PyValueError::new_err("nbody dynamics requires body_names"));
-            }
-            if central_body.is_none() {
-                return Err(PyValueError::new_err(
-                    "nbody dynamics requires central_body",
-                ));
-            }
-        }
-
-        if dynamics.is_two_body() {
-            if body_names.as_ref().is_none_or(|names| names.is_empty()) {
-                return Err(PyValueError::new_err(
-                    "two_body dynamics requires body_names",
-                ));
-            }
-            if central_body.is_none() {
-                return Err(PyValueError::new_err(
-                    "two_body dynamics requires central_body",
-                ));
-            }
-        }
-
-        if let PyDynamicsPayload::Cr3bp { system } = &dynamics.payload {
-            if body_names.as_ref().is_none_or(|names| names.is_empty()) {
-                return Err(PyValueError::new_err("cr3bp dynamics requires body_names"));
-            }
-            let includes_primary = body_names.as_ref().is_some_and(|names| {
-                names
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&system.inner.primary))
-            });
-            let includes_secondary = body_names.as_ref().is_some_and(|names| {
-                names
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&system.inner.secondary))
-            });
-            if !includes_primary || !includes_secondary {
-                return Err(PyValueError::new_err(
-                    "cr3bp body_names must include the system primary and secondary bodies",
-                ));
-            }
-        }
-
         if frame.trim().is_empty() {
             return Err(PyValueError::new_err("scenario frame must be non-empty"));
         }
@@ -418,14 +373,6 @@ impl PyDynamicsSpec {
             PyDynamicsPayload::NBody => "nbody",
             PyDynamicsPayload::Hamiltonian { .. } => "hamiltonian",
         }
-    }
-
-    pub(crate) fn is_nbody(&self) -> bool {
-        matches!(self.payload, PyDynamicsPayload::NBody)
-    }
-
-    pub(crate) fn is_two_body(&self) -> bool {
-        matches!(self.payload, PyDynamicsPayload::TwoBody)
     }
 
     pub(crate) fn to_core(&self) -> PyResult<CoreDynamicsSpec> {
@@ -541,9 +488,9 @@ mod tests {
     }
 
     #[test]
-    fn py_scenario_spec_rejects_two_body_without_complete_world_metadata() {
+    fn py_scenario_spec_defers_two_body_world_validation_to_core_conversion() {
         Python::initialize();
-        let err = PyScenarioSpec::from_parts(
+        let scenario = PyScenarioSpec::from_parts(
             PyDynamicsSpec::two_body(),
             Some(vec!["earth".into(), "moon".into()]),
             Some(0.0),
@@ -551,31 +498,20 @@ mod tests {
             "J2000".into(),
             None,
         )
-        .expect_err("two-body DTO without central_body should fail");
+        .expect("two-body DTO construction should stay transport-only");
+        let err = scenario
+            .to_core_scenario()
+            .expect_err("core conversion should reject missing central_body");
         assert!(
             err.to_string().contains("central_body"),
-            "unexpected error: {err}"
-        );
-
-        let err = PyScenarioSpec::from_parts(
-            PyDynamicsSpec::two_body(),
-            None,
-            Some(0.0),
-            Some("earth".into()),
-            "J2000".into(),
-            None,
-        )
-        .expect_err("two-body DTO without body_names should fail");
-        assert!(
-            err.to_string().contains("body_names"),
             "unexpected error: {err}"
         );
     }
 
     #[test]
-    fn py_scenario_spec_rejects_cr3bp_without_body_names() {
+    fn py_scenario_spec_defers_cr3bp_world_validation_to_core_conversion() {
         Python::initialize();
-        let err = PyScenarioSpec::from_parts(
+        let scenario = PyScenarioSpec::from_parts(
             PyDynamicsSpec::cr3bp(PyCr3bpSystemInput::Named("earth_moon".into()))
                 .expect("named system should build"),
             None,
@@ -584,10 +520,13 @@ mod tests {
             "EM_ROT".into(),
             None,
         )
-        .expect_err("cr3bp DTO without body_names should fail");
+        .expect("cr3bp DTO construction should stay transport-only");
+        let err = scenario
+            .to_core_scenario()
+            .expect_err("core conversion should reject missing body_names");
 
         assert!(
-            err.to_string().contains("body_names"),
+            err.to_string().contains("body_ids"),
             "unexpected error: {err}"
         );
     }
@@ -912,8 +851,8 @@ mod tests {
             .expect("7-element state should convert to core");
 
         assert_eq!(state.state_vector().len(), 7);
-        assert_eq!(state.frame_semantics, "physical_cartesian");
-        assert_eq!(state.time_tag, "ephemeris_time");
+        assert_eq!(state.frame_semantics_id(), "physical_cartesian");
+        assert_eq!(state.time_tag_id(), "ephemeris_time");
         assert_eq!(core.mass_kg(), Some(450.0));
         assert_eq!(core.time(), &TimeTag::EphemerisTime(0.0));
         assert_eq!(core.frame(), &CoreFrameSpec::physical("J2000"));
@@ -933,15 +872,15 @@ mod tests {
 
         let state = PySpacecraftState::from_core_state(core);
 
-        assert_eq!(state.position, [7000.0, 1.0, 2.0]);
-        assert_eq!(state.velocity, [0.1, 7.5, 0.2]);
-        assert_eq!(state.mass_kg, Some(450.0));
-        assert_eq!(state.frame, "J2000");
-        assert_eq!(state.epoch, Some(42.0));
-        assert_eq!(state.state_layout, "translational_mass7");
-        assert_eq!(state.frame_semantics, "physical_cartesian");
-        assert_eq!(state.time_tag, "ephemeris_time");
-        assert!(state.additional_state.is_empty());
+        assert_eq!(state.position_components().unwrap(), [7000.0, 1.0, 2.0]);
+        assert_eq!(state.translational_velocity().unwrap(), [0.1, 7.5, 0.2]);
+        assert_eq!(state.inner.mass_kg(), Some(450.0));
+        assert_eq!(state.frame_name(), "J2000");
+        assert_eq!(state.epoch_value(), 42.0);
+        assert_eq!(state.state_layout_id(), "translational_mass7");
+        assert_eq!(state.frame_semantics_id(), "physical_cartesian");
+        assert_eq!(state.time_tag_id(), "ephemeris_time");
+        assert!(state.inner.additional_state().is_empty());
     }
 
     #[test]
@@ -959,16 +898,16 @@ mod tests {
 
         let state = PySpacecraftState::from_core_state(core);
 
-        assert_eq!(state.position, [7000.0, 0.0, 10.0]);
-        assert_eq!(state.velocity, [0.0, 7.5, 0.0]);
-        assert_eq!(state.mass_kg, None);
-        assert_eq!(state.frame, "EM_ROT");
-        assert_eq!(state.epoch, Some(0.25));
-        assert_eq!(state.state_layout, "variational42");
-        assert_eq!(state.frame_semantics, "rotating_nondimensional");
-        assert_eq!(state.time_tag, "nondimensional");
-        assert_eq!(state.additional_state.len(), 36);
-        assert_eq!(state.additional_state[0], 1.0);
-        assert_eq!(state.additional_state[35], 36.0);
+        assert_eq!(state.position_components().unwrap(), [7000.0, 0.0, 10.0]);
+        assert_eq!(state.translational_velocity().unwrap(), [0.0, 7.5, 0.0]);
+        assert_eq!(state.inner.mass_kg(), None);
+        assert_eq!(state.frame_name(), "EM_ROT");
+        assert_eq!(state.epoch_value(), 0.25);
+        assert_eq!(state.state_layout_id(), "variational42");
+        assert_eq!(state.frame_semantics_id(), "rotating_nondimensional");
+        assert_eq!(state.time_tag_id(), "nondimensional");
+        assert_eq!(state.inner.additional_state().len(), 36);
+        assert_eq!(state.inner.additional_state()[0], 1.0);
+        assert_eq!(state.inner.additional_state()[35], 36.0);
     }
 }

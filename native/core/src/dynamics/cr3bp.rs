@@ -1,6 +1,6 @@
 use super::{
     AccelDiagnosticsProvider, Cr3bpScaling, DynamicsContext, DynamicsModel, PreparedDynamics,
-    StmPropagationOptions, TypedDynamicsAdapter,
+    StmPropagationOptions,
     catalog::{ModelDescriptor, ModelId, ModelInputKind, ModelSpec},
     perturbations::AccelTermSample,
     prepare_dynamics,
@@ -24,12 +24,7 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
         state_names: &["x", "y", "z", "vx", "vy", "vz"],
         description: "CR3BP in the rotating frame with optional dimensional scaling for perturbation compatibility",
         input_kind: ModelInputKind::ScalarParams,
-        build,
     }
-}
-
-fn build(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
-    Ok(Box::new(TypedDynamicsAdapter::new(from_spec(spec)?)))
 }
 
 pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bp> {
@@ -43,31 +38,6 @@ pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bp> {
     }
     let scaling = scaling.map(Cr3bpScaling::validate).transpose()?;
     Ok(Cr3bp::new(mu.raw(), scaling))
-}
-
-pub(crate) const fn variational_descriptor() -> ModelDescriptor {
-    ModelDescriptor {
-        id: ModelId::Cr3bpVariational,
-        display_name: "CR3BP Variational",
-        dim: 42,
-        param_names: &["mu"],
-        state_names: &[
-            "phi11", "phi12", "phi13", "phi14", "phi15", "phi16", "phi21", "phi22", "phi23",
-            "phi24", "phi25", "phi26", "phi31", "phi32", "phi33", "phi34", "phi35", "phi36",
-            "phi41", "phi42", "phi43", "phi44", "phi45", "phi46", "phi51", "phi52", "phi53",
-            "phi54", "phi55", "phi56", "phi61", "phi62", "phi63", "phi64", "phi65", "phi66", "x",
-            "y", "z", "vx", "vy", "vz",
-        ],
-        description: "CR3BP variational dynamics with a 6x6 STM and 6D rotating-frame base state.",
-        input_kind: ModelInputKind::ScalarParams,
-        build: build_variational,
-    }
-}
-
-fn build_variational(spec: &ModelSpec) -> LeibnizResult<Box<dyn super::PropagationDynamics>> {
-    Ok(Box::new(TypedDynamicsAdapter::new(variational_from_spec(
-        spec,
-    )?)))
 }
 
 pub(crate) fn variational_from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bpVariational> {

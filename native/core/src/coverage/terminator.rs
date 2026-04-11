@@ -10,9 +10,10 @@
 use crate::{
     context::Context,
     coverage::groundtrack::{body_fixed_rotations, resample_positions},
-    errors::LeibnizResult,
+    errors::{LeibnizError, LeibnizResult},
     frames::{FrameBundle, resolve_body_positions},
     numerics::math::{cross3, mul_mat3_vec3, norm3, normalize3, sub3},
+    scenario::{BodyId, DynamicsSpec, ScenarioSpec},
 };
 
 /// Validation limits (moved from `frames::request`).
@@ -107,16 +108,47 @@ impl TerminatorService {
         sample_times: &[f64],
         n_curve_points: usize,
     ) -> LeibnizResult<Option<Terminator>> {
-        let ephem = ctx
-            .bodies()
-            .build_frame_bundle(&[reference_body, "sun"], sample_times, ctx)?;
-        Ok(Self::compute(
-            ctx,
-            reference_body,
-            &ephem,
-            Some(sample_times),
-            n_curve_points,
-        ))
+        if sample_times.is_empty() {
+            return Ok(None);
+        }
+
+        let reference_body_id = BodyId::new(reference_body)?;
+        let sun = BodyId::new("sun").expect("static body ids should always be valid");
+        let time_origin_epoch = sample_times[0];
+        let resolve_times = sample_times
+            .iter()
+            .map(|epoch_et| *epoch_et - time_origin_epoch)
+            .collect::<Vec<_>>();
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "ECLIPJ2000",
+            Some(time_origin_epoch),
+            Some(reference_body_id.clone()),
+            vec![reference_body_id.clone(), sun.clone()],
+            Vec::new(),
+        )?
+        .into_inner()
+        .with_environment_requirements(std::iter::empty(), std::iter::once(&reference_body_id))?;
+        let environment = ctx.resolve_environment(scenario.as_ref(), &resolve_times)?;
+        let rotation_provider = environment
+            .rotation_provider(&reference_body_id)
+            .ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "prepared terminator environment is missing a rotation provider for '{}'",
+                    reference_body_id.as_str()
+                ))
+            })?;
+        let sun_provider = environment.body_provider(&sun).ok_or_else(|| {
+            LeibnizError::runtime("prepared terminator environment is missing a sun provider")
+        })?;
+        let sun_bf = resolve_times
+            .iter()
+            .map(|sample_time| {
+                let sun_position = sun_provider.position_at(*sample_time);
+                rotation_provider.inertial_to_fixed(*sample_time, &sun_position)
+            })
+            .collect::<Vec<_>>();
+        Ok(Some(terminator_from_sun_positions(&sun_bf, n_curve_points)))
     }
 }
 

@@ -5,6 +5,7 @@ pub(crate) mod manifold;
 pub mod mga;
 pub mod registry;
 pub mod request;
+pub(crate) mod scan;
 pub mod service;
 pub mod tisserand;
 pub mod types;
@@ -23,6 +24,8 @@ pub use service::{PreparedTransfer, TransferService};
 pub use types::{
     FlybyBodyLookupTransferResult, LambertBodyLookupTransferResult,
     LambertPorkchopBodyLookupTransferResult, LambertTrajectoryLookupTransferResult,
-    MgaNamedSequenceTransferResult, TransferArcSummary, TransferCandidate, TransferDiagnostics,
-    TransferKind, TransferOutcome, TransferResult, TransferSpec, TransferStrategySpec,
+    MgaNamedSequenceTransferResult, MgaPropagationLegSpec, MgaSequenceEnumerationTransferResult,
+    MgaSolutionPropagationTransferResult, NamedTrajectory, TransferArcSummary, TransferCandidate,
+    TransferDiagnostics, TransferKind, TransferOutcome, TransferResult, TransferSpec,
+    TransferStrategySpec,
 };

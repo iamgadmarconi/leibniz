@@ -820,14 +820,20 @@ mod tests {
             binding_result.initial_state.state_vector(),
             core_result.initial_state.to_state_vector()
         );
-        assert_eq!(binding_result.initial_state.state_layout, "translational6");
         assert_eq!(
-            binding_result.initial_state.frame_semantics,
+            binding_result.initial_state.state_layout_id(),
+            "translational6"
+        );
+        assert_eq!(
+            binding_result.initial_state.frame_semantics_id(),
             "rotating_nondimensional"
         );
-        assert_eq!(binding_result.initial_state.time_tag, "nondimensional");
-        assert_eq!(binding_result.initial_state.epoch, Some(0.0));
-        assert_eq!(binding_result.initial_state.frame, system.frame_name());
+        assert_eq!(binding_result.initial_state.time_tag_id(), "nondimensional");
+        assert_eq!(binding_result.initial_state.epoch_value(), 0.0);
+        assert_eq!(
+            binding_result.initial_state.frame_name(),
+            system.frame_name()
+        );
         assert_eq!(binding_result.period_nd, core_result.period_nd);
         assert_eq!(binding_result.jacobi, Some(core_result.jacobi));
     }
@@ -854,14 +860,14 @@ mod tests {
         .expect("binding initial-condition call should accept typed dynamic systems");
 
         assert_eq!(result.system, "mars_phobos");
-        assert_eq!(result.initial_state.state_layout, "translational6");
+        assert_eq!(result.initial_state.state_layout_id(), "translational6");
         assert_eq!(
-            result.initial_state.frame_semantics,
+            result.initial_state.frame_semantics_id(),
             "rotating_nondimensional"
         );
-        assert_eq!(result.initial_state.time_tag, "nondimensional");
-        assert_eq!(result.initial_state.epoch, Some(0.0));
-        assert_eq!(result.initial_state.frame, "MARS_PHOBOS_ROT");
+        assert_eq!(result.initial_state.time_tag_id(), "nondimensional");
+        assert_eq!(result.initial_state.epoch_value(), 0.0);
+        assert_eq!(result.initial_state.frame_name(), "MARS_PHOBOS_ROT");
         assert!(
             result
                 .initial_state
@@ -1065,14 +1071,17 @@ mod tests {
             )
             .expect("binding center-manifold call should succeed");
 
-            assert_eq!(binding_result.seed_state.state_layout, "translational6");
             assert_eq!(
-                binding_result.seed_state.frame_semantics,
+                binding_result.seed_state.state_layout_id(),
+                "translational6"
+            );
+            assert_eq!(
+                binding_result.seed_state.frame_semantics_id(),
                 "rotating_nondimensional"
             );
-            assert_eq!(binding_result.seed_state.time_tag, "nondimensional");
-            assert_eq!(binding_result.seed_state.epoch, Some(0.0));
-            assert_eq!(binding_result.seed_state.frame, "EARTH_MOON_ROT");
+            assert_eq!(binding_result.seed_state.time_tag_id(), "nondimensional");
+            assert_eq!(binding_result.seed_state.epoch_value(), 0.0);
+            assert_eq!(binding_result.seed_state.frame_name(), "EARTH_MOON_ROT");
             assert!(
                 binding_result
                     .seed_state
@@ -1165,11 +1174,14 @@ mod tests {
             )
             .expect("binding lift-point call should succeed");
 
-            assert_eq!(lifted.seed_state.state_layout, "translational6");
-            assert_eq!(lifted.seed_state.frame_semantics, "rotating_nondimensional");
-            assert_eq!(lifted.seed_state.time_tag, "nondimensional");
-            assert_eq!(lifted.seed_state.epoch, Some(0.0));
-            assert_eq!(lifted.seed_state.frame, "EARTH_MOON_ROT");
+            assert_eq!(lifted.seed_state.state_layout_id(), "translational6");
+            assert_eq!(
+                lifted.seed_state.frame_semantics_id(),
+                "rotating_nondimensional"
+            );
+            assert_eq!(lifted.seed_state.time_tag_id(), "nondimensional");
+            assert_eq!(lifted.seed_state.epoch_value(), 0.0);
+            assert_eq!(lifted.seed_state.frame_name(), "EARTH_MOON_ROT");
             assert!(
                 lifted
                     .seed_state

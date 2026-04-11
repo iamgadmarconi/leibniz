@@ -1,6 +1,7 @@
 use native_core::{
     dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
-    trajectory::{Frame, FrameOrigin, Trajectory as CoreTrajectory, TrajectoryMetadata},
+    frames::{Frame, FrameAxes, FrameOrigin},
+    trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
 };
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{prelude::*, types::PyDict};
@@ -38,7 +39,9 @@ fn infer_public_state_layout(state_layout: Option<&str>, dim: usize) -> PyResult
     match state_layout {
         Some(state_layout) => parse_public_state_layout(state_layout),
         None => match dim {
-            6 => Ok(StateLayout::Translational6),
+            6 => Err(pyo3::exceptions::PyValueError::new_err(
+                "public 6D trajectory construction requires an explicit state_layout; supported 6D layouts are translational6 and hamiltonian6",
+            )),
             7 => Ok(StateLayout::TranslationalMass7),
             42 => Ok(StateLayout::Variational42),
             other => Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -153,7 +156,7 @@ impl Trajectory {
                     Some(name) => FrameOrigin::Opaque(name.to_string()),
                     None => FrameOrigin::Opaque("CANONICAL".to_string()),
                 },
-                native_core::trajectory::FrameAxes::Unknown,
+                FrameAxes::Unknown,
                 UnitSystem::Unknown,
             )
         } else {
@@ -162,9 +165,7 @@ impl Trajectory {
                     Some(name) => FrameOrigin::CentralBody(name.to_string()),
                     None => FrameOrigin::CentralBody("UNSPECIFIED".to_string()),
                 },
-                native_core::trajectory::FrameAxes::Inertial(
-                    native_core::trajectory::InertialAxes::J2000,
-                ),
+                FrameAxes::Inertial(native_core::frames::InertialAxes::J2000),
                 UnitSystem::DimensionalKm,
             )
         };
@@ -493,23 +494,22 @@ impl Trajectory {
     /// Set the central body name on the trajectory frame origin.
     /// Returns a new Trajectory with the updated origin.
     fn with_central_body(&self, body: &str) -> Trajectory {
-        let inner =
-            self.inner
-                .clone()
-                .with_origin(native_core::trajectory::FrameOrigin::CentralBody(
-                    body.to_string(),
-                ));
+        let inner = self
+            .inner
+            .clone()
+            .with_origin(FrameOrigin::CentralBody(body.to_string()));
         Trajectory { inner }
     }
 
     /// Set the CR3BP system bodies on the trajectory frame origin.
     fn with_cr3bp_bodies(&self, primary: &str, secondary: &str) -> Trajectory {
-        let inner = self.inner.clone().with_origin(
-            native_core::trajectory::FrameOrigin::SystemBarycenter {
+        let inner = self
+            .inner
+            .clone()
+            .with_origin(FrameOrigin::SystemBarycenter {
                 primary: primary.to_string(),
                 secondary: secondary.to_string(),
-            },
-        );
+            });
         Trajectory { inner }
     }
 
@@ -857,23 +857,20 @@ mod tests {
     }
 
     #[test]
-    fn constructor_defaults_six_state_rows_to_translational6_when_not_provided() {
+    fn constructor_rejects_ambiguous_six_state_rows_without_explicit_layout() {
         Python::initialize();
         Python::attach(|py| {
             let trajectory = trajectory_class(py);
             let (times, states) = sample_arrays(py);
 
-            let trajectory = trajectory
+            let err = trajectory
                 .call1((times, states))
-                .expect("constructor without state_layout should succeed");
+                .expect_err("constructor without state_layout should reject ambiguous 6D rows");
 
-            let state_layout: String = trajectory
-                .getattr("state_layout")
-                .expect("trajectory should expose state_layout getter")
-                .extract()
-                .expect("state_layout should be a string");
-
-            assert_eq!(state_layout, "translational6");
+            assert!(
+                err.to_string().contains("explicit") && err.to_string().contains("state_layout"),
+                "unexpected error: {err}"
+            );
         });
     }
 
@@ -1156,22 +1153,26 @@ mod tests {
     }
 
     #[test]
-    fn positions_and_velocities_use_inferred_translational6_layout() {
+    fn positions_and_velocities_work_with_explicit_translational6_layout() {
         Python::initialize();
         Python::attach(|py| {
             let trajectory = trajectory_class(py);
             let (times, states) = sample_arrays(py);
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("state_layout", "translational6")
+                .expect("kwargs should accept state_layout");
 
             let trajectory = trajectory
-                .call1((times, states))
-                .expect("constructor without state_layout should succeed");
+                .call((times, states), Some(&kwargs))
+                .expect("constructor should accept translational6 layout");
 
             let positions = trajectory
                 .getattr("positions")
-                .expect("positions should use inferred translational layout");
+                .expect("positions should use translational layout");
             let velocities = trajectory
                 .getattr("velocities")
-                .expect("velocities should use inferred translational layout");
+                .expect("velocities should use translational layout");
 
             let positions = positions
                 .extract::<Vec<Vec<f64>>>()
