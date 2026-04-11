@@ -360,7 +360,6 @@ pub struct PropagationResponse {
     pub(crate) event: Option<PyEventOutcome>,
     pub(crate) maneuver_report: Option<ManeuverExecutionReport>,
     pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
-    pub(crate) resolved_maneuver_epochs: Vec<f64>,
     pub(crate) provider_cache_stats: PyProviderCacheStats,
     pub(crate) egm_cache_stats: PyCacheStats,
 }
@@ -388,11 +387,6 @@ impl PropagationResponse {
     }
 
     #[getter]
-    fn resolved_maneuver_epochs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        PyArray1::from_vec(py, self.resolved_maneuver_epochs.clone())
-    }
-
-    #[getter]
     fn provider_cache_stats(&self) -> PyProviderCacheStats {
         self.provider_cache_stats.clone()
     }
@@ -415,10 +409,6 @@ impl PropagationResponse {
         if let Some(diag) = &self.accel_diagnostics {
             d.set_item("accel_diagnostics", diag.to_dict(py)?)?;
         }
-        d.set_item(
-            "resolved_maneuver_epochs",
-            self.resolved_maneuver_epochs(py),
-        )?;
         d.set_item(
             "provider_cache_stats",
             self.provider_cache_stats.to_dict(py)?,
@@ -460,7 +450,6 @@ impl PropagationResponse {
             accel_diagnostics: resp
                 .accel_diagnostics
                 .map(AccelerationDiagnostics::from_core),
-            resolved_maneuver_epochs: resp.resolved_maneuver_epochs,
             provider_cache_stats: PyProviderCacheStats::from_core(resp.provider_cache_stats),
             egm_cache_stats: PyCacheStats::from_core(resp.egm_cache_stats),
         }

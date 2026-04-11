@@ -4,14 +4,14 @@ use rayon::prelude::*;
 
 use super::{
     request::PropagationRequest,
-    service::{PropagationResponse, PropagationService, resolve_scenario},
+    service::{PreparedPropagation, PropagationResponse, PropagationService, resolve_scenario},
 };
 use crate::{
     context::Context,
     dynamics::{ModelSpec, providers::ResolvedEnvironment},
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
-    scenario::{DynamicsSpec, ScenarioSpec},
+    scenario::ScenarioSpec,
 };
 
 /// Maximum number of items in a single batch.
@@ -90,11 +90,7 @@ fn partition_by_scenario(requests: &[PropagationRequest]) -> Vec<ScenarioGroup> 
 }
 
 fn shared_scenario(request: &PropagationRequest) -> Option<&ScenarioSpec> {
-    let scenario = request.scenario_spec();
-    if matches!(scenario.dynamics(), DynamicsSpec::Hamiltonian { .. }) {
-        return None;
-    }
-    Some(scenario.as_ref())
+    Some(request.scenario_spec().as_ref())
 }
 
 fn request_time_span(request: &PropagationRequest) -> [f64; 2] {
@@ -126,7 +122,9 @@ fn run_work_item(work_item: BatchWorkItem, ctx: Context<'_>) -> (usize, BatchIte
             model_spec,
         } => (
             index,
-            match PropagationService::propagate_from_resolved(request, environment, model_spec) {
+            match PreparedPropagation::from_resolved(request, environment, model_spec)
+                .and_then(PropagationService::run)
+            {
                 Ok(response) => BatchItemResult::Ok(response),
                 Err(error) => BatchItemResult::Err(error),
             },
@@ -320,6 +318,7 @@ mod tests {
     use crate::{
         bodies::BodyRegistry,
         integrators::{IntegratorConfig, IntegratorMethod},
+        polynomial::{IndexTables, algebra::C64, ops},
         propagation::{
             diagnostics::DiagnosticsOptions,
             events::EventOptions,
@@ -545,6 +544,71 @@ mod tests {
             6678.0,
             t_eval,
         )
+    }
+
+    fn harmonic_oscillator_payload() -> (Vec<Vec<Vec<f64>>>, Vec<Vec<u32>>) {
+        let tables = IndexTables::new(2);
+        let q0 = ops::poly_variable(0, 2, &tables);
+        let p0 = ops::poly_variable(3, 2, &tables);
+        let q0_sq = ops::power(&q0, 2, 2, &tables);
+        let p0_sq = ops::power(&p0, 2, 2, &tables);
+
+        let mut h = ops::zero_list(2, &tables);
+        ops::add_inplace(&mut h, &q0_sq, C64::new(0.5, 0.0), Some(2));
+        ops::add_inplace(&mut h, &p0_sq, C64::new(0.5, 0.0), Some(2));
+
+        let system = crate::polynomial::PolynomialSystem::from_poly(&h, &tables, 1.0e-12)
+            .expect("harmonic oscillator polynomial should convert");
+        (system.jac_h, system.clmo)
+    }
+
+    fn hamiltonian_request() -> PropagationRequest {
+        let (jac_h, clmo) = harmonic_oscillator_payload();
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build");
+        let state = SpacecraftState::hamiltonian(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::hamiltonian("CANONICAL"),
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        )
+        .expect("state should build");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::Hamiltonian { jac_h, clmo },
+            "CANONICAL",
+            None,
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("scenario should build");
+        let options = PropagationOptions::new(
+            vec![0.0, 0.1, 0.2],
+            IntegratorConfig {
+                method: IntegratorMethod::Rk45,
+                order: 4,
+                rtol: 1.0e-9,
+                atol: 1.0e-9,
+                max_step: 1.0,
+                min_step: 1.0e-12,
+                max_steps: 100,
+            },
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("options should build");
+
+        PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft,
+            state,
+            options,
+            crate::maneuvers::types::ManeuverPlan::default(),
+        )
+        .expect("hamiltonian request should build")
     }
 
     struct CountingSpice {
@@ -846,6 +910,15 @@ mod tests {
         assert_eq!(groups[0].t_span, [0.0, 300.0]);
         assert_eq!(groups[1].indices, vec![1]);
         assert_eq!(groups[1].t_span, [30.0, 90.0]);
+    }
+
+    #[test]
+    fn partition_by_scenario_groups_hamiltonian_requests() {
+        let groups = partition_by_scenario(&[hamiltonian_request(), hamiltonian_request()]);
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].indices, vec![0, 1]);
+        assert_eq!(groups[0].t_span, [0.0, 0.2]);
     }
 
     #[test]

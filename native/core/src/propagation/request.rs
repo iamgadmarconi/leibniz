@@ -204,27 +204,6 @@ impl PropagationRequest {
         }
     }
 
-    pub(crate) fn from_scenario_spec_with_spacecraft_state_unvalidated(
-        scenario: Validated<ScenarioSpec>,
-        spacecraft: Spacecraft,
-        initial_state: SpacecraftState,
-        options: super::PropagationOptions,
-        maneuver_plan: ManeuverPlan,
-    ) -> LeibnizResult<Self> {
-        spacecraft.validate()?;
-        initial_state.validate()?;
-        options.validate()?;
-        let stored_options = options.clone();
-
-        Ok(Self {
-            spacecraft,
-            initial_state,
-            scenario,
-            maneuver_plan,
-            options: stored_options,
-        })
-    }
-
     #[cfg(test)]
     pub(crate) fn from_parts_for_test(
         spacecraft: Spacecraft,
@@ -249,13 +228,16 @@ impl PropagationRequest {
         options: super::PropagationOptions,
         maneuver_plan: ManeuverPlan,
     ) -> LeibnizResult<Self> {
-        let request = Self::from_scenario_spec_with_spacecraft_state_unvalidated(
+        spacecraft.validate()?;
+        initial_state.validate()?;
+        options.validate()?;
+        let request = Self {
             scenario,
             spacecraft,
             initial_state,
             options,
             maneuver_plan,
-        )?;
+        };
         Self::validate(&request)?;
         Ok(request)
     }
@@ -596,18 +578,17 @@ mod tests {
             vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 3.0],
         )
         .expect("explicit arbitrary state should build");
-        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state_unvalidated(
-            two_body_scenario(1.0),
+        let request = PropagationRequest::from_parts_for_test(
             spacecraft(),
             initial_state,
+            two_body_scenario(1.0),
+            ManeuverPlan::default(),
             options(
                 vec![0.0, 0.1],
                 NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
                 DiagnosticsOptions::default(),
             ),
-            ManeuverPlan::default(),
-        )
-        .expect("request should build without immediate validation");
+        );
 
         let err =
             PropagationRequest::validate(&request).expect_err("dimension mismatch should fail");

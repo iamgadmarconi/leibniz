@@ -1,59 +1,22 @@
 use native_core::{
     dynamics,
     numerics::interpolation::resample_matrix,
-    propagation::{
-        BatchItemResult as CoreBatchItemResult, BatchPropagationService, PropagationRequest,
-    },
+    propagation::{BatchItemResult as CoreBatchItemResult, BatchPropagationService, PropagationService},
 };
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::{
-    prelude::*,
-    types::{PyList, PyModule, PyTuple},
-};
+use pyo3::{prelude::*, types::{PyList, PyModule}};
 
 use crate::{
     bindings::{common::to_py_err, py_arrays::flat_to_pyarray2},
     types::{
         context::PyContext,
-        maneuver_plan::PyManeuverPlan,
-        propagation_options::PyPropagationOptions,
+        propagation_request::PyPropagationRequest,
         result::{
             BatchItemResult, BatchPropagationResponse, ModelInfo, PropagationResponse,
             TrajectoryQuantities,
         },
-        scenario_spec::PyScenarioSpec,
-        spacecraft::{PySpacecraftSpec, PySpacecraftState},
     },
 };
-
-type PropagationTransport = (
-    PyScenarioSpec,
-    PySpacecraftSpec,
-    PySpacecraftState,
-    PyPropagationOptions,
-    Option<PyManeuverPlan>,
-);
-
-fn core_request_from_transport(transport: PropagationTransport) -> PyResult<PropagationRequest> {
-    let (scenario, spacecraft, state, options, maneuver_plan) = transport;
-    let scenario = scenario.to_core_scenario()?;
-    let spacecraft = spacecraft.to_core_spacecraft()?;
-    let initial_state = state.to_core_state()?;
-    let options = options.to_core_options()?;
-    let maneuver_plan = maneuver_plan
-        .as_ref()
-        .map(|plan| plan.core_plan().clone())
-        .unwrap_or_default();
-
-    native_core::propagation::PropagationRequest::from_scenario_spec_with_spacecraft_state(
-        scenario,
-        spacecraft,
-        initial_state,
-        options,
-        maneuver_plan,
-    )
-    .map_err(to_py_err)
-}
 
 #[pyfunction]
 #[pyo3(signature = ())]
@@ -127,6 +90,20 @@ fn trajectory_derived_quantities<'py>(
 }
 
 #[pyfunction]
+#[pyo3(signature = (request, ctx))]
+fn propagate_typed<'py>(
+    py: Python<'py>,
+    request: PyPropagationRequest,
+    ctx: &PyContext,
+) -> PyResult<PropagationResponse> {
+    let rust_request = request.to_core_request()?;
+    let response = py
+        .detach(move || PropagationService::propagate(rust_request, ctx.inner))
+        .map_err(to_py_err)?;
+    Ok(PropagationResponse::from_response(response))
+}
+
+#[pyfunction]
 #[pyo3(signature = (requests, ctx, max_threads = None))]
 fn propagate_batch_typed<'py>(
     py: Python<'py>,
@@ -134,26 +111,11 @@ fn propagate_batch_typed<'py>(
     ctx: &PyContext,
     max_threads: Option<usize>,
 ) -> PyResult<BatchPropagationResponse> {
-    let mut rust_requests: Vec<PropagationRequest> = Vec::with_capacity(requests.len());
+    let mut rust_requests = Vec::with_capacity(requests.len());
 
     for item in requests.iter() {
-        let tuple = item.cast::<PyTuple>()?;
-        if tuple.len() != 5 {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "typed batch requests must be 5-tuples of (scenario, spacecraft, state, options, maneuver_plan)",
-            ));
-        }
-        let transport: PropagationTransport = (
-            tuple
-                .get_item(0)?
-                .extract::<PyRef<'_, PyScenarioSpec>>()?
-                .clone_ref(),
-            tuple.get_item(1)?.extract()?,
-            tuple.get_item(2)?.extract()?,
-            tuple.get_item(3)?.extract()?,
-            tuple.get_item(4)?.extract()?,
-        );
-        rust_requests.push(core_request_from_transport(transport)?);
+        let request = item.extract::<PyRef<'_, PyPropagationRequest>>()?;
+        rust_requests.push(request.to_core_request()?);
     }
 
     let batch_response = py
@@ -195,6 +157,7 @@ fn propagate_batch_typed<'py>(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resample_trajectory, m)?)?;
     m.add_function(wrap_pyfunction!(trajectory_derived_quantities, m)?)?;
+    m.add_function(wrap_pyfunction!(propagate_typed, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_batch_typed, m)?)?;
     m.add_function(wrap_pyfunction!(list_models, m)?)?;
     Ok(())
@@ -204,6 +167,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 const EXPECTED_EXPORTS: &[&str] = &[
     "resample_trajectory",
     "trajectory_derived_quantities",
+    "propagate_typed",
     "propagate_batch_typed",
     "list_models",
 ];
@@ -235,21 +199,18 @@ mod tests {
         maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         spacecraft::{FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag},
         spice::SpiceBackend,
-        state_layout::StateLayout,
     };
     use pyo3::{
         prelude::*,
         types::{PyList, PyModule},
     };
 
-    use super::{
-        EXPECTED_EXPORTS, PropagationTransport, REMOVED_LEGACY_EXPORT_PARTS,
-        core_request_from_transport, propagate_batch_typed, register,
-    };
+    use super::{EXPECTED_EXPORTS, REMOVED_LEGACY_EXPORT_PARTS, propagate_batch_typed, register};
     use crate::types::{
         context::PyContext,
         maneuver_plan::PyManeuverPlan,
         propagation_options::PyPropagationOptions,
+        propagation_request::PyPropagationRequest,
         scenario_spec::{PyDynamicsSpec, PyScenarioSpec},
         spacecraft::{PySpacecraftSpec, PySpacecraftState},
     };
@@ -349,8 +310,8 @@ mod tests {
             .expect("options should build")
     }
 
-    fn two_body_request() -> PropagationTransport {
-        (
+    fn two_body_request() -> PyPropagationRequest {
+        PyPropagationRequest::new(
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::two_body(),
                 Some(vec!["earth".into()]),
@@ -373,10 +334,11 @@ mod tests {
             test_options(vec![0.0, 120.0, 240.0]),
             None,
         )
+        .expect("request should build")
     }
 
-    fn cr3bp_request() -> PropagationTransport {
-        (
+    fn cr3bp_request() -> PyPropagationRequest {
+        PyPropagationRequest::new(
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::cr3bp(Some("earth_moon".into()), None),
                 Some(vec!["earth".into(), "moon".into()]),
@@ -399,10 +361,11 @@ mod tests {
             test_options(vec![0.0, 0.25, 0.5]),
             None,
         )
+        .expect("request should build")
     }
 
-    fn nbody_request(body_names: Vec<String>, central_body: &str) -> PropagationTransport {
-        (
+    fn nbody_request(body_names: Vec<String>, central_body: &str) -> PyPropagationRequest {
+        PyPropagationRequest::new(
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::nbody(),
                 Some(body_names),
@@ -425,9 +388,10 @@ mod tests {
             test_options(vec![0.0, 60.0, 120.0]),
             None,
         )
+        .expect("request should build")
     }
 
-    fn maneuver_request() -> PropagationTransport {
+    fn maneuver_request() -> PyPropagationRequest {
         let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
             180.0,
             [0.0, 0.05, 0.0],
@@ -435,7 +399,7 @@ mod tests {
         .expect("plan should build")
         .into_inner();
 
-        (
+        PyPropagationRequest::new(
             PyScenarioSpec::from_parts(
                 PyDynamicsSpec::two_body(),
                 Some(vec!["earth".into()]),
@@ -458,6 +422,7 @@ mod tests {
             test_options(vec![0.0, 120.0, 240.0, 360.0]),
             Some(PyManeuverPlan::from_core(&plan)),
         )
+        .expect("request should build")
     }
 
     #[test]
@@ -503,10 +468,21 @@ mod tests {
     }
 
     #[test]
-    fn core_request_from_transport_rejects_relative_seconds_when_scenario_epoch_is_present() {
+    fn propagate_typed_export_is_callable() {
         Python::initialize();
         Python::attach(|py| {
-            let transport = (
+            let m = PyModule::new(py, "_test_single_export").unwrap();
+            register(&m.as_borrowed()).unwrap();
+            let func = m.getattr("propagate_typed").unwrap();
+            assert!(func.is_callable(), "propagate_typed should be callable");
+        });
+    }
+
+    #[test]
+    fn propagation_request_rejects_relative_seconds_when_scenario_epoch_is_present() {
+        Python::initialize();
+        Python::attach(|_| {
+            let request = PyPropagationRequest::new(
                 PyScenarioSpec::from_parts(
                     PyDynamicsSpec::two_body(),
                     Some(vec!["earth".into()]),
@@ -528,11 +504,12 @@ mod tests {
                 ),
                 test_options(vec![0.0, 120.0, 240.0]),
                 None,
-            );
+            )
+            .expect("request should build");
 
-            let err = match core_request_from_transport(transport) {
+            let err = match request.to_core_request() {
                 Ok(_) => panic!(
-                    "relative-seconds transport state should not compare directly to scenario epoch_et"
+                    "relative-seconds request state should not compare directly to scenario epoch_et"
                 ),
                 Err(err) => err,
             };
@@ -872,6 +849,9 @@ mod tests {
             let has_rejected_steps = payload
                 .contains("rejected_steps")
                 .expect("dict membership should succeed");
+            let has_resolved_maneuver_epochs = payload
+                .contains("resolved_maneuver_epochs")
+                .expect("dict membership should succeed");
 
             assert!(
                 trajectory.get_item("times").is_ok(),
@@ -888,6 +868,10 @@ mod tests {
             assert!(
                 !has_rejected_steps,
                 "top-level rejected_steps should move under trajectory metadata"
+            );
+            assert!(
+                !has_resolved_maneuver_epochs,
+                "compatibility-era resolved_maneuver_epochs should not survive the canonical envelope"
             );
         });
     }
