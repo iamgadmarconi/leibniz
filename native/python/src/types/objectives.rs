@@ -417,6 +417,8 @@ mod tests {
             Some(45.0),
             None,
             false,
+            None,
+            None,
         )
         .expect("finite command should build");
         let plan = ManeuverPlan::new(vec![finite.inner.clone()])

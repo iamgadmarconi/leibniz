@@ -5,11 +5,8 @@ from typing import Optional, Union
 
 import leibniz._native as _native
 
+from .context import _catalog_context
 from ..core.errors import ValidationError
-
-
-def _catalog_context() -> _native.Context:
-    return _native.Context()
 
 
 @dataclass

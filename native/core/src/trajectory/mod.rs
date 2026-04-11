@@ -957,7 +957,11 @@ impl Trajectory {
 
     fn materialized_frame_spec(&self) -> FrameSpec {
         if self.metadata.state_layout == StateLayout::Hamiltonian6 {
-            FrameSpec::hamiltonian(self.frame.to_string())
+            let label = match &self.frame.origin {
+                FrameOrigin::Opaque(label) => label.clone(),
+                _ => self.frame.to_string(),
+            };
+            FrameSpec::hamiltonian(label)
         } else if self.units == UnitSystem::Nondimensional || self.frame.is_synodic() {
             FrameSpec::rotating_nondimensional(self.frame.to_string())
         } else {
@@ -1381,8 +1385,8 @@ mod tests {
                 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
             ],
             6,
-            sample_frame(),
-            sample_units(),
+            Frame::new(FrameOrigin::Opaque("CANONICAL".into()), FrameAxes::Unknown),
+            UnitSystem::Unknown,
             trajectory_metadata_with_layout(StateLayout::Hamiltonian6),
             None,
         )
@@ -1397,7 +1401,7 @@ mod tests {
 
         assert_eq!(state.state_layout(), StateLayout::Hamiltonian6);
         assert_eq!(state.time(), &TimeTag::EphemerisTime(0.5));
-        assert_eq!(state.frame(), &FrameSpec::hamiltonian("j2000@earth"));
+        assert_eq!(state.frame(), &FrameSpec::hamiltonian("CANONICAL"));
         assert_eq!(q, [4.0, 5.0, 6.0]);
         assert_eq!(p, [7.0, 8.0, 9.0]);
         assert_eq!(state.to_state_vector(), vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);

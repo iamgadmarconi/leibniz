@@ -9,7 +9,9 @@ use crate::{
     context::Context,
     coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical},
     errors::{LeibnizError, LeibnizResult},
-    frames::{FrameAxes, orientation::axes_rotation_to_j2000},
+    frames::{
+        Frame, FrameAxes, FrameTransformService, InertialAxes, orientation::axes_rotation_to_j2000,
+    },
     trajectory::Trajectory,
 };
 
@@ -115,6 +117,63 @@ fn body_fixed_point_state(
     Ok(transform.apply(&[ecef[0], ecef[1], ecef[2], 0.0, 0.0, 0.0]))
 }
 
+fn trajectory_query_time(trajectory: &Trajectory, epoch_et: f64) -> f64 {
+    trajectory
+        .metadata()
+        .epoch_et
+        .map(|trajectory_epoch| epoch_et - trajectory_epoch)
+        .unwrap_or(epoch_et)
+}
+
+fn normalize_trajectory_state_to_j2000(
+    trajectory: &Trajectory,
+    state: [f64; 6],
+    epoch_et: f64,
+    ctx: &Context<'_>,
+) -> LeibnizResult<[f64; 6]> {
+    match &trajectory.frame().axes {
+        FrameAxes::Inertial(InertialAxes::J2000 | InertialAxes::Icrf) => Ok(state),
+        FrameAxes::Inertial(_) => {
+            let target = Frame::new(
+                trajectory.frame().origin.clone(),
+                FrameAxes::Inertial(InertialAxes::J2000),
+            );
+            let transform = FrameTransformService::new(ctx).compute(
+                trajectory.frame(),
+                &target,
+                trajectory.metadata().epoch_et.unwrap_or(epoch_et),
+                None,
+            )?;
+            Ok(transform.apply(&state))
+        }
+        FrameAxes::BodyFixed(_) | FrameAxes::Synodic { .. } => {
+            trajectory.metadata().epoch_et.ok_or_else(|| {
+                LeibnizError::validation(
+                    "trajectory-backed state providers require trajectory metadata epoch_et \
+                     before access/coverage can normalize time-dependent frame axes to J2000",
+                )
+            })?;
+            let target = Frame::new(
+                trajectory.frame().origin.clone(),
+                FrameAxes::Inertial(InertialAxes::J2000),
+            );
+            let transform = FrameTransformService::new(ctx).compute(
+                trajectory.frame(),
+                &target,
+                epoch_et,
+                None,
+            )?;
+            Ok(transform.apply(&state))
+        }
+        FrameAxes::LocalOrbital(_) => Err(LeibnizError::validation(
+            "trajectory-backed state providers do not support local orbital frames; convert the full trajectory to a non-local-orbital J2000 frame first",
+        )),
+        FrameAxes::Unknown => Err(LeibnizError::validation(
+            "trajectory-backed state providers require explicit frame semantics; got Unknown axes",
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Impl: Trajectory
 // ---------------------------------------------------------------------------
@@ -128,23 +187,32 @@ fn body_fixed_point_state(
 /// Epochs after the last trajectory knot are clamped to the last state.
 /// This matches [`Trajectory::sample_at`] and is explicit native-core policy.
 impl StateProvider for Trajectory {
-    fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
-        let sampled = self.sample_at(&[epoch_et])?;
+    fn state_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
+        let query_time = trajectory_query_time(self, epoch_et);
+        let sampled = self.sample_at(&[query_time])?;
         let state = sampled.typed_state_at_index(0)?;
         let (position, velocity) = state.translational_components()?;
-        Ok([
-            position[0],
-            position[1],
-            position[2],
-            velocity[0],
-            velocity[1],
-            velocity[2],
-        ])
+        normalize_trajectory_state_to_j2000(
+            self,
+            [
+                position[0],
+                position[1],
+                position[2],
+                velocity[0],
+                velocity[1],
+                velocity[2],
+            ],
+            epoch_et,
+            ctx,
+        )
     }
 
     fn time_bounds(&self) -> (f64, f64) {
         let t = self.times();
-        (t[0], t[t.len() - 1])
+        match self.metadata().epoch_et {
+            Some(epoch_et) => (epoch_et + t[0], epoch_et + t[t.len() - 1]),
+            None => (t[0], t[t.len() - 1]),
+        }
     }
 }
 
@@ -222,7 +290,7 @@ mod tests {
         context::Context,
         dynamics::context::{StateLayout, UnitSystem},
         errors::LeibnizResult,
-        frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
+        frames::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
         spice::SpiceBackend,
         trajectory::TrajectoryMetadata,
     };
@@ -247,6 +315,43 @@ mod tests {
         }
     }
 
+    struct EclipticToJ2000Spice;
+    impl SpiceBackend for EclipticToJ2000Spice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, _: &str) -> LeibnizResult<String> {
+            unimplemented!()
+        }
+        fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            unimplemented!()
+        }
+        fn sxform(&self, from: &str, to: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            match (from, to) {
+                ("ECLIPJ2000", "J2000") => Ok([
+                    [0.0, -1.0, 0.0, 0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0, -1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                ]),
+                ("J2000", "J2000") => Ok([
+                    [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                ]),
+                _ => unimplemented!(),
+            }
+        }
+        fn spkezr(&self, _: &str, _: f64, _: &str, _: &str, _: &str) -> LeibnizResult<[f64; 6]> {
+            unimplemented!()
+        }
+    }
+
     /// Build a minimal 2-point trajectory for testing.
     fn test_trajectory() -> Trajectory {
         // Two points: [1,0,0, 0,1,0] at t=0 and [0,1,0, -1,0,0] at t=100
@@ -261,6 +366,39 @@ mod tests {
         };
         let meta = TrajectoryMetadata {
             epoch_et: Some(0.0),
+            state_layout: StateLayout::Translational6,
+            accepted_steps: 2,
+            rejected_steps: 0,
+        };
+        Trajectory::new(
+            times,
+            states,
+            6,
+            frame,
+            UnitSystem::DimensionalKm,
+            meta,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn trajectory_with_epoch(epoch_et: f64) -> Trajectory {
+        let mut trajectory = test_trajectory();
+        trajectory = trajectory.with_epoch_et(Some(epoch_et));
+        trajectory
+    }
+
+    fn ecliptic_trajectory(epoch_et: f64) -> Trajectory {
+        let times = vec![0.0, 100.0];
+        let states = vec![
+            1000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 0.0, 1000.0, 0.0, -7.5, 0.0, 0.0,
+        ];
+        let frame = Frame {
+            origin: FrameOrigin::CentralBody("earth".into()),
+            axes: FrameAxes::Inertial(InertialAxes::EclipJ2000),
+        };
+        let meta = TrajectoryMetadata {
+            epoch_et: Some(epoch_et),
             state_layout: StateLayout::Translational6,
             accepted_steps: 2,
             rejected_steps: 0,
@@ -304,6 +442,21 @@ mod tests {
     }
 
     #[test]
+    fn trajectory_state_at_uses_epoch_offset_for_et_queries() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let traj = trajectory_with_epoch(1000.0);
+
+        let s = StateProvider::state_at(&traj, 1050.0, &ctx).unwrap();
+
+        assert!((s[0] - 500.0).abs() < 1e-6);
+        assert!((s[1] - 500.0).abs() < 1e-6);
+        assert!((s[3] + 3.75).abs() < 1e-6);
+        assert!((s[4] - 3.75).abs() < 1e-6);
+    }
+
+    #[test]
     fn trajectory_state_at_before_time_bounds_clamps_to_first_state() {
         let spice = NullSpice;
         let bodies = BodyRegistry::new();
@@ -325,6 +478,50 @@ mod tests {
         let s = StateProvider::state_at(&traj, 150.0, &ctx).unwrap();
 
         assert_eq!(s, [0.0, 1000.0, 0.0, -7.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn trajectory_state_at_normalizes_inertial_axes_to_j2000() {
+        let spice = EclipticToJ2000Spice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let traj = ecliptic_trajectory(0.0);
+
+        let s = StateProvider::state_at(&traj, 0.0, &ctx).unwrap();
+
+        assert_eq!(s, [0.0, 1000.0, 0.0, -7.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn trajectory_state_at_rejects_local_orbital_frames() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let traj = Trajectory::new(
+            vec![0.0, 100.0],
+            vec![
+                1000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 0.0, 1000.0, 0.0, -7.5, 0.0, 0.0,
+            ],
+            6,
+            Frame::new(
+                FrameOrigin::CentralBody("earth".into()),
+                FrameAxes::LocalOrbital(LocalOrbitalType::Lvlh),
+            ),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: Some(0.0),
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 2,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .unwrap();
+
+        let err = StateProvider::state_at(&traj, 0.0, &ctx)
+            .expect_err("local orbital trajectories should not masquerade as J2000 providers");
+
+        assert!(err.to_string().contains("local orbital"));
     }
 
     #[test]
@@ -397,6 +594,14 @@ mod tests {
         let (t0, t1) = traj.time_bounds();
         assert!((t0 - 0.0).abs() < 1e-12);
         assert!((t1 - 100.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn trajectory_time_bounds_include_epoch_offset_when_present() {
+        let traj = trajectory_with_epoch(1000.0);
+        let (t0, t1) = traj.time_bounds();
+        assert!((t0 - 1000.0).abs() < 1e-12);
+        assert!((t1 - 1100.0).abs() < 1e-12);
     }
 
     #[test]

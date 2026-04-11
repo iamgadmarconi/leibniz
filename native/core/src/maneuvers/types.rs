@@ -256,7 +256,7 @@ pub struct FiniteBurnSpec {
     pub thruster_throttles: Vec<(String, f64)>,
     pub trigger: BurnTrigger,
     pub duration: FiniteBurnDuration,
-    pub frame: BurnFrame,
+    pub frame: FrameReference,
     pub guidance: SharedGuidanceLaw,
 }
 
@@ -475,6 +475,7 @@ fn validate_finite_burn(index: usize, burn: &FiniteBurnSpec) -> LeibnizResult<()
     }
 
     validate_trigger(index, &burn.trigger)?;
+    validate_frame_reference(index, &burn.frame)?;
 
     for (thruster_index, (thruster_name, throttle)) in burn.thruster_throttles.iter().enumerate() {
         if thruster_name.trim().is_empty() {
@@ -573,7 +574,7 @@ mod tests {
             thruster_throttles: vec![("main".to_string(), throttle)],
             trigger: BurnTrigger::Epoch(30.0),
             duration,
-            frame: BurnFrame::Vnb,
+            frame: FrameReference::integration_origin(BurnFrame::Vnb),
             guidance: Arc::new(FixedGuidance {
                 direction: [1.0, 0.0, 0.0],
                 throttle,
@@ -723,7 +724,7 @@ mod tests {
             thruster_throttles: Vec::new(),
             trigger: BurnTrigger::Epoch(15.0),
             duration: FiniteBurnDuration::FixedSeconds(20.0),
-            frame: BurnFrame::Inertial,
+            frame: FrameReference::integration_origin(BurnFrame::Inertial),
             guidance: Arc::new(FixedGuidance {
                 direction: [1.0, 0.0, 0.0],
                 throttle: 0.5,
@@ -754,5 +755,16 @@ mod tests {
         .expect_err("finite burn duration must be positive");
 
         assert!(err.to_string().contains("duration"));
+    }
+
+    #[test]
+    fn maneuver_plan_validation_rejects_empty_named_frame_origin_for_finite_burns() {
+        let mut burn = finite_burn_spec(0.5, FiniteBurnDuration::FixedSeconds(20.0));
+        burn.frame = FrameReference::new(BurnFrame::Vnb, FrameOriginRef::Body(String::new()));
+
+        let err = ManeuverPlan::new(vec![ManeuverCommand::Finite(burn)])
+            .expect_err("finite burn with an empty frame-origin body should fail");
+
+        assert!(err.to_string().contains("frame origin body"));
     }
 }

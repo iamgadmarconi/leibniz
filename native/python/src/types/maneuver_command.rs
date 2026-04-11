@@ -2,11 +2,13 @@ use std::sync::Arc;
 
 use native_core::maneuvers::{
     guidance::{FixedGuidance, VelocityAlignedGuidance},
-    types::{FiniteBurnDuration, FiniteBurnSpec, ManeuverCommand},
+    types::{FiniteBurnDuration, FiniteBurnSpec, FrameReference, ManeuverCommand},
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-use crate::types::burn::{PyBurnTrigger, PyEventTrigger, PyImpulsiveBurn, parse_frame};
+use crate::types::burn::{
+    PyBurnTrigger, PyEventTrigger, PyImpulsiveBurn, parse_frame, parse_frame_origin,
+};
 
 #[pyclass(name = "PyManeuverCommand", from_py_object)]
 #[derive(Debug, Clone)]
@@ -43,7 +45,9 @@ impl PyManeuverCommand {
         throttle = 1.0,
         duration_seconds = None,
         stop_trigger = None,
-        until_depletion = false
+        until_depletion = false,
+        body = None,
+        frame_origin = None
     ))]
     pub(crate) fn finite(
         thruster_throttles: Vec<(String, f64)>,
@@ -55,6 +59,8 @@ impl PyManeuverCommand {
         duration_seconds: Option<f64>,
         stop_trigger: Option<PyEventTrigger>,
         until_depletion: bool,
+        body: Option<&str>,
+        frame_origin: Option<&str>,
     ) -> PyResult<Self> {
         let selected_stop_modes = usize::from(duration_seconds.is_some())
             + usize::from(stop_trigger.is_some())
@@ -102,13 +108,15 @@ impl PyManeuverCommand {
                 )));
             }
         };
+        let frame =
+            FrameReference::new(parse_frame(frame)?, parse_frame_origin(body, frame_origin)?);
 
         Ok(Self {
             inner: ManeuverCommand::Finite(FiniteBurnSpec {
                 thruster_throttles,
                 trigger: trigger.to_core(),
                 duration,
-                frame: parse_frame(frame)?,
+                frame,
                 guidance,
             }),
         })
@@ -164,6 +172,8 @@ mod tests {
             Some(45.0),
             None,
             false,
+            None,
+            None,
         )
         .expect("finite command should build");
 
@@ -193,6 +203,8 @@ mod tests {
             None,
             Some(PyEventTrigger::periapsis(Some(2), None, None)),
             false,
+            None,
+            None,
         )
         .expect_err("finite burn stop trigger should reject non-default trigger metadata");
 
@@ -200,5 +212,34 @@ mod tests {
             err.to_string().contains("stop_trigger"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn finite_constructor_preserves_explicit_frame_origin() {
+        let command = PyManeuverCommand::finite(
+            vec![("main".to_string(), 0.75)],
+            PyBurnTrigger::epoch(30.0).expect("epoch trigger should build"),
+            "vnb",
+            "fixed",
+            Some([0.0, 1.0, 0.0]),
+            0.5,
+            Some(45.0),
+            None,
+            false,
+            None,
+            Some("central_body"),
+        )
+        .expect("finite command should build");
+
+        match command.inner {
+            ManeuverCommand::Finite(burn) => {
+                assert_eq!(burn.frame.basis, BurnFrame::Vnb);
+                assert_eq!(
+                    burn.frame.origin,
+                    native_core::maneuvers::types::FrameOriginRef::CentralBody
+                );
+            }
+            other => panic!("expected finite command, got {other:?}"),
+        }
     }
 }

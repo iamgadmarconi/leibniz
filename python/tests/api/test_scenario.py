@@ -2,6 +2,8 @@ import inspect
 
 import leibniz._native as _native
 import pytest
+from leibniz.api import constellation
+from leibniz.api.scenario import _catalog_context
 from leibniz.api.scenario import Scenario
 
 
@@ -81,3 +83,17 @@ def test_nbody_builder_does_not_duplicate_world_metadata_on_python_dynamics():
     assert not hasattr(scenario.dynamics, "bodies")
     assert not hasattr(scenario.dynamics, "epoch")
     assert not hasattr(scenario.dynamics, "frame")
+
+
+def test_catalog_context_uses_cached_python_context_facade():
+    first = _catalog_context()
+    second = _catalog_context()
+
+    assert hasattr(first, "native")
+    assert first is second
+
+
+def test_constellation_body_helper_uses_shared_catalog_context_facade():
+    source = inspect.getsource(constellation._body)
+
+    assert "_native.Context()" not in source

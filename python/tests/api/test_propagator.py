@@ -166,6 +166,10 @@ class TestIntegratorConfig:
         with pytest.raises(ValueError, match="max_steps"):
             IntegratorConfig(max_steps=0)
 
+    def test_bad_max_steps_uses_native_ceiling(self):
+        with pytest.raises(ValueError, match=str(_native.MAX_INTEGRATOR_STEPS)):
+            IntegratorConfig(max_steps=_native.MAX_INTEGRATOR_STEPS + 1)
+
     def test_bad_order_raises(self):
         with pytest.raises(ValueError, match="order"):
             IntegratorConfig(order=3)
@@ -180,6 +184,10 @@ class TestAccelDiagConfig:
     def test_zero_max_points_raises(self):
         with pytest.raises(ValueError, match="max_points"):
             AccelerationDiagnosticsConfig(max_points=0)
+
+    def test_bad_max_points_uses_native_ceiling(self):
+        with pytest.raises(ValueError, match=str(_native.MAX_ACCEL_DIAGNOSTIC_POINTS)):
+            AccelerationDiagnosticsConfig(max_points=_native.MAX_ACCEL_DIAGNOSTIC_POINTS + 1)
 
 
 class TestNativeConversion:
@@ -352,6 +360,7 @@ class TestPropagate:
 
         assert isinstance(result, PropagationResponse)
         assert result.trajectory.state_layout == "hamiltonian6"
+        assert result.trajectory.central_body is None
         assert result.trajectory.units == "unknown"
         assert result.trajectory.frame_info.origin == "CANONICAL"
         assert result.trajectory.frame_info.axes == "unknown"
@@ -386,6 +395,7 @@ class TestPropagate:
         for item in result.results:
             trajectory = item.response.trajectory
             assert trajectory.state_layout == "hamiltonian6"
+            assert trajectory.central_body is None
             assert trajectory.units == "unknown"
             assert trajectory.frame_info.origin == "CANONICAL"
             assert trajectory.frame_info.axes == "unknown"
@@ -677,3 +687,6 @@ class TestModelIntrospection:
         models = Propagator.list_models()
         assert isinstance(models, list)
         assert len(models) > 0
+        ids = {model.id for model in models}
+        assert {"two_body", "cr3bp", "n_body", "hamiltonian"} <= ids
+        assert "cr3bp_variational" not in ids

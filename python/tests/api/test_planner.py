@@ -7,7 +7,20 @@ import pytest
 
 import leibniz._native as _native
 from leibniz.api.context import Context
-from leibniz.api.planner import ManeuverPlan, Planner
+from leibniz.api.objectives import (
+    ManeuverObjective,
+    ObjectiveConstraints,
+    circularize,
+    constraints,
+)
+from leibniz.api.planner import (
+    BurnTrigger,
+    EventTrigger,
+    ImpulsiveBurn,
+    ManeuverCommand,
+    ManeuverPlan,
+    Planner,
+)
 from leibniz.api.propagator import Propagator
 from leibniz.api.scenario import Scenario
 from leibniz.api.spacecraft import Spacecraft, SpacecraftState
@@ -127,6 +140,17 @@ def _dummy_native_batch_result():
 
 
 class TestPlannerSolve:
+    def test_objective_helpers_return_python_wrappers_not_native_dtos(self):
+        objective = circularize()
+        limit = constraints(max_burns=2)
+
+        assert isinstance(objective, ManeuverObjective)
+        assert isinstance(objective.native, _native.PyManeuverObjective)
+        assert not isinstance(objective, _native.PyManeuverObjective)
+        assert isinstance(limit, ObjectiveConstraints)
+        assert isinstance(limit.native, _native.PyObjectiveConstraints)
+        assert not isinstance(limit, _native.PyObjectiveConstraints)
+
     def test_add_objective_requires_a_typed_native_objective(self):
         planner = Planner()
 
@@ -140,7 +164,7 @@ class TestPlannerSolve:
             lambda *args, **kwargs: _dummy_native_plan_result(),
         )
 
-        planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
+        planner = Planner().add_objective(circularize())
         result = planner.solve(_leo_scenario(), _leo_spacecraft(), _leo_state(), ctx=_ctx())
 
         assert isinstance(result.plan, ManeuverPlan)
@@ -160,7 +184,7 @@ class TestPlannerSolve:
             lambda *args, **kwargs: _dummy_native_plan_result_with_finite_command(),
         )
 
-        planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
+        planner = Planner().add_objective(circularize())
         result = planner.solve(_leo_scenario(), _leo_spacecraft(), _leo_state(), ctx=_ctx())
 
         assert [command.kind for command in result.plan.commands] == ["finite"]
@@ -177,7 +201,7 @@ class TestPlannerSolve:
             lambda *args, **kwargs: native_result,
         )
 
-        planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
+        planner = Planner().add_objective(circularize())
 
         with pytest.raises(AttributeError):
             planner.solve(_leo_scenario(), _leo_spacecraft(), _leo_state(), ctx=_ctx())
@@ -189,7 +213,7 @@ class TestPlannerSolve:
             lambda *args, **kwargs: _dummy_native_plan_result_with_scalar_step(),
         )
 
-        planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
+        planner = Planner().add_objective(circularize())
         result = planner.solve(_leo_scenario(), _leo_spacecraft(), _leo_state(), ctx=_ctx())
 
         assert result.steps[0].delta_v == pytest.approx(0.2)
@@ -225,7 +249,7 @@ class TestPlannerSolve:
         spacecraft = _leo_spacecraft()
         state = _leo_state()
         ctx = _ctx()
-        planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
+        planner = Planner().add_objective(circularize())
 
         planner.solve(scenario, spacecraft, state, ctx=ctx)
 
@@ -248,6 +272,8 @@ class TestPlannerSolve:
         assert isinstance(plan, ManeuverPlan)
         assert plan.command_count == 1
         assert len(plan.commands) == 1
+        assert isinstance(plan.commands[0], ManeuverCommand)
+        assert not isinstance(plan.commands[0], _native.PyManeuverCommand)
 
     def test_manual_finite_burns_build_native_finite_commands(self):
         planner = Planner()
@@ -262,7 +288,21 @@ class TestPlannerSolve:
         )
 
         assert planner.commands[0].kind == "finite"
+        assert isinstance(planner.commands[0], ManeuverCommand)
         assert isinstance(planner.maneuver_plan, ManeuverPlan)
+
+    def test_public_maneuver_types_wrap_native_dtos(self):
+        event = EventTrigger.periapsis()
+        burn_trigger = BurnTrigger.event(event)
+        burn = ImpulsiveBurn([0.0, 0.1, 0.0], frame="vnb", trigger=burn_trigger)
+        command = ManeuverCommand.impulsive(burn)
+
+        assert isinstance(event.native, _native.PyEventTrigger)
+        assert isinstance(burn_trigger.native, _native.PyBurnTrigger)
+        assert isinstance(burn.native, _native.PyImpulsiveBurn)
+        assert isinstance(command.native, _native.PyManeuverCommand)
+        assert command.kind == "impulsive"
+        assert not isinstance(command, _native.PyManeuverCommand)
 
 
 class TestPlannerToPropagator:
@@ -295,9 +335,9 @@ class TestPlannerToPropagator:
 
     def test_add_command_accepts_native_canonical_command_objects(self):
         planner = Planner()
-        command = _native.PyManeuverCommand.finite(
+        command = ManeuverCommand.finite(
             thruster_throttles=[("main", 0.4)],
-            trigger=_native.PyBurnTrigger.epoch(45.0),
+            trigger=BurnTrigger.epoch(45.0),
             frame="vnb",
             guidance="velocity_aligned",
             throttle=0.3,
@@ -330,10 +370,10 @@ class TestPlannerToPropagator:
             "to_native_spec",
             lambda self: _native.PySpacecraftSpec(
                 name=self.name,
-                mass_kg=self.satellite.mass_kg,
-                area_m2=self.satellite.area_m2,
-                cd=self.satellite.cd,
-                cr=self.satellite.cr,
+                mass_kg=self.mass_kg,
+                area_m2=self.area_m2,
+                cd=self.cd,
+                cr=self.cr,
             ),
         )
 
@@ -341,7 +381,7 @@ class TestPlannerToPropagator:
         spacecraft = _leo_spacecraft()
         state = _leo_state()
         ctx = _ctx()
-        planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
+        planner = Planner().add_objective(circularize())
 
         plan_result = planner.solve(scenario, spacecraft, state, ctx=ctx)
         Propagator().propagate(
@@ -389,7 +429,7 @@ class TestPlannerRecipeListing:
         spacecraft = _leo_spacecraft()
         state = _leo_state()
         ctx = _ctx()
-        planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
+        planner = Planner().add_objective(circularize())
 
         recipes = planner.list_recipes(scenario, spacecraft, state, ctx=ctx)
 

@@ -17,6 +17,7 @@ use std::fmt;
 pub enum FrameOrigin {
     CentralBody(String),
     SystemBarycenter { primary: String, secondary: String },
+    Opaque(String),
     Sun,
 }
 
@@ -30,6 +31,7 @@ impl FrameOrigin {
         match self {
             Self::CentralBody(name) => Some(name),
             Self::SystemBarycenter { primary, .. } => Some(primary),
+            Self::Opaque(_) => None,
             Self::Sun => None,
         }
     }
@@ -44,7 +46,7 @@ impl FrameOrigin {
         match self {
             Self::CentralBody(name) => Some(name.to_uppercase()),
             Self::Sun => Some("SUN".to_string()),
-            Self::SystemBarycenter { .. } => None,
+            Self::SystemBarycenter { .. } | Self::Opaque(_) => None,
         }
     }
 }
@@ -56,6 +58,7 @@ impl fmt::Display for FrameOrigin {
             Self::SystemBarycenter { primary, secondary } => {
                 write!(f, "{primary}-{secondary}")
             }
+            Self::Opaque(label) => write!(f, "{label}"),
             Self::Sun => write!(f, "sun"),
         }
     }
@@ -305,6 +308,7 @@ impl Frame {
                 names.push(primary.clone());
                 names.push(secondary.clone());
             }
+            FrameOrigin::Opaque(_) => {}
             FrameOrigin::Sun => names.push("sun".to_string()),
         }
         match &self.axes {
@@ -579,6 +583,10 @@ mod tests {
             .to_string(),
             "earth-moon"
         );
+        assert_eq!(
+            FrameOrigin::Opaque("CANONICAL".into()).to_string(),
+            "CANONICAL"
+        );
         assert_eq!(FrameOrigin::Sun.to_string(), "sun");
     }
 
@@ -596,6 +604,7 @@ mod tests {
             .body_name(),
             Some("earth")
         );
+        assert_eq!(FrameOrigin::Opaque("CANONICAL".into()).body_name(), None);
         assert_eq!(FrameOrigin::Sun.body_name(), None);
     }
 

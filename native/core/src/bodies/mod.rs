@@ -430,65 +430,6 @@ impl BodyRegistry {
             .collect()
     }
 
-    /// Build fully-populated `BodyEphemerisTable`s with SPICE state queries.
-    ///
-    /// Each table contains positions/velocities at `sample_times` relative to
-    /// `observer` in `frame`.
-    pub fn build_ephemeris_tables(
-        &self,
-        names: &[&str],
-        sample_times: &[f64],
-        observer: &str,
-        frame: &str,
-        ctx: &Context<'_>,
-    ) -> LeibnizResult<Vec<BodyEphemerisTable>> {
-        let observer_body = self.get(observer).ok_or_else(|| {
-            LeibnizError::validation(format!("Unknown observer body: '{observer}'"))
-        })?;
-        let observer_id = observer_body.naif_id.to_string();
-
-        let mut tables = Vec::with_capacity(names.len());
-        for &name in names {
-            let body = self
-                .get(name)
-                .ok_or_else(|| LeibnizError::validation(format!("Unknown body: '{name}'")))?;
-
-            let (positions, velocities) = if body.naif_id == observer_body.naif_id {
-                (
-                    vec![0.0; sample_times.len() * 3],
-                    vec![0.0; sample_times.len() * 3],
-                )
-            } else {
-                let states = ctx.spice().spkezr_batch(
-                    &body.naif_id.to_string(),
-                    sample_times,
-                    frame,
-                    "NONE",
-                    &observer_id,
-                )?;
-                let mut positions = Vec::with_capacity(states.len() * 3);
-                let mut velocities = Vec::with_capacity(states.len() * 3);
-                for st in &states {
-                    positions.extend_from_slice(&st[..3]);
-                    velocities.extend_from_slice(&st[3..]);
-                }
-                (positions, velocities)
-            };
-
-            tables.push(BodyEphemerisTable {
-                body_id: body.key.clone(),
-                mu: body.mu_km3_s2,
-                radius_km: body.radius_km,
-                soi_radius_km: self.soi_km(name),
-                min_flyby_altitude_km: body.physical.min_flyby_altitude_km,
-                times: sample_times.to_vec(),
-                positions,
-                velocities,
-            });
-        }
-        Ok(tables)
-    }
-
     /// Build a [`FrameBundle`] by querying SPICE for body states at the given
     /// epochs.  Each body's state is retrieved relative to the Sun in
     /// ECLIPJ2000, matching the convention used by the frame-transform engine.

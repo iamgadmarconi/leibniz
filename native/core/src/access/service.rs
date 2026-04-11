@@ -97,7 +97,12 @@ impl AccessService {
             request.time_span.0 - time_origin_epoch,
             request.time_span.1 - time_origin_epoch,
         ];
-        let environment = ctx.resolve_environment(request.scenario.as_ref(), &resolve_times)?;
+        let rotation_bodies = access_rotation_bodies(&request.observer, &request.target);
+        let environment = ctx.resolve_environment_with_rotation_bodies(
+            request.scenario.as_ref(),
+            &resolve_times,
+            rotation_bodies.iter(),
+        )?;
         let observer = resolve_endpoint(
             &request.observer,
             request.scenario.as_ref(),
@@ -119,6 +124,29 @@ impl AccessService {
             &request.config,
             &ctx,
         )
+    }
+}
+
+fn access_rotation_bodies(
+    observer: &AccessEndpointSpec,
+    target: &AccessEndpointSpec,
+) -> Vec<BodyId> {
+    let mut bodies = Vec::new();
+    for body in [surface_point_body(observer), surface_point_body(target)]
+        .into_iter()
+        .flatten()
+    {
+        if !bodies.iter().any(|candidate| candidate == body) {
+            bodies.push(body.clone());
+        }
+    }
+    bodies
+}
+
+fn surface_point_body(spec: &AccessEndpointSpec) -> Option<&BodyId> {
+    match spec {
+        AccessEndpointSpec::SurfacePoint { body, .. } => Some(body),
+        AccessEndpointSpec::Body(_) | AccessEndpointSpec::Trajectory(_) => None,
     }
 }
 
@@ -236,6 +264,9 @@ mod tests {
     #[derive(Clone, Copy)]
     struct BatchOnlySpice;
 
+    #[derive(Clone, Copy)]
+    struct NoRotationBatchSpice;
+
     impl SpiceBackend for BatchOnlySpice {
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
@@ -266,6 +297,91 @@ mod tests {
                 [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
                 ets.len()
             ])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Err(LeibnizError::validation(
+                "access should not require direct spkezr calls after environment resolution",
+            ))
+        }
+
+        fn spkezr_batch(
+            &self,
+            target: &str,
+            ets: &[f64],
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<Vec<[f64; 6]>> {
+            ets.iter()
+                .map(|&et| {
+                    let target_state = MockSpice::absolute_state(target, et)?;
+                    let observer_state = MockSpice::absolute_state(observer, et)?;
+                    Ok([
+                        target_state[0] - observer_state[0],
+                        target_state[1] - observer_state[1],
+                        target_state[2] - observer_state[2],
+                        target_state[3] - observer_state[3],
+                        target_state[4] - observer_state[4],
+                        target_state[5] - observer_state[5],
+                    ])
+                })
+                .collect()
+        }
+    }
+
+    impl SpiceBackend for NoRotationBatchSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Err(LeibnizError::validation(
+                "body-only access should not require direct pxform calls",
+            ))
+        }
+
+        fn pxform_batch(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _ets: &[f64],
+        ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+            Err(LeibnizError::validation(
+                "body-only access should not materialize rotation providers",
+            ))
         }
 
         fn sxform(
@@ -395,6 +511,13 @@ mod tests {
         Context::new(spice, bodies)
     }
 
+    fn no_rotation_context() -> Context<'static> {
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(NoRotationBatchSpice));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        Context::new(spice, bodies)
+    }
+
     fn two_body_scenario() -> crate::validation::Validated<ScenarioSpec> {
         ScenarioSpec::new(
             DynamicsSpec::TwoBody,
@@ -451,6 +574,25 @@ mod tests {
 
         let windows = AccessService::compute(&request, &[&range], ctx)
             .expect("scenario-backed access should resolve once and reuse environment handles");
+
+        assert!(!windows.is_empty());
+    }
+
+    #[test]
+    fn scenario_access_service_body_endpoints_do_not_require_rotation_handles() {
+        let ctx = no_rotation_context();
+        let request = ScenarioAccessRequest {
+            scenario: two_body_scenario(),
+            observer: AccessEndpointSpec::Body(body("earth")),
+            target: AccessEndpointSpec::Body(body("moon")),
+            time_span: (0.0, 600.0),
+            sample_step_s: 60.0,
+            config: AccessConfig::default(),
+        };
+        let range = RangeConstraint::new(1.0e9);
+
+        let windows = AccessService::compute(&request, &[&range], ctx)
+            .expect("body-only access should not require resolved rotation handles");
 
         assert!(!windows.is_empty());
     }

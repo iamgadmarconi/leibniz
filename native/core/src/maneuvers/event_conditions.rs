@@ -17,6 +17,14 @@ pub(crate) enum PreparedBodyStateSource {
     Provider(Arc<EphemerisProvider>),
 }
 
+impl std::fmt::Debug for PreparedBodyStateSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Provider(_) => f.write_str("PreparedBodyStateSource::Provider(..)"),
+        }
+    }
+}
+
 impl PreparedBodyStateSource {
     pub(crate) fn position_at(&self, t: f64) -> [f64; 3] {
         match self {
@@ -46,13 +54,13 @@ impl PreparedBodyStateSource {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct PreparedDominantBody {
     state: PreparedBodyStateSource,
     soi_radius_km: Option<f64>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedDominantBodyResolver {
     fallback_origin_state: [f64; 6],
     central_body_index: Option<usize>,
@@ -94,7 +102,7 @@ impl PreparedDominantBodyResolver {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) enum PreparedFrameResolver {
     Fixed([f64; 6]),
     Body(PreparedBodyStateSource),
@@ -592,18 +600,11 @@ fn resolve_body_id<'a>(
                 "prepared environment does not contain body index {index}"
             ))
         }),
-        EventBodyRef::Name(body_name) => {
-            let target = body_name.to_ascii_lowercase();
-            environment
-                .body_order()
-                .iter()
-                .find(|body_id| body_id.as_str().to_ascii_lowercase() == target)
-                .ok_or_else(|| {
-                    LeibnizError::validation(format!(
-                        "prepared environment does not contain body '{body_name}'"
-                    ))
-                })
-        }
+        EventBodyRef::Name(body_name) => environment.body_id_by_name(body_name).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "prepared environment does not contain body '{body_name}'"
+            ))
+        }),
     }
 }
 
@@ -741,9 +742,19 @@ fn conical_shadow_factor(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::maneuvers::{
-        BurnFrame, CrossingDirection, EventCondition, FrameOriginRef, FrameReference,
+    use crate::{
+        bodies::BodyRegistry,
+        dynamics::{
+            perturbations::ephemeris::EphemerisProvider,
+            providers::{ResolvedDynamicsData, ResolvedEnvironment},
+        },
+        maneuvers::{
+            BurnFrame, CrossingDirection, EventBodyRef, EventCondition, FrameOriginRef,
+            FrameReference,
+        },
     };
 
     const MU_EARTH: f64 = 398_600.4418;
@@ -831,5 +842,45 @@ mod tests {
             };
 
         assert!(err.contains("scenario-backed prepared environment"));
+    }
+
+    fn zero_body_provider() -> Arc<EphemerisProvider> {
+        Arc::new(
+            EphemerisProvider::new(
+                Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                Arc::<[f64]>::from(vec![0.0, 60.0]),
+            )
+            .expect("test provider should build"),
+        )
+    }
+
+    #[test]
+    fn prepare_event_condition_resolves_named_sun_outside_body_order() {
+        let earth = BodyRegistry::default_solar_system()
+            .get("earth")
+            .expect("earth should exist in the default catalog")
+            .clone();
+        let environment = ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody { mu: MU_EARTH },
+            Some(earth),
+            Vec::new(),
+            Some(zero_body_provider()),
+            Some(zero_body_provider()),
+            None,
+        );
+
+        let prepared = prepare_event_condition(
+            &EventCondition::EclipseEntry {
+                occulting_body: EventBodyRef::Name("earth".into()),
+                sun: EventBodyRef::Name("sun".into()),
+            },
+            Some(&environment),
+        )
+        .expect("named sun should resolve through environment accessors");
+
+        match prepared {
+            PreparedEventCondition::EclipseEntry { .. } => {}
+            _ => panic!("expected eclipse entry condition"),
+        }
     }
 }

@@ -181,12 +181,11 @@ fn materialize_prior_plan_state(
         DynamicsSpec::Hamiltonian { .. } => scenario.as_ref().to_model_spec()?,
         _ => base_context.environment.dynamics().to_model_spec()?,
     };
-    let prepared = crate::propagation::PreparedPropagation::from_resolved(
+    let response = PropagationService::propagate_with_resolved_environment(
         request,
         base_context.environment.clone(),
         model_spec,
     )?;
-    let response = PropagationService::run_preserving_runtime_samples(prepared)?;
     let report = response.maneuver_report.as_ref().ok_or_else(|| {
         LeibnizError::runtime("prior maneuver execution did not return a maneuver execution report")
     })?;
@@ -240,7 +239,8 @@ fn prior_plan_execution_request(
         integrator,
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
         DiagnosticsOptions::default(),
-    )?;
+    )?
+    .with_output_sampling(crate::propagation::OutputSampling::RuntimeAcceptedSteps);
 
     PropagationRequest::from_scenario_spec_with_spacecraft_state(
         scenario.clone(),

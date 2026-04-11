@@ -56,6 +56,7 @@ pub(crate) fn py_dict_to_body_ephemeris_table(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn body_ephemeris_table_to_py_dict<'py>(
     py: Python<'py>,
     table: &BodyEphemerisTable,

@@ -163,3 +163,27 @@ class TestCR3BPContext:
         assert captured["source_config_role"] == "source"
         assert captured["target_config_role"] == "target"
         assert captured["ctx"] is ctx.native
+
+    def test_center_manifold_map_forwards_native_system_keyword_and_valid_defaults(
+        self,
+        monkeypatch,
+    ):
+        captured: dict[str, object] = {}
+
+        def fake_center_manifold_map(**kwargs):
+            captured.update(kwargs)
+            return {"points": []}
+
+        monkeypatch.setattr(
+            cr3bp_module._native,
+            "generate_cr3bp_center_manifold_map",
+            fake_center_manifold_map,
+        )
+
+        result = CR3BP("earth_moon").center_manifold_map()
+
+        assert result == {"points": []}
+        assert captured["system"] == "earth_moon"
+        assert "system_id" not in captured
+        assert captured["axis_x"] == "q2"
+        assert captured["axis_y"] == "p2"

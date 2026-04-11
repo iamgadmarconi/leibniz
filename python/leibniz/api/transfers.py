@@ -20,7 +20,7 @@ class MgaOptimizeConfig:
     Replaces the separate ``MGADSMDecisionBoundsConfig``,
     ``MGADSMConstraintConfig``, and ``MGADSMAlgorithmConfig`` with a
     single flat configuration that knows how to produce the kwargs dict
-    for ``_native.solve_mga()``.
+    for the native named-body MGA transfer binding.
 
     Usage::
 
@@ -32,7 +32,8 @@ class MgaOptimizeConfig:
             algorithm="jde_sqp",
             generations=1000,
         )
-        solutions = transfer.optimize_mga(sequence, ctx=ctx, config=config)
+        opt_result = transfer.optimize_mga(sequence, ctx=ctx, config=config)
+        solutions = opt_result.solutions
     """
 
     # -- Bounds ---------------------------------------------------------------
@@ -79,7 +80,7 @@ class MgaOptimizeConfig:
         return 365.25 * 86_400.0 * (sequence_len - 1)
 
     def to_native_kwargs(self, sequence_len: int) -> dict:
-        """Build bounds, constraint, and algorithm kwargs for ``_native.solve_mga()``."""
+        """Build bounds, constraint, and algorithm kwargs for native MGA transfer solving."""
         kw: dict = {}
 
         # Bounds
@@ -139,6 +140,35 @@ class MGASequenceEnumeration:
     allow_resonant: bool = False
     sequences: list[list[str]] = field(default_factory=list)
     count: int = 0
+
+
+def lambert_from_trajectories(
+    departure_trajectory,
+    arrival_trajectory,
+    departure_epoch_et: float,
+    arrival_epoch_et: float,
+    mu: float,
+    *,
+    ctx: Context,
+    revolutions: int = 0,
+    prograde: bool = True,
+    path: str = "short",
+    branch: str = "right",
+):
+    """Solve a trajectory-backed Lambert transfer through the native transfer service."""
+
+    return _native.solve_lambert_trajectory_transfer(
+        departure_trajectory,
+        arrival_trajectory,
+        departure_epoch_et,
+        arrival_epoch_et,
+        mu,
+        ctx=ctx.native,
+        revolutions=revolutions,
+        prograde=prograde,
+        path=path,
+        branch=branch,
+    )
 
 
 class Transfer:
@@ -459,7 +489,7 @@ class Transfer:
             **native_kwargs,
         )
 
-        return raw.solutions
+        return raw
 
     # -- MGA: Propagate ------------------------------------------------------
 
@@ -470,56 +500,18 @@ class Transfer:
         ctx: Context,
         samples_per_leg: int = 300,
     ) -> MGAPropagation:
-        """Propagate an optimized MGA solution as heliocentric two-body arcs."""
-        sequence = [self._dep_key] + [
-            leg.arrival_body for leg in solution.legs
-        ]
-
-        reg = ctx.native.bodies()
-        central_body = self._central_body or "sun"
-        mu_central = reg.get(central_body).mu
-
-        launch = solution.launch_epoch_et
-        legs_raw = [leg.to_native_dict() for leg in solution.legs]
-
-        raw = _native.propagate_mga(
-            sequence=sequence,
-            launch_epoch=launch,
-            departure_state=solution.departure_state,
-            legs=legs_raw,
+        """Propagate an optimized MGA solution through the native transfer boundary."""
+        raw = _native.propagate_mga_transfer_solution(
+            solution,
+            ctx.native,
             samples_per_leg=max(samples_per_leg, 20),
-            mu_central=mu_central,
         )
-
-        raw_times = np.asarray(raw.times, dtype=np.float64)
-        raw_states = np.asarray(raw.states, dtype=np.float64)
-        trajectory = _native.Trajectory(raw_times, raw_states)
-
-        # Build body ephemeris using registry
-        render_bodies = list(dict.fromkeys(
-            ["sun"] + [b for b in sequence if b != "custom_target"]
-        ))
-        body_ephem = reg.states_for_bodies(
-            render_bodies, raw_times.tolist(), "sun", ctx.native, "ECLIPJ2000",
-        )
-        body_ephemeris = {}
-        for name in render_bodies:
-            try:
-                states_2d = body_ephem.body_states(name)
-                body_ephemeris[name] = _native.Trajectory(
-                    raw_times,
-                    np.asarray(states_2d).reshape(-1, 6),
-                    epoch_et=launch,
-                )
-            except KeyError:
-                pass
-
         return MGAPropagation(
-            trajectory=trajectory,
-            body_ephemeris=body_ephemeris,
-            sequence=sequence,
-            launch_epoch=solution.launch_epoch,
-            total_tof_days=solution.total_tof_days,
+            trajectory=raw.trajectory,
+            body_ephemeris=raw.body_ephemeris,
+            sequence=raw.sequence,
+            launch_epoch=raw.launch_epoch,
+            total_tof_days=raw.total_tof_days,
         )
 
     # -- Delta-V helpers -----------------------------------------------------

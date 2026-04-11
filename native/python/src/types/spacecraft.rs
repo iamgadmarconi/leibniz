@@ -22,9 +22,11 @@ fn parse_state_layout_name(state_layout: &str) -> PyResult<StateLayout> {
         "translational_mass7" => Ok(StateLayout::TranslationalMass7),
         "variational42" => Ok(StateLayout::Variational42),
         "hamiltonian6" => Ok(StateLayout::Hamiltonian6),
-        "arbitrary" => Ok(StateLayout::Arbitrary),
+        "arbitrary" => Err(PyValueError::new_err(
+            "state_layout 'arbitrary' is internal-only and is not accepted on the public Python/binding spacecraft-state API",
+        )),
         other => Err(PyValueError::new_err(format!(
-            "state_layout must be one of translational6, translational_mass7, variational42, hamiltonian6, arbitrary; got '{other}'"
+            "state_layout must be one of translational6, translational_mass7, variational42, hamiltonian6; got '{other}'"
         ))),
     }
 }
@@ -666,29 +668,9 @@ impl PySpacecraftState {
                     )
                 }
                 StateLayout::Arbitrary => {
-                    if state_vector.len() < 6 {
-                        return Err(PyValueError::new_err(format!(
-                            "arbitrary typed spacecraft state requires at least 6 state values, got {}",
-                            state_vector.len()
-                        )));
-                    }
-                    if mass_kg.is_some()
-                        || attitude.is_some()
-                        || angular_rate.is_some()
-                        || !explicit_additional_state.is_empty()
-                    {
-                        return Err(PyValueError::new_err(
-                            "arbitrary typed spacecraft state accepts only an explicit raw state vector on the closed public path",
-                        ));
-                    }
-                    (
-                        [state_vector[0], state_vector[1], state_vector[2]],
-                        [state_vector[3], state_vector[4], state_vector[5]],
-                        None,
-                        None,
-                        None,
-                        state_vector[6..].to_vec(),
-                    )
+                    return Err(PyValueError::new_err(
+                        "state_layout 'arbitrary' is internal-only and is not accepted on the public Python/binding spacecraft-state API",
+                    ));
                 }
             };
 
@@ -815,13 +797,9 @@ impl PySpacecraftState {
                 CoreSpacecraftState::hamiltonian(time, frame, self.position, self.velocity)
                     .map_err(|err| PyValueError::new_err(err.to_string()))
             }
-            StateLayout::Arbitrary => CoreSpacecraftState::from_state_vector(
-                time,
-                frame,
-                StateLayout::Arbitrary,
-                self.state_vector(),
-            )
-            .map_err(|err| PyValueError::new_err(err.to_string())),
+            StateLayout::Arbitrary => Err(PyValueError::new_err(
+                "state_layout 'arbitrary' is internal-only and cannot be converted through the public Python/binding spacecraft-state API",
+            )),
         }
     }
 }
@@ -1016,6 +994,25 @@ mod tests {
     }
 
     #[test]
+    fn py_spacecraft_state_rejects_public_arbitrary_layout() {
+        let err = PySpacecraftState::from_constructed_parts(
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "BODY_FIXED".into(),
+            Some(12.0),
+            "arbitrary".into(),
+            FRAME_SEMANTICS_PHYSICAL_CARTESIAN.into(),
+            TIME_TAG_RELATIVE_SECONDS.into(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect_err("typed transport should reject public arbitrary layout");
+
+        assert!(err.to_string().contains("arbitrary"));
+    }
+
+    #[test]
     fn py_spacecraft_state_round_trips_explicit_hamiltonian_transport() {
         let state = PySpacecraftState::from_constructed_parts(
             vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
@@ -1066,23 +1063,10 @@ mod tests {
     }
 
     #[test]
-    fn py_spacecraft_state_from_core_state_preserves_explicit_raw_arbitrary_tail() {
-        let core = CoreSpacecraftState::from_state_vector(
-            TimeTag::RelativeSeconds(12.0),
-            CoreFrameSpec::physical("BODY_FIXED"),
-            StateLayout::Arbitrary,
-            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 9.0, 10.0],
-        )
-        .expect("arbitrary core state should build");
+    fn parse_state_layout_name_rejects_public_arbitrary_layout() {
+        let err = parse_state_layout_name("arbitrary")
+            .expect_err("public state-layout parsing should reject arbitrary");
 
-        let state = PySpacecraftState::from_core_state(core);
-
-        assert_eq!(state.state_layout, "arbitrary");
-        assert_eq!(state.mass_kg, None);
-        assert_eq!(state.additional_state, vec![9.0, 10.0]);
-        assert_eq!(
-            state.state_vector(),
-            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 9.0, 10.0]
-        );
+        assert!(err.to_string().contains("arbitrary"));
     }
 }

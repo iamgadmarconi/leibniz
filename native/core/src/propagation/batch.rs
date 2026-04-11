@@ -4,7 +4,7 @@ use rayon::prelude::*;
 
 use super::{
     request::PropagationRequest,
-    service::{PreparedPropagation, PropagationResponse, PropagationService, resolve_scenario},
+    service::{PropagationResponse, PropagationService, resolve_scenario},
 };
 use crate::{
     context::Context,
@@ -122,9 +122,11 @@ fn run_work_item(work_item: BatchWorkItem, ctx: Context<'_>) -> (usize, BatchIte
             model_spec,
         } => (
             index,
-            match PreparedPropagation::from_resolved(request, environment, model_spec)
-                .and_then(PropagationService::run)
-            {
+            match PropagationService::propagate_with_resolved_environment(
+                request,
+                environment,
+                model_spec,
+            ) {
                 Ok(response) => BatchItemResult::Ok(response),
                 Err(error) => BatchItemResult::Err(error),
             },
@@ -943,7 +945,7 @@ mod tests {
             );
             assert_eq!(
                 result.trajectory.frame().origin,
-                crate::trajectory::FrameOrigin::CentralBody("CANONICAL".into())
+                crate::trajectory::FrameOrigin::Opaque("CANONICAL".into())
             );
         }
     }

@@ -21,7 +21,8 @@ pub use service::{
     Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldLiftResult, Cr3bpCenterManifoldMapRequest,
     Cr3bpCenterManifoldMapResult, Cr3bpCenterManifoldRequest, Cr3bpCenterManifoldResult,
     Cr3bpHeteroclinicConnectionsRequest, Cr3bpOrbitFamilyMember, Cr3bpOrbitFamilyRequest,
-    Cr3bpOrbitFamilyResult, Cr3bpOrbitFamilyTarget, Cr3bpService,
+    Cr3bpOrbitFamilyResult, Cr3bpOrbitFamilyTarget, Cr3bpService, Cr3bpStateGeometryRequest,
+    Cr3bpStateGeometryResult,
 };
 pub use systems::{
     Cr3bpDynamicSystem, Cr3bpSystemDescriptor, Cr3bpSystemId, Cr3bpSystemRegistry,

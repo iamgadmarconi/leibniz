@@ -58,6 +58,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<transfer::LambertBranch>()?;
     m.add_class::<transfer::LambertSolution>()?;
     m.add_class::<transfer::LambertTransferSolution>()?;
+    m.add_class::<transfer::LambertTrajectoryTransferSolution>()?;
     m.add_class::<transfer::FlybyResult>()?;
     m.add_class::<transfer::TransferArcSummary>()?;
     m.add_class::<transfer::TransferCandidate>()?;
@@ -68,6 +69,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<transfer::KeplerArcSample>()?;
     m.add_class::<transfer::MgaSequenceEnumResult>()?;
     m.add_class::<transfer::MgaPropagationResult>()?;
+    m.add_class::<transfer::MgaTransferPropagationResult>()?;
     m.add_class::<transfer::TisserandContour>()?;
     m.add_class::<transfer::TisserandBodyGrid>()?;
     m.add_class::<transfer::MgaDecisionVector>()?;

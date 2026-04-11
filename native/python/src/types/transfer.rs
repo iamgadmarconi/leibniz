@@ -6,7 +6,7 @@ use pyo3::{
     types::{PyDict, PyList},
 };
 
-use super::spacecraft::PySpacecraftState;
+use super::{spacecraft::PySpacecraftState, trajectory::Trajectory as PyTrajectory};
 
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +223,125 @@ impl LambertTransferSolution {
         format!(
             "LambertTransferSolution(solver={}, path={}, branch={}, revs={}, central_body={})",
             self.solver, self.path, self.branch, self.revolutions, self.central_body,
+        )
+    }
+}
+
+/// Lambert transfer solution with trajectory-backed endpoint context.
+#[pyclass(frozen, from_py_object)]
+#[derive(Debug, Clone)]
+pub struct LambertTrajectoryTransferSolution {
+    #[pyo3(get)]
+    pub(crate) v1: [f64; 3],
+    #[pyo3(get)]
+    pub(crate) v2: [f64; 3],
+    #[pyo3(get)]
+    pub(crate) extremal_distances: [f64; 2],
+    #[pyo3(get)]
+    pub(crate) solver: String,
+    #[pyo3(get)]
+    pub(crate) prograde: bool,
+    #[pyo3(get)]
+    pub(crate) path: String,
+    #[pyo3(get)]
+    pub(crate) branch: String,
+    #[pyo3(get)]
+    pub(crate) revolutions: usize,
+    #[pyo3(get)]
+    pub(crate) departure_epoch: f64,
+    #[pyo3(get)]
+    pub(crate) arrival_epoch: f64,
+    #[pyo3(get)]
+    pub(crate) departure_state: PySpacecraftState,
+    #[pyo3(get)]
+    pub(crate) arrival_state: PySpacecraftState,
+    #[pyo3(get)]
+    pub(crate) mu: f64,
+}
+
+#[pymethods]
+impl LambertTrajectoryTransferSolution {
+    #[getter]
+    fn v_inf_departure(&self) -> Vec<f64> {
+        let departure_velocity = self.departure_state.velocity;
+        [
+            self.v1[0] - departure_velocity[0],
+            self.v1[1] - departure_velocity[1],
+            self.v1[2] - departure_velocity[2],
+        ]
+        .to_vec()
+    }
+
+    #[getter]
+    fn v_inf_arrival(&self) -> Vec<f64> {
+        let arrival_velocity = self.arrival_state.velocity;
+        [
+            self.v2[0] - arrival_velocity[0],
+            self.v2[1] - arrival_velocity[1],
+            self.v2[2] - arrival_velocity[2],
+        ]
+        .to_vec()
+    }
+
+    #[getter]
+    fn v_inf_departure_mag(&self) -> f64 {
+        let v_inf = self.v_inf_departure();
+        (v_inf.iter().map(|value| value * value).sum::<f64>()).sqrt()
+    }
+
+    #[getter]
+    fn v_inf_arrival_mag(&self) -> f64 {
+        let v_inf = self.v_inf_arrival();
+        (v_inf.iter().map(|value| value * value).sum::<f64>()).sqrt()
+    }
+
+    #[getter]
+    fn c3_departure(&self) -> f64 {
+        let v_inf = self.v_inf_departure();
+        v_inf.iter().map(|value| value * value).sum()
+    }
+
+    #[getter]
+    fn tof_seconds(&self) -> f64 {
+        self.arrival_epoch - self.departure_epoch
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("v1", self.v1.to_vec())?;
+        d.set_item("v2", self.v2.to_vec())?;
+        d.set_item("extremal_distances", self.extremal_distances.to_vec())?;
+        d.set_item("solver", &self.solver)?;
+        d.set_item("prograde", self.prograde)?;
+        d.set_item("path", &self.path)?;
+        d.set_item("branch", &self.branch)?;
+        d.set_item("revolutions", self.revolutions)?;
+        d.set_item("departure_epoch", self.departure_epoch)?;
+        d.set_item("arrival_epoch", self.arrival_epoch)?;
+        let departure_state = Py::new(py, self.departure_state.clone())?;
+        d.set_item(
+            "departure_state",
+            departure_state.bind(py).call_method0("to_dict")?,
+        )?;
+        let arrival_state = Py::new(py, self.arrival_state.clone())?;
+        d.set_item(
+            "arrival_state",
+            arrival_state.bind(py).call_method0("to_dict")?,
+        )?;
+        d.set_item("mu", self.mu)?;
+        d.set_item("v_inf_departure", self.v_inf_departure())?;
+        d.set_item("v_inf_arrival", self.v_inf_arrival())?;
+        d.set_item("v_inf_departure_mag", self.v_inf_departure_mag())?;
+        d.set_item("v_inf_arrival_mag", self.v_inf_arrival_mag())?;
+        d.set_item("c3_departure", self.c3_departure())?;
+        d.set_item("tof_seconds", self.tof_seconds())?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LambertTrajectoryTransferSolution(solver={}, path={}, branch={}, revs={})",
+            self.solver, self.path, self.branch, self.revolutions,
         )
     }
 }
@@ -869,6 +988,66 @@ impl MgaPropagationResult {
     }
 }
 
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct MgaTransferPropagationResult {
+    pub(crate) trajectory: PyTrajectory,
+    pub(crate) body_ephemeris: Vec<(String, PyTrajectory)>,
+    pub(crate) sequence: Vec<String>,
+    pub(crate) launch_epoch: f64,
+    pub(crate) total_tof_days: f64,
+}
+
+#[pymethods]
+impl MgaTransferPropagationResult {
+    #[getter]
+    fn trajectory(&self) -> PyTrajectory {
+        self.trajectory.clone()
+    }
+
+    #[getter]
+    fn body_ephemeris<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, trajectory) in &self.body_ephemeris {
+            d.set_item(name, Py::new(py, trajectory.clone())?)?;
+        }
+        Ok(d)
+    }
+
+    #[getter]
+    fn sequence(&self) -> Vec<String> {
+        self.sequence.clone()
+    }
+
+    #[getter]
+    fn launch_epoch(&self) -> f64 {
+        self.launch_epoch
+    }
+
+    #[getter]
+    fn total_tof_days(&self) -> f64 {
+        self.total_tof_days
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        let trajectory = Py::new(py, self.trajectory.clone())?;
+        d.set_item("trajectory", trajectory.bind(py).call_method0("to_dict")?)?;
+        d.set_item("body_ephemeris", self.body_ephemeris(py)?)?;
+        d.set_item("sequence", self.sequence.clone())?;
+        d.set_item("launch_epoch", self.launch_epoch)?;
+        d.set_item("total_tof_days", self.total_tof_days)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MgaTransferPropagationResult(sequence={:?}, tof={:.1}d)",
+            self.sequence, self.total_tof_days,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. TisserandContour
 // ---------------------------------------------------------------------------
@@ -1318,6 +1497,8 @@ impl MgaSolutionFlyby {
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct MgaSolution {
+    pub(crate) central_body: Option<String>,
+    pub(crate) mu_central: Option<f64>,
     pub(crate) trajectory_model: String,
     pub(crate) mission_mode: String,
     pub(crate) feasible: bool,
@@ -1342,6 +1523,14 @@ pub struct MgaSolution {
 
 #[pymethods]
 impl MgaSolution {
+    #[getter]
+    fn central_body(&self) -> Option<&str> {
+        self.central_body.as_deref()
+    }
+    #[getter]
+    fn mu_central(&self) -> Option<f64> {
+        self.mu_central
+    }
     #[getter]
     fn trajectory_model(&self) -> &str {
         &self.trajectory_model
@@ -1425,6 +1614,8 @@ impl MgaSolution {
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
+        d.set_item("central_body", self.central_body())?;
+        d.set_item("mu_central", self.mu_central)?;
         d.set_item("trajectory_model", &self.trajectory_model)?;
         d.set_item("mission_mode", &self.mission_mode)?;
         d.set_item("feasible", self.feasible)?;
@@ -1458,8 +1649,8 @@ impl MgaSolution {
 
     fn __repr__(&self) -> String {
         format!(
-            "MgaSolution(model={}, dv={:.4}, tof={:.1}d)",
-            self.trajectory_model, self.total_dv, self.total_tof_days,
+            "MgaSolution(central_body={:?}, model={}, dv={:.4}, tof={:.1}d)",
+            self.central_body, self.trajectory_model, self.total_dv, self.total_tof_days,
         )
     }
 }
@@ -1472,6 +1663,8 @@ impl MgaSolution {
 #[derive(Debug, Clone)]
 pub struct MgaOptimizeResult {
     pub(crate) sequence: Vec<String>,
+    pub(crate) central_body: Option<String>,
+    pub(crate) mu_central: Option<f64>,
     pub(crate) trajectory_model: String,
     pub(crate) mission_mode: String,
     pub(crate) algorithm_used: String,
@@ -1487,6 +1680,14 @@ impl MgaOptimizeResult {
     #[getter]
     fn sequence(&self) -> Vec<String> {
         self.sequence.clone()
+    }
+    #[getter]
+    fn central_body(&self) -> Option<&str> {
+        self.central_body.as_deref()
+    }
+    #[getter]
+    fn mu_central(&self) -> Option<f64> {
+        self.mu_central
     }
     #[getter]
     fn trajectory_model(&self) -> &str {
@@ -1524,6 +1725,8 @@ impl MgaOptimizeResult {
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("sequence", self.sequence.clone())?;
+        d.set_item("central_body", self.central_body())?;
+        d.set_item("mu_central", self.mu_central)?;
         d.set_item("trajectory_model", &self.trajectory_model)?;
         d.set_item("mission_mode", &self.mission_mode)?;
         d.set_item("algorithm_used", &self.algorithm_used)?;
@@ -1544,7 +1747,8 @@ impl MgaOptimizeResult {
 
     fn __repr__(&self) -> String {
         format!(
-            "MgaOptimizeResult(n={}, best_dv={:.4}, converged={})",
+            "MgaOptimizeResult(central_body={:?}, n={}, best_dv={:.4}, converged={})",
+            self.central_body,
             self.solutions.len(),
             self.best_dv,
             self.converged,

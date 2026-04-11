@@ -75,10 +75,15 @@ class TestTransferContext:
     def test_optimize_mga_does_not_infer_central_body_in_python(self, monkeypatch):
         ctx = _ctx()
         captured: dict[str, object] = {}
+        native_result = SimpleNamespace(
+            solutions=[],
+            central_body="sun",
+            mu_central=132_712_440_041.94,
+        )
 
         def fake_solve_mga_transfer(**kwargs):
             captured["kwargs"] = kwargs
-            return SimpleNamespace(solutions=[])
+            return native_result
 
         monkeypatch.setattr(transfers_module._native, "solve_mga_transfer", fake_solve_mga_transfer)
 
@@ -88,6 +93,107 @@ class TestTransferContext:
             .optimize_mga(["earth", "mars"], ctx=ctx)
         )
 
-        assert result == []
+        assert result is native_result
+        assert result.solutions == []
+        assert result.central_body == "sun"
+        assert result.mu_central == 132_712_440_041.94
         assert captured["kwargs"]["ctx"] is ctx.native
         assert captured["kwargs"].get("central_body") is None
+
+    def test_lambert_from_trajectories_routes_through_native_transfer_boundary(self, monkeypatch):
+        captured: dict[str, object] = {}
+        ctx = _ctx()
+        departure_trajectory = object()
+        arrival_trajectory = object()
+
+        def fake_solve_lambert_trajectory_transfer(
+            departure,
+            arrival,
+            departure_epoch,
+            arrival_epoch,
+            mu,
+            *,
+            ctx,
+            **kwargs,
+        ):
+            captured["departure"] = departure
+            captured["arrival"] = arrival
+            captured["departure_epoch"] = departure_epoch
+            captured["arrival_epoch"] = arrival_epoch
+            captured["mu"] = mu
+            captured["ctx"] = ctx
+            captured["kwargs"] = kwargs
+            return SimpleNamespace(mu=mu, departure_state=[0.0] * 6, arrival_state=[0.0] * 6)
+
+        monkeypatch.setattr(
+            transfers_module._native,
+            "solve_lambert_trajectory_transfer",
+            fake_solve_lambert_trajectory_transfer,
+            raising=False,
+        )
+
+        result = transfers_module.lambert_from_trajectories(
+            departure_trajectory,
+            arrival_trajectory,
+            0.0,
+            86_400.0,
+            1.0,
+            ctx=ctx,
+            revolutions=2,
+            prograde=False,
+            path="long",
+            branch="left",
+        )
+
+        assert captured["departure"] is departure_trajectory
+        assert captured["arrival"] is arrival_trajectory
+        assert captured["departure_epoch"] == 0.0
+        assert captured["arrival_epoch"] == 86_400.0
+        assert captured["mu"] == 1.0
+        assert captured["ctx"] is ctx.native
+        assert captured["kwargs"]["revolutions"] == 2
+        assert captured["kwargs"]["prograde"] is False
+        assert captured["kwargs"]["path"] == "long"
+        assert captured["kwargs"]["branch"] == "left"
+        assert result.mu == 1.0
+
+    def test_propagate_mga_uses_native_transfer_materialization(self, monkeypatch):
+        ctx = _ctx()
+        captured: dict[str, object] = {}
+        fake_solution = SimpleNamespace()
+        fake_trajectory = object()
+        fake_body_ephemeris = {"sun": object()}
+
+        def fake_propagate_mga_transfer_solution(solution, native_ctx, *, samples_per_leg=300):
+            captured["solution"] = solution
+            captured["ctx"] = native_ctx
+            captured["samples_per_leg"] = samples_per_leg
+            return SimpleNamespace(
+                trajectory=fake_trajectory,
+                body_ephemeris=fake_body_ephemeris,
+                sequence=["earth", "mars"],
+                launch_epoch=12_345.0,
+                total_tof_days=120.0,
+            )
+
+        monkeypatch.setattr(
+            transfers_module._native,
+            "propagate_mga_transfer_solution",
+            fake_propagate_mga_transfer_solution,
+            raising=False,
+        )
+
+        result = Transfer("earth", "mars").propagate_mga(
+            fake_solution,
+            ctx=ctx,
+            samples_per_leg=42,
+        )
+
+        assert captured["solution"] is fake_solution
+        assert captured["ctx"] is ctx.native
+        assert captured["samples_per_leg"] == 42
+        assert result.trajectory is fake_trajectory
+        assert result.body_ephemeris is fake_body_ephemeris
+        assert result.sequence == ["earth", "mars"]
+        assert result.launch_epoch == 12_345.0
+        assert result.total_tof_days == 120.0

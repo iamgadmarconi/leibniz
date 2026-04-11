@@ -1,6 +1,6 @@
 use pyo3::{prelude::*, types::PyDict};
 
-use super::trajectory::Trajectory;
+use super::{spacecraft::PySpacecraftState, trajectory::Trajectory};
 
 // ---------------------------------------------------------------------------
 // 1. System info
@@ -305,7 +305,7 @@ pub struct Cr3bpInitialConditionResult {
     pub(crate) family: String,
     pub(crate) libration_point: usize,
     pub(crate) mu: f64,
-    pub(crate) initial_state: Vec<f64>,
+    pub(crate) initial_state: PySpacecraftState,
     pub(crate) period_nd: Option<f64>,
     pub(crate) jacobi: Option<f64>,
 }
@@ -329,8 +329,12 @@ impl Cr3bpInitialConditionResult {
         self.mu
     }
     #[getter]
-    fn initial_state(&self) -> Vec<f64> {
+    fn initial_state(&self) -> PySpacecraftState {
         self.initial_state.clone()
+    }
+    #[getter]
+    fn initial_state_vector(&self) -> Vec<f64> {
+        self.initial_state.state_vector()
     }
     #[getter]
     fn period_nd(&self) -> Option<f64> {
@@ -348,6 +352,7 @@ impl Cr3bpInitialConditionResult {
         d.set_item("libration_point", self.libration_point)?;
         d.set_item("mu", self.mu)?;
         d.set_item("initial_state", self.initial_state.clone())?;
+        d.set_item("initial_state_vector", self.initial_state.state_vector())?;
         d.set_item("period_nd", self.period_nd)?;
         d.set_item("jacobi", self.jacobi)?;
         Ok(d)
@@ -555,7 +560,7 @@ pub struct Cr3bpCenterManifoldResult {
     pub(crate) degree: usize,
     pub(crate) energy: f64,
     pub(crate) section_coord: String,
-    pub(crate) seed_state: Vec<f64>,
+    pub(crate) seed_state: PySpacecraftState,
     pub(crate) coefficients: Vec<Cr3bpCoefficientTerm>,
 }
 
@@ -582,8 +587,12 @@ impl Cr3bpCenterManifoldResult {
         &self.section_coord
     }
     #[getter]
-    fn seed_state(&self) -> Vec<f64> {
+    fn seed_state(&self) -> PySpacecraftState {
         self.seed_state.clone()
+    }
+    #[getter]
+    fn seed_state_vector(&self) -> Vec<f64> {
+        self.seed_state.state_vector()
     }
     #[getter]
     fn coefficients(&self) -> Vec<Cr3bpCoefficientTerm> {
@@ -598,6 +607,7 @@ impl Cr3bpCenterManifoldResult {
         d.set_item("energy", self.energy)?;
         d.set_item("section_coord", &self.section_coord)?;
         d.set_item("seed_state", self.seed_state.clone())?;
+        d.set_item("seed_state_vector", self.seed_state.state_vector())?;
         let coeffs: Vec<_> = self
             .coefficients
             .iter()
@@ -719,7 +729,7 @@ pub struct Cr3bpLiftPointResult {
     pub(crate) energy: f64,
     pub(crate) section_coord: String,
     pub(crate) point: Vec<f64>,
-    pub(crate) seed_state: Vec<f64>,
+    pub(crate) seed_state: PySpacecraftState,
 }
 
 #[pymethods]
@@ -749,8 +759,12 @@ impl Cr3bpLiftPointResult {
         self.point.clone()
     }
     #[getter]
-    fn seed_state(&self) -> Vec<f64> {
+    fn seed_state(&self) -> PySpacecraftState {
         self.seed_state.clone()
+    }
+    #[getter]
+    fn seed_state_vector(&self) -> Vec<f64> {
+        self.seed_state.state_vector()
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -762,6 +776,7 @@ impl Cr3bpLiftPointResult {
         d.set_item("section_coord", &self.section_coord)?;
         d.set_item("point", self.point.clone())?;
         d.set_item("seed_state", self.seed_state.clone())?;
+        d.set_item("seed_state_vector", self.seed_state.state_vector())?;
         Ok(d)
     }
 

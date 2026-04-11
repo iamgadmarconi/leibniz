@@ -4,13 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-import leibniz._native as _native
+from .context import _catalog_context
 
 
 def _body(name: str):
-    ctx = _native.Context()
     key = name.strip().lower()
-    b = ctx.bodies().get(key)
+    b = _catalog_context().bodies().get(key)
     if b is None:
         raise KeyError(f"Unknown body: {name}")
     return b

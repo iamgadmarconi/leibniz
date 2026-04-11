@@ -2,7 +2,8 @@ use native_core::{
     dynamics,
     numerics::interpolation::resample_matrix,
     propagation::{
-        BatchItemResult as CoreBatchItemResult, BatchPropagationService, PropagationService,
+        BatchItemResult as CoreBatchItemResult, BatchPropagationService,
+        MAX_ACCEL_DIAGNOSTIC_POINTS, MAX_INTEGRATOR_STEPS, PropagationService,
     },
 };
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
@@ -160,6 +161,8 @@ fn propagate_batch_typed<'py>(
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("MAX_ACCEL_DIAGNOSTIC_POINTS", MAX_ACCEL_DIAGNOSTIC_POINTS)?;
+    m.add("MAX_INTEGRATOR_STEPS", MAX_INTEGRATOR_STEPS)?;
     m.add_function(wrap_pyfunction!(resample_trajectory, m)?)?;
     m.add_function(wrap_pyfunction!(trajectory_derived_quantities, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_typed, m)?)?;

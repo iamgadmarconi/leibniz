@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import leibniz._native as _native
+import pytest
 
 from leibniz.api.context import Context
 from leibniz.api.spacecraft import (
@@ -93,8 +94,29 @@ class TestSpacecraftState:
         except ValueError:
             pass
 
+    def test_from_state_vector_rejects_public_arbitrary_layout(self):
+        with pytest.raises(ValueError, match="arbitrary"):
+            SpacecraftState.from_state_vector(
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                frame="J2000",
+                time_value=0.0,
+                state_layout="arbitrary",
+                frame_semantics="physical_cartesian",
+                time_tag="ephemeris_time",
+            )
+
 
 class TestSpacecraftSpec:
+    def test_spacecraft_exposes_physical_properties_directly(self):
+        spacecraft = Spacecraft("orbiter", mass_kg=500.0, area_m2=12.0, cd=2.3, cr=1.4)
+
+        assert spacecraft.mass_kg == 500.0
+        assert spacecraft.area_m2 == 12.0
+        assert spacecraft.cd == 2.3
+        assert spacecraft.cr == 1.4
+        with pytest.raises(AttributeError):
+            _ = spacecraft.satellite
+
     def test_spacecraft_accepts_typed_propulsion_spec(self, monkeypatch):
         captured: dict[str, object] = {}
 

@@ -13,12 +13,17 @@ pub struct BodyId(String);
 impl BodyId {
     pub fn new(value: impl Into<String>) -> LeibnizResult<Self> {
         let value = value.into();
-        if value.trim().is_empty() {
+        let canonical = value
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("_")
+            .to_ascii_lowercase();
+        if canonical.is_empty() {
             return Err(LeibnizError::validation(
                 "scenario body id must be non-empty",
             ));
         }
-        Ok(Self(value))
+        Ok(Self(canonical))
     }
 
     pub fn as_str(&self) -> &str {
@@ -519,6 +524,16 @@ mod tests {
             err.to_string().contains("gravity") && err.to_string().contains("moon"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn body_id_normalizes_case_and_whitespace_to_canonical_key() {
+        let earth = BodyId::new("  Earth  ").expect("body id should canonicalize");
+        let jupiter_barycenter =
+            BodyId::new("Jupiter   Barycenter").expect("body id should canonicalize");
+
+        assert_eq!(earth.as_str(), "earth");
+        assert_eq!(jupiter_barycenter.as_str(), "jupiter_barycenter");
     }
 
     #[test]

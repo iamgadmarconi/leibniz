@@ -67,8 +67,35 @@ pub trait PropagationDynamics: DynamicsModel + AccelDiagnosticsProvider {}
 
 impl<T> PropagationDynamics for T where T: DynamicsModel + AccelDiagnosticsProvider {}
 
+const PUBLIC_MODEL_DESCRIPTORS: [ModelDescriptor; 4] = [
+    two_body::descriptor(),
+    cr3bp::descriptor(),
+    n_body::descriptor(),
+    hamiltonian::descriptor(),
+];
+
 pub fn list_models() -> &'static [ModelDescriptor] {
-    ModelFactory::descriptors()
+    &PUBLIC_MODEL_DESCRIPTORS
+}
+
+pub(crate) fn build_runtime_model_sync(
+    spec: &ModelSpec,
+) -> LeibnizResult<Box<dyn PropagationDynamics + Sync>> {
+    match spec {
+        ModelSpec::TwoBody { .. } => Ok(Box::new(TypedDynamicsAdapter::new(two_body::from_spec(
+            spec,
+        )?))),
+        ModelSpec::Cr3bp { .. } => Ok(Box::new(TypedDynamicsAdapter::new(cr3bp::from_spec(spec)?))),
+        ModelSpec::Cr3bpVariational { .. } => Ok(Box::new(TypedDynamicsAdapter::new(
+            cr3bp::variational_from_spec(spec)?,
+        ))),
+        ModelSpec::NBody { .. } => Ok(Box::new(TypedDynamicsAdapter::new(n_body::from_spec(
+            spec,
+        )?))),
+        ModelSpec::Hamiltonian { .. } => Ok(Box::new(TypedDynamicsAdapter::new(
+            hamiltonian::from_spec(spec)?,
+        ))),
+    }
 }
 
 pub(crate) fn registered_model_spec(model: &dyn DynamicsModel) -> Option<ModelSpec> {
@@ -92,6 +119,15 @@ pub(crate) fn registered_model_spec(model: &dyn DynamicsModel) -> Option<ModelSp
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use super::list_models;
+    use crate::{
+        dynamics::{Cr3bpScaling, ModelSpec, build_runtime_model_sync},
+        polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
+        units::GravParam,
+    };
+
     #[test]
     fn source_avoids_reserved_builder_naming_for_dynamics_preparation() {
         let reserved = ["Dynamics", "Builder"].concat();
@@ -107,5 +143,72 @@ mod tests {
                 "dynamics preparation should not use the reserved builder name",
             );
         }
+    }
+
+    #[test]
+    fn public_model_list_exposes_only_first_class_dynamics_families() {
+        let ids = list_models()
+            .iter()
+            .map(|descriptor| descriptor.id.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(ids, vec!["two_body", "cr3bp", "n_body", "hamiltonian"]);
+    }
+
+    #[test]
+    fn sync_runtime_builder_constructs_first_class_runtime_models() {
+        let specs = [
+            (
+                ModelSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                6,
+            ),
+            (
+                ModelSpec::Cr3bp {
+                    mu: GravParam::new(0.0121505856),
+                    scaling: Some(Cr3bpScaling {
+                        l_star: 384400.0,
+                        t_star: 375200.0,
+                    }),
+                },
+                6,
+            ),
+            (
+                ModelSpec::NBody {
+                    central_mu: 398600.4418,
+                    mus: vec![4902.8],
+                    positions: Arc::<[f64]>::from(vec![384400.0, 0.0, 0.0, 384410.0, 10.0, 0.0]),
+                    sample_times: Arc::<[f64]>::from(vec![0.0, 60.0]),
+                },
+                6,
+            ),
+            (
+                ModelSpec::Hamiltonian {
+                    jac_h: harmonic_oscillator_system().jac_h,
+                    clmo: harmonic_oscillator_system().clmo,
+                },
+                6,
+            ),
+        ];
+
+        for (spec, expected_dim) in specs {
+            let model = build_runtime_model_sync(&spec).expect("model should build");
+            assert_eq!(model.dim(), expected_dim);
+        }
+    }
+
+    fn harmonic_oscillator_system() -> PolynomialSystem {
+        let tables = IndexTables::new(2);
+        let q0 = ops::poly_variable(0, 2, &tables);
+        let p0 = ops::poly_variable(3, 2, &tables);
+        let q0_sq = ops::power(&q0, 2, 2, &tables);
+        let p0_sq = ops::power(&p0, 2, 2, &tables);
+
+        let mut h = ops::zero_list(2, &tables);
+        ops::add_inplace(&mut h, &q0_sq, C64::new(0.5, 0.0), Some(2));
+        ops::add_inplace(&mut h, &p0_sq, C64::new(0.5, 0.0), Some(2));
+
+        PolynomialSystem::from_poly(&h, &tables, 1e-12).expect("runtime system should be valid")
     }
 }

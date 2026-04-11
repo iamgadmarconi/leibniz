@@ -181,13 +181,7 @@ impl PropagationRequest {
             self.scenario_spec().dynamics(),
             crate::scenario::DynamicsSpec::Hamiltonian { .. }
         ) {
-            return self
-                .scenario_spec()
-                .central_body()
-                .map(|body| FrameOrigin::CentralBody(body.as_str().to_string()))
-                .unwrap_or_else(|| {
-                    FrameOrigin::CentralBody(self.scenario_spec().frame().to_string())
-                });
+            return FrameOrigin::Opaque(self.scenario_spec().frame().to_string());
         }
         match self
             .scenario_spec()
@@ -589,10 +583,10 @@ mod tests {
         let initial_state = SpacecraftState::from_state_vector(
             TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
-            StateLayout::Arbitrary,
-            vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 3.0],
+            StateLayout::Variational42,
+            (1..=42).map(|value| value as f64).collect(),
         )
-        .expect("explicit arbitrary state should build");
+        .expect("supported mismatched state should build");
         let request = PropagationRequest::from_parts_for_test(
             spacecraft(),
             initial_state,
@@ -1057,7 +1051,7 @@ mod tests {
 
         assert_eq!(
             request.frame_origin(),
-            FrameOrigin::CentralBody("CANONICAL".into())
+            FrameOrigin::Opaque("CANONICAL".into())
         );
     }
 

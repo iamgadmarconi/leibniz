@@ -53,18 +53,6 @@ class PropulsionSpec:
         )
 
 
-@dataclass
-class Satellite:
-    """Spacecraft/satellite configuration for propagation simulations."""
-
-    name: str = "spacecraft"
-    mass_kg: float = 1000.0
-    area_m2: float = 10.0
-    cd: float = 2.2
-    cr: float = 1.2
-    color: Optional[str] = None
-
-
 class SpacecraftState:
     """Public typed state wrapper around the native spacecraft state DTO."""
 
@@ -275,38 +263,51 @@ class Spacecraft:
         color: Optional[str] = None,
         propulsion: Optional[PropulsionSpec] = None,
     ) -> None:
-        self._satellite = Satellite(
-            name=name,
-            mass_kg=mass_kg,
-            area_m2=area_m2,
-            cd=cd,
-            cr=cr,
-            color=color,
-        )
+        self._name = name
+        self._mass_kg = mass_kg
+        self._area_m2 = area_m2
+        self._cd = cd
+        self._cr = cr
+        self._color = color
         self._instruments: dict[str, Instrument] = {}
         self._propulsion = propulsion
 
     @property
     def name(self) -> str:
-        return self._satellite.name
+        return self._name
 
     @property
-    def satellite(self) -> Satellite:
-        return self._satellite
+    def mass_kg(self) -> float:
+        return self._mass_kg
+
+    @property
+    def area_m2(self) -> float:
+        return self._area_m2
+
+    @property
+    def cd(self) -> float:
+        return self._cd
+
+    @property
+    def cr(self) -> float:
+        return self._cr
+
+    @property
+    def color(self) -> Optional[str]:
+        return self._color
 
     @property
     def instruments(self) -> dict[str, Instrument]:
         return dict(self._instruments)
 
     def to_native_spec(self) -> _native.PySpacecraftSpec:
-        sat = self.satellite
         try:
             kwargs = dict(
                 name=self.name,
-                mass_kg=sat.mass_kg,
-                area_m2=sat.area_m2,
-                cd=sat.cd,
-                cr=sat.cr,
+                mass_kg=self.mass_kg,
+                area_m2=self.area_m2,
+                cd=self.cd,
+                cr=self.cr,
                 propulsion=(
                     None
                     if self._propulsion is None

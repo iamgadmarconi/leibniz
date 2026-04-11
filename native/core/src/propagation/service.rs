@@ -12,15 +12,14 @@ use crate::{
     errors::LeibnizResult,
     integrators::IntegrationResult,
     maneuvers::{
-        PreparedBurnTrigger, PreparedEventTrigger, PreparedFiniteBurnDuration,
-        PreparedFiniteCommand, PreparedImpulsiveCommand, PreparedManeuverCommand,
-        PreparedManeuverPlan,
         event_conditions::{
-            PreparedFrameResolver, prepare_event_condition, prepare_frame_resolver,
+            PreparedEventCondition, PreparedFrameResolver, prepare_event_condition,
+            prepare_frame_resolver,
         },
         event_search::find_nth_event,
+        guidance::{GuidanceLaw, SharedGuidanceLaw},
         segment::{SegmentResult, apply_dv, propagate_segment, resolve_burn_origin, resolve_dv},
-        types::{ManeuverCommand, ManeuverPlan},
+        types::{FrameReference, ManeuverCommand, ManeuverPlan},
     },
     observability::run_observed,
     trajectory::{Frame, FrameAxes, FrameOrigin, InertialAxes, Trajectory, TrajectoryMetadata},
@@ -105,15 +104,90 @@ struct PreparedPlanExecution {
     command_outcomes: Vec<PreparedCommandOutcome>,
 }
 
+#[derive(Clone)]
+enum PreparedBurnTrigger {
+    Epoch(f64),
+    Event(PreparedEventTrigger),
+}
+
+#[derive(Clone)]
+struct PreparedEventTrigger {
+    condition: PreparedEventCondition,
+    occurrence: u32,
+    window: Option<[f64; 2]>,
+    offset: f64,
+}
+
+#[derive(Clone)]
+enum PreparedFiniteBurnDuration {
+    FixedSeconds(f64),
+    UntilEvent(PreparedEventCondition),
+    UntilDepletion,
+}
+
+struct PreparedImpulsiveRuntime {
+    command_index: usize,
+    burn: crate::maneuvers::types::ImpulsiveBurnSpec,
+    trigger: PreparedBurnTrigger,
+    frame_resolver: PreparedFrameResolver,
+}
+
+struct PreparedFiniteRuntime {
+    command_index: usize,
+    trigger: PreparedBurnTrigger,
+    duration: PreparedFiniteBurnDuration,
+    dynamics: PreparedDynamics<'static>,
+    dry_mass_kg: f64,
+}
+
+enum PreparedRuntimeCommand {
+    Impulsive(PreparedImpulsiveRuntime),
+    Finite(PreparedFiniteRuntime),
+}
+
+impl PreparedRuntimeCommand {
+    fn command_index(&self) -> usize {
+        match self {
+            Self::Impulsive(command) => command.command_index,
+            Self::Finite(command) => command.command_index,
+        }
+    }
+
+    fn trigger(&self) -> &PreparedBurnTrigger {
+        match self {
+            Self::Impulsive(command) => &command.trigger,
+            Self::Finite(command) => &command.trigger,
+        }
+    }
+}
+
+struct PreparedExecutionPlan {
+    commands: Vec<PreparedRuntimeCommand>,
+}
+
+impl PreparedExecutionPlan {
+    fn new(commands: Vec<PreparedRuntimeCommand>) -> Self {
+        Self { commands }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    fn commands(&self) -> &[PreparedRuntimeCommand] {
+        &self.commands
+    }
+}
+
 enum QueueEntry<'a> {
     Epoch {
         command_index: usize,
         epoch: f64,
-        command: &'a PreparedManeuverCommand,
+        command: &'a PreparedRuntimeCommand,
     },
     Event {
         command_index: usize,
-        command: &'a PreparedManeuverCommand,
+        command: &'a PreparedRuntimeCommand,
     },
 }
 
@@ -124,7 +198,7 @@ impl QueueEntry<'_> {
         }
     }
 
-    fn command(&self) -> &PreparedManeuverCommand {
+    fn command(&self) -> &PreparedRuntimeCommand {
         match self {
             Self::Epoch { command, .. } | Self::Event { command, .. } => command,
         }
@@ -151,6 +225,47 @@ struct RuntimeHistory {
     times: Vec<f64>,
     states_flat: Vec<f64>,
     derivatives_flat: Vec<f64>,
+}
+
+struct PreparedFiniteGuidance {
+    frame: FrameReference,
+    frame_resolver: PreparedFrameResolver,
+    guidance: SharedGuidanceLaw,
+}
+
+impl PreparedFiniteGuidance {
+    fn new(
+        frame: FrameReference,
+        frame_resolver: PreparedFrameResolver,
+        guidance: SharedGuidanceLaw,
+    ) -> Self {
+        Self {
+            frame,
+            frame_resolver,
+            guidance,
+        }
+    }
+}
+
+impl std::fmt::Debug for PreparedFiniteGuidance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedFiniteGuidance")
+            .field("frame", &self.frame)
+            .field("guidance", &self.guidance)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GuidanceLaw for PreparedFiniteGuidance {
+    fn direction(&self, t: f64, state: &[f64]) -> [f64; 3] {
+        let direction = self.guidance.direction(t, state);
+        let frame_origin = self.frame_resolver.state_at(state, t);
+        resolve_dv(state, &direction, &self.frame, &frame_origin)
+    }
+
+    fn throttle(&self, t: f64, state: &[f64]) -> f64 {
+        self.guidance.throttle(t, state)
+    }
 }
 
 impl RuntimeHistory {
@@ -384,14 +499,14 @@ fn delta_v_scalar_mps(delta_v_kmps: f64) -> f64 {
     delta_v_kmps * 1000.0
 }
 
-fn maneuver_outcome_kind(command: &PreparedManeuverCommand) -> ManeuverOutcomeKind {
+fn maneuver_outcome_kind(command: &PreparedRuntimeCommand) -> ManeuverOutcomeKind {
     match command {
-        PreparedManeuverCommand::Impulsive(_) => ManeuverOutcomeKind::Impulsive,
-        PreparedManeuverCommand::Finite(_) => ManeuverOutcomeKind::Finite,
+        PreparedRuntimeCommand::Impulsive(_) => ManeuverOutcomeKind::Impulsive,
+        PreparedRuntimeCommand::Finite(_) => ManeuverOutcomeKind::Finite,
     }
 }
 
-fn maneuver_scheduled_epoch_et(command: &PreparedManeuverCommand) -> Option<f64> {
+fn maneuver_scheduled_epoch_et(command: &PreparedRuntimeCommand) -> Option<f64> {
     match command.trigger() {
         PreparedBurnTrigger::Epoch(epoch) => Some(*epoch),
         PreparedBurnTrigger::Event(_) => None,
@@ -399,14 +514,14 @@ fn maneuver_scheduled_epoch_et(command: &PreparedManeuverCommand) -> Option<f64>
 }
 
 fn build_maneuver_report(
-    prepared_maneuvers: &PreparedManeuverPlan,
+    execution_plan: &PreparedExecutionPlan,
     command_outcomes: &[PreparedCommandOutcome],
 ) -> ManeuverExecutionReport {
-    let mut outcomes = Vec::with_capacity(prepared_maneuvers.commands().len());
+    let mut outcomes = Vec::with_capacity(execution_plan.commands().len());
     let mut executed_delta_v_mps = 0.0;
     let mut unresolved_command_count = 0usize;
 
-    for (command, outcome) in prepared_maneuvers
+    for (command, outcome) in execution_plan
         .commands()
         .iter()
         .zip(command_outcomes.iter())
@@ -503,35 +618,35 @@ impl PropagationService {
         PreparedPropagation::from_request_with_context(validated, ctx)
     }
 
-    pub(crate) fn prepare_explicit_model_spec(
+    pub(crate) fn prepare_with_model_spec(
         request: PropagationRequest,
         model_spec: ModelSpec,
     ) -> LeibnizResult<PreparedPropagation<'static>> {
-        PreparedPropagation::from_explicit_model_spec(request, model_spec)
+        PreparedPropagation::from_model_spec(request, model_spec)
     }
 
-    pub(crate) fn propagate_explicit_model_spec(
+    pub(crate) fn propagate_with_model_spec(
         request: PropagationRequest,
         model_spec: ModelSpec,
     ) -> LeibnizResult<PropagationResponse> {
-        let prepared = Self::prepare_explicit_model_spec(request, model_spec)?;
+        let prepared = Self::prepare_with_model_spec(request, model_spec)?;
+        Self::run(prepared)
+    }
+
+    pub(crate) fn propagate_with_resolved_environment(
+        request: PropagationRequest,
+        environment: ResolvedEnvironment,
+        model_spec: ModelSpec,
+    ) -> LeibnizResult<PropagationResponse> {
+        let prepared = PreparedPropagation::from_resolved(request, environment, model_spec)?;
         Self::run(prepared)
     }
 
     pub fn run(prepared: PreparedPropagation<'_>) -> LeibnizResult<PropagationResponse> {
-        Self::run_with_grid_resampling(prepared, true)
+        Self::run_prepared(prepared)
     }
 
-    pub(crate) fn run_preserving_runtime_samples(
-        prepared: PreparedPropagation<'_>,
-    ) -> LeibnizResult<PropagationResponse> {
-        Self::run_with_grid_resampling(prepared, false)
-    }
-
-    fn run_with_grid_resampling(
-        prepared: PreparedPropagation<'_>,
-        resample_to_requested_grid: bool,
-    ) -> LeibnizResult<PropagationResponse> {
+    fn run_prepared(prepared: PreparedPropagation<'_>) -> LeibnizResult<PropagationResponse> {
         run_observed(
             "propagation.run",
             || -> LeibnizResult<PropagationResponse> {
@@ -544,16 +659,16 @@ impl PropagationService {
                     event_options,
                     dynamics,
                     diagnostics,
-                    _maneuver_plan: _,
-                    prepared_maneuvers,
+                    execution_plan,
                     epoch_et,
                     origin,
+                    output_sampling,
                 } = prepared;
                 let t_start = t_eval[0];
                 let t_end = t_eval[t_eval.len() - 1];
                 let execution = Self::execute_prepared_runtime(
                     dynamics.model.as_ref(),
-                    &prepared_maneuvers,
+                    &execution_plan,
                     &y0,
                     &t_eval,
                     [t_start, t_end],
@@ -562,9 +677,8 @@ impl PropagationService {
                     event,
                     event_options,
                 )?;
-                let maneuver_report = (!prepared_maneuvers.is_empty()).then(|| {
-                    build_maneuver_report(&prepared_maneuvers, &execution.command_outcomes)
-                });
+                let maneuver_report = (!execution_plan.is_empty())
+                    .then(|| build_maneuver_report(&execution_plan, &execution.command_outcomes));
                 let accel_diagnostics = collect_requested_accel_diagnostics(
                     diagnostics,
                     &execution.result,
@@ -576,8 +690,10 @@ impl PropagationService {
                     epoch_et,
                     origin,
                 )?;
-                if resample_to_requested_grid
-                    && should_resample_maneuver_output_to_grid(&trajectory, &t_eval)
+                if matches!(
+                    output_sampling,
+                    crate::propagation::options::OutputSampling::RequestedGrid
+                ) && should_resample_maneuver_output_to_grid(&trajectory, &t_eval)
                 {
                     trajectory = trajectory.sample_at(&t_eval)?;
                 }
@@ -601,7 +717,7 @@ impl PropagationService {
 
     fn execute_prepared_runtime<'event>(
         coast_dynamics: &dyn crate::dynamics::DynamicsModel,
-        plan: &PreparedManeuverPlan,
+        plan: &PreparedExecutionPlan,
         y0: &[f64],
         requested_t_eval: &[f64],
         t_span: [f64; 2],
@@ -906,7 +1022,7 @@ impl PropagationService {
             };
 
             match command {
-                PreparedManeuverCommand::Impulsive(impulsive) => {
+                PreparedRuntimeCommand::Impulsive(impulsive) => {
                     let burn_origin = resolve_burn_origin(
                         &impulsive.frame_resolver,
                         &current_state,
@@ -929,7 +1045,7 @@ impl PropagationService {
                         },
                     );
                 }
-                PreparedManeuverCommand::Finite(finite) => {
+                PreparedRuntimeCommand::Finite(finite) => {
                     let executed = Self::execute_finite_burn(
                         finite,
                         requested_t_eval,
@@ -1017,7 +1133,7 @@ impl PropagationService {
     }
 
     fn execute_finite_burn(
-        finite: &PreparedFiniteCommand,
+        finite: &PreparedFiniteRuntime,
         requested_t_eval: &[f64],
         integrator: crate::integrators::IntegratorConfig,
         steps: usize,
@@ -1096,7 +1212,7 @@ impl PropagationService {
     }
 
     fn find_depletion_time(
-        finite: &PreparedFiniteCommand,
+        finite: &PreparedFiniteRuntime,
         start_state: &[f64],
         start_time: f64,
         t_end: f64,
@@ -1138,6 +1254,7 @@ struct PreparedRequestParts {
     event: Option<crate::integrators::EventFn<'static>>,
     event_options: super::events::EventOptions,
     diagnostics: super::diagnostics::DiagnosticsOptions,
+    output_sampling: crate::propagation::options::OutputSampling,
     maneuver_plan: ManeuverPlan,
     spacecraft: Option<crate::spacecraft::Spacecraft>,
     reference_mass_kg: Option<f64>,
@@ -1166,8 +1283,8 @@ pub struct PreparedPropagation<'a> {
     event_options: super::events::EventOptions,
     dynamics: PreparedDynamics<'a>,
     diagnostics: super::diagnostics::DiagnosticsOptions,
-    _maneuver_plan: ManeuverPlan,
-    prepared_maneuvers: PreparedManeuverPlan,
+    output_sampling: crate::propagation::options::OutputSampling,
+    execution_plan: PreparedExecutionPlan,
     epoch_et: Option<f64>,
     origin: PreparedFrameOrigin,
 }
@@ -1206,10 +1323,7 @@ impl<'a> PreparedPropagation<'a> {
         Self::prepare_resolved_parts(parts, environment, model_spec, perturbations)
     }
 
-    fn from_explicit_model_spec(
-        request: PropagationRequest,
-        model_spec: ModelSpec,
-    ) -> LeibnizResult<Self> {
+    fn from_model_spec(request: PropagationRequest, model_spec: ModelSpec) -> LeibnizResult<Self> {
         if !request.scenario_spec().perturbations().is_empty() {
             return Err(crate::errors::LeibnizError::validation(
                 "explicit propagation without resolved environment does not support symbolic perturbations",
@@ -1220,8 +1334,8 @@ impl<'a> PreparedPropagation<'a> {
         let origin = PreparedFrameOrigin::resolve(&request)?;
         let parts = Self::split_request(request, origin)?;
         let prepared = Self::prepare_explicit_dynamics(model_spec, Vec::new(), parts.state_layout)?;
-        let prepared_maneuvers = Self::prepare_explicit_maneuver_plan(&parts.maneuver_plan)?;
-        Ok(Self::assemble(parts, prepared, prepared_maneuvers))
+        let execution_plan = Self::compile_model_runtime_commands(&parts.maneuver_plan)?;
+        Ok(Self::assemble(parts, prepared, execution_plan))
     }
 
     fn split_request(
@@ -1231,7 +1345,7 @@ impl<'a> PreparedPropagation<'a> {
         let inputs = request.execution_inputs()?;
         let event = request.build_event_fn()?;
         let epoch_et = request.scenario_epoch_et();
-        let (spacecraft, initial_state, _scenario, maneuver_plan, _options) = request.into_parts();
+        let (spacecraft, initial_state, _scenario, maneuver_plan, options) = request.into_parts();
         let reference_mass_kg = initial_state
             .mass_kg()
             .or(Some(spacecraft.physical().mass_kg()));
@@ -1271,6 +1385,7 @@ impl<'a> PreparedPropagation<'a> {
             event,
             event_options: inputs.event_options,
             diagnostics: inputs.diagnostics,
+            output_sampling: options.output_sampling,
             maneuver_plan,
             spacecraft: Some(spacecraft),
             reference_mass_kg,
@@ -1292,7 +1407,7 @@ impl<'a> PreparedPropagation<'a> {
             Vec::new(),
             parts.state_layout,
         )?;
-        let prepared_maneuvers = Self::prepare_maneuver_plan(
+        let execution_plan = Self::compile_runtime_commands(
             &parts.maneuver_plan,
             parts.spacecraft.as_ref(),
             parts.reference_mass_kg,
@@ -1301,7 +1416,7 @@ impl<'a> PreparedPropagation<'a> {
             &perturbations,
             parts.state_layout,
         )?;
-        Ok(Self::assemble(parts, prepared, prepared_maneuvers))
+        Ok(Self::assemble(parts, prepared, execution_plan))
     }
 
     fn prepare_resolved_dynamics(
@@ -1400,7 +1515,7 @@ impl<'a> PreparedPropagation<'a> {
         }
     }
 
-    fn prepare_maneuver_plan(
+    fn compile_runtime_commands(
         maneuver_plan: &ManeuverPlan,
         spacecraft: Option<&crate::spacecraft::Spacecraft>,
         reference_mass_kg: Option<f64>,
@@ -1408,13 +1523,13 @@ impl<'a> PreparedPropagation<'a> {
         model_spec: &ModelSpec,
         perturbations: &[PerturbationConfig],
         state_layout: StateLayout,
-    ) -> LeibnizResult<PreparedManeuverPlan> {
+    ) -> LeibnizResult<PreparedExecutionPlan> {
         let mut commands = Vec::with_capacity(maneuver_plan.len());
         for (command_index, command) in maneuver_plan.commands().iter().enumerate() {
             match command {
                 ManeuverCommand::Impulsive(burn) => {
-                    commands.push(PreparedManeuverCommand::Impulsive(
-                        PreparedImpulsiveCommand {
+                    commands.push(PreparedRuntimeCommand::Impulsive(
+                        PreparedImpulsiveRuntime {
                             command_index,
                             burn: burn.clone(),
                             trigger: Self::prepare_trigger(&burn.trigger, Some(environment))?,
@@ -1438,6 +1553,14 @@ impl<'a> PreparedPropagation<'a> {
                             "finite burn propagation requires spacecraft mass information",
                         )
                     })?;
+                    let frame_resolver =
+                        prepare_frame_resolver(&finite_burn.frame, Some(environment))?;
+                    let prepared_guidance: SharedGuidanceLaw =
+                        std::sync::Arc::new(PreparedFiniteGuidance::new(
+                            finite_burn.frame.clone(),
+                            frame_resolver,
+                            finite_burn.guidance.clone(),
+                        ));
                     let throttles = Self::resolve_finite_burn_throttles(
                         command_index,
                         finite_burn,
@@ -1447,7 +1570,7 @@ impl<'a> PreparedPropagation<'a> {
                         ManeuverForceSpec::Thrust(crate::dynamics::request::ThrustForceConfig {
                             propulsion,
                             throttles,
-                            guidance: finite_burn.guidance.clone(),
+                            guidance: prepared_guidance,
                             reference_mass_kg,
                         });
                     let dry_mass_kg = match &force {
@@ -1462,7 +1585,7 @@ impl<'a> PreparedPropagation<'a> {
                         vec![force],
                         state_layout,
                     )?;
-                    commands.push(PreparedManeuverCommand::Finite(PreparedFiniteCommand {
+                    commands.push(PreparedRuntimeCommand::Finite(PreparedFiniteRuntime {
                         command_index,
                         trigger: Self::prepare_trigger(&finite_burn.trigger, Some(environment))?,
                         duration: Self::prepare_finite_burn_duration(
@@ -1475,12 +1598,12 @@ impl<'a> PreparedPropagation<'a> {
                 }
             }
         }
-        Ok(PreparedManeuverPlan::new(commands))
+        Ok(PreparedExecutionPlan::new(commands))
     }
 
-    fn prepare_explicit_maneuver_plan(
+    fn compile_model_runtime_commands(
         maneuver_plan: &ManeuverPlan,
-    ) -> LeibnizResult<PreparedManeuverPlan> {
+    ) -> LeibnizResult<PreparedExecutionPlan> {
         let mut commands = Vec::with_capacity(maneuver_plan.len());
         for (command_index, command) in maneuver_plan.commands().iter().enumerate() {
             match command {
@@ -1506,8 +1629,8 @@ impl<'a> PreparedPropagation<'a> {
                             )));
                         }
                     };
-                    commands.push(PreparedManeuverCommand::Impulsive(
-                        PreparedImpulsiveCommand {
+                    commands.push(PreparedRuntimeCommand::Impulsive(
+                        PreparedImpulsiveRuntime {
                             command_index,
                             burn: burn.clone(),
                             trigger,
@@ -1522,13 +1645,13 @@ impl<'a> PreparedPropagation<'a> {
                 }
             }
         }
-        Ok(PreparedManeuverPlan::new(commands))
+        Ok(PreparedExecutionPlan::new(commands))
     }
 
     fn assemble(
         parts: PreparedRequestParts,
         dynamics: PreparedDynamics<'a>,
-        prepared_maneuvers: PreparedManeuverPlan,
+        execution_plan: PreparedExecutionPlan,
     ) -> Self {
         let PreparedRequestParts {
             y0,
@@ -1538,7 +1661,8 @@ impl<'a> PreparedPropagation<'a> {
             event,
             event_options,
             diagnostics,
-            maneuver_plan,
+            output_sampling,
+            maneuver_plan: _,
             spacecraft: _,
             reference_mass_kg: _,
             epoch_et,
@@ -1552,8 +1676,8 @@ impl<'a> PreparedPropagation<'a> {
             event_options,
             dynamics,
             diagnostics,
-            _maneuver_plan: maneuver_plan,
-            prepared_maneuvers,
+            output_sampling,
+            execution_plan,
             epoch_et,
             origin,
         }
@@ -1565,14 +1689,14 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        ManeuverOutcomeStatus, PreparedPropagation, PropagationService,
+        ManeuverOutcomeStatus, PreparedBurnTrigger, PreparedRuntimeCommand, PropagationService,
         should_resample_maneuver_output_to_grid,
     };
     use crate::{
         bodies::BodyRegistry,
         context::Context,
         cr3bp::Cr3bpDynamicSystem,
-        dynamics::{HamiltonianModel, ModelSpec, PerturbationTransform, context::UnitSystem},
+        dynamics::{ModelSpec, PerturbationTransform, context::UnitSystem},
         errors::{LeibnizError, LeibnizResult},
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::{
@@ -1582,6 +1706,7 @@ mod tests {
         },
         polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
         propagation::{
+            OutputSampling,
             diagnostics::DiagnosticsOptions,
             events::EventOptions,
             options::PropagationOptions,
@@ -1818,7 +1943,7 @@ mod tests {
             thruster_throttles: vec![(thruster_name.to_string(), 1.0)],
             trigger: BurnTrigger::Epoch(0.0),
             duration,
-            frame: BurnFrame::Inertial,
+            frame: FrameReference::integration_origin(BurnFrame::Inertial),
             guidance: Arc::new(FixedGuidance {
                 direction: [0.0, 1.0, 0.0],
                 throttle: 1.0,
@@ -1841,7 +1966,7 @@ mod tests {
                 thruster_throttles: vec![("main".into(), 1.0)],
                 trigger: BurnTrigger::Epoch(60.0),
                 duration: FiniteBurnDuration::FixedSeconds(120.0),
-                frame: BurnFrame::Inertial,
+                frame: FrameReference::integration_origin(BurnFrame::Inertial),
                 guidance: Arc::new(FixedGuidance {
                     direction: [0.0, 1.0, 0.0],
                     throttle: 1.0,
@@ -1860,7 +1985,7 @@ mod tests {
     }
 
     #[test]
-    fn finite_burn_prepare_uses_shared_prepared_dynamics_path() {
+    fn finite_burn_prepare_lowers_into_propagation_runtime_segments() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -1884,11 +2009,9 @@ mod tests {
         let prepared = PropagationService::prepare_with_context(request, ctx)
             .expect("finite-burn request should prepare");
 
-        assert_eq!(prepared.prepared_maneuvers.commands().len(), 1);
-        let crate::maneuvers::PreparedManeuverCommand::Finite(finite) =
-            &prepared.prepared_maneuvers.commands()[0]
-        else {
-            panic!("prepared maneuver should be finite");
+        assert_eq!(prepared.execution_plan.commands().len(), 1);
+        let PreparedRuntimeCommand::Finite(finite) = &prepared.execution_plan.commands()[0] else {
+            panic!("prepared runtime command should be finite");
         };
         assert_eq!(finite.dynamics.model.dim(), 7);
         assert_eq!(
@@ -1904,7 +2027,7 @@ mod tests {
     #[test]
     fn runs_explicit_hamiltonian_model_spec_through_propagation_service() {
         let system = harmonic_oscillator_system();
-        let response = PropagationService::propagate_explicit_model_spec(
+        let response = PropagationService::propagate_with_model_spec(
             explicit_hamiltonian_request(&system, vec![0.0, 0.1]),
             ModelSpec::Hamiltonian {
                 jac_h: system.jac_h.clone(),
@@ -1924,7 +2047,7 @@ mod tests {
     #[test]
     fn scenario_hamiltonian_path_uses_shared_boundary_and_keeps_opaque_history() {
         let system = harmonic_oscillator_system();
-        let explicit_response = PropagationService::propagate_explicit_model_spec(
+        let explicit_response = PropagationService::propagate_with_model_spec(
             explicit_hamiltonian_request(&system, vec![0.0, 0.1]),
             ModelSpec::Hamiltonian {
                 jac_h: system.jac_h.clone(),
@@ -2130,7 +2253,7 @@ mod tests {
 
         assert_eq!(
             response.trajectory.frame().origin,
-            FrameOrigin::CentralBody("CANONICAL".into())
+            FrameOrigin::Opaque("CANONICAL".into())
         );
         assert_eq!(
             response.trajectory.metadata().state_layout,
@@ -2139,8 +2262,8 @@ mod tests {
     }
 
     #[test]
-    fn explicit_model_spec_prepare_lowers_impulsive_commands_into_prepared_plan() {
-        let prepared = PropagationService::prepare_explicit_model_spec(
+    fn explicit_model_spec_prepare_lowers_impulses_into_propagation_runtime() {
+        let prepared = PropagationService::prepare_with_model_spec(
             explicit_two_body_request(
                 inertial_translational_state(),
                 impulsive_plan(vec![ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])]),
@@ -2152,19 +2275,19 @@ mod tests {
         )
         .expect("explicit model-spec maneuver request should prepare");
 
-        assert_eq!(prepared.prepared_maneuvers.commands().len(), 1);
+        assert_eq!(prepared.execution_plan.commands().len(), 1);
         assert!(
             matches!(
-                prepared.prepared_maneuvers.commands()[0],
-                crate::maneuvers::PreparedManeuverCommand::Impulsive(_)
+                prepared.execution_plan.commands()[0],
+                PreparedRuntimeCommand::Impulsive(_)
             ),
-            "explicit model-spec prepare should lower impulsive commands into PreparedManeuverPlan"
+            "explicit model-spec prepare should lower impulsive commands into propagation runtime commands"
         );
     }
 
     #[test]
     fn explicit_model_spec_prepare_rejects_event_triggered_impulses_without_context() {
-        let result = PropagationService::prepare_explicit_model_spec(
+        let result = PropagationService::prepare_with_model_spec(
             explicit_two_body_request(
                 inertial_translational_state(),
                 ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
@@ -2204,7 +2327,7 @@ mod tests {
         let mut burn = ImpulsiveBurnSpec::with_frame(60.0, [0.0, 0.05, 0.0], BurnFrame::Vnb);
         burn.frame = FrameReference::new(BurnFrame::Vnb, FrameOriginRef::CentralBody);
 
-        let result = PropagationService::prepare_explicit_model_spec(
+        let result = PropagationService::prepare_with_model_spec(
             explicit_two_body_request(
                 inertial_translational_state(),
                 impulsive_plan(vec![burn]),
@@ -2228,7 +2351,7 @@ mod tests {
 
     #[test]
     fn explicit_model_spec_preparation_runs_impulses_through_canonical_response() {
-        let prepared = PropagationService::prepare_explicit_model_spec(
+        let prepared = PropagationService::prepare_with_model_spec(
             explicit_two_body_request(
                 inertial_translational_state(),
                 impulsive_plan(vec![ImpulsiveBurnSpec::new(60.0, [0.0, 0.05, 0.0])]),
@@ -2643,7 +2766,7 @@ mod tests {
     }
 
     #[test]
-    fn impulsive_runs_use_prepared_maneuvers_after_prepare() {
+    fn maneuver_propagation_can_preserve_runtime_samples_via_output_policy() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -2659,27 +2782,26 @@ mod tests {
             .expect("scenario should build"),
             translational_spacecraft(),
             inertial_translational_state(),
-            propagation_options(vec![0.0, 120.0, 240.0, 360.0]),
+            propagation_options(vec![0.0, 120.0, 240.0, 360.0])
+                .with_output_sampling(OutputSampling::RuntimeAcceptedSteps),
             impulsive_plan(vec![ImpulsiveBurnSpec::new(180.0, [0.0, 0.05, 0.0])]),
         )
         .expect("scenario request should build");
 
-        let mut prepared = PropagationService::prepare_with_context(request, ctx)
-            .expect("impulsive maneuver request should prepare");
-        assert_eq!(prepared.prepared_maneuvers.commands().len(), 1);
+        let response = PropagationService::propagate(request, ctx)
+            .expect("maneuver propagation should succeed");
 
-        prepared._maneuver_plan = ManeuverPlan::default();
-
-        let response = PropagationService::run(prepared)
-            .expect("prepared impulsive maneuver propagation should still succeed");
-
-        assert_eq!(
+        assert!(
+            response.trajectory.n_points() > 4,
+            "runtime-sample output policy should preserve maneuver-generated history"
+        );
+        assert!(
             response
-                .maneuver_report
-                .expect("prepared impulsive maneuver propagation should report execution")
-                .outcomes[0]
-                .executed_epoch_et,
-            Some(180.0)
+                .trajectory
+                .times()
+                .iter()
+                .any(|time| (*time - 180.0).abs() <= 1.0e-9),
+            "runtime-sample output policy should preserve the maneuver epoch"
         );
     }
 
@@ -3106,7 +3228,7 @@ mod tests {
                 thruster_throttles: vec![("main".to_string(), 1.0)],
                 trigger: BurnTrigger::Epoch(0.0),
                 duration: FiniteBurnDuration::FixedSeconds(30.0),
-                frame: BurnFrame::Inertial,
+                frame: FrameReference::integration_origin(BurnFrame::Inertial),
                 guidance: Arc::new(FixedGuidance {
                     direction: [0.0, 1.0, 0.0],
                     throttle: 1.0,
@@ -3227,6 +3349,60 @@ mod tests {
     }
 
     #[test]
+    fn finite_burn_vnb_guidance_is_rotated_into_inertial_frame() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Finite(FiniteBurnSpec {
+            thruster_throttles: vec![("main".to_string(), 1.0)],
+            trigger: BurnTrigger::Epoch(0.0),
+            duration: FiniteBurnDuration::FixedSeconds(60.0),
+            frame: FrameReference::integration_origin(BurnFrame::Vnb),
+            guidance: Arc::new(FixedGuidance {
+                direction: [1.0, 0.0, 0.0],
+                throttle: 1.0,
+            }),
+        })])
+        .expect("finite burn plan should build")
+        .into_inner();
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            ScenarioSpec::new(
+                DynamicsSpec::TwoBody,
+                "J2000",
+                Some(0.0),
+                Some(BodyId::new("earth").expect("body id should build")),
+                vec![BodyId::new("earth").expect("body id should build")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            propulsive_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 30.0, 60.0]),
+            plan,
+        )
+        .expect("scenario request should build");
+
+        let response = PropagationService::propagate(request, ctx)
+            .expect("finite burn propagation should succeed");
+        let derivatives = response
+            .trajectory
+            .derivatives_flat()
+            .expect("finite burn trajectory should carry derivatives");
+        let expected_gravity_x = -398600.4418 / (6678.0 * 6678.0);
+
+        assert!(
+            (derivatives[3] - expected_gravity_x).abs() < 1.0e-8,
+            "VNB-aligned finite thrust should preserve the baseline radial gravity term, got {}",
+            derivatives[3],
+        );
+        assert!(
+            derivatives[4] > 0.003,
+            "VNB-aligned finite thrust should accelerate along inertial velocity, got {}",
+            derivatives[4]
+        );
+    }
+
+    #[test]
     fn finite_burn_with_unknown_thruster_name_is_rejected() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
@@ -3338,7 +3514,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_from_resolved_runs_through_the_same_run_contract() {
+    fn resolved_environment_propagation_runs_through_the_same_service_contract() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -3367,10 +3543,12 @@ mod tests {
             super::resolve_scenario(request.scenario_spec().as_ref(), &inputs.t_eval, ctx)
                 .expect("scenario should resolve");
 
-        let prepared = PreparedPropagation::from_resolved(request, environment, model_spec)
-            .expect("pre-resolved propagation should prepare");
-        let response =
-            PropagationService::run(prepared).expect("pre-resolved propagation should succeed");
+        let response = PropagationService::propagate_with_resolved_environment(
+            request,
+            environment,
+            model_spec,
+        )
+        .expect("pre-resolved propagation should succeed");
 
         assert_eq!(response.trajectory.n_points(), 3);
         assert_eq!(response.trajectory.dim(), 6);
@@ -3438,13 +3616,12 @@ mod tests {
             .soi_radius_km(&moon)
             .expect("prepared environment should expose moon SOI");
 
-        let crate::maneuvers::PreparedManeuverCommand::Impulsive(impulsive) =
-            &prepared.prepared_maneuvers.commands()[0]
+        let PreparedRuntimeCommand::Impulsive(impulsive) = &prepared.execution_plan.commands()[0]
         else {
-            panic!("prepared maneuver should be impulsive");
+            panic!("prepared runtime command should be impulsive");
         };
-        let crate::maneuvers::PreparedBurnTrigger::Event(trigger) = &impulsive.trigger else {
-            panic!("prepared maneuver should keep an event trigger");
+        let PreparedBurnTrigger::Event(trigger) = &impulsive.trigger else {
+            panic!("prepared runtime command should keep an event trigger");
         };
         let mut soi_entry = crate::maneuvers::event_conditions::build_event_fn(&trigger.condition)
             .expect("prepared SOI-entry trigger should build");

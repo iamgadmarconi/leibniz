@@ -36,7 +36,11 @@ impl CoverageService {
             trajectory_epoch + sample_times[0] - scenario_epoch,
             trajectory_epoch + sample_times[sample_times.len() - 1] - scenario_epoch,
         ];
-        let environment = ctx.resolve_environment(request.scenario.as_ref(), &resolve_times)?;
+        let environment = ctx.resolve_environment_with_rotation_bodies(
+            request.scenario.as_ref(),
+            &resolve_times,
+            std::iter::once(reference_body),
+        )?;
         let body_fixed_states = trajectory_body_fixed_states(
             &request.trajectory,
             reference_body.as_str(),
@@ -76,6 +80,11 @@ fn trajectory_body_fixed_states(
         FrameOrigin::CentralBody(name) if name.eq_ignore_ascii_case(reference_body) => None,
         FrameOrigin::CentralBody(name) => Some(name.as_str()),
         FrameOrigin::Sun => Some("sun"),
+        FrameOrigin::Opaque(_) => {
+            return Err(LeibnizError::validation(
+                "coverage ground track does not support opaque trajectory origins",
+            ));
+        }
         FrameOrigin::SystemBarycenter { .. } => {
             return Err(LeibnizError::validation(
                 "coverage ground track does not support barycentric trajectory origins",

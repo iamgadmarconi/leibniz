@@ -619,27 +619,9 @@ impl SpacecraftState {
                 [state_vector[0], state_vector[1], state_vector[2]],
                 [state_vector[3], state_vector[4], state_vector[5]],
             ),
-            StateLayout::Arbitrary => {
-                if state_vector.len() < 6 {
-                    return Err(LeibnizError::validation(format!(
-                        "Arbitrary state layout requires at least 6 encoded values, got {}",
-                        state_vector.len()
-                    )));
-                }
-                let spacecraft_state = Self {
-                    time,
-                    frame,
-                    state_layout: StateLayout::Arbitrary,
-                    position: [state_vector[0], state_vector[1], state_vector[2]],
-                    velocity: [state_vector[3], state_vector[4], state_vector[5]],
-                    mass_kg: None,
-                    attitude: None,
-                    angular_rate: None,
-                    additional_state: state_vector[6..].to_vec(),
-                };
-                spacecraft_state.validate()?;
-                Ok(spacecraft_state)
-            }
+            StateLayout::Arbitrary => Err(LeibnizError::validation(
+                "Arbitrary state layout is internal-only and cannot be constructed via the public spacecraft state API",
+            )),
         }
     }
 
@@ -1181,24 +1163,16 @@ mod tests {
     }
 
     #[test]
-    fn arbitrary_layout_round_trips_through_explicit_state_vector_construction() {
-        let state = SpacecraftState::from_state_vector(
+    fn public_state_vector_construction_rejects_arbitrary_layout() {
+        let err = SpacecraftState::from_state_vector(
             TimeTag::RelativeSeconds(15.0),
             FrameSpec::physical("J2000"),
             crate::state_layout::StateLayout::Arbitrary,
             vec![7000.0, 1.0, -2.0, 0.1, 7.4, -0.3, 9.0, 10.0],
         )
-        .expect("explicit arbitrary state should build");
+        .expect_err("public arbitrary state construction should be rejected");
 
-        assert_eq!(
-            state.state_layout,
-            crate::state_layout::StateLayout::Arbitrary
-        );
-        assert_eq!(
-            state.to_state_vector(),
-            vec![7000.0, 1.0, -2.0, 0.1, 7.4, -0.3, 9.0, 10.0]
-        );
-        assert_eq!(state.expected_dim(), None);
+        assert!(err.to_string().contains("Arbitrary"));
     }
 
     #[test]

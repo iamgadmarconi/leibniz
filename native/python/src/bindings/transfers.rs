@@ -1,9 +1,14 @@
 use std::{cmp::Ordering, collections::HashMap};
 
 use native_core::{
+    dynamics::context::{StateLayout, UnitSystem},
     errors::LeibnizResult,
     numerics::math::norm3,
     optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
+    trajectory::{
+        Frame, FrameAxes, FrameOrigin, InertialAxes, Trajectory as CoreTrajectory,
+        TrajectoryMetadata,
+    },
     transfers::{
         LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
         TransferOutcome, TransferPath, TransferRequest, TransferService, TransferSpec,
@@ -36,10 +41,12 @@ use crate::{
     types::{
         context::PyContext,
         spacecraft::PySpacecraftState,
+        trajectory::Trajectory as PyTrajectory,
         transfer::{
-            DeltaVResult, FlybyResult, KeplerArcSample, LambertSolution, LambertTransferSolution,
-            MgaGlobalResult, MgaOptimizeResult, MgaPropagationResult, MgaSequenceEnumResult,
-            MgaSolution, PorkchopResult, TisserandBodyGrid, TisserandContour,
+            DeltaVResult, FlybyResult, KeplerArcSample, LambertSolution,
+            LambertTrajectoryTransferSolution, LambertTransferSolution, MgaGlobalResult,
+            MgaOptimizeResult, MgaPropagationResult, MgaSequenceEnumResult, MgaSolution,
+            MgaTransferPropagationResult, PorkchopResult, TisserandBodyGrid, TisserandContour,
         },
     },
 };
@@ -119,6 +126,121 @@ fn extract_optional_vec_f64(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Opt
         Some(value) => Ok(Some(value.extract()?)),
         None => Ok(None),
     }
+}
+
+#[derive(Clone)]
+struct MgaLegData {
+    departure_state: [f64; 6],
+    departure_epoch: f64,
+    arrival_epoch: f64,
+    dsm_epoch: f64,
+    dsm_state_post: Option<[f64; 6]>,
+}
+
+fn propagate_mga_leg_data(
+    py: Python<'_>,
+    launch_epoch: f64,
+    extracted_legs: Vec<MgaLegData>,
+    samples_per_leg: usize,
+    mu_central: f64,
+) -> PyResult<(Vec<f64>, Vec<Vec<f64>>)> {
+    py.detach(move || -> LeibnizResult<_> {
+        let mut all_times = Vec::<f64>::new();
+        let mut all_states = Vec::<Vec<f64>>::new();
+        for leg in &extracted_legs {
+            let pre_dt = (leg.dsm_epoch - leg.departure_epoch).max(0.0);
+            let post_dt = (leg.arrival_epoch - leg.dsm_epoch).max(0.0);
+            let total_dt = (leg.arrival_epoch - leg.departure_epoch).max(0.0);
+            if let Some(dsm_state_post) = leg.dsm_state_post {
+                let pre_samples = if total_dt > 0.0 {
+                    (((samples_per_leg as f64) * (pre_dt / total_dt)).round() as usize).max(2)
+                } else {
+                    2
+                };
+                let post_samples = (samples_per_leg - pre_samples + 1).max(2);
+                for (state0, dt, segment_start, n_samples) in [
+                    (
+                        leg.departure_state,
+                        pre_dt,
+                        leg.departure_epoch,
+                        pre_samples,
+                    ),
+                    (dsm_state_post, post_dt, leg.dsm_epoch, post_samples),
+                ] {
+                    if dt <= 0.0 {
+                        continue;
+                    }
+                    let (times, states) =
+                        sample_two_body_segment(state0, dt, mu_central, n_samples)?;
+                    for (sample_idx, (t_local, state)) in
+                        times.iter().zip(states.iter()).enumerate()
+                    {
+                        let absolute_offset = segment_start - launch_epoch + *t_local;
+                        if sample_idx == 0
+                            && all_times
+                                .last()
+                                .is_some_and(|last| (absolute_offset - *last).abs() < 1.0e-9)
+                        {
+                            continue;
+                        }
+                        all_times.push(absolute_offset);
+                        all_states.push(state.to_vec());
+                    }
+                }
+            } else {
+                let (times, states) = sample_two_body_segment(
+                    leg.departure_state,
+                    total_dt,
+                    mu_central,
+                    samples_per_leg,
+                )?;
+                for (sample_idx, (t_local, state)) in times.iter().zip(states.iter()).enumerate() {
+                    let absolute_offset = leg.departure_epoch - launch_epoch + *t_local;
+                    if sample_idx == 0
+                        && all_times
+                            .last()
+                            .is_some_and(|last| (absolute_offset - *last).abs() < 1.0e-9)
+                    {
+                        continue;
+                    }
+                    all_times.push(absolute_offset);
+                    all_states.push(state.to_vec());
+                }
+            }
+        }
+        Ok((all_times, all_states))
+    })
+    .map_err(to_py_err)
+}
+
+fn make_translational_trajectory(
+    times: Vec<f64>,
+    states: Vec<Vec<f64>>,
+    central_body: &str,
+    epoch_et: f64,
+) -> PyResult<PyTrajectory> {
+    let dim = states.first().map(Vec::len).unwrap_or(6);
+    let flat_states = states.into_iter().flatten().collect::<Vec<_>>();
+    let frame = Frame::new(
+        FrameOrigin::CentralBody(central_body.to_string()),
+        FrameAxes::Inertial(InertialAxes::J2000),
+    );
+    let inner = CoreTrajectory::new(
+        times,
+        flat_states,
+        dim,
+        frame,
+        UnitSystem::DimensionalKm,
+        TrajectoryMetadata {
+            epoch_et: Some(epoch_et),
+            state_layout: StateLayout::Translational6,
+            accepted_steps: 0,
+            rejected_steps: 0,
+        },
+        None,
+    )
+    .map_err(to_py_err)?;
+    Ok(PyTrajectory { inner })
 }
 
 fn seconds_bounds_from_days(bounds_days: [f64; 2]) -> [f64; 2] {
@@ -249,6 +371,81 @@ fn solve_lambert_transfer(
 
 #[pyfunction]
 #[pyo3(signature = (
+    departure_trajectory,
+    arrival_trajectory,
+    departure_epoch_et,
+    arrival_epoch_et,
+    mu,
+    *,
+    ctx,
+    revolutions = 0,
+    prograde = true,
+    path = "short",
+    branch = "right",
+))]
+fn solve_lambert_trajectory_transfer(
+    py: Python<'_>,
+    departure_trajectory: &PyTrajectory,
+    arrival_trajectory: &PyTrajectory,
+    departure_epoch_et: f64,
+    arrival_epoch_et: f64,
+    mu: f64,
+    ctx: &PyContext,
+    revolutions: usize,
+    prograde: bool,
+    path: &str,
+    branch: &str,
+) -> PyResult<LambertTrajectoryTransferSolution> {
+    let path = TransferPath::parse(path)
+        .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
+    let branch = MultiRevBranch::parse(branch)
+        .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
+    let request = TransferRequest::from_spec(TransferSpec::lambert_trajectory_lookup(
+        departure_trajectory.inner.clone(),
+        arrival_trajectory.inner.clone(),
+        departure_epoch_et,
+        arrival_epoch_et,
+        mu,
+        revolutions,
+        prograde,
+        path,
+        branch,
+    ))
+    .map_err(to_py_err)?;
+    let result = py
+        .detach(move || {
+            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            TransferService::run(prepared)
+        })
+        .map_err(to_py_err)?;
+    let payload = match result.outcome() {
+        TransferOutcome::LambertTrajectoryLookup(payload) => payload,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "transfer service returned unexpected outcome for trajectory-backed Lambert: {other:?}"
+            )));
+        }
+    };
+
+    Ok(LambertTrajectoryTransferSolution {
+        v1: payload.solution.v1,
+        v2: payload.solution.v2,
+        extremal_distances: payload.solution.extremal_distances,
+        solver: payload.solution.solver.as_str().to_owned(),
+        prograde,
+        path: path.as_str().to_owned(),
+        branch: branch.as_str().to_owned(),
+        revolutions,
+        departure_epoch: departure_epoch_et,
+        arrival_epoch: arrival_epoch_et,
+        departure_state: PySpacecraftState::from_core_state(payload.departure_state.clone()),
+        arrival_state: PySpacecraftState::from_core_state(payload.arrival_state.clone()),
+        mu: payload.mu,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
     departure_body,
     arrival_body,
     departure_epochs,
@@ -326,7 +523,7 @@ fn solve_porkchop_transfer<'py>(
 #[pyfunction]
 #[pyo3(signature = (v_inf_in, body, *, periapsis_radius_km = None, beta = 0.0, ctx))]
 fn compute_flyby_transfer<'py>(
-    _py: Python<'py>,
+    py: Python<'py>,
     v_inf_in: PyReadonlyArray1<'py, f64>,
     body: &str,
     periapsis_radius_km: Option<f64>,
@@ -341,8 +538,12 @@ fn compute_flyby_transfer<'py>(
         beta,
     ))
     .map_err(to_py_err)?;
-    let prepared = TransferService::prepare_with_context(request, ctx.inner).map_err(to_py_err)?;
-    let result = TransferService::run(prepared).map_err(to_py_err)?;
+    let result = py
+        .detach(move || {
+            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            TransferService::run(prepared)
+        })
+        .map_err(to_py_err)?;
     let payload = match result.outcome() {
         TransferOutcome::FlybyBodyLookup(payload) => payload,
         other => {
@@ -656,7 +857,7 @@ fn solve_mga_global<'py>(
     let solutions: Vec<MgaSolution> = results
         .results
         .iter()
-        .map(|result| build_mga_solution(result, &sequence_body_ids, result.feasible))
+        .map(|result| build_mga_solution(result, &sequence_body_ids, result.feasible, None, None))
         .collect();
 
     Ok(MgaGlobalResult {
@@ -937,11 +1138,13 @@ fn solve_mga<'py>(
     let solutions: Vec<MgaSolution> = feasible_results
         .iter()
         .take(20)
-        .map(|r| build_mga_solution(r, &sequence_body_ids, true))
+        .map(|r| build_mga_solution(r, &sequence_body_ids, true, None, Some(mu_central)))
         .collect();
 
     Ok(MgaOptimizeResult {
         sequence: sequence_body_ids,
+        central_body: None,
+        mu_central: Some(mu_central),
         trajectory_model: trajectory_model.as_str().to_owned(),
         mission_mode: feasible_results
             .first()
@@ -1151,11 +1354,21 @@ fn solve_mga_transfer<'py>(
     let solutions = feasible_results
         .iter()
         .take(20)
-        .map(|candidate| build_mga_solution(candidate, payload.sequence_body_ids.as_slice(), true))
+        .map(|candidate| {
+            build_mga_solution(
+                candidate,
+                payload.sequence_body_ids.as_slice(),
+                true,
+                Some(payload.central_body.as_str()),
+                Some(payload.mu),
+            )
+        })
         .collect::<Vec<_>>();
 
     Ok(MgaOptimizeResult {
         sequence: payload.sequence_body_ids.clone(),
+        central_body: Some(payload.central_body.clone()),
+        mu_central: Some(payload.mu),
         trajectory_model: trajectory_model.as_str().to_owned(),
         mission_mode: feasible_results
             .first()
@@ -1207,16 +1420,7 @@ fn propagate_mga<'py>(
 
     let initial_departure_state = read_state_vec6("departure_state", &departure_state)?;
     let samples_per_leg = samples_per_leg.max(20);
-
-    // Extract all leg data from Python objects before releasing the GIL
-    struct LegData {
-        departure_state: [f64; 6],
-        departure_epoch: f64,
-        arrival_epoch: f64,
-        dsm_epoch: f64,
-        dsm_state_post: Option<[f64; 6]>,
-    }
-    let mut extracted_legs: Vec<LegData> = Vec::with_capacity(legs.len());
+    let mut extracted_legs: Vec<MgaLegData> = Vec::with_capacity(legs.len());
     for item in legs.iter() {
         let leg: &Bound<'_, PyDict> = item.cast()?;
         let leg_departure_values = extract_optional_vec_f64(leg, "departure_state")?
@@ -1228,7 +1432,7 @@ fn propagate_mga<'py>(
         let dsm_state_post = extract_optional_vec_f64(leg, "dsm_state_post")?
             .map(|v| read_state_vec6("dsm_state_post", &v))
             .transpose()?;
-        extracted_legs.push(LegData {
+        extracted_legs.push(MgaLegData {
             departure_state: leg_departure_state,
             departure_epoch,
             arrival_epoch,
@@ -1236,83 +1440,149 @@ fn propagate_mga<'py>(
             dsm_state_post,
         });
     }
-
-    let (all_times, all_states) = py
-        .detach(move || -> LeibnizResult<_> {
-            let mut all_times = Vec::<f64>::new();
-            let mut all_states = Vec::<Vec<f64>>::new();
-            for leg in &extracted_legs {
-                let pre_dt = (leg.dsm_epoch - leg.departure_epoch).max(0.0);
-                let post_dt = (leg.arrival_epoch - leg.dsm_epoch).max(0.0);
-                let total_dt = (leg.arrival_epoch - leg.departure_epoch).max(0.0);
-                if let Some(dsm_state_post) = leg.dsm_state_post {
-                    let pre_samples = if total_dt > 0.0 {
-                        (((samples_per_leg as f64) * (pre_dt / total_dt)).round() as usize).max(2)
-                    } else {
-                        2
-                    };
-                    let post_samples = (samples_per_leg - pre_samples + 1).max(2);
-                    for (state0, dt, segment_start, n_samples) in [
-                        (
-                            leg.departure_state,
-                            pre_dt,
-                            leg.departure_epoch,
-                            pre_samples,
-                        ),
-                        (dsm_state_post, post_dt, leg.dsm_epoch, post_samples),
-                    ] {
-                        if dt <= 0.0 {
-                            continue;
-                        }
-                        let (times, states) =
-                            sample_two_body_segment(state0, dt, mu_central, n_samples)?;
-                        for (sample_idx, (t_local, state)) in
-                            times.iter().zip(states.iter()).enumerate()
-                        {
-                            let absolute_offset = segment_start - launch_epoch + *t_local;
-                            if sample_idx == 0
-                                && all_times
-                                    .last()
-                                    .is_some_and(|last| (absolute_offset - *last).abs() < 1.0e-9)
-                            {
-                                continue;
-                            }
-                            all_times.push(absolute_offset);
-                            all_states.push(state.to_vec());
-                        }
-                    }
-                } else {
-                    let (times, states) = sample_two_body_segment(
-                        leg.departure_state,
-                        total_dt,
-                        mu_central,
-                        samples_per_leg,
-                    )?;
-                    for (sample_idx, (t_local, state)) in
-                        times.iter().zip(states.iter()).enumerate()
-                    {
-                        let absolute_offset = leg.departure_epoch - launch_epoch + *t_local;
-                        if sample_idx == 0
-                            && all_times
-                                .last()
-                                .is_some_and(|last| (absolute_offset - *last).abs() < 1.0e-9)
-                        {
-                            continue;
-                        }
-                        all_times.push(absolute_offset);
-                        all_states.push(state.to_vec());
-                    }
-                }
-            }
-            Ok((all_times, all_states))
-        })
-        .map_err(to_py_err)?;
+    let (all_times, all_states) = propagate_mga_leg_data(
+        py,
+        launch_epoch,
+        extracted_legs,
+        samples_per_leg,
+        mu_central,
+    )?;
 
     Ok(MgaPropagationResult {
         times: all_times,
         states: all_states,
         sequence: normalized_sequence,
         departure_state: initial_departure_state.to_vec(),
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (solution, ctx, *, samples_per_leg = 300))]
+fn propagate_mga_transfer_solution<'py>(
+    py: Python<'py>,
+    solution: &MgaSolution,
+    ctx: &PyContext,
+    samples_per_leg: usize,
+) -> PyResult<MgaTransferPropagationResult> {
+    let ctx_handle = ctx.inner;
+    if solution.legs.is_empty() {
+        return Err(PyValueError::new_err(
+            "MGA transfer propagation requires at least one leg",
+        ));
+    }
+
+    let mut sequence = Vec::with_capacity(solution.legs.len() + 1);
+    sequence.push(normalize_body_id(&solution.legs[0].departure_body));
+    for leg in &solution.legs {
+        sequence.push(normalize_body_id(&leg.arrival_body));
+    }
+
+    let launch_epoch = solution.launch_epoch;
+    let central_body = solution
+        .central_body
+        .as_deref()
+        .map(normalize_body_id)
+        .unwrap_or_else(|| {
+            ctx_handle.bodies().infer_central_body(
+                sequence.first().map(String::as_str).unwrap_or("sun"),
+                sequence.last().map(String::as_str).unwrap_or("sun"),
+            )
+        });
+    let mu_central = if let Some(mu_central) = solution.mu_central {
+        mu_central
+    } else {
+        ctx_handle
+            .bodies()
+            .get(&central_body)
+            .ok_or_else(|| PyValueError::new_err(format!("Unknown central body '{central_body}'")))?
+            .mu_km3_s2
+    };
+    let extracted_legs = solution
+        .legs
+        .iter()
+        .map(|leg| -> PyResult<MgaLegData> {
+            let departure_state = read_state_vec6("departure_state", &leg.departure_state)?;
+            let dsm_state_post = leg
+                .dsm_state_post
+                .as_ref()
+                .map(|values| read_state_vec6("dsm_state_post", values))
+                .transpose()?;
+            Ok(MgaLegData {
+                departure_state,
+                departure_epoch: leg.departure_epoch,
+                arrival_epoch: leg.arrival_epoch,
+                dsm_epoch: leg.dsm_epoch.unwrap_or(leg.departure_epoch),
+                dsm_state_post,
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let (all_times, all_states) = propagate_mga_leg_data(
+        py,
+        launch_epoch,
+        extracted_legs,
+        samples_per_leg.max(20),
+        mu_central,
+    )?;
+    let trajectory = make_translational_trajectory(
+        all_times.clone(),
+        all_states.clone(),
+        &central_body,
+        launch_epoch,
+    )?;
+    let absolute_epochs = all_times
+        .iter()
+        .map(|offset| launch_epoch + *offset)
+        .collect::<Vec<_>>();
+    let mut render_bodies = Vec::<String>::new();
+    for body in std::iter::once(central_body.as_str()).chain(
+        sequence
+            .iter()
+            .map(String::as_str)
+            .filter(|body| *body != "custom_target"),
+    ) {
+        if !render_bodies.iter().any(|existing| existing == body) {
+            render_bodies.push(body.to_string());
+        }
+    }
+    let render_bodies_for_query = render_bodies.clone();
+    let absolute_epochs_for_query = absolute_epochs.clone();
+    let observer_body = central_body.clone();
+    let body_states = py
+        .detach(move || {
+            let body_name_refs = render_bodies_for_query
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            ctx_handle.bodies().states_for_bodies(
+                &body_name_refs,
+                &absolute_epochs_for_query,
+                &observer_body,
+                "ECLIPJ2000",
+                &ctx_handle,
+            )
+        })
+        .map_err(to_py_err)?;
+    let mut body_ephemeris = Vec::with_capacity(render_bodies.len());
+    for body in &render_bodies {
+        let states = body_states.body_states(body).ok_or_else(|| {
+            PyValueError::new_err(format!("Missing propagated ephemeris for body '{body}'"))
+        })?;
+        let rows = states
+            .chunks_exact(6)
+            .map(|state| state.to_vec())
+            .collect::<Vec<_>>();
+        body_ephemeris.push((
+            body.clone(),
+            make_translational_trajectory(all_times.clone(), rows, &central_body, launch_epoch)?,
+        ));
+    }
+
+    Ok(MgaTransferPropagationResult {
+        trajectory,
+        body_ephemeris,
+        sequence,
+        launch_epoch,
+        total_tof_days: solution.total_tof_days,
     })
 }
 
@@ -1590,6 +1860,7 @@ fn sample_two_body_kepler_arc<'py>(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_lambert, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_transfer, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_lambert_trajectory_transfer, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_porkchop, m)?)?;
     m.add_function(wrap_pyfunction!(solve_porkchop_transfer, m)?)?;
     m.add_function(wrap_pyfunction!(compute_flyby, m)?)?;
@@ -1600,11 +1871,10 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cartesian_to_coe, m)?)?;
     m.add_function(wrap_pyfunction!(compute_tisserand_grids, m)?)?;
     m.add_function(wrap_pyfunction!(compute_tisserand_grids_transfer, m)?)?;
-    m.add_function(wrap_pyfunction!(solve_mga_global, m)?)?;
     m.add_function(wrap_pyfunction!(enumerate_mga_sequences_native, m)?)?;
-    m.add_function(wrap_pyfunction!(solve_mga, m)?)?;
     m.add_function(wrap_pyfunction!(solve_mga_transfer, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_mga, m)?)?;
+    m.add_function(wrap_pyfunction!(propagate_mga_transfer_solution, m)?)?;
     m.add_function(wrap_pyfunction!(sample_two_body_kepler_arc, m)?)?;
     m.add_function(wrap_pyfunction!(batch_cartesian_to_coe, m)?)?;
     m.add_function(wrap_pyfunction!(batch_coe_to_cartesian, m)?)?;
@@ -1614,7 +1884,15 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use native_core::{
-        bodies::BodyRegistry, context::Context, errors::LeibnizResult, spice::SpiceBackend,
+        bodies::BodyRegistry,
+        context::Context,
+        dynamics::context::{StateLayout, UnitSystem},
+        errors::LeibnizResult,
+        spice::SpiceBackend,
+        trajectory::{
+            Frame, FrameAxes, FrameOrigin, InertialAxes, Trajectory as CoreTrajectory,
+            TrajectoryMetadata,
+        },
     };
     use numpy::{PyArray1, PyArrayMethods};
     use pyo3::{
@@ -1622,8 +1900,11 @@ mod tests {
         types::{PyAnyMethods, PyModule},
     };
 
-    use super::{register, solve_lambert, solve_lambert_transfer, solve_mga_transfer};
-    use crate::types::context::PyContext;
+    use super::{
+        propagate_mga_transfer_solution, register, solve_lambert,
+        solve_lambert_trajectory_transfer, solve_lambert_transfer, solve_mga_transfer,
+    };
+    use crate::types::{context::PyContext, trajectory::Trajectory as PyTrajectory};
 
     struct MockSpice;
 
@@ -1702,6 +1983,37 @@ mod tests {
         }
     }
 
+    fn inertial_py_trajectory(
+        epoch_et: f64,
+        times: [f64; 2],
+        states: [[f64; 6]; 2],
+    ) -> PyTrajectory {
+        let frame = Frame::new(
+            FrameOrigin::CentralBody("sun".to_string()),
+            FrameAxes::Inertial(InertialAxes::J2000),
+        );
+        let flat_states = states
+            .into_iter()
+            .flat_map(|state| state.into_iter())
+            .collect::<Vec<_>>();
+        let inner = CoreTrajectory::new(
+            times.to_vec(),
+            flat_states,
+            6,
+            frame,
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: Some(epoch_et),
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 0,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .expect("test trajectory should build");
+        PyTrajectory { inner }
+    }
+
     #[test]
     fn register_still_exports_transfer_entrypoints() {
         Python::initialize();
@@ -1711,10 +2023,18 @@ mod tests {
             for name in [
                 "solve_lambert",
                 "solve_lambert_transfer",
+                "solve_lambert_trajectory_transfer",
                 "solve_porkchop_transfer",
                 "solve_mga_transfer",
+                "propagate_mga_transfer_solution",
             ] {
                 assert!(module.getattr(name).is_ok(), "missing export {name}");
+            }
+            for name in ["solve_mga", "solve_mga_global"] {
+                assert!(
+                    module.getattr(name).is_err(),
+                    "legacy explicit-ephemeris MGA entrypoint should not be exported: {name}"
+                );
             }
         });
     }
@@ -1776,6 +2096,49 @@ mod tests {
     }
 
     #[test]
+    fn solve_lambert_trajectory_transfer_uses_history_backed_service_boundary() {
+        Python::initialize();
+        Python::attach(|py| {
+            let departure = inertial_py_trajectory(
+                0.0,
+                [0.0, 86_400.0],
+                [
+                    [100_000.0, 5_000.0, 0.0, 0.0, 30.0, 0.0],
+                    [186_400.0, 5_000.0, 0.0, 0.0, 30.0, 0.0],
+                ],
+            );
+            let arrival = inertial_py_trajectory(
+                0.0,
+                [0.0, 86_400.0],
+                [
+                    [10_000.0, 150_000.0, 0.0, -20.0, 0.0, 0.0],
+                    [10_000.0, 193_200.0, 0.0, -20.0, 0.0, 0.0],
+                ],
+            );
+            let ctx = test_context();
+
+            let result = solve_lambert_trajectory_transfer(
+                py,
+                &departure,
+                &arrival,
+                0.0,
+                86_400.0,
+                1.327_124_400_18e11,
+                &ctx,
+                0,
+                true,
+                "short",
+                "right",
+            )
+            .expect("trajectory-backed Lambert should execute through the transfer service");
+
+            assert!(result.mu.is_finite());
+            assert_eq!(result.departure_state.state_layout, "translational6");
+            assert_eq!(result.arrival_state.state_layout, "translational6");
+        });
+    }
+
+    #[test]
     fn solve_mga_transfer_runs_without_python_body_state_fallback() {
         Python::initialize();
         Python::attach(|py| {
@@ -1829,6 +2192,106 @@ mod tests {
                 result.sequence,
                 vec!["earth".to_string(), "mars".to_string()]
             );
+            assert_eq!(result.central_body.as_deref(), Some("sun"));
+            assert!(
+                result
+                    .mu_central
+                    .is_some_and(|mu| mu.is_finite() && mu > 0.0)
+            );
         });
+    }
+
+    #[test]
+    fn propagate_mga_transfer_solution_materializes_body_ephemeris_in_native_code() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let optimize_result = solve_mga_transfer(
+                py,
+                vec!["earth".into(), "mars".into()],
+                [0.0, 0.0],
+                120.0 * 86_400.0,
+                None,
+                [0.0, 20.0],
+                [30.0, 120.0],
+                [0.0, 1.0],
+                [0.0, 1.0],
+                None,
+                None,
+                None,
+                None,
+                None,
+                "mga",
+                "total_dv_orbit_insertion",
+                None,
+                200.0,
+                300.0,
+                0.0,
+                None,
+                None,
+                0,
+                true,
+                false,
+                true,
+                false,
+                1,
+                "sqp",
+                None,
+                0,
+                1,
+                false,
+                1,
+                5,
+                1.0e-5,
+                1,
+                0.01,
+                0,
+                8,
+                &ctx,
+            )
+            .expect("named-body MGA should build a solution for propagation");
+
+            let solution = optimize_result
+                .solutions
+                .first()
+                .expect("MGA optimization should return at least one solution")
+                .clone();
+            let propagated = propagate_mga_transfer_solution(py, &solution, &ctx, 32)
+                .expect("propagation should succeed");
+
+            assert_eq!(
+                propagated.sequence,
+                vec!["earth".to_string(), "mars".to_string()]
+            );
+            assert!(
+                propagated
+                    .body_ephemeris
+                    .iter()
+                    .any(|(name, _)| name == "sun"),
+                "native propagation should materialize central-body ephemeris"
+            );
+            assert_eq!(
+                propagated.trajectory.inner.metadata().epoch_et,
+                Some(solution.launch_epoch)
+            );
+        });
+    }
+
+    #[test]
+    fn compute_flyby_transfer_releases_gil_before_service_execution() {
+        let source = include_str!("transfers.rs");
+        let start = source
+            .find("fn compute_flyby_transfer")
+            .expect("compute_flyby_transfer should exist");
+        let end = source[start..]
+            .find("fn compute_tisserand_grids_transfer")
+            .map(|offset| start + offset)
+            .expect("compute_tisserand_grids_transfer should delimit the flyby binding");
+        let flyby_binding = &source[start..end];
+
+        assert!(
+            flyby_binding.contains(".detach("),
+            "service-backed flyby binding must release the GIL before native execution"
+        );
     }
 }
