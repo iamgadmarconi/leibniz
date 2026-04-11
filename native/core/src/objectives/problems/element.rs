@@ -11,7 +11,7 @@ use crate::{
         primer::propagate_plan_response,
         types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
     },
-    numerics::math::{join_state, norm3, orbital_period, position, split_pos_vel, velocity},
+    numerics::math::{join_state, norm3, orbital_period, position, split_pos_vel},
     objectives::{
         planner::build_dynamics_model,
         seeds::{seed_element_target, seed_element_target_gve, seed_multi_element_gve},
@@ -432,14 +432,14 @@ fn build_nlp(
             Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
         };
 
-        let fs = match response
-            .trajectory
-            .state_at_index(response.trajectory.n_points().saturating_sub(1))
-        {
+        let final_state = match response.trajectory.final_state() {
             Ok(state) => state,
             Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
         };
-        let (r_f, v_f) = split_pos_vel(fs);
+        let (r_f, v_f) = match final_state.translational_components() {
+            Ok(components) => components,
+            Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
+        };
         if !r_f.iter().chain(v_f.iter()).all(|x| x.is_finite()) {
             return vec![INFEASIBLE_PENALTY; n_constraints];
         }
@@ -632,10 +632,9 @@ fn extract_result(
                 )
             })
             .and_then(|response| {
-                let fs = response
-                    .trajectory
-                    .state_at_index(response.trajectory.n_points().saturating_sub(1))?;
-                Ok(join_state(position(fs), velocity(fs)))
+                let state = response.trajectory.final_state()?;
+                let (position, velocity) = state.translational_components()?;
+                Ok(join_state(position, velocity))
             })
             .unwrap_or(ctx.state)
     } else {

@@ -297,6 +297,7 @@ fn solve_porkchop_transfer<'py>(
     };
 
     Ok(PorkchopResult {
+        central_body: Some(payload.central_body.clone()),
         c3_departure_flat: payload.solution.c3_departure_grid.clone(),
         v_inf_arrival_flat: payload.solution.v_inf_arrival_grid.clone(),
         tof_days_flat: payload.solution.tof_days_grid.clone(),
@@ -451,6 +452,7 @@ fn solve_lambert_porkchop<'py>(
         .map_err(to_py_err)?;
 
     Ok(PorkchopResult {
+        central_body: None,
         c3_departure_flat: solution.c3_departure_grid,
         v_inf_arrival_flat: solution.v_inf_arrival_grid,
         tof_days_flat: solution.tof_days_grid,

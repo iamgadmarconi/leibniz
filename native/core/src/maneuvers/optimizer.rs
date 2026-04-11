@@ -31,7 +31,7 @@ fn propagate_final_state(
         integrator,
         PROPAGATION_STEPS,
     )?;
-    response.trajectory.interpolate_at(t_end)
+    Ok(response.trajectory.state_at(t_end)?.to_state_vector())
 }
 
 fn build_burns(x: &[f64], n_burns: usize) -> Vec<ImpulsiveBurnSpec> {

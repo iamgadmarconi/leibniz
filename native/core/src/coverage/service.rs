@@ -92,7 +92,7 @@ fn trajectory_body_fixed_states(
             let relative_time = trajectory.times()[index];
             let absolute_epoch = trajectory_epoch + relative_time;
             let sample_time = absolute_epoch - scenario_epoch;
-            let state = trajectory.typed_state_at_index(index)?;
+            let state = trajectory.state_at(relative_time)?;
             let (position, _) = state.translational_components()?;
             let mut inertial_position = [position[0], position[1], position[2]];
 

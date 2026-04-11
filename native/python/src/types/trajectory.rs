@@ -960,6 +960,96 @@ mod tests {
     }
 
     #[test]
+    fn state_at_materializes_hamiltonian6_with_q_and_p_coordinates() {
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let times = PyArray1::from_vec(py, vec![0.0, 1.0]);
+            let states = PyArray2::from_vec2(
+                py,
+                &[
+                    vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                    vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+                ],
+            )
+            .expect("states should allocate");
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("state_layout", "hamiltonian6")
+                .expect("kwargs should accept state_layout");
+
+            let trajectory = trajectory
+                .call((times, states), Some(&kwargs))
+                .expect("constructor should accept hamiltonian6 layout");
+
+            let state = trajectory
+                .call_method1("state_at", (0.5,))
+                .expect("trajectory should expose state_at");
+
+            let state_layout: String = state
+                .getattr("state_layout")
+                .expect("state should expose state_layout")
+                .extract()
+                .expect("state_layout should extract");
+            let frame_semantics: String = state
+                .getattr("frame_semantics")
+                .expect("state should expose frame_semantics")
+                .extract()
+                .expect("frame_semantics should extract");
+            let q: Vec<f64> = state
+                .getattr("q")
+                .expect("hamiltonian state should expose q")
+                .extract()
+                .expect("q should extract");
+            let p: Vec<f64> = state
+                .getattr("p")
+                .expect("hamiltonian state should expose p")
+                .extract()
+                .expect("p should extract");
+
+            assert_eq!(state_layout, "hamiltonian6");
+            assert_eq!(frame_semantics, "hamiltonian_canonical");
+            assert_eq!(q, vec![4.0, 5.0, 6.0]);
+            assert_eq!(p, vec![7.0, 8.0, 9.0]);
+        });
+    }
+
+    #[test]
+    fn positions_and_velocities_reject_hamiltonian6_layout() {
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let times = PyArray1::from_vec(py, vec![0.0, 1.0]);
+            let states = PyArray2::from_vec2(
+                py,
+                &[
+                    vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                    vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+                ],
+            )
+            .expect("states should allocate");
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("state_layout", "hamiltonian6")
+                .expect("kwargs should accept state_layout");
+
+            let trajectory = trajectory
+                .call((times, states), Some(&kwargs))
+                .expect("constructor should accept hamiltonian6 layout");
+
+            let positions_err = trajectory
+                .getattr("positions")
+                .expect_err("positions should reject Hamiltonian layout");
+            let velocities_err = trajectory
+                .getattr("velocities")
+                .expect_err("velocities should reject Hamiltonian layout");
+
+            assert!(positions_err.to_string().contains("hamiltonian6"));
+            assert!(velocities_err.to_string().contains("hamiltonian6"));
+        });
+    }
+
+    #[test]
     fn positions_and_velocities_reject_arbitrary_layout() {
         Python::initialize();
         Python::attach(|py| {

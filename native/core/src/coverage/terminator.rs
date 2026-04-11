@@ -10,6 +10,7 @@
 use crate::{
     context::Context,
     coverage::groundtrack::{body_fixed_rotations, resample_positions},
+    errors::LeibnizResult,
     frames::{FrameBundle, resolve_body_positions},
     numerics::math::{cross3, mul_mat3_vec3, norm3, normalize3, sub3},
 };
@@ -98,6 +99,24 @@ impl TerminatorService {
             .map(|(s, r)| sub3(*s, *r))
             .collect();
         Some(terminator_from_sun_positions(&sun_rel, n_curve_points))
+    }
+
+    pub fn compute_from_context(
+        ctx: &Context<'_>,
+        reference_body: &str,
+        sample_times: &[f64],
+        n_curve_points: usize,
+    ) -> LeibnizResult<Option<Terminator>> {
+        let ephem = ctx
+            .bodies()
+            .build_frame_bundle(&[reference_body, "sun"], sample_times, ctx)?;
+        Ok(Self::compute(
+            ctx,
+            reference_body,
+            &ephem,
+            Some(sample_times),
+            n_curve_points,
+        ))
     }
 }
 

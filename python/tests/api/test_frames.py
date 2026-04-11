@@ -162,6 +162,53 @@ class TestFrameTransformCanonicalTrajectory:
 
 
 # ---------------------------------------------------------------------------
+# LVLH basis helper
+# ---------------------------------------------------------------------------
+
+
+class TestLvlhBasis:
+    def test_lvlh_basis_uses_canonical_trajectory_projections(self):
+        frames = Frames("earth")
+
+        class FakeTrajectory:
+            @property
+            def times(self):
+                return np.asarray([0.0, 1.0], dtype=np.float64)
+
+            @property
+            def positions(self):
+                return np.asarray([[7000.0, 0.0, 0.0], [0.0, 7000.0, 0.0]], dtype=np.float64)
+
+            @property
+            def velocities(self):
+                return np.asarray([[0.0, 7.5, 0.0], [-7.5, 0.0, 0.0]], dtype=np.float64)
+
+            @property
+            def states(self):
+                raise AssertionError("lvlh_basis should not read raw trajectory.states")
+
+        basis = frames.lvlh_basis(FakeTrajectory())
+
+        assert np.asarray(basis.basis).shape == (2, 3, 3)
+
+    def test_lvlh_basis_rejects_hamiltonian_layout_via_projection_helpers(self):
+        frames = Frames("earth")
+        trajectory = _native.Trajectory(
+            np.asarray([0.0, 1.0], dtype=np.float64),
+            np.asarray(
+                [[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [7.0, 8.0, 9.0, 10.0, 11.0, 12.0]],
+                dtype=np.float64,
+            ),
+            central_body="earth",
+            epoch_et=0.0,
+            state_layout="hamiltonian6",
+        )
+
+        with pytest.raises(ValueError, match="hamiltonian6"):
+            frames.lvlh_basis(trajectory)
+
+
+# ---------------------------------------------------------------------------
 # Ground track
 # ---------------------------------------------------------------------------
 

@@ -65,13 +65,14 @@ pub struct Trajectory {
 }
 
 impl Trajectory {
-    /// Create a new `Trajectory`, validating that the flat state buffer has the
-    /// expected length `times.len() * dim`.
+    /// Create a new `Trajectory`, validating history, layout, and buffer shape
+    /// invariants up front.
     ///
     /// # Errors
     ///
-    /// Returns [`LeibnizError`] if `states_flat.len() != times.len() * dim`,
-    /// or if `derivatives_flat` is `Some` with a mismatched length.
+    /// Returns [`LeibnizError`] if the history is empty, times are not
+    /// strictly increasing, the fixed layout and `dim` disagree, or the state
+    /// / derivative buffers do not match `times.len() * dim`.
     pub fn new(
         times: Vec<f64>,
         states_flat: Vec<f64>,
@@ -81,27 +82,13 @@ impl Trajectory {
         metadata: TrajectoryMetadata,
         derivatives_flat: Option<Vec<f64>>,
     ) -> LeibnizResult<Self> {
-        let expected_len = times.len() * dim;
-        if states_flat.len() != expected_len {
-            return Err(LeibnizError::validation(format!(
-                "states_flat length {} does not match times.len() ({}) * dim ({}) = {}",
-                states_flat.len(),
-                times.len(),
-                dim,
-                expected_len,
-            )));
-        }
-        if let Some(ref d) = derivatives_flat {
-            if d.len() != expected_len {
-                return Err(LeibnizError::validation(format!(
-                    "derivatives_flat length {} does not match times.len() ({}) * dim ({}) = {}",
-                    d.len(),
-                    times.len(),
-                    dim,
-                    expected_len,
-                )));
-            }
-        }
+        Self::validate_construction(
+            &times,
+            states_flat.len(),
+            dim,
+            metadata.state_layout,
+            derivatives_flat.as_ref().map(Vec::len),
+        )?;
         Ok(Self {
             times,
             states_flat,
@@ -200,45 +187,6 @@ impl Trajectory {
     pub fn state_at(&self, t: f64) -> LeibnizResult<SpacecraftState> {
         let flat_state = self.interpolate_state_vector_at(t)?;
         self.decode_spacecraft_state(&flat_state, t)
-    }
-
-    /// Interpolate the full logical state vector at trajectory time `t`.
-    ///
-    /// Uses the same interpolation kernel choice as [`Trajectory::state_at`],
-    /// but returns the raw full-state vector for layouts with an explicit
-    /// materialization contract.
-    ///
-    /// Layout policy:
-    /// - [`StateLayout::Translational6`]: return all 6 translational
-    ///   components.
-    /// - [`StateLayout::TranslationalMass7`]: return the translational state
-    ///   plus mass.
-    /// - [`StateLayout::Variational42`]: return the full augmented state.
-    /// - [`StateLayout::Arbitrary`]: reject until an explicit materializer is
-    ///   implemented for the layout.
-    pub fn interpolate_at(&self, t: f64) -> LeibnizResult<Vec<f64>> {
-        let flat_state = self.interpolate_state_vector_at(t)?;
-        match self.metadata.state_layout {
-            StateLayout::Translational6 => {
-                self.ensure_layout_dimension(StateLayout::Translational6, flat_state.len())?;
-                Ok(flat_state)
-            }
-            StateLayout::TranslationalMass7 => {
-                self.ensure_layout_dimension(StateLayout::TranslationalMass7, flat_state.len())?;
-                Ok(flat_state)
-            }
-            StateLayout::Variational42 => {
-                self.ensure_layout_dimension(StateLayout::Variational42, flat_state.len())?;
-                Ok(flat_state)
-            }
-            StateLayout::Hamiltonian6 => {
-                self.ensure_layout_dimension(StateLayout::Hamiltonian6, flat_state.len())?;
-                Ok(flat_state)
-            }
-            StateLayout::Arbitrary => Err(LeibnizError::validation(
-                "trajectory point queries require a concrete supported state layout, got Arbitrary",
-            )),
-        }
     }
 
     /// Materialize the first trajectory knot as a typed spacecraft state.
@@ -365,16 +313,13 @@ impl Trajectory {
     ///
     /// Returns [`LeibnizError`] if `new_states_flat.len() != n_points() * dim()`.
     pub fn with_states(self, new_states_flat: Vec<f64>) -> LeibnizResult<Self> {
-        let expected_len = self.times.len() * self.dim;
-        if new_states_flat.len() != expected_len {
-            return Err(LeibnizError::validation(format!(
-                "new states_flat length {} does not match expected {} (n_points={} * dim={})",
-                new_states_flat.len(),
-                expected_len,
-                self.times.len(),
-                self.dim,
-            )));
-        }
+        Self::validate_construction(
+            &self.times,
+            new_states_flat.len(),
+            self.dim,
+            self.metadata.state_layout,
+            None,
+        )?;
         Ok(Self {
             states_flat: new_states_flat,
             derivatives_flat: None,
@@ -393,18 +338,13 @@ impl Trajectory {
     /// Returns [`LeibnizError`] if the derivative buffer length does not match
     /// `n_points() * dim()`.
     pub fn with_derivatives(self, derivatives_flat: Option<Vec<f64>>) -> LeibnizResult<Self> {
-        if let Some(ref d) = derivatives_flat {
-            let expected = self.times.len() * self.dim;
-            if d.len() != expected {
-                return Err(LeibnizError::validation(format!(
-                    "derivatives_flat length {} does not match expected {} (n_points={} * dim={})",
-                    d.len(),
-                    expected,
-                    self.times.len(),
-                    self.dim,
-                )));
-            }
-        }
+        Self::validate_construction(
+            &self.times,
+            self.states_flat.len(),
+            self.dim,
+            self.metadata.state_layout,
+            derivatives_flat.as_ref().map(Vec::len),
+        )?;
         Ok(Self {
             derivatives_flat,
             times: self.times,
@@ -828,6 +768,72 @@ impl Trajectory {
 // ---------------------------------------------------------------------------
 
 impl Trajectory {
+    fn validate_construction(
+        times: &[f64],
+        states_len: usize,
+        dim: usize,
+        state_layout: StateLayout,
+        derivatives_len: Option<usize>,
+    ) -> LeibnizResult<()> {
+        if times.is_empty() {
+            return Err(LeibnizError::validation(
+                "trajectory histories cannot be empty",
+            ));
+        }
+
+        if times.windows(2).any(|pair| pair[1] <= pair[0]) {
+            return Err(LeibnizError::validation(
+                "trajectory times must be strictly increasing",
+            ));
+        }
+
+        if dim == 0 {
+            return Err(LeibnizError::validation(
+                "trajectory dim must be greater than zero",
+            ));
+        }
+
+        if let Some(expected_dim) = state_layout.expected_dim()
+            && dim != expected_dim
+        {
+            return Err(LeibnizError::validation(format!(
+                "trajectory layout {:?} expects dim {}, got {}",
+                state_layout, expected_dim, dim
+            )));
+        }
+
+        let expected_len = times.len().checked_mul(dim).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "trajectory shape overflow for {} points and dim {}",
+                times.len(),
+                dim
+            ))
+        })?;
+        if states_len != expected_len {
+            return Err(LeibnizError::validation(format!(
+                "states_flat length {} does not match times.len() ({}) * dim ({}) = {}",
+                states_len,
+                times.len(),
+                dim,
+                expected_len,
+            )));
+        }
+
+        if let Some(derivatives_len) = derivatives_len
+            && derivatives_len != expected_len
+        {
+            return Err(LeibnizError::validation(format!(
+                "derivatives_flat length {} does not match times.len() ({}) * dim ({}) = {}",
+                derivatives_len,
+                times.len(),
+                dim,
+                expected_len,
+            )));
+        }
+
+        Ok(())
+    }
+
     fn interpolate_state_vector_at(&self, t: f64) -> LeibnizResult<Vec<f64>> {
         if !t.is_finite() {
             return Err(LeibnizError::validation(
@@ -1036,7 +1042,7 @@ fn states6_with_mass_to_flat(states: &[[f64; 6]], masses: &[f64]) -> Vec<f64> {
 mod tests {
     use super::*;
     use crate::{
-        spacecraft::{FrameSemantics, FrameSpec, TimeTag},
+        spacecraft::{FrameSpec, TimeTag},
         spice::SpiceBackend,
     };
 
@@ -1083,6 +1089,41 @@ mod tests {
     }
 
     #[test]
+    fn new_should_reject_empty_histories() {
+        let result = Trajectory::new(
+            vec![],
+            vec![],
+            6,
+            sample_frame(),
+            sample_units(),
+            sample_metadata(),
+            None,
+        );
+
+        let err = result.expect_err("empty trajectories should be rejected");
+        assert!(err.to_string().contains("empty"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn new_should_reject_non_monotonic_times() {
+        let result = Trajectory::new(
+            vec![0.0, 1.0, 1.0],
+            vec![0.0; 18],
+            6,
+            sample_frame(),
+            sample_units(),
+            sample_metadata(),
+            None,
+        );
+
+        let err = result.expect_err("duplicate knot times should be rejected");
+        assert!(
+            err.to_string().contains("strictly increasing"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn new_should_reject_mismatched_state_dimensions() {
         let times = vec![0.0, 1.0];
         let states_flat = vec![1.0, 2.0, 3.0]; // 3 != 2 * 6 = 12
@@ -1119,6 +1160,25 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("derivatives_flat"));
+    }
+
+    #[test]
+    fn new_should_reject_fixed_layout_dim_mismatches() {
+        let result = Trajectory::new(
+            vec![0.0, 1.0],
+            vec![0.0; 14],
+            7,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::Translational6),
+            None,
+        );
+
+        let err = result.expect_err("fixed-layout dim mismatches should be rejected");
+        assert!(
+            err.to_string().contains("expects dim"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -1314,58 +1374,37 @@ mod tests {
     }
 
     #[test]
-    fn interpolate_at_returns_full_translational_mass7_state_vector() {
+    fn state_at_materializes_hamiltonian_state_with_canonical_coordinates() {
         let traj = Trajectory::new(
             vec![0.0, 1.0],
             vec![
-                7000.0, 10.0, -5.0, 0.1, 7.4, -0.2, 500.0, 6995.0, 20.0, -7.0, -0.1, 7.3, -0.3,
-                497.5,
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
             ],
-            7,
+            6,
             sample_frame(),
             sample_units(),
-            trajectory_metadata_with_layout(StateLayout::TranslationalMass7),
+            trajectory_metadata_with_layout(StateLayout::Hamiltonian6),
             None,
         )
         .unwrap();
 
         let state = traj
-            .interpolate_at(0.5)
-            .expect("midpoint query should preserve the full translational-mass layout");
+            .state_at(0.5)
+            .expect("hamiltonian midpoint should materialize");
+        let (q, p) = state
+            .hamiltonian_coordinates()
+            .expect("hamiltonian state should preserve q/p coordinates");
 
-        assert_eq!(state, vec![6997.5, 15.0, -6.0, 0.0, 7.35, -0.25, 498.75]);
+        assert_eq!(state.state_layout(), StateLayout::Hamiltonian6);
+        assert_eq!(state.time(), &TimeTag::EphemerisTime(0.5));
+        assert_eq!(state.frame(), &FrameSpec::hamiltonian("j2000@earth"));
+        assert_eq!(q, [4.0, 5.0, 6.0]);
+        assert_eq!(p, [7.0, 8.0, 9.0]);
+        assert_eq!(state.to_state_vector(), vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
     }
 
     #[test]
-    fn interpolate_at_returns_full_variational42_state_vector() {
-        let times = vec![0.0, 1.0];
-        let state0: Vec<f64> = (0..42).map(|value| value as f64).collect();
-        let state1: Vec<f64> = (0..42).map(|value| value as f64 + 42.0).collect();
-        let mut states_flat = state0.clone();
-        states_flat.extend_from_slice(&state1);
-        let traj = Trajectory::new(
-            times,
-            states_flat,
-            42,
-            sample_frame(),
-            sample_units(),
-            trajectory_metadata_with_layout(StateLayout::Variational42),
-            None,
-        )
-        .unwrap();
-
-        let state = traj
-            .interpolate_at(0.5)
-            .expect("variational midpoint should preserve the full augmented state");
-
-        assert_eq!(
-            state,
-            (21..=62).map(|value| value as f64).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn interpolate_at_rejects_arbitrary_layout_without_explicit_materializer() {
+    fn state_at_rejects_arbitrary_layout_without_supported_materializer() {
         let traj = Trajectory::new(
             vec![0.0, 1.0],
             vec![
@@ -1379,9 +1418,37 @@ mod tests {
         )
         .unwrap();
 
-        let err = traj.interpolate_at(0.5).unwrap_err().to_string();
+        let err = traj.state_at(0.5).unwrap_err().to_string();
 
         assert!(err.contains("Arbitrary"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn sample_at_preserves_hamiltonian6_layout_and_materialization() {
+        let traj = Trajectory::new(
+            vec![0.0, 1.0],
+            vec![
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+            ],
+            6,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::Hamiltonian6),
+            None,
+        )
+        .unwrap();
+
+        let result = traj.sample_at(&[0.5]).unwrap();
+        let state = result
+            .typed_state_at_index(0)
+            .expect("resampled Hamiltonian trajectory should stay materializable");
+        let (q, p) = state
+            .hamiltonian_coordinates()
+            .expect("resampled Hamiltonian state should preserve q/p coordinates");
+
+        assert_eq!(result.metadata().state_layout, StateLayout::Hamiltonian6);
+        assert_eq!(q, [4.0, 5.0, 6.0]);
+        assert_eq!(p, [7.0, 8.0, 9.0]);
     }
 
     #[test]
@@ -1457,7 +1524,7 @@ mod tests {
             2,
             sample_frame(),
             sample_units(),
-            sample_metadata(),
+            trajectory_metadata_with_layout(StateLayout::Arbitrary),
             Some(derivs.clone()),
         )
         .unwrap();
@@ -1507,7 +1574,7 @@ mod tests {
             2,
             sample_frame(),
             sample_units(),
-            sample_metadata(),
+            trajectory_metadata_with_layout(StateLayout::Arbitrary),
             Some(derivs),
         )
         .unwrap();
@@ -1552,7 +1619,7 @@ mod tests {
             1,
             sample_frame(),
             sample_units(),
-            sample_metadata(),
+            trajectory_metadata_with_layout(StateLayout::Arbitrary),
             Some(derivs),
         )
         .unwrap();
@@ -1600,7 +1667,7 @@ mod tests {
             1,
             sample_frame(),
             sample_units(),
-            sample_metadata(),
+            trajectory_metadata_with_layout(StateLayout::Arbitrary),
             Some(derivs),
         )
         .unwrap();
@@ -1873,11 +1940,11 @@ mod tests {
             2,
             sample_frame(),
             sample_units(),
-            sample_metadata(),
+            trajectory_metadata_with_layout(StateLayout::Arbitrary),
             None,
         )
         .unwrap();
-        let result = traj.sample_at(&[5.0, 6.0, 4.0]).unwrap();
+        let result = traj.sample_at(&[4.0, 5.0, 6.0]).unwrap();
         // All queries on a single-point trajectory return that point
         for i in 0..3 {
             let s = result.state_at_index(i).unwrap();
@@ -2157,6 +2224,32 @@ mod tests {
         let err = traj.transform_frame(&target, &ctx).unwrap_err().to_string();
 
         assert!(err.contains("Variational42"), "unexpected error: {err}");
+        assert!(!err.contains("dim="), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn transform_frame_rejects_hamiltonian6_layout_with_layout_specific_error() {
+        let mock = MockSpice;
+        let bodies = crate::bodies::BodyRegistry::new();
+        let ctx = crate::context::Context::new(&mock, &bodies);
+        let target = Frame::new(
+            FrameOrigin::CentralBody("earth".into()),
+            FrameAxes::Inertial(InertialAxes::EclipJ2000),
+        );
+        let traj = Trajectory::new(
+            vec![0.0],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            6,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::Hamiltonian6),
+            None,
+        )
+        .unwrap();
+
+        let err = traj.transform_frame(&target, &ctx).unwrap_err().to_string();
+
+        assert!(err.contains("Hamiltonian6"), "unexpected error: {err}");
         assert!(!err.contains("dim="), "unexpected error: {err}");
     }
 

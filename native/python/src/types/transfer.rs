@@ -291,6 +291,7 @@ impl DeltaVResult {
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PorkchopResult {
+    pub(crate) central_body: Option<String>,
     pub(crate) c3_departure_flat: Vec<f64>,
     pub(crate) v_inf_arrival_flat: Vec<f64>,
     pub(crate) tof_days_flat: Vec<f64>,
@@ -306,6 +307,10 @@ pub struct PorkchopResult {
 
 #[pymethods]
 impl PorkchopResult {
+    #[getter]
+    fn central_body(&self) -> Option<&str> {
+        self.central_body.as_deref()
+    }
     #[getter]
     fn c3_departure_grid<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         crate::bindings::py_arrays::flat_to_pyarray2(
@@ -368,6 +373,7 @@ impl PorkchopResult {
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
+        d.set_item("central_body", self.central_body())?;
         d.set_item("c3_departure_grid", self.c3_departure_grid(py)?)?;
         d.set_item("v_inf_arrival_grid", self.v_inf_arrival_grid(py)?)?;
         d.set_item("tof_days_grid", self.tof_days_grid(py)?)?;
@@ -384,8 +390,8 @@ impl PorkchopResult {
 
     fn __repr__(&self) -> String {
         format!(
-            "PorkchopResult(departures={}, arrivals={}, feasible={})",
-            self.n_departures, self.n_arrivals, self.feasible_count,
+            "PorkchopResult(central_body={:?}, departures={}, arrivals={}, feasible={})",
+            self.central_body, self.n_departures, self.n_arrivals, self.feasible_count,
         )
     }
 }
