@@ -345,7 +345,10 @@ mod tests {
     fn cr3bp_request() -> PyPropagationRequest {
         PyPropagationRequest::new(
             PyScenarioSpec::from_parts(
-                PyDynamicsSpec::cr3bp(Some("earth_moon".into()), None),
+                PyDynamicsSpec::cr3bp(crate::types::cr3bp::PyCr3bpSystemInput::Named(
+                    "earth_moon".into(),
+                ))
+                .expect("earth_moon should resolve"),
                 Some(vec!["earth".into(), "moon".into()]),
                 None,
                 None,

@@ -1571,6 +1571,7 @@ mod tests {
     use crate::{
         bodies::BodyRegistry,
         context::Context,
+        cr3bp::Cr3bpDynamicSystem,
         dynamics::{HamiltonianModel, ModelSpec, PerturbationTransform, context::UnitSystem},
         errors::{LeibnizError, LeibnizResult},
         integrators::{IntegratorConfig, IntegratorMethod},
@@ -2268,10 +2269,8 @@ mod tests {
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
                 DynamicsSpec::Cr3bp {
-                    system: Some("earth_moon".into()),
-                    primary: None,
-                    secondary: None,
-                    mu: None,
+                    system: Cr3bpDynamicSystem::named("earth_moon")
+                        .expect("earth_moon should resolve"),
                 },
                 "EM_ROT",
                 None,
@@ -2317,10 +2316,8 @@ mod tests {
         let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             ScenarioSpec::new(
                 DynamicsSpec::Cr3bp {
-                    system: Some("earth_moon".into()),
-                    primary: None,
-                    secondary: None,
-                    mu: None,
+                    system: Cr3bpDynamicSystem::named("earth_moon")
+                        .expect("earth_moon should resolve"),
                 },
                 "EM_ROT",
                 None,
@@ -2358,10 +2355,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let scenario = ScenarioSpec::new(
             DynamicsSpec::Cr3bp {
-                system: Some("earth_moon".into()),
-                primary: None,
-                secondary: None,
-                mu: None,
+                system: Cr3bpDynamicSystem::named("earth_moon").expect("earth_moon should resolve"),
             },
             "EM_ROT",
             None,
@@ -2437,10 +2431,7 @@ mod tests {
         let earth = BodyId::new("earth").expect("body id should build");
         let scenario = ScenarioSpec::new(
             DynamicsSpec::Cr3bp {
-                system: Some("earth_moon".into()),
-                primary: None,
-                secondary: None,
-                mu: None,
+                system: Cr3bpDynamicSystem::named("earth_moon").expect("earth_moon should resolve"),
             },
             "EM_ROT",
             Some(0.0),

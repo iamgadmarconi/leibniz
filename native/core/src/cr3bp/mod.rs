@@ -31,8 +31,8 @@ pub use systems::{
 #[cfg(test)]
 mod service_boundary_tests {
     use super::{
-        Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
-        named_system,
+        Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
+        OrbitFamilySeedRequest, named_system,
     };
     use crate::{
         bodies::BodyRegistry,
@@ -124,12 +124,13 @@ mod service_boundary_tests {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
+        let system = Cr3bpDynamicSystem::from_static(
+            &named_system("earth_moon").expect("earth_moon should resolve"),
+        );
         let request = super::service::Cr3bpOrbitFamilyRequest {
-            system: named_system("earth_moon").expect("earth_moon should resolve"),
+            system: system.clone(),
             seed: OrbitFamilySeedRequest {
-                mu: named_system("earth_moon")
-                    .expect("earth_moon should resolve")
-                    .mu,
+                mu: system.mu,
                 family: Cr3bpPeriodicOrbitFamily::Lyapunov,
                 libration_point: Cr3bpLibrationPointId::L1,
                 amplitude_x: Some(0.01),
@@ -161,9 +162,53 @@ mod service_boundary_tests {
     }
 
     #[test]
+    fn orbit_family_service_accepts_dynamic_systems_through_shared_boundary() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let mars = bodies.get("mars").expect("mars should resolve");
+        let phobos = bodies.get("phobos").expect("phobos should resolve");
+        let system = Cr3bpDynamicSystem::from_bodies(mars, phobos, 9376.0);
+        let request = super::service::Cr3bpOrbitFamilyRequest {
+            system: system.clone(),
+            seed: OrbitFamilySeedRequest {
+                mu: system.mu,
+                family: Cr3bpPeriodicOrbitFamily::Lyapunov,
+                libration_point: Cr3bpLibrationPointId::L1,
+                amplitude_x: Some(0.01),
+                amplitude_y: None,
+                amplitude_z: None,
+                zenith: Cr3bpZenith::Northern,
+                target_jacobi: None,
+            },
+            target: super::service::Cr3bpOrbitFamilyTarget::Auto,
+            target_parameter: None,
+            step_size: 0.02,
+            max_members: 2,
+            propagation_steps: 32,
+        };
+
+        let result = super::service::Cr3bpService::generate_orbit_family(request, ctx)
+            .expect("orbit-family service should accept typed dynamic systems");
+
+        assert!(!result.members.is_empty());
+        let first = &result.members[0].trajectory;
+        assert_eq!(
+            first.frame().origin,
+            FrameOrigin::SystemBarycenter {
+                primary: "mars".into(),
+                secondary: "phobos".into(),
+            }
+        );
+        assert!(matches!(first.frame().axes, FrameAxes::Synodic { .. }));
+    }
+
+    #[test]
     fn center_manifold_map_service_runs_from_typed_request_boundary() {
         let request = super::service::Cr3bpCenterManifoldMapRequest {
-            system: named_system("earth_moon").expect("earth_moon should resolve"),
+            system: Cr3bpDynamicSystem::from_static(
+                &named_system("earth_moon").expect("earth_moon should resolve"),
+            ),
             libration_point: Cr3bpLibrationPointId::L1,
             degree: 4,
             energy: 0.7,

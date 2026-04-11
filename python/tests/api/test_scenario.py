@@ -16,6 +16,25 @@ def test_cr3bp_builder_populates_world_membership_before_native_conversion():
     assert spec.dynamics.kind == "cr3bp"
 
 
+def test_cr3bp_builder_accepts_typed_system_before_native_conversion():
+    scenario = Scenario().set_cr3bp(
+        _native.Cr3bpSystem(
+            "mars",
+            "phobos",
+            mu_primary=42828.375816,
+            mu_secondary=0.0007112,
+            distance_scale_km=9376.0,
+        )
+    )
+
+    assert scenario.body_names == ["mars", "phobos"]
+
+    spec = scenario.to_native_spec()
+
+    assert isinstance(spec, _native.PyScenarioSpec)
+    assert spec.dynamics.kind == "cr3bp"
+
+
 def test_native_scenario_spec_no_longer_accepts_nbody_epoch_alias():
     with pytest.raises(TypeError):
         _native.PyScenarioSpec(

@@ -9,7 +9,6 @@ use crate::{
     atmosphere::AtmosphereConfig,
     bodies::CelestialBody,
     context::Context,
-    cr3bp::named_system,
     dynamics::{
         Cr3bpScaling, ModelSpec, NBodyEphemerisData, build_n_body_model_spec,
         build_nbody_ephemeris_from_registry,
@@ -719,26 +718,13 @@ fn resolve_dynamics_data(
             let body = resolve_body(central_body.as_str(), ctx)?;
             Ok(ResolvedDynamicsData::TwoBody { mu: body.mu_km3_s2 })
         }
-        DynamicsSpec::Cr3bp { system, mu, .. } => {
-            let resolved_system = system.as_deref().map(named_system).transpose()?;
-            let scaling = resolved_system.map(|system| Cr3bpScaling {
+        DynamicsSpec::Cr3bp { system } => Ok(ResolvedDynamicsData::Cr3bp {
+            mass_ratio: system.mu,
+            scaling: Some(Cr3bpScaling {
                 l_star: system.distance_scale_km,
                 t_star: system.time_scale_s(),
-            });
-            let mass_ratio = match (mu, resolved_system) {
-                (Some(value), _) => value.raw(),
-                (None, Some(system)) => system.mu,
-                (None, None) => {
-                    return Err(LeibnizError::validation(
-                        "cr3bp dynamics requires a system or mu",
-                    ));
-                }
-            };
-            Ok(ResolvedDynamicsData::Cr3bp {
-                mass_ratio,
-                scaling,
-            })
-        }
+            }),
+        }),
         DynamicsSpec::Hamiltonian { .. } => Ok(ResolvedDynamicsData::None),
         DynamicsSpec::NBody => {
             let body_names: Vec<&str> = scenario

@@ -8,11 +8,11 @@ use native_core::{
         PerturbationSpec as CorePerturbationSpec, ScenarioSpec as CoreScenarioSpec,
         SrpPerturbationDecl as CoreSrpPerturbationDecl,
     },
-    units::GravParam,
     validation::Validated,
 };
 use pyo3::{FromPyObject, exceptions::PyValueError, prelude::*};
 
+use crate::types::cr3bp::{PyCr3bpSystem, PyCr3bpSystemInput};
 #[cfg(test)]
 use crate::types::spacecraft::{PyFuelTankTransport, PyPropulsionTransport, PyThrusterTransport};
 
@@ -163,10 +163,7 @@ pub(crate) enum PyScenarioPerturbationTransport {
 enum PyDynamicsPayload {
     TwoBody,
     Cr3bp {
-        system: Option<String>,
-        primary_body: Option<String>,
-        secondary_body: Option<String>,
-        mu: Option<f64>,
+        system: PyCr3bpSystem,
     },
     NBody,
     Hamiltonian {
@@ -192,15 +189,10 @@ impl PyDynamicsSpec {
     #[staticmethod]
     #[pyo3(
         name = "cr3bp",
-        signature = (system = None, mu = None, primary_body = None, secondary_body = None)
+        signature = (system)
     )]
-    fn py_cr3bp(
-        system: Option<String>,
-        mu: Option<f64>,
-        primary_body: Option<String>,
-        secondary_body: Option<String>,
-    ) -> Self {
-        Self::cr3bp_with_bodies(system, mu, primary_body, secondary_body)
+    fn py_cr3bp(system: PyCr3bpSystemInput) -> PyResult<Self> {
+        Self::cr3bp(system)
     }
 
     #[staticmethod]
@@ -316,21 +308,23 @@ impl PyScenarioSpec {
             }
         }
 
-        if let PyDynamicsPayload::Cr3bp {
-            system,
-            primary_body,
-            secondary_body,
-            ..
-        } = &dynamics.payload
-        {
+        if let PyDynamicsPayload::Cr3bp { system } = &dynamics.payload {
             if body_names.as_ref().is_none_or(|names| names.is_empty()) {
                 return Err(PyValueError::new_err("cr3bp dynamics requires body_names"));
             }
-            if system.as_ref().is_none_or(|value| value.trim().is_empty())
-                && (primary_body.is_none() || secondary_body.is_none())
-            {
+            let includes_primary = body_names.as_ref().is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&system.inner.primary))
+            });
+            let includes_secondary = body_names.as_ref().is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&system.inner.secondary))
+            });
+            if !includes_primary || !includes_secondary {
                 return Err(PyValueError::new_err(
-                    "cr3bp dynamics requires a named system or explicit primary_body and secondary_body",
+                    "cr3bp body_names must include the system primary and secondary bodies",
                 ));
             }
         }
@@ -395,24 +389,14 @@ impl PyDynamicsSpec {
         }
     }
 
-    pub(crate) fn cr3bp(system: Option<String>, mu: Option<f64>) -> Self {
-        Self::cr3bp_with_bodies(system, mu, None, None)
-    }
-
-    pub(crate) fn cr3bp_with_bodies(
-        system: Option<String>,
-        mu: Option<f64>,
-        primary_body: Option<String>,
-        secondary_body: Option<String>,
-    ) -> Self {
-        Self {
+    pub(crate) fn cr3bp(system: PyCr3bpSystemInput) -> PyResult<Self> {
+        Ok(Self {
             payload: PyDynamicsPayload::Cr3bp {
-                system,
-                primary_body,
-                secondary_body,
-                mu,
+                system: PyCr3bpSystem {
+                    inner: system.to_core()?,
+                },
             },
-        }
+        })
     }
 
     pub(crate) fn nbody() -> Self {
@@ -447,40 +431,9 @@ impl PyDynamicsSpec {
     pub(crate) fn to_core(&self) -> PyResult<CoreDynamicsSpec> {
         Ok(match &self.payload {
             PyDynamicsPayload::TwoBody => CoreDynamicsSpec::TwoBody,
-            PyDynamicsPayload::Cr3bp {
-                system,
-                primary_body,
-                secondary_body,
-                mu,
-            } => {
-                let resolved_system = system
-                    .as_deref()
-                    .map(native_core::cr3bp::named_system)
-                    .transpose()
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                let resolved_primary = primary_body.clone().or_else(|| {
-                    resolved_system
-                        .as_ref()
-                        .map(|system| system.primary.to_string())
-                });
-                let resolved_secondary = secondary_body.clone().or_else(|| {
-                    resolved_system
-                        .as_ref()
-                        .map(|system| system.secondary.to_string())
-                });
-                CoreDynamicsSpec::Cr3bp {
-                    system: system.clone(),
-                    primary: resolved_primary
-                        .map(CoreBodyId::new)
-                        .transpose()
-                        .map_err(|err| PyValueError::new_err(err.to_string()))?,
-                    secondary: resolved_secondary
-                        .map(CoreBodyId::new)
-                        .transpose()
-                        .map_err(|err| PyValueError::new_err(err.to_string()))?,
-                    mu: mu.map(GravParam::new),
-                }
-            }
+            PyDynamicsPayload::Cr3bp { system } => CoreDynamicsSpec::Cr3bp {
+                system: system.inner.clone(),
+            },
             PyDynamicsPayload::NBody => CoreDynamicsSpec::NBody,
             PyDynamicsPayload::Hamiltonian { jac_h, clmo } => CoreDynamicsSpec::Hamiltonian {
                 jac_h: jac_h.clone(),
@@ -623,7 +576,8 @@ mod tests {
     fn py_scenario_spec_rejects_cr3bp_without_body_names() {
         Python::initialize();
         let err = PyScenarioSpec::from_parts(
-            PyDynamicsSpec::cr3bp(Some("earth_moon".into()), None),
+            PyDynamicsSpec::cr3bp(PyCr3bpSystemInput::Named("earth_moon".into()))
+                .expect("named system should build"),
             None,
             None,
             None,

@@ -1,6 +1,6 @@
 use super::{
-    Cr3bpLibrationPointId, Cr3bpManifoldRequest, Cr3bpManifoldResult, Cr3bpPeriodicOrbitFamily,
-    Cr3bpSystemDescriptor, Cr3bpZenith, OrbitFamilySeedRequest, PreparedCr3bpCenterManifold,
+    Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldRequest, Cr3bpManifoldResult,
+    Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest, PreparedCr3bpCenterManifold,
     corrected_initial_condition, families, manifolds, normal_form::prepare_center_manifold_runtime,
 };
 use crate::{
@@ -54,9 +54,9 @@ impl Cr3bpInitialConditionFamily {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Cr3bpInitialConditionRequest {
-    pub system: Cr3bpSystemDescriptor,
+    pub system: Cr3bpDynamicSystem,
     pub family: Cr3bpInitialConditionFamily,
     pub libration_point: Cr3bpLibrationPointId,
     pub amplitude_x: Option<f64>,
@@ -75,9 +75,9 @@ pub struct Cr3bpInitialConditionResult {
     pub jacobi: f64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Cr3bpOrbitFamilyRequest {
-    pub system: Cr3bpSystemDescriptor,
+    pub system: Cr3bpDynamicSystem,
     pub seed: OrbitFamilySeedRequest,
     pub target: Cr3bpOrbitFamilyTarget,
     pub target_parameter: Option<f64>,
@@ -100,9 +100,9 @@ pub struct Cr3bpOrbitFamilyResult {
     pub members: Vec<Cr3bpOrbitFamilyMember>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Cr3bpCenterManifoldRequest {
-    pub system: Cr3bpSystemDescriptor,
+    pub system: Cr3bpDynamicSystem,
     pub libration_point: Cr3bpLibrationPointId,
     pub degree: usize,
     pub energy: f64,
@@ -117,7 +117,7 @@ pub struct Cr3bpCenterManifoldResult {
 
 #[derive(Debug, Clone)]
 pub struct Cr3bpCenterManifoldMapRequest {
-    pub system: Cr3bpSystemDescriptor,
+    pub system: Cr3bpDynamicSystem,
     pub libration_point: Cr3bpLibrationPointId,
     pub degree: usize,
     pub energy: f64,
@@ -133,9 +133,9 @@ pub struct Cr3bpCenterManifoldMapResult {
     pub map: CoreCenterManifoldMapResult,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Cr3bpCenterManifoldLiftRequest {
-    pub system: Cr3bpSystemDescriptor,
+    pub system: Cr3bpDynamicSystem,
     pub libration_point: Cr3bpLibrationPointId,
     pub degree: usize,
     pub energy: f64,
@@ -249,15 +249,17 @@ impl Cr3bpService {
         )?;
         let validated = Validatable::validate(continuation_request)?;
         let continuation = crate::continuation::ContinuationService::run(validated)?;
+        let system = request.system.clone();
+        let propagation_steps = request.propagation_steps;
         let mut members = Vec::with_capacity(continuation.points.len());
         for (idx, point) in continuation.points.iter().enumerate() {
             members.push(Cr3bpOrbitFamilyMember {
                 id: format!("F{}", idx + 1),
                 trajectory: propagate_orbit_member(
-                    request.system,
+                    system.clone(),
                     &point.corrected_state,
                     point.full_period,
-                    request.propagation_steps,
+                    propagation_steps,
                     ctx,
                 )?,
                 period_nd: point.full_period,
@@ -267,7 +269,7 @@ impl Cr3bpService {
                     .try_into()
                     .map(|state: &[f64; 6]| {
                         crate::coordinates::cr3bp::energy_to_jacobi(
-                            crate::coordinates::cr3bp::crtbp_energy(state, request.system.mu),
+                            crate::coordinates::cr3bp::crtbp_energy(state, system.mu),
                         )
                     })
                     .unwrap_or(corrected.jacobi),
@@ -500,7 +502,7 @@ fn continuation_axis(
 }
 
 fn propagate_orbit_member(
-    system: Cr3bpSystemDescriptor,
+    system: Cr3bpDynamicSystem,
     corrected_state: &[f64],
     period_nd: f64,
     propagation_steps: usize,
@@ -509,23 +511,24 @@ fn propagate_orbit_member(
     let t_eval: Vec<f64> = (0..=propagation_steps)
         .map(|idx| period_nd * idx as f64 / propagation_steps as f64)
         .collect();
+    let frame_name = system.frame_name();
     let scenario = ScenarioSpec::new(
         DynamicsSpec::Cr3bp {
-            system: Some(system.id.as_str().to_string()),
-            primary: None,
-            secondary: None,
-            mu: None,
+            system: system.clone(),
         },
-        cr3bp_frame_name(system),
+        frame_name.clone(),
         None,
         None,
-        vec![BodyId::new(system.primary)?, BodyId::new(system.secondary)?],
+        vec![
+            BodyId::new(system.primary.clone())?,
+            BodyId::new(system.secondary.clone())?,
+        ],
         Vec::new(),
     )?;
     let spacecraft = Spacecraft::new(PhysicalProperties::new(1.0, 0.0, 0.0, 0.0)?)?;
     let state = SpacecraftState::from_state_vector(
         TimeTag::Nondimensional(0.0),
-        FrameSpec::rotating_nondimensional(cr3bp_frame_name(system)),
+        FrameSpec::rotating_nondimensional(frame_name),
         StateLayout::Translational6,
         corrected_state.to_vec(),
     )?;
@@ -556,10 +559,6 @@ fn periodic_orbit_integrator_config() -> crate::integrators::IntegratorConfig {
     }
 }
 
-fn cr3bp_frame_name(system: Cr3bpSystemDescriptor) -> String {
-    format!("{}_ROT", system.id.as_str().to_ascii_uppercase())
-}
-
 fn reduced_to_synodic(
     mu: f64,
     libration_point: Cr3bpLibrationPointId,
@@ -577,15 +576,18 @@ fn reduced_to_synodic(
 mod tests {
     use super::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest, Cr3bpService};
     use crate::cr3bp::{
-        Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, named_system,
+        Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
+        named_system,
     };
 
     #[test]
     fn generate_initial_condition_service_supports_lissajous_and_periodic_seeds() {
-        let system = named_system("earth_moon").expect("earth_moon should resolve");
+        let system = Cr3bpDynamicSystem::from_static(
+            &named_system("earth_moon").expect("earth_moon should resolve"),
+        );
 
         let lissajous = Cr3bpService::generate_initial_condition(Cr3bpInitialConditionRequest {
-            system,
+            system: system.clone(),
             family: Cr3bpInitialConditionFamily::Lissajous,
             libration_point: Cr3bpLibrationPointId::L1,
             amplitude_x: None,
