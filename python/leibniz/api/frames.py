@@ -120,7 +120,9 @@ class Frames:
 
         R = radial (along position), W = cross-track (r x v), S = along-track (W x R).
         """
-        states_arr = np.asarray(trajectory.states, dtype=np.float64)
+        positions = np.ascontiguousarray(trajectory.positions, dtype=np.float64)
+        velocities = np.ascontiguousarray(trajectory.velocities, dtype=np.float64)
+        states_arr = np.concatenate((positions, velocities), axis=1)
 
         resolved_epoch = epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
         times = self._times_to_et(trajectory.times, resolved_epoch)

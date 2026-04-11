@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..groundstations import GroundStation
+from .context import Context
 from .instruments.instrument import Instrument
 
 
@@ -35,10 +36,8 @@ class CoverageAnalyzer:
         body_radius_km: float,
         reference_body: str,
     ) -> None:
-        from leibniz._native import Context
         self._body_radius_km = body_radius_km
         self._reference_body = reference_body
-        self._ctx = Context()
 
     # -- Access windows --------------------------------------------------------
 
@@ -47,6 +46,7 @@ class CoverageAnalyzer:
         trajectory,
         stations: list[GroundStation],
         *,
+        ctx: Context,
         time_span: tuple[float, float] | None = None,
         sample_step_s: float = 30.0,
     ) -> list[list]:
@@ -68,7 +68,6 @@ class CoverageAnalyzer:
             compute_access_windows,
         )
 
-        ctx = self._ctx
         observer = NativeProvider.from_trajectory(trajectory)
 
         if time_span is None:
@@ -88,7 +87,7 @@ class CoverageAnalyzer:
             native_gs = station.to_native()
             constraint = NativeConstraint.elevation(station=native_gs)
             windows = compute_access_windows(
-                observer, target, [constraint], time_span, ctx,
+                observer, target, [constraint], time_span, ctx.native,
                 sample_step_s=sample_step_s,
             )
             results.append(windows)
@@ -101,6 +100,7 @@ class CoverageAnalyzer:
         trajectory,
         instrument: Instrument,
         *,
+        ctx: Context,
         time_span: tuple[float, float] | None = None,
         grid: CoverageGridConfig | None = None,
         sample_step_s: float = 30.0,
@@ -123,7 +123,6 @@ class CoverageAnalyzer:
             compute_coverage_grid,
         )
 
-        ctx = self._ctx
         observer = NativeProvider.from_trajectory(trajectory)
 
         if time_span is None:
@@ -142,7 +141,7 @@ class CoverageAnalyzer:
             body_name=self._reference_body,
             body_radius_km=self._body_radius_km,
             time_span=time_span,
-            ctx=ctx,
+            ctx=ctx.native,
             grid=native_grid,
             sample_step_s=sample_step_s,
         )

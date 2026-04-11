@@ -12,6 +12,7 @@ use rayon::prelude::*;
 
 use crate::{
     context::Context,
+    errors::LeibnizResult,
     frames::{FrameBundle, resolve_body_positions, resolve_trajectory_times},
     numerics::{
         interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
@@ -125,6 +126,24 @@ impl GroundTrackService {
                 )
             })
             .collect()
+    }
+
+    pub fn compute_batch_from_context(
+        ctx: &Context<'_>,
+        reference_body: &str,
+        items: &[(&[Vec<f64>], Option<&[f64]>)],
+        sample_times: &[f64],
+    ) -> LeibnizResult<Vec<Option<GroundTrack>>> {
+        let ephem = ctx
+            .bodies()
+            .build_frame_bundle(&[reference_body], sample_times, ctx)?;
+        Ok(Self::compute_batch(
+            ctx,
+            reference_body,
+            &ephem,
+            items,
+            sample_times,
+        ))
     }
 }
 

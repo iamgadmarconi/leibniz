@@ -209,17 +209,12 @@ class Transfer:
         self._cached_lambert = None
         self._cached_lambert_key = None
 
-    def _resolve_central_body(self, ctx: Context) -> str:
-        if self._central_body is not None:
-            return self._central_body
-        return ctx.native.bodies().infer_central_body(self._dep_key, self._arr_key)
-
     def _lambert_cache_key(
         self,
         ctx: Context,
         *,
         n_samples: int,
-        central_body: str,
+        central_body: Optional[str],
     ) -> tuple[object, ...]:
         return (
             id(ctx.native),
@@ -271,8 +266,11 @@ class Transfer:
 
     def lambert(self, *, ctx: Context, n_samples: int = 400) -> LambertTransferResult:
         """Solve a single Lambert transfer with the current configuration."""
-        central_body = self._resolve_central_body(ctx)
-        cache_key = self._lambert_cache_key(ctx, n_samples=n_samples, central_body=central_body)
+        cache_key = self._lambert_cache_key(
+            ctx,
+            n_samples=n_samples,
+            central_body=self._central_body,
+        )
         if self._cached_lambert is not None and self._cached_lambert_key == cache_key:
             return self._cached_lambert
 
@@ -282,7 +280,7 @@ class Transfer:
             self._departure_epoch,
             self._arrival_epoch,
             ctx.native,
-            central_body=central_body,
+            central_body=self._central_body,
             revolutions=self._revolutions,
             prograde=(self._direction == "prograde"),
             path=self._path,
@@ -293,7 +291,7 @@ class Transfer:
             raw,
             dep_key=self._dep_key,
             arr_key=self._arr_key,
-            cb_key=central_body,
+            cb_key=getattr(raw, "central_body", self._central_body),
             dep_epoch=self._departure_epoch,
             arr_epoch=self._arrival_epoch,
             direction=self._direction,
@@ -331,7 +329,6 @@ class Transfer:
         )
         deps = dep + dep_offsets
         arrs = arr + arr_offsets
-        central_body = self._resolve_central_body(ctx)
 
         raw = _native.solve_porkchop_transfer(
             self._dep_key,
@@ -339,7 +336,7 @@ class Transfer:
             deps,
             arrs,
             ctx.native,
-            central_body=central_body,
+            central_body=self._central_body,
             revolutions=self._revolutions,
             prograde=(self._direction == "prograde"),
             path=self._path,
@@ -350,7 +347,7 @@ class Transfer:
             raw,
             dep_key=self._dep_key,
             arr_key=self._arr_key,
-            cb_key=central_body,
+            cb_key=raw.central_body or self._central_body,
             dep_epoch=self._departure_epoch,
             arr_epoch=self._arrival_epoch,
             direction=self._direction,
@@ -496,14 +493,13 @@ class Transfer:
 
         tof_upper = config.tof_upper_seconds(len(normalized))
         native_kwargs = config.to_native_kwargs(len(normalized))
-        central_body = self._resolve_central_body(ctx)
 
         raw = _native.solve_mga_transfer(
             sequence=normalized,
             t0_bounds=[t0_lo, t0_hi],
             total_tof_upper_seconds=tof_upper,
             ctx=ctx.native,
-            central_body=central_body,
+            central_body=self._central_body,
             trajectory_model=trajectory_model,
             mission_mode=mission_mode,
             departure_altitude_km=departure_altitude_km,
@@ -536,7 +532,7 @@ class Transfer:
         ]
 
         reg = ctx.native.bodies()
-        central_body = self._resolve_central_body(ctx)
+        central_body = self._central_body or "sun"
         mu_central = reg.get(central_body).mu
 
         launch = solution.launch_epoch_et

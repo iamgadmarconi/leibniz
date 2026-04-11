@@ -16,7 +16,7 @@ use crate::{
     },
     types::{
         context::PyContext,
-        frame_result::{GroundTrackResult, GroundTracksResult, TerminatorResult},
+        frame_result::{GroundTracksResult, TerminatorResult},
     },
 };
 
@@ -38,10 +38,6 @@ fn compute_ground_tracks<'py>(
 ) -> PyResult<GroundTracksResult> {
     let ctx = ctx.inner;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
-    let ephem = ctx
-        .bodies()
-        .build_frame_bundle(&[reference_body], &times, &ctx)
-        .map_err(to_py_err)?;
     let reference_body = reference_body.to_owned();
 
     let n = trajectory_states_list.len();
@@ -72,23 +68,23 @@ fn compute_ground_tracks<'py>(
         all_traj_times.push(traj_times);
     }
 
-    let ground_tracks = py.detach(move || {
-        let mut results: Vec<Option<GroundTrackResult>> = Vec::with_capacity(n);
-        for (states, traj_times) in all_states.iter().zip(all_traj_times.iter()) {
-            let gt = GroundTrackService::compute(
-                &ctx,
-                &reference_body,
-                &ephem,
-                Some(states),
-                Some(&times),
-                traj_times.as_deref(),
-            );
-            results.push(gt.as_ref().map(ground_track_to_result));
-        }
-        results
-    });
+    let ground_tracks = py
+        .detach(move || {
+            let items: Vec<(&[Vec<f64>], Option<&[f64]>)> = all_states
+                .iter()
+                .zip(all_traj_times.iter())
+                .map(|(states, traj_times)| (states.as_slice(), traj_times.as_deref()))
+                .collect();
+            GroundTrackService::compute_batch_from_context(&ctx, &reference_body, &items, &times)
+        })
+        .map_err(to_py_err)?;
 
-    Ok(GroundTracksResult { ground_tracks })
+    Ok(GroundTracksResult {
+        ground_tracks: ground_tracks
+            .iter()
+            .map(|track| track.as_ref().map(ground_track_to_result))
+            .collect(),
+    })
 }
 
 #[pyfunction]
@@ -102,15 +98,13 @@ fn compute_terminator<'py>(
 ) -> PyResult<Option<TerminatorResult>> {
     let ctx = ctx.inner;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
-    let ephem = ctx
-        .bodies()
-        .build_frame_bundle(&[reference_body, "sun"], &times, &ctx)
-        .map_err(to_py_err)?;
     let reference_body = reference_body.to_owned();
 
-    let result = py.detach(move || {
-        TerminatorService::compute(&ctx, &reference_body, &ephem, Some(&times), n_curve_points)
-    });
+    let result = py
+        .detach(move || {
+            TerminatorService::compute_from_context(&ctx, &reference_body, &times, n_curve_points)
+        })
+        .map_err(to_py_err)?;
 
     Ok(result.as_ref().map(terminator_to_result))
 }

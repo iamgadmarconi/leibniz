@@ -540,17 +540,27 @@ struct ExecutedImpulsiveBurn<'a> {
     executed_epoch: f64,
 }
 
-fn translational_state_prefix(state: &[f64]) -> LeibnizResult<[f64; 6]> {
-    if state.len() < 6 {
-        return Err(LeibnizError::validation(format!(
-            "primer analysis requires a translational state prefix, got {} elements",
-            state.len()
-        )));
-    }
+fn translational_state(state: &SpacecraftState) -> LeibnizResult<[f64; 6]> {
+    let (position, velocity) = state.translational_components()?;
+    Ok([
+        position[0],
+        position[1],
+        position[2],
+        velocity[0],
+        velocity[1],
+        velocity[2],
+    ])
+}
 
-    let mut prefix = [0.0; 6];
-    prefix.copy_from_slice(&state[..6]);
-    Ok(prefix)
+fn translational_state_for_knot(trajectory: &Trajectory, index: usize) -> LeibnizResult<[f64; 6]> {
+    let time = *trajectory.times().get(index).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "index {index} out of range for trajectory with {} points",
+            trajectory.n_points(),
+        ))
+    })?;
+    let state = trajectory.state_at(time)?;
+    translational_state(&state)
 }
 
 pub(crate) fn primer_output_grid(
@@ -638,7 +648,7 @@ fn find_coast_arc_state(trajectory: &Trajectory, burn_epoch: f64) -> LeibnizResu
         })
         .last()
     {
-        return translational_state_prefix(trajectory.state_at_index(index)?);
+        return translational_state_for_knot(trajectory, index);
     }
 
     if let Some(index) = trajectory
@@ -647,13 +657,11 @@ fn find_coast_arc_state(trajectory: &Trajectory, burn_epoch: f64) -> LeibnizResu
         .enumerate()
         .find_map(|(index, &time)| (time > burn_epoch + BURN_EPOCH_TOL_S).then_some(index))
     {
-        return translational_state_prefix(trajectory.state_at_index(index)?);
+        return translational_state_for_knot(trajectory, index);
     }
 
     if let Some(index) = trajectory.n_points().checked_sub(1) {
-        let mut state = [0.0; 6];
-        state.copy_from_slice(&trajectory.state_at_index(index)?[..6]);
-        return Ok(state);
+        return translational_state_for_knot(trajectory, index);
     }
 
     Err(LeibnizError::integration(
@@ -774,7 +782,7 @@ pub(crate) fn analyze_primer(
     if burn_epochs[0] - traj_t0 > 1.0 {
         let bp0 = &burn_primers[0];
         if bp0.magnitude > 1.0e-15 {
-            let state0 = translational_state_prefix(response.trajectory.state_at_index(0)?)?;
+            let state0 = translational_state_for_knot(&response.trajectory, 0)?;
             if let Ok(samples) =
                 propagate_primer_arc(model, &state0, bp0.p, bp0.q, traj_t0, burn_epochs[0], spec)
             {

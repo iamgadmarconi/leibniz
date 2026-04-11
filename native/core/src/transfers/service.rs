@@ -28,7 +28,7 @@ use crate::{
 pub struct TransferService;
 
 impl TransferService {
-    pub fn run(request: TransferRequest) -> LeibnizResult<TransferResult> {
+    pub(crate) fn run(request: TransferRequest) -> LeibnizResult<TransferResult> {
         let prepared = Self::prepare(request)?;
         prepared.run()
     }
@@ -41,7 +41,7 @@ impl TransferService {
         prepared.run()
     }
 
-    pub fn prepare(request: TransferRequest) -> LeibnizResult<PreparedTransfer> {
+    pub(crate) fn prepare(request: TransferRequest) -> LeibnizResult<PreparedTransfer> {
         request.validate()?;
         let strategy = match request.strategy {
             PreparedTransferRequest::ManifoldConnections(request) => {

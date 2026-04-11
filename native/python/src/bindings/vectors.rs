@@ -1,6 +1,5 @@
-use native_core::frames::{
-    self,
-    vectors::{FrameVectorsRequest, frame_xyz_basis, lvlh_basis},
+use native_core::frames::vectors::{
+    compute_frame_vectors_from_context, frame_xyz_basis_from_context, lvlh_basis,
 };
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{prelude::*, types::PyDict};
@@ -40,26 +39,12 @@ fn compute_frame_xyz_basis<'py>(
 
     let result = py
         .detach(move || {
-            let frame = frames::Frame::parse(&frame_type, &reference_body, &frame_params_map)?;
-            let body_names = frame.required_body_names();
-            let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
-            let bundle = ctx.bodies().build_frame_bundle(&name_refs, &times, &ctx)?;
-
-            let frame_ctx = frames::FrameContext {
-                body_ephemeris: &bundle,
-                trajectory_states: None,
-                sample_times: Some(&times),
-                trajectory_times: None,
-                reference_states: None,
-                reference_times: None,
-            };
-
-            frame_xyz_basis(
+            frame_xyz_basis_from_context(
                 &ctx,
                 &frame_type,
                 &reference_body,
                 &frame_params_map,
-                &frame_ctx,
+                &times,
             )
         })
         .map_err(to_py_err)?;
@@ -176,19 +161,15 @@ fn compute_frame_vectors<'py>(
 
     let result = py
         .detach(move || {
-            let frame = frames::Frame::parse(&frame_type, &reference_body, &frame_params_map)?;
-            let body_names = frame.required_body_names();
-            let name_refs: Vec<&str> = body_names.iter().map(|s| s.as_str()).collect();
-            let bundle = ctx.bodies().build_frame_bundle(&name_refs, &times, &ctx)?;
-
-            let request = FrameVectorsRequest {
-                body_ephemeris: bundle,
-                trajectory_states: states,
-                sample_times: Some(times),
-                trajectory_times: traj_times,
-            };
-
-            request.compute(&ctx, &frame_type, &reference_body, &frame_params_map)
+            compute_frame_vectors_from_context(
+                &ctx,
+                &frame_type,
+                &reference_body,
+                &frame_params_map,
+                &times,
+                states,
+                traj_times,
+            )
         })
         .map_err(to_py_err)?;
 

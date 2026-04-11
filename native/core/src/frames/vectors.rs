@@ -9,8 +9,8 @@ use crate::{
     context::Context,
     errors::{LeibnizError, LeibnizResult},
     frames::{
-        Frame, FrameContext, FrameParamValue, orientation::axes_rotation_to_j2000_batch,
-        resolve_body_positions,
+        Frame, FrameContext, FrameParamValue, FrameRequest,
+        orientation::axes_rotation_to_j2000_batch, resolve_body_positions,
     },
     numerics::math::{cross3, norm3, position, scale3, transpose3, velocity},
 };
@@ -97,6 +97,19 @@ pub fn frame_xyz_basis(
         frame_type: frame_type.to_string(),
         basis,
     })
+}
+
+pub fn frame_xyz_basis_from_context(
+    ctx: &Context<'_>,
+    frame_type: &str,
+    reference_body: &str,
+    frame_params: &HashMap<String, FrameParamValue>,
+    sample_times: &[f64],
+) -> LeibnizResult<FrameVectorsResult> {
+    let frame = Frame::parse(frame_type, reference_body, frame_params)?;
+    let request = FrameRequest::from_frame(&frame, sample_times, None, None, None, None, ctx)?;
+    let frame_ctx = request.context();
+    frame_xyz_basis(ctx, frame_type, reference_body, frame_params, &frame_ctx)
 }
 
 /// Compute spacecraft states relative to the reference body for LocalOrbital frames.
@@ -307,4 +320,49 @@ impl FrameVectorsRequest {
 
         Ok(FrameVectorsBundle { frame_xyz, lvlh })
     }
+}
+
+pub fn compute_frame_vectors_from_context(
+    ctx: &Context<'_>,
+    frame_type: &str,
+    reference_body: &str,
+    frame_params: &HashMap<String, FrameParamValue>,
+    sample_times: &[f64],
+    trajectory_states: Option<Vec<Vec<f64>>>,
+    trajectory_times: Option<Vec<f64>>,
+) -> LeibnizResult<FrameVectorsBundle> {
+    let frame = Frame::parse(frame_type, reference_body, frame_params)?;
+    let request = FrameRequest::from_frame(
+        &frame,
+        sample_times,
+        trajectory_states,
+        trajectory_times,
+        None,
+        None,
+        ctx,
+    )?;
+    let frame_ctx = request.context();
+    let frame_xyz = frame_xyz_basis(ctx, frame_type, reference_body, frame_params, &frame_ctx)?;
+
+    let lvlh = if let Some(states) = frame_ctx.trajectory_states {
+        let ref_pos = resolve_body_positions(frame_ctx.body_ephemeris, reference_body);
+        let ref_vel = ref_pos.and_then(|positions| {
+            let times = frame_ctx.sample_times?;
+            if times.len() != positions.len() {
+                return None;
+            }
+            Some(crate::frames::finite_difference_velocity(positions, times))
+        });
+        Some(lvlh_basis(
+            states,
+            frame_ctx.trajectory_times,
+            ref_pos,
+            ref_vel.as_deref(),
+            frame_ctx.sample_times,
+        )?)
+    } else {
+        None
+    };
+
+    Ok(FrameVectorsBundle { frame_xyz, lvlh })
 }

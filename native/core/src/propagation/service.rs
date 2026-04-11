@@ -196,9 +196,37 @@ impl RuntimeHistory {
             None => self.dim = Some(dim),
         }
 
-        self.times.extend(times);
-        self.states_flat.extend(states_flat);
-        self.derivatives_flat.extend(derivatives_flat);
+        if times.windows(2).any(|pair| pair[1] <= pair[0]) {
+            return Err(crate::errors::LeibnizError::validation(
+                "segment times must be strictly increasing",
+            ));
+        }
+
+        let row_offset = match (self.times.last().copied(), times.first().copied()) {
+            (Some(previous), Some(current)) if (current - previous).abs() <= 1.0e-12 => {
+                let state_start = self.states_flat.len().saturating_sub(dim);
+                self.states_flat[state_start..].copy_from_slice(&states_flat[..dim]);
+                let deriv_start = self.derivatives_flat.len().saturating_sub(dim);
+                self.derivatives_flat[deriv_start..].copy_from_slice(&derivatives_flat[..dim]);
+                1
+            }
+            (Some(previous), Some(current)) if current < previous => {
+                return Err(crate::errors::LeibnizError::validation(format!(
+                    "maneuver runtime produced non-monotonic segment times: {previous} then {current}"
+                )));
+            }
+            _ => 0,
+        };
+
+        if row_offset >= times.len() {
+            return Ok(());
+        }
+
+        self.times.extend(times.into_iter().skip(row_offset));
+        self.states_flat
+            .extend(states_flat.into_iter().skip(row_offset * dim));
+        self.derivatives_flat
+            .extend(derivatives_flat.into_iter().skip(row_offset * dim));
         Ok(())
     }
 
@@ -2009,14 +2037,6 @@ mod tests {
         assert!(q.iter().all(|value| value.is_finite()));
         assert!(p.iter().all(|value| value.is_finite()));
 
-        let interpolated_state = spec_response
-            .trajectory
-            .interpolate_at(0.05)
-            .expect("hamiltonian point queries should return canonical raw state vectors");
-        assert_eq!(interpolated_state.len(), 6);
-        assert!((interpolated_state[0] - q[0]).abs() < 1.0e-12);
-        assert!((interpolated_state[3] - p[0]).abs() < 1.0e-12);
-
         let resampled = spec_response
             .trajectory
             .sample_at(&[0.0, 0.05, 0.1])
@@ -3091,7 +3111,7 @@ mod tests {
             UnitSystem::DimensionalKm,
             TrajectoryMetadata {
                 epoch_et: Some(0.0),
-                state_layout: StateLayout::Translational6,
+                state_layout: StateLayout::Arbitrary,
                 accepted_steps: 1,
                 rejected_steps: 0,
             },
