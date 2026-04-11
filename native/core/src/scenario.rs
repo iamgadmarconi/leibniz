@@ -5,7 +5,7 @@ use crate::{
     dynamics::{Cr3bpScaling, ModelSpec, perturbations::srp::EclipseModel as SrpEclipseModel},
     errors::{LeibnizError, LeibnizResult},
     jit::JitSystem,
-    numerics::cmp::{eq_f64, eq_hashmap_f64, eq_option_f64},
+    numerics::cmp::{eq_hashmap_f64, eq_option_f64},
     units::GravParam,
     validation::{Validatable, Validated},
 };

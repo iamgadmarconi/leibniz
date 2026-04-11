@@ -1335,10 +1335,10 @@ mod tests {
             Some(BodyId::new("earth").expect("body id should build")),
             vec![
                 BodyId::new("earth").expect("body id should build"),
-                BodyId::new("moon").expect("body id should build"),
+                BodyId::new("mars").expect("body id should build"),
             ],
             vec![PerturbationSpec::Drag(DragPerturbationDecl {
-                body: BodyId::new("moon").expect("body id should build"),
+                body: BodyId::new("mars").expect("body id should build"),
                 atmosphere_model: AtmosphereModelId::Exponential,
             })],
         )
@@ -1416,10 +1416,10 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let env = resolve_environment(&drag_non_central_two_body_scenario(), &[0.0, 600.0], &ctx)
             .expect("two-body environment should resolve");
-        let moon = BodyId::new("moon").expect("body id should build");
+        let mars = BodyId::new("mars").expect("body id should build");
 
-        assert!(env.body_provider(&moon).is_some());
-        assert!(env.rotation_provider(&moon).is_some());
+        assert!(env.body_provider(&mars).is_some());
+        assert!(env.rotation_provider(&mars).is_some());
         assert!(env.sun_provider().is_none());
     }
 
@@ -1521,10 +1521,10 @@ mod tests {
             Some(BodyId::new("earth").expect("body id should build")),
             vec![
                 BodyId::new("earth").expect("body id should build"),
-                BodyId::new("moon").expect("body id should build"),
+                BodyId::new("mars").expect("body id should build"),
             ],
             vec![PerturbationSpec::Drag(DragPerturbationDecl {
-                body: BodyId::new("moon").expect("body id should build"),
+                body: BodyId::new("mars").expect("body id should build"),
                 atmosphere_model: AtmosphereModelId::Exponential,
             })],
         )
