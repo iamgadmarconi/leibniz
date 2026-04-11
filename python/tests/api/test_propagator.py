@@ -408,7 +408,7 @@ class TestPropagate:
     def test_propagation_response_exposes_response_level_metadata(self, monkeypatch):
         report = SimpleNamespace(
             outcomes=[],
-            total_delta_v_mps=120.0,
+            executed_delta_v_mps=120.0,
             unresolved_command_count=0,
         )
         provider_cache_stats = SimpleNamespace(

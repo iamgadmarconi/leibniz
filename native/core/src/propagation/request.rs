@@ -329,6 +329,18 @@ impl PropagationRequest {
                 initial_state_dim, model_dim
             )));
         }
+        if !self.maneuver_plan.is_empty()
+            && !matches!(
+                initial_state.state_layout(),
+                crate::state_layout::StateLayout::Translational6
+                    | crate::state_layout::StateLayout::TranslationalMass7
+            )
+        {
+            return Err(LeibnizError::validation(format!(
+                "maneuver propagation requires a translational initial_state layout, got {:?}",
+                initial_state.state_layout()
+            )));
+        }
         if initial_state_vector != inputs.y0 {
             return Err(LeibnizError::validation("initial_state does not match y0"));
         }
@@ -672,6 +684,70 @@ mod tests {
         );
         PropagationRequest::validate(&request)
             .expect("hamiltonian scenario request should validate");
+    }
+
+    #[test]
+    fn hamiltonian_scenario_request_rejects_non_empty_maneuver_plan_at_request_boundary() {
+        let (jac_h, clmo) = harmonic_oscillator_payload();
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build");
+        let initial_state = SpacecraftState::hamiltonian(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::hamiltonian("CANONICAL"),
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        )
+        .expect("state should build");
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::Hamiltonian { jac_h, clmo },
+            "CANONICAL",
+            None,
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("scenario should build");
+        let options = crate::propagation::PropagationOptions::new(
+            vec![0.0, 0.1],
+            IntegratorConfig {
+                method: IntegratorMethod::Rk45,
+                order: 4,
+                rtol: 1.0e-9,
+                atol: 1.0e-9,
+                max_step: 1.0,
+                min_step: 1.0e-12,
+                max_steps: 100,
+            },
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("options should build");
+        let maneuver_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(
+            ImpulsiveBurnSpec::new(10.0, [0.0, 0.01, 0.0]),
+        )])
+        .expect("maneuver plan should validate")
+        .into_inner();
+
+        let err = match PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft,
+            initial_state,
+            options,
+            maneuver_plan,
+        ) {
+            Ok(_) => {
+                panic!("hamiltonian scenario should reject maneuver plans at the request boundary")
+            }
+            Err(err) => err.to_string(),
+        };
+
+        assert!(
+            err.contains("maneuver propagation requires a translational initial_state layout"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

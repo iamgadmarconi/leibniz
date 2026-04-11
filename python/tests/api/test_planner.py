@@ -50,19 +50,15 @@ def _dummy_native_plan_result():
     )
     return SimpleNamespace(
         plan=native_plan,
-        commands=[_native.PyManeuverCommand.impulsive(burn=burn)],
-        burns=[
-            SimpleNamespace(
-                epoch=3000.0,
-                delta_v=[0.0, 0.1, 0.0],
-                magnitude=0.1,
-            )
-        ],
-        total_delta_v=0.1,
-        converged=True,
-        recipe_used="hohmann",
-        steps=[],
-        primer_refined=False,
+        report=SimpleNamespace(
+            converged=True,
+            recipe_used="hohmann",
+            steps=[],
+            primer_refined=False,
+            diagnostics=None,
+            element_targets=None,
+            capture_body=None,
+        ),
     )
 
 
@@ -81,19 +77,23 @@ def _dummy_native_plan_result_with_finite_command():
     )
     return SimpleNamespace(
         plan=native_plan,
-        commands=[command],
-        burns=[],
-        total_delta_v=0.0,
-        converged=True,
-        recipe_used="finite-test",
-        steps=[],
-        primer_refined=False,
+        report=SimpleNamespace(
+            converged=True,
+            recipe_used="finite-test",
+            steps=[],
+            primer_refined=False,
+            diagnostics={"iterations": 3},
+            element_targets=None,
+            capture_body="moon",
+        ),
     )
 
 
 def _dummy_native_plan_result_with_scalar_step():
     result = _dummy_native_plan_result()
-    result.steps = [SimpleNamespace(label="coast-to-burn", delta_v=0.2, n_burns=1)]
+    result.report.steps = [
+        SimpleNamespace(label="coast-to-burn", delta_v=0.2, command_count=1)
+    ]
     return result
 
 
@@ -147,10 +147,11 @@ class TestPlannerSolve:
         assert result.plan is not result.report
         assert result.report.converged is True
         assert result.report.recipe_used == "hohmann"
-        assert result.report.total_delta_v == pytest.approx(0.1)
         assert result.plan.command_count == 1
-        assert not hasattr(result.plan, "burns")
-        assert len(result.report.burns) == 1
+        assert len(result.plan.commands) == 1
+        assert not hasattr(result.report, "commands")
+        assert not hasattr(result.report, "burns")
+        assert not hasattr(result.report, "total_delta_v")
 
     def test_solve_report_keeps_finite_commands_visible(self, monkeypatch):
         monkeypatch.setattr(
@@ -162,12 +163,13 @@ class TestPlannerSolve:
         planner = Planner().add_objective(_native.PyManeuverObjective.circularize())
         result = planner.solve(_leo_scenario(), _leo_spacecraft(), _leo_state(), ctx=_ctx())
 
-        assert [command.kind for command in result.report.commands] == ["finite"]
-        assert result.report.burns == []
+        assert [command.kind for command in result.plan.commands] == ["finite"]
+        assert result.report.capture_body == "moon"
+        assert result.report.diagnostics == {"iterations": 3}
 
-    def test_solve_requires_explicit_native_commands_field(self, monkeypatch):
+    def test_solve_requires_canonical_native_report_field(self, monkeypatch):
         native_result = _dummy_native_plan_result()
-        delattr(native_result, "commands")
+        delattr(native_result, "report")
 
         monkeypatch.setattr(
             _native,
@@ -192,6 +194,7 @@ class TestPlannerSolve:
 
         assert result.steps[0].delta_v == pytest.approx(0.2)
         assert isinstance(result.steps[0].delta_v, float)
+        assert result.steps[0].command_count == 1
 
     def test_solve_passes_typed_planning_request(self, monkeypatch):
         captured: dict[str, object] = {}
@@ -244,7 +247,7 @@ class TestPlannerSolve:
 
         assert isinstance(plan, ManeuverPlan)
         assert plan.command_count == 1
-        assert not hasattr(plan, "burns")
+        assert len(plan.commands) == 1
 
     def test_manual_finite_burns_build_native_finite_commands(self):
         planner = Planner()

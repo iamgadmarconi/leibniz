@@ -440,8 +440,8 @@ fn extend_window_for_objective(
 }
 
 fn default_planning_horizon(max_burns: Option<u32>) -> f64 {
-    let burn_count = max_burns.unwrap_or(DEFAULT_PLANNING_MAX_BURNS).max(1) as f64;
-    DEFAULT_EVENT_SEARCH_WINDOW_S * burn_count
+    let command_limit = max_burns.unwrap_or(DEFAULT_PLANNING_MAX_BURNS).max(1) as f64;
+    DEFAULT_EVENT_SEARCH_WINDOW_S * command_limit
 }
 
 fn planning_window_bounds(planning_window: &TimeWindow) -> [f64; 2] {
@@ -489,7 +489,6 @@ impl ObjectivePlanner {
             return Ok(PlanningResult {
                 plan: crate::maneuvers::types::ManeuverPlan::default(),
                 report: PlanningReport {
-                    total_delta_v: 0.0,
                     converged: true,
                     recipe_used: recipe_name,
                     steps_completed: vec![],
@@ -539,7 +538,7 @@ impl ObjectivePlanner {
 
         // Apply constraints: filter out burns exceeding budget
         if let Some(max_dv) = constraints.max_total_dv_km_s
-            && result.report.total_delta_v > max_dv
+            && result.plan.impulsive_delta_v_sum_km_s() > max_dv
         {
             result.report.converged = false;
         }
@@ -565,7 +564,6 @@ impl ObjectivePlanner {
                 })
                 .collect();
             result.plan = crate::maneuvers::types::ManeuverPlan::new(commands)?.into_inner();
-            result.report.total_delta_v = result.plan.total_delta_v();
         }
 
         Ok(result)
@@ -581,7 +579,6 @@ impl ObjectivePlanner {
     ) -> LeibnizResult<PlanningResult> {
         let mut all_step_results = Vec::new();
         let mut all_commands = Vec::new();
-        let mut total_dv = 0.0;
         let mut current_ctx = context.clone();
         let mut recipe_names = Vec::new();
 
@@ -595,7 +592,6 @@ impl ObjectivePlanner {
             }
 
             recipe_names.push(sub_result.report.recipe_used);
-            total_dv += sub_result.report.total_delta_v;
             all_commands.extend(sub_result.plan.commands().iter().cloned());
             all_step_results.extend(sub_result.report.steps_completed);
         }
@@ -603,7 +599,6 @@ impl ObjectivePlanner {
         let mut result = PlanningResult {
             plan: crate::maneuvers::types::ManeuverPlan::new(all_commands)?.into_inner(),
             report: PlanningReport {
-                total_delta_v: total_dv,
                 converged: true,
                 recipe_used: format!("Sequence({})", recipe_names.join(", ")),
                 steps_completed: all_step_results,

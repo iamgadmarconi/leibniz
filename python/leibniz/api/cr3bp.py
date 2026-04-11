@@ -336,6 +336,7 @@ class CR3BP:
     def heteroclinic_connections(
         self,
         *,
+        ctx: Context,
         source_seed: Optional[CR3BPConnectionSeed] = None,
         target_seed: Optional[CR3BPConnectionSeed] = None,
         source_manifold: Optional[CR3BPManifoldConfig] = None,
@@ -376,6 +377,7 @@ class CR3BP:
             tgt_mfld.stable, tgt_mfld.direction,
             native_config,
             native_section,
+            ctx.native,
         )
 
     # -- State geometry ------------------------------------------------------

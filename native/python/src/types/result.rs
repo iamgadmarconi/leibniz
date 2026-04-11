@@ -117,7 +117,7 @@ impl ManeuverOutcome {
 #[derive(Debug, Clone)]
 pub struct ManeuverExecutionReport {
     pub(crate) outcomes: Vec<ManeuverOutcome>,
-    pub(crate) total_delta_v_mps: f64,
+    pub(crate) executed_delta_v_mps: f64,
     pub(crate) unresolved_command_count: usize,
 }
 
@@ -129,8 +129,8 @@ impl ManeuverExecutionReport {
     }
 
     #[getter]
-    fn total_delta_v_mps(&self) -> f64 {
-        self.total_delta_v_mps
+    fn executed_delta_v_mps(&self) -> f64 {
+        self.executed_delta_v_mps
     }
 
     #[getter]
@@ -146,7 +146,7 @@ impl ManeuverExecutionReport {
             outcomes.append(outcome.bind(py).call_method0("to_dict")?)?;
         }
         d.set_item("outcomes", outcomes)?;
-        d.set_item("total_delta_v_mps", self.total_delta_v_mps)?;
+        d.set_item("executed_delta_v_mps", self.executed_delta_v_mps)?;
         d.set_item("unresolved_command_count", self.unresolved_command_count)?;
         Ok(d)
     }
@@ -160,7 +160,7 @@ impl ManeuverExecutionReport {
                 .into_iter()
                 .map(ManeuverOutcome::from_core)
                 .collect(),
-            total_delta_v_mps: report.total_delta_v_mps,
+            executed_delta_v_mps: report.executed_delta_v_mps,
             unresolved_command_count: report.unresolved_command_count,
         }
     }

@@ -22,12 +22,16 @@ pub(crate) fn run_manifold_connections(
         target_points: target_section.points,
         source_states: source_section.states,
         target_states: target_section.states,
+        source_times: source_section.times,
+        target_times: target_section.times,
+        source_frame_names: source_section.frame_names,
+        target_frame_names: target_section.frame_names,
         source_trajectory_indices: source_section.trajectory_indices,
         target_trajectory_indices: target_section.trajectory_indices,
         eps2d: request.spec.options.eps2d,
         delta_v_tol: request.spec.options.delta_v_tol,
         ballistic_tol: request.spec.options.ballistic_tol,
-    });
+    })?;
 
     let mut result = TransferResult::new(
         TransferStrategyId::ManifoldConnections,

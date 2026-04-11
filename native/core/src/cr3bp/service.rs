@@ -378,6 +378,7 @@ impl Cr3bpService {
 
     pub fn generate_heteroclinic_connections(
         request: Cr3bpHeteroclinicConnectionsRequest,
+        ctx: Context<'_>,
     ) -> LeibnizResult<TransferResult> {
         let source = Self::run_manifold(request.source)?;
         let target = Self::run_manifold(request.target)?;
@@ -411,9 +412,11 @@ impl Cr3bpService {
                 n_workers: Some(1),
             },
         };
-        TransferService::run(crate::transfers::TransferRequest::from_spec(
-            TransferSpec::manifold_connections(spec),
-        )?)
+        let prepared = TransferService::prepare_with_context(
+            crate::transfers::TransferRequest::from_spec(TransferSpec::manifold_connections(spec))?,
+            ctx,
+        )?;
+        TransferService::run(prepared)
     }
 }
 

@@ -8,7 +8,6 @@ use native_core::{
         Cr3bpZenith, libration_points, list_named_systems, named_system,
         service::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest},
     },
-    transfers::TransferKind,
 };
 use numpy::PyReadonlyArray1;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
@@ -20,12 +19,12 @@ use crate::{
         cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed},
         cr3bp_results::{
             Cr3bpCenterManifoldMapResult, Cr3bpCenterManifoldResult, Cr3bpCoefficientTerm,
-            Cr3bpConnectionCandidate, Cr3bpHeteroclinicConnectionsResult,
             Cr3bpInitialConditionResult, Cr3bpLibrationPoint, Cr3bpLibrationPointSet,
             Cr3bpLiftPointResult, Cr3bpManifoldResult, Cr3bpOrbitFamilyResult, Cr3bpStateGeometry,
             Cr3bpSystemInfo,
         },
         trajectory::Trajectory,
+        transfer::PyTransferResult,
     },
 };
 
@@ -428,7 +427,7 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system_id, source_seed, target_seed, source_stable, source_direction, target_stable, target_direction, config, section))]
+#[pyo3(signature = (system_id, source_seed, target_seed, source_stable, source_direction, target_stable, target_direction, config, section, ctx))]
 fn generate_cr3bp_heteroclinic_connections(
     py: Python<'_>,
     system_id: &str,
@@ -440,7 +439,8 @@ fn generate_cr3bp_heteroclinic_connections(
     target_direction: &str,
     config: &ManifoldConfig,
     section: &HeteroclinicSectionConfig,
-) -> PyResult<Cr3bpHeteroclinicConnectionsResult> {
+    ctx: &PyContext,
+) -> PyResult<PyTransferResult> {
     let system = named_system(system_id).map_err(to_py_err)?;
     let source_seed_request = source_seed.to_seed_request(system)?;
     let target_seed_request = target_seed.to_seed_request(system)?;
@@ -485,7 +485,6 @@ fn generate_cr3bp_heteroclinic_connections(
         propagation_steps: config.propagation_steps,
     };
 
-    let section_axis = section.section_axis.clone();
     let plane_coord0 = section.plane_coord0.clone();
     let plane_coord1 = section.plane_coord1.clone();
     let section_component = coord_component(&section.section_axis)?;
@@ -498,8 +497,6 @@ fn generate_cr3bp_heteroclinic_connections(
     let delta_v_tol = section.delta_v_tol;
     let ballistic_tol = section.ballistic_tol;
     let eps2d = section.eps2d;
-    // Clone for the result fields; originals move into the closure.
-    let plane_coords_result = vec![plane_coord0.clone(), plane_coord1.clone()];
     let labels_for_closure = (plane_coord0, plane_coord1);
 
     let request = Cr3bpHeteroclinicConnectionsRequest {
@@ -515,62 +512,9 @@ fn generate_cr3bp_heteroclinic_connections(
         eps2d,
     };
     let result = py
-        .detach(move || Cr3bpService::generate_heteroclinic_connections(request))
+        .detach(move || Cr3bpService::generate_heteroclinic_connections(request, ctx.inner))
         .map_err(to_py_err)?;
-
-    let connections: Vec<Cr3bpConnectionCandidate> = result
-        .candidates
-        .iter()
-        .enumerate()
-        .map(|(idx, candidate)| Cr3bpConnectionCandidate {
-            id: format!("C{}", idx + 1),
-            kind: match candidate.kind {
-                TransferKind::Ballistic => "ballistic".to_string(),
-                TransferKind::Impulsive => "impulsive".to_string(),
-            },
-            delta_v: candidate.delta_v,
-            point2d: candidate.point2d.unwrap_or([0.0, 0.0]).to_vec(),
-            state_u: candidate.source.state.clone(),
-            state_s: candidate.target.state.clone(),
-            index_u: candidate.source.sample_index.unwrap_or(0),
-            index_s: candidate.target.sample_index.unwrap_or(0),
-            trajectory_index_u: candidate.source.trajectory_index,
-            trajectory_index_s: candidate.target.trajectory_index,
-        })
-        .collect();
-    let ballistic_count = result
-        .candidates
-        .iter()
-        .filter(|candidate| matches!(candidate.kind, TransferKind::Ballistic))
-        .count();
-    let impulsive_count = result
-        .candidates
-        .iter()
-        .filter(|candidate| matches!(candidate.kind, TransferKind::Impulsive))
-        .count();
-    Ok(Cr3bpHeteroclinicConnectionsResult {
-        system: system.id.as_str().to_string(),
-        section_axis,
-        section_offset,
-        plane_coords: plane_coords_result.clone(),
-        direction: section_direction,
-        points_src: result
-            .source_points2d
-            .iter()
-            .map(|point| point.to_vec())
-            .collect(),
-        points_tgt: result
-            .target_points2d
-            .iter()
-            .map(|point| point.to_vec())
-            .collect(),
-        labels: plane_coords_result,
-        connection_count: result.candidates.len(),
-        ballistic_count,
-        impulsive_count,
-        best_delta_v: result.candidates.first().map(|candidate| candidate.delta_v),
-        connections,
-    })
+    Ok(PyTransferResult::from_core(result))
 }
 
 fn parse_zenith(value: &str) -> PyResult<Cr3bpZenith> {

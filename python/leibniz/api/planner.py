@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 import leibniz._native as _native
 
@@ -17,30 +17,10 @@ ManeuverCommand = _native.PyManeuverCommand
 
 
 @dataclass
-class DeltaV:
-    """Impulsive velocity change [dvx, dvy, dvz] km/s in a reference frame."""
-
-    dvx: float
-    dvy: float
-    dvz: float
-    frame: str = "vnb"
-
-    def to_list(self) -> list[float]:
-        return [self.dvx, self.dvy, self.dvz]
-
-
-@dataclass
-class PlannedBurn:
-    epoch: Optional[float]
-    delta_v: DeltaV
-    magnitude: float
-
-
-@dataclass
 class StepResult:
     label: str
     delta_v: float
-    n_burns: int
+    command_count: int
 
 
 @dataclass
@@ -65,6 +45,10 @@ class ManeuverPlan:
         return int(self._native_plan.command_count)
 
     @property
+    def commands(self) -> list[_native.PyManeuverCommand]:
+        return list(self._native_plan.commands)
+
+    @property
     def is_empty(self) -> bool:
         return self.command_count == 0
 
@@ -77,27 +61,19 @@ class ManeuverPlan:
 
 @dataclass
 class PlanningReport:
-    commands: list[_native.PyManeuverCommand]
-    burns: list[PlannedBurn]
-    total_delta_v: float
     converged: bool
     recipe_used: str
     steps: list[StepResult]
     primer_refined: bool = False
+    diagnostics: Any | None = None
+    element_targets: list[Any] | None = None
+    capture_body: str | None = None
 
 
 @dataclass
 class PlanningResult:
     plan: ManeuverPlan
     report: PlanningReport
-
-    @property
-    def burns(self) -> list[PlannedBurn]:
-        return self.report.burns
-
-    @property
-    def total_delta_v(self) -> float:
-        return self.report.total_delta_v
 
     @property
     def converged(self) -> bool:
@@ -114,6 +90,18 @@ class PlanningResult:
     @property
     def primer_refined(self) -> bool:
         return self.report.primer_refined
+
+    @property
+    def diagnostics(self) -> Any | None:
+        return self.report.diagnostics
+
+    @property
+    def element_targets(self) -> list[Any] | None:
+        return self.report.element_targets
+
+    @property
+    def capture_body(self) -> str | None:
+        return self.report.capture_body
 
 
 class Planner:
@@ -291,35 +279,23 @@ class Planner:
             ctx.native,
         )
 
-        burns = [
-            PlannedBurn(
-                epoch=burn.epoch,
-                delta_v=DeltaV(
-                    dvx=burn.delta_v[0],
-                    dvy=burn.delta_v[1],
-                    dvz=burn.delta_v[2],
-                ),
-                magnitude=burn.magnitude,
-            )
-            for burn in result.burns
-        ]
         plan = ManeuverPlan(result.plan)
-        commands = list(result.commands)
+        native_report = result.report
         report = PlanningReport(
-            commands=commands,
-            burns=burns,
-            total_delta_v=result.total_delta_v,
-            converged=result.converged,
-            recipe_used=result.recipe_used,
+            converged=native_report.converged,
+            recipe_used=native_report.recipe_used,
             steps=[
                 StepResult(
                     label=step.label,
                     delta_v=step.delta_v,
-                    n_burns=step.n_burns,
+                    command_count=step.command_count,
                 )
-                for step in result.steps
+                for step in native_report.steps
             ],
-            primer_refined=result.primer_refined,
+            primer_refined=native_report.primer_refined,
+            diagnostics=native_report.diagnostics,
+            element_targets=native_report.element_targets,
+            capture_body=native_report.capture_body,
         )
         return PlanningResult(plan=plan, report=report)
 

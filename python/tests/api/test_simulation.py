@@ -208,7 +208,7 @@ class TestSimulationWithBurns:
                     message=None,
                 )
             ],
-            total_delta_v_mps=100.0,
+            executed_delta_v_mps=100.0,
             unresolved_command_count=0,
         )
 

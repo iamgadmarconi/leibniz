@@ -24,6 +24,10 @@ pub(super) fn parse_ephemeris_tables(
     Ok(tables)
 }
 
+pub(super) fn parse_body_tables(py_list: &Bound<'_, PyList>) -> PyResult<Vec<BodyEphemerisTable>> {
+    parse_ephemeris_tables(py_list)
+}
+
 pub(super) fn parse_custom_target_spec(dict: &Bound<'_, PyDict>) -> PyResult<MgaCustomTargetSpec> {
     let body_id: String = dict
         .get_item("body_id")?
@@ -154,7 +158,6 @@ pub(super) fn sequence_from_indices(
 pub(super) fn build_mga_solution(
     result: &MgaResult,
     sequence_body_ids: &[String],
-    ephemeris: &[BodyEphemerisTable],
     feasible: bool,
 ) -> MgaSolution {
     let is_mgadsm = matches!(
@@ -241,17 +244,7 @@ pub(super) fn build_mga_solution(
         .iter()
         .enumerate()
         .map(|(idx, flyby)| {
-            let fallback_body = ephemeris
-                .get(flyby.body_index)
-                .map(|body| super::transfers::normalize_body_id(&body.body_id))
-                .unwrap_or_default();
-            let body_id = sequence_body_ids
-                .get(idx + 1)
-                .cloned()
-                .unwrap_or(fallback_body);
-            let periapsis_altitude = ephemeris
-                .get(flyby.body_index)
-                .map(|body| flyby.periapsis_radius - body.radius_km);
+            let body_id = sequence_body_ids.get(idx + 1).cloned().unwrap_or_default();
             let gamma_rad = if is_mgadsm { Some(flyby.gamma) } else { None };
             MgaSolutionFlyby {
                 body: body_id,
@@ -263,7 +256,7 @@ pub(super) fn build_mga_solution(
                 v_inf_in_mag: norm3(flyby.v_inf_in),
                 v_inf_out_mag: norm3(flyby.v_inf_out),
                 periapsis_radius_km: flyby.periapsis_radius,
-                periapsis_altitude_km: periapsis_altitude,
+                periapsis_altitude_km: None,
                 gamma_rad,
                 delta_v: flyby.delta_v,
                 turning_angle_rad: flyby.turning_angle,

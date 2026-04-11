@@ -13,6 +13,8 @@ use crate::{
 pub(crate) struct SectionData {
     pub points: Vec<[f64; 2]>,
     pub states: Vec<[f64; 6]>,
+    pub times: Vec<f64>,
+    pub frame_names: Vec<String>,
     pub trajectory_indices: Vec<usize>,
 }
 
@@ -57,22 +59,26 @@ fn extract_branch_section(
         })
         .collect::<Vec<_>>();
     let hits = detect_trajectories(&trajectories, &corrected_surface, section.detection)?;
-    section_data_from_hits(&hits)
+    section_data_from_hits(&hits, branch)
 }
 
 fn prepare_trajectory_samples(
     trajectory: &Trajectory,
     trajectory_index: usize,
 ) -> LeibnizResult<PreparedTrajectorySamples> {
-    let states = trajectory
-        .states_flat()
-        .chunks_exact(6)
-        .map(|chunk| {
-            let mut state = [0.0; 6];
-            state.copy_from_slice(chunk);
-            state
-        })
-        .collect();
+    let mut states = Vec::with_capacity(trajectory.n_points());
+    for index in 0..trajectory.n_points() {
+        let state = trajectory.typed_state_at_index(index)?;
+        let (position, velocity) = state.translational_components()?;
+        states.push([
+            position[0],
+            position[1],
+            position[2],
+            velocity[0],
+            velocity[1],
+            velocity[2],
+        ]);
+    }
     Ok(PreparedTrajectorySamples {
         times: trajectory.times().to_vec(),
         states,
@@ -111,23 +117,41 @@ fn surface_with_direction(surface: &SurfaceEvent, direction: Option<i8>) -> Surf
     }
 }
 
-fn section_data_from_hits(hits: &[SectionHit]) -> LeibnizResult<SectionData> {
+fn section_data_from_hits(
+    hits: &[SectionHit],
+    branch: &ManifoldConnectionsBranchSpec,
+) -> LeibnizResult<SectionData> {
     let mut points = Vec::with_capacity(hits.len());
     let mut states = Vec::with_capacity(hits.len());
+    let mut times = Vec::with_capacity(hits.len());
+    let mut frame_names = Vec::with_capacity(hits.len());
     let mut trajectory_indices = Vec::with_capacity(hits.len());
 
     for hit in hits {
         let state: [f64; 6] = hit.state.as_slice().try_into().map_err(|_| {
             LeibnizError::validation("synodic section hits for manifold connections must remain 6D")
         })?;
+        let trajectory = branch
+            .trajectories
+            .get(hit.trajectory_index)
+            .ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "section hit references missing trajectory index {}",
+                    hit.trajectory_index
+                ))
+            })?;
         points.push(hit.point2d);
         states.push(state);
+        times.push(hit.time);
+        frame_names.push(trajectory.frame().to_string());
         trajectory_indices.push(hit.trajectory_index);
     }
 
     Ok(SectionData {
         points,
         states,
+        times,
+        frame_names,
         trajectory_indices,
     })
 }

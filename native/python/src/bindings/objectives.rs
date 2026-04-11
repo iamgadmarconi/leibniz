@@ -10,7 +10,7 @@ use crate::{
         context::PyContext,
         maneuver_plan::PyManeuverPlan,
         objective_spec::{PyManeuverObjective, PyObjectiveConstraints, PySolverStrategy},
-        objectives::ObjectivePlanResult,
+        objectives::PyPlanningResult,
         result::ObjectiveRecipeInfo,
         scenario_spec::PyScenarioSpec,
         spacecraft::{PySpacecraftSpec, PySpacecraftState},
@@ -44,7 +44,7 @@ fn plan_objective(
     constraints: Option<PyRef<'_, PyObjectiveConstraints>>,
     strategy: Option<PySolverStrategy>,
     ctx: &PyContext,
-) -> PyResult<ObjectivePlanResult> {
+) -> PyResult<PyPlanningResult> {
     let objective = objective.inner.clone();
     let constraints = constraints
         .map(|value| value.inner.clone())
@@ -74,7 +74,7 @@ fn plan_objective(
         })
         .map_err(to_py_err)?;
 
-    Ok(ObjectivePlanResult::from_core(&result))
+    Ok(PyPlanningResult::from_core(&result))
 }
 
 #[pyfunction]

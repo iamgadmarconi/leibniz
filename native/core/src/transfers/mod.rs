@@ -21,8 +21,8 @@ pub use registry::{TransferStrategyDescriptor, TransferStrategyId};
 pub use request::TransferRequest;
 pub use service::{PreparedTransfer, TransferService};
 pub use types::{
-    LambertBodyLookupTransferResult, LambertPorkchopBodyLookupTransferResult,
-    LambertTrajectoryLookupTransferResult, MgaNamedSequenceTransferResult, TransferArcSummary,
-    TransferCandidate, TransferDiagnostics, TransferKind, TransferOutcome, TransferResult,
-    TransferSpec, TransferStrategySpec,
+    FlybyBodyLookupTransferResult, LambertBodyLookupTransferResult,
+    LambertPorkchopBodyLookupTransferResult, LambertTrajectoryLookupTransferResult,
+    MgaNamedSequenceTransferResult, TransferArcSummary, TransferCandidate, TransferDiagnostics,
+    TransferKind, TransferOutcome, TransferResult, TransferSpec, TransferStrategySpec,
 };

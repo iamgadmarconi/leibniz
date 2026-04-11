@@ -216,9 +216,9 @@ mod tests {
         let plan = result.unwrap();
         assert_eq!(plan.impulsive_burns().count(), 1);
         assert!(
-            plan.total_delta_v() > 0.01 && plan.total_delta_v() < 1.0,
+            plan.impulsive_delta_v_sum_km_s() > 0.01 && plan.impulsive_delta_v_sum_km_s() < 1.0,
             "ΔV out of expected range: {}",
-            plan.total_delta_v()
+            plan.impulsive_delta_v_sum_km_s()
         );
     }
 

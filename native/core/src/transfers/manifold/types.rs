@@ -46,7 +46,6 @@ fn validate_branch_trajectory(trajectory: &Trajectory) -> LeibnizResult<()> {
     }
     require_all_finite(trajectory.times(), "trajectory times")?;
     require_strictly_increasing(trajectory.times(), "trajectory times")?;
-    require_all_finite(trajectory.states_flat(), "trajectory states")?;
     if trajectory.dim() != STATE_DIM {
         return Err(LeibnizError::validation(
             "manifold-connection trajectories must remain 6D translational histories",
@@ -66,6 +65,19 @@ fn validate_branch_trajectory(trajectory: &Trajectory) -> LeibnizResult<()> {
         return Err(LeibnizError::validation(
             "manifold-connection trajectories must stay in a CR3BP synodic frame",
         ));
+    }
+    for index in 0..trajectory.n_points() {
+        let state = trajectory.typed_state_at_index(index)?;
+        let (position, velocity) = state.translational_components()?;
+        let flat_state = [
+            position[0],
+            position[1],
+            position[2],
+            velocity[0],
+            velocity[1],
+            velocity[2],
+        ];
+        require_all_finite(&flat_state, "trajectory states")?;
     }
     Ok(())
 }

@@ -10,13 +10,7 @@ import numpy as np
 import leibniz._native as _native
 
 from .context import Context
-from .results import (
-    MGAPropagation,
-    FlybyResultWrapper,
-    LambertPorkchopResult,
-    LambertTransferResult,
-    MgaSolutionResult,
-)
+from .results import MGAPropagation
 
 
 @dataclass
@@ -166,7 +160,6 @@ class Transfer:
 
         result = t.lambert(ctx=ctx)
         result.c3_departure
-        result.trajectory
 
         pc = t.porkchop(
             ctx=ctx,
@@ -202,7 +195,7 @@ class Transfer:
         self._path = "short"
         self._branch = "right"
         self._revolutions = 0
-        self._cached_lambert: Optional[LambertTransferResult] = None
+        self._cached_lambert = None
         self._cached_lambert_key: Optional[tuple[object, ...]] = None
 
     def _invalidate_cache(self) -> None:
@@ -212,22 +205,18 @@ class Transfer:
     def _lambert_cache_key(
         self,
         ctx: Context,
-        *,
-        n_samples: int,
-        central_body: Optional[str],
     ) -> tuple[object, ...]:
         return (
             id(ctx.native),
             self._dep_key,
             self._arr_key,
-            central_body,
+            self._central_body,
             self._departure_epoch,
             self._arrival_epoch,
             self._direction,
             self._path,
             self._branch,
             self._revolutions,
-            max(int(n_samples), 2),
         )
 
     # -- Configuration -------------------------------------------------------
@@ -264,13 +253,9 @@ class Transfer:
 
     # -- Lambert -------------------------------------------------------------
 
-    def lambert(self, *, ctx: Context, n_samples: int = 400) -> LambertTransferResult:
+    def lambert(self, *, ctx: Context):
         """Solve a single Lambert transfer with the current configuration."""
-        cache_key = self._lambert_cache_key(
-            ctx,
-            n_samples=n_samples,
-            central_body=self._central_body,
-        )
+        cache_key = self._lambert_cache_key(ctx)
         if self._cached_lambert is not None and self._cached_lambert_key == cache_key:
             return self._cached_lambert
 
@@ -287,23 +272,9 @@ class Transfer:
             branch=self._branch,
         )
 
-        result = LambertTransferResult(
-            raw,
-            dep_key=self._dep_key,
-            arr_key=self._arr_key,
-            cb_key=getattr(raw, "central_body", self._central_body),
-            dep_epoch=self._departure_epoch,
-            arr_epoch=self._arrival_epoch,
-            direction=self._direction,
-            path=self._path,
-            branch=self._branch,
-            revolutions=self._revolutions,
-            n_samples=n_samples,
-            ctx=ctx.native,
-        )
-        self._cached_lambert = result
+        self._cached_lambert = raw
         self._cached_lambert_key = cache_key
-        return result
+        return raw
 
     # -- Porkchop ------------------------------------------------------------
 
@@ -315,7 +286,7 @@ class Transfer:
         arrival_window_days: float = 120.0,
         departure_grid_size: int = 31,
         arrival_grid_size: int = 31,
-    ) -> LambertPorkchopResult:
+    ):
         """Compute a porkchop plot over departure/arrival windows."""
         dep = self._departure_epoch
         arr = self._arrival_epoch
@@ -343,24 +314,7 @@ class Transfer:
             branch=self._branch,
         )
 
-        return LambertPorkchopResult(
-            raw,
-            dep_key=self._dep_key,
-            arr_key=self._arr_key,
-            cb_key=raw.central_body or self._central_body,
-            dep_epoch=self._departure_epoch,
-            arr_epoch=self._arrival_epoch,
-            direction=self._direction,
-            path=self._path,
-            branch=self._branch,
-            revolutions=self._revolutions,
-            departure_window_days=departure_window_days,
-            arrival_window_days=arrival_window_days,
-            departure_grid_size=departure_grid_size,
-            arrival_grid_size=arrival_grid_size,
-            dep_epochs_et=deps,
-            arr_epochs_et=arrs,
-        )
+        return raw
 
     # -- Flyby ---------------------------------------------------------------
 
@@ -372,7 +326,7 @@ class Transfer:
         ctx: Context,
         periapsis_radius_km: Optional[float] = None,
         beta: float = 0.0,
-    ) -> FlybyResultWrapper:
+    ):
         """Compute a gravity-assist flyby around a body."""
         body_key = body.strip().lower()
 
@@ -384,17 +338,7 @@ class Transfer:
             beta=beta,
         )
 
-        # Get radius for periapsis altitude calculation
-        body_data = ctx.native.bodies().get(body_key)
-        periapsis_alt = raw.periapsis_radius_km - body_data.radius_km if body_data else 0.0
-
-        return FlybyResultWrapper(
-            raw,
-            body=body_key,
-            v_inf_in=v_inf_in,
-            beta_rad=beta,
-            periapsis_altitude_km=periapsis_alt,
-        )
+        return raw
 
     # -- Tisserand -----------------------------------------------------------
 
@@ -476,7 +420,7 @@ class Transfer:
         allow_left_branch: bool = True,
         max_family_combinations: int = 256,
         custom_target: Optional[dict] = None,
-    ) -> list[MgaSolutionResult]:
+    ):
         """Optimize an MGA/MGA-DSM trajectory for a given flyby sequence."""
         normalized = [s.strip().lower() for s in sequence]
 
@@ -515,13 +459,13 @@ class Transfer:
             **native_kwargs,
         )
 
-        return [MgaSolutionResult(s) for s in raw.solutions]
+        return raw.solutions
 
     # -- MGA: Propagate ------------------------------------------------------
 
     def propagate_mga(
         self,
-        solution: MgaSolutionResult,
+        solution,
         *,
         ctx: Context,
         samples_per_leg: int = 300,

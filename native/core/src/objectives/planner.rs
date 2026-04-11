@@ -220,8 +220,8 @@ fn execute_step(
                         capture_result.final_state = refine.final_state;
                         capture_result.final_epoch = refine.final_epoch;
                         capture_result.label = format!(
-                            "Capture + orbit adjust ({} burns, Δv {:.3} km/s)",
-                            capture_result.burn_count(),
+                            "Capture + orbit adjust ({} commands, Δv {:.3} km/s)",
+                            capture_result.command_count(),
                             capture_result.delta_v,
                         );
                     }
@@ -462,7 +462,7 @@ fn retarget_step_plan_vnb_origins(result: &mut StepResult, body_name: &str) -> L
         })
         .collect();
     result.plan = ManeuverPlan::new(commands)?.into_inner();
-    result.delta_v = result.plan.total_delta_v();
+    result.delta_v = result.plan.impulsive_delta_v_sum_km_s();
     Ok(())
 }
 
@@ -475,18 +475,16 @@ fn append_step_plan(target: &mut StepResult, source: &StepResult) -> LeibnizResu
         .chain(source.plan.commands().iter().cloned())
         .collect();
     target.plan = ManeuverPlan::new(commands)?.into_inner();
-    target.delta_v = target.plan.total_delta_v();
+    target.delta_v = target.plan.impulsive_delta_v_sum_km_s();
     Ok(())
 }
 
 /// Merge step results into a final PlanningResult.
 pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> LeibnizResult<PlanningResult> {
     let mut all_commands = Vec::new();
-    let mut total_dv = 0.0;
 
     for step in &steps {
         all_commands.extend(step.plan.commands().iter().cloned());
-        total_dv += step.delta_v;
     }
 
     let converged = !all_commands.is_empty() || steps.iter().all(|s| s.delta_v == 0.0);
@@ -495,7 +493,6 @@ pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> LeibnizResult<P
     Ok(PlanningResult {
         plan,
         report: crate::objectives::types::PlanningReport {
-            total_delta_v: total_dv,
             converged,
             recipe_used: recipe_name.to_string(),
             steps_completed: steps,
@@ -561,10 +558,9 @@ pub fn refine_with_primer(
             5,
         ) {
             Ok(refined_step) => {
-                if refined_step.delta_v <= result.report.total_delta_v + 1e-10 {
+                if refined_step.delta_v <= result.plan.impulsive_delta_v_sum_km_s() + 1e-10 {
                     let mut refined = result.clone();
                     refined.plan = refined_step.plan;
-                    refined.report.total_delta_v = refined_step.delta_v;
                     refined.report.primer_refined = true;
                     return refined;
                 }
@@ -654,10 +650,11 @@ pub fn refine_with_primer(
     // Accept only if delta-v strictly improved. Accepting "equal delta-v"
     // with modified burn timing can violate trajectory constraints in
     // multi-step plans (e.g., Lambert arc + capture).
-    if primer_result.plan.total_delta_v() < result.report.total_delta_v - 1e-6 {
+    if primer_result.plan.impulsive_delta_v_sum_km_s()
+        < result.plan.impulsive_delta_v_sum_km_s() - 1e-6
+    {
         let mut refined = result.clone();
         refined.plan = primer_result.plan;
-        refined.report.total_delta_v = refined.plan.total_delta_v();
         refined.report.primer_refined = true;
         refined
     } else {
@@ -689,7 +686,7 @@ mod tests {
         StepResult {
             label: label.to_string(),
             plan: plan.clone(),
-            delta_v: plan.total_delta_v(),
+            delta_v: plan.impulsive_delta_v_sum_km_s(),
             final_state: [0.0; 6],
             final_epoch,
             metadata: None,

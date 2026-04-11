@@ -4,11 +4,11 @@ use super::{
     flyby::types::FlybyResult,
     lambert::{LambertPorkchopSolution, LambertSolution},
     manifold::ManifoldConnectionsSpec,
-    mga::{BodyEphemerisTable, MgaOptimizationResult},
+    mga::MgaOptimizationResult,
     registry::TransferStrategyId,
     tisserand::TisserandGrid,
 };
-use crate::trajectory::Trajectory;
+use crate::{spacecraft::SpacecraftState, trajectory::Trajectory};
 
 #[derive(Debug, Clone)]
 pub struct TransferSpec {
@@ -220,7 +220,7 @@ pub enum TransferKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransferArcSummary {
-    pub state: Vec<f64>,
+    pub state: SpacecraftState,
     pub trajectory_index: usize,
     pub sample_index: Option<usize>,
 }
@@ -244,16 +244,16 @@ pub struct LambertBodyLookupTransferResult {
     pub solution: LambertSolution,
     pub central_body: String,
     pub mu: f64,
-    pub departure_state: [f64; 6],
-    pub arrival_state: [f64; 6],
+    pub departure_state: SpacecraftState,
+    pub arrival_state: SpacecraftState,
 }
 
 #[derive(Debug, Clone)]
 pub struct LambertTrajectoryLookupTransferResult {
     pub solution: LambertSolution,
     pub mu: f64,
-    pub departure_state: [f64; 6],
-    pub arrival_state: [f64; 6],
+    pub departure_state: SpacecraftState,
+    pub arrival_state: SpacecraftState,
 }
 
 #[derive(Debug, Clone)]
@@ -264,9 +264,14 @@ pub struct LambertPorkchopBodyLookupTransferResult {
 }
 
 #[derive(Debug, Clone)]
+pub struct FlybyBodyLookupTransferResult {
+    pub result: FlybyResult,
+    pub body_radius_km: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct MgaNamedSequenceTransferResult {
     pub optimization: MgaOptimizationResult,
-    pub ephemeris_tables: Vec<BodyEphemerisTable>,
     pub sequence_body_ids: Vec<String>,
     pub central_body: String,
     pub mu: f64,
@@ -278,7 +283,7 @@ pub enum TransferOutcome {
     LambertBodyLookup(LambertBodyLookupTransferResult),
     LambertTrajectoryLookup(LambertTrajectoryLookupTransferResult),
     LambertPorkchopBodyLookup(LambertPorkchopBodyLookupTransferResult),
-    FlybyBodyLookup(FlybyResult),
+    FlybyBodyLookup(FlybyBodyLookupTransferResult),
     TisserandBodyLookup(Vec<TisserandGrid>),
     MgaNamedSequence(MgaNamedSequenceTransferResult),
 }
@@ -311,8 +316,8 @@ impl TransferResult {
         solution: LambertSolution,
         central_body: String,
         mu: f64,
-        departure_state: [f64; 6],
-        arrival_state: [f64; 6],
+        departure_state: SpacecraftState,
+        arrival_state: SpacecraftState,
     ) -> Self {
         Self::new(
             TransferStrategyId::LambertBodyLookup,
@@ -329,8 +334,8 @@ impl TransferResult {
     pub(crate) fn with_lambert_trajectory_lookup(
         solution: LambertSolution,
         mu: f64,
-        departure_state: [f64; 6],
-        arrival_state: [f64; 6],
+        departure_state: SpacecraftState,
+        arrival_state: SpacecraftState,
     ) -> Self {
         Self::new(
             TransferStrategyId::LambertTrajectoryLookup,
@@ -358,10 +363,13 @@ impl TransferResult {
         )
     }
 
-    pub(crate) fn with_flyby_body_lookup(result_payload: FlybyResult) -> Self {
+    pub(crate) fn with_flyby_body_lookup(result_payload: FlybyResult, body_radius_km: f64) -> Self {
         Self::new(
             TransferStrategyId::FlybyBodyLookup,
-            TransferOutcome::FlybyBodyLookup(result_payload),
+            TransferOutcome::FlybyBodyLookup(FlybyBodyLookupTransferResult {
+                result: result_payload,
+                body_radius_km,
+            }),
         )
     }
 
@@ -374,7 +382,6 @@ impl TransferResult {
 
     pub(crate) fn with_mga_named_sequence(
         optimization: MgaOptimizationResult,
-        ephemeris_tables: Vec<BodyEphemerisTable>,
         sequence_body_ids: Vec<String>,
         central_body: String,
         mu: f64,
@@ -383,7 +390,6 @@ impl TransferResult {
             TransferStrategyId::MgaNamedSequence,
             TransferOutcome::MgaNamedSequence(MgaNamedSequenceTransferResult {
                 optimization,
-                ephemeris_tables,
                 sequence_body_ids,
                 central_body,
                 mu,

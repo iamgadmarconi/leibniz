@@ -72,7 +72,7 @@ pub struct ManeuverOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManeuverExecutionReport {
     pub outcomes: Vec<ManeuverOutcome>,
-    pub total_delta_v_mps: f64,
+    pub executed_delta_v_mps: f64,
     pub unresolved_command_count: usize,
 }
 
@@ -403,7 +403,7 @@ fn build_maneuver_report(
     command_outcomes: &[PreparedCommandOutcome],
 ) -> ManeuverExecutionReport {
     let mut outcomes = Vec::with_capacity(prepared_maneuvers.commands().len());
-    let mut total_delta_v_mps = 0.0;
+    let mut executed_delta_v_mps = 0.0;
     let mut unresolved_command_count = 0usize;
 
     for (command, outcome) in prepared_maneuvers
@@ -463,7 +463,7 @@ fn build_maneuver_report(
                 0.0,
             ),
         };
-        total_delta_v_mps += delta_v_contrib_mps;
+        executed_delta_v_mps += delta_v_contrib_mps;
         outcomes.push(ManeuverOutcome {
             command_index,
             kind,
@@ -479,7 +479,7 @@ fn build_maneuver_report(
 
     ManeuverExecutionReport {
         outcomes,
-        total_delta_v_mps,
+        executed_delta_v_mps,
         unresolved_command_count,
     }
 }
@@ -2020,7 +2020,7 @@ mod tests {
     }
 
     #[test]
-    fn scenario_hamiltonian_prepare_with_context_rejects_true_anomaly_trigger_defaults() {
+    fn scenario_hamiltonian_request_rejects_maneuver_plan_before_prepare_with_context() {
         let system = harmonic_oscillator_system();
         let scenario = ScenarioSpec::new(
             DynamicsSpec::Hamiltonian {
@@ -2052,7 +2052,7 @@ mod tests {
         )])
         .expect("maneuver plan should validate")
         .into_inner();
-        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+        let err = match PropagationRequest::from_scenario_spec_with_spacecraft_state(
             scenario,
             translational_spacecraft(),
             state,
@@ -2069,20 +2069,14 @@ mod tests {
             )
             .expect("hamiltonian propagation options should build"),
             maneuver_plan,
-        )
-        .expect("scenario-backed Hamiltonian request should build");
-        let spice = MockSpice;
-        let bodies = BodyRegistry::default_solar_system();
-        let ctx = Context::new(&spice, &bodies);
-
-        let err = match PropagationService::prepare_with_context(request, ctx) {
+        ) {
             Ok(_) => {
-                panic!("Hamiltonian prepare_with_context should reject fabricated trigger defaults")
+                panic!("Hamiltonian request should reject maneuver plans before preparation")
             }
             Err(err) => err.to_string(),
         };
 
-        assert!(err.contains("prepared environment"));
+        assert!(err.contains("translational initial_state layout"));
     }
 
     #[test]
@@ -2793,7 +2787,7 @@ mod tests {
         );
         assert_eq!(report.outcomes[0].executed_epoch_et, Some(first_epoch));
         assert_eq!(report.outcomes[1].executed_epoch_et, Some(second_epoch));
-        assert!((report.total_delta_v_mps - 100.0).abs() < 1.0e-9);
+        assert!((report.executed_delta_v_mps - 100.0).abs() < 1.0e-9);
     }
 
     #[test]

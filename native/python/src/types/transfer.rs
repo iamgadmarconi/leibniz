@@ -1,8 +1,12 @@
+use std::collections::BTreeMap;
+
 use numpy::PyArray2;
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
 };
+
+use super::spacecraft::PySpacecraftState;
 
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,9 +120,17 @@ pub struct LambertTransferSolution {
     #[pyo3(get)]
     pub(crate) revolutions: usize,
     #[pyo3(get)]
-    pub(crate) departure_state: [f64; 6],
+    pub(crate) departure_body: String,
     #[pyo3(get)]
-    pub(crate) arrival_state: [f64; 6],
+    pub(crate) arrival_body: String,
+    #[pyo3(get)]
+    pub(crate) departure_epoch: f64,
+    #[pyo3(get)]
+    pub(crate) arrival_epoch: f64,
+    #[pyo3(get)]
+    pub(crate) departure_state: PySpacecraftState,
+    #[pyo3(get)]
+    pub(crate) arrival_state: PySpacecraftState,
     #[pyo3(get)]
     pub(crate) mu: f64,
     #[pyo3(get)]
@@ -127,6 +139,51 @@ pub struct LambertTransferSolution {
 
 #[pymethods]
 impl LambertTransferSolution {
+    #[getter]
+    fn v_inf_departure(&self) -> Vec<f64> {
+        let departure_velocity = self.departure_state.velocity;
+        [
+            self.v1[0] - departure_velocity[0],
+            self.v1[1] - departure_velocity[1],
+            self.v1[2] - departure_velocity[2],
+        ]
+        .to_vec()
+    }
+
+    #[getter]
+    fn v_inf_arrival(&self) -> Vec<f64> {
+        let arrival_velocity = self.arrival_state.velocity;
+        [
+            self.v2[0] - arrival_velocity[0],
+            self.v2[1] - arrival_velocity[1],
+            self.v2[2] - arrival_velocity[2],
+        ]
+        .to_vec()
+    }
+
+    #[getter]
+    fn v_inf_departure_mag(&self) -> f64 {
+        let v_inf = self.v_inf_departure();
+        (v_inf.iter().map(|value| value * value).sum::<f64>()).sqrt()
+    }
+
+    #[getter]
+    fn v_inf_arrival_mag(&self) -> f64 {
+        let v_inf = self.v_inf_arrival();
+        (v_inf.iter().map(|value| value * value).sum::<f64>()).sqrt()
+    }
+
+    #[getter]
+    fn c3_departure(&self) -> f64 {
+        let v_inf = self.v_inf_departure();
+        v_inf.iter().map(|value| value * value).sum()
+    }
+
+    #[getter]
+    fn tof_seconds(&self) -> f64 {
+        self.arrival_epoch - self.departure_epoch
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("v1", self.v1.to_vec())?;
@@ -137,10 +194,28 @@ impl LambertTransferSolution {
         d.set_item("path", &self.path)?;
         d.set_item("branch", &self.branch)?;
         d.set_item("revolutions", self.revolutions)?;
-        d.set_item("departure_state", self.departure_state.to_vec())?;
-        d.set_item("arrival_state", self.arrival_state.to_vec())?;
+        d.set_item("departure_body", &self.departure_body)?;
+        d.set_item("arrival_body", &self.arrival_body)?;
+        d.set_item("departure_epoch", self.departure_epoch)?;
+        d.set_item("arrival_epoch", self.arrival_epoch)?;
+        let departure_state = Py::new(py, self.departure_state.clone())?;
+        d.set_item(
+            "departure_state",
+            departure_state.bind(py).call_method0("to_dict")?,
+        )?;
+        let arrival_state = Py::new(py, self.arrival_state.clone())?;
+        d.set_item(
+            "arrival_state",
+            arrival_state.bind(py).call_method0("to_dict")?,
+        )?;
         d.set_item("mu", self.mu)?;
         d.set_item("central_body", &self.central_body)?;
+        d.set_item("v_inf_departure", self.v_inf_departure())?;
+        d.set_item("v_inf_arrival", self.v_inf_arrival())?;
+        d.set_item("v_inf_departure_mag", self.v_inf_departure_mag())?;
+        d.set_item("v_inf_arrival_mag", self.v_inf_arrival_mag())?;
+        d.set_item("c3_departure", self.c3_departure())?;
+        d.set_item("tof_seconds", self.tof_seconds())?;
         Ok(d)
     }
 
@@ -155,6 +230,8 @@ impl LambertTransferSolution {
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct FlybyResult {
+    pub(crate) body: String,
+    pub(crate) v_inf_in: [f64; 3],
     pub(crate) v_inf_mag: f64,
     pub(crate) v_inf_out: [f64; 3],
     pub(crate) turning_angle_rad: f64,
@@ -162,11 +239,21 @@ pub struct FlybyResult {
     pub(crate) eccentricity: f64,
     pub(crate) semi_major_axis_km: f64,
     pub(crate) periapsis_radius_km: f64,
+    pub(crate) periapsis_altitude_km: f64,
     pub(crate) impact_parameter_km: f64,
+    pub(crate) beta_rad: f64,
 }
 
 #[pymethods]
 impl FlybyResult {
+    #[getter]
+    fn body(&self) -> &str {
+        &self.body
+    }
+    #[getter]
+    fn v_inf_in(&self) -> Vec<f64> {
+        self.v_inf_in.to_vec()
+    }
     #[getter]
     fn v_inf_mag(&self) -> f64 {
         self.v_inf_mag
@@ -196,12 +283,22 @@ impl FlybyResult {
         self.periapsis_radius_km
     }
     #[getter]
+    fn periapsis_altitude_km(&self) -> f64 {
+        self.periapsis_altitude_km
+    }
+    #[getter]
     fn impact_parameter_km(&self) -> f64 {
         self.impact_parameter_km
+    }
+    #[getter]
+    fn beta_rad(&self) -> f64 {
+        self.beta_rad
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
+        d.set_item("body", &self.body)?;
+        d.set_item("v_inf_in", self.v_inf_in.to_vec())?;
         d.set_item("v_inf_mag", self.v_inf_mag)?;
         d.set_item("v_inf_out", self.v_inf_out.to_vec())?;
         d.set_item("turning_angle_rad", self.turning_angle_rad)?;
@@ -209,7 +306,9 @@ impl FlybyResult {
         d.set_item("eccentricity", self.eccentricity)?;
         d.set_item("semi_major_axis_km", self.semi_major_axis_km)?;
         d.set_item("periapsis_radius_km", self.periapsis_radius_km)?;
+        d.set_item("periapsis_altitude_km", self.periapsis_altitude_km)?;
         d.set_item("impact_parameter_km", self.impact_parameter_km)?;
+        d.set_item("beta_rad", self.beta_rad)?;
         Ok(d)
     }
 
@@ -218,6 +317,232 @@ impl FlybyResult {
             "FlybyResult(v_inf={:.3} km/s, turn={:.2} deg)",
             self.v_inf_mag, self.turning_angle_deg,
         )
+    }
+}
+
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct TransferArcSummary {
+    pub(crate) state: PySpacecraftState,
+    pub(crate) trajectory_index: usize,
+    pub(crate) sample_index: Option<usize>,
+}
+
+#[pymethods]
+impl TransferArcSummary {
+    #[getter]
+    fn state(&self) -> PySpacecraftState {
+        self.state.clone()
+    }
+
+    #[getter]
+    fn trajectory_index(&self) -> usize {
+        self.trajectory_index
+    }
+
+    #[getter]
+    fn sample_index(&self) -> Option<usize> {
+        self.sample_index
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        let state = Py::new(py, self.state.clone())?;
+        d.set_item("state", state.bind(py).call_method0("to_dict")?)?;
+        d.set_item("trajectory_index", self.trajectory_index)?;
+        d.set_item("sample_index", self.sample_index)?;
+        Ok(d)
+    }
+}
+
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct TransferCandidate {
+    pub(crate) kind: String,
+    pub(crate) delta_v: f64,
+    pub(crate) point2d: Option<[f64; 2]>,
+    pub(crate) source: TransferArcSummary,
+    pub(crate) target: TransferArcSummary,
+}
+
+#[pymethods]
+impl TransferCandidate {
+    #[getter]
+    fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    #[getter]
+    fn delta_v(&self) -> f64 {
+        self.delta_v
+    }
+
+    #[getter]
+    fn point2d(&self) -> Option<Vec<f64>> {
+        self.point2d.map(|point| point.to_vec())
+    }
+
+    #[getter]
+    fn source(&self) -> TransferArcSummary {
+        self.source.clone()
+    }
+
+    #[getter]
+    fn target(&self) -> TransferArcSummary {
+        self.target.clone()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("kind", &self.kind)?;
+        d.set_item("delta_v", self.delta_v)?;
+        d.set_item("point2d", self.point2d())?;
+        d.set_item("source", self.source.to_dict(py)?)?;
+        d.set_item("target", self.target.to_dict(py)?)?;
+        Ok(d)
+    }
+}
+
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct TransferDiagnostics {
+    pub(crate) metadata: BTreeMap<String, usize>,
+}
+
+#[pymethods]
+impl TransferDiagnostics {
+    #[getter]
+    fn metadata(&self) -> BTreeMap<String, usize> {
+        self.metadata.clone()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("metadata", self.metadata.clone())?;
+        Ok(d)
+    }
+}
+
+#[pyclass(name = "TransferResult", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyTransferResult {
+    pub(crate) strategy: String,
+    pub(crate) candidates: Vec<TransferCandidate>,
+    pub(crate) source_points2d: Vec<[f64; 2]>,
+    pub(crate) target_points2d: Vec<[f64; 2]>,
+    pub(crate) projection_labels: Option<(String, String)>,
+    pub(crate) diagnostics: TransferDiagnostics,
+}
+
+#[pymethods]
+impl PyTransferResult {
+    #[getter]
+    fn strategy(&self) -> &str {
+        &self.strategy
+    }
+
+    #[getter]
+    fn candidates(&self) -> Vec<TransferCandidate> {
+        self.candidates.clone()
+    }
+
+    #[getter]
+    fn source_points2d(&self) -> Vec<Vec<f64>> {
+        self.source_points2d
+            .iter()
+            .map(|point| point.to_vec())
+            .collect()
+    }
+
+    #[getter]
+    fn target_points2d(&self) -> Vec<Vec<f64>> {
+        self.target_points2d
+            .iter()
+            .map(|point| point.to_vec())
+            .collect()
+    }
+
+    #[getter]
+    fn projection_labels(&self) -> Option<(String, String)> {
+        self.projection_labels.clone()
+    }
+
+    #[getter]
+    fn diagnostics(&self) -> TransferDiagnostics {
+        self.diagnostics.clone()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        let candidates = PyList::empty(py);
+        for candidate in &self.candidates {
+            candidates.append(candidate.to_dict(py)?)?;
+        }
+        d.set_item("strategy", &self.strategy)?;
+        d.set_item("candidates", candidates)?;
+        d.set_item("source_points2d", self.source_points2d())?;
+        d.set_item("target_points2d", self.target_points2d())?;
+        d.set_item("projection_labels", self.projection_labels.clone())?;
+        d.set_item("diagnostics", self.diagnostics.to_dict(py)?)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "TransferResult(strategy={}, candidates={})",
+            self.strategy,
+            self.candidates.len()
+        )
+    }
+}
+
+impl TransferArcSummary {
+    pub(crate) fn from_core(summary: native_core::transfers::TransferArcSummary) -> Self {
+        Self {
+            state: PySpacecraftState::from_core_state(summary.state),
+            trajectory_index: summary.trajectory_index,
+            sample_index: summary.sample_index,
+        }
+    }
+}
+
+impl TransferCandidate {
+    pub(crate) fn from_core(candidate: native_core::transfers::TransferCandidate) -> Self {
+        Self {
+            kind: match candidate.kind {
+                native_core::transfers::TransferKind::Ballistic => "ballistic".to_string(),
+                native_core::transfers::TransferKind::Impulsive => "impulsive".to_string(),
+            },
+            delta_v: candidate.delta_v,
+            point2d: candidate.point2d,
+            source: TransferArcSummary::from_core(candidate.source),
+            target: TransferArcSummary::from_core(candidate.target),
+        }
+    }
+}
+
+impl TransferDiagnostics {
+    pub(crate) fn from_core(diagnostics: native_core::transfers::TransferDiagnostics) -> Self {
+        Self {
+            metadata: diagnostics.metadata,
+        }
+    }
+}
+
+impl PyTransferResult {
+    pub(crate) fn from_core(result: native_core::transfers::TransferResult) -> Self {
+        Self {
+            strategy: result.strategy.as_str().to_string(),
+            candidates: result
+                .candidates
+                .into_iter()
+                .map(TransferCandidate::from_core)
+                .collect(),
+            source_points2d: result.source_points2d,
+            target_points2d: result.target_points2d,
+            projection_labels: result.projection_labels,
+            diagnostics: TransferDiagnostics::from_core(result.diagnostics),
+        }
     }
 }
 
