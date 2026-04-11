@@ -67,7 +67,7 @@ pub enum ManeuverForceSpec {
 
 pub(crate) struct DynamicsRequest {
     pub model: ModelSpec,
-    pub environment: ResolvedEnvironment,
+    pub environment: Option<ResolvedEnvironment>,
     pub perturbations: Vec<PerturbationConfig>,
     pub maneuver_forces: Vec<ManeuverForceSpec>,
     pub state_layout: StateLayout,
@@ -76,7 +76,7 @@ pub(crate) struct DynamicsRequest {
 impl DynamicsRequest {
     pub(crate) fn new(
         model: ModelSpec,
-        environment: ResolvedEnvironment,
+        environment: Option<ResolvedEnvironment>,
         perturbations: Vec<PerturbationConfig>,
         maneuver_forces: Vec<ManeuverForceSpec>,
         state_layout: StateLayout,
@@ -93,8 +93,14 @@ impl DynamicsRequest {
 
 impl Validatable for DynamicsRequest {
     fn validate(self) -> LeibnizResult<Validated<Self>> {
-        self.environment
-            .validate_perturbations(&self.perturbations)?;
+        if !self.perturbations.is_empty() {
+            let environment = self.environment.as_ref().ok_or_else(|| {
+                crate::errors::LeibnizError::validation(
+                    "symbolic perturbation preparation requires a resolved environment",
+                )
+            })?;
+            environment.validate_perturbations(&self.perturbations)?;
+        }
         for force in &self.maneuver_forces {
             match force {
                 ManeuverForceSpec::Thrust(config) => config.validate()?,
@@ -146,14 +152,14 @@ mod tests {
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-            ResolvedEnvironment::new(
+            Some(ResolvedEnvironment::new(
                 ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
                 Some(earth_body()),
                 Vec::new(),
                 None,
                 None,
                 None,
-            ),
+            )),
             Vec::new(),
             Vec::new(),
             crate::state_layout::StateLayout::Translational6,

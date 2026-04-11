@@ -16,16 +16,20 @@ use super::{
 /// Violations of these conditions indicate how to improve the trajectory:
 /// add burns where |p| > 1 on coasts, remove burns where |p| < 1, or
 /// shift burn times where d|p|/dt != 0.
-use crate::dynamics::{AccelDiagnosticsProvider, DynamicsModel};
+use crate::dynamics::DynamicsModel;
 use crate::{
+    dynamics::{ModelSpec, registered_model_spec},
     errors::{LeibnizError, LeibnizResult},
     integrators::{self, IntegratorConfig},
     linalg,
     numerics::math::{dot3, mul_mat3_vec3, norm3, normalize3, scale3},
     propagation::{
         DiagnosticsOptions, EventOptions, ManeuverExecutionReport, ManeuverOutcomeKind,
-        ManeuverOutcomeStatus, NativeEventConfig, PropagationResponse, PropagationService,
+        ManeuverOutcomeStatus, NativeEventConfig, PropagationOptions, PropagationResponse,
+        PropagationService, request::PropagationRequest,
     },
+    scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+    spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     trajectory::Trajectory,
 };
 
@@ -420,29 +424,116 @@ fn solve_primer_bvp(
 
 const BURN_EPOCH_TOL_S: f64 = 1.0e-6;
 
-struct BorrowedPropagationModel<'a> {
-    model: &'a (dyn DynamicsModel + Sync),
+fn analysis_spacecraft() -> LeibnizResult<Spacecraft> {
+    Spacecraft::new(PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?)
 }
 
-impl DynamicsModel for BorrowedPropagationModel<'_> {
-    fn name(&self) -> &'static str {
-        self.model.name()
-    }
-
-    fn dim(&self) -> usize {
-        self.model.dim()
-    }
-
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-        self.model.rhs(t, y, dy)
-    }
-
-    fn context(&self) -> crate::dynamics::DynamicsContext {
-        self.model.context()
-    }
+fn analysis_request(
+    model: &(dyn DynamicsModel + Sync),
+    y0: &[f64],
+    plan: &ManeuverPlan,
+    t_eval: Vec<f64>,
+    integrator: IntegratorConfig,
+) -> LeibnizResult<(PropagationRequest, ModelSpec)> {
+    let model_spec = registered_model_spec(model).ok_or_else(|| {
+        LeibnizError::validation(
+            "canonical analysis propagation requires a registered first-class dynamics family",
+        )
+    })?;
+    let state_layout = model.context().state_layout;
+    let (scenario, frame, time) = match &model_spec {
+        ModelSpec::TwoBody { .. } => {
+            let central = BodyId::new("analysis_central")?;
+            (
+                ScenarioSpec::new(
+                    DynamicsSpec::TwoBody,
+                    "J2000",
+                    Some(0.0),
+                    Some(central.clone()),
+                    vec![central],
+                    Vec::new(),
+                )?,
+                FrameSpec::physical("J2000"),
+                TimeTag::RelativeSeconds(0.0),
+            )
+        }
+        ModelSpec::Cr3bp { mu, .. } => {
+            let primary = BodyId::new("analysis_primary")?;
+            let secondary = BodyId::new("analysis_secondary")?;
+            (
+                ScenarioSpec::new(
+                    DynamicsSpec::Cr3bp {
+                        system: None,
+                        primary: Some(primary.clone()),
+                        secondary: Some(secondary.clone()),
+                        mu: Some(crate::units::GravParam::new(mu.raw())),
+                    },
+                    "ANALYSIS_CR3BP",
+                    Some(0.0),
+                    None,
+                    vec![primary, secondary],
+                    Vec::new(),
+                )?,
+                FrameSpec::rotating_nondimensional("ANALYSIS_CR3BP"),
+                TimeTag::Nondimensional(0.0),
+            )
+        }
+        ModelSpec::NBody { .. } => {
+            let central = BodyId::new("analysis_central")?;
+            (
+                ScenarioSpec::new(
+                    DynamicsSpec::NBody,
+                    "J2000",
+                    Some(0.0),
+                    Some(central.clone()),
+                    vec![central],
+                    Vec::new(),
+                )?,
+                FrameSpec::physical("J2000"),
+                TimeTag::RelativeSeconds(0.0),
+            )
+        }
+        ModelSpec::Hamiltonian { .. } => {
+            let central = BodyId::new("analysis_origin")?;
+            let (jac_h, clmo) = match model_spec.clone() {
+                ModelSpec::Hamiltonian { jac_h, clmo } => (jac_h, clmo),
+                _ => unreachable!("hamiltonian match arm must carry hamiltonian runtime data"),
+            };
+            (
+                ScenarioSpec::new(
+                    DynamicsSpec::Hamiltonian { jac_h, clmo },
+                    "CANONICAL",
+                    Some(0.0),
+                    Some(central.clone()),
+                    vec![central],
+                    Vec::new(),
+                )?,
+                FrameSpec::hamiltonian("CANONICAL"),
+                TimeTag::RelativeSeconds(0.0),
+            )
+        }
+        ModelSpec::Cr3bpVariational { .. } => {
+            return Err(LeibnizError::validation(
+                "canonical analysis propagation does not support explicit variational model requests",
+            ));
+        }
+    };
+    let initial_state = SpacecraftState::from_state_vector(time, frame, state_layout, y0.to_vec())?;
+    let options = PropagationOptions::new(
+        t_eval,
+        integrator,
+        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        DiagnosticsOptions::default(),
+    )?;
+    let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+        scenario,
+        analysis_spacecraft()?,
+        initial_state,
+        options,
+        plan.clone(),
+    )?;
+    Ok((request, model_spec))
 }
-
-impl AccelDiagnosticsProvider for BorrowedPropagationModel<'_> {}
 
 struct ExecutedImpulsiveBurn<'a> {
     burn: &'a ImpulsiveBurnSpec,
@@ -478,7 +569,7 @@ pub(crate) fn primer_output_grid(
     times
 }
 
-fn propagate_plan_response(
+pub(crate) fn propagate_plan_response(
     model: &(dyn DynamicsModel + Sync),
     y0: &[f64],
     plan: &ManeuverPlan,
@@ -486,16 +577,14 @@ fn propagate_plan_response(
     integrator: IntegratorConfig,
     steps_per_segment: usize,
 ) -> LeibnizResult<PropagationResponse> {
-    let prepared = PropagationService::prepare_custom_model(
-        Box::new(BorrowedPropagationModel { model }),
-        y0.to_vec(),
+    let (request, model_spec) = analysis_request(
+        model,
+        y0,
+        plan,
         primer_output_grid(plan, t_span, steps_per_segment),
         integrator,
-        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-        DiagnosticsOptions::default(),
-        plan.clone(),
     )?;
-    PropagationService::run(prepared)
+    PropagationService::propagate_explicit_model_spec(request, model_spec)
 }
 
 fn executed_impulsive_burns<'a>(

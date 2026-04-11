@@ -8,7 +8,7 @@ use crate::{
     errors::LeibnizResult,
     integrators::IntegratorConfig,
     maneuvers::{
-        primer::primer_output_grid,
+        primer::propagate_plan_response,
         types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
     },
     numerics::math::{join_state, norm3, orbital_period, position, split_pos_vel, velocity},
@@ -22,9 +22,6 @@ use crate::{
         de::{DeOptions, solve_de},
         mbh::MbhOptions,
         types::{Bounds, OptimizationResult, SqpOptions},
-    },
-    propagation::{
-        DiagnosticsOptions, EventOptions, PropagationService, request::NativeEventConfig,
     },
     transfers::kepler::ic2par_ta,
 };
@@ -423,17 +420,14 @@ fn build_nlp(
                 Ok(validated) => validated.into_inner(),
                 Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
             };
-        let response = match PropagationService::prepare_custom_model(
-            model,
-            ctx_con.state.to_vec(),
-            crate::maneuvers::segment::linspace(0.0, t_end, PROPAGATION_STEPS),
+        let response = match propagate_plan_response(
+            model.as_ref(),
+            &ctx_con.state,
+            &plan,
+            [0.0, t_end],
             integrator,
-            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-            crate::propagation::DiagnosticsOptions::default(),
-            plan,
-        )
-        .and_then(PropagationService::run)
-        {
+            PROPAGATION_STEPS,
+        ) {
             Ok(response) => response,
             Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
         };
@@ -628,16 +622,14 @@ fn extract_result(
                         .collect(),
                 )?
                 .into_inner();
-                PropagationService::prepare_custom_model(
-                    model,
-                    ctx.state.to_vec(),
-                    crate::maneuvers::segment::linspace(0.0, t_end, PROPAGATION_STEPS),
+                propagate_plan_response(
+                    model.as_ref(),
+                    &ctx.state,
+                    &plan,
+                    [0.0, t_end],
                     integrator,
-                    NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-                    crate::propagation::DiagnosticsOptions::default(),
-                    plan,
+                    PROPAGATION_STEPS,
                 )
-                .and_then(PropagationService::run)
             })
             .and_then(|response| {
                 let fs = response
@@ -820,16 +812,14 @@ pub fn solve_element_targeting_with_primer_loop(
 
         // Propagate and analyze
         let propagation_model = build_dynamics_model(ctx)?;
-        let response = PropagationService::prepare_custom_model(
-            propagation_model,
-            ctx.state.to_vec(),
-            primer_output_grid(&best.plan, t_span, 200),
+        let response = propagate_plan_response(
+            propagation_model.as_ref(),
+            &ctx.state,
+            &best.plan,
+            t_span,
             integrator,
-            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-            DiagnosticsOptions::default(),
-            best.plan.clone(),
-        )
-        .and_then(PropagationService::run)?;
+            200,
+        )?;
 
         let analysis_model = build_dynamics_model(ctx)?;
         let analysis = analyze_primer(

@@ -127,6 +127,10 @@ mod tests {
     }
 
     impl DynamicsModel for DummyBase {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
         fn name(&self) -> &'static str {
             "dummy"
         }

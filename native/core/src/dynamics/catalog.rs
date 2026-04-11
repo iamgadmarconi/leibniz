@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     dynamics::{TypedDynamicsAdapter, context::Cr3bpScaling, cr3bp, hamiltonian, n_body, two_body},
@@ -10,6 +10,7 @@ use crate::{
 pub enum ModelId {
     TwoBody,
     Cr3bp,
+    Cr3bpVariational,
     NBody,
     Hamiltonian,
 }
@@ -30,6 +31,7 @@ impl ModelId {
         match self {
             Self::TwoBody => "two_body",
             Self::Cr3bp => "cr3bp",
+            Self::Cr3bpVariational => "cr3bp_variational",
             Self::NBody => "n_body",
             Self::Hamiltonian => "hamiltonian",
         }
@@ -74,6 +76,9 @@ pub(crate) enum ModelSpec {
         mu: GravParam,
         scaling: Option<Cr3bpScaling>,
     },
+    Cr3bpVariational {
+        mu: GravParam,
+    },
     NBody {
         central_mu: f64,
         mus: Vec<f64>,
@@ -84,10 +89,6 @@ pub(crate) enum ModelSpec {
         jac_h: Vec<Vec<Vec<f64>>>,
         clmo: Vec<Vec<u32>>,
     },
-    Custom {
-        equations: Vec<String>,
-        constants: HashMap<String, f64>,
-    },
 }
 
 impl ModelSpec {
@@ -95,11 +96,9 @@ impl ModelSpec {
         match self {
             Self::TwoBody { .. } => ModelId::TwoBody,
             Self::Cr3bp { .. } => ModelId::Cr3bp,
+            Self::Cr3bpVariational { .. } => ModelId::Cr3bpVariational,
             Self::NBody { .. } => ModelId::NBody,
             Self::Hamiltonian { .. } => ModelId::Hamiltonian,
-            Self::Custom { .. } => {
-                panic!("custom model specs do not have a registered model id")
-            }
         }
     }
 }
@@ -108,9 +107,10 @@ pub struct ModelFactory;
 
 impl ModelFactory {
     fn registry() -> &'static [ModelDescriptor] {
-        const MODEL_DESCRIPTORS: [ModelDescriptor; 4] = [
+        const MODEL_DESCRIPTORS: [ModelDescriptor; 5] = [
             two_body::descriptor(),
             cr3bp::descriptor(),
+            cr3bp::variational_descriptor(),
             n_body::descriptor(),
             hamiltonian::descriptor(),
         ];
@@ -136,13 +136,15 @@ impl ModelFactory {
             ModelSpec::Cr3bp { .. } => {
                 Ok(Box::new(TypedDynamicsAdapter::new(cr3bp::from_spec(spec)?)))
             }
+            ModelSpec::Cr3bpVariational { .. } => Ok(Box::new(TypedDynamicsAdapter::new(
+                cr3bp::variational_from_spec(spec)?,
+            ))),
             ModelSpec::NBody { .. } => Ok(Box::new(TypedDynamicsAdapter::new(n_body::from_spec(
                 spec,
             )?))),
-            ModelSpec::Custom { .. } => Err(crate::errors::LeibnizError::model_config(
-                "custom model specs must be prepared through native dynamics preparation",
-            )),
-            ModelSpec::Hamiltonian { .. } => (Self::descriptor(spec.id()).build)(spec),
+            ModelSpec::Hamiltonian { .. } => Ok(Box::new(TypedDynamicsAdapter::new(
+                hamiltonian::from_spec(spec)?,
+            ))),
         }
     }
 }
@@ -163,6 +165,7 @@ mod tests {
         let ids = descriptors.iter().map(|desc| desc.id).collect::<Vec<_>>();
         assert!(ids.contains(&ModelId::TwoBody));
         assert!(ids.contains(&ModelId::Cr3bp));
+        assert!(ids.contains(&ModelId::Cr3bpVariational));
         assert!(ids.contains(&ModelId::NBody));
         assert!(ids.contains(&ModelId::Hamiltonian));
         assert_eq!(ModelFactory::descriptor(ModelId::NBody).dim, 6);
@@ -187,21 +190,36 @@ mod tests {
     #[test]
     fn builds_all_constructible_model_specs() {
         let specs = [
-            ModelSpec::TwoBody {
-                mu: GravParam::new(398600.4418),
-            },
-            ModelSpec::Cr3bp {
-                mu: GravParam::new(0.0121505856),
-                scaling: None,
-            },
-            ModelSpec::Hamiltonian {
-                jac_h: harmonic_oscillator_system().jac_h,
-                clmo: harmonic_oscillator_system().clmo,
-            },
+            (
+                ModelSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                6,
+            ),
+            (
+                ModelSpec::Cr3bp {
+                    mu: GravParam::new(0.0121505856),
+                    scaling: None,
+                },
+                6,
+            ),
+            (
+                ModelSpec::Cr3bpVariational {
+                    mu: GravParam::new(0.0121505856),
+                },
+                42,
+            ),
+            (
+                ModelSpec::Hamiltonian {
+                    jac_h: harmonic_oscillator_system().jac_h,
+                    clmo: harmonic_oscillator_system().clmo,
+                },
+                6,
+            ),
         ];
-        for spec in specs {
+        for (spec, expected_dim) in specs {
             let model = ModelFactory::build(&spec).expect("model should build");
-            assert_eq!(model.dim(), 6);
+            assert_eq!(model.dim(), expected_dim);
         }
     }
 

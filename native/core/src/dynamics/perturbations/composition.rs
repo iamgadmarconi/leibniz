@@ -159,6 +159,10 @@ fn compatible_transform(ctx: DynamicsContext) -> LeibnizResult<Option<Compatibil
 }
 
 impl DynamicsModel for CompatibleDynamics {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         "compatible"
     }
@@ -295,6 +299,10 @@ mod tests {
     }
 
     impl DynamicsModel for DummyBase {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
         fn name(&self) -> &'static str {
             "dummy"
         }

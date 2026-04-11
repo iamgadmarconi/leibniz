@@ -44,16 +44,7 @@ class HamiltonianDynamics:
     clmo: list[list[int]] = field(default_factory=list)
 
 
-@dataclass
-class CustomDynamics:
-    """User-defined dynamics via symbolic equations."""
-
-    type: str = "custom"
-    equations: list[str] = field(default_factory=list)
-    constants: dict[str, float] = field(default_factory=dict)
-
-
-Dynamics = Union[TwoBodyDynamics, CR3BPDynamics, NBodyDynamics, HamiltonianDynamics, CustomDynamics]
+Dynamics = Union[TwoBodyDynamics, CR3BPDynamics, NBodyDynamics, HamiltonianDynamics]
 
 
 class Scenario:
@@ -122,10 +113,7 @@ class Scenario:
                 self._dynamics.clmo,
             )
         else:
-            native_dynamics = _native.PyDynamicsSpec.custom(
-                list(self._dynamics.equations),
-                dict(self._dynamics.constants),
-            )
+            raise ValidationError(f"Unsupported dynamics type: {type(self._dynamics).__name__}")
 
         perturbations = self._native_perturbations()
         return _native.PyScenarioSpec(
@@ -204,14 +192,6 @@ class Scenario:
                 if body not in self._body_names:
                     self._body_names.append(body)
         self._dynamics = CR3BPDynamics(system=system, mu=mu)
-        return self
-
-    def set_custom(
-        self,
-        equations: list[str],
-        constants: Optional[dict[str, float]] = None,
-    ) -> Scenario:
-        self._dynamics = CustomDynamics(equations=equations, constants=constants or {})
         return self
 
     def set_hamiltonian(

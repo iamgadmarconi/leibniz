@@ -233,13 +233,6 @@ class Propagator:
     def list_models() -> list[dict[str, Any]]:
         return _native.list_models()
 
-    @staticmethod
-    def validate_equations(
-        equations: list[str],
-        constants: dict[str, float] | None = None,
-    ) -> None:
-        _native.validate_equations(list(equations), dict(constants or {}))
-
     # -- Propagation ---------------------------------------------------------
 
     def propagate(

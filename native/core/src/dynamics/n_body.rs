@@ -141,6 +141,15 @@ impl NBody {
         })
     }
 
+    pub(crate) fn model_spec(&self) -> ModelSpec {
+        ModelSpec::NBody {
+            central_mu: self.central_mu,
+            mus: self.mus.clone(),
+            positions: self.positions.clone(),
+            sample_times: self.times.clone(),
+        }
+    }
+
     #[inline]
     fn body_position(&self, body: usize, segment: InterpolationSegment) -> [f64; 3] {
         interpolate_series_array::<3>(&self.positions, self.n_samples, body, segment)
@@ -227,6 +236,10 @@ impl TypedDynamics for NBody {
 }
 
 impl DynamicsModel for NBody {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         "n_body"
     }

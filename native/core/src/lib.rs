@@ -16,7 +16,6 @@ pub mod frames;
 pub mod gve;
 pub mod hamiltonian;
 pub mod integrators;
-pub mod jit;
 pub mod linalg;
 pub mod maneuvers;
 pub mod numerics;

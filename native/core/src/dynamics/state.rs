@@ -19,6 +19,12 @@ pub struct VariationalState42 {
     pub stm_flat: [f64; 36],
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct HamiltonianState6 {
+    pub q: [f64; 3],
+    pub p: [f64; 3],
+}
+
 pub trait DynamicsState: Clone + Send + Sync + 'static {
     const DIM: usize;
 
@@ -113,6 +119,28 @@ impl DynamicsState for VariationalState42 {
     }
 }
 
+impl DynamicsState for HamiltonianState6 {
+    const DIM: usize = 6;
+
+    fn layout() -> StateLayout {
+        StateLayout::Hamiltonian6
+    }
+
+    fn decode(values: &[f64]) -> LeibnizResult<Self> {
+        validate_state_len("hamiltonian state", values.len(), Self::DIM)?;
+        Ok(Self {
+            q: [values[0], values[1], values[2]],
+            p: [values[3], values[4], values[5]],
+        })
+    }
+
+    fn encode(&self) -> Vec<f64> {
+        vec![
+            self.q[0], self.q[1], self.q[2], self.p[0], self.p[1], self.p[2],
+        ]
+    }
+}
+
 impl VariationalState42 {
     pub fn with_identity_stm(base: TranslationalState6) -> Self {
         let mut stm_flat = [0.0; 36];
@@ -145,7 +173,11 @@ impl<T: TypedDynamics> TypedDynamicsAdapter<T> {
     }
 }
 
-impl<T: TypedDynamics> DynamicsModel for TypedDynamicsAdapter<T> {
+impl<T: TypedDynamics + 'static> DynamicsModel for TypedDynamicsAdapter<T> {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         self.inner.name()
     }
@@ -172,7 +204,7 @@ impl<T: TypedDynamics> DynamicsModel for TypedDynamicsAdapter<T> {
 
 impl<T> AccelDiagnosticsProvider for TypedDynamicsAdapter<T>
 where
-    T: TypedDynamics + AccelDiagnosticsProvider,
+    T: TypedDynamics + AccelDiagnosticsProvider + 'static,
 {
     fn declare_accel_terms(&self, out: &mut Vec<String>) {
         self.inner.declare_accel_terms(out);
@@ -197,8 +229,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        DynamicsState, StateLayout, TranslationalMassState7, TranslationalState6,
-        TypedDynamicsAdapter, VariationalState42,
+        DynamicsState, HamiltonianState6, StateLayout, TranslationalMassState7,
+        TranslationalState6, TypedDynamicsAdapter, VariationalState42,
     };
     use crate::dynamics::{DynamicsModel, cr3bp::Cr3bp, n_body::NBody, two_body::TwoBody};
 
@@ -261,6 +293,22 @@ mod tests {
             TranslationalMassState7::layout(),
             StateLayout::TranslationalMass7
         );
+        assert_eq!(decoded, state);
+        assert_eq!(decoded.encode(), encoded);
+    }
+
+    #[test]
+    fn hamiltonian_state6_round_trips_through_flat_state() {
+        let state = HamiltonianState6 {
+            q: [0.5, -0.25, 1.5],
+            p: [2.0, -1.0, 0.75],
+        };
+
+        let encoded = state.encode();
+        let decoded = HamiltonianState6::decode(&encoded).expect("state should decode");
+
+        assert_eq!(HamiltonianState6::DIM, 6);
+        assert_eq!(HamiltonianState6::layout(), StateLayout::Hamiltonian6);
         assert_eq!(decoded, state);
         assert_eq!(decoded.encode(), encoded);
     }

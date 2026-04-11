@@ -1,3 +1,5 @@
+use std::any::Any;
+
 pub mod cache;
 pub mod catalog;
 pub mod context;
@@ -23,14 +25,16 @@ use perturbations::AccelTermSample;
 pub(crate) use request::{DynamicsRequest, ManeuverForceSpec, build_n_body_model_spec};
 pub(crate) use service::{PreparedDynamics, prepare_dynamics};
 pub use state::{
-    DynamicsState, TranslationalMassState7, TranslationalState6, TypedDynamics,
+    DynamicsState, HamiltonianState6, TranslationalMassState7, TranslationalState6, TypedDynamics,
     TypedDynamicsAdapter, VariationalState42,
 };
-pub use variational::{StmPropagationOptions, StmPropagationResult, propagate_stm};
+pub use variational::{StmPropagationOptions, StmPropagationResult};
 
 use crate::errors::LeibnizResult;
 
 pub trait DynamicsModel: Send {
+    fn as_any(&self) -> &dyn Any;
+
     fn name(&self) -> &'static str;
     fn dim(&self) -> usize;
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()>;
@@ -65,6 +69,25 @@ impl<T> PropagationDynamics for T where T: DynamicsModel + AccelDiagnosticsProvi
 
 pub fn list_models() -> &'static [ModelDescriptor] {
     ModelFactory::descriptors()
+}
+
+pub(crate) fn registered_model_spec(model: &dyn DynamicsModel) -> Option<ModelSpec> {
+    if let Some(two_body) = model.as_any().downcast_ref::<two_body::TwoBody>() {
+        return Some(two_body.model_spec());
+    }
+    if let Some(cr3bp) = model.as_any().downcast_ref::<cr3bp::Cr3bp>() {
+        return Some(cr3bp.model_spec());
+    }
+    if let Some(variational) = model.as_any().downcast_ref::<cr3bp::Cr3bpVariational>() {
+        return Some(variational.model_spec());
+    }
+    if let Some(n_body) = model.as_any().downcast_ref::<n_body::NBody>() {
+        return Some(n_body.model_spec());
+    }
+    model
+        .as_any()
+        .downcast_ref::<hamiltonian::HamiltonianModel>()
+        .map(hamiltonian::HamiltonianModel::model_spec)
 }
 
 #[cfg(test)]

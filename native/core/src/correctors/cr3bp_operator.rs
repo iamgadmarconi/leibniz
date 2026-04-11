@@ -8,7 +8,6 @@ use crate::{
     dynamics::{
         Cr3bpScaling, DynamicsModel,
         cr3bp::{Cr3bp, Cr3bpVariational},
-        propagate_stm,
     },
     errors::{LeibnizError, LeibnizResult},
     events::{SectionHit, SurfaceEvent},
@@ -207,7 +206,7 @@ impl Cr3bpPeriodicOrbitOperator {
             return Ok(None);
         }
         let hit = self.event_hit_for_state(state)?;
-        let phi = self.compute_stm(state, hit.time)?;
+        let phi = self.state_transition_matrix(state, hit.time)?;
         let mut values =
             vec![0.0_f64; self.family.residual_indices.len() * self.family.control_indices.len()];
         for row in 0..self.family.residual_indices.len() {
@@ -284,9 +283,15 @@ impl Cr3bpPeriodicOrbitOperator {
         })
     }
 
-    fn compute_stm(&self, state: &[f64], time: f64) -> LeibnizResult<Vec<f64>> {
+    fn state_transition_matrix(&self, state: &[f64], time: f64) -> LeibnizResult<Vec<f64>> {
         let dynamics = Cr3bpVariational::new(self.mu);
-        Ok(propagate_stm(&dynamics, state, time, self.stm_options)?.stm)
+        Ok(crate::dynamics::variational::propagate_variational_state42(
+            &dynamics,
+            state,
+            time,
+            self.stm_options,
+        )?
+        .stm)
     }
 
     fn analytic_extra_jacobian(&self, event_state: &[f64], phi: &[f64]) -> LeibnizResult<[f64; 4]> {

@@ -68,7 +68,7 @@ pub(crate) fn split_variational_state42(
     Ok(StmPropagationResult::from_variational_state(&state))
 }
 
-pub fn propagate_stm<T>(
+pub(crate) fn propagate_variational_state42<T>(
     dynamics: &T,
     state0: &[f64],
     tf: f64,

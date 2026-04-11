@@ -327,8 +327,7 @@ impl PropagationRequest {
             Some(dim) => dim,
             None if matches!(
                 scenario.dynamics(),
-                crate::scenario::DynamicsSpec::Custom { .. }
-                    | crate::scenario::DynamicsSpec::Hamiltonian { .. }
+                crate::scenario::DynamicsSpec::Hamiltonian { .. }
             ) =>
             {
                 initial_state_vector.len()
@@ -355,15 +354,6 @@ impl PropagationRequest {
             crate::scenario::DynamicsSpec::Hamiltonian { .. }
         ) {
             scenario.origin()?;
-        }
-        if matches!(
-            scenario.dynamics(),
-            crate::scenario::DynamicsSpec::Custom { .. }
-        ) && !self.maneuver_plan.is_empty()
-        {
-            return Err(LeibnizError::validation(
-                "custom dynamics does not support maneuver plans on the typed request path",
-            ));
         }
         validate_t_eval(&inputs.t_eval)?;
         if matches!(inputs.integrator.method, IntegratorMethod::Fixed)
@@ -404,8 +394,6 @@ impl Validatable for PropagationRequest {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::{
         integrators::{IntegratorConfig, IntegratorMethod},
@@ -878,57 +866,6 @@ mod tests {
     }
 
     #[test]
-    fn custom_scenario_request_retains_concrete_initial_state_storage() {
-        let spacecraft = spacecraft();
-        let initial_state = SpacecraftState::translational_mass(
-            TimeTag::EphemerisTime(0.0),
-            FrameSpec::physical("J2000"),
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            500.0,
-        )
-        .expect("custom state should build");
-        let scenario = ScenarioSpec::new(
-            DynamicsSpec::Custom {
-                equations: vec![
-                    "y[3]".into(),
-                    "y[4]".into(),
-                    "y[5]".into(),
-                    "-y[0]".into(),
-                    "-y[1]".into(),
-                    "-y[2]".into(),
-                    "0.0".into(),
-                ],
-                constants: HashMap::new(),
-            },
-            "J2000",
-            Some(0.0),
-            Some(BodyId::new("earth").expect("body id should build")),
-            vec![BodyId::new("earth").expect("body id should build")],
-            Vec::new(),
-        )
-        .expect("custom scenario should build");
-        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
-            scenario,
-            spacecraft,
-            initial_state.clone(),
-            options(
-                vec![0.0, 0.1],
-                NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-                DiagnosticsOptions::default(),
-            ),
-            ManeuverPlan::default(),
-        )
-        .expect("custom typed request should build");
-
-        assert_eq!(request.initial_state(), &initial_state);
-        assert_eq!(
-            request.execution_inputs().expect("inputs should derive").y0,
-            initial_state.to_state_vector()
-        );
-    }
-
-    #[test]
     fn typed_request_composes_scenario_and_options() {
         let spacecraft = Spacecraft::new(
             PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
@@ -1186,56 +1123,6 @@ mod tests {
             request.scenario_spec().dynamics(),
             DynamicsSpec::Cr3bp { .. }
         ));
-    }
-
-    #[test]
-    fn custom_scenario_accepts_typed_arbitrary_state_without_legacy_y0() {
-        let initial_state = SpacecraftState::from_state_vector(
-            TimeTag::EphemerisTime(0.0),
-            FrameSpec::physical("J2000"),
-            crate::state_layout::StateLayout::Arbitrary,
-            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
-        )
-        .expect("explicit arbitrary state should build");
-        let scenario = ScenarioSpec::new(
-            DynamicsSpec::Custom {
-                equations: vec![
-                    "y[1]".into(),
-                    "y[2]".into(),
-                    "y[3]".into(),
-                    "y[4]".into(),
-                    "y[5]".into(),
-                    "y[6]".into(),
-                    "y[7]".into(),
-                    "-y[0]".into(),
-                ],
-                constants: HashMap::new(),
-            },
-            "J2000",
-            Some(0.0),
-            Some(BodyId::new("earth").expect("body id should build")),
-            vec![BodyId::new("earth").expect("body id should build")],
-            Vec::new(),
-        )
-        .expect("custom scenario should build");
-        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
-            scenario,
-            spacecraft(),
-            initial_state.clone(),
-            options(
-                vec![0.0, 0.1],
-                NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-                DiagnosticsOptions::default(),
-            ),
-            ManeuverPlan::default(),
-        )
-        .expect("custom scenario should accept a typed arbitrary initial state");
-
-        assert_eq!(request.initial_state(), &initial_state);
-        assert_eq!(
-            request.execution_inputs().expect("inputs should derive").y0,
-            initial_state.to_state_vector()
-        );
     }
 
     #[test]

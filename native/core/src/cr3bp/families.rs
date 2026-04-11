@@ -9,9 +9,8 @@ use crate::{
     errors::{LeibnizError, LeibnizResult},
     events::SurfaceEvent,
     integrators::{IntegratorConfig, IntegratorMethod},
-    maneuvers::types::ManeuverPlan,
     poincare::singlehit::{SingleHitSearchSpec, find_crossing_in_window},
-    propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationService},
+    propagation::EventOptions,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,17 +392,18 @@ pub(crate) fn propagate_periodic_orbit(
     let t_eval: Vec<f64> = (0..=propagation_steps)
         .map(|idx| period * idx as f64 / propagation_steps as f64)
         .collect();
-    let prepared = PropagationService::prepare_custom_model(
-        Box::new(Cr3bp::new(mu, None)),
-        initial_state.to_vec(),
-        t_eval,
+    let prepared = crate::dynamics::cr3bp::prepare_runtime(mu, None)?;
+    let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
+    let result = crate::integrators::dispatch(
         periodic_orbit_integrator_config(),
-        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-        DiagnosticsOptions::default(),
-        ManeuverPlan::default(),
+        &mut rhs,
+        &initial_state,
+        &t_eval,
+        false,
+        None,
+        &EventOptions::default(),
     )?;
-    let response = PropagationService::run(prepared)?;
-    unpack_periodic_orbit_states(response.trajectory.states_flat())
+    unpack_periodic_orbit_states(&result.states_flat)
 }
 
 pub(crate) fn initial_seed(request: OrbitFamilySeedRequest) -> LeibnizResult<[f64; 6]> {
