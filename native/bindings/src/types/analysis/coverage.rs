@@ -1,4 +1,4 @@
-use native_core::coverage::{
+use native_core::analysis::coverage::{
     grid::CoverageGridSpec,
     sensor::{
         FovGeometry, IlluminationRequirement, ObservationConstraints, PointingMode, SensorSpec,

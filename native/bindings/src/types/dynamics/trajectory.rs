@@ -1,7 +1,7 @@
 use native_core::{
-    dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
-    frames::{Frame, FrameAxes, FrameOrigin},
-    trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
+    dynamics::dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
+    environment::frames::{Frame, FrameAxes, FrameOrigin},
+    dynamics::trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
 };
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{prelude::*, types::PyDict};
@@ -174,7 +174,7 @@ impl Trajectory {
                     Some(name) => FrameOrigin::CentralBody(name.to_string()),
                     None => FrameOrigin::CentralBody("UNSPECIFIED".to_string()),
                 },
-                FrameAxes::Inertial(native_core::frames::InertialAxes::J2000),
+                FrameAxes::Inertial(native_core::environment::frames::InertialAxes::J2000),
                 UnitSystem::DimensionalKm,
             )
         };
@@ -417,7 +417,7 @@ impl Trajectory {
     /// Radius magnitude over the trajectory's translational projection.
     fn radius<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let projection = translational_projection_flat(&self.inner, "radius")?;
-        let quantities = native_core::trajectory::compute_trajectory_quantities(
+        let quantities = native_core::dynamics::trajectory::compute_trajectory_quantities(
             &projection,
             self.inner.n_points(),
             None,
@@ -428,7 +428,7 @@ impl Trajectory {
     /// Speed magnitude over the trajectory's translational projection.
     fn speed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let projection = translational_projection_flat(&self.inner, "speed")?;
-        let quantities = native_core::trajectory::compute_trajectory_quantities(
+        let quantities = native_core::dynamics::trajectory::compute_trajectory_quantities(
             &projection,
             self.inner.n_points(),
             None,
@@ -443,7 +443,7 @@ impl Trajectory {
         mu: f64,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let projection = translational_projection_flat(&self.inner, "specific_energy")?;
-        let quantities = native_core::trajectory::compute_trajectory_quantities(
+        let quantities = native_core::dynamics::trajectory::compute_trajectory_quantities(
             &projection,
             self.inner.n_points(),
             Some(mu),
@@ -459,7 +459,7 @@ impl Trajectory {
     /// Angular momentum vectors over the trajectory's translational projection.
     fn angular_momentum<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let projection = translational_projection_flat(&self.inner, "angular_momentum")?;
-        let quantities = native_core::trajectory::compute_trajectory_quantities(
+        let quantities = native_core::dynamics::trajectory::compute_trajectory_quantities(
             &projection,
             self.inner.n_points(),
             None,
@@ -478,7 +478,7 @@ impl Trajectory {
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let projection = translational_projection_flat(&self.inner, "angular_momentum_magnitude")?;
-        let quantities = native_core::trajectory::compute_trajectory_quantities(
+        let quantities = native_core::dynamics::trajectory::compute_trajectory_quantities(
             &projection,
             self.inner.n_points(),
             None,
@@ -808,10 +808,10 @@ impl PyFrame {
 #[cfg(test)]
 mod tests {
     use native_core::{
-        dynamics::context::UnitSystem,
-        frames::Frame,
-        state_layout::StateLayout,
-        trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
+        dynamics::dynamics::context::UnitSystem,
+        environment::frames::Frame,
+        runtime::state_layout::StateLayout,
+        dynamics::trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
     };
     use numpy::{PyArray1, PyArray2, PyArrayMethods};
     use pyo3::{

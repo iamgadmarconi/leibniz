@@ -2,7 +2,7 @@ mod modules;
 pub(crate) mod support;
 pub(crate) mod types;
 
-use native_core::observability::{ObservabilityRuntimeOptions, init_runtime};
+use native_core::analysis::observability::{ObservabilityRuntimeOptions, init_runtime};
 use pyo3::{prelude::*, types::PyModule};
 
 #[pymodule]

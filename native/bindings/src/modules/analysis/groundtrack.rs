@@ -1,4 +1,4 @@
-use native_core::coverage::{CoverageService, GroundTrackRequest, terminator::TerminatorService};
+use native_core::analysis::coverage::{CoverageService, GroundTrackRequest, terminator::TerminatorService};
 use numpy::PyReadonlyArray1;
 use pyo3::{prelude::*, types::PyModule};
 
@@ -47,7 +47,7 @@ fn compute_scenario_ground_track(
     let scenario = scenario.clone_ref().to_core_scenario()?;
     let trajectory = trajectory.inner.clone();
     let reference_body = reference_body
-        .map(native_core::scenario::BodyId::new)
+        .map(native_core::mission::scenario::BodyId::new)
         .transpose()
         .map_err(to_py_err)?;
     let ctx = ctx.inner;

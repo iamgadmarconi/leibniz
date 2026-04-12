@@ -7,7 +7,7 @@ use crate::support::py_errors::to_py_err;
 #[pyfunction]
 fn init_spice_backend(dll_path: &str) -> PyResult<()> {
     let path = Path::new(dll_path);
-    native_core::spice::init_native_spice(path).map_err(to_py_err)
+    native_core::environment::spice::init_native_spice(path).map_err(to_py_err)
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

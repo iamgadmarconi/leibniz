@@ -1,6 +1,6 @@
 use native_core::{
-    dynamics::perturbations::srp::EclipseModel as CoreEclipseModel,
-    scenario::{
+    dynamics::dynamics::perturbations::srp::EclipseModel as CoreEclipseModel,
+    mission::scenario::{
         AtmosphereModelId as CoreAtmosphereModelId, BodyId as CoreBodyId,
         DragPerturbationDecl as CoreDragPerturbationDecl, DynamicsSpec as CoreDynamicsSpec,
         Egm2008PerturbationDecl as CoreEgm2008PerturbationDecl,
@@ -8,7 +8,7 @@ use native_core::{
         PerturbationSpec as CorePerturbationSpec, ScenarioSpec as CoreScenarioSpec,
         SrpPerturbationDecl as CoreSrpPerturbationDecl,
     },
-    validation::Validated,
+    runtime::validation::Validated,
 };
 use pyo3::{FromPyObject, exceptions::PyValueError, prelude::*};
 
@@ -441,13 +441,13 @@ fn extract_scenario_perturbations(
 #[cfg(test)]
 mod tests {
     use native_core::{
-        polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
-        spacecraft::{
+        math::polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
+        mission::spacecraft::{
             FrameSpec as CoreFrameSpec, FuelTank as CoreFuelTank,
             PropulsionSystem as CorePropulsionSystem, SpacecraftState as CoreSpacecraftState,
             ThrusterSpec as CoreThrusterSpec, TimeTag,
         },
-        state_layout::StateLayout,
+        runtime::state_layout::StateLayout,
     };
 
     use super::*;

@@ -1,4 +1,4 @@
-use native_core::{
+use native_core::dynamics::{
     center_manifold::types::{CenterManifoldSeedingStrategy, CenterSectionCoord},
     cr3bp::{
         Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldMapRequest, Cr3bpCenterManifoldRequest,
@@ -526,12 +526,12 @@ fn parse_zenith(value: &str) -> PyResult<Cr3bpZenith> {
 
 fn parse_initial_condition_family(
     value: &str,
-) -> native_core::errors::LeibnizResult<Cr3bpInitialConditionFamily> {
+) -> native_core::runtime::errors::LeibnizResult<Cr3bpInitialConditionFamily> {
     if value.trim().eq_ignore_ascii_case("lissajous") {
         return Ok(Cr3bpInitialConditionFamily::Lissajous);
     }
     Ok(Cr3bpInitialConditionFamily::Periodic(
-        native_core::cr3bp::Cr3bpPeriodicOrbitFamily::parse(value)?,
+        native_core::dynamics::cr3bp::Cr3bpPeriodicOrbitFamily::parse(value)?,
     ))
 }
 
@@ -602,8 +602,8 @@ fn parse_orbit_family_target(value: &str) -> PyResult<Cr3bpOrbitFamilyTarget> {
 }
 
 fn coefficients_to_rows(
-    poly: &native_core::polynomial::Poly,
-    tables: &native_core::polynomial::IndexTables,
+    poly: &native_core::math::polynomial::Poly,
+    tables: &native_core::math::polynomial::IndexTables,
 ) -> Vec<Cr3bpCoefficientTerm> {
     let mut rows = Vec::new();
     for (degree, coeffs) in poly.iter().enumerate() {
@@ -612,7 +612,7 @@ fn coefficients_to_rows(
                 continue;
             }
             let exps =
-                native_core::polynomial::base::decode_multiindex(tables.clmo[degree][idx], degree);
+                native_core::math::polynomial::base::decode_multiindex(tables.clmo[degree][idx], degree);
             let labels = ["q1", "q2", "q3", "p1", "p2", "p3"];
             let term = exps
                 .iter()
@@ -676,20 +676,26 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use native_core::{
-        bodies::global_body_registry,
-        context::Context,
-        coordinates::cr3bp::rotating_to_inertial,
-        cr3bp::{
-            Cr3bpCenterManifoldMapRequest as CoreCenterManifoldMapRequest, Cr3bpDynamicSystem,
-            Cr3bpLibrationPointId, Cr3bpOrbitFamilyRequest as CoreOrbitFamilyRequest,
-            Cr3bpOrbitFamilyTarget as CoreOrbitFamilyTarget, Cr3bpPeriodicOrbitFamily,
-            Cr3bpService, Cr3bpZenith, named_system,
-            service::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest},
+        environment::{
+            bodies::global_body_registry,
+            coordinates::cr3bp::rotating_to_inertial,
+            frames::FrameOrigin,
+            spice::SpiceBackend,
         },
-        dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
-        errors::{LeibnizError, LeibnizResult},
-        frames::FrameOrigin,
-        spice::SpiceBackend,
+        runtime::{
+            context::Context,
+            errors::{LeibnizError, LeibnizResult},
+        },
+        dynamics::{
+            cr3bp::{
+                Cr3bpCenterManifoldMapRequest as CoreCenterManifoldMapRequest, Cr3bpDynamicSystem,
+                Cr3bpLibrationPointId, Cr3bpOrbitFamilyRequest as CoreOrbitFamilyRequest,
+                Cr3bpOrbitFamilyTarget as CoreOrbitFamilyTarget, Cr3bpPeriodicOrbitFamily,
+                Cr3bpService, Cr3bpZenith, named_system,
+                service::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest},
+            },
+            dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
+        },
     };
     use numpy::PyArrayMethods;
 
@@ -1279,7 +1285,7 @@ mod tests {
                     .expect("binding state-geometry call should succeed");
 
             let core_result = Cr3bpService::state_geometry(
-                native_core::cr3bp::Cr3bpStateGeometryRequest {
+                native_core::dynamics::cr3bp::Cr3bpStateGeometryRequest {
                     system: system.to_core().expect("system should resolve"),
                     state: state
                         .try_into()

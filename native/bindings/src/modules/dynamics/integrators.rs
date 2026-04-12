@@ -1,7 +1,8 @@
-use native_core::{
+use native_core::dynamics::{
     integrators::{self, IntegratorConfig},
-    polynomial, propagation,
+    propagation,
 };
+use native_core::math::polynomial;
 use numpy::PyReadonlyArray1;
 use pyo3::{
     exceptions::PyValueError,
@@ -496,7 +497,7 @@ mod tests {
 
     use super::dispatch_integrator;
 
-    fn zero_rhs(_t: f64, y: &[f64], out: &mut [f64]) -> native_core::errors::LeibnizResult<()> {
+    fn zero_rhs(_t: f64, y: &[f64], out: &mut [f64]) -> native_core::runtime::errors::LeibnizResult<()> {
         for (dst, src) in out.iter_mut().zip(y.iter().copied()) {
             *dst = if src.is_finite() { 0.0 } else { src };
         }

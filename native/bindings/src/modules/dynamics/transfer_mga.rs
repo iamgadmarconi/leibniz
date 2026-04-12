@@ -1,6 +1,6 @@
 use native_core::{
-    numerics::math::norm3,
-    transfers::{MgaTransferSolution, mga::MgaCustomTargetSpec},
+    math::numerics::math::norm3,
+    dynamics::transfers::{MgaTransferSolution, mga::MgaCustomTargetSpec},
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
@@ -63,7 +63,7 @@ pub(super) fn parse_custom_target_spec(dict: &Bound<'_, PyDict>) -> PyResult<Mga
 pub(super) fn build_mga_solution(solution: &MgaTransferSolution) -> MgaSolution {
     let is_mgadsm = matches!(
         solution.trajectory_model,
-        native_core::transfers::mga::MgaTrajectoryModel::Mgadsm
+        native_core::dynamics::transfers::mga::MgaTrajectoryModel::Mgadsm
     );
 
     let decision = if is_mgadsm {

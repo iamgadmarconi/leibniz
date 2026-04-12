@@ -1,4 +1,4 @@
-use native_core::frames::vectors::{
+use native_core::environment::frames::vectors::{
     compute_frame_vectors_from_context, frame_xyz_basis_from_context, lvlh_basis,
 };
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};

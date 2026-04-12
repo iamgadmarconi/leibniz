@@ -1,4 +1,4 @@
-use native_core::constellation::{
+use native_core::mission::constellation::{
     cgt::{self, ConstellationScaling as CoreScaling, RgtParams as CoreRgtParams},
     walker,
 };

@@ -1,4 +1,4 @@
-use native_core::integrators::{IntegratorConfig, IntegratorMethod};
+use native_core::dynamics::integrators::{IntegratorConfig, IntegratorMethod};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 #[pyclass(eq, eq_int, from_py_object)]

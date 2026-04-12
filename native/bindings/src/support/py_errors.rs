@@ -1,4 +1,4 @@
-use native_core::errors::LeibnizError;
+use native_core::runtime::errors::LeibnizError;
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,

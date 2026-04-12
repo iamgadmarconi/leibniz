@@ -1,4 +1,4 @@
-use native_core::constellation::{cgt, secular, walker};
+use native_core::mission::constellation::{cgt, secular, walker};
 use pyo3::{prelude::*, types::PyModule};
 
 use crate::types::mission::constellation_result::{

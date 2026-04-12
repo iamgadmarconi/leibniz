@@ -1,4 +1,4 @@
-use native_core::bodies::{
+use native_core::environment::bodies::{
     BodyRegistry as CoreRegistry, CelestialBody as CoreBody, MultiBodyStates as CoreMultiBodyStates,
 };
 use numpy::{PyArray1, PyArray2};

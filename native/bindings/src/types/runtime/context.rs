@@ -1,4 +1,4 @@
-use native_core::{bodies::global_body_registry, context::Context, spice::global_native_spice};
+use native_core::{environment::bodies::global_body_registry, runtime::context::Context, environment::spice::global_native_spice};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::{

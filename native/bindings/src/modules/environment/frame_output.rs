@@ -1,4 +1,4 @@
-use native_core::coverage::{groundtrack::GroundTrack, terminator::Terminator};
+use native_core::analysis::coverage::{groundtrack::GroundTrack, terminator::Terminator};
 
 use crate::types::environment::frame_result::{GroundTrackResult, TerminatorResult};
 

@@ -1,4 +1,4 @@
-use native_core::maneuvers::types::ManeuverPlan as CoreManeuverPlan;
+use native_core::dynamics::maneuvers::types::ManeuverPlan as CoreManeuverPlan;
 use pyo3::prelude::*;
 
 use crate::{support::py_errors::to_py_err, types::mission::maneuver_command::PyManeuverCommand};
@@ -65,7 +65,7 @@ impl PyManeuverPlan {
 
 #[cfg(test)]
 mod tests {
-    use native_core::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand};
+    use native_core::dynamics::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand};
 
     use super::*;
     use crate::types::dynamics::burn::{PyBurnTrigger, PyImpulsiveBurn};
