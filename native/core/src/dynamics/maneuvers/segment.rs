@@ -1,0 +1,142 @@
+use super::{
+    event_conditions::{PreparedFrameResolver, resolve_frame_origin},
+    types::{BurnFrame, FrameReference},
+};
+use crate::{
+    dynamics::dynamics::DynamicsModel,
+    runtime::errors::LeibnizResult,
+    environment::frames::{rsw_basis_from_rv, vnb_basis_from_rv},
+    dynamics::integrators::{self, EventFn, IntegratorConfig},
+    math::numerics::math::{mul_mat3_vec3, transpose3},
+    dynamics::propagation::EventOptions,
+};
+
+pub(crate) struct SegmentResult {
+    pub(crate) times: Vec<f64>,
+    pub(crate) states_flat: Vec<f64>,
+    pub(crate) derivatives_flat: Vec<f64>,
+    pub(crate) final_state: Vec<f64>,
+    pub(crate) accepted_steps: usize,
+    pub(crate) rejected_steps: usize,
+    pub(crate) event_hit: bool,
+    pub(crate) event_time: Option<f64>,
+    pub(crate) event_state: Option<Vec<f64>>,
+    pub(crate) event_edge: Option<crate::dynamics::events::EventEdge>,
+    pub(crate) event_value: Option<f64>,
+}
+
+pub(crate) fn propagate_segment(
+    model: &dyn DynamicsModel,
+    y0: &[f64],
+    t_eval: &[f64],
+    integrator: IntegratorConfig,
+    event: Option<&mut EventFn<'_>>,
+    event_options: &EventOptions,
+) -> LeibnizResult<SegmentResult> {
+    let dim = model.dim();
+
+    let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
+    let result = integrators::dispatch(
+        integrator,
+        &mut rhs_cb,
+        y0,
+        t_eval,
+        false,
+        event,
+        event_options,
+    )?;
+
+    let n_states = result.times.len();
+    let final_state = if result.event_hit {
+        result
+            .event_state
+            .clone()
+            .unwrap_or_else(|| result.states_flat[(n_states - 1) * dim..n_states * dim].to_vec())
+    } else {
+        result.states_flat[(n_states - 1) * dim..n_states * dim].to_vec()
+    };
+
+    Ok(SegmentResult {
+        times: result.times,
+        states_flat: result.states_flat,
+        derivatives_flat: result.derivatives_flat,
+        final_state,
+        accepted_steps: result.accepted_steps,
+        rejected_steps: result.rejected_steps,
+        event_hit: result.event_hit,
+        event_time: result.event_time,
+        event_state: result.event_state,
+        event_edge: result.event_edge,
+        event_value: result.event_value,
+    })
+}
+
+/// Determine the frame origin for a burn in n-body mode.
+///
+/// Priority:
+/// 1. If the burn's event condition references a specific body, use that body.
+/// 2. Otherwise, use `resolve_frame_origin` (dominant SOI → central body → static).
+pub(crate) fn resolve_burn_origin(
+    resolver: &PreparedFrameResolver,
+    state: &[f64],
+    t: f64,
+    _frame: &FrameReference,
+) -> LeibnizResult<[f64; 6]> {
+    Ok(resolve_frame_origin(resolver, state, t))
+}
+
+/// Rotate delta-V from the specified burn frame into the inertial frame.
+pub(crate) fn resolve_dv(
+    state: &[f64],
+    dv: &[f64; 3],
+    frame: &FrameReference,
+    frame_origin: &[f64; 6],
+) -> [f64; 3] {
+    match frame.basis {
+        BurnFrame::Inertial => *dv,
+        BurnFrame::Lvlh => {
+            let r = [
+                state[0] - frame_origin[0],
+                state[1] - frame_origin[1],
+                state[2] - frame_origin[2],
+            ];
+            let v = [
+                state[3] - frame_origin[3],
+                state[4] - frame_origin[4],
+                state[5] - frame_origin[5],
+            ];
+            // basis rows are [R, S, W] in inertial coords (inertial→LOF).
+            // Transpose to get LOF→inertial for rotating dv into inertial.
+            let dcm = transpose3(rsw_basis_from_rv(r, v));
+            mul_mat3_vec3(dcm, *dv)
+        }
+        BurnFrame::Vnb => {
+            let r = [
+                state[0] - frame_origin[0],
+                state[1] - frame_origin[1],
+                state[2] - frame_origin[2],
+            ];
+            let v = [
+                state[3] - frame_origin[3],
+                state[4] - frame_origin[4],
+                state[5] - frame_origin[5],
+            ];
+            // basis rows are [V, N, B] in inertial coords (inertial→LOF).
+            // Transpose to get LOF→inertial for rotating dv into inertial.
+            let dcm = transpose3(vnb_basis_from_rv(r, v));
+            mul_mat3_vec3(dcm, *dv)
+        }
+    }
+}
+
+pub(crate) fn apply_dv(state: &mut [f64], dv: &[f64; 3]) {
+    state[3] += dv[0];
+    state[4] += dv[1];
+    state[5] += dv[2];
+}
+
+pub(crate) fn linspace(start: f64, end: f64, n: usize) -> Vec<f64> {
+    let n = n.max(2);
+    let step = (end - start) / (n - 1) as f64;
+    (0..n).map(|i| start + i as f64 * step).collect()
+}

@@ -1,0 +1,310 @@
+/// Application-level seed helpers using GVE analysis.
+///
+/// These functions use the GVE kernel to find optimal burn locations and
+/// compute initial guesses for element-targeting optimization.
+use std::f64::consts::TAU;
+
+use super::kernel::{ElementSet, gve_matrix};
+use crate::{
+    math::numerics::math::{cross3, normalize3},
+    dynamics::transfers::kepler::{par2ic, true_anomaly_to_eccentric_anomaly},
+};
+
+/// Result of finding the optimal burn location for a target element.
+#[derive(Debug, Clone)]
+pub struct GveBurnSeed {
+    /// True anomaly where the burn should occur.
+    pub optimal_nu: f64,
+    /// Delta-v in RTN frame at the optimal location.
+    pub dv_rtn: [f64; 3],
+    /// Total delta-v magnitude (km/s).
+    pub dv_magnitude: f64,
+    /// Coast time from current true anomaly to optimal location (seconds).
+    pub coast_time: f64,
+    /// Delta-v in inertial frame.
+    pub dv_inertial: [f64; 3],
+}
+
+/// Scan ν ∈ [0, 2π), find location maximizing B-matrix row norm for target element,
+/// compute RTN delta-v direction and magnitude, convert to inertial.
+///
+/// `elements` = [a, e, i, Ω, ω, ν_current] in COE (radians).
+/// `target_element` = row index in B matrix (0=a, 1=e, 2=i, 3=Ω, 4=ω).
+/// `delta_element` = desired change in element value.
+pub fn optimal_burn_location(
+    elements: &[f64; 6],
+    mu: f64,
+    target_element: usize,
+    delta_element: f64,
+    n_samples: usize,
+) -> GveBurnSeed {
+    let [a, e, i, raan, omega, nu_current] = *elements;
+    let n_samples = n_samples.max(36);
+
+    let mut best_nu = 0.0_f64;
+    let mut best_sensitivity = 0.0_f64;
+    let mut best_row = [0.0; 3];
+
+    for k in 0..n_samples {
+        let nu = TAU * k as f64 / n_samples as f64;
+        let scan_state = [a, e, i, raan, omega, nu];
+
+        if let Some(b) = gve_matrix(&scan_state, mu, ElementSet::COE) {
+            let row = b[target_element];
+            let sensitivity = (row[0] * row[0] + row[1] * row[1] + row[2] * row[2]).sqrt();
+
+            if sensitivity > best_sensitivity {
+                best_sensitivity = sensitivity;
+                best_nu = nu;
+                best_row = row;
+            }
+        }
+    }
+
+    // Compute delta-v at optimal location
+    let (dv_rtn, dv_mag) = if best_sensitivity > 1e-15 {
+        // Minimum-norm Δv: Δv_rtn = (Δœ / |b|²) · b
+        let row_norm_sq =
+            best_row[0] * best_row[0] + best_row[1] * best_row[1] + best_row[2] * best_row[2];
+        let scale = delta_element / row_norm_sq;
+        let dv = [
+            best_row[0] * scale,
+            best_row[1] * scale,
+            best_row[2] * scale,
+        ];
+        let mag = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
+        (dv, mag)
+    } else {
+        ([0.0; 3], 0.0)
+    };
+
+    let coast_time = coast_time_to_nu(a, e, nu_current, best_nu, mu);
+
+    let burn_elements = [a, e, i, raan, omega, best_nu];
+    let dv_inertial = rtn_to_inertial(&burn_elements, dv_rtn, mu);
+
+    GveBurnSeed {
+        optimal_nu: best_nu,
+        dv_rtn,
+        dv_magnitude: dv_mag,
+        coast_time,
+        dv_inertial,
+    }
+}
+
+/// Combined seed for multiple element targets at the primary's optimal location.
+///
+/// Uses the primary target (largest change) to determine the burn location,
+/// then computes a combined delta-v accounting for all targets.
+pub fn multi_element_burn_seed(
+    elements: &[f64; 6],
+    mu: f64,
+    targets: &[(usize, f64)],
+) -> GveBurnSeed {
+    if targets.is_empty() {
+        return GveBurnSeed {
+            optimal_nu: 0.0,
+            dv_rtn: [0.0; 3],
+            dv_magnitude: 0.0,
+            coast_time: 0.0,
+            dv_inertial: [0.0; 3],
+        };
+    }
+
+    // Find primary target (largest absolute change)
+    let primary = targets
+        .iter()
+        .max_by(|a, b| {
+            a.1.abs()
+                .partial_cmp(&b.1.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap();
+
+    let primary_seed = optimal_burn_location(elements, mu, primary.0, primary.1, 360);
+    let best_nu = primary_seed.optimal_nu;
+
+    // Compute combined RTN delta-v at primary's optimal location
+    let burn_state = [
+        elements[0],
+        elements[1],
+        elements[2],
+        elements[3],
+        elements[4],
+        best_nu,
+    ];
+    let mut dv_rtn = [0.0; 3];
+
+    if let Some(b) = gve_matrix(&burn_state, mu, ElementSet::COE) {
+        for &(idx, delta) in targets {
+            if idx >= 6 {
+                continue;
+            }
+            let row = b[idx];
+            let row_norm_sq = row[0] * row[0] + row[1] * row[1] + row[2] * row[2];
+            if row_norm_sq > 1e-30 {
+                let scale = delta / row_norm_sq;
+                dv_rtn[0] += row[0] * scale;
+                dv_rtn[1] += row[1] * scale;
+                dv_rtn[2] += row[2] * scale;
+            }
+        }
+    }
+
+    let dv_magnitude =
+        (dv_rtn[0] * dv_rtn[0] + dv_rtn[1] * dv_rtn[1] + dv_rtn[2] * dv_rtn[2]).sqrt();
+    let coast_time = coast_time_to_nu(elements[0], elements[1], elements[5], best_nu, mu);
+    let dv_inertial = rtn_to_inertial(&burn_state, dv_rtn, mu);
+
+    GveBurnSeed {
+        optimal_nu: best_nu,
+        dv_rtn,
+        dv_magnitude,
+        coast_time,
+        dv_inertial,
+    }
+}
+
+/// RTN delta-v to inertial at a given orbital position.
+///
+/// `elements` = [a, e, i, Ω, ω, ν] (COE, angles in radians).
+pub fn rtn_to_inertial(elements: &[f64; 6], dv_rtn: [f64; 3], mu: f64) -> [f64; 3] {
+    let nu = elements[5];
+    let e = elements[1];
+    let ea = true_anomaly_to_eccentric_anomaly(nu, e);
+    let el_ea = [elements[0], e, elements[2], elements[3], elements[4], ea];
+    let (r, v) = par2ic(el_ea, mu);
+
+    let r_hat = normalize3(r).unwrap_or([1.0, 0.0, 0.0]);
+    let h = cross3(r, v);
+    let n_hat = normalize3(h).unwrap_or([0.0, 0.0, 1.0]);
+    // T = N × R (transverse, in orbital plane, direction of motion)
+    let t_hat = cross3(n_hat, r_hat);
+
+    [
+        dv_rtn[0] * r_hat[0] + dv_rtn[1] * t_hat[0] + dv_rtn[2] * n_hat[0],
+        dv_rtn[0] * r_hat[1] + dv_rtn[1] * t_hat[1] + dv_rtn[2] * n_hat[1],
+        dv_rtn[0] * r_hat[2] + dv_rtn[1] * t_hat[2] + dv_rtn[2] * n_hat[2],
+    ]
+}
+
+/// Coast time from current to target true anomaly (forward propagation).
+///
+/// Always returns a positive time (forward propagation around the orbit).
+pub fn coast_time_to_nu(a: f64, e: f64, nu_current: f64, nu_target: f64, mu: f64) -> f64 {
+    if a <= 0.0 || e >= 1.0 || mu <= 0.0 {
+        return 0.0;
+    }
+
+    let n = (mu / (a * a * a)).sqrt();
+
+    let ea_current = true_anomaly_to_eccentric_anomaly(nu_current, e);
+    let ea_target = true_anomaly_to_eccentric_anomaly(nu_target, e);
+
+    let m_current = ea_current - e * ea_current.sin();
+    let m_target = ea_target - e * ea_target.sin();
+
+    let mut delta_m = m_target - m_current;
+    if delta_m < 0.0 {
+        delta_m += TAU;
+    }
+
+    delta_m / n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::numerics::math::norm3;
+
+    const MU_EARTH: f64 = 398_600.4418;
+
+    #[test]
+    fn rtn_to_inertial_preserves_magnitude() {
+        let elements = [7000.0, 0.1, 0.5, 1.0, 0.5, 0.3];
+        let dv_rtn = [0.1, 0.2, 0.05];
+        let dv_inertial = rtn_to_inertial(&elements, dv_rtn, MU_EARTH);
+
+        let mag_rtn = norm3(dv_rtn);
+        let mag_inertial = norm3(dv_inertial);
+        assert!(
+            (mag_rtn - mag_inertial).abs() < 1e-10,
+            "magnitude mismatch: {mag_rtn} vs {mag_inertial}"
+        );
+    }
+
+    #[test]
+    fn coast_time_positive_and_reasonable() {
+        let a = 7000.0;
+        let e = 0.1;
+        let period = std::f64::consts::TAU * (a * a * a / MU_EARTH).sqrt();
+
+        // Quarter orbit
+        let t = coast_time_to_nu(a, e, 0.0, std::f64::consts::FRAC_PI_2, MU_EARTH);
+        assert!(t > 0.0);
+        assert!(t < period);
+
+        // Nearly full orbit (target just *before* current → wraps around)
+        let t_full = coast_time_to_nu(a, e, 0.3, 0.3 - 1e-6, MU_EARTH);
+        assert!(
+            t_full > period * 0.9,
+            "expected near-full orbit, got {t_full:.2} vs period {period:.2}"
+        );
+    }
+
+    #[test]
+    fn optimal_burn_sma_prefers_tangential() {
+        let elements = [7000.0, 0.1, 0.5, 1.0, 0.5, 0.0];
+        let seed = optimal_burn_location(&elements, MU_EARTH, 0, 500.0, 360);
+        assert!(seed.dv_magnitude > 0.0);
+        // For SMA changes, tangential component should dominate
+        assert!(seed.dv_rtn[1].abs() > seed.dv_rtn[0].abs());
+    }
+
+    #[test]
+    fn optimal_burn_inclination_prefers_normal() {
+        let elements = [7000.0, 0.1, 0.5, 1.0, 0.5, 0.0];
+        let seed = optimal_burn_location(&elements, MU_EARTH, 2, 0.1, 360);
+        assert!(seed.dv_magnitude > 0.0);
+        assert!(seed.dv_rtn[2].abs() > seed.dv_rtn[0].abs());
+        assert!(seed.dv_rtn[2].abs() > seed.dv_rtn[1].abs());
+    }
+
+    #[test]
+    fn multi_element_seed_nonzero() {
+        let elements = [7000.0, 0.1, 0.5, 1.0, 0.5, 0.0];
+        let targets = vec![(0, 500.0), (2, 0.05)];
+        let seed = multi_element_burn_seed(&elements, MU_EARTH, &targets);
+        assert!(seed.dv_magnitude > 0.0);
+    }
+
+    #[test]
+    fn vis_viva_agreement_for_sma() {
+        // GVE seed for SMA change should roughly agree with vis-viva
+        let a = 7000.0;
+        let elements = [a, 0.001, 0.5, 1.0, 0.5, 0.0];
+        let a_target = 7500.0;
+        let delta_a = a_target - a;
+
+        let seed = optimal_burn_location(&elements, MU_EARTH, 0, delta_a, 360);
+
+        // vis-viva: Δv ≈ v_new - v_old (tangential at circular velocity)
+        let v_old = (MU_EARTH / a).sqrt();
+        let v_new = (MU_EARTH * (2.0 / a - 1.0 / a_target)).sqrt();
+        let dv_vis_viva = (v_new - v_old).abs();
+
+        // GVE seed should be within 2x of vis-viva for near-circular
+        assert!(
+            seed.dv_magnitude < 2.0 * dv_vis_viva,
+            "GVE seed {:.4} >> vis-viva {:.4}",
+            seed.dv_magnitude,
+            dv_vis_viva
+        );
+        assert!(
+            seed.dv_magnitude > 0.3 * dv_vis_viva,
+            "GVE seed {:.4} << vis-viva {:.4}",
+            seed.dv_magnitude,
+            dv_vis_viva
+        );
+    }
+}
