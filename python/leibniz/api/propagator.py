@@ -55,19 +55,7 @@ class PropagationResponse:
         return self._native_response.egm_cache_stats
 
     def to_dict(self):
-        if hasattr(self._native_response, "to_dict"):
-            return self._native_response.to_dict()
-        return {
-            "trajectory": self.trajectory,
-            "event": self.event,
-            "maneuver_report": self.maneuver_report,
-            "accel_diagnostics": self.accel_diagnostics,
-            "provider_cache_stats": self.provider_cache_stats,
-            "egm_cache_stats": self.egm_cache_stats,
-        }
-
-    def __getattr__(self, name: str):
-        return getattr(self._native_response, name)
+        return self._native_response.to_dict()
 
     def __repr__(self) -> str:
         return repr(self._native_response)
@@ -76,17 +64,17 @@ class PropagationResponse:
 class BatchItemResult:
     def __init__(self, native_item: object) -> None:
         self._native_item = native_item
-        response = getattr(native_item, "response", None)
+        response = native_item.response
         self._response = None if response is None else PropagationResponse(response)
-        error = getattr(native_item, "error", None)
-        self._error = None if error is None else str(error)
+        error = native_item.error
+        self._error = error
 
     @property
     def response(self) -> PropagationResponse | None:
         return self._response
 
     @property
-    def error(self) -> str | None:
+    def error(self) -> Any | None:
         return self._error
 
     def is_ok(self) -> bool:
@@ -95,9 +83,6 @@ class BatchItemResult:
     def is_err(self) -> bool:
         return self._error is not None
 
-    def __getattr__(self, name: str):
-        return getattr(self._native_item, name)
-
     def __repr__(self) -> str:
         return repr(self._native_item)
 
@@ -105,10 +90,10 @@ class BatchItemResult:
 class BatchPropagationResponse:
     def __init__(self, native_batch: object) -> None:
         self._native_batch = native_batch
-        self._results = [BatchItemResult(item) for item in getattr(native_batch, "results", [])]
-        self._wall_time_ms = float(getattr(native_batch, "wall_time_ms", 0.0))
-        self._success_count = int(getattr(native_batch, "success_count", 0))
-        self._failure_count = int(getattr(native_batch, "failure_count", 0))
+        self._results = [BatchItemResult(item) for item in native_batch.results]
+        self._wall_time_ms = float(native_batch.wall_time_ms)
+        self._success_count = int(native_batch.success_count)
+        self._failure_count = int(native_batch.failure_count)
 
     @property
     def results(self) -> list[BatchItemResult]:
@@ -125,9 +110,6 @@ class BatchPropagationResponse:
     @property
     def failure_count(self) -> int:
         return self._failure_count
-
-    def __getattr__(self, name: str):
-        return getattr(self._native_batch, name)
 
     def __repr__(self) -> str:
         return repr(self._native_batch)

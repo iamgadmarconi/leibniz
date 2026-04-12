@@ -8,7 +8,10 @@
 
 use crate::{
     bodies::BodyRegistry,
-    dynamics::providers::{ResolvedEnvironment, resolve_environment},
+    dynamics::providers::{
+        EnvironmentResolutionRequirements, ResolvedEnvironment, resolve_environment,
+        resolve_environment_with_requirements,
+    },
     errors::LeibnizResult,
     scenario::ScenarioSpec,
     spice::SpiceBackend,
@@ -53,5 +56,14 @@ impl<'a> Context<'a> {
         t_eval: &[f64],
     ) -> LeibnizResult<ResolvedEnvironment> {
         resolve_environment(scenario, t_eval, self)
+    }
+
+    pub(crate) fn resolve_environment_with_requirements(
+        &self,
+        scenario: &ScenarioSpec,
+        t_eval: &[f64],
+        requirements: &EnvironmentResolutionRequirements,
+    ) -> LeibnizResult<ResolvedEnvironment> {
+        resolve_environment_with_requirements(scenario, t_eval, self, requirements)
     }
 }

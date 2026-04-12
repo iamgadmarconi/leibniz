@@ -18,8 +18,8 @@ use crate::{
         context::PyContext,
         propagation_request::PyPropagationRequest,
         result::{
-            BatchItemResult, BatchPropagationResponse, ModelInfo, PropagationResponse,
-            TrajectoryQuantities,
+            BatchItemResult, BatchPropagationResponse, LeibnizErrorInfo, ModelInfo,
+            PropagationResponse, TrajectoryQuantities,
         },
     },
 };
@@ -106,7 +106,7 @@ fn propagate_typed<'py>(
     let response = py
         .detach(move || PropagationService::propagate(rust_request, ctx.inner))
         .map_err(to_py_err)?;
-    Ok(PropagationResponse::from_response(response))
+    PropagationResponse::from_response(response)
 }
 
 #[pyfunction]
@@ -139,14 +139,14 @@ fn propagate_batch_typed<'py>(
         match item {
             CoreBatchItemResult::Ok(resp) => {
                 results.push(BatchItemResult {
-                    response: Some(PropagationResponse::from_response(resp)),
+                    response: Some(PropagationResponse::from_response(resp)?),
                     error: None,
                 });
             }
             CoreBatchItemResult::Err(e) => {
                 results.push(BatchItemResult {
                     response: None,
-                    error: Some(e.to_string()),
+                    error: Some(LeibnizErrorInfo::from_core(e)),
                 });
             }
         }
@@ -378,7 +378,7 @@ mod tests {
     fn nbody_request(body_names: Vec<String>, central_body: &str) -> PyPropagationRequest {
         PyPropagationRequest::new(
             PyScenarioSpec::from_parts(
-                PyDynamicsSpec::nbody(),
+                PyDynamicsSpec::n_body(),
                 Some(body_names),
                 Some(0.0),
                 Some(central_body.into()),
@@ -1076,11 +1076,15 @@ mod tests {
             assert_eq!(result.failure_count, 1);
             assert!(result.results[0].response.is_some());
             assert!(result.results[1].response.is_none());
+            let error = result.results[1]
+                .error
+                .as_ref()
+                .expect("failed batch item should expose a structured error");
+            assert_eq!(error.kind, "validation");
             assert!(
-                result.results[1]
-                    .error
-                    .as_ref()
-                    .is_some_and(|error| error.contains("definitely_not_a_body"))
+                error.message.contains("definitely_not_a_body"),
+                "unexpected error payload: {}",
+                error.message
             );
         });
     }

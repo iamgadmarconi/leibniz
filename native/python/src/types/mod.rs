@@ -80,6 +80,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<objectives::PyPlanningResult>()?;
     m.add_class::<objectives::PlanningReport>()?;
     m.add_class::<objectives::PlanningStepResult>()?;
+    m.add_class::<objectives::PlanningTransferMetadata>()?;
+    m.add_class::<objectives::PlanningBPlaneInfo>()?;
     m.add_class::<objectives::PlanningDiagnostics>()?;
     m.add_class::<objectives::PlanningElementTarget>()?;
     m.add_class::<result::ManeuverOutcome>()?;
@@ -89,6 +91,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<result::PyProviderCacheStats>()?;
     m.add_class::<result::PropagationResponse>()?;
     m.add_class::<result::AccelerationDiagnostics>()?;
+    m.add_class::<result::LeibnizErrorInfo>()?;
     m.add_class::<result::BatchItemResult>()?;
     m.add_class::<result::BatchPropagationResponse>()?;
     m.add_class::<result::TrajectoryQuantities>()?;

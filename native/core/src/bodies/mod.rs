@@ -433,7 +433,7 @@ impl BodyRegistry {
     /// Build a [`FrameBundle`] by querying SPICE for body states at the given
     /// epochs.  Each body's state is retrieved relative to the Sun in
     /// ECLIPJ2000, matching the convention used by the frame-transform engine.
-    pub fn build_frame_bundle(
+    pub(crate) fn build_frame_bundle(
         &self,
         names: &[&str],
         epochs: &[f64],

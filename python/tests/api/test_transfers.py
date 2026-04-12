@@ -251,3 +251,45 @@ class TestTransferContext:
         assert captured["ctx"] is ctx.native
         assert result.sequences == [["earth", "mars"], ["earth", "venus", "mars"]]
         assert result.count == 2
+
+    def test_enumerate_sequences_does_not_read_context_registry_in_python(self, monkeypatch):
+        captured: dict[str, object] = {}
+
+        class NativeHandle:
+            pass
+
+        fake_ctx = SimpleNamespace(native=NativeHandle())
+
+        def fake_enumerate_mga_sequences_native(
+            *,
+            departure_body,
+            arrival_body,
+            flyby_candidates,
+            max_flybys=2,
+            allow_resonant=False,
+            ctx,
+        ):
+            captured["departure_body"] = departure_body
+            captured["arrival_body"] = arrival_body
+            captured["flyby_candidates"] = flyby_candidates
+            captured["ctx"] = ctx
+            return SimpleNamespace(sequences=[["earth", "mars"]], count=1)
+
+        monkeypatch.setattr(
+            transfers_module._native,
+            "enumerate_mga_sequences_native",
+            fake_enumerate_mga_sequences_native,
+            raising=False,
+        )
+
+        result = Transfer("earth", "mars").enumerate_sequences(
+            ctx=fake_ctx,
+            flyby_candidates=["venus"],
+        )
+
+        assert captured["departure_body"] == "earth"
+        assert captured["arrival_body"] == "mars"
+        assert captured["flyby_candidates"] == ["venus"]
+        assert captured["ctx"] is fake_ctx.native
+        assert result.sequences == [["earth", "mars"]]
+        assert result.count == 1

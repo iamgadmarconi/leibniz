@@ -51,13 +51,15 @@ fn infer_public_state_layout(state_layout: Option<&str>, dim: usize) -> PyResult
     }
 }
 
-fn state_layout_name(state_layout: StateLayout) -> &'static str {
+fn public_state_layout_name(state_layout: StateLayout) -> PyResult<&'static str> {
     match state_layout {
-        StateLayout::Translational6 => "translational6",
-        StateLayout::TranslationalMass7 => "translational_mass7",
-        StateLayout::Variational42 => "variational42",
-        StateLayout::Hamiltonian6 => "hamiltonian6",
-        StateLayout::Arbitrary => "arbitrary",
+        StateLayout::Translational6 => Ok("translational6"),
+        StateLayout::TranslationalMass7 => Ok("translational_mass7"),
+        StateLayout::Variational42 => Ok("variational42"),
+        StateLayout::Hamiltonian6 => Ok("hamiltonian6"),
+        StateLayout::Arbitrary => Err(pyo3::exceptions::PyValueError::new_err(
+            "state_layout 'arbitrary' is internal-only and is not accepted on the public Python trajectory API",
+        )),
     }
 }
 
@@ -101,6 +103,13 @@ fn translational_projection_flat(
         out.push(flat[base + velocity_offset + 2]);
     }
     Ok(out)
+}
+
+impl Trajectory {
+    pub(crate) fn from_core_public(inner: CoreTrajectory) -> PyResult<Self> {
+        public_state_layout_name(inner.metadata().state_layout)?;
+        Ok(Self { inner })
+    }
 }
 
 #[pymethods]
@@ -188,7 +197,7 @@ impl Trajectory {
         )
         .map_err(to_py_err)?;
 
-        Ok(Trajectory { inner })
+        Self::from_core_public(inner)
     }
 
     // ------------------------------------------------------------------
@@ -304,8 +313,8 @@ impl Trajectory {
     }
 
     #[getter]
-    fn state_layout(&self) -> &'static str {
-        state_layout_name(self.inner.metadata().state_layout)
+    fn state_layout(&self) -> PyResult<&'static str> {
+        public_state_layout_name(self.inner.metadata().state_layout)
     }
 
     #[getter]
@@ -551,7 +560,7 @@ impl Trajectory {
             .inner
             .to_target_frame(&target.inner, scaling.as_ref(), ctx)
             .map_err(to_py_err)?;
-        Ok(Trajectory { inner: result })
+        Self::from_core_public(result)
     }
 
     /// Dimensionalize a nondimensional CR3BP trajectory without frame conversion.
@@ -559,7 +568,7 @@ impl Trajectory {
     fn dimensionalize(&self, l_star: f64, t_star: f64) -> PyResult<Trajectory> {
         let scaling = Cr3bpScaling { l_star, t_star };
         let result = self.inner.dimensionalize(&scaling).map_err(to_py_err)?;
-        Ok(Trajectory { inner: result })
+        Self::from_core_public(result)
     }
 
     /// Convenience wrapper: shift origin to the Sun.
@@ -590,7 +599,7 @@ impl Trajectory {
         // Out-of-bounds behavior: native core clamps to boundary state.
         // See Trajectory::sample_at() doc comment.
         let result = self.inner.sample_at(times).map_err(to_py_err)?;
-        Ok(Trajectory { inner: result })
+        Self::from_core_public(result)
     }
 
     /// Resample the trajectory at explicit target times.
@@ -616,13 +625,13 @@ impl Trajectory {
         // Out-of-bounds behavior: native core clamps to boundary state.
         // See Trajectory::sample_at() doc comment.
         let result = self.inner.sample_at(&target_times).map_err(to_py_err)?;
-        Ok(Trajectory { inner: result })
+        Self::from_core_public(result)
     }
 
     /// Extract the inclusive knot window ``[t_start, t_end]``.
     fn window(&self, t_start: f64, t_end: f64) -> PyResult<Trajectory> {
         let result = self.inner.window(t_start, t_end).map_err(to_py_err)?;
-        Ok(Trajectory { inner: result })
+        Self::from_core_public(result)
     }
 
     /// Extract a time window using the canonical trajectory windowing path.
@@ -644,7 +653,7 @@ impl Trajectory {
         d.set_item("frame", self.frame())?;
         d.set_item("epoch_et", self.epoch_et())?;
         d.set_item("central_body", self.central_body())?;
-        d.set_item("state_layout", self.state_layout())?;
+        d.set_item("state_layout", self.state_layout()?)?;
         d.set_item("units", self.units())?;
         d.set_item("dim", self.dim())?;
         d.set_item("accepted_steps", self.accepted_steps())?;
@@ -798,6 +807,12 @@ impl PyFrame {
 
 #[cfg(test)]
 mod tests {
+    use native_core::{
+        dynamics::context::UnitSystem,
+        frames::Frame,
+        state_layout::StateLayout,
+        trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
+    };
     use numpy::{PyArray1, PyArray2, PyArrayMethods};
     use pyo3::{
         prelude::*,
@@ -913,6 +928,14 @@ mod tests {
 
             assert!(err.to_string().contains("arbitrary"));
         });
+    }
+
+    #[test]
+    fn state_layout_getter_rejects_internal_arbitrary_layouts() {
+        let err = super::public_state_layout_name(StateLayout::Arbitrary)
+            .expect_err("public state-layout names should reject internal arbitrary layouts");
+
+        assert!(err.to_string().contains("internal-only"));
     }
 
     #[test]

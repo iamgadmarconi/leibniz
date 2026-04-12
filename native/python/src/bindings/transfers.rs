@@ -1,12 +1,10 @@
-use std::cmp::Ordering;
-
 use native_core::{
     numerics::math::norm3,
     optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
     transfers::{
-        LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MgaPropagationLegSpec,
-        MultiRevBranch, TransferOutcome, TransferPath, TransferRequest, TransferService,
-        TransferSpec, TransferStrategySpec,
+        LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
+        TransferOutcome, TransferPath, TransferRequest, TransferService, TransferSpec,
+        TransferStrategySpec,
         flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby},
         kepler::{ic2par_ta, par2ic, true_anomaly_to_eccentric_anomaly},
         mga::{
@@ -73,24 +71,6 @@ fn read_state_samples(label: &str, values: PyReadonlyArray2<'_, f64>) -> PyResul
             sample[idx] = value;
         }
         out.push(sample);
-    }
-    Ok(out)
-}
-
-fn read_state_vec6(label: &str, values: &[f64]) -> PyResult<[f64; 6]> {
-    if values.len() != 6 {
-        return Err(PyValueError::new_err(format!(
-            "{label} must have exactly 6 elements"
-        )));
-    }
-    let mut out = [0.0_f64; 6];
-    for (idx, value) in values.iter().copied().enumerate() {
-        if !value.is_finite() {
-            return Err(PyValueError::new_err(format!(
-                "{label} must contain only finite values"
-            )));
-        }
-        out[idx] = value;
     }
     Ok(out)
 }
@@ -174,17 +154,20 @@ fn solve_lambert_transfer(
         .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
     let branch = MultiRevBranch::parse(branch)
         .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
-    let request = TransferRequest::from_spec(TransferSpec::lambert_body_lookup(
-        departure_body.into(),
-        arrival_body.into(),
-        departure_et,
-        arrival_et,
-        central_body.map(|body| body.to_string()),
-        revolutions,
-        prograde,
-        path,
-        branch,
-    ))
+    let request = TransferRequest::from_spec_with_context(
+        TransferSpec::lambert_body_lookup(
+            departure_body.into(),
+            arrival_body.into(),
+            departure_et,
+            arrival_et,
+            central_body.map(|body| body.to_string()),
+            revolutions,
+            prograde,
+            path,
+            branch,
+        ),
+        ctx.inner,
+    )
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
@@ -329,17 +312,20 @@ fn solve_porkchop_transfer<'py>(
         .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
     let branch = MultiRevBranch::parse(branch)
         .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
-    let request = TransferRequest::from_spec(TransferSpec::lambert_porkchop_body_lookup(
-        departure_body.into(),
-        arrival_body.into(),
-        deps_slice.to_vec(),
-        arrs_slice.to_vec(),
-        central_body.map(|body| body.to_string()),
-        revolutions,
-        prograde,
-        path,
-        branch,
-    ))
+    let request = TransferRequest::from_spec_with_context(
+        TransferSpec::lambert_porkchop_body_lookup(
+            departure_body.into(),
+            arrival_body.into(),
+            deps_slice.to_vec(),
+            arrs_slice.to_vec(),
+            central_body.map(|body| body.to_string()),
+            revolutions,
+            prograde,
+            path,
+            branch,
+        ),
+        ctx.inner,
+    )
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
@@ -383,12 +369,10 @@ fn compute_flyby_transfer<'py>(
     ctx: &PyContext,
 ) -> PyResult<FlybyResult> {
     let v_inf = read_vec3("v_inf_in", v_inf_in)?;
-    let request = TransferRequest::from_spec(TransferSpec::flyby_body_lookup(
-        body.into(),
-        v_inf,
-        periapsis_radius_km,
-        beta,
-    ))
+    let request = TransferRequest::from_spec_with_context(
+        TransferSpec::flyby_body_lookup(body.into(), v_inf, periapsis_radius_km, beta),
+        ctx.inner,
+    )
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
@@ -432,12 +416,10 @@ fn compute_tisserand_grids_transfer<'py>(
     colors: Option<Vec<String>>,
     ctx: &PyContext,
 ) -> PyResult<Vec<TisserandBodyGrid>> {
-    let request = TransferRequest::from_spec(TransferSpec::tisserand_body_lookup(
-        body_names.clone(),
-        v_inf_range,
-        n_vinf,
-        n_points,
-    ))
+    let request = TransferRequest::from_spec_with_context(
+        TransferSpec::tisserand_body_lookup(body_names.clone(), v_inf_range, n_vinf, n_points),
+        ctx.inner,
+    )
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
@@ -558,13 +540,16 @@ fn enumerate_mga_sequences_native(
     allow_resonant: bool,
     ctx: &PyContext,
 ) -> PyResult<MgaSequenceEnumResult> {
-    let request = TransferRequest::from_spec(TransferSpec::mga_sequence_enumeration(
-        departure_body,
-        arrival_body,
-        flyby_candidates,
-        max_flybys,
-        allow_resonant,
-    ))
+    let request = TransferRequest::from_spec_with_context(
+        TransferSpec::mga_sequence_enumeration(
+            departure_body,
+            arrival_body,
+            flyby_candidates,
+            max_flybys,
+            allow_resonant,
+        ),
+        ctx.inner,
+    )
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
@@ -721,37 +706,40 @@ fn solve_mga_transfer<'py>(
             seed,
         },
     };
-    let request = TransferRequest::from_spec(TransferSpec {
-        strategy: TransferStrategySpec::MgaNamedSequence {
-            sequence: sequence
-                .into_iter()
-                .map(|body| normalize_body_id(&body))
-                .collect(),
-            t0_bounds,
-            total_tof_upper_seconds,
-            central_body: central_body.map(|body| normalize_body_id(body)),
-            launch_vinf_bounds,
-            tof_bounds_days,
-            launch_dir_u_bounds,
-            launch_dir_v_bounds,
-            tof_bounds_per_leg_days,
-            alpha_bounds_per_leg,
-            rp_bounds_per_flyby,
-            gamma_bounds_per_flyby,
-            total_tof_bounds_days,
-            trajectory_model,
-            mission_mode,
-            custom_target: custom_target.map(parse_custom_target_spec).transpose()?,
-            departure_altitude_km,
-            arrival_altitude_km,
-            arrival_eccentricity,
-            max_c3,
-            max_arrival_vinf,
-            algorithm: algorithm_options,
-            mu_central,
-            ephemeris_n_samples,
+    let request = TransferRequest::from_spec_with_context(
+        TransferSpec {
+            strategy: TransferStrategySpec::MgaNamedSequence {
+                sequence: sequence
+                    .into_iter()
+                    .map(|body| normalize_body_id(&body))
+                    .collect(),
+                t0_bounds,
+                total_tof_upper_seconds,
+                central_body: central_body.map(|body| normalize_body_id(body)),
+                launch_vinf_bounds,
+                tof_bounds_days,
+                launch_dir_u_bounds,
+                launch_dir_v_bounds,
+                tof_bounds_per_leg_days,
+                alpha_bounds_per_leg,
+                rp_bounds_per_flyby,
+                gamma_bounds_per_flyby,
+                total_tof_bounds_days,
+                trajectory_model,
+                mission_mode,
+                custom_target: custom_target.map(parse_custom_target_spec).transpose()?,
+                departure_altitude_km,
+                arrival_altitude_km,
+                arrival_eccentricity,
+                max_c3,
+                max_arrival_vinf,
+                algorithm: algorithm_options,
+                mu_central,
+                ephemeris_n_samples,
+            },
         },
-    })
+        ctx.inner,
+    )
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
@@ -768,51 +756,24 @@ fn solve_mga_transfer<'py>(
         }
     };
 
-    let mut feasible_results = payload
-        .optimization
-        .results
+    let solutions = payload
+        .solutions
         .iter()
-        .filter(|candidate| candidate.feasible)
-        .cloned()
-        .collect::<Vec<_>>();
-    feasible_results.sort_by(|left, right| {
-        left.total_dv
-            .partial_cmp(&right.total_dv)
-            .unwrap_or(Ordering::Equal)
-    });
-    let solutions = feasible_results
-        .iter()
-        .take(20)
-        .map(|candidate| {
-            build_mga_solution(
-                candidate,
-                payload.sequence_body_ids.as_slice(),
-                true,
-                Some(payload.central_body.as_str()),
-                Some(payload.mu),
-            )
-        })
+        .map(build_mga_solution)
         .collect::<Vec<_>>();
 
     Ok(MgaOptimizeResult {
         sequence: payload.sequence_body_ids.clone(),
         central_body: Some(payload.central_body.clone()),
         mu_central: Some(payload.mu),
-        trajectory_model: trajectory_model.as_str().to_owned(),
-        mission_mode: feasible_results
-            .first()
-            .map(|candidate| candidate.mission_mode.as_str())
-            .unwrap_or(mission_mode.as_str())
-            .to_owned(),
-        algorithm_used: payload.optimization.algorithm_used.clone(),
+        trajectory_model: payload.trajectory_model.as_str().to_owned(),
+        mission_mode: payload.mission_mode.as_str().to_owned(),
+        algorithm_used: payload.algorithm_used.clone(),
         solutions,
-        best_dv: feasible_results
-            .first()
-            .map(|candidate| candidate.total_dv)
-            .unwrap_or(f64::INFINITY),
-        f_evals: payload.optimization.f_evals,
-        family_assignments_considered: payload.optimization.family_assignments_considered,
-        converged: payload.optimization.converged && !feasible_results.is_empty(),
+        best_dv: payload.best_dv,
+        f_evals: payload.f_evals,
+        family_assignments_considered: payload.family_assignments_considered,
+        converged: payload.converged,
     })
 }
 
@@ -824,37 +785,9 @@ fn propagate_mga_transfer_solution<'py>(
     ctx: &PyContext,
     samples_per_leg: usize,
 ) -> PyResult<MgaTransferPropagationResult> {
-    let leg_specs = solution
-        .legs
-        .iter()
-        .map(|leg| -> PyResult<MgaPropagationLegSpec> {
-            Ok(MgaPropagationLegSpec {
-                departure_body: normalize_body_id(&leg.departure_body),
-                arrival_body: normalize_body_id(&leg.arrival_body),
-                departure_epoch: leg.departure_epoch,
-                arrival_epoch: leg.arrival_epoch,
-                dsm_epoch: leg.dsm_epoch,
-                departure_state: read_state_vec6("departure_state", &leg.departure_state)?,
-                dsm_state_post: leg
-                    .dsm_state_post
-                    .as_ref()
-                    .map(|values| read_state_vec6("dsm_state_post", values))
-                    .transpose()?,
-            })
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    let spec = TransferSpec::mga_solution_propagation(
-        leg_specs,
-        solution.launch_epoch,
-        solution.total_tof_days,
-        solution
-            .central_body
-            .clone()
-            .map(|body| normalize_body_id(&body)),
-        solution.mu_central,
-        samples_per_leg.max(20),
-    );
-    let request = TransferRequest::from_spec(spec).map_err(to_py_err)?;
+    let spec =
+        TransferSpec::mga_solution_propagation(solution.runtime.clone(), samples_per_leg.max(20));
+    let request = TransferRequest::from_spec_with_context(spec, ctx.inner).map_err(to_py_err)?;
     let ctx_handle = ctx.inner;
     let transfer_result = py
         .detach(move || {
@@ -865,21 +798,17 @@ fn propagate_mga_transfer_solution<'py>(
 
     match transfer_result.outcome() {
         TransferOutcome::MgaSolutionPropagation(payload) => Ok(MgaTransferPropagationResult {
-            trajectory: PyTrajectory {
-                inner: payload.trajectory.clone(),
-            },
+            trajectory: PyTrajectory::from_core_public(payload.trajectory.clone())?,
             body_ephemeris: payload
                 .body_ephemeris
                 .iter()
                 .map(|entry| {
-                    (
+                    Ok((
                         entry.body_id.clone(),
-                        PyTrajectory {
-                            inner: entry.trajectory.clone(),
-                        },
-                    )
+                        PyTrajectory::from_core_public(entry.trajectory.clone())?,
+                    ))
                 })
-                .collect(),
+                .collect::<PyResult<Vec<_>>>()?,
             sequence: payload.sequence_body_ids.clone(),
             launch_epoch: payload.launch_epoch,
             total_tof_days: payload.total_tof_days,
@@ -1569,7 +1498,7 @@ mod tests {
         let body = &source[start..end];
 
         assert!(
-            body.contains("TransferRequest::from_spec"),
+            body.contains("TransferRequest::from_spec_with_context"),
             "named-body MGA enumeration should build a canonical transfer request"
         );
         assert!(
@@ -1603,7 +1532,19 @@ mod tests {
             "MGA transfer propagation binding should not materialize body ephemerides directly; native core should own runtime assembly"
         );
         assert!(
-            body.contains("TransferRequest::from_spec"),
+            !body.contains("MgaPropagationLegSpec"),
+            "MGA transfer propagation binding should not rebuild transfer leg DTOs once the transfer-owned runtime product exists"
+        );
+        assert!(
+            !body.contains("read_state_vec6("),
+            "MGA transfer propagation binding should not reparse raw six-vectors from Python DTOs"
+        );
+        assert!(
+            !body.contains("solution.legs"),
+            "MGA transfer propagation binding should not reconstruct propagation state from Python-visible solution leg lists"
+        );
+        assert!(
+            body.contains("TransferRequest::from_spec_with_context"),
             "MGA transfer propagation should build a canonical transfer request"
         );
         assert!(

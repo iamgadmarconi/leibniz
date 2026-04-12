@@ -1,5 +1,6 @@
 use super::{
     planner::{execute_steps, merge_steps, refine_with_primer},
+    request::PlanningRequest,
     types::{
         BurnTimingHint, DynamicsMode, ManeuverObjective, ObjectiveConstraints, PlanningContext,
         PlanningReport, PlanningResult, PreparedPlanningContext, SolverStrategy, TimeWindow,
@@ -13,7 +14,9 @@ use crate::recipes::{
 /// ObjectivePlanner: stateful entry point for objective-based maneuver planning.
 use crate::{
     context::Context,
-    dynamics::providers::{ResolvedDynamicsData, ResolvedEnvironment},
+    dynamics::providers::{
+        EnvironmentResolutionRequirements, ResolvedDynamicsData, ResolvedEnvironment,
+    },
     errors::{LeibnizError, LeibnizResult},
     integrators::{IntegratorConfig, IntegratorMethod},
     maneuvers::types::{BurnTrigger, FiniteBurnDuration, ManeuverCommand, ManeuverPlan},
@@ -67,7 +70,9 @@ impl PlanningService {
         let time_origin_epoch = scenario.epoch_et().unwrap_or(epoch);
         let planning_window = derive_planning_window(objective, constraints, prior_plan, epoch);
         let resolve_times = planning_window_bounds(&planning_window);
-        let environment = ctx.resolve_environment(scenario, &resolve_times)?;
+        let requirements = planning_environment_requirements(objective, constraints, prior_plan)?;
+        let environment =
+            ctx.resolve_environment_with_requirements(scenario, &resolve_times, &requirements)?;
         let (mu, dynamics_mode) = planning_dynamics_mode(scenario.dynamics(), &environment)?;
 
         Ok(PreparedPlanningContext {
@@ -107,6 +112,14 @@ impl PlanningService {
         context.epoch = executed_epoch;
         Ok(context)
     }
+
+    pub fn plan(request: &PlanningRequest) -> LeibnizResult<PlanningResult> {
+        request.plan()
+    }
+
+    pub fn list_available_recipes(request: &PlanningRequest) -> LeibnizResult<Vec<RecipeInfo>> {
+        request.list_available_recipes()
+    }
 }
 
 fn planning_dynamics_mode(
@@ -133,6 +146,24 @@ fn planning_dynamics_mode(
             "scenario-backed planner context could not resolve dynamics metadata",
         )),
     }
+}
+
+fn planning_environment_requirements(
+    objective: &ManeuverObjective,
+    constraints: &ObjectiveConstraints,
+    prior_plan: &ManeuverPlan,
+) -> LeibnizResult<EnvironmentResolutionRequirements> {
+    let mut requirements = EnvironmentResolutionRequirements::default();
+    for body_id in objective.referenced_body_ids()? {
+        requirements = requirements.with_vector_body(&body_id);
+    }
+    for body_id in constraints.referenced_body_ids()? {
+        requirements = requirements.with_vector_body(&body_id);
+    }
+    for body_id in prior_plan.referenced_body_ids()? {
+        requirements = requirements.with_vector_body(&body_id);
+    }
+    Ok(requirements)
 }
 
 fn planning_integrator() -> IntegratorConfig {
@@ -180,10 +211,12 @@ fn materialize_prior_plan_state(
         DynamicsSpec::Hamiltonian { .. } => scenario.as_ref().to_model_spec()?,
         _ => base_context.environment.dynamics().to_model_spec()?,
     };
-    let response = propagate_prior_plan_with_environment(
+    let response = propagate_prior_plan_with_shared_context(
         request,
-        base_context.environment.clone(),
-        model_spec,
+        crate::propagation::service::SharedPropagationContext::from_resolved(
+            base_context.environment.clone(),
+            model_spec,
+        ),
     )?;
     let report = response.maneuver_report.as_ref().ok_or_else(|| {
         LeibnizError::runtime("prior maneuver execution did not return a maneuver execution report")
@@ -250,12 +283,12 @@ fn prior_plan_execution_request(
     )
 }
 
-fn propagate_prior_plan_with_environment(
+fn propagate_prior_plan_with_shared_context(
     request: PropagationRequest,
-    environment: ResolvedEnvironment,
-    model_spec: crate::dynamics::ModelSpec,
+    shared_context: crate::propagation::service::SharedPropagationContext,
 ) -> LeibnizResult<crate::propagation::PropagationResponse> {
-    crate::propagation::service::execute_resolved_request(request, environment, model_spec)
+    crate::propagation::PropagationService::prepare_with_shared_context(request, shared_context)
+        .and_then(crate::propagation::PropagationService::run)
 }
 
 fn extract_executed_state(
@@ -459,7 +492,7 @@ fn planning_window_bounds(planning_window: &TimeWindow) -> [f64; 2] {
     [start, end]
 }
 
-pub struct ObjectivePlanner {
+pub(crate) struct ObjectivePlanner {
     registry: RecipeRegistry,
 }
 

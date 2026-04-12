@@ -10,6 +10,7 @@
 use crate::{
     context::Context,
     coverage::groundtrack::{body_fixed_rotations, resample_positions},
+    dynamics::providers::EnvironmentResolutionRequirements,
     errors::{LeibnizError, LeibnizResult},
     frames::{FrameBundle, resolve_body_positions},
     numerics::math::{cross3, mul_mat3_vec3, norm3, normalize3, sub3},
@@ -42,7 +43,7 @@ pub struct TerminatorService;
 impl TerminatorService {
     /// Compute the terminator by rotating ECLIPJ2000 ephemeris to body-fixed
     /// via SPICE.  This is the general-purpose entry point.
-    pub fn compute(
+    pub(crate) fn compute(
         ctx: &Context<'_>,
         reference_body: &str,
         body_ephemeris: &FrameBundle,
@@ -66,7 +67,7 @@ impl TerminatorService {
 
     /// Fast path: compute terminator when ephemeris is already in a body-fixed
     /// frame.  No SPICE call needed.
-    pub fn from_body_fixed(
+    pub(crate) fn from_body_fixed(
         body_ephemeris: &FrameBundle,
         n_samples: usize,
         n_curve_points: usize,
@@ -81,7 +82,7 @@ impl TerminatorService {
     /// This path handles the case where ephemeris positions are already in a
     /// frame where sun position relative to the reference body can be computed
     /// directly (e.g. body-centered inertial frames).
-    pub fn from_ephemeris(
+    pub(crate) fn from_ephemeris(
         body_ephemeris: &FrameBundle,
         reference_body: &str,
         n_times: usize,
@@ -127,9 +128,11 @@ impl TerminatorService {
             vec![reference_body_id.clone(), sun.clone()],
             Vec::new(),
         )?
-        .into_inner()
-        .with_environment_requirements(std::iter::empty(), std::iter::once(&reference_body_id))?;
-        let environment = ctx.resolve_environment(scenario.as_ref(), &resolve_times)?;
+        .into_inner();
+        let requirements =
+            EnvironmentResolutionRequirements::default().with_rotation_body(&reference_body_id);
+        let environment =
+            ctx.resolve_environment_with_requirements(&scenario, &resolve_times, &requirements)?;
         let rotation_provider = environment
             .rotation_provider(&reference_body_id)
             .ok_or_else(|| {

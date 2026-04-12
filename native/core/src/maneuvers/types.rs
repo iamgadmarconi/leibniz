@@ -5,6 +5,7 @@ use super::guidance::SharedGuidanceLaw;
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     numerics::math::norm3,
+    scenario::BodyId,
     validation::{
         Validatable, Validated, require_all_finite, require_finite, require_positive_finite,
     },
@@ -62,6 +63,13 @@ impl EventBodyRef {
     pub fn name(name: impl Into<String>) -> Self {
         Self::Name(name.into())
     }
+
+    fn referenced_body_id(&self) -> LeibnizResult<Option<BodyId>> {
+        match self {
+            Self::Index(_) => Ok(None),
+            Self::Name(name) => Ok(Some(BodyId::new(name.clone())?)),
+        }
+    }
 }
 
 /// Orbital event conditions that can trigger a burn.
@@ -116,6 +124,40 @@ impl EventCondition {
             Self::EclipseExit { occulting_body, .. } => Some(occulting_body),
             _ => None,
         }
+    }
+
+    pub(crate) fn collect_referenced_body_ids(&self, out: &mut Vec<BodyId>) -> LeibnizResult<()> {
+        match self {
+            Self::ClosestApproach { body } | Self::SoiEntry { body } | Self::SoiExit { body } => {
+                if let Some(body_id) = body.referenced_body_id()? {
+                    out.push(body_id);
+                }
+            }
+            Self::EclipseEntry {
+                occulting_body,
+                sun,
+                ..
+            }
+            | Self::EclipseExit {
+                occulting_body,
+                sun,
+                ..
+            } => {
+                if let Some(body_id) = occulting_body.referenced_body_id()? {
+                    out.push(body_id);
+                }
+                if let Some(body_id) = sun.referenced_body_id()? {
+                    out.push(body_id);
+                }
+            }
+            Self::Periapsis
+            | Self::Apoapsis
+            | Self::AscendingNode
+            | Self::DescendingNode
+            | Self::TrueAnomaly { .. }
+            | Self::Radius { .. } => {}
+        }
+        Ok(())
     }
 }
 
@@ -178,6 +220,13 @@ impl FrameReference {
 
     pub fn integration_origin(basis: BurnFrame) -> Self {
         Self::new(basis, FrameOriginRef::IntegrationOrigin)
+    }
+
+    fn collect_referenced_body_ids(&self, out: &mut Vec<BodyId>) -> LeibnizResult<()> {
+        if let FrameOriginRef::Body(name) = &self.origin {
+            out.push(BodyId::new(name.clone())?);
+        }
+        Ok(())
     }
 }
 
@@ -359,6 +408,42 @@ impl ManeuverPlan {
         self.impulsive_burns()
             .map(ImpulsiveBurnSpec::magnitude)
             .sum()
+    }
+
+    pub(crate) fn referenced_body_ids(&self) -> LeibnizResult<Vec<BodyId>> {
+        let mut body_ids = Vec::new();
+        for command in &self.commands {
+            command.collect_referenced_body_ids(&mut body_ids)?;
+        }
+        Ok(body_ids)
+    }
+}
+
+impl BurnTrigger {
+    fn collect_referenced_body_ids(&self, out: &mut Vec<BodyId>) -> LeibnizResult<()> {
+        if let Self::Event(trigger) = self {
+            trigger.condition.collect_referenced_body_ids(out)?;
+        }
+        Ok(())
+    }
+}
+
+impl ManeuverCommand {
+    fn collect_referenced_body_ids(&self, out: &mut Vec<BodyId>) -> LeibnizResult<()> {
+        match self {
+            Self::Impulsive(burn) => {
+                burn.trigger.collect_referenced_body_ids(out)?;
+                burn.frame.collect_referenced_body_ids(out)?;
+            }
+            Self::Finite(burn) => {
+                burn.trigger.collect_referenced_body_ids(out)?;
+                if let FiniteBurnDuration::UntilEvent(condition) = &burn.duration {
+                    condition.collect_referenced_body_ids(out)?;
+                }
+                burn.frame.collect_referenced_body_ids(out)?;
+            }
+        }
+        Ok(())
     }
 }
 

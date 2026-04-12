@@ -10,6 +10,7 @@ from leibniz.api.context import Context
 from leibniz.api.planner import Planner
 from leibniz.api.propagator import (
     AccelerationDiagnosticsConfig,
+    BatchPropagationResponse,
     IntegratorConfig,
     PropagationResponse,
     Propagator,
@@ -120,6 +121,14 @@ def _dummy_native_response(num_points: int = 2):
             entries=0,
         ),
     )
+    native_response.to_dict = lambda: {
+        "trajectory": native_response.trajectory.to_dict(),
+        "event": native_response.event,
+        "maneuver_report": native_response.maneuver_report,
+        "accel_diagnostics": native_response.accel_diagnostics,
+        "provider_cache_stats": native_response.provider_cache_stats,
+        "egm_cache_stats": native_response.egm_cache_stats,
+    }
     return native_response
 
 
@@ -488,6 +497,23 @@ class TestPropagate:
         assert not hasattr(result, "accepted_steps")
         assert not hasattr(result, "rejected_steps")
 
+    def test_to_dict_requires_native_canonical_serializer(self):
+        native_response = _dummy_native_response()
+        del native_response.to_dict
+
+        result = PropagationResponse(native_response)
+
+        with pytest.raises(AttributeError, match="to_dict"):
+            result.to_dict()
+
+    def test_response_wrapper_does_not_forward_unknown_native_fields(self):
+        native_response = _dummy_native_response()
+        native_response.event_hit = True
+
+        result = PropagationResponse(native_response)
+
+        assert not hasattr(result, "event_hit")
+
 
 class TestPropagateBatch:
     def test_uses_typed_batch_binding(self, monkeypatch):
@@ -535,6 +561,16 @@ class TestPropagateBatch:
             assert result.response is not None
             assert result.error is None
             assert result.response.trajectory.n_points == 100
+
+    def test_batch_wrappers_do_not_forward_unknown_native_fields(self):
+        native_batch = _dummy_native_batch_results(count=1)
+        native_batch.legacy_count = 1
+        native_batch.results[0].legacy_error_code = "old"
+
+        batch_result = BatchPropagationResponse(native_batch)
+
+        assert not hasattr(batch_result, "legacy_count")
+        assert not hasattr(batch_result.results[0], "legacy_error_code")
 
     def test_empty_list_returns_empty(self):
         batch_result = Propagator().propagate_batch(
@@ -619,12 +655,18 @@ class TestPropagateBatch:
         assert calls["max_threads"] == 3
 
     def test_preserves_partial_success_envelope(self, monkeypatch):
+        error = SimpleNamespace(
+            kind="validation",
+            message="Propagation failed for 'sat-2'",
+            __str__=lambda self: self.message,
+        )
+
         def fake_propagate_batch_typed(requests, ctx, max_threads=None):
             success = _dummy_native_batch_result().results[0].response
             return SimpleNamespace(
                 results=[
                     SimpleNamespace(response=success, error=None),
-                    SimpleNamespace(response=None, error="Propagation failed for 'sat-2'"),
+                    SimpleNamespace(response=None, error=error),
                 ],
                 wall_time_ms=0.0,
                 success_count=1,
@@ -645,7 +687,8 @@ class TestPropagateBatch:
         assert batch_result.results[0].response is not None
         assert batch_result.results[0].error is None
         assert batch_result.results[1].response is None
-        assert batch_result.results[1].error == "Propagation failed for 'sat-2'"
+        assert batch_result.results[1].error.kind == "validation"
+        assert batch_result.results[1].error.message == "Propagation failed for 'sat-2'"
         assert not hasattr(batch_result, "errors")
 
 

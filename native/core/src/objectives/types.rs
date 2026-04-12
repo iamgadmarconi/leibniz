@@ -14,6 +14,7 @@ use crate::{
         EventBodyRef, EventCondition, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan,
     },
     optimization::types::TerminationReason,
+    scenario::BodyId,
 };
 
 // ---------------------------------------------------------------------------
@@ -158,6 +159,15 @@ pub enum WaitCondition {
     Epoch(f64),
 }
 
+impl WaitCondition {
+    fn collect_referenced_body_ids(&self, out: &mut Vec<BodyId>) -> LeibnizResult<()> {
+        if let Self::Event { event, .. } = self {
+            event.collect_referenced_body_ids(out)?;
+        }
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The main objective enum
 // ---------------------------------------------------------------------------
@@ -265,6 +275,53 @@ pub enum ManeuverObjective {
     MultiBodyTour {
         legs: Vec<TourLeg>,
     },
+}
+
+impl ManeuverObjective {
+    pub(crate) fn referenced_body_ids(&self) -> LeibnizResult<Vec<BodyId>> {
+        let mut body_ids = Vec::new();
+        self.collect_referenced_body_ids(&mut body_ids)?;
+        Ok(body_ids)
+    }
+
+    fn collect_referenced_body_ids(&self, out: &mut Vec<BodyId>) -> LeibnizResult<()> {
+        match self {
+            Self::MatchElement { body, .. }
+            | Self::MatchPlane { body, .. }
+            | Self::CoplanarTransfer { body, .. }
+            | Self::Rendezvous { body, .. }
+            | Self::Flyby { body, .. }
+            | Self::OrbitInsertion { body, .. } => out.push(BodyId::new(body.clone())?),
+            Self::WaitFor { condition } => condition.collect_referenced_body_ids(out)?,
+            Self::Sequence { objectives } => {
+                for objective in objectives {
+                    objective.collect_referenced_body_ids(out)?;
+                }
+            }
+            Self::MultiBodyTour { legs } => {
+                for leg in legs {
+                    out.push(BodyId::new(leg.body.clone())?);
+                }
+            }
+            Self::SetApoapsis { .. }
+            | Self::SetPeriapsis { .. }
+            | Self::SetSemiMajorAxis { .. }
+            | Self::SetEccentricity { .. }
+            | Self::SetInclination { .. }
+            | Self::SetRaan { .. }
+            | Self::SetArgPeriapsis { .. }
+            | Self::SetPeriod { .. }
+            | Self::Circularize { .. }
+            | Self::TargetOrbit { .. }
+            | Self::HohmannTransfer { .. }
+            | Self::BiEllipticTransfer { .. }
+            | Self::PhasingManeuver { .. }
+            | Self::GeneralTransfer { .. }
+            | Self::Escape { .. }
+            | Self::Capture { .. } => {}
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -547,6 +604,15 @@ pub enum BurnTimingHint {
     WithinWindow(TimeWindow),
 }
 
+impl BurnTimingHint {
+    fn collect_referenced_body_ids(&self, out: &mut Vec<BodyId>) -> LeibnizResult<()> {
+        if let Self::AtEvent(event) = self {
+            event.collect_referenced_body_ids(out)?;
+        }
+        Ok(())
+    }
+}
+
 /// User-specified constraints on the objective solution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjectiveConstraints {
@@ -568,6 +634,15 @@ impl Default for ObjectiveConstraints {
             burn_timing: BurnTimingHint::Free,
             primer_refine: false,
         }
+    }
+}
+
+impl ObjectiveConstraints {
+    pub(crate) fn referenced_body_ids(&self) -> LeibnizResult<Vec<BodyId>> {
+        let mut body_ids = Vec::new();
+        self.burn_timing
+            .collect_referenced_body_ids(&mut body_ids)?;
+        Ok(body_ids)
     }
 }
 

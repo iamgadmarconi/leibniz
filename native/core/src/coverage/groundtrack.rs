@@ -40,7 +40,7 @@ pub struct GroundTrackService;
 
 impl GroundTrackService {
     /// Compute ground track from ECLIPJ2000 states via SPICE rotation.
-    pub fn compute(
+    pub(crate) fn compute(
         ctx: &Context<'_>,
         reference_body: &str,
         body_ephemeris: &FrameBundle,
@@ -92,7 +92,7 @@ impl GroundTrackService {
 
     /// Fast path: compute ground track when states are already in a body-fixed
     /// frame.  No SPICE call needed.
-    pub fn from_body_fixed(states: Option<&[Vec<f64>]>) -> Option<GroundTrack> {
+    pub(crate) fn from_body_fixed(states: Option<&[Vec<f64>]>) -> Option<GroundTrack> {
         let states = states?;
         if states.is_empty() {
             return None;
@@ -106,7 +106,7 @@ impl GroundTrackService {
     }
 
     /// Batch: compute ground tracks for N trajectories in parallel.
-    pub fn compute_batch(
+    pub(crate) fn compute_batch(
         ctx: &Context<'_>,
         reference_body: &str,
         body_ephemeris: &FrameBundle,
@@ -128,7 +128,7 @@ impl GroundTrackService {
             .collect()
     }
 
-    pub fn compute_batch_from_context(
+    pub(crate) fn compute_batch_from_context(
         ctx: &Context<'_>,
         reference_body: &str,
         items: &[(&[Vec<f64>], Option<&[f64]>)],
@@ -152,7 +152,7 @@ impl GroundTrackService {
 /// Acquire batch SPICE rotation matrices (ECLIPJ2000 → IAU_<body>) and the
 /// reference body's positions.  Used by both ground track and terminator
 /// modules.
-pub fn body_fixed_rotations<'a>(
+pub(crate) fn body_fixed_rotations<'a>(
     ctx: &Context<'_>,
     reference_body: &str,
     body_ephemeris: &'a FrameBundle,
@@ -185,7 +185,7 @@ pub fn body_fixed_rotations<'a>(
 }
 
 /// Linearly resample an array of 3D positions to a target length.
-pub fn resample_positions(positions: &[[f64; 3]], out_len: usize) -> Vec<[f64; 3]> {
+pub(crate) fn resample_positions(positions: &[[f64; 3]], out_len: usize) -> Vec<[f64; 3]> {
     let in_len = positions.len();
     if out_len == 0 {
         return Vec::new();

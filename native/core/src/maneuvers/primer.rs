@@ -608,8 +608,12 @@ fn propagate_primer_analysis_request(
     request: PropagationRequest,
     model_spec: ModelSpec,
 ) -> LeibnizResult<PropagationResponse> {
-    let environment = primer_analysis_environment(&model_spec);
-    crate::propagation::service::execute_resolved_request(request, environment, model_spec)
+    let shared_context = crate::propagation::service::SharedPropagationContext::from_resolved(
+        primer_analysis_environment(&model_spec),
+        model_spec,
+    );
+    crate::propagation::PropagationService::prepare_with_shared_context(request, shared_context)
+        .and_then(crate::propagation::PropagationService::run)
 }
 
 fn primer_analysis_environment(model_spec: &ModelSpec) -> ResolvedEnvironment {

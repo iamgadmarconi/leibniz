@@ -2,15 +2,17 @@ use super::{
     MultiRevBranch, TransferPath,
     manifold::{ManifoldConnectionsRequest, ManifoldConnectionsSpec},
     mga::{MgaAlgorithmOptions, MgaCustomTargetSpec, MgaMissionMode, MgaTrajectoryModel},
-    types::{MgaPropagationLegSpec, TransferSpec, TransferStrategySpec},
+    types::{MgaTransferSolution, TransferSpec, TransferStrategySpec},
 };
 use crate::{
+    context::Context,
     dynamics::context::UnitSystem,
     errors::{LeibnizError, LeibnizResult},
+    scenario::{BodyId, DynamicsSpec, ScenarioSpec},
     state_layout::StateLayout,
     trajectory::Trajectory,
     validation::{
-        require_all_finite, require_optional_positive_finite, require_positive_finite,
+        Validated, require_all_finite, require_optional_positive_finite, require_positive_finite,
         require_strictly_increasing,
     },
 };
@@ -35,11 +37,12 @@ pub(crate) enum PreparedTransferRequest {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LambertBodyLookupRequest {
+    pub(crate) scenario: Validated<ScenarioSpec>,
     pub departure_body: String,
     pub arrival_body: String,
     pub departure_et: f64,
     pub arrival_et: f64,
-    pub central_body: Option<String>,
+    pub central_body: String,
     pub revolutions: usize,
     pub prograde: bool,
     pub path: TransferPath,
@@ -61,11 +64,12 @@ pub(crate) struct LambertTrajectoryLookupRequest {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LambertPorkchopBodyLookupRequest {
+    pub(crate) scenario: Validated<ScenarioSpec>,
     pub departure_body: String,
     pub arrival_body: String,
     pub departure_epochs: Vec<f64>,
     pub arrival_epochs: Vec<f64>,
-    pub central_body: Option<String>,
+    pub central_body: String,
     pub revolutions: usize,
     pub prograde: bool,
     pub path: TransferPath,
@@ -74,6 +78,7 @@ pub(crate) struct LambertPorkchopBodyLookupRequest {
 
 #[derive(Debug, Clone)]
 pub(crate) struct FlybyBodyLookupRequest {
+    pub(crate) scenario: Validated<ScenarioSpec>,
     pub body: String,
     pub v_inf_in: [f64; 3],
     pub periapsis_radius_km: Option<f64>,
@@ -82,6 +87,7 @@ pub(crate) struct FlybyBodyLookupRequest {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TisserandBodyLookupRequest {
+    pub(crate) scenario: Validated<ScenarioSpec>,
     pub body_names: Vec<String>,
     pub v_inf_range: [f64; 2],
     pub n_vinf: usize,
@@ -90,10 +96,11 @@ pub(crate) struct TisserandBodyLookupRequest {
 
 #[derive(Debug, Clone)]
 pub(crate) struct MgaNamedSequenceRequest {
+    pub(crate) scenario: Validated<ScenarioSpec>,
     pub sequence: Vec<String>,
     pub t0_bounds: [f64; 2],
     pub total_tof_upper_seconds: f64,
-    pub central_body: Option<String>,
+    pub central_body: String,
     pub launch_vinf_bounds: [f64; 2],
     pub tof_bounds_days: [f64; 2],
     pub launch_dir_u_bounds: [f64; 2],
@@ -126,23 +133,9 @@ pub(crate) struct MgaSequenceEnumerationRequest {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct MgaPropagationLegRequest {
-    pub departure_body: String,
-    pub arrival_body: String,
-    pub departure_epoch: f64,
-    pub arrival_epoch: f64,
-    pub dsm_epoch: Option<f64>,
-    pub departure_state: [f64; 6],
-    pub dsm_state_post: Option<[f64; 6]>,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct MgaSolutionPropagationRequest {
-    pub legs: Vec<MgaPropagationLegRequest>,
-    pub launch_epoch: f64,
-    pub total_tof_days: f64,
-    pub central_body: Option<String>,
-    pub mu_central: Option<f64>,
+    pub(crate) scenario: Validated<ScenarioSpec>,
+    pub solution: MgaTransferSolution,
     pub samples_per_leg: usize,
 }
 
@@ -154,6 +147,54 @@ fn normalize_body_id(value: String) -> LeibnizResult<String> {
         ));
     }
     Ok(normalized)
+}
+
+fn resolve_central_body(
+    request_central_body: Option<String>,
+    departure_body: &str,
+    arrival_body: &str,
+    ctx: Context<'_>,
+) -> LeibnizResult<String> {
+    let registry = ctx.bodies();
+    let central_body = request_central_body
+        .unwrap_or_else(|| registry.infer_central_body(departure_body, arrival_body));
+    registry.get(&central_body).ok_or_else(|| {
+        LeibnizError::validation(format!("body '{central_body}' not found in registry"))
+    })?;
+    Ok(central_body)
+}
+
+fn build_transfer_scenario<'a>(
+    central_body: &str,
+    body_ids: impl IntoIterator<Item = &'a str>,
+    time_origin_epoch: f64,
+) -> LeibnizResult<Validated<ScenarioSpec>> {
+    let central_body_id = BodyId::new(central_body.to_string())?;
+    let mut scenario_body_ids = Vec::new();
+    for body_id in body_ids {
+        let body_id = BodyId::new(body_id.to_string())?;
+        if !scenario_body_ids
+            .iter()
+            .any(|existing| existing == &body_id)
+        {
+            scenario_body_ids.push(body_id);
+        }
+    }
+    if !scenario_body_ids
+        .iter()
+        .any(|existing| existing == &central_body_id)
+    {
+        scenario_body_ids.push(central_body_id.clone());
+    }
+
+    ScenarioSpec::new(
+        DynamicsSpec::TwoBody,
+        "ECLIPJ2000",
+        Some(time_origin_epoch),
+        Some(central_body_id),
+        scenario_body_ids,
+        Vec::new(),
+    )
 }
 
 impl LambertBodyLookupRequest {
@@ -328,57 +369,60 @@ impl MgaSequenceEnumerationRequest {
     }
 }
 
-impl MgaPropagationLegRequest {
-    fn validate(&self, index: usize) -> LeibnizResult<()> {
-        require_all_finite(
-            &self.departure_state,
-            &format!("legs[{index}].departure_state"),
-        )?;
-        if let Some(dsm_state_post) = self.dsm_state_post {
-            require_all_finite(&dsm_state_post, &format!("legs[{index}].dsm_state_post"))?;
-        }
-        if !self.departure_epoch.is_finite() || !self.arrival_epoch.is_finite() {
-            return Err(LeibnizError::validation(format!(
-                "legs[{index}] requires finite departure and arrival epochs"
-            )));
-        }
-        if self.arrival_epoch < self.departure_epoch {
-            return Err(LeibnizError::validation(format!(
-                "legs[{index}] arrival_epoch must be >= departure_epoch"
-            )));
-        }
-        if let Some(dsm_epoch) = self.dsm_epoch
-            && (!dsm_epoch.is_finite()
-                || dsm_epoch < self.departure_epoch
-                || dsm_epoch > self.arrival_epoch)
-        {
-            return Err(LeibnizError::validation(format!(
-                "legs[{index}] dsm_epoch must lie within the leg interval"
-            )));
-        }
-        Ok(())
-    }
-}
-
 impl MgaSolutionPropagationRequest {
     fn validate(&self) -> LeibnizResult<()> {
-        if self.legs.is_empty() {
+        if self.solution.legs.is_empty() {
             return Err(LeibnizError::validation(
                 "MGA transfer propagation requires at least one leg",
             ));
         }
-        if !self.launch_epoch.is_finite() {
+        if !self.solution.launch_epoch.is_finite() {
             return Err(LeibnizError::validation("launch_epoch must be finite"));
         }
-        require_positive_finite(self.total_tof_days, "total_tof_days")?;
-        require_optional_positive_finite(self.mu_central, "mu_central")?;
+        require_positive_finite(self.solution.total_tof_days, "total_tof_days")?;
+        require_positive_finite(self.solution.mu, "mu")?;
         if self.samples_per_leg == 0 {
             return Err(LeibnizError::validation("samples_per_leg must be positive"));
         }
-        for (index, leg) in self.legs.iter().enumerate() {
-            leg.validate(index)?;
+        for (index, leg) in self.solution.legs.iter().enumerate() {
+            leg.departure_state.translational_components().map_err(|error| {
+                LeibnizError::validation(format!(
+                    "solution.legs[{index}].departure_state must remain a translational spacecraft state: {error}"
+                ))
+            })?;
+            leg.arrival_state.translational_components().map_err(|error| {
+                LeibnizError::validation(format!(
+                    "solution.legs[{index}].arrival_state must remain a translational spacecraft state: {error}"
+                ))
+            })?;
+            if let Some(dsm_state_post) = &leg.dsm_state_post {
+                dsm_state_post.translational_components().map_err(|error| {
+                    LeibnizError::validation(format!(
+                        "solution.legs[{index}].dsm_state_post must remain a translational spacecraft state: {error}"
+                    ))
+                })?;
+            }
+            if !leg.departure_epoch.is_finite() || !leg.arrival_epoch.is_finite() {
+                return Err(LeibnizError::validation(format!(
+                    "solution.legs[{index}] requires finite departure and arrival epochs"
+                )));
+            }
+            if leg.arrival_epoch < leg.departure_epoch {
+                return Err(LeibnizError::validation(format!(
+                    "solution.legs[{index}] arrival_epoch must be >= departure_epoch"
+                )));
+            }
+            if let Some(dsm_epoch) = leg.dsm_epoch
+                && (!dsm_epoch.is_finite()
+                    || dsm_epoch < leg.departure_epoch
+                    || dsm_epoch > leg.arrival_epoch)
+            {
+                return Err(LeibnizError::validation(format!(
+                    "solution.legs[{index}] dsm_epoch must lie within the leg interval"
+                )));
+            }
         }
-        for window in self.legs.windows(2) {
+        for window in self.solution.legs.windows(2) {
             if window[0].arrival_body != window[1].departure_body {
                 return Err(LeibnizError::validation(
                     "MGA propagation legs must form a continuous named-body sequence",
@@ -391,6 +435,14 @@ impl MgaSolutionPropagationRequest {
 
 impl TransferRequest {
     pub fn from_spec(spec: TransferSpec) -> LeibnizResult<Self> {
+        Self::from_spec_impl(spec, None)
+    }
+
+    pub fn from_spec_with_context(spec: TransferSpec, ctx: Context<'_>) -> LeibnizResult<Self> {
+        Self::from_spec_impl(spec, Some(ctx))
+    }
+
+    fn from_spec_impl(spec: TransferSpec, ctx: Option<Context<'_>>) -> LeibnizResult<Self> {
         let request = Self {
             strategy: match spec.strategy {
                 TransferStrategySpec::ManifoldConnections(spec) => {
@@ -408,17 +460,39 @@ impl TransferRequest {
                     prograde,
                     path,
                     branch,
-                } => PreparedTransferRequest::LambertBodyLookup(LambertBodyLookupRequest {
-                    departure_body: normalize_body_id(departure_body)?,
-                    arrival_body: normalize_body_id(arrival_body)?,
-                    departure_et,
-                    arrival_et,
-                    central_body: central_body.map(normalize_body_id).transpose()?,
-                    revolutions,
-                    prograde,
-                    path,
-                    branch,
-                }),
+                } => {
+                    let ctx = ctx.ok_or_else(|| {
+                        LeibnizError::validation(
+                            "named-body Lambert transfer requests require Context-backed normalization",
+                        )
+                    })?;
+                    let departure_body = normalize_body_id(departure_body)?;
+                    let arrival_body = normalize_body_id(arrival_body)?;
+                    let central_body = resolve_central_body(
+                        central_body.map(normalize_body_id).transpose()?,
+                        &departure_body,
+                        &arrival_body,
+                        ctx,
+                    )?;
+                    let time_origin_epoch = departure_et.min(arrival_et);
+                    let scenario = build_transfer_scenario(
+                        &central_body,
+                        [departure_body.as_str(), arrival_body.as_str()],
+                        time_origin_epoch,
+                    )?;
+                    PreparedTransferRequest::LambertBodyLookup(LambertBodyLookupRequest {
+                        scenario,
+                        departure_body,
+                        arrival_body,
+                        departure_et,
+                        arrival_et,
+                        central_body,
+                        revolutions,
+                        prograde,
+                        path,
+                        branch,
+                    })
+                }
                 TransferStrategySpec::LambertTrajectoryLookup {
                     departure_trajectory,
                     arrival_trajectory,
@@ -452,60 +526,126 @@ impl TransferRequest {
                     prograde,
                     path,
                     branch,
-                } => PreparedTransferRequest::LambertPorkchopBodyLookup(
-                    LambertPorkchopBodyLookupRequest {
-                        departure_body: normalize_body_id(departure_body)?,
-                        arrival_body: normalize_body_id(arrival_body)?,
-                        departure_epochs,
-                        arrival_epochs,
-                        central_body: central_body.map(normalize_body_id).transpose()?,
-                        revolutions,
-                        prograde,
-                        path,
-                        branch,
-                    },
-                ),
+                } => {
+                    let ctx = ctx.ok_or_else(|| {
+                        LeibnizError::validation(
+                            "named-body Lambert porkchop requests require Context-backed normalization",
+                        )
+                    })?;
+                    let departure_body = normalize_body_id(departure_body)?;
+                    let arrival_body = normalize_body_id(arrival_body)?;
+                    let central_body = resolve_central_body(
+                        central_body.map(normalize_body_id).transpose()?,
+                        &departure_body,
+                        &arrival_body,
+                        ctx,
+                    )?;
+                    let departure_start = *departure_epochs.first().ok_or_else(|| {
+                        LeibnizError::validation(
+                            "Lambert porkchop body lookup requires non-empty departure and arrival grids",
+                        )
+                    })?;
+                    let arrival_end = *arrival_epochs.last().ok_or_else(|| {
+                        LeibnizError::validation(
+                            "Lambert porkchop body lookup requires non-empty departure and arrival grids",
+                        )
+                    })?;
+                    let time_origin_epoch = departure_start.min(arrival_end);
+                    let scenario = build_transfer_scenario(
+                        &central_body,
+                        [departure_body.as_str(), arrival_body.as_str()],
+                        time_origin_epoch,
+                    )?;
+                    PreparedTransferRequest::LambertPorkchopBodyLookup(
+                        LambertPorkchopBodyLookupRequest {
+                            scenario,
+                            departure_body,
+                            arrival_body,
+                            departure_epochs,
+                            arrival_epochs,
+                            central_body,
+                            revolutions,
+                            prograde,
+                            path,
+                            branch,
+                        },
+                    )
+                }
                 TransferStrategySpec::FlybyBodyLookup {
                     body,
                     v_inf_in,
                     periapsis_radius_km,
                     beta,
-                } => PreparedTransferRequest::FlybyBodyLookup(FlybyBodyLookupRequest {
-                    body: normalize_body_id(body)?,
-                    v_inf_in,
-                    periapsis_radius_km,
-                    beta,
-                }),
+                } => {
+                    let _ctx = ctx.ok_or_else(|| {
+                        LeibnizError::validation(
+                            "named-body flyby requests require Context-backed normalization",
+                        )
+                    })?;
+                    let body = normalize_body_id(body)?;
+                    let scenario = build_transfer_scenario(&body, [body.as_str()], 0.0)?;
+                    PreparedTransferRequest::FlybyBodyLookup(FlybyBodyLookupRequest {
+                        scenario,
+                        body,
+                        v_inf_in,
+                        periapsis_radius_km,
+                        beta,
+                    })
+                }
                 TransferStrategySpec::TisserandBodyLookup {
                     body_names,
                     v_inf_range,
                     n_vinf,
                     n_points,
-                } => PreparedTransferRequest::TisserandBodyLookup(TisserandBodyLookupRequest {
-                    body_names: body_names
+                } => {
+                    let ctx = ctx.ok_or_else(|| {
+                        LeibnizError::validation(
+                            "named-body Tisserand requests require Context-backed normalization",
+                        )
+                    })?;
+                    let body_names = body_names
                         .into_iter()
                         .map(normalize_body_id)
-                        .collect::<LeibnizResult<Vec<_>>>()?,
-                    v_inf_range,
-                    n_vinf,
-                    n_points,
-                }),
+                        .collect::<LeibnizResult<Vec<_>>>()?;
+                    let first_body = body_names.first().ok_or_else(|| {
+                        LeibnizError::validation("Tisserand body lookup requires at least one body")
+                    })?;
+                    let last_body = body_names.last().ok_or_else(|| {
+                        LeibnizError::validation("Tisserand body lookup requires at least one body")
+                    })?;
+                    let central_body =
+                        resolve_central_body(None, first_body.as_str(), last_body.as_str(), ctx)?;
+                    let scenario = build_transfer_scenario(
+                        &central_body,
+                        body_names.iter().map(String::as_str),
+                        0.0,
+                    )?;
+                    PreparedTransferRequest::TisserandBodyLookup(TisserandBodyLookupRequest {
+                        scenario,
+                        body_names,
+                        v_inf_range,
+                        n_vinf,
+                        n_points,
+                    })
+                }
                 TransferStrategySpec::MgaSequenceEnumeration {
                     departure_body,
                     arrival_body,
                     flyby_candidates,
                     max_flybys,
                     allow_resonant,
-                } => PreparedTransferRequest::MgaSequenceEnumeration(MgaSequenceEnumerationRequest {
-                    departure_body: normalize_body_id(departure_body)?,
-                    arrival_body: normalize_body_id(arrival_body)?,
-                    flyby_candidates: flyby_candidates
-                        .into_iter()
-                        .map(normalize_body_id)
-                        .collect::<LeibnizResult<Vec<_>>>()?,
-                    max_flybys,
-                    allow_resonant,
-                }),
+                } => {
+                    PreparedTransferRequest::MgaSequenceEnumeration(MgaSequenceEnumerationRequest {
+                        departure_body: normalize_body_id(departure_body)?,
+                        arrival_body: normalize_body_id(arrival_body)?,
+                        flyby_candidates: flyby_candidates
+                            .into_iter()
+                            .map(normalize_body_id)
+                            .collect::<LeibnizResult<Vec<_>>>()?,
+                        max_flybys,
+                        allow_resonant,
+                    })
+                }
                 TransferStrategySpec::MgaNamedSequence {
                     sequence,
                     t0_bounds,
@@ -531,78 +671,119 @@ impl TransferRequest {
                     algorithm,
                     mu_central,
                     ephemeris_n_samples,
-                } => PreparedTransferRequest::MgaNamedSequence(MgaNamedSequenceRequest {
-                    sequence: sequence
+                } => {
+                    let ctx = ctx.ok_or_else(|| {
+                        LeibnizError::validation(
+                            "named-body MGA requests require Context-backed normalization",
+                        )
+                    })?;
+                    let sequence = sequence
                         .into_iter()
                         .map(normalize_body_id)
-                        .collect::<LeibnizResult<Vec<_>>>()?,
-                    t0_bounds,
-                    total_tof_upper_seconds,
-                    central_body: central_body.map(normalize_body_id).transpose()?,
-                    launch_vinf_bounds,
-                    tof_bounds_days,
-                    launch_dir_u_bounds,
-                    launch_dir_v_bounds,
-                    tof_bounds_per_leg_days,
-                    alpha_bounds_per_leg,
-                    rp_bounds_per_flyby,
-                    gamma_bounds_per_flyby,
-                    total_tof_bounds_days,
-                    trajectory_model,
-                    mission_mode,
-                    custom_target: custom_target
+                        .collect::<LeibnizResult<Vec<_>>>()?;
+                    let first_body = sequence.first().ok_or_else(|| {
+                        LeibnizError::validation(
+                            "MGA named-body sequence requires at least two bodies",
+                        )
+                    })?;
+                    let last_body = sequence.last().ok_or_else(|| {
+                        LeibnizError::validation(
+                            "MGA named-body sequence requires at least two bodies",
+                        )
+                    })?;
+                    let central_body = resolve_central_body(
+                        central_body.map(normalize_body_id).transpose()?,
+                        first_body.as_str(),
+                        last_body.as_str(),
+                        ctx,
+                    )?;
+                    let custom_target = custom_target
                         .map(|mut target| -> LeibnizResult<MgaCustomTargetSpec> {
                             target.body_id = normalize_body_id(target.body_id)?;
                             Ok(target)
                         })
-                        .transpose()?,
-                    departure_altitude_km,
-                    arrival_altitude_km,
-                    arrival_eccentricity,
-                    max_c3,
-                    max_arrival_vinf,
-                    algorithm,
-                    mu_central,
-                    ephemeris_n_samples,
-                }),
+                        .transpose()?;
+                    let scenario_bodies = sequence
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|name| {
+                            custom_target.as_ref().map_or(true, |target| {
+                                *name != target.body_id.as_str() && *name != "custom_target"
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    let scenario =
+                        build_transfer_scenario(&central_body, scenario_bodies, t0_bounds[0])?;
+                    PreparedTransferRequest::MgaNamedSequence(MgaNamedSequenceRequest {
+                        scenario,
+                        sequence,
+                        t0_bounds,
+                        total_tof_upper_seconds,
+                        central_body,
+                        launch_vinf_bounds,
+                        tof_bounds_days,
+                        launch_dir_u_bounds,
+                        launch_dir_v_bounds,
+                        tof_bounds_per_leg_days,
+                        alpha_bounds_per_leg,
+                        rp_bounds_per_flyby,
+                        gamma_bounds_per_flyby,
+                        total_tof_bounds_days,
+                        trajectory_model,
+                        mission_mode,
+                        custom_target,
+                        departure_altitude_km,
+                        arrival_altitude_km,
+                        arrival_eccentricity,
+                        max_c3,
+                        max_arrival_vinf,
+                        algorithm,
+                        mu_central,
+                        ephemeris_n_samples,
+                    })
+                }
                 TransferStrategySpec::MgaSolutionPropagation {
-                    legs,
-                    launch_epoch,
-                    total_tof_days,
-                    central_body,
-                    mu_central,
+                    solution,
                     samples_per_leg,
-                } => PreparedTransferRequest::MgaSolutionPropagation(MgaSolutionPropagationRequest {
-                    legs: legs
-                        .into_iter()
-                        .map(
-                            |MgaPropagationLegSpec {
-                                 departure_body,
-                                 arrival_body,
-                                 departure_epoch,
-                                 arrival_epoch,
-                                 dsm_epoch,
-                                 departure_state,
-                                 dsm_state_post,
-                             }| -> LeibnizResult<MgaPropagationLegRequest> {
-                                Ok(MgaPropagationLegRequest {
-                                    departure_body: normalize_body_id(departure_body)?,
-                                    arrival_body: normalize_body_id(arrival_body)?,
-                                    departure_epoch,
-                                    arrival_epoch,
-                                    dsm_epoch,
-                                    departure_state,
-                                    dsm_state_post,
-                                })
-                            },
+                } => {
+                    let _ctx = ctx.ok_or_else(|| {
+                        LeibnizError::validation(
+                            "MGA solution propagation requests require Context-backed normalization",
                         )
-                        .collect::<LeibnizResult<Vec<_>>>()?,
-                    launch_epoch,
-                    total_tof_days,
-                    central_body: central_body.map(normalize_body_id).transpose()?,
-                    mu_central,
-                    samples_per_leg,
-                }),
+                    })?;
+                    let mut solution = solution;
+                    solution.central_body = normalize_body_id(solution.central_body)?;
+                    solution.sequence_body_ids = solution
+                        .sequence_body_ids
+                        .into_iter()
+                        .map(normalize_body_id)
+                        .collect::<LeibnizResult<Vec<_>>>()?;
+                    for leg in &mut solution.legs {
+                        leg.departure_body =
+                            normalize_body_id(std::mem::take(&mut leg.departure_body))?;
+                        leg.arrival_body =
+                            normalize_body_id(std::mem::take(&mut leg.arrival_body))?;
+                    }
+                    for flyby in &mut solution.flybys {
+                        flyby.body_id = normalize_body_id(std::mem::take(&mut flyby.body_id))?;
+                    }
+                    let scenario_bodies = solution
+                        .sequence_body_ids
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|body| *body != "custom_target")
+                        .collect::<Vec<_>>();
+                    let scenario = build_transfer_scenario(
+                        &solution.central_body,
+                        scenario_bodies,
+                        solution.launch_epoch,
+                    )?;
+                    PreparedTransferRequest::MgaSolutionPropagation(MgaSolutionPropagationRequest {
+                        scenario,
+                        solution,
+                        samples_per_leg,
+                    })
+                }
             },
         };
         request.validate()?;
@@ -627,5 +808,117 @@ impl TransferRequest {
 impl From<ManifoldConnectionsSpec> for TransferSpec {
     fn from(value: ManifoldConnectionsSpec) -> Self {
         TransferSpec::manifold_connections(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PreparedTransferRequest, TransferRequest};
+    use crate::{
+        bodies::BodyRegistry,
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+        spice::SpiceBackend,
+        transfers::{MultiRevBranch, TransferPath, TransferSpec},
+    };
+
+    #[derive(Clone, Copy)]
+    struct NullSpice;
+
+    impl SpiceBackend for NullSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Err(LeibnizError::runtime(
+                "request normalization should not call pxform",
+            ))
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Err(LeibnizError::runtime(
+                "request normalization should not call sxform",
+            ))
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Err(LeibnizError::runtime(
+                "request normalization should not call spkezr",
+            ))
+        }
+    }
+
+    fn test_context() -> Context<'static> {
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(NullSpice));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        Context::new(spice, bodies)
+    }
+
+    #[test]
+    fn named_body_lambert_requests_normalize_scenario_before_service_prepare() {
+        let ctx = test_context();
+        let request = TransferRequest::from_spec_with_context(
+            TransferSpec::lambert_body_lookup(
+                "Earth".into(),
+                "Mars".into(),
+                10.0,
+                20.0,
+                None,
+                0,
+                true,
+                TransferPath::ShortWay,
+                MultiRevBranch::Right,
+            ),
+            ctx,
+        )
+        .expect("named-body Lambert request should normalize");
+
+        match request.strategy {
+            PreparedTransferRequest::LambertBodyLookup(payload) => {
+                assert_eq!(payload.central_body, "sun");
+                assert_eq!(
+                    payload
+                        .scenario
+                        .central_body()
+                        .expect("normalized scenario should have a central body")
+                        .as_str(),
+                    "sun"
+                );
+                assert_eq!(
+                    payload
+                        .scenario
+                        .body_ids()
+                        .iter()
+                        .map(|body| body.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["earth", "mars", "sun"]
+                );
+                assert_eq!(payload.scenario.epoch_et(), Some(10.0));
+            }
+            other => panic!("expected named-body Lambert request, got {other:?}"),
+        }
     }
 }

@@ -37,9 +37,7 @@ pub trait DynamicsModel: Send {
     fn name(&self) -> &'static str;
     fn dim(&self) -> usize;
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()>;
-    fn context(&self) -> DynamicsContext {
-        DynamicsContext::arbitrary()
-    }
+    fn context(&self) -> DynamicsContext;
 }
 
 pub trait AccelDiagnosticsProvider: DynamicsModel + Send {
@@ -129,6 +127,17 @@ mod tests {
         assert!(
             !non_test_source.contains("pub use hamiltonian::HamiltonianModel;"),
             "hamiltonian runtime model should not be re-exported as a public dynamics seam",
+        );
+    }
+
+    #[test]
+    fn dynamics_model_trait_does_not_default_context_to_internal_arbitrary_metadata() {
+        let source = include_str!("mod.rs");
+        let non_test_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            !non_test_source.contains("DynamicsContext::arbitrary()"),
+            "public dynamics traits should require explicit runtime context instead of defaulting to internal arbitrary metadata",
         );
     }
 

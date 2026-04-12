@@ -3,6 +3,7 @@ use super::{
     events::{EventLocator, EventOptions},
 };
 use crate::{
+    dynamics::providers::EnvironmentResolutionRequirements,
     errors::{LeibnizError, LeibnizResult},
     frames::FrameOrigin,
     integrators::{EventFn, IntegratorConfig, IntegratorMethod},
@@ -144,6 +145,16 @@ impl PropagationRequest {
 
     pub(crate) fn scenario_epoch_et(&self) -> Option<f64> {
         self.scenario_spec().epoch_et()
+    }
+
+    pub(crate) fn environment_resolution_requirements(
+        &self,
+    ) -> LeibnizResult<EnvironmentResolutionRequirements> {
+        let mut requirements = EnvironmentResolutionRequirements::default();
+        for body_id in self.maneuver_plan.referenced_body_ids()? {
+            requirements = requirements.with_vector_body(&body_id);
+        }
+        Ok(requirements)
     }
 
     pub fn execution_inputs(&self) -> LeibnizResult<PropagationExecutionInputs> {

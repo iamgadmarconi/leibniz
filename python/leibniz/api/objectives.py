@@ -8,8 +8,16 @@ import leibniz._native as _native
 class ManeuverObjective:
     """Public objective wrapper around the native planning DTO."""
 
-    def __init__(self, native_objective: _native.PyManeuverObjective) -> None:
-        self._native_objective = native_objective
+    def __init__(self) -> None:
+        raise TypeError("Use ManeuverObjective helper constructors")
+
+    @classmethod
+    def _from_native(cls, native_objective: object) -> ManeuverObjective:
+        if not isinstance(native_objective, _native.PyManeuverObjective):
+            raise TypeError("native_objective must be a PyManeuverObjective")
+        instance = cls.__new__(cls)
+        instance._native_objective = native_objective
+        return instance
 
     @property
     def native(self) -> _native.PyManeuverObjective:
@@ -17,7 +25,7 @@ class ManeuverObjective:
 
     @classmethod
     def circularize(cls, *, at: str | None = None) -> ManeuverObjective:
-        return cls(_native.PyManeuverObjective.circularize(at))
+        return cls._from_native(_native.PyManeuverObjective.circularize(at))
 
     @classmethod
     def set_apoapsis(
@@ -26,7 +34,9 @@ class ManeuverObjective:
         *,
         is_altitude: bool = False,
     ) -> ManeuverObjective:
-        return cls(_native.PyManeuverObjective.set_apoapsis(target_km, is_altitude))
+        return cls._from_native(
+            _native.PyManeuverObjective.set_apoapsis(target_km, is_altitude)
+        )
 
     @classmethod
     def set_periapsis(
@@ -35,14 +45,16 @@ class ManeuverObjective:
         *,
         is_altitude: bool = False,
     ) -> ManeuverObjective:
-        return cls(_native.PyManeuverObjective.set_periapsis(target_km, is_altitude))
+        return cls._from_native(
+            _native.PyManeuverObjective.set_periapsis(target_km, is_altitude)
+        )
 
     @classmethod
     def sequence(
         cls,
-        objectives: Iterable[ManeuverObjective | _native.PyManeuverObjective],
+        objectives: Iterable[ManeuverObjective],
     ) -> ManeuverObjective:
-        return cls(
+        return cls._from_native(
             _native.PyManeuverObjective.sequence(
                 [_unwrap_objective(objective) for objective in objectives]
             )
@@ -55,8 +67,16 @@ class ManeuverObjective:
 class ObjectiveConstraints:
     """Public constraints wrapper around the native planning DTO."""
 
-    def __init__(self, native_constraints: _native.PyObjectiveConstraints) -> None:
-        self._native_constraints = native_constraints
+    def __init__(self) -> None:
+        raise TypeError("Use constraints() to construct ObjectiveConstraints")
+
+    @classmethod
+    def _from_native(cls, native_constraints: object) -> ObjectiveConstraints:
+        if not isinstance(native_constraints, _native.PyObjectiveConstraints):
+            raise TypeError("native_constraints must be a PyObjectiveConstraints")
+        instance = cls.__new__(cls)
+        instance._native_constraints = native_constraints
+        return instance
 
     @property
     def native(self) -> _native.PyObjectiveConstraints:
@@ -67,24 +87,20 @@ class ObjectiveConstraints:
 
 
 def _unwrap_objective(
-    objective: ManeuverObjective | _native.PyManeuverObjective,
+    objective: ManeuverObjective,
 ) -> _native.PyManeuverObjective:
     if isinstance(objective, ManeuverObjective):
         return objective.native
-    if isinstance(objective, _native.PyManeuverObjective):
-        return objective
     raise TypeError("objective must be a ManeuverObjective")
 
 
 def _unwrap_constraints(
-    value: ObjectiveConstraints | _native.PyObjectiveConstraints | None,
+    value: ObjectiveConstraints | None,
 ) -> _native.PyObjectiveConstraints | None:
     if value is None:
         return None
     if isinstance(value, ObjectiveConstraints):
         return value.native
-    if isinstance(value, _native.PyObjectiveConstraints):
-        return value
     raise TypeError("constraints must be an ObjectiveConstraints or None")
 
 
@@ -114,7 +130,7 @@ def constraints(
     max_total_dv_km_s: float | None = None,
     primer_refine: bool = False,
 ) -> ObjectiveConstraints:
-    return ObjectiveConstraints(
+    return ObjectiveConstraints._from_native(
         _native.PyObjectiveConstraints(
             max_burns=max_burns,
             max_total_dv_km_s=max_total_dv_km_s,

@@ -106,7 +106,24 @@ def _dummy_native_plan_result_with_finite_command():
 def _dummy_native_plan_result_with_scalar_step():
     result = _dummy_native_plan_result()
     result.report.steps = [
-        SimpleNamespace(label="coast-to-burn", delta_v=0.2, command_count=1)
+        SimpleNamespace(
+            label="coast-to-burn",
+            plan=result.plan,
+            delta_v=0.2,
+            command_count=1,
+            final_state=[7000.0, 0.0, 0.0, 0.0, 7.5, 0.0],
+            final_epoch=3600.0,
+            metadata=SimpleNamespace(
+                v_inf_departure=[0.1, 0.2, 0.3],
+                v_inf_arrival=None,
+                c3_departure=12.5,
+                v_inf_arrival_mag=None,
+                dla=None,
+                rla=None,
+                e_departure=None,
+                b_plane=SimpleNamespace(b_t=1.0, b_r=2.0, b_mag=3.0, theta=4.0),
+            ),
+        )
     ]
     return result
 
@@ -152,6 +169,20 @@ class TestPlannerSolve:
         assert isinstance(limit, ObjectiveConstraints)
         assert isinstance(limit.native, _native.PyObjectiveConstraints)
         assert not isinstance(limit, _native.PyObjectiveConstraints)
+
+    def test_objective_helpers_reject_raw_native_dtos(self):
+        planner = Planner()
+        objective = circularize()
+        limit = constraints(max_burns=2)
+
+        with pytest.raises(TypeError):
+            ManeuverObjective.sequence([objective.native])
+
+        with pytest.raises(TypeError):
+            planner.add_objective(objective.native)
+
+        with pytest.raises(TypeError):
+            planner.set_constraints(limit.native)
 
     def test_add_objective_requires_a_typed_native_objective(self):
         planner = Planner()
@@ -208,7 +239,7 @@ class TestPlannerSolve:
         with pytest.raises(AttributeError):
             planner.solve(_leo_scenario(), _leo_spacecraft(), _leo_state(), ctx=_ctx())
 
-    def test_solve_report_steps_keep_scalar_delta_v(self, monkeypatch):
+    def test_solve_report_steps_preserve_canonical_step_payload(self, monkeypatch):
         monkeypatch.setattr(
             _native,
             "plan_objective",
@@ -218,9 +249,32 @@ class TestPlannerSolve:
         planner = Planner().add_objective(circularize())
         result = planner.solve(_leo_scenario(), _leo_spacecraft(), _leo_state(), ctx=_ctx())
 
-        assert result.steps[0].delta_v == pytest.approx(0.2)
-        assert isinstance(result.steps[0].delta_v, float)
-        assert result.steps[0].command_count == 1
+        step = result.steps[0]
+
+        assert step.delta_v == pytest.approx(0.2)
+        assert isinstance(step.delta_v, float)
+        assert step.command_count == 1
+        assert isinstance(step.plan, ManeuverPlan)
+        assert step.plan.command_count == 1
+        assert step.final_state == [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]
+        assert step.final_epoch == pytest.approx(3600.0)
+        assert step.metadata.c3_departure == pytest.approx(12.5)
+        assert step.metadata.b_plane.b_t == pytest.approx(1.0)
+
+    def test_solve_wraps_native_planning_result_instead_of_rebuilding_summary_objects(self, monkeypatch):
+        native_result = _dummy_native_plan_result_with_scalar_step()
+        monkeypatch.setattr(
+            _native,
+            "plan_objective",
+            lambda *args, **kwargs: native_result,
+        )
+
+        planner = Planner().add_objective(circularize())
+        result = planner.solve(_leo_scenario(), _leo_spacecraft(), _leo_state(), ctx=_ctx())
+
+        assert result.native is native_result
+        assert result.report.native is native_result.report
+        assert result.steps[0].native is native_result.report.steps[0]
 
     def test_solve_passes_typed_planning_request(self, monkeypatch):
         captured: dict[str, object] = {}
@@ -362,6 +416,25 @@ class TestPlannerSolve:
         assert isinstance(command.native, _native.PyManeuverCommand)
         assert command.kind == "impulsive"
         assert not isinstance(command, _native.PyManeuverCommand)
+
+    def test_public_maneuver_types_reject_raw_native_dtos(self):
+        planner = Planner()
+        event = EventTrigger.periapsis()
+        burn_trigger = BurnTrigger.event(event)
+        burn = ImpulsiveBurn([0.0, 0.1, 0.0], frame="vnb", trigger=burn_trigger)
+        command = ManeuverCommand.impulsive(burn)
+
+        with pytest.raises(TypeError):
+            BurnTrigger.event(event.native)
+
+        with pytest.raises(TypeError):
+            ImpulsiveBurn([0.0, 0.1, 0.0], frame="vnb", trigger=burn_trigger.native)
+
+        with pytest.raises(TypeError):
+            ManeuverCommand.impulsive(burn.native)
+
+        with pytest.raises(TypeError):
+            planner.add_command(command.native)
 
 
 class TestPlannerToPropagator:

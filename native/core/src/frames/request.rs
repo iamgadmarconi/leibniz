@@ -7,7 +7,7 @@ use crate::{
 pub const MAX_FRAME_TIME_SAMPLES: usize = 250_000;
 pub const MAX_FRAME_TRAJECTORY_STATES: usize = 250_000;
 
-pub struct FrameRequest {
+pub(crate) struct FrameRequest {
     body_ephemeris: FrameBundle,
     trajectory_states: Option<Vec<Vec<f64>>>,
     sample_times: Option<Vec<f64>>,
@@ -17,7 +17,7 @@ pub struct FrameRequest {
 }
 
 impl FrameRequest {
-    pub fn new(
+    pub(crate) fn new(
         body_ephemeris: FrameBundle,
         trajectory_states: Option<Vec<Vec<f64>>>,
         sample_times: Option<Vec<f64>>,
@@ -75,7 +75,7 @@ impl FrameRequest {
     }
 
     /// Set a separate reference trajectory for frame definition (e.g. LVLH).
-    pub fn with_reference(
+    pub(crate) fn with_reference(
         mut self,
         states: Option<Vec<Vec<f64>>>,
         times: Option<Vec<f64>>,
@@ -88,7 +88,7 @@ impl FrameRequest {
     /// Build a request by resolving body ephemeris from the injected context.
     /// The required bodies are derived from `frame` via
     /// [`Frame::required_body_names`].
-    pub fn from_frame(
+    pub(crate) fn from_frame(
         frame: &Frame,
         sample_times: &[f64],
         trajectory_states: Option<Vec<Vec<f64>>>,
@@ -111,11 +111,11 @@ impl FrameRequest {
         Ok(req.with_reference(reference_states, reference_times))
     }
 
-    pub fn body_names(&self) -> Vec<String> {
+    pub(crate) fn body_names(&self) -> Vec<String> {
         self.body_ephemeris.body_names()
     }
 
-    pub fn context(&self) -> FrameContext<'_> {
+    pub(crate) fn context(&self) -> FrameContext<'_> {
         FrameContext {
             body_ephemeris: &self.body_ephemeris,
             trajectory_states: self.trajectory_states.as_deref(),
@@ -126,7 +126,7 @@ impl FrameRequest {
         }
     }
 
-    pub fn execute(&self, ctx: &Context<'_>, frame: &Frame) -> LeibnizResult<FrameResult> {
+    pub(crate) fn execute(&self, ctx: &Context<'_>, frame: &Frame) -> LeibnizResult<FrameResult> {
         FrameService::execute(ctx, frame, &self.context())
     }
 }
