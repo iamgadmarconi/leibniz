@@ -1425,6 +1425,7 @@ impl MgaSolutionFlyby {
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct MgaSolution {
+    pub(crate) runtime: native_core::transfers::MgaTransferSolution,
     pub(crate) central_body: Option<String>,
     pub(crate) mu_central: Option<f64>,
     pub(crate) trajectory_model: String,

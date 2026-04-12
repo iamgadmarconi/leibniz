@@ -7,7 +7,7 @@ pub struct FrameService;
 
 impl FrameService {
     /// Execute a frame transformation using the composable Frame type.
-    pub fn execute(
+    pub(crate) fn execute(
         ctx: &Context<'_>,
         frame: &Frame,
         frame_ctx: &FrameContext<'_>,

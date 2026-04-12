@@ -325,6 +325,32 @@ struct PerturbationRequirements {
     rotation_bodies: HashSet<BodyId>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EnvironmentResolutionRequirements {
+    vector_bodies: HashSet<BodyId>,
+    rotation_bodies: HashSet<BodyId>,
+}
+
+impl EnvironmentResolutionRequirements {
+    pub(crate) fn with_vector_body(mut self, body_id: &BodyId) -> Self {
+        self.vector_bodies.insert(body_id.clone());
+        self
+    }
+
+    pub(crate) fn with_rotation_body(mut self, body_id: &BodyId) -> Self {
+        self.vector_bodies.insert(body_id.clone());
+        self.rotation_bodies.insert(body_id.clone());
+        self
+    }
+
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        self.vector_bodies
+            .extend(other.vector_bodies.iter().cloned());
+        self.rotation_bodies
+            .extend(other.rotation_bodies.iter().cloned());
+    }
+}
+
 impl ResolvedEnvironment {
     pub(crate) fn from_resolved_dynamics(dynamics: ResolvedDynamicsData) -> Self {
         Self::new_with_handles(
@@ -622,29 +648,46 @@ impl ResolvedEnvironment {
         Ok(())
     }
 
-    fn validate_complete_for_scenario(&self, scenario: &ScenarioSpec) -> LeibnizResult<()> {
+    fn validate_resolved_body_metadata(&self, body_id: &BodyId, label: &str) -> LeibnizResult<()> {
+        if self.resolved_body(body_id).is_none() {
+            return Err(LeibnizError::validation(format!(
+                "{label} '{}' is missing resolved body metadata",
+                body_id.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_complete_for_scenario(
+        &self,
+        scenario: &ScenarioSpec,
+        requirements: &EnvironmentResolutionRequirements,
+    ) -> LeibnizResult<()> {
         for body_id in self.body_order() {
             self.validate_addressable_body(body_id, "prepared environment body_order entry")?;
         }
 
-        if matches!(
-            scenario.dynamics(),
-            DynamicsSpec::TwoBody | DynamicsSpec::NBody
-        ) {
-            for body_id in scenario.body_ids() {
-                self.validate_addressable_body(body_id, "scenario body")?;
+        for body_id in scenario.body_ids() {
+            match scenario.dynamics() {
+                DynamicsSpec::TwoBody | DynamicsSpec::NBody => {
+                    self.validate_addressable_body(body_id, "scenario body")?;
+                }
+                DynamicsSpec::Cr3bp { .. } => {
+                    self.validate_resolved_body_metadata(body_id, "scenario body")?;
+                }
+                DynamicsSpec::Hamiltonian { .. } => {}
             }
         }
 
-        for body_id in scenario.environment_body_ids() {
-            self.validate_addressable_body(body_id, "scenario environment body")?;
+        for body_id in &requirements.vector_bodies {
+            self.validate_addressable_body(body_id, "environment resolution body")?;
         }
 
-        for body_id in scenario.rotation_body_ids() {
-            self.validate_addressable_body(body_id, "scenario rotation body")?;
+        for body_id in &requirements.rotation_bodies {
+            self.validate_addressable_body(body_id, "environment rotation body")?;
             if self.rotation_provider(body_id).is_none() {
                 return Err(LeibnizError::validation(format!(
-                    "scenario rotation body '{}' is missing a resolved rotation provider",
+                    "environment rotation body '{}' is missing a resolved rotation provider",
                     body_id.as_str()
                 )));
             }
@@ -707,18 +750,35 @@ pub(crate) fn resolve_environment(
     t_eval: &[f64],
     ctx: &Context<'_>,
 ) -> LeibnizResult<ResolvedEnvironment> {
+    resolve_environment_with_requirements(
+        scenario,
+        t_eval,
+        ctx,
+        &EnvironmentResolutionRequirements::default(),
+    )
+}
+
+pub(crate) fn resolve_environment_with_requirements(
+    scenario: &ScenarioSpec,
+    t_eval: &[f64],
+    ctx: &Context<'_>,
+    requirements: &EnvironmentResolutionRequirements,
+) -> LeibnizResult<ResolvedEnvironment> {
     let central_body = resolve_central_body(scenario, ctx)?;
     let central_body_id = scenario.central_body().cloned();
-    let requirements = PerturbationRequirements::from_scenario(scenario);
-    validate_resolution_epoch(scenario, &requirements)?;
-    let resolved_bodies = resolve_required_bodies(&requirements, ctx)?;
+    let perturbation_requirements = PerturbationRequirements::from_scenario(scenario, requirements);
+    validate_resolution_epoch(scenario, &perturbation_requirements)?;
+    let resolved_bodies = resolve_required_bodies(scenario, &perturbation_requirements, ctx)?;
     let dynamics = resolve_dynamics_data(scenario, t_eval, ctx)?;
     let perturbations = resolve_perturbations(scenario.perturbations(), ctx)?;
 
-    let body_providers = match (&dynamics, requirements.needs_vectors()) {
-        (ResolvedDynamicsData::NBody(data), true) => {
-            resolve_nbody_body_handles(data, &requirements, central_body_id.as_ref(), t_eval)?
-        }
+    let body_providers = match (&dynamics, perturbation_requirements.needs_vectors()) {
+        (ResolvedDynamicsData::NBody(data), true) => resolve_nbody_body_handles(
+            data,
+            &perturbation_requirements,
+            central_body_id.as_ref(),
+            t_eval,
+        )?,
         (_, true) => resolve_spice_body_handles(
             &resolved_bodies,
             central_body.as_ref(),
@@ -736,7 +796,7 @@ pub(crate) fn resolve_environment(
         .cloned()
         .collect::<Vec<_>>();
 
-    let rotation_providers = if requirements.needs_rotations() {
+    let rotation_providers = if perturbation_requirements.needs_rotations() {
         resolve_rotation_handles(
             &resolved_bodies,
             scenario.epoch_et(),
@@ -758,7 +818,7 @@ pub(crate) fn resolve_environment(
         body_providers,
         rotation_providers,
     );
-    environment.validate_complete_for_scenario(scenario)?;
+    environment.validate_complete_for_scenario(scenario, requirements)?;
     Ok(environment)
 }
 
@@ -852,10 +912,24 @@ fn central_body_id_from_body(body: Option<&CelestialBody>) -> Option<BodyId> {
 }
 
 fn resolve_required_bodies(
+    scenario: &ScenarioSpec,
     requirements: &PerturbationRequirements,
     ctx: &Context<'_>,
 ) -> LeibnizResult<HashMap<BodyId, ResolvedBodyInfo>> {
     let mut bodies = HashMap::new();
+
+    for body_id in scenario.body_ids() {
+        if bodies.contains_key(body_id) {
+            continue;
+        }
+        bodies.insert(
+            body_id.clone(),
+            ResolvedBodyInfo {
+                body: resolve_body(body_id.as_str(), ctx)?,
+                soi_radius_km: ctx.bodies().soi_km(body_id.as_str()),
+            },
+        );
+    }
 
     for body_id in requirements
         .vector_bodies
@@ -1205,7 +1279,10 @@ fn sample_times(t0: f64, tf: f64) -> Vec<f64> {
 }
 
 impl PerturbationRequirements {
-    fn from_scenario(scenario: &ScenarioSpec) -> Self {
+    fn from_scenario(
+        scenario: &ScenarioSpec,
+        extra_requirements: &EnvironmentResolutionRequirements,
+    ) -> Self {
         let mut requirements = Self::default();
         let sun = BodyId::new("sun").expect("static body ids should always be valid");
 
@@ -1218,11 +1295,11 @@ impl PerturbationRequirements {
             }
         }
 
-        for body_id in scenario.environment_body_ids() {
+        for body_id in &extra_requirements.vector_bodies {
             requirements.vector_bodies.insert(body_id.clone());
         }
 
-        for body_id in scenario.rotation_body_ids() {
+        for body_id in &extra_requirements.rotation_bodies {
             requirements.rotation_bodies.insert(body_id.clone());
         }
 
@@ -1514,6 +1591,38 @@ mod tests {
 
         assert!(env.rotation_provider(&earth).is_none());
         assert!(env.rotation_provider(&moon).is_none());
+    }
+
+    #[test]
+    fn resolve_environment_keeps_cr3bp_scenario_bodies_as_resolved_metadata() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::Cr3bp {
+                system: crate::cr3bp::Cr3bpDynamicSystem::named("earth_moon")
+                    .expect("earth_moon should resolve"),
+            },
+            "EM_ROT",
+            None,
+            None,
+            vec![
+                BodyId::new("earth").expect("body id should build"),
+                BodyId::new("moon").expect("body id should build"),
+            ],
+            Vec::new(),
+        )
+        .expect("scenario should build");
+
+        let env = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
+            .expect("cr3bp environment should resolve");
+        let earth = BodyId::new("earth").expect("body id should build");
+        let moon = BodyId::new("moon").expect("body id should build");
+
+        assert!(env.resolved_body(&earth).is_some());
+        assert!(env.resolved_body(&moon).is_some());
+        assert!(env.body_provider(&earth).is_none());
+        assert!(env.body_provider(&moon).is_none());
     }
 
     #[test]

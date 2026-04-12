@@ -24,8 +24,9 @@ pub use service::{PreparedTransfer, TransferService};
 pub use types::{
     FlybyBodyLookupTransferResult, LambertBodyLookupTransferResult,
     LambertPorkchopBodyLookupTransferResult, LambertTrajectoryLookupTransferResult,
-    MgaNamedSequenceTransferResult, MgaPropagationLegSpec, MgaSequenceEnumerationTransferResult,
-    MgaSolutionPropagationTransferResult, NamedTrajectory, TransferArcSummary, TransferCandidate,
+    MgaNamedSequenceTransferResult, MgaSequenceEnumerationTransferResult,
+    MgaSolutionPropagationTransferResult, MgaTransferDecision, MgaTransferFlyby, MgaTransferLeg,
+    MgaTransferSolution, NamedTrajectory, TransferArcSummary, TransferCandidate,
     TransferDiagnostics, TransferKind, TransferOutcome, TransferResult, TransferSpec,
     TransferStrategySpec,
 };

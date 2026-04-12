@@ -88,7 +88,7 @@ impl DynamicsContext {
         }
     }
 
-    pub const fn arbitrary() -> Self {
+    pub(crate) const fn arbitrary() -> Self {
         Self {
             frame: StateFrame::Unknown,
             units: UnitSystem::Unknown,

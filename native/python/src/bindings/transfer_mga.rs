@@ -1,6 +1,6 @@
 use native_core::{
     numerics::math::norm3,
-    transfers::mga::{MgaCustomTargetSpec, MgaResult},
+    transfers::{MgaTransferSolution, mga::MgaCustomTargetSpec},
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
@@ -60,148 +60,119 @@ pub(super) fn parse_custom_target_spec(dict: &Bound<'_, PyDict>) -> PyResult<Mga
     })
 }
 
-pub(super) fn build_mga_solution(
-    result: &MgaResult,
-    sequence_body_ids: &[String],
-    feasible: bool,
-    central_body: Option<&str>,
-    mu_central: Option<f64>,
-) -> MgaSolution {
+pub(super) fn build_mga_solution(solution: &MgaTransferSolution) -> MgaSolution {
     let is_mgadsm = matches!(
-        result.trajectory_model,
+        solution.trajectory_model,
         native_core::transfers::mga::MgaTrajectoryModel::Mgadsm
     );
 
-    let tof_days: Vec<f64> = result
-        .decision
-        .tof
-        .iter()
-        .map(|tof| tof.raw() / 86_400.0)
-        .collect();
-    let total_tof_days = tof_days.iter().sum::<f64>();
-
     let decision = if is_mgadsm {
         MgaDecisionVector {
-            t0: Some(result.decision.t0.raw()),
-            launch_vinf: Some(result.decision.launch_vinf.raw()),
-            launch_dir_u: Some(result.decision.launch_dir_u),
-            launch_dir_v: Some(result.decision.launch_dir_v),
-            tof_days: tof_days.clone(),
-            alpha: Some(result.decision.alpha.clone()),
-            periapsis_radius_km: Some(result.decision.rp.iter().map(|v| v.raw()).collect()),
-            gamma_rad: Some(result.decision.gamma.clone()),
+            t0: solution.decision.t0,
+            launch_vinf: solution.decision.launch_vinf,
+            launch_dir_u: solution.decision.launch_dir_u,
+            launch_dir_v: solution.decision.launch_dir_v,
+            tof_days: solution.decision.tof_days.clone(),
+            alpha: solution.decision.alpha.clone(),
+            periapsis_radius_km: solution.decision.periapsis_radius_km.clone(),
+            gamma_rad: solution.decision.gamma_rad.clone(),
         }
     } else {
         MgaDecisionVector {
-            t0: Some(result.decision.t0.raw()),
+            t0: solution.decision.t0,
             launch_vinf: None,
             launch_dir_u: None,
             launch_dir_v: None,
-            tof_days: tof_days.clone(),
+            tof_days: solution.decision.tof_days.clone(),
             alpha: None,
             periapsis_radius_km: None,
             gamma_rad: None,
         }
     };
 
-    let legs: Vec<MgaLeg> = result
+    let legs: Vec<MgaLeg> = solution
         .legs
         .iter()
-        .enumerate()
-        .map(|(idx, leg)| {
-            let (dsm_epoch, alpha, dsm_state_pre, dsm_state_post, dsm_delta_v) = if is_mgadsm {
-                (
-                    Some(leg.dsm_epoch),
-                    Some(leg.alpha),
-                    Some(leg.dsm_state_pre.to_vec()),
-                    Some(leg.dsm_state_post.to_vec()),
-                    Some(leg.dsm_delta_v.to_vec()),
-                )
-            } else {
-                (None, None, None, None, None)
-            };
-            MgaLeg {
-                departure_body: sequence_body_ids.get(idx).cloned().unwrap_or_default(),
-                arrival_body: sequence_body_ids.get(idx + 1).cloned().unwrap_or_default(),
-                departure_epoch: leg.departure_epoch,
-                arrival_epoch: leg.arrival_epoch,
-                dsm_epoch,
-                alpha,
-                dsm_state_pre,
-                dsm_state_post,
-                dsm_delta_v,
-                tof_days: leg.tof_seconds / 86_400.0,
-                revolutions: leg.family.revolutions,
-                path: leg.family.path.as_str().to_owned(),
-                branch: leg.family.branch.as_str().to_owned(),
-                departure_state: leg.departure_state.to_vec(),
-                arrival_state: leg.arrival_state.to_vec(),
-                v_inf_dep: leg.v_inf_dep.to_vec(),
-                v_inf_arr: leg.v_inf_arr.to_vec(),
-                v_inf_dep_mag: norm3(leg.v_inf_dep),
-                v_inf_arr_mag: norm3(leg.v_inf_arr),
-                dsm_dv: leg.dsm_dv_mag,
-                feasible: leg.feasible,
-            }
+        .map(|leg| MgaLeg {
+            departure_body: leg.departure_body.clone(),
+            arrival_body: leg.arrival_body.clone(),
+            departure_epoch: leg.departure_epoch,
+            arrival_epoch: leg.arrival_epoch,
+            dsm_epoch: leg.dsm_epoch,
+            alpha: leg.alpha,
+            dsm_state_pre: leg
+                .dsm_state_pre
+                .as_ref()
+                .map(|state| state.to_state_vector()),
+            dsm_state_post: leg
+                .dsm_state_post
+                .as_ref()
+                .map(|state| state.to_state_vector()),
+            dsm_delta_v: leg.dsm_delta_v.map(|delta_v| delta_v.to_vec()),
+            tof_days: leg.tof_days,
+            revolutions: leg.revolutions,
+            path: leg.path.as_str().to_owned(),
+            branch: leg.branch.as_str().to_owned(),
+            departure_state: leg.departure_state.to_state_vector(),
+            arrival_state: leg.arrival_state.to_state_vector(),
+            v_inf_dep: leg.v_inf_dep.to_vec(),
+            v_inf_arr: leg.v_inf_arr.to_vec(),
+            v_inf_dep_mag: norm3(leg.v_inf_dep),
+            v_inf_arr_mag: norm3(leg.v_inf_arr),
+            dsm_dv: leg.dsm_dv,
+            feasible: leg.feasible,
         })
         .collect();
 
-    let flybys: Vec<MgaSolutionFlyby> = result
+    let flybys: Vec<MgaSolutionFlyby> = solution
         .flybys
         .iter()
-        .enumerate()
-        .map(|(idx, flyby)| {
-            let body_id = sequence_body_ids.get(idx + 1).cloned().unwrap_or_default();
-            let gamma_rad = if is_mgadsm { Some(flyby.gamma) } else { None };
-            MgaSolutionFlyby {
-                body: body_id,
-                body_index: flyby.body_index,
-                epoch: flyby.epoch,
-                body_state: flyby.body_state.to_vec(),
-                v_inf_in: flyby.v_inf_in.to_vec(),
-                v_inf_out: flyby.v_inf_out.to_vec(),
-                v_inf_in_mag: norm3(flyby.v_inf_in),
-                v_inf_out_mag: norm3(flyby.v_inf_out),
-                periapsis_radius_km: flyby.periapsis_radius,
-                periapsis_altitude_km: None,
-                gamma_rad,
-                delta_v: flyby.delta_v,
-                turning_angle_rad: flyby.turning_angle,
-                turning_angle_deg: flyby.turning_angle.to_degrees(),
-                eccentricity: flyby.eccentricity,
-                semi_major_axis_km: flyby.semi_major_axis,
-                impact_parameter_km: flyby.impact_parameter,
-                feasible: flyby.feasible,
-            }
+        .map(|flyby| MgaSolutionFlyby {
+            body: flyby.body_id.clone(),
+            body_index: flyby.body_index,
+            epoch: flyby.epoch,
+            body_state: flyby.body_state.to_state_vector(),
+            v_inf_in: flyby.v_inf_in.to_vec(),
+            v_inf_out: flyby.v_inf_out.to_vec(),
+            v_inf_in_mag: norm3(flyby.v_inf_in),
+            v_inf_out_mag: norm3(flyby.v_inf_out),
+            periapsis_radius_km: flyby.periapsis_radius_km,
+            periapsis_altitude_km: None,
+            gamma_rad: flyby.gamma_rad,
+            delta_v: flyby.delta_v,
+            turning_angle_rad: flyby.turning_angle_rad,
+            turning_angle_deg: flyby.turning_angle_rad.to_degrees(),
+            eccentricity: flyby.eccentricity,
+            semi_major_axis_km: flyby.semi_major_axis_km,
+            impact_parameter_km: flyby.impact_parameter_km,
+            feasible: flyby.feasible,
         })
         .collect();
 
     MgaSolution {
-        central_body: central_body.map(ToOwned::to_owned),
-        mu_central,
-        trajectory_model: match result.trajectory_model {
-            native_core::transfers::mga::MgaTrajectoryModel::Mgadsm => "mgadsm".to_owned(),
-            native_core::transfers::mga::MgaTrajectoryModel::Mga => "mga".to_owned(),
-        },
-        mission_mode: result.mission_mode.as_str().to_owned(),
-        feasible,
-        total_dv: result.total_dv,
-        onboard_dv: result.onboard_dv,
-        departure_dv: result.departure_dv,
-        arrival_dv: result.arrival_dv,
-        total_dsm_dv: result.total_dsm_dv,
-        launch_vinf: result.launch_vinf,
-        c3_departure: result.c3_departure,
-        v_inf_arrival: result.v_inf_arrival,
-        launch_epoch: result.t0,
-        tof_days,
-        total_tof_days,
-        encounter_epochs: Some(result.encounter_epochs.clone()),
+        runtime: solution.clone(),
+        central_body: Some(solution.central_body.clone()),
+        mu_central: Some(solution.mu),
+        trajectory_model: solution.trajectory_model.as_str().to_owned(),
+        mission_mode: solution.mission_mode.as_str().to_owned(),
+        feasible: solution.feasible,
+        total_dv: solution.total_dv,
+        onboard_dv: solution.onboard_dv,
+        departure_dv: solution.departure_dv,
+        arrival_dv: solution.arrival_dv,
+        total_dsm_dv: solution.total_dsm_dv,
+        launch_vinf: solution.launch_vinf,
+        c3_departure: solution.c3_departure,
+        v_inf_arrival: solution.v_inf_arrival,
+        launch_epoch: solution.launch_epoch,
+        tof_days: solution.tof_days.clone(),
+        total_tof_days: solution.total_tof_days,
+        encounter_epochs: Some(solution.encounter_epochs.clone()),
         decision,
         legs,
         flybys,
-        departure_state: result.departure_state.to_vec(),
-        arrival_state: result.arrival_state.to_vec(),
+        departure_state: solution.departure_state.to_state_vector(),
+        arrival_state: solution.arrival_state.to_state_vector(),
     }
 }
 

@@ -7,10 +7,10 @@ from leibniz.api.scenario import _catalog_context
 from leibniz.api.scenario import Scenario
 
 
-def test_cr3bp_builder_populates_world_membership_before_native_conversion():
+def test_cr3bp_builder_keeps_world_membership_explicit_for_named_systems():
     scenario = Scenario().set_cr3bp("earth_moon")
 
-    assert scenario.body_names == ["earth", "moon"]
+    assert scenario.body_names == []
 
     spec = scenario.to_native_spec()
 
@@ -18,7 +18,7 @@ def test_cr3bp_builder_populates_world_membership_before_native_conversion():
     assert spec.dynamics.kind == "cr3bp"
 
 
-def test_cr3bp_builder_accepts_typed_system_before_native_conversion():
+def test_cr3bp_builder_keeps_world_membership_explicit_for_typed_systems():
     scenario = Scenario().set_cr3bp(
         _native.Cr3bpSystem(
             "mars",
@@ -29,7 +29,7 @@ def test_cr3bp_builder_accepts_typed_system_before_native_conversion():
         )
     )
 
-    assert scenario.body_names == ["mars", "phobos"]
+    assert scenario.body_names == []
 
     spec = scenario.to_native_spec()
 
@@ -40,13 +40,20 @@ def test_cr3bp_builder_accepts_typed_system_before_native_conversion():
 def test_native_scenario_spec_no_longer_accepts_nbody_epoch_alias():
     with pytest.raises(TypeError):
         _native.PyScenarioSpec(
-            dynamics=_native.PyDynamicsSpec.nbody(),
+            dynamics=_native.PyDynamicsSpec.n_body(),
             body_names=["earth", "moon"],
             nbody_epoch=0.0,
             epoch_et=0.0,
             central_body="earth",
             frame="J2000",
         )
+
+
+def test_nbody_builder_uses_canonical_n_body_identifier():
+    scenario = Scenario(epoch=0.0).add_body("earth", central=True).add_body("moon").set_nbody()
+
+    assert scenario.dynamics is not None
+    assert scenario.dynamics.type == "n_body"
 
 
 def test_add_drag_is_declarative_only_and_does_not_expose_weather_policy():

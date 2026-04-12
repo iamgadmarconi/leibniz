@@ -28,7 +28,7 @@ class CR3BPDynamics:
 class NBodyDynamics:
     """Full N-body gravitational dynamics."""
 
-    type: str = "nbody"
+    type: str = "n_body"
 
 
 @dataclass
@@ -102,7 +102,7 @@ class Scenario:
         elif isinstance(self._dynamics, CR3BPDynamics):
             native_dynamics = _native.PyDynamicsSpec.cr3bp(self._dynamics.system)
         elif isinstance(self._dynamics, NBodyDynamics):
-            native_dynamics = _native.PyDynamicsSpec.nbody()
+            native_dynamics = _native.PyDynamicsSpec.n_body()
         elif isinstance(self._dynamics, HamiltonianDynamics):
             native_dynamics = _native.PyDynamicsSpec.hamiltonian(
                 self._dynamics.jac_h,
@@ -182,17 +182,6 @@ class Scenario:
         return self
 
     def set_cr3bp(self, system: str | _native.Cr3bpSystem) -> Scenario:
-        if isinstance(system, str):
-            parts = [part.strip().lower() for part in system.split("_") if part.strip()]
-            if len(parts) == 2:
-                for body in parts:
-                    if body not in self._body_names:
-                        self._body_names.append(body)
-        else:
-            for body in (system.primary, system.secondary):
-                key = body.strip().lower()
-                if key not in self._body_names:
-                    self._body_names.append(key)
         self._dynamics = CR3BPDynamics(system=system)
         return self
 

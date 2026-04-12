@@ -4,13 +4,11 @@ use rayon::prelude::*;
 
 use super::{
     request::PropagationRequest,
-    service::{
-        PropagationResponse, PropagationService, execute_resolved_request, resolve_scenario,
-    },
+    service::{PropagationResponse, PropagationService, SharedPropagationContext},
 };
 use crate::{
     context::Context,
-    dynamics::{ModelSpec, providers::ResolvedEnvironment},
+    dynamics::providers::EnvironmentResolutionRequirements,
     errors::{LeibnizError, LeibnizResult},
     observability::run_observed,
     scenario::ScenarioSpec,
@@ -50,14 +48,14 @@ struct ScenarioGroup {
     scenario: ScenarioSpec,
     t_span: [f64; 2],
     indices: Vec<usize>,
+    requirements: EnvironmentResolutionRequirements,
 }
 
 enum BatchWorkItem {
     SharedResolved {
         index: usize,
         request: PropagationRequest,
-        environment: ResolvedEnvironment,
-        model_spec: ModelSpec,
+        shared_context: SharedPropagationContext,
     },
     Independent {
         index: usize,
@@ -74,10 +72,14 @@ fn partition_by_scenario(requests: &[PropagationRequest]) -> Vec<ScenarioGroup> 
         };
 
         let t_span = request_time_span(request);
+        let requirements = request
+            .environment_resolution_requirements()
+            .expect("validated propagation requests should yield environment requirements");
         if let Some(group) = groups.iter_mut().find(|group| group.scenario == *scenario) {
             group.t_span[0] = group.t_span[0].min(t_span[0]);
             group.t_span[1] = group.t_span[1].max(t_span[1]);
             group.indices.push(index);
+            group.requirements.merge_from(&requirements);
             continue;
         }
 
@@ -85,6 +87,7 @@ fn partition_by_scenario(requests: &[PropagationRequest]) -> Vec<ScenarioGroup> 
             scenario: scenario.clone(),
             t_span,
             indices: vec![index],
+            requirements,
         });
     }
 
@@ -120,11 +123,12 @@ fn run_work_item(work_item: BatchWorkItem, ctx: Context<'_>) -> (usize, BatchIte
         BatchWorkItem::SharedResolved {
             index,
             request,
-            environment,
-            model_spec,
+            shared_context,
         } => (
             index,
-            match execute_resolved_request(request, environment, model_spec) {
+            match PropagationService::prepare_with_shared_context(request, shared_context)
+                .and_then(PropagationService::run)
+            {
                 Ok(response) => BatchItemResult::Ok(response),
                 Err(error) => BatchItemResult::Err(error),
             },
@@ -229,8 +233,13 @@ impl BatchPropagationService {
             let mut work_items = Vec::new();
 
             for group in groups {
-                match resolve_scenario(&group.scenario, &group.t_span, ctx) {
-                    Ok((environment, model_spec)) => {
+                match SharedPropagationContext::from_scenario_with_requirements(
+                    &group.scenario,
+                    &group.t_span,
+                    ctx,
+                    &group.requirements,
+                ) {
+                    Ok(shared_context) => {
                         for index in group.indices {
                             let request = request_slots[index]
                                 .take()
@@ -238,8 +247,7 @@ impl BatchPropagationService {
                             work_items.push(BatchWorkItem::SharedResolved {
                                 index,
                                 request,
-                                environment: environment.clone(),
-                                model_spec: model_spec.clone(),
+                                shared_context: shared_context.clone(),
                             });
                         }
                     }

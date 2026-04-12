@@ -4,7 +4,7 @@ use super::{
     flyby::types::FlybyResult,
     lambert::{LambertPorkchopSolution, LambertSolution},
     manifold::ManifoldConnectionsSpec,
-    mga::MgaOptimizationResult,
+    mga::{MgaMissionMode, MgaTrajectoryModel},
     registry::TransferStrategyId,
     tisserand::TisserandGrid,
 };
@@ -153,21 +153,10 @@ impl TransferSpec {
         }
     }
 
-    pub fn mga_solution_propagation(
-        legs: Vec<MgaPropagationLegSpec>,
-        launch_epoch: f64,
-        total_tof_days: f64,
-        central_body: Option<String>,
-        mu_central: Option<f64>,
-        samples_per_leg: usize,
-    ) -> Self {
+    pub fn mga_solution_propagation(solution: MgaTransferSolution, samples_per_leg: usize) -> Self {
         Self {
             strategy: TransferStrategySpec::MgaSolutionPropagation {
-                legs,
-                launch_epoch,
-                total_tof_days,
-                central_body,
-                mu_central,
+                solution,
                 samples_per_leg,
             },
         }
@@ -256,11 +245,7 @@ pub enum TransferStrategySpec {
         ephemeris_n_samples: usize,
     },
     MgaSolutionPropagation {
-        legs: Vec<MgaPropagationLegSpec>,
-        launch_epoch: f64,
-        total_tof_days: f64,
-        central_body: Option<String>,
-        mu_central: Option<f64>,
+        solution: MgaTransferSolution,
         samples_per_leg: usize,
     },
 }
@@ -334,11 +319,98 @@ pub struct MgaSequenceEnumerationTransferResult {
 }
 
 #[derive(Debug, Clone)]
-pub struct MgaNamedSequenceTransferResult {
-    pub optimization: MgaOptimizationResult,
+pub struct MgaTransferDecision {
+    pub t0: Option<f64>,
+    pub launch_vinf: Option<f64>,
+    pub launch_dir_u: Option<f64>,
+    pub launch_dir_v: Option<f64>,
+    pub tof_days: Vec<f64>,
+    pub alpha: Option<Vec<f64>>,
+    pub periapsis_radius_km: Option<Vec<f64>>,
+    pub gamma_rad: Option<Vec<f64>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MgaTransferLeg {
+    pub departure_body: String,
+    pub arrival_body: String,
+    pub departure_epoch: f64,
+    pub arrival_epoch: f64,
+    pub dsm_epoch: Option<f64>,
+    pub alpha: Option<f64>,
+    pub dsm_state_pre: Option<SpacecraftState>,
+    pub dsm_state_post: Option<SpacecraftState>,
+    pub dsm_delta_v: Option<[f64; 3]>,
+    pub tof_days: f64,
+    pub revolutions: usize,
+    pub path: super::TransferPath,
+    pub branch: super::MultiRevBranch,
+    pub departure_state: SpacecraftState,
+    pub arrival_state: SpacecraftState,
+    pub v_inf_dep: [f64; 3],
+    pub v_inf_arr: [f64; 3],
+    pub dsm_dv: f64,
+    pub feasible: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MgaTransferFlyby {
+    pub body_id: String,
+    pub body_index: usize,
+    pub epoch: f64,
+    pub body_state: SpacecraftState,
+    pub v_inf_in: [f64; 3],
+    pub v_inf_out: [f64; 3],
+    pub periapsis_radius_km: f64,
+    pub gamma_rad: Option<f64>,
+    pub delta_v: f64,
+    pub turning_angle_rad: f64,
+    pub eccentricity: f64,
+    pub semi_major_axis_km: f64,
+    pub impact_parameter_km: f64,
+    pub feasible: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MgaTransferSolution {
     pub sequence_body_ids: Vec<String>,
     pub central_body: String,
     pub mu: f64,
+    pub trajectory_model: MgaTrajectoryModel,
+    pub mission_mode: MgaMissionMode,
+    pub feasible: bool,
+    pub total_dv: f64,
+    pub onboard_dv: f64,
+    pub departure_dv: f64,
+    pub arrival_dv: f64,
+    pub total_dsm_dv: f64,
+    pub launch_vinf: f64,
+    pub c3_departure: f64,
+    pub v_inf_arrival: f64,
+    pub launch_epoch: f64,
+    pub tof_days: Vec<f64>,
+    pub total_tof_days: f64,
+    pub encounter_epochs: Vec<f64>,
+    pub decision: MgaTransferDecision,
+    pub legs: Vec<MgaTransferLeg>,
+    pub flybys: Vec<MgaTransferFlyby>,
+    pub departure_state: SpacecraftState,
+    pub arrival_state: SpacecraftState,
+}
+
+#[derive(Debug, Clone)]
+pub struct MgaNamedSequenceTransferResult {
+    pub solutions: Vec<MgaTransferSolution>,
+    pub sequence_body_ids: Vec<String>,
+    pub central_body: String,
+    pub mu: f64,
+    pub trajectory_model: MgaTrajectoryModel,
+    pub mission_mode: MgaMissionMode,
+    pub algorithm_used: String,
+    pub best_dv: f64,
+    pub f_evals: usize,
+    pub family_assignments_considered: usize,
+    pub converged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -356,17 +428,6 @@ pub struct MgaSolutionPropagationTransferResult {
     pub total_tof_days: f64,
     pub central_body: String,
     pub mu: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct MgaPropagationLegSpec {
-    pub departure_body: String,
-    pub arrival_body: String,
-    pub departure_epoch: f64,
-    pub arrival_epoch: f64,
-    pub dsm_epoch: Option<f64>,
-    pub departure_state: [f64; 6],
-    pub dsm_state_post: Option<[f64; 6]>,
 }
 
 #[derive(Debug, Clone)]
@@ -498,18 +559,32 @@ impl TransferResult {
     }
 
     pub(crate) fn with_mga_named_sequence(
-        optimization: MgaOptimizationResult,
+        solutions: Vec<MgaTransferSolution>,
         sequence_body_ids: Vec<String>,
         central_body: String,
         mu: f64,
+        trajectory_model: MgaTrajectoryModel,
+        mission_mode: MgaMissionMode,
+        algorithm_used: String,
+        best_dv: f64,
+        f_evals: usize,
+        family_assignments_considered: usize,
+        converged: bool,
     ) -> Self {
         Self::new(
             TransferStrategyId::MgaNamedSequence,
             TransferOutcome::MgaNamedSequence(MgaNamedSequenceTransferResult {
-                optimization,
+                solutions,
                 sequence_body_ids,
                 central_body,
                 mu,
+                trajectory_model,
+                mission_mode,
+                algorithm_used,
+                best_dv,
+                f_evals,
+                family_assignments_considered,
+                converged,
             }),
         )
     }

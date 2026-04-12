@@ -1,7 +1,8 @@
 use super::{
-    Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldRequest, Cr3bpManifoldResult,
-    Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest, PreparedCr3bpCenterManifold,
-    corrected_initial_condition, families, manifolds, normal_form::prepare_center_manifold_runtime,
+    Cr3bpDynamicSystem, Cr3bpEquilibriumPoint, Cr3bpLibrationPointId, Cr3bpManifoldRequest,
+    Cr3bpManifoldResult, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
+    PreparedCr3bpCenterManifold, corrected_initial_condition, families, libration_points,
+    manifolds, normal_form::prepare_center_manifold_runtime,
 };
 use crate::{
     center_manifold::{
@@ -53,6 +54,16 @@ impl Cr3bpInitialConditionFamily {
             Self::Periodic(family) => family.as_str(),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct Cr3bpLibrationPointsRequest {
+    pub system: Cr3bpDynamicSystem,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cr3bpLibrationPointsResult {
+    pub points: Vec<Cr3bpEquilibriumPoint>,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +197,14 @@ pub struct Cr3bpHeteroclinicConnectionsRequest {
 pub struct Cr3bpService;
 
 impl Cr3bpService {
+    pub fn generate_libration_points(
+        request: Cr3bpLibrationPointsRequest,
+    ) -> LeibnizResult<Cr3bpLibrationPointsResult> {
+        Ok(Cr3bpLibrationPointsResult {
+            points: libration_points(request.system.mu)?,
+        })
+    }
+
     pub fn generate_initial_condition(
         request: Cr3bpInitialConditionRequest,
     ) -> LeibnizResult<Cr3bpInitialConditionResult> {

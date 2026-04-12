@@ -3,20 +3,20 @@ use std::collections::HashMap;
 use crate::errors::{LeibnizError, LeibnizResult};
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct FrameBody {
+pub(crate) struct FrameBody {
     pub name: String,
     pub positions: Vec<[f64; 3]>,
     pub velocities: Option<Vec<[f64; 3]>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct FrameBundle {
+pub(crate) struct FrameBundle {
     bodies: Vec<FrameBody>,
     index_by_name: HashMap<String, usize>,
 }
 
 impl FrameBundle {
-    pub fn new(bodies: Vec<FrameBody>) -> LeibnizResult<Self> {
+    pub(crate) fn new(bodies: Vec<FrameBody>) -> LeibnizResult<Self> {
         let mut index_by_name = HashMap::with_capacity(bodies.len());
         for (idx, body) in bodies.iter().enumerate() {
             let normalized = body.name.trim().to_ascii_lowercase();
@@ -48,35 +48,35 @@ impl FrameBundle {
         })
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.bodies.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.bodies.is_empty()
     }
 
-    pub fn bodies(&self) -> &[FrameBody] {
+    pub(crate) fn bodies(&self) -> &[FrameBody] {
         &self.bodies
     }
 
-    pub fn body_names(&self) -> Vec<String> {
+    pub(crate) fn body_names(&self) -> Vec<String> {
         self.bodies.iter().map(|body| body.name.clone()).collect()
     }
 
-    pub fn body_positions(&self, body_name: &str) -> Option<&[[f64; 3]]> {
+    pub(crate) fn body_positions(&self, body_name: &str) -> Option<&[[f64; 3]]> {
         let idx = *self.index_by_name.get(&body_name.to_ascii_lowercase())?;
         Some(self.bodies[idx].positions.as_slice())
     }
 
-    pub fn body_velocities(&self, body_name: &str) -> Option<&[[f64; 3]]> {
+    pub(crate) fn body_velocities(&self, body_name: &str) -> Option<&[[f64; 3]]> {
         let idx = *self.index_by_name.get(&body_name.to_ascii_lowercase())?;
         self.bodies[idx].velocities.as_deref()
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct FrameContext<'a> {
+pub(crate) struct FrameContext<'a> {
     pub body_ephemeris: &'a FrameBundle,
     pub trajectory_states: Option<&'a [Vec<f64>]>,
     pub sample_times: Option<&'a [f64]>,
@@ -92,18 +92,18 @@ pub struct FrameContext<'a> {
 impl<'a> FrameContext<'a> {
     /// Returns the trajectory that defines the frame orientation.
     /// Falls back to `trajectory_states` when no explicit reference is set.
-    pub fn frame_defining_states(&self) -> Option<&'a [Vec<f64>]> {
+    pub(crate) fn frame_defining_states(&self) -> Option<&'a [Vec<f64>]> {
         self.reference_states.or(self.trajectory_states)
     }
 
     /// Returns the time array for the frame-defining trajectory.
-    pub fn frame_defining_times(&self) -> Option<&'a [f64]> {
+    pub(crate) fn frame_defining_times(&self) -> Option<&'a [f64]> {
         self.reference_times.or(self.trajectory_times)
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct FrameResult {
+pub(crate) struct FrameResult {
     pub body_ephemeris: FrameBundle,
     pub trajectory_states: Option<Vec<Vec<f64>>>,
 }

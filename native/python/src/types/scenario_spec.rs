@@ -196,9 +196,9 @@ impl PyDynamicsSpec {
     }
 
     #[staticmethod]
-    #[pyo3(name = "nbody")]
-    fn py_nbody() -> Self {
-        Self::nbody()
+    #[pyo3(name = "n_body")]
+    fn py_n_body() -> Self {
+        Self::n_body()
     }
 
     #[staticmethod]
@@ -354,7 +354,7 @@ impl PyDynamicsSpec {
         })
     }
 
-    pub(crate) fn nbody() -> Self {
+    pub(crate) fn n_body() -> Self {
         Self {
             payload: PyDynamicsPayload::NBody,
         }
@@ -370,7 +370,7 @@ impl PyDynamicsSpec {
         match &self.payload {
             PyDynamicsPayload::TwoBody => "two_body",
             PyDynamicsPayload::Cr3bp { .. } => "cr3bp",
-            PyDynamicsPayload::NBody => "nbody",
+            PyDynamicsPayload::NBody => "n_body",
             PyDynamicsPayload::Hamiltonian { .. } => "hamiltonian",
         }
     }
@@ -587,6 +587,33 @@ mod tests {
         assert!(
             !dynamics_debug.contains("398600"),
             "symbolic two-body DTO conversion should remain declarative until native preparation: {dynamics_debug}"
+        );
+    }
+
+    #[test]
+    fn n_body_transport_uses_canonical_identifier() {
+        let spec = PyDynamicsSpec {
+            payload: PyDynamicsPayload::NBody,
+        };
+
+        assert_eq!(spec.kind_name(), "n_body");
+    }
+
+    #[test]
+    fn source_removes_legacy_nbody_python_alias() {
+        let source = include_str!("scenario_spec.rs");
+        let non_test_source = source
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or(source);
+
+        assert!(
+            !non_test_source.contains("#[pyo3(name = \"nbody\")]"),
+            "bindings should not export a legacy nbody alias once n_body is canonical",
+        );
+        assert!(
+            non_test_source.contains("#[pyo3(name = \"n_body\")]"),
+            "bindings should export the canonical n_body identifier",
         );
     }
 

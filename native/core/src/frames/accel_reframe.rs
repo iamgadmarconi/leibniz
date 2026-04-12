@@ -146,7 +146,7 @@ pub(crate) fn reframe_accel_constant(
 // ---------------------------------------------------------------------------
 
 /// Input context for reframing a single trajectory's acceleration diagnostics.
-pub struct AccelReframeContext<'a> {
+pub(crate) struct AccelReframeContext<'a> {
     pub diagnostics: &'a AccelDiagnostics,
     pub frame: &'a Frame,
     pub body_ephemeris: &'a FrameBundle,
@@ -156,7 +156,7 @@ pub struct AccelReframeContext<'a> {
 }
 
 /// Rotate a single trajectory's acceleration diagnostics into the target frame.
-pub fn reframe_accel_diagnostics(
+pub(crate) fn reframe_accel_diagnostics(
     ctx: &Context<'_>,
     reframe_ctx: &AccelReframeContext<'_>,
 ) -> LeibnizResult<AccelDiagnostics> {

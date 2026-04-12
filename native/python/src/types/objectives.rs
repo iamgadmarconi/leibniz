@@ -1,8 +1,9 @@
 use native_core::{
     objectives::types::{
-        ElementTarget as CoreElementTarget, OrbitalElement, PlanningReport as CorePlanningReport,
-        PlanningResult as CorePlanningResult, SolverDiagnostics as CoreSolverDiagnostics,
-        StepResult as CoreStepResult,
+        BPlaneInfo as CoreBPlaneInfo, ElementTarget as CoreElementTarget, OrbitalElement,
+        PlanningReport as CorePlanningReport, PlanningResult as CorePlanningResult,
+        SolverDiagnostics as CoreSolverDiagnostics, StepResult as CoreStepResult,
+        TransferMetadata as CoreTransferMetadata,
     },
     optimization::types::TerminationReason,
 };
@@ -17,8 +18,12 @@ use crate::types::maneuver_plan::PyManeuverPlan;
 #[derive(Debug, Clone)]
 pub struct PlanningStepResult {
     pub(crate) label: String,
+    pub(crate) plan: PyManeuverPlan,
     pub(crate) delta_v: f64,
     pub(crate) command_count: usize,
+    pub(crate) final_state: [f64; 6],
+    pub(crate) final_epoch: f64,
+    pub(crate) metadata: Option<PlanningTransferMetadata>,
 }
 
 #[pymethods]
@@ -26,6 +31,11 @@ impl PlanningStepResult {
     #[getter]
     fn label(&self) -> &str {
         &self.label
+    }
+
+    #[getter]
+    fn plan(&self) -> PyManeuverPlan {
+        self.plan.clone()
     }
 
     #[getter]
@@ -38,18 +48,39 @@ impl PlanningStepResult {
         self.command_count
     }
 
+    #[getter]
+    fn final_state(&self) -> Vec<f64> {
+        self.final_state.to_vec()
+    }
+
+    #[getter]
+    fn final_epoch(&self) -> f64 {
+        self.final_epoch
+    }
+
+    #[getter]
+    fn metadata(&self) -> Option<PlanningTransferMetadata> {
+        self.metadata.clone()
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("label", &self.label)?;
+        d.set_item("plan", self.plan.clone())?;
         d.set_item("delta_v", self.delta_v)?;
         d.set_item("command_count", self.command_count)?;
+        d.set_item("final_state", self.final_state())?;
+        d.set_item("final_epoch", self.final_epoch)?;
+        if let Some(metadata) = &self.metadata {
+            d.set_item("metadata", metadata.to_dict(py)?)?;
+        }
         Ok(d)
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "PlanningStepResult(label={:?}, delta_v={:.6}, command_count={})",
-            self.label, self.delta_v, self.command_count
+            "PlanningStepResult(label={:?}, delta_v={:.6}, command_count={}, final_epoch={:.6})",
+            self.label, self.delta_v, self.command_count, self.final_epoch
         )
     }
 }
@@ -58,8 +89,167 @@ impl PlanningStepResult {
     fn from_core(step: &CoreStepResult) -> Self {
         Self {
             label: step.label.clone(),
+            plan: PyManeuverPlan::from_core(&step.plan),
             delta_v: step.delta_v,
             command_count: step.command_count(),
+            final_state: step.final_state,
+            final_epoch: step.final_epoch,
+            metadata: step
+                .metadata
+                .as_ref()
+                .map(PlanningTransferMetadata::from_core),
+        }
+    }
+}
+
+#[pyclass(name = "PlanningBPlaneInfo", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PlanningBPlaneInfo {
+    pub(crate) b_t: f64,
+    pub(crate) b_r: f64,
+    pub(crate) b_mag: f64,
+    pub(crate) theta: f64,
+}
+
+#[pymethods]
+impl PlanningBPlaneInfo {
+    #[getter]
+    fn b_t(&self) -> f64 {
+        self.b_t
+    }
+
+    #[getter]
+    fn b_r(&self) -> f64 {
+        self.b_r
+    }
+
+    #[getter]
+    fn b_mag(&self) -> f64 {
+        self.b_mag
+    }
+
+    #[getter]
+    fn theta(&self) -> f64 {
+        self.theta
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("b_t", self.b_t)?;
+        d.set_item("b_r", self.b_r)?;
+        d.set_item("b_mag", self.b_mag)?;
+        d.set_item("theta", self.theta)?;
+        Ok(d)
+    }
+}
+
+impl PlanningBPlaneInfo {
+    fn from_core(info: &CoreBPlaneInfo) -> Self {
+        Self {
+            b_t: info.b_t,
+            b_r: info.b_r,
+            b_mag: info.b_mag,
+            theta: info.theta,
+        }
+    }
+}
+
+#[pyclass(name = "PlanningTransferMetadata", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PlanningTransferMetadata {
+    pub(crate) v_inf_departure: Option<[f64; 3]>,
+    pub(crate) v_inf_arrival: Option<[f64; 3]>,
+    pub(crate) c3_departure: Option<f64>,
+    pub(crate) v_inf_arrival_mag: Option<f64>,
+    pub(crate) dla: Option<f64>,
+    pub(crate) rla: Option<f64>,
+    pub(crate) e_departure: Option<f64>,
+    pub(crate) b_plane: Option<PlanningBPlaneInfo>,
+}
+
+#[pymethods]
+impl PlanningTransferMetadata {
+    #[getter]
+    fn v_inf_departure(&self) -> Option<Vec<f64>> {
+        self.v_inf_departure.map(|value| value.to_vec())
+    }
+
+    #[getter]
+    fn v_inf_arrival(&self) -> Option<Vec<f64>> {
+        self.v_inf_arrival.map(|value| value.to_vec())
+    }
+
+    #[getter]
+    fn c3_departure(&self) -> Option<f64> {
+        self.c3_departure
+    }
+
+    #[getter]
+    fn v_inf_arrival_mag(&self) -> Option<f64> {
+        self.v_inf_arrival_mag
+    }
+
+    #[getter]
+    fn dla(&self) -> Option<f64> {
+        self.dla
+    }
+
+    #[getter]
+    fn rla(&self) -> Option<f64> {
+        self.rla
+    }
+
+    #[getter]
+    fn e_departure(&self) -> Option<f64> {
+        self.e_departure
+    }
+
+    #[getter]
+    fn b_plane(&self) -> Option<PlanningBPlaneInfo> {
+        self.b_plane.clone()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        if let Some(value) = self.v_inf_departure() {
+            d.set_item("v_inf_departure", value)?;
+        }
+        if let Some(value) = self.v_inf_arrival() {
+            d.set_item("v_inf_arrival", value)?;
+        }
+        if let Some(value) = self.c3_departure {
+            d.set_item("c3_departure", value)?;
+        }
+        if let Some(value) = self.v_inf_arrival_mag {
+            d.set_item("v_inf_arrival_mag", value)?;
+        }
+        if let Some(value) = self.dla {
+            d.set_item("dla", value)?;
+        }
+        if let Some(value) = self.rla {
+            d.set_item("rla", value)?;
+        }
+        if let Some(value) = self.e_departure {
+            d.set_item("e_departure", value)?;
+        }
+        if let Some(value) = &self.b_plane {
+            d.set_item("b_plane", value.to_dict(py)?)?;
+        }
+        Ok(d)
+    }
+}
+
+impl PlanningTransferMetadata {
+    fn from_core(metadata: &CoreTransferMetadata) -> Self {
+        Self {
+            v_inf_departure: metadata.v_inf_departure,
+            v_inf_arrival: metadata.v_inf_arrival,
+            c3_departure: metadata.c3_departure,
+            v_inf_arrival_mag: metadata.v_inf_arrival_mag,
+            dla: metadata.dla,
+            rla: metadata.rla,
+            e_departure: metadata.e_departure,
+            b_plane: metadata.b_plane.as_ref().map(PlanningBPlaneInfo::from_core),
         }
     }
 }
@@ -333,11 +523,12 @@ mod tests {
     use native_core::{
         maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         objectives::types::{
-            ElementTarget, OrbitalElement, PlanningReport as CorePlanningReport,
-            PlanningResult as CorePlanningResult, SolverDiagnostics, StepResult,
+            BPlaneInfo, ElementTarget, OrbitalElement, PlanningReport as CorePlanningReport,
+            PlanningResult as CorePlanningResult, SolverDiagnostics, StepResult, TransferMetadata,
         },
         optimization::types::TerminationReason,
     };
+    use pyo3::Python;
 
     use super::*;
     use crate::types::{burn::PyBurnTrigger, maneuver_command::PyManeuverCommand};
@@ -361,7 +552,16 @@ mod tests {
                     delta_v: 0.2,
                     final_state: [0.0; 6],
                     final_epoch: 20.0,
-                    metadata: None,
+                    metadata: Some(TransferMetadata {
+                        c3_departure: Some(12.5),
+                        b_plane: Some(BPlaneInfo {
+                            b_t: 1.0,
+                            b_r: 2.0,
+                            b_mag: 3.0,
+                            theta: 4.0,
+                        }),
+                        ..TransferMetadata::default()
+                    }),
                 }],
                 diagnostics: Some(SolverDiagnostics {
                     iterations: 4,
@@ -384,6 +584,35 @@ mod tests {
         assert!(py_result.report.converged);
         assert_eq!(py_result.report.recipe_used, "unit");
         assert_eq!(py_result.report.steps[0].command_count, 1);
+        Python::attach(|py| {
+            let step_payload = py_result.report.steps[0]
+                .to_dict(py)
+                .expect("step payload should serialize");
+            assert!(
+                step_payload
+                    .contains("plan")
+                    .expect("plan membership should work"),
+                "step payload should keep the canonical per-step maneuver plan",
+            );
+            assert!(
+                step_payload
+                    .contains("final_state")
+                    .expect("final_state membership should work"),
+                "step payload should keep the step final state",
+            );
+            assert!(
+                step_payload
+                    .contains("final_epoch")
+                    .expect("final_epoch membership should work"),
+                "step payload should keep the step final epoch",
+            );
+            assert!(
+                step_payload
+                    .contains("metadata")
+                    .expect("metadata membership should work"),
+                "step payload should keep transfer metadata when present",
+            );
+        });
         assert_eq!(
             py_result
                 .report

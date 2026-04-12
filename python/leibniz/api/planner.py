@@ -18,50 +18,48 @@ from .spacecraft import Spacecraft, SpacecraftState
 
 
 def _unwrap_event_trigger(
-    trigger: EventTrigger | _native.PyEventTrigger,
+    trigger: EventTrigger,
 ) -> _native.PyEventTrigger:
     if isinstance(trigger, EventTrigger):
         return trigger.native
-    if isinstance(trigger, _native.PyEventTrigger):
-        return trigger
     raise TypeError("trigger must be an EventTrigger")
 
 
 def _unwrap_burn_trigger(
-    trigger: BurnTrigger | _native.PyBurnTrigger,
+    trigger: BurnTrigger,
 ) -> _native.PyBurnTrigger:
     if isinstance(trigger, BurnTrigger):
         return trigger.native
-    if isinstance(trigger, _native.PyBurnTrigger):
-        return trigger
     raise TypeError("trigger must be a BurnTrigger")
 
 
 def _unwrap_impulsive_burn(
-    burn: ImpulsiveBurn | _native.PyImpulsiveBurn,
+    burn: ImpulsiveBurn,
 ) -> _native.PyImpulsiveBurn:
     if isinstance(burn, ImpulsiveBurn):
         return burn.native
-    if isinstance(burn, _native.PyImpulsiveBurn):
-        return burn
     raise TypeError("burn must be an ImpulsiveBurn")
 
 
 def _unwrap_command(
-    command: ManeuverCommand | _native.PyManeuverCommand,
+    command: ManeuverCommand,
 ) -> _native.PyManeuverCommand:
     if isinstance(command, ManeuverCommand):
         return command.native
-    if isinstance(command, _native.PyManeuverCommand):
-        return command
     raise TypeError("command must be a ManeuverCommand")
 
 
 class EventTrigger:
     """Public event-trigger wrapper around the native DTO."""
 
-    def __init__(self, native_trigger: _native.PyEventTrigger) -> None:
-        self._native_trigger = native_trigger
+    def __init__(self) -> None:
+        raise TypeError("Use EventTrigger helper constructors")
+
+    @classmethod
+    def _from_native(cls, native_trigger: object) -> EventTrigger:
+        instance = cls.__new__(cls)
+        instance._native_trigger = native_trigger
+        return instance
 
     @property
     def native(self) -> _native.PyEventTrigger:
@@ -75,7 +73,7 @@ class EventTrigger:
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
-        return cls(
+        return cls._from_native(
             _native.PyEventTrigger.periapsis(
                 occurrence=occurrence,
                 offset=offset,
@@ -91,7 +89,7 @@ class EventTrigger:
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
-        return cls(
+        return cls._from_native(
             _native.PyEventTrigger.apoapsis(
                 occurrence=occurrence,
                 offset=offset,
@@ -107,7 +105,7 @@ class EventTrigger:
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
-        return cls(
+        return cls._from_native(
             _native.PyEventTrigger.ascending_node(
                 occurrence=occurrence,
                 offset=offset,
@@ -123,7 +121,7 @@ class EventTrigger:
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
-        return cls(
+        return cls._from_native(
             _native.PyEventTrigger.descending_node(
                 occurrence=occurrence,
                 offset=offset,
@@ -140,7 +138,7 @@ class EventTrigger:
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
-        return cls(
+        return cls._from_native(
             _native.PyEventTrigger.true_anomaly(
                 angle_deg,
                 occurrence=occurrence,
@@ -159,7 +157,7 @@ class EventTrigger:
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
-        return cls(
+        return cls._from_native(
             _native.PyEventTrigger.radius(
                 radius_km,
                 direction=direction,
@@ -178,7 +176,7 @@ class EventTrigger:
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
-        return cls(
+        return cls._from_native(
             _native.PyEventTrigger.closest_approach(
                 body,
                 occurrence=occurrence,
@@ -196,7 +194,7 @@ class EventTrigger:
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
-        return cls(
+        return cls._from_native(
             _native.PyEventTrigger.soi_entry(
                 body,
                 occurrence=occurrence,
@@ -214,7 +212,7 @@ class EventTrigger:
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
-        return cls(
+        return cls._from_native(
             _native.PyEventTrigger.soi_exit(
                 body,
                 occurrence=occurrence,
@@ -233,7 +231,7 @@ class EventTrigger:
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
-        return cls(
+        return cls._from_native(
             _native.PyEventTrigger.eclipse_entry(
                 body,
                 sun,
@@ -253,7 +251,7 @@ class EventTrigger:
         offset: float | None = None,
         window: list[float] | tuple[float, float] | None = None,
     ) -> EventTrigger:
-        return cls(
+        return cls._from_native(
             _native.PyEventTrigger.eclipse_exit(
                 body,
                 sun,
@@ -270,8 +268,14 @@ class EventTrigger:
 class BurnTrigger:
     """Public burn-trigger wrapper around the native DTO."""
 
-    def __init__(self, native_trigger: _native.PyBurnTrigger) -> None:
-        self._native_trigger = native_trigger
+    def __init__(self) -> None:
+        raise TypeError("Use BurnTrigger helper constructors")
+
+    @classmethod
+    def _from_native(cls, native_trigger: object) -> BurnTrigger:
+        instance = cls.__new__(cls)
+        instance._native_trigger = native_trigger
+        return instance
 
     @property
     def native(self) -> _native.PyBurnTrigger:
@@ -283,14 +287,14 @@ class BurnTrigger:
 
     @classmethod
     def epoch(cls, epoch: float) -> BurnTrigger:
-        return cls(_native.PyBurnTrigger.epoch(epoch))
+        return cls._from_native(_native.PyBurnTrigger.epoch(epoch))
 
     @classmethod
     def event(
         cls,
-        trigger: EventTrigger | _native.PyEventTrigger,
+        trigger: EventTrigger,
     ) -> BurnTrigger:
-        return cls(_native.PyBurnTrigger.event(_unwrap_event_trigger(trigger)))
+        return cls._from_native(_native.PyBurnTrigger.event(_unwrap_event_trigger(trigger)))
 
     def __repr__(self) -> str:
         return repr(self._native_trigger)
@@ -304,7 +308,7 @@ class ImpulsiveBurn:
         dv: list[float] | tuple[float, float, float],
         *,
         frame: str,
-        trigger: BurnTrigger | _native.PyBurnTrigger,
+        trigger: BurnTrigger,
         body: str | None = None,
         frame_origin: str | None = None,
     ) -> None:
@@ -335,8 +339,14 @@ class ImpulsiveBurn:
 class ManeuverCommand:
     """Public maneuver-command wrapper around the native DTO."""
 
-    def __init__(self, native_command: _native.PyManeuverCommand) -> None:
-        self._native_command = native_command
+    def __init__(self) -> None:
+        raise TypeError("Use ManeuverCommand helper constructors")
+
+    @classmethod
+    def _from_native(cls, native_command: object) -> ManeuverCommand:
+        instance = cls.__new__(cls)
+        instance._native_command = native_command
+        return instance
 
     @property
     def native(self) -> _native.PyManeuverCommand:
@@ -349,16 +359,18 @@ class ManeuverCommand:
     @classmethod
     def impulsive(
         cls,
-        burn: ImpulsiveBurn | _native.PyImpulsiveBurn,
+        burn: ImpulsiveBurn,
     ) -> ManeuverCommand:
-        return cls(_native.PyManeuverCommand.impulsive(burn=_unwrap_impulsive_burn(burn)))
+        return cls._from_native(
+            _native.PyManeuverCommand.impulsive(burn=_unwrap_impulsive_burn(burn))
+        )
 
     @classmethod
     def finite(
         cls,
         *,
         thruster_throttles: list[tuple[str, float]],
-        trigger: BurnTrigger | _native.PyBurnTrigger,
+        trigger: BurnTrigger,
         frame: str = "vnb",
         body: str | None = None,
         frame_origin: str | None = None,
@@ -366,10 +378,10 @@ class ManeuverCommand:
         direction: list[float] | tuple[float, float, float] | None = None,
         throttle: float = 1.0,
         duration_seconds: float | None = None,
-        stop_trigger: EventTrigger | _native.PyEventTrigger | None = None,
+        stop_trigger: EventTrigger | None = None,
         until_depletion: bool = False,
     ) -> ManeuverCommand:
-        return cls(
+        return cls._from_native(
             _native.PyManeuverCommand.finite(
                 thruster_throttles=list(thruster_throttles),
                 trigger=_unwrap_burn_trigger(trigger),
@@ -392,13 +404,6 @@ class ManeuverCommand:
 
 
 @dataclass
-class StepResult:
-    label: str
-    delta_v: float
-    command_count: int
-
-
-@dataclass
 class RecipeInfo:
     name: str
     description: str
@@ -408,8 +413,14 @@ class RecipeInfo:
 class ManeuverPlan:
     """Executable maneuver plan that can be handed directly to propagation."""
 
-    def __init__(self, native_plan: _native.PyManeuverPlan) -> None:
-        self._native_plan = native_plan
+    def __init__(self) -> None:
+        raise TypeError("ManeuverPlan objects are produced by Planner or native results")
+
+    @classmethod
+    def _from_native(cls, native_plan: object) -> ManeuverPlan:
+        instance = cls.__new__(cls)
+        instance._native_plan = native_plan
+        return instance
 
     @property
     def native(self) -> _native.PyManeuverPlan:
@@ -421,7 +432,7 @@ class ManeuverPlan:
 
     @property
     def commands(self) -> list[ManeuverCommand]:
-        return [ManeuverCommand(command) for command in self._native_plan.commands]
+        return [ManeuverCommand._from_native(command) for command in self._native_plan.commands]
 
     @property
     def is_empty(self) -> bool:
@@ -434,21 +445,113 @@ class ManeuverPlan:
         return f"ManeuverPlan({self.command_count} commands)"
 
 
-@dataclass
+class StepResult:
+    """Thin wrapper over the native planning step result."""
+
+    def __init__(self, native_step: object) -> None:
+        self._native_step = native_step
+
+    @property
+    def native(self) -> object:
+        return self._native_step
+
+    @property
+    def label(self) -> str:
+        return str(self._native_step.label)
+
+    @property
+    def plan(self) -> ManeuverPlan:
+        return ManeuverPlan._from_native(self._native_step.plan)
+
+    @property
+    def delta_v(self) -> float:
+        return float(self._native_step.delta_v)
+
+    @property
+    def command_count(self) -> int:
+        return int(self._native_step.command_count)
+
+    @property
+    def final_state(self) -> list[float]:
+        return list(self._native_step.final_state)
+
+    @property
+    def final_epoch(self) -> float:
+        return float(self._native_step.final_epoch)
+
+    @property
+    def metadata(self):
+        return self._native_step.metadata
+
+    def __getattr__(self, name: str):
+        return getattr(self._native_step, name)
+
+    def __repr__(self) -> str:
+        return repr(self._native_step)
+
+
 class PlanningReport:
-    converged: bool
-    recipe_used: str
-    steps: list[StepResult]
-    primer_refined: bool = False
-    diagnostics: Any | None = None
-    element_targets: list[Any] | None = None
-    capture_body: str | None = None
+    """Thin wrapper over the native planning report."""
+
+    def __init__(self, native_report: object) -> None:
+        self._native_report = native_report
+
+    @property
+    def native(self) -> object:
+        return self._native_report
+
+    @property
+    def converged(self) -> bool:
+        return bool(self._native_report.converged)
+
+    @property
+    def recipe_used(self) -> str:
+        return str(self._native_report.recipe_used)
+
+    @property
+    def steps(self) -> list[StepResult]:
+        return [StepResult(step) for step in self._native_report.steps]
+
+    @property
+    def primer_refined(self) -> bool:
+        return bool(self._native_report.primer_refined)
+
+    @property
+    def diagnostics(self):
+        return self._native_report.diagnostics
+
+    @property
+    def element_targets(self):
+        return self._native_report.element_targets
+
+    @property
+    def capture_body(self) -> str | None:
+        return self._native_report.capture_body
+
+    def __getattr__(self, name: str):
+        return getattr(self._native_report, name)
+
+    def __repr__(self) -> str:
+        return repr(self._native_report)
 
 
-@dataclass
 class PlanningResult:
-    plan: ManeuverPlan
-    report: PlanningReport
+    """Thin wrapper over the native planning result."""
+
+    def __init__(self, native_result: object) -> None:
+        self._native_result = native_result
+
+    @property
+    def native(self) -> object:
+        return self._native_result
+
+    @property
+    def plan(self) -> ManeuverPlan:
+        return ManeuverPlan._from_native(self._native_result.plan)
+
+    @property
+    def report(self) -> PlanningReport:
+        return PlanningReport(self._native_result.report)
 
     @property
     def converged(self) -> bool:
@@ -478,6 +581,12 @@ class PlanningResult:
     def capture_body(self) -> str | None:
         return self.report.capture_body
 
+    def __getattr__(self, name: str):
+        return getattr(self._native_result, name)
+
+    def __repr__(self) -> str:
+        return repr(self._native_result)
+
 
 class Planner:
     """Maneuver planner for a spacecraft using explicit context and typed state."""
@@ -489,15 +598,15 @@ class Planner:
 
     @property
     def commands(self) -> list[ManeuverCommand]:
-        return [ManeuverCommand(command) for command in self._commands]
+        return [ManeuverCommand._from_native(command) for command in self._commands]
 
     @property
     def maneuver_plan(self) -> ManeuverPlan:
-        return ManeuverPlan(_native.PyManeuverPlan(commands=list(self._commands)))
+        return ManeuverPlan._from_native(_native.PyManeuverPlan(commands=list(self._commands)))
 
     @property
     def objectives(self) -> list[ManeuverObjective]:
-        return [ManeuverObjective(objective) for objective in self._objectives]
+        return [ManeuverObjective._from_native(objective) for objective in self._objectives]
 
     @property
     def has_burns(self) -> bool:
@@ -517,7 +626,7 @@ class Planner:
         epoch: float | None = None,
         at_periapsis: bool = False,
         at_apoapsis: bool = False,
-        trigger: EventTrigger | _native.PyEventTrigger | None = None,
+        trigger: EventTrigger | None = None,
     ) -> Planner:
         resolved_trigger = trigger
         if resolved_trigger is None:
@@ -550,12 +659,12 @@ class Planner:
         body: str | None = None,
         frame_origin: str | None = None,
         epoch: float | None = None,
-        trigger: EventTrigger | _native.PyEventTrigger | None = None,
+        trigger: EventTrigger | None = None,
         guidance: str = "fixed",
         direction: list[float] | None = None,
         throttle: float = 1.0,
         duration_seconds: float | None = None,
-        stop_trigger: EventTrigger | _native.PyEventTrigger | None = None,
+        stop_trigger: EventTrigger | None = None,
         until_depletion: bool = False,
     ) -> Planner:
         if trigger is None and epoch is None:
@@ -585,7 +694,7 @@ class Planner:
 
     def add_command(
         self,
-        command: ManeuverCommand | _native.PyManeuverCommand,
+        command: ManeuverCommand,
     ) -> Planner:
         self._commands.append(_unwrap_command(command))
         return self
@@ -596,14 +705,14 @@ class Planner:
 
     def add_objective(
         self,
-        objective: ManeuverObjective | _native.PyManeuverObjective,
+        objective: ManeuverObjective,
     ) -> Planner:
         self._objectives.append(_unwrap_objective(objective))
         return self
 
     def set_constraints(
         self,
-        constraints: ObjectiveConstraints | _native.PyObjectiveConstraints | None,
+        constraints: ObjectiveConstraints | None,
     ) -> Planner:
         self._constraints = _unwrap_constraints(constraints)
         return self
@@ -660,25 +769,10 @@ class Planner:
             ctx.native,
         )
 
-        plan = ManeuverPlan(result.plan)
-        native_report = result.report
-        report = PlanningReport(
-            converged=native_report.converged,
-            recipe_used=native_report.recipe_used,
-            steps=[
-                StepResult(
-                    label=step.label,
-                    delta_v=step.delta_v,
-                    command_count=step.command_count,
-                )
-                for step in native_report.steps
-            ],
-            primer_refined=native_report.primer_refined,
-            diagnostics=native_report.diagnostics,
-            element_targets=native_report.element_targets,
-            capture_body=native_report.capture_body,
-        )
-        return PlanningResult(plan=plan, report=report)
+        # Fail fast if the native boundary violates the canonical plan/report contract.
+        result.plan
+        result.report
+        return PlanningResult(result)
 
     def list_recipes(
         self,

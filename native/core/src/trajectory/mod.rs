@@ -79,12 +79,56 @@ impl Trajectory {
         metadata: TrajectoryMetadata,
         derivatives_flat: Option<Vec<f64>>,
     ) -> LeibnizResult<Self> {
+        Self::new_with_layout_policy(
+            times,
+            states_flat,
+            dim,
+            frame,
+            units,
+            metadata,
+            derivatives_flat,
+            false,
+        )
+    }
+
+    pub(crate) fn new_internal(
+        times: Vec<f64>,
+        states_flat: Vec<f64>,
+        dim: usize,
+        frame: Frame,
+        units: UnitSystem,
+        metadata: TrajectoryMetadata,
+        derivatives_flat: Option<Vec<f64>>,
+    ) -> LeibnizResult<Self> {
+        Self::new_with_layout_policy(
+            times,
+            states_flat,
+            dim,
+            frame,
+            units,
+            metadata,
+            derivatives_flat,
+            true,
+        )
+    }
+
+    fn new_with_layout_policy(
+        times: Vec<f64>,
+        states_flat: Vec<f64>,
+        dim: usize,
+        frame: Frame,
+        units: UnitSystem,
+        metadata: TrajectoryMetadata,
+        derivatives_flat: Option<Vec<f64>>,
+        allow_internal_arbitrary_layout: bool,
+    ) -> LeibnizResult<Self> {
         Self::validate_construction(
             &times,
             states_flat.len(),
             dim,
             metadata.state_layout,
             derivatives_flat.as_ref().map(Vec::len),
+            allow_internal_arbitrary_layout,
         )?;
         Ok(Self {
             times,
@@ -245,7 +289,7 @@ impl Trajectory {
             }
         }
 
-        Trajectory::new(
+        Trajectory::new_internal(
             window_times,
             window_states,
             self.dim,
@@ -316,6 +360,7 @@ impl Trajectory {
             self.dim,
             self.metadata.state_layout,
             None,
+            true,
         )?;
         Ok(Self {
             states_flat: new_states_flat,
@@ -341,6 +386,7 @@ impl Trajectory {
             self.dim,
             self.metadata.state_layout,
             derivatives_flat.as_ref().map(Vec::len),
+            true,
         )?;
         Ok(Self {
             derivatives_flat,
@@ -425,7 +471,7 @@ impl Trajectory {
             rejected_steps: self.metadata.rejected_steps,
         };
 
-        Trajectory::new(
+        Trajectory::new_internal(
             dim_times,
             new_flat,
             output_dim,
@@ -519,7 +565,7 @@ impl Trajectory {
             rejected_steps: self.metadata.rejected_steps,
         };
 
-        Trajectory::new(
+        Trajectory::new_internal(
             self.times.clone(),
             new_flat,
             output_dim,
@@ -655,7 +701,7 @@ impl Trajectory {
             rejected_steps: self.metadata.rejected_steps,
         };
 
-        Trajectory::new(
+        Trajectory::new_internal(
             self.times.clone(),
             new_flat,
             output_dim,
@@ -748,7 +794,7 @@ impl Trajectory {
             resample_matrix(&self.times, &self.states_flat, self.dim, target_times)
         };
 
-        Trajectory::new(
+        Trajectory::new_internal(
             target_times.to_vec(),
             new_flat,
             self.dim,
@@ -771,6 +817,7 @@ impl Trajectory {
         dim: usize,
         state_layout: StateLayout,
         derivatives_len: Option<usize>,
+        allow_internal_arbitrary_layout: bool,
     ) -> LeibnizResult<()> {
         if times.is_empty() {
             return Err(LeibnizError::validation(
@@ -787,6 +834,12 @@ impl Trajectory {
         if dim == 0 {
             return Err(LeibnizError::validation(
                 "trajectory dim must be greater than zero",
+            ));
+        }
+
+        if state_layout == StateLayout::Arbitrary && !allow_internal_arbitrary_layout {
+            return Err(LeibnizError::validation(
+                "trajectory layout Arbitrary is internal-only and cannot be constructed through the public trajectory API",
             ));
         }
 
@@ -1417,7 +1470,7 @@ mod tests {
 
     #[test]
     fn state_at_rejects_arbitrary_layout_without_supported_materializer() {
-        let traj = Trajectory::new(
+        let traj = Trajectory::new_internal(
             vec![0.0, 1.0],
             vec![
                 7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 6990.0, 100.0, 0.0, -0.1, 7.49, 0.0,
@@ -1433,6 +1486,27 @@ mod tests {
         let err = traj.state_at(0.5).unwrap_err().to_string();
 
         assert!(err.contains("Arbitrary"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn public_constructor_rejects_internal_arbitrary_layout() {
+        let err = Trajectory::new(
+            vec![0.0, 1.0],
+            vec![
+                7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 6990.0, 100.0, 0.0, -0.1, 7.49, 0.0,
+            ],
+            6,
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::Arbitrary),
+            None,
+        )
+        .expect_err("public trajectory construction should reject internal arbitrary layout");
+
+        assert!(
+            err.to_string().contains("internal-only"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -1530,7 +1604,7 @@ mod tests {
         let times = vec![0.0, 1.0];
         let states = vec![0.0; 4];
         let derivs = vec![1.0; 4];
-        let traj = Trajectory::new(
+        let traj = Trajectory::new_internal(
             times,
             states,
             2,
@@ -1580,7 +1654,7 @@ mod tests {
         let times = vec![0.0, 1.0];
         let states = vec![0.0; 4];
         let derivs = vec![1.0; 4];
-        let traj = Trajectory::new(
+        let traj = Trajectory::new_internal(
             times,
             states,
             2,
@@ -1625,7 +1699,7 @@ mod tests {
         let times = vec![0.0, 1.0, 2.0];
         let states = vec![0.0, 1.0, 8.0]; // t^3
         let derivs = vec![0.0, 3.0, 12.0]; // 3*t^2
-        let traj = Trajectory::new(
+        let traj = Trajectory::new_internal(
             times,
             states,
             1,
@@ -1673,7 +1747,7 @@ mod tests {
         let times = vec![0.0, 1.0, 2.0];
         let states = vec![10.0, 20.0, 30.0];
         let derivs = vec![1.0, 2.0, 3.0];
-        let traj = Trajectory::new(
+        let traj = Trajectory::new_internal(
             times.clone(),
             states.clone(),
             1,
@@ -1946,7 +2020,7 @@ mod tests {
 
     #[test]
     fn sample_at_single_point_trajectory() {
-        let traj = Trajectory::new(
+        let traj = Trajectory::new_internal(
             vec![5.0],
             vec![1.0, 2.0],
             2,
@@ -2274,7 +2348,7 @@ mod tests {
             FrameOrigin::CentralBody("earth".into()),
             FrameAxes::Inertial(InertialAxes::EclipJ2000),
         );
-        let traj = Trajectory::new(
+        let traj = Trajectory::new_internal(
             vec![0.0, 1.0],
             vec![
                 7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 6990.0, 100.0, 0.0, -0.1, 7.49, 0.0,

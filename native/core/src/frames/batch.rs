@@ -17,23 +17,23 @@ pub const MAX_BATCH_FRAME_SIZE: usize = 1_000;
 // ---------------------------------------------------------------------------
 
 /// One trajectory to transform within a batch.
-pub struct BatchFrameItem {
+pub(crate) struct BatchFrameItem {
     pub trajectory_states: Vec<Vec<f64>>,
     pub trajectory_times: Option<Vec<f64>>,
 }
 
 /// Result for a single item within a batch frame transform.
-pub enum BatchFrameItemResult {
+pub(crate) enum BatchFrameItemResult {
     Ok(Option<Vec<Vec<f64>>>),
     Err(LeibnizError),
 }
 
 impl BatchFrameItemResult {
-    pub fn is_ok(&self) -> bool {
+    pub(crate) fn is_ok(&self) -> bool {
         matches!(self, Self::Ok(..))
     }
 
-    pub fn is_err(&self) -> bool {
+    pub(crate) fn is_err(&self) -> bool {
         matches!(self, Self::Err(_))
     }
 }
@@ -43,7 +43,7 @@ impl BatchFrameItemResult {
 // ---------------------------------------------------------------------------
 
 /// Input for a batch frame transformation.
-pub struct BatchFrameRequest {
+pub(crate) struct BatchFrameRequest {
     /// Shared body ephemeris (transformed once using the reference trajectory).
     pub body_ephemeris: FrameBundle,
     /// Shared sample times for body ephemeris.
@@ -59,7 +59,7 @@ pub struct BatchFrameRequest {
 }
 
 /// Response from a batch frame transformation.
-pub struct BatchFrameResponse {
+pub(crate) struct BatchFrameResponse {
     /// Transformed body ephemeris (computed once from the reference trajectory).
     pub body_ephemeris: FrameBundle,
     /// Per-trajectory results in the same order as input items.
@@ -78,11 +78,11 @@ impl fmt::Debug for BatchFrameResponse {
 }
 
 impl BatchFrameResponse {
-    pub fn success_count(&self) -> usize {
+    pub(crate) fn success_count(&self) -> usize {
         self.trajectory_results.iter().filter(|r| r.is_ok()).count()
     }
 
-    pub fn failure_count(&self) -> usize {
+    pub(crate) fn failure_count(&self) -> usize {
         self.trajectory_results
             .iter()
             .filter(|r| r.is_err())
@@ -99,11 +99,11 @@ impl BatchFrameResponse {
 /// Transforms N trajectories from one frame to another in parallel using rayon.
 /// Body ephemeris is transformed once (from the reference trajectory).
 /// Per-trajectory state transforms and ground tracks run in parallel.
-pub struct BatchFrameService;
+pub(crate) struct BatchFrameService;
 
 impl BatchFrameService {
     /// Run a batch frame transform using the global rayon pool.
-    pub fn run(
+    pub(crate) fn run(
         ctx: &Context<'_>,
         request: BatchFrameRequest,
         max_threads: Option<usize>,

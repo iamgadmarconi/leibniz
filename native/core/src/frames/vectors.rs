@@ -46,7 +46,7 @@ pub struct LvlhResult {
 ///
 /// Returns basis matrices where `basis[i][axis]` is the axis vector (x=0, y=1, z=2)
 /// expressed in J2000 inertial coordinates.
-pub fn frame_xyz_basis(
+pub(crate) fn frame_xyz_basis(
     ctx: &Context<'_>,
     frame_type: &str,
     reference_body: &str,
@@ -264,7 +264,7 @@ fn identity_basis() -> Basis3 {
 
 /// Combined request for frame vectors.
 #[derive(Clone, Debug)]
-pub struct FrameVectorsRequest {
+pub(crate) struct FrameVectorsRequest {
     pub body_ephemeris: crate::frames::FrameBundle,
     pub trajectory_states: Option<Vec<Vec<f64>>>,
     pub sample_times: Option<Vec<f64>>,
@@ -280,7 +280,7 @@ pub struct FrameVectorsBundle {
 
 impl FrameVectorsRequest {
     /// Compute frame XYZ basis and optionally LVLH.
-    pub fn compute(
+    pub(crate) fn compute(
         self,
         ctx: &Context<'_>,
         frame_type: &str,

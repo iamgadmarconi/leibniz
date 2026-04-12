@@ -564,7 +564,7 @@ mod tests {
         let spice = NullSpice;
         let bodies = BodyRegistry::new();
         let ctx = Context::new(&spice, &bodies);
-        let traj = Trajectory::new(
+        let traj = Trajectory::new_internal(
             vec![0.0, 10.0],
             vec![
                 7000.0, 10.0, 20.0, 1.0, 7.5, 0.5, 7100.0, 11.0, 21.0, 1.5, 7.0, 0.25,

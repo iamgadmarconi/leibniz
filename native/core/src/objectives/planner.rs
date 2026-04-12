@@ -248,11 +248,10 @@ fn execute_step(
         }
 
         StepKind::MgaTour { .. } => {
-            // MGA tour delegation: requires the MGA optimizer infrastructure.
-            // For now return a placeholder; full integration will land once the
-            // planner owns the remaining ephemeris-backed MGA optimization path.
+            // MGA tour planning is expected to execute through the transfer
+            // service boundary. The planner-side wiring has not landed yet.
             Err(LeibnizError::validation(
-                "MGA tour objectives require ephemeris-backed MGA optimization support",
+                "MGA tour objectives are not yet wired to the transfer service boundary",
             ))
         }
 
@@ -821,6 +820,10 @@ mod tests {
         .expect_err("mga tour should remain unavailable");
 
         assert!(!err.to_string().contains("Python service layer"));
+        assert!(
+            err.to_string().contains("transfer service"),
+            "planner MGA-tour failures should point at the transfer boundary rather than claim planner ownership"
+        );
     }
 
     #[test]

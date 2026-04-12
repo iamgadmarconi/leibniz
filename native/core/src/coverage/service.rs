@@ -4,7 +4,7 @@ use crate::{
     coverage::{
         CoverageGridRequest, CoverageResult, GroundTrack, GroundTrackRequest, GroundTrackService,
     },
-    dynamics::providers::ResolvedEnvironment,
+    dynamics::providers::{EnvironmentResolutionRequirements, ResolvedEnvironment},
     errors::{LeibnizError, LeibnizResult},
     frames::FrameOrigin,
     scenario::BodyId,
@@ -33,11 +33,13 @@ impl CoverageService {
             .time_span
             .unwrap_or_else(|| absolute_trajectory_time_span(&request.trajectory));
         let resolve_times = [time_span.0 - scenario_epoch, time_span.1 - scenario_epoch];
-        let environment_scenario = request
-            .scenario
-            .as_ref()
-            .with_environment_requirements(std::iter::empty(), std::iter::once(reference_body))?;
-        let environment = ctx.resolve_environment(environment_scenario.as_ref(), &resolve_times)?;
+        let requirements =
+            EnvironmentResolutionRequirements::default().with_rotation_body(reference_body);
+        let environment = ctx.resolve_environment_with_requirements(
+            request.scenario.as_ref(),
+            &resolve_times,
+            &requirements,
+        )?;
         let resolved_body = environment.resolved_body(reference_body).ok_or_else(|| {
             LeibnizError::validation(format!(
                 "coverage reference body '{}' is missing resolved body metadata",
@@ -86,11 +88,12 @@ impl CoverageService {
             trajectory_epoch + sample_times[0] - scenario_epoch,
             trajectory_epoch + sample_times[sample_times.len() - 1] - scenario_epoch,
         ];
-        let environment_scenario = request
-            .scenario
-            .as_ref()
-            .with_environment_requirements(std::iter::empty(), std::iter::once(reference_body))?;
-        let environment = ctx.resolve_environment(environment_scenario.as_ref(), &resolve_times)?;
+        let requirements = ground_track_environment_requirements(request, reference_body)?;
+        let environment = ctx.resolve_environment_with_requirements(
+            request.scenario.as_ref(),
+            &resolve_times,
+            &requirements,
+        )?;
         let body_fixed_states = trajectory_body_fixed_states(
             &request.trajectory,
             reference_body.as_str(),
@@ -110,6 +113,26 @@ fn absolute_trajectory_time_span(trajectory: &Trajectory) -> (f64, f64) {
         Some(epoch_et) => (epoch_et + times[0], epoch_et + times[times.len() - 1]),
         None => (times[0], times[times.len() - 1]),
     }
+}
+
+fn ground_track_environment_requirements(
+    request: &GroundTrackRequest,
+    reference_body: &BodyId,
+) -> LeibnizResult<EnvironmentResolutionRequirements> {
+    let mut requirements =
+        EnvironmentResolutionRequirements::default().with_rotation_body(reference_body);
+    match &request.trajectory.frame().origin {
+        FrameOrigin::CentralBody(name) => {
+            let body_id = BodyId::new(name.clone())?;
+            requirements = requirements.with_vector_body(&body_id);
+        }
+        FrameOrigin::Sun => {
+            let sun = BodyId::new("sun").expect("static body ids should always be valid");
+            requirements = requirements.with_vector_body(&sun);
+        }
+        FrameOrigin::Opaque(_) | FrameOrigin::SystemBarycenter { .. } => {}
+    }
+    Ok(requirements)
 }
 
 fn trajectory_body_fixed_states(
@@ -453,6 +476,27 @@ mod tests {
         .expect("trajectory should build")
     }
 
+    fn moon_centered_trajectory() -> Trajectory {
+        Trajectory::new(
+            vec![0.0, 60.0, 120.0],
+            vec![
+                7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 6990.0, 450.0, 0.0, -0.5, 7.4, 0.0, 6960.0, 900.0,
+                0.0, -1.0, 7.3, 0.0,
+            ],
+            6,
+            Frame::body_j2000("moon"),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: Some(0.0),
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 2,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .expect("trajectory should build")
+    }
+
     #[test]
     fn coverage_service_uses_scenario_central_body_by_default() {
         let ctx = test_context();
@@ -482,6 +526,31 @@ mod tests {
         let track = CoverageService::ground_track(&request, ctx).expect(
             "ground track should resolve once and consume prepared body providers relative to the scenario central body",
         );
+
+        assert_eq!(track.sc_lat.len(), request.trajectory.n_points());
+        assert_eq!(track.sc_lon.len(), request.trajectory.n_points());
+        assert_eq!(track.sc_r.len(), request.trajectory.n_points());
+    }
+
+    #[test]
+    fn coverage_service_resolves_trajectory_origin_bodies_before_runtime() {
+        let ctx = test_context();
+        let request = GroundTrackRequest {
+            scenario: ScenarioSpec::new(
+                DynamicsSpec::TwoBody,
+                "J2000",
+                Some(0.0),
+                Some(body("earth")),
+                vec![body("earth")],
+                Vec::new(),
+            )
+            .expect("scenario should build"),
+            trajectory: moon_centered_trajectory(),
+            reference_body: Some(body("earth")),
+        };
+
+        let track = CoverageService::ground_track(&request, ctx)
+            .expect("ground track should pre-resolve trajectory-origin bodies");
 
         assert_eq!(track.sc_lat.len(), request.trajectory.n_points());
         assert_eq!(track.sc_lon.len(), request.trajectory.n_points());

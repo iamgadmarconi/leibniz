@@ -3,7 +3,7 @@ use crate::{
     context::Context,
     errors::LeibnizResult,
     maneuvers::types::ManeuverPlan,
-    objectives::{ObjectivePlanner, PlanningService, types::PlanningResult},
+    objectives::{PlanningService, service::ObjectivePlanner, types::PlanningResult},
     recipes::types::RecipeInfo,
     scenario::ScenarioSpec,
     spacecraft::{Spacecraft, SpacecraftState},
@@ -82,12 +82,12 @@ impl PlanningRequest {
         ))
     }
 
-    pub fn plan(&self) -> LeibnizResult<PlanningResult> {
+    pub(crate) fn plan(&self) -> LeibnizResult<PlanningResult> {
         let context = self.execution_context()?;
         ObjectivePlanner::new().plan(&self.objective, &self.constraints, self.strategy, &context)
     }
 
-    pub fn list_available_recipes(&self) -> LeibnizResult<Vec<RecipeInfo>> {
+    pub(crate) fn list_available_recipes(&self) -> LeibnizResult<Vec<RecipeInfo>> {
         let context = self.execution_context()?;
         Ok(ObjectivePlanner::new().list_available(&self.objective, &context))
     }
@@ -130,6 +130,21 @@ mod tests {
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         spice::SpiceBackend,
     };
+
+    #[test]
+    fn planning_request_keeps_execution_methods_off_the_public_surface() {
+        let source = include_str!("request.rs");
+        let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            !production_surface.contains("pub fn plan(&self)"),
+            "PlanningRequest should not expose planning execution as a public duplicate seam"
+        );
+        assert!(
+            !production_surface.contains("pub fn list_available_recipes(&self)"),
+            "PlanningRequest should not expose recipe listing as a public duplicate seam"
+        );
+    }
 
     #[derive(Clone, Copy)]
     struct StubSpice;
@@ -852,6 +867,74 @@ mod tests {
                 .context
                 .body_state("moon", request.context.planning_window.latest),
             "SOI searches must see body motion over the prepared planning horizon"
+        );
+    }
+
+    #[test]
+    fn planning_request_enriches_body_access_for_wait_events_outside_scenario_body_ids() {
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::WaitFor {
+                condition: WaitCondition::Event {
+                    event: EventCondition::SoiEntry {
+                        body: EventBodyRef::name("moon"),
+                    },
+                    occurrence: 1,
+                },
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            two_body_scenario(),
+            spacecraft(),
+            state(),
+            ManeuverPlan::default(),
+            context(),
+        )
+        .expect("typed planning request should build");
+
+        assert!(
+            request.context.body_state("moon", 0.0).is_some(),
+            "planning preparation should pre-resolve event bodies even when they are outside scenario body_ids"
+        );
+        assert_ne!(
+            request.context.body_state("moon", 0.0),
+            request
+                .context
+                .body_state("moon", request.context.planning_window.latest),
+            "prepared planning body access must stay time-varying across the planning horizon"
+        );
+    }
+
+    #[test]
+    fn planning_request_execution_context_enriches_prior_plan_body_requirements() {
+        let prior_plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive({
+            let mut burn = ImpulsiveBurnSpec::with_frame(10.0, [0.0, 0.1, 0.0], BurnFrame::Vnb);
+            burn.frame.origin = FrameOriginRef::Body("moon".into());
+            burn
+        })])
+        .expect("prior plan should build")
+        .into_inner();
+
+        let request = PlanningRequest::from_scenario_spec_with_spacecraft_state(
+            ManeuverObjective::Circularize {
+                at: CircularizeLocation::Optimal,
+            },
+            ObjectiveConstraints::default(),
+            SolverStrategy::Auto,
+            two_body_scenario(),
+            spacecraft(),
+            state(),
+            prior_plan,
+            context(),
+        )
+        .expect("planning request should build");
+        let execution_context = request.execution_context().expect(
+            "execution-context materialization should pre-resolve named-body prior-plan requirements",
+        );
+
+        assert!(
+            execution_context
+                .body_state("moon", execution_context.epoch)
+                .is_some()
         );
     }
 

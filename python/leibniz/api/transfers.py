@@ -405,11 +405,6 @@ class Transfer:
     ) -> MGASequenceEnumeration:
         """Enumerate valid MGA flyby sequences between departure and arrival bodies."""
         candidates = flyby_candidates or ["venus", "earth", "mars", "jupiter"]
-        reg = ctx.native.bodies()
-        for c in candidates:
-            if reg.get(c.strip().lower()) is None:
-                from ..core.errors import ValidationError
-                raise ValidationError(f"Unknown body '{c}'.")
 
         raw = _native.enumerate_mga_sequences_native(
             departure_body=self._dep_key,

@@ -2,9 +2,9 @@ use native_core::{
     center_manifold::types::{CenterManifoldSeedingStrategy, CenterSectionCoord},
     cr3bp::{
         Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldMapRequest, Cr3bpCenterManifoldRequest,
-        Cr3bpHeteroclinicConnectionsRequest, Cr3bpLibrationPointId, Cr3bpManifoldRequest,
-        Cr3bpOrbitFamilyRequest, Cr3bpOrbitFamilyTarget, Cr3bpService, Cr3bpStateGeometryRequest,
-        Cr3bpZenith, libration_points, list_named_systems,
+        Cr3bpHeteroclinicConnectionsRequest, Cr3bpLibrationPointId, Cr3bpLibrationPointsRequest,
+        Cr3bpManifoldRequest, Cr3bpOrbitFamilyRequest, Cr3bpOrbitFamilyTarget, Cr3bpService,
+        Cr3bpStateGeometryRequest, Cr3bpZenith, list_named_systems,
         service::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest},
     },
 };
@@ -91,10 +91,19 @@ fn cr3bp_state_geometry<'py>(
 }
 
 #[pyfunction]
-fn generate_cr3bp_libration_points(system: PyCr3bpSystemInput) -> PyResult<Cr3bpLibrationPointSet> {
+fn generate_cr3bp_libration_points(
+    py: Python<'_>,
+    system: PyCr3bpSystemInput,
+) -> PyResult<Cr3bpLibrationPointSet> {
     let system = system.to_core()?;
-    let points = libration_points(system.mu).map_err(to_py_err)?;
-    let typed_points = points
+    let request = Cr3bpLibrationPointsRequest {
+        system: system.clone(),
+    };
+    let result = py
+        .detach(move || Cr3bpService::generate_libration_points(request))
+        .map_err(to_py_err)?;
+    let typed_points = result
+        .points
         .into_iter()
         .map(|point| Cr3bpLibrationPoint {
             id: point.id.index(),
@@ -120,6 +129,7 @@ fn generate_cr3bp_libration_points(system: PyCr3bpSystemInput) -> PyResult<Cr3bp
 #[pyfunction]
 #[pyo3(signature = (system, family, libration_point, amplitude_x=None, amplitude_y=None, amplitude_z=None, zenith="northern", target_jacobi=None, phi=0.0, psi=0.0))]
 fn generate_cr3bp_initial_condition(
+    py: Python<'_>,
     system: PyCr3bpSystemInput,
     family: &str,
     libration_point: usize,
@@ -136,7 +146,7 @@ fn generate_cr3bp_initial_condition(
     let family = parse_initial_condition_family(family).map_err(to_py_err)?;
     let zenith = parse_zenith(zenith)?;
     let family_name = family.as_str().to_string();
-    let result = Cr3bpService::generate_initial_condition(Cr3bpInitialConditionRequest {
+    let request = Cr3bpInitialConditionRequest {
         system: system.clone(),
         family,
         libration_point,
@@ -147,8 +157,10 @@ fn generate_cr3bp_initial_condition(
         target_jacobi,
         phi,
         psi,
-    })
-    .map_err(to_py_err)?;
+    };
+    let result = py
+        .detach(move || Cr3bpService::generate_initial_condition(request))
+        .map_err(to_py_err)?;
     Ok(Cr3bpInitialConditionResult {
         system: system.key(),
         family: family_name,
@@ -192,10 +204,8 @@ fn generate_cr3bp_orbit_family(
     let trajectories = result
         .members
         .iter()
-        .map(|member| Trajectory {
-            inner: member.trajectory.clone(),
-        })
-        .collect();
+        .map(|member| Trajectory::from_core_public(member.trajectory.clone()))
+        .collect::<PyResult<Vec<_>>>()?;
     Ok(Cr3bpOrbitFamilyResult {
         system: system.key(),
         family: family.as_str().to_string(),
@@ -249,8 +259,8 @@ fn generate_cr3bp_manifold(
         .trajectories
         .iter()
         .cloned()
-        .map(|inner| Trajectory { inner })
-        .collect();
+        .map(Trajectory::from_core_public)
+        .collect::<PyResult<Vec<_>>>()?;
     Ok(Cr3bpManifoldResult {
         system: system.key(),
         family: family.as_str().to_string(),
@@ -782,100 +792,157 @@ mod tests {
     }
 
     #[test]
+    fn generate_cr3bp_libration_points_uses_service_boundary_and_releases_gil() {
+        let source = include_str!("cr3bp.rs");
+        let start = source
+            .find("fn generate_cr3bp_libration_points")
+            .expect("generate_cr3bp_libration_points should exist");
+        let end = source[start..]
+            .find("fn generate_cr3bp_initial_condition")
+            .map(|offset| start + offset)
+            .expect("generate_cr3bp_initial_condition should delimit libration-point binding");
+        let body = &source[start..end];
+
+        assert!(
+            body.contains("Cr3bpService::generate_libration_points"),
+            "libration-point binding should execute through the canonical CR3BP service boundary"
+        );
+        assert!(
+            body.contains(".detach("),
+            "libration-point binding must release the GIL before native execution"
+        );
+        assert!(
+            !body.contains("libration_points(system.mu)"),
+            "bindings must not expose the deep libration-point helper as the public CR3BP path"
+        );
+    }
+
+    #[test]
+    fn generate_cr3bp_initial_condition_releases_gil_before_service_execution() {
+        let source = include_str!("cr3bp.rs");
+        let start = source
+            .find("fn generate_cr3bp_initial_condition")
+            .expect("generate_cr3bp_initial_condition should exist");
+        let end = source[start..]
+            .find("fn generate_cr3bp_orbit_family")
+            .map(|offset| start + offset)
+            .expect("generate_cr3bp_orbit_family should delimit initial-condition binding");
+        let body = &source[start..end];
+
+        assert!(
+            body.contains("Cr3bpService::generate_initial_condition"),
+            "initial-condition binding should dispatch through the canonical CR3BP service"
+        );
+        assert!(
+            body.contains(".detach("),
+            "initial-condition binding must release the GIL before native execution"
+        );
+    }
+
+    #[test]
     fn generate_cr3bp_initial_condition_matches_core_service() {
-        let binding_result = generate_cr3bp_initial_condition(
-            crate::types::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
-            "halo",
-            1,
-            None,
-            None,
-            Some(0.01),
-            "northern",
-            None,
-            0.0,
-            0.0,
-        )
-        .expect("binding initial-condition call should succeed");
+        Python::initialize();
+        Python::attach(|py| {
+            let binding_result = generate_cr3bp_initial_condition(
+                py,
+                crate::types::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
+                "halo",
+                1,
+                None,
+                None,
+                Some(0.01),
+                "northern",
+                None,
+                0.0,
+                0.0,
+            )
+            .expect("binding initial-condition call should succeed");
 
-        let system = Cr3bpDynamicSystem::from_static(
-            &named_system("earth_moon").expect("earth_moon should resolve"),
-        );
-        let core_result = Cr3bpService::generate_initial_condition(Cr3bpInitialConditionRequest {
-            system: system.clone(),
-            family: Cr3bpInitialConditionFamily::Periodic(Cr3bpPeriodicOrbitFamily::Halo),
-            libration_point: Cr3bpLibrationPointId::L1,
-            amplitude_x: None,
-            amplitude_y: None,
-            amplitude_z: Some(0.01),
-            zenith: Cr3bpZenith::Northern,
-            target_jacobi: None,
-            phi: 0.0,
-            psi: 0.0,
-        })
-        .expect("core initial-condition service should succeed");
+            let system = Cr3bpDynamicSystem::from_static(
+                &named_system("earth_moon").expect("earth_moon should resolve"),
+            );
+            let core_result =
+                Cr3bpService::generate_initial_condition(Cr3bpInitialConditionRequest {
+                    system: system.clone(),
+                    family: Cr3bpInitialConditionFamily::Periodic(Cr3bpPeriodicOrbitFamily::Halo),
+                    libration_point: Cr3bpLibrationPointId::L1,
+                    amplitude_x: None,
+                    amplitude_y: None,
+                    amplitude_z: Some(0.01),
+                    zenith: Cr3bpZenith::Northern,
+                    target_jacobi: None,
+                    phi: 0.0,
+                    psi: 0.0,
+                })
+                .expect("core initial-condition service should succeed");
 
-        assert_eq!(binding_result.family, "halo");
-        assert_eq!(binding_result.libration_point, 1);
-        assert_eq!(
-            binding_result.initial_state.state_vector(),
-            core_result.initial_state.to_state_vector()
-        );
-        assert_eq!(
-            binding_result.initial_state.state_layout_id(),
-            "translational6"
-        );
-        assert_eq!(
-            binding_result.initial_state.frame_semantics_id(),
-            "rotating_nondimensional"
-        );
-        assert_eq!(binding_result.initial_state.time_tag_id(), "nondimensional");
-        assert_eq!(binding_result.initial_state.epoch_value(), 0.0);
-        assert_eq!(
-            binding_result.initial_state.frame_name(),
-            system.frame_name()
-        );
-        assert_eq!(binding_result.period_nd, core_result.period_nd);
-        assert_eq!(binding_result.jacobi, Some(core_result.jacobi));
+            assert_eq!(binding_result.family, "halo");
+            assert_eq!(binding_result.libration_point, 1);
+            assert_eq!(
+                binding_result.initial_state.state_vector(),
+                core_result.initial_state.to_state_vector()
+            );
+            assert_eq!(
+                binding_result.initial_state.state_layout_id(),
+                "translational6"
+            );
+            assert_eq!(
+                binding_result.initial_state.frame_semantics_id(),
+                "rotating_nondimensional"
+            );
+            assert_eq!(binding_result.initial_state.time_tag_id(), "nondimensional");
+            assert_eq!(binding_result.initial_state.epoch_value(), 0.0);
+            assert_eq!(
+                binding_result.initial_state.frame_name(),
+                system.frame_name()
+            );
+            assert_eq!(binding_result.period_nd, core_result.period_nd);
+            assert_eq!(binding_result.jacobi, Some(core_result.jacobi));
+        });
     }
 
     #[test]
     fn generate_cr3bp_initial_condition_accepts_typed_dynamic_system_input() {
-        let system = crate::types::cr3bp::PyCr3bpSystem {
-            inner: Cr3bpDynamicSystem::new("mars", "phobos", 42828.375816, 0.0007112, 9376.0)
-                .expect("dynamic system should build"),
-        };
+        Python::initialize();
+        Python::attach(|py| {
+            let system = crate::types::cr3bp::PyCr3bpSystem {
+                inner: Cr3bpDynamicSystem::new("mars", "phobos", 42828.375816, 0.0007112, 9376.0)
+                    .expect("dynamic system should build"),
+            };
 
-        let result = generate_cr3bp_initial_condition(
-            crate::types::cr3bp::PyCr3bpSystemInput::Typed(system),
-            "halo",
-            1,
-            None,
-            None,
-            Some(0.01),
-            "northern",
-            None,
-            0.0,
-            0.0,
-        )
-        .expect("binding initial-condition call should accept typed dynamic systems");
+            let result = generate_cr3bp_initial_condition(
+                py,
+                crate::types::cr3bp::PyCr3bpSystemInput::Typed(system),
+                "halo",
+                1,
+                None,
+                None,
+                Some(0.01),
+                "northern",
+                None,
+                0.0,
+                0.0,
+            )
+            .expect("binding initial-condition call should accept typed dynamic systems");
 
-        assert_eq!(result.system, "mars_phobos");
-        assert_eq!(result.initial_state.state_layout_id(), "translational6");
-        assert_eq!(
-            result.initial_state.frame_semantics_id(),
-            "rotating_nondimensional"
-        );
-        assert_eq!(result.initial_state.time_tag_id(), "nondimensional");
-        assert_eq!(result.initial_state.epoch_value(), 0.0);
-        assert_eq!(result.initial_state.frame_name(), "MARS_PHOBOS_ROT");
-        assert!(
-            result
-                .initial_state
-                .state_vector()
-                .iter()
-                .all(|value| value.is_finite())
-        );
-        assert_eq!(result.mu, 0.0007112 / (42828.375816 + 0.0007112));
+            assert_eq!(result.system, "mars_phobos");
+            assert_eq!(result.initial_state.state_layout_id(), "translational6");
+            assert_eq!(
+                result.initial_state.frame_semantics_id(),
+                "rotating_nondimensional"
+            );
+            assert_eq!(result.initial_state.time_tag_id(), "nondimensional");
+            assert_eq!(result.initial_state.epoch_value(), 0.0);
+            assert_eq!(result.initial_state.frame_name(), "MARS_PHOBOS_ROT");
+            assert!(
+                result
+                    .initial_state
+                    .state_vector()
+                    .iter()
+                    .all(|value| value.is_finite())
+            );
+            assert_eq!(result.mu, 0.0007112 / (42828.375816 + 0.0007112));
+        });
     }
 
     #[test]

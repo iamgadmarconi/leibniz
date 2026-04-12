@@ -7,7 +7,7 @@ use crate::{
     coverage::station::geodetic_to_ecef_spherical,
     dynamics::{
         perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
-        providers::ResolvedEnvironment,
+        providers::{EnvironmentResolutionRequirements, ResolvedEnvironment},
     },
     errors::{LeibnizError, LeibnizResult},
     scenario::{BodyId, ScenarioSpec},
@@ -97,12 +97,12 @@ impl AccessService {
             request.time_span.0 - time_origin_epoch,
             request.time_span.1 - time_origin_epoch,
         ];
-        let rotation_bodies = access_rotation_bodies(&request.observer, &request.target);
-        let environment_scenario = request
-            .scenario
-            .as_ref()
-            .with_environment_requirements(std::iter::empty(), rotation_bodies.iter())?;
-        let environment = ctx.resolve_environment(environment_scenario.as_ref(), &resolve_times)?;
+        let requirements = access_environment_requirements(&request.observer, &request.target);
+        let environment = ctx.resolve_environment_with_requirements(
+            request.scenario.as_ref(),
+            &resolve_times,
+            &requirements,
+        )?;
         let observer = resolve_endpoint(
             &request.observer,
             request.scenario.as_ref(),
@@ -127,20 +127,18 @@ impl AccessService {
     }
 }
 
-fn access_rotation_bodies(
+fn access_environment_requirements(
     observer: &AccessEndpointSpec,
     target: &AccessEndpointSpec,
-) -> Vec<BodyId> {
-    let mut bodies = Vec::new();
+) -> EnvironmentResolutionRequirements {
+    let mut requirements = EnvironmentResolutionRequirements::default();
     for body in [surface_point_body(observer), surface_point_body(target)]
         .into_iter()
         .flatten()
     {
-        if !bodies.iter().any(|candidate| candidate == body) {
-            bodies.push(body.clone());
-        }
+        requirements = requirements.with_rotation_body(body);
     }
-    bodies
+    requirements
 }
 
 fn surface_point_body(spec: &AccessEndpointSpec) -> Option<&BodyId> {

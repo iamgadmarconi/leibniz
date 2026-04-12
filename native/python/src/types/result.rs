@@ -440,11 +440,9 @@ impl PropagationResponse {
 impl PropagationResponse {
     pub(crate) fn from_response(
         resp: native_core::propagation::service::PropagationResponse,
-    ) -> Self {
-        Self {
-            trajectory: Trajectory {
-                inner: resp.trajectory,
-            },
+    ) -> PyResult<Self> {
+        Ok(Self {
+            trajectory: Trajectory::from_core_public(resp.trajectory)?,
             event: resp.event.map(PyEventOutcome::from_core),
             maneuver_report: resp.maneuver_report.map(ManeuverExecutionReport::from_core),
             accel_diagnostics: resp
@@ -452,7 +450,7 @@ impl PropagationResponse {
                 .map(AccelerationDiagnostics::from_core),
             provider_cache_stats: PyProviderCacheStats::from_core(resp.provider_cache_stats),
             egm_cache_stats: PyCacheStats::from_core(resp.egm_cache_stats),
-        }
+        })
     }
 }
 
@@ -651,11 +649,80 @@ impl AccelerationDiagnostics {
 // Batch propagation result
 // ---------------------------------------------------------------------------
 
+#[pyclass(name = "LeibnizErrorInfo", frozen, skip_from_py_object)]
+#[derive(Debug, Clone)]
+pub struct LeibnizErrorInfo {
+    pub(crate) kind: String,
+    pub(crate) message: String,
+}
+
+#[pymethods]
+impl LeibnizErrorInfo {
+    #[getter]
+    fn kind(&self) -> String {
+        self.kind.clone()
+    }
+
+    #[getter]
+    fn message(&self) -> String {
+        self.message.clone()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("kind", &self.kind)?;
+        d.set_item("message", &self.message)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LeibnizErrorInfo(kind='{}', message='{}')",
+            self.kind, self.message
+        )
+    }
+
+    fn __str__(&self) -> String {
+        self.message.clone()
+    }
+}
+
+impl LeibnizErrorInfo {
+    pub(crate) fn from_core(error: native_core::errors::LeibnizError) -> Self {
+        match error {
+            native_core::errors::LeibnizError::Validation(message) => Self {
+                kind: "validation".to_string(),
+                message,
+            },
+            native_core::errors::LeibnizError::Config(message) => Self {
+                kind: "config".to_string(),
+                message,
+            },
+            native_core::errors::LeibnizError::Integration(message) => Self {
+                kind: "integration".to_string(),
+                message,
+            },
+            native_core::errors::LeibnizError::Runtime(message) => Self {
+                kind: "runtime".to_string(),
+                message,
+            },
+            native_core::errors::LeibnizError::ValueError(message) => Self {
+                kind: "value_error".to_string(),
+                message,
+            },
+            native_core::errors::LeibnizError::External(error) => Self {
+                kind: "external".to_string(),
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
 #[pyclass(name = "BatchItemResult", frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct BatchItemResult {
     pub(crate) response: Option<PropagationResponse>,
-    pub(crate) error: Option<String>,
+    pub(crate) error: Option<LeibnizErrorInfo>,
 }
 
 #[pymethods]
@@ -666,7 +733,7 @@ impl BatchItemResult {
     }
 
     #[getter]
-    fn error(&self) -> Option<String> {
+    fn error(&self) -> Option<LeibnizErrorInfo> {
         self.error.clone()
     }
 
@@ -683,14 +750,20 @@ impl BatchItemResult {
         if let Some(response) = &self.response {
             d.set_item("response", response.to_dict(py)?)?;
         }
-        d.set_item("error", self.error.clone())?;
+        if let Some(error) = &self.error {
+            d.set_item("error", error.to_dict(py)?)?;
+        } else {
+            d.set_item("error", py.None())?;
+        }
         Ok(d)
     }
 
     fn __repr__(&self) -> String {
         match (&self.response, &self.error) {
             (Some(_), None) => "BatchItemResult(ok)".to_string(),
-            (None, Some(error)) => format!("BatchItemResult(err={error})"),
+            (None, Some(error)) => {
+                format!("BatchItemResult(err={}): {}", error.kind, error.message)
+            }
             _ => "BatchItemResult(empty)".to_string(),
         }
     }

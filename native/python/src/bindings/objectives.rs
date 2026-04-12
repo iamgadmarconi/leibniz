@@ -60,17 +60,18 @@ fn plan_objective(
     let ctx = ctx.inner;
     let result = py
         .detach(move || {
-            native_core::objectives::PlanningRequest::from_scenario_spec_with_spacecraft_state(
-                objective,
-                constraints,
-                strategy,
-                scenario,
-                spacecraft,
-                initial_state,
-                prior_plan,
-                ctx,
-            )?
-            .plan()
+            let request =
+                native_core::objectives::PlanningRequest::from_scenario_spec_with_spacecraft_state(
+                    objective,
+                    constraints,
+                    strategy,
+                    scenario,
+                    spacecraft,
+                    initial_state,
+                    prior_plan,
+                    ctx,
+                )?;
+            native_core::objectives::PlanningService::plan(&request)
         })
         .map_err(to_py_err)?;
 
@@ -98,7 +99,7 @@ fn list_available_recipes(
     let ctx = ctx.inner;
     let recipes = py
         .detach(move || {
-            Ok::<_, native_core::errors::LeibnizError>(
+            let request =
                 native_core::objectives::PlanningRequest::from_scenario_spec_with_spacecraft_state(
                     objective,
                     native_core::objectives::types::ObjectiveConstraints::default(),
@@ -108,9 +109,8 @@ fn list_available_recipes(
                     initial_state,
                     prior_plan,
                     ctx,
-                )?
-                .list_available_recipes()?,
-            )
+                )?;
+            native_core::objectives::PlanningService::list_available_recipes(&request)
         })
         .map_err(to_py_err)?;
 
@@ -121,4 +121,24 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(plan_objective, m)?)?;
     m.add_function(wrap_pyfunction!(list_available_recipes, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn objective_bindings_execute_through_planning_service_boundary() {
+        let source = include_str!("objectives.rs");
+        let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_surface.contains("native_core::objectives::PlanningService::plan(&request)"),
+            "objective bindings should execute through PlanningService::plan"
+        );
+        assert!(
+            production_surface.contains(
+                "native_core::objectives::PlanningService::list_available_recipes(&request)"
+            ),
+            "objective bindings should list recipes through PlanningService"
+        );
+    }
 }
