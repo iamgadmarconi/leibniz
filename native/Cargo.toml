@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "python"]
+members = ["core", "bindings"]
 resolver = "2"
 
 [workspace.package]
