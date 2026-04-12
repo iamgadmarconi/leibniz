@@ -13,4 +13,4 @@ dependencies = ["numpy>=1.24"]
 [tool.maturin]
 manifest-path = "native/bindings/Cargo.toml"
 module-name = "leibniz._native"
-python-source = "python"
+python-source = "python/src"

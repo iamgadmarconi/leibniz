@@ -7,7 +7,7 @@ import numpy as np
 
 import leibniz._native as _native
 
-from .context import Context
+from ..runtime.context import Context
 
 from leibniz._native import (
     Cr3bpSystem,

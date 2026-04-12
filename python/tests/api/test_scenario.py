@@ -2,9 +2,9 @@ import inspect
 
 import leibniz._native as _native
 import pytest
-from leibniz.api import constellation
-from leibniz.api.scenario import _catalog_context
-from leibniz.api.scenario import Scenario
+from leibniz.api.mission import constellation
+from leibniz.api.mission.scenario import _catalog_context
+from leibniz.api.mission.scenario import Scenario
 
 
 def test_cr3bp_builder_keeps_world_membership_explicit_for_named_systems():

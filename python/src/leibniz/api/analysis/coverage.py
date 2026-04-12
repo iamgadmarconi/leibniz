@@ -5,10 +5,10 @@ from dataclasses import dataclass
 import numpy as np
 import leibniz._native as _native
 
-from ..groundstations import GroundStation
-from .context import Context
-from .instruments.instrument import Instrument
-from .scenario import Scenario
+from ..mission.ground_stations import GroundStation
+from ..runtime.context import Context
+from ..mission.instruments.instrument import Instrument
+from ..mission.scenario import Scenario
 
 
 @dataclass

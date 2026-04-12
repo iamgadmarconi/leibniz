@@ -1,6 +1,6 @@
-from leibniz.api.context import Context
-from leibniz.api.cr3bp import CR3BP
-import leibniz.api.cr3bp as cr3bp_module
+from leibniz.api.runtime.context import Context
+from leibniz.api.dynamics.cr3bp import CR3BP
+import leibniz.api.dynamics.cr3bp as cr3bp_module
 import leibniz._native as _native
 import pytest
 

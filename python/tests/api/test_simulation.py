@@ -6,14 +6,14 @@ import numpy as np
 import pytest
 
 import leibniz._native as _native
-from leibniz.api.context import Context
-from leibniz.api.elements import CartesianElements, to_keplerian_series
-from leibniz.api.frames import Frames, GroundTrack
-from leibniz.api.planner import Planner
-from leibniz.api.propagator import Propagator
-from leibniz.api.scenario import Scenario
-from leibniz.api.simulation import Simulation
-from leibniz.api.spacecraft import Spacecraft, SpacecraftState
+from leibniz.api.runtime.context import Context
+from leibniz.api.dynamics.elements import CartesianElements, to_keplerian_series
+from leibniz.api.environment.frames import Frames, GroundTrack
+from leibniz.api.mission.planner import Planner
+from leibniz.api.dynamics.propagator import Propagator
+from leibniz.api.mission.scenario import Scenario
+from leibniz.api.mission.simulation import Simulation
+from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 from leibniz.core.errors import NativeError
 
 
