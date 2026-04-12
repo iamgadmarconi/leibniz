@@ -6,17 +6,17 @@ import numpy as np
 import pytest
 
 import leibniz._native as _native
-from leibniz.api.context import Context
-from leibniz.api.planner import Planner
-from leibniz.api.propagator import (
+from leibniz.api.runtime.context import Context
+from leibniz.api.mission.planner import Planner
+from leibniz.api.dynamics.propagator import (
     AccelerationDiagnosticsConfig,
     BatchPropagationResponse,
     IntegratorConfig,
     PropagationResponse,
     Propagator,
 )
-from leibniz.api.scenario import Scenario
-from leibniz.api.spacecraft import (
+from leibniz.api.mission.scenario import Scenario
+from leibniz.api.mission.spacecraft import (
     FuelTank,
     PropulsionSpec,
     Spacecraft,

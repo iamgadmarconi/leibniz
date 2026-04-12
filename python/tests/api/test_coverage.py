@@ -1,8 +1,8 @@
 from types import SimpleNamespace
 
 import leibniz._native as _native
-from leibniz.api.context import Context
-from leibniz.api.coverage import CoverageAnalyzer, CoverageGridConfig
+from leibniz.api.runtime.context import Context
+from leibniz.api.analysis.coverage import CoverageAnalyzer, CoverageGridConfig
 
 
 def _ctx() -> Context:

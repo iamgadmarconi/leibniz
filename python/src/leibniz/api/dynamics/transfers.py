@@ -9,8 +9,8 @@ import numpy as np
 
 import leibniz._native as _native
 
-from .context import Context
-from .results import MGAPropagation
+from ..runtime.context import Context
+from ..analysis.results import MGAPropagation
 
 
 @dataclass

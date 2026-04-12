@@ -5,8 +5,8 @@ from typing import Any
 
 import leibniz._native as _native
 
-from ..core.errors import ValidationError
-from .context import Context
+from ...core.errors import ValidationError
+from ..runtime.context import Context
 from .objectives import (
     ManeuverObjective,
     ObjectiveConstraints,
