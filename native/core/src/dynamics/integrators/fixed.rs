@@ -1,0 +1,458 @@
+use super::{
+    EventFn, IntegrationResult, IntegratorDescriptor, IntegratorInput, IntegratorMethod,
+    RhsCallback,
+    coefficients::{rk4, rk6, rk8},
+    utils::{ensure_finite_vec, ensure_positive_finite_step},
+};
+use crate::{
+    runtime::errors::{LeibnizError, LeibnizResult},
+    dynamics::events::{event_crossed, event_satisfied},
+};
+
+pub(crate) const fn fixed_descriptor() -> IntegratorDescriptor {
+    IntegratorDescriptor {
+        method: IntegratorMethod::Fixed,
+        id: "fixed",
+        dispatch: dispatch_fixed,
+    }
+}
+
+pub(crate) const fn rk4_descriptor() -> IntegratorDescriptor {
+    IntegratorDescriptor {
+        method: IntegratorMethod::Rk4,
+        id: "rk4",
+        dispatch: dispatch_rk4,
+    }
+}
+
+pub(crate) const fn rk6_descriptor() -> IntegratorDescriptor {
+    IntegratorDescriptor {
+        method: IntegratorMethod::Rk6,
+        id: "rk6",
+        dispatch: dispatch_rk6,
+    }
+}
+
+pub(crate) const fn rk8_descriptor() -> IntegratorDescriptor {
+    IntegratorDescriptor {
+        method: IntegratorMethod::Rk8,
+        id: "rk8",
+        dispatch: dispatch_rk8,
+    }
+}
+
+fn dispatch_rk4(
+    input: &IntegratorInput<'_>,
+    rhs: &mut RhsCallback<'_>,
+    event_fn: Option<&mut EventFn<'_>>,
+) -> LeibnizResult<IntegrationResult> {
+    let eo = input.event_options;
+    integrate_fixed(
+        rhs,
+        input.y0,
+        input.t_eval,
+        4,
+        event_fn,
+        eo.direction,
+        eo.terminal,
+        eo.xtol,
+        eo.gtol,
+    )
+}
+
+fn dispatch_rk6(
+    input: &IntegratorInput<'_>,
+    rhs: &mut RhsCallback<'_>,
+    event_fn: Option<&mut EventFn<'_>>,
+) -> LeibnizResult<IntegrationResult> {
+    let eo = input.event_options;
+    integrate_fixed(
+        rhs,
+        input.y0,
+        input.t_eval,
+        6,
+        event_fn,
+        eo.direction,
+        eo.terminal,
+        eo.xtol,
+        eo.gtol,
+    )
+}
+
+fn dispatch_rk8(
+    input: &IntegratorInput<'_>,
+    rhs: &mut RhsCallback<'_>,
+    event_fn: Option<&mut EventFn<'_>>,
+) -> LeibnizResult<IntegrationResult> {
+    let eo = input.event_options;
+    integrate_fixed(
+        rhs,
+        input.y0,
+        input.t_eval,
+        8,
+        event_fn,
+        eo.direction,
+        eo.terminal,
+        eo.xtol,
+        eo.gtol,
+    )
+}
+
+fn dispatch_fixed(
+    input: &IntegratorInput<'_>,
+    rhs: &mut RhsCallback<'_>,
+    event_fn: Option<&mut EventFn<'_>>,
+) -> LeibnizResult<IntegrationResult> {
+    if !matches!(input.config.order, 4 | 6 | 8) {
+        return Err(LeibnizError::ValueError("order must be 4, 6, or 8".into()));
+    }
+    let eo = input.event_options;
+    integrate_fixed(
+        rhs,
+        input.y0,
+        input.t_eval,
+        input.config.order,
+        event_fn,
+        eo.direction,
+        eo.terminal,
+        eo.xtol,
+        eo.gtol,
+    )
+}
+
+pub(crate) fn rk_step<const S: usize>(
+    rhs: &mut RhsCallback<'_>,
+    t: f64,
+    y: &[f64],
+    h: f64,
+    a: &[[f64; S]; S],
+    b: &[f64; S],
+    c: &[f64; S],
+    k_flat: &mut [f64],
+    y_stage: &mut [f64],
+    y_out: &mut [f64],
+) -> LeibnizResult<()> {
+    let dim = y.len();
+    rhs(t, y, &mut k_flat[..dim])?;
+
+    for i in 1..S {
+        y_stage.copy_from_slice(y);
+        for j in 0..i {
+            let ha = h * a[i][j];
+            let k_off = j * dim;
+            for d in 0..dim {
+                y_stage[d] += ha * k_flat[k_off + d];
+            }
+        }
+        rhs(t + c[i] * h, y_stage, &mut k_flat[i * dim..(i + 1) * dim])?;
+    }
+
+    y_out.copy_from_slice(y);
+    for j in 0..S {
+        let hb = h * b[j];
+        let k_off = j * dim;
+        for d in 0..dim {
+            y_out[d] += hb * k_flat[k_off + d];
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn advance_fixed_step(
+    rhs: &mut RhsCallback<'_>,
+    t: f64,
+    y: &[f64],
+    h: f64,
+    order: u8,
+    k_flat: &mut [f64],
+    y_stage: &mut [f64],
+    y_out: &mut [f64],
+) -> LeibnizResult<()> {
+    match order {
+        4 => rk_step::<4>(
+            rhs,
+            t,
+            y,
+            h,
+            &rk4::A,
+            &rk4::B,
+            &rk4::C,
+            k_flat,
+            y_stage,
+            y_out,
+        ),
+        6 => rk_step::<7>(
+            rhs,
+            t,
+            y,
+            h,
+            &rk6::A,
+            &rk6::B,
+            &rk6::C,
+            k_flat,
+            y_stage,
+            y_out,
+        ),
+        8 => rk_step::<13>(
+            rhs,
+            t,
+            y,
+            h,
+            &rk8::A,
+            &rk8::B,
+            &rk8::C,
+            k_flat,
+            y_stage,
+            y_out,
+        ),
+        _ => Err(LeibnizError::ValueError(
+            "order must be 4, 6, or 8 for fixed RK".into(),
+        )),
+    }
+}
+
+use super::utils::hermite_refine_in_step;
+
+pub fn integrate_fixed(
+    rhs: &mut RhsCallback<'_>,
+    y0: &[f64],
+    t_vals: &[f64],
+    order: u8,
+    event_fn: Option<&mut EventFn<'_>>,
+    direction: i32,
+    terminal: bool,
+    xtol: f64,
+    gtol: f64,
+) -> LeibnizResult<IntegrationResult> {
+    let dim = y0.len();
+    let n_pts = t_vals.len();
+    let max_stages: usize = match order {
+        4 => 4,
+        6 => 7,
+        8 => 13,
+        _ => {
+            return Err(LeibnizError::ValueError(
+                "order must be 4, 6, or 8 for fixed RK".into(),
+            ));
+        }
+    };
+
+    let mut k_flat = vec![0.0; max_stages * dim];
+    let mut y_stage = vec![0.0; dim];
+    let mut y_out = vec![0.0; dim];
+    let mut f_buf = vec![0.0; dim];
+
+    let t0 = t_vals[0];
+    rhs(t0, y0, &mut f_buf)?;
+
+    if let Some(event_cb) = event_fn {
+        let mut times = Vec::with_capacity(n_pts);
+        let mut states_flat = Vec::with_capacity(n_pts * dim);
+        let mut derivatives_flat = Vec::with_capacity(n_pts * dim);
+
+        times.push(t0);
+        states_flat.extend_from_slice(y0);
+        derivatives_flat.extend_from_slice(&f_buf);
+
+        let mut y_curr = y0.to_vec();
+        let mut f_prev = f_buf.clone();
+        let mut g_prev = event_cb.eval(t0, &y_curr)?;
+
+        let mut event_hit = false;
+        let mut event_time: Option<f64> = None;
+        let mut event_state: Option<Vec<f64>> = None;
+        let mut event_edge: Option<crate::dynamics::events::EventEdge> = None;
+        let mut event_value: Option<f64> = None;
+
+        if event_satisfied(g_prev, gtol) {
+            event_hit = true;
+            event_time = Some(t0);
+            event_state = Some(y_curr.clone());
+            event_edge = Some(crate::dynamics::events::EventEdge::AtSurface);
+            event_value = Some(g_prev);
+            if terminal {
+                return Ok(IntegrationResult {
+                    dim,
+                    internal_times: None,
+                    internal_states_flat: None,
+                    times,
+                    states_flat,
+                    derivatives_flat,
+                    accepted_steps: 0,
+                    rejected_steps: 0,
+                    event_hit,
+                    event_time,
+                    event_state,
+                    event_edge,
+                    event_value,
+                });
+            }
+        }
+
+        let mut y_hit_buf = vec![0.0; dim];
+        let mut f_hit_buf = vec![0.0; dim];
+
+        for idx in 0..(n_pts - 1) {
+            let t_n = t_vals[idx];
+            let h = t_vals[idx + 1] - t_n;
+            ensure_positive_finite_step(
+                h,
+                "Fixed RK produced a non-positive step size from t_vals",
+            )?;
+
+            advance_fixed_step(
+                rhs,
+                t_n,
+                &y_curr,
+                h,
+                order,
+                &mut k_flat,
+                &mut y_stage,
+                &mut y_out,
+            )?;
+            #[cfg(debug_assertions)]
+            ensure_finite_vec(&y_out, "Fixed RK produced a non-finite state")?;
+
+            rhs(t_n + h, &y_out, &mut f_buf)?;
+            #[cfg(debug_assertions)]
+            ensure_finite_vec(&f_buf, "Fixed RK produced a non-finite derivative")?;
+
+            let g_new = event_cb.eval(t_n + h, &y_out)?;
+
+            if event_crossed(g_prev, g_new, direction) {
+                let t_hit = hermite_refine_in_step(
+                    event_cb,
+                    t_n,
+                    &y_curr,
+                    &f_prev,
+                    &y_out,
+                    &f_buf,
+                    h,
+                    direction,
+                    xtol,
+                    gtol,
+                    &mut y_hit_buf,
+                )?;
+                #[cfg(debug_assertions)]
+                ensure_finite_vec(
+                    &y_hit_buf,
+                    "Fixed RK event refinement produced a non-finite state",
+                )?;
+
+                rhs(t_hit, &y_hit_buf, &mut f_hit_buf)?;
+                #[cfg(debug_assertions)]
+                ensure_finite_vec(
+                    &f_hit_buf,
+                    "Fixed RK event refinement produced a non-finite derivative",
+                )?;
+
+                let g_hit = event_cb.eval(t_hit, &y_hit_buf)?;
+                let edge = if g_prev < 0.0 {
+                    crate::dynamics::events::EventEdge::Rising
+                } else {
+                    crate::dynamics::events::EventEdge::Falling
+                };
+
+                if !event_hit {
+                    event_hit = true;
+                    event_time = Some(t_hit);
+                    event_state = Some(y_hit_buf.clone());
+                    event_edge = Some(edge);
+                    event_value = Some(g_hit);
+                }
+
+                if terminal {
+                    times.push(t_hit);
+                    states_flat.extend_from_slice(&y_hit_buf);
+                    derivatives_flat.extend_from_slice(&f_hit_buf);
+                    return Ok(IntegrationResult {
+                        dim,
+                        internal_times: None,
+                        internal_states_flat: None,
+                        times,
+                        states_flat,
+                        derivatives_flat,
+                        accepted_steps: idx + 1,
+                        rejected_steps: 0,
+                        event_hit,
+                        event_time,
+                        event_state,
+                        event_edge,
+                        event_value,
+                    });
+                }
+            }
+
+            times.push(t_n + h);
+            states_flat.extend_from_slice(&y_out);
+            derivatives_flat.extend_from_slice(&f_buf);
+            y_curr.copy_from_slice(&y_out);
+            f_prev.copy_from_slice(&f_buf);
+            g_prev = g_new;
+        }
+
+        return Ok(IntegrationResult {
+            dim,
+            internal_times: None,
+            internal_states_flat: None,
+            times,
+            states_flat,
+            derivatives_flat,
+            accepted_steps: n_pts - 1,
+            rejected_steps: 0,
+            event_hit,
+            event_time,
+            event_state,
+            event_edge,
+            event_value,
+        });
+    }
+
+    let mut states_flat = Vec::with_capacity(n_pts * dim);
+    let mut derivatives_flat = Vec::with_capacity(n_pts * dim);
+    states_flat.extend_from_slice(y0);
+    derivatives_flat.extend_from_slice(&f_buf);
+
+    let mut y_curr = y0.to_vec();
+
+    for idx in 0..(n_pts - 1) {
+        let t_n = t_vals[idx];
+        let h = t_vals[idx + 1] - t_n;
+        ensure_positive_finite_step(h, "Fixed RK produced a non-positive step size from t_vals")?;
+
+        advance_fixed_step(
+            rhs,
+            t_n,
+            &y_curr,
+            h,
+            order,
+            &mut k_flat,
+            &mut y_stage,
+            &mut y_out,
+        )?;
+        ensure_finite_vec(&y_out, "Fixed RK produced a non-finite state")?;
+
+        rhs(t_vals[idx + 1], &y_out, &mut f_buf)?;
+        ensure_finite_vec(&f_buf, "Fixed RK produced a non-finite derivative")?;
+
+        states_flat.extend_from_slice(&y_out);
+        derivatives_flat.extend_from_slice(&f_buf);
+        y_curr.copy_from_slice(&y_out);
+    }
+
+    Ok(IntegrationResult {
+        dim,
+        internal_times: None,
+        internal_states_flat: None,
+        times: t_vals.to_vec(),
+        states_flat,
+        derivatives_flat,
+        accepted_steps: n_pts - 1,
+        rejected_steps: 0,
+        event_hit: false,
+        event_time: None,
+        event_state: None,
+        event_edge: None,
+        event_value: None,
+    })
+}

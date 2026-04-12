@@ -1,0 +1,1881 @@
+use std::collections::HashMap;
+
+use super::{
+    flyby::unpowered_flyby,
+    lambert::{
+        LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, solve_porkchop,
+    },
+    manifold::run_manifold_connections,
+    mga::{
+        BodyEphemerisTable, EnumerationConfig, MgaAlgorithmOptions, MgaConstraintDefinition,
+        MgaOptimizeOptions, MgaProblemDefinition, MgaVariableBounds, SequenceSpec,
+        enumerate_sequences, optimize_problem_with_provider, propagation::sample_two_body_segment,
+    },
+    request::{
+        FlybyBodyLookupRequest, LambertBodyLookupRequest, LambertPorkchopBodyLookupRequest,
+        LambertTrajectoryLookupRequest, MgaNamedSequenceRequest, MgaSequenceEnumerationRequest,
+        MgaSolutionPropagationRequest, PreparedTransferRequest, TisserandBodyLookupRequest,
+        TransferRequest,
+    },
+    tisserand::{TisserandBodySpec, compute_multi_body_grids},
+    types::{
+        MgaTransferDecision, MgaTransferFlyby, MgaTransferLeg, MgaTransferSolution,
+        NamedTrajectory, TransferResult,
+    },
+};
+use crate::{
+    runtime::context::Context,
+    dynamics::dynamics::{
+        context::{StateLayout, UnitSystem},
+        providers::ResolvedEnvironment,
+    },
+    runtime::errors::{LeibnizError, LeibnizResult},
+    environment::frames::Frame,
+    mission::scenario::ScenarioSpec,
+    mission::spacecraft::{FrameSpec, SpacecraftState, TimeTag},
+    dynamics::trajectory::{Trajectory, TrajectoryMetadata},
+    runtime::validation::Validated,
+};
+
+pub struct TransferService;
+
+impl TransferService {
+    pub fn prepare_with_context(
+        request: TransferRequest,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<PreparedTransfer> {
+        request.validate()?;
+        let strategy = match request.strategy {
+            PreparedTransferRequest::ManifoldConnections(request) => {
+                PreparedTransferStrategy::ManifoldConnections(request)
+            }
+            PreparedTransferRequest::LambertTrajectoryLookup(request) => {
+                PreparedTransferStrategy::LambertTrajectoryLookup(
+                    prepare_lambert_trajectory_lookup(request)?,
+                )
+            }
+            PreparedTransferRequest::LambertBodyLookup(request) => {
+                PreparedTransferStrategy::LambertBodyLookup(prepare_lambert_body_lookup(
+                    request, ctx,
+                )?)
+            }
+            PreparedTransferRequest::LambertPorkchopBodyLookup(request) => {
+                PreparedTransferStrategy::LambertPorkchopBodyLookup(
+                    prepare_lambert_porkchop_body_lookup(request, ctx)?,
+                )
+            }
+            PreparedTransferRequest::FlybyBodyLookup(request) => {
+                PreparedTransferStrategy::FlybyBodyLookup(prepare_flyby_body_lookup(request, ctx)?)
+            }
+            PreparedTransferRequest::TisserandBodyLookup(request) => {
+                PreparedTransferStrategy::TisserandBodyLookup(prepare_tisserand_body_lookup(
+                    request, ctx,
+                )?)
+            }
+            PreparedTransferRequest::MgaSequenceEnumeration(request) => {
+                PreparedTransferStrategy::MgaSequenceEnumeration(prepare_mga_sequence_enumeration(
+                    request, ctx,
+                )?)
+            }
+            PreparedTransferRequest::MgaNamedSequence(request) => {
+                PreparedTransferStrategy::MgaNamedSequence(prepare_mga_named_sequence(
+                    request, ctx,
+                )?)
+            }
+            PreparedTransferRequest::MgaSolutionPropagation(request) => {
+                PreparedTransferStrategy::MgaSolutionPropagation(prepare_mga_solution_propagation(
+                    request, ctx,
+                )?)
+            }
+        };
+        Ok(PreparedTransfer { strategy })
+    }
+
+    pub fn run(prepared: PreparedTransfer) -> LeibnizResult<TransferResult> {
+        prepared.run()
+    }
+}
+
+pub struct PreparedTransfer {
+    strategy: PreparedTransferStrategy,
+}
+
+enum PreparedTransferStrategy {
+    ManifoldConnections(super::manifold::ManifoldConnectionsRequest),
+    LambertBodyLookup(PreparedLambertBodyLookup),
+    LambertTrajectoryLookup(PreparedLambertTrajectoryLookup),
+    LambertPorkchopBodyLookup(PreparedLambertPorkchopBodyLookup),
+    FlybyBodyLookup(PreparedFlybyBodyLookup),
+    TisserandBodyLookup(PreparedTisserandBodyLookup),
+    MgaSequenceEnumeration(PreparedMgaSequenceEnumeration),
+    MgaNamedSequence(PreparedMgaNamedSequence),
+    MgaSolutionPropagation(PreparedMgaSolutionPropagation),
+}
+
+fn propagate_mga_leg_data(
+    launch_epoch: f64,
+    legs: &[MgaTransferLeg],
+    samples_per_leg: usize,
+    mu_central: f64,
+) -> LeibnizResult<(Vec<f64>, Vec<[f64; 6]>)> {
+    let mut all_times = Vec::<f64>::new();
+    let mut all_states = Vec::<[f64; 6]>::new();
+
+    for leg in legs {
+        let departure_state =
+            translational_state_vector(&leg.departure_state, "MGA propagation departure_state")?;
+        let pre_dt = leg
+            .dsm_epoch
+            .map(|epoch| (epoch - leg.departure_epoch).max(0.0))
+            .unwrap_or(0.0);
+        let post_dt = leg
+            .dsm_epoch
+            .map(|epoch| (leg.arrival_epoch - epoch).max(0.0))
+            .unwrap_or(0.0);
+        let total_dt = (leg.arrival_epoch - leg.departure_epoch).max(0.0);
+
+        if let (Some(dsm_epoch), Some(dsm_state_post)) =
+            (leg.dsm_epoch, leg.dsm_state_post.as_ref())
+        {
+            let dsm_state_post =
+                translational_state_vector(dsm_state_post, "MGA propagation dsm_state_post")?;
+            let pre_samples = if total_dt > 0.0 {
+                (((samples_per_leg as f64) * (pre_dt / total_dt)).round() as usize).max(2)
+            } else {
+                2
+            };
+            let post_samples = (samples_per_leg - pre_samples + 1).max(2);
+
+            for (state0, dt, segment_start, n_samples) in [
+                (departure_state, pre_dt, leg.departure_epoch, pre_samples),
+                (dsm_state_post, post_dt, dsm_epoch, post_samples),
+            ] {
+                if dt <= 0.0 {
+                    continue;
+                }
+                let (times, states) = sample_two_body_segment(state0, dt, mu_central, n_samples)?;
+                append_segment_samples(
+                    &mut all_times,
+                    &mut all_states,
+                    launch_epoch,
+                    segment_start,
+                    &times,
+                    &states,
+                );
+            }
+        } else {
+            let (times, states) =
+                sample_two_body_segment(departure_state, total_dt, mu_central, samples_per_leg)?;
+            append_segment_samples(
+                &mut all_times,
+                &mut all_states,
+                launch_epoch,
+                leg.departure_epoch,
+                &times,
+                &states,
+            );
+        }
+    }
+
+    Ok((all_times, all_states))
+}
+
+fn translational_state_vector(state: &SpacecraftState, label: &str) -> LeibnizResult<[f64; 6]> {
+    let (position, velocity) = state.translational_components().map_err(|error| {
+        LeibnizError::validation(format!("{label} must be translational: {error}"))
+    })?;
+    Ok([
+        position[0],
+        position[1],
+        position[2],
+        velocity[0],
+        velocity[1],
+        velocity[2],
+    ])
+}
+
+fn append_segment_samples(
+    all_times: &mut Vec<f64>,
+    all_states: &mut Vec<[f64; 6]>,
+    launch_epoch: f64,
+    segment_start: f64,
+    local_times: &[f64],
+    states: &[[f64; 6]],
+) {
+    for (sample_idx, (t_local, state)) in local_times.iter().zip(states.iter()).enumerate() {
+        let absolute_offset = segment_start - launch_epoch + *t_local;
+        if sample_idx == 0
+            && all_times
+                .last()
+                .is_some_and(|last| (absolute_offset - *last).abs() < 1.0e-9)
+        {
+            continue;
+        }
+        all_times.push(absolute_offset);
+        all_states.push(*state);
+    }
+}
+
+fn make_translational_trajectory(
+    times: Vec<f64>,
+    states_flat: Vec<f64>,
+    central_body: &str,
+    epoch_et: f64,
+) -> LeibnizResult<Trajectory> {
+    Trajectory::new(
+        times,
+        states_flat,
+        6,
+        Frame::body_j2000(central_body),
+        UnitSystem::DimensionalKm,
+        TrajectoryMetadata {
+            epoch_et: Some(epoch_et),
+            state_layout: StateLayout::Translational6,
+            accepted_steps: 0,
+            rejected_steps: 0,
+        },
+        None,
+    )
+}
+
+fn materialize_body_ephemeris(
+    environment: &ResolvedEnvironment,
+    time_origin_epoch: f64,
+    central_body: &str,
+    sequence: &[String],
+    sample_times: &[f64],
+    launch_epoch: f64,
+) -> LeibnizResult<Vec<NamedTrajectory>> {
+    let absolute_epochs = sample_times
+        .iter()
+        .map(|offset| launch_epoch + *offset)
+        .collect::<Vec<_>>();
+    let mut render_bodies = Vec::<String>::new();
+    for body in std::iter::once(central_body).chain(
+        sequence
+            .iter()
+            .map(String::as_str)
+            .filter(|body| *body != "custom_target"),
+    ) {
+        if !render_bodies.iter().any(|existing| existing == body) {
+            render_bodies.push(body.to_string());
+        }
+    }
+
+    render_bodies
+        .into_iter()
+        .map(|body| {
+            let states_flat =
+                states_from_environment(environment, time_origin_epoch, &body, &absolute_epochs)?
+                    .into_iter()
+                    .flat_map(|state| state.into_iter())
+                    .collect::<Vec<_>>();
+            Ok(NamedTrajectory {
+                body_id: body,
+                trajectory: make_translational_trajectory(
+                    sample_times.to_vec(),
+                    states_flat,
+                    central_body,
+                    launch_epoch,
+                )?,
+            })
+        })
+        .collect()
+}
+
+fn scenario_central_body(scenario: &Validated<ScenarioSpec>) -> LeibnizResult<&str> {
+    scenario
+        .central_body()
+        .map(|body| body.as_str())
+        .ok_or_else(|| LeibnizError::validation("transfer scenario requires central_body"))
+}
+
+#[derive(Debug)]
+struct PreparedLambertBodyLookup {
+    request: LambertRequest,
+    central_body: String,
+    mu: f64,
+    departure_state: SpacecraftState,
+    arrival_state: SpacecraftState,
+}
+
+#[derive(Debug)]
+struct PreparedLambertTrajectoryLookup {
+    request: LambertRequest,
+    mu: f64,
+    departure_state: SpacecraftState,
+    arrival_state: SpacecraftState,
+}
+
+#[derive(Debug)]
+struct PreparedLambertPorkchopBodyLookup {
+    request: LambertPorkchopRequest,
+    central_body: String,
+    mu: f64,
+}
+
+#[derive(Debug)]
+struct PreparedFlybyBodyLookup {
+    v_inf_in: [f64; 3],
+    periapsis_radius_km: f64,
+    beta: f64,
+    mu: f64,
+    body_radius_km: f64,
+}
+
+#[derive(Debug)]
+struct PreparedTisserandBodyLookup {
+    body_specs: Vec<TisserandBodySpec>,
+    v_inf_range: [f64; 2],
+    n_vinf: usize,
+    n_points: usize,
+}
+
+#[derive(Debug)]
+struct PreparedMgaSequenceEnumeration {
+    departure_body: String,
+    arrival_body: String,
+    flyby_candidates: Vec<String>,
+    max_flybys: usize,
+    allow_resonant: bool,
+    unique_bodies: Vec<String>,
+    config: EnumerationConfig,
+}
+
+#[derive(Clone)]
+struct PreparedMgaNamedSequence {
+    problem: MgaProblemDefinition,
+    algorithm: MgaAlgorithmOptions,
+    sequence_body_ids: Vec<String>,
+    central_body: String,
+    mu: f64,
+    trajectory_model: super::mga::MgaTrajectoryModel,
+    mission_mode: super::mga::MgaMissionMode,
+}
+
+#[derive(Clone)]
+struct PreparedMgaSolutionPropagation {
+    solution: MgaTransferSolution,
+    samples_per_leg: usize,
+    environment: ResolvedEnvironment,
+}
+
+impl std::fmt::Debug for PreparedTransfer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreparedTransfer(..)")
+    }
+}
+
+impl PreparedTransfer {
+    fn run(self) -> LeibnizResult<TransferResult> {
+        match self.strategy {
+            PreparedTransferStrategy::ManifoldConnections(request) => {
+                run_manifold_connections(&request)
+            }
+            PreparedTransferStrategy::LambertBodyLookup(prepared) => {
+                let solution = LambertService::solve(prepared.request)?;
+                Ok(TransferResult::with_lambert_body_lookup(
+                    solution,
+                    prepared.central_body,
+                    prepared.mu,
+                    prepared.departure_state,
+                    prepared.arrival_state,
+                ))
+            }
+            PreparedTransferStrategy::LambertTrajectoryLookup(prepared) => {
+                let solution = LambertService::solve(prepared.request)?;
+                Ok(TransferResult::with_lambert_trajectory_lookup(
+                    solution,
+                    prepared.mu,
+                    prepared.departure_state,
+                    prepared.arrival_state,
+                ))
+            }
+            PreparedTransferStrategy::LambertPorkchopBodyLookup(prepared) => {
+                let solution = solve_porkchop(prepared.request)?;
+                Ok(TransferResult::with_lambert_porkchop_body_lookup(
+                    solution,
+                    prepared.central_body,
+                    prepared.mu,
+                ))
+            }
+            PreparedTransferStrategy::FlybyBodyLookup(prepared) => {
+                let result = unpowered_flyby(
+                    prepared.v_inf_in,
+                    prepared.periapsis_radius_km,
+                    prepared.beta,
+                    prepared.mu,
+                )?;
+                Ok(TransferResult::with_flyby_body_lookup(
+                    result,
+                    prepared.body_radius_km,
+                ))
+            }
+            PreparedTransferStrategy::TisserandBodyLookup(prepared) => Ok(
+                TransferResult::with_tisserand_body_lookup(compute_multi_body_grids(
+                    &prepared.body_specs,
+                    prepared.v_inf_range,
+                    prepared.n_vinf,
+                    prepared.n_points,
+                )),
+            ),
+            PreparedTransferStrategy::MgaSequenceEnumeration(prepared) => {
+                let sequences = enumerate_sequences(&prepared.config)
+                    .into_iter()
+                    .map(|sequence| {
+                        sequence
+                            .body_indices
+                            .into_iter()
+                            .map(|index| prepared.unique_bodies[index].clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                Ok(TransferResult::with_mga_sequence_enumeration(
+                    prepared.departure_body,
+                    prepared.arrival_body,
+                    prepared.flyby_candidates,
+                    prepared.max_flybys,
+                    prepared.allow_resonant,
+                    sequences,
+                ))
+            }
+            PreparedTransferStrategy::MgaNamedSequence(prepared) => {
+                let optimization =
+                    optimize_problem_with_provider(&prepared.problem, &prepared.algorithm);
+                let has_feasible = optimization
+                    .results
+                    .iter()
+                    .any(|candidate| candidate.feasible);
+                let best_dv = optimization
+                    .results
+                    .iter()
+                    .filter(|candidate| candidate.feasible)
+                    .map(|candidate| candidate.total_dv)
+                    .min_by(|left, right| {
+                        left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap_or(f64::INFINITY);
+                let solutions = mga_transfer_solutions_from_optimization(
+                    &optimization,
+                    &prepared.sequence_body_ids,
+                    &prepared.central_body,
+                    prepared.mu,
+                )?;
+                Ok(TransferResult::with_mga_named_sequence(
+                    solutions,
+                    prepared.sequence_body_ids,
+                    prepared.central_body,
+                    prepared.mu,
+                    prepared.trajectory_model,
+                    prepared.mission_mode,
+                    optimization.algorithm_used.clone(),
+                    best_dv,
+                    optimization.f_evals,
+                    optimization.family_assignments_considered,
+                    optimization.converged && has_feasible,
+                ))
+            }
+            PreparedTransferStrategy::MgaSolutionPropagation(prepared) => {
+                let (all_times, all_states) = propagate_mga_leg_data(
+                    prepared.solution.launch_epoch,
+                    &prepared.solution.legs,
+                    prepared.samples_per_leg,
+                    prepared.solution.mu,
+                )?;
+                let trajectory = make_translational_trajectory(
+                    all_times.clone(),
+                    all_states
+                        .iter()
+                        .flat_map(|state| state.iter().copied())
+                        .collect::<Vec<_>>(),
+                    &prepared.solution.central_body,
+                    prepared.solution.launch_epoch,
+                )?;
+                let body_ephemeris = materialize_body_ephemeris(
+                    &prepared.environment,
+                    prepared.solution.launch_epoch,
+                    &prepared.solution.central_body,
+                    &prepared.solution.sequence_body_ids,
+                    &all_times,
+                    prepared.solution.launch_epoch,
+                )?;
+                Ok(TransferResult::with_mga_solution_propagation(
+                    trajectory,
+                    body_ephemeris,
+                    prepared.solution.sequence_body_ids,
+                    prepared.solution.launch_epoch,
+                    prepared.solution.total_tof_days,
+                    prepared.solution.central_body,
+                    prepared.solution.mu,
+                ))
+            }
+        }
+    }
+}
+
+fn resolved_body_from_environment<'a>(
+    environment: &'a ResolvedEnvironment,
+    body_id: &str,
+) -> LeibnizResult<&'a crate::environment::bodies::CelestialBody> {
+    environment.resolved_body_by_name(body_id).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "body '{body_id}' is missing resolved environment metadata"
+        ))
+    })
+}
+
+fn state_from_environment(
+    environment: &ResolvedEnvironment,
+    time_origin_epoch: f64,
+    body_id: &str,
+    epoch_et: f64,
+) -> LeibnizResult<[f64; 6]> {
+    let provider = environment.body_provider_by_name(body_id).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "body '{body_id}' is missing a resolved ephemeris provider"
+        ))
+    })?;
+    Ok(provider.state_at(epoch_et - time_origin_epoch))
+}
+
+fn states_from_environment(
+    environment: &ResolvedEnvironment,
+    time_origin_epoch: f64,
+    body_id: &str,
+    epochs: &[f64],
+) -> LeibnizResult<Vec<[f64; 6]>> {
+    epochs
+        .iter()
+        .map(|&epoch| state_from_environment(environment, time_origin_epoch, body_id, epoch))
+        .collect()
+}
+
+fn resolve_span(
+    start_epoch_et: f64,
+    end_epoch_et: f64,
+    time_origin_epoch: f64,
+) -> LeibnizResult<[f64; 2]> {
+    if !start_epoch_et.is_finite() || !end_epoch_et.is_finite() {
+        return Err(LeibnizError::validation(
+            "transfer environment resolution requires finite epochs",
+        ));
+    }
+    let mut start_rel = start_epoch_et - time_origin_epoch;
+    let mut end_rel = end_epoch_et - time_origin_epoch;
+    if end_rel < start_rel {
+        std::mem::swap(&mut start_rel, &mut end_rel);
+    }
+    if (end_rel - start_rel).abs() <= f64::EPSILON {
+        end_rel = start_rel + 1.0;
+    }
+    Ok([start_rel, end_rel])
+}
+
+fn resolve_transfer_environment(
+    scenario: &crate::runtime::validation::Validated<ScenarioSpec>,
+    start_epoch_et: f64,
+    end_epoch_et: f64,
+    ctx: Context<'_>,
+) -> LeibnizResult<ResolvedEnvironment> {
+    let time_origin_epoch = scenario.epoch_et().ok_or_else(|| {
+        LeibnizError::validation("transfer environment resolution requires scenario epoch_et")
+    })?;
+    let resolve_times = resolve_span(start_epoch_et, end_epoch_et, time_origin_epoch)?;
+    ctx.resolve_environment(scenario.as_ref(), &resolve_times)
+}
+
+fn build_ephemeris_tables_from_environment(
+    environment: &ResolvedEnvironment,
+    time_origin_epoch: f64,
+    names: &[&str],
+    sample_times: &[f64],
+) -> LeibnizResult<Vec<BodyEphemerisTable>> {
+    names
+        .iter()
+        .map(|&name| {
+            let body = resolved_body_from_environment(environment, name)?;
+            let states =
+                states_from_environment(environment, time_origin_epoch, name, sample_times)?;
+            let mut positions = Vec::with_capacity(states.len() * 3);
+            let mut velocities = Vec::with_capacity(states.len() * 3);
+            for state in &states {
+                positions.extend_from_slice(&state[..3]);
+                velocities.extend_from_slice(&state[3..]);
+            }
+            Ok(BodyEphemerisTable {
+                body_id: body.key.clone(),
+                mu: body.mu_km3_s2,
+                radius_km: body.radius_km,
+                soi_radius_km: environment.soi_radius_km_by_name(name).unwrap_or(0.0),
+                min_flyby_altitude_km: body.physical.min_flyby_altitude_km,
+                times: sample_times.to_vec(),
+                positions,
+                velocities,
+            })
+        })
+        .collect()
+}
+
+fn trajectory_relative_time(
+    trajectory: &crate::dynamics::trajectory::Trajectory,
+    epoch_et: f64,
+) -> LeibnizResult<f64> {
+    let origin_epoch = trajectory.metadata().epoch_et.ok_or_else(|| {
+        LeibnizError::validation("trajectory-backed Lambert requires trajectory metadata.epoch_et")
+    })?;
+    Ok(epoch_et - origin_epoch)
+}
+
+fn inertial_ephemeris_state(epoch_et: f64, state: [f64; 6]) -> LeibnizResult<SpacecraftState> {
+    SpacecraftState::translational(
+        TimeTag::EphemerisTime(epoch_et),
+        FrameSpec::physical("ECLIPJ2000"),
+        [state[0], state[1], state[2]],
+        [state[3], state[4], state[5]],
+    )
+}
+
+fn translational_state_at_epoch(
+    trajectory: &crate::dynamics::trajectory::Trajectory,
+    epoch_et: f64,
+    label: &str,
+) -> LeibnizResult<SpacecraftState> {
+    let relative_time = trajectory_relative_time(trajectory, epoch_et)?;
+    trajectory.state_at(relative_time).map_err(|error| {
+        LeibnizError::validation(format!(
+            "{label} could not materialize a trajectory state at epoch {epoch_et}: {error}"
+        ))
+    })
+}
+
+fn mga_transfer_decision(
+    result: &super::mga::MgaResult,
+    tof_days: Vec<f64>,
+) -> MgaTransferDecision {
+    let is_mgadsm = matches!(
+        result.trajectory_model,
+        super::mga::MgaTrajectoryModel::Mgadsm
+    );
+    if is_mgadsm {
+        MgaTransferDecision {
+            t0: Some(result.decision.t0.raw()),
+            launch_vinf: Some(result.decision.launch_vinf.raw()),
+            launch_dir_u: Some(result.decision.launch_dir_u),
+            launch_dir_v: Some(result.decision.launch_dir_v),
+            tof_days,
+            alpha: Some(result.decision.alpha.clone()),
+            periapsis_radius_km: Some(result.decision.rp.iter().map(|value| value.raw()).collect()),
+            gamma_rad: Some(result.decision.gamma.clone()),
+        }
+    } else {
+        MgaTransferDecision {
+            t0: Some(result.decision.t0.raw()),
+            launch_vinf: None,
+            launch_dir_u: None,
+            launch_dir_v: None,
+            tof_days,
+            alpha: None,
+            periapsis_radius_km: None,
+            gamma_rad: None,
+        }
+    }
+}
+
+fn mga_transfer_legs(
+    result: &super::mga::MgaResult,
+    sequence_body_ids: &[String],
+) -> LeibnizResult<Vec<MgaTransferLeg>> {
+    let is_mgadsm = matches!(
+        result.trajectory_model,
+        super::mga::MgaTrajectoryModel::Mgadsm
+    );
+    result
+        .legs
+        .iter()
+        .enumerate()
+        .map(|(idx, leg)| {
+            let (dsm_epoch, alpha, dsm_state_pre, dsm_state_post, dsm_delta_v) = if is_mgadsm {
+                (
+                    Some(leg.dsm_epoch),
+                    Some(leg.alpha),
+                    Some(inertial_ephemeris_state(leg.dsm_epoch, leg.dsm_state_pre)?),
+                    Some(inertial_ephemeris_state(leg.dsm_epoch, leg.dsm_state_post)?),
+                    Some(leg.dsm_delta_v),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
+
+            Ok(MgaTransferLeg {
+                departure_body: sequence_body_ids.get(idx).cloned().unwrap_or_default(),
+                arrival_body: sequence_body_ids.get(idx + 1).cloned().unwrap_or_default(),
+                departure_epoch: leg.departure_epoch,
+                arrival_epoch: leg.arrival_epoch,
+                dsm_epoch,
+                alpha,
+                dsm_state_pre,
+                dsm_state_post,
+                dsm_delta_v,
+                tof_days: leg.tof_seconds / 86_400.0,
+                revolutions: leg.family.revolutions,
+                path: leg.family.path,
+                branch: leg.family.branch,
+                departure_state: inertial_ephemeris_state(
+                    leg.departure_epoch,
+                    leg.departure_state,
+                )?,
+                arrival_state: inertial_ephemeris_state(leg.arrival_epoch, leg.arrival_state)?,
+                v_inf_dep: leg.v_inf_dep,
+                v_inf_arr: leg.v_inf_arr,
+                dsm_dv: leg.dsm_dv_mag,
+                feasible: leg.feasible,
+            })
+        })
+        .collect()
+}
+
+fn mga_transfer_flybys(
+    result: &super::mga::MgaResult,
+    sequence_body_ids: &[String],
+) -> LeibnizResult<Vec<MgaTransferFlyby>> {
+    let is_mgadsm = matches!(
+        result.trajectory_model,
+        super::mga::MgaTrajectoryModel::Mgadsm
+    );
+    result
+        .flybys
+        .iter()
+        .enumerate()
+        .map(|(idx, flyby)| {
+            Ok(MgaTransferFlyby {
+                body_id: sequence_body_ids.get(idx + 1).cloned().unwrap_or_default(),
+                body_index: flyby.body_index,
+                epoch: flyby.epoch,
+                body_state: inertial_ephemeris_state(flyby.epoch, flyby.body_state)?,
+                v_inf_in: flyby.v_inf_in,
+                v_inf_out: flyby.v_inf_out,
+                periapsis_radius_km: flyby.periapsis_radius,
+                gamma_rad: if is_mgadsm { Some(flyby.gamma) } else { None },
+                delta_v: flyby.delta_v,
+                turning_angle_rad: flyby.turning_angle,
+                eccentricity: flyby.eccentricity,
+                semi_major_axis_km: flyby.semi_major_axis,
+                impact_parameter_km: flyby.impact_parameter,
+                feasible: flyby.feasible,
+            })
+        })
+        .collect()
+}
+
+fn mga_transfer_solution_from_result(
+    result: &super::mga::MgaResult,
+    sequence_body_ids: &[String],
+    central_body: &str,
+    mu: f64,
+) -> LeibnizResult<MgaTransferSolution> {
+    let tof_days = result
+        .decision
+        .tof
+        .iter()
+        .map(|tof| tof.raw() / 86_400.0)
+        .collect::<Vec<_>>();
+    let total_tof_days = tof_days.iter().sum::<f64>();
+    let arrival_epoch = result
+        .legs
+        .last()
+        .map(|leg| leg.arrival_epoch)
+        .unwrap_or(result.t0);
+
+    Ok(MgaTransferSolution {
+        sequence_body_ids: sequence_body_ids.to_vec(),
+        central_body: central_body.to_string(),
+        mu,
+        trajectory_model: result.trajectory_model,
+        mission_mode: result.mission_mode,
+        feasible: result.feasible,
+        total_dv: result.total_dv,
+        onboard_dv: result.onboard_dv,
+        departure_dv: result.departure_dv,
+        arrival_dv: result.arrival_dv,
+        total_dsm_dv: result.total_dsm_dv,
+        launch_vinf: result.launch_vinf,
+        c3_departure: result.c3_departure,
+        v_inf_arrival: result.v_inf_arrival,
+        launch_epoch: result.t0,
+        tof_days: tof_days.clone(),
+        total_tof_days,
+        encounter_epochs: result.encounter_epochs.clone(),
+        decision: mga_transfer_decision(result, tof_days),
+        legs: mga_transfer_legs(result, sequence_body_ids)?,
+        flybys: mga_transfer_flybys(result, sequence_body_ids)?,
+        departure_state: inertial_ephemeris_state(result.t0, result.departure_state)?,
+        arrival_state: inertial_ephemeris_state(arrival_epoch, result.arrival_state)?,
+    })
+}
+
+fn mga_transfer_solutions_from_optimization(
+    optimization: &super::mga::MgaOptimizationResult,
+    sequence_body_ids: &[String],
+    central_body: &str,
+    mu: f64,
+) -> LeibnizResult<Vec<MgaTransferSolution>> {
+    let mut feasible_results = optimization
+        .results
+        .iter()
+        .filter(|candidate| candidate.feasible)
+        .cloned()
+        .collect::<Vec<_>>();
+    feasible_results.sort_by(|left, right| {
+        left.total_dv
+            .partial_cmp(&right.total_dv)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    feasible_results
+        .iter()
+        .take(20)
+        .map(|candidate| {
+            mga_transfer_solution_from_result(candidate, sequence_body_ids, central_body, mu)
+        })
+        .collect()
+}
+
+fn prepare_lambert_body_lookup(
+    request: LambertBodyLookupRequest,
+    ctx: Context<'_>,
+) -> LeibnizResult<PreparedLambertBodyLookup> {
+    let time_origin_epoch = request.scenario.epoch_et().ok_or_else(|| {
+        LeibnizError::validation("named-body Lambert request requires scenario epoch_et")
+    })?;
+    let central_body = scenario_central_body(&request.scenario)?;
+    let environment = resolve_transfer_environment(
+        &request.scenario,
+        request.departure_et,
+        request.arrival_et,
+        ctx,
+    )?;
+    let central = resolved_body_from_environment(&environment, central_body)?;
+    let departure_state = state_from_environment(
+        &environment,
+        time_origin_epoch,
+        &request.departure_body,
+        request.departure_et,
+    )?;
+    let arrival_state = state_from_environment(
+        &environment,
+        time_origin_epoch,
+        &request.arrival_body,
+        request.arrival_et,
+    )?;
+    let lambert_request = LambertRequest::from_spec(LambertSpec {
+        r1: [departure_state[0], departure_state[1], departure_state[2]],
+        r2: [arrival_state[0], arrival_state[1], arrival_state[2]],
+        tof_seconds: request.arrival_et - request.departure_et,
+        revolutions: request.revolutions,
+        mu: central.mu_km3_s2,
+        prograde: request.prograde,
+        path: request.path,
+        branch: request.branch,
+    })?;
+
+    Ok(PreparedLambertBodyLookup {
+        request: lambert_request,
+        central_body: central_body.to_string(),
+        mu: central.mu_km3_s2,
+        departure_state: inertial_ephemeris_state(request.departure_et, departure_state)?,
+        arrival_state: inertial_ephemeris_state(request.arrival_et, arrival_state)?,
+    })
+}
+
+fn prepare_lambert_trajectory_lookup(
+    request: LambertTrajectoryLookupRequest,
+) -> LeibnizResult<PreparedLambertTrajectoryLookup> {
+    let departure_state = translational_state_at_epoch(
+        &request.departure_trajectory,
+        request.departure_epoch_et,
+        "departure_trajectory",
+    )?;
+    let arrival_state = translational_state_at_epoch(
+        &request.arrival_trajectory,
+        request.arrival_epoch_et,
+        "arrival_trajectory",
+    )?;
+    let (departure_position, _) = departure_state.translational_components()?;
+    let (arrival_position, _) = arrival_state.translational_components()?;
+    let lambert_request = LambertRequest::from_spec(LambertSpec {
+        r1: departure_position,
+        r2: arrival_position,
+        tof_seconds: request.arrival_epoch_et - request.departure_epoch_et,
+        revolutions: request.revolutions,
+        mu: request.mu,
+        prograde: request.prograde,
+        path: request.path,
+        branch: request.branch,
+    })?;
+
+    Ok(PreparedLambertTrajectoryLookup {
+        request: lambert_request,
+        mu: request.mu,
+        departure_state,
+        arrival_state,
+    })
+}
+
+fn prepare_lambert_porkchop_body_lookup(
+    request: LambertPorkchopBodyLookupRequest,
+    ctx: Context<'_>,
+) -> LeibnizResult<PreparedLambertPorkchopBodyLookup> {
+    let departure_start = *request
+        .departure_epochs
+        .first()
+        .ok_or_else(|| LeibnizError::validation("departure_epochs must be non-empty"))?;
+    let arrival_end = *request
+        .arrival_epochs
+        .last()
+        .ok_or_else(|| LeibnizError::validation("arrival_epochs must be non-empty"))?;
+    let time_origin_epoch = request.scenario.epoch_et().ok_or_else(|| {
+        LeibnizError::validation("named-body Lambert porkchop request requires scenario epoch_et")
+    })?;
+    let central_body = scenario_central_body(&request.scenario)?;
+    let environment =
+        resolve_transfer_environment(&request.scenario, departure_start, arrival_end, ctx)?;
+    let central = resolved_body_from_environment(&environment, central_body)?;
+
+    Ok(PreparedLambertPorkchopBodyLookup {
+        request: LambertPorkchopRequest {
+            departure_states: states_from_environment(
+                &environment,
+                time_origin_epoch,
+                &request.departure_body,
+                &request.departure_epochs,
+            )?,
+            arrival_states: states_from_environment(
+                &environment,
+                time_origin_epoch,
+                &request.arrival_body,
+                &request.arrival_epochs,
+            )?,
+            departures: request.departure_epochs,
+            arrivals: request.arrival_epochs,
+            mu: central.mu_km3_s2,
+            revolutions: request.revolutions,
+            prograde: request.prograde,
+            path: request.path,
+            branch: request.branch,
+        },
+        central_body: central_body.to_string(),
+        mu: central.mu_km3_s2,
+    })
+}
+
+fn prepare_flyby_body_lookup(
+    request: FlybyBodyLookupRequest,
+    ctx: Context<'_>,
+) -> LeibnizResult<PreparedFlybyBodyLookup> {
+    let environment = resolve_transfer_environment(&request.scenario, 0.0, 1.0, ctx)?;
+    let body = resolved_body_from_environment(&environment, &request.body)?;
+    Ok(PreparedFlybyBodyLookup {
+        v_inf_in: request.v_inf_in,
+        periapsis_radius_km: request
+            .periapsis_radius_km
+            .unwrap_or_else(|| body.min_flyby_radius_km()),
+        beta: request.beta,
+        mu: body.mu_km3_s2,
+        body_radius_km: body.radius_km,
+    })
+}
+
+fn prepare_tisserand_body_lookup(
+    request: TisserandBodyLookupRequest,
+    ctx: Context<'_>,
+) -> LeibnizResult<PreparedTisserandBodyLookup> {
+    let environment = resolve_transfer_environment(&request.scenario, 0.0, 1.0, ctx)?;
+    let mut body_specs = Vec::with_capacity(request.body_names.len());
+    for body_name in request.body_names {
+        let body = resolved_body_from_environment(&environment, &body_name)?;
+        if body.physical.semi_major_axis_km <= 0.0 {
+            continue;
+        }
+        body_specs.push(TisserandBodySpec {
+            body_id: body.key.clone(),
+            semi_major_axis_km: body.physical.semi_major_axis_km,
+            mu_body: body.mu_km3_s2,
+            radius_km: body.radius_km,
+        });
+    }
+
+    Ok(PreparedTisserandBodyLookup {
+        body_specs,
+        v_inf_range: request.v_inf_range,
+        n_vinf: request.n_vinf,
+        n_points: request.n_points,
+    })
+}
+
+fn prepare_mga_sequence_enumeration(
+    request: MgaSequenceEnumerationRequest,
+    ctx: Context<'_>,
+) -> LeibnizResult<PreparedMgaSequenceEnumeration> {
+    let registry = ctx.bodies();
+    for body in std::iter::once(request.departure_body.as_str())
+        .chain(std::iter::once(request.arrival_body.as_str()))
+        .chain(request.flyby_candidates.iter().map(String::as_str))
+    {
+        registry.get(body).ok_or_else(|| {
+            LeibnizError::validation(format!("body '{body}' not found in registry"))
+        })?;
+    }
+
+    let mut unique_bodies = Vec::new();
+    let mut body_indices = HashMap::new();
+    for body in std::iter::once(&request.departure_body)
+        .chain(std::iter::once(&request.arrival_body))
+        .chain(request.flyby_candidates.iter())
+    {
+        if !body_indices.contains_key(body) {
+            let index = unique_bodies.len();
+            unique_bodies.push(body.clone());
+            body_indices.insert(body.clone(), index);
+        }
+    }
+
+    let config = EnumerationConfig {
+        departure_idx: *body_indices
+            .get(&request.departure_body)
+            .expect("departure body must be indexed"),
+        arrival_idx: *body_indices
+            .get(&request.arrival_body)
+            .expect("arrival body must be indexed"),
+        flyby_candidates: request
+            .flyby_candidates
+            .iter()
+            .map(|body| {
+                body_indices
+                    .get(body)
+                    .copied()
+                    .expect("validated flyby candidate must be indexed")
+            })
+            .collect(),
+        max_flybys: request.max_flybys,
+        allow_resonant: request.allow_resonant,
+    };
+
+    Ok(PreparedMgaSequenceEnumeration {
+        departure_body: request.departure_body,
+        arrival_body: request.arrival_body,
+        flyby_candidates: request.flyby_candidates,
+        max_flybys: request.max_flybys,
+        allow_resonant: request.allow_resonant,
+        unique_bodies,
+        config,
+    })
+}
+
+fn seconds_bounds_from_days(bounds_days: [f64; 2]) -> [f64; 2] {
+    [bounds_days[0] * 86_400.0, bounds_days[1] * 86_400.0]
+}
+
+fn prepare_mga_solution_propagation(
+    request: MgaSolutionPropagationRequest,
+    ctx: Context<'_>,
+) -> LeibnizResult<PreparedMgaSolutionPropagation> {
+    let end_epoch = request
+        .solution
+        .legs
+        .iter()
+        .map(|leg| leg.arrival_epoch)
+        .fold(request.solution.launch_epoch, f64::max);
+    let environment = resolve_transfer_environment(
+        &request.scenario,
+        request.solution.launch_epoch,
+        end_epoch,
+        ctx,
+    )?;
+    resolved_body_from_environment(&environment, &request.solution.central_body)?;
+
+    Ok(PreparedMgaSolutionPropagation {
+        solution: request.solution,
+        samples_per_leg: request.samples_per_leg.max(20),
+        environment,
+    })
+}
+
+fn sequence_from_names(
+    sequence: &[String],
+    ephemeris: &[BodyEphemerisTable],
+    custom_target_body_id: Option<&str>,
+) -> LeibnizResult<(SequenceSpec, Vec<String>)> {
+    let mut index_by_body = HashMap::with_capacity(ephemeris.len() + 1);
+    for (idx, table) in ephemeris.iter().enumerate() {
+        index_by_body.insert(table.body_id.to_ascii_lowercase(), idx);
+    }
+    if let Some(custom_target_body_id) = custom_target_body_id {
+        index_by_body.insert(custom_target_body_id.to_ascii_lowercase(), ephemeris.len());
+        index_by_body.insert("custom_target".to_string(), ephemeris.len());
+    }
+
+    let mut body_indices = Vec::with_capacity(sequence.len());
+    let mut sequence_body_ids = Vec::with_capacity(sequence.len());
+    for body in sequence {
+        let idx = index_by_body.get(body).copied().ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "sequence body '{body}' missing from prepared ephemeris tables"
+            ))
+        })?;
+        body_indices.push(idx);
+        sequence_body_ids.push(body.clone());
+    }
+
+    Ok((SequenceSpec { body_indices }, sequence_body_ids))
+}
+
+fn prepare_mga_named_sequence(
+    request: MgaNamedSequenceRequest,
+    ctx: Context<'_>,
+) -> LeibnizResult<PreparedMgaNamedSequence> {
+    let t_start = request.t0_bounds[0];
+    let t_end = request.t0_bounds[0].max(request.t0_bounds[1]) + request.total_tof_upper_seconds;
+    let n_samples = request.ephemeris_n_samples.max(2);
+    let sample_times: Vec<f64> = (0..n_samples)
+        .map(|idx| t_start + (t_end - t_start) * (idx as f64) / ((n_samples - 1) as f64))
+        .collect();
+
+    let custom_target_body_id = request
+        .custom_target
+        .as_ref()
+        .map(|target| target.body_id.as_str());
+    let mut unique_bodies = Vec::new();
+    for name in &request.sequence {
+        if custom_target_body_id.is_some_and(|target| name == target || name == "custom_target") {
+            continue;
+        }
+        if !unique_bodies
+            .iter()
+            .any(|existing: &&str| *existing == name.as_str())
+        {
+            unique_bodies.push(name.as_str());
+        }
+    }
+
+    let environment = resolve_transfer_environment(&request.scenario, t_start, t_end, ctx)?;
+    let central_body = scenario_central_body(&request.scenario)?;
+    let central = resolved_body_from_environment(&environment, central_body)?;
+    let mu_central = request.mu_central.unwrap_or(central.mu_km3_s2);
+    let ephemeris_tables = build_ephemeris_tables_from_environment(
+        &environment,
+        t_start,
+        &unique_bodies,
+        &sample_times,
+    )?;
+    let (sequence_spec, sequence_body_ids) =
+        sequence_from_names(&request.sequence, &ephemeris_tables, custom_target_body_id)?;
+
+    let tof_bounds = seconds_bounds_from_days(request.tof_bounds_days);
+    let tof_bounds_per_leg = request.tof_bounds_per_leg_days.as_ref().map(|bounds| {
+        bounds
+            .iter()
+            .copied()
+            .map(seconds_bounds_from_days)
+            .collect::<Vec<_>>()
+    });
+    let total_tof_bounds = request.total_tof_bounds_days.map(seconds_bounds_from_days);
+    let variable_bounds = MgaVariableBounds::for_sequence(
+        request.trajectory_model,
+        &sequence_spec,
+        &ephemeris_tables,
+        request.t0_bounds,
+        request.launch_vinf_bounds,
+        request.launch_dir_u_bounds,
+        request.launch_dir_v_bounds,
+        tof_bounds,
+        tof_bounds_per_leg.as_deref(),
+        request.alpha_bounds_per_leg.as_deref(),
+        request.rp_bounds_per_flyby.as_deref(),
+        request.gamma_bounds_per_flyby.as_deref(),
+    )?;
+    let problem = MgaProblemDefinition::from_explicit_ephemeris(
+        sequence_spec,
+        MgaOptimizeOptions {
+            trajectory_model: request.trajectory_model,
+            mission_mode: request.mission_mode,
+            departure_altitude_km: crate::runtime::units::AltitudeKm::new(request.departure_altitude_km),
+            arrival_altitude_km: crate::runtime::units::AltitudeKm::new(request.arrival_altitude_km),
+            arrival_eccentricity: request.arrival_eccentricity,
+            mu_central,
+        },
+        variable_bounds,
+        MgaConstraintDefinition {
+            total_tof_bounds,
+            max_c3: request.max_c3,
+            max_arrival_vinf: request.max_arrival_vinf,
+        },
+        ephemeris_tables.clone(),
+        request.custom_target.clone(),
+    )?;
+
+    Ok(PreparedMgaNamedSequence {
+        problem,
+        algorithm: request.algorithm,
+        sequence_body_ids,
+        central_body: central_body.to_string(),
+        mu: mu_central,
+        trajectory_model: request.trajectory_model,
+        mission_mode: request.mission_mode,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TransferService;
+    use crate::{
+        environment::bodies::BodyRegistry,
+        runtime::context::Context,
+        dynamics::dynamics::context::{StateLayout, UnitSystem},
+        runtime::errors::LeibnizResult,
+        dynamics::events::SurfaceEvent,
+        environment::frames::Frame,
+        dynamics::poincare::synodic::SynodicDetectionSpec,
+        environment::spice::SpiceBackend,
+        dynamics::trajectory::{Trajectory, TrajectoryMetadata},
+        dynamics::transfers::{
+            ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions,
+            ManifoldConnectionsSectionSpec, ManifoldConnectionsSpec, MultiRevBranch,
+            TrajectoryTimeDirection, TransferPath,
+            registry::TransferStrategyId,
+            request::TransferRequest,
+            types::{TransferKind, TransferOutcome, TransferSpec},
+        },
+    };
+
+    fn trajectory(times: [f64; 2], states: [[f64; 6]; 2]) -> Trajectory {
+        let mut flat = Vec::with_capacity(12);
+        for state in states {
+            flat.extend_from_slice(&state);
+        }
+        Trajectory::new(
+            times.to_vec(),
+            flat,
+            6,
+            Frame::cr3bp_synodic("earth", "moon"),
+            UnitSystem::Nondimensional,
+            TrajectoryMetadata {
+                epoch_et: None,
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 2,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .expect("test trajectory should build")
+    }
+
+    fn inertial_trajectory(epoch_et: f64, times: [f64; 2], states: [[f64; 6]; 2]) -> Trajectory {
+        let mut flat = Vec::with_capacity(12);
+        for state in states {
+            flat.extend_from_slice(&state);
+        }
+        Trajectory::new(
+            times.to_vec(),
+            flat,
+            6,
+            Frame::sun_eclipj2000(),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: Some(epoch_et),
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 2,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .expect("test inertial trajectory should build")
+    }
+
+    struct MockSpice;
+
+    impl SpiceBackend for MockSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            target: &str,
+            et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            fn absolute_state(body: &str, et: f64) -> LeibnizResult<[f64; 6]> {
+                match body {
+                    "10" => Ok([0.0; 6]),
+                    "3" | "399" => Ok([100_000.0 + et, 5_000.0, 0.0, 0.0, 30.0, 0.0]),
+                    "4" | "499" => Ok([10_000.0, 150_000.0 + 0.5 * et, 0.0, -20.0, 0.0, 0.0]),
+                    other => Err(crate::runtime::errors::LeibnizError::validation(format!(
+                        "unsupported target {other}"
+                    ))),
+                }
+            }
+
+            let target_state = absolute_state(target, et)?;
+            let observer_state = absolute_state(observer, et)?;
+            Ok([
+                target_state[0] - observer_state[0],
+                target_state[1] - observer_state[1],
+                target_state[2] - observer_state[2],
+                target_state[3] - observer_state[3],
+                target_state[4] - observer_state[4],
+                target_state[5] - observer_state[5],
+            ])
+        }
+    }
+
+    struct BatchOnlySpice;
+
+    impl SpiceBackend for BatchOnlySpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Err(crate::runtime::errors::LeibnizError::validation(
+                "transfer preparation should consume resolved environment providers instead of direct spkezr lookups",
+            ))
+        }
+
+        fn spkezr_batch(
+            &self,
+            target: &str,
+            ets: &[f64],
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<Vec<[f64; 6]>> {
+            fn absolute_state(body: &str, et: f64) -> LeibnizResult<[f64; 6]> {
+                match body {
+                    "10" => Ok([0.0; 6]),
+                    "3" | "399" => Ok([100_000.0 + et, 5_000.0, 0.0, 0.0, 30.0, 0.0]),
+                    "4" | "499" => Ok([10_000.0, 150_000.0 + 0.5 * et, 0.0, -20.0, 0.0, 0.0]),
+                    other => Err(crate::runtime::errors::LeibnizError::validation(format!(
+                        "unsupported target {other}"
+                    ))),
+                }
+            }
+
+            ets.iter()
+                .map(|&et| {
+                    let target_state = absolute_state(target, et)?;
+                    let observer_state = absolute_state(observer, et)?;
+                    Ok([
+                        target_state[0] - observer_state[0],
+                        target_state[1] - observer_state[1],
+                        target_state[2] - observer_state[2],
+                        target_state[3] - observer_state[3],
+                        target_state[4] - observer_state[4],
+                        target_state[5] - observer_state[5],
+                    ])
+                })
+                .collect()
+        }
+    }
+
+    fn test_context() -> Context<'static> {
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(MockSpice));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        Context::new(spice, bodies)
+    }
+
+    fn batch_only_context() -> Context<'static> {
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(BatchOnlySpice));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        Context::new(spice, bodies)
+    }
+
+    #[test]
+    fn dispatches_manifold_connections_through_generic_service() {
+        let spec = TransferSpec::manifold_connections(ManifoldConnectionsSpec {
+            source: ManifoldConnectionsBranchSpec {
+                trajectories: vec![trajectory(
+                    [0.0, 1.0],
+                    [
+                        [-1.0, 2.0, 0.0, 0.0, 3.0, 0.0],
+                        [1.0, 4.0, 0.0, 0.0, 5.0, 0.0],
+                    ],
+                )],
+                time_direction: TrajectoryTimeDirection::Forward,
+            },
+            target: ManifoldConnectionsBranchSpec {
+                trajectories: vec![trajectory(
+                    [0.0, 1.0],
+                    [
+                        [1.0, 2.05, 0.0, 0.0, 3.0 + 1.0e-9, 0.0],
+                        [-1.0, 4.05, 0.0, 0.0, 5.0 + 1.0e-9, 0.0],
+                    ],
+                )],
+                time_direction: TrajectoryTimeDirection::Backward,
+            },
+            section: ManifoldConnectionsSectionSpec {
+                surface: SurfaceEvent::AffinePlane {
+                    normal: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    offset: 0.0,
+                    direction: Some(1),
+                },
+                labels: ("y".into(), "vy".into()),
+                detection: SynodicDetectionSpec {
+                    projection: [1, 4],
+                    ..Default::default()
+                },
+            },
+            options: ManifoldConnectionsOptions {
+                delta_v_tol: 1.0e-3,
+                ballistic_tol: 1.0e-6,
+                eps2d: 0.1,
+                n_workers: Some(1),
+            },
+        });
+
+        let prepared = TransferService::prepare_with_context(
+            TransferRequest::from_spec(spec).unwrap(),
+            test_context(),
+        )
+        .unwrap();
+        let result = TransferService::run(prepared).unwrap();
+        assert_eq!(result.strategy, TransferStrategyId::ManifoldConnections);
+        assert_eq!(result.candidates.len(), 1);
+        assert_eq!(result.candidates[0].kind, TransferKind::Ballistic);
+        assert_eq!(
+            result.candidates[0].source.state.state_layout(),
+            StateLayout::Translational6
+        );
+    }
+
+    #[test]
+    fn dispatches_named_body_lambert_through_transfer_service() {
+        let ctx = test_context();
+        let request = TransferRequest::from_spec_with_context(
+            TransferSpec::lambert_body_lookup(
+                "earth".into(),
+                "mars".into(),
+                0.0,
+                86_400.0,
+                None,
+                0,
+                true,
+                TransferPath::ShortWay,
+                MultiRevBranch::Right,
+            ),
+            ctx,
+        )
+        .expect("named-body request should validate");
+
+        let prepared = TransferService::prepare_with_context(request, ctx).expect(
+            "named-body Lambert should prepare through the canonical transfer service boundary",
+        );
+        let result = TransferService::run(prepared)
+            .expect("named-body Lambert should execute through TransferService");
+
+        assert_eq!(result.strategy, TransferStrategyId::LambertBodyLookup);
+        match result.outcome() {
+            TransferOutcome::LambertBodyLookup(payload) => {
+                assert_eq!(payload.central_body, "sun");
+                assert!(payload.mu.is_finite());
+                assert!(payload.solution.v1.iter().all(|value| value.is_finite()));
+                let (departure_position, departure_velocity) =
+                    payload.departure_state.translational_components().unwrap();
+                let (arrival_position, arrival_velocity) =
+                    payload.arrival_state.translational_components().unwrap();
+                assert_eq!(
+                    payload.departure_state.state_layout(),
+                    StateLayout::Translational6
+                );
+                assert_eq!(
+                    payload.arrival_state.state_layout(),
+                    StateLayout::Translational6
+                );
+                assert!(
+                    payload
+                        .departure_state
+                        .to_state_vector()
+                        .iter()
+                        .all(|value| value.is_finite())
+                );
+                assert!(
+                    payload
+                        .arrival_state
+                        .to_state_vector()
+                        .iter()
+                        .all(|value| value.is_finite())
+                );
+                assert_eq!(departure_position.len(), 3);
+                assert_eq!(departure_velocity.len(), 3);
+                assert_eq!(arrival_position.len(), 3);
+                assert_eq!(arrival_velocity.len(), 3);
+            }
+            other => panic!("expected named-body Lambert outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dispatches_named_body_lambert_through_resolved_environment_handles() {
+        let ctx = batch_only_context();
+        let request = TransferRequest::from_spec_with_context(
+            TransferSpec::lambert_body_lookup(
+                "earth".into(),
+                "mars".into(),
+                0.0,
+                86_400.0,
+                None,
+                0,
+                true,
+                TransferPath::ShortWay,
+                MultiRevBranch::Right,
+            ),
+            ctx,
+        )
+        .expect("named-body request should validate");
+
+        let prepared = TransferService::prepare_with_context(request, ctx)
+            .expect("named-body Lambert should prepare through resolved-environment handles");
+        let result = TransferService::run(prepared)
+            .expect("named-body Lambert should materialize departure and arrival states from the resolved environment");
+
+        assert_eq!(result.strategy, TransferStrategyId::LambertBodyLookup);
+    }
+
+    #[test]
+    fn dispatches_trajectory_backed_lambert_through_transfer_service() {
+        let departure = inertial_trajectory(
+            0.0,
+            [0.0, 86_400.0],
+            [
+                [100_000.0, 5_000.0, 0.0, 0.0, 30.0, 0.0],
+                [186_400.0, 5_000.0, 0.0, 0.0, 30.0, 0.0],
+            ],
+        );
+        let arrival = inertial_trajectory(
+            0.0,
+            [0.0, 86_400.0],
+            [
+                [10_000.0, 150_000.0, 0.0, -20.0, 0.0, 0.0],
+                [10_000.0, 193_200.0, 0.0, -20.0, 0.0, 0.0],
+            ],
+        );
+        let request = TransferRequest::from_spec(TransferSpec::lambert_trajectory_lookup(
+            departure,
+            arrival,
+            0.0,
+            86_400.0,
+            1.327_124_400_18e11,
+            0,
+            true,
+            TransferPath::ShortWay,
+            MultiRevBranch::Right,
+        ))
+        .expect("trajectory-backed Lambert request should validate");
+
+        let prepared = TransferService::prepare_with_context(request, test_context())
+            .expect("trajectory-backed Lambert should prepare through the canonical transfer service boundary");
+        let result = TransferService::run(prepared)
+            .expect("trajectory-backed Lambert should execute through TransferService");
+
+        assert_eq!(result.strategy, TransferStrategyId::LambertTrajectoryLookup);
+        match result.outcome() {
+            TransferOutcome::LambertTrajectoryLookup(payload) => {
+                assert!(payload.mu.is_finite());
+                let (departure_position, _) =
+                    payload.departure_state.translational_components().unwrap();
+                let (arrival_position, _) =
+                    payload.arrival_state.translational_components().unwrap();
+                assert_eq!(departure_position, [100_000.0, 5_000.0, 0.0]);
+                assert_eq!(arrival_position, [10_000.0, 193_200.0, 0.0]);
+            }
+            other => panic!("expected trajectory-backed Lambert outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dispatches_mga_sequence_enumeration_through_transfer_service() {
+        let ctx = test_context();
+        let request = TransferRequest::from_spec(TransferSpec::mga_sequence_enumeration(
+            "earth".into(),
+            "mars".into(),
+            vec!["venus".into()],
+            1,
+            false,
+        ))
+        .expect("named-body MGA enumeration should validate");
+
+        let prepared = TransferService::prepare_with_context(request, ctx)
+            .expect("named-body MGA enumeration should prepare through the transfer service");
+        let result = TransferService::run(prepared)
+            .expect("named-body MGA enumeration should execute through TransferService");
+
+        assert_eq!(result.strategy, TransferStrategyId::MgaSequenceEnumeration);
+        match result.outcome() {
+            TransferOutcome::MgaSequenceEnumeration(payload) => {
+                assert_eq!(payload.departure_body, "earth");
+                assert_eq!(payload.arrival_body, "mars");
+                assert_eq!(payload.flyby_candidates, vec!["venus".to_string()]);
+                assert_eq!(payload.count, 2);
+                assert_eq!(
+                    payload.sequences,
+                    vec![
+                        vec!["earth".to_string(), "mars".to_string()],
+                        vec!["earth".to_string(), "venus".to_string(), "mars".to_string()],
+                    ]
+                );
+            }
+            other => panic!("expected MGA enumeration outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mga_sequence_enumeration_preparation_stays_registry_backed() {
+        let source = include_str!("service.rs");
+        let start = source
+            .find("fn prepare_mga_sequence_enumeration(")
+            .expect("prepare_mga_sequence_enumeration should exist");
+        let end = source[start..]
+            .find("fn seconds_bounds_from_days(")
+            .map(|offset| start + offset)
+            .expect("seconds_bounds_from_days should delimit MGA enumeration preparation");
+        let body = &source[start..end];
+
+        assert!(
+            !body.contains("resolve_transfer_environment("),
+            "MGA sequence enumeration should not synthesize a transfer environment when registry validation is sufficient"
+        );
+        assert!(
+            !body.contains("build_transfer_scenario("),
+            "MGA sequence enumeration should not rebuild canonical scenarios inside the service layer"
+        );
+    }
+
+    #[test]
+    fn dispatches_mga_solution_propagation_through_transfer_service() {
+        let ctx = test_context();
+        let optimize_request = TransferRequest::from_spec_with_context(
+            TransferSpec {
+                strategy: crate::dynamics::transfers::TransferStrategySpec::MgaNamedSequence {
+                    sequence: vec!["earth".into(), "mars".into()],
+                    t0_bounds: [0.0, 0.0],
+                    total_tof_upper_seconds: 120.0 * 86_400.0,
+                    central_body: None,
+                    launch_vinf_bounds: [0.0, 20.0],
+                    tof_bounds_days: [30.0, 120.0],
+                    launch_dir_u_bounds: [0.0, 1.0],
+                    launch_dir_v_bounds: [0.0, 1.0],
+                    tof_bounds_per_leg_days: None,
+                    alpha_bounds_per_leg: None,
+                    rp_bounds_per_flyby: None,
+                    gamma_bounds_per_flyby: None,
+                    total_tof_bounds_days: None,
+                    trajectory_model: crate::dynamics::transfers::mga::MgaTrajectoryModel::Mga,
+                    mission_mode: crate::dynamics::transfers::mga::MgaMissionMode::TotalDvOrbitInsertion,
+                    custom_target: None,
+                    departure_altitude_km: 200.0,
+                    arrival_altitude_km: 300.0,
+                    arrival_eccentricity: 0.0,
+                    max_c3: None,
+                    max_arrival_vinf: None,
+                    algorithm: crate::dynamics::transfers::mga::MgaAlgorithmOptions {
+                        kind: crate::dynamics::transfers::mga::MgaAlgorithmKind::Sqp,
+                        family_search: crate::dynamics::transfers::mga::MgaFamilySearchOptions {
+                            max_revolutions: 0,
+                            allow_short_way: true,
+                            allow_long_way: false,
+                            allow_right_branch: true,
+                            allow_left_branch: false,
+                            max_family_combinations: 1,
+                        },
+                        de_options: crate::math::optimization::de::DeOptions {
+                            generations: 1,
+                            population_size: 0,
+                            seed: 0,
+                            self_adaptive: true,
+                            ..Default::default()
+                        },
+                        sqp_options: crate::math::optimization::SqpOptions {
+                            max_iterations: 5,
+                            finite_diff_step: 1.0e-5,
+                            ..Default::default()
+                        },
+                        enable_sqp_refinement: false,
+                        sqp_refinement_count: 1,
+                        mbh_options: crate::math::optimization::mbh::MbhOptions {
+                            stop: 1,
+                            perturb: 0.01,
+                            constraint_tolerance: 1.0e-6,
+                            seed: 0,
+                        },
+                    },
+                    mu_central: None,
+                    ephemeris_n_samples: 8,
+                },
+            },
+            ctx,
+        )
+        .expect("MGA optimization request should validate");
+        let optimize_prepared = TransferService::prepare_with_context(optimize_request, ctx)
+            .expect("MGA optimization should prepare through the transfer service");
+        let optimize_result =
+            TransferService::run(optimize_prepared).expect("MGA optimization should execute");
+        let solution = match optimize_result.outcome() {
+            TransferOutcome::MgaNamedSequence(payload) => payload
+                .solutions
+                .first()
+                .cloned()
+                .expect("MGA optimization should return a propagatable transfer-owned solution"),
+            other => panic!("expected MGA optimization outcome, got {other:?}"),
+        };
+        let request =
+            TransferRequest::from_spec(TransferSpec::mga_solution_propagation(solution, 32))
+                .expect("MGA propagation request should validate");
+
+        let prepared = TransferService::prepare_with_context(request, test_context())
+            .expect("MGA propagation should prepare through the transfer service");
+        let result = TransferService::run(prepared)
+            .expect("MGA propagation should execute through TransferService");
+
+        assert_eq!(result.strategy, TransferStrategyId::MgaSolutionPropagation);
+        match result.outcome() {
+            TransferOutcome::MgaSolutionPropagation(payload) => {
+                assert_eq!(
+                    payload.sequence_body_ids,
+                    vec!["earth".to_string(), "mars".to_string()]
+                );
+                assert_eq!(payload.central_body, "sun");
+                assert!(payload.mu.is_finite());
+                assert_eq!(payload.trajectory.metadata().epoch_et, Some(0.0));
+                assert!(
+                    payload
+                        .body_ephemeris
+                        .iter()
+                        .any(|entry| entry.body_id == "sun"),
+                    "native transfer propagation should materialize central-body ephemeris"
+                );
+                assert!(
+                    payload
+                        .body_ephemeris
+                        .iter()
+                        .any(|entry| entry.body_id == "earth"),
+                    "native transfer propagation should materialize departure-body ephemeris"
+                );
+                assert!(
+                    payload
+                        .body_ephemeris
+                        .iter()
+                        .any(|entry| entry.body_id == "mars"),
+                    "native transfer propagation should materialize arrival-body ephemeris"
+                );
+            }
+            other => panic!("expected MGA propagation outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn source_removes_raw_leg_mga_propagation_boundary() {
+        let request_source = include_str!("request.rs");
+        let types_source = include_str!("types.rs");
+
+        assert!(
+            !request_source.contains("struct MgaPropagationLegRequest"),
+            "native-core transfer requests should not keep a raw-leg propagation request once a transfer-owned MGA runtime product exists"
+        );
+        assert!(
+            !request_source.contains("legs: Vec<MgaPropagationLegRequest>"),
+            "MGA propagation should not cross the service boundary as raw leg vectors"
+        );
+        assert!(
+            !types_source.contains("pub struct MgaPropagationLegSpec"),
+            "transfer specs should not expose raw MGA leg fragments as the canonical propagation input"
+        );
+        assert!(
+            !types_source.contains("legs: Vec<MgaPropagationLegSpec>"),
+            "MGA propagation transfer specs should depend on a transfer-owned runtime product instead of raw leg fragments"
+        );
+    }
+
+    #[test]
+    fn transfer_service_source_does_not_synthesize_scenarios_during_prepare() {
+        let source = include_str!("service.rs");
+        let production_surface = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("transfer service production surface should exist");
+        assert!(
+            !production_surface.contains("fn build_transfer_scenario("),
+            "named-body transfer preparation should not rebuild canonical scenarios inside the service layer"
+        );
+        assert!(
+            !production_surface.contains("fn resolve_central_body("),
+            "named-body transfer preparation should not infer central bodies inside the service layer"
+        );
+    }
+}

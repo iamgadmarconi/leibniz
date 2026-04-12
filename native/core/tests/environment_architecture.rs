@@ -1,13 +1,13 @@
 use native_core::{
-    bodies::BodyRegistry,
-    context::Context,
-    coverage::{CoverageService, GroundTrackRequest},
-    dynamics::context::{StateLayout, UnitSystem},
-    errors::{LeibnizError, LeibnizResult},
-    frames::Frame,
-    scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-    spice::SpiceBackend,
-    trajectory::{Trajectory, TrajectoryMetadata},
+    environment::bodies::BodyRegistry,
+    runtime::context::Context,
+    analysis::coverage::{CoverageService, GroundTrackRequest},
+    dynamics::dynamics::context::{StateLayout, UnitSystem},
+    runtime::errors::{LeibnizError, LeibnizResult},
+    environment::frames::Frame,
+    mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+    environment::spice::SpiceBackend,
+    dynamics::trajectory::{Trajectory, TrajectoryMetadata},
 };
 
 #[derive(Clone, Copy)]
@@ -98,7 +98,7 @@ fn test_context() -> Context<'static> {
     Context::new(spice, bodies)
 }
 
-fn two_body_scenario() -> native_core::validation::Validated<ScenarioSpec> {
+fn two_body_scenario() -> native_core::runtime::validation::Validated<ScenarioSpec> {
     ScenarioSpec::new(
         DynamicsSpec::TwoBody,
         "J2000",
