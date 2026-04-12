@@ -294,12 +294,12 @@ class Transfer:
             self._arr_key,
             self._departure_epoch,
             self._arrival_epoch,
-            ctx.native,
             central_body=self._central_body,
             revolutions=self._revolutions,
             prograde=(self._direction == "prograde"),
             path=self._path,
             branch=self._branch,
+            ctx=ctx.native,
         )
 
         self._cached_lambert = raw
@@ -336,12 +336,12 @@ class Transfer:
             self._arr_key,
             deps,
             arrs,
-            ctx.native,
             central_body=self._central_body,
             revolutions=self._revolutions,
             prograde=(self._direction == "prograde"),
             path=self._path,
             branch=self._branch,
+            ctx=ctx.native,
         )
 
         return raw
@@ -363,9 +363,9 @@ class Transfer:
         raw = _native.compute_flyby_transfer(
             np.array(v_inf_in, dtype=np.float64),
             body_key,
-            ctx.native,
             periapsis_radius_km=periapsis_radius_km,
             beta=beta,
+            ctx=ctx.native,
         )
 
         return raw
