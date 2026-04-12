@@ -7,6 +7,9 @@ Demonstrates:
   - Reference frame transforms (LVLH basis)
 """
 
+import matplotlib.pyplot as plt
+import numpy as np
+
 from _init_spice import init_spice
 
 init_spice()
@@ -115,3 +118,74 @@ print(f"  Basis shape: {basis.shape}")
 print(f"  R-hat (radial) at t=0:      [{', '.join(f'{x:.4f}' for x in basis[0][0])}]")
 print(f"  S-hat (along-track) at t=0: [{', '.join(f'{x:.4f}' for x in basis[0][1])}]")
 print(f"  W-hat (cross-track) at t=0: [{', '.join(f'{x:.4f}' for x in basis[0][2])}]")
+
+traj_b = responses["sat-beta"].trajectory
+
+# ---------------------------------------------------------------------------
+# 6. Plot: 3D dual-orbit view
+# ---------------------------------------------------------------------------
+pos_a = np.array([s[:3] for s in traj_a.states])
+pos_b = np.array([s[:3] for s in traj_b.states])
+
+fig = plt.figure(figsize=(10, 8))
+ax = fig.add_subplot(111, projection="3d")
+
+Re = R_earth
+u = np.linspace(0, 2 * np.pi, 36)
+v = np.linspace(0, np.pi, 18)
+ax.plot_wireframe(
+    Re * np.outer(np.cos(u), np.sin(v)),
+    Re * np.outer(np.sin(u), np.sin(v)),
+    Re * np.outer(np.ones_like(u), np.cos(v)),
+    color="steelblue", alpha=0.2, lw=0.4,
+)
+ax.plot(pos_a[:, 0], pos_a[:, 1], pos_a[:, 2], "tab:red", lw=0.8, label=f"sat-alpha ({alt_a:.0f} km, i=51.6)")
+ax.plot(pos_b[:, 0], pos_b[:, 1], pos_b[:, 2], "tab:green", lw=0.8, label=f"sat-beta ({alt_b:.0f} km, i=97.8)")
+ax.set_xlabel("X (km)")
+ax.set_ylabel("Y (km)")
+ax.set_zlabel("Z (km)")
+ax.set_title("Multi-Spacecraft Simulation")
+ax.legend()
+
+# ---------------------------------------------------------------------------
+# 7. Plot: Ground track with terminator
+# ---------------------------------------------------------------------------
+fig2, ax2 = plt.subplots(figsize=(12, 6))
+
+times_min = np.array(traj_a.times) / 60.0
+sc = ax2.scatter(gt.longitudes, gt.latitudes, c=times_min, s=3, cmap="viridis", zorder=2)
+plt.colorbar(sc, ax=ax2, label="Time (min)", shrink=0.7)
+
+if gt.terminator:
+    term = np.array(gt.terminator)
+    ax2.plot(term[:, 1], term[:, 0], "r--", lw=1.5, alpha=0.6, label="Terminator")
+    ax2.legend()
+
+ax2.set_xlabel("Longitude (deg)")
+ax2.set_ylabel("Latitude (deg)")
+ax2.set_title("Ground Track (sat-alpha, ISS-like orbit)")
+ax2.set_xlim(-180, 180)
+ax2.set_ylim(-90, 90)
+ax2.grid(True, alpha=0.3)
+fig2.tight_layout()
+
+# ---------------------------------------------------------------------------
+# 8. Plot: Altitude comparison over time
+# ---------------------------------------------------------------------------
+fig3, ax3 = plt.subplots(figsize=(12, 4))
+
+alt_a_arr = np.linalg.norm(pos_a, axis=1) - Re
+alt_b_arr = np.linalg.norm(pos_b, axis=1) - Re
+t_min_a = np.array(traj_a.times) / 60.0
+t_min_b = np.array(traj_b.times) / 60.0
+
+ax3.plot(t_min_a, alt_a_arr, "tab:red", lw=1, label="sat-alpha (ISS-like)")
+ax3.plot(t_min_b, alt_b_arr, "tab:green", lw=1, label="sat-beta (SSO)")
+ax3.set_xlabel("Time (min)")
+ax3.set_ylabel("Altitude (km)")
+ax3.set_title("Altitude Profiles (J2 oscillation visible)")
+ax3.legend()
+ax3.grid(True, alpha=0.3)
+fig3.tight_layout()
+
+plt.show()
