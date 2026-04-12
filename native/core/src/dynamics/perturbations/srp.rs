@@ -7,7 +7,7 @@ use super::{
     registry::PerturbationDescriptor,
 };
 use crate::{
-    dynamics::providers::ResolvedEnvironment,
+    dynamics::{DynamicsState, providers::ResolvedEnvironment},
     errors::{LeibnizError, LeibnizResult},
     numerics::math::{dot3, norm3, scale3, sub3},
 };
@@ -47,7 +47,7 @@ impl EclipseModel {
 
 pub struct SolarRadiationPressure {
     cr: f64,
-    area_over_mass_km2_per_kg: f64,
+    area_m2: f64,
     au_km: f64,
     p_sr: f64,
     sun_provider: Arc<EphemerisProvider>,
@@ -79,7 +79,6 @@ pub(crate) fn build(
         occulting_body,
         cr,
         area_m2,
-        mass_kg,
         occulting_body_radius_km,
         sun_radius_km,
         eclipse_model,
@@ -94,7 +93,6 @@ pub(crate) fn build(
     Ok(Box::new(SolarRadiationPressure::new(
         cr,
         area_m2.raw(),
-        mass_kg.raw(),
         sun_provider.clone(),
         eclipse_model,
         sun_radius_km.raw(),
@@ -108,19 +106,15 @@ impl SolarRadiationPressure {
     pub fn new(
         cr: f64,
         area_m2: f64,
-        mass_kg: f64,
         sun_provider: Arc<EphemerisProvider>,
         eclipse_model: EclipseModel,
         sun_radius_km: f64,
         occulting_body_radius_km: f64,
         shadow_body_provider: Option<Arc<EphemerisProvider>>,
     ) -> Self {
-        // A in m^2 / m in kg = m^2/kg.  Convert to km^2/kg for consistent units:
-        // 1 m^2 = 1e-6 km^2
-        let area_over_mass_km2_per_kg = (area_m2 * 1.0e-6) / mass_kg;
         Self {
             cr,
-            area_over_mass_km2_per_kg,
+            area_m2,
             au_km: AU_KM,
             p_sr: P_SR_KM,
             sun_provider,
@@ -129,6 +123,17 @@ impl SolarRadiationPressure {
             occulting_body_radius_km,
             shadow_body_provider,
         }
+    }
+
+    fn dynamic_mass_kg(&self, state: &[f64]) -> Option<f64> {
+        match crate::dynamics::TranslationalMassState7::decode(state) {
+            Ok(state) if state.mass_kg.is_finite() && state.mass_kg > 0.0 => Some(state.mass_kg),
+            _ => None,
+        }
+    }
+
+    fn area_over_mass_km2_per_kg(&self, current_mass_kg: f64) -> f64 {
+        (self.area_m2 * 1.0e-6) / current_mass_kg
     }
 
     /// Cylindrical shadow test.  Returns 1.0 (sunlit) or 0.0 (eclipsed).
@@ -266,30 +271,41 @@ impl Perturbation for SolarRadiationPressure {
         "srp"
     }
 
-    fn acceleration(&self, t: f64, r: &[f64; 3], _v: &[f64; 3], a_out: &mut [f64; 3]) {
+    fn acceleration(&self, _t: f64, _r: &[f64; 3], _v: &[f64; 3], _a_out: &mut [f64; 3]) {
+        // SRP requires runtime mass from a TranslationalMass7 state.
+    }
+
+    fn acceleration_for_state(&self, t: f64, state: &[f64], a_out: &mut [f64; 3]) {
+        let Some(current_mass_kg) = self.dynamic_mass_kg(state) else {
+            return;
+        };
+        let Some(position) = state.get(0..3) else {
+            return;
+        };
         let sun = self.sun_provider.position_at(t);
 
-        let to_sun = sub3(*r, sun);
+        let r = [position[0], position[1], position[2]];
+        let to_sun = sub3(r, sun);
         let r_sun = norm3(to_sun);
         let r_sun2 = r_sun * r_sun;
         if r_sun < 1.0 {
             return;
         }
 
-        // Shadow check
         let body_pos = if let Some(ref prov) = self.shadow_body_provider {
             prov.position_at(t)
         } else {
             [0.0, 0.0, 0.0]
         };
-        let nu = self.shadow_function(r, &sun, &body_pos);
+        let nu = self.shadow_function(&r, &sun, &body_pos);
         if nu < 1.0e-10 {
             return;
         }
 
-        // a = -nu * P_sr * Cr * (A/m) * (AU/r_sun)^2 * d_hat
         let au2_r2 = (self.au_km * self.au_km) / r_sun2;
-        let factor = -nu * self.p_sr * self.cr * self.area_over_mass_km2_per_kg * au2_r2 / r_sun;
+        let factor =
+            -nu * self.p_sr * self.cr * self.area_over_mass_km2_per_kg(current_mass_kg) * au2_r2
+                / r_sun;
 
         a_out[0] += factor * to_sun[0];
         a_out[1] += factor * to_sun[1];
@@ -298,15 +314,32 @@ impl Perturbation for SolarRadiationPressure {
 
     fn acceleration_with_context(
         &self,
-        t: f64,
-        r: &[f64; 3],
+        _t: f64,
+        _r: &[f64; 3],
         _v: &[f64; 3],
+        _step: &mut PerturbationStepContext,
+        _a_out: &mut [f64; 3],
+    ) {
+        // SRP requires runtime mass from a TranslationalMass7 state.
+    }
+
+    fn acceleration_for_state_with_context(
+        &self,
+        t: f64,
+        state: &[f64],
         step: &mut PerturbationStepContext,
         a_out: &mut [f64; 3],
     ) {
-        let sun = self.sun_provider.position_at_in_step(t, step);
+        let Some(current_mass_kg) = self.dynamic_mass_kg(state) else {
+            return;
+        };
+        let Some(position) = state.get(0..3) else {
+            return;
+        };
 
-        let to_sun = sub3(*r, sun);
+        let sun = self.sun_provider.position_at_in_step(t, step);
+        let r = [position[0], position[1], position[2]];
+        let to_sun = sub3(r, sun);
         let r_sun = norm3(to_sun);
         let r_sun2 = r_sun * r_sun;
         if r_sun < 1.0 {
@@ -318,16 +351,97 @@ impl Perturbation for SolarRadiationPressure {
         } else {
             [0.0, 0.0, 0.0]
         };
-        let nu = self.shadow_function(r, &sun, &body_pos);
+        let nu = self.shadow_function(&r, &sun, &body_pos);
         if nu < 1.0e-10 {
             return;
         }
 
         let au2_r2 = (self.au_km * self.au_km) / r_sun2;
-        let factor = -nu * self.p_sr * self.cr * self.area_over_mass_km2_per_kg * au2_r2 / r_sun;
+        let factor =
+            -nu * self.p_sr * self.cr * self.area_over_mass_km2_per_kg(current_mass_kg) * au2_r2
+                / r_sun;
 
         a_out[0] += factor * to_sun[0];
         a_out[1] += factor * to_sun[1];
         a_out[2] += factor * to_sun[2];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{AU_KM, EclipseModel, SolarRadiationPressure};
+    use crate::dynamics::{
+        DynamicsState, TranslationalMassState7, TranslationalState6,
+        perturbations::{Perturbation, ephemeris::EphemerisProvider},
+    };
+
+    fn fixed_sun_provider() -> Arc<EphemerisProvider> {
+        Arc::new(
+            EphemerisProvider::new(
+                Arc::<[f64]>::from(vec![AU_KM, 0.0, 0.0]),
+                Arc::<[f64]>::from(vec![0.0]),
+            )
+            .expect("sun provider should build"),
+        )
+    }
+
+    #[test]
+    fn srp_acceleration_for_state_uses_live_mass_from_mass_extended_state() {
+        let srp = SolarRadiationPressure::new(
+            1.2,
+            2.0,
+            fixed_sun_provider(),
+            EclipseModel::Cylindrical,
+            0.0,
+            0.0,
+            None,
+        );
+
+        let state_mass_4 = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [0.0, 0.0, 0.0],
+                velocity: [0.0, 7.5, 0.0],
+            },
+            mass_kg: 4.0,
+        };
+        let state_mass_2 = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [0.0, 0.0, 0.0],
+                velocity: [0.0, 7.5, 0.0],
+            },
+            mass_kg: 2.0,
+        };
+
+        let mut accel_mass_4 = [0.0; 3];
+        srp.acceleration_for_state(0.0, &state_mass_4.encode(), &mut accel_mass_4);
+
+        let mut accel_mass_2 = [0.0; 3];
+        srp.acceleration_for_state(0.0, &state_mass_2.encode(), &mut accel_mass_2);
+
+        assert!((accel_mass_2[0] - 2.0 * accel_mass_4[0]).abs() < 1.0e-24);
+    }
+
+    #[test]
+    fn srp_state_path_ignores_non_mass_extended_state() {
+        let srp = SolarRadiationPressure::new(
+            1.2,
+            2.0,
+            fixed_sun_provider(),
+            EclipseModel::Cylindrical,
+            0.0,
+            0.0,
+            None,
+        );
+
+        let translational = TranslationalState6 {
+            position: [0.0, 0.0, 0.0],
+            velocity: [0.0, 7.5, 0.0],
+        };
+        let mut accel = [0.0; 3];
+        srp.acceleration_for_state(0.0, &translational.encode(), &mut accel);
+
+        assert_eq!(accel, [0.0; 3]);
     }
 }

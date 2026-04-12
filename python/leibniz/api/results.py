@@ -10,11 +10,6 @@ import numpy as np
 import leibniz._native as _native
 
 
-def _trajectory_to_dict(traj: _native.Trajectory) -> dict:
-    """Serialize a native Trajectory to a JSON-compatible dict."""
-    return traj.to_dict()
-
-
 def _epoch_dict(et: float | None) -> dict | None:
     """Serialize an epoch (ET seconds) to a JSON-compatible dict."""
     if et is None:
@@ -632,37 +627,36 @@ class MgaSolutionResult:
 class MGAPropagation:
     """A propagated MGA trajectory with body ephemeris.
 
-    Holds native ``Trajectory`` objects directly.  Call ``model_dump()``
-    for JSON serialization (consumed by leibniz-server).
+    Thin wrapper over the native MGA propagation result. Call
+    ``model_dump()`` for the canonical native serialization.
     """
 
-    def __init__(
-        self,
-        *,
-        trajectory: _native.Trajectory,
-        body_ephemeris: dict[str, _native.Trajectory],
-        sequence: list[str],
-        launch_epoch: float,
-        total_tof_days: float,
-    ) -> None:
-        self.trajectory = trajectory
-        self.body_ephemeris = body_ephemeris
-        self.sequence = sequence
-        self.launch_epoch = launch_epoch
-        self.total_tof_days = total_tof_days
+    def __init__(self, native: object) -> None:
+        self._native = native
+
+    @property
+    def trajectory(self) -> _native.Trajectory:
+        return self._native.trajectory
+
+    @property
+    def body_ephemeris(self) -> dict[str, _native.Trajectory]:
+        return self._native.body_ephemeris
+
+    @property
+    def sequence(self) -> list[str]:
+        return self._native.sequence
+
+    @property
+    def launch_epoch(self) -> float:
+        return self._native.launch_epoch
+
+    @property
+    def total_tof_days(self) -> float:
+        return self._native.total_tof_days
 
     def model_dump(self, **kwargs) -> dict:
         """Serialize to a plain dict for JSON responses."""
-        return {
-            "trajectory": _trajectory_to_dict(self.trajectory),
-            "body_ephemeris": {
-                name: _trajectory_to_dict(t)
-                for name, t in self.body_ephemeris.items()
-            },
-            "sequence": self.sequence,
-            "launch_epoch": _epoch_dict(self.launch_epoch),
-            "total_tof_days": self.total_tof_days,
-        }
+        return self._native.to_dict()
 
     def __repr__(self) -> str:
         return (

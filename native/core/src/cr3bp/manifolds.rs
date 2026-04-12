@@ -75,7 +75,9 @@ pub struct Cr3bpManifoldResult {
     pub time_direction: TrajectoryTimeDirection,
 }
 
-pub fn generate_manifold(request: Cr3bpManifoldRequest) -> LeibnizResult<Cr3bpManifoldResult> {
+pub(crate) fn generate_manifold(
+    request: Cr3bpManifoldRequest,
+) -> LeibnizResult<Cr3bpManifoldResult> {
     validate_request(&request)?;
     let corrected = corrected_initial_condition(OrbitFamilySeedRequest {
         mu: request.system.mu,

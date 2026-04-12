@@ -21,7 +21,8 @@ use crate::{
     integrators::{IntegratorConfig, IntegratorMethod},
     maneuvers::types::{BurnTrigger, FiniteBurnDuration, ManeuverCommand, ManeuverPlan},
     propagation::{
-        DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions, PropagationRequest,
+        DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
+        PropagationRequest, PropagationService, SharedPropagationContext,
     },
     scenario::{DynamicsSpec, ScenarioSpec},
     spacecraft::{Spacecraft, SpacecraftState, TimeTag},
@@ -36,7 +37,7 @@ pub struct PlanningService;
 
 impl PlanningService {
     #[expect(clippy::too_many_arguments)]
-    pub fn prepare(
+    pub(crate) fn prepare(
         objective: &ManeuverObjective,
         constraints: &ObjectiveConstraints,
         scenario: &Validated<ScenarioSpec>,
@@ -74,6 +75,10 @@ impl PlanningService {
         let environment =
             ctx.resolve_environment_with_requirements(scenario, &resolve_times, &requirements)?;
         let (mu, dynamics_mode) = planning_dynamics_mode(scenario.dynamics(), &environment)?;
+        let model_spec = match scenario.dynamics() {
+            DynamicsSpec::Hamiltonian { .. } => scenario.as_ref().to_model_spec()?,
+            _ => environment.dynamics().to_model_spec()?,
+        };
 
         Ok(PreparedPlanningContext {
             state,
@@ -82,6 +87,7 @@ impl PlanningService {
             dynamics_mode,
             integrator: planning_integrator(),
             planning_window,
+            model_spec,
             time_origin_epoch,
             environment,
         })
@@ -207,16 +213,9 @@ fn materialize_prior_plan_state(
         prior_plan,
         vec![start_epoch, execution_end],
     )?;
-    let model_spec = match scenario.dynamics() {
-        DynamicsSpec::Hamiltonian { .. } => scenario.as_ref().to_model_spec()?,
-        _ => base_context.environment.dynamics().to_model_spec()?,
-    };
     let response = propagate_prior_plan_with_shared_context(
         request,
-        crate::propagation::service::SharedPropagationContext::from_resolved(
-            base_context.environment.clone(),
-            model_spec,
-        ),
+        base_context.shared_propagation_context(),
     )?;
     let report = response.maneuver_report.as_ref().ok_or_else(|| {
         LeibnizError::runtime("prior maneuver execution did not return a maneuver execution report")
@@ -285,10 +284,10 @@ fn prior_plan_execution_request(
 
 fn propagate_prior_plan_with_shared_context(
     request: PropagationRequest,
-    shared_context: crate::propagation::service::SharedPropagationContext,
+    shared_context: SharedPropagationContext,
 ) -> LeibnizResult<crate::propagation::PropagationResponse> {
-    crate::propagation::PropagationService::prepare_with_shared_context(request, shared_context)
-        .and_then(crate::propagation::PropagationService::run)
+    PropagationService::prepare_with_shared_context(request, shared_context)
+        .and_then(PropagationService::run)
 }
 
 fn extract_executed_state(
@@ -664,11 +663,6 @@ impl ObjectivePlanner {
         context: &PlanningContext,
     ) -> Vec<RecipeInfo> {
         self.registry.list_applicable(objective, context)
-    }
-
-    /// Get mutable access to the recipe registry for adding custom recipes.
-    pub fn registry_mut(&mut self) -> &mut RecipeRegistry {
-        &mut self.registry
     }
 }
 

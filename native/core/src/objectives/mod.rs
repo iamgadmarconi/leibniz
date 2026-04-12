@@ -10,8 +10,8 @@ pub use service::PlanningService;
 pub use types::{
     AltitudeOrRadius, ArrivalType, BurnTimingHint, C3OrVinf, CircularizeLocation,
     DepartureDirection, DynamicsMode, ElementRepr, ElementTarget, EpochRef, ManeuverObjective,
-    ObjectiveConstraints, OrbitalElement, PlanningContext, PlanningReport, PlanningResult,
-    PreparedPlanningContext, SolverStrategy, TimeWindow, TourLeg, WaitCondition,
+    ObjectiveConstraints, OrbitalElement, PlanningReport, PlanningResult, SolverStrategy,
+    TimeWindow, TourLeg, WaitCondition,
 };
 
 pub use self::request::PlanningRequest;
@@ -30,6 +30,14 @@ mod tests {
         assert!(
             !production_surface.contains("ObjectivePlanner"),
             "helper planners should not remain on the public objectives surface"
+        );
+        assert!(
+            !production_surface.contains("PlanningContext"),
+            "prepared planning context should stay behind the objectives service boundary"
+        );
+        assert!(
+            !production_surface.contains("PreparedPlanningContext"),
+            "prepared planning context should not be re-exported on the public objectives surface"
         );
     }
 }

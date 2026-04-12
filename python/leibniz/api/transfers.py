@@ -502,13 +502,7 @@ class Transfer:
             ctx.native,
             samples_per_leg=max(samples_per_leg, 20),
         )
-        return MGAPropagation(
-            trajectory=raw.trajectory,
-            body_ephemeris=raw.body_ephemeris,
-            sequence=raw.sequence,
-            launch_epoch=raw.launch_epoch,
-            total_tof_days=raw.total_tof_days,
-        )
+        return MGAPropagation(raw)
 
     # -- Delta-V helpers -----------------------------------------------------
 

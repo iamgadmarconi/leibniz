@@ -14,7 +14,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct PlanningRequest {
     pub objective: ManeuverObjective,
-    pub context: PlanningContext,
+    context: PlanningContext,
     pub constraints: ObjectiveConstraints,
     pub strategy: SolverStrategy,
     pub prior_plan: ManeuverPlan,
@@ -143,6 +143,10 @@ mod tests {
         assert!(
             !production_surface.contains("pub fn list_available_recipes(&self)"),
             "PlanningRequest should not expose recipe listing as a public duplicate seam"
+        );
+        assert!(
+            !production_surface.contains("pub context:"),
+            "PlanningRequest should not expose prepared runtime context on the public request surface"
         );
     }
 

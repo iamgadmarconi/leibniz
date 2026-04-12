@@ -63,7 +63,10 @@ pub struct Cr3bpEquilibriumPoint {
     pub linear_modes: (Option<f64>, f64, f64),
 }
 
-pub fn libration_point(mu: f64, id: Cr3bpLibrationPointId) -> LeibnizResult<Cr3bpEquilibriumPoint> {
+pub(crate) fn libration_point(
+    mu: f64,
+    id: Cr3bpLibrationPointId,
+) -> LeibnizResult<Cr3bpEquilibriumPoint> {
     validate_mu(mu)?;
     match id {
         Cr3bpLibrationPointId::L1 | Cr3bpLibrationPointId::L2 | Cr3bpLibrationPointId::L3 => {
@@ -115,7 +118,7 @@ pub fn libration_point(mu: f64, id: Cr3bpLibrationPointId) -> LeibnizResult<Cr3b
     }
 }
 
-pub fn libration_points(mu: f64) -> LeibnizResult<Vec<Cr3bpEquilibriumPoint>> {
+pub(crate) fn libration_points(mu: f64) -> LeibnizResult<Vec<Cr3bpEquilibriumPoint>> {
     [
         Cr3bpLibrationPointId::L1,
         Cr3bpLibrationPointId::L2,
@@ -128,7 +131,7 @@ pub fn libration_points(mu: f64) -> LeibnizResult<Vec<Cr3bpEquilibriumPoint>> {
     .collect()
 }
 
-pub fn collinear_point_data(
+pub(crate) fn collinear_point_data(
     mu: f64,
     id: Cr3bpLibrationPointId,
     max_deg: usize,
@@ -155,7 +158,7 @@ pub fn collinear_point_data(
     })
 }
 
-pub fn triangular_point_data(
+pub(crate) fn triangular_point_data(
     mu: f64,
     id: Cr3bpLibrationPointId,
 ) -> LeibnizResult<TriangularPointData> {

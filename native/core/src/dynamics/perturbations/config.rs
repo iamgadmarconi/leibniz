@@ -3,7 +3,7 @@ use super::srp::EclipseModel;
 pub use crate::atmosphere::{AtmosphereConfig, normalize_atmosphere_name, validate_weather_series};
 use crate::{
     scenario::BodyId,
-    units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
+    units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -56,7 +56,6 @@ pub enum PerturbationConfig {
         occulting_body: BodyId,
         cr: f64,
         area_m2: AreaM2,
-        mass_kg: MassKg,
         occulting_body_radius_km: BodyRadiusKm,
         sun_radius_km: BodyRadiusKm,
         eclipse_model: EclipseModel,
@@ -96,6 +95,20 @@ impl PerturbationConfig {
 mod tests {
     use super::{PerturbationKind, normalize_atmosphere_name, validate_weather_series};
     use crate::atmosphere::WEATHER_AP_STRIDE;
+
+    #[test]
+    fn perturbation_config_surface_does_not_store_runtime_mass() {
+        let source = include_str!("config.rs");
+        let production_surface = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("config source should contain production code before tests");
+
+        assert!(
+            !production_surface.contains("reference_mass_kg"),
+            "drag/srp perturbation configs should not carry runtime mass"
+        );
+    }
 
     #[test]
     fn supported_ids_cover_all_registry_kinds() {

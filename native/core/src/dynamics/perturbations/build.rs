@@ -32,7 +32,7 @@ mod tests {
             providers::{ResolvedDynamicsData, ResolvedEnvironment},
         },
         scenario::BodyId,
-        units::{AreaM2, BodyRadiusKm, MassKg},
+        units::{AreaM2, BodyRadiusKm},
     };
 
     fn earth_body() -> CelestialBody {
@@ -57,7 +57,6 @@ mod tests {
             occulting_body: BodyId::new("earth").expect("body id should build"),
             cr: 1.2,
             area_m2: AreaM2::new(12.0),
-            mass_kg: MassKg::new(150.0),
             occulting_body_radius_km: BodyRadiusKm::new(6378.137),
             sun_radius_km: BodyRadiusKm::new(696_340.0),
             eclipse_model: EclipseModel::Cylindrical,

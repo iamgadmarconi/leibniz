@@ -16,24 +16,20 @@ use super::{
 /// Violations of these conditions indicate how to improve the trajectory:
 /// add burns where |p| > 1 on coasts, remove burns where |p| < 1, or
 /// shift burn times where d|p|/dt != 0.
-use crate::dynamics::DynamicsModel;
 use crate::{
-    dynamics::{
-        ModelSpec, NBodyEphemerisData,
-        providers::{ResolvedDynamicsData, ResolvedEnvironment},
-        registered_model_spec,
-    },
+    dynamics::{DynamicsModel, PropagationDynamics},
+    propagation::SharedPropagationContext,
+};
+use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::{self, IntegratorConfig},
     linalg,
     numerics::math::{dot3, mul_mat3_vec3, norm3, normalize3, scale3},
     propagation::{
-        DiagnosticsOptions, EventOptions, ManeuverExecutionReport, ManeuverOutcomeKind,
-        ManeuverOutcomeStatus, NativeEventConfig, PropagationOptions, PropagationResponse,
-        request::PropagationRequest,
+        EventOptions, ManeuverExecutionReport, ManeuverOutcomeKind, ManeuverOutcomeStatus,
+        PropagationResponse,
     },
-    scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-    spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+    spacecraft::SpacecraftState,
     trajectory::Trajectory,
 };
 
@@ -428,120 +424,6 @@ fn solve_primer_bvp(
 
 const BURN_EPOCH_TOL_S: f64 = 1.0e-6;
 
-fn analysis_spacecraft() -> LeibnizResult<Spacecraft> {
-    Spacecraft::new(PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?)
-}
-
-fn analysis_request(
-    model: &(dyn DynamicsModel + Sync),
-    y0: &[f64],
-    plan: &ManeuverPlan,
-    t_eval: Vec<f64>,
-    integrator: IntegratorConfig,
-) -> LeibnizResult<(PropagationRequest, ModelSpec)> {
-    let model_spec = registered_model_spec(model).ok_or_else(|| {
-        LeibnizError::validation(
-            "canonical analysis propagation requires a registered first-class dynamics family",
-        )
-    })?;
-    let state_layout = model.context().state_layout;
-    let (scenario, frame, time) = match &model_spec {
-        ModelSpec::TwoBody { .. } => {
-            let central = BodyId::new("analysis_central")?;
-            (
-                ScenarioSpec::new(
-                    DynamicsSpec::TwoBody,
-                    "J2000",
-                    Some(0.0),
-                    Some(central.clone()),
-                    vec![central],
-                    Vec::new(),
-                )?,
-                FrameSpec::physical("J2000"),
-                TimeTag::RelativeSeconds(0.0),
-            )
-        }
-        ModelSpec::Cr3bp { mu, .. } => {
-            let primary = BodyId::new("analysis_primary")?;
-            let secondary = BodyId::new("analysis_secondary")?;
-            (
-                ScenarioSpec::new(
-                    DynamicsSpec::Cr3bp {
-                        system: crate::cr3bp::Cr3bpDynamicSystem::new(
-                            primary.as_str(),
-                            secondary.as_str(),
-                            1.0 - mu.raw(),
-                            mu.raw(),
-                            1.0,
-                        )?,
-                    },
-                    "ANALYSIS_CR3BP",
-                    Some(0.0),
-                    None,
-                    vec![primary, secondary],
-                    Vec::new(),
-                )?,
-                FrameSpec::rotating_nondimensional("ANALYSIS_CR3BP"),
-                TimeTag::Nondimensional(0.0),
-            )
-        }
-        ModelSpec::NBody { .. } => {
-            let central = BodyId::new("analysis_central")?;
-            (
-                ScenarioSpec::new(
-                    DynamicsSpec::NBody,
-                    "J2000",
-                    Some(0.0),
-                    Some(central.clone()),
-                    vec![central],
-                    Vec::new(),
-                )?,
-                FrameSpec::physical("J2000"),
-                TimeTag::RelativeSeconds(0.0),
-            )
-        }
-        ModelSpec::Hamiltonian { .. } => {
-            let central = BodyId::new("analysis_origin")?;
-            let (jac_h, clmo) = match model_spec.clone() {
-                ModelSpec::Hamiltonian { jac_h, clmo } => (jac_h, clmo),
-                _ => unreachable!("hamiltonian match arm must carry hamiltonian runtime data"),
-            };
-            (
-                ScenarioSpec::new(
-                    DynamicsSpec::Hamiltonian { jac_h, clmo },
-                    "CANONICAL",
-                    Some(0.0),
-                    Some(central.clone()),
-                    vec![central],
-                    Vec::new(),
-                )?,
-                FrameSpec::hamiltonian("CANONICAL"),
-                TimeTag::RelativeSeconds(0.0),
-            )
-        }
-        ModelSpec::Cr3bpVariational { .. } => {
-            return Err(LeibnizError::validation(
-                "canonical analysis propagation does not support explicit variational model requests",
-            ));
-        }
-    };
-    let initial_state = SpacecraftState::from_state_vector(time, frame, state_layout, y0.to_vec())?;
-    let options = PropagationOptions::new(
-        t_eval,
-        integrator,
-        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
-        DiagnosticsOptions::default(),
-    )?;
-    let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
-        scenario,
-        analysis_spacecraft()?,
-        initial_state,
-        options,
-        plan.clone(),
-    )?;
-    Ok((request, model_spec))
-}
-
 struct ExecutedImpulsiveBurn<'a> {
     burn: &'a ImpulsiveBurnSpec,
     executed_epoch: f64,
@@ -587,74 +469,22 @@ pub(crate) fn primer_output_grid(
 }
 
 pub(crate) fn propagate_plan_response(
-    model: &(dyn DynamicsModel + Sync),
+    model: &(dyn PropagationDynamics + Sync),
     y0: &[f64],
     plan: &ManeuverPlan,
     t_span: [f64; 2],
     integrator: IntegratorConfig,
     steps_per_segment: usize,
+    shared_context: &SharedPropagationContext,
 ) -> LeibnizResult<PropagationResponse> {
-    let (request, model_spec) = analysis_request(
+    crate::propagation::PropagationService::propagate_registered_model_analysis(
         model,
         y0,
         plan,
         primer_output_grid(plan, t_span, steps_per_segment),
         integrator,
-    )?;
-    propagate_primer_analysis_request(request, model_spec)
-}
-
-fn propagate_primer_analysis_request(
-    request: PropagationRequest,
-    model_spec: ModelSpec,
-) -> LeibnizResult<PropagationResponse> {
-    let shared_context = crate::propagation::service::SharedPropagationContext::from_resolved(
-        primer_analysis_environment(&model_spec),
-        model_spec,
-    );
-    crate::propagation::PropagationService::prepare_with_shared_context(request, shared_context)
-        .and_then(crate::propagation::PropagationService::run)
-}
-
-fn primer_analysis_environment(model_spec: &ModelSpec) -> ResolvedEnvironment {
-    let dynamics = match model_spec {
-        ModelSpec::TwoBody { mu } => ResolvedDynamicsData::TwoBody { mu: mu.raw() },
-        ModelSpec::Cr3bp { mu, scaling } => ResolvedDynamicsData::Cr3bp {
-            mass_ratio: mu.raw(),
-            scaling: *scaling,
-        },
-        ModelSpec::NBody {
-            central_mu,
-            mus,
-            positions,
-            sample_times,
-        } => {
-            let n_samples = sample_times.len();
-            let n_third_bodies = mus.len();
-            let mut all_positions_flat = vec![0.0; n_samples * 3];
-            all_positions_flat.extend_from_slice(positions.as_ref());
-            ResolvedDynamicsData::NBody(NBodyEphemerisData {
-                central_mu: *central_mu,
-                third_body_mus: mus.clone(),
-                third_body_positions_flat: positions.to_vec(),
-                sample_times_rel: sample_times.to_vec(),
-                n_third_bodies,
-                all_positions_flat,
-                all_n_bodies: n_third_bodies + 1,
-                body_ids: std::iter::once("analysis_central".to_string())
-                    .chain((0..n_third_bodies).map(|index| format!("analysis_body_{index}")))
-                    .collect(),
-                body_radii: vec![0.0; n_third_bodies + 1],
-                soi_radii: vec![0.0; n_third_bodies + 1],
-                sun_body_index: None,
-                central_body_index: Some(0),
-            })
-        }
-        ModelSpec::Hamiltonian { .. } | ModelSpec::Cr3bpVariational { .. } => {
-            ResolvedDynamicsData::None
-        }
-    };
-    ResolvedEnvironment::from_resolved_dynamics(dynamics)
+        shared_context.clone(),
+    )
 }
 
 fn executed_impulsive_burns<'a>(
@@ -1104,11 +934,12 @@ fn improve_trajectory(
 /// with primer vector theory and improve it by adding, removing, or shifting
 /// burns until Lawden's conditions are satisfied or convergence is reached.
 pub(crate) fn optimize_primer(
-    model: &(dyn DynamicsModel + Sync),
+    model: &(dyn PropagationDynamics + Sync),
     y0: &[f64],
     initial_plan: &ManeuverPlan,
     t_span: [f64; 2],
     spec: &PrimerOptimizationSpec,
+    shared_context: &SharedPropagationContext,
 ) -> LeibnizResult<PrimerOptimizationResult> {
     if initial_plan.impulsive_burns().count() < 2 {
         return Err(LeibnizError::validation(
@@ -1144,6 +975,7 @@ pub(crate) fn optimize_primer(
             t_span,
             spec.analysis.integrator,
             spec.steps_per_segment,
+            shared_context,
         )?;
 
         // Analyze primer
@@ -1205,6 +1037,7 @@ pub(crate) fn optimize_primer(
                 t_span,
                 spec.analysis.integrator,
                 spec.steps_per_segment,
+                shared_context,
             )?;
             let analysis_final =
                 analyze_primer(model, &response_final, &prepared_plan, &spec.analysis)?;
@@ -1524,6 +1357,8 @@ mod tests {
             ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
                 .expect("analysis plan should validate")
                 .into_inner();
+        let shared_context = SharedPropagationContext::from_registered_model(&model)
+            .expect("registered two-body model should build a model-only shared context");
         let response = propagate_plan_response(
             &model,
             &y0,
@@ -1531,6 +1366,7 @@ mod tests {
             [0.0, t_end],
             test_integrator(),
             200,
+            &shared_context,
         )
         .unwrap();
 
@@ -1574,6 +1410,8 @@ mod tests {
             ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())
                 .expect("analysis plan should validate")
                 .into_inner();
+        let shared_context = SharedPropagationContext::from_registered_model(&model)
+            .expect("registered two-body model should build a model-only shared context");
         let response = propagate_plan_response(
             &model,
             &y0,
@@ -1581,6 +1419,7 @@ mod tests {
             [0.0, 3600.0],
             test_integrator(),
             200,
+            &shared_context,
         )
         .unwrap();
 
@@ -1620,8 +1459,11 @@ mod tests {
             magnitude_tol: 1.0e-3,
             steps_per_segment: 200,
         };
+        let shared_context = SharedPropagationContext::from_registered_model(&model)
+            .expect("registered two-body model should build a model-only shared context");
 
-        let result = optimize_primer(&model, &y0, &plan, [0.0, t_end], &spec).unwrap();
+        let result =
+            optimize_primer(&model, &y0, &plan, [0.0, t_end], &spec, &shared_context).unwrap();
 
         // Should converge immediately since Hohmann is already optimal
         assert!(
@@ -1634,6 +1476,36 @@ mod tests {
             (result.plan.impulsive_delta_v_sum_km_s() - original_dv).abs() < 0.1,
             "delta-v should be unchanged: {} vs {original_dv}",
             result.plan.impulsive_delta_v_sum_km_s()
+        );
+    }
+
+    #[test]
+    fn primer_analysis_delegates_registered_model_adaptation_to_propagation() {
+        let source = include_str!("primer.rs");
+        let production_surface = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("primer source should contain production code before tests");
+
+        assert!(
+            production_surface.contains("PropagationService::propagate_registered_model_analysis("),
+            "primer analysis should delegate through a propagation-owned registered-model adapter"
+        );
+        assert!(
+            !production_surface.contains("fn analysis_request("),
+            "primer should not synthesize propagation requests from synthetic scenarios"
+        );
+        assert!(
+            !production_surface.contains("fn propagate_primer_analysis_request("),
+            "primer should not own a second propagation execution seam"
+        );
+        assert!(
+            !production_surface.contains("fn primer_analysis_environment("),
+            "primer should not synthesize resolved environments for propagation"
+        );
+        assert!(
+            !production_surface.contains("ScenarioSpec::new("),
+            "primer should not fabricate scenario specs to enter the propagation pipeline"
         );
     }
 }

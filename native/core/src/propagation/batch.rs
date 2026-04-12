@@ -3,8 +3,9 @@ use std::{fmt, time::Instant};
 use rayon::prelude::*;
 
 use super::{
+    SharedPropagationContext,
     request::PropagationRequest,
-    service::{PropagationResponse, PropagationService, SharedPropagationContext},
+    service::{PropagationResponse, PropagationService},
 };
 use crate::{
     context::Context,

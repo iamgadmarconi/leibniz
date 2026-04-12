@@ -7,13 +7,14 @@ use std::{fmt, sync::Arc};
 
 use crate::{
     bodies::CelestialBody,
-    dynamics::{n_body::NBody, providers::ResolvedEnvironment},
+    dynamics::{ModelSpec, n_body::NBody, providers::ResolvedEnvironment},
     errors::LeibnizResult,
     integrators::IntegratorConfig,
     maneuvers::types::{
         EventBodyRef, EventCondition, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan,
     },
     optimization::types::TerminationReason,
+    propagation::SharedPropagationContext,
     scenario::BodyId,
 };
 
@@ -354,7 +355,7 @@ impl PreparedPlanningBody<'_> {
 
 /// Everything the planner needs to formulate an optimization problem.
 #[derive(Clone)]
-pub struct PreparedPlanningContext {
+pub(crate) struct PreparedPlanningContext {
     /// Current spacecraft state [x, y, z, vx, vy, vz] (km, km/s).
     pub state: [f64; 6],
     /// Current epoch (ET seconds).
@@ -367,6 +368,8 @@ pub struct PreparedPlanningContext {
     pub integrator: IntegratorConfig,
     /// Planning window prepared for time-varying body access.
     pub planning_window: TimeWindow,
+    /// Canonical model identity for repeated propagation reuse.
+    pub(crate) model_spec: ModelSpec,
     /// Scenario epoch used as the relative-time origin for prepared body access.
     /// Canonical prepared environment projection for planning.
     pub(crate) time_origin_epoch: f64,
@@ -384,12 +387,21 @@ impl fmt::Debug for PreparedPlanningContext {
             .field("dynamics_mode", &self.dynamics_mode)
             .field("integrator", &self.integrator)
             .field("planning_window", &self.planning_window)
+            .field("model_spec", &self.model_spec)
             .field("time_origin_epoch", &self.time_origin_epoch)
             .finish_non_exhaustive()
     }
 }
 
 impl PreparedPlanningContext {
+    pub(crate) fn model_spec(&self) -> &ModelSpec {
+        &self.model_spec
+    }
+
+    pub(crate) fn shared_propagation_context(&self) -> SharedPropagationContext {
+        SharedPropagationContext::from_resolved(self.environment.clone(), self.model_spec.clone())
+    }
+
     /// Resolve an `AltitudeOrRadius` to an absolute radius.
     pub fn resolve_radius(&self, aor: &AltitudeOrRadius) -> crate::errors::LeibnizResult<f64> {
         let central_body_radius = self.central_body_radius().ok_or_else(|| {
@@ -589,7 +601,30 @@ impl PreparedPlanningContext {
     }
 }
 
-pub type PlanningContext = PreparedPlanningContext;
+pub(crate) type PlanningContext = PreparedPlanningContext;
+
+#[cfg(test)]
+mod architecture_tests {
+    #[test]
+    fn prepared_planning_context_caches_model_identity_for_propagation_reuse() {
+        let source = include_str!("types.rs");
+        let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_surface.contains("model_spec: ModelSpec"),
+            "prepared planning context should cache canonical model identity"
+        );
+        assert!(
+            production_surface.contains("fn model_spec(&self) -> &ModelSpec"),
+            "prepared planning context should expose cached model identity"
+        );
+        assert!(
+            production_surface
+                .contains("fn shared_propagation_context(&self) -> SharedPropagationContext"),
+            "prepared planning context should expose a reusable shared propagation context"
+        );
+    }
+}
 
 /// Hint for how the optimizer should handle burn timing.
 #[derive(Debug, Clone, PartialEq)]

@@ -84,7 +84,8 @@ mod tests {
             types::{Cr3bpPeriodicOrbitCorrectionSpec, Cr3bpPeriodicOrbitFamily},
         },
         cr3bp::{
-            Cr3bpLibrationPointId, Cr3bpZenith, OrbitFamilySeedRequest, corrected_initial_condition,
+            Cr3bpLibrationPointId, Cr3bpZenith, OrbitFamilySeedRequest,
+            families::corrected_initial_condition,
         },
     };
 
