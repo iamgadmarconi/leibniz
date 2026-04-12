@@ -1,4 +1,7 @@
-use super::{diagnostics::collect_requested_accel_diagnostics, request::PropagationRequest};
+use super::{
+    SharedPropagationContext, diagnostics::collect_requested_accel_diagnostics,
+    request::PropagationRequest,
+};
 use crate::{
     context::Context,
     dynamics::{
@@ -7,11 +10,13 @@ use crate::{
         context::{StateFrame, StateLayout},
         perturbations::{AccelDiagnostics, PerturbationConfig, egm_service::egm_cache_snapshot},
         prepare_dynamics,
-        providers::{EnvironmentResolutionRequirements, ProviderCacheStats, ResolvedEnvironment},
+        providers::{ProviderCacheStats, ResolvedEnvironment},
     },
     errors::LeibnizResult,
     frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
-    integrators::IntegrationResult,
+    integrators::{
+        IntegrationResult, IntegratorConfig, IntegratorMethod, validate_steps, validate_tol,
+    },
     maneuvers::{
         event_conditions::{
             PreparedEventCondition, PreparedFrameResolver, prepare_event_condition,
@@ -24,7 +29,7 @@ use crate::{
     },
     observability::run_observed,
     trajectory::{Trajectory, TrajectoryMetadata},
-    validation::{Validatable, Validated},
+    validation::{Validatable, Validated, require_all_finite},
 };
 
 /// Outcome of an event detection during propagation.
@@ -84,72 +89,6 @@ pub struct PropagationResponse {
     pub provider_cache_stats: ProviderCacheStats,
     pub egm_cache_stats: CacheStats,
 }
-
-#[derive(Debug, Clone)]
-pub(crate) struct SharedPropagationContext {
-    environment: ResolvedEnvironment,
-    model_spec: ModelSpec,
-}
-
-impl SharedPropagationContext {
-    pub(crate) fn from_resolved(environment: ResolvedEnvironment, model_spec: ModelSpec) -> Self {
-        Self {
-            environment,
-            model_spec,
-        }
-    }
-
-    pub(super) fn from_scenario(
-        scenario: &crate::scenario::ScenarioSpec,
-        t_eval: &[f64],
-        ctx: Context<'_>,
-    ) -> LeibnizResult<Self> {
-        Self::from_scenario_with_requirements(
-            scenario,
-            t_eval,
-            ctx,
-            &EnvironmentResolutionRequirements::default(),
-        )
-    }
-
-    pub(super) fn from_scenario_with_requirements(
-        scenario: &crate::scenario::ScenarioSpec,
-        t_eval: &[f64],
-        ctx: Context<'_>,
-        requirements: &EnvironmentResolutionRequirements,
-    ) -> LeibnizResult<Self> {
-        let environment =
-            ctx.resolve_environment_with_requirements(scenario, t_eval, requirements)?;
-        let model_spec = match scenario.dynamics() {
-            crate::scenario::DynamicsSpec::Hamiltonian { .. } => scenario.to_model_spec()?,
-            _ => environment.dynamics().to_model_spec()?,
-        };
-        Ok(Self {
-            environment,
-            model_spec,
-        })
-    }
-
-    fn perturbations_for(
-        &self,
-        spacecraft: &crate::spacecraft::Spacecraft,
-    ) -> Vec<PerturbationConfig> {
-        self.environment.perturbation_configs(spacecraft)
-    }
-
-    fn environment(&self) -> &ResolvedEnvironment {
-        &self.environment
-    }
-
-    fn model_spec(&self) -> &ModelSpec {
-        &self.model_spec
-    }
-
-    fn into_parts(self) -> (ResolvedEnvironment, ModelSpec) {
-        (self.environment, self.model_spec)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 enum PreparedCommandOutcome {
     ImpulsiveExecuted {
@@ -457,6 +396,19 @@ impl PreparedFrameOrigin {
         Ok(Self::Fixed(request.frame_origin()))
     }
 
+    fn for_registered_model_analysis(model_spec: &ModelSpec) -> Self {
+        let origin = match model_spec {
+            ModelSpec::Hamiltonian { .. } => FrameOrigin::Opaque("CANONICAL".into()),
+            ModelSpec::Cr3bp { .. } | ModelSpec::Cr3bpVariational { .. } => {
+                FrameOrigin::Opaque("ANALYSIS_CR3BP".into())
+            }
+            ModelSpec::TwoBody { .. } | ModelSpec::NBody { .. } => {
+                FrameOrigin::Opaque("ANALYSIS".into())
+            }
+        };
+        Self::Fixed(origin)
+    }
+
     fn into_frame_origin(self) -> FrameOrigin {
         match self {
             Self::Fixed(origin) => origin,
@@ -694,6 +646,25 @@ impl PropagationService {
 
     pub fn run(prepared: PreparedPropagation<'_>) -> LeibnizResult<PropagationResponse> {
         Self::run_prepared(prepared)
+    }
+
+    pub(crate) fn propagate_registered_model_analysis(
+        model: &(dyn PropagationDynamics + Sync),
+        y0: &[f64],
+        maneuver_plan: &ManeuverPlan,
+        t_eval: Vec<f64>,
+        integrator: IntegratorConfig,
+        shared_context: SharedPropagationContext,
+    ) -> LeibnizResult<PropagationResponse> {
+        let prepared = PreparedPropagation::from_registered_model_analysis(
+            model,
+            y0,
+            maneuver_plan.clone(),
+            t_eval,
+            integrator,
+            shared_context,
+        )?;
+        Self::run(prepared)
     }
 
     fn run_prepared(prepared: PreparedPropagation<'_>) -> LeibnizResult<PropagationResponse> {
@@ -1312,22 +1283,81 @@ struct PreparedRequestParts {
     origin: PreparedFrameOrigin,
 }
 
-pub struct PreparedPropagation<'a> {
-    y0: Vec<f64>,
-    t_eval: Vec<f64>,
-    integrator: crate::integrators::IntegratorConfig,
-    event: Option<crate::integrators::EventFn<'static>>,
-    event_options: super::events::EventOptions,
-    dynamics: PreparedDynamics<'a>,
-    diagnostics: super::diagnostics::DiagnosticsOptions,
-    output_sampling: crate::propagation::options::OutputSampling,
-    execution_plan: PreparedExecutionPlan,
-    epoch_et: Option<f64>,
-    origin: PreparedFrameOrigin,
+struct PropagationContext {
+    parts: PreparedRequestParts,
+    model_spec: ModelSpec,
+    environment: Option<ResolvedEnvironment>,
+    perturbations: Vec<PerturbationConfig>,
 }
 
-impl<'a> PreparedPropagation<'a> {
-    fn from_request_with_context(
+impl PropagationContext {
+    fn from_registered_model_analysis(
+        model: &(dyn PropagationDynamics + Sync),
+        y0: &[f64],
+        maneuver_plan: ManeuverPlan,
+        t_eval: Vec<f64>,
+        integrator: IntegratorConfig,
+        shared_context: SharedPropagationContext,
+    ) -> LeibnizResult<Self> {
+        require_all_finite(y0, "y0")?;
+        if y0.len() != model.dim() {
+            return Err(crate::errors::LeibnizError::validation(format!(
+                "y0 length ({}) does not match model dimension ({})",
+                y0.len(),
+                model.dim()
+            )));
+        }
+        super::request::validate_t_eval(&t_eval)?;
+        validate_tol(integrator.rtol, integrator.atol)?;
+        validate_steps(
+            integrator.max_step,
+            integrator.min_step,
+            integrator.max_steps,
+        )?;
+        if matches!(integrator.method, IntegratorMethod::Fixed)
+            && !matches!(integrator.order, 4 | 6 | 8)
+        {
+            return Err(crate::errors::LeibnizError::validation(
+                "order must be 4, 6, or 8",
+            ));
+        }
+        maneuver_plan.clone().validate()?;
+
+        if !shared_context.is_compatible_with_model(model)? {
+            return Err(crate::errors::LeibnizError::validation(
+                "registered-model analysis received an incompatible shared propagation context",
+            ));
+        }
+        let model_spec = shared_context.model_spec().clone();
+        if matches!(model_spec, ModelSpec::Cr3bpVariational { .. }) {
+            return Err(crate::errors::LeibnizError::validation(
+                "canonical analysis propagation does not support explicit variational model requests",
+            ));
+        }
+
+        Ok(Self {
+            parts: PreparedRequestParts {
+                y0: y0.to_vec(),
+                state_layout: model.context().state_layout,
+                t_eval,
+                integrator,
+                event: None,
+                event_options: super::events::EventOptions::default(),
+                diagnostics: super::diagnostics::DiagnosticsOptions::default(),
+                output_sampling: crate::propagation::options::OutputSampling::RequestedGrid,
+                maneuver_plan,
+                spacecraft: None,
+                reference_mass_kg: None,
+                epoch_et: None,
+                origin: PreparedFrameOrigin::for_registered_model_analysis(&model_spec),
+            },
+            model_spec,
+            environment: shared_context.environment().cloned(),
+            perturbations: Vec::new(),
+        })
+    }
+
+    fn from_request(
         validated: Validated<PropagationRequest>,
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
@@ -1349,10 +1379,106 @@ impl<'a> PreparedPropagation<'a> {
     ) -> LeibnizResult<Self> {
         let request = validated.into_inner();
         let origin = PreparedFrameOrigin::resolve(&request)?;
-        let perturbations = shared_context.perturbations_for(request.spacecraft());
-        let (environment, model_spec) = shared_context.into_parts();
-        let parts = Self::split_request(request, origin)?;
-        Self::prepare_resolved_parts(parts, environment, model_spec, perturbations)
+        let parts = PreparedPropagation::split_request(request, origin)?;
+        let model_spec = shared_context.model_spec().clone();
+        let environment = shared_context.environment().cloned();
+        let perturbations = if let Some(environment) = environment.as_ref() {
+            environment.perturbation_configs(
+                parts
+                    .spacecraft
+                    .as_ref()
+                    .expect("scenario-backed propagation always carries a spacecraft"),
+            )
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            parts,
+            model_spec,
+            environment,
+            perturbations,
+        })
+    }
+
+    fn prepare(self) -> LeibnizResult<PreparedPropagation<'static>> {
+        let PropagationContext {
+            parts,
+            model_spec,
+            environment,
+            perturbations,
+        } = self;
+        let parts = PreparedPropagation::promote_runtime_mass_state(parts, &perturbations)?;
+        let prepared = PreparedPropagation::prepare_compiled_dynamics(
+            model_spec.clone(),
+            environment.clone(),
+            perturbations.clone(),
+            Vec::new(),
+            parts.state_layout,
+        )?;
+        let execution_plan = PreparedPropagation::compile_runtime_commands(
+            &parts.maneuver_plan,
+            parts.spacecraft.as_ref(),
+            parts.reference_mass_kg,
+            environment.as_ref(),
+            &model_spec,
+            &perturbations,
+            parts.state_layout,
+        )?;
+        Ok(PreparedPropagation::assemble(
+            parts,
+            prepared,
+            execution_plan,
+        ))
+    }
+}
+
+pub struct PreparedPropagation<'a> {
+    y0: Vec<f64>,
+    t_eval: Vec<f64>,
+    integrator: crate::integrators::IntegratorConfig,
+    event: Option<crate::integrators::EventFn<'static>>,
+    event_options: super::events::EventOptions,
+    dynamics: PreparedDynamics<'a>,
+    diagnostics: super::diagnostics::DiagnosticsOptions,
+    output_sampling: crate::propagation::options::OutputSampling,
+    execution_plan: PreparedExecutionPlan,
+    epoch_et: Option<f64>,
+    origin: PreparedFrameOrigin,
+}
+
+impl<'a> PreparedPropagation<'a> {
+    fn from_registered_model_analysis(
+        model: &(dyn PropagationDynamics + Sync),
+        y0: &[f64],
+        maneuver_plan: ManeuverPlan,
+        t_eval: Vec<f64>,
+        integrator: IntegratorConfig,
+        shared_context: SharedPropagationContext,
+    ) -> LeibnizResult<Self> {
+        PropagationContext::from_registered_model_analysis(
+            model,
+            y0,
+            maneuver_plan,
+            t_eval,
+            integrator,
+            shared_context,
+        )?
+        .prepare()
+    }
+
+    fn from_request_with_context(
+        validated: Validated<PropagationRequest>,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<Self> {
+        PropagationContext::from_request(validated, ctx)?.prepare()
+    }
+
+    fn from_validated_request_with_shared_context(
+        validated: Validated<PropagationRequest>,
+        shared_context: SharedPropagationContext,
+    ) -> LeibnizResult<Self> {
+        PropagationContext::from_validated_request_with_shared_context(validated, shared_context)?
+            .prepare()
     }
 
     fn split_request(
@@ -1366,37 +1492,10 @@ impl<'a> PreparedPropagation<'a> {
         let reference_mass_kg = initial_state
             .mass_kg()
             .or(Some(spacecraft.physical().mass_kg()));
-        let has_finite_burn = maneuver_plan
-            .commands()
-            .iter()
-            .any(ManeuverCommand::is_finite);
         let initial_state_layout = initial_state.state_layout();
-        let mut y0 = inputs.y0;
-        if has_finite_burn && y0.len() == 6 {
-            let mass_kg = reference_mass_kg.ok_or_else(|| {
-                crate::errors::LeibnizError::validation(
-                    "finite burn propagation requires spacecraft mass information",
-                )
-            })?;
-            y0.push(mass_kg);
-        }
-        let state_layout = if has_finite_burn {
-            if !matches!(
-                initial_state_layout,
-                StateLayout::Translational6 | StateLayout::TranslationalMass7
-            ) {
-                return Err(crate::errors::LeibnizError::validation(format!(
-                    "finite burn propagation requires a translational initial_state layout, got {:?}",
-                    initial_state_layout
-                )));
-            }
-            StateLayout::TranslationalMass7
-        } else {
-            initial_state_layout
-        };
         Ok(PreparedRequestParts {
-            y0,
-            state_layout,
+            y0: inputs.y0,
+            state_layout: initial_state_layout,
             t_eval: inputs.t_eval,
             integrator: inputs.integrator,
             event,
@@ -1411,41 +1510,83 @@ impl<'a> PreparedPropagation<'a> {
         })
     }
 
-    fn prepare_resolved_parts(
-        parts: PreparedRequestParts,
-        environment: ResolvedEnvironment,
-        model_spec: ModelSpec,
-        perturbations: Vec<PerturbationConfig>,
-    ) -> LeibnizResult<Self> {
-        let prepared = Self::prepare_resolved_dynamics(
-            model_spec.clone(),
-            environment.clone(),
-            perturbations.clone(),
-            Vec::new(),
-            parts.state_layout,
-        )?;
-        let execution_plan = Self::compile_runtime_commands(
-            &parts.maneuver_plan,
-            parts.spacecraft.as_ref(),
-            parts.reference_mass_kg,
-            &environment,
-            &model_spec,
-            &perturbations,
-            parts.state_layout,
-        )?;
-        Ok(Self::assemble(parts, prepared, execution_plan))
+    fn perturbations_require_runtime_mass_state(perturbations: &[PerturbationConfig]) -> bool {
+        perturbations.iter().any(|perturbation| {
+            matches!(
+                perturbation,
+                PerturbationConfig::Drag { .. } | PerturbationConfig::Srp { .. }
+            )
+        })
     }
 
-    fn prepare_resolved_dynamics(
+    fn runtime_requires_mass_state(
+        maneuver_plan: &ManeuverPlan,
+        perturbations: &[PerturbationConfig],
+    ) -> bool {
+        maneuver_plan
+            .commands()
+            .iter()
+            .any(ManeuverCommand::is_finite)
+            || Self::perturbations_require_runtime_mass_state(perturbations)
+    }
+
+    // Runtime mass ownership rule:
+    // - Spacecraft.physical.mass_kg is only a seed/reference input.
+    // - Mass-sensitive runs always execute as TranslationalMass7.
+    // - After promotion, runtime mass lives only on SpacecraftState / y0[6].
+    fn promote_runtime_mass_state(
+        mut parts: PreparedRequestParts,
+        perturbations: &[PerturbationConfig],
+    ) -> LeibnizResult<PreparedRequestParts> {
+        if !Self::runtime_requires_mass_state(&parts.maneuver_plan, perturbations) {
+            return Ok(parts);
+        }
+
+        match parts.state_layout {
+            StateLayout::Translational6 => {
+                let mass_kg = parts.reference_mass_kg.ok_or_else(|| {
+                    crate::errors::LeibnizError::validation(
+                        "mass-sensitive propagation requires spacecraft mass information",
+                    )
+                })?;
+                if parts.y0.len() != 6 {
+                    return Err(crate::errors::LeibnizError::validation(format!(
+                        "Translational6 runtime promotion expected a 6-element state vector, got {}",
+                        parts.y0.len()
+                    )));
+                }
+                parts.y0.push(mass_kg);
+                parts.state_layout = StateLayout::TranslationalMass7;
+            }
+            StateLayout::TranslationalMass7 => {
+                if parts.y0.len() != 7 {
+                    return Err(crate::errors::LeibnizError::validation(format!(
+                        "TranslationalMass7 runtime propagation expected a 7-element state vector, got {}",
+                        parts.y0.len()
+                    )));
+                }
+            }
+            other => {
+                return Err(crate::errors::LeibnizError::validation(format!(
+                    "mass-sensitive propagation requires a translational initial_state layout, got {:?}",
+                    other
+                )));
+            }
+        }
+
+        Ok(parts)
+    }
+
+    fn prepare_compiled_dynamics(
         model_spec: ModelSpec,
-        environment: ResolvedEnvironment,
+        environment: Option<ResolvedEnvironment>,
         perturbations: Vec<PerturbationConfig>,
         maneuver_forces: Vec<ManeuverForceSpec>,
         state_layout: StateLayout,
     ) -> LeibnizResult<PreparedDynamics<'static>> {
         let validated_dynamics = Validatable::validate(DynamicsRequest::new(
             model_spec,
-            Some(environment),
+            environment,
             perturbations,
             maneuver_forces,
             state_layout,
@@ -1521,7 +1662,7 @@ impl<'a> PreparedPropagation<'a> {
         maneuver_plan: &ManeuverPlan,
         spacecraft: Option<&crate::spacecraft::Spacecraft>,
         reference_mass_kg: Option<f64>,
-        environment: &ResolvedEnvironment,
+        environment: Option<&ResolvedEnvironment>,
         model_spec: &ModelSpec,
         perturbations: &[PerturbationConfig],
         state_layout: StateLayout,
@@ -1534,8 +1675,8 @@ impl<'a> PreparedPropagation<'a> {
                         PreparedImpulsiveRuntime {
                             command_index,
                             burn: burn.clone(),
-                            trigger: Self::prepare_trigger(&burn.trigger, Some(environment))?,
-                            frame_resolver: prepare_frame_resolver(&burn.frame, Some(environment))?,
+                            trigger: Self::prepare_trigger(&burn.trigger, environment)?,
+                            frame_resolver: prepare_frame_resolver(&burn.frame, environment)?,
                         },
                     ));
                 }
@@ -1555,8 +1696,7 @@ impl<'a> PreparedPropagation<'a> {
                             "finite burn propagation requires spacecraft mass information",
                         )
                     })?;
-                    let frame_resolver =
-                        prepare_frame_resolver(&finite_burn.frame, Some(environment))?;
+                    let frame_resolver = prepare_frame_resolver(&finite_burn.frame, environment)?;
                     let prepared_guidance: SharedGuidanceLaw =
                         std::sync::Arc::new(PreparedFiniteGuidance::new(
                             finite_burn.frame.clone(),
@@ -1580,19 +1720,19 @@ impl<'a> PreparedPropagation<'a> {
                             config.reference_mass_kg - config.propulsion.total_fuel_mass()
                         }
                     };
-                    let dynamics = Self::prepare_resolved_dynamics(
+                    let dynamics = Self::prepare_compiled_dynamics(
                         model_spec.clone(),
-                        environment.clone(),
+                        environment.cloned(),
                         perturbations.to_vec(),
                         vec![force],
                         state_layout,
                     )?;
                     commands.push(PreparedRuntimeCommand::Finite(PreparedFiniteRuntime {
                         command_index,
-                        trigger: Self::prepare_trigger(&finite_burn.trigger, Some(environment))?,
+                        trigger: Self::prepare_trigger(&finite_burn.trigger, environment)?,
                         duration: Self::prepare_finite_burn_duration(
                             &finite_burn.duration,
-                            Some(environment),
+                            environment,
                         )?,
                         dynamics,
                         dry_mass_kg,
@@ -1651,9 +1791,7 @@ mod tests {
         bodies::BodyRegistry,
         context::Context,
         cr3bp::Cr3bpDynamicSystem,
-        dynamics::{
-            ModelSpec, PerturbationTransform, context::UnitSystem, providers::ResolvedDynamicsData,
-        },
+        dynamics::{PerturbationTransform, context::UnitSystem},
         errors::{LeibnizError, LeibnizResult},
         frames::{Frame, FrameOrigin},
         integrators::{IntegratorConfig, IntegratorMethod},
@@ -1670,7 +1808,10 @@ mod tests {
             options::PropagationOptions,
             request::{NativeEventConfig, PropagationRequest},
         },
-        scenario::{BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec},
+        scenario::{
+            AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl,
+            PerturbationSpec, ScenarioSpec, SrpPerturbationDecl,
+        },
         spacecraft::{
             FrameSpec, FuelTank, PhysicalProperties, PropulsionSystem, Spacecraft, SpacecraftState,
             ThrusterSpec, TimeTag,
@@ -1840,6 +1981,36 @@ mod tests {
         .expect("translational state should build")
     }
 
+    fn srp_two_body_scenario() -> crate::validation::Validated<ScenarioSpec> {
+        ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            vec![PerturbationSpec::Srp(SrpPerturbationDecl {
+                body: BodyId::new("earth").expect("body id should build"),
+                eclipse_model: crate::dynamics::perturbations::srp::EclipseModel::Conical,
+            })],
+        )
+        .expect("srp scenario should build")
+    }
+
+    fn drag_two_body_scenario() -> crate::validation::Validated<ScenarioSpec> {
+        ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            vec![PerturbationSpec::Drag(DragPerturbationDecl {
+                body: BodyId::new("earth").expect("body id should build"),
+                atmosphere_model: AtmosphereModelId::Exponential,
+            })],
+        )
+        .expect("drag scenario should build")
+    }
+
     fn hamiltonian_request(system: &PolynomialSystem, t_eval: Vec<f64>) -> PropagationRequest {
         let state = SpacecraftState::hamiltonian(
             TimeTag::RelativeSeconds(0.0),
@@ -1870,14 +2041,13 @@ mod tests {
     }
 
     fn shared_hamiltonian_context(system: &PolynomialSystem) -> SharedPropagationContext {
-        SharedPropagationContext::from_resolved(
-            crate::dynamics::providers::ResolvedEnvironment::from_resolved_dynamics(
-                ResolvedDynamicsData::None,
-            ),
-            ModelSpec::Hamiltonian {
-                jac_h: system.jac_h.clone(),
-                clmo: system.clmo.clone(),
-            },
+        let model = crate::dynamics::hamiltonian::HamiltonianModel::from_runtime_parts(
+            system.jac_h.clone(),
+            system.clmo.clone(),
+        )
+        .expect("hamiltonian model should build");
+        SharedPropagationContext::from_registered_model(&model).expect(
+            "registered hamiltonian model should produce a model-only shared propagation context",
         )
     }
 
@@ -1965,6 +2135,56 @@ mod tests {
             finite.dynamics.model.context().perturbation_transform,
             PerturbationTransform::Identity
         ));
+    }
+
+    #[test]
+    fn srp_prepare_promotes_runtime_state_to_translational_mass7() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            srp_two_body_scenario(),
+            translational_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 600.0]),
+            ManeuverPlan::default(),
+        )
+        .expect("srp scenario request should build");
+
+        let prepared = PropagationService::prepare_with_context(request, ctx)
+            .expect("srp request should prepare");
+
+        assert_eq!(
+            prepared.dynamics.model.context().state_layout,
+            StateLayout::TranslationalMass7
+        );
+        assert_eq!(prepared.y0.len(), 7);
+        assert_eq!(prepared.y0[6], 500.0);
+    }
+
+    #[test]
+    fn drag_prepare_promotes_runtime_state_to_translational_mass7() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            drag_two_body_scenario(),
+            translational_spacecraft(),
+            inertial_translational_state(),
+            propagation_options(vec![0.0, 600.0]),
+            ManeuverPlan::default(),
+        )
+        .expect("drag scenario request should build");
+
+        let prepared = PropagationService::prepare_with_context(request, ctx)
+            .expect("drag request should prepare");
+
+        assert_eq!(
+            prepared.dynamics.model.context().state_layout,
+            StateLayout::TranslationalMass7
+        );
+        assert_eq!(prepared.y0.len(), 7);
+        assert_eq!(prepared.y0[6], 500.0);
     }
 
     #[test]
@@ -2320,12 +2540,16 @@ mod tests {
                 .expect("scenario should resolve");
 
         assert!(matches!(
-            shared_context.environment().dynamics(),
+            shared_context
+                .require_environment("cr3bp scenario should expose a resolved environment")
+                .expect("cr3bp scenario should expose a resolved environment")
+                .dynamics(),
             crate::dynamics::providers::ResolvedDynamicsData::Cr3bp { .. }
         ));
         let earth_moon =
             crate::cr3bp::named_system("earth_moon").expect("earth_moon should resolve");
-        match shared_context.model_spec() {
+        let model_spec = shared_context.model_spec().clone();
+        match model_spec {
             crate::dynamics::ModelSpec::Cr3bp { mu, scaling } => {
                 assert!((mu.raw() - earth_moon.mu).abs() < 1.0e-12);
                 let scaling = scaling.expect("named-system cr3bp should preserve scaling");
@@ -2360,13 +2584,17 @@ mod tests {
                 .expect("Hamiltonian scenario should resolve");
 
         assert!(matches!(
-            shared_context.environment().dynamics(),
+            shared_context
+                .require_environment("hamiltonian scenario should expose a resolved environment")
+                .expect("hamiltonian scenario should expose a resolved environment")
+                .dynamics(),
             crate::dynamics::providers::ResolvedDynamicsData::None
         ));
-        match shared_context.model_spec() {
+        let model_spec = shared_context.model_spec().clone();
+        match model_spec {
             crate::dynamics::ModelSpec::Hamiltonian { jac_h, clmo } => {
-                assert_eq!(jac_h, &system.jac_h);
-                assert_eq!(clmo, &system.clmo);
+                assert_eq!(jac_h, system.jac_h);
+                assert_eq!(clmo, system.clmo);
             }
             _ => panic!("expected Hamiltonian model spec"),
         }
@@ -3644,6 +3872,47 @@ mod tests {
     }
 
     #[test]
+    fn registered_model_analysis_uses_supplied_environment_for_central_body_frames() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("two-body scenario should build");
+        let shared_context =
+            SharedPropagationContext::from_scenario(&scenario, &[0.0, 30.0, 60.0], ctx)
+                .expect("scenario should resolve");
+        let model = crate::dynamics::two_body::TwoBody::new(398600.4418);
+        let mut burn = ImpulsiveBurnSpec::new(30.0, [0.0, 0.01, 0.0]);
+        burn.frame = FrameReference::new(BurnFrame::Lvlh, FrameOriginRef::CentralBody);
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(burn)])
+            .expect("analysis maneuver plan should validate")
+            .into_inner();
+
+        let response = PropagationService::propagate_registered_model_analysis(
+            &model,
+            &[6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            &plan,
+            vec![0.0, 30.0, 60.0],
+            integrator_config(),
+            shared_context.clone(),
+        )
+        .expect("registered-model analysis should honor the supplied environment");
+
+        let report = response
+            .maneuver_report
+            .expect("registered-model analysis should emit a maneuver report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].status, ManeuverOutcomeStatus::Executed);
+    }
+
+    #[test]
     fn propagation_service_architecture_surface_is_canonical() {
         let source = include_str!("service.rs");
         let production_surface = source
@@ -3682,6 +3951,27 @@ mod tests {
         assert!(
             !production_surface.contains("pub(crate) fn resolve_scenario("),
             "scenario resolution should stay internal to the propagation component"
+        );
+        assert!(
+            !production_surface.contains("fn analysis_environment("),
+            "registered-model analysis should not synthesize a resolved environment"
+        );
+        assert!(
+            !production_surface
+                .contains("SharedPropagationContext::from_registered_model_analysis("),
+            "registered-model analysis should not route through a synthetic shared environment seam"
+        );
+        assert!(
+            production_surface.contains("struct PropagationContext"),
+            "request-local propagation preparation should be encapsulated in a local PropagationContext"
+        );
+        assert!(
+            production_surface.contains("PropagationContext::from_request("),
+            "single-request preparation should lower into a local PropagationContext before building PreparedPropagation"
+        );
+        assert!(
+            production_surface.contains("PropagationContext::from_registered_model_analysis("),
+            "registered-model analysis should lower into the same local PropagationContext path"
         );
     }
 }

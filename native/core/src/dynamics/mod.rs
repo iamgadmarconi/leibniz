@@ -3,9 +3,9 @@ use std::any::Any;
 pub mod cache;
 pub mod catalog;
 pub mod context;
-pub mod cr3bp;
+pub(crate) mod cr3bp;
 pub(crate) mod hamiltonian;
-pub mod n_body;
+pub(crate) mod n_body;
 pub mod nbody_builder;
 pub mod perturbations;
 pub mod providers;
@@ -13,7 +13,7 @@ pub mod request;
 pub mod sampled;
 pub mod service;
 pub mod state;
-pub mod two_body;
+pub(crate) mod two_body;
 pub mod variational;
 
 pub(crate) use catalog::ModelSpec;
@@ -128,6 +128,30 @@ mod tests {
             !non_test_source.contains("pub use hamiltonian::HamiltonianModel;"),
             "hamiltonian runtime model should not be re-exported as a public dynamics seam",
         );
+    }
+
+    #[test]
+    fn source_keeps_concrete_runtime_family_modules_internal_to_dynamics() {
+        let source = include_str!("mod.rs");
+        let non_test_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        for public_module in ["pub mod cr3bp;", "pub mod n_body;", "pub mod two_body;"] {
+            assert!(
+                !non_test_source.contains(public_module),
+                "concrete runtime family module should not remain on the public dynamics surface: {public_module}",
+            );
+        }
+
+        for internal_module in [
+            "pub(crate) mod cr3bp;",
+            "pub(crate) mod n_body;",
+            "pub(crate) mod two_body;",
+        ] {
+            assert!(
+                non_test_source.contains(internal_module),
+                "concrete runtime family module should stay crate-internal: {internal_module}",
+            );
+        }
     }
 
     #[test]

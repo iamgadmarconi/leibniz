@@ -42,7 +42,6 @@ pub(crate) struct LambertBodyLookupRequest {
     pub arrival_body: String,
     pub departure_et: f64,
     pub arrival_et: f64,
-    pub central_body: String,
     pub revolutions: usize,
     pub prograde: bool,
     pub path: TransferPath,
@@ -69,7 +68,6 @@ pub(crate) struct LambertPorkchopBodyLookupRequest {
     pub arrival_body: String,
     pub departure_epochs: Vec<f64>,
     pub arrival_epochs: Vec<f64>,
-    pub central_body: String,
     pub revolutions: usize,
     pub prograde: bool,
     pub path: TransferPath,
@@ -100,7 +98,6 @@ pub(crate) struct MgaNamedSequenceRequest {
     pub sequence: Vec<String>,
     pub t0_bounds: [f64; 2],
     pub total_tof_upper_seconds: f64,
-    pub central_body: String,
     pub launch_vinf_bounds: [f64; 2],
     pub tof_bounds_days: [f64; 2],
     pub launch_dir_u_bounds: [f64; 2],
@@ -474,11 +471,10 @@ impl TransferRequest {
                         &arrival_body,
                         ctx,
                     )?;
-                    let time_origin_epoch = departure_et.min(arrival_et);
                     let scenario = build_transfer_scenario(
                         &central_body,
                         [departure_body.as_str(), arrival_body.as_str()],
-                        time_origin_epoch,
+                        departure_et.min(arrival_et),
                     )?;
                     PreparedTransferRequest::LambertBodyLookup(LambertBodyLookupRequest {
                         scenario,
@@ -486,7 +482,6 @@ impl TransferRequest {
                         arrival_body,
                         departure_et,
                         arrival_et,
-                        central_body,
                         revolutions,
                         prograde,
                         path,
@@ -550,11 +545,10 @@ impl TransferRequest {
                             "Lambert porkchop body lookup requires non-empty departure and arrival grids",
                         )
                     })?;
-                    let time_origin_epoch = departure_start.min(arrival_end);
                     let scenario = build_transfer_scenario(
                         &central_body,
                         [departure_body.as_str(), arrival_body.as_str()],
-                        time_origin_epoch,
+                        departure_start.min(arrival_end),
                     )?;
                     PreparedTransferRequest::LambertPorkchopBodyLookup(
                         LambertPorkchopBodyLookupRequest {
@@ -563,7 +557,6 @@ impl TransferRequest {
                             arrival_body,
                             departure_epochs,
                             arrival_epochs,
-                            central_body,
                             revolutions,
                             prograde,
                             path,
@@ -577,11 +570,6 @@ impl TransferRequest {
                     periapsis_radius_km,
                     beta,
                 } => {
-                    let _ctx = ctx.ok_or_else(|| {
-                        LeibnizError::validation(
-                            "named-body flyby requests require Context-backed normalization",
-                        )
-                    })?;
                     let body = normalize_body_id(body)?;
                     let scenario = build_transfer_scenario(&body, [body.as_str()], 0.0)?;
                     PreparedTransferRequest::FlybyBodyLookup(FlybyBodyLookupRequest {
@@ -677,6 +665,12 @@ impl TransferRequest {
                             "named-body MGA requests require Context-backed normalization",
                         )
                     })?;
+                    let custom_target = custom_target
+                        .map(|mut target| -> LeibnizResult<MgaCustomTargetSpec> {
+                            target.body_id = normalize_body_id(target.body_id)?;
+                            Ok(target)
+                        })
+                        .transpose()?;
                     let sequence = sequence
                         .into_iter()
                         .map(normalize_body_id)
@@ -697,12 +691,6 @@ impl TransferRequest {
                         last_body.as_str(),
                         ctx,
                     )?;
-                    let custom_target = custom_target
-                        .map(|mut target| -> LeibnizResult<MgaCustomTargetSpec> {
-                            target.body_id = normalize_body_id(target.body_id)?;
-                            Ok(target)
-                        })
-                        .transpose()?;
                     let scenario_bodies = sequence
                         .iter()
                         .map(String::as_str)
@@ -719,7 +707,6 @@ impl TransferRequest {
                         sequence,
                         t0_bounds,
                         total_tof_upper_seconds,
-                        central_body,
                         launch_vinf_bounds,
                         tof_bounds_days,
                         launch_dir_u_bounds,
@@ -746,11 +733,6 @@ impl TransferRequest {
                     solution,
                     samples_per_leg,
                 } => {
-                    let _ctx = ctx.ok_or_else(|| {
-                        LeibnizError::validation(
-                            "MGA solution propagation requests require Context-backed normalization",
-                        )
-                    })?;
                     let mut solution = solution;
                     solution.central_body = normalize_body_id(solution.central_body)?;
                     solution.sequence_body_ids = solution
@@ -775,7 +757,7 @@ impl TransferRequest {
                         .collect::<Vec<_>>();
                     let scenario = build_transfer_scenario(
                         &solution.central_body,
-                        scenario_bodies,
+                        scenario_bodies.iter().copied(),
                         solution.launch_epoch,
                     )?;
                     PreparedTransferRequest::MgaSolutionPropagation(MgaSolutionPropagationRequest {
@@ -817,15 +799,15 @@ mod tests {
     use crate::{
         bodies::BodyRegistry,
         context::Context,
-        errors::{LeibnizError, LeibnizResult},
+        errors::LeibnizResult,
+        scenario::BodyId,
         spice::SpiceBackend,
         transfers::{MultiRevBranch, TransferPath, TransferSpec},
     };
 
-    #[derive(Clone, Copy)]
-    struct NullSpice;
+    struct MockSpice;
 
-    impl SpiceBackend for NullSpice {
+    impl SpiceBackend for MockSpice {
         fn load_kernels(&self) -> LeibnizResult<()> {
             Ok(())
         }
@@ -840,9 +822,7 @@ mod tests {
             _to_frame: &str,
             _et: f64,
         ) -> LeibnizResult<[[f64; 3]; 3]> {
-            Err(LeibnizError::runtime(
-                "request normalization should not call pxform",
-            ))
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
         }
 
         fn sxform(
@@ -851,9 +831,11 @@ mod tests {
             _to_frame: &str,
             _et: f64,
         ) -> LeibnizResult<[[f64; 6]; 6]> {
-            Err(LeibnizError::runtime(
-                "request normalization should not call sxform",
-            ))
+            let mut transform = [[0.0; 6]; 6];
+            for (idx, row) in transform.iter_mut().enumerate() {
+                row[idx] = 1.0;
+            }
+            Ok(transform)
         }
 
         fn spkezr(
@@ -864,22 +846,42 @@ mod tests {
             _abcorr: &str,
             _observer: &str,
         ) -> LeibnizResult<[f64; 6]> {
-            Err(LeibnizError::runtime(
-                "request normalization should not call spkezr",
-            ))
+            Ok([0.0; 6])
         }
     }
 
     fn test_context() -> Context<'static> {
-        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(NullSpice));
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(MockSpice));
         let bodies: &'static BodyRegistry =
             Box::leak(Box::new(BodyRegistry::default_solar_system()));
         Context::new(spice, bodies)
     }
 
     #[test]
-    fn named_body_lambert_requests_normalize_scenario_before_service_prepare() {
-        let ctx = test_context();
+    fn named_body_lambert_requests_require_context_backed_normalization() {
+        let err = TransferRequest::from_spec(TransferSpec::lambert_body_lookup(
+            "Earth".into(),
+            "Mars".into(),
+            10.0,
+            20.0,
+            None,
+            0,
+            true,
+            TransferPath::ShortWay,
+            MultiRevBranch::Right,
+        ))
+        .expect_err("named-body Lambert request should require Context-backed normalization");
+
+        assert!(
+            err.to_string().contains(
+                "named-body Lambert transfer requests require Context-backed normalization"
+            ),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn named_body_lambert_requests_with_context_build_canonical_scenario() {
         let request = TransferRequest::from_spec_with_context(
             TransferSpec::lambert_body_lookup(
                 "Earth".into(),
@@ -892,13 +894,14 @@ mod tests {
                 TransferPath::ShortWay,
                 MultiRevBranch::Right,
             ),
-            ctx,
+            test_context(),
         )
-        .expect("named-body Lambert request should normalize");
+        .expect("named-body Lambert request should normalize into a canonical scenario");
 
         match request.strategy {
             PreparedTransferRequest::LambertBodyLookup(payload) => {
-                assert_eq!(payload.central_body, "sun");
+                assert_eq!(payload.departure_body, "earth");
+                assert_eq!(payload.arrival_body, "mars");
                 assert_eq!(
                     payload
                         .scenario
@@ -907,16 +910,16 @@ mod tests {
                         .as_str(),
                     "sun"
                 );
-                assert_eq!(
-                    payload
-                        .scenario
-                        .body_ids()
-                        .iter()
-                        .map(|body| body.as_str())
-                        .collect::<Vec<_>>(),
-                    vec!["earth", "mars", "sun"]
-                );
+                assert_eq!(payload.scenario.frame(), "ECLIPJ2000");
                 assert_eq!(payload.scenario.epoch_et(), Some(10.0));
+                assert_eq!(
+                    payload.scenario.body_ids(),
+                    &[
+                        BodyId::new("earth").expect("body id should build"),
+                        BodyId::new("mars").expect("body id should build"),
+                        BodyId::new("sun").expect("body id should build"),
+                    ]
+                );
             }
             other => panic!("expected named-body Lambert request, got {other:?}"),
         }

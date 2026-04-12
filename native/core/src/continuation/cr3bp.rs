@@ -400,7 +400,7 @@ mod tests {
         correctors::types::{CorrectionResult, Cr3bpPeriodicOrbitCorrectionSpec},
         cr3bp::{
             Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
-            corrected_initial_condition,
+            families::corrected_initial_condition,
         },
         errors::LeibnizError,
         validation::Validatable,

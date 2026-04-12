@@ -928,6 +928,14 @@ pub struct MgaTransferPropagationResult {
 
 #[pymethods]
 impl MgaTransferPropagationResult {
+    fn serialized_body_ephemeris<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, trajectory) in &self.body_ephemeris {
+            d.set_item(name, trajectory.to_dict(py)?)?;
+        }
+        Ok(d)
+    }
+
     #[getter]
     fn trajectory(&self) -> PyTrajectory {
         self.trajectory.clone()
@@ -961,7 +969,7 @@ impl MgaTransferPropagationResult {
         let d = PyDict::new(py);
         let trajectory = Py::new(py, self.trajectory.clone())?;
         d.set_item("trajectory", trajectory.bind(py).call_method0("to_dict")?)?;
-        d.set_item("body_ephemeris", self.body_ephemeris(py)?)?;
+        d.set_item("body_ephemeris", self.serialized_body_ephemeris(py)?)?;
         d.set_item("sequence", self.sequence.clone())?;
         d.set_item("launch_epoch", self.launch_epoch)?;
         d.set_item("total_tof_days", self.total_tof_days)?;

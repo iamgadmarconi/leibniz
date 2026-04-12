@@ -83,7 +83,7 @@ pub struct CorrectedInitialCondition {
     pub jacobi: f64,
 }
 
-pub fn lyapunov_seed(
+pub(crate) fn lyapunov_seed(
     mu: f64,
     libration_point: Cr3bpLibrationPointId,
     amplitude_x: f64,
@@ -110,7 +110,7 @@ pub fn lyapunov_seed(
     ])
 }
 
-pub fn halo_seed(
+pub(crate) fn halo_seed(
     mu: f64,
     libration_point: Cr3bpLibrationPointId,
     amplitude_z: f64,
@@ -180,7 +180,7 @@ pub fn halo_seed(
     ])
 }
 
-pub fn vertical_seed(
+pub(crate) fn vertical_seed(
     mu: f64,
     libration_point: Cr3bpLibrationPointId,
     amplitude_z: f64,
@@ -357,7 +357,7 @@ fn estimate_half_period(
     .map(|hit| hit.map(|row| row.time))
 }
 
-pub fn corrected_initial_condition(
+pub(crate) fn corrected_initial_condition(
     request: OrbitFamilySeedRequest,
 ) -> LeibnizResult<CorrectedInitialCondition> {
     let initial_state = initial_seed(request)?;

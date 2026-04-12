@@ -1,21 +1,13 @@
-pub mod equilibria;
-pub mod families;
-pub mod manifolds;
-pub mod normal_form;
+pub(crate) mod equilibria;
+pub(crate) mod families;
+pub(crate) mod manifolds;
+pub(crate) mod normal_form;
 pub mod service;
 pub mod systems;
 
-pub use equilibria::{
-    Cr3bpEquilibriumPoint, Cr3bpLibrationPointId, collinear_point_data, libration_point,
-    libration_points, triangular_point_data,
-};
-pub use families::{
-    Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest, corrected_initial_condition,
-    halo_seed, lyapunov_seed, vertical_seed,
-};
-pub use manifolds::{
-    Cr3bpManifoldDirection, Cr3bpManifoldRequest, Cr3bpManifoldResult, generate_manifold,
-};
+pub use equilibria::{Cr3bpEquilibriumPoint, Cr3bpLibrationPointId};
+pub use families::{Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest};
+pub use manifolds::{Cr3bpManifoldDirection, Cr3bpManifoldRequest, Cr3bpManifoldResult};
 pub use normal_form::PreparedCr3bpCenterManifold;
 pub use service::{
     Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldLiftResult, Cr3bpCenterManifoldMapRequest,
@@ -225,5 +217,27 @@ mod service_boundary_tests {
         assert_eq!(result.map.section_coord, CenterSectionCoord::Q3);
         assert!(result.map.seed_count > 0);
         assert!(!result.map.points.is_empty());
+    }
+
+    #[test]
+    fn public_cr3bp_surface_omits_legacy_helper_reexports() {
+        let source = include_str!("mod.rs");
+        let public_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+        for helper in [
+            "collinear_point_data,",
+            "libration_point,",
+            "libration_points,",
+            "triangular_point_data,",
+            "corrected_initial_condition,",
+            "halo_seed,",
+            "lyapunov_seed,",
+            "vertical_seed,",
+            "generate_manifold,",
+        ] {
+            assert!(
+                !public_surface.contains(helper),
+                "legacy helper '{helper}' should not be re-exported from native_core::cr3bp"
+            );
+        }
     }
 }

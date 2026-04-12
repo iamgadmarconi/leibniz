@@ -45,6 +45,8 @@ impl HamiltonianState6 {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhysicalProperties {
+    // Configuration/seed mass only. Runtime mass evolution belongs on
+    // SpacecraftState::mass_kg when the state layout is TranslationalMass7.
     mass_kg: f64,
     area_m2: f64,
     cd: f64,

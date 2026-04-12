@@ -12,16 +12,17 @@ mod capture;
 mod lambert;
 pub(crate) mod nbody;
 
-// Re-export all public / pub(crate) functions so callers don't change.
-pub use burns::{
+// Re-export internal helpers for the objective planner.
+pub(crate) use burns::{
     solve_bielliptic, solve_circularize, solve_escape, solve_hohmann, solve_match_plane,
     solve_plane_change, solve_tangential_burn,
 };
-pub use capture::{
+pub(crate) use capture::{
     solve_capture_and_circularize, solve_hyperbolic_capture, solve_multi_burn_insertion,
 };
-pub use lambert::solve_lambert_arc;
-pub(crate) use nbody::build_nbody_from_ephemerides;
+pub(crate) use lambert::solve_lambert_arc;
+#[cfg(test)]
+use nbody::build_nbody_from_ephemerides;
 
 use super::targeting::bplane_from_state;
 // ---------------------------------------------------------------------------
@@ -212,6 +213,9 @@ mod tests {
             planning_window: crate::objectives::types::TimeWindow {
                 earliest: 0.0,
                 latest: 86_400.0,
+            },
+            model_spec: crate::dynamics::ModelSpec::TwoBody {
+                mu: crate::units::GravParam::new(mu),
             },
             time_origin_epoch: 0.0,
             environment: crate::dynamics::providers::ResolvedEnvironment::new(

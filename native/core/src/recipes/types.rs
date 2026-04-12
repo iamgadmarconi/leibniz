@@ -18,7 +18,7 @@ use crate::{
 ///
 /// Multiple recipes may apply to the same objective type. The registry selects
 /// the best one via `score()`.
-pub trait Recipe: Send + Sync {
+pub(crate) trait Recipe: Send + Sync {
     /// Human-readable name (e.g., "Hohmann transfer").
     fn name(&self) -> &'static str;
 

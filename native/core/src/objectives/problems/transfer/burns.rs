@@ -23,7 +23,10 @@ use crate::{
 
 /// Single tangential burn to change SMA to a target value.
 /// Uses vis-viva directly — no optimizer, no propagation, no element singularities.
-pub fn solve_tangential_burn(ctx: &PlanningContext, target_sma: f64) -> LeibnizResult<StepResult> {
+pub(crate) fn solve_tangential_burn(
+    ctx: &PlanningContext,
+    target_sma: f64,
+) -> LeibnizResult<StepResult> {
     let (r, v) = split_pos_vel(&ctx.state);
     let r_mag = norm3(r);
     let v_mag = norm3(v);
@@ -68,7 +71,7 @@ pub fn solve_tangential_burn(ctx: &PlanningContext, target_sma: f64) -> LeibnizR
 }
 
 /// Single burn to circularize at the current radius.
-pub fn solve_circularize(ctx: &PlanningContext) -> LeibnizResult<StepResult> {
+pub(crate) fn solve_circularize(ctx: &PlanningContext) -> LeibnizResult<StepResult> {
     let r = position(&ctx.state);
     let r_mag = norm3(r);
     // Target SMA = current radius (circular orbit at this altitude)
@@ -84,7 +87,10 @@ pub fn solve_circularize(ctx: &PlanningContext) -> LeibnizResult<StepResult> {
 /// Instead of using the canonical-frame burns from `impulsive::hohmann_transfer`,
 /// we compute the scalar delta-v magnitudes from vis-viva and apply them along
 /// the velocity direction at each burn point.
-pub fn solve_hohmann(ctx: &PlanningContext, target_radius: f64) -> LeibnizResult<StepResult> {
+pub(crate) fn solve_hohmann(
+    ctx: &PlanningContext,
+    target_radius: f64,
+) -> LeibnizResult<StepResult> {
     let (r, v) = split_pos_vel(&ctx.state);
     let r1 = norm3(r);
     let v_actual = norm3(v);
@@ -210,7 +216,10 @@ pub fn solve_bielliptic(
 /// The delta-v has two components relative to the orbit:
 /// - Along-track (velocity direction): v·(cos(Δi) - 1)
 /// - Cross-track (orbit normal direction): v·sin(Δi)
-pub fn solve_plane_change(ctx: &PlanningContext, delta_inc_rad: f64) -> LeibnizResult<StepResult> {
+pub(crate) fn solve_plane_change(
+    ctx: &PlanningContext,
+    delta_inc_rad: f64,
+) -> LeibnizResult<StepResult> {
     let (r, v) = split_pos_vel(&ctx.state);
     let v_mag = norm3(v);
 

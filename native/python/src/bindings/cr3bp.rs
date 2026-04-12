@@ -1083,6 +1083,110 @@ mod tests {
     }
 
     #[test]
+    fn generate_cr3bp_orbit_family_to_dict_serializes_embedded_trajectories() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let seed = OrbitSeed {
+                family: crate::types::cr3bp::OrbitFamily::Lyapunov,
+                libration_point: 1,
+                amplitude_x: Some(0.01),
+                amplitude_y: None,
+                amplitude_z: None,
+                zenith: crate::types::cr3bp::Zenith::Northern,
+                target_jacobi: None,
+            };
+
+            let binding_result = generate_cr3bp_orbit_family(
+                py,
+                crate::types::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
+                &seed,
+                &ctx,
+                "auto",
+                None,
+                0.02,
+                2,
+                32,
+            )
+            .expect("binding orbit-family call should succeed");
+
+            let payload = Py::new(py, binding_result)
+                .expect("orbit-family result should allocate")
+                .bind(py)
+                .call_method0("to_dict")
+                .expect("orbit-family result should serialize");
+            let trajectories = payload
+                .get_item("trajectories")
+                .expect("serialized result should include trajectories")
+                .cast_into::<pyo3::types::PyList>()
+                .expect("trajectories should serialize as a Python list");
+            let first = trajectories
+                .get_item(0)
+                .expect("serialized trajectories should be non-empty");
+
+            assert!(
+                first.get_item("times").is_ok(),
+                "embedded trajectories should serialize to canonical payload dicts"
+            );
+        });
+    }
+
+    #[test]
+    fn generate_cr3bp_manifold_to_dict_serializes_embedded_trajectories() {
+        Python::initialize();
+        Python::attach(|py| {
+            let seed = OrbitSeed {
+                family: crate::types::cr3bp::OrbitFamily::Lyapunov,
+                libration_point: 1,
+                amplitude_x: Some(0.01),
+                amplitude_y: None,
+                amplitude_z: None,
+                zenith: crate::types::cr3bp::Zenith::Northern,
+                target_jacobi: None,
+            };
+            let config = ManifoldConfig {
+                stable: false,
+                direction: "positive".to_string(),
+                step: 0.5,
+                integration_fraction: 0.1,
+                eigenvector_index: 1,
+                displacement: 1.0e-6,
+                dt: 1.0e-2,
+                method: "adaptive".to_string(),
+                order: 8,
+                propagation_steps: 200,
+            };
+
+            let binding_result = generate_cr3bp_manifold(
+                py,
+                crate::types::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into()),
+                &seed,
+                &config,
+            )
+            .expect("binding manifold call should succeed");
+
+            let payload = Py::new(py, binding_result)
+                .expect("manifold result should allocate")
+                .bind(py)
+                .call_method0("to_dict")
+                .expect("manifold result should serialize");
+            let trajectories = payload
+                .get_item("trajectories")
+                .expect("serialized result should include trajectories")
+                .cast_into::<pyo3::types::PyList>()
+                .expect("trajectories should serialize as a Python list");
+            let first = trajectories
+                .get_item(0)
+                .expect("serialized trajectories should be non-empty");
+
+            assert!(
+                first.get_item("times").is_ok(),
+                "embedded trajectories should serialize to canonical payload dicts"
+            );
+        });
+    }
+
+    #[test]
     fn generate_cr3bp_center_manifold_map_matches_core_service() {
         Python::initialize();
         Python::attach(|py| {

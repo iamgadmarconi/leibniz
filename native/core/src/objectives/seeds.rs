@@ -37,7 +37,7 @@ fn element_to_coe_idx(element: &OrbitalElement) -> Option<usize> {
 ///
 /// Returns `None` when the target element isn't suitable for GVE seeding
 /// (e.g., equinoctial elements, or degenerate cases like AoP for near-circular).
-pub fn seed_element_target_gve(
+pub(crate) fn seed_element_target_gve(
     ctx: &PlanningContext,
     target: &ElementTarget,
 ) -> Option<([f64; 3], f64)> {
@@ -75,7 +75,7 @@ pub fn seed_element_target_gve(
 }
 
 /// Multi-element combined seed at GVE-optimal location for primary target.
-pub fn seed_multi_element_gve(
+pub(crate) fn seed_multi_element_gve(
     ctx: &PlanningContext,
     targets: &[ElementTarget],
 ) -> Option<([f64; 3], f64)> {
@@ -117,7 +117,7 @@ pub fn seed_multi_element_gve(
 ///
 /// Tries GVE-aware seeding first for better direction guidance, falling back
 /// to heuristics when GVE degenerates.
-pub fn seed_element_target(ctx: &PlanningContext, target: &ElementTarget) -> [f64; 3] {
+pub(crate) fn seed_element_target(ctx: &PlanningContext, target: &ElementTarget) -> [f64; 3] {
     // Try GVE-aware seed first
     if let Some((dv, _)) = seed_element_target_gve(ctx, target) {
         return dv;
@@ -216,7 +216,7 @@ pub fn seed_element_target(ctx: &PlanningContext, target: &ElementTarget) -> [f6
 }
 
 /// Seed for escape burn: compute tangential burn magnitude from vis-viva.
-pub fn seed_escape(ctx: &PlanningContext, c3: f64) -> [f64; 3] {
+pub(crate) fn seed_escape(ctx: &PlanningContext, c3: f64) -> [f64; 3] {
     let (r, v) = split_pos_vel(&ctx.state);
     let r_mag = norm3(r);
     let v_current = norm3(v);
@@ -237,7 +237,7 @@ pub fn seed_escape(ctx: &PlanningContext, c3: f64) -> [f64; 3] {
 }
 
 /// Compute the circular velocity at the current radius.
-pub fn circular_velocity(ctx: &PlanningContext) -> f64 {
+pub(crate) fn circular_velocity(ctx: &PlanningContext) -> f64 {
     let r = position(&ctx.state);
     (ctx.mu / norm3(r)).sqrt()
 }

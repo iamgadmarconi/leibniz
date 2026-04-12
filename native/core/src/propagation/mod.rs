@@ -4,6 +4,7 @@ pub mod events;
 pub mod options;
 pub mod request;
 pub mod service;
+mod shared_context;
 pub use batch::{
     BatchItemResult, BatchPropagationResponse, BatchPropagationService, MAX_BATCH_SIZE,
 };
@@ -19,3 +20,38 @@ pub use service::{
     EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
     ManeuverOutcomeStatus, PropagationResponse, PropagationService,
 };
+pub(crate) use shared_context::SharedPropagationContext;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shared_context_is_promoted_to_the_propagation_boundary_module() {
+        let mod_source = include_str!("mod.rs");
+        let production_mod_source = mod_source
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(mod_source);
+        let service_source = include_str!("service.rs");
+        let production_service_source = service_source
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(service_source);
+
+        assert!(
+            production_mod_source.contains("use shared_context::SharedPropagationContext;")
+                || production_mod_source
+                    .contains("pub(crate) use shared_context::SharedPropagationContext;")
+                || production_mod_source
+                    .contains("pub use shared_context::SharedPropagationContext;"),
+            "propagation boundary should re-export SharedPropagationContext from propagation::mod"
+        );
+        assert!(
+            !production_service_source.contains("pub(crate) struct SharedPropagationContext"),
+            "SharedPropagationContext should no longer be defined inside propagation/service.rs"
+        );
+        assert!(
+            !production_service_source.contains("impl SharedPropagationContext {"),
+            "SharedPropagationContext implementation should no longer live inside propagation/service.rs"
+        );
+    }
+}

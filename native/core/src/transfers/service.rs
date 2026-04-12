@@ -34,6 +34,7 @@ use crate::{
     scenario::ScenarioSpec,
     spacecraft::{FrameSpec, SpacecraftState, TimeTag},
     trajectory::{Trajectory, TrajectoryMetadata},
+    validation::Validated,
 };
 
 pub struct TransferService;
@@ -280,6 +281,13 @@ fn materialize_body_ephemeris(
             })
         })
         .collect()
+}
+
+fn scenario_central_body(scenario: &Validated<ScenarioSpec>) -> LeibnizResult<&str> {
+    scenario
+        .central_body()
+        .map(|body| body.as_str())
+        .ok_or_else(|| LeibnizError::validation("transfer scenario requires central_body"))
 }
 
 #[derive(Debug)]
@@ -838,13 +846,14 @@ fn prepare_lambert_body_lookup(
     let time_origin_epoch = request.scenario.epoch_et().ok_or_else(|| {
         LeibnizError::validation("named-body Lambert request requires scenario epoch_et")
     })?;
+    let central_body = scenario_central_body(&request.scenario)?;
     let environment = resolve_transfer_environment(
         &request.scenario,
         request.departure_et,
         request.arrival_et,
         ctx,
     )?;
-    let central = resolved_body_from_environment(&environment, &request.central_body)?;
+    let central = resolved_body_from_environment(&environment, central_body)?;
     let departure_state = state_from_environment(
         &environment,
         time_origin_epoch,
@@ -870,7 +879,7 @@ fn prepare_lambert_body_lookup(
 
     Ok(PreparedLambertBodyLookup {
         request: lambert_request,
-        central_body: request.central_body,
+        central_body: central_body.to_string(),
         mu: central.mu_km3_s2,
         departure_state: inertial_ephemeris_state(request.departure_et, departure_state)?,
         arrival_state: inertial_ephemeris_state(request.arrival_et, arrival_state)?,
@@ -926,9 +935,10 @@ fn prepare_lambert_porkchop_body_lookup(
     let time_origin_epoch = request.scenario.epoch_et().ok_or_else(|| {
         LeibnizError::validation("named-body Lambert porkchop request requires scenario epoch_et")
     })?;
+    let central_body = scenario_central_body(&request.scenario)?;
     let environment =
         resolve_transfer_environment(&request.scenario, departure_start, arrival_end, ctx)?;
-    let central = resolved_body_from_environment(&environment, &request.central_body)?;
+    let central = resolved_body_from_environment(&environment, central_body)?;
 
     Ok(PreparedLambertPorkchopBodyLookup {
         request: LambertPorkchopRequest {
@@ -952,7 +962,7 @@ fn prepare_lambert_porkchop_body_lookup(
             path: request.path,
             branch: request.branch,
         },
-        central_body: request.central_body,
+        central_body: central_body.to_string(),
         mu: central.mu_km3_s2,
     })
 }
@@ -1074,7 +1084,6 @@ fn prepare_mga_solution_propagation(
         .iter()
         .map(|leg| leg.arrival_epoch)
         .fold(request.solution.launch_epoch, f64::max);
-
     let environment = resolve_transfer_environment(
         &request.scenario,
         request.solution.launch_epoch,
@@ -1148,7 +1157,8 @@ fn prepare_mga_named_sequence(
     }
 
     let environment = resolve_transfer_environment(&request.scenario, t_start, t_end, ctx)?;
-    let central = resolved_body_from_environment(&environment, &request.central_body)?;
+    let central_body = scenario_central_body(&request.scenario)?;
+    let central = resolved_body_from_environment(&environment, central_body)?;
     let mu_central = request.mu_central.unwrap_or(central.mu_km3_s2);
     let ephemeris_tables = build_ephemeris_tables_from_environment(
         &environment,
@@ -1206,7 +1216,7 @@ fn prepare_mga_named_sequence(
         problem,
         algorithm: request.algorithm,
         sequence_body_ids,
-        central_body: request.central_body,
+        central_body: central_body.to_string(),
         mu: mu_central,
         trajectory_model: request.trajectory_model,
         mission_mode: request.mission_mode,
@@ -1652,16 +1662,13 @@ mod tests {
     #[test]
     fn dispatches_mga_sequence_enumeration_through_transfer_service() {
         let ctx = test_context();
-        let request = TransferRequest::from_spec_with_context(
-            TransferSpec::mga_sequence_enumeration(
-                "earth".into(),
-                "mars".into(),
-                vec!["venus".into()],
-                1,
-                false,
-            ),
-            ctx,
-        )
+        let request = TransferRequest::from_spec(TransferSpec::mga_sequence_enumeration(
+            "earth".into(),
+            "mars".into(),
+            vec!["venus".into()],
+            1,
+            false,
+        ))
         .expect("named-body MGA enumeration should validate");
 
         let prepared = TransferService::prepare_with_context(request, ctx)
@@ -1787,11 +1794,9 @@ mod tests {
                 .expect("MGA optimization should return a propagatable transfer-owned solution"),
             other => panic!("expected MGA optimization outcome, got {other:?}"),
         };
-        let request = TransferRequest::from_spec_with_context(
-            TransferSpec::mga_solution_propagation(solution, 32),
-            ctx,
-        )
-        .expect("MGA propagation request should validate");
+        let request =
+            TransferRequest::from_spec(TransferSpec::mga_solution_propagation(solution, 32))
+                .expect("MGA propagation request should validate");
 
         let prepared = TransferService::prepare_with_context(request, test_context())
             .expect("MGA propagation should prepare through the transfer service");
@@ -1867,6 +1872,10 @@ mod tests {
         assert!(
             !production_surface.contains("fn build_transfer_scenario("),
             "named-body transfer preparation should not rebuild canonical scenarios inside the service layer"
+        );
+        assert!(
+            !production_surface.contains("fn resolve_central_body("),
+            "named-body transfer preparation should not infer central bodies inside the service layer"
         );
     }
 }

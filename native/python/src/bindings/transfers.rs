@@ -540,16 +540,13 @@ fn enumerate_mga_sequences_native(
     allow_resonant: bool,
     ctx: &PyContext,
 ) -> PyResult<MgaSequenceEnumResult> {
-    let request = TransferRequest::from_spec_with_context(
-        TransferSpec::mga_sequence_enumeration(
-            departure_body,
-            arrival_body,
-            flyby_candidates,
-            max_flybys,
-            allow_resonant,
-        ),
-        ctx.inner,
-    )
+    let request = TransferRequest::from_spec(TransferSpec::mga_sequence_enumeration(
+        departure_body,
+        arrival_body,
+        flyby_candidates,
+        max_flybys,
+        allow_resonant,
+    ))
     .map_err(to_py_err)?;
     let result = py
         .detach(move || {
@@ -787,7 +784,7 @@ fn propagate_mga_transfer_solution<'py>(
 ) -> PyResult<MgaTransferPropagationResult> {
     let spec =
         TransferSpec::mga_solution_propagation(solution.runtime.clone(), samples_per_leg.max(20));
-    let request = TransferRequest::from_spec_with_context(spec, ctx.inner).map_err(to_py_err)?;
+    let request = TransferRequest::from_spec(spec).map_err(to_py_err)?;
     let ctx_handle = ctx.inner;
     let transfer_result = py
         .detach(move || {
@@ -1105,8 +1102,8 @@ mod tests {
     };
     use numpy::{PyArray1, PyArrayMethods};
     use pyo3::{
-        Python,
-        types::{PyAnyMethods, PyModule},
+        Py, Python,
+        types::{PyAnyMethods, PyDict, PyModule},
     };
 
     use super::{
@@ -1487,6 +1484,85 @@ mod tests {
     }
 
     #[test]
+    fn propagate_mga_transfer_solution_to_dict_serializes_body_ephemeris_trajectories() {
+        Python::initialize();
+        Python::attach(|py| {
+            let ctx = test_context();
+            let optimize_result = solve_mga_transfer(
+                py,
+                vec!["earth".into(), "mars".into()],
+                [0.0, 0.0],
+                120.0 * 86_400.0,
+                None,
+                [0.0, 20.0],
+                [30.0, 120.0],
+                [0.0, 1.0],
+                [0.0, 1.0],
+                None,
+                None,
+                None,
+                None,
+                None,
+                "mga",
+                "total_dv_orbit_insertion",
+                None,
+                200.0,
+                300.0,
+                0.0,
+                None,
+                None,
+                0,
+                true,
+                false,
+                true,
+                false,
+                1,
+                "sqp",
+                None,
+                0,
+                1,
+                false,
+                1,
+                5,
+                1.0e-5,
+                1,
+                0.01,
+                0,
+                8,
+                &ctx,
+            )
+            .expect("named-body MGA should build a solution for propagation");
+
+            let solution = optimize_result
+                .solutions
+                .first()
+                .expect("MGA optimization should return at least one solution")
+                .clone();
+            let propagated = propagate_mga_transfer_solution(py, &solution, &ctx, 32)
+                .expect("propagation should succeed");
+
+            let payload = Py::new(py, propagated)
+                .expect("propagation result should allocate")
+                .bind(py)
+                .call_method0("to_dict")
+                .expect("propagation result should serialize");
+            let body_ephemeris = payload
+                .get_item("body_ephemeris")
+                .expect("serialized result should include body_ephemeris")
+                .cast_into::<PyDict>()
+                .expect("body_ephemeris should serialize as a dict");
+            let sun = body_ephemeris
+                .get_item("sun")
+                .expect("body_ephemeris lookup should succeed");
+
+            assert!(
+                sun.get_item("times").is_ok(),
+                "body ephemeris entries should serialize to canonical trajectory payload dicts"
+            );
+        });
+    }
+
+    #[test]
     fn enumerate_mga_sequences_native_uses_transfer_service_boundary() {
         let source = include_str!("transfers.rs");
         let start = source
@@ -1498,7 +1574,7 @@ mod tests {
         let body = &source[start..end];
 
         assert!(
-            body.contains("TransferRequest::from_spec_with_context"),
+            body.contains("TransferRequest::from_spec("),
             "named-body MGA enumeration should build a canonical transfer request"
         );
         assert!(
@@ -1544,7 +1620,7 @@ mod tests {
             "MGA transfer propagation binding should not reconstruct propagation state from Python-visible solution leg lists"
         );
         assert!(
-            body.contains("TransferRequest::from_spec_with_context"),
+            body.contains("TransferRequest::from_spec("),
             "MGA transfer propagation should build a canonical transfer request"
         );
         assert!(

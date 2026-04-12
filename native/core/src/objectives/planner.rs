@@ -15,7 +15,7 @@ use super::{
 /// to the appropriate problem solver. State is threaded from one step to
 /// the next so that each sub-problem starts from the output of the prior one.
 use crate::{
-    dynamics::{DynamicsModel, ModelFactory, PropagationDynamics, providers::ResolvedDynamicsData},
+    dynamics::{DynamicsModel, ModelFactory, PropagationDynamics},
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
     maneuvers::types::{ManeuverCommand, ManeuverPlan},
@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// Execute a sequence of recipe steps, threading state between them.
-pub fn execute_steps(
+pub(crate) fn execute_steps(
     steps: &[RecipeStep],
     ctx: &PlanningContext,
     integrator: IntegratorConfig,
@@ -407,11 +407,11 @@ fn propagate_with_model(
 pub(crate) fn build_dynamics_model(
     ctx: &PlanningContext,
 ) -> LeibnizResult<Box<dyn PropagationDynamics + Sync>> {
-    let model_spec = match (&ctx.dynamics_mode, ctx.environment.dynamics()) {
-        (DynamicsMode::TwoBody { .. }, ResolvedDynamicsData::TwoBody { .. })
-        | (DynamicsMode::Cr3bp { .. }, ResolvedDynamicsData::Cr3bp { .. })
-        | (DynamicsMode::NBody, ResolvedDynamicsData::NBody(_)) => {
-            ctx.environment.dynamics().to_model_spec()?
+    let model_spec = match (&ctx.dynamics_mode, ctx.model_spec()) {
+        (DynamicsMode::TwoBody { .. }, crate::dynamics::ModelSpec::TwoBody { .. })
+        | (DynamicsMode::Cr3bp { .. }, crate::dynamics::ModelSpec::Cr3bp { .. })
+        | (DynamicsMode::NBody, crate::dynamics::ModelSpec::NBody { .. }) => {
+            ctx.model_spec().clone()
         }
         (DynamicsMode::TwoBody { .. }, _) => {
             return Err(LeibnizError::validation(
@@ -476,7 +476,10 @@ fn append_step_plan(target: &mut StepResult, source: &StepResult) -> LeibnizResu
 }
 
 /// Merge step results into a final PlanningResult.
-pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> LeibnizResult<PlanningResult> {
+pub(crate) fn merge_steps(
+    steps: Vec<StepResult>,
+    recipe_name: &str,
+) -> LeibnizResult<PlanningResult> {
     let mut all_commands = Vec::new();
 
     for step in &steps {
@@ -509,7 +512,7 @@ pub fn merge_steps(steps: Vec<StepResult>, recipe_name: &str) -> LeibnizResult<P
 ///
 /// Returns the original result unchanged when there are fewer than 2 burns
 /// or when primer analysis/optimization fails.
-pub fn refine_with_primer(
+pub(crate) fn refine_with_primer(
     result: &PlanningResult,
     ctx: &PlanningContext,
     integrator: IntegratorConfig,
@@ -584,6 +587,13 @@ pub fn refine_with_primer(
         unit_tol: 1e-4,
         fd_step: 1.0,
     };
+    let shared_context = match ctx.environment.dynamics().to_model_spec() {
+        Ok(_) => ctx.shared_propagation_context(),
+        Err(e) => {
+            tracing::debug!("primer refinement skipped: shared context model spec failed: {e}");
+            return result.clone();
+        }
+    };
 
     // Phase 1: propagate and analyze — check if already optimal.
     let response = match propagate_plan_response(
@@ -593,6 +603,7 @@ pub fn refine_with_primer(
         t_span,
         integrator,
         200,
+        &shared_context,
     ) {
         Ok(response) => response,
         Err(e) => {
@@ -635,6 +646,7 @@ pub fn refine_with_primer(
         &plan,
         t_span,
         &opt_spec,
+        &shared_context,
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -709,6 +721,13 @@ mod tests {
             planning_window: TimeWindow {
                 earliest: 0.0,
                 latest: 10.0,
+            },
+            model_spec: crate::dynamics::ModelSpec::Cr3bp {
+                mu: crate::units::GravParam::new(0.0121505856),
+                scaling: Some(crate::dynamics::Cr3bpScaling {
+                    l_star: 384400.0,
+                    t_star: 375200.0,
+                }),
             },
             time_origin_epoch: 0.0,
             environment: crate::dynamics::providers::ResolvedEnvironment::new(
@@ -796,6 +815,9 @@ mod tests {
                     earliest: 0.0,
                     latest: 10.0,
                 },
+                model_spec: crate::dynamics::ModelSpec::TwoBody {
+                    mu: crate::units::GravParam::new(398600.4418),
+                },
                 time_origin_epoch: 0.0,
                 environment: crate::dynamics::providers::ResolvedEnvironment::new(
                     crate::dynamics::providers::ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
@@ -853,6 +875,9 @@ mod tests {
             planning_window: TimeWindow {
                 earliest: 0.0,
                 latest: 60.0,
+            },
+            model_spec: crate::dynamics::ModelSpec::TwoBody {
+                mu: crate::units::GravParam::new(398600.4418),
             },
             time_origin_epoch: 0.0,
             environment: crate::dynamics::providers::ResolvedEnvironment::new(

@@ -205,6 +205,42 @@ class TestTransferContext:
         assert result.launch_epoch == 12_345.0
         assert result.total_tof_days == 120.0
 
+    def test_propagate_mga_model_dump_delegates_to_native_serializer(self, monkeypatch):
+        ctx = _ctx()
+        fake_solution = SimpleNamespace()
+        native_payload = {
+            "trajectory": {"times": [0.0, 1.0]},
+            "body_ephemeris": {"sun": {"times": [0.0, 1.0]}},
+            "sequence": ["earth", "mars"],
+            "launch_epoch": {"value": 12_345.0, "unit": "et_seconds"},
+            "total_tof_days": 120.0,
+        }
+
+        class NativeResult:
+            trajectory = object()
+            body_ephemeris = {"sun": object()}
+            sequence = ["earth", "mars"]
+            launch_epoch = 12_345.0
+            total_tof_days = 120.0
+
+            def to_dict(self):
+                return native_payload
+
+        monkeypatch.setattr(
+            transfers_module._native,
+            "propagate_mga_transfer_solution",
+            lambda *args, **kwargs: NativeResult(),
+            raising=False,
+        )
+
+        result = Transfer("earth", "mars").propagate_mga(
+            fake_solution,
+            ctx=ctx,
+            samples_per_leg=42,
+        )
+
+        assert result.model_dump() == native_payload
+
     def test_enumerate_sequences_routes_through_native_transfer_boundary(self, monkeypatch):
         ctx = _ctx()
         captured: dict[str, object] = {}

@@ -1,4 +1,7 @@
-use pyo3::{prelude::*, types::PyDict};
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyList},
+};
 
 use super::{spacecraft::PySpacecraftState, trajectory::Trajectory};
 
@@ -385,6 +388,14 @@ pub struct Cr3bpOrbitFamilyResult {
 
 #[pymethods]
 impl Cr3bpOrbitFamilyResult {
+    fn serialized_trajectories<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let trajectories = PyList::empty(py);
+        for trajectory in &self.trajectories {
+            trajectories.append(trajectory.to_dict(py)?)?;
+        }
+        Ok(trajectories)
+    }
+
     #[getter]
     fn system(&self) -> &str {
         &self.system
@@ -427,7 +438,7 @@ impl Cr3bpOrbitFamilyResult {
         d.set_item("rejected_count", self.rejected_count)?;
         d.set_item("success_rate", self.success_rate)?;
         d.set_item("iterations", self.iterations)?;
-        d.set_item("trajectories", self.trajectories.clone())?;
+        d.set_item("trajectories", self.serialized_trajectories(py)?)?;
         Ok(d)
     }
 
@@ -459,6 +470,14 @@ pub struct Cr3bpManifoldResult {
 
 #[pymethods]
 impl Cr3bpManifoldResult {
+    fn serialized_trajectories<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let trajectories = PyList::empty(py);
+        for trajectory in &self.trajectories {
+            trajectories.append(trajectory.to_dict(py)?)?;
+        }
+        Ok(trajectories)
+    }
+
     #[getter]
     fn system(&self) -> &str {
         &self.system
@@ -496,7 +515,7 @@ impl Cr3bpManifoldResult {
         d.set_item("stable", self.stable)?;
         d.set_item("direction", &self.direction)?;
         d.set_item("success_rate", self.success_rate)?;
-        d.set_item("trajectories", self.trajectories.clone())?;
+        d.set_item("trajectories", self.serialized_trajectories(py)?)?;
         Ok(d)
     }
 

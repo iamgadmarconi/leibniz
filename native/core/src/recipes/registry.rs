@@ -20,14 +20,14 @@ use super::{
 /// Recipe registry: stores, matches, and ranks recipes for objectives.
 use crate::objectives::types::{ManeuverObjective, PlanningContext};
 
-/// Extension surface for mission-planning recipes.
-pub struct RecipeRegistry {
+/// Internal registry of built-in mission-planning recipes.
+pub(crate) struct RecipeRegistry {
     recipes: Vec<Box<dyn Recipe>>,
 }
 
 impl RecipeRegistry {
     /// Create a new registry pre-populated with all built-in recipes.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut reg = Self {
             recipes: Vec::new(),
         };
@@ -35,13 +35,8 @@ impl RecipeRegistry {
         reg
     }
 
-    /// Register a custom recipe.
-    pub fn register(&mut self, recipe: Box<dyn Recipe>) {
-        self.recipes.push(recipe);
-    }
-
     /// Find the best-scoring recipe for the given objective and context.
-    pub fn resolve<'a>(
+    pub(crate) fn resolve<'a>(
         &'a self,
         objective: &ManeuverObjective,
         context: &PlanningContext,
@@ -54,7 +49,7 @@ impl RecipeRegistry {
     }
 
     /// List all applicable recipes with their scores, sorted descending.
-    pub fn list_applicable(
+    pub(crate) fn list_applicable(
         &self,
         objective: &ManeuverObjective,
         context: &PlanningContext,

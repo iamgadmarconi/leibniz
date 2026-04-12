@@ -1,8 +1,8 @@
 use super::{
     Cr3bpDynamicSystem, Cr3bpEquilibriumPoint, Cr3bpLibrationPointId, Cr3bpManifoldRequest,
     Cr3bpManifoldResult, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
-    PreparedCr3bpCenterManifold, corrected_initial_condition, families, libration_points,
-    manifolds, normal_form::prepare_center_manifold_runtime,
+    PreparedCr3bpCenterManifold, equilibria, families, manifolds,
+    normal_form::prepare_center_manifold_runtime,
 };
 use crate::{
     center_manifold::{
@@ -201,7 +201,7 @@ impl Cr3bpService {
         request: Cr3bpLibrationPointsRequest,
     ) -> LeibnizResult<Cr3bpLibrationPointsResult> {
         Ok(Cr3bpLibrationPointsResult {
-            points: libration_points(request.system.mu)?,
+            points: equilibria::libration_points(request.system.mu)?,
         })
     }
 
@@ -236,7 +236,7 @@ impl Cr3bpService {
                 })
             }
             Cr3bpInitialConditionFamily::Periodic(family) => {
-                let corrected = corrected_initial_condition(OrbitFamilySeedRequest {
+                let corrected = families::corrected_initial_condition(OrbitFamilySeedRequest {
                     mu: request.system.mu,
                     family,
                     libration_point: request.libration_point,
@@ -265,7 +265,7 @@ impl Cr3bpService {
             ));
         }
 
-        let corrected = corrected_initial_condition(request.seed)?;
+        let corrected = families::corrected_initial_condition(request.seed)?;
         let selector = continuation_selector(request.seed.family, request.target)?;
         let target_bounds = continuation_target_bounds(
             request.seed.family,

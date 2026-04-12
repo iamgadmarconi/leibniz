@@ -5,24 +5,26 @@ use super::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan};
 /// Uses the SQP solver from `crate::optimization` with finite-difference
 /// gradients. Decision variables are `[t_1, dvx_1, dvy_1, dvz_1, ...]` for
 /// each burn.
-use crate::dynamics::DynamicsModel;
+use crate::dynamics::PropagationDynamics;
 use crate::{
     errors::{LeibnizError, LeibnizResult},
     integrators::IntegratorConfig,
     numerics::math::norm3,
     optimization::{Bounds, LocalSolver, NlpProblem},
+    propagation::SharedPropagationContext,
 };
 
 const PROPAGATION_STEPS: usize = 100;
 const INFEASIBLE_PENALTY: f64 = 1.0e10;
 
 fn propagate_final_state(
-    model: &(dyn DynamicsModel + Sync),
+    model: &(dyn PropagationDynamics + Sync),
     y0: &[f64],
     plan: &ManeuverPlan,
     t_end: f64,
     integrator: IntegratorConfig,
 ) -> LeibnizResult<Vec<f64>> {
+    let shared_context = SharedPropagationContext::from_registered_model(model)?;
     let response = super::primer::propagate_plan_response(
         model,
         y0,
@@ -30,6 +32,7 @@ fn propagate_final_state(
         [0.0, t_end],
         integrator,
         PROPAGATION_STEPS,
+        &shared_context,
     )?;
     Ok(response.trajectory.state_at(t_end)?.to_state_vector())
 }
@@ -55,7 +58,7 @@ fn build_burns(x: &[f64], n_burns: usize) -> Vec<ImpulsiveBurnSpec> {
 /// `integrator`: integrator configuration for propagation
 /// `solver`: local optimizer (e.g. `SqpSolver`, or `MbhSolver` for global search)
 pub fn optimize_maneuvers(
-    model: &(dyn DynamicsModel + Sync),
+    model: &(dyn PropagationDynamics + Sync),
     y0: &[f64],
     target_state: &[f64],
     target_mask: &[bool],

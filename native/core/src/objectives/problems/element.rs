@@ -420,6 +420,7 @@ fn build_nlp(
                 Ok(validated) => validated.into_inner(),
                 Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
             };
+        let shared_context = ctx_con.shared_propagation_context();
         let response = match propagate_plan_response(
             model.as_ref(),
             &ctx_con.state,
@@ -427,6 +428,7 @@ fn build_nlp(
             [0.0, t_end],
             integrator,
             PROPAGATION_STEPS,
+            &shared_context,
         ) {
             Ok(response) => response,
             Err(_) => return vec![INFEASIBLE_PENALTY; n_constraints],
@@ -622,6 +624,7 @@ fn extract_result(
                         .collect(),
                 )?
                 .into_inner();
+                let shared_context = ctx.shared_propagation_context();
                 propagate_plan_response(
                     model.as_ref(),
                     &ctx.state,
@@ -629,6 +632,7 @@ fn extract_result(
                     [0.0, t_end],
                     integrator,
                     PROPAGATION_STEPS,
+                    &shared_context,
                 )
             })
             .and_then(|response| {
@@ -659,7 +663,7 @@ fn extract_result(
 /// Decision variables: `[t_burn, dvx, dvy, dvz]` per burn.
 /// Objective: minimize total Δv.
 /// Equality constraints: target elements must match.
-pub fn solve_element_targeting(
+pub(crate) fn solve_element_targeting(
     ctx: &PlanningContext,
     targets: &[ElementTarget],
     max_burns: usize,
@@ -764,7 +768,7 @@ pub fn solve_element_targeting(
 /// Starting from an initial solution, analyzes primer vectors to detect Lawden
 /// violations, then adjusts the burn count (add/remove) and re-solves the NLP.
 /// Accepts only improvements; aborts if delta-v exceeds 2x initial.
-pub fn solve_element_targeting_with_primer_loop(
+pub(crate) fn solve_element_targeting_with_primer_loop(
     ctx: &PlanningContext,
     targets: &[ElementTarget],
     initial_result: &StepResult,
@@ -790,6 +794,7 @@ pub fn solve_element_targeting_with_primer_loop(
         unit_tol: 1e-4,
         fd_step: 1.0,
     };
+    let shared_context = ctx.shared_propagation_context();
 
     for _iter in 0..max_primer_iterations {
         let best_burns = best.plan.impulsive_burns().cloned().collect::<Vec<_>>();
@@ -818,6 +823,7 @@ pub fn solve_element_targeting_with_primer_loop(
             t_span,
             integrator,
             200,
+            &shared_context,
         )?;
 
         let analysis_model = build_dynamics_model(ctx)?;

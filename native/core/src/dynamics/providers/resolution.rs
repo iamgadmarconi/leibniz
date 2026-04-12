@@ -22,7 +22,7 @@ use crate::{
     numerics::cmp::{eq_f64, eq_f64_array, eq_f64_array7, eq_f64_slice, eq_optional_arc_slice},
     scenario::{AtmosphereModelId, BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec},
     spacecraft::Spacecraft,
-    units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam, MassKg},
+    units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam},
 };
 
 const SPICE_PROVIDER_SAMPLES: usize = 200;
@@ -268,7 +268,6 @@ impl ResolvedPerturbationSpec {
                 drag: DragConfig {
                     cd: spacecraft.physical().cd(),
                     area_m2: AreaM2::new(spacecraft.physical().area_m2()),
-                    mass_kg: MassKg::new(spacecraft.physical().mass_kg()),
                     body_radius_km: spec.body_radius_km,
                     omega: spec.omega,
                 },
@@ -278,7 +277,6 @@ impl ResolvedPerturbationSpec {
                 occulting_body: spec.body.clone(),
                 cr: spacecraft.physical().cr(),
                 area_m2: AreaM2::new(spacecraft.physical().area_m2()),
-                mass_kg: MassKg::new(spacecraft.physical().mass_kg()),
                 occulting_body_radius_km: spec.occulting_body_radius_km,
                 sun_radius_km: spec.sun_radius_km,
                 eclipse_model: spec.eclipse_model,
@@ -352,19 +350,6 @@ impl EnvironmentResolutionRequirements {
 }
 
 impl ResolvedEnvironment {
-    pub(crate) fn from_resolved_dynamics(dynamics: ResolvedDynamicsData) -> Self {
-        Self::new_with_handles(
-            dynamics,
-            None,
-            None,
-            Vec::new(),
-            Vec::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-        )
-    }
-
     #[cfg(test)]
     pub(crate) fn new(
         dynamics: ResolvedDynamicsData,
