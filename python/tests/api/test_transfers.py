@@ -1,9 +1,9 @@
 from types import SimpleNamespace
 
 import leibniz._native as _native
-import leibniz.api.transfers as transfers_module
-from leibniz.api.context import Context
-from leibniz.api.transfers import Transfer
+import leibniz.api.dynamics.transfers as transfers_module
+from leibniz.api.runtime.context import Context
+from leibniz.api.dynamics.transfers import Transfer
 
 
 def _ctx() -> Context:

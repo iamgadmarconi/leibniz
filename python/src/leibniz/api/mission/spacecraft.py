@@ -5,7 +5,7 @@ from typing import Optional
 
 import leibniz._native as _native
 
-from ..core.errors import ValidationError
+from ...core.errors import ValidationError
 from .instruments.instrument import Instrument
 
 

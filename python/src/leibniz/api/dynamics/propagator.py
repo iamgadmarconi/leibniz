@@ -7,10 +7,10 @@ import numpy as np
 
 import leibniz._native as _native
 
-from .context import Context
-from .planner import ManeuverPlan
-from .scenario import Scenario
-from .spacecraft import Spacecraft, SpacecraftState
+from ..runtime.context import Context
+from ..mission.planner import ManeuverPlan
+from ..mission.scenario import Scenario
+from ..mission.spacecraft import Spacecraft, SpacecraftState
 from leibniz._native import (
     Integrator as NativeIntegrator,
     DiagnosticsConfig as NativeDiagnosticsConfig,

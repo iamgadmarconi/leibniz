@@ -6,15 +6,15 @@ import numpy as np
 import pytest
 
 import leibniz._native as _native
-import leibniz.api.planner as planner_module
-from leibniz.api.context import Context
-from leibniz.api.objectives import (
+import leibniz.api.mission.planner as planner_module
+from leibniz.api.runtime.context import Context
+from leibniz.api.mission.objectives import (
     ManeuverObjective,
     ObjectiveConstraints,
     circularize,
     constraints,
 )
-from leibniz.api.planner import (
+from leibniz.api.mission.planner import (
     BurnTrigger,
     EventTrigger,
     ImpulsiveBurn,
@@ -22,9 +22,9 @@ from leibniz.api.planner import (
     ManeuverPlan,
     Planner,
 )
-from leibniz.api.propagator import Propagator
-from leibniz.api.scenario import Scenario
-from leibniz.api.spacecraft import Spacecraft, SpacecraftState
+from leibniz.api.dynamics.propagator import Propagator
+from leibniz.api.mission.scenario import Scenario
+from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 
 
 def _leo_scenario() -> Scenario:

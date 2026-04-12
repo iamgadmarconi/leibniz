@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from .context import _catalog_context
+import leibniz._native as _native
+
+from ..runtime.context import _catalog_context
 
 
 def _body(name: str):
