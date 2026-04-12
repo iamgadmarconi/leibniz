@@ -1,4 +1,4 @@
-use native_core::propagation;
+use native_core::dynamics::propagation;
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, ndarray::Array2};
 use pyo3::{exceptions::PyValueError, prelude::*};
 

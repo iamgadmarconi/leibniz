@@ -1,7 +1,7 @@
 use native_core::{
     dynamics,
-    numerics::interpolation::resample_matrix,
-    propagation::{
+    math::numerics::interpolation::resample_matrix,
+    dynamics::propagation::{
         BatchItemResult as CoreBatchItemResult, BatchPropagationService,
         MAX_ACCEL_DIAGNOSTIC_POINTS, MAX_INTEGRATOR_STEPS, PropagationService,
     },
@@ -29,7 +29,7 @@ use crate::{
 #[pyfunction]
 #[pyo3(signature = ())]
 fn list_models() -> PyResult<Vec<ModelInfo>> {
-    let models = dynamics::list_models();
+    let models = dynamics::dynamics::list_models();
     Ok(models
         .iter()
         .map(|m| ModelInfo {
@@ -93,7 +93,7 @@ fn trajectory_derived_quantities<'py>(
         .as_slice()
         .ok_or_else(|| PyValueError::new_err("states must be C-contiguous"))?;
 
-    let result = native_core::trajectory::compute_trajectory_quantities(flat, n, mu);
+    let result = native_core::dynamics::trajectory::compute_trajectory_quantities(flat, n, mu);
     Ok(TrajectoryQuantities::from_core(result, n))
 }
 
@@ -203,12 +203,16 @@ const REMOVED_LEGACY_EXPORT_PARTS: &[&[&str]] = &[
 #[cfg(test)]
 mod tests {
     use native_core::{
-        bodies::BodyRegistry,
-        context::Context,
-        errors::{LeibnizError, LeibnizResult},
-        maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
-        spacecraft::{FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag},
-        spice::SpiceBackend,
+        environment::{
+            bodies::BodyRegistry,
+            spice::SpiceBackend,
+        },
+        runtime::{
+            context::Context,
+            errors::{LeibnizError, LeibnizResult},
+        },
+        dynamics::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+        mission::spacecraft::{FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag},
     };
     use pyo3::{
         prelude::*,
@@ -1021,7 +1025,7 @@ mod tests {
 
             assert_eq!(
                 trajectory.frame().origin,
-                native_core::frames::FrameOrigin::SystemBarycenter {
+                native_core::environment::frames::FrameOrigin::SystemBarycenter {
                     primary: "earth".into(),
                     secondary: "moon".into(),
                 }

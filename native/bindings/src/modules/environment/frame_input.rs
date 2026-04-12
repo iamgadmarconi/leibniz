@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use native_core::frames::{self, MAX_FRAME_TRAJECTORY_STATES};
+use native_core::environment::frames::{self, MAX_FRAME_TRAJECTORY_STATES};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,

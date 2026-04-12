@@ -1,11 +1,11 @@
 use native_core::{
-    objectives::types::{
+    mission::objectives::types::{
         BPlaneInfo as CoreBPlaneInfo, ElementTarget as CoreElementTarget, OrbitalElement,
         PlanningReport as CorePlanningReport, PlanningResult as CorePlanningResult,
         SolverDiagnostics as CoreSolverDiagnostics, StepResult as CoreStepResult,
         TransferMetadata as CoreTransferMetadata,
     },
-    optimization::types::TerminationReason,
+    math::optimization::types::TerminationReason,
 };
 use pyo3::{
     prelude::*,
@@ -521,12 +521,12 @@ fn orbital_element_name(element: OrbitalElement) -> &'static str {
 #[cfg(test)]
 mod tests {
     use native_core::{
-        maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
-        objectives::types::{
+        dynamics::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+        mission::objectives::types::{
             BPlaneInfo, ElementTarget, OrbitalElement, PlanningReport as CorePlanningReport,
             PlanningResult as CorePlanningResult, SolverDiagnostics, StepResult, TransferMetadata,
         },
-        optimization::types::TerminationReason,
+        math::optimization::types::TerminationReason,
     };
     use pyo3::Python;
 
@@ -672,7 +672,7 @@ mod tests {
         assert_eq!(commands.len(), 1);
         assert!(matches!(
             commands[0],
-            native_core::maneuvers::types::ManeuverCommand::Finite(_)
+            native_core::dynamics::maneuvers::types::ManeuverCommand::Finite(_)
         ));
     }
 }

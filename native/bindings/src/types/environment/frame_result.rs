@@ -1,4 +1,4 @@
-use native_core::coverage::{groundtrack::GroundTrack, terminator::Terminator};
+use native_core::analysis::coverage::{groundtrack::GroundTrack, terminator::Terminator};
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArray3,
     ndarray::{Array2, Array3},
@@ -483,7 +483,7 @@ impl FrameVectorsBundleResult {
 }
 
 impl FrameVectorsBundleResult {
-    pub(crate) fn from_bundle(bundle: &native_core::frames::vectors::FrameVectorsBundle) -> Self {
+    pub(crate) fn from_bundle(bundle: &native_core::environment::frames::vectors::FrameVectorsBundle) -> Self {
         let n = bundle.frame_xyz.basis.len();
         let mut frame_flat = Vec::with_capacity(n * 9);
         for b in &bundle.frame_xyz.basis {

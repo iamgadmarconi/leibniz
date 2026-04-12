@@ -1,7 +1,7 @@
 use native_core::{
-    numerics::math::norm3,
-    optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
-    transfers::{
+    math::numerics::math::norm3,
+    math::optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
+    dynamics::transfers::{
         LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
         TransferOutcome, TransferPath, TransferRequest, TransferService, TransferSpec,
         TransferStrategySpec,
@@ -504,7 +504,7 @@ fn solve_lambert_porkchop<'py>(
         branch,
     };
     let solution = py
-        .detach(move || native_core::transfers::lambert::porkchop::solve_porkchop(request))
+        .detach(move || native_core::dynamics::transfers::lambert::porkchop::solve_porkchop(request))
         .map_err(to_py_err)?;
 
     Ok(PorkchopResult {
@@ -1094,13 +1094,19 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use native_core::{
-        bodies::BodyRegistry,
-        context::Context,
-        dynamics::context::{StateLayout, UnitSystem},
-        errors::LeibnizResult,
-        frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
-        spice::SpiceBackend,
-        trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
+        environment::{
+            bodies::BodyRegistry,
+            frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
+            spice::SpiceBackend,
+        },
+        runtime::{
+            context::Context,
+            errors::LeibnizResult,
+        },
+        dynamics::{
+            dynamics::context::{StateLayout, UnitSystem},
+            trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
+        },
     };
     use numpy::{PyArray1, PyArrayMethods};
     use pyo3::{
@@ -1163,7 +1169,7 @@ mod tests {
                     "10" => Ok([0.0; 6]),
                     "3" | "399" => Ok([100_000.0 + et, 5_000.0, 0.0, 0.0, 30.0, 0.0]),
                     "4" | "499" => Ok([10_000.0, 150_000.0 + 0.5 * et, 0.0, -20.0, 0.0, 0.0]),
-                    other => Err(native_core::errors::LeibnizError::validation(format!(
+                    other => Err(native_core::runtime::errors::LeibnizError::validation(format!(
                         "unsupported target {other}"
                     ))),
                 }

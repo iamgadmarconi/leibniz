@@ -1,4 +1,4 @@
-use native_core::coverage::{
+use native_core::analysis::coverage::{
     CoverageGridRequest,
     batch::{CoverageBatchItem, CoverageBatchService},
     footprint::{self as core_footprint, FootprintConfig},
@@ -57,7 +57,7 @@ fn compute_elevation_series<'py>(
     positions: PyReadonlyArray2<'py, f64>,
     body_radius_km: f64,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    use native_core::coverage::station;
+    use native_core::analysis::coverage::station;
     let pos = read_positions_2d("positions", &positions)?;
     let spec = station.spec;
     let degrees = py.detach(move || {
@@ -205,7 +205,7 @@ fn compute_scenario_coverage_grid(
     let trajectory = trajectory.inner.clone();
     let sensor = sensor.spec;
     let reference_body = reference_body
-        .map(native_core::scenario::BodyId::new)
+        .map(native_core::mission::scenario::BodyId::new)
         .transpose()
         .map_err(to_py_err)?;
     let grid = grid.map(|value| value.spec).unwrap_or_default();
@@ -222,7 +222,7 @@ fn compute_scenario_coverage_grid(
                 time_span,
                 sample_step_s,
             };
-            native_core::coverage::CoverageService::coverage_grid(&request, ctx)
+            native_core::analysis::coverage::CoverageService::coverage_grid(&request, ctx)
         })
         .map_err(to_py_err)?;
 

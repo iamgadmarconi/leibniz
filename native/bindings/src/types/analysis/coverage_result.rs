@@ -1,4 +1,4 @@
-use native_core::coverage::{
+use native_core::analysis::coverage::{
     batch::{CoverageBatchItemResult as CoreBatchItemResult, CoverageItemResponse},
     grid::{CoverageResult, CoverageSummary as CoreSummary},
     types::{FootprintSeries, SwathStrip},

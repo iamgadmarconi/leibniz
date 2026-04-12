@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use native_core::maneuvers::{
+use native_core::dynamics::maneuvers::{
     guidance::{FixedGuidance, VelocityAlignedGuidance},
     types::{FiniteBurnDuration, FiniteBurnSpec, FrameReference, ManeuverCommand},
 };
@@ -137,7 +137,7 @@ impl PyManeuverCommand {
 
 #[cfg(test)]
 mod tests {
-    use native_core::maneuvers::types::{
+    use native_core::dynamics::maneuvers::types::{
         BurnFrame, BurnTrigger, FiniteBurnDuration, ManeuverCommand,
     };
 
@@ -236,7 +236,7 @@ mod tests {
                 assert_eq!(burn.frame.basis, BurnFrame::Vnb);
                 assert_eq!(
                     burn.frame.origin,
-                    native_core::maneuvers::types::FrameOriginRef::CentralBody
+                    native_core::dynamics::maneuvers::types::FrameOriginRef::CentralBody
                 );
             }
             other => panic!("expected finite command, got {other:?}"),

@@ -89,19 +89,19 @@ impl ManeuverOutcome {
 }
 
 impl ManeuverOutcome {
-    fn from_core(outcome: native_core::propagation::ManeuverOutcome) -> Self {
+    fn from_core(outcome: native_core::dynamics::propagation::ManeuverOutcome) -> Self {
         Self {
             command_index: outcome.command_index,
             kind: match outcome.kind {
-                native_core::propagation::ManeuverOutcomeKind::Impulsive => "impulsive".to_string(),
-                native_core::propagation::ManeuverOutcomeKind::Finite => "finite".to_string(),
+                native_core::dynamics::propagation::ManeuverOutcomeKind::Impulsive => "impulsive".to_string(),
+                native_core::dynamics::propagation::ManeuverOutcomeKind::Finite => "finite".to_string(),
             },
             status: match outcome.status {
-                native_core::propagation::ManeuverOutcomeStatus::Executed => "executed".to_string(),
-                native_core::propagation::ManeuverOutcomeStatus::Unresolved => {
+                native_core::dynamics::propagation::ManeuverOutcomeStatus::Executed => "executed".to_string(),
+                native_core::dynamics::propagation::ManeuverOutcomeStatus::Unresolved => {
                     "unresolved".to_string()
                 }
-                native_core::propagation::ManeuverOutcomeStatus::Skipped => "skipped".to_string(),
+                native_core::dynamics::propagation::ManeuverOutcomeStatus::Skipped => "skipped".to_string(),
             },
             scheduled_epoch_et: outcome.scheduled_epoch_et,
             executed_epoch_et: outcome.executed_epoch_et,
@@ -153,7 +153,7 @@ impl ManeuverExecutionReport {
 }
 
 impl ManeuverExecutionReport {
-    fn from_core(report: native_core::propagation::ManeuverExecutionReport) -> Self {
+    fn from_core(report: native_core::dynamics::propagation::ManeuverExecutionReport) -> Self {
         Self {
             outcomes: report
                 .outcomes
@@ -208,14 +208,14 @@ impl PyEventOutcome {
 }
 
 impl PyEventOutcome {
-    fn from_core(event: native_core::propagation::service::EventOutcome) -> Self {
+    fn from_core(event: native_core::dynamics::propagation::service::EventOutcome) -> Self {
         Self {
             time: event.time,
             state: event.state,
             edge: match event.edge {
-                native_core::events::EventEdge::Rising => "rising".to_string(),
-                native_core::events::EventEdge::Falling => "falling".to_string(),
-                native_core::events::EventEdge::AtSurface => "at_surface".to_string(),
+                native_core::dynamics::events::EventEdge::Rising => "rising".to_string(),
+                native_core::dynamics::events::EventEdge::Falling => "falling".to_string(),
+                native_core::dynamics::events::EventEdge::AtSurface => "at_surface".to_string(),
             },
             value: event.value,
         }
@@ -293,7 +293,7 @@ impl PyCacheStats {
 }
 
 impl PyCacheStats {
-    fn from_core(stats: native_core::dynamics::cache::CacheStats) -> Self {
+    fn from_core(stats: native_core::dynamics::dynamics::cache::CacheStats) -> Self {
         Self {
             hits: stats.hits,
             misses: stats.misses,
@@ -344,7 +344,7 @@ impl PyProviderCacheStats {
 }
 
 impl PyProviderCacheStats {
-    fn from_core(stats: native_core::dynamics::providers::ProviderCacheStats) -> Self {
+    fn from_core(stats: native_core::dynamics::dynamics::providers::ProviderCacheStats) -> Self {
         Self {
             sun: stats.sun.map(PyCacheStats::from_core),
             central_body: stats.central_body.map(PyCacheStats::from_core),
@@ -439,7 +439,7 @@ impl PropagationResponse {
 
 impl PropagationResponse {
     pub(crate) fn from_response(
-        resp: native_core::propagation::service::PropagationResponse,
+        resp: native_core::dynamics::propagation::service::PropagationResponse,
     ) -> PyResult<Self> {
         Ok(Self {
             trajectory: Trajectory::from_core_public(resp.trajectory)?,
@@ -635,7 +635,7 @@ impl AccelerationDiagnostics {
 }
 
 impl AccelerationDiagnostics {
-    pub(crate) fn from_core(diag: native_core::dynamics::perturbations::AccelDiagnostics) -> Self {
+    pub(crate) fn from_core(diag: native_core::dynamics::dynamics::perturbations::AccelDiagnostics) -> Self {
         Self {
             term_ids: diag.term_ids,
             sample_times: diag.sample_times,
@@ -688,29 +688,29 @@ impl LeibnizErrorInfo {
 }
 
 impl LeibnizErrorInfo {
-    pub(crate) fn from_core(error: native_core::errors::LeibnizError) -> Self {
+    pub(crate) fn from_core(error: native_core::runtime::errors::LeibnizError) -> Self {
         match error {
-            native_core::errors::LeibnizError::Validation(message) => Self {
+            native_core::runtime::errors::LeibnizError::Validation(message) => Self {
                 kind: "validation".to_string(),
                 message,
             },
-            native_core::errors::LeibnizError::Config(message) => Self {
+            native_core::runtime::errors::LeibnizError::Config(message) => Self {
                 kind: "config".to_string(),
                 message,
             },
-            native_core::errors::LeibnizError::Integration(message) => Self {
+            native_core::runtime::errors::LeibnizError::Integration(message) => Self {
                 kind: "integration".to_string(),
                 message,
             },
-            native_core::errors::LeibnizError::Runtime(message) => Self {
+            native_core::runtime::errors::LeibnizError::Runtime(message) => Self {
                 kind: "runtime".to_string(),
                 message,
             },
-            native_core::errors::LeibnizError::ValueError(message) => Self {
+            native_core::runtime::errors::LeibnizError::ValueError(message) => Self {
                 kind: "value_error".to_string(),
                 message,
             },
-            native_core::errors::LeibnizError::External(error) => Self {
+            native_core::runtime::errors::LeibnizError::External(error) => Self {
                 kind: "external".to_string(),
                 message: error.to_string(),
             },
@@ -880,7 +880,7 @@ impl TrajectoryQuantities {
 }
 
 impl TrajectoryQuantities {
-    pub(crate) fn from_core(r: native_core::trajectory::TrajectoryQuantities, n: usize) -> Self {
+    pub(crate) fn from_core(r: native_core::dynamics::trajectory::TrajectoryQuantities, n: usize) -> Self {
         Self {
             radius: r.radius,
             speed: r.speed,

@@ -1,4 +1,4 @@
-use native_core::integrators::IntegrationResult;
+use native_core::dynamics::integrators::IntegrationResult;
 use numpy::{PyArray1, PyArray2};
 use pyo3::prelude::*;
 

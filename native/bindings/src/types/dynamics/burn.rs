@@ -1,4 +1,4 @@
-use native_core::maneuvers::types::{
+use native_core::dynamics::maneuvers::types::{
     BurnFrame as CoreBurnFrame, BurnTrigger, CrossingDirection, EventBodyRef,
     EventCondition as CoreEventCondition, EventTrigger as CoreEventTrigger, FrameOriginRef,
     FrameReference, ImpulsiveBurnSpec,
@@ -562,7 +562,7 @@ impl PyImpulsiveBurn {
 
 #[cfg(test)]
 mod tests {
-    use native_core::maneuvers::types::{
+    use native_core::dynamics::maneuvers::types::{
         BurnTrigger, EventBodyRef, EventCondition as CoreEventCondition,
     };
 

@@ -1,4 +1,4 @@
-use native_core::cr3bp::{
+use native_core::dynamics::cr3bp::{
     Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpPeriodicOrbitFamily,
     Cr3bpZenith, OrbitFamilySeedRequest,
 };

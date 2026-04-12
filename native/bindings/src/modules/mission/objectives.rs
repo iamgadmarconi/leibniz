@@ -1,4 +1,4 @@
-use native_core::recipes::types::RecipeInfo;
+use native_core::mission::recipes::types::RecipeInfo;
 use pyo3::{
     prelude::*,
     types::{PyAny, PyModule},
@@ -62,7 +62,7 @@ fn plan_objective(
     let result = py
         .detach(move || {
             let request =
-                native_core::objectives::PlanningRequest::from_scenario_spec_with_spacecraft_state(
+                native_core::mission::objectives::PlanningRequest::from_scenario_spec_with_spacecraft_state(
                     objective,
                     constraints,
                     strategy,
@@ -72,7 +72,7 @@ fn plan_objective(
                     prior_plan,
                     ctx,
                 )?;
-            native_core::objectives::PlanningService::plan(&request)
+            native_core::mission::objectives::PlanningService::plan(&request)
         })
         .map_err(to_py_err)?;
 
@@ -101,17 +101,17 @@ fn list_available_recipes(
     let recipes = py
         .detach(move || {
             let request =
-                native_core::objectives::PlanningRequest::from_scenario_spec_with_spacecraft_state(
+                native_core::mission::objectives::PlanningRequest::from_scenario_spec_with_spacecraft_state(
                     objective,
-                    native_core::objectives::types::ObjectiveConstraints::default(),
-                    native_core::objectives::types::SolverStrategy::Auto,
+                    native_core::mission::objectives::types::ObjectiveConstraints::default(),
+                    native_core::mission::objectives::types::SolverStrategy::Auto,
                     scenario,
                     spacecraft,
                     initial_state,
                     prior_plan,
                     ctx,
                 )?;
-            native_core::objectives::PlanningService::list_available_recipes(&request)
+            native_core::mission::objectives::PlanningService::list_available_recipes(&request)
         })
         .map_err(to_py_err)?;
 
@@ -132,12 +132,12 @@ mod tests {
         let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
 
         assert!(
-            production_surface.contains("native_core::objectives::PlanningService::plan(&request)"),
+            production_surface.contains("native_core::mission::objectives::PlanningService::plan(&request)"),
             "objective bindings should execute through PlanningService::plan"
         );
         assert!(
             production_surface.contains(
-                "native_core::objectives::PlanningService::list_available_recipes(&request)"
+                "native_core::mission::objectives::PlanningService::list_available_recipes(&request)"
             ),
             "objective bindings should list recipes through PlanningService"
         );

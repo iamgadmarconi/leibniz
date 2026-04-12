@@ -629,7 +629,7 @@ impl PyTransferResult {
 }
 
 impl TransferArcSummary {
-    pub(crate) fn from_core(summary: native_core::transfers::TransferArcSummary) -> Self {
+    pub(crate) fn from_core(summary: native_core::dynamics::transfers::TransferArcSummary) -> Self {
         Self {
             state: PySpacecraftState::from_core_state(summary.state),
             trajectory_index: summary.trajectory_index,
@@ -639,11 +639,11 @@ impl TransferArcSummary {
 }
 
 impl TransferCandidate {
-    pub(crate) fn from_core(candidate: native_core::transfers::TransferCandidate) -> Self {
+    pub(crate) fn from_core(candidate: native_core::dynamics::transfers::TransferCandidate) -> Self {
         Self {
             kind: match candidate.kind {
-                native_core::transfers::TransferKind::Ballistic => "ballistic".to_string(),
-                native_core::transfers::TransferKind::Impulsive => "impulsive".to_string(),
+                native_core::dynamics::transfers::TransferKind::Ballistic => "ballistic".to_string(),
+                native_core::dynamics::transfers::TransferKind::Impulsive => "impulsive".to_string(),
             },
             delta_v: candidate.delta_v,
             point2d: candidate.point2d,
@@ -654,7 +654,7 @@ impl TransferCandidate {
 }
 
 impl TransferDiagnostics {
-    pub(crate) fn from_core(diagnostics: native_core::transfers::TransferDiagnostics) -> Self {
+    pub(crate) fn from_core(diagnostics: native_core::dynamics::transfers::TransferDiagnostics) -> Self {
         Self {
             metadata: diagnostics.metadata,
         }
@@ -662,7 +662,7 @@ impl TransferDiagnostics {
 }
 
 impl PyTransferResult {
-    pub(crate) fn from_core(result: native_core::transfers::TransferResult) -> Self {
+    pub(crate) fn from_core(result: native_core::dynamics::transfers::TransferResult) -> Self {
         Self {
             strategy: result.strategy.as_str().to_string(),
             candidates: result
@@ -1434,7 +1434,7 @@ impl MgaSolutionFlyby {
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct MgaSolution {
-    pub(crate) runtime: native_core::transfers::MgaTransferSolution,
+    pub(crate) runtime: native_core::dynamics::transfers::MgaTransferSolution,
     pub(crate) central_body: Option<String>,
     pub(crate) mu_central: Option<f64>,
     pub(crate) trajectory_model: String,

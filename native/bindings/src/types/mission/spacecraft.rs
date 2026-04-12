@@ -1,11 +1,11 @@
 use native_core::{
-    spacecraft::{
+    mission::spacecraft::{
         FrameSemantics as CoreFrameSemantics, FrameSpec as CoreFrameSpec, FuelTank as CoreFuelTank,
         PayloadSpec as CorePayloadSpec, PhysicalProperties as CorePhysicalProperties,
         PropulsionSystem as CorePropulsionSystem, Spacecraft as CoreSpacecraft,
         SpacecraftState as CoreSpacecraftState, ThrusterSpec as CoreThrusterSpec, TimeTag,
     },
-    state_layout::StateLayout,
+    runtime::state_layout::StateLayout,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -321,7 +321,7 @@ impl PySpacecraftSpec {
                 .iter()
                 .cloned()
                 .map(CorePayloadSpec::new)
-                .collect::<native_core::errors::LeibnizResult<Vec<_>>>()
+                .collect::<native_core::runtime::errors::LeibnizResult<Vec<_>>>()
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
             spacecraft = spacecraft
                 .with_payloads(payloads)
@@ -540,8 +540,8 @@ impl PySpacecraftState {
 #[cfg(test)]
 mod tests {
     use native_core::{
-        spacecraft::{FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag},
-        state_layout::StateLayout,
+        mission::spacecraft::{FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag},
+        runtime::state_layout::StateLayout,
     };
     use pyo3::types::PyModule;
 

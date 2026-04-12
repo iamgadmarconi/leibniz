@@ -1,4 +1,4 @@
-use native_core::propagation::PropagationRequest;
+use native_core::dynamics::propagation::PropagationRequest;
 use pyo3::prelude::*;
 
 use crate::{

@@ -1,4 +1,4 @@
-use native_core::propagation::{
+use native_core::dynamics::propagation::{
     DiagnosticsOptions as CoreDiagnosticsOptions, EventOptions, NativeEventConfig,
     PropagationOptions as CorePropagationOptions,
 };
@@ -105,7 +105,7 @@ impl PyPropagationOptions {
         Ok(Self {
             t_eval,
             integrator: integrator.unwrap_or_else(|| Integrator {
-                config: native_core::integrators::IntegratorConfig::from_method_str(
+                config: native_core::dynamics::integrators::IntegratorConfig::from_method_str(
                     "dop853", 4, 1e-9, 1e-9, 1e300, 1e-12, 1_000_000,
                 )
                 .expect("default integrator config should always be valid"),

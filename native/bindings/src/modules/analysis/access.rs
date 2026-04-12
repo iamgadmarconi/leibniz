@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use native_core::{
-    access::{
+    analysis::access::{
         self, AccessConstraint, AccessEndpointSpec, AccessService, ElevationConstraint,
         ScenarioAccessRequest, StateProvider,
     },
-    scenario::BodyId,
+    mission::scenario::BodyId,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 
@@ -68,7 +68,7 @@ fn compute_access_windows(
     Ok(windows.into_iter().map(PyAccessWindow::from_core).collect())
 }
 
-fn absolute_time_span(trajectory: &native_core::trajectory::Trajectory) -> (f64, f64) {
+fn absolute_time_span(trajectory: &native_core::dynamics::trajectory::Trajectory) -> (f64, f64) {
     let times = trajectory.times();
     match trajectory.metadata().epoch_et {
         Some(epoch_et) => (epoch_et + times[0], epoch_et + times[times.len() - 1]),
@@ -107,7 +107,7 @@ fn compute_scenario_access_windows(
             let body = resolved_body
                 .or_else(|| scenario.central_body().cloned())
                 .ok_or_else(|| {
-                    native_core::errors::LeibnizError::validation(
+                    native_core::runtime::errors::LeibnizError::validation(
                         "scenario-backed access requires reference_body or scenario central_body",
                     )
                 })?;
@@ -129,7 +129,7 @@ fn compute_scenario_access_windows(
                 let elevation = ElevationConstraint::new(&station.spec);
                 results.push(AccessService::compute(&request, &[&elevation], ctx)?);
             }
-            Ok::<_, native_core::errors::LeibnizError>(results)
+            Ok::<_, native_core::runtime::errors::LeibnizError>(results)
         })
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
 

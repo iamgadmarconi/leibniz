@@ -1,4 +1,4 @@
-use native_core::objectives::types::{
+use native_core::mission::objectives::types::{
     AltitudeOrRadius, BurnTimingHint, CircularizeLocation, ManeuverObjective, ObjectiveConstraints,
     SolverStrategy,
 };
