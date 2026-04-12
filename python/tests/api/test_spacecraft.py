@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import leibniz._native as _native
 import pytest
 
-from leibniz.api.context import Context
-from leibniz.api.spacecraft import (
+from leibniz.api.runtime.context import Context
+from leibniz.api.mission.spacecraft import (
     FuelTank,
     PropulsionSpec,
     Spacecraft,

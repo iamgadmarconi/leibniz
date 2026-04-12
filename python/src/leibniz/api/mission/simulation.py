@@ -1,9 +1,9 @@
 from typing import Optional
 
-from ..core.errors import NativeError
-from .context import Context
+from ...core.errors import NativeError
+from ..runtime.context import Context
 from .planner import Planner
-from .propagator import PropagationResponse, Propagator
+from ..dynamics.propagator import PropagationResponse, Propagator
 from .scenario import Scenario
 from .spacecraft import Spacecraft, SpacecraftState
 

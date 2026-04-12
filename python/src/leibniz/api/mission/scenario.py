@@ -5,8 +5,8 @@ from typing import Optional, Union
 
 import leibniz._native as _native
 
-from .context import _catalog_context
-from ..core.errors import ValidationError
+from ..runtime.context import _catalog_context
+from ...core.errors import ValidationError
 
 
 @dataclass

@@ -9,8 +9,8 @@ import numpy as np
 
 import leibniz._native as _native
 
-from .context import Context
-from .scenario import Scenario
+from ..runtime.context import Context
+from ..mission.scenario import Scenario
 
 
 @dataclass

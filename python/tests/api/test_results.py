@@ -4,10 +4,10 @@ import numpy as np
 import pytest
 
 import leibniz._native as _native
-from leibniz.api.context import Context
-from leibniz.api.propagator import Propagator
-from leibniz.api.scenario import Scenario
-from leibniz.api.spacecraft import Spacecraft, SpacecraftState
+from leibniz.api.runtime.context import Context
+from leibniz.api.dynamics.propagator import Propagator
+from leibniz.api.mission.scenario import Scenario
+from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 
 
 MU_EARTH = 398600.4418
