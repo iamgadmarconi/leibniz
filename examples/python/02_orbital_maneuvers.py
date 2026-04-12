@@ -7,9 +7,14 @@ Demonstrates:
   - Inspecting the planning result and maneuver report
 """
 
+import matplotlib.pyplot as plt
+import numpy as np
+
 from _init_spice import init_spice
 
 init_spice()
+
+import math
 
 from leibniz.api import (
     Context,
@@ -136,3 +141,59 @@ result2 = planner2.solve(scenario2, spacecraft, final_state, ctx=ctx)
 print(f"  Converged: {result2.converged}")
 for i, step in enumerate(result2.steps):
     print(f"  Step {i}: {step.label}  dv={step.delta_v:.6f} km/s")
+
+# ---------------------------------------------------------------------------
+# 6. Also propagate the initial orbit (no maneuver) for comparison
+# ---------------------------------------------------------------------------
+period0 = 2 * math.pi * math.sqrt(r0**3 / earth.mu)
+ref_result = propagator.propagate(
+    scenario, spacecraft, state, time_span=(0, period_transfer * 2),
+    num_points=1000, ctx=ctx,
+)
+
+# ---------------------------------------------------------------------------
+# 7. Plot: Before vs after maneuver (2D x-y)
+# ---------------------------------------------------------------------------
+pos_ref = np.array([s[:3] for s in ref_result.trajectory.states])
+pos_man = np.array([s[:3] for s in traj.states])
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
+fig.suptitle("Orbital Maneuver: Raise Apoapsis", fontsize=14)
+
+# Left: 2D orbit view (x-y plane)
+theta = np.linspace(0, 2 * np.pi, 100)
+ax1.plot(R_earth * np.cos(theta), R_earth * np.sin(theta), "steelblue", lw=2, label="Earth")
+ax1.plot(pos_ref[:, 0], pos_ref[:, 1], "k--", lw=0.8, alpha=0.5, label="Original orbit")
+ax1.plot(pos_man[:, 0], pos_man[:, 1], "r-", lw=1, label="After burn")
+
+# Mark burn location
+if prop_result.maneuver_report and prop_result.maneuver_report.outcomes:
+    burn_t = prop_result.maneuver_report.outcomes[0].executed_epoch_et
+    burn_idx = int(np.argmin(np.abs(np.array(traj.times) - burn_t)))
+    ax1.plot(pos_man[burn_idx, 0], pos_man[burn_idx, 1], "y*", ms=15, zorder=5, label="Burn")
+
+ax1.set_xlabel("X (km)")
+ax1.set_ylabel("Y (km)")
+ax1.set_title("Orbit View (X-Y)")
+ax1.legend(fontsize=8)
+ax1.set_aspect("equal")
+ax1.grid(True, alpha=0.3)
+
+# Right: Altitude over time
+r_ref = np.linalg.norm(pos_ref, axis=1) - R_earth
+r_man = np.linalg.norm(pos_man, axis=1) - R_earth
+t_min = np.array(traj.times) / 60
+t_ref_min = np.array(ref_result.trajectory.times) / 60
+
+ax2.plot(t_ref_min, r_ref, "k--", lw=1, label="Original")
+ax2.plot(t_min, r_man, "r-", lw=1, label="After burn")
+ax2.axhline(300, color="gray", ls=":", lw=0.5, label="300 km")
+ax2.axhline(800, color="gray", ls=":", lw=0.5, label="800 km target")
+ax2.set_xlabel("Time (min)")
+ax2.set_ylabel("Altitude (km)")
+ax2.set_title("Altitude Profile")
+ax2.legend(fontsize=8)
+ax2.grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.show()
