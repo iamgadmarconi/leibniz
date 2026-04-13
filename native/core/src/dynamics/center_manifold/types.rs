@@ -9,6 +9,21 @@ pub enum CenterSectionCoord {
 }
 
 impl CenterSectionCoord {
+    /// Returns the reduced (4D center-manifold) coordinate index: Q2=0, P2=1, Q3=2, P3=3.
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Q2 => 0,
+            Self::P2 => 1,
+            Self::Q3 => 2,
+            Self::P3 => 3,
+        }
+    }
+
+    /// Extracts this coordinate's value from a reduced 4D state vector.
+    pub(crate) fn extract(self, state: &[f64]) -> f64 {
+        state[self.index()]
+    }
+
     pub(crate) fn section_index(self) -> usize {
         match self {
             Self::Q2 => 1,
@@ -53,14 +68,14 @@ impl CenterSectionCoord {
         }
     }
 
-    pub(crate) fn plane_labels(self) -> [&'static str; 2] {
+    pub fn plane_labels(self) -> [&'static str; 2] {
         match self {
             Self::Q3 | Self::P3 => ["q2", "p2"],
             Self::Q2 | Self::P2 => ["q3", "p3"],
         }
     }
 
-    pub(crate) fn section_label(self) -> &'static str {
+    pub fn section_label(self) -> &'static str {
         match self {
             Self::Q2 => "q2",
             Self::P2 => "p2",
@@ -69,7 +84,7 @@ impl CenterSectionCoord {
         }
     }
 
-    pub(crate) fn plane_axis(self, axis_index: usize) -> Self {
+    pub fn plane_axis(self, axis_index: usize) -> Self {
         match (self, axis_index) {
             (Self::Q3 | Self::P3, 0) => Self::Q2,
             (Self::Q3 | Self::P3, 1) => Self::P2,

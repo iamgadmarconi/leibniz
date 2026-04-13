@@ -1,4 +1,4 @@
-use super::types::{CenterSectionCoord, CenterStepMethod};
+use super::types::{CenterEnergySolveOptions, CenterSectionCoord, CenterStepMethod};
 use crate::{
     runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::integrators::{fixed::advance_fixed_step, symplectic::integrate_symplectic},
@@ -12,6 +12,38 @@ use crate::{
         ops::{self, Poly},
     },
 };
+
+// Architecture decision: bundle 10+ parameter lists into context structs
+// per target architecture (cr3bp.md section 3, cleanup.md section 2).
+
+/// Context for solving an energy constraint on a single variable in the
+/// 6D Hamiltonian state, holding the variable index, fixed values for
+/// remaining coordinates, the target energy, polynomial Hamiltonian, and
+/// root-finding configuration.
+pub(crate) struct EnergySolveContext<'a> {
+    pub variable_index: usize,
+    pub fixed_values: &'a [Option<f64>; 6],
+    pub h0: f64,
+    pub poly_h: &'a Poly,
+    pub tables: &'a IndexTables,
+    pub initial_guess: f64,
+    pub expand_factor: f64,
+    pub max_expand: usize,
+    pub symmetric: bool,
+    pub xtol: f64,
+}
+
+/// Context for lifting a 2D Poincare section plane point into a 4D
+/// reduced center-manifold state by solving for the missing coordinate
+/// via the energy constraint.
+pub(crate) struct LiftContext<'a> {
+    pub plane: &'a [f64; 2],
+    pub section_coord: CenterSectionCoord,
+    pub h0: f64,
+    pub poly_h: &'a Poly,
+    pub tables: &'a IndexTables,
+    pub solve_opts: CenterEnergySolveOptions,
+}
 
 #[inline]
 pub fn hamiltonian_rhs(state: &[f64; 6], sys: &PolynomialSystem) -> [f64; 6] {
@@ -52,14 +84,30 @@ fn full_to_reduced_state(state: &[f64; 6]) -> [f64; 4] {
     [state[1], state[4], state[2], state[5]]
 }
 
+/// Scratch buffers reused across fixed-step integrator calls to avoid
+/// repeated allocation inside the Poincare map loop.
+struct FixedStepScratch {
+    k_flat: Vec<f64>,
+    y_stage: Vec<f64>,
+    y_out: Vec<f64>,
+}
+
+impl FixedStepScratch {
+    fn new() -> Self {
+        Self {
+            k_flat: vec![0.0; 13 * 6],
+            y_stage: vec![0.0; 6],
+            y_out: vec![0.0; 6],
+        }
+    }
+}
+
 fn propagate_one_fixed_step(
     state: &[f64; 6],
     dt: f64,
     order: u8,
     sys: &PolynomialSystem,
-    k_flat: &mut [f64],
-    y_stage: &mut [f64],
-    y_out: &mut [f64],
+    scratch: &mut FixedStepScratch,
 ) -> LeibnizResult<[f64; 6]> {
     let mut rhs = |_: f64, y: &[f64], out: &mut [f64]| {
         let point: &[f64; 6] = y
@@ -69,9 +117,12 @@ fn propagate_one_fixed_step(
         Ok(())
     };
 
-    advance_fixed_step(&mut rhs, 0.0, state, dt, order, k_flat, y_stage, y_out)?;
+    advance_fixed_step(
+        &mut rhs, 0.0, state, dt, order,
+        &mut scratch.k_flat, &mut scratch.y_stage, &mut scratch.y_out,
+    )?;
     let mut out = [0.0; 6];
-    out.copy_from_slice(y_out);
+    out.copy_from_slice(&scratch.y_out);
     Ok(out)
 }
 
@@ -101,10 +152,7 @@ pub fn poincare_step(
     let mut state_old = reduced_to_full_state(seed);
     let mut rhs_old = hamiltonian_rhs(&state_old, sys);
     let mut elapsed = 0.0;
-
-    let mut k_flat = vec![0.0; 13 * 6];
-    let mut y_stage = vec![0.0; 6];
-    let mut y_out = vec![0.0; 6];
+    let mut scratch = FixedStepScratch::new();
 
     for _ in 0..max_steps {
         let state_new = match method {
@@ -116,9 +164,7 @@ pub fn poincare_step(
                         .fixed_order()
                         .expect("BUG: Rk4/Rk6/Rk8 matched but fixed_order() returned None"),
                     sys,
-                    &mut k_flat,
-                    &mut y_stage,
-                    &mut y_out,
+                    &mut scratch,
                 )?
             }
             CenterStepMethod::Symplectic { order, c_omega } => {
@@ -198,27 +244,16 @@ pub fn evaluate_energy(poly_h: &Poly, state: &[f64; 6], tables: &IndexTables) ->
     ops::evaluate(poly_h, &point, tables).re
 }
 
-pub fn solve_energy_constraint(
-    variable_index: usize,
-    fixed_values: &[Option<f64>; 6],
-    h0: f64,
-    poly_h: &Poly,
-    tables: &IndexTables,
-    initial_guess: f64,
-    expand_factor: f64,
-    max_expand: usize,
-    symmetric: bool,
-    xtol: f64,
-) -> Option<f64> {
+pub(crate) fn solve_energy_constraint(ctx: &EnergySolveContext<'_>) -> Option<f64> {
     let mut residual = |x: f64| {
         let mut state = [0.0; 6];
         for i in 0..6 {
-            if let Some(v) = fixed_values[i] {
+            if let Some(v) = ctx.fixed_values[i] {
                 state[i] = v;
             }
         }
-        state[variable_index] = x;
-        evaluate_energy(poly_h, &state, tables) - h0
+        state[ctx.variable_index] = x;
+        evaluate_energy(ctx.poly_h, &state, ctx.tables) - ctx.h0
     };
 
     if residual(0.0) > 0.0 {
@@ -228,51 +263,42 @@ pub fn solve_energy_constraint(
     let positive_bracket = expand_bracket(
         &mut residual,
         0.0,
-        initial_guess,
-        expand_factor,
-        max_expand,
+        ctx.initial_guess,
+        ctx.expand_factor,
+        ctx.max_expand,
         |fa, fb| fa <= 0.0 && fb > 0.0,
         false,
     );
     if let Some((a, b)) = positive_bracket {
-        return brent(&mut residual, a, b, xtol, 200);
+        return brent(&mut residual, a, b, ctx.xtol, 200);
     }
 
-    if symmetric {
+    if ctx.symmetric {
         let symmetric_bracket = expand_bracket(
             &mut residual,
             0.0,
-            initial_guess,
-            expand_factor,
-            max_expand,
+            ctx.initial_guess,
+            ctx.expand_factor,
+            ctx.max_expand,
             |fa, fb| fa <= 0.0 && fb > 0.0,
             true,
         );
         if let Some((a, b)) = symmetric_bracket {
-            return brent(&mut residual, a, b, xtol, 200);
+            return brent(&mut residual, a, b, ctx.xtol, 200);
         }
     }
 
     None
 }
 
-pub fn find_turning_point(
+pub(crate) fn find_turning_point(
     coord: CenterSectionCoord,
     h0: f64,
     poly_h: &Poly,
     tables: &IndexTables,
-    initial_guess: f64,
-    expand_factor: f64,
-    max_expand: usize,
-    symmetric: bool,
-    xtol: f64,
+    solve_opts: &CenterEnergySolveOptions,
 ) -> Option<f64> {
-    let reduced_idx = match coord {
-        CenterSectionCoord::Q2 => 0,
-        CenterSectionCoord::P2 => 1,
-        CenterSectionCoord::Q3 => 2,
-        CenterSectionCoord::P3 => 3,
-    };
+    let reduced_idx = coord.index();
     let full_index = CenterSectionCoord::full_index_from_reduced(reduced_idx);
     let mut fixed = [None; 6];
     fixed[0] = Some(0.0);
@@ -283,38 +309,27 @@ pub fn find_turning_point(
         }
     }
 
-    solve_energy_constraint(
-        full_index,
-        &fixed,
+    solve_energy_constraint(&EnergySolveContext {
+        variable_index: full_index,
+        fixed_values: &fixed,
         h0,
         poly_h,
         tables,
-        initial_guess,
-        expand_factor,
-        max_expand,
-        symmetric,
-        xtol,
-    )
+        initial_guess: solve_opts.initial_guess,
+        expand_factor: solve_opts.expand_factor,
+        max_expand: solve_opts.max_expand,
+        symmetric: solve_opts.symmetric,
+        xtol: solve_opts.xtol,
+    })
 }
 
-pub fn lift_plane_to_center_manifold(
-    plane: [f64; 2],
-    section_coord: CenterSectionCoord,
-    h0: f64,
-    poly_h: &Poly,
-    tables: &IndexTables,
-    initial_guess: f64,
-    expand_factor: f64,
-    max_expand: usize,
-    symmetric: bool,
-    xtol: f64,
-) -> Option<[f64; 4]> {
-    let (i0, i1) = section_coord.plane_coords();
-    let missing_reduced = section_coord.missing_reduced_index();
+pub(crate) fn lift_plane_to_center_manifold(ctx: &LiftContext<'_>) -> Option<[f64; 4]> {
+    let (i0, i1) = ctx.section_coord.plane_coords();
+    let missing_reduced = ctx.section_coord.missing_reduced_index();
 
     let mut reduced = [0.0; 4];
-    reduced[i0] = plane[0];
-    reduced[i1] = plane[1];
+    reduced[i0] = ctx.plane[0];
+    reduced[i1] = ctx.plane[1];
 
     let mut fixed = [None; 6];
     fixed[0] = Some(0.0);
@@ -328,18 +343,18 @@ pub fn lift_plane_to_center_manifold(
         }
     }
 
-    let missing_value = solve_energy_constraint(
-        CenterSectionCoord::full_index_from_reduced(missing_reduced),
-        &fixed,
-        h0,
-        poly_h,
-        tables,
-        initial_guess,
-        expand_factor,
-        max_expand,
-        symmetric,
-        xtol,
-    )?;
+    let missing_value = solve_energy_constraint(&EnergySolveContext {
+        variable_index: CenterSectionCoord::full_index_from_reduced(missing_reduced),
+        fixed_values: &fixed,
+        h0: ctx.h0,
+        poly_h: ctx.poly_h,
+        tables: ctx.tables,
+        initial_guess: ctx.solve_opts.initial_guess,
+        expand_factor: ctx.solve_opts.expand_factor,
+        max_expand: ctx.solve_opts.max_expand,
+        symmetric: ctx.solve_opts.symmetric,
+        xtol: ctx.solve_opts.xtol,
+    })?;
     reduced[missing_reduced] = missing_value;
     Some(reduced)
 }
@@ -391,9 +406,19 @@ mod tests {
         let h = harmonic_hamiltonian(4, &tables);
         let mut fixed = [Some(0.0); 6];
         fixed[1] = None;
-        let root =
-            solve_energy_constraint(1, &fixed, 0.5, &h, &tables, 1.0e-3, 2.0, 40, false, 1.0e-12)
-                .unwrap();
+        let ctx = EnergySolveContext {
+            variable_index: 1,
+            fixed_values: &fixed,
+            h0: 0.5,
+            poly_h: &h,
+            tables: &tables,
+            initial_guess: 1.0e-3,
+            expand_factor: 2.0,
+            max_expand: 40,
+            symmetric: false,
+            xtol: 1.0e-12,
+        };
+        let root = solve_energy_constraint(&ctx).unwrap();
         assert!((root - 1.0).abs() < 1.0e-10, "expected 1, got {root}");
     }
 }
