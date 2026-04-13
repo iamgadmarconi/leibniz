@@ -3,12 +3,21 @@ use std::f64::consts::PI;
 use super::{
     helpers::{izzo_transfer_angle, lambert_geometry, minmax_distances},
     request::LambertRequest,
-    types::{LambertSolution, LambertSolveError, LambertSolverKind, TransferPath},
+    types::{LambertSolution, LambertSolveError, LambertSolver, LambertSolverKind, TransferPath},
 };
 use crate::math::numerics::math::{add3, cross3, scale3};
 
 const MAX_ITERATIONS: usize = 35;
 const RTOL: f64 = 1.0e-8;
+
+/// Izzo's algorithm for Lambert's problem.
+pub(crate) struct IzzoSolver;
+
+impl LambertSolver for IzzoSolver {
+    fn solve(&self, request: &LambertRequest) -> Result<LambertSolution, LambertSolveError> {
+        solve(request)
+    }
+}
 
 pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, LambertSolveError> {
     let geometry = lambert_geometry(request.r1, request.r2)?;
