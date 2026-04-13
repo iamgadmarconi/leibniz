@@ -33,6 +33,38 @@ pub struct EigenResult {
     pub center_idx: Vec<usize>,
 }
 
+impl EigenResult {
+    /// Validate that eigenvalues and eigenvectors have consistent dimensions
+    /// and that the classification indices cover all eigenvalues exactly once.
+    ///
+    /// Returns `true` when:
+    /// - There are exactly 6 eigenvalues (for a 6x6 system).
+    /// - There are exactly 36 eigenvector components (6 columns of 6 elements).
+    /// - The union of stable, unstable, and center indices covers [0..6)
+    ///   with no duplicates and no out-of-bounds references.
+    pub fn validate_correspondence(&self) -> bool {
+        let n = self.eigenvalues.len();
+        if n != 6 || self.eigenvectors.len() != 36 {
+            return false;
+        }
+        let total = self.stable_idx.len() + self.unstable_idx.len() + self.center_idx.len();
+        if total != n {
+            return false;
+        }
+        let mut seen = [false; 6];
+        for &idx in self.stable_idx.iter()
+            .chain(self.unstable_idx.iter())
+            .chain(self.center_idx.iter())
+        {
+            if idx >= n || seen[idx] {
+                return false;
+            }
+            seen[idx] = true;
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct DenseSolveOptions {
     pub condition_threshold: f64,

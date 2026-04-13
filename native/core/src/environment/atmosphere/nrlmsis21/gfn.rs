@@ -277,7 +277,7 @@ pub fn globe(
     bf[c + 8] = cache.plg[5][2];
 
     for i in 0..=MBF {
-        if !state.swg[i] {
+        if !state.flags.swg[i] {
             bf[i] = 0.0;
         }
     }
@@ -321,7 +321,7 @@ pub fn sfluxmod(
     parmset: &BasisSubset,
     dffact: f64,
 ) -> f64 {
-    let f1 = if state.swg[CSFXMOD] {
+    let f1 = if state.flags.swg[CSFXMOD] {
         parmset.get(CSFXMOD, iz) * gf[CSFXMOD]
             + (parmset.get(CSFX + 2, iz) * gf[CSFXMOD + 2]
                 + parmset.get(CSFX + 3, iz) * gf[CSFXMOD + 3])
@@ -329,7 +329,7 @@ pub fn sfluxmod(
     } else {
         0.0
     };
-    let f2 = if state.swg[CSFXMOD + 1] {
+    let f2 = if state.flags.swg[CSFXMOD + 1] {
         parmset.get(CSFXMOD + 1, iz) * gf[CSFXMOD]
             + (parmset.get(CSFX + 2, iz) * gf[CSFXMOD + 2]
                 + parmset.get(CSFX + 3, iz) * gf[CSFXMOD + 3])
@@ -337,7 +337,7 @@ pub fn sfluxmod(
     } else {
         0.0
     };
-    let f3 = if state.swg[CSFXMOD + 2] {
+    let f3 = if state.flags.swg[CSFXMOD + 2] {
         parmset.get(CSFXMOD + 2, iz) * gf[CSFXMOD]
     } else {
         0.0
@@ -345,15 +345,15 @@ pub fn sfluxmod(
 
     let mut sum = 0.0;
     for j in 0..=MBF {
-        if state.zsfx[j] {
+        if state.flags.zsfx[j] {
             sum += parmset.get(j, iz) * gf[j] * f1;
             continue;
         }
-        if state.tsfx[j] {
+        if state.flags.tsfx[j] {
             sum += parmset.get(j, iz) * gf[j] * f2;
             continue;
         }
-        if state.psfx[j] {
+        if state.flags.psfx[j] {
             sum += parmset.get(j, iz) * gf[j] * f3;
             continue;
         }
@@ -370,14 +370,14 @@ fn plg01(flat: &[f64; 14], n: usize, m: usize) -> f64 {
 }
 
 pub fn geomag(state: &MsisState, p0: &[f64; NMAG], bf: &[f64; 13], plg_flat: &[f64; 14]) -> f64 {
-    if !(state.swg[CMAG] || state.swg[CMAG + 1]) {
+    if !(state.flags.swg[CMAG] || state.flags.swg[CMAG + 1]) {
         return 0.0;
     }
 
     let mut p = *p0;
     let mut swg1 = [false; NMAG];
     for i in 0..NMAG {
-        swg1[i] = state.swg[CMAG + i];
+        swg1[i] = state.flags.swg[CMAG + i];
     }
 
     if swg1[0] == swg1[1] {
@@ -474,7 +474,7 @@ pub fn utdep(state: &MsisState, p0: &[f64; NUT], bf: &[f64; 9]) -> f64 {
     let mut p = *p0;
     let mut swg1 = [false; NUT];
     for i in 0..NUT {
-        swg1[i] = state.swg[CUT + i];
+        swg1[i] = state.flags.swg[CUT + i];
     }
     for i in 3..NUT {
         if !swg1[i] {

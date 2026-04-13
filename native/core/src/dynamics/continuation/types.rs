@@ -151,6 +151,18 @@ pub struct ContinuationPoint {
     pub diagnostics: Option<ContinuationPointDiagnostics>,
 }
 
+impl ContinuationPoint {
+    /// Whether the corrector converged for this point.
+    ///
+    /// A point is considered converged when the correction delta is smaller
+    /// than the residual norm, indicating the corrector found a solution
+    /// rather than stalling or diverging.
+    pub fn is_converged(&self) -> bool {
+        self.correction_delta_norm < self.corrector_residual_norm
+            || self.correction_delta_norm == 0.0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ContinuationResult {
     pub points: Vec<ContinuationPoint>,
@@ -160,4 +172,11 @@ pub struct ContinuationResult {
     pub success_rate: f64,
     pub final_step: Vec<f64>,
     pub terminated_by_failure: bool,
+}
+
+impl ContinuationResult {
+    /// Whether the continuation completed without being terminated by failure.
+    pub fn is_converged(&self) -> bool {
+        !self.terminated_by_failure && !self.points.is_empty()
+    }
 }

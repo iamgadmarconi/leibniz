@@ -43,6 +43,33 @@ pub struct TrajectoryMetadata {
     pub rejected_steps: usize,
 }
 
+impl TrajectoryMetadata {
+    /// Whether this layout is the variational 42-state (6 base + 36 STM).
+    pub fn is_variational(&self) -> bool {
+        matches!(self.state_layout, StateLayout::Variational42)
+    }
+
+    /// Whether this layout supports frame conversion.
+    /// Only Translational6 and TranslationalMass7 support frame transforms.
+    pub fn supports_frame_conversion(&self) -> bool {
+        matches!(
+            self.state_layout,
+            StateLayout::Translational6 | StateLayout::TranslationalMass7
+        )
+    }
+
+    /// Total expected dimension of the state vector for this layout.
+    /// Returns `None` for `Arbitrary` (no defined dimension).
+    ///
+    /// This returns the **full** state vector size, not the translational
+    /// subset. For Variational42 that is 42 (6 base + 36 STM), not 6.
+    /// Callers needing only the translational prefix should use
+    /// `supports_frame_conversion()` to gate frame operations.
+    pub fn state_vector_dim(&self) -> Option<usize> {
+        self.state_layout.expected_dim()
+    }
+}
+
 /// Time-ordered sequence of states from a propagation, with frame metadata.
 ///
 /// Stores data in the propagation-native frame. Use [`Trajectory::transform_frame`]
@@ -424,28 +451,15 @@ impl Trajectory {
             ));
         }
 
-        let (states_6, masses, output_dim) = match self.metadata.state_layout {
-            StateLayout::Translational6 => (flat_to_states6(&self.states_flat, self.dim)?, None, 6),
-            StateLayout::TranslationalMass7 => {
-                let (states, masses) = flat_to_states6_with_mass(&self.states_flat, self.dim)?;
-                (states, Some(masses), 7)
-            }
-            StateLayout::Variational42 => {
-                return Err(LeibnizError::validation(
-                    "dimensionalization for Variational42 trajectories is not yet supported; convert the translational prefix separately",
-                ));
-            }
-            StateLayout::Hamiltonian6 => {
-                return Err(LeibnizError::validation(
-                    "dimensionalization requires translational state semantics, got Hamiltonian6",
-                ));
-            }
-            StateLayout::Arbitrary => {
-                return Err(LeibnizError::validation(
-                    "dimensionalization requires a known state layout, got Arbitrary",
-                ));
-            }
-        };
+        if !self.metadata.supports_frame_conversion() {
+            return Err(LeibnizError::validation(format!(
+                "dimensionalization requires a translational state layout, got {:?}",
+                self.metadata.state_layout,
+            )));
+        }
+        let (states_6, masses, output_dim) = Self::extract_translational_states(
+            &self.states_flat, self.dim, self.metadata.state_layout,
+        )?;
         let velocity_km_s = scaling.l_star / scaling.t_star;
 
         let (dim_states, dim_times) = dimensionalize_trajectory(
@@ -509,28 +523,15 @@ impl Trajectory {
             LeibnizError::validation("transform_frame requires epoch_et in trajectory metadata")
         })?;
 
-        let (states_6, masses, output_dim) = match self.metadata.state_layout {
-            StateLayout::Translational6 => (flat_to_states6(&self.states_flat, self.dim)?, None, 6),
-            StateLayout::TranslationalMass7 => {
-                let (states, masses) = flat_to_states6_with_mass(&self.states_flat, self.dim)?;
-                (states, Some(masses), 7)
-            }
-            StateLayout::Variational42 => {
-                return Err(LeibnizError::validation(
-                    "frame conversion for Variational42 trajectories is not yet supported; convert the translational prefix separately",
-                ));
-            }
-            StateLayout::Hamiltonian6 => {
-                return Err(LeibnizError::validation(
-                    "frame conversion requires translational state semantics, got Hamiltonian6",
-                ));
-            }
-            StateLayout::Arbitrary => {
-                return Err(LeibnizError::validation(
-                    "frame conversion requires a known state layout, got Arbitrary",
-                ));
-            }
-        };
+        if !self.metadata.supports_frame_conversion() {
+            return Err(LeibnizError::validation(format!(
+                "frame conversion requires a translational state layout, got {:?}",
+                self.metadata.state_layout,
+            )));
+        }
+        let (states_6, masses, output_dim) = Self::extract_translational_states(
+            &self.states_flat, self.dim, self.metadata.state_layout,
+        )?;
         let svc = FrameTransformService::new(ctx);
 
         // Check time-independence: compute at first epoch, reuse if no
@@ -602,28 +603,15 @@ impl Trajectory {
             )
         })?;
 
-        let (states_6, masses, output_dim) = match self.metadata.state_layout {
-            StateLayout::Translational6 => (flat_to_states6(&self.states_flat, self.dim)?, None, 6),
-            StateLayout::TranslationalMass7 => {
-                let (states, masses) = flat_to_states6_with_mass(&self.states_flat, self.dim)?;
-                (states, Some(masses), 7)
-            }
-            StateLayout::Variational42 => {
-                return Err(LeibnizError::validation(
-                    "local orbital frame conversion for Variational42 trajectories is not yet supported; convert the translational prefix separately",
-                ));
-            }
-            StateLayout::Hamiltonian6 => {
-                return Err(LeibnizError::validation(
-                    "local orbital frame conversion requires translational state semantics, got Hamiltonian6",
-                ));
-            }
-            StateLayout::Arbitrary => {
-                return Err(LeibnizError::validation(
-                    "local orbital frame conversion requires a known state layout, got Arbitrary",
-                ));
-            }
-        };
+        if !self.metadata.supports_frame_conversion() {
+            return Err(LeibnizError::validation(format!(
+                "local orbital frame conversion requires a translational state layout, got {:?}",
+                self.metadata.state_layout,
+            )));
+        }
+        let (states_6, masses, output_dim) = Self::extract_translational_states(
+            &self.states_flat, self.dim, self.metadata.state_layout,
+        )?;
 
         let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
             LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
@@ -930,9 +918,18 @@ impl Trajectory {
         let frame = self.materialized_frame_spec();
         let time = self.materialized_time_tag(state_time);
 
+        // Reject Arbitrary up front with a clear error mentioning the layout name,
+        // then validate buffer dimensions.
+        if self.metadata.state_vector_dim().is_none() {
+            return Err(LeibnizError::validation(
+                "typed trajectory state queries require a concrete supported state layout, got Arbitrary",
+            ));
+        }
+        self.ensure_layout_dimension(self.metadata.state_layout, flat_state.len())?;
+
+        // Per-variant decoding: each layout calls a different SpacecraftState constructor.
         match self.metadata.state_layout {
             StateLayout::Translational6 => {
-                self.ensure_layout_dimension(StateLayout::Translational6, flat_state.len())?;
                 SpacecraftState::translational(
                     time,
                     frame,
@@ -941,7 +938,6 @@ impl Trajectory {
                 )
             }
             StateLayout::TranslationalMass7 => {
-                self.ensure_layout_dimension(StateLayout::TranslationalMass7, flat_state.len())?;
                 SpacecraftState::translational_mass(
                     time,
                     frame,
@@ -951,7 +947,6 @@ impl Trajectory {
                 )
             }
             StateLayout::Variational42 => {
-                self.ensure_layout_dimension(StateLayout::Variational42, flat_state.len())?;
                 SpacecraftState::from_state_vector(
                     time,
                     frame,
@@ -960,7 +955,6 @@ impl Trajectory {
                 )
             }
             StateLayout::Hamiltonian6 => {
-                self.ensure_layout_dimension(StateLayout::Hamiltonian6, flat_state.len())?;
                 SpacecraftState::hamiltonian(
                     time,
                     frame,
@@ -968,9 +962,33 @@ impl Trajectory {
                     [flat_state[3], flat_state[4], flat_state[5]],
                 )
             }
+            // Arbitrary is rejected by ensure_layout_dimension() above; this arm
+            // is required for exhaustive matching.
             StateLayout::Arbitrary => Err(LeibnizError::validation(
                 "typed trajectory state queries require a concrete supported state layout, got Arbitrary",
             )),
+        }
+    }
+
+    /// Extract 6-element translational states (and optional mass column) from the
+    /// flat state buffer. Only valid for layouts that pass `supports_frame_conversion()`.
+    fn extract_translational_states(
+        states_flat: &[f64],
+        dim: usize,
+        layout: StateLayout,
+    ) -> LeibnizResult<(Vec<[f64; 6]>, Option<Vec<f64>>, usize)> {
+        match layout {
+            StateLayout::Translational6 => {
+                Ok((flat_to_states6(states_flat, dim)?, None, 6))
+            }
+            StateLayout::TranslationalMass7 => {
+                let (states, masses) = flat_to_states6_with_mass(states_flat, dim)?;
+                Ok((states, Some(masses), 7))
+            }
+            _ => Err(LeibnizError::validation(format!(
+                "extract_translational_states requires Translational6 or TranslationalMass7, got {:?}",
+                layout,
+            ))),
         }
     }
 

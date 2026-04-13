@@ -1,6 +1,14 @@
 pub use crate::dynamics::cr3bp::families::Cr3bpPeriodicOrbitFamily;
 use crate::{dynamics::dynamics::StmPropagationOptions, dynamics::poincare::singlehit::SingleHitSearchSpec};
 
+/// Armijo sufficient decrease parameter (c1) for backtracking line search.
+/// A value of 0.1 requires at least 10% of the predicted descent at each step.
+pub const ARMIJO_C1: f64 = 0.1;
+
+/// Step-length shrink factor for Armijo backtracking line search.
+/// Each rejected step multiplies alpha by this factor.
+pub const ARMIJO_SHRINK: f64 = 0.5;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ConvergenceOptions {
     pub max_attempts: usize,
@@ -32,9 +40,9 @@ impl Default for LineSearchOptions {
     fn default() -> Self {
         Self {
             enabled: true,
-            alpha_reduction: 0.5,
+            alpha_reduction: ARMIJO_SHRINK,
             min_alpha: 1.0e-4,
-            armijo_c: 0.1,
+            armijo_c: ARMIJO_C1,
         }
     }
 }

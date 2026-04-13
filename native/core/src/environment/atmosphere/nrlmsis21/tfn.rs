@@ -76,32 +76,32 @@ pub fn tfnparm(state: &MsisState, gf: &[f64; MAXNBF]) -> TnProfile {
     let mut tpro = TnProfile::default();
 
     for ix in 0..ITB0 {
-        tpro.cf[ix] = state.params.tn.dot_with_gf(ix, gf, MBF);
+        tpro.cf[ix] = state.params.params.tn.dot_with_gf(ix, gf, MBF);
     }
     for ix in 0..ITB0 {
-        if state.smod[ix] {
+        if state.flags.smod[ix] {
             tpro.cf[ix] += sfluxmod(
                 state,
                 ix,
                 gf,
-                &state.params.tn,
-                1.0 / state.params.tn.get(0, ix),
+                &state.params.params.tn,
+                1.0 / state.params.params.tn.get(0, ix),
             );
         }
     }
 
-    tpro.tex = state.params.tn.dot_with_gf(ITEX, gf, MBF);
+    tpro.tex = state.params.params.tn.dot_with_gf(ITEX, gf, MBF);
     tpro.tex += sfluxmod(
         state,
         ITEX,
         gf,
-        &state.params.tn,
-        1.0 / state.params.tn.get(0, ITEX),
+        &state.params.params.tn,
+        1.0 / state.params.params.tn.get(0, ITEX),
     );
     let p_tex: [f64; NMAG] = {
         let mut p = [0.0_f64; NMAG];
         for i in 0..NMAG {
-            p[i] = state.params.tn.get(CMAG + i, ITEX);
+            p[i] = state.params.params.tn.get(CMAG + i, ITEX);
         }
         p
     };
@@ -114,26 +114,26 @@ pub fn tfnparm(state: &MsisState, gf: &[f64; MAXNBF]) -> TnProfile {
     let p_ut_tex: [f64; NUT] = {
         let mut p = [0.0_f64; NUT];
         for i in 0..NUT {
-            p[i] = state.params.tn.get(CUT + i, ITEX);
+            p[i] = state.params.params.tn.get(CUT + i, ITEX);
         }
         p
     };
     tpro.tex += utdep(state, &p_ut_tex, &gf_window::<9>(gf, CUT));
 
-    tpro.tgb0 = state.params.tn.dot_with_gf(ITGB0, gf, MBF);
-    if state.smod[ITGB0] {
+    tpro.tgb0 = state.params.params.tn.dot_with_gf(ITGB0, gf, MBF);
+    if state.flags.smod[ITGB0] {
         tpro.tgb0 += sfluxmod(
             state,
             ITGB0,
             gf,
-            &state.params.tn,
-            1.0 / state.params.tn.get(0, ITGB0),
+            &state.params.params.tn,
+            1.0 / state.params.params.tn.get(0, ITGB0),
         );
     }
     let p_gmag_tgb0: [f64; NMAG] = {
         let mut p = [0.0_f64; NMAG];
         for i in 0..NMAG {
-            p[i] = state.params.tn.get(CMAG + i, ITGB0);
+            p[i] = state.params.params.tn.get(CMAG + i, ITGB0);
         }
         p
     };
@@ -144,20 +144,20 @@ pub fn tfnparm(state: &MsisState, gf: &[f64; MAXNBF]) -> TnProfile {
         &gf_window::<14>(gf, CMAG + 13),
     );
 
-    tpro.tb0 = state.params.tn.dot_with_gf(ITB0, gf, MBF);
-    if state.smod[ITB0] {
+    tpro.tb0 = state.params.params.tn.dot_with_gf(ITB0, gf, MBF);
+    if state.flags.smod[ITB0] {
         tpro.tb0 += sfluxmod(
             state,
             ITB0,
             gf,
-            &state.params.tn,
-            1.0 / state.params.tn.get(0, ITB0),
+            &state.params.params.tn,
+            1.0 / state.params.params.tn.get(0, ITB0),
         );
     }
     let p_gmag_tb0: [f64; NMAG] = {
         let mut p = [0.0_f64; NMAG];
         for i in 0..NMAG {
-            p[i] = state.params.tn.get(CMAG + i, ITB0);
+            p[i] = state.params.params.tn.get(CMAG + i, ITB0);
         }
         p
     };
