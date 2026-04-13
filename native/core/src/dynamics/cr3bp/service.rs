@@ -9,8 +9,8 @@ use crate::{
         request::CenterManifoldMapRequest as PreparedCenterManifoldMapRequest,
         service::CenterManifoldService,
         types::{
-            CenterManifoldMapResult as CoreCenterManifoldMapResult, CenterManifoldMapSpec,
-            CenterManifoldSeedingStrategy, CenterSectionCoord,
+            CenterEnergySolveOptions, CenterManifoldMapResult as CoreCenterManifoldMapResult,
+            CenterManifoldMapSpec, CenterManifoldSeedingStrategy, CenterSectionCoord,
         },
     },
     runtime::context::Context,
@@ -334,17 +334,16 @@ impl Cr3bpService {
             request.libration_point,
             request.degree,
         )?;
+        let origin = [0.0, 0.0];
         let reduced = crate::dynamics::center_manifold::map::lift_plane_to_center_manifold(
-            [0.0, 0.0],
-            request.section_coord,
-            request.energy,
-            prepared.runtime.energy_polynomial(),
-            prepared.runtime.tables(),
-            1.0e-3,
-            2.0,
-            40,
-            false,
-            1.0e-12,
+            &crate::dynamics::center_manifold::map::LiftContext {
+                plane: &origin,
+                section_coord: request.section_coord,
+                h0: request.energy,
+                poly_h: prepared.runtime.energy_polynomial(),
+                tables: prepared.runtime.tables(),
+                solve_opts: CenterEnergySolveOptions::default(),
+            },
         )
         .ok_or_else(|| LeibnizError::ValueError("failed to lift center-manifold seed".into()))?;
         let seed_state = reduced_to_synodic(
@@ -396,16 +395,14 @@ impl Cr3bpService {
             request.degree,
         )?;
         let reduced = crate::dynamics::center_manifold::map::lift_plane_to_center_manifold(
-            request.point,
-            request.section_coord,
-            request.energy,
-            prepared.runtime.energy_polynomial(),
-            prepared.runtime.tables(),
-            1.0e-3,
-            2.0,
-            40,
-            false,
-            1.0e-12,
+            &crate::dynamics::center_manifold::map::LiftContext {
+                plane: &request.point,
+                section_coord: request.section_coord,
+                h0: request.energy,
+                poly_h: prepared.runtime.energy_polynomial(),
+                tables: prepared.runtime.tables(),
+                solve_opts: CenterEnergySolveOptions::default(),
+            },
         )
         .ok_or_else(|| LeibnizError::ValueError("failed to lift center-manifold point".into()))?;
         Ok(Cr3bpCenterManifoldLiftResult {
