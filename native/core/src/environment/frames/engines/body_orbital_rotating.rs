@@ -3,12 +3,38 @@
 // (orientation::synodic_to_j2000) is canonical for single-epoch queries.
 // Batch mode operates on pre-fetched position arrays for performance.
 
-use super::{FrameTransformResult, require_reference_positions, transform_relative_frame};
-use crate::{runtime::context::Context, runtime::errors::LeibnizResult, environment::frames::FrameContext};
+use super::{FrameEngine, FrameTransformResult, require_reference_positions, transform_relative_frame};
+use crate::{
+    runtime::context::Context,
+    runtime::errors::LeibnizResult,
+    environment::frames::{
+        FrameContext,
+        frame::{Frame, FrameAxes, FrameOrigin},
+    },
+};
+
+pub(crate) struct BodyOrbitalRotatingEngine;
+
+impl FrameEngine for BodyOrbitalRotatingEngine {
+    fn matches(&self, frame: &Frame) -> bool {
+        // Synodic axes without SystemBarycenter origin (CR3BP handled separately).
+        matches!(&frame.axes, FrameAxes::Synodic { .. })
+            && !matches!(&frame.origin, FrameOrigin::SystemBarycenter { .. })
+    }
+
+    fn transform(
+        &self,
+        ctx: &Context<'_>,
+        frame: &Frame,
+        frame_ctx: &FrameContext<'_>,
+    ) -> LeibnizResult<FrameTransformResult> {
+        transform(ctx, frame, frame_ctx)
+    }
+}
 
 pub(crate) fn transform(
     _ctx: &Context<'_>,
-    frame: &crate::environment::frames::Frame,
+    frame: &Frame,
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
     let (_, ref_positions) =

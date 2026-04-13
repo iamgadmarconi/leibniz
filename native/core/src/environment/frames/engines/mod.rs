@@ -1,9 +1,11 @@
+use std::sync::LazyLock;
+
 use crate::{
     runtime::context::Context,
     runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::{
         FrameBody, FrameBundle, FrameContext,
-        frame::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
+        frame::Frame,
         resolve_body_positions,
     },
 };
@@ -20,40 +22,67 @@ pub(crate) mod vnb;
 
 pub(crate) type FrameTransformResult = (FrameBundle, Option<Vec<Vec<f64>>>);
 
+/// Trait for frame transformation engines. Each engine decides whether it
+/// can handle the given frame combination and, if so, performs the transform.
+pub(crate) trait FrameEngine: Send + Sync {
+    /// Return `true` if this engine handles the given `(origin, axes)` pair.
+    fn matches(&self, frame: &Frame) -> bool;
+
+    /// Execute the frame transform.
+    fn transform(
+        &self,
+        ctx: &Context<'_>,
+        frame: &Frame,
+        frame_ctx: &FrameContext<'_>,
+    ) -> LeibnizResult<FrameTransformResult>;
+}
+
+/// Registry of all frame engines, initialised once via `LazyLock`.
+pub(crate) struct FrameEngineRegistry {
+    engines: Vec<Box<dyn FrameEngine>>,
+}
+
+impl FrameEngineRegistry {
+    fn new() -> Self {
+        // Order matters: more specific patterns first.
+        let engines: Vec<Box<dyn FrameEngine>> = vec![
+            Box::new(sun_inertial::SunInertialEngine),
+            Box::new(body_inertial::BodyInertialEngine),
+            Box::new(cr3bp_rotating::Cr3bpRotatingEngine),
+            Box::new(body_orbital_rotating::BodyOrbitalRotatingEngine),
+            Box::new(body_fixed_rotating::BodyFixedRotatingEngine),
+            Box::new(local_orbital::LocalOrbitalEngine),
+        ];
+        Self { engines }
+    }
+
+    fn dispatch(
+        &self,
+        ctx: &Context<'_>,
+        frame: &Frame,
+        frame_ctx: &FrameContext<'_>,
+    ) -> LeibnizResult<FrameTransformResult> {
+        for engine in &self.engines {
+            if engine.matches(frame) {
+                return engine.transform(ctx, frame, frame_ctx);
+            }
+        }
+        Err(LeibnizError::validation(format!(
+            "no frame engine registered for axes {:?}",
+            frame.axes
+        )))
+    }
+}
+
+static FRAME_ENGINE_REGISTRY: LazyLock<FrameEngineRegistry> =
+    LazyLock::new(FrameEngineRegistry::new);
+
 pub(crate) fn transform_frame_data(
     ctx: &Context<'_>,
     frame: &Frame,
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    match (&frame.origin, &frame.axes) {
-        (FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000)) => {
-            sun_inertial::transform(ctx, frame, frame_ctx)
-        }
-        (_, FrameAxes::Inertial(_)) => body_inertial::transform(ctx, frame, frame_ctx),
-        (FrameOrigin::SystemBarycenter { .. }, FrameAxes::Synodic { .. }) => {
-            cr3bp_rotating::transform(ctx, frame, frame_ctx)
-        }
-        (_, FrameAxes::Synodic { .. }) => body_orbital_rotating::transform(ctx, frame, frame_ctx),
-        (_, FrameAxes::BodyFixed(_)) => body_fixed_rotating::transform(ctx, frame, frame_ctx),
-        (_, FrameAxes::LocalOrbital(lot)) => {
-            let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
-                LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
-                    crate::environment::frames::rsw_basis_from_rv
-                }
-                LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => crate::environment::frames::vnb_basis_from_rv,
-            };
-            local_orbital::transform_local_orbital(
-                &frame.axes.to_string(),
-                basis_fn,
-                ctx,
-                frame,
-                frame_ctx,
-            )
-        }
-        (_, FrameAxes::Unknown) => Err(LeibnizError::validation(
-            "cannot transform Unknown frame axes",
-        )),
-    }
+    FRAME_ENGINE_REGISTRY.dispatch(ctx, frame, frame_ctx)
 }
 
 pub(crate) fn require_reference_positions<'a>(
