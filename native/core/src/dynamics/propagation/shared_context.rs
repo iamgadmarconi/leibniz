@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use crate::{
     runtime::context::Context,
     dynamics::dynamics::{
         DynamicsModel, ModelSpec,
-        providers::{EnvironmentResolutionRequirements, ResolvedEnvironment},
+        providers::{DynamicsQuery, EnvironmentQuery, EnvironmentResolutionRequirements, ResolvedEnvironment},
         registered_model_spec,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -11,19 +13,34 @@ use crate::{
 
 /// Canonical crate-internal seam for propagation paths that either already own
 /// resolved runtime world state or intentionally operate without it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) enum SharedPropagationContext {
     ScenarioResolved {
         model_spec: ModelSpec,
-        environment: ResolvedEnvironment,
+        environment: Arc<dyn EnvironmentQuery>,
     },
     ModelOnly {
         model_spec: ModelSpec,
     },
 }
 
+impl std::fmt::Debug for SharedPropagationContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ScenarioResolved { model_spec, .. } => f
+                .debug_struct("ScenarioResolved")
+                .field("model_spec", model_spec)
+                .finish_non_exhaustive(),
+            Self::ModelOnly { model_spec } => f
+                .debug_struct("ModelOnly")
+                .field("model_spec", model_spec)
+                .finish(),
+        }
+    }
+}
+
 impl SharedPropagationContext {
-    pub(crate) fn from_resolved(environment: ResolvedEnvironment, model_spec: ModelSpec) -> Self {
+    pub(crate) fn from_resolved(environment: Arc<dyn EnvironmentQuery>, model_spec: ModelSpec) -> Self {
         Self::ScenarioResolved {
             model_spec,
             environment,
@@ -66,7 +83,7 @@ impl SharedPropagationContext {
         };
         Ok(Self::ScenarioResolved {
             model_spec,
-            environment,
+            environment: Arc::new(environment),
         })
     }
 
@@ -78,14 +95,21 @@ impl SharedPropagationContext {
         }
     }
 
-    pub(crate) fn environment(&self) -> Option<&ResolvedEnvironment> {
+    pub(crate) fn environment(&self) -> Option<&dyn EnvironmentQuery> {
         match self {
-            Self::ScenarioResolved { environment, .. } => Some(environment),
+            Self::ScenarioResolved { environment, .. } => Some(environment.as_ref()),
             Self::ModelOnly { .. } => None,
         }
     }
 
-    pub(crate) fn require_environment(&self, reason: &str) -> LeibnizResult<&ResolvedEnvironment> {
+    pub(crate) fn environment_arc(&self) -> Option<Arc<dyn EnvironmentQuery>> {
+        match self {
+            Self::ScenarioResolved { environment, .. } => Some(Arc::clone(environment)),
+            Self::ModelOnly { .. } => None,
+        }
+    }
+
+    pub(crate) fn require_environment(&self, reason: &str) -> LeibnizResult<&dyn EnvironmentQuery> {
         self.environment()
             .ok_or_else(|| LeibnizError::validation(reason))
     }
@@ -220,7 +244,7 @@ mod tests {
             "shared propagation context should provide an explicit environment gate"
         );
         assert!(
-            production_surface.contains("fn environment(&self) -> Option<&ResolvedEnvironment>"),
+            production_surface.contains("fn environment(&self) -> Option<&dyn EnvironmentQuery>"),
             "shared propagation context should expose optional environment access by variant"
         );
     }

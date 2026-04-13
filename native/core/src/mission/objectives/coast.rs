@@ -26,7 +26,7 @@ pub(super) fn coast_to_event(
     event: &EventCondition,
     occurrence: u32,
 ) -> LeibnizResult<StepResult> {
-    let condition = prepare_event_condition(event, Some(&ctx.environment))?;
+    let condition = prepare_event_condition(event, ctx.environment.as_ref())?;
     let search_end = ctx
         .planning_window
         .latest

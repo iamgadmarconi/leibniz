@@ -8,7 +8,7 @@ use super::{
     registry::PerturbationDescriptor,
 };
 use crate::{
-    dynamics::dynamics::providers::ResolvedEnvironment,
+    dynamics::dynamics::providers::ProviderQuery,
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -51,7 +51,7 @@ pub(crate) const fn descriptor() -> PerturbationDescriptor {
 
 pub(crate) fn build(
     config: PerturbationConfig,
-    env: &ResolvedEnvironment,
+    env: &dyn ProviderQuery,
 ) -> LeibnizResult<Box<dyn super::Perturbation>> {
     let PerturbationConfig::Egm2008 {
         body,

@@ -1,9 +1,9 @@
 use super::{Perturbation, config::PerturbationConfig, registry};
-use crate::{dynamics::dynamics::providers::ResolvedEnvironment, runtime::errors::LeibnizResult};
+use crate::{dynamics::dynamics::providers::ProviderQuery, runtime::errors::LeibnizResult};
 
 pub(crate) fn build(
     config: PerturbationConfig,
-    env: &ResolvedEnvironment,
+    env: &dyn ProviderQuery,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     let descriptor = registry::descriptor(config.kind());
     (descriptor.build)(config, env)
@@ -11,7 +11,7 @@ pub(crate) fn build(
 
 pub(crate) fn build_many(
     configs: &[PerturbationConfig],
-    env: &ResolvedEnvironment,
+    env: &dyn ProviderQuery,
 ) -> LeibnizResult<Vec<Box<dyn Perturbation>>> {
     configs
         .iter()

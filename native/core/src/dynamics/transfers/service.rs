@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use super::{
     flyby::unpowered_flyby,
@@ -27,7 +27,7 @@ use crate::{
     runtime::context::Context,
     dynamics::dynamics::{
         context::{StateLayout, UnitSystem},
-        providers::ResolvedEnvironment,
+        providers::{BodyQuery, EnvironmentQuery, ProviderQuery, ResolvedEnvironment},
     },
     runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::Frame,
@@ -239,7 +239,7 @@ fn make_translational_trajectory(
 }
 
 fn materialize_body_ephemeris(
-    environment: &ResolvedEnvironment,
+    environment: &dyn EnvironmentQuery,
     time_origin_epoch: f64,
     central_body: &str,
     sequence: &[String],
@@ -357,7 +357,7 @@ struct PreparedMgaNamedSequence {
 struct PreparedMgaSolutionPropagation {
     solution: MgaTransferSolution,
     samples_per_leg: usize,
-    environment: ResolvedEnvironment,
+    environment: Arc<dyn EnvironmentQuery>,
 }
 
 impl std::fmt::Debug for PreparedTransfer {
@@ -492,7 +492,7 @@ impl PreparedTransfer {
                     prepared.solution.launch_epoch,
                 )?;
                 let body_ephemeris = materialize_body_ephemeris(
-                    &prepared.environment,
+                    prepared.environment.as_ref(),
                     prepared.solution.launch_epoch,
                     &prepared.solution.central_body,
                     &prepared.solution.sequence_body_ids,
@@ -514,7 +514,7 @@ impl PreparedTransfer {
 }
 
 fn resolved_body_from_environment<'a>(
-    environment: &'a ResolvedEnvironment,
+    environment: &'a dyn EnvironmentQuery,
     body_id: &str,
 ) -> LeibnizResult<&'a crate::environment::bodies::CelestialBody> {
     environment.resolved_body_by_name(body_id).ok_or_else(|| {
@@ -525,7 +525,7 @@ fn resolved_body_from_environment<'a>(
 }
 
 fn state_from_environment(
-    environment: &ResolvedEnvironment,
+    environment: &dyn EnvironmentQuery,
     time_origin_epoch: f64,
     body_id: &str,
     epoch_et: f64,
@@ -539,7 +539,7 @@ fn state_from_environment(
 }
 
 fn states_from_environment(
-    environment: &ResolvedEnvironment,
+    environment: &dyn EnvironmentQuery,
     time_origin_epoch: f64,
     body_id: &str,
     epochs: &[f64],
@@ -585,7 +585,7 @@ fn resolve_transfer_environment(
 }
 
 fn build_ephemeris_tables_from_environment(
-    environment: &ResolvedEnvironment,
+    environment: &dyn EnvironmentQuery,
     time_origin_epoch: f64,
     names: &[&str],
     sample_times: &[f64],
@@ -1095,7 +1095,7 @@ fn prepare_mga_solution_propagation(
     Ok(PreparedMgaSolutionPropagation {
         solution: request.solution,
         samples_per_leg: request.samples_per_leg.max(20),
-        environment,
+        environment: Arc::new(environment),
     })
 }
 

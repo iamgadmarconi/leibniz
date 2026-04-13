@@ -2,9 +2,117 @@ mod resolution;
 mod runtime;
 mod spec;
 
+use std::sync::Arc;
+
+use super::{NBodyEphemerisData, perturbations::{PerturbationConfig, ephemeris::EphemerisProvider, rotation::RotationProvider}};
+use crate::{
+    environment::bodies::CelestialBody,
+    mission::{scenario::BodyId, spacecraft::Spacecraft},
+};
+
 pub(crate) use resolution::{
     EnvironmentResolutionRequirements, ResolvedDynamicsData, ResolvedEnvironment,
     resolve_environment, resolve_environment_with_requirements,
 };
 pub use runtime::ProviderCacheStats;
 pub(crate) use spec::MAX_PROVIDER_SAMPLE_POINTS;
+
+// ---------------------------------------------------------------------------
+// Facet traits — ISP-compliant decomposition of ResolvedEnvironment
+// ---------------------------------------------------------------------------
+// Architecture decision: These facet traits allow consumers to depend on the
+// narrowest slice of environment data they need, following Interface Segregation.
+// All traits are object-safe for Arc<dyn EnvironmentQuery> storage.
+
+/// Resolved dynamics model data.
+pub(crate) trait DynamicsQuery {
+    fn dynamics(&self) -> &ResolvedDynamicsData;
+    fn nbody_ephemeris(&self) -> Option<&NBodyEphemerisData>;
+}
+
+/// Resolved body metadata and SOI data.
+pub(crate) trait BodyQuery {
+    fn central_body(&self) -> Option<&CelestialBody>;
+    fn central_body_id(&self) -> Option<&BodyId>;
+    fn body_order(&self) -> &[BodyId];
+    fn resolved_body(&self, id: &BodyId) -> Option<&CelestialBody>;
+    fn resolved_body_by_name(&self, name: &str) -> Option<&CelestialBody>;
+    fn body_id_by_name(&self, name: &str) -> Option<&BodyId>;
+    fn soi_radius_km(&self, id: &BodyId) -> Option<f64>;
+    fn soi_radius_km_by_name(&self, name: &str) -> Option<f64>;
+}
+
+/// Resolved ephemeris and rotation providers.
+///
+/// `EphemerisProvider` and `RotationProvider` are concrete structs
+/// (not traits). They are caching interpolation proxies with a single
+/// implementation each. All `Arc` references are to the concrete type.
+pub(crate) trait ProviderQuery {
+    fn body_provider(&self, id: &BodyId) -> Option<&Arc<EphemerisProvider>>;
+    fn body_provider_by_name(&self, name: &str) -> Option<&Arc<EphemerisProvider>>;
+    fn rotation_provider(&self, id: &BodyId) -> Option<&Arc<RotationProvider>>;
+    fn rotation_provider_by_name(&self, name: &str) -> Option<&Arc<RotationProvider>>;
+    fn sun_provider(&self) -> Option<&Arc<EphemerisProvider>>;
+    fn central_body_provider(&self) -> Option<&Arc<EphemerisProvider>>;
+    fn central_body_rotation(&self) -> Option<&Arc<RotationProvider>>;
+}
+
+/// Resolved perturbation configuration.
+pub(crate) trait PerturbationQuery {
+    fn perturbation_configs(&self, spacecraft: &Spacecraft) -> Vec<PerturbationConfig>;
+}
+
+/// Full environment surface. Use the narrowest facet possible.
+///
+/// Object-safe: all 5 traits use only `&self`, concrete return types,
+/// and sized parameters. `Arc<dyn EnvironmentQuery>` is valid.
+pub(crate) trait EnvironmentQuery:
+    DynamicsQuery + BodyQuery + ProviderQuery + PerturbationQuery + Send + Sync + std::fmt::Debug
+{
+    fn cache_stats(&self) -> ProviderCacheStats;
+}
+
+/// Validate that all perturbation configs have their required providers resolved.
+pub(crate) fn validate_perturbations(
+    env: &dyn ProviderQuery,
+    configs: &[PerturbationConfig],
+) -> crate::runtime::errors::LeibnizResult<()> {
+    use crate::runtime::errors::LeibnizError;
+    for config in configs {
+        match config {
+            PerturbationConfig::Srp { .. } if env.sun_provider().is_none() => {
+                return Err(LeibnizError::validation(
+                    "perturbations require a resolved sun provider",
+                ));
+            }
+            PerturbationConfig::ZonalHarmonics { body, .. }
+            | PerturbationConfig::Drag { body, .. }
+            | PerturbationConfig::Egm2008 { body, .. }
+                if env.body_provider(body).is_none() =>
+            {
+                return Err(LeibnizError::validation(format!(
+                    "perturbations require a resolved provider for body '{}'",
+                    body.as_str()
+                )));
+            }
+            PerturbationConfig::Drag { body, .. }
+            | PerturbationConfig::Egm2008 { body, .. }
+                if env.rotation_provider(body).is_none() =>
+            {
+                return Err(LeibnizError::validation(
+                    "perturbations require a resolved body rotation provider",
+                ));
+            }
+            PerturbationConfig::Srp { occulting_body, .. }
+                if env.body_provider(occulting_body).is_none() =>
+            {
+                return Err(LeibnizError::validation(format!(
+                    "perturbations require a resolved provider for occulting body '{}'",
+                    occulting_body.as_str()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
