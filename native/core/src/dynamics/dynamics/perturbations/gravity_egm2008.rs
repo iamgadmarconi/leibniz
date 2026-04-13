@@ -74,7 +74,7 @@ pub(crate) fn build_from_parts(
     coeff_path: String,
     degree: usize,
     order: usize,
-    env: &ResolvedEnvironment,
+    env: &dyn ProviderQuery,
 ) -> LeibnizResult<Box<dyn super::Perturbation>> {
     if coeff_path.trim().is_empty() {
         return Err(LeibnizError::ValueError(

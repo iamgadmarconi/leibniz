@@ -96,7 +96,7 @@ pub(crate) fn build_from_parts(
     occulting_body_radius_km: crate::runtime::units::BodyRadiusKm,
     sun_radius_km: crate::runtime::units::BodyRadiusKm,
     eclipse_model: EclipseModel,
-    env: &ResolvedEnvironment,
+    env: &dyn ProviderQuery,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     let sun_provider = env.sun_provider().ok_or_else(|| {
         LeibnizError::ValueError("SRP requires sun ephemeris (sun_positions_flat)".into())

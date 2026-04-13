@@ -68,7 +68,7 @@ pub(crate) fn build_zonal_from_parts(
     j_coeffs: Vec<f64>,
     pole_ra: crate::runtime::units::AngleDeg,
     pole_dec: crate::runtime::units::AngleDeg,
-    env: &ResolvedEnvironment,
+    env: &dyn ProviderQuery,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     let field = Box::new(ZonalFieldModel::new(
         body_mu.raw(),

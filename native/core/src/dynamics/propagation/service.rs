@@ -1167,17 +1167,15 @@ impl<'a> PreparedPropagation<'a> {
         for (command_index, command) in maneuver_plan.commands().iter().enumerate() {
             match command {
                 ManeuverCommand::Impulsive(burn) => {
-                    let env_ref = environment.ok_or_else(|| {
-                        crate::runtime::errors::LeibnizError::validation(
-                            "impulsive burn preparation requires a resolved environment",
-                        )
-                    })?;
                     commands.push(PreparedRuntimeCommand::Impulsive(
                         PreparedImpulsiveRuntime {
                             command_index,
                             burn: burn.clone(),
                             trigger: Self::prepare_trigger(&burn.trigger, environment)?,
-                            frame_resolver: prepare_frame_resolver(&burn.frame, env_ref.as_ref())?,
+                            frame_resolver: prepare_frame_resolver(
+                                &burn.frame,
+                                environment.map(|e| e.as_ref()),
+                            )?,
                         },
                     ));
                 }
@@ -1202,7 +1200,7 @@ impl<'a> PreparedPropagation<'a> {
                             "finite burn preparation requires a resolved environment",
                         )
                     })?;
-                    let frame_resolver = prepare_frame_resolver(&finite_burn.frame, env_ref.as_ref())?;
+                    let frame_resolver = prepare_frame_resolver(&finite_burn.frame, Some(env_ref.as_ref()))?;
                     let prepared_guidance: SharedGuidanceLaw =
                         std::sync::Arc::new(PreparedFiniteGuidance::new(
                             finite_burn.frame.clone(),
