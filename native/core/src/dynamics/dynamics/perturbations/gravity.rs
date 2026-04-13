@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
 use super::{
-    Perturbation, PerturbationProviders, PerturbationStepContext, config::PerturbationKind,
-    ephemeris::EphemerisProvider, registry::PerturbationDescriptor, rotation::RotationProvider,
+    Perturbation, PerturbationProviders, PerturbationStepContext,
+    config::{GravityConfig, PerturbationKind},
+    ephemeris::EphemerisProvider,
+    registry::PerturbationDescriptor,
+    rotation::RotationProvider,
 };
 use crate::{math::numerics::math::sub3, runtime::errors::LeibnizResult};
 
@@ -38,21 +41,17 @@ pub(crate) const fn zonal_harmonics_descriptor() -> PerturbationDescriptor {
 }
 
 pub(crate) fn build_zonal(
-    body_mu: crate::runtime::units::GravParam,
-    body_radius: crate::runtime::units::BodyRadiusKm,
-    j_coeffs: Vec<f64>,
-    pole_ra: crate::runtime::units::AngleDeg,
-    pole_dec: crate::runtime::units::AngleDeg,
+    config: GravityConfig,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     let field = Box::new(ZonalFieldModel::new(
-        body_mu.raw(),
-        body_radius.raw(),
-        j_coeffs,
+        config.body_mu.raw(),
+        config.body_radius.raw(),
+        config.j_coeffs,
     ));
     let pole_rotation = Arc::new(RotationProvider::from_pole_ra_dec(
-        pole_ra.raw(),
-        pole_dec.raw(),
+        config.pole_ra.raw(),
+        config.pole_dec.raw(),
     ));
     Ok(Box::new(GravityModelPerturbation::new(
         field,

@@ -1,4 +1,4 @@
-/// Polynomial recurrence builders for CR3BP Hamiltonian construction.
+/// Polynomial recurrence builders for CR3BP Hamiltonian assembly.
 ///
 /// Owns the T (Chebyshev), R (Lindstedt-Poincare auxiliary), and A (Legendre)
 /// polynomial families built via classical three-term recurrences. These are
@@ -9,18 +9,16 @@ use crate::math::polynomial::{
     ops::{self, Poly},
 };
 
+fn build_position_basis(max_degree: usize, tables: &IndexTables) -> [Poly; 3] {
+    std::array::from_fn(|axis| ops::poly_variable(axis, max_degree, tables))
+}
+
 /// rho^2 = x^2 + y^2 + z^2, used by all three recurrence families.
-fn build_rho_squared(
-    poly_x: &Poly,
-    poly_y: &Poly,
-    poly_z: &Poly,
-    max_degree: usize,
-    tables: &IndexTables,
-) -> Poly {
+fn build_rho_squared(position: &[Poly; 3], max_degree: usize, tables: &IndexTables) -> Poly {
     let one = C64::new(1.0, 0.0);
-    let x2 = ops::multiply(poly_x, poly_x, max_degree, tables);
-    let y2 = ops::multiply(poly_y, poly_y, max_degree, tables);
-    let z2 = ops::multiply(poly_z, poly_z, max_degree, tables);
+    let x2 = ops::multiply(&position[0], &position[0], max_degree, tables);
+    let y2 = ops::multiply(&position[1], &position[1], max_degree, tables);
+    let z2 = ops::multiply(&position[2], &position[2], max_degree, tables);
     let mut r = ops::zero_list(max_degree, tables);
     ops::add_inplace(&mut r, &x2, one, None);
     ops::add_inplace(&mut r, &y2, one, None);
@@ -36,10 +34,8 @@ fn build_rho_squared(
 ///   T_0 = 1,  T_1 = x,
 ///   T_n = ((2n-1)/n) x T_{n-1} - ((n-1)/n) rho^2 T_{n-2}
 /// where rho^2 = x^2 + y^2 + z^2.
-pub(super) fn build_t_recurrence(
-    poly_x: &Poly,
-    poly_y: &Poly,
-    poly_z: &Poly,
+fn build_t_recurrence_with_basis(
+    position: &[Poly; 3],
     max_degree: usize,
     tables: &IndexTables,
 ) -> Vec<Poly> {
@@ -58,20 +54,20 @@ pub(super) fn build_t_recurrence(
     }
 
     // T_1 = x
-    ts.push(poly_x.clone());
+    ts.push(position[0].clone());
 
     if max_degree < 2 {
         return ts;
     }
 
-    let rho2 = build_rho_squared(poly_x, poly_y, poly_z, max_degree, tables);
+    let rho2 = build_rho_squared(position, max_degree, tables);
 
     for n in 2..=max_degree {
         let nf = n as f64;
         let a = C64::new((2.0 * nf - 1.0) / nf, 0.0);
         let b = C64::new((nf - 1.0) / nf, 0.0);
 
-        let x_tn1 = ops::multiply(poly_x, &ts[n - 1], max_degree, tables);
+        let x_tn1 = ops::multiply(&position[0], &ts[n - 1], max_degree, tables);
         let rho2_tn2 = ops::multiply(&rho2, &ts[n - 2], max_degree, tables);
 
         let mut tn = ops::zero_list(max_degree, tables);
@@ -82,6 +78,11 @@ pub(super) fn build_t_recurrence(
     ts
 }
 
+pub(super) fn build_t_recurrence(max_degree: usize, tables: &IndexTables) -> Vec<Poly> {
+    let position = build_position_basis(max_degree, tables);
+    build_t_recurrence_with_basis(&position, max_degree, tables)
+}
+
 // ---------------------------------------------------------------------------
 // Auxiliary R_n for Lindstedt-Poincare
 // ---------------------------------------------------------------------------
@@ -89,10 +90,8 @@ pub(super) fn build_t_recurrence(
 /// R_n polynomials with recurrence
 ///   R_0 = -1,  R_1 = -3x,
 ///   R_n = ((2n+3)/(n+2)) x R_{n-1} - ((2n+2)/(n+2)) T_n - ((n+1)/(n+2)) rho^2 R_{n-2}
-pub(super) fn build_r_recurrence(
-    poly_x: &Poly,
-    poly_y: &Poly,
-    poly_z: &Poly,
+fn build_r_recurrence_with_basis(
+    position: &[Poly; 3],
     poly_t: &[Poly],
     max_degree: usize,
     tables: &IndexTables,
@@ -112,14 +111,14 @@ pub(super) fn build_r_recurrence(
 
     // R_1 = -3x
     let mut r1 = ops::zero_list(max_degree, tables);
-    ops::add_inplace(&mut r1, poly_x, C64::new(-3.0, 0.0), None);
+    ops::add_inplace(&mut r1, &position[0], C64::new(-3.0, 0.0), None);
     rs.push(r1);
 
     if max_degree < 2 {
         return rs;
     }
 
-    let rho2 = build_rho_squared(poly_x, poly_y, poly_z, max_degree, tables);
+    let rho2 = build_rho_squared(position, max_degree, tables);
 
     for n in 2..=max_degree {
         let nf = n as f64;
@@ -127,7 +126,7 @@ pub(super) fn build_r_recurrence(
         let c2 = C64::new((2.0 * nf + 2.0) / (nf + 2.0), 0.0);
         let c3 = C64::new((nf + 1.0) / (nf + 2.0), 0.0);
 
-        let x_rn1 = ops::multiply(poly_x, &rs[n - 1], max_degree, tables);
+        let x_rn1 = ops::multiply(&position[0], &rs[n - 1], max_degree, tables);
         let rho2_rn2 = ops::multiply(&rho2, &rs[n - 2], max_degree, tables);
 
         let mut rn = ops::zero_list(max_degree, tables);
@@ -139,6 +138,12 @@ pub(super) fn build_r_recurrence(
     rs
 }
 
+pub(super) fn build_r_recurrence(max_degree: usize, tables: &IndexTables) -> Vec<Poly> {
+    let position = build_position_basis(max_degree, tables);
+    let poly_t = build_t_recurrence_with_basis(&position, max_degree, tables);
+    build_r_recurrence_with_basis(&position, &poly_t, max_degree, tables)
+}
+
 // ---------------------------------------------------------------------------
 // Legendre-type A_n for triangular points
 // ---------------------------------------------------------------------------
@@ -146,15 +151,13 @@ pub(super) fn build_r_recurrence(
 /// Legendre-type polynomials A_n for inverse-distance expansions around L4/L5.
 ///   A_0 = 1,  A_1 = d_x*x + d_y*y,
 ///   A_{n+1} = ((2n+1)/(n+1)) dot*A_n - (n/(n+1)) rho^2*A_{n-1}
-pub(super) fn build_a_recurrence(
-    poly_x: &Poly,
-    poly_y: &Poly,
-    poly_z: &Poly,
-    d_x: f64,
-    d_y: f64,
+fn build_a_recurrence_with_basis(
+    position: &[Poly; 3],
+    direction: (f64, f64),
     max_degree: usize,
     tables: &IndexTables,
 ) -> Vec<Poly> {
+    let (d_x, d_y) = direction;
     let one = C64::new(1.0, 0.0);
     let mut as_: Vec<Poly> = Vec::with_capacity(max_degree + 1);
 
@@ -172,10 +175,10 @@ pub(super) fn build_a_recurrence(
     // A_1 = d_x*x + d_y*y
     let mut a1 = ops::zero_list(max_degree, tables);
     if d_x != 0.0 {
-        ops::add_inplace(&mut a1, poly_x, C64::new(d_x, 0.0), None);
+        ops::add_inplace(&mut a1, &position[0], C64::new(d_x, 0.0), None);
     }
     if d_y != 0.0 {
-        ops::add_inplace(&mut a1, poly_y, C64::new(d_y, 0.0), None);
+        ops::add_inplace(&mut a1, &position[1], C64::new(d_y, 0.0), None);
     }
     as_.push(a1);
 
@@ -186,13 +189,13 @@ pub(super) fn build_a_recurrence(
     // dot product polynomial = d_x*x + d_y*y
     let mut dot = ops::zero_list(max_degree, tables);
     if d_x != 0.0 {
-        ops::add_inplace(&mut dot, poly_x, C64::new(d_x, 0.0), None);
+        ops::add_inplace(&mut dot, &position[0], C64::new(d_x, 0.0), None);
     }
     if d_y != 0.0 {
-        ops::add_inplace(&mut dot, poly_y, C64::new(d_y, 0.0), None);
+        ops::add_inplace(&mut dot, &position[1], C64::new(d_y, 0.0), None);
     }
 
-    let rho2 = build_rho_squared(poly_x, poly_y, poly_z, max_degree, tables);
+    let rho2 = build_rho_squared(position, max_degree, tables);
 
     for n in 1..max_degree {
         let nf = n as f64;
@@ -209,4 +212,57 @@ pub(super) fn build_a_recurrence(
     }
 
     as_
+}
+
+pub(super) fn build_a_recurrence(
+    direction: (f64, f64),
+    max_degree: usize,
+    tables: &IndexTables,
+) -> Vec<Poly> {
+    let position = build_position_basis(max_degree, tables);
+    build_a_recurrence_with_basis(&position, direction, max_degree, tables)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{dynamics::hamiltonian::COEFF_ZERO_TOL, math::polynomial::base::encode_multiindex};
+
+    #[test]
+    fn t_recurrence_builds_identity_seed_terms() {
+        let tables = IndexTables::new(3);
+        let ts = build_t_recurrence(3, &tables);
+
+        assert!((ts[0][0][0] - C64::new(1.0, 0.0)).norm() < COEFF_ZERO_TOL);
+
+        let x = [1, 0, 0, 0, 0, 0];
+        let idx = encode_multiindex(&x, 1, &tables).unwrap();
+        assert!((ts[1][1][idx] - C64::new(1.0, 0.0)).norm() < COEFF_ZERO_TOL);
+    }
+
+    #[test]
+    fn r_recurrence_builds_expected_linear_seed() {
+        let tables = IndexTables::new(2);
+        let rs = build_r_recurrence(2, &tables);
+
+        assert!((rs[0][0][0] - C64::new(-1.0, 0.0)).norm() < COEFF_ZERO_TOL);
+
+        let x = [1, 0, 0, 0, 0, 0];
+        let idx = encode_multiindex(&x, 1, &tables).unwrap();
+        assert!((rs[1][1][idx] - C64::new(-3.0, 0.0)).norm() < COEFF_ZERO_TOL);
+    }
+
+    #[test]
+    fn a_recurrence_builds_directional_linear_seed() {
+        let tables = IndexTables::new(2);
+        let as_ = build_a_recurrence((0.5, -0.25), 2, &tables);
+
+        let x = [1, 0, 0, 0, 0, 0];
+        let y = [0, 1, 0, 0, 0, 0];
+        let x_idx = encode_multiindex(&x, 1, &tables).unwrap();
+        let y_idx = encode_multiindex(&y, 1, &tables).unwrap();
+
+        assert!((as_[1][1][x_idx] - C64::new(0.5, 0.0)).norm() < COEFF_ZERO_TOL);
+        assert!((as_[1][1][y_idx] - C64::new(-0.25, 0.0)).norm() < COEFF_ZERO_TOL);
+    }
 }

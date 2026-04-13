@@ -290,40 +290,21 @@ class CR3BP:
         degree: int = 6,
         energy: float = 0.7,
         section_coord: str = "q3",
-        axis_x: Optional[str] = None,
-        axis_y: Optional[str] = None,
-        seeding_strategy: str = "axis_aligned",
+        seeding_strategy: Optional[str] = None,
         n_seeds: Optional[int] = None,
         iterations: Optional[int] = None,
     ):
         """Compute Poincare section map of the center manifold."""
-        section_defaults = {
-            "q2": ("q3", "p3"),
-            "p2": ("q3", "p3"),
-            "q3": ("q2", "p2"),
-            "p3": ("q2", "p2"),
-        }
-        default_axis_x, default_axis_y = section_defaults.get(
-            section_coord.lower(),
-            ("q2", "p2"),
+        return _native.generate_cr3bp_center_manifold_map(
+            system=self._system,
+            libration_point=libration_point,
+            degree=degree,
+            energy=energy,
+            section_coord=section_coord,
+            seeding_strategy=seeding_strategy,
+            n_seeds=n_seeds,
+            iterations=iterations,
         )
-
-        kwargs: dict[str, object] = {
-            "system": self._system,
-            "libration_point": libration_point,
-            "degree": degree,
-            "energy": energy,
-            "section_coord": section_coord,
-            "seeding_strategy": seeding_strategy,
-            "axis_x": axis_x or default_axis_x,
-            "axis_y": axis_y or default_axis_y,
-        }
-        if n_seeds is not None:
-            kwargs["n_seeds"] = n_seeds
-        if iterations is not None:
-            kwargs["iterations"] = iterations
-
-        return _native.generate_cr3bp_center_manifold_map(**kwargs)
 
     # -- Lift point from center manifold map ---------------------------------
 

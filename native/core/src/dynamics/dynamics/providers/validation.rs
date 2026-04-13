@@ -3,34 +3,64 @@ use super::resolution::{
     ResolvedPerturbationSpec,
 };
 use crate::{
-    dynamics::dynamics::{perturbations::config::PerturbationConfig, providers::ProviderQuery},
+    dynamics::dynamics::{
+        perturbations::config::PerturbationConfig,
+        providers::{BodyQuery, ProviderQuery},
+    },
     mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
+fn validate_resolved_body_metadata<E>(env: &E, body_id: &BodyId, label: &str) -> LeibnizResult<()>
+where
+    E: BodyQuery + ?Sized,
+{
+    if env.resolved_body(body_id).is_none() {
+        return Err(LeibnizError::validation(format!(
+            "{label} '{}' is missing resolved body metadata",
+            body_id.as_str()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_addressable_body<E>(env: &E, body_id: &BodyId, label: &str) -> LeibnizResult<()>
+where
+    E: BodyQuery + ProviderQuery + ?Sized,
+{
+    validate_resolved_body_metadata(env, body_id, label)?;
+    if env.body_provider(body_id).is_none() {
+        return Err(LeibnizError::validation(format!(
+            "{label} '{}' is missing a resolved ephemeris provider",
+            body_id.as_str()
+        )));
+    }
+    Ok(())
+}
+
 /// Validate that every body in body_order has resolved metadata and a provider.
-pub(crate) fn validate_body_order(
-    _scenario: &ScenarioSpec,
-    env: &ResolvedEnvironment,
-) -> LeibnizResult<()> {
+pub(crate) fn validate_body_order<E>(_scenario: &ScenarioSpec, env: &E) -> LeibnizResult<()>
+where
+    E: BodyQuery + ProviderQuery + ?Sized,
+{
     for body_id in env.body_order() {
-        env.validate_addressable_body(body_id, "prepared environment body_order entry")?;
+        validate_addressable_body(env, body_id, "prepared environment body_order entry")?;
     }
     Ok(())
 }
 
 /// Validate that every scenario body has the appropriate resolved data for the dynamics type.
-pub(crate) fn validate_scenario_bodies(
-    scenario: &ScenarioSpec,
-    env: &ResolvedEnvironment,
-) -> LeibnizResult<()> {
+pub(crate) fn validate_scenario_bodies<E>(scenario: &ScenarioSpec, env: &E) -> LeibnizResult<()>
+where
+    E: BodyQuery + ProviderQuery + ?Sized,
+{
     for body_id in scenario.body_ids() {
         match scenario.dynamics() {
             DynamicsSpec::TwoBody | DynamicsSpec::NBody => {
-                env.validate_addressable_body(body_id, "scenario body")?;
+                validate_addressable_body(env, body_id, "scenario body")?;
             }
             DynamicsSpec::Cr3bp { .. } => {
-                env.validate_resolved_body_metadata(body_id, "scenario body")?;
+                validate_resolved_body_metadata(env, body_id, "scenario body")?;
             }
             DynamicsSpec::Hamiltonian { .. } => {}
         }
@@ -39,16 +69,19 @@ pub(crate) fn validate_scenario_bodies(
 }
 
 /// Validate that all resolution requirements (vector/rotation bodies) are met.
-pub(crate) fn validate_requirements(
+pub(crate) fn validate_requirements<E>(
     requirements: &EnvironmentResolutionRequirements,
-    env: &ResolvedEnvironment,
-) -> LeibnizResult<()> {
+    env: &E,
+) -> LeibnizResult<()>
+where
+    E: BodyQuery + ProviderQuery + ?Sized,
+{
     for body_id in requirements.vector_bodies() {
-        env.validate_addressable_body(body_id, "environment resolution body")?;
+        validate_addressable_body(env, body_id, "environment resolution body")?;
     }
 
     for body_id in requirements.rotation_bodies() {
-        env.validate_addressable_body(body_id, "environment rotation body")?;
+        validate_addressable_body(env, body_id, "environment rotation body")?;
         if env.rotation_provider(body_id).is_none() {
             return Err(LeibnizError::validation(format!(
                 "environment rotation body '{}' is missing a resolved rotation provider",
@@ -60,10 +93,7 @@ pub(crate) fn validate_requirements(
 }
 
 /// Validate dynamics-specific invariants (e.g. CR3BP mass-ratio present).
-pub(crate) fn validate_dynamics(
-    dynamics: &ResolvedDynamicsData,
-    _scenario: &ScenarioSpec,
-) -> LeibnizResult<()> {
+pub(crate) fn validate_dynamics(dynamics: &ResolvedDynamicsData) -> LeibnizResult<()> {
     match dynamics {
         ResolvedDynamicsData::Cr3bp { mass_ratio, .. } => {
             if !mass_ratio.is_finite() || *mass_ratio <= 0.0 || *mass_ratio >= 1.0 {
@@ -104,11 +134,11 @@ pub(crate) fn validate_complete_for_scenario(
     validate_scenario_bodies(scenario, env)?;
     validate_requirements(requirements, env)?;
     validate_perturbations(env.resolved_perturbation_specs(), env)?;
-    validate_dynamics(env.dynamics(), scenario)?;
+    validate_dynamics(env.dynamics())?;
     Ok(())
 }
 
-/// Validate that requested perturbation configs have the providers they need.
+/// Validate that requested perturbation configs have the provider facet data they need.
 pub(crate) fn validate_requested_perturbations<Q>(
     env: &Q,
     configs: &[PerturbationConfig],
@@ -155,17 +185,20 @@ where
 }
 
 /// Validate that all perturbation bodies have necessary providers.
-pub(crate) fn validate_perturbations(
+pub(crate) fn validate_perturbations<E>(
     perturbations: &[ResolvedPerturbationSpec],
-    env: &ResolvedEnvironment,
-) -> LeibnizResult<()> {
+    env: &E,
+) -> LeibnizResult<()>
+where
+    E: BodyQuery + ProviderQuery + ?Sized,
+{
     for perturbation in perturbations {
         match perturbation {
             ResolvedPerturbationSpec::Gravity(spec) => {
-                env.validate_addressable_body(spec.body_id(), "gravity perturbation body")?;
+                validate_addressable_body(env, spec.body_id(), "gravity perturbation body")?;
             }
             ResolvedPerturbationSpec::Drag(spec) => {
-                env.validate_addressable_body(spec.body_id(), "drag perturbation body")?;
+                validate_addressable_body(env, spec.body_id(), "drag perturbation body")?;
                 if env.rotation_provider(spec.body_id()).is_none() {
                     return Err(LeibnizError::validation(format!(
                         "drag perturbation body '{}' is missing a resolved rotation provider",
@@ -174,9 +207,9 @@ pub(crate) fn validate_perturbations(
                 }
             }
             ResolvedPerturbationSpec::Srp(spec) => {
-                env.validate_addressable_body(spec.body_id(), "srp occulting body")?;
+                validate_addressable_body(env, spec.body_id(), "srp occulting body")?;
                 let sun = BodyId::new("sun").expect("static body ids should always be valid");
-                env.validate_addressable_body(&sun, "srp sun body")?;
+                validate_addressable_body(env, &sun, "srp sun body")?;
             }
         }
     }
@@ -189,7 +222,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        dynamics::dynamics::perturbations::{config::PerturbationConfig, srp::EclipseModel},
+        dynamics::dynamics::perturbations::{
+            config::PerturbationConfig, ephemeris::EphemerisProvider, rotation::RotationProvider,
+            srp::EclipseModel,
+        },
         environment::bodies::{BodyRegistry, CelestialBody},
         mission::scenario::BodyId,
         runtime::units::{AreaM2, BodyRadiusKm},
@@ -208,6 +244,49 @@ mod tests {
             Arc::<[f64]>::from(vec![0.0, 60.0]),
         )
         .expect("test provider should build")
+    }
+
+    struct MockProviderEnv {
+        earth: Arc<EphemerisProvider>,
+        sun: Option<Arc<EphemerisProvider>>,
+    }
+
+    impl ProviderQuery for MockProviderEnv {
+        fn body_provider(&self, id: &BodyId) -> Option<&Arc<EphemerisProvider>> {
+            if id.as_str() == "earth" {
+                Some(&self.earth)
+            } else {
+                None
+            }
+        }
+
+        fn body_provider_by_name(&self, name: &str) -> Option<&Arc<EphemerisProvider>> {
+            if name.eq_ignore_ascii_case("earth") {
+                Some(&self.earth)
+            } else {
+                None
+            }
+        }
+
+        fn rotation_provider(&self, _id: &BodyId) -> Option<&Arc<RotationProvider>> {
+            None
+        }
+
+        fn rotation_provider_by_name(&self, _name: &str) -> Option<&Arc<RotationProvider>> {
+            None
+        }
+
+        fn sun_provider(&self) -> Option<&Arc<EphemerisProvider>> {
+            self.sun.as_ref()
+        }
+
+        fn central_body_provider(&self) -> Option<&Arc<EphemerisProvider>> {
+            Some(&self.earth)
+        }
+
+        fn central_body_rotation(&self) -> Option<&Arc<RotationProvider>> {
+            None
+        }
     }
 
     fn srp_config() -> PerturbationConfig {
@@ -304,29 +383,25 @@ mod tests {
             mass_ratio: -0.1,
             scaling: None,
         };
-        let scenario = two_body_scenario();
-        assert!(validate_dynamics(&dynamics, &scenario).is_err());
+        assert!(validate_dynamics(&dynamics).is_err());
     }
 
     #[test]
     fn validate_dynamics_accepts_valid_two_body() {
         let dynamics = ResolvedDynamicsData::TwoBody { mu: 398600.4418 };
-        let scenario = two_body_scenario();
-        assert!(validate_dynamics(&dynamics, &scenario).is_ok());
+        assert!(validate_dynamics(&dynamics).is_ok());
     }
 
     #[test]
     fn validate_dynamics_rejects_zero_mu() {
         let dynamics = ResolvedDynamicsData::TwoBody { mu: 0.0 };
-        let scenario = two_body_scenario();
-        assert!(validate_dynamics(&dynamics, &scenario).is_err());
+        assert!(validate_dynamics(&dynamics).is_err());
     }
 
     #[test]
     fn validate_dynamics_passes_none_variant() {
         let dynamics = ResolvedDynamicsData::None;
-        let scenario = two_body_scenario();
-        assert!(validate_dynamics(&dynamics, &scenario).is_ok());
+        assert!(validate_dynamics(&dynamics).is_ok());
     }
 
     #[test]
@@ -345,14 +420,10 @@ mod tests {
 
     #[test]
     fn validate_requested_perturbations_rejects_missing_sun_provider() {
-        let env = ResolvedEnvironment::new(
-            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
-            Some(earth_body()),
-            Vec::new(),
-            None,
-            Some(Arc::new(zero_provider())),
-            None,
-        );
+        let env = MockProviderEnv {
+            earth: Arc::new(zero_provider()),
+            sun: None,
+        };
 
         let err = validate_requested_perturbations(&env, &[srp_config()])
             .expect_err("missing sun provider should fail");
@@ -361,14 +432,10 @@ mod tests {
 
     #[test]
     fn validate_requested_perturbations_accepts_empty_list() {
-        let env = ResolvedEnvironment::new(
-            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
-            Some(earth_body()),
-            Vec::new(),
-            None,
-            Some(Arc::new(zero_provider())),
-            None,
-        );
+        let env = MockProviderEnv {
+            earth: Arc::new(zero_provider()),
+            sun: Some(Arc::new(zero_provider())),
+        };
 
         assert!(validate_requested_perturbations(&env, &[]).is_ok());
     }

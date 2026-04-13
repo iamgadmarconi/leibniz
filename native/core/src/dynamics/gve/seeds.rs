@@ -6,9 +6,16 @@ use std::f64::consts::TAU;
 
 use super::kernel::{ElementSet, gve_matrix};
 use crate::{
-    dynamics::transfers::kepler::{OrbitalElements, par2ic, true_anomaly_to_eccentric_anomaly},
+    dynamics::transfers::kepler::{
+        TrueAnomalyOrbitalElements, par2ic, true_anomaly_to_eccentric_anomaly,
+    },
     math::numerics::math::{cross3, normalize3},
 };
+
+const MIN_BURN_SCAN_SAMPLES: usize = 36;
+const PRIMARY_BURN_SCAN_SAMPLES: usize = 360;
+const BURN_SENSITIVITY_TOL: f64 = 1e-15;
+const ROW_NORM_SQ_TOL: f64 = 1e-30;
 
 /// Result of finding the optimal burn location for a target element.
 #[derive(Debug, Clone)]
@@ -39,7 +46,7 @@ pub fn optimal_burn_location(
     n_samples: usize,
 ) -> GveBurnSeed {
     let [a, e, i, raan, omega, nu_current] = *elements;
-    let n_samples = n_samples.max(36);
+    let n_samples = n_samples.max(MIN_BURN_SCAN_SAMPLES);
 
     let mut best_nu = 0.0_f64;
     let mut best_sensitivity = 0.0_f64;
@@ -62,7 +69,7 @@ pub fn optimal_burn_location(
     }
 
     // Compute delta-v at optimal location
-    let (dv_rtn, dv_mag) = if best_sensitivity > 1e-15 {
+    let (dv_rtn, dv_mag) = if best_sensitivity > BURN_SENSITIVITY_TOL {
         // Minimum-norm Δv: Δv_rtn = (Δœ / |b|²) · b
         let row_norm_sq =
             best_row[0] * best_row[0] + best_row[1] * best_row[1] + best_row[2] * best_row[2];
@@ -121,7 +128,13 @@ pub fn multi_element_burn_seed(
         })
         .unwrap();
 
-    let primary_seed = optimal_burn_location(elements, mu, primary.0, primary.1, 360);
+    let primary_seed = optimal_burn_location(
+        elements,
+        mu,
+        primary.0,
+        primary.1,
+        PRIMARY_BURN_SCAN_SAMPLES,
+    );
     let best_nu = primary_seed.optimal_nu;
 
     // Compute combined RTN delta-v at primary's optimal location
@@ -142,7 +155,7 @@ pub fn multi_element_burn_seed(
             }
             let row = b[idx];
             let row_norm_sq = row[0] * row[0] + row[1] * row[1] + row[2] * row[2];
-            if row_norm_sq > 1e-30 {
+            if row_norm_sq > ROW_NORM_SQ_TOL {
                 let scale = delta / row_norm_sq;
                 dv_rtn[0] += row[0] * scale;
                 dv_rtn[1] += row[1] * scale;
@@ -169,12 +182,8 @@ pub fn multi_element_burn_seed(
 ///
 /// `elements` = [a, e, i, Ω, ω, ν] (COE, angles in radians).
 pub fn rtn_to_inertial(elements: &[f64; 6], dv_rtn: [f64; 3], mu: f64) -> [f64; 3] {
-    let nu = elements[5];
-    let e = elements[1];
-    let ea = true_anomaly_to_eccentric_anomaly(nu, e);
-    let el_ea =
-        OrbitalElements::from_array([elements[0], e, elements[2], elements[3], elements[4], ea]);
-    let (r, v) = par2ic(el_ea, mu);
+    let elements = TrueAnomalyOrbitalElements::from_array(*elements);
+    let (r, v) = par2ic(elements.to_eccentric_anomaly(), mu);
 
     let r_hat = normalize3(r).unwrap_or([1.0, 0.0, 0.0]);
     let h = cross3(r, v);

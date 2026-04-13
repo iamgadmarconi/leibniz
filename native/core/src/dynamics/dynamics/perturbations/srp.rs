@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use super::{
-    Perturbation, PerturbationProviders, PerturbationStepContext, config::PerturbationKind,
-    ephemeris::EphemerisProvider, registry::PerturbationDescriptor,
+    Perturbation, PerturbationProviders, PerturbationStepContext,
+    config::{PerturbationKind, SrpConfig},
+    ephemeris::EphemerisProvider,
+    registry::PerturbationDescriptor,
 };
 use crate::{
     dynamics::dynamics::DynamicsState,
@@ -69,19 +71,15 @@ pub(crate) const fn descriptor() -> PerturbationDescriptor {
 }
 
 pub(crate) fn build_srp(
-    cr: f64,
-    area_m2: crate::runtime::units::AreaM2,
-    occulting_body_radius_km: crate::runtime::units::BodyRadiusKm,
-    sun_radius_km: crate::runtime::units::BodyRadiusKm,
-    eclipse_model: EclipseModel,
+    config: SrpConfig,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     Ok(Box::new(SolarRadiationPressure::new(
-        cr,
-        area_m2.raw(),
-        eclipse_model,
-        sun_radius_km.raw(),
-        occulting_body_radius_km.raw(),
+        config.cr,
+        config.area_m2.raw(),
+        config.eclipse_model,
+        config.sun_radius_km.raw(),
+        config.occulting_body_radius_km.raw(),
         providers,
     )?))
 }

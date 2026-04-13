@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use super::types::{
-    CrossingDirection, EventBodyRef, EventCondition, FrameOriginRef, FrameReference,
-};
+use super::types::{EventBodyRef, EventCondition, FrameOriginRef, FrameReference};
 use crate::{
     dynamics::dynamics::{
         perturbations::ephemeris::EphemerisProvider,
@@ -218,7 +216,7 @@ where
 }
 
 pub(crate) fn build_event_fn(condition: &PreparedEventCondition) -> LeibnizResult<BuiltEventFn> {
-    condition.source_condition().build_fn(condition)
+    condition.build_fn()
 }
 
 impl EventCondition {
@@ -288,8 +286,15 @@ impl EventCondition {
         &self,
         prepared: &PreparedEventCondition,
     ) -> LeibnizResult<BuiltEventFn> {
-        match (self, prepared) {
-            (Self::Periapsis, PreparedEventCondition::Periapsis { frame }) => {
+        let _ = self;
+        prepared.build_fn()
+    }
+}
+
+impl PreparedEventCondition {
+    pub(crate) fn build_fn(&self) -> LeibnizResult<BuiltEventFn> {
+        match self {
+            Self::Periapsis { frame } => {
                 let frame = frame.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -300,7 +305,7 @@ impl EventCondition {
                     direction: 1,
                 })
             }
-            (Self::Apoapsis, PreparedEventCondition::Apoapsis { frame }) => {
+            Self::Apoapsis { frame } => {
                 let frame = frame.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -311,7 +316,7 @@ impl EventCondition {
                     direction: -1,
                 })
             }
-            (Self::AscendingNode, PreparedEventCondition::AscendingNode { frame }) => {
+            Self::AscendingNode { frame } => {
                 let frame = frame.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -321,7 +326,7 @@ impl EventCondition {
                     direction: 1,
                 })
             }
-            (Self::DescendingNode, PreparedEventCondition::DescendingNode { frame }) => {
+            Self::DescendingNode { frame } => {
                 let frame = frame.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -331,14 +336,11 @@ impl EventCondition {
                     direction: -1,
                 })
             }
-            (
-                Self::TrueAnomaly { .. },
-                PreparedEventCondition::TrueAnomaly {
-                    frame,
-                    mu,
-                    target_rad,
-                },
-            ) => {
+            Self::TrueAnomaly {
+                frame,
+                mu,
+                target_rad,
+            } => {
                 let frame = frame.clone();
                 let mu = *mu;
                 let target_rad = *target_rad;
@@ -353,14 +355,11 @@ impl EventCondition {
                     direction: 1,
                 })
             }
-            (
-                Self::Radius { .. },
-                PreparedEventCondition::Radius {
-                    frame,
-                    radius_km,
-                    direction,
-                },
-            ) => {
+            Self::Radius {
+                frame,
+                radius_km,
+                direction,
+            } => {
                 let frame = frame.clone();
                 let radius_km = *radius_km;
                 let direction = *direction;
@@ -373,7 +372,7 @@ impl EventCondition {
                     direction,
                 })
             }
-            (Self::ClosestApproach { .. }, PreparedEventCondition::ClosestApproach { body }) => {
+            Self::ClosestApproach { body } => {
                 let body = body.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -390,13 +389,10 @@ impl EventCondition {
                     direction: 1,
                 })
             }
-            (
-                Self::SoiEntry { .. },
-                PreparedEventCondition::SoiEntry {
-                    body,
-                    soi_radius_km,
-                },
-            ) => {
+            Self::SoiEntry {
+                body,
+                soi_radius_km,
+            } => {
                 let body = body.clone();
                 let soi_radius_km = *soi_radius_km;
                 Ok(BuiltEventFn {
@@ -408,13 +404,10 @@ impl EventCondition {
                     direction: -1,
                 })
             }
-            (
-                Self::SoiExit { .. },
-                PreparedEventCondition::SoiExit {
-                    body,
-                    soi_radius_km,
-                },
-            ) => {
+            Self::SoiExit {
+                body,
+                soi_radius_km,
+            } => {
                 let body = body.clone();
                 let soi_radius_km = *soi_radius_km;
                 Ok(BuiltEventFn {
@@ -426,14 +419,11 @@ impl EventCondition {
                     direction: 1,
                 })
             }
-            (
-                Self::EclipseEntry { .. },
-                PreparedEventCondition::EclipseEntry {
-                    occulting_body,
-                    occulting_radius_km,
-                    sun,
-                },
-            ) => {
+            Self::EclipseEntry {
+                occulting_body,
+                occulting_radius_km,
+                sun,
+            } => {
                 let occulting_body = occulting_body.clone();
                 let occulting_radius_km = *occulting_radius_km;
                 let sun = sun.clone();
@@ -446,14 +436,11 @@ impl EventCondition {
                     direction: -1,
                 })
             }
-            (
-                Self::EclipseExit { .. },
-                PreparedEventCondition::EclipseExit {
-                    occulting_body,
-                    occulting_radius_km,
-                    sun,
-                },
-            ) => {
+            Self::EclipseExit {
+                occulting_body,
+                occulting_radius_km,
+                sun,
+            } => {
                 let occulting_body = occulting_body.clone();
                 let occulting_radius_km = *occulting_radius_km;
                 let sun = sun.clone();
@@ -466,48 +453,6 @@ impl EventCondition {
                     direction: 1,
                 })
             }
-            _ => Err(LeibnizError::validation(format!(
-                "prepared event condition does not match the requested variant: {self:?}"
-            ))),
-        }
-    }
-}
-
-impl PreparedEventCondition {
-    fn source_condition(&self) -> EventCondition {
-        match self {
-            Self::Periapsis { .. } => EventCondition::Periapsis,
-            Self::Apoapsis { .. } => EventCondition::Apoapsis,
-            Self::AscendingNode { .. } => EventCondition::AscendingNode,
-            Self::DescendingNode { .. } => EventCondition::DescendingNode,
-            Self::TrueAnomaly { target_rad, .. } => EventCondition::TrueAnomaly {
-                angle_deg: target_rad.to_degrees(),
-            },
-            Self::Radius {
-                radius_km,
-                direction,
-                ..
-            } => EventCondition::Radius {
-                radius_km: *radius_km,
-                direction: crossing_direction_from_int(*direction),
-            },
-            Self::ClosestApproach { .. } => EventCondition::ClosestApproach {
-                body: EventBodyRef::Index(0),
-            },
-            Self::SoiEntry { .. } => EventCondition::SoiEntry {
-                body: EventBodyRef::Index(0),
-            },
-            Self::SoiExit { .. } => EventCondition::SoiExit {
-                body: EventBodyRef::Index(0),
-            },
-            Self::EclipseEntry { .. } => EventCondition::EclipseEntry {
-                occulting_body: EventBodyRef::Index(0),
-                sun: EventBodyRef::Index(1),
-            },
-            Self::EclipseExit { .. } => EventCondition::EclipseExit {
-                occulting_body: EventBodyRef::Index(0),
-                sun: EventBodyRef::Index(1),
-            },
         }
     }
 }
@@ -783,14 +728,6 @@ fn conical_shadow_factor(
             return 1.0;
         }
         (1.0 - overlap / total_span).clamp(0.0, 1.0)
-    }
-}
-
-fn crossing_direction_from_int(direction: i32) -> CrossingDirection {
-    match direction {
-        1 => CrossingDirection::Ascending,
-        -1 => CrossingDirection::Descending,
-        _ => CrossingDirection::Either,
     }
 }
 

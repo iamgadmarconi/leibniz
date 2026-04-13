@@ -30,10 +30,13 @@ not listed, it is frozen by default.
 | `native/core/src/dynamics/transfers/lambert/` | transfers.md | LambertSolver trait |
 | `native/core/src/dynamics/transfers/mga/provider.rs` | transfers.md | ExactStateProvider SRP split |
 | `native/core/src/dynamics/transfers/tisserand/` | transfers.md, cleanup.md §3 | Named constants |
-| `native/core/src/dynamics/hamiltonian/construction.rs` | hamiltonian.md | Split into recurrences.rs + assembly.rs |
+| `native/core/src/dynamics/hamiltonian/recurrences.rs` | hamiltonian.md | T/R/A polynomial builders |
+| `native/core/src/dynamics/hamiltonian/assembly.rs` | hamiltonian.md | Hamiltonian assembly |
+| `native/core/src/dynamics/hamiltonian/shared.rs` | hamiltonian.md | Shared term-selection function |
 | `native/core/src/dynamics/hamiltonian/center.rs` | hamiltonian.md | Shared term-selection function |
 | `native/core/src/dynamics/hamiltonian/normal.rs` | hamiltonian.md | Shared term-selection function |
 | `native/core/src/environment/frames/engines/mod.rs` | frames.md, trait-contracts.md §4 | FrameEngine registry |
+| `native/core/src/environment/frames/service.rs` | frames.md, trait-contracts.md §4 | Runtime dispatch through FrameEngine registry |
 | `native/core/src/environment/frames/types.rs` | frames.md §2 | FrameContext decomposition |
 | `native/core/src/environment/atmosphere/nrlmsis21/state.rs` | cleanup.md §6 | MsisState decomposition |
 | `native/core/src/environment/atmosphere/nrlmsis21/calc.rs` | cleanup.md §6 | Update field access for MsisState sub-structs, MsisCalcCache methods |
@@ -63,6 +66,9 @@ not listed, it is frozen by default.
 | `native/core/src/environment/frames/engines/body_orbital_rotating.rs` | frames.md §1 | Add FrameEngine impl |
 | `native/core/src/environment/frames/engines/body_fixed_rotating.rs` | frames.md §1 | Add FrameEngine impl |
 | `native/core/src/environment/frames/engines/local_orbital.rs` | frames.md §1 | Add FrameEngine impl |
+| `native/core/src/environment/frames/engines/lvlh.rs` | frames.md §1 | Local-orbital axis helper |
+| `native/core/src/environment/frames/engines/rtn.rs` | frames.md §1 | Local-orbital axis helper |
+| `native/core/src/environment/frames/engines/vnb.rs` | frames.md §1 | Local-orbital axis helper |
 | `native/core/src/mission/recipes/body.rs` | recipes.md §1 | Add register() function |
 | `native/core/src/mission/recipes/element.rs` | recipes.md §1 | Add register() function |
 | `native/core/src/mission/recipes/transfer.rs` | recipes.md §1 | Add register() function |
@@ -155,7 +161,7 @@ Phase 0 — Independent (no cross-doc dependencies):
   ├── cleanup.md §5 (bindings array parsing)
   ├── cleanup.md §6 (NRLMSIS decomposition)
   ├── cleanup.md §7 (bindings naming)
-  ├── hamiltonian.md (construction.rs split, term-selection dedup, tolerances)
+  ├── hamiltonian.md (recurrences.rs + assembly.rs split, term-selection dedup, tolerances)
   ├── transfers.md §1-4 (OrbitalElements, LambertSolver, ExactStateProvider, Tisserand)
   ├── cr3bp.md §2-3 (CenterSectionCoord extraction, parameter bundling)
   ├── frames.md §2-3 (FrameContext decomposition, interpolation helpers)
@@ -178,7 +184,7 @@ Phase 3 — Consumer migration (trait-contracts.md Phase 3):
   ├── maneuver.md §1 (EventCondition facet adoption)
   └── cleanup.md §1 (anemic enrichment — independent of facet migration)
 
-Phase 4 — Cleanup (trait-contracts.md Phase 4):
+Phase 4 — Cleanup / replacement finalization (trait-contracts.md Phase 4):
   Depends on: Phase 3
   ├── cr3bp.md §1 (TimeReversal replaces TimeReversedCr3bp)
   ├── trait-contracts.md §1 final (replace registered_model_spec downcast chain)

@@ -6,7 +6,7 @@
 //! variables that were previously individual locals.
 
 use super::{
-    events::EventOptions,
+    events::{EventLocator, EventOptions},
     finite_burn::FiniteBurnExecutor,
     response::{EventRecord, IntegrationSegment, RuntimeHistory, segment_output_grid},
     service::{
@@ -16,11 +16,8 @@ use super::{
 use crate::{
     dynamics::{
         integrators::IntegratorConfig,
-        maneuvers::{
-            event_search::find_nth_event,
-            segment::{
-                SegmentResult, apply_dv, propagate_segment, resolve_burn_origin, resolve_dv,
-            },
+        maneuvers::segment::{
+            SegmentResult, apply_dv, propagate_segment, resolve_burn_origin, resolve_dv,
         },
     },
     runtime::errors::LeibnizResult,
@@ -85,12 +82,14 @@ pub(crate) struct EventCrossing {
 }
 
 /// Action to take after processing an event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum EventAction {
     /// Continue propagation past the event.
     Continue,
     /// Terminate the propagation.
     Stop,
+    /// Replace the current propagation state and continue.
+    ResetState(Vec<f64>),
 }
 
 // ── EventDispatcher ─────────────────────────────────────────────────────────
@@ -101,21 +100,30 @@ pub(crate) enum EventAction {
 /// tracking.  Extracted from `PropagationService::execute_prepared_runtime`
 /// so that the service layer only performs coordination.
 pub(crate) struct EventDispatcher<'event> {
-    user_event: Option<crate::dynamics::integrators::EventFn<'event>>,
-    user_event_options: EventOptions,
+    locators: Vec<EventLocator>,
+    options: EventOptions,
     event_state: EventState,
+    _marker: std::marker::PhantomData<&'event ()>,
 }
 
 impl<'event> EventDispatcher<'event> {
-    pub(crate) fn new(
-        user_event: Option<crate::dynamics::integrators::EventFn<'event>>,
-        user_event_options: EventOptions,
-    ) -> Self {
+    pub(crate) fn new(locators: Vec<EventLocator>, options: EventOptions) -> Self {
         Self {
-            user_event,
-            user_event_options,
+            locators,
+            options,
             event_state: EventState::new(),
+            _marker: std::marker::PhantomData,
         }
+    }
+
+    fn build_event_fn(
+        &self,
+        model_dim: usize,
+    ) -> LeibnizResult<Option<crate::dynamics::integrators::EventFn<'static>>> {
+        self.locators
+            .first()
+            .map(|locator| locator.build_event_fn(model_dim))
+            .transpose()
     }
 
     /// Check for event crossings in a completed segment and record them.
@@ -136,8 +144,7 @@ impl<'event> EventDispatcher<'event> {
 
     /// Whether the propagation should stop (terminal event was hit).
     pub(crate) fn should_terminate(&self) -> bool {
-        self.event_state
-            .should_terminate(self.user_event_options.terminal)
+        self.event_state.should_terminate(self.options.terminal)
     }
 
     /// Characterize whether propagation should continue or stop
@@ -178,13 +185,14 @@ impl<'event> EventDispatcher<'event> {
         }
         let segment_t_eval =
             segment_output_grid(requested_t_eval, current_time, target_time, steps);
+        let mut event_fn = self.build_event_fn(coast_dynamics.dim())?;
         let leg = propagate_segment(
             coast_dynamics,
             current_state,
             &segment_t_eval,
             integrator,
-            self.user_event.as_mut(),
-            &self.user_event_options,
+            event_fn.as_mut(),
+            &self.options,
         )?;
         let final_state = leg.final_state.clone();
         self.record_segment(
@@ -197,7 +205,7 @@ impl<'event> EventDispatcher<'event> {
             event_log,
             next_segment_index,
         )?;
-        let arrived_time = if self.event_state.hit && self.user_event_options.terminal {
+        let arrived_time = if self.event_state.hit && self.options.terminal {
             self.event_state.time.unwrap_or(target_time)
         } else {
             target_time
@@ -404,7 +412,7 @@ impl<'event> EventDispatcher<'event> {
                     }
 
                     // Search for the event
-                    let Some((event_time, _)) = find_nth_event(
+                    let Some((event_time, _)) = self.find_nth_trigger_event(
                         coast_dynamics,
                         &current_state,
                         current_time,
@@ -505,11 +513,12 @@ impl<'event> EventDispatcher<'event> {
                 }
                 PreparedRuntimeCommand::Finite(finite) => {
                     let executor = FiniteBurnExecutor::new(finite, &finite.guidance, &integrator);
+                    let mut event_fn = self.build_event_fn(finite.dynamics.model.dim())?;
                     let executed = executor.execute(
                         &current_state,
                         current_time,
-                        self.user_event.as_mut(),
-                        &self.user_event_options,
+                        event_fn.as_mut(),
+                        &self.options,
                         finite.dynamics.model.as_ref(),
                     )?;
                     let segment = super::finite_burn::segment_result_from_integration(
@@ -539,13 +548,14 @@ impl<'event> EventDispatcher<'event> {
         // Final coast segment
         if current_time < t_end - 1.0e-12 && !self.should_terminate() {
             let segment_t_eval = segment_output_grid(requested_t_eval, current_time, t_end, steps);
+            let mut event_fn = self.build_event_fn(coast_dynamics.dim())?;
             let leg = propagate_segment(
                 coast_dynamics,
                 &current_state,
                 &segment_t_eval,
                 integrator,
-                self.user_event.as_mut(),
-                &self.user_event_options,
+                event_fn.as_mut(),
+                &self.options,
             )?;
             current_state = leg.final_state.clone();
             self.record_segment(
@@ -609,7 +619,7 @@ impl<'event> EventDispatcher<'event> {
                 state: crossing.state,
                 edge: crossing.edge,
                 value: crossing.value,
-                action_taken: action,
+                action_taken: action.clone(),
             });
             Some(action)
         } else {
@@ -638,6 +648,113 @@ impl<'event> EventDispatcher<'event> {
         });
         *next_segment_index += 1;
         Ok(())
+    }
+
+    fn find_nth_trigger_event(
+        &self,
+        model: &dyn crate::dynamics::dynamics::DynamicsModel,
+        y0: &[f64],
+        t_start: f64,
+        t_end: f64,
+        condition: &crate::dynamics::maneuvers::event_conditions::PreparedEventCondition,
+        occurrence: u32,
+        integrator: IntegratorConfig,
+        steps: usize,
+    ) -> LeibnizResult<Option<(f64, Vec<f64>)>> {
+        if t_end - t_start < 1.0e-14 || occurrence == 0 {
+            return Ok(None);
+        }
+
+        let t_eval = crate::dynamics::maneuvers::segment::linspace(t_start, t_end, steps.max(10));
+        let no_event_options = EventOptions {
+            direction: 0,
+            terminal: false,
+            xtol: 1.0e-12,
+            gtol: 1.0e-12,
+        };
+        let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
+        let result = crate::dynamics::integrators::dispatch(
+            integrator,
+            &mut rhs_cb,
+            y0,
+            &t_eval,
+            true,
+            None,
+            &no_event_options,
+        )?;
+
+        let dim = model.dim();
+        let step_times = result.internal_times.as_ref().unwrap_or(&result.times);
+        let step_states = result
+            .internal_states_flat
+            .as_ref()
+            .unwrap_or(&result.states_flat);
+        if step_times.len() < 2 {
+            return Ok(None);
+        }
+
+        let built = condition.build_fn()?;
+        let direction = built.direction;
+        let mut func = built.func;
+        let mut g_prev = func(step_times[0], &step_states[0..dim])?;
+        let mut count = 0u32;
+
+        for step_index in 1..step_times.len() {
+            let t_step_end = step_times[step_index];
+            let state_step_end = &step_states[step_index * dim..(step_index + 1) * dim];
+            let g_new = func(t_step_end, state_step_end)?;
+
+            let crossed = if direction == 0 {
+                (g_prev < 0.0 && g_new >= 0.0) || (g_prev > 0.0 && g_new <= 0.0)
+            } else if direction > 0 {
+                g_prev < 0.0 && g_new >= 0.0
+            } else {
+                g_prev > 0.0 && g_new <= 0.0
+            };
+
+            if crossed {
+                count += 1;
+                if count == occurrence {
+                    let t_step_start = step_times[step_index - 1];
+                    let state_step_start = &step_states[(step_index - 1) * dim..step_index * dim];
+                    let built = condition.build_fn()?;
+                    let mut refine_func = built.func;
+                    let mut event_fn =
+                        crate::dynamics::integrators::EventFn::Custom(&mut *refine_func);
+                    let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
+                    let refine_eval =
+                        crate::dynamics::maneuvers::segment::linspace(t_step_start, t_step_end, 5);
+                    let refine_result = crate::dynamics::integrators::dispatch(
+                        integrator,
+                        &mut rhs_cb,
+                        state_step_start,
+                        &refine_eval,
+                        false,
+                        Some(&mut event_fn),
+                        &EventOptions {
+                            direction: built.direction,
+                            terminal: true,
+                            xtol: 1.0e-12,
+                            gtol: 1.0e-12,
+                        },
+                    )?;
+
+                    if refine_result.event_hit {
+                        let t_event = refine_result.event_time.unwrap_or(f64::NAN);
+                        let state_event = refine_result.event_state.unwrap_or_else(|| {
+                            let n = refine_result.times.len();
+                            refine_result.states_flat[(n - 1) * dim..n * dim].to_vec()
+                        });
+                        return Ok(Some((t_event, state_event)));
+                    }
+                    return Ok(None);
+                }
+            }
+
+            g_prev = g_new;
+        }
+
+        Ok(None)
     }
 }
 
@@ -709,7 +826,7 @@ mod tests {
     #[test]
     fn check_crossings_records_terminal_event() {
         let mut dispatcher = EventDispatcher::new(
-            None,
+            Vec::new(),
             EventOptions {
                 direction: 0,
                 terminal: true,
@@ -729,7 +846,7 @@ mod tests {
     #[test]
     fn non_terminal_event_characterizes_continue() {
         let mut dispatcher = EventDispatcher::new(
-            None,
+            Vec::new(),
             EventOptions {
                 direction: 0,
                 terminal: false,

@@ -8,7 +8,7 @@
 /// - `shared`       - shared term-selection logic for Lie normalization
 /// - `transforms`   - coordinate system changes (complexification, local/modal/synodic)
 /// - `lie`          - core Lie series operations (homological equation, exp(L_G))
-/// - `center`       - center-manifold partial normalization
+/// - `center`       - center-manifold normalization
 /// - `normal`       - full normal-form reduction
 
 /// Coefficient magnitude below which a polynomial term is treated as zero.
@@ -22,8 +22,6 @@ pub(crate) const SMALL_DIVISOR_TOL: f64 = 1e-30;
 pub mod assembly;
 pub mod center;
 pub mod lie;
-// NOTE: Retained as the full-DOF normal-form counterpart to `center`, pending integration.
-#[allow(dead_code)]
 pub mod normal;
 pub mod point;
 mod recurrences;

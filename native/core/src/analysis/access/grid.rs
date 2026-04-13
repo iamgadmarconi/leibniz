@@ -115,7 +115,7 @@ pub fn compute_coverage_grid(
     let cells: Vec<CoverageCell> = grid_points
         .par_iter()
         .map(|&(lat_deg, lon_deg)| {
-            let point = SurfacePoint::new(lat_deg, lon_deg, body_name, body_radius_km);
+            let point = SurfacePoint::new(lat_deg, lon_deg, 0.0, body_name, body_radius_km);
 
             // Collect windows from all assets
             let mut all_windows: Vec<AccessWindow> = Vec::new();

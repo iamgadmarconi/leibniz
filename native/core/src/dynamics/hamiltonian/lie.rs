@@ -3,7 +3,7 @@
 /// Ports `hiten.algorithms.hamiltonian.lie`:
 ///  - `_solve_homological_equation`  →  `solve_homological_equation`
 ///  - `_apply_poly_transform`        →  `apply_poly_transform`
-use super::COEFF_ZERO_TOL;
+use super::SMALL_DIVISOR_TOL;
 use crate::math::polynomial::{
     algebra::C64,
     base::{IndexTables, decode_multiindex, make_poly},
@@ -22,7 +22,7 @@ use crate::math::polynomial::{
 /// where
 ///   denom = (k3 - k0)*eta[0] + (k4 - k1)*eta[1] + (k5 - k2)*eta[2]
 ///
-/// Small-divisor terms (|denom| < COEFF_ZERO_TOL) are skipped.
+/// Small-divisor terms (|denom| < SMALL_DIVISOR_TOL) are skipped.
 pub fn solve_homological_equation(
     p_elim: &[C64],
     n: usize,
@@ -39,7 +39,7 @@ pub fn solve_homological_equation(
             + C64::new((k[4] as f64) - (k[1] as f64), 0.0) * eta[1]
             + C64::new((k[5] as f64) - (k[2] as f64), 0.0) * eta[2];
 
-        if denom.norm() < COEFF_ZERO_TOL {
+        if denom.norm() < SMALL_DIVISOR_TOL {
             continue;
         }
         g[i] = -c / denom;
@@ -128,7 +128,10 @@ mod tests {
     use super::*;
     use crate::{
         dynamics::hamiltonian::SMALL_DIVISOR_TOL,
-        math::polynomial::{base::IndexTables, ops},
+        math::polynomial::{
+            base::{IndexTables, encode_multiindex},
+            ops,
+        },
     };
 
     #[test]
@@ -139,6 +142,38 @@ mod tests {
         let p = vec![C64::new(1.0, 0.0); tables.monomial_count(3)];
         let g = solve_homological_equation(&p, 3, &eta, &tables);
         assert!(g.iter().all(|c| c.norm() == 0.0));
+    }
+
+    #[test]
+    fn homological_uses_small_divisor_threshold() {
+        let tables = IndexTables::new(1);
+        let idx = encode_multiindex(&[0, 0, 0, 1, 0, 0], 1, &tables).unwrap();
+        let mut p = vec![C64::new(0.0, 0.0); tables.monomial_count(1)];
+        p[idx] = C64::new(1.0, 0.0);
+
+        let skipped = solve_homological_equation(
+            &p,
+            1,
+            &[
+                C64::new(SMALL_DIVISOR_TOL / 2.0, 0.0),
+                C64::new(0.0, 0.0),
+                C64::new(0.0, 0.0),
+            ],
+            &tables,
+        );
+        assert!(skipped[idx].norm() == 0.0);
+
+        let kept = solve_homological_equation(
+            &p,
+            1,
+            &[
+                C64::new(SMALL_DIVISOR_TOL * 2.0, 0.0),
+                C64::new(0.0, 0.0),
+                C64::new(0.0, 0.0),
+            ],
+            &tables,
+        );
+        assert!(kept[idx].norm() > 0.0);
     }
 
     #[test]

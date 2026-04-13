@@ -657,9 +657,7 @@ pub struct Cr3bpCenterManifoldMapResult {
     pub(crate) degree: usize,
     pub(crate) energy: f64,
     pub(crate) section_coord: String,
-    pub(crate) axis_x: String,
-    pub(crate) axis_y: String,
-    pub(crate) valid_axes: Vec<String>,
+    pub(crate) labels: Vec<String>,
     pub(crate) points: Vec<Vec<f64>>,
     pub(crate) coefficients: Vec<Cr3bpCoefficientTerm>,
 }
@@ -687,16 +685,8 @@ impl Cr3bpCenterManifoldMapResult {
         &self.section_coord
     }
     #[getter]
-    fn axis_x(&self) -> &str {
-        &self.axis_x
-    }
-    #[getter]
-    fn axis_y(&self) -> &str {
-        &self.axis_y
-    }
-    #[getter]
-    fn valid_axes(&self) -> Vec<String> {
-        self.valid_axes.clone()
+    fn labels(&self) -> Vec<String> {
+        self.labels.clone()
     }
     #[getter]
     fn points(&self) -> Vec<Vec<f64>> {
@@ -714,9 +704,7 @@ impl Cr3bpCenterManifoldMapResult {
         d.set_item("degree", self.degree)?;
         d.set_item("energy", self.energy)?;
         d.set_item("section_coord", &self.section_coord)?;
-        d.set_item("axis_x", &self.axis_x)?;
-        d.set_item("axis_y", &self.axis_y)?;
-        d.set_item("valid_axes", self.valid_axes.clone())?;
+        d.set_item("labels", self.labels.clone())?;
         d.set_item("points", self.points.clone())?;
         let coeffs: Vec<_> = self
             .coefficients

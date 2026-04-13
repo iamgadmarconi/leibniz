@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::{
     SharedPropagationContext,
     event_dispatch::{EventDispatcher, PreparedPlanExecution},
+    events::EventLocator,
     finite_burn::{
         FiniteBurnSegment, PreparedFiniteBurnDuration, PreparedFiniteGuidance,
         PreparedFiniteRuntime,
@@ -348,10 +349,11 @@ impl PropagationService {
         t_span: [f64; 2],
         integrator: crate::dynamics::integrators::IntegratorConfig,
         steps_per_segment: usize,
-        user_event: Option<crate::dynamics::integrators::EventFn<'_>>,
+        user_event: Option<EventLocator>,
         user_event_options: super::events::EventOptions,
     ) -> LeibnizResult<PreparedPlanExecution> {
-        let dispatcher = EventDispatcher::new(user_event, user_event_options);
+        let locators: Vec<EventLocator> = user_event.into_iter().collect();
+        let dispatcher = EventDispatcher::new(locators, user_event_options);
         dispatcher.execute_plan(
             coast_dynamics,
             plan,
@@ -371,7 +373,7 @@ struct PreparedRequestParts {
     state_layout: StateLayout,
     t_eval: Vec<f64>,
     integrator: crate::dynamics::integrators::IntegratorConfig,
-    event: Option<crate::dynamics::integrators::EventFn<'static>>,
+    event: Option<EventLocator>,
     event_options: super::events::EventOptions,
     diagnostics: super::diagnostics::DiagnosticsOptions,
     output_sampling: crate::dynamics::propagation::options::OutputSampling,
@@ -536,7 +538,7 @@ pub struct PreparedPropagation<'a> {
     y0: Vec<f64>,
     t_eval: Vec<f64>,
     integrator: crate::dynamics::integrators::IntegratorConfig,
-    event: Option<crate::dynamics::integrators::EventFn<'static>>,
+    event: Option<EventLocator>,
     event_options: super::events::EventOptions,
     dynamics: PreparedDynamics<'a>,
     diagnostics: super::diagnostics::DiagnosticsOptions,
@@ -586,7 +588,7 @@ impl<'a> PreparedPropagation<'a> {
         origin: PreparedFrameOrigin,
     ) -> LeibnizResult<PreparedRequestParts> {
         let inputs = request.execution_inputs()?;
-        let event = request.build_event_fn()?;
+        let event = inputs.event.clone();
         let epoch_et = request.scenario_epoch_et();
         let (spacecraft, initial_state, _scenario, maneuver_plan, options) = request.into_parts();
         let reference_mass_kg = initial_state

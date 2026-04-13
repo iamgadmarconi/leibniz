@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::{
     PerturbationProviders,
-    config::PerturbationKind,
+    config::{Egm2008Config, PerturbationKind},
     egm_coefficients::EgmCoefficients,
     egm_service::EgmCoefficientService,
     gravity::{GravityFieldModel, GravityModelPerturbation},
@@ -47,21 +47,21 @@ pub(crate) const fn descriptor() -> PerturbationDescriptor {
 }
 
 pub(crate) fn build_egm2008(
-    body_mu: crate::runtime::units::GravParam,
-    body_radius: crate::runtime::units::BodyRadiusKm,
-    coeff_path: String,
-    degree: usize,
-    order: usize,
+    config: Egm2008Config,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn super::Perturbation>> {
-    if coeff_path.trim().is_empty() {
+    if config.coeff_path.trim().is_empty() {
         return Err(LeibnizError::ValueError(
             "egm2008 perturbation requires non-empty 'coeff_path'".into(),
         ));
     }
-    let coeffs = EgmCoefficientService::load(&coeff_path, degree, order.min(degree))
-        .map_err(LeibnizError::provider_config)?;
-    let field = Egm2008FieldModel::new(body_mu.raw(), body_radius.raw(), coeffs)
+    let coeffs = EgmCoefficientService::load(
+        &config.coeff_path,
+        config.degree,
+        config.order.min(config.degree),
+    )
+    .map_err(LeibnizError::provider_config)?;
+    let field = Egm2008FieldModel::new(config.body_mu.raw(), config.body_radius.raw(), coeffs)
         .map_err(LeibnizError::provider_config)?;
     let rot = providers.rotation.as_ref().ok_or_else(|| {
         LeibnizError::ValueError(

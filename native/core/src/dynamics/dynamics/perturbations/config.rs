@@ -30,6 +30,36 @@ impl PerturbationKind {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct GravityConfig {
+    pub body: BodyId,
+    pub body_mu: GravParam,
+    pub body_radius: BodyRadiusKm,
+    pub j_coeffs: Vec<f64>,
+    pub pole_ra: AngleDeg,
+    pub pole_dec: AngleDeg,
+}
+
+#[derive(Debug, Clone)]
+pub struct Egm2008Config {
+    pub body: BodyId,
+    pub body_mu: GravParam,
+    pub body_radius: BodyRadiusKm,
+    pub coeff_path: String,
+    pub degree: usize,
+    pub order: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SrpConfig {
+    pub occulting_body: BodyId,
+    pub cr: f64,
+    pub area_m2: AreaM2,
+    pub occulting_body_radius_km: BodyRadiusKm,
+    pub sun_radius_km: BodyRadiusKm,
+    pub eclipse_model: EclipseModel,
+}
+
 /// Pure-data description of a perturbation, free of any Python/FFI types.
 #[derive(Debug, Clone)]
 pub enum PerturbationConfig {
@@ -89,6 +119,69 @@ impl PerturbationConfig {
             coeff_path: coefficients_file,
             degree,
             order,
+        }
+    }
+
+    pub fn as_gravity_config(&self) -> Option<GravityConfig> {
+        match self {
+            Self::ZonalHarmonics {
+                body,
+                body_mu,
+                body_radius,
+                j_coeffs,
+                pole_ra,
+                pole_dec,
+            } => Some(GravityConfig {
+                body: body.clone(),
+                body_mu: *body_mu,
+                body_radius: *body_radius,
+                j_coeffs: j_coeffs.clone(),
+                pole_ra: *pole_ra,
+                pole_dec: *pole_dec,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn as_egm2008_config(&self) -> Option<Egm2008Config> {
+        match self {
+            Self::Egm2008 {
+                body,
+                body_mu,
+                body_radius,
+                coeff_path,
+                degree,
+                order,
+            } => Some(Egm2008Config {
+                body: body.clone(),
+                body_mu: *body_mu,
+                body_radius: *body_radius,
+                coeff_path: coeff_path.clone(),
+                degree: *degree,
+                order: *order,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn as_srp_config(&self) -> Option<SrpConfig> {
+        match self {
+            Self::Srp {
+                occulting_body,
+                cr,
+                area_m2,
+                occulting_body_radius_km,
+                sun_radius_km,
+                eclipse_model,
+            } => Some(SrpConfig {
+                occulting_body: occulting_body.clone(),
+                cr: *cr,
+                area_m2: *area_m2,
+                occulting_body_radius_km: *occulting_body_radius_km,
+                sun_radius_km: *sun_radius_km,
+                eclipse_model: *eclipse_model,
+            }),
+            _ => None,
         }
     }
 }

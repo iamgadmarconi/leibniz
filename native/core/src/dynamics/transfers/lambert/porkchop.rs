@@ -9,7 +9,7 @@ use super::{
 /// with no dependency on the application-layer `PlanningContext`.
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 use crate::{
-    dynamics::transfers::kepler::ic2par_ta,
+    dynamics::transfers::kepler::ic2par_true_anomaly,
     math::numerics::math::{
         cross3, dot3, norm3, normalize3, position, rodrigues_rotation, sub3, velocity,
     },
@@ -17,6 +17,8 @@ use crate::{
         require_all_finite, require_positive_finite, require_strictly_increasing,
     },
 };
+
+const DEPARTURE_GRID_ZERO_ELAPSED_TOL: f64 = 1e-10;
 
 // ---------------------------------------------------------------------------
 // Request / Response
@@ -215,8 +217,8 @@ pub fn build_departure_grid(
     span: f64,
     n: usize,
 ) -> (Vec<[f64; 6]>, Vec<f64>) {
-    let el = ic2par_ta(r, v, mu);
-    let period = 2.0 * std::f64::consts::PI * (el[0].abs().powi(3) / mu).sqrt();
+    let elements = ic2par_true_anomaly(r, v, mu);
+    let period = std::f64::consts::TAU * (elements.sma.abs().powi(3) / mu).sqrt();
 
     let h_vec = cross3(r, v);
     let h_hat = normalize3(h_vec).unwrap_or([0.0, 0.0, 1.0]);
@@ -230,13 +232,13 @@ pub fn build_departure_grid(
         let t = epoch + dt * i as f64;
         let elapsed = t - epoch;
 
-        if elapsed.abs() < 1e-10 {
+        if elapsed.abs() < DEPARTURE_GRID_ZERO_ELAPSED_TOL {
             states.push([r[0], r[1], r[2], v[0], v[1], v[2]]);
             ets.push(t);
             continue;
         }
 
-        let angle = 2.0 * std::f64::consts::PI * elapsed / period;
+        let angle = std::f64::consts::TAU * elapsed / period;
         let cos_a = angle.cos();
         let sin_a = angle.sin();
         let rk = rodrigues_rotation(r, h_hat, cos_a, sin_a);

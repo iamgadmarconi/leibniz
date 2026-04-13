@@ -17,57 +17,32 @@ where
             let providers = PerturbationProviders::from_providers(env, &body);
             drag::build_drag(drag_params, atmosphere, &providers)
         }
-        PerturbationConfig::ZonalHarmonics {
-            body,
-            body_mu,
-            body_radius,
-            j_coeffs,
-            pole_ra,
-            pole_dec,
-        } => {
+        ref config @ PerturbationConfig::ZonalHarmonics { ref body, .. } => {
             let providers = PerturbationProviders::from_providers(env, &body);
             gravity::build_zonal(
-                body_mu,
-                body_radius,
-                j_coeffs,
-                pole_ra,
-                pole_dec,
+                config
+                    .as_gravity_config()
+                    .expect("zonal harmonics variant should materialize a concrete config"),
                 &providers,
             )
         }
-        PerturbationConfig::Egm2008 {
-            body,
-            body_mu,
-            body_radius,
-            coeff_path,
-            degree,
-            order,
-        } => {
+        ref config @ PerturbationConfig::Egm2008 { ref body, .. } => {
             let providers = PerturbationProviders::from_providers(env, &body);
             gravity_egm2008::build_egm2008(
-                body_mu,
-                body_radius,
-                coeff_path,
-                degree,
-                order,
+                config
+                    .as_egm2008_config()
+                    .expect("egm2008 variant should materialize a concrete config"),
                 &providers,
             )
         }
-        PerturbationConfig::Srp {
-            occulting_body,
-            cr,
-            area_m2,
-            occulting_body_radius_km,
-            sun_radius_km,
-            eclipse_model,
+        ref config @ PerturbationConfig::Srp {
+            ref occulting_body, ..
         } => {
             let providers = PerturbationProviders::from_providers(env, &occulting_body);
             srp::build_srp(
-                cr,
-                area_m2,
-                occulting_body_radius_km,
-                sun_radius_km,
-                eclipse_model,
+                config
+                    .as_srp_config()
+                    .expect("srp variant should materialize a concrete config"),
                 &providers,
             )
         }

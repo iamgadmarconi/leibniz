@@ -179,10 +179,15 @@ pub(super) fn build_capture_burn(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::{
         dynamics::{
-            dynamics::DynamicsModel,
+            dynamics::{
+                DynamicsModel,
+                providers::{EnvironmentQuery, ResolvedDynamicsData, ResolvedEnvironment},
+            },
             integrators::IntegratorMethod,
             transfers::kepler::{ic2par_ta, propagate_kep},
         },
@@ -207,6 +212,17 @@ mod tests {
         }
     }
 
+    fn erased_environment(mu: f64) -> Arc<dyn EnvironmentQuery> {
+        Arc::new(ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody { mu },
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+        ))
+    }
+
     fn twobody_ctx(state: [f64; 6], mu: f64) -> PlanningContext {
         PlanningContext {
             state,
@@ -222,16 +238,7 @@ mod tests {
                 mu: crate::runtime::units::GravParam::new(mu),
             },
             time_origin_epoch: 0.0,
-            environment: std::sync::Arc::new(
-                crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
-                    crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody { mu },
-                    None,
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                ),
-            ),
+            environment: erased_environment(mu),
         }
     }
 

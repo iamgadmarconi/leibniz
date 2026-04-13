@@ -3,7 +3,7 @@
 /// Combines kinetic energy, gravitational potential, and Coriolis rotation
 /// terms into the complete CR3BP rotating-frame Hamiltonian for both
 /// collinear (L1-L3) and triangular (L4-L5) libration points.
-use super::point::{CollinearPointData, TriangularPointData};
+use super::point::{CollinearPointData, LibrationPoint, TriangularPointData};
 use super::recurrences::{build_a_recurrence, build_r_recurrence, build_t_recurrence};
 use crate::math::polynomial::{
     algebra::C64,
@@ -11,21 +11,22 @@ use crate::math::polynomial::{
     ops::{self, Poly},
 };
 
+fn build_canonical_basis(max_degree: usize, tables: &IndexTables) -> ([Poly; 3], [Poly; 3]) {
+    let position = std::array::from_fn(|axis| ops::poly_variable(axis, max_degree, tables));
+    let momentum = std::array::from_fn(|axis| ops::poly_variable(axis + 3, max_degree, tables));
+    (position, momentum)
+}
+
 // ---------------------------------------------------------------------------
 // Kinetic and rotational terms
 // ---------------------------------------------------------------------------
 
 /// T = (1/2)(px^2 + py^2 + pz^2)
-pub(super) fn build_kinetic_hamiltonian(
-    poly_px: &Poly,
-    poly_py: &Poly,
-    poly_pz: &Poly,
-    max_degree: usize,
-    tables: &IndexTables,
-) -> Poly {
+pub(super) fn build_kinetic_hamiltonian(max_degree: usize, tables: &IndexTables) -> Poly {
     let half = C64::new(0.5, 0.0);
+    let (_, momentum) = build_canonical_basis(max_degree, tables);
     let mut ke = ops::zero_list(max_degree, tables);
-    for p in &[poly_px, poly_py, poly_pz] {
+    for p in &momentum {
         let sq = ops::multiply(p, p, max_degree, tables);
         ops::add_inplace(&mut ke, &sq, half, None);
     }
@@ -33,19 +34,13 @@ pub(super) fn build_kinetic_hamiltonian(
 }
 
 /// Coriolis: C = y*px - x*py
-pub(super) fn build_rotational_terms(
-    poly_x: &Poly,
-    poly_y: &Poly,
-    poly_px: &Poly,
-    poly_py: &Poly,
-    max_degree: usize,
-    tables: &IndexTables,
-) -> Poly {
+pub(super) fn build_rotational_terms(max_degree: usize, tables: &IndexTables) -> Poly {
     let one = C64::new(1.0, 0.0);
+    let (position, momentum) = build_canonical_basis(max_degree, tables);
     let mut rot = ops::zero_list(max_degree, tables);
-    let ypx = ops::multiply(poly_y, poly_px, max_degree, tables);
+    let ypx = ops::multiply(&position[1], &momentum[0], max_degree, tables);
     ops::add_inplace(&mut rot, &ypx, one, None);
-    let xpy = ops::multiply(poly_x, poly_py, max_degree, tables);
+    let xpy = ops::multiply(&position[0], &momentum[1], max_degree, tables);
     ops::add_inplace(&mut rot, &xpy, -one, None);
     rot
 }
@@ -55,12 +50,12 @@ pub(super) fn build_rotational_terms(
 // ---------------------------------------------------------------------------
 
 /// U = -sum_{n>=2} c_n T_n
-pub(super) fn build_potential_hamiltonian(
-    poly_t: &[Poly],
+fn build_collinear_potential_hamiltonian(
     point: &CollinearPointData,
     max_degree: usize,
     tables: &IndexTables,
 ) -> Poly {
+    let poly_t = build_t_recurrence(max_degree, tables);
     let mut poly_u = ops::zero_list(max_degree, tables);
     for n in 2..=max_degree {
         if n < poly_t.len() {
@@ -71,107 +66,69 @@ pub(super) fn build_potential_hamiltonian(
     poly_u
 }
 
-// ---------------------------------------------------------------------------
-// Complete Hamiltonian assembly
-// ---------------------------------------------------------------------------
-
-/// Build H = T + U + C for a collinear libration point, truncated to `max_degree`.
-///
-/// For triangular points, call with `TriangularPointData` which uses the
-/// Legendre A_n expansion instead of Chebyshev T_n.
-pub(super) fn assemble_cr3bp_hamiltonian_collinear(
-    point: &CollinearPointData,
-    max_degree: usize,
-) -> Poly {
-    let tables = IndexTables::new(max_degree);
-    let one = C64::new(1.0, 0.0);
-
-    let vars: Vec<Poly> = (0..6)
-        .map(|i| ops::poly_variable(i, max_degree, &tables))
-        .collect();
-    let (poly_x, poly_y, poly_z) = (&vars[0], &vars[1], &vars[2]);
-    let (poly_px, poly_py, poly_pz) = (&vars[3], &vars[4], &vars[5]);
-
-    let mut h = ops::zero_list(max_degree, &tables);
-
-    let ke = build_kinetic_hamiltonian(poly_px, poly_py, poly_pz, max_degree, &tables);
-    ops::add_inplace(&mut h, &ke, one, None);
-
-    let rot = build_rotational_terms(poly_x, poly_y, poly_px, poly_py, max_degree, &tables);
-    ops::add_inplace(&mut h, &rot, one, None);
-
-    let ts = build_t_recurrence(poly_x, poly_y, poly_z, max_degree, &tables);
-    let u = build_potential_hamiltonian(&ts, point, max_degree, &tables);
-    ops::add_inplace(&mut h, &u, one, None);
-
-    // Remove constant term (equilibrium energy)
-    if !h[0].is_empty() {
-        h[0][0] = C64::new(0.0, 0.0);
-    }
-    h
-}
-
-/// Build H for a triangular libration point (L4 or L5), truncated to `max_degree`.
-pub(super) fn assemble_cr3bp_hamiltonian_triangular(
+fn build_triangular_potential_hamiltonian(
     point: &TriangularPointData,
     max_degree: usize,
+    tables: &IndexTables,
 ) -> Poly {
-    let tables = IndexTables::new(max_degree);
-    let one = C64::new(1.0, 0.0);
+    let (position, _) = build_canonical_basis(max_degree, tables);
     let mu = point.mu;
     let sgn = point.sign;
 
-    let vars: Vec<Poly> = (0..6)
-        .map(|i| ops::poly_variable(i, max_degree, &tables))
-        .collect();
-    let (poly_x, poly_y, poly_z) = (&vars[0], &vars[1], &vars[2]);
-    let (poly_px, poly_py, poly_pz) = (&vars[3], &vars[4], &vars[5]);
-
-    let mut h = ops::zero_list(max_degree, &tables);
-
-    // Kinetic energy
-    let ke = build_kinetic_hamiltonian(poly_px, poly_py, poly_pz, max_degree, &tables);
-    ops::add_inplace(&mut h, &ke, one, None);
-
-    // Coriolis
-    let rot = build_rotational_terms(poly_x, poly_y, poly_px, poly_py, max_degree, &tables);
-    ops::add_inplace(&mut h, &rot, one, None);
-
-    // Linear terms: (1/2 - mu)*x - sgn*sqrt(3)/2 * y
-    let mut lin = ops::zero_list(max_degree, &tables);
-    ops::add_inplace(&mut lin, poly_x, C64::new(0.5 - mu, 0.0), None);
+    let mut potential = ops::zero_list(max_degree, tables);
+    ops::add_inplace(&mut potential, &position[0], C64::new(0.5 - mu, 0.0), None);
     ops::add_inplace(
-        &mut lin,
-        poly_y,
+        &mut potential,
+        &position[1],
         C64::new(-sgn * (3.0_f64).sqrt() / 2.0, 0.0),
         None,
     );
-    ops::add_inplace(&mut h, &lin, one, None);
 
-    // Inverse distance expansions
     let sqrt3_half = (3.0_f64).sqrt() / 2.0;
-    let (d_sx, d_sy) = (0.5, sgn * sqrt3_half);
-    let (d_jx, d_jy) = (-0.5, sgn * sqrt3_half);
+    let inv_r_s = build_a_recurrence((0.5, sgn * sqrt3_half), max_degree, tables);
+    let inv_r_j = build_a_recurrence((-0.5, sgn * sqrt3_half), max_degree, tables);
 
-    let poly_a_s = build_a_recurrence(poly_x, poly_y, poly_z, d_sx, d_sy, max_degree, &tables);
-    let poly_a_j = build_a_recurrence(poly_x, poly_y, poly_z, d_jx, d_jy, max_degree, &tables);
-
-    let mut inv_r_s = ops::zero_list(max_degree, &tables);
-    let mut inv_r_j = ops::zero_list(max_degree, &tables);
-    for n in 0..poly_a_s.len().min(max_degree + 1) {
-        ops::add_inplace(&mut inv_r_s, &poly_a_s[n], one, None);
+    for term in inv_r_s.iter().take(max_degree + 1) {
+        ops::add_inplace(&mut potential, term, C64::new(-(1.0 - mu), 0.0), None);
     }
-    for n in 0..poly_a_j.len().min(max_degree + 1) {
-        ops::add_inplace(&mut inv_r_j, &poly_a_j[n], one, None);
+    for term in inv_r_j.iter().take(max_degree + 1) {
+        ops::add_inplace(&mut potential, term, C64::new(-mu, 0.0), None);
     }
+    potential
+}
 
-    // Potential: -(1-mu)/r_S - mu/r_J
-    let mut u = ops::zero_list(max_degree, &tables);
-    ops::add_inplace(&mut u, &inv_r_s, C64::new(-(1.0 - mu), 0.0), None);
-    ops::add_inplace(&mut u, &inv_r_j, C64::new(-mu, 0.0), None);
-    ops::add_inplace(&mut h, &u, one, None);
+pub(super) fn build_potential_hamiltonian(
+    point: &LibrationPoint,
+    max_degree: usize,
+    tables: &IndexTables,
+) -> Poly {
+    match point {
+        LibrationPoint::Collinear(data) => {
+            build_collinear_potential_hamiltonian(data, max_degree, tables)
+        }
+        LibrationPoint::Triangular(data) => {
+            build_triangular_potential_hamiltonian(data, max_degree, tables)
+        }
+    }
+}
 
-    // Remove constant term
+// ---------------------------------------------------------------------------
+// Complete Hamiltonian assembly
+// ---------------------------------------------------------------------------
+fn assemble_components(
+    kinetic: &Poly,
+    potential: &Poly,
+    rotation: &Poly,
+    max_degree: usize,
+    tables: &IndexTables,
+) -> Poly {
+    let one = C64::new(1.0, 0.0);
+
+    let mut h = ops::zero_list(max_degree, tables);
+    ops::add_inplace(&mut h, kinetic, one, None);
+    ops::add_inplace(&mut h, rotation, one, None);
+    ops::add_inplace(&mut h, potential, one, None);
+
     if !h[0].is_empty() {
         h[0][0] = C64::new(0.0, 0.0);
     }
@@ -181,15 +138,12 @@ pub(super) fn assemble_cr3bp_hamiltonian_triangular(
 /// Unified CR3BP Hamiltonian assembly dispatching on point type.
 ///
 /// This is the single public entry point for callers outside the module.
-pub fn assemble_cr3bp_hamiltonian(point: &super::point::LibrationPoint, max_degree: usize) -> Poly {
-    match point {
-        super::point::LibrationPoint::Collinear(data) => {
-            assemble_cr3bp_hamiltonian_collinear(data, max_degree)
-        }
-        super::point::LibrationPoint::Triangular(data) => {
-            assemble_cr3bp_hamiltonian_triangular(data, max_degree)
-        }
-    }
+pub fn assemble_cr3bp_hamiltonian(point: &LibrationPoint, max_degree: usize) -> Poly {
+    let tables = IndexTables::new(max_degree);
+    let kinetic = build_kinetic_hamiltonian(max_degree, &tables);
+    let rotation = build_rotational_terms(max_degree, &tables);
+    let potential = build_potential_hamiltonian(point, max_degree, &tables);
+    assemble_components(&kinetic, &potential, &rotation, max_degree, &tables)
 }
 
 // ---------------------------------------------------------------------------
@@ -202,14 +156,9 @@ pub(super) fn build_lindstedt_poincare_rhs(
     max_degree: usize,
 ) -> (Poly, Poly, Poly) {
     let tables = IndexTables::new(max_degree);
-
-    let vars: Vec<Poly> = (0..3)
-        .map(|i| ops::poly_variable(i, max_degree, &tables))
-        .collect();
-    let (poly_x, poly_y, poly_z) = (&vars[0], &vars[1], &vars[2]);
-
-    let ts = build_t_recurrence(poly_x, poly_y, poly_z, max_degree, &tables);
-    let rs = build_r_recurrence(poly_x, poly_y, poly_z, &ts, max_degree, &tables);
+    let (position, _) = build_canonical_basis(max_degree, &tables);
+    let ts = build_t_recurrence(max_degree, &tables);
+    let rs = build_r_recurrence(max_degree, &tables);
 
     let mut rhs_x = ops::zero_list(max_degree, &tables);
     let mut sum_yz = ops::zero_list(max_degree, &tables);
@@ -225,8 +174,66 @@ pub(super) fn build_lindstedt_poincare_rhs(
         }
     }
 
-    let rhs_y = ops::multiply(poly_y, &sum_yz, max_degree, &tables);
-    let rhs_z = ops::multiply(poly_z, &sum_yz, max_degree, &tables);
+    let rhs_y = ops::multiply(&position[1], &sum_yz, max_degree, &tables);
+    let rhs_z = ops::multiply(&position[2], &sum_yz, max_degree, &tables);
 
     (rhs_x, rhs_y, rhs_z)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dynamics::hamiltonian::COEFF_ZERO_TOL;
+
+    fn sample_collinear_point() -> LibrationPoint {
+        LibrationPoint::Collinear(CollinearPointData {
+            mu: 0.01215,
+            gamma: 0.15,
+            sign: 1.0,
+            a: -0.8,
+            cn_coeffs: vec![0.0, 0.0, 1.25, -0.5, 0.2],
+            linear_modes: (0.0, 0.0, 0.0),
+            nf_transform: [[C64::new(0.0, 0.0); 6]; 6],
+            nf_transform_inv: [[C64::new(0.0, 0.0); 6]; 6],
+        })
+    }
+
+    #[test]
+    fn kinetic_hamiltonian_has_half_weight_on_squared_momenta() {
+        let tables = IndexTables::new(2);
+        let kinetic = build_kinetic_hamiltonian(2, &tables);
+        let point = [
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(2.0, 0.0),
+            C64::new(-4.0, 0.0),
+            C64::new(1.0, 0.0),
+        ];
+        let value = ops::evaluate(&kinetic, &point, &tables);
+        assert!((value - C64::new(10.5, 0.0)).norm() < COEFF_ZERO_TOL);
+    }
+
+    #[test]
+    fn rotational_terms_match_coriolis_form() {
+        let tables = IndexTables::new(2);
+        let rotation = build_rotational_terms(2, &tables);
+        let point = [
+            C64::new(3.0, 0.0),
+            C64::new(-2.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(5.0, 0.0),
+            C64::new(7.0, 0.0),
+            C64::new(0.0, 0.0),
+        ];
+        let value = ops::evaluate(&rotation, &point, &tables);
+        assert!((value - C64::new(-31.0, 0.0)).norm() < COEFF_ZERO_TOL);
+    }
+
+    #[test]
+    fn assembled_hamiltonian_clears_equilibrium_constant() {
+        let point = sample_collinear_point();
+        let h = assemble_cr3bp_hamiltonian(&point, 4);
+        assert!(h[0][0].norm() < COEFF_ZERO_TOL);
+    }
 }
