@@ -32,22 +32,25 @@ pub struct MsisCalcOutput {
     pub tex: f64,
 }
 
+/// Sentinel value indicating an uninitialized or invalidated cache slot.
+const CACHE_SENTINEL: f64 = -9999.0;
+
 #[derive(Clone)]
 pub struct MsisCalcCache {
     telemetry: CacheHandle,
-    pub last_day: f64,
-    pub last_utsec: f64,
-    pub last_lat: f64,
-    pub last_lon: f64,
-    pub last_z: f64,
-    pub last_sflux: f64,
-    pub last_sfluxavg: f64,
-    pub last_ap: [f64; 7],
-    pub gf: [f64; MAXNBF],
-    pub sz: SplineTable,
-    pub iz: isize,
-    pub tpro: TnProfile,
-    pub dpro: Vec<DnProfile>,
+    last_day: f64,
+    last_utsec: f64,
+    last_lat: f64,
+    last_lon: f64,
+    last_z: f64,
+    last_sflux: f64,
+    last_sfluxavg: f64,
+    last_ap: [f64; 7],
+    gf: [f64; MAXNBF],
+    sz: SplineTable,
+    iz: isize,
+    tpro: TnProfile,
+    dpro: Vec<DnProfile>,
 }
 
 impl Default for MsisCalcCache {
@@ -63,20 +66,54 @@ impl MsisCalcCache {
         telemetry.set_entries(1);
         Self {
             telemetry,
-            last_day: -9999.0,
-            last_utsec: -9999.0,
-            last_lat: -9999.0,
-            last_lon: -9999.0,
-            last_z: -9999.0,
-            last_sflux: -9999.0,
-            last_sfluxavg: -9999.0,
-            last_ap: [-9999.0; 7],
+            last_day: CACHE_SENTINEL,
+            last_utsec: CACHE_SENTINEL,
+            last_lat: CACHE_SENTINEL,
+            last_lon: CACHE_SENTINEL,
+            last_z: CACHE_SENTINEL,
+            last_sflux: CACHE_SENTINEL,
+            last_sfluxavg: CACHE_SENTINEL,
+            last_ap: [CACHE_SENTINEL; 7],
             gf: [0.0; MAXNBF],
             sz: [[0.0; 5]; 6],
             iz: -1,
             tpro: TnProfile::default(),
             dpro: vec![DnProfile::default(); NSPEC],
         }
+    }
+
+    /// Reset all cached inputs so the next evaluation recomputes everything.
+    pub fn invalidate(&mut self) {
+        self.last_day = CACHE_SENTINEL;
+        self.last_utsec = CACHE_SENTINEL;
+        self.last_lat = CACHE_SENTINEL;
+        self.last_lon = CACHE_SENTINEL;
+        self.last_z = CACHE_SENTINEL;
+        self.last_sflux = CACHE_SENTINEL;
+        self.last_sfluxavg = CACHE_SENTINEL;
+        self.last_ap = [CACHE_SENTINEL; 7];
+    }
+
+    /// Check whether the cached globe computation is still valid for the given inputs.
+    pub fn is_valid_for(&self, input: &MsisCalcInput) -> bool {
+        input.day == self.last_day
+            && input.utsec == self.last_utsec
+            && input.lat == self.last_lat
+            && input.lon == self.last_lon
+            && input.sflux == self.last_sflux
+            && input.sfluxavg == self.last_sfluxavg
+            && input.ap == self.last_ap
+    }
+
+    /// Record that the cache was refreshed with the given inputs.
+    pub fn update(&mut self, input: &MsisCalcInput) {
+        self.last_day = input.day;
+        self.last_utsec = input.utsec;
+        self.last_lat = input.lat;
+        self.last_lon = input.lon;
+        self.last_sflux = input.sflux;
+        self.last_sfluxavg = input.sfluxavg;
+        self.last_ap = input.ap;
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -94,11 +131,11 @@ pub fn msiscalc(
     cache: &mut MsisCalcCache,
     input: MsisCalcInput,
 ) -> Result<MsisCalcOutput, String> {
-    if !state.initflag {
+    if !state.flags.initflag {
         state.msisinit(MsisInitOptions::default())?;
     }
 
-    let zeta = if state.zaltflag {
+    let zeta = if state.flags.zaltflag {
         alt2gph(input.lat, input.z)
     } else {
         input.z
@@ -111,22 +148,14 @@ pub fn msiscalc(
             &crate::environment::atmosphere::nrlmsis21::constants::NODES_TN,
             crate::environment::atmosphere::nrlmsis21::constants::ND + 2,
             kmax,
-            &state.eta_tn,
+            &state.params.eta_tn,
         );
         cache.sz = sz;
         cache.iz = iz;
         cache.last_z = zeta;
     }
 
-    let cache_needs_refresh = input.day != cache.last_day
-        || input.utsec != cache.last_utsec
-        || input.lat != cache.last_lat
-        || input.lon != cache.last_lon
-        || input.sflux != cache.last_sflux
-        || input.sfluxavg != cache.last_sfluxavg
-        || input.ap != cache.last_ap;
-
-    if cache_needs_refresh {
+    if !cache.is_valid_for(&input) {
         cache.telemetry.record_miss();
         globe(
             state,
@@ -142,17 +171,11 @@ pub fn msiscalc(
         );
         cache.tpro = tfnparm(state, &cache.gf);
         for ispec in 2..NSPEC {
-            if state.specflag[ispec] {
+            if state.flags.specflag[ispec] {
                 cache.dpro[ispec] = dfnparm(state, ispec, &cache.gf, &cache.tpro)?;
             }
         }
-        cache.last_day = input.day;
-        cache.last_utsec = input.utsec;
-        cache.last_lat = input.lat;
-        cache.last_lon = input.lon;
-        cache.last_sflux = input.sflux;
-        cache.last_sfluxavg = input.sfluxavg;
-        cache.last_ap = input.ap;
+        cache.update(&input);
     } else {
         cache.telemetry.record_hit();
     }
@@ -206,7 +229,7 @@ pub fn msiscalc(
     let hrfact = 0.5 * (1.0 + (H_GAMMA * (zeta - ZETA_GAMMA)).tanh());
     let mut dn = [RP_MISSING_DENSITY; NSPEC];
     for ispec in 2..NSPEC {
-        if state.specflag[ispec] {
+        if state.flags.specflag[ispec] {
             dn[ispec] = dfnx(
                 state,
                 zeta,
@@ -223,10 +246,10 @@ pub fn msiscalc(
         }
     }
 
-    if state.specflag[1] {
+    if state.flags.specflag[1] {
         let mut mass_density = 0.0;
         for i in 1..NSPEC {
-            mass_density += dn[i] * state.masswgt[i];
+            mass_density += dn[i] * state.params.masswgt[i];
         }
         dn[1] = mass_density;
     } else {
