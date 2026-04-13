@@ -7,6 +7,13 @@ use super::{
 };
 use crate::math::numerics::math::{add3, cross3, scale3};
 
+/// Convergence tolerance for Halley iteration on the universal variable.
+const HALLEY_CONVERGENCE_TOL: f64 = 1.0e-12;
+
+/// When |x − 1| falls below this threshold the Lancaster-Blanchard T(x) function
+/// switches to its sigma-series expansion to avoid the near-parabolic singularity.
+const SERIES_EXPANSION_THRESHOLD: f64 = 1.0e-2;
+
 const SIGMA_FACTORS: [f64; 25] = [
     4e-1,
     2.142857142857143e-001,
@@ -45,7 +52,7 @@ impl LambertSolver for LancasterBlanchardSolver {
 }
 
 pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, LambertSolveError> {
-    let tol = 1.0e-12;
+    let tol = HALLEY_CONVERGENCE_TOL;
     let geometry = lambert_geometry(request.r1, request.r2)?;
     let dtheta = lancaster_transfer_angle(request.path, geometry.base_angle);
     let mut tangential1;
@@ -337,7 +344,7 @@ fn lancaster_blanchard(x: f64, q: f64, revolutions: f64) -> (f64, f64, f64, f64)
         return (t, tp, tpp, tppp);
     }
 
-    if (x - 1.0).abs() < 1.0e-2 {
+    if (x - 1.0).abs() < SERIES_EXPANSION_THRESHOLD {
         let (sig1, dsig1, d2sig1, d3sig1) = sigmax(-e);
         let (sig2, dsig2, d2sig2, d3sig2) = sigmax(-e * q * q);
         let t = sig1 - q.powi(3) * sig2;

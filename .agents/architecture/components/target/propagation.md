@@ -151,11 +151,16 @@ impl<'a> FiniteBurnExecutor<'a> {
     /// `dynamics` is passed per-call (not stored on the executor) because
     /// the dynamics model may be recomposed between burn segments when
     /// thrust perturbations change the force model.
+    ///
+    /// Uses `&dyn DynamicsModel` (not `PropagationDynamics`) because the
+    /// executor only calls `rhs()` via the integrator and event helpers.
+    /// `AccelDiagnosticsProvider` is not needed at this level — diagnostics
+    /// are collected by the outer `run_prepared()` loop.
     pub(crate) fn execute(
         &self,
         state: &[f64],
         t_start: f64,
-        dynamics: &dyn PropagationDynamics,
+        dynamics: &dyn DynamicsModel,
     ) -> LeibnizResult<FiniteBurnSegment>;
 
     /// Find the time at which fuel is depleted during this burn.
@@ -191,7 +196,7 @@ impl<'a> FiniteBurnExecutor<'a> {
 
 - `service.rs` does not contain finite-burn integration logic.
 - `FiniteBurnExecutor` is independently unit-testable with a mock
-  `PropagationDynamics`.
+  `DynamicsModel`.
 - All finite-burn propagation tests pass.
 
 ---
