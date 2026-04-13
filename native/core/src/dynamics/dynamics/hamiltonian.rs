@@ -182,6 +182,10 @@ impl DynamicsModel for HamiltonianModel {
         STATE_DIM
     }
 
+    fn model_spec(&self) -> Option<ModelSpec> {
+        Some(self.model_spec())
+    }
+
     fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         let state: &[f64; STATE_DIM] = y.try_into().map_err(|_| {
             LeibnizError::integration("HamiltonianModel expects a 6D canonical state [q, p]")

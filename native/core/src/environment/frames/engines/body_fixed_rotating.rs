@@ -1,10 +1,11 @@
-use super::{FrameTransformResult, frame_body, require_reference_positions, validate_body_length};
+use super::{FrameEngine, FrameTransformResult, frame_body, require_reference_positions, validate_body_length};
 use crate::{
     runtime::context::Context,
     runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::{
         FrameBundle, FrameContext, finite_difference_rotation_rate, mul_mat3_vec3,
         resolve_trajectory_times,
+        frame::{Frame, FrameAxes},
     },
     math::numerics::{
         interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
@@ -12,9 +13,26 @@ use crate::{
     },
 };
 
+pub(super) struct BodyFixedRotatingEngine;
+
+impl FrameEngine for BodyFixedRotatingEngine {
+    fn accepts(&self, frame: &Frame) -> bool {
+        matches!(&frame.axes, FrameAxes::BodyFixed(_))
+    }
+
+    fn transform(
+        &self,
+        ctx: &Context<'_>,
+        frame: &Frame,
+        frame_ctx: &FrameContext<'_>,
+    ) -> LeibnizResult<FrameTransformResult> {
+        transform(ctx, frame, frame_ctx)
+    }
+}
+
 pub(crate) fn transform(
     ctx: &Context<'_>,
-    frame: &crate::environment::frames::Frame,
+    frame: &Frame,
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
     let sample_times = frame_ctx.trajectory.sample_times.ok_or_else(|| {
