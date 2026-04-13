@@ -1,19 +1,16 @@
-use super::{
-    SharedPropagationContext, diagnostics::collect_requested_accel_diagnostics,
-    request::PropagationRequest,
-};
+use super::{SharedPropagationContext, request::PropagationRequest};
 use crate::{
     runtime::context::Context,
     dynamics::dynamics::{
         DynamicsRequest, ManeuverForceSpec, ModelSpec, PreparedDynamics, PropagationDynamics,
         cache::CacheStats,
-        context::{StateFrame, StateLayout},
-        perturbations::{AccelDiagnostics, PerturbationConfig, egm_service::egm_cache_snapshot},
+        context::StateLayout,
+        perturbations::{AccelDiagnostics, PerturbationConfig},
         prepare_dynamics,
         providers::{ProviderCacheStats, ResolvedEnvironment},
     },
     runtime::errors::LeibnizResult,
-    environment::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
+    environment::frames::FrameOrigin,
     dynamics::integrators::{
         IntegrationResult, IntegratorConfig, IntegratorMethod, validate_steps, validate_tol,
     },
@@ -23,14 +20,23 @@ use crate::{
             prepare_frame_resolver,
         },
         event_search::find_nth_event,
-        guidance::{GuidanceLaw, SharedGuidanceLaw},
-        segment::{SegmentResult, apply_dv, propagate_segment, resolve_burn_origin, resolve_dv},
-        types::{FrameReference, ManeuverCommand, ManeuverPlan},
+        guidance::SharedGuidanceLaw,
+        segment::{apply_dv, propagate_segment, resolve_burn_origin, resolve_dv},
+        types::{ManeuverCommand, ManeuverPlan},
     },
     analysis::observability::run_observed,
-    dynamics::trajectory::{Trajectory, TrajectoryMetadata},
+    dynamics::trajectory::Trajectory,
     runtime::validation::{Validatable, Validated, require_all_finite},
 };
+
+use super::event_dispatch::EventState;
+use super::finite_burn::{
+    FiniteBurnExecution, FiniteBurnExecutor, PreparedFiniteBurnDuration, PreparedFiniteGuidance,
+    PreparedFiniteRuntime,
+};
+use super::response::{ResponseBuilder, RuntimeHistory, segment_output_grid};
+
+// ── Public types ────────────────────────────────────────────────────────────
 
 /// Outcome of an event detection during propagation.
 ///
@@ -74,6 +80,23 @@ pub struct ManeuverOutcome {
     pub message: Option<String>,
 }
 
+// Architecture decision: enrich ManeuverOutcome with computed properties
+// per cleanup.md section 1 (anemic model enrichment).
+impl ManeuverOutcome {
+    /// Whether this maneuver was actually executed.
+    pub fn is_executed(&self) -> bool {
+        self.status == ManeuverOutcomeStatus::Executed
+    }
+
+    /// Total delta-v magnitude in m/s, computed from the delta-v vector.
+    /// Returns `None` for finite burns (which track delta-v differently)
+    /// or unexecuted maneuvers.
+    pub fn total_delta_v_magnitude(&self) -> Option<f64> {
+        self.delta_v_mps
+            .map(crate::math::numerics::math::norm3)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManeuverExecutionReport {
     pub outcomes: Vec<ManeuverOutcome>,
@@ -89,8 +112,11 @@ pub struct PropagationResponse {
     pub provider_cache_stats: ProviderCacheStats,
     pub egm_cache_stats: CacheStats,
 }
+
+// ── Internal command types ──────────────────────────────────────────────────
+
 #[derive(Debug, Clone, PartialEq)]
-enum PreparedCommandOutcome {
+pub(crate) enum PreparedCommandOutcome {
     ImpulsiveExecuted {
         burn: crate::dynamics::maneuvers::types::ImpulsiveBurnSpec,
         epoch: f64,
@@ -110,55 +136,40 @@ struct PreparedPlanExecution {
 }
 
 #[derive(Clone)]
-enum PreparedBurnTrigger {
+pub(crate) enum PreparedBurnTrigger {
     Epoch(f64),
     Event(PreparedEventTrigger),
 }
 
 #[derive(Clone)]
-struct PreparedEventTrigger {
-    condition: PreparedEventCondition,
-    occurrence: u32,
-    window: Option<[f64; 2]>,
-    offset: f64,
+pub(crate) struct PreparedEventTrigger {
+    pub(crate) condition: PreparedEventCondition,
+    pub(crate) occurrence: u32,
+    pub(crate) window: Option<[f64; 2]>,
+    pub(crate) offset: f64,
 }
 
-#[derive(Clone)]
-enum PreparedFiniteBurnDuration {
-    FixedSeconds(f64),
-    UntilEvent(PreparedEventCondition),
-    UntilDepletion,
+pub(crate) struct PreparedImpulsiveRuntime {
+    pub(crate) command_index: usize,
+    pub(crate) burn: crate::dynamics::maneuvers::types::ImpulsiveBurnSpec,
+    pub(crate) trigger: PreparedBurnTrigger,
+    pub(crate) frame_resolver: PreparedFrameResolver,
 }
 
-struct PreparedImpulsiveRuntime {
-    command_index: usize,
-    burn: crate::dynamics::maneuvers::types::ImpulsiveBurnSpec,
-    trigger: PreparedBurnTrigger,
-    frame_resolver: PreparedFrameResolver,
-}
-
-struct PreparedFiniteRuntime {
-    command_index: usize,
-    trigger: PreparedBurnTrigger,
-    duration: PreparedFiniteBurnDuration,
-    dynamics: PreparedDynamics<'static>,
-    dry_mass_kg: f64,
-}
-
-enum PreparedRuntimeCommand {
+pub(crate) enum PreparedRuntimeCommand {
     Impulsive(PreparedImpulsiveRuntime),
     Finite(PreparedFiniteRuntime),
 }
 
 impl PreparedRuntimeCommand {
-    fn command_index(&self) -> usize {
+    pub(crate) fn command_index(&self) -> usize {
         match self {
             Self::Impulsive(command) => command.command_index,
             Self::Finite(command) => command.command_index,
         }
     }
 
-    fn trigger(&self) -> &PreparedBurnTrigger {
+    pub(crate) fn trigger(&self) -> &PreparedBurnTrigger {
         match self {
             Self::Impulsive(command) => &command.trigger,
             Self::Finite(command) => &command.trigger,
@@ -166,7 +177,7 @@ impl PreparedRuntimeCommand {
     }
 }
 
-struct PreparedExecutionPlan {
+pub(crate) struct PreparedExecutionPlan {
     commands: Vec<PreparedRuntimeCommand>,
 }
 
@@ -175,11 +186,11 @@ impl PreparedExecutionPlan {
         Self { commands }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.commands.is_empty()
     }
 
-    fn commands(&self) -> &[PreparedRuntimeCommand] {
+    pub(crate) fn commands(&self) -> &[PreparedRuntimeCommand] {
         &self.commands
     }
 }
@@ -210,174 +221,6 @@ impl QueueEntry<'_> {
     }
 }
 
-struct ExecutedFiniteBurn {
-    segment: SegmentResult,
-    metadata: FiniteBurnExecution,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct FiniteBurnExecution {
-    command_index: usize,
-    start_time: f64,
-    end_time: f64,
-    actual_duration_s: f64,
-    fuel_consumed_kg: f64,
-    achieved_delta_v: f64,
-}
-
-struct RuntimeHistory {
-    dim: Option<usize>,
-    times: Vec<f64>,
-    states_flat: Vec<f64>,
-    derivatives_flat: Vec<f64>,
-}
-
-struct PreparedFiniteGuidance {
-    frame: FrameReference,
-    frame_resolver: PreparedFrameResolver,
-    guidance: SharedGuidanceLaw,
-}
-
-impl PreparedFiniteGuidance {
-    fn new(
-        frame: FrameReference,
-        frame_resolver: PreparedFrameResolver,
-        guidance: SharedGuidanceLaw,
-    ) -> Self {
-        Self {
-            frame,
-            frame_resolver,
-            guidance,
-        }
-    }
-}
-
-impl std::fmt::Debug for PreparedFiniteGuidance {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreparedFiniteGuidance")
-            .field("frame", &self.frame)
-            .field("guidance", &self.guidance)
-            .finish_non_exhaustive()
-    }
-}
-
-impl GuidanceLaw for PreparedFiniteGuidance {
-    fn direction(&self, t: f64, state: &[f64]) -> [f64; 3] {
-        let direction = self.guidance.direction(t, state);
-        let frame_origin = self.frame_resolver.state_at(state, t);
-        resolve_dv(state, &direction, &self.frame, &frame_origin)
-    }
-
-    fn throttle(&self, t: f64, state: &[f64]) -> f64 {
-        self.guidance.throttle(t, state)
-    }
-}
-
-impl RuntimeHistory {
-    fn new() -> Self {
-        Self {
-            dim: None,
-            times: Vec::new(),
-            states_flat: Vec::new(),
-            derivatives_flat: Vec::new(),
-        }
-    }
-
-    fn append_segment(
-        &mut self,
-        times: Vec<f64>,
-        states_flat: Vec<f64>,
-        derivatives_flat: Vec<f64>,
-    ) -> LeibnizResult<()> {
-        if times.is_empty() {
-            return Ok(());
-        }
-
-        let dim = states_flat.len() / times.len();
-        if dim == 0 || states_flat.len() != times.len() * dim {
-            return Err(crate::runtime::errors::LeibnizError::validation(
-                "segment history shape does not match segment time grid",
-            ));
-        }
-        if derivatives_flat.len() != states_flat.len() {
-            return Err(crate::runtime::errors::LeibnizError::validation(
-                "segment derivatives do not align with segment state history",
-            ));
-        }
-
-        match self.dim {
-            Some(existing) if existing != dim => {
-                return Err(crate::runtime::errors::LeibnizError::validation(format!(
-                    "maneuver runtime produced inconsistent state dimensions: {existing} then {dim}"
-                )));
-            }
-            Some(_) => {}
-            None => self.dim = Some(dim),
-        }
-
-        if times.windows(2).any(|pair| pair[1] <= pair[0]) {
-            return Err(crate::runtime::errors::LeibnizError::validation(
-                "segment times must be strictly increasing",
-            ));
-        }
-
-        let row_offset = match (self.times.last().copied(), times.first().copied()) {
-            (Some(previous), Some(current)) if (current - previous).abs() <= 1.0e-12 => {
-                let state_start = self.states_flat.len().saturating_sub(dim);
-                self.states_flat[state_start..].copy_from_slice(&states_flat[..dim]);
-                let deriv_start = self.derivatives_flat.len().saturating_sub(dim);
-                self.derivatives_flat[deriv_start..].copy_from_slice(&derivatives_flat[..dim]);
-                1
-            }
-            (Some(previous), Some(current)) if current < previous => {
-                return Err(crate::runtime::errors::LeibnizError::validation(format!(
-                    "maneuver runtime produced non-monotonic segment times: {previous} then {current}"
-                )));
-            }
-            _ => 0,
-        };
-
-        if row_offset >= times.len() {
-            return Ok(());
-        }
-
-        self.times.extend(times.into_iter().skip(row_offset));
-        self.states_flat
-            .extend(states_flat.into_iter().skip(row_offset * dim));
-        self.derivatives_flat
-            .extend(derivatives_flat.into_iter().skip(row_offset * dim));
-        Ok(())
-    }
-
-    fn into_integration_result(
-        self,
-        final_state: Vec<f64>,
-        accepted_steps: usize,
-        rejected_steps: usize,
-        event_hit: bool,
-        event_time: Option<f64>,
-        event_state: Option<Vec<f64>>,
-        event_edge: Option<crate::dynamics::events::EventEdge>,
-        event_value: Option<f64>,
-    ) -> IntegrationResult {
-        IntegrationResult {
-            dim: self.dim.unwrap_or(final_state.len()),
-            times: self.times,
-            states_flat: self.states_flat,
-            derivatives_flat: self.derivatives_flat,
-            internal_times: None,
-            internal_states_flat: None,
-            accepted_steps,
-            rejected_steps,
-            event_hit,
-            event_time,
-            event_state,
-            event_edge,
-            event_value,
-        }
-    }
-}
-
 fn record_command_outcome(
     command_outcomes: &mut [Option<PreparedCommandOutcome>],
     command_index: usize,
@@ -387,7 +230,7 @@ fn record_command_outcome(
 }
 
 #[derive(Debug, Clone)]
-enum PreparedFrameOrigin {
+pub(crate) enum PreparedFrameOrigin {
     Fixed(FrameOrigin),
 }
 
@@ -409,213 +252,14 @@ impl PreparedFrameOrigin {
         Self::Fixed(origin)
     }
 
-    fn into_frame_origin(self) -> FrameOrigin {
+    pub(crate) fn into_frame_origin(self) -> FrameOrigin {
         match self {
             Self::Fixed(origin) => origin,
         }
     }
 }
 
-/// Consume an `IntegrationResult`, moving times/states/derivatives into a
-/// `Trajectory` and returning the remaining fields.
-fn build_trajectory_owned(
-    result: IntegrationResult,
-    model: &dyn PropagationDynamics,
-    epoch_et: Option<f64>,
-    origin: PreparedFrameOrigin,
-) -> LeibnizResult<(Trajectory, Option<EventOutcome>)> {
-    let ctx = model.context();
-    let origin = origin.into_frame_origin();
-    let event = if result.event_hit {
-        Some(EventOutcome {
-            time: result.event_time.unwrap_or(f64::NAN),
-            state: result.event_state.unwrap_or_default(),
-            edge: result
-                .event_edge
-                .unwrap_or(crate::dynamics::events::EventEdge::AtSurface),
-            value: result.event_value.unwrap_or(f64::NAN),
-        })
-    } else {
-        None
-    };
-    // Map DynamicsContext.frame (StateFrame) → FrameAxes
-    let axes = match ctx.frame {
-        StateFrame::InertialCartesian => FrameAxes::Inertial(InertialAxes::J2000),
-        StateFrame::Cr3bpRotating => match &origin {
-            FrameOrigin::SystemBarycenter { primary, secondary } => FrameAxes::Synodic {
-                primary: primary.clone(),
-                secondary: secondary.clone(),
-            },
-            _ => FrameAxes::Synodic {
-                primary: "unknown".into(),
-                secondary: "unknown".into(),
-            },
-        },
-        StateFrame::Unknown => FrameAxes::Unknown,
-    };
-    let frame = Frame::new(origin, axes);
-    let trajectory = Trajectory::new(
-        result.times,
-        result.states_flat,
-        result.dim,
-        frame,
-        ctx.units,
-        TrajectoryMetadata {
-            epoch_et,
-            state_layout: ctx.state_layout,
-            accepted_steps: result.accepted_steps,
-            rejected_steps: result.rejected_steps,
-        },
-        Some(result.derivatives_flat),
-    )?;
-    Ok((trajectory, event))
-}
-
-fn should_resample_maneuver_output_to_grid(trajectory: &Trajectory, t_eval: &[f64]) -> bool {
-    t_eval.len() >= 2 && trajectory.times() != t_eval
-}
-
-fn segment_output_grid(
-    requested_t_eval: &[f64],
-    t_start: f64,
-    t_end: f64,
-    min_steps: usize,
-) -> Vec<f64> {
-    let mut times: Vec<f64> = requested_t_eval
-        .iter()
-        .copied()
-        .filter(|time| *time > t_start + 1.0e-12 && *time < t_end - 1.0e-12)
-        .collect();
-    times.insert(0, t_start);
-    times.push(t_end);
-
-    if times.len() < min_steps {
-        times.extend(crate::dynamics::maneuvers::segment::linspace(
-            t_start, t_end, min_steps,
-        ));
-    }
-
-    times.sort_by(|left, right| left.total_cmp(right));
-    let mut deduped: Vec<f64> = Vec::with_capacity(times.len());
-    for time in times {
-        let should_push = match deduped.last().copied() {
-            Some(previous) => (time - previous).abs() > 1.0e-12,
-            None => true,
-        };
-        if should_push {
-            deduped.push(time);
-        }
-    }
-    deduped
-}
-
-fn delta_v_vector_mps(delta_v_kmps: [f64; 3]) -> [f64; 3] {
-    delta_v_kmps.map(|component| component * 1000.0)
-}
-
-fn delta_v_scalar_mps(delta_v_kmps: f64) -> f64 {
-    delta_v_kmps * 1000.0
-}
-
-fn maneuver_outcome_kind(command: &PreparedRuntimeCommand) -> ManeuverOutcomeKind {
-    match command {
-        PreparedRuntimeCommand::Impulsive(_) => ManeuverOutcomeKind::Impulsive,
-        PreparedRuntimeCommand::Finite(_) => ManeuverOutcomeKind::Finite,
-    }
-}
-
-fn maneuver_scheduled_epoch_et(command: &PreparedRuntimeCommand) -> Option<f64> {
-    match command.trigger() {
-        PreparedBurnTrigger::Epoch(epoch) => Some(*epoch),
-        PreparedBurnTrigger::Event(_) => None,
-    }
-}
-
-fn build_maneuver_report(
-    execution_plan: &PreparedExecutionPlan,
-    command_outcomes: &[PreparedCommandOutcome],
-) -> ManeuverExecutionReport {
-    let mut outcomes = Vec::with_capacity(execution_plan.commands().len());
-    let mut executed_delta_v_mps = 0.0;
-    let mut unresolved_command_count = 0usize;
-
-    for (command, outcome) in execution_plan
-        .commands()
-        .iter()
-        .zip(command_outcomes.iter())
-    {
-        let command_index = command.command_index();
-        let kind = maneuver_outcome_kind(command);
-        let scheduled_epoch_et = maneuver_scheduled_epoch_et(command);
-        let (
-            status,
-            executed_epoch_et,
-            completed_epoch_et,
-            delta_v_mps,
-            mass_delta_kg,
-            message,
-            delta_v_contrib_mps,
-        ) = match outcome {
-            PreparedCommandOutcome::ImpulsiveExecuted { burn, epoch } => (
-                ManeuverOutcomeStatus::Executed,
-                Some(*epoch),
-                Some(*epoch),
-                Some(delta_v_vector_mps(burn.delta_v)),
-                None,
-                None,
-                delta_v_scalar_mps(burn.magnitude()),
-            ),
-            PreparedCommandOutcome::FiniteExecuted(metadata) => (
-                ManeuverOutcomeStatus::Executed,
-                Some(metadata.start_time),
-                Some(metadata.end_time),
-                None,
-                Some(-metadata.fuel_consumed_kg),
-                None,
-                delta_v_scalar_mps(metadata.achieved_delta_v),
-            ),
-            PreparedCommandOutcome::Unresolved { message } => {
-                unresolved_command_count += 1;
-                (
-                    ManeuverOutcomeStatus::Unresolved,
-                    None,
-                    None,
-                    None,
-                    None,
-                    message.clone(),
-                    0.0,
-                )
-            }
-            PreparedCommandOutcome::Skipped { message } => (
-                ManeuverOutcomeStatus::Skipped,
-                None,
-                None,
-                None,
-                None,
-                message.clone(),
-                0.0,
-            ),
-        };
-        executed_delta_v_mps += delta_v_contrib_mps;
-        outcomes.push(ManeuverOutcome {
-            command_index,
-            kind,
-            status,
-            scheduled_epoch_et,
-            executed_epoch_et,
-            completed_epoch_et,
-            delta_v_mps,
-            mass_delta_kg,
-            message,
-        });
-    }
-
-    ManeuverExecutionReport {
-        outcomes,
-        executed_delta_v_mps,
-        unresolved_command_count,
-    }
-}
+// ── PropagationService ──────────────────────────────────────────────────────
 
 pub struct PropagationService;
 
@@ -667,6 +311,8 @@ impl PropagationService {
         Self::run(prepared)
     }
 
+    /// Coordination-only entry point. Delegates finite burns to
+    /// `FiniteBurnExecutor`, response assembly to `ResponseBuilder`.
     fn run_prepared(prepared: PreparedPropagation<'_>) -> LeibnizResult<PropagationResponse> {
         run_observed(
             "propagation.run",
@@ -698,44 +344,23 @@ impl PropagationService {
                     event,
                     event_options,
                 )?;
-                let maneuver_report = (!execution_plan.is_empty())
-                    .then(|| build_maneuver_report(&execution_plan, &execution.command_outcomes));
-                let accel_diagnostics = collect_requested_accel_diagnostics(
+                let builder = ResponseBuilder::new(
+                    &dynamics,
+                    &execution_plan,
                     diagnostics,
-                    &execution.result,
-                    dynamics.model.as_ref(),
-                );
-                let (mut trajectory, event) = build_trajectory_owned(
-                    execution.result,
-                    dynamics.model.as_ref(),
+                    output_sampling,
+                    &t_eval,
                     epoch_et,
                     origin,
-                )?;
-                if matches!(
-                    output_sampling,
-                    crate::dynamics::propagation::options::OutputSampling::RequestedGrid
-                ) && should_resample_maneuver_output_to_grid(&trajectory, &t_eval)
-                {
-                    trajectory = trajectory.sample_at(&t_eval)?;
-                }
-                let provider_cache_stats = dynamics
-                    .environment
-                    .as_ref()
-                    .map(ResolvedEnvironment::cache_stats)
-                    .unwrap_or_default();
-                let egm_cache_stats = egm_cache_snapshot().stats;
-                Ok(PropagationResponse {
-                    trajectory,
-                    event,
-                    maneuver_report,
-                    accel_diagnostics,
-                    provider_cache_stats,
-                    egm_cache_stats,
-                })
+                );
+                builder.build(execution.result, execution.command_outcomes)
             },
         )
     }
 
+    /// Execute the maneuver command queue, coordinating coast segments,
+    /// impulsive burns, and finite burns. Delegates finite burn execution
+    /// to `FiniteBurnExecutor` and tracks event state via `EventState`.
     fn execute_prepared_runtime<'event>(
         coast_dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
         plan: &PreparedExecutionPlan,
@@ -759,13 +384,9 @@ impl PropagationService {
             std::iter::repeat_with(|| None)
                 .take(plan.commands().len())
                 .collect();
+        let mut event_state = EventState::new();
 
-        let mut hit_event = false;
-        let mut hit_event_time: Option<f64> = None;
-        let mut hit_event_state: Option<Vec<f64>> = None;
-        let mut hit_event_edge: Option<crate::dynamics::events::EventEdge> = None;
-        let mut hit_event_value: Option<f64> = None;
-
+        // Build the command queue
         let mut queued_commands = Vec::with_capacity(plan.commands().len());
         for command in plan.commands() {
             let command_index = command.command_index();
@@ -797,6 +418,7 @@ impl PropagationService {
             }
         }
 
+        // Process each queued command
         for entry in queued_commands {
             let command_index = entry.command_index();
             if current_time >= t_end - 1.0e-12 {
@@ -812,7 +434,7 @@ impl PropagationService {
                 );
                 continue;
             }
-            if hit_event && user_event_options.terminal {
+            if event_state.should_terminate(user_event_options.terminal) {
                 record_command_outcome(
                     &mut command_outcomes,
                     command_index,
@@ -853,23 +475,17 @@ impl PropagationService {
                             user_event.as_mut(),
                             &user_event_options,
                         )?;
+                        event_state.record_from_segment(&leg);
                         current_state = leg.final_state;
-                        current_time = if leg.event_hit && user_event_options.terminal {
-                            leg.event_time.unwrap_or(*epoch)
+                        current_time = if event_state.hit && user_event_options.terminal {
+                            event_state.time.unwrap_or(*epoch)
                         } else {
                             *epoch
                         };
                         accepted_steps += leg.accepted_steps;
                         rejected_steps += leg.rejected_steps;
-                        if leg.event_hit {
-                            hit_event = true;
-                            hit_event_time = leg.event_time;
-                            hit_event_state = leg.event_state.clone();
-                            hit_event_edge = leg.event_edge;
-                            hit_event_value = leg.event_value;
-                        }
                         history.append_segment(leg.times, leg.states_flat, leg.derivatives_flat)?;
-                        if hit_event && user_event_options.terminal {
+                        if event_state.should_terminate(user_event_options.terminal) {
                             record_command_outcome(
                                 &mut command_outcomes,
                                 command_index,
@@ -912,6 +528,7 @@ impl PropagationService {
                         continue;
                     }
 
+                    // Coast to search window start
                     if search_start - current_time > 1.0e-14 {
                         let segment_t_eval = segment_output_grid(
                             requested_t_eval,
@@ -927,23 +544,17 @@ impl PropagationService {
                             user_event.as_mut(),
                             &user_event_options,
                         )?;
+                        event_state.record_from_segment(&leg);
                         current_state = leg.final_state;
-                        current_time = if leg.event_hit && user_event_options.terminal {
-                            leg.event_time.unwrap_or(search_start)
+                        current_time = if event_state.hit && user_event_options.terminal {
+                            event_state.time.unwrap_or(search_start)
                         } else {
                             search_start
                         };
                         accepted_steps += leg.accepted_steps;
                         rejected_steps += leg.rejected_steps;
-                        if leg.event_hit {
-                            hit_event = true;
-                            hit_event_time = leg.event_time;
-                            hit_event_state = leg.event_state.clone();
-                            hit_event_edge = leg.event_edge;
-                            hit_event_value = leg.event_value;
-                        }
                         history.append_segment(leg.times, leg.states_flat, leg.derivatives_flat)?;
-                        if hit_event && user_event_options.terminal {
+                        if event_state.should_terminate(user_event_options.terminal) {
                             record_command_outcome(
                                 &mut command_outcomes,
                                 command_index,
@@ -958,6 +569,7 @@ impl PropagationService {
                         }
                     }
 
+                    // Search for the event
                     let Some((event_time, _)) = find_nth_event(
                         coast_dynamics,
                         &current_state,
@@ -996,6 +608,7 @@ impl PropagationService {
                         continue;
                     }
 
+                    // Coast to the offset time
                     if offset_time - current_time > 1.0e-14 {
                         let segment_t_eval =
                             segment_output_grid(requested_t_eval, current_time, offset_time, steps);
@@ -1007,23 +620,17 @@ impl PropagationService {
                             user_event.as_mut(),
                             &user_event_options,
                         )?;
+                        event_state.record_from_segment(&leg);
                         current_state = leg.final_state;
-                        current_time = if leg.event_hit && user_event_options.terminal {
-                            leg.event_time.unwrap_or(offset_time)
+                        current_time = if event_state.hit && user_event_options.terminal {
+                            event_state.time.unwrap_or(offset_time)
                         } else {
                             offset_time
                         };
                         accepted_steps += leg.accepted_steps;
                         rejected_steps += leg.rejected_steps;
-                        if leg.event_hit {
-                            hit_event = true;
-                            hit_event_time = leg.event_time;
-                            hit_event_state = leg.event_state.clone();
-                            hit_event_edge = leg.event_edge;
-                            hit_event_value = leg.event_value;
-                        }
                         history.append_segment(leg.times, leg.states_flat, leg.derivatives_flat)?;
-                        if hit_event && user_event_options.terminal {
+                        if event_state.should_terminate(user_event_options.terminal) {
                             record_command_outcome(
                                 &mut command_outcomes,
                                 command_index,
@@ -1042,6 +649,7 @@ impl PropagationService {
                 }
             };
 
+            // Execute the maneuver command
             match command {
                 PreparedRuntimeCommand::Impulsive(impulsive) => {
                     let burn_origin = resolve_burn_origin(
@@ -1067,7 +675,7 @@ impl PropagationService {
                     );
                 }
                 PreparedRuntimeCommand::Finite(finite) => {
-                    let executed = Self::execute_finite_burn(
+                    let executed = FiniteBurnExecutor::execute(
                         finite,
                         requested_t_eval,
                         integrator,
@@ -1080,13 +688,7 @@ impl PropagationService {
                     )?;
                     current_state = executed.segment.final_state.clone();
                     current_time = executed.metadata.end_time;
-                    if executed.segment.event_hit {
-                        hit_event = true;
-                        hit_event_time = executed.segment.event_time;
-                        hit_event_state = executed.segment.event_state.clone();
-                        hit_event_edge = executed.segment.event_edge;
-                        hit_event_value = executed.segment.event_value;
-                    }
+                    event_state.record_from_segment(&executed.segment);
                     accepted_steps += executed.segment.accepted_steps;
                     rejected_steps += executed.segment.rejected_steps;
                     record_command_outcome(
@@ -1103,7 +705,10 @@ impl PropagationService {
             }
         }
 
-        if current_time < t_end - 1.0e-12 && !(hit_event && user_event_options.terminal) {
+        // Final coast segment
+        if current_time < t_end - 1.0e-12
+            && !event_state.should_terminate(user_event_options.terminal)
+        {
             let segment_t_eval = segment_output_grid(requested_t_eval, current_time, t_end, steps);
             let leg = propagate_segment(
                 coast_dynamics,
@@ -1113,13 +718,7 @@ impl PropagationService {
                 user_event.as_mut(),
                 &user_event_options,
             )?;
-            if leg.event_hit {
-                hit_event = true;
-                hit_event_time = leg.event_time;
-                hit_event_state = leg.event_state.clone();
-                hit_event_edge = leg.event_edge;
-                hit_event_value = leg.event_value;
-            }
+            event_state.record_from_segment(&leg);
             current_state = leg.final_state;
             accepted_steps += leg.accepted_steps;
             rejected_steps += leg.rejected_steps;
@@ -1143,129 +742,18 @@ impl PropagationService {
                 current_state,
                 accepted_steps,
                 rejected_steps,
-                hit_event,
-                hit_event_time,
-                hit_event_state,
-                hit_event_edge,
-                hit_event_value,
+                event_state.hit,
+                event_state.time,
+                event_state.state,
+                event_state.edge,
+                event_state.value,
             ),
             command_outcomes,
         })
     }
-
-    fn execute_finite_burn(
-        finite: &PreparedFiniteRuntime,
-        requested_t_eval: &[f64],
-        integrator: crate::dynamics::integrators::IntegratorConfig,
-        steps: usize,
-        user_event: Option<&mut crate::dynamics::integrators::EventFn<'_>>,
-        user_event_options: &super::events::EventOptions,
-        start_time: f64,
-        t_end: f64,
-        start_state: &[f64],
-    ) -> LeibnizResult<ExecutedFiniteBurn> {
-        let finite_end = match &finite.duration {
-            PreparedFiniteBurnDuration::FixedSeconds(seconds) => (start_time + seconds).min(t_end),
-            PreparedFiniteBurnDuration::UntilEvent(condition) => find_nth_event(
-                finite.dynamics.model.as_ref(),
-                start_state,
-                start_time,
-                t_end,
-                condition,
-                1,
-                integrator,
-                steps,
-            )?
-            .map(|(time, _)| time)
-            .unwrap_or(t_end),
-            PreparedFiniteBurnDuration::UntilDepletion => Self::find_depletion_time(
-                finite,
-                start_state,
-                start_time,
-                t_end,
-                integrator,
-                steps,
-            )?
-            .unwrap_or(t_end),
-        };
-
-        let segment_t_eval = segment_output_grid(requested_t_eval, start_time, finite_end, steps);
-        let leg = propagate_segment(
-            finite.dynamics.model.as_ref(),
-            start_state,
-            &segment_t_eval,
-            integrator,
-            user_event,
-            user_event_options,
-        )?;
-        let actual_end = if leg.event_hit && user_event_options.terminal {
-            leg.event_time.unwrap_or(finite_end)
-        } else {
-            finite_end
-        };
-        let end_state = leg.final_state.clone();
-        let fuel_consumed_kg = if start_state.len() >= 7 && end_state.len() >= 7 {
-            (start_state[6] - end_state[6]).max(0.0)
-        } else {
-            0.0
-        };
-        let achieved_delta_v = if start_state.len() >= 6 && end_state.len() >= 6 {
-            crate::math::numerics::math::norm3([
-                end_state[3] - start_state[3],
-                end_state[4] - start_state[4],
-                end_state[5] - start_state[5],
-            ])
-        } else {
-            0.0
-        };
-
-        Ok(ExecutedFiniteBurn {
-            segment: leg,
-            metadata: FiniteBurnExecution {
-                command_index: finite.command_index,
-                start_time,
-                end_time: actual_end,
-                actual_duration_s: (actual_end - start_time).max(0.0),
-                fuel_consumed_kg,
-                achieved_delta_v,
-            },
-        })
-    }
-
-    fn find_depletion_time(
-        finite: &PreparedFiniteRuntime,
-        start_state: &[f64],
-        start_time: f64,
-        t_end: f64,
-        integrator: crate::dynamics::integrators::IntegratorConfig,
-        steps: usize,
-    ) -> LeibnizResult<Option<f64>> {
-        if start_state.len() < 7 {
-            return Ok(None);
-        }
-
-        let mut depletion = |_: f64, state: &[f64]| {
-            Ok(state.get(6).copied().unwrap_or(finite.dry_mass_kg) - finite.dry_mass_kg)
-        };
-        let mut depletion_event = crate::dynamics::integrators::EventFn::Custom(&mut depletion);
-        let depletion_options = super::events::EventOptions {
-            direction: -1,
-            terminal: true,
-            xtol: 1.0e-12,
-            gtol: 1.0e-12,
-        };
-        let depletion_t_eval = crate::dynamics::maneuvers::segment::linspace(start_time, t_end, steps);
-        let leg = propagate_segment(
-            finite.dynamics.model.as_ref(),
-            start_state,
-            &depletion_t_eval,
-            integrator,
-            Some(&mut depletion_event),
-            &depletion_options,
-        )?;
-        Ok(leg.event_time)
-    }
 }
+
+// ── PreparedPropagation ─────────────────────────────────────────────��───────
 
 struct PreparedRequestParts {
     y0: Vec<f64>,
@@ -1530,10 +1018,6 @@ impl<'a> PreparedPropagation<'a> {
             || Self::perturbations_require_runtime_mass_state(perturbations)
     }
 
-    // Runtime mass ownership rule:
-    // - Spacecraft.physical.mass_kg is only a seed/reference input.
-    // - Mass-sensitive runs always execute as TranslationalMass7.
-    // - After promotion, runtime mass lives only on SpacecraftState / y0[6].
     fn promote_runtime_mass_state(
         mut parts: PreparedRequestParts,
         perturbations: &[PerturbationConfig],
@@ -1785,9 +1269,10 @@ mod tests {
 
     use super::{
         ManeuverOutcomeStatus, PreparedBurnTrigger, PreparedRuntimeCommand, PropagationService,
-        SharedPropagationContext, should_resample_maneuver_output_to_grid,
+        SharedPropagationContext,
     };
     use crate::{
+        dynamics::propagation::response::should_resample_maneuver_output_to_grid,
         environment::bodies::BodyRegistry,
         runtime::context::Context,
         dynamics::cr3bp::Cr3bpDynamicSystem,
@@ -2072,6 +1557,40 @@ mod tests {
     }
 
     #[test]
+    fn maneuver_outcome_is_executed_returns_true_for_executed_status() {
+        let outcome = super::ManeuverOutcome {
+            command_index: 0,
+            kind: super::ManeuverOutcomeKind::Impulsive,
+            status: super::ManeuverOutcomeStatus::Executed,
+            scheduled_epoch_et: Some(0.0),
+            executed_epoch_et: Some(0.0),
+            completed_epoch_et: Some(0.0),
+            delta_v_mps: Some([0.0, 50.0, 0.0]),
+            mass_delta_kg: None,
+            message: None,
+        };
+        assert!(outcome.is_executed());
+        assert_eq!(outcome.total_delta_v_magnitude(), Some(50.0));
+    }
+
+    #[test]
+    fn maneuver_outcome_is_executed_returns_false_for_skipped_status() {
+        let outcome = super::ManeuverOutcome {
+            command_index: 0,
+            kind: super::ManeuverOutcomeKind::Impulsive,
+            status: super::ManeuverOutcomeStatus::Skipped,
+            scheduled_epoch_et: None,
+            executed_epoch_et: None,
+            completed_epoch_et: None,
+            delta_v_mps: None,
+            mass_delta_kg: None,
+            message: Some("skipped".into()),
+        };
+        assert!(!outcome.is_executed());
+        assert_eq!(outcome.total_delta_v_magnitude(), None);
+    }
+
+    #[test]
     fn maneuver_plan_overlap_fails_before_prepare_or_run() {
         let err = ManeuverPlan::new(vec![
             ManeuverCommand::Finite(FiniteBurnSpec {
@@ -2132,7 +1651,7 @@ mod tests {
         );
         assert!(matches!(
             finite.dynamics.model.context().perturbation_transform,
-            PerturbationTransform::Identity
+            crate::dynamics::dynamics::PerturbationTransform::Identity
         ));
     }
 
@@ -2196,7 +1715,6 @@ mod tests {
         .and_then(PropagationService::run)
         .expect("shared-context Hamiltonian propagation should succeed");
         let (q0, p0) = final_q0_p0(&response);
-
         assert!((q0 - 0.9950041652780258).abs() < 1e-6);
         assert!((p0 + 0.09983341664682815).abs() < 1e-6);
         assert_eq!(response.trajectory.dim(), 6);
@@ -2265,7 +1783,6 @@ mod tests {
         assert!((shared_q0 - spec_q0).abs() < 1e-12);
         assert!((shared_p0 - spec_p0).abs() < 1e-12);
 
-        // Both trajectories should have matching data
         assert_eq!(
             shared_response.trajectory.n_points(),
             spec_response.trajectory.n_points()
