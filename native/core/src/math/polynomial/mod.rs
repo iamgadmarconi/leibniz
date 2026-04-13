@@ -9,10 +9,8 @@
 /// The public re-exports below expose the most commonly needed types and
 /// helpers at the `polynomial::` path.
 ///
-/// # Backward compatibility
-///
-/// `PolynomialSystem` is kept unchanged.  It is used by the symplectic
-/// integrator's FFI path and operates on pre-computed real `f64` gradient data.
+/// `PolynomialSystem` is used by the symplectic integrator's FFI path and
+/// operates on pre-computed real `f64` gradient data.
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 pub mod algebra;

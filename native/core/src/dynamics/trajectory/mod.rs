@@ -5,7 +5,7 @@
 //! system and origin those states are expressed in.
 //!
 //! Frame type definitions live in [`crate::environment::frames`]; this module re-exports
-//! them for backward compatibility.
+//! them as part of the public trajectory API.
 
 pub mod quantities;
 pub use quantities::{TrajectoryQuantities, compute_trajectory_quantities};

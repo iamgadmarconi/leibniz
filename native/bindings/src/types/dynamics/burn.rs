@@ -6,7 +6,7 @@ use native_core::dynamics::maneuvers::types::{
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 // ---------------------------------------------------------------------------
-// BurnFrame (kept as-is for backward compatibility)
+// BurnFrame
 // ---------------------------------------------------------------------------
 
 #[pyclass(eq, eq_int, from_py_object)]

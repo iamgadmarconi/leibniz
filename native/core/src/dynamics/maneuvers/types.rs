@@ -244,7 +244,7 @@ pub struct ImpulsiveBurnSpec {
 }
 
 impl ImpulsiveBurnSpec {
-    /// Create a burn at a fixed epoch (backwards-compatible constructor).
+    /// Create a burn at a fixed epoch with inertial frame.
     pub fn new(epoch: f64, delta_v: [f64; 3]) -> Self {
         Self {
             trigger: BurnTrigger::Epoch(epoch),
