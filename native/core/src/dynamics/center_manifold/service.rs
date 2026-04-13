@@ -1,5 +1,5 @@
 use super::{
-    map::{lift_plane_to_center_manifold, plane_points_from_states, poincare_map},
+    map::{lift_plane_to_center_manifold, plane_points_from_states, poincare_map, LiftContext},
     request::CenterManifoldMapRequest,
     seeding::generate_plane_seeds,
     types::{CenterManifoldMapPoint, CenterManifoldMapResult},
@@ -101,19 +101,15 @@ fn lift_plane_seeds(request: &CenterManifoldMapRequest, plane_seeds: &[[f64; 2]]
     let solve = request.spec.energy_solve;
     plane_seeds
         .iter()
-        .filter_map(|&plane| {
-            lift_plane_to_center_manifold(
+        .filter_map(|plane| {
+            lift_plane_to_center_manifold(&LiftContext {
                 plane,
-                request.spec.section_coord,
-                request.spec.energy,
-                request.spec.runtime.energy_polynomial(),
-                request.spec.runtime.tables(),
-                solve.initial_guess,
-                solve.expand_factor,
-                solve.max_expand,
-                solve.symmetric,
-                solve.xtol,
-            )
+                section_coord: request.spec.section_coord,
+                h0: request.spec.energy,
+                poly_h: request.spec.runtime.energy_polynomial(),
+                tables: request.spec.runtime.tables(),
+                solve_opts: solve,
+            })
         })
         .collect()
 }

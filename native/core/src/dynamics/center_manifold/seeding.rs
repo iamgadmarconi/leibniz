@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
-    map::{find_turning_point, lift_plane_to_center_manifold},
+    map::{find_turning_point, lift_plane_to_center_manifold, LiftContext},
     request::{CenterManifoldMapRequest, ResolvedSeedingStrategy},
     types::CenterSectionCoord,
 };
@@ -25,35 +25,15 @@ fn hill_boundary_limits(request: &CenterManifoldMapRequest) -> LeibnizResult<[f6
     let axes = request.spec.section_coord.plane_axes();
     let poly_h = request.spec.runtime.energy_polynomial();
     let tables = request.spec.runtime.tables();
-    let solve = request.spec.energy_solve;
-    let limit0 = find_turning_point(
-        axes[0],
-        request.spec.energy,
-        poly_h,
-        tables,
-        solve.initial_guess,
-        solve.expand_factor,
-        solve.max_expand,
-        solve.symmetric,
-        solve.xtol,
-    )
-    .ok_or_else(|| {
-        LeibnizError::Runtime("failed to determine the first Hill-boundary limit".into())
-    })?;
-    let limit1 = find_turning_point(
-        axes[1],
-        request.spec.energy,
-        poly_h,
-        tables,
-        solve.initial_guess,
-        solve.expand_factor,
-        solve.max_expand,
-        solve.symmetric,
-        solve.xtol,
-    )
-    .ok_or_else(|| {
-        LeibnizError::Runtime("failed to determine the second Hill-boundary limit".into())
-    })?;
+    let solve = &request.spec.energy_solve;
+    let limit0 = find_turning_point(axes[0], request.spec.energy, poly_h, tables, solve)
+        .ok_or_else(|| {
+            LeibnizError::Runtime("failed to determine the first Hill-boundary limit".into())
+        })?;
+    let limit1 = find_turning_point(axes[1], request.spec.energy, poly_h, tables, solve)
+        .ok_or_else(|| {
+            LeibnizError::Runtime("failed to determine the second Hill-boundary limit".into())
+        })?;
     Ok([limit0, limit1])
 }
 
@@ -194,19 +174,14 @@ fn generate_random(
 }
 
 fn validate_plane_seed(plane: [f64; 2], request: &CenterManifoldMapRequest) -> bool {
-    let solve = request.spec.energy_solve;
-    lift_plane_to_center_manifold(
-        plane,
-        request.spec.section_coord,
-        request.spec.energy,
-        request.spec.runtime.energy_polynomial(),
-        request.spec.runtime.tables(),
-        solve.initial_guess,
-        solve.expand_factor,
-        solve.max_expand,
-        solve.symmetric,
-        solve.xtol,
-    )
+    lift_plane_to_center_manifold(&LiftContext {
+        plane: &plane,
+        section_coord: request.spec.section_coord,
+        h0: request.spec.energy,
+        poly_h: request.spec.runtime.energy_polynomial(),
+        tables: request.spec.runtime.tables(),
+        solve_opts: request.spec.energy_solve,
+    })
     .is_some()
 }
 
