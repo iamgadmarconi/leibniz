@@ -1,0 +1,4 @@
+[env]
+# Make PyO3 use the repo-local virtualenv so cargo commands work without
+# requiring the caller to preconfigure PATH or PYO3_PYTHON.
+PYO3_PYTHON = { value = ".venv/Scripts/python.exe", relative = true }

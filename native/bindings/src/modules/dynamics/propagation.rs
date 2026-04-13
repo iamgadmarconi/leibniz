@@ -13,7 +13,13 @@ use pyo3::{
 };
 
 use crate::{
-    support::{common::to_py_err, py_arrays::flat_to_pyarray2},
+    support::{
+        common::to_py_err,
+        py_arrays::{
+            flat_to_pyarray2, parse_matrix_2d_flat, parse_matrix_2d_flat_min_cols,
+            validate_finite_array,
+        },
+    },
     types::{
         dynamics::propagation_request::PyPropagationRequest,
         runtime::{
@@ -53,24 +59,15 @@ fn resample_trajectory<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     use pyo3::exceptions::PyValueError;
 
-    let src_t = source_times.as_slice()?;
-    let tgt_t = target_times.as_slice()?;
-    let arr = source_states.as_array();
-    let shape = arr.shape();
-    if shape.len() != 2 {
-        return Err(PyValueError::new_err("source_states must be 2D"));
-    }
-    let n_src = shape[0];
-    let dim = shape[1];
+    let src_t = validate_finite_array("source_times", source_times)?;
+    let tgt_t = validate_finite_array("target_times", target_times)?;
+    let (src_flat, n_src, dim) = parse_matrix_2d_flat("source_states", &source_states)?;
     if src_t.len() != n_src {
         return Err(PyValueError::new_err(
             "source_times length must match source_states rows",
         ));
     }
-    let src_flat = arr
-        .as_slice()
-        .ok_or_else(|| PyValueError::new_err("source_states must be C-contiguous"))?;
-    let flat = resample_matrix(src_t, src_flat, dim, tgt_t);
+    let flat = resample_matrix(&src_t, &src_flat, dim, &tgt_t);
     flat_to_pyarray2(py, flat, tgt_t.len(), dim)
 }
 
@@ -80,20 +77,9 @@ fn trajectory_derived_quantities<'py>(
     states: PyReadonlyArray2<'py, f64>,
     mu: Option<f64>,
 ) -> PyResult<TrajectoryQuantities> {
-    use pyo3::exceptions::PyValueError;
+    let (flat, n, _) = parse_matrix_2d_flat_min_cols("states", &states, 6)?;
 
-    let arr = states.as_array();
-    let shape = arr.shape();
-    let n = shape[0];
-    let dim = shape[1];
-    if dim < 6 {
-        return Err(PyValueError::new_err("states must have >= 6 columns"));
-    }
-    let flat = arr
-        .as_slice()
-        .ok_or_else(|| PyValueError::new_err("states must be C-contiguous"))?;
-
-    let result = native_core::dynamics::trajectory::compute_trajectory_quantities(flat, n, mu);
+    let result = native_core::dynamics::trajectory::compute_trajectory_quantities(&flat, n, mu);
     Ok(TrajectoryQuantities::from_core(result, n))
 }
 
@@ -213,12 +199,16 @@ mod tests {
             errors::{LeibnizError, LeibnizResult},
         },
     };
+    use numpy::{PyArray1, PyArray2, PyArrayMethods};
     use pyo3::{
         prelude::*,
         types::{PyList, PyModule},
     };
 
-    use super::{EXPECTED_EXPORTS, REMOVED_LEGACY_EXPORT_PARTS, propagate_batch_typed, register};
+    use super::{
+        EXPECTED_EXPORTS, REMOVED_LEGACY_EXPORT_PARTS, propagate_batch_typed, register,
+        resample_trajectory,
+    };
     use crate::types::{
         dynamics::{
             propagation_options::PyPropagationOptions, propagation_request::PyPropagationRequest,
@@ -531,6 +521,27 @@ mod tests {
             register(&m.as_borrowed()).unwrap();
             let func = m.getattr("propagate_typed").unwrap();
             assert!(func.is_callable(), "propagate_typed should be callable");
+        });
+    }
+
+    #[test]
+    fn resample_trajectory_rejects_non_finite_source_state_matrices() {
+        Python::initialize();
+        Python::attach(|py| {
+            let source_times = PyArray1::from_vec(py, vec![0.0, 1.0]);
+            let source_states = PyArray2::from_vec2(py, &[vec![1.0, 2.0], vec![3.0, f64::NAN]])
+                .expect("source states should allocate");
+            let target_times = PyArray1::from_vec(py, vec![0.5]);
+
+            let err = resample_trajectory(
+                py,
+                source_times.readonly(),
+                source_states.readonly(),
+                target_times.readonly(),
+            )
+            .expect_err("resample_trajectory should reject non-finite source states");
+
+            assert!(err.to_string().contains("finite"));
         });
     }
 

@@ -1,49 +1,20 @@
-use std::sync::Arc;
-
 use super::{
-    Perturbation, config::PerturbationConfig, drag, ephemeris::EphemerisProvider, gravity,
-    gravity_egm2008, rotation::RotationProvider, srp,
+    Perturbation, PerturbationProviders, config::PerturbationConfig, drag, gravity,
+    gravity_egm2008, srp,
 };
-use crate::{
-    dynamics::dynamics::providers::ProviderQuery, mission::scenario::BodyId,
-    runtime::errors::LeibnizResult,
-};
+use crate::{dynamics::dynamics::providers::ProviderQuery, runtime::errors::LeibnizResult};
 
-/// Bundled provider references for perturbation construction.
-///
-/// Constructed once per body in `build()` and passed to individual
-/// perturbation builders, avoiding repeated lookups against the
-/// environment.
-pub(crate) struct PerturbationProviders {
-    pub ephemeris: Option<Arc<EphemerisProvider>>,
-    pub rotation: Option<Arc<RotationProvider>>,
-    pub sun: Option<Arc<EphemerisProvider>>,
-    pub central_body_rotation: Option<Arc<RotationProvider>>,
-}
-
-impl PerturbationProviders {
-    /// Extract providers from the resolved environment for the given body.
-    pub fn from_env(env: &dyn ProviderQuery, body: &BodyId) -> Self {
-        Self {
-            ephemeris: env.body_provider(body).cloned(),
-            rotation: env.rotation_provider(body).cloned(),
-            sun: env.sun_provider().cloned(),
-            central_body_rotation: env.central_body_rotation().cloned(),
-        }
-    }
-}
-
-pub(crate) fn build(
-    config: PerturbationConfig,
-    env: &dyn ProviderQuery,
-) -> LeibnizResult<Box<dyn Perturbation>> {
+pub(crate) fn build<Q>(config: PerturbationConfig, env: &Q) -> LeibnizResult<Box<dyn Perturbation>>
+where
+    Q: ProviderQuery + ?Sized,
+{
     match config {
         PerturbationConfig::Drag {
             body,
             drag: drag_params,
             atmosphere,
         } => {
-            let providers = PerturbationProviders::from_env(env, &body);
+            let providers = PerturbationProviders::from_providers(env, &body);
             drag::build_drag(drag_params, atmosphere, &providers)
         }
         PerturbationConfig::ZonalHarmonics {
@@ -54,7 +25,7 @@ pub(crate) fn build(
             pole_ra,
             pole_dec,
         } => {
-            let providers = PerturbationProviders::from_env(env, &body);
+            let providers = PerturbationProviders::from_providers(env, &body);
             gravity::build_zonal(
                 body_mu,
                 body_radius,
@@ -72,7 +43,7 @@ pub(crate) fn build(
             degree,
             order,
         } => {
-            let providers = PerturbationProviders::from_env(env, &body);
+            let providers = PerturbationProviders::from_providers(env, &body);
             gravity_egm2008::build_egm2008(
                 body_mu,
                 body_radius,
@@ -90,7 +61,7 @@ pub(crate) fn build(
             sun_radius_km,
             eclipse_model,
         } => {
-            let providers = PerturbationProviders::from_env(env, &occulting_body);
+            let providers = PerturbationProviders::from_providers(env, &occulting_body);
             srp::build_srp(
                 cr,
                 area_m2,
@@ -103,10 +74,13 @@ pub(crate) fn build(
     }
 }
 
-pub(crate) fn build_many(
+pub(crate) fn build_many<Q>(
     configs: &[PerturbationConfig],
-    env: &dyn ProviderQuery,
-) -> LeibnizResult<Vec<Box<dyn Perturbation>>> {
+    env: &Q,
+) -> LeibnizResult<Vec<Box<dyn Perturbation>>>
+where
+    Q: ProviderQuery + ?Sized,
+{
     configs
         .iter()
         .cloned()
@@ -121,8 +95,11 @@ mod tests {
     use super::build_many;
     use crate::{
         dynamics::dynamics::{
-            perturbations::{PerturbationConfig, ephemeris::EphemerisProvider, srp::EclipseModel},
-            providers::{ResolvedDynamicsData, ResolvedEnvironment},
+            perturbations::{
+                PerturbationConfig, ephemeris::EphemerisProvider, rotation::RotationProvider,
+                srp::EclipseModel,
+            },
+            providers::{ProviderQuery, ResolvedDynamicsData, ResolvedEnvironment},
         },
         environment::bodies::{BodyRegistry, CelestialBody},
         mission::scenario::BodyId,
@@ -144,6 +121,49 @@ mod tests {
             )
             .expect("test provider should build"),
         )
+    }
+
+    struct MockProviderEnv {
+        earth: Arc<EphemerisProvider>,
+        sun: Arc<EphemerisProvider>,
+    }
+
+    impl ProviderQuery for MockProviderEnv {
+        fn body_provider(&self, id: &BodyId) -> Option<&Arc<EphemerisProvider>> {
+            if id.as_str() == "earth" {
+                Some(&self.earth)
+            } else {
+                None
+            }
+        }
+
+        fn body_provider_by_name(&self, name: &str) -> Option<&Arc<EphemerisProvider>> {
+            if name.eq_ignore_ascii_case("earth") {
+                Some(&self.earth)
+            } else {
+                None
+            }
+        }
+
+        fn rotation_provider(&self, _id: &BodyId) -> Option<&Arc<RotationProvider>> {
+            None
+        }
+
+        fn rotation_provider_by_name(&self, _name: &str) -> Option<&Arc<RotationProvider>> {
+            None
+        }
+
+        fn sun_provider(&self) -> Option<&Arc<EphemerisProvider>> {
+            Some(&self.sun)
+        }
+
+        fn central_body_provider(&self) -> Option<&Arc<EphemerisProvider>> {
+            Some(&self.earth)
+        }
+
+        fn central_body_rotation(&self) -> Option<&Arc<RotationProvider>> {
+            None
+        }
     }
 
     fn srp_config() -> PerturbationConfig {
@@ -172,6 +192,19 @@ mod tests {
     fn build_many_builds_srp_from_resolved_environment() {
         let perturbations = build_many(&[srp_config()], &resolved_environment_with_sun_and_earth())
             .expect("resolved environment should satisfy SRP builder requirements");
+
+        assert_eq!(perturbations.len(), 1);
+    }
+
+    #[test]
+    fn build_many_accepts_provider_facet_without_resolved_environment() {
+        let env = MockProviderEnv {
+            earth: zero_provider(),
+            sun: zero_provider(),
+        };
+
+        let perturbations = build_many(&[srp_config()], &env)
+            .expect("provider facet should satisfy SRP builder requirements");
 
         assert_eq!(perturbations.len(), 1);
     }

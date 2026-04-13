@@ -12,7 +12,10 @@ use pyo3::{
 };
 
 use crate::{
-    support::{py_arrays::parse_positions_2d, py_errors::to_py_err},
+    support::{
+        py_arrays::{parse_basis_matrices_3d, parse_positions_2d, parse_vec3_prefix_2d},
+        py_errors::to_py_err,
+    },
     types::{
         analysis::{
             coverage::{CoverageGrid, GroundStation, Sensor},
@@ -103,35 +106,14 @@ fn compute_footprint_series<'py>(
         n_circular_boundary: n_boundary,
         n_rect_edge: n_boundary / 4,
     };
-    let basis_vec: Option<Vec<[[f64; 3]; 3]>> = frame_basis.as_ref().map(|arr| {
-        let view = arr.as_array();
-        let n = view.shape()[0];
-        (0..n)
-            .map(|i| {
-                [
-                    [view[[i, 0, 0]], view[[i, 0, 1]], view[[i, 0, 2]]],
-                    [view[[i, 1, 0]], view[[i, 1, 1]], view[[i, 1, 2]]],
-                    [view[[i, 2, 0]], view[[i, 2, 1]], view[[i, 2, 2]]],
-                ]
-            })
-            .collect()
-    });
-    let center_vec: Option<Vec<[f64; 3]>> = body_center_ecl.as_ref().and_then(|arr| {
-        let view = arr.as_array();
-        let shape = view.shape();
-        if shape.len() != 2 || shape[1] < 3 {
-            return None;
-        }
-        let slice = view.as_slice()?;
-        Some(
-            (0..shape[0])
-                .map(|i| {
-                    let b = i * shape[1];
-                    [slice[b], slice[b + 1], slice[b + 2]]
-                })
-                .collect(),
-        )
-    });
+    let basis_vec = frame_basis
+        .as_ref()
+        .map(|arr| parse_basis_matrices_3d("frame_basis", arr))
+        .transpose()?;
+    let center_vec = body_center_ecl
+        .as_ref()
+        .map(|arr| parse_vec3_prefix_2d("body_center_ecl", arr))
+        .transpose()?;
     let sensor_spec = sensor.spec;
     let series = py.detach(move || {
         core_footprint::compute_footprint_series_ecl(
@@ -244,38 +226,13 @@ fn parse_batch_item(_py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<Cover
     let frame_basis: Option<Vec<[[f64; 3]; 3]>> = dict
         .get_item("frame_basis")?
         .and_then(|v| v.extract::<PyReadonlyArray3<'_, f64>>().ok())
-        .map(|arr| {
-            let view = arr.as_array();
-            let n = view.shape()[0];
-            (0..n)
-                .map(|i| {
-                    [
-                        [view[[i, 0, 0]], view[[i, 0, 1]], view[[i, 0, 2]]],
-                        [view[[i, 1, 0]], view[[i, 1, 1]], view[[i, 1, 2]]],
-                        [view[[i, 2, 0]], view[[i, 2, 1]], view[[i, 2, 2]]],
-                    ]
-                })
-                .collect()
-        });
+        .map(|arr| parse_basis_matrices_3d("frame_basis", &arr))
+        .transpose()?;
     let body_center_ecl: Option<Vec<[f64; 3]>> = dict
         .get_item("body_center_ecl")?
         .and_then(|v| v.extract::<PyReadonlyArray2<'_, f64>>().ok())
-        .and_then(|arr| {
-            let view = arr.as_array();
-            let shape = view.shape();
-            if shape.len() != 2 || shape[1] < 3 {
-                return None;
-            }
-            let slice = view.as_slice()?;
-            Some(
-                (0..shape[0])
-                    .map(|i| {
-                        let b = i * shape[1];
-                        [slice[b], slice[b + 1], slice[b + 2]]
-                    })
-                    .collect(),
-            )
-        });
+        .map(|arr| parse_vec3_prefix_2d("body_center_ecl", &arr))
+        .transpose()?;
     Ok(CoverageBatchItem {
         positions_bf: parse_positions_2d("positions", &positions)?,
         velocities_bf: parse_positions_2d("velocities", &velocities)?,

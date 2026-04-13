@@ -55,7 +55,7 @@ pub fn validate_history_budget(
     Ok(())
 }
 
-pub fn collect_requested_accel_diagnostics(
+pub(crate) fn collect_requested_accel_diagnostics(
     diagnostics: DiagnosticsOptions,
     result: &IntegrationResult,
     model: &dyn crate::dynamics::dynamics::PropagationDynamics,

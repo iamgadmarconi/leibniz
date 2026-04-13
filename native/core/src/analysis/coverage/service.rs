@@ -7,9 +7,7 @@ use crate::{
         },
     },
     dynamics::{
-        dynamics::providers::{
-            EnvironmentQuery, EnvironmentResolutionRequirements, ResolvedEnvironment,
-        },
+        dynamics::providers::{BodyQuery, EnvironmentResolutionRequirements, ProviderQuery},
         trajectory::Trajectory,
     },
     environment::frames::FrameOrigin,
@@ -144,10 +142,10 @@ fn ground_track_environment_requirements(
     Ok(requirements)
 }
 
-fn trajectory_body_fixed_states(
+fn trajectory_body_fixed_states<E: BodyQuery + ProviderQuery + ?Sized>(
     trajectory: &Trajectory,
     reference_body: &str,
-    environment: &dyn EnvironmentQuery,
+    environment: &E,
     scenario_epoch: f64,
     trajectory_epoch: f64,
 ) -> LeibnizResult<Vec<Vec<f64>>> {
@@ -583,6 +581,21 @@ mod tests {
         assert!(
             err.to_string().contains("scenario body_ids"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn production_surface_uses_body_and_provider_facets_without_resolved_environment_signatures() {
+        let source = include_str!("service.rs");
+        let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_surface.contains("BodyQuery + ProviderQuery + ?Sized"),
+            "coverage service should narrow body-fixed conversion to body/provider facets",
+        );
+        assert!(
+            !production_surface.contains("ResolvedEnvironment"),
+            "coverage service production surface should not depend on ResolvedEnvironment",
         );
     }
 }

@@ -37,7 +37,7 @@ impl PyScenarioZonalHarmonics {
     #[pyo3(signature = (body_name, degree))]
     fn declarative(body_name: &str, degree: usize) -> PyResult<Self> {
         Ok(Self {
-            body_name: body_name.to_ascii_lowercase(),
+            body_name: body_name.to_string(),
             degree,
         })
     }
@@ -67,7 +67,7 @@ impl PyScenarioEgm2008 {
     #[pyo3(signature = (body_name, degree, order = None))]
     fn declarative(body_name: &str, degree: usize, order: Option<usize>) -> PyResult<Self> {
         Ok(Self {
-            body_name: body_name.to_ascii_lowercase(),
+            body_name: body_name.to_string(),
             degree,
             order,
         })
@@ -104,7 +104,7 @@ impl PyScenarioAtmosphericDrag {
         })?;
 
         Ok(Self {
-            body_name: body_name.to_ascii_lowercase(),
+            body_name: body_name.to_string(),
             atmosphere_model,
         })
     }
@@ -143,7 +143,7 @@ impl PyScenarioSolarRadiationPressure {
             ))
         })?;
         Ok(Self {
-            body_name: body_name.to_ascii_lowercase(),
+            body_name: body_name.to_string(),
             eclipse_model,
         })
     }
@@ -286,10 +286,6 @@ impl PyScenarioSpec {
         frame: String,
         perturbations: Option<Vec<PyScenarioPerturbationTransport>>,
     ) -> PyResult<Self> {
-        if frame.trim().is_empty() {
-            return Err(PyValueError::new_err("scenario frame must be non-empty"));
-        }
-
         Ok(Self {
             dynamics,
             body_names: body_names.unwrap_or_default(),
@@ -534,6 +530,28 @@ mod tests {
     }
 
     #[test]
+    fn py_scenario_spec_defers_frame_validation_to_core_conversion() {
+        Python::initialize();
+        let scenario = PyScenarioSpec::from_parts(
+            PyDynamicsSpec::two_body(),
+            Some(vec!["earth".into()]),
+            Some(0.0),
+            Some("earth".into()),
+            "   ".into(),
+            None,
+        )
+        .expect("scenario DTO construction should stay transport-only");
+        let err = scenario
+            .to_core()
+            .expect_err("core conversion should reject an empty scenario frame");
+
+        assert!(
+            err.to_string().contains("scenario frame"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn zonal_declarative_constructor_extracts_declarative_core_spec() {
         let payload = PyScenarioZonalHarmonics::declarative("earth", 4)
             .expect("constructor should validate and build");
@@ -733,6 +751,21 @@ mod tests {
         assert_eq!(
             core.body_ids(),
             &[CoreBodyId::new("earth").expect("canonical body id")]
+        );
+    }
+
+    #[test]
+    fn scenario_binding_source_stays_transport_only() {
+        let source = include_str!("scenario_spec.rs");
+        let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            !production_surface.contains("scenario frame must be non-empty"),
+            "bindings should not pre-validate scenario frames before core conversion",
+        );
+        assert!(
+            !production_surface.contains("body_name.to_ascii_lowercase()"),
+            "bindings should not canonicalize scenario transport body names before core conversion",
         );
     }
 

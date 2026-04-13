@@ -5,9 +5,7 @@
 /// dynamics instead of planner-local Kepler-only helpers.
 use crate::{
     dynamics::dynamics::n_body,
-    dynamics::maneuvers::{
-        EventCondition, event_conditions::prepare_event_condition, event_search::find_nth_event,
-    },
+    dynamics::maneuvers::{EventCondition, event_search::find_nth_event},
     mission::objectives::{
         planner::build_dynamics_model,
         types::{PlanningContext, StepResult},
@@ -26,7 +24,7 @@ pub(super) fn coast_to_event(
     event: &EventCondition,
     occurrence: u32,
 ) -> LeibnizResult<StepResult> {
-    let condition = prepare_event_condition(event, ctx.environment.as_ref())?;
+    let condition = event.prepare(ctx.environment.as_ref())?;
     let search_end = ctx
         .planning_window
         .latest

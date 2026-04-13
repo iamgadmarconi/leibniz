@@ -6,6 +6,7 @@
 
 use super::{
     diagnostics::collect_requested_accel_diagnostics,
+    event_dispatch::EventAction,
     service::{
         EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
         ManeuverOutcomeStatus, PreparedCommandOutcome, PreparedExecutionPlan, PreparedFrameOrigin,
@@ -358,21 +359,25 @@ pub(crate) fn build_maneuver_report(
 // ── Accumulator types ──────────────────────────────────────────────────────
 
 /// A single integration segment accumulated during propagation.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct IntegrationSegment {
-    pub(crate) times: Vec<f64>,
-    pub(crate) states_flat: Vec<f64>,
-    pub(crate) derivatives_flat: Vec<f64>,
+    pub(crate) segment_index: usize,
+    pub(crate) is_burn_segment: bool,
+    pub(crate) t_start: f64,
+    pub(crate) t_end: f64,
     pub(crate) accepted_steps: usize,
     pub(crate) rejected_steps: usize,
+    pub(crate) event_hit: bool,
 }
 
 /// A record of an event detected during propagation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EventRecord {
-    pub(crate) time: f64,
+    pub(crate) epoch_et: f64,
     pub(crate) state: Vec<f64>,
     pub(crate) edge: crate::dynamics::events::EventEdge,
     pub(crate) value: f64,
+    pub(crate) action_taken: EventAction,
 }
 
 /// Assembles a `PropagationResponse` from accumulated runtime data.
@@ -454,35 +459,79 @@ impl<'a> ResponseBuilder<'a> {
     ///
     /// This is the batch-assembly path used by the standard propagation
     /// flow.  Accumulated push_* state is ignored when this path is taken.
-    pub(crate) fn build(
-        self,
-        result: IntegrationResult,
-        command_outcomes: Vec<PreparedCommandOutcome>,
-    ) -> LeibnizResult<PropagationResponse> {
-        let maneuver_report = (!self.execution_plan.is_empty())
-            .then(|| build_maneuver_report(self.execution_plan, &command_outcomes));
-        let accel_diagnostics = self.accel_diagnostics_override.or_else(|| {
-            collect_requested_accel_diagnostics(
-                self.diagnostics,
-                &result,
-                self.dynamics.model.as_ref(),
-            )
-        });
-        let (mut trajectory, event) = build_trajectory_owned(
-            result,
-            self.dynamics.model.as_ref(),
-            self.epoch_et,
-            self.origin,
-        )?;
-        if matches!(
-            self.output_sampling,
-            crate::dynamics::propagation::options::OutputSampling::RequestedGrid
-        ) && should_resample_maneuver_output_to_grid(&trajectory, self.t_eval)
-        {
-            trajectory = trajectory.sample_at(self.t_eval)?;
+    pub(crate) fn build(self, result: IntegrationResult) -> LeibnizResult<PropagationResponse> {
+        let Self {
+            dynamics,
+            execution_plan,
+            diagnostics,
+            output_sampling,
+            t_eval,
+            epoch_et,
+            origin,
+            segments,
+            maneuver_outcomes,
+            events,
+            accel_diagnostics_override,
+        } = self;
+
+        if segments.is_empty() {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "propagation response requires at least one recorded integration segment",
+            ));
         }
-        let provider_cache_stats = self
-            .dynamics
+        if segments
+            .iter()
+            .enumerate()
+            .any(|(index, segment)| segment.segment_index != index)
+        {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "propagation response received non-sequential segment metadata",
+            ));
+        }
+        if segments
+            .windows(2)
+            .any(|pair| pair[1].t_start + 1.0e-12 < pair[0].t_end)
+        {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "propagation response received non-monotonic segment time bounds",
+            ));
+        }
+        if !execution_plan.is_empty() && maneuver_outcomes.len() != execution_plan.commands().len()
+        {
+            return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                "propagation response recorded {} maneuver outcomes for {} prepared commands",
+                maneuver_outcomes.len(),
+                execution_plan.commands().len()
+            )));
+        }
+
+        let maneuver_report = (!execution_plan.is_empty())
+            .then(|| build_maneuver_report(execution_plan, &maneuver_outcomes));
+        let logged_event = events
+            .iter()
+            .rev()
+            .find(|event| matches!(event.action_taken, EventAction::Stop))
+            .or_else(|| events.last())
+            .map(|logged| EventOutcome {
+                time: logged.epoch_et,
+                state: logged.state.clone(),
+                edge: logged.edge,
+                value: logged.value,
+            });
+        let accel_diagnostics = accel_diagnostics_override.or_else(|| {
+            collect_requested_accel_diagnostics(diagnostics, &result, dynamics.model.as_ref())
+        });
+        let (mut trajectory, event) =
+            build_trajectory_owned(result, dynamics.model.as_ref(), epoch_et, origin)?;
+        let event = logged_event.or(event);
+        if matches!(
+            output_sampling,
+            crate::dynamics::propagation::options::OutputSampling::RequestedGrid
+        ) && should_resample_maneuver_output_to_grid(&trajectory, t_eval)
+        {
+            trajectory = trajectory.sample_at(t_eval)?;
+        }
+        let provider_cache_stats = dynamics
             .environment
             .as_ref()
             .map(|env| env.cache_stats())
@@ -496,5 +545,168 @@ impl<'a> ResponseBuilder<'a> {
             provider_cache_stats,
             egm_cache_stats,
         })
+    }
+
+    fn logged_event_outcome(&self) -> Option<EventOutcome> {
+        let logged = self
+            .events
+            .iter()
+            .rev()
+            .find(|event| matches!(event.action_taken, EventAction::Stop))
+            .or_else(|| self.events.last())?;
+        Some(EventOutcome {
+            time: logged.epoch_et,
+            state: logged.state.clone(),
+            edge: logged.edge,
+            value: logged.value,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+
+    use super::*;
+    use crate::dynamics::dynamics::{
+        AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, PreparedDynamics,
+    };
+
+    struct DummyDynamics;
+
+    impl DynamicsModel for DummyDynamics {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn name(&self) -> &'static str {
+            "dummy"
+        }
+
+        fn dim(&self) -> usize {
+            6
+        }
+
+        fn rhs(&self, _t: f64, _y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+            dy.fill(0.0);
+            Ok(())
+        }
+
+        fn context(&self) -> DynamicsContext {
+            DynamicsContext::inertial_translational()
+        }
+    }
+
+    impl AccelDiagnosticsProvider for DummyDynamics {}
+
+    fn prepared_dynamics() -> PreparedDynamics<'static> {
+        PreparedDynamics {
+            model: Box::new(DummyDynamics),
+            environment: None,
+        }
+    }
+
+    fn sample_result() -> IntegrationResult {
+        IntegrationResult {
+            dim: 6,
+            times: vec![0.0, 10.0],
+            states_flat: vec![
+                7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 7100.0, 0.0, 0.0, 0.0, 7.4, 0.0,
+            ],
+            derivatives_flat: vec![0.0; 12],
+            internal_times: None,
+            internal_states_flat: None,
+            accepted_steps: 8,
+            rejected_steps: 0,
+            event_hit: false,
+            event_time: None,
+            event_state: None,
+            event_edge: None,
+            event_value: None,
+        }
+    }
+
+    fn empty_plan() -> PreparedExecutionPlan {
+        PreparedExecutionPlan::new(Vec::new())
+    }
+
+    #[test]
+    fn build_requires_recorded_segments() {
+        let dynamics = prepared_dynamics();
+        let plan = empty_plan();
+        let builder = ResponseBuilder::new(
+            &dynamics,
+            &plan,
+            super::super::diagnostics::DiagnosticsOptions::default(),
+            crate::dynamics::propagation::options::OutputSampling::RuntimeAcceptedSteps,
+            &[0.0, 10.0],
+            None,
+            PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
+                "TEST".into(),
+            )),
+        );
+
+        let error = match builder.build(sample_result()) {
+            Ok(_) => panic!("builder should reject an empty segment log"),
+            Err(error) => error,
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains("at least one recorded integration segment"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn build_prefers_last_terminal_logged_event() {
+        let dynamics = prepared_dynamics();
+        let plan = empty_plan();
+        let mut builder = ResponseBuilder::new(
+            &dynamics,
+            &plan,
+            super::super::diagnostics::DiagnosticsOptions::default(),
+            crate::dynamics::propagation::options::OutputSampling::RuntimeAcceptedSteps,
+            &[0.0, 10.0],
+            None,
+            PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
+                "TEST".into(),
+            )),
+        );
+        builder.push_segment(IntegrationSegment {
+            segment_index: 0,
+            is_burn_segment: false,
+            t_start: 0.0,
+            t_end: 10.0,
+            accepted_steps: 8,
+            rejected_steps: 0,
+            event_hit: true,
+        });
+        builder.push_event(EventRecord {
+            epoch_et: 4.0,
+            state: vec![1.0; 6],
+            edge: crate::dynamics::events::EventEdge::Rising,
+            value: 0.0,
+            action_taken: EventAction::Continue,
+        });
+        builder.push_event(EventRecord {
+            epoch_et: 6.0,
+            state: vec![2.0; 6],
+            edge: crate::dynamics::events::EventEdge::Falling,
+            value: 0.0,
+            action_taken: EventAction::Stop,
+        });
+
+        let response = builder
+            .build(sample_result())
+            .expect("builder should assemble a response");
+
+        let event = response
+            .event
+            .expect("logged event should surface on the response");
+        assert_eq!(event.time, 6.0);
+        assert_eq!(event.edge, crate::dynamics::events::EventEdge::Falling);
+        assert_eq!(event.state, vec![2.0; 6]);
     }
 }

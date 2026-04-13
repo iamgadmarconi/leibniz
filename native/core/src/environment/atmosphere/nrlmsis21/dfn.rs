@@ -418,12 +418,12 @@ pub fn dfnparm(
 
     if ispec == 4 {
         let cterm = dpro.c * (-(dpro.zref - dpro.zeta_c) / dpro.hc).exp();
-        let rterm0 = ((dpro.zref - dpro.zeta_r) / (state.hrfact_o1_ref * dpro.hr)).tanh();
+        let rterm0 = ((dpro.zref - dpro.zeta_r) / (state.init.hrfact_o1_ref * dpro.hr)).tanh();
         let rterm = dpro.r * (1.0 + rterm0);
         let bc0 = dpro.lndref - cterm + rterm - dpro.cf[7] * C1O1_ADJ[0];
         let bc1 = -mzref * G0_DIV_KB / tpro.tzeta_a - tpro.dln_tdz_a
             + cterm / dpro.hc
-            + rterm * (1.0 - rterm0) / dpro.hr * state.dhrfact_o1_ref
+            + rterm * (1.0 - rterm0) / dpro.hr * state.init.dhrfact_o1_ref
             - dpro.cf[7] * C1O1_ADJ[1];
         dpro.cf[8] = bc0 * C1O1[0][0] + bc1 * C1O1[1][0];
         dpro.cf[9] = bc0 * C1O1[0][1] + bc1 * C1O1[1][1];
@@ -431,12 +431,12 @@ pub fn dfnparm(
 
     if ispec == 10 {
         let cterm = dpro.c * (-(dpro.zref - dpro.zeta_c) / dpro.hc).exp();
-        let rterm0 = ((dpro.zref - dpro.zeta_r) / (state.hrfact_no_ref * dpro.hr)).tanh();
+        let rterm0 = ((dpro.zref - dpro.zeta_r) / (state.init.hrfact_no_ref * dpro.hr)).tanh();
         let rterm = dpro.r * (1.0 + rterm0);
         let bc0 = dpro.lndref - cterm + rterm - dpro.cf[7] * C1NO_ADJ[0];
         let bc1 = -mzref * G0_DIV_KB / tpro.tb0 - tpro.tgb0 / tpro.tb0
             + cterm / dpro.hc
-            + rterm * (1.0 - rterm0) / dpro.hr * state.dhrfact_no_ref
+            + rterm * (1.0 - rterm0) / dpro.hr * state.init.dhrfact_no_ref
             - dpro.cf[7] * C1NO_ADJ[1];
         dpro.cf[8] = bc0 * C1NO[0][0] + bc1 * C1NO[1][0];
         dpro.cf[9] = bc0 * C1NO[0][1] + bc1 * C1NO[1][1];

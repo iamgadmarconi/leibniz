@@ -27,7 +27,10 @@ use super::transfer_mga::{build_mga_solution, parse_custom_target_spec};
 use crate::{
     support::{
         common::to_py_err,
-        py_arrays::{flat_to_pyarray2, parse_state_samples_6, parse_vec3},
+        py_arrays::{
+            flat_to_pyarray2, parse_matrix_2d_flat_with_cols, parse_state_samples_6, parse_vec3,
+            validate_finite_array,
+        },
     },
     types::{
         dynamics::{
@@ -461,8 +464,8 @@ fn solve_lambert_porkchop<'py>(
     let request = LambertPorkchopRequest {
         departure_states: parse_state_samples_6("departure_states", &departure_states)?,
         arrival_states: parse_state_samples_6("arrival_states", &arrival_states)?,
-        departures: departures.as_array().iter().copied().collect(),
-        arrivals: arrivals.as_array().iter().copied().collect(),
+        departures: validate_finite_array("departures", departures)?,
+        arrivals: validate_finite_array("arrivals", arrivals)?,
         mu,
         revolutions,
         prograde,
@@ -890,18 +893,7 @@ fn batch_cartesian_to_coe<'py>(
     states: PyReadonlyArray2<'py, f64>,
     mu: f64,
 ) -> PyResult<Bound<'py, numpy::PyArray2<f64>>> {
-    let view = states.as_array();
-    let shape = view.shape();
-    if shape.len() != 2 || shape[1] != 6 {
-        return Err(PyValueError::new_err(format!(
-            "states must be (N, 6), got shape {:?}",
-            shape
-        )));
-    }
-    let n = shape[0];
-    let slice = view
-        .as_slice()
-        .ok_or_else(|| PyValueError::new_err("states must be C-contiguous"))?;
+    let (slice, n) = parse_matrix_2d_flat_with_cols("states", &states, 6)?;
 
     let mut out = Vec::with_capacity(n * 6);
     for i in 0..n {
@@ -928,18 +920,7 @@ fn batch_coe_to_cartesian<'py>(
     use std::f64::consts::PI;
     const DEG2RAD: f64 = PI / 180.0;
 
-    let view = elements.as_array();
-    let shape = view.shape();
-    if shape.len() != 2 || shape[1] != 6 {
-        return Err(PyValueError::new_err(format!(
-            "elements must be (N, 6), got shape {:?}",
-            shape
-        )));
-    }
-    let n = shape[0];
-    let slice = view
-        .as_slice()
-        .ok_or_else(|| PyValueError::new_err("elements must be C-contiguous"))?;
+    let (slice, n) = parse_matrix_2d_flat_with_cols("elements", &elements, 6)?;
 
     let mut out = Vec::with_capacity(n * 6);
     for i in 0..n {
@@ -983,15 +964,14 @@ fn parse_tisserand_body(d: &Bound<'_, PyDict>) -> PyResult<(TisserandBodySpec, S
         .map(|v| v.extract())
         .transpose()?
         .unwrap_or_else(|| "#888888".to_string());
-    Ok((
-        TisserandBodySpec {
-            body_id: body_id.clone(),
-            semi_major_axis_km,
-            mu_body,
-            radius_km,
-        },
-        color,
-    ))
+    let spec = TisserandBodySpec {
+        body_id: body_id.clone(),
+        semi_major_axis_km,
+        mu_body,
+        radius_km,
+    };
+    spec.validate().map_err(to_py_err)?;
+    Ok((spec, color))
 }
 
 #[pyfunction]
@@ -1008,9 +988,6 @@ fn compute_tisserand_grids<'py>(
     for item in bodies.iter() {
         let d: &Bound<'_, PyDict> = item.cast()?;
         let (spec, color) = parse_tisserand_body(d)?;
-        if spec.semi_major_axis_km <= 0.0 {
-            continue;
-        }
         body_specs.push(spec);
         colors.push(color);
     }
@@ -1075,15 +1052,16 @@ mod tests {
         },
         runtime::{context::Context, errors::LeibnizResult},
     };
-    use numpy::{PyArray1, PyArrayMethods};
+    use numpy::{PyArray1, PyArray2, PyArrayMethods};
     use pyo3::{
         Py, Python,
-        types::{PyAnyMethods, PyDict, PyModule},
+        types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule},
     };
 
     use super::{
-        propagate_mga_transfer_solution, register, solve_lambert,
-        solve_lambert_trajectory_transfer, solve_lambert_transfer, solve_mga_transfer,
+        batch_cartesian_to_coe, compute_tisserand_grids, propagate_mga_transfer_solution, register,
+        solve_lambert, solve_lambert_trajectory_transfer, solve_lambert_transfer,
+        solve_mga_transfer,
     };
     use crate::types::{
         dynamics::trajectory::Trajectory as PyTrajectory, runtime::context::PyContext,
@@ -1244,6 +1222,49 @@ mod tests {
 
             assert_eq!(result.revolutions, 0);
             assert_eq!(result.path, "short");
+        });
+    }
+
+    #[test]
+    fn batch_cartesian_to_coe_rejects_non_finite_state_matrices() {
+        Python::initialize();
+        Python::attach(|py| {
+            let states = PyArray2::from_vec2(
+                py,
+                &[
+                    vec![7000.0, 0.0, 0.0, 0.0, 7.5, 0.0],
+                    vec![1.0, 2.0, f64::NAN, 4.0, 5.0, 6.0],
+                ],
+            )
+            .expect("states should allocate");
+
+            let err = batch_cartesian_to_coe(py, states.readonly(), 398600.4418)
+                .expect_err("batch conversion should reject non-finite state matrices");
+
+            assert!(err.to_string().contains("finite"));
+        });
+    }
+
+    #[test]
+    fn compute_tisserand_grids_rejects_invalid_body_specs() {
+        Python::initialize();
+        Python::attach(|py| {
+            let bodies = PyList::empty(py);
+            let body = PyDict::new(py);
+            body.set_item("body_id", "invalid")
+                .expect("body_id should serialize");
+            body.set_item("semi_major_axis_km", -1.0)
+                .expect("semi-major axis should serialize");
+            body.set_item("mu_body", 398600.4418)
+                .expect("mu should serialize");
+            body.set_item("radius_km", 6378.0)
+                .expect("radius should serialize");
+            bodies.append(body).expect("body should append");
+
+            let err = compute_tisserand_grids(py, &bodies, [1.0, 5.0], 3, 16)
+                .expect_err("invalid Tisserand bodies should be rejected");
+
+            assert!(err.to_string().contains("semi_major_axis_km"));
         });
     }
 

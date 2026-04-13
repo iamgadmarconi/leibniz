@@ -21,10 +21,10 @@ use crate::{
     },
 };
 
-pub(crate) struct Cr3bpRotatingEngine;
+pub(super) struct Cr3bpRotatingEngine;
 
 impl FrameEngine for Cr3bpRotatingEngine {
-    fn matches(&self, frame: &Frame) -> bool {
+    fn accepts(&self, frame: &Frame) -> bool {
         matches!(
             (&frame.origin, &frame.axes),
             (

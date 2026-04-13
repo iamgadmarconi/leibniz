@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{
-    Perturbation, PerturbationStepContext, build::PerturbationProviders, config::PerturbationKind,
+    Perturbation, PerturbationProviders, PerturbationStepContext, config::PerturbationKind,
     ephemeris::EphemerisProvider, registry::PerturbationDescriptor, rotation::RotationProvider,
 };
 use crate::{math::numerics::math::sub3, runtime::errors::LeibnizResult};
@@ -56,7 +56,7 @@ pub(crate) fn build_zonal(
     ));
     Ok(Box::new(GravityModelPerturbation::new(
         field,
-        providers.ephemeris.clone(),
+        providers,
         Some(pole_rotation),
         "gravity.zonal",
     )))
@@ -125,15 +125,15 @@ pub struct GravityModelPerturbation {
 }
 
 impl GravityModelPerturbation {
-    pub fn new(
+    pub(crate) fn new(
         field: Box<dyn GravityFieldModel>,
-        cb_provider: Option<Arc<EphemerisProvider>>,
+        providers: &PerturbationProviders,
         rotation_provider: Option<Arc<RotationProvider>>,
         term_label: &'static str,
     ) -> Self {
         Self {
             field,
-            cb_provider,
+            cb_provider: providers.ephemeris.clone(),
             rotation_provider,
             term_label,
         }
@@ -226,8 +226,12 @@ impl ZonalHarmonics {
             pole_ra_deg,
             pole_dec_deg,
         ));
+        let providers = super::PerturbationProviders {
+            ephemeris: cb_provider,
+            ..super::PerturbationProviders::default()
+        };
         let inner =
-            GravityModelPerturbation::new(field, cb_provider, Some(rotation), "gravity.zonal");
+            GravityModelPerturbation::new(field, &providers, Some(rotation), "gravity.zonal");
         Self { inner }
     }
 }

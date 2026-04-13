@@ -7,11 +7,7 @@ use std::{fmt, sync::Arc};
 
 use crate::{
     dynamics::{
-        dynamics::{
-            ModelSpec,
-            n_body::NBody,
-            providers::{DynamicsQuery, EnvironmentQuery, ResolvedEnvironment},
-        },
+        dynamics::{ModelSpec, n_body::NBody, providers::EnvironmentQuery},
         integrators::IntegratorConfig,
         maneuvers::types::{
             EventBodyRef, EventCondition, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan,
@@ -615,10 +611,14 @@ pub(crate) type PlanningContext = PreparedPlanningContext;
 #[cfg(test)]
 mod architecture_tests {
     #[test]
-    fn prepared_planning_context_caches_model_identity_for_propagation_reuse() {
+    fn prepared_planning_context_stores_erased_environment_and_model_identity() {
         let source = include_str!("types.rs");
         let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
 
+        assert!(
+            production_surface.contains("environment: Arc<dyn EnvironmentQuery>"),
+            "prepared planning context should store Arc<dyn EnvironmentQuery>",
+        );
         assert!(
             production_surface.contains("model_spec: ModelSpec"),
             "prepared planning context should cache canonical model identity"
@@ -631,6 +631,10 @@ mod architecture_tests {
             production_surface
                 .contains("fn shared_propagation_context(&self) -> SharedPropagationContext"),
             "prepared planning context should expose a reusable shared propagation context"
+        );
+        assert!(
+            !production_surface.contains("ResolvedEnvironment"),
+            "prepared planning context production surface should not store ResolvedEnvironment",
         );
     }
 }

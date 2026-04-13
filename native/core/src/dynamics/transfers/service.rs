@@ -27,7 +27,7 @@ use crate::{
     dynamics::{
         dynamics::{
             context::{StateLayout, UnitSystem},
-            providers::{BodyQuery, EnvironmentQuery, ProviderQuery, ResolvedEnvironment},
+            providers::{EnvironmentQuery, ResolvedEnvironment},
         },
         trajectory::{Trajectory, TrajectoryMetadata},
     },
@@ -1001,12 +1001,14 @@ fn prepare_tisserand_body_lookup(
         if body.physical.semi_major_axis_km <= 0.0 {
             continue;
         }
-        body_specs.push(TisserandBodySpec {
+        let spec = TisserandBodySpec {
             body_id: body.key.clone(),
             semi_major_axis_km: body.physical.semi_major_axis_km,
             mu_body: body.mu_km3_s2,
             radius_km: body.radius_km,
-        });
+        };
+        spec.validate()?;
+        body_specs.push(spec);
     }
 
     Ok(PreparedTisserandBodyLookup {

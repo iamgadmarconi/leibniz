@@ -86,16 +86,25 @@ pub(crate) trait PerturbationQuery {
 /// object-safe. The `&impl FacetTrait` bounds in consumer functions are
 /// for static dispatch only and do not affect object safety.
 pub(crate) trait EnvironmentQuery:
-    DynamicsQuery + BodyQuery + ProviderQuery + PerturbationQuery + Send + Sync + std::fmt::Debug
+    DynamicsQuery + BodyQuery + ProviderQuery + PerturbationQuery + Send + Sync
 {
     fn cache_stats(&self) -> ProviderCacheStats;
 }
 
+impl std::fmt::Debug for dyn EnvironmentQuery + '_ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EnvironmentQuery(..)")
+    }
+}
+
 /// Validate that all perturbation configs have their required providers resolved.
-pub(crate) fn validate_perturbations(
-    env: &dyn ProviderQuery,
+pub(crate) fn validate_perturbations<Q>(
+    env: &Q,
     configs: &[PerturbationConfig],
-) -> crate::runtime::errors::LeibnizResult<()> {
+) -> crate::runtime::errors::LeibnizResult<()>
+where
+    Q: ProviderQuery + ?Sized,
+{
     use crate::runtime::errors::LeibnizError;
     for config in configs {
         match config {

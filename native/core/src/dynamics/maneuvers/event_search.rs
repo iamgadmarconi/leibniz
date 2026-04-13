@@ -116,3 +116,79 @@ pub(crate) fn find_nth_event(
 
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+
+    use super::*;
+    use crate::dynamics::{
+        dynamics::{DynamicsContext, DynamicsModel},
+        integrators::IntegratorMethod,
+        maneuvers::event_conditions::PreparedFrameResolver,
+    };
+
+    struct LinearRadiusModel;
+
+    impl DynamicsModel for LinearRadiusModel {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn name(&self) -> &'static str {
+            "linear_radius"
+        }
+
+        fn dim(&self) -> usize {
+            6
+        }
+
+        fn rhs(&self, _t: f64, _y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+            dy.fill(0.0);
+            dy[0] = 1.0;
+            Ok(())
+        }
+
+        fn context(&self) -> DynamicsContext {
+            DynamicsContext::inertial_translational()
+        }
+    }
+
+    fn test_integrator() -> IntegratorConfig {
+        IntegratorConfig {
+            method: IntegratorMethod::Dop853,
+            order: 0,
+            rtol: 1.0e-10,
+            atol: 1.0e-12,
+            max_step: f64::INFINITY,
+            min_step: 1.0e-15,
+            max_steps: 100_000,
+        }
+    }
+
+    #[test]
+    fn find_nth_event_locates_radius_crossing() {
+        let model = LinearRadiusModel;
+        let condition = PreparedEventCondition::Radius {
+            frame: PreparedFrameResolver::Fixed([0.0; 6]),
+            radius_km: 5.0,
+            direction: 1,
+        };
+
+        let (event_time, event_state) = find_nth_event(
+            &model,
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            0.0,
+            10.0,
+            &condition,
+            1,
+            test_integrator(),
+            200,
+        )
+        .expect("event search should succeed")
+        .expect("radius crossing should be found");
+
+        assert!((event_time - 5.0).abs() < 1.0e-6);
+        assert!((event_state[0] - 5.0).abs() < 1.0e-6);
+    }
+}

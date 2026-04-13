@@ -25,6 +25,9 @@ const NEWTON_MAX_ITER: usize = 50;
 const NEWTON_CONVERGENCE_TOL: f64 = 1e-6;
 /// Tolerance for the final Tisserand parameter residual check.
 const NEWTON_STEP_TOL: f64 = 1e-3;
+/// Minimum positive radicand/derivative magnitude before the Newton step is
+/// treated as numerically singular.
+const NEWTON_SINGULAR_TOL: f64 = 1.0e-30;
 
 /// Compute Tisserand contour grid for a single body.
 ///
@@ -144,14 +147,14 @@ fn solve_ra_from_tisserand(tisserand: f64, a_p: f64, r_p: f64) -> Option<f64> {
 
         // Derivative with respect to r_a
         let df_ds = -2.0 * a_p / (s * s);
-        let dsqrt_dra = if sqrt_arg > 1.0e-30 {
+        let dsqrt_dra = if sqrt_arg > NEWTON_SINGULAR_TOL {
             r_p * r_p / (sqrt_val * s * s * a_p)
         } else {
             0.0
         };
         let df_dra = df_ds + 2.0 * dsqrt_dra;
 
-        if df_dra.abs() < 1.0e-30 {
+        if df_dra.abs() < NEWTON_SINGULAR_TOL {
             break;
         }
 

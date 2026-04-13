@@ -27,7 +27,7 @@ pub(crate) type FrameTransformResult = (FrameBundle, Option<Vec<Vec<f64>>>);
 /// can handle the given frame combination and, if so, performs the transform.
 pub(crate) trait FrameEngine: Send + Sync {
     /// Return `true` if this engine handles the given `(origin, axes)` pair.
-    fn matches(&self, frame: &Frame) -> bool;
+    fn accepts(&self, frame: &Frame) -> bool;
 
     /// Execute the frame transform.
     fn transform(
@@ -44,46 +44,51 @@ pub(crate) struct FrameEngineRegistry {
 }
 
 impl FrameEngineRegistry {
-    fn new() -> Self {
-        // Order matters: more specific patterns first.
-        let engines: Vec<Box<dyn FrameEngine>> = vec![
-            Box::new(sun_inertial::SunInertialEngine),
-            Box::new(body_inertial::BodyInertialEngine),
-            Box::new(cr3bp_rotating::Cr3bpRotatingEngine),
-            Box::new(body_orbital_rotating::BodyOrbitalRotatingEngine),
-            Box::new(body_fixed_rotating::BodyFixedRotatingEngine),
-            Box::new(local_orbital::LocalOrbitalEngine),
-        ];
-        Self { engines }
+    pub(crate) fn new() -> Self {
+        let mut reg = Self {
+            engines: Vec::new(),
+        };
+        // Registration order = match priority. Specific before general.
+        reg.engines.push(Box::new(sun_inertial::SunInertialEngine));
+        reg.engines
+            .push(Box::new(body_inertial::BodyInertialEngine));
+        reg.engines
+            .push(Box::new(cr3bp_rotating::Cr3bpRotatingEngine));
+        reg.engines
+            .push(Box::new(body_orbital_rotating::BodyOrbitalRotatingEngine));
+        reg.engines
+            .push(Box::new(body_fixed_rotating::BodyFixedRotatingEngine));
+        reg.engines
+            .push(Box::new(local_orbital::LocalOrbitalEngine));
+        reg
     }
 
-    fn dispatch(
+    pub(crate) fn transform(
         &self,
         ctx: &Context<'_>,
         frame: &Frame,
         frame_ctx: &FrameContext<'_>,
     ) -> LeibnizResult<FrameTransformResult> {
         for engine in &self.engines {
-            if engine.matches(frame) {
+            if engine.accepts(frame) {
                 return engine.transform(ctx, frame, frame_ctx);
             }
         }
         Err(LeibnizError::validation(format!(
-            "no frame engine registered for axes {:?}",
+            "no frame engine accepts frame axes {:?}",
             frame.axes
         )))
     }
 }
 
-static FRAME_ENGINE_REGISTRY: LazyLock<FrameEngineRegistry> =
-    LazyLock::new(FrameEngineRegistry::new);
+static FRAME_ENGINES: LazyLock<FrameEngineRegistry> = LazyLock::new(FrameEngineRegistry::new);
 
 pub(crate) fn transform_frame_data(
     ctx: &Context<'_>,
     frame: &Frame,
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    FRAME_ENGINE_REGISTRY.dispatch(ctx, frame, frame_ctx)
+    FRAME_ENGINES.transform(ctx, frame, frame_ctx)
 }
 
 pub(crate) fn require_reference_positions<'a>(

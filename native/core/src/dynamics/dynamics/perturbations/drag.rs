@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{
-    Perturbation, PerturbationStepContext, build::PerturbationProviders, config::PerturbationKind,
+    Perturbation, PerturbationProviders, PerturbationStepContext, config::PerturbationKind,
     ephemeris::EphemerisProvider, registry::PerturbationDescriptor, rotation::RotationProvider,
 };
 use crate::{
@@ -66,17 +66,15 @@ pub(crate) fn build_drag(
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     Ok(Box::new(DragWithAtmosphereModel::new(
         drag,
-        providers.ephemeris.clone(),
-        providers.rotation.clone(),
+        providers,
         build_atmosphere(atmosphere).map_err(LeibnizError::provider_config)?,
     )))
 }
 
 impl DragWithAtmosphereModel {
-    pub fn new(
+    pub(crate) fn new(
         params: DragParameters,
-        cb_provider: Option<Arc<EphemerisProvider>>,
-        rotation_provider: Option<Arc<RotationProvider>>,
+        providers: &PerturbationProviders,
         atmosphere: Box<dyn AtmosphereModel>,
     ) -> Self {
         Self {
@@ -84,8 +82,8 @@ impl DragWithAtmosphereModel {
             area_m2: params.area_m2.raw(),
             body_radius_km: params.body_radius_km.raw(),
             omega: params.omega,
-            cb_provider,
-            rotation_provider,
+            cb_provider: providers.ephemeris.clone(),
+            rotation_provider: providers.rotation.clone(),
             atmosphere,
         }
     }
@@ -288,8 +286,7 @@ mod tests {
                 body_radius_km: BodyRadiusKm::new(6378.0),
                 omega: [0.0, 0.0, 0.0],
             },
-            None,
-            None,
+            &super::PerturbationProviders::default(),
             Box::new(FixedAtmosphere(1.0e-12)),
         );
 
@@ -315,8 +312,7 @@ mod tests {
                 body_radius_km: BodyRadiusKm::new(6378.0),
                 omega: [0.0, 0.0, 0.0],
             },
-            None,
-            None,
+            &super::PerturbationProviders::default(),
             Box::new(FixedAtmosphere(1.0e-12)),
         );
 
@@ -353,8 +349,7 @@ mod tests {
                 body_radius_km: BodyRadiusKm::new(6378.0),
                 omega: [0.0, 0.0, 0.0],
             },
-            None,
-            None,
+            &super::PerturbationProviders::default(),
             Box::new(FixedAtmosphere(1.0e-12)),
         );
 

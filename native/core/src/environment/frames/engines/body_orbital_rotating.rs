@@ -14,10 +14,10 @@ use crate::{
     runtime::{context::Context, errors::LeibnizResult},
 };
 
-pub(crate) struct BodyOrbitalRotatingEngine;
+pub(super) struct BodyOrbitalRotatingEngine;
 
 impl FrameEngine for BodyOrbitalRotatingEngine {
-    fn matches(&self, frame: &Frame) -> bool {
+    fn accepts(&self, frame: &Frame) -> bool {
         // Synodic axes without SystemBarycenter origin (CR3BP handled separately).
         matches!(&frame.axes, FrameAxes::Synodic { .. })
             && !matches!(&frame.origin, FrameOrigin::SystemBarycenter { .. })

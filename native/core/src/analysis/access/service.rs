@@ -8,7 +8,7 @@ use crate::{
     },
     dynamics::dynamics::{
         perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
-        providers::{EnvironmentQuery, EnvironmentResolutionRequirements, ResolvedEnvironment},
+        providers::{BodyQuery, EnvironmentResolutionRequirements, ProviderQuery},
     },
     mission::scenario::{BodyId, ScenarioSpec},
     runtime::{
@@ -181,10 +181,10 @@ fn surface_point_body(spec: &AccessEndpointSpec) -> Option<&BodyId> {
     }
 }
 
-fn resolve_endpoint(
+fn resolve_endpoint<E: BodyQuery + ProviderQuery + ?Sized>(
     spec: &AccessEndpointSpec,
     scenario: &ScenarioSpec,
-    environment: &dyn EnvironmentQuery,
+    environment: &E,
     time_origin_epoch: f64,
 ) -> LeibnizResult<Box<dyn StateProvider>> {
     match spec {
@@ -627,5 +627,28 @@ mod tests {
             .expect("body-only access should not require resolved rotation handles");
 
         assert!(!windows.is_empty());
+    }
+
+    #[test]
+    fn production_surface_uses_body_and_provider_facets_without_resolved_environment_signatures() {
+        let source = include_str!("service.rs");
+        let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_surface.contains("BodyQuery + ProviderQuery + ?Sized"),
+            "access service should narrow endpoint resolution to body/provider facets",
+        );
+        assert!(
+            !production_surface.contains("ResolvedBodyStateProvider"),
+            "legacy resolved-body wrappers should stay deleted",
+        );
+        assert!(
+            !production_surface.contains("ResolvedSurfacePointStateProvider"),
+            "legacy resolved-surface wrappers should stay deleted",
+        );
+        assert!(
+            !production_surface.contains("ResolvedEnvironment"),
+            "access service production surface should not depend on ResolvedEnvironment",
+        );
     }
 }

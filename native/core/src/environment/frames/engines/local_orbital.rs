@@ -1,11 +1,12 @@
-// Uses rsw_basis_from_rv / vnb_basis_from_rv — the same functions backing
+// Uses rsw_basis_from_rv / vnb_basis_from_rv - the same functions backing
 // orientation::local_orbital_to_j2000. Batch mode computes bases at sample
 // times and interpolates, which is a valid optimization over per-epoch
 // orientation module calls.
 
 use super::{
-    FrameEngine, FrameTransformResult, frame_body, require_reference_positions,
-    resolve_reference_velocities, validate_body_length,
+    FrameEngine, FrameTransformResult, frame_body,
+    interpolation::{lerp_rotation, lerp_state, lerp_vec3, precompute_brackets},
+    require_reference_positions, resolve_reference_velocities, validate_body_length,
 };
 use crate::{
     environment::frames::{
@@ -13,20 +14,17 @@ use crate::{
         frame::{Frame, FrameAxes, LocalOrbitalType},
         mul_mat3_vec3, resolve_trajectory_times,
     },
-    math::numerics::{
-        interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
-        math::{add3, sub3},
-    },
+    math::numerics::math::{add3, sub3},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
     },
 };
 
-pub(crate) struct LocalOrbitalEngine;
+pub(super) struct LocalOrbitalEngine;
 
 impl FrameEngine for LocalOrbitalEngine {
-    fn matches(&self, frame: &Frame) -> bool {
+    fn accepts(&self, frame: &Frame) -> bool {
         matches!(&frame.axes, FrameAxes::LocalOrbital(_))
     }
 
@@ -144,8 +142,9 @@ pub(crate) fn transform_local_orbital(
     )
     .map_err(LeibnizError::ValueError)?;
 
-    let brackets_frame = precompute_brackets(&frame_times, &traj_times);
-    let brackets_sample = precompute_brackets(sample_times, &traj_times);
+    let brackets_frame = precompute_brackets(&traj_times, &frame_times);
+    let brackets_sample = precompute_brackets(&traj_times, sample_times);
+    let flat_frame_states = flatten_state_rows(frame_states, 6);
     let mut out_states = Vec::with_capacity(n_traj);
 
     for (i, state) in trajectory_states.iter().enumerate() {
@@ -154,45 +153,21 @@ pub(crate) fn transform_local_orbital(
             continue;
         }
 
-        let (slo, sf) = brackets_sample[i];
-        let shi = (slo + 1).min(n_points.saturating_sub(1));
-
-        let (flo, ff) = brackets_frame[i];
-        let fhi = (flo + 1).min(n_frame.saturating_sub(1));
+        let sample_bracket = &brackets_sample[i];
+        let frame_bracket = &brackets_frame[i];
 
         // Interpolate frame-defining s/c position to get the origin.
-        let frame_pos = lerp_vec3(
-            &[
-                frame_states[flo][0],
-                frame_states[flo][1],
-                frame_states[flo][2],
-            ],
-            &[
-                frame_states[fhi][0],
-                frame_states[fhi][1],
-                frame_states[fhi][2],
-            ],
-            ff,
-        );
+        let mut frame_state = [0.0; 6];
+        lerp_state(frame_bracket, &flat_frame_states, 6, &mut frame_state);
+        let frame_pos = [frame_state[0], frame_state[1], frame_state[2]];
 
         // Compute the basis at this trajectory time point.
-        let ref_pos_i = lerp_vec3(&ref_positions[slo], &ref_positions[shi], sf);
-        let ref_vel_i = lerp_vec3(&ref_vel[slo], &ref_vel[shi], sf);
-        let frame_has_vel = frame_states[flo].len() >= 6 && frame_states[fhi].len() >= 6;
+        let ref_pos_i = lerp_vec3(sample_bracket, ref_positions);
+        let ref_vel_i = lerp_vec3(sample_bracket, &ref_vel);
+        let frame_has_vel =
+            frame_states[frame_bracket.lo].len() >= 6 && frame_states[frame_bracket.hi].len() >= 6;
         let rel_vel_for_basis = if frame_has_vel {
-            let frame_vel = lerp_vec3(
-                &[
-                    frame_states[flo][3],
-                    frame_states[flo][4],
-                    frame_states[flo][5],
-                ],
-                &[
-                    frame_states[fhi][3],
-                    frame_states[fhi][4],
-                    frame_states[fhi][5],
-                ],
-                ff,
-            );
+            let frame_vel = [frame_state[3], frame_state[4], frame_state[5]];
             sub3(frame_vel, ref_vel_i)
         } else {
             [0.0, 0.0, 0.0]
@@ -201,33 +176,20 @@ pub(crate) fn transform_local_orbital(
         let basis = basis_fn(rel_pos_ref, rel_vel_for_basis);
 
         // Origin = frame-defining s/c position (at sample times grid).
-        let sc_pos_i = lerp_vec3(&sc_positions[slo], &sc_positions[shi], sf);
+        let sc_pos_i = lerp_vec3(sample_bracket, &sc_positions);
         let rel_pos_sc = sub3([state[0], state[1], state[2]], sc_pos_i);
         let out_pos = mul_mat3_vec3(basis, rel_pos_sc);
 
         if state.len() >= 6 {
-            let sc_vel_lo = if frame_states[flo].len() >= 6 {
-                [
-                    frame_states[flo][3],
-                    frame_states[flo][4],
-                    frame_states[flo][5],
-                ]
+            let sc_vel_i = if frame_has_vel {
+                [frame_state[3], frame_state[4], frame_state[5]]
             } else {
                 [0.0; 3]
             };
-            let sc_vel_hi = if frame_states[fhi].len() >= 6 {
-                [
-                    frame_states[fhi][3],
-                    frame_states[fhi][4],
-                    frame_states[fhi][5],
-                ]
-            } else {
-                [0.0; 3]
-            };
-            let sc_vel_i = lerp_vec3(&sc_vel_lo, &sc_vel_hi, ff);
             let rel_vel_sc = sub3([state[3], state[4], state[5]], sc_vel_i);
             let out_vel = if let Some(ref rates) = basis_rates {
-                let bdot = lerp_mat3(&rates[slo], &rates[shi], sf);
+                let mut bdot = [[0.0; 3]; 3];
+                lerp_rotation(sample_bracket, rates, &mut bdot);
                 add3(
                     mul_mat3_vec3(bdot, rel_pos_sc),
                     mul_mat3_vec3(basis, rel_vel_sc),
@@ -257,39 +219,20 @@ fn compute_basis_at_sample_times(
     basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3],
 ) -> (Vec<[[f64; 3]; 3]>, Vec<[f64; 3]>) {
     let n_points = sample_times.len();
-    let n_traj = trajectory_states.len();
-    let brackets = precompute_brackets(traj_times, sample_times);
+    let brackets = precompute_brackets(sample_times, traj_times);
+    let flat_states = flatten_state_rows(trajectory_states, 6);
     let mut bases = Vec::with_capacity(n_points);
     let mut sc_positions = Vec::with_capacity(n_points);
 
-    for (i, &(lo, f)) in brackets.iter().enumerate() {
-        let hi = (lo + 1).min(n_traj.saturating_sub(1));
+    for (i, bracket) in brackets.iter().enumerate() {
+        let mut traj_state = [0.0; 6];
+        lerp_state(bracket, &flat_states, 6, &mut traj_state);
+        let traj_pos = [traj_state[0], traj_state[1], traj_state[2]];
 
-        let pos_lo = [
-            trajectory_states[lo][0],
-            trajectory_states[lo][1],
-            trajectory_states[lo][2],
-        ];
-        let pos_hi = [
-            trajectory_states[hi][0],
-            trajectory_states[hi][1],
-            trajectory_states[hi][2],
-        ];
-        let traj_pos = lerp_vec3(&pos_lo, &pos_hi, f);
-
-        let has_vel = trajectory_states[lo].len() >= 6 && trajectory_states[hi].len() >= 6;
+        let has_vel =
+            trajectory_states[bracket.lo].len() >= 6 && trajectory_states[bracket.hi].len() >= 6;
         let traj_vel = if has_vel {
-            let vel_lo = [
-                trajectory_states[lo][3],
-                trajectory_states[lo][4],
-                trajectory_states[lo][5],
-            ];
-            let vel_hi = [
-                trajectory_states[hi][3],
-                trajectory_states[hi][4],
-                trajectory_states[hi][5],
-            ];
-            lerp_vec3(&vel_lo, &vel_hi, f)
+            [traj_state[3], traj_state[4], traj_state[5]]
         } else {
             [0.0, 0.0, 0.0]
         };
@@ -301,4 +244,14 @@ fn compute_basis_at_sample_times(
     }
 
     (bases, sc_positions)
+}
+
+fn flatten_state_rows(states: &[Vec<f64>], dim: usize) -> Vec<f64> {
+    let mut flat = Vec::with_capacity(states.len() * dim);
+    for state in states {
+        for j in 0..dim {
+            flat.push(state.get(j).copied().unwrap_or(0.0));
+        }
+    }
+    flat
 }

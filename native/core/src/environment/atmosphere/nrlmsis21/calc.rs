@@ -94,8 +94,13 @@ impl MsisCalcCache {
         self.last_ap = [CACHE_SENTINEL; 7];
     }
 
+    /// Check whether the cached altitude-dependent spline state still matches `z`.
+    pub fn has_altitude(&self, z: f64) -> bool {
+        self.last_z == z
+    }
+
     /// Check whether the cached globe computation is still valid for the given inputs.
-    pub fn is_valid_for(&self, input: &MsisCalcInput) -> bool {
+    pub fn matches_globe_inputs(&self, input: &MsisCalcInput) -> bool {
         input.day == self.last_day
             && input.utsec == self.last_utsec
             && input.lat == self.last_lat
@@ -105,12 +110,13 @@ impl MsisCalcCache {
             && input.ap == self.last_ap
     }
 
-    /// Record that the cache was refreshed with the given inputs.
-    pub fn update(&mut self, input: &MsisCalcInput) {
+    /// Record that the cache was refreshed with the given inputs and altitude.
+    pub fn update(&mut self, input: &MsisCalcInput, z: f64) {
         self.last_day = input.day;
         self.last_utsec = input.utsec;
         self.last_lat = input.lat;
         self.last_lon = input.lon;
+        self.last_z = z;
         self.last_sflux = input.sflux;
         self.last_sfluxavg = input.sfluxavg;
         self.last_ap = input.ap;
@@ -141,7 +147,7 @@ pub fn msiscalc(
         input.z
     };
 
-    if zeta < ZETA_B && zeta != cache.last_z {
+    if zeta < ZETA_B && !cache.has_altitude(zeta) {
         let kmax = if zeta < ZETA_F { 5 } else { 6 };
         let (sz, iz) = bspline(
             zeta,
@@ -152,10 +158,9 @@ pub fn msiscalc(
         );
         cache.sz = sz;
         cache.iz = iz;
-        cache.last_z = zeta;
     }
 
-    if !cache.is_valid_for(&input) {
+    if !cache.matches_globe_inputs(&input) {
         cache.telemetry.record_miss();
         globe(
             state,
@@ -175,9 +180,12 @@ pub fn msiscalc(
                 cache.dpro[ispec] = dfnparm(state, ispec, &cache.gf, &cache.tpro)?;
             }
         }
-        cache.update(&input);
+        cache.update(&input, zeta);
     } else {
         cache.telemetry.record_hit();
+        if zeta < ZETA_B && !cache.has_altitude(zeta) {
+            cache.update(&input, zeta);
+        }
     }
 
     let w4 = [

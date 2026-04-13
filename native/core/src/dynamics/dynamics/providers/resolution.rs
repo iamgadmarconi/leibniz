@@ -1479,6 +1479,7 @@ mod tests {
 
     use super::{
         GravityModel, ResolvedDynamicsData, ResolvedPerturbationSpec, resolve_environment,
+        resolve_environment_with_requirements,
     };
     use crate::{
         dynamics::{
@@ -1490,8 +1491,8 @@ mod tests {
         },
         environment::{atmosphere::AtmosphereConfig, bodies::BodyRegistry, spice::SpiceBackend},
         mission::scenario::{
-            AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl,
-            PerturbationSpec, ScenarioSpec, SrpPerturbationDecl,
+            AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, Egm2008PerturbationDecl,
+            GravityPerturbationDecl, PerturbationSpec, ScenarioSpec, SrpPerturbationDecl,
         },
         runtime::{
             context::Context,
@@ -1576,6 +1577,16 @@ mod tests {
         }
     }
 
+    struct MockEgmResolver {
+        path: String,
+    }
+
+    impl super::super::egm::EgmPathResolver for MockEgmResolver {
+        fn resolve(&self, _body_name: &str) -> LeibnizResult<String> {
+            Ok(self.path.clone())
+        }
+    }
+
     fn srp_two_body_scenario() -> Validated<ScenarioSpec> {
         ScenarioSpec::new(
             DynamicsSpec::TwoBody,
@@ -1623,6 +1634,22 @@ mod tests {
             vec![PerturbationSpec::Drag(DragPerturbationDecl {
                 body: BodyId::new("mars").expect("body id should build"),
                 atmosphere_model: AtmosphereModelId::Exponential,
+            })],
+        )
+        .expect("scenario should build")
+    }
+
+    fn egm_two_body_scenario() -> Validated<ScenarioSpec> {
+        ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            vec![PerturbationSpec::Egm2008(Egm2008PerturbationDecl {
+                body: BodyId::new("earth").expect("body id should build"),
+                degree: 8,
+                order: Some(6),
             })],
         )
         .expect("scenario should build")
@@ -1704,6 +1731,46 @@ mod tests {
         assert!(env.body_provider(&mars).is_some());
         assert!(env.rotation_provider(&mars).is_some());
         assert!(env.sun_provider().is_none());
+    }
+
+    #[test]
+    fn resolve_environment_uses_injected_egm_path_resolver() {
+        let spice = MockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let requirements = super::EnvironmentResolutionRequirements::default().with_egm_resolver(
+            Arc::new(MockEgmResolver {
+                path: "mock://earth.egm".into(),
+            }),
+        );
+
+        let env = resolve_environment_with_requirements(
+            &egm_two_body_scenario(),
+            &[0.0, 600.0],
+            &ctx,
+            &requirements,
+        )
+        .expect("mock EGM resolver should bypass default env-var resolution");
+
+        match env
+            .resolved_perturbation_specs()
+            .first()
+            .expect("resolved EGM perturbation should exist")
+        {
+            ResolvedPerturbationSpec::Gravity(spec) => match &spec.model {
+                GravityModel::Egm2008 {
+                    coefficients_file,
+                    degree,
+                    order,
+                } => {
+                    assert_eq!(coefficients_file, "mock://earth.egm");
+                    assert_eq!(*degree, 8);
+                    assert_eq!(*order, 6);
+                }
+                other => panic!("expected injected EGM gravity model, got {other:?}"),
+            },
+            other => panic!("expected resolved gravity perturbation, got {other:?}"),
+        }
     }
 
     #[test]
