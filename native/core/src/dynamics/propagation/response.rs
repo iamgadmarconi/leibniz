@@ -8,7 +8,6 @@ use crate::{
     dynamics::dynamics::{
         PropagationDynamics,
         context::StateFrame,
-        providers::ResolvedEnvironment,
         perturbations::egm_service::egm_cache_snapshot,
     },
     dynamics::integrators::IntegrationResult,
@@ -357,11 +356,37 @@ pub(crate) fn build_maneuver_report(
 
 // ── ResponseBuilder ─────────────────────────────────────────────────────────
 
+// ── Accumulator types ──────────────────────────────────────────────────────
+
+/// A single integration segment accumulated during propagation.
+pub(crate) struct IntegrationSegment {
+    pub(crate) times: Vec<f64>,
+    pub(crate) states_flat: Vec<f64>,
+    pub(crate) derivatives_flat: Vec<f64>,
+    pub(crate) accepted_steps: usize,
+    pub(crate) rejected_steps: usize,
+}
+
+/// A record of an event detected during propagation.
+#[derive(Debug, Clone)]
+pub(crate) struct EventRecord {
+    pub(crate) time: f64,
+    pub(crate) state: Vec<f64>,
+    pub(crate) edge: crate::dynamics::events::EventEdge,
+    pub(crate) value: f64,
+}
+
 /// Assembles a `PropagationResponse` from accumulated runtime data.
 ///
 /// Architecture decision: extracted from run_prepared() to isolate
 /// trajectory stitching, maneuver report assembly, and diagnostics
 /// collection into a focused, independently-testable builder.
+///
+/// The builder supports two usage patterns:
+/// 1. Batch assembly via `build(result, command_outcomes)` for the
+///    common case where the full integration result is available.
+/// 2. Incremental accumulation via `push_segment`, `push_maneuver_outcome`,
+///    `push_event`, and `set_diagnostics` for streaming builds.
 pub(crate) struct ResponseBuilder<'a> {
     dynamics: &'a crate::dynamics::dynamics::PreparedDynamics<'a>,
     execution_plan: &'a PreparedExecutionPlan,
@@ -370,6 +395,11 @@ pub(crate) struct ResponseBuilder<'a> {
     t_eval: &'a [f64],
     epoch_et: Option<f64>,
     origin: PreparedFrameOrigin,
+    // Accumulated state for the push_* pattern
+    segments: Vec<IntegrationSegment>,
+    maneuver_outcomes: Vec<PreparedCommandOutcome>,
+    events: Vec<EventRecord>,
+    accel_diagnostics_override: Option<crate::dynamics::dynamics::perturbations::AccelDiagnostics>,
 }
 
 impl<'a> ResponseBuilder<'a> {
@@ -390,10 +420,41 @@ impl<'a> ResponseBuilder<'a> {
             t_eval,
             epoch_et,
             origin,
+            segments: Vec::new(),
+            maneuver_outcomes: Vec::new(),
+            events: Vec::new(),
+            accel_diagnostics_override: None,
         }
     }
 
+    /// Push a completed integration segment into the accumulator.
+    pub(crate) fn push_segment(&mut self, segment: IntegrationSegment) {
+        self.segments.push(segment);
+    }
+
+    /// Push a maneuver command outcome.
+    pub(crate) fn push_maneuver_outcome(&mut self, outcome: PreparedCommandOutcome) {
+        self.maneuver_outcomes.push(outcome);
+    }
+
+    /// Push a detected event record.
+    pub(crate) fn push_event(&mut self, event: EventRecord) {
+        self.events.push(event);
+    }
+
+    /// Override the acceleration diagnostics instead of computing them
+    /// from the integration result.
+    pub(crate) fn set_diagnostics(
+        &mut self,
+        diag: crate::dynamics::dynamics::perturbations::AccelDiagnostics,
+    ) {
+        self.accel_diagnostics_override = Some(diag);
+    }
+
     /// Assemble the final `PropagationResponse` from the execution result.
+    ///
+    /// This is the batch-assembly path used by the standard propagation
+    /// flow.  Accumulated push_* state is ignored when this path is taken.
     pub(crate) fn build(
         self,
         result: IntegrationResult,
@@ -401,11 +462,13 @@ impl<'a> ResponseBuilder<'a> {
     ) -> LeibnizResult<PropagationResponse> {
         let maneuver_report = (!self.execution_plan.is_empty())
             .then(|| build_maneuver_report(self.execution_plan, &command_outcomes));
-        let accel_diagnostics = collect_requested_accel_diagnostics(
-            self.diagnostics,
-            &result,
-            self.dynamics.model.as_ref(),
-        );
+        let accel_diagnostics = self.accel_diagnostics_override.or_else(|| {
+            collect_requested_accel_diagnostics(
+                self.diagnostics,
+                &result,
+                self.dynamics.model.as_ref(),
+            )
+        });
         let (mut trajectory, event) = build_trajectory_owned(
             result,
             self.dynamics.model.as_ref(),
