@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     sync::Arc,
 };
 
@@ -165,6 +164,12 @@ impl PartialEq for GravityPerturbationSpec {
 
 impl Eq for GravityPerturbationSpec {}
 
+impl GravityPerturbationSpec {
+    pub(crate) fn body_id(&self) -> &BodyId {
+        &self.body
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DragPerturbationSpec {
     body: BodyId,
@@ -183,6 +188,12 @@ impl PartialEq for DragPerturbationSpec {
 }
 
 impl Eq for DragPerturbationSpec {}
+
+impl DragPerturbationSpec {
+    pub(crate) fn body_id(&self) -> &BodyId {
+        &self.body
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct SrpPerturbationSpec {
@@ -205,6 +216,12 @@ impl PartialEq for SrpPerturbationSpec {
 }
 
 impl Eq for SrpPerturbationSpec {}
+
+impl SrpPerturbationSpec {
+    pub(crate) fn body_id(&self) -> &BodyId {
+        &self.body
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum ResolvedPerturbationSpec {
@@ -339,6 +356,14 @@ impl EnvironmentResolutionRequirements {
         self.vector_bodies.insert(body_id.clone());
         self.rotation_bodies.insert(body_id.clone());
         self
+    }
+
+    pub(crate) fn vector_bodies(&self) -> &HashSet<BodyId> {
+        &self.vector_bodies
+    }
+
+    pub(crate) fn rotation_bodies(&self) -> &HashSet<BodyId> {
+        &self.rotation_bodies
     }
 
     pub(crate) fn merge_from(&mut self, other: &Self) {
@@ -477,8 +502,7 @@ impl ResolvedEnvironment {
             .map(|(_, info)| info.soi_radius_km)
     }
 
-    #[cfg(test)]
-    pub(crate) fn resolved_perturbations(&self) -> &[ResolvedPerturbationSpec] {
+    pub(crate) fn resolved_perturbation_specs(&self) -> &[ResolvedPerturbationSpec] {
         &self.inner.perturbations
     }
 
@@ -617,7 +641,7 @@ impl ResolvedEnvironment {
             .map(|(_, provider)| provider)
     }
 
-    fn validate_addressable_body(&self, body_id: &BodyId, label: &str) -> LeibnizResult<()> {
+    pub(crate) fn validate_addressable_body(&self, body_id: &BodyId, label: &str) -> LeibnizResult<()> {
         if self.resolved_body(body_id).is_none() {
             return Err(LeibnizError::validation(format!(
                 "{label} '{}' is missing resolved body metadata",
@@ -633,7 +657,7 @@ impl ResolvedEnvironment {
         Ok(())
     }
 
-    fn validate_resolved_body_metadata(&self, body_id: &BodyId, label: &str) -> LeibnizResult<()> {
+    pub(crate) fn validate_resolved_body_metadata(&self, body_id: &BodyId, label: &str) -> LeibnizResult<()> {
         if self.resolved_body(body_id).is_none() {
             return Err(LeibnizError::validation(format!(
                 "{label} '{}' is missing resolved body metadata",
@@ -648,58 +672,10 @@ impl ResolvedEnvironment {
         scenario: &ScenarioSpec,
         requirements: &EnvironmentResolutionRequirements,
     ) -> LeibnizResult<()> {
-        for body_id in self.body_order() {
-            self.validate_addressable_body(body_id, "prepared environment body_order entry")?;
-        }
-
-        for body_id in scenario.body_ids() {
-            match scenario.dynamics() {
-                DynamicsSpec::TwoBody | DynamicsSpec::NBody => {
-                    self.validate_addressable_body(body_id, "scenario body")?;
-                }
-                DynamicsSpec::Cr3bp { .. } => {
-                    self.validate_resolved_body_metadata(body_id, "scenario body")?;
-                }
-                DynamicsSpec::Hamiltonian { .. } => {}
-            }
-        }
-
-        for body_id in &requirements.vector_bodies {
-            self.validate_addressable_body(body_id, "environment resolution body")?;
-        }
-
-        for body_id in &requirements.rotation_bodies {
-            self.validate_addressable_body(body_id, "environment rotation body")?;
-            if self.rotation_provider(body_id).is_none() {
-                return Err(LeibnizError::validation(format!(
-                    "environment rotation body '{}' is missing a resolved rotation provider",
-                    body_id.as_str()
-                )));
-            }
-        }
-
-        for perturbation in &self.inner.perturbations {
-            match perturbation {
-                ResolvedPerturbationSpec::Gravity(spec) => {
-                    self.validate_addressable_body(&spec.body, "gravity perturbation body")?;
-                }
-                ResolvedPerturbationSpec::Drag(spec) => {
-                    self.validate_addressable_body(&spec.body, "drag perturbation body")?;
-                    if self.rotation_provider(&spec.body).is_none() {
-                        return Err(LeibnizError::validation(format!(
-                            "drag perturbation body '{}' is missing a resolved rotation provider",
-                            spec.body.as_str()
-                        )));
-                    }
-                }
-                ResolvedPerturbationSpec::Srp(spec) => {
-                    self.validate_addressable_body(&spec.body, "srp occulting body")?;
-                    let sun = BodyId::new("sun").expect("static body ids should always be valid");
-                    self.validate_addressable_body(&sun, "srp sun body")?;
-                }
-            }
-        }
-
+        super::validation::validate_body_order(self)?;
+        super::validation::validate_scenario_bodies(scenario, self)?;
+        super::validation::validate_requirements(requirements, self)?;
+        super::validation::validate_perturbation_bodies(self)?;
         Ok(())
     }
 }
@@ -1053,35 +1029,9 @@ fn zonal_coefficients(body: &CelestialBody, degree: usize) -> LeibnizResult<Vec<
     Ok(all_j[..degree - 1].to_vec())
 }
 
-const EGM_COEFF_FILES: &[(&str, &str)] = &[(
-    "earth",
-    "EGM2008_Spherical_Harmonics/EGM2008_to2190_TideFree",
-)];
-
 fn resolve_default_egm_coeff_path(body_name: &str) -> LeibnizResult<String> {
-    let key = body_name.to_ascii_lowercase();
-    let rel = EGM_COEFF_FILES
-        .iter()
-        .find(|(candidate, _)| *candidate == key)
-        .map(|(_, value)| *value)
-        .ok_or_else(|| {
-            LeibnizError::validation(format!(
-                "no default EGM coefficient file for body '{body_name}'"
-            ))
-        })?;
-    let data_dir = std::env::var("LEIBNIZ_DATA").map_err(|_| {
-        LeibnizError::validation(
-            "LEIBNIZ_DATA environment variable not set. Set it to resolve the default EGM coefficients.",
-        )
-    })?;
-    let path = PathBuf::from(data_dir).join("gravity").join(rel);
-    if !path.exists() {
-        return Err(LeibnizError::validation(format!(
-            "EGM coefficient file not found: {}",
-            path.display()
-        )));
-    }
-    Ok(path.to_string_lossy().into_owned())
+    use super::egm::{EgmPathResolver, EnvVarEgmPathResolver};
+    EnvVarEgmPathResolver.resolve(body_name)
 }
 
 fn resolve_spice_body_handles(
@@ -1631,7 +1581,7 @@ mod tests {
         let env = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
             .expect("drag scenario should resolve");
         let perturbation = env
-            .resolved_perturbations()
+            .resolved_perturbation_specs()
             .first()
             .expect("resolved perturbation should exist");
         let earth = bodies
@@ -1677,7 +1627,7 @@ mod tests {
         let env = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
             .expect("drag scenario should resolve");
         let perturbation = env
-            .resolved_perturbations()
+            .resolved_perturbation_specs()
             .first()
             .expect("resolved perturbation should exist");
 
@@ -1891,7 +1841,7 @@ mod tests {
         let env = resolve_environment(&scenario, &[0.0, 600.0], &ctx)
             .expect("zonal gravity environment should resolve");
         let perturbation = env
-            .resolved_perturbations()
+            .resolved_perturbation_specs()
             .first()
             .expect("resolved perturbation should exist");
         let earth = bodies

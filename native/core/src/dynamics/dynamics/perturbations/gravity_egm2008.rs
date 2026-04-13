@@ -64,7 +64,18 @@ pub(crate) fn build(
     else {
         unreachable!("egm2008 descriptor received non-egm2008 config")
     };
+    build_from_parts(body, body_mu, body_radius, coeff_path, degree, order, env)
+}
 
+pub(crate) fn build_from_parts(
+    body: crate::mission::scenario::BodyId,
+    body_mu: crate::runtime::units::GravParam,
+    body_radius: crate::runtime::units::BodyRadiusKm,
+    coeff_path: String,
+    degree: usize,
+    order: usize,
+    env: &ResolvedEnvironment,
+) -> LeibnizResult<Box<dyn super::Perturbation>> {
     if coeff_path.trim().is_empty() {
         return Err(LeibnizError::ValueError(
             "egm2008 perturbation requires non-empty 'coeff_path'".into(),

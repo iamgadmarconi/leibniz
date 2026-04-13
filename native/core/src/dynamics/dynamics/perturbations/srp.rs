@@ -86,7 +86,18 @@ pub(crate) fn build(
     else {
         unreachable!("srp descriptor received non-srp config")
     };
+    build_from_parts(occulting_body, cr, area_m2, occulting_body_radius_km, sun_radius_km, eclipse_model, env)
+}
 
+pub(crate) fn build_from_parts(
+    occulting_body: crate::mission::scenario::BodyId,
+    cr: f64,
+    area_m2: crate::runtime::units::AreaM2,
+    occulting_body_radius_km: crate::runtime::units::BodyRadiusKm,
+    sun_radius_km: crate::runtime::units::BodyRadiusKm,
+    eclipse_model: EclipseModel,
+    env: &ResolvedEnvironment,
+) -> LeibnizResult<Box<dyn Perturbation>> {
     let sun_provider = env.sun_provider().ok_or_else(|| {
         LeibnizError::ValueError("SRP requires sun ephemeris (sun_positions_flat)".into())
     })?;

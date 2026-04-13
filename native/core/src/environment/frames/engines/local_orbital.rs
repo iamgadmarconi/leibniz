@@ -33,11 +33,11 @@ pub(crate) fn transform_local_orbital(
     frame: &crate::environment::frames::Frame,
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    let sample_times = frame_ctx.sample_times.ok_or_else(|| {
+    let sample_times = frame_ctx.trajectory.sample_times.ok_or_else(|| {
         LeibnizError::ValueError(format!("{frame_name} requires cached sample_times"))
     })?;
 
-    let trajectory_states = frame_ctx.trajectory_states.ok_or_else(|| {
+    let trajectory_states = frame_ctx.trajectory.trajectory_states.ok_or_else(|| {
         LeibnizError::ValueError(format!("{frame_name} requires trajectory_states"))
     })?;
 
@@ -104,7 +104,7 @@ pub(crate) fn transform_local_orbital(
     // Transform trajectory states with rotation-rate correction for velocities.
     let n_traj = trajectory_states.len();
     let traj_times =
-        resolve_trajectory_times(n_points, n_traj, sample_times, frame_ctx.trajectory_times)
+        resolve_trajectory_times(n_points, n_traj, sample_times, frame_ctx.trajectory.trajectory_times)
             .map_err(LeibnizError::ValueError)?;
 
     let brackets_frame = precompute_brackets(&frame_times, &traj_times);

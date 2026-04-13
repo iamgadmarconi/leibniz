@@ -149,11 +149,15 @@ impl BatchFrameService {
         let ref_item = &request.items[ref_idx];
         let ref_ctx = FrameContext {
             body_ephemeris: &request.body_ephemeris,
-            trajectory_states: Some(&ref_item.trajectory_states),
-            sample_times: Some(&request.sample_times),
-            trajectory_times: ref_item.trajectory_times.as_deref(),
-            reference_states: None,
-            reference_times: None,
+            trajectory: super::TrajectoryData {
+                trajectory_states: Some(&ref_item.trajectory_states),
+                sample_times: Some(&request.sample_times),
+                trajectory_times: ref_item.trajectory_times.as_deref(),
+            },
+            reference: super::ReferenceData {
+                reference_states: None,
+                reference_times: None,
+            },
         };
 
         let FrameResult {
@@ -175,11 +179,15 @@ impl BatchFrameService {
             let item = &items_ref[idx];
             let frame_ctx = FrameContext {
                 body_ephemeris: body_ephem_ref,
-                trajectory_states: Some(&item.trajectory_states),
-                sample_times: Some(sample_times_ref),
-                trajectory_times: item.trajectory_times.as_deref(),
-                reference_states: if is_lvlh { Some(ref_states) } else { None },
-                reference_times: if is_lvlh { ref_times } else { None },
+                trajectory: super::TrajectoryData {
+                    trajectory_states: Some(&item.trajectory_states),
+                    sample_times: Some(sample_times_ref),
+                    trajectory_times: item.trajectory_times.as_deref(),
+                },
+                reference: super::ReferenceData {
+                    reference_states: if is_lvlh { Some(ref_states) } else { None },
+                    reference_times: if is_lvlh { ref_times } else { None },
+                },
             };
 
             match super::engines::transform_frame_data(ctx, frame_ref, &frame_ctx) {
@@ -331,11 +339,15 @@ mod tests {
         // Single (non-batch) transform
         let ctx = FrameContext {
             body_ephemeris: &ephem,
-            trajectory_states: Some(&states),
-            sample_times: None,
-            trajectory_times: None,
-            reference_states: None,
-            reference_times: None,
+            trajectory: crate::environment::frames::TrajectoryData {
+                trajectory_states: Some(&states),
+                sample_times: None,
+                trajectory_times: None,
+            },
+            reference: crate::environment::frames::ReferenceData {
+                reference_states: None,
+                reference_times: None,
+            },
         };
         let single = FrameService::execute(&domain_context(), &frame, &ctx).unwrap();
 
@@ -646,11 +658,15 @@ mod tests {
 
         let ctx = FrameContext {
             body_ephemeris: &ephem,
-            trajectory_states: Some(&states),
-            sample_times: None,
-            trajectory_times: None,
-            reference_states: None,
-            reference_times: None,
+            trajectory: crate::environment::frames::TrajectoryData {
+                trajectory_states: Some(&states),
+                sample_times: None,
+                trajectory_times: None,
+            },
+            reference: crate::environment::frames::ReferenceData {
+                reference_states: None,
+                reference_times: None,
+            },
         };
         let single = FrameService::execute(&domain_context(), &frame, &ctx).unwrap();
 

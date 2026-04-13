@@ -206,255 +206,270 @@ pub(crate) fn prepare_event_condition(
     condition: &EventCondition,
     environment: Option<&ResolvedEnvironment>,
 ) -> LeibnizResult<PreparedEventCondition> {
-    match condition {
-        EventCondition::Periapsis => Ok(PreparedEventCondition::Periapsis {
-            frame: prepare_default_event_frame(
-                condition,
-                require_environment(condition, environment)?,
-            )?,
-        }),
-        EventCondition::Apoapsis => Ok(PreparedEventCondition::Apoapsis {
-            frame: prepare_default_event_frame(
-                condition,
-                require_environment(condition, environment)?,
-            )?,
-        }),
-        EventCondition::AscendingNode => Ok(PreparedEventCondition::AscendingNode {
-            frame: prepare_default_event_frame(
-                condition,
-                require_environment(condition, environment)?,
-            )?,
-        }),
-        EventCondition::DescendingNode => Ok(PreparedEventCondition::DescendingNode {
-            frame: prepare_default_event_frame(
-                condition,
-                require_environment(condition, environment)?,
-            )?,
-        }),
-        EventCondition::TrueAnomaly { angle_deg } => Ok(PreparedEventCondition::TrueAnomaly {
-            frame: prepare_default_event_frame(
-                condition,
-                require_environment(condition, environment)?,
-            )?,
-            mu: prepared_event_mu(condition, require_environment(condition, environment)?)?,
-            target_rad: angle_deg.to_radians(),
-        }),
-        EventCondition::Radius {
-            radius_km,
-            direction,
-        } => Ok(PreparedEventCondition::Radius {
-            frame: prepare_default_event_frame(
-                condition,
-                require_environment(condition, environment)?,
-            )?,
-            radius_km: *radius_km,
-            direction: direction.to_direction_int(),
-        }),
-        EventCondition::ClosestApproach { body } => {
-            let environment = require_environment(condition, environment)?;
-            Ok(PreparedEventCondition::ClosestApproach {
-                body: resolve_body_source(body, environment)?,
-            })
-        }
-        EventCondition::SoiEntry { body } => {
-            let environment = require_environment(condition, environment)?;
-            Ok(PreparedEventCondition::SoiEntry {
-                body: resolve_body_source(body, environment)?,
-                soi_radius_km: resolve_body_soi_radius(body, environment)?,
-            })
-        }
-        EventCondition::SoiExit { body } => {
-            let environment = require_environment(condition, environment)?;
-            Ok(PreparedEventCondition::SoiExit {
-                body: resolve_body_source(body, environment)?,
-                soi_radius_km: resolve_body_soi_radius(body, environment)?,
-            })
-        }
-        EventCondition::EclipseEntry {
-            occulting_body,
-            sun,
-        } => {
-            let environment = require_environment(condition, environment)?;
-            Ok(PreparedEventCondition::EclipseEntry {
-                occulting_body: resolve_body_source(occulting_body, environment)?,
-                occulting_radius_km: resolve_body_radius(occulting_body, environment)?,
-                sun: resolve_body_source(sun, environment)?,
-            })
-        }
-        EventCondition::EclipseExit {
-            occulting_body,
-            sun,
-        } => {
-            let environment = require_environment(condition, environment)?;
-            Ok(PreparedEventCondition::EclipseExit {
-                occulting_body: resolve_body_source(occulting_body, environment)?,
-                occulting_radius_km: resolve_body_radius(occulting_body, environment)?,
-                sun: resolve_body_source(sun, environment)?,
-            })
+    condition.prepare(environment)
+}
+
+pub(crate) fn build_event_fn(condition: &PreparedEventCondition) -> LeibnizResult<BuiltEventFn> {
+    condition.build_fn()
+}
+
+impl EventCondition {
+    pub(crate) fn prepare(
+        &self,
+        environment: Option<&ResolvedEnvironment>,
+    ) -> LeibnizResult<PreparedEventCondition> {
+        match self {
+            EventCondition::Periapsis => Ok(PreparedEventCondition::Periapsis {
+                frame: prepare_default_event_frame(
+                    self,
+                    require_environment(self, environment)?,
+                )?,
+            }),
+            EventCondition::Apoapsis => Ok(PreparedEventCondition::Apoapsis {
+                frame: prepare_default_event_frame(
+                    self,
+                    require_environment(self, environment)?,
+                )?,
+            }),
+            EventCondition::AscendingNode => Ok(PreparedEventCondition::AscendingNode {
+                frame: prepare_default_event_frame(
+                    self,
+                    require_environment(self, environment)?,
+                )?,
+            }),
+            EventCondition::DescendingNode => Ok(PreparedEventCondition::DescendingNode {
+                frame: prepare_default_event_frame(
+                    self,
+                    require_environment(self, environment)?,
+                )?,
+            }),
+            EventCondition::TrueAnomaly { angle_deg } => {
+                let env = require_environment(self, environment)?;
+                Ok(PreparedEventCondition::TrueAnomaly {
+                    frame: prepare_default_event_frame(self, env)?,
+                    mu: prepared_event_mu(self, env)?,
+                    target_rad: angle_deg.to_radians(),
+                })
+            }
+            EventCondition::Radius {
+                radius_km,
+                direction,
+            } => Ok(PreparedEventCondition::Radius {
+                frame: prepare_default_event_frame(
+                    self,
+                    require_environment(self, environment)?,
+                )?,
+                radius_km: *radius_km,
+                direction: direction.to_direction_int(),
+            }),
+            EventCondition::ClosestApproach { body } => {
+                let env = require_environment(self, environment)?;
+                Ok(PreparedEventCondition::ClosestApproach {
+                    body: resolve_body_source(body, env)?,
+                })
+            }
+            EventCondition::SoiEntry { body } => {
+                let env = require_environment(self, environment)?;
+                Ok(PreparedEventCondition::SoiEntry {
+                    body: resolve_body_source(body, env)?,
+                    soi_radius_km: resolve_body_soi_radius(body, env)?,
+                })
+            }
+            EventCondition::SoiExit { body } => {
+                let env = require_environment(self, environment)?;
+                Ok(PreparedEventCondition::SoiExit {
+                    body: resolve_body_source(body, env)?,
+                    soi_radius_km: resolve_body_soi_radius(body, env)?,
+                })
+            }
+            EventCondition::EclipseEntry {
+                occulting_body,
+                sun,
+            } => {
+                let env = require_environment(self, environment)?;
+                Ok(PreparedEventCondition::EclipseEntry {
+                    occulting_body: resolve_body_source(occulting_body, env)?,
+                    occulting_radius_km: resolve_body_radius(occulting_body, env)?,
+                    sun: resolve_body_source(sun, env)?,
+                })
+            }
+            EventCondition::EclipseExit {
+                occulting_body,
+                sun,
+            } => {
+                let env = require_environment(self, environment)?;
+                Ok(PreparedEventCondition::EclipseExit {
+                    occulting_body: resolve_body_source(occulting_body, env)?,
+                    occulting_radius_km: resolve_body_radius(occulting_body, env)?,
+                    sun: resolve_body_source(sun, env)?,
+                })
+            }
         }
     }
 }
 
-pub(crate) fn build_event_fn(condition: &PreparedEventCondition) -> LeibnizResult<BuiltEventFn> {
-    match condition {
-        PreparedEventCondition::Periapsis { frame } => {
-            let frame = frame.clone();
-            Ok(BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let origin = frame.state_at(y, t);
-                    let (r, v) = relative_state(y, &origin);
-                    Ok(radial_velocity(r, v))
-                }),
-                direction: 1,
-            })
-        }
-        PreparedEventCondition::Apoapsis { frame } => {
-            let frame = frame.clone();
-            Ok(BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let origin = frame.state_at(y, t);
-                    let (r, v) = relative_state(y, &origin);
-                    Ok(radial_velocity(r, v))
-                }),
-                direction: -1,
-            })
-        }
-        PreparedEventCondition::AscendingNode { frame } => {
-            let frame = frame.clone();
-            Ok(BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let origin = frame.state_at(y, t);
-                    Ok(y[2] - origin[2])
-                }),
-                direction: 1,
-            })
-        }
-        PreparedEventCondition::DescendingNode { frame } => {
-            let frame = frame.clone();
-            Ok(BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let origin = frame.state_at(y, t);
-                    Ok(y[2] - origin[2])
-                }),
-                direction: -1,
-            })
-        }
-        PreparedEventCondition::TrueAnomaly {
-            frame,
-            mu,
-            target_rad,
-        } => {
-            let frame = frame.clone();
-            let mu = *mu;
-            let target_rad = *target_rad;
-            Ok(BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let origin = frame.state_at(y, t);
-                    let (r, v) = relative_state(y, &origin);
-                    let nu = true_anomaly_from_rv(r, v, mu);
-                    let diff = nu - target_rad;
-                    Ok(diff.sin().atan2(diff.cos()))
-                }),
-                direction: 1,
-            })
-        }
-        PreparedEventCondition::Radius {
-            frame,
-            radius_km,
-            direction,
-        } => {
-            let frame = frame.clone();
-            let radius_km = *radius_km;
-            let direction = *direction;
-            Ok(BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let origin = frame.state_at(y, t);
-                    let (r, _) = relative_state(y, &origin);
-                    Ok(norm3(r) - radius_km)
-                }),
+impl PreparedEventCondition {
+    pub(crate) fn build_fn(&self) -> LeibnizResult<BuiltEventFn> {
+        match self {
+            Self::Periapsis { frame } => {
+                let frame = frame.clone();
+                Ok(BuiltEventFn {
+                    func: Box::new(move |t, y| {
+                        let origin = frame.state_at(y, t);
+                        let (r, v) = relative_state(y, &origin);
+                        Ok(radial_velocity(r, v))
+                    }),
+                    direction: 1,
+                })
+            }
+            Self::Apoapsis { frame } => {
+                let frame = frame.clone();
+                Ok(BuiltEventFn {
+                    func: Box::new(move |t, y| {
+                        let origin = frame.state_at(y, t);
+                        let (r, v) = relative_state(y, &origin);
+                        Ok(radial_velocity(r, v))
+                    }),
+                    direction: -1,
+                })
+            }
+            Self::AscendingNode { frame } => {
+                let frame = frame.clone();
+                Ok(BuiltEventFn {
+                    func: Box::new(move |t, y| {
+                        let origin = frame.state_at(y, t);
+                        Ok(y[2] - origin[2])
+                    }),
+                    direction: 1,
+                })
+            }
+            Self::DescendingNode { frame } => {
+                let frame = frame.clone();
+                Ok(BuiltEventFn {
+                    func: Box::new(move |t, y| {
+                        let origin = frame.state_at(y, t);
+                        Ok(y[2] - origin[2])
+                    }),
+                    direction: -1,
+                })
+            }
+            Self::TrueAnomaly {
+                frame,
+                mu,
+                target_rad,
+            } => {
+                let frame = frame.clone();
+                let mu = *mu;
+                let target_rad = *target_rad;
+                Ok(BuiltEventFn {
+                    func: Box::new(move |t, y| {
+                        let origin = frame.state_at(y, t);
+                        let (r, v) = relative_state(y, &origin);
+                        let nu = true_anomaly_from_rv(r, v, mu);
+                        let diff = nu - target_rad;
+                        Ok(diff.sin().atan2(diff.cos()))
+                    }),
+                    direction: 1,
+                })
+            }
+            Self::Radius {
+                frame,
+                radius_km,
                 direction,
-            })
-        }
-        PreparedEventCondition::ClosestApproach { body } => {
-            let body = body.clone();
-            Ok(BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let body_pos = body.position_at(t);
-                    let body_vel = body.velocity_at(t);
-                    let dr = [y[0] - body_pos[0], y[1] - body_pos[1], y[2] - body_pos[2]];
-                    let dv = [y[3] - body_vel[0], y[4] - body_vel[1], y[5] - body_vel[2]];
-                    let dist = norm3(dr);
-                    if dist < 1.0e-30 {
-                        return Ok(0.0);
-                    }
-                    Ok(dot3(dr, dv) / dist)
-                }),
-                direction: 1,
-            })
-        }
-        PreparedEventCondition::SoiEntry {
-            body,
-            soi_radius_km,
-        } => {
-            let body = body.clone();
-            let soi_radius_km = *soi_radius_km;
-            Ok(BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let body_pos = body.position_at(t);
-                    let dr = [y[0] - body_pos[0], y[1] - body_pos[1], y[2] - body_pos[2]];
-                    Ok(norm3(dr) - soi_radius_km)
-                }),
-                direction: -1,
-            })
-        }
-        PreparedEventCondition::SoiExit {
-            body,
-            soi_radius_km,
-        } => {
-            let body = body.clone();
-            let soi_radius_km = *soi_radius_km;
-            Ok(BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let body_pos = body.position_at(t);
-                    let dr = [y[0] - body_pos[0], y[1] - body_pos[1], y[2] - body_pos[2]];
-                    Ok(norm3(dr) - soi_radius_km)
-                }),
-                direction: 1,
-            })
-        }
-        PreparedEventCondition::EclipseEntry {
-            occulting_body,
-            occulting_radius_km,
-            sun,
-        } => {
-            let occulting_body = occulting_body.clone();
-            let occulting_radius_km = *occulting_radius_km;
-            let sun = sun.clone();
-            Ok(BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let shadow =
-                        conical_shadow_factor(y, &occulting_body, occulting_radius_km, &sun, t);
-                    Ok(shadow - 0.5)
-                }),
-                direction: -1,
-            })
-        }
-        PreparedEventCondition::EclipseExit {
-            occulting_body,
-            occulting_radius_km,
-            sun,
-        } => {
-            let occulting_body = occulting_body.clone();
-            let occulting_radius_km = *occulting_radius_km;
-            let sun = sun.clone();
-            Ok(BuiltEventFn {
-                func: Box::new(move |t, y| {
-                    let shadow =
-                        conical_shadow_factor(y, &occulting_body, occulting_radius_km, &sun, t);
-                    Ok(shadow - 0.5)
-                }),
-                direction: 1,
-            })
+            } => {
+                let frame = frame.clone();
+                let radius_km = *radius_km;
+                let direction = *direction;
+                Ok(BuiltEventFn {
+                    func: Box::new(move |t, y| {
+                        let origin = frame.state_at(y, t);
+                        let (r, _) = relative_state(y, &origin);
+                        Ok(norm3(r) - radius_km)
+                    }),
+                    direction,
+                })
+            }
+            Self::ClosestApproach { body } => {
+                let body = body.clone();
+                Ok(BuiltEventFn {
+                    func: Box::new(move |t, y| {
+                        let body_pos = body.position_at(t);
+                        let body_vel = body.velocity_at(t);
+                        let dr = [y[0] - body_pos[0], y[1] - body_pos[1], y[2] - body_pos[2]];
+                        let dv = [y[3] - body_vel[0], y[4] - body_vel[1], y[5] - body_vel[2]];
+                        let dist = norm3(dr);
+                        if dist < 1.0e-30 {
+                            return Ok(0.0);
+                        }
+                        Ok(dot3(dr, dv) / dist)
+                    }),
+                    direction: 1,
+                })
+            }
+            Self::SoiEntry {
+                body,
+                soi_radius_km,
+            } => {
+                let body = body.clone();
+                let soi_radius_km = *soi_radius_km;
+                Ok(BuiltEventFn {
+                    func: Box::new(move |t, y| {
+                        let body_pos = body.position_at(t);
+                        let dr = [y[0] - body_pos[0], y[1] - body_pos[1], y[2] - body_pos[2]];
+                        Ok(norm3(dr) - soi_radius_km)
+                    }),
+                    direction: -1,
+                })
+            }
+            Self::SoiExit {
+                body,
+                soi_radius_km,
+            } => {
+                let body = body.clone();
+                let soi_radius_km = *soi_radius_km;
+                Ok(BuiltEventFn {
+                    func: Box::new(move |t, y| {
+                        let body_pos = body.position_at(t);
+                        let dr = [y[0] - body_pos[0], y[1] - body_pos[1], y[2] - body_pos[2]];
+                        Ok(norm3(dr) - soi_radius_km)
+                    }),
+                    direction: 1,
+                })
+            }
+            Self::EclipseEntry {
+                occulting_body,
+                occulting_radius_km,
+                sun,
+            } => {
+                let occulting_body = occulting_body.clone();
+                let occulting_radius_km = *occulting_radius_km;
+                let sun = sun.clone();
+                Ok(BuiltEventFn {
+                    func: Box::new(move |t, y| {
+                        let shadow =
+                            conical_shadow_factor(y, &occulting_body, occulting_radius_km, &sun, t);
+                        Ok(shadow - 0.5)
+                    }),
+                    direction: -1,
+                })
+            }
+            Self::EclipseExit {
+                occulting_body,
+                occulting_radius_km,
+                sun,
+            } => {
+                let occulting_body = occulting_body.clone();
+                let occulting_radius_km = *occulting_radius_km;
+                let sun = sun.clone();
+                Ok(BuiltEventFn {
+                    func: Box::new(move |t, y| {
+                        let shadow =
+                            conical_shadow_factor(y, &occulting_body, occulting_radius_km, &sun, t);
+                        Ok(shadow - 0.5)
+                    }),
+                    direction: 1,
+                })
+            }
         }
     }
 }

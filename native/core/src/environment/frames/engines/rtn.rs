@@ -112,11 +112,15 @@ mod tests {
 
         let ctx = FrameContext {
             body_ephemeris: &bundle,
-            trajectory_states: Some(&states),
-            sample_times: Some(&times),
-            trajectory_times: Some(&times),
-            reference_states: None,
-            reference_times: None,
+            trajectory: crate::environment::frames::TrajectoryData {
+                trajectory_states: Some(&states),
+                sample_times: Some(&times),
+                trajectory_times: Some(&times),
+            },
+            reference: crate::environment::frames::ReferenceData {
+                reference_states: None,
+                reference_times: None,
+            },
         };
 
         let rtn_frame = Frame::parse("rtn", "earth", &HashMap::new()).unwrap();
@@ -173,11 +177,15 @@ mod tests {
 
         let ctx = FrameContext {
             body_ephemeris: &bundle,
-            trajectory_states: Some(&states),
-            sample_times: Some(&times),
-            trajectory_times: Some(&times),
-            reference_states: None,
-            reference_times: None,
+            trajectory: crate::environment::frames::TrajectoryData {
+                trajectory_states: Some(&states),
+                sample_times: Some(&times),
+                trajectory_times: Some(&times),
+            },
+            reference: crate::environment::frames::ReferenceData {
+                reference_states: None,
+                reference_times: None,
+            },
         };
 
         let frame = Frame::parse("rtn", "earth", &HashMap::new()).unwrap();
@@ -244,11 +252,15 @@ mod tests {
 
         let ctx = FrameContext {
             body_ephemeris: &bundle,
-            trajectory_states: Some(&sc2),
-            sample_times: Some(&times),
-            trajectory_times: Some(&times),
-            reference_states: Some(&sc1),
-            reference_times: Some(&times),
+            trajectory: crate::environment::frames::TrajectoryData {
+                trajectory_states: Some(&sc2),
+                sample_times: Some(&times),
+                trajectory_times: Some(&times),
+            },
+            reference: crate::environment::frames::ReferenceData {
+                reference_states: Some(&sc1),
+                reference_times: Some(&times),
+            },
         };
 
         let frame = Frame::parse("rtn", "earth", &HashMap::new()).unwrap();

@@ -74,7 +74,7 @@ pub(crate) fn transform_ephemeris(
     if n_points == 0 {
         return Ok((
             ctx.body_ephemeris.clone(),
-            clone_trajectory_states(ctx.trajectory_states),
+            clone_trajectory_states(ctx.trajectory.trajectory_states),
         ));
     }
 
@@ -102,7 +102,7 @@ pub(crate) fn transform_ephemeris(
         rot[i] = synodic_rotation_matrix(pp, sp, pv, sv);
     }
 
-    let sample_times = ctx.sample_times.map_or_else(
+    let sample_times = ctx.trajectory.sample_times.map_or_else(
         || (0..n_points).map(|i| i as f64).collect(),
         |times: &[f64]| times.to_vec(),
     );
@@ -130,9 +130,9 @@ pub(crate) fn transform_ephemeris(
     }
 
     // Transform trajectory states.
-    let transformed_states = if let Some(states) = ctx.trajectory_states {
+    let transformed_states = if let Some(states) = ctx.trajectory.trajectory_states {
         let n_traj = states.len();
-        let traj_times = if let Some(times) = ctx.trajectory_times {
+        let traj_times = if let Some(times) = ctx.trajectory.trajectory_times {
             validate_body_length("trajectory_times", times.len(), n_traj)?;
             Some(times.to_vec())
         } else if n_traj == n_points {
@@ -245,14 +245,14 @@ fn transform_cr3bp(
         frame_body(secondary_name, vec![[mu1 * d, 0.0, 0.0]; n_points]),
     ];
 
-    let transformed_states = if let Some(states) = ctx.trajectory_states {
+    let transformed_states = if let Some(states) = ctx.trajectory.trajectory_states {
         let n_traj = states.len();
-        let sample_times = ctx.sample_times.map_or_else(
+        let sample_times = ctx.trajectory.sample_times.map_or_else(
             || (0..n_points).map(|i| i as f64).collect::<Vec<_>>(),
             |t| t.to_vec(),
         );
 
-        let traj_times = if let Some(times) = ctx.trajectory_times {
+        let traj_times = if let Some(times) = ctx.trajectory.trajectory_times {
             validate_body_length("trajectory_times", times.len(), n_traj)?;
             times.to_vec()
         } else if n_traj == n_points {

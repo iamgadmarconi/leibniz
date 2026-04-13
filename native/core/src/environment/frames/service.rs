@@ -48,10 +48,10 @@ impl FrameService {
             let batch_request = super::accel_reframe::BatchAccelReframeRequest {
                 frame: &frame,
                 body_ephemeris: frame_ctx.body_ephemeris,
-                ephemeris_times: frame_ctx.sample_times.unwrap_or(sample_times),
+                ephemeris_times: frame_ctx.trajectory.sample_times.unwrap_or(sample_times),
                 diagnostics_list,
-                reference_states: frame_ctx.reference_states,
-                reference_times: frame_ctx.reference_times,
+                reference_states: frame_ctx.reference.reference_states,
+                reference_times: frame_ctx.reference.reference_times,
             };
 
             super::accel_reframe::batch_reframe_accel_diagnostics(ctx, &batch_request)
@@ -177,11 +177,15 @@ mod tests {
         let frame = Frame::parse("body_inertial", "earth", &HashMap::new()).unwrap();
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
-            trajectory_states: Some(&trajectory_states),
-            sample_times: None,
-            trajectory_times: None,
-            reference_states: None,
-            reference_times: None,
+            trajectory: crate::environment::frames::TrajectoryData {
+                trajectory_states: Some(&trajectory_states),
+                sample_times: None,
+                trajectory_times: None,
+            },
+            reference: crate::environment::frames::ReferenceData {
+                reference_states: None,
+                reference_times: None,
+            },
         };
 
         let result =
@@ -206,11 +210,15 @@ mod tests {
         let frame = Frame::parse("body_orbital_rotating", "earth", &HashMap::new()).unwrap();
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
-            trajectory_states: None,
-            sample_times: None,
-            trajectory_times: None,
-            reference_states: None,
-            reference_times: None,
+            trajectory: crate::environment::frames::TrajectoryData {
+                trajectory_states: None,
+                sample_times: None,
+                trajectory_times: None,
+            },
+            reference: crate::environment::frames::ReferenceData {
+                reference_states: None,
+                reference_times: None,
+            },
         };
 
         let result =
@@ -229,11 +237,15 @@ mod tests {
         let frame = Frame::parse("body_fixed_rotating", "earth", &HashMap::new()).unwrap();
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
-            trajectory_states: None,
-            sample_times: None,
-            trajectory_times: None,
-            reference_states: None,
-            reference_times: None,
+            trajectory: crate::environment::frames::TrajectoryData {
+                trajectory_states: None,
+                sample_times: None,
+                trajectory_times: None,
+            },
+            reference: crate::environment::frames::ReferenceData {
+                reference_states: None,
+                reference_times: None,
+            },
         };
 
         let bodies = BodyRegistry::new();
@@ -282,11 +294,15 @@ mod tests {
         .expect("cr3bp frame should parse");
         let ctx = FrameContext {
             body_ephemeris: &body_ephemeris,
-            trajectory_states: None,
-            sample_times: None,
-            trajectory_times: None,
-            reference_states: None,
-            reference_times: None,
+            trajectory: crate::environment::frames::TrajectoryData {
+                trajectory_states: None,
+                sample_times: None,
+                trajectory_times: None,
+            },
+            reference: crate::environment::frames::ReferenceData {
+                reference_states: None,
+                reference_times: None,
+            },
         };
 
         let result =

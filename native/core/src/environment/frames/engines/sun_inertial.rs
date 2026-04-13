@@ -8,6 +8,6 @@ pub(crate) fn transform(
 ) -> LeibnizResult<FrameTransformResult> {
     Ok((
         frame_ctx.body_ephemeris.clone(),
-        clone_trajectory_states(frame_ctx.trajectory_states),
+        clone_trajectory_states(frame_ctx.trajectory.trajectory_states),
     ))
 }

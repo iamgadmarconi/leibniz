@@ -58,7 +58,18 @@ pub(crate) fn build_zonal_harmonics(
     else {
         unreachable!("zonal harmonics descriptor received non-zonal config")
     };
+    build_zonal_from_parts(body, body_mu, body_radius, j_coeffs, pole_ra, pole_dec, env)
+}
 
+pub(crate) fn build_zonal_from_parts(
+    body: crate::mission::scenario::BodyId,
+    body_mu: crate::runtime::units::GravParam,
+    body_radius: crate::runtime::units::BodyRadiusKm,
+    j_coeffs: Vec<f64>,
+    pole_ra: crate::runtime::units::AngleDeg,
+    pole_dec: crate::runtime::units::AngleDeg,
+    env: &ResolvedEnvironment,
+) -> LeibnizResult<Box<dyn Perturbation>> {
     let field = Box::new(ZonalFieldModel::new(
         body_mu.raw(),
         body_radius.raw(),
@@ -154,21 +165,29 @@ impl GravityModelPerturbation {
     }
 }
 
-impl Perturbation for GravityModelPerturbation {
-    fn term_id(&self) -> &'static str {
-        self.term_label
-    }
-
-    fn acceleration(&self, t: f64, r: &[f64; 3], _v: &[f64; 3], a_out: &mut [f64; 3]) {
+impl GravityModelPerturbation {
+    fn acceleration_impl(
+        &self,
+        t: f64,
+        r: &[f64; 3],
+        mut step: Option<&mut PerturbationStepContext>,
+        a_out: &mut [f64; 3],
+    ) {
         let r_rel = if let Some(ref prov) = self.cb_provider {
-            let cb = prov.position_at(t);
+            let cb = match step.as_mut() {
+                Some(s) => prov.position_at_in_step(t, s),
+                None => prov.position_at(t),
+            };
             sub3(*r, cb)
         } else {
             *r
         };
 
         let r_fixed = if let Some(ref rot) = self.rotation_provider {
-            rot.inertial_to_fixed(t, &r_rel)
+            match step.as_mut() {
+                Some(s) => rot.inertial_to_fixed_in_step(t, &r_rel, s),
+                None => rot.inertial_to_fixed(t, &r_rel),
+            }
         } else {
             r_rel
         };
@@ -178,7 +197,10 @@ impl Perturbation for GravityModelPerturbation {
             .acceleration_correction_fixed(&r_fixed, &mut a_fixed);
 
         let a_inertial = if let Some(ref rot) = self.rotation_provider {
-            rot.fixed_to_inertial(t, &a_fixed)
+            match step.as_mut() {
+                Some(s) => rot.fixed_to_inertial_in_step(t, &a_fixed, s),
+                None => rot.fixed_to_inertial(t, &a_fixed),
+            }
         } else {
             a_fixed
         };
@@ -186,6 +208,16 @@ impl Perturbation for GravityModelPerturbation {
         a_out[0] += a_inertial[0];
         a_out[1] += a_inertial[1];
         a_out[2] += a_inertial[2];
+    }
+}
+
+impl Perturbation for GravityModelPerturbation {
+    fn term_id(&self) -> &'static str {
+        self.term_label
+    }
+
+    fn acceleration(&self, t: f64, r: &[f64; 3], _v: &[f64; 3], a_out: &mut [f64; 3]) {
+        self.acceleration_impl(t, r, None, a_out);
     }
 
     fn acceleration_with_context(
@@ -196,32 +228,7 @@ impl Perturbation for GravityModelPerturbation {
         step: &mut PerturbationStepContext,
         a_out: &mut [f64; 3],
     ) {
-        let r_rel = if let Some(ref prov) = self.cb_provider {
-            let cb = prov.position_at_in_step(t, step);
-            sub3(*r, cb)
-        } else {
-            *r
-        };
-
-        let r_fixed = if let Some(ref rot) = self.rotation_provider {
-            rot.inertial_to_fixed_in_step(t, &r_rel, step)
-        } else {
-            r_rel
-        };
-
-        let mut a_fixed = [0.0; 3];
-        self.field
-            .acceleration_correction_fixed(&r_fixed, &mut a_fixed);
-
-        let a_inertial = if let Some(ref rot) = self.rotation_provider {
-            rot.fixed_to_inertial_in_step(t, &a_fixed, step)
-        } else {
-            a_fixed
-        };
-
-        a_out[0] += a_inertial[0];
-        a_out[1] += a_inertial[1];
-        a_out[2] += a_inertial[2];
+        self.acceleration_impl(t, r, Some(step), a_out);
     }
 }
 
