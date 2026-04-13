@@ -168,7 +168,7 @@ fn generate_cr3bp_initial_condition(
         family: family_name,
         libration_point: libration_point.index(),
         mu: system.mu,
-        initial_state: PySpacecraftState::from_core_state(result.initial_state),
+        initial_state: PySpacecraftState::from_core(result.initial_state),
         period_nd: result.period_nd,
         jacobi: Some(result.jacobi),
     })
@@ -206,7 +206,7 @@ fn generate_cr3bp_orbit_family(
     let trajectories = result
         .members
         .iter()
-        .map(|member| Trajectory::from_core_public(member.trajectory.clone()))
+        .map(|member| Trajectory::from_core(member.trajectory.clone()))
         .collect::<PyResult<Vec<_>>>()?;
     Ok(Cr3bpOrbitFamilyResult {
         system: system.key(),
@@ -261,7 +261,7 @@ fn generate_cr3bp_manifold(
         .trajectories
         .iter()
         .cloned()
-        .map(Trajectory::from_core_public)
+        .map(Trajectory::from_core)
         .collect::<PyResult<Vec<_>>>()?;
     Ok(Cr3bpManifoldResult {
         system: system.key(),
@@ -307,7 +307,7 @@ fn generate_cr3bp_center_manifold(
         degree,
         energy,
         section_coord: section_coord_label(section_coord).to_string(),
-        seed_state: PySpacecraftState::from_core_state(result.seed_state),
+        seed_state: PySpacecraftState::from_core(result.seed_state),
         coefficients,
     })
 }
@@ -422,7 +422,7 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
         energy,
         section_coord: section_coord_label(section_coord).to_string(),
         point: vec![plane_point[0], plane_point[1]],
-        seed_state: PySpacecraftState::from_core_state(result.seed_state),
+        seed_state: PySpacecraftState::from_core(result.seed_state),
     })
 }
 

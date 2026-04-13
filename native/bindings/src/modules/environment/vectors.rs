@@ -6,7 +6,10 @@ use pyo3::{prelude::*, types::PyDict};
 
 use crate::{
     modules::environment::frame_input::{extract_frame_params, py_states_to_vec},
-    support::py_errors::to_py_err,
+    support::{
+        py_arrays::{parse_positions_2d, parse_state_samples},
+        py_errors::to_py_err,
+    },
     types::{
         environment::frame_result::{FrameVectorsBundleResult, FrameXyzBasisResult, LvlhBasisResult},
         runtime::context::PyContext,
@@ -69,48 +72,18 @@ fn compute_lvlh_basis<'py>(
     ref_velocities: Option<PyReadonlyArray2<'py, f64>>,
     sample_times: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<LvlhBasisResult> {
-    let arr = trajectory_states.as_array();
-    let shape = arr.shape();
-    let n_rows = shape[0];
-    let n_cols = shape[1];
-    let states_slice = trajectory_states.as_slice()?;
-    let states: Vec<Vec<f64>> = (0..n_rows)
-        .map(|i| (0..n_cols).map(|j| states_slice[i * n_cols + j]).collect())
-        .collect();
+    let n_cols = trajectory_states.as_array().shape()[1];
+    let states = parse_state_samples("trajectory_states", &trajectory_states, n_cols)?;
 
     let traj_times = trajectory_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
 
-    let ref_pos: Option<Vec<[f64; 3]>> = ref_positions.and_then(|a| {
-        let arr = a.as_array();
-        let shape = arr.shape();
-        let rows = shape[0];
-        let cols = shape.get(1).copied().unwrap_or(0);
-        if cols < 3 {
-            return None;
-        }
-        let s = a.as_slice().ok()?;
-        Some(
-            (0..rows)
-                .map(|i| [s[i * cols], s[i * cols + 1], s[i * cols + 2]])
-                .collect(),
-        )
-    });
+    let ref_pos: Option<Vec<[f64; 3]>> = ref_positions
+        .map(|a| parse_positions_2d("ref_positions", &a))
+        .transpose()?;
 
-    let ref_vel: Option<Vec<[f64; 3]>> = ref_velocities.and_then(|a| {
-        let arr = a.as_array();
-        let shape = arr.shape();
-        let rows = shape[0];
-        let cols = shape.get(1).copied().unwrap_or(0);
-        if cols < 3 {
-            return None;
-        }
-        let s = a.as_slice().ok()?;
-        Some(
-            (0..rows)
-                .map(|i| [s[i * cols], s[i * cols + 1], s[i * cols + 2]])
-                .collect(),
-        )
-    });
+    let ref_vel: Option<Vec<[f64; 3]>> = ref_velocities
+        .map(|a| parse_positions_2d("ref_velocities", &a))
+        .transpose()?;
 
     let sample_times = sample_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
 

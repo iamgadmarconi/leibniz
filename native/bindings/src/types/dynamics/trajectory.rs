@@ -106,7 +106,7 @@ fn translational_projection_flat(
 }
 
 impl Trajectory {
-    pub(crate) fn from_core_public(inner: CoreTrajectory) -> PyResult<Self> {
+    pub(crate) fn from_core(inner: CoreTrajectory) -> PyResult<Self> {
         public_state_layout_name(inner.metadata().state_layout)?;
         Ok(Self { inner })
     }
@@ -197,7 +197,7 @@ impl Trajectory {
         )
         .map_err(to_py_err)?;
 
-        Self::from_core_public(inner)
+        Self::from_core(inner)
     }
 
     // ------------------------------------------------------------------
@@ -379,7 +379,7 @@ impl Trajectory {
     /// Materialize the full logical spacecraft state at time ``t``.
     fn state_at(&self, t: f64) -> PyResult<PySpacecraftState> {
         let state = self.inner.state_at(t).map_err(to_py_err)?;
-        Ok(PySpacecraftState::from_core_state(state))
+        Ok(PySpacecraftState::from_core(state))
     }
 
     /// Project the interpolated state onto position components at time ``t``.
@@ -399,19 +399,19 @@ impl Trajectory {
     /// Materialize the first trajectory knot as a typed spacecraft state.
     fn initial_state(&self) -> PyResult<PySpacecraftState> {
         let state = self.inner.initial_state().map_err(to_py_err)?;
-        Ok(PySpacecraftState::from_core_state(state))
+        Ok(PySpacecraftState::from_core(state))
     }
 
     /// Materialize a typed spacecraft state at a trajectory knot index.
     fn typed_state_at_index(&self, index: usize) -> PyResult<PySpacecraftState> {
         let state = self.inner.typed_state_at_index(index).map_err(to_py_err)?;
-        Ok(PySpacecraftState::from_core_state(state))
+        Ok(PySpacecraftState::from_core(state))
     }
 
     /// Materialize the last trajectory knot as a typed spacecraft state.
     fn final_state(&self) -> PyResult<PySpacecraftState> {
         let state = self.inner.final_state().map_err(to_py_err)?;
-        Ok(PySpacecraftState::from_core_state(state))
+        Ok(PySpacecraftState::from_core(state))
     }
 
     /// Radius magnitude over the trajectory's translational projection.
@@ -560,7 +560,7 @@ impl Trajectory {
             .inner
             .to_target_frame(&target.inner, scaling.as_ref(), ctx)
             .map_err(to_py_err)?;
-        Self::from_core_public(result)
+        Self::from_core(result)
     }
 
     /// Dimensionalize a nondimensional CR3BP trajectory without frame conversion.
@@ -568,7 +568,7 @@ impl Trajectory {
     fn dimensionalize(&self, l_star: f64, t_star: f64) -> PyResult<Trajectory> {
         let scaling = Cr3bpScaling { l_star, t_star };
         let result = self.inner.dimensionalize(&scaling).map_err(to_py_err)?;
-        Self::from_core_public(result)
+        Self::from_core(result)
     }
 
     /// Convenience wrapper: shift origin to the Sun.
@@ -599,7 +599,7 @@ impl Trajectory {
         // Out-of-bounds behavior: native core clamps to boundary state.
         // See Trajectory::sample_at() doc comment.
         let result = self.inner.sample_at(times).map_err(to_py_err)?;
-        Self::from_core_public(result)
+        Self::from_core(result)
     }
 
     /// Resample the trajectory at explicit target times.
@@ -625,13 +625,13 @@ impl Trajectory {
         // Out-of-bounds behavior: native core clamps to boundary state.
         // See Trajectory::sample_at() doc comment.
         let result = self.inner.sample_at(&target_times).map_err(to_py_err)?;
-        Self::from_core_public(result)
+        Self::from_core(result)
     }
 
     /// Extract the inclusive knot window ``[t_start, t_end]``.
     fn window(&self, t_start: f64, t_end: f64) -> PyResult<Trajectory> {
         let result = self.inner.window(t_start, t_end).map_err(to_py_err)?;
-        Self::from_core_public(result)
+        Self::from_core(result)
     }
 
     /// Extract a time window using the canonical trajectory windowing path.

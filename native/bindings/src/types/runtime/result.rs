@@ -442,7 +442,7 @@ impl PropagationResponse {
         resp: native_core::dynamics::propagation::service::PropagationResponse,
     ) -> PyResult<Self> {
         Ok(Self {
-            trajectory: Trajectory::from_core_public(resp.trajectory)?,
+            trajectory: Trajectory::from_core(resp.trajectory)?,
             event: resp.event.map(PyEventOutcome::from_core),
             maneuver_report: resp.maneuver_report.map(ManeuverExecutionReport::from_core),
             accel_diagnostics: resp

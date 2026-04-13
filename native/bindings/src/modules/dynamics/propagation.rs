@@ -104,7 +104,7 @@ fn propagate_typed<'py>(
     request: PyPropagationRequest,
     ctx: &PyContext,
 ) -> PyResult<PropagationResponse> {
-    let rust_request = request.to_core_request()?;
+    let rust_request = request.to_core()?;
     let response = py
         .detach(move || PropagationService::propagate(rust_request, ctx.inner))
         .map_err(to_py_err)?;
@@ -123,7 +123,7 @@ fn propagate_batch_typed<'py>(
 
     for item in requests.iter() {
         let request = item.extract::<PyRef<'_, PyPropagationRequest>>()?;
-        rust_requests.push(request.to_core_request()?);
+        rust_requests.push(request.to_core()?);
     }
 
     let batch_response = py
@@ -370,7 +370,7 @@ mod tests {
             )
             .expect("scenario should build"),
             test_spacecraft("cr3bp"),
-            PySpacecraftState::from_core_state(
+            PySpacecraftState::from_core(
                 CoreSpacecraftState::translational(
                     TimeTag::Nondimensional(0.0),
                     CoreFrameSpec::rotating_nondimensional("EM_ROT"),
@@ -551,7 +551,7 @@ mod tests {
                 )
                 .expect("scenario should build"),
                 test_spacecraft("two-body-relative-seconds"),
-                PySpacecraftState::from_core_state(
+                PySpacecraftState::from_core(
                     CoreSpacecraftState::translational(
                         TimeTag::RelativeSeconds(123.0),
                         CoreFrameSpec::physical("J2000"),
@@ -565,7 +565,7 @@ mod tests {
             )
             .expect("request should build");
 
-            let err = match request.to_core_request() {
+            let err = match request.to_core() {
                 Ok(_) => panic!(
                     "relative-seconds request state should not compare directly to scenario epoch_et"
                 ),

@@ -631,7 +631,7 @@ impl PyTransferResult {
 impl TransferArcSummary {
     pub(crate) fn from_core(summary: native_core::dynamics::transfers::TransferArcSummary) -> Self {
         Self {
-            state: PySpacecraftState::from_core_state(summary.state),
+            state: PySpacecraftState::from_core(summary.state),
             trajectory_index: summary.trajectory_index,
             sample_index: summary.sample_index,
         }
