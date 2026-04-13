@@ -303,10 +303,6 @@ impl DynamicsModel for Cr3bpVariational {
         DynamicsContext::variational()
     }
 
-    fn model_spec(&self) -> Option<ModelSpec> {
-        Some(self.model_spec())
-    }
-
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         augmented_rhs_from_typed(self, t, y, dy)
     }
@@ -455,10 +451,6 @@ impl DynamicsModel for Cr3bp {
 
     fn context(&self) -> DynamicsContext {
         DynamicsContext::cr3bp_rotating(self.scaling)
-    }
-
-    fn model_spec(&self) -> Option<ModelSpec> {
-        Some(self.model_spec())
     }
 
     fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
