@@ -318,7 +318,7 @@ pub fn propagate_mean_orbital_elements(
     par2ic(elements.propagate(dt, mu), mu)
 }
 
-/// Compatibility wrapper for scalar mean-anomaly inputs.
+/// Propagate Keplerian elements from scalar mean-anomaly inputs.
 pub fn propagate_keplerian_elements(
     a_km: f64,
     e: f64,
@@ -512,9 +512,8 @@ pub fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> OrbitalElements {
 
 /// Convert state vector to classical orbital elements with true anomaly.
 ///
-/// Wrapper around `ic2par` that converts the eccentric anomaly output to true anomaly.
-/// All angles in radians. Returns `[a, e, i, OM, om, true_anomaly]` for boundary
-/// compatibility with callers that use `[f64; 6]`.
+/// Converts state vector to classical orbital elements with true anomaly.
+/// All angles in radians.
 pub fn ic2par_true_anomaly(r0: [f64; 3], v0: [f64; 3], mu: f64) -> TrueAnomalyOrbitalElements {
     let ta = ic2par(r0, v0, mu).to_true_anomaly();
     let wrapped_true_anomaly = if ta.true_anomaly < 0.0 {

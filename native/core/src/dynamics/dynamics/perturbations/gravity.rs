@@ -210,7 +210,7 @@ impl Perturbation for GravityModelPerturbation {
     }
 }
 
-/// Backward-compatible zonal perturbation wrapper.
+/// Convenience wrapper for zonal harmonic gravity perturbations.
 pub struct ZonalHarmonics {
     inner: GravityModelPerturbation,
 }
