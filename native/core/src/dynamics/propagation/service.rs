@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::{SharedPropagationContext, request::PropagationRequest};
 use crate::{
     runtime::context::Context,
@@ -7,7 +9,7 @@ use crate::{
         context::StateLayout,
         perturbations::{AccelDiagnostics, PerturbationConfig},
         prepare_dynamics,
-        providers::{ProviderCacheStats, ResolvedEnvironment},
+        providers::{EnvironmentQuery, ProviderCacheStats, ResolvedEnvironment},
     },
     runtime::errors::LeibnizResult,
     environment::frames::FrameOrigin,
@@ -774,7 +776,7 @@ struct PreparedRequestParts {
 struct PropagationContext {
     parts: PreparedRequestParts,
     model_spec: ModelSpec,
-    environment: Option<ResolvedEnvironment>,
+    environment: Option<Arc<dyn EnvironmentQuery>>,
     perturbations: Vec<PerturbationConfig>,
 }
 
@@ -840,7 +842,7 @@ impl PropagationContext {
                 origin: PreparedFrameOrigin::for_registered_model_analysis(&model_spec),
             },
             model_spec,
-            environment: shared_context.environment().cloned(),
+            environment: shared_context.environment_arc(),
             perturbations: Vec::new(),
         })
     }
@@ -869,7 +871,7 @@ impl PropagationContext {
         let origin = PreparedFrameOrigin::resolve(&request)?;
         let parts = PreparedPropagation::split_request(request, origin)?;
         let model_spec = shared_context.model_spec().clone();
-        let environment = shared_context.environment().cloned();
+        let environment = shared_context.environment_arc();
         let perturbations = if let Some(environment) = environment.as_ref() {
             environment.perturbation_configs(
                 parts
@@ -1063,7 +1065,7 @@ impl<'a> PreparedPropagation<'a> {
 
     fn prepare_compiled_dynamics(
         model_spec: ModelSpec,
-        environment: Option<ResolvedEnvironment>,
+        environment: Option<Arc<dyn EnvironmentQuery>>,
         perturbations: Vec<PerturbationConfig>,
         maneuver_forces: Vec<ManeuverForceSpec>,
         state_layout: StateLayout,
@@ -1106,15 +1108,20 @@ impl<'a> PreparedPropagation<'a> {
 
     fn prepare_trigger(
         trigger: &crate::dynamics::maneuvers::types::BurnTrigger,
-        environment: Option<&ResolvedEnvironment>,
+        environment: Option<&Arc<dyn EnvironmentQuery>>,
     ) -> LeibnizResult<PreparedBurnTrigger> {
         match trigger {
             crate::dynamics::maneuvers::types::BurnTrigger::Epoch(epoch) => {
                 Ok(PreparedBurnTrigger::Epoch(*epoch))
             }
             crate::dynamics::maneuvers::types::BurnTrigger::Event(event) => {
+                let env = environment.ok_or_else(|| {
+                    crate::runtime::errors::LeibnizError::validation(
+                        "event-triggered burns require a resolved environment",
+                    )
+                })?;
                 Ok(PreparedBurnTrigger::Event(PreparedEventTrigger {
-                    condition: prepare_event_condition(&event.condition, environment)?,
+                    condition: prepare_event_condition(&event.condition, env.as_ref())?,
                     occurrence: event.occurrence,
                     window: event.window,
                     offset: event.offset,
@@ -1125,15 +1132,20 @@ impl<'a> PreparedPropagation<'a> {
 
     fn prepare_finite_burn_duration(
         duration: &crate::dynamics::maneuvers::types::FiniteBurnDuration,
-        environment: Option<&ResolvedEnvironment>,
+        environment: Option<&Arc<dyn EnvironmentQuery>>,
     ) -> LeibnizResult<PreparedFiniteBurnDuration> {
         match duration {
             crate::dynamics::maneuvers::types::FiniteBurnDuration::FixedSeconds(seconds) => {
                 Ok(PreparedFiniteBurnDuration::FixedSeconds(*seconds))
             }
             crate::dynamics::maneuvers::types::FiniteBurnDuration::UntilEvent(condition) => {
+                let env = environment.ok_or_else(|| {
+                    crate::runtime::errors::LeibnizError::validation(
+                        "event-based burn duration requires a resolved environment",
+                    )
+                })?;
                 Ok(PreparedFiniteBurnDuration::UntilEvent(
-                    prepare_event_condition(condition, environment)?,
+                    prepare_event_condition(condition, env.as_ref())?,
                 ))
             }
             crate::dynamics::maneuvers::types::FiniteBurnDuration::UntilDepletion => {
@@ -1146,7 +1158,7 @@ impl<'a> PreparedPropagation<'a> {
         maneuver_plan: &ManeuverPlan,
         spacecraft: Option<&crate::mission::spacecraft::Spacecraft>,
         reference_mass_kg: Option<f64>,
-        environment: Option<&ResolvedEnvironment>,
+        environment: Option<&Arc<dyn EnvironmentQuery>>,
         model_spec: &ModelSpec,
         perturbations: &[PerturbationConfig],
         state_layout: StateLayout,
@@ -1155,12 +1167,17 @@ impl<'a> PreparedPropagation<'a> {
         for (command_index, command) in maneuver_plan.commands().iter().enumerate() {
             match command {
                 ManeuverCommand::Impulsive(burn) => {
+                    let env_ref = environment.ok_or_else(|| {
+                        crate::runtime::errors::LeibnizError::validation(
+                            "impulsive burn preparation requires a resolved environment",
+                        )
+                    })?;
                     commands.push(PreparedRuntimeCommand::Impulsive(
                         PreparedImpulsiveRuntime {
                             command_index,
                             burn: burn.clone(),
                             trigger: Self::prepare_trigger(&burn.trigger, environment)?,
-                            frame_resolver: prepare_frame_resolver(&burn.frame, environment)?,
+                            frame_resolver: prepare_frame_resolver(&burn.frame, env_ref.as_ref())?,
                         },
                     ));
                 }
@@ -1180,7 +1197,12 @@ impl<'a> PreparedPropagation<'a> {
                             "finite burn propagation requires spacecraft mass information",
                         )
                     })?;
-                    let frame_resolver = prepare_frame_resolver(&finite_burn.frame, environment)?;
+                    let env_ref = environment.ok_or_else(|| {
+                        crate::runtime::errors::LeibnizError::validation(
+                            "finite burn preparation requires a resolved environment",
+                        )
+                    })?;
+                    let frame_resolver = prepare_frame_resolver(&finite_burn.frame, env_ref.as_ref())?;
                     let prepared_guidance: SharedGuidanceLaw =
                         std::sync::Arc::new(PreparedFiniteGuidance::new(
                             finite_burn.frame.clone(),
@@ -3363,7 +3385,7 @@ mod tests {
                 occulting_body: crate::dynamics::maneuvers::types::EventBodyRef::name("moon"),
                 sun: crate::dynamics::maneuvers::types::EventBodyRef::name("sun"),
             },
-            Some(environment),
+            environment.as_ref(),
         )
         .expect("prepared eclipse-entry trigger should resolve");
         let mut eclipse_entry = crate::dynamics::maneuvers::event_conditions::build_event_fn(&prepared_entry)
@@ -3377,7 +3399,7 @@ mod tests {
                 occulting_body: crate::dynamics::maneuvers::types::EventBodyRef::name("moon"),
                 sun: crate::dynamics::maneuvers::types::EventBodyRef::name("sun"),
             },
-            Some(environment),
+            environment.as_ref(),
         )
         .expect("prepared eclipse-exit trigger should resolve");
         let mut eclipse_exit = crate::dynamics::maneuvers::event_conditions::build_event_fn(&prepared_exit)

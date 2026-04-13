@@ -680,6 +680,157 @@ impl ResolvedEnvironment {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Facet trait implementations for ResolvedEnvironment
+// ---------------------------------------------------------------------------
+
+impl super::DynamicsQuery for ResolvedEnvironment {
+    fn dynamics(&self) -> &ResolvedDynamicsData {
+        &self.inner.dynamics
+    }
+
+    fn nbody_ephemeris(&self) -> Option<&NBodyEphemerisData> {
+        match &self.inner.dynamics {
+            ResolvedDynamicsData::NBody(data) => Some(data),
+            _ => None,
+        }
+    }
+}
+
+impl super::BodyQuery for ResolvedEnvironment {
+    fn central_body(&self) -> Option<&CelestialBody> {
+        self.inner.central_body.as_ref()
+    }
+
+    fn central_body_id(&self) -> Option<&BodyId> {
+        self.inner.central_body_id.as_ref()
+    }
+
+    fn body_order(&self) -> &[BodyId] {
+        &self.inner.body_order
+    }
+
+    fn resolved_body(&self, id: &BodyId) -> Option<&CelestialBody> {
+        self.inner
+            .resolved_bodies
+            .get(id)
+            .map(|info| &info.body)
+    }
+
+    fn resolved_body_by_name(&self, name: &str) -> Option<&CelestialBody> {
+        self.inner
+            .resolved_bodies
+            .iter()
+            .find(|(body_id, _)| body_id.as_str().eq_ignore_ascii_case(name))
+            .map(|(_, info)| &info.body)
+    }
+
+    fn body_id_by_name(&self, name: &str) -> Option<&BodyId> {
+        self.inner
+            .resolved_bodies
+            .keys()
+            .find(|body_id| body_id.as_str().eq_ignore_ascii_case(name))
+            .or_else(|| {
+                self.inner
+                    .body_providers
+                    .keys()
+                    .find(|body_id| body_id.as_str().eq_ignore_ascii_case(name))
+            })
+            .or_else(|| {
+                self.inner
+                    .rotation_providers
+                    .keys()
+                    .find(|body_id| body_id.as_str().eq_ignore_ascii_case(name))
+            })
+    }
+
+    fn soi_radius_km(&self, id: &BodyId) -> Option<f64> {
+        self.inner
+            .resolved_bodies
+            .get(id)
+            .map(|info| info.soi_radius_km)
+    }
+
+    fn soi_radius_km_by_name(&self, name: &str) -> Option<f64> {
+        self.inner
+            .resolved_bodies
+            .iter()
+            .find(|(body_id, _)| body_id.as_str().eq_ignore_ascii_case(name))
+            .map(|(_, info)| info.soi_radius_km)
+    }
+}
+
+impl super::ProviderQuery for ResolvedEnvironment {
+    fn body_provider(&self, id: &BodyId) -> Option<&Arc<EphemerisProvider>> {
+        self.inner.body_providers.get(id)
+    }
+
+    fn body_provider_by_name(&self, name: &str) -> Option<&Arc<EphemerisProvider>> {
+        self.inner
+            .body_providers
+            .iter()
+            .find(|(body_id, _)| body_id.as_str().eq_ignore_ascii_case(name))
+            .map(|(_, provider)| provider)
+    }
+
+    fn rotation_provider(&self, id: &BodyId) -> Option<&Arc<RotationProvider>> {
+        self.inner.rotation_providers.get(id)
+    }
+
+    fn rotation_provider_by_name(&self, name: &str) -> Option<&Arc<RotationProvider>> {
+        self.inner
+            .rotation_providers
+            .iter()
+            .find(|(body_id, _)| body_id.as_str().eq_ignore_ascii_case(name))
+            .map(|(_, provider)| provider)
+    }
+
+    fn sun_provider(&self) -> Option<&Arc<EphemerisProvider>> {
+        self.provider_for_name("sun")
+    }
+
+    fn central_body_provider(&self) -> Option<&Arc<EphemerisProvider>> {
+        self.inner
+            .central_body_id
+            .as_ref()
+            .and_then(|body_id| self.inner.body_providers.get(body_id))
+    }
+
+    fn central_body_rotation(&self) -> Option<&Arc<RotationProvider>> {
+        self.inner
+            .central_body_id
+            .as_ref()
+            .and_then(|body_id| self.inner.rotation_providers.get(body_id))
+    }
+}
+
+impl super::PerturbationQuery for ResolvedEnvironment {
+    fn perturbation_configs(
+        &self,
+        spacecraft: &crate::mission::spacecraft::Spacecraft,
+    ) -> Vec<PerturbationConfig> {
+        self.inner
+            .perturbations
+            .iter()
+            .map(|perturbation| perturbation.to_config(spacecraft))
+            .collect()
+    }
+}
+
+impl super::EnvironmentQuery for ResolvedEnvironment {
+    fn cache_stats(&self) -> ProviderCacheStats {
+        ProviderCacheStats {
+            sun: self.sun_provider().map(|provider| provider.cache_stats()),
+            central_body: self
+                .central_body_provider()
+                .map(|provider| provider.cache_stats()),
+            rotation: self
+                .central_body_rotation()
+                .map(|provider| provider.cache_stats()),
+        }
+    }
+}
+
 impl ResolvedDynamicsData {
     pub(crate) fn to_model_spec(&self) -> LeibnizResult<ModelSpec> {
         match self {

@@ -4,7 +4,7 @@ use crate::{
     analysis::coverage::{
         CoverageGridRequest, CoverageResult, GroundTrack, GroundTrackRequest, GroundTrackService,
     },
-    dynamics::dynamics::providers::{EnvironmentResolutionRequirements, ResolvedEnvironment},
+    dynamics::dynamics::providers::{EnvironmentQuery, EnvironmentResolutionRequirements, ResolvedEnvironment},
     runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::FrameOrigin,
     mission::scenario::BodyId,
@@ -138,7 +138,7 @@ fn ground_track_environment_requirements(
 fn trajectory_body_fixed_states(
     trajectory: &Trajectory,
     reference_body: &str,
-    environment: &ResolvedEnvironment,
+    environment: &dyn EnvironmentQuery,
     scenario_epoch: f64,
     trajectory_epoch: f64,
 ) -> LeibnizResult<Vec<Vec<f64>>> {

@@ -2,7 +2,7 @@ use super::{
     AccelDiagnosticsProvider, DynamicsContext, ManeuverForceSpec, PropagationDynamics,
     catalog::{ModelFactory, ModelSpec},
     perturbations::{Perturbation, build_many, compose_dynamics, thrust::ThrustPerturbation},
-    providers::ResolvedEnvironment,
+    providers::EnvironmentQuery,
     request::DynamicsRequest,
     state::{DynamicsState, TranslationalMassState7},
 };
@@ -15,7 +15,7 @@ use crate::{
 
 pub(crate) struct PreparedDynamics<'a> {
     pub model: Box<dyn PropagationDynamics + 'a>,
-    pub environment: Option<ResolvedEnvironment>,
+    pub environment: Option<std::sync::Arc<dyn EnvironmentQuery>>,
 }
 
 struct MassAugmentedDynamics {
@@ -117,7 +117,7 @@ pub(crate) fn prepare_dynamics(
         let base = align_state_layout(build_model(&model)?, state_layout)?;
         let mut perturbations = match (&perturbations[..], environment.as_ref()) {
             ([], _) => Vec::new(),
-            (_, Some(environment)) => build_many(&perturbations, environment)?,
+            (_, Some(environment)) => build_many(&perturbations, environment.as_ref())?,
             (_, None) => {
                 return Err(LeibnizError::validation(
                     "symbolic perturbation preparation requires a resolved environment",
@@ -285,7 +285,7 @@ mod tests {
     ) -> super::PreparedDynamics<'static> {
         let validated = Validatable::validate(DynamicsRequest::new(
             model,
-            environment,
+            environment.map(|e| std::sync::Arc::new(e) as std::sync::Arc<dyn super::EnvironmentQuery>),
             perturbations,
             maneuver_forces,
             state_layout,

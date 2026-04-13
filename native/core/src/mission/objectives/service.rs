@@ -89,7 +89,7 @@ impl PlanningService {
             planning_window,
             model_spec,
             time_origin_epoch,
-            environment,
+            environment: std::sync::Arc::new(environment),
         })
     }
 

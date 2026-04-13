@@ -3,12 +3,12 @@ use super::{
     config::{PerturbationConfig, PerturbationKind},
     drag, gravity, gravity_egm2008, srp,
 };
-use crate::{dynamics::dynamics::providers::ResolvedEnvironment, runtime::errors::LeibnizResult};
+use crate::{dynamics::dynamics::providers::ProviderQuery, runtime::errors::LeibnizResult};
 
 pub(crate) struct PerturbationDescriptor {
     pub kind: PerturbationKind,
     pub id: &'static str,
-    pub build: fn(PerturbationConfig, &ResolvedEnvironment) -> LeibnizResult<Box<dyn Perturbation>>,
+    pub build: fn(PerturbationConfig, &dyn ProviderQuery) -> LeibnizResult<Box<dyn Perturbation>>,
 }
 
 const PERTURBATION_DESCRIPTORS: [PerturbationDescriptor; 4] = [
@@ -50,13 +50,13 @@ mod tests {
     use crate::{
         dynamics::dynamics::{
             perturbations::{Perturbation, config::PerturbationConfig},
-            providers::ResolvedEnvironment,
+            providers::ProviderQuery,
         },
         runtime::errors::LeibnizResult,
     };
 
-    fn assert_resolved_environment_builder(
-        build: fn(PerturbationConfig, &ResolvedEnvironment) -> LeibnizResult<Box<dyn Perturbation>>,
+    fn assert_provider_query_builder(
+        build: fn(PerturbationConfig, &dyn ProviderQuery) -> LeibnizResult<Box<dyn Perturbation>>,
     ) {
         let _ = build;
     }
@@ -73,9 +73,9 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_builders_consume_resolved_environment() {
+    fn descriptor_builders_consume_provider_query() {
         for descriptor in descriptors() {
-            assert_resolved_environment_builder(descriptor.build);
+            assert_provider_query_builder(descriptor.build);
         }
     }
 }
