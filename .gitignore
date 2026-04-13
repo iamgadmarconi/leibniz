@@ -102,7 +102,6 @@ GAP_ANALYSIS.md
 SESSION_PROMPTS.md
 docs/
 GAP ANALYSIS.md
-.agents/
 
 # graphify (knowledge graph output and cache)
 graphify-out/
