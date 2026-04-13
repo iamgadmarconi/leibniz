@@ -1,5 +1,6 @@
-use super::types::{CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind};
 /// Recipes for Tier 3 objectives: body-relative maneuvers.
+use super::registry::RecipeRegistry;
+use super::types::{define_recipe, CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind};
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 use crate::{
     math::numerics::math::{orbit_normal, split_pos_vel},
@@ -11,6 +12,23 @@ use crate::{
         scan::{PlanningBodyTransferScanRequest, scan_state_to_body},
     },
 };
+
+// ---------------------------------------------------------------------------
+// Self-registration
+// ---------------------------------------------------------------------------
+
+pub(super) fn register(registry: &mut RecipeRegistry) {
+    registry.register(Box::new(MatchElementRecipe));
+    registry.register(Box::new(MatchPlaneRecipe));
+    registry.register(Box::new(CoplanarTransferRecipe));
+    registry.register(Box::new(RendezvousRecipe));
+    registry.register(Box::new(FlybyRecipe));
+    registry.register(Box::new(OrbitInsertionRecipe));
+}
+
+// ---------------------------------------------------------------------------
+// Helper
+// ---------------------------------------------------------------------------
 
 fn body_elements(
     ctx: &PlanningContext,
@@ -33,20 +51,19 @@ fn body_elements(
 // MatchElement
 // ---------------------------------------------------------------------------
 
-pub struct MatchElementRecipe;
+define_recipe!(
+    MatchElementRecipe,
+    "Match element of body",
+    "Single burn to match a specific orbital element of a reference body",
+    1.0
+);
 
 impl Recipe for MatchElementRecipe {
-    fn name(&self) -> &'static str {
-        "Match element of body"
-    }
-    fn description(&self) -> &'static str {
-        "Single burn to match a specific orbital element of a reference body"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::MatchElement { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -147,20 +164,19 @@ impl Recipe for MatchElementRecipe {
 // MatchPlane
 // ---------------------------------------------------------------------------
 
-pub struct MatchPlaneRecipe;
+define_recipe!(
+    MatchPlaneRecipe,
+    "Match orbital plane",
+    "Analytical plane-change burn to match the orbital plane of a reference body",
+    1.0
+);
 
 impl Recipe for MatchPlaneRecipe {
-    fn name(&self) -> &'static str {
-        "Match orbital plane"
-    }
-    fn description(&self) -> &'static str {
-        "Analytical plane-change burn to match the orbital plane of a reference body"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::MatchPlane { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -186,20 +202,19 @@ impl Recipe for MatchPlaneRecipe {
 // CoplanarTransfer
 // ---------------------------------------------------------------------------
 
-pub struct CoplanarTransferRecipe;
+define_recipe!(
+    CoplanarTransferRecipe,
+    "Coplanar transfer to body orbit",
+    "Match the orbital plane then Hohmann transfer to the body's semi-major axis",
+    0.9
+);
 
 impl Recipe for CoplanarTransferRecipe {
-    fn name(&self) -> &'static str {
-        "Coplanar transfer to body orbit"
-    }
-    fn description(&self) -> &'static str {
-        "Match the orbital plane then Hohmann transfer to the body's semi-major axis"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::CoplanarTransfer { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        0.9
     }
     fn decompose(
         &self,
@@ -235,20 +250,19 @@ impl Recipe for CoplanarTransferRecipe {
 // Rendezvous
 // ---------------------------------------------------------------------------
 
-pub struct RendezvousRecipe;
+define_recipe!(
+    RendezvousRecipe,
+    "Rendezvous",
+    "Lambert-based transfer to rendezvous with a body",
+    0.9
+);
 
 impl Recipe for RendezvousRecipe {
-    fn name(&self) -> &'static str {
-        "Rendezvous"
-    }
-    fn description(&self) -> &'static str {
-        "Lambert-based transfer to rendezvous with a body"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Rendezvous { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        0.9
     }
     fn decompose(
         &self,
@@ -299,20 +313,19 @@ impl Recipe for RendezvousRecipe {
 // Flyby
 // ---------------------------------------------------------------------------
 
-pub struct FlybyRecipe;
+define_recipe!(
+    FlybyRecipe,
+    "Flyby",
+    "Lambert-based transfer for a flyby encounter",
+    0.9
+);
 
 impl Recipe for FlybyRecipe {
-    fn name(&self) -> &'static str {
-        "Flyby"
-    }
-    fn description(&self) -> &'static str {
-        "Lambert-based transfer for a flyby encounter"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Flyby { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        0.9
     }
     fn decompose(
         &self,
@@ -369,20 +382,19 @@ impl Recipe for FlybyRecipe {
 // OrbitInsertion
 // ---------------------------------------------------------------------------
 
-pub struct OrbitInsertionRecipe;
+define_recipe!(
+    OrbitInsertionRecipe,
+    "Orbit insertion",
+    "Lambert transfer followed by a capture burn into a target orbit around a body",
+    0.9
+);
 
 impl Recipe for OrbitInsertionRecipe {
-    fn name(&self) -> &'static str {
-        "Orbit insertion"
-    }
-    fn description(&self) -> &'static str {
-        "Lambert transfer followed by a capture burn into a target orbit around a body"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::OrbitInsertion { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        0.9
     }
     fn decompose(
         &self,

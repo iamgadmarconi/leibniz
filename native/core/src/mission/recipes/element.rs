@@ -1,7 +1,8 @@
 /// Recipes for Tier 1 objectives: single and multi-element targeting.
 use std::f64::consts::PI;
 
-use super::types::{Recipe, RecipeStep, StepConstraints, StepKind};
+use super::registry::RecipeRegistry;
+use super::types::{define_recipe, Recipe, RecipeStep, StepConstraints, StepKind};
 use crate::{
     runtime::errors::LeibnizResult,
     math::numerics::math::{orbit_normal, split_pos_vel},
@@ -10,6 +11,23 @@ use crate::{
     },
     dynamics::transfers::kepler::ic2par_ta,
 };
+
+// ---------------------------------------------------------------------------
+// Self-registration
+// ---------------------------------------------------------------------------
+
+pub(super) fn register(registry: &mut RecipeRegistry) {
+    registry.register(Box::new(SetApoapsisRecipe));
+    registry.register(Box::new(SetPeriapsisRecipe));
+    registry.register(Box::new(SetSemiMajorAxisRecipe));
+    registry.register(Box::new(SetEccentricityRecipe));
+    registry.register(Box::new(SetInclinationRecipe));
+    registry.register(Box::new(SetRaanRecipe));
+    registry.register(Box::new(SetArgPeriapsisRecipe));
+    registry.register(Box::new(SetPeriodRecipe));
+    registry.register(Box::new(CircularizeRecipe));
+    registry.register(Box::new(TargetOrbitRecipe));
+}
 
 // ---------------------------------------------------------------------------
 // Degenerate constraint filtering
@@ -69,20 +87,19 @@ fn current_periapsis(el: &[f64; 6]) -> f64 {
 // SetApoapsis
 // ---------------------------------------------------------------------------
 
-pub struct SetApoapsisRecipe;
+define_recipe!(
+    SetApoapsisRecipe,
+    "Set apoapsis",
+    "Tangential burn at periapsis to raise/lower apoapsis",
+    1.0
+);
 
 impl Recipe for SetApoapsisRecipe {
-    fn name(&self) -> &'static str {
-        "Set apoapsis"
-    }
-    fn description(&self) -> &'static str {
-        "Tangential burn at periapsis to raise/lower apoapsis"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetApoapsis { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -95,11 +112,9 @@ impl Recipe for SetApoapsisRecipe {
         let target_radius = ctx.resolve_radius(target)?;
         let el = keplerian(ctx);
         let r_pe = current_periapsis(&el);
-
         // New SMA from current periapsis and desired apoapsis
         let new_a = (r_pe + target_radius) / 2.0;
 
-        // No automatic coast — user controls timing via mission script.
         Ok(vec![RecipeStep {
             kind: StepKind::TangentialBurn { target_sma: new_a },
             label: format!("Raise/lower apoapsis to {target_radius:.1} km"),
@@ -112,20 +127,19 @@ impl Recipe for SetApoapsisRecipe {
 // SetPeriapsis
 // ---------------------------------------------------------------------------
 
-pub struct SetPeriapsisRecipe;
+define_recipe!(
+    SetPeriapsisRecipe,
+    "Set periapsis",
+    "Tangential burn at apoapsis to raise/lower periapsis",
+    1.0
+);
 
 impl Recipe for SetPeriapsisRecipe {
-    fn name(&self) -> &'static str {
-        "Set periapsis"
-    }
-    fn description(&self) -> &'static str {
-        "Tangential burn at apoapsis to raise/lower periapsis"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetPeriapsis { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -140,7 +154,6 @@ impl Recipe for SetPeriapsisRecipe {
         let r_ap = current_apoapsis(&el);
         let new_a = (target_radius + r_ap) / 2.0;
 
-        // No automatic coast — user controls timing via mission script.
         Ok(vec![RecipeStep {
             kind: StepKind::TangentialBurn { target_sma: new_a },
             label: format!("Raise/lower periapsis to {target_radius:.1} km"),
@@ -153,20 +166,19 @@ impl Recipe for SetPeriapsisRecipe {
 // SetSemiMajorAxis
 // ---------------------------------------------------------------------------
 
-pub struct SetSemiMajorAxisRecipe;
+define_recipe!(
+    SetSemiMajorAxisRecipe,
+    "Set semi-major axis",
+    "Burn to change the semi-major axis",
+    1.0
+);
 
 impl Recipe for SetSemiMajorAxisRecipe {
-    fn name(&self) -> &'static str {
-        "Set semi-major axis"
-    }
-    fn description(&self) -> &'static str {
-        "Burn to change the semi-major axis"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetSemiMajorAxis { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -190,20 +202,19 @@ impl Recipe for SetSemiMajorAxisRecipe {
 // SetEccentricity
 // ---------------------------------------------------------------------------
 
-pub struct SetEccentricityRecipe;
+define_recipe!(
+    SetEccentricityRecipe,
+    "Set eccentricity",
+    "Burn to change the eccentricity",
+    1.0
+);
 
 impl Recipe for SetEccentricityRecipe {
-    fn name(&self) -> &'static str {
-        "Set eccentricity"
-    }
-    fn description(&self) -> &'static str {
-        "Burn to change the eccentricity"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetEccentricity { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -231,20 +242,19 @@ impl Recipe for SetEccentricityRecipe {
 // SetInclination
 // ---------------------------------------------------------------------------
 
-pub struct SetInclinationRecipe;
+define_recipe!(
+    SetInclinationRecipe,
+    "Set inclination",
+    "Plane-change burn at a node to change inclination",
+    1.0
+);
 
 impl Recipe for SetInclinationRecipe {
-    fn name(&self) -> &'static str {
-        "Set inclination"
-    }
-    fn description(&self) -> &'static str {
-        "Plane-change burn at a node to change inclination"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetInclination { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -269,20 +279,19 @@ impl Recipe for SetInclinationRecipe {
 // SetRaan
 // ---------------------------------------------------------------------------
 
-pub struct SetRaanRecipe;
+define_recipe!(
+    SetRaanRecipe,
+    "Set RAAN",
+    "Optimized burn(s) to change the right ascension of ascending node",
+    1.0
+);
 
 impl Recipe for SetRaanRecipe {
-    fn name(&self) -> &'static str {
-        "Set RAAN"
-    }
-    fn description(&self) -> &'static str {
-        "Optimized burn(s) to change the right ascension of ascending node"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetRaan { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -330,20 +339,19 @@ impl Recipe for SetRaanRecipe {
 // SetArgPeriapsis
 // ---------------------------------------------------------------------------
 
-pub struct SetArgPeriapsisRecipe;
+define_recipe!(
+    SetArgPeriapsisRecipe,
+    "Set argument of periapsis",
+    "Optimized burn(s) to rotate the line of apsides",
+    1.0
+);
 
 impl Recipe for SetArgPeriapsisRecipe {
-    fn name(&self) -> &'static str {
-        "Set argument of periapsis"
-    }
-    fn description(&self) -> &'static str {
-        "Optimized burn(s) to rotate the line of apsides"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetArgPeriapsis { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -395,20 +403,19 @@ impl Recipe for SetArgPeriapsisRecipe {
 // SetPeriod
 // ---------------------------------------------------------------------------
 
-pub struct SetPeriodRecipe;
+define_recipe!(
+    SetPeriodRecipe,
+    "Set orbital period",
+    "Tangential burn to achieve the desired orbital period",
+    1.0
+);
 
 impl Recipe for SetPeriodRecipe {
-    fn name(&self) -> &'static str {
-        "Set orbital period"
-    }
-    fn description(&self) -> &'static str {
-        "Tangential burn to achieve the desired orbital period"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetPeriod { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -435,20 +442,19 @@ impl Recipe for SetPeriodRecipe {
 // Circularize
 // ---------------------------------------------------------------------------
 
-pub struct CircularizeRecipe;
+define_recipe!(
+    CircularizeRecipe,
+    "Circularize",
+    "Single burn to circularize at an apsis",
+    1.0
+);
 
 impl Recipe for CircularizeRecipe {
-    fn name(&self) -> &'static str {
-        "Circularize"
-    }
-    fn description(&self) -> &'static str {
-        "Single burn to circularize at an apsis"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Circularize { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -459,8 +465,6 @@ impl Recipe for CircularizeRecipe {
             unreachable!()
         };
 
-        // No automatic coast — user controls timing via mission script.
-        // The "at" hint is informational; the burn always happens at current position.
         let label = match at {
             CircularizeLocation::Apoapsis => "Circularize (at apoapsis)",
             CircularizeLocation::Periapsis => "Circularize (at periapsis)",
@@ -479,20 +483,19 @@ impl Recipe for CircularizeRecipe {
 // TargetOrbit
 // ---------------------------------------------------------------------------
 
-pub struct TargetOrbitRecipe;
+define_recipe!(
+    TargetOrbitRecipe,
+    "Target orbit",
+    "Multi-burn optimization to match a target orbit defined by element constraints",
+    0.9
+);
 
 impl Recipe for TargetOrbitRecipe {
-    fn name(&self) -> &'static str {
-        "Target orbit"
-    }
-    fn description(&self) -> &'static str {
-        "Multi-burn optimization to match a target orbit defined by element constraints"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::TargetOrbit { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        0.9
     }
     fn decompose(
         &self,
