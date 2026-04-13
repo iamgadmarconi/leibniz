@@ -4,7 +4,7 @@ use super::{
     SharedPropagationContext,
     event_dispatch::{EventDispatcher, PreparedPlanExecution},
     finite_burn::{
-        FiniteBurnExecution, PreparedFiniteBurnDuration, PreparedFiniteGuidance,
+        FiniteBurnSegment, PreparedFiniteBurnDuration, PreparedFiniteGuidance,
         PreparedFiniteRuntime,
     },
     request::PropagationRequest,
@@ -123,7 +123,7 @@ pub(crate) enum PreparedCommandOutcome {
         burn: crate::dynamics::maneuvers::types::ImpulsiveBurnSpec,
         epoch: f64,
     },
-    FiniteExecuted(FiniteBurnExecution),
+    FiniteExecuted(FiniteBurnSegment),
     Unresolved {
         message: Option<String>,
     },
@@ -313,15 +313,7 @@ impl PropagationService {
                     segments,
                     events,
                 } = execution;
-                let mut builder = ResponseBuilder::new(
-                    &dynamics,
-                    &execution_plan,
-                    diagnostics,
-                    output_sampling,
-                    &t_eval,
-                    epoch_et,
-                    origin,
-                );
+                let mut builder = ResponseBuilder::new();
                 for segment in segments {
                     builder.push_segment(segment);
                 }
@@ -331,7 +323,16 @@ impl PropagationService {
                 for event in events {
                     builder.push_event(event);
                 }
-                builder.build(result)
+                builder.build(
+                    result,
+                    &dynamics,
+                    &execution_plan,
+                    diagnostics,
+                    output_sampling,
+                    &t_eval,
+                    epoch_et,
+                    origin,
+                )
             },
         )
     }
@@ -811,12 +812,13 @@ impl<'a> PreparedPropagation<'a> {
                     })?;
                     let frame_resolver =
                         prepare_frame_resolver(&finite_burn.frame, Some(env_ref.as_ref()))?;
+                    let guidance = PreparedFiniteGuidance::new(
+                        finite_burn.frame.clone(),
+                        frame_resolver,
+                        finite_burn.guidance.clone(),
+                    );
                     let prepared_guidance: SharedGuidanceLaw =
-                        std::sync::Arc::new(PreparedFiniteGuidance::new(
-                            finite_burn.frame.clone(),
-                            frame_resolver,
-                            finite_burn.guidance.clone(),
-                        ));
+                        std::sync::Arc::new(guidance.clone());
                     let throttles = Self::resolve_finite_burn_throttles(
                         command_index,
                         finite_burn,
@@ -849,6 +851,7 @@ impl<'a> PreparedPropagation<'a> {
                             &finite_burn.duration,
                             environment,
                         )?,
+                        guidance,
                         dynamics,
                         dry_mass_kg,
                     }));

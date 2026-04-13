@@ -82,7 +82,9 @@ impl Recipe for MatchElementRecipe {
             epoch_ref,
         } = obj
         else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "MatchElementRecipe received a non-match-element objective",
+            ));
         };
 
         let body_el = body_elements(ctx, body, epoch_ref)?;
@@ -196,7 +198,9 @@ impl Recipe for MatchPlaneRecipe {
         ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::MatchPlane { body, epoch_ref } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "MatchPlaneRecipe received a non-match-plane objective",
+            ));
         };
 
         let body_el = body_elements(ctx, body, epoch_ref)?;
@@ -240,7 +244,9 @@ impl Recipe for CoplanarTransferRecipe {
         ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::CoplanarTransfer { body, epoch_ref } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "CoplanarTransferRecipe received a non-coplanar-transfer objective",
+            ));
         };
 
         let body_el = body_elements(ctx, body, epoch_ref)?;
@@ -294,7 +300,9 @@ impl Recipe for RendezvousRecipe {
         ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::Rendezvous { body, window } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "RendezvousRecipe received a non-rendezvous objective",
+            ));
         };
 
         let scan = scan_state_to_body(PlanningBodyTransferScanRequest {
@@ -368,7 +376,9 @@ impl Recipe for FlybyRecipe {
             window,
         } = obj
         else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "FlybyRecipe received a non-flyby objective",
+            ));
         };
 
         // Flyby: minimize departure C3 only (no arrival velocity matching)
@@ -443,7 +453,9 @@ impl Recipe for OrbitInsertionRecipe {
             window,
         } = obj
         else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "OrbitInsertionRecipe received a non-orbit-insertion objective",
+            ));
         };
 
         // Include arrival dv in metric: lower v_inf → cheaper capture

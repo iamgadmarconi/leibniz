@@ -108,7 +108,11 @@ fn lift_plane_seeds(request: &CenterManifoldMapRequest, plane_seeds: &[[f64; 2]]
                 h0: request.spec.energy,
                 poly_h: request.spec.runtime.energy_polynomial(),
                 tables: request.spec.runtime.tables(),
-                solve_opts: solve,
+                initial_guess: solve.initial_guess,
+                expand_factor: solve.expand_factor,
+                max_expand: solve.max_expand,
+                symmetric: solve.symmetric,
+                xtol: solve.xtol,
             })
         })
         .collect()

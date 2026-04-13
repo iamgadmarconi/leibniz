@@ -8,6 +8,7 @@ use super::{
             solve_multi_burn_insertion, solve_plane_change, solve_tangential_burn,
         },
     },
+    service::ObjectivePlanner,
 };
 /// Recipe step walker: converts decomposed steps into concrete solutions.
 ///
@@ -20,7 +21,8 @@ use crate::{
     dynamics::maneuvers::types::{ManeuverCommand, ManeuverPlan},
     math::numerics::math::{join_state, position, split_pos_vel},
     mission::objectives::types::{
-        DynamicsMode, PlanningContext, PlanningResult, SolverStrategy, StepResult,
+        DynamicsMode, ObjectiveConstraints, PlanningContext, PlanningResult, SolverStrategy,
+        StepResult,
     },
     mission::recipes::types::{CoastUntil, RecipeStep, StepKind},
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -28,7 +30,9 @@ use crate::{
 
 /// Execute a sequence of recipe steps, threading state between them.
 pub(crate) fn execute_steps(
+    planner: &ObjectivePlanner,
     steps: &[RecipeStep],
+    constraints: &ObjectiveConstraints,
     ctx: &PlanningContext,
     integrator: IntegratorConfig,
     strategy: SolverStrategy,
@@ -37,13 +41,22 @@ pub(crate) fn execute_steps(
     let mut current_ctx = ctx.clone();
 
     for step in steps {
-        let result = execute_step(step, &current_ctx, integrator, strategy)?;
+        let step_results = execute_step(
+            planner,
+            step,
+            constraints,
+            &current_ctx,
+            integrator,
+            strategy,
+        )?;
 
         // Thread state: next step starts from this step's final state/epoch
-        current_ctx.state = result.final_state;
-        current_ctx.epoch = result.final_epoch;
+        if let Some(last_result) = step_results.last() {
+            current_ctx.state = last_result.final_state;
+            current_ctx.epoch = last_result.final_epoch;
+        }
 
-        results.push(result);
+        results.extend(step_results);
     }
 
     Ok(results)
@@ -51,36 +64,46 @@ pub(crate) fn execute_steps(
 
 /// Execute a single recipe step.
 fn execute_step(
+    planner: &ObjectivePlanner,
     step: &RecipeStep,
+    constraints: &ObjectiveConstraints,
     ctx: &PlanningContext,
     integrator: IntegratorConfig,
     strategy: SolverStrategy,
-) -> LeibnizResult<StepResult> {
+) -> LeibnizResult<Vec<StepResult>> {
     ensure_step_supported(ctx, &step.kind)?;
 
     match &step.kind {
-        StepKind::Coast { until } => execute_coast(until, ctx, integrator),
+        StepKind::Coast { until } => Ok(vec![execute_coast(until, ctx, integrator)?]),
 
-        StepKind::ElementTarget { targets, max_burns } => {
-            solve_element_targeting(ctx, targets, *max_burns, integrator, strategy)
+        StepKind::ElementTarget { targets, max_burns } => Ok(vec![solve_element_targeting(
+            ctx, targets, *max_burns, integrator, strategy,
+        )?]),
+
+        StepKind::AnalyticalHohmann { target_radius } => {
+            Ok(vec![solve_hohmann(ctx, *target_radius)?])
         }
-
-        StepKind::AnalyticalHohmann { target_radius } => solve_hohmann(ctx, *target_radius),
 
         StepKind::AnalyticalBiElliptic {
             target_radius,
             intermediate_radius,
-        } => solve_bielliptic(ctx, *target_radius, *intermediate_radius),
+        } => Ok(vec![solve_bielliptic(
+            ctx,
+            *target_radius,
+            *intermediate_radius,
+        )?]),
 
         StepKind::AnalyticalPlaneChange {
             delta_inclination_rad,
-        } => solve_plane_change(ctx, *delta_inclination_rad),
+        } => Ok(vec![solve_plane_change(ctx, *delta_inclination_rad)?]),
 
-        StepKind::MatchPlane { target_h_hat } => solve_match_plane(ctx, *target_h_hat),
+        StepKind::MatchPlane { target_h_hat } => Ok(vec![solve_match_plane(ctx, *target_h_hat)?]),
 
-        StepKind::TangentialBurn { target_sma } => solve_tangential_burn(ctx, *target_sma),
+        StepKind::TangentialBurn { target_sma } => {
+            Ok(vec![solve_tangential_burn(ctx, *target_sma)?])
+        }
 
-        StepKind::CircularizeBurn => solve_circularize(ctx),
+        StepKind::CircularizeBurn => Ok(vec![solve_circularize(ctx)?]),
 
         StepKind::LambertArc {
             target_position,
@@ -98,14 +121,14 @@ fn execute_step(
             let a_t = (r1 + r2) / 2.0;
             let hohmann_tof = std::f64::consts::PI * (a_t.powi(3) / ctx.mu).sqrt();
             let tof = hohmann_tof.clamp(tof_bounds[0], tof_bounds[1]);
-            solve_lambert_arc(
+            Ok(vec![solve_lambert_arc(
                 ctx,
                 target_pos,
                 *target_velocity,
                 tof,
                 *max_revolutions,
                 *prograde,
-            )
+            )?])
         }
 
         StepKind::Escape {
@@ -123,7 +146,7 @@ fn execute_step(
                 retarget_step_plan_vnb_origins(&mut result, body_name)?;
             }
 
-            Ok(result)
+            Ok(vec![result])
         }
 
         StepKind::Capture {
@@ -242,10 +265,16 @@ fn execute_step(
                     result.final_state[5] + body_state_final[5],
                 ];
 
-                Ok(result)
+                Ok(vec![result])
             } else {
                 // Generic capture (no body switch) — same frame/mu
-                solve_element_targeting(ctx, target_elements, 2, integrator, strategy)
+                Ok(vec![solve_element_targeting(
+                    ctx,
+                    target_elements,
+                    2,
+                    integrator,
+                    strategy,
+                )?])
             }
         }
 
@@ -257,6 +286,10 @@ fn execute_step(
             ))
         }
 
+        StepKind::Sequence { objectives } => {
+            execute_sequence_objectives(planner, objectives, constraints, ctx, strategy)
+        }
+
         StepKind::Scan {
             variable: _,
             bounds: _,
@@ -265,23 +298,50 @@ fn execute_step(
             // Scan steps are informational for the planner. In the current
             // implementation, the Lambert arc step that follows handles the
             // actual optimization. Return a no-op result.
-            Ok(StepResult {
+            Ok(vec![StepResult {
                 label: step.label.clone(),
                 plan: ManeuverPlan::default(),
                 delta_v: 0.0,
                 final_state: ctx.state,
                 final_epoch: ctx.epoch,
                 metadata: None,
-            })
+            }])
         }
     }
+}
+
+fn execute_sequence_objectives(
+    planner: &ObjectivePlanner,
+    objectives: &[crate::mission::objectives::types::ManeuverObjective],
+    constraints: &ObjectiveConstraints,
+    ctx: &PlanningContext,
+    strategy: SolverStrategy,
+) -> LeibnizResult<Vec<StepResult>> {
+    let mut results = Vec::new();
+    let mut current_ctx = ctx.clone();
+
+    for objective in objectives {
+        let sub_result = planner.plan(objective, constraints, strategy, &current_ctx)?;
+        if let Some(last_step) = sub_result.report.steps_completed.last() {
+            current_ctx.state = last_step.final_state;
+            current_ctx.epoch = last_step.final_epoch;
+        }
+        results.extend(sub_result.report.steps_completed);
+    }
+
+    // The caller threads state via the returned step results, so there is no
+    // additional wrapper step here.
+    Ok(results)
 }
 
 fn ensure_step_supported(ctx: &PlanningContext, step: &StepKind) -> LeibnizResult<()> {
     if matches!(ctx.dynamics_mode, DynamicsMode::Cr3bp { .. })
         && !matches!(
             step,
-            StepKind::Coast { .. } | StepKind::Scan { .. } | StepKind::MgaTour { .. }
+            StepKind::Coast { .. }
+                | StepKind::Scan { .. }
+                | StepKind::MgaTour { .. }
+                | StepKind::Sequence { .. }
         )
     {
         return Err(LeibnizError::validation(
@@ -683,7 +743,8 @@ mod tests {
         },
         mission::{
             objectives::types::{
-                DynamicsMode, PreparedPlanningContext, SolverStrategy, StepResult, TimeWindow,
+                DynamicsMode, ObjectiveConstraints, PreparedPlanningContext, SolverStrategy,
+                StepResult, TimeWindow, WaitCondition,
             },
             recipes::types::{RecipeStep, StepConstraints, StepKind},
         },
@@ -755,6 +816,44 @@ mod tests {
         }
     }
 
+    fn two_body_context() -> PreparedPlanningContext {
+        PreparedPlanningContext {
+            state: [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0],
+            epoch: 0.0,
+            mu: 398600.4418,
+            dynamics_mode: DynamicsMode::TwoBody { mu: 398600.4418 },
+            integrator: IntegratorConfig {
+                method: IntegratorMethod::Dop853,
+                order: 0,
+                rtol: 1.0e-10,
+                atol: 1.0e-12,
+                max_step: 3600.0,
+                min_step: 1.0e-6,
+                max_steps: 1000,
+            },
+            planning_window: TimeWindow {
+                earliest: 0.0,
+                latest: 100.0,
+            },
+            model_spec: crate::dynamics::dynamics::ModelSpec::TwoBody {
+                mu: crate::runtime::units::GravParam::new(398600.4418),
+            },
+            time_origin_epoch: 0.0,
+            environment: std::sync::Arc::new(
+                crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
+                    crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody {
+                        mu: 398600.4418,
+                    },
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                ),
+            ),
+        }
+    }
+
     #[test]
     fn merge_steps_preserves_step_plan_declaration_order() {
         let first = ImpulsiveBurnSpec::new(10.0, [0.0, 0.1, 0.0]);
@@ -799,12 +898,16 @@ mod tests {
 
     #[test]
     fn mga_tour_error_message_is_transport_neutral() {
+        let planner = crate::mission::objectives::service::ObjectivePlanner::new();
+        let constraints = ObjectiveConstraints::default();
         let err = execute_step(
+            &planner,
             &RecipeStep {
                 kind: StepKind::MgaTour { legs: Vec::new() },
                 label: "mga".to_string(),
                 constraints: StepConstraints::default(),
             },
+            &constraints,
             &PreparedPlanningContext {
                 state: [0.0; 6],
                 epoch: 0.0,
@@ -916,7 +1019,9 @@ mod tests {
 
     #[test]
     fn cr3bp_lambert_steps_are_rejected_instead_of_using_two_body_fallback() {
+        let planner = crate::mission::objectives::service::ObjectivePlanner::new();
         let err = execute_step(
+            &planner,
             &RecipeStep {
                 kind: StepKind::LambertArc {
                     target_position: Some([0.9, 0.0, 0.05]),
@@ -928,6 +1033,7 @@ mod tests {
                 label: "lambert".to_string(),
                 constraints: StepConstraints::default(),
             },
+            &ObjectiveConstraints::default(),
             &cr3bp_context(),
             IntegratorConfig {
                 method: IntegratorMethod::Dop853,
@@ -943,5 +1049,35 @@ mod tests {
         .expect_err("CR3BP Lambert planning should reject two-body fallback execution");
 
         assert!(err.to_string().to_ascii_lowercase().contains("cr3bp"));
+    }
+
+    #[test]
+    fn sequence_objectives_are_expanded_through_recipe_decomposition() {
+        let planner = crate::mission::objectives::service::ObjectivePlanner::new();
+        let context = two_body_context();
+        let objective = crate::mission::objectives::types::ManeuverObjective::Sequence {
+            objectives: vec![
+                crate::mission::objectives::types::ManeuverObjective::WaitFor {
+                    condition: WaitCondition::Duration(10.0),
+                },
+                crate::mission::objectives::types::ManeuverObjective::WaitFor {
+                    condition: WaitCondition::Duration(20.0),
+                },
+            ],
+        };
+
+        let result = planner
+            .plan(
+                &objective,
+                &ObjectiveConstraints::default(),
+                SolverStrategy::Auto,
+                &context,
+            )
+            .expect("sequence objective should plan through recipe decomposition");
+
+        assert_eq!(result.report.recipe_used, "Sequence");
+        assert_eq!(result.report.steps_completed.len(), 2);
+        assert!((result.report.steps_completed[0].final_epoch - 10.0).abs() < 1e-9);
+        assert!((result.report.steps_completed[1].final_epoch - 30.0).abs() < 1e-9);
     }
 }

@@ -3,8 +3,7 @@ use super::{
     request::PlanningRequest,
     types::{
         BurnTimingHint, DynamicsMode, ManeuverObjective, ObjectiveConstraints, PlanningContext,
-        PlanningReport, PlanningResult, PreparedPlanningContext, SolverStrategy, TimeWindow,
-        WaitCondition,
+        PlanningResult, PreparedPlanningContext, SolverStrategy, TimeWindow, WaitCondition,
     },
 };
 use crate::mission::recipes::{
@@ -510,11 +509,6 @@ impl ObjectivePlanner {
         strategy: SolverStrategy,
         context: &PlanningContext,
     ) -> LeibnizResult<PlanningResult> {
-        // Handle Sequence objectives by recursively planning each sub-objective
-        if let ManeuverObjective::Sequence { objectives } = objective {
-            return self.plan_sequence(objectives, constraints, strategy, context);
-        }
-
         // Resolve the best recipe
         let (recipe, _score) = self.registry.resolve(objective, context).ok_or_else(|| {
             LeibnizError::validation(format!("no recipe found for objective: {objective:?}"))
@@ -524,23 +518,15 @@ impl ObjectivePlanner {
         // Decompose objective into steps
         let steps = recipe.decompose(objective, context)?;
 
-        if steps.is_empty() {
-            return Ok(PlanningResult {
-                plan: crate::dynamics::maneuvers::types::ManeuverPlan::default(),
-                report: PlanningReport {
-                    converged: true,
-                    recipe_used: recipe_name,
-                    steps_completed: vec![],
-                    diagnostics: None,
-                    primer_refined: false,
-                    element_targets: None,
-                    capture_body: None,
-                },
-            });
-        }
-
         // Execute steps
-        let step_results = execute_steps(&steps, context, context.integrator, strategy)?;
+        let step_results = execute_steps(
+            self,
+            &steps,
+            constraints,
+            context,
+            context.integrator,
+            strategy,
+        )?;
 
         // Merge into final result
         let mut result = merge_steps(step_results, &recipe_name)?;
@@ -609,54 +595,6 @@ impl ObjectivePlanner {
         Ok(result)
     }
 
-    /// Plan a sequence of sub-objectives, threading state between them.
-    fn plan_sequence(
-        &self,
-        objectives: &[ManeuverObjective],
-        constraints: &ObjectiveConstraints,
-        strategy: SolverStrategy,
-        context: &PlanningContext,
-    ) -> LeibnizResult<PlanningResult> {
-        let mut all_step_results = Vec::new();
-        let mut all_commands = Vec::new();
-        let mut current_ctx = context.clone();
-        let mut recipe_names = Vec::new();
-
-        for sub_objective in objectives {
-            let sub_result = self.plan(sub_objective, constraints, strategy, &current_ctx)?;
-
-            // Update context for next sub-objective
-            if let Some(last_step) = sub_result.report.steps_completed.last() {
-                current_ctx.state = last_step.final_state;
-                current_ctx.epoch = last_step.final_epoch;
-            }
-
-            recipe_names.push(sub_result.report.recipe_used);
-            all_commands.extend(sub_result.plan.commands().iter().cloned());
-            all_step_results.extend(sub_result.report.steps_completed);
-        }
-
-        let mut result = PlanningResult {
-            plan: crate::dynamics::maneuvers::types::ManeuverPlan::new(all_commands)?.into_inner(),
-            report: PlanningReport {
-                converged: true,
-                recipe_used: format!("Sequence({})", recipe_names.join(", ")),
-                steps_completed: all_step_results,
-                diagnostics: None,
-                primer_refined: false,
-                element_targets: None,
-                capture_body: None,
-            },
-        };
-
-        // Primer vector refinement on the merged sequence result.
-        if constraints.primer_refine {
-            result = refine_with_primer(&result, context, context.integrator);
-        }
-
-        Ok(result)
-    }
-
     /// List all recipes applicable to the given objective and context.
     pub fn list_available(
         &self,
@@ -687,6 +625,25 @@ mod architecture_tests {
         assert!(
             !production_surface.contains("ResolvedEnvironment"),
             "planning service production surface should not depend on ResolvedEnvironment",
+        );
+    }
+
+    #[test]
+    fn objective_planner_plan_does_not_special_case_sequence_objectives() {
+        let source = include_str!("service.rs");
+        let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let sequence_branch = concat!(
+            "if let ManeuverObjective::Sequence ",
+            "{ objectives } = objective"
+        );
+
+        assert!(
+            !production_surface.contains(sequence_branch),
+            "sequence planning should flow through recipe decomposition, not a planner branch",
+        );
+        assert!(
+            !production_surface.contains("fn plan_sequence("),
+            "sequence planning helper should no longer exist on the planner boundary",
         );
     }
 }

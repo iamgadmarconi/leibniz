@@ -124,4 +124,28 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn recipe_implementations_use_validation_invariants_instead_of_unreachable() {
+        let element_src = include_str!("element.rs");
+        let transfer_src = include_str!("transfer.rs");
+        let body_src = include_str!("body.rs");
+        let escape_capture_src = include_str!("escape_capture.rs");
+        let wait_src = include_str!("wait.rs");
+        let composite_src = include_str!("composite.rs");
+
+        for (name, src) in [
+            ("element.rs", element_src),
+            ("transfer.rs", transfer_src),
+            ("body.rs", body_src),
+            ("escape_capture.rs", escape_capture_src),
+            ("wait.rs", wait_src),
+            ("composite.rs", composite_src),
+        ] {
+            assert!(
+                !src.contains("unreachable!()"),
+                "{name} should use explicit validation errors for impossible recipe mismatches"
+            );
+        }
+    }
 }

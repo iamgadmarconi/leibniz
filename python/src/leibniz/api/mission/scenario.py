@@ -122,16 +122,10 @@ class Scenario:
         )
 
     def add_body(self, name: str, *, central: bool = False) -> Scenario:
-        key = name.strip().lower()
-        entry = _catalog_context().bodies().get(key)
-        if entry is None:
-            raise ValidationError(
-                f"Unknown body '{name}'. Check registry or use add_custom_body() for non-catalog bodies."
-            )
-        if key not in self._body_names:
-            self._body_names.append(key)
+        if name not in self._body_names:
+            self._body_names.append(name)
         if central:
-            self._central_body = key
+            self._central_body = name
         return self
 
     def add_bodies(self, names: list[str]) -> Scenario:
@@ -140,12 +134,11 @@ class Scenario:
         return self
 
     def get_body(self, name: str) -> _native.CelestialBody:
-        key = name.strip().lower()
-        if key not in self._body_names:
+        if name not in self._body_names:
             raise ValidationError(
                 f"Body '{name}' not in scenario. Add it with add_body() first."
             )
-        entry = _catalog_context().bodies().get(key)
+        entry = _catalog_context().bodies().get(name)
         if entry is None:
             raise ValidationError(
                 f"Body '{name}' not in body registry. Check registry contents."
@@ -153,21 +146,23 @@ class Scenario:
         return entry
 
     def set_central_body(self, name: str) -> Scenario:
-        key = name.strip().lower()
-        if key not in self._body_names:
+        if name not in self._body_names:
             raise ValidationError(
                 f"Body '{name}' not in scenario. Add it with add_body() first."
             )
-        self._central_body = key
+        self._central_body = name
         return self
 
     def set_two_body(self, *, body: Optional[str] = None) -> Scenario:
-        resolved_body = body.strip().lower() if body is not None else self._central_body
+        resolved_body = body if body is not None else self._central_body
         if resolved_body is None:
             raise ValidationError(
                 "Provide a body name for declarative two-body dynamics or set central_body first."
             )
-        self.get_body(resolved_body)
+        if resolved_body not in self._body_names:
+            raise ValidationError(
+                f"Body '{resolved_body}' not in scenario. Add it with add_body() first."
+            )
         if self._central_body is None:
             self._central_body = resolved_body
         self._dynamics = TwoBodyDynamics()
@@ -201,15 +196,12 @@ class Scenario:
         model: str = "zonal",
         order: int | None = None,
     ) -> Scenario:
-        key = body_name.strip().lower()
-        if key not in self._body_names:
-            raise ValidationError(f"Body '{body_name}' not in scenario. Add it with add_body() first.")
         payload: object
         if model == "egm2008":
-            payload = _native.ScenarioEgm2008.declarative(key, degree, order=order)
+            payload = _native.ScenarioEgm2008.declarative(body_name, degree, order=order)
         else:
-            payload = _native.ScenarioZonalHarmonics.declarative(key, degree)
-        self._set_perturbation(key, "gravity", payload)
+            payload = _native.ScenarioZonalHarmonics.declarative(body_name, degree)
+        self._set_perturbation(body_name, "gravity", payload)
         return self
 
     def add_drag(
@@ -218,24 +210,18 @@ class Scenario:
         *,
         atmosphere: str = "exponential",
     ) -> Scenario:
-        key = body_name.strip().lower()
-        if key not in self._body_names:
-            raise ValidationError(f"Body '{body_name}' not in scenario. Add it with add_body() first.")
         self._set_perturbation(
-            key,
+            body_name,
             "drag",
-            _native.ScenarioAtmosphericDrag.declarative(key, atmosphere=atmosphere),
+            _native.ScenarioAtmosphericDrag.declarative(body_name, atmosphere=atmosphere),
         )
         return self
 
     def add_srp(self, body_name: str, *, eclipse: str = "conical") -> Scenario:
-        key = body_name.strip().lower()
-        if key not in self._body_names:
-            raise ValidationError(f"Body '{body_name}' not in scenario. Add it with add_body() first.")
         self._set_perturbation(
-            key,
+            body_name,
             "srp",
-            _native.ScenarioSolarRadiationPressure.declarative(key, eclipse_model=eclipse),
+            _native.ScenarioSolarRadiationPressure.declarative(body_name, eclipse_model=eclipse),
         )
         return self
 

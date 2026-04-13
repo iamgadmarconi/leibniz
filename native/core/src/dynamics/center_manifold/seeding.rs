@@ -174,13 +174,18 @@ fn generate_random(
 }
 
 fn validate_plane_seed(plane: [f64; 2], request: &CenterManifoldMapRequest) -> bool {
+    let solve = request.spec.energy_solve;
     lift_plane_to_center_manifold(&LiftContext {
         plane: &plane,
         section_coord: request.spec.section_coord,
         h0: request.spec.energy,
         poly_h: request.spec.runtime.energy_polynomial(),
         tables: request.spec.runtime.tables(),
-        solve_opts: request.spec.energy_solve,
+        initial_guess: solve.initial_guess,
+        expand_factor: solve.expand_factor,
+        max_expand: solve.max_expand,
+        symmetric: solve.symmetric,
+        xtol: solve.xtol,
     })
     .is_some()
 }

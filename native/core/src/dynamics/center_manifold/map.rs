@@ -19,12 +19,12 @@ use crate::{
 // per target architecture (cr3bp.md section 3, cleanup.md section 2).
 
 /// Context for solving an energy constraint on a single variable in the
-/// 6D Hamiltonian state, holding the variable index, fixed values for
-/// remaining coordinates, the target energy, polynomial Hamiltonian, and
-/// root-finding configuration.
+/// 6D Hamiltonian state, holding the variable index, the remaining fixed
+/// coordinates as a dense slice, the target energy, polynomial Hamiltonian,
+/// and root-finding configuration.
 pub(crate) struct EnergySolveContext<'a> {
     pub variable_index: usize,
-    pub fixed_values: &'a [Option<f64>; 6],
+    pub fixed_values: &'a [f64],
     pub h0: f64,
     pub poly_h: &'a Poly,
     pub tables: &'a IndexTables,
@@ -36,15 +36,19 @@ pub(crate) struct EnergySolveContext<'a> {
 }
 
 /// Context for lifting a 2D Poincare section plane point into a 4D
-/// reduced center-manifold state by solving for the missing coordinate
-/// via the energy constraint.
+/// reduced center-manifold state by solving for the missing coordinate via
+/// the energy constraint.
 pub(crate) struct LiftContext<'a> {
-    pub plane: &'a [f64; 2],
+    pub plane: &'a [f64],
     pub section_coord: CenterSectionCoord,
     pub h0: f64,
     pub poly_h: &'a Poly,
     pub tables: &'a IndexTables,
-    pub solve_opts: CenterEnergySolveOptions,
+    pub initial_guess: f64,
+    pub expand_factor: f64,
+    pub max_expand: usize,
+    pub symmetric: bool,
+    pub xtol: f64,
 }
 
 #[inline]
@@ -84,6 +88,35 @@ fn reduced_to_full_state(seed: [f64; 4]) -> [f64; 6] {
 
 fn full_to_reduced_state(state: &[f64; 6]) -> [f64; 4] {
     [state[1], state[4], state[2], state[5]]
+}
+
+fn fixed_values_excluding(state: &[f64; 6], variable_index: usize) -> [f64; 5] {
+    let mut fixed = [0.0; 5];
+    let mut fixed_index = 0;
+    for (index, value) in state.iter().copied().enumerate() {
+        if index == variable_index {
+            continue;
+        }
+        fixed[fixed_index] = value;
+        fixed_index += 1;
+    }
+    fixed
+}
+
+fn state_from_fixed_values(variable_index: usize, fixed_values: &[f64], variable: f64) -> [f64; 6] {
+    debug_assert_eq!(fixed_values.len(), 5);
+    let mut state = [0.0; 6];
+    let mut fixed_iter = fixed_values.iter().copied();
+    for index in 0..6 {
+        if index == variable_index {
+            state[index] = variable;
+        } else {
+            state[index] = fixed_iter
+                .next()
+                .expect("fixed_values must contain five coordinates");
+        }
+    }
+    state
 }
 
 /// Scratch buffers reused across fixed-step integrator calls to avoid
@@ -254,13 +287,7 @@ pub fn evaluate_energy(poly_h: &Poly, state: &[f64; 6], tables: &IndexTables) ->
 
 pub(crate) fn solve_energy_constraint(ctx: &EnergySolveContext<'_>) -> Option<f64> {
     let mut residual = |x: f64| {
-        let mut state = [0.0; 6];
-        for i in 0..6 {
-            if let Some(v) = ctx.fixed_values[i] {
-                state[i] = v;
-            }
-        }
-        state[ctx.variable_index] = x;
+        let state = state_from_fixed_values(ctx.variable_index, ctx.fixed_values, x);
         evaluate_energy(ctx.poly_h, &state, ctx.tables) - ctx.h0
     };
 
@@ -308,18 +335,11 @@ pub(crate) fn find_turning_point(
 ) -> Option<f64> {
     let reduced_idx = coord.index();
     let full_index = CenterSectionCoord::full_index_from_reduced(reduced_idx);
-    let mut fixed = [None; 6];
-    fixed[0] = Some(0.0);
-    fixed[3] = Some(0.0);
-    for reduced in 0..4 {
-        if reduced != reduced_idx {
-            fixed[CenterSectionCoord::full_index_from_reduced(reduced)] = Some(0.0);
-        }
-    }
+    let fixed_values = fixed_values_excluding(&[0.0; 6], full_index);
 
     solve_energy_constraint(&EnergySolveContext {
         variable_index: full_index,
-        fixed_values: &fixed,
+        fixed_values: &fixed_values,
         h0,
         poly_h,
         tables,
@@ -332,6 +352,7 @@ pub(crate) fn find_turning_point(
 }
 
 pub(crate) fn lift_plane_to_center_manifold(ctx: &LiftContext<'_>) -> Option<[f64; 4]> {
+    debug_assert_eq!(ctx.plane.len(), 2);
     let (i0, i1) = ctx.section_coord.plane_coords();
     let missing_reduced = ctx.section_coord.missing_reduced_index();
 
@@ -339,29 +360,23 @@ pub(crate) fn lift_plane_to_center_manifold(ctx: &LiftContext<'_>) -> Option<[f6
     reduced[i0] = ctx.plane[0];
     reduced[i1] = ctx.plane[1];
 
-    let mut fixed = [None; 6];
-    fixed[0] = Some(0.0);
-    fixed[3] = Some(0.0);
-    for reduced_idx in 0..4 {
-        let full_idx = CenterSectionCoord::full_index_from_reduced(reduced_idx);
-        if reduced_idx == missing_reduced {
-            fixed[full_idx] = None;
-        } else {
-            fixed[full_idx] = Some(reduced[reduced_idx]);
-        }
-    }
+    let full_state = [0.0, reduced[0], reduced[2], 0.0, reduced[1], reduced[3]];
+    let fixed_values = fixed_values_excluding(
+        &full_state,
+        CenterSectionCoord::full_index_from_reduced(missing_reduced),
+    );
 
     let missing_value = solve_energy_constraint(&EnergySolveContext {
         variable_index: CenterSectionCoord::full_index_from_reduced(missing_reduced),
-        fixed_values: &fixed,
+        fixed_values: &fixed_values,
         h0: ctx.h0,
         poly_h: ctx.poly_h,
         tables: ctx.tables,
-        initial_guess: ctx.solve_opts.initial_guess,
-        expand_factor: ctx.solve_opts.expand_factor,
-        max_expand: ctx.solve_opts.max_expand,
-        symmetric: ctx.solve_opts.symmetric,
-        xtol: ctx.solve_opts.xtol,
+        initial_guess: ctx.initial_guess,
+        expand_factor: ctx.expand_factor,
+        max_expand: ctx.max_expand,
+        symmetric: ctx.symmetric,
+        xtol: ctx.xtol,
     })?;
     reduced[missing_reduced] = missing_value;
     Some(reduced)
@@ -412,11 +427,10 @@ mod tests {
     fn solve_energy_constraint_finds_quadratic_root() {
         let tables = IndexTables::new(4);
         let h = harmonic_hamiltonian(4, &tables);
-        let mut fixed = [Some(0.0); 6];
-        fixed[1] = None;
+        let fixed_values = [0.0; 5];
         let ctx = EnergySolveContext {
             variable_index: 1,
-            fixed_values: &fixed,
+            fixed_values: &fixed_values,
             h0: 0.5,
             poly_h: &h,
             tables: &tables,

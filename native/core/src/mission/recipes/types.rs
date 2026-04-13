@@ -106,6 +106,14 @@ impl RecipeStep {
             constraints: StepConstraints::default(),
         }
     }
+
+    pub fn sequence(objectives: Vec<ManeuverObjective>, label: impl Into<String>) -> Self {
+        Self {
+            kind: StepKind::Sequence { objectives },
+            label: label.into(),
+            constraints: StepConstraints::default(),
+        }
+    }
 }
 
 /// What a step asks the planner to do.
@@ -185,6 +193,10 @@ pub enum StepKind {
         bounds: [f64; 2],
         resolution: usize,
     },
+
+    /// Nested objective sequence. The planner recursively resolves each
+    /// sub-objective and threads state between them.
+    Sequence { objectives: Vec<ManeuverObjective> },
 }
 
 /// What to wait for in a coast step.

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Optional
 
 import numpy as np
 
@@ -297,7 +297,6 @@ class CR3BP:
         iterations: Optional[int] = None,
     ):
         """Compute Poincare section map of the center manifold."""
-
         section_defaults = {
             "q2": ("q3", "p3"),
             "p2": ("q3", "p3"),
@@ -309,15 +308,15 @@ class CR3BP:
             ("q2", "p2"),
         )
 
-        kwargs: dict[str, Any] = {
+        kwargs: dict[str, object] = {
             "system": self._system,
             "libration_point": libration_point,
             "degree": degree,
             "energy": energy,
             "section_coord": section_coord,
+            "seeding_strategy": seeding_strategy,
             "axis_x": axis_x or default_axis_x,
             "axis_y": axis_y or default_axis_y,
-            "seeding_strategy": seeding_strategy,
         }
         if n_seeds is not None:
             kwargs["n_seeds"] = n_seeds

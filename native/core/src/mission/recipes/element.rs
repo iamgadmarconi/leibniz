@@ -11,7 +11,7 @@ use crate::{
     mission::objectives::types::{
         CircularizeLocation, ElementTarget, ManeuverObjective, OrbitalElement, PlanningContext,
     },
-    runtime::errors::LeibnizResult,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------
@@ -115,7 +115,9 @@ impl Recipe for SetApoapsisRecipe {
         ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetApoapsis { target } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "SetApoapsisRecipe received a non-apoapsis objective",
+            ));
         };
         let target_radius = ctx.resolve_radius(target)?;
         let el = keplerian(ctx);
@@ -161,7 +163,9 @@ impl Recipe for SetPeriapsisRecipe {
         ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetPeriapsis { target } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "SetPeriapsisRecipe received a non-periapsis objective",
+            ));
         };
         let target_radius = ctx.resolve_radius(target)?;
         let el = keplerian(ctx);
@@ -206,7 +210,9 @@ impl Recipe for SetSemiMajorAxisRecipe {
         _ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetSemiMajorAxis { target_km } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "SetSemiMajorAxisRecipe received a non-SMA objective",
+            ));
         };
         Ok(vec![RecipeStep {
             kind: StepKind::TangentialBurn {
@@ -248,7 +254,9 @@ impl Recipe for SetEccentricityRecipe {
         _ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetEccentricity { target } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "SetEccentricityRecipe received a non-eccentricity objective",
+            ));
         };
         Ok(vec![RecipeStep {
             kind: StepKind::ElementTarget {
@@ -294,7 +302,9 @@ impl Recipe for SetInclinationRecipe {
         ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetInclination { target_deg } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "SetInclinationRecipe received a non-inclination objective",
+            ));
         };
         let el = keplerian(ctx);
         let target_h_hat = orbit_normal(target_deg.to_radians(), el[3]);
@@ -337,7 +347,9 @@ impl Recipe for SetRaanRecipe {
         ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetRaan { target_deg } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "SetRaanRecipe received a non-RAAN objective",
+            ));
         };
         let el = keplerian(ctx);
 
@@ -403,7 +415,9 @@ impl Recipe for SetArgPeriapsisRecipe {
         ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetArgPeriapsis { target_deg } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "SetArgPeriapsisRecipe received a non-argument-of-periapsis objective",
+            ));
         };
         let el = keplerian(ctx);
 
@@ -473,7 +487,9 @@ impl Recipe for SetPeriodRecipe {
         ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::SetPeriod { target_seconds } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "SetPeriodRecipe received a non-period objective",
+            ));
         };
         // T = 2π√(a³/μ) → a = (μ (T/2π)²)^(1/3)
         let target_a = (ctx.mu * (target_seconds / (2.0 * PI)).powi(2)).cbrt();
@@ -518,7 +534,9 @@ impl Recipe for CircularizeRecipe {
         _ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::Circularize { at } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "CircularizeRecipe received a non-circularize objective",
+            ));
         };
 
         let label = match at {
@@ -565,7 +583,9 @@ impl Recipe for TargetOrbitRecipe {
         ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::TargetOrbit { targets, .. } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "TargetOrbitRecipe received a non-target-orbit objective",
+            ));
         };
 
         let (r, v) = split_pos_vel(&ctx.state);

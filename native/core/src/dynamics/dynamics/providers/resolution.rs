@@ -612,49 +612,6 @@ impl ResolvedEnvironment {
             .and_then(|body_id| self.inner.rotation_providers.get(body_id))
     }
 
-    pub(crate) fn validate_perturbations(
-        &self,
-        configs: &[PerturbationConfig],
-    ) -> LeibnizResult<()> {
-        for config in configs {
-            match config {
-                PerturbationConfig::Srp { .. } if self.sun_provider().is_none() => {
-                    return Err(LeibnizError::validation(
-                        "perturbations require a resolved sun provider",
-                    ));
-                }
-                PerturbationConfig::ZonalHarmonics { body, .. }
-                | PerturbationConfig::Drag { body, .. }
-                | PerturbationConfig::Egm2008 { body, .. }
-                    if self.body_provider(body).is_none() =>
-                {
-                    return Err(LeibnizError::validation(format!(
-                        "perturbations require a resolved provider for body '{}'",
-                        body.as_str()
-                    )));
-                }
-                PerturbationConfig::Drag { body, .. }
-                | PerturbationConfig::Egm2008 { body, .. }
-                    if self.rotation_provider(body).is_none() =>
-                {
-                    return Err(LeibnizError::validation(
-                        "perturbations require a resolved body rotation provider",
-                    ));
-                }
-                PerturbationConfig::Srp { occulting_body, .. }
-                    if self.body_provider(occulting_body).is_none() =>
-                {
-                    return Err(LeibnizError::validation(format!(
-                        "perturbations require a resolved provider for occulting body '{}'",
-                        occulting_body.as_str()
-                    )));
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn cache_stats(&self) -> ProviderCacheStats {
         ProviderCacheStats {
             sun: self.sun_provider().map(|provider| provider.cache_stats()),
@@ -706,19 +663,6 @@ impl ResolvedEnvironment {
                 body_id.as_str()
             )));
         }
-        Ok(())
-    }
-
-    fn validate_complete_for_scenario(
-        &self,
-        scenario: &ScenarioSpec,
-        requirements: &EnvironmentResolutionRequirements,
-    ) -> LeibnizResult<()> {
-        super::validation::validate_body_order(scenario, self)?;
-        super::validation::validate_scenario_bodies(scenario, self)?;
-        super::validation::validate_requirements(requirements, self)?;
-        super::validation::validate_perturbations(self.resolved_perturbation_specs(), self)?;
-        super::validation::validate_dynamics(self.dynamics(), scenario)?;
         Ok(())
     }
 }
@@ -974,7 +918,7 @@ pub(crate) fn resolve_environment_with_requirements(
         body_providers,
         rotation_providers,
     );
-    environment.validate_complete_for_scenario(scenario, requirements)?;
+    super::validation::validate_complete_for_scenario(scenario, &environment, requirements)?;
     Ok(environment)
 }
 

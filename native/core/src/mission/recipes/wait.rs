@@ -3,7 +3,7 @@ use super::registry::RecipeRegistry;
 use super::types::{CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind, define_recipe};
 use crate::{
     mission::objectives::types::{ManeuverObjective, PlanningContext, WaitCondition},
-    runtime::errors::LeibnizResult,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------
@@ -44,7 +44,9 @@ impl Recipe for WaitForRecipe {
         _ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::WaitFor { condition } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "WaitForRecipe received a non-wait objective",
+            ));
         };
 
         let (coast_until, label) = match condition {

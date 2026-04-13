@@ -37,8 +37,11 @@ pub(crate) fn build_spec(
 }
 
 pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<HamiltonianModel> {
+    debug_assert!(matches!(spec, ModelSpec::Hamiltonian { .. }));
     let ModelSpec::Hamiltonian { jac_h, clmo } = spec else {
-        unreachable!("hamiltonian descriptor received non-hamiltonian spec")
+        return Err(LeibnizError::integration(
+            "hamiltonian descriptor received non-hamiltonian spec",
+        ));
     };
     HamiltonianModel::from_runtime_refs(jac_h, clmo)
 }

@@ -3,6 +3,7 @@ use super::resolution::{
     ResolvedPerturbationSpec,
 };
 use crate::{
+    dynamics::dynamics::{perturbations::config::PerturbationConfig, providers::ProviderQuery},
     mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -93,6 +94,66 @@ pub(crate) fn validate_dynamics(
     }
 }
 
+/// Compose the scenario-time validation steps for a resolved environment.
+pub(crate) fn validate_complete_for_scenario(
+    scenario: &ScenarioSpec,
+    env: &ResolvedEnvironment,
+    requirements: &EnvironmentResolutionRequirements,
+) -> LeibnizResult<()> {
+    validate_body_order(scenario, env)?;
+    validate_scenario_bodies(scenario, env)?;
+    validate_requirements(requirements, env)?;
+    validate_perturbations(env.resolved_perturbation_specs(), env)?;
+    validate_dynamics(env.dynamics(), scenario)?;
+    Ok(())
+}
+
+/// Validate that requested perturbation configs have the providers they need.
+pub(crate) fn validate_requested_perturbations<Q>(
+    env: &Q,
+    configs: &[PerturbationConfig],
+) -> LeibnizResult<()>
+where
+    Q: ProviderQuery + ?Sized,
+{
+    for config in configs {
+        match config {
+            PerturbationConfig::Srp { .. } if env.sun_provider().is_none() => {
+                return Err(LeibnizError::validation(
+                    "perturbations require a resolved sun provider",
+                ));
+            }
+            PerturbationConfig::ZonalHarmonics { body, .. }
+            | PerturbationConfig::Drag { body, .. }
+            | PerturbationConfig::Egm2008 { body, .. }
+                if env.body_provider(body).is_none() =>
+            {
+                return Err(LeibnizError::validation(format!(
+                    "perturbations require a resolved provider for body '{}'",
+                    body.as_str()
+                )));
+            }
+            PerturbationConfig::Drag { body, .. } | PerturbationConfig::Egm2008 { body, .. }
+                if env.rotation_provider(body).is_none() =>
+            {
+                return Err(LeibnizError::validation(
+                    "perturbations require a resolved body rotation provider",
+                ));
+            }
+            PerturbationConfig::Srp { occulting_body, .. }
+                if env.body_provider(occulting_body).is_none() =>
+            {
+                return Err(LeibnizError::validation(format!(
+                    "perturbations require a resolved provider for occulting body '{}'",
+                    occulting_body.as_str()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Validate that all perturbation bodies have necessary providers.
 pub(crate) fn validate_perturbations(
     perturbations: &[ResolvedPerturbationSpec],
@@ -124,10 +185,14 @@ pub(crate) fn validate_perturbations(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::{
+        dynamics::dynamics::perturbations::{config::PerturbationConfig, srp::EclipseModel},
         environment::bodies::{BodyRegistry, CelestialBody},
         mission::scenario::BodyId,
+        runtime::units::{AreaM2, BodyRadiusKm},
     };
 
     fn earth_body() -> CelestialBody {
@@ -135,6 +200,25 @@ mod tests {
             .get("earth")
             .expect("earth should exist in the default catalog")
             .clone()
+    }
+
+    fn zero_provider() -> crate::dynamics::dynamics::perturbations::ephemeris::EphemerisProvider {
+        crate::dynamics::dynamics::perturbations::ephemeris::EphemerisProvider::new(
+            Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            Arc::<[f64]>::from(vec![0.0, 60.0]),
+        )
+        .expect("test provider should build")
+    }
+
+    fn srp_config() -> PerturbationConfig {
+        PerturbationConfig::Srp {
+            occulting_body: BodyId::new("earth").expect("body id"),
+            cr: 1.2,
+            area_m2: AreaM2::new(12.0),
+            occulting_body_radius_km: BodyRadiusKm::new(6378.137),
+            sun_radius_km: BodyRadiusKm::new(696_340.0),
+            eclipse_model: EclipseModel::Cylindrical,
+        }
     }
 
     fn two_body_scenario() -> ScenarioSpec {
@@ -158,7 +242,7 @@ mod tests {
             Some(earth_body()),
             vec![],
             None,
-            None,
+            Some(Arc::new(zero_provider())),
             None,
         );
 
@@ -185,7 +269,7 @@ mod tests {
             Some(earth_body()),
             vec![],
             None,
-            None,
+            Some(Arc::new(zero_provider())),
             None,
         );
 
@@ -202,7 +286,7 @@ mod tests {
             Some(earth_body()),
             vec![],
             None,
-            None,
+            Some(Arc::new(zero_provider())),
             None,
         );
 
@@ -257,5 +341,35 @@ mod tests {
             None,
         );
         assert!(validate_perturbations(perturbations, &env).is_ok());
+    }
+
+    #[test]
+    fn validate_requested_perturbations_rejects_missing_sun_provider() {
+        let env = ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            Some(earth_body()),
+            Vec::new(),
+            None,
+            Some(Arc::new(zero_provider())),
+            None,
+        );
+
+        let err = validate_requested_perturbations(&env, &[srp_config()])
+            .expect_err("missing sun provider should fail");
+        assert!(err.to_string().contains("resolved sun provider"));
+    }
+
+    #[test]
+    fn validate_requested_perturbations_accepts_empty_list() {
+        let env = ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            Some(earth_body()),
+            Vec::new(),
+            None,
+            Some(Arc::new(zero_provider())),
+            None,
+        );
+
+        assert!(validate_requested_perturbations(&env, &[]).is_ok());
     }
 }

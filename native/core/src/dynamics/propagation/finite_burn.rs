@@ -7,7 +7,7 @@ use super::{events::EventOptions, response::segment_output_grid};
 use crate::{
     dynamics::{
         dynamics::PreparedDynamics,
-        integrators::{EventFn, IntegratorConfig},
+        integrators::{EventFn, IntegrationResult, IntegratorConfig},
         maneuvers::{
             event_conditions::{PreparedEventCondition, PreparedFrameResolver},
             event_search::find_nth_event,
@@ -32,10 +32,12 @@ pub(crate) struct PreparedFiniteRuntime {
     pub(crate) command_index: usize,
     pub(crate) trigger: super::service::PreparedBurnTrigger,
     pub(crate) duration: PreparedFiniteBurnDuration,
+    pub(crate) guidance: PreparedFiniteGuidance,
     pub(crate) dynamics: PreparedDynamics<'static>,
     pub(crate) dry_mass_kg: f64,
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedFiniteGuidance {
     pub(crate) frame: FrameReference,
     pub(crate) frame_resolver: PreparedFrameResolver,
@@ -84,19 +86,57 @@ impl GuidanceLaw for PreparedFiniteGuidance {
 
 // ── Finite burn execution result ────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct FiniteBurnExecution {
-    pub(crate) command_index: usize,
-    pub(crate) start_time: f64,
-    pub(crate) end_time: f64,
-    pub(crate) actual_duration_s: f64,
+#[derive(Debug, Clone)]
+pub(crate) struct FiniteBurnSegment {
+    pub(crate) result: IntegrationResult,
     pub(crate) fuel_consumed_kg: f64,
-    pub(crate) achieved_delta_v: f64,
+    pub(crate) completed: bool,
+    pub(crate) end_epoch: f64,
 }
 
-pub(crate) struct ExecutedFiniteBurn {
-    pub(crate) segment: SegmentResult,
-    pub(crate) metadata: FiniteBurnExecution,
+impl PartialEq for FiniteBurnSegment {
+    fn eq(&self, other: &Self) -> bool {
+        self.result.dim == other.result.dim
+            && self.result.times == other.result.times
+            && self.result.states_flat == other.result.states_flat
+            && self.result.derivatives_flat == other.result.derivatives_flat
+            && self.result.accepted_steps == other.result.accepted_steps
+            && self.result.rejected_steps == other.result.rejected_steps
+            && self.result.event_hit == other.result.event_hit
+            && self.result.event_time == other.result.event_time
+            && self.result.event_state == other.result.event_state
+            && self.result.event_edge == other.result.event_edge
+            && self.result.event_value == other.result.event_value
+            && self.fuel_consumed_kg == other.fuel_consumed_kg
+            && self.completed == other.completed
+            && self.end_epoch == other.end_epoch
+    }
+}
+
+pub(crate) fn segment_result_from_integration(result: IntegrationResult) -> SegmentResult {
+    let dim = result.dim;
+    let n_states = result.times.len();
+    let final_state = if result.event_hit {
+        result.event_state.clone().unwrap_or_else(|| {
+            result.states_flat[(n_states.saturating_sub(1)) * dim..n_states * dim].to_vec()
+        })
+    } else {
+        result.states_flat[(n_states.saturating_sub(1)) * dim..n_states * dim].to_vec()
+    };
+
+    SegmentResult {
+        times: result.times,
+        states_flat: result.states_flat,
+        derivatives_flat: result.derivatives_flat,
+        final_state,
+        accepted_steps: result.accepted_steps,
+        rejected_steps: result.rejected_steps,
+        event_hit: result.event_hit,
+        event_time: result.event_time,
+        event_state: result.event_state,
+        event_edge: result.event_edge,
+        event_value: result.event_value,
+    }
 }
 
 // ── Executor ────────────────────────────────────────────────────────────────
@@ -104,66 +144,70 @@ pub(crate) struct ExecutedFiniteBurn {
 /// Executes a single finite burn maneuver segment.
 ///
 /// Architecture decision: extracted from PropagationService to isolate
-/// thrust guidance, fuel tracking, and depletion detection into a
-/// focused, independently-testable unit.
+/// thrust guidance, fuel tracking, and depletion detection into a focused,
+/// independently-testable unit.
 pub(crate) struct FiniteBurnExecutor<'a> {
-    finite: &'a PreparedFiniteRuntime,
-    integrator: IntegratorConfig,
-    steps: usize,
+    command: &'a PreparedFiniteRuntime,
+    guidance: &'a PreparedFiniteGuidance,
+    integrator: &'a IntegratorConfig,
 }
 
 impl<'a> FiniteBurnExecutor<'a> {
     pub(crate) fn new(
-        finite: &'a PreparedFiniteRuntime,
-        integrator: IntegratorConfig,
-        steps: usize,
+        command: &'a PreparedFiniteRuntime,
+        guidance: &'a PreparedFiniteGuidance,
+        integrator: &'a IntegratorConfig,
     ) -> Self {
         Self {
-            finite,
+            command,
+            guidance,
             integrator,
-            steps,
         }
     }
+
+    const DEFAULT_SEARCH_HORIZON_S: f64 = 365.25 * 24.0 * 3600.0;
 
     /// Execute a finite burn from the given state and time.
     pub(crate) fn execute(
         &self,
-        requested_t_eval: &[f64],
+        start_state: &[f64],
+        start_time: f64,
         user_event: Option<&mut EventFn<'_>>,
         user_event_options: &EventOptions,
-        start_time: f64,
-        t_end: f64,
-        start_state: &[f64],
         dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
-    ) -> LeibnizResult<ExecutedFiniteBurn> {
-        let finite = self.finite;
-        let finite_end = match &finite.duration {
-            PreparedFiniteBurnDuration::FixedSeconds(seconds) => (start_time + seconds).min(t_end),
+    ) -> LeibnizResult<FiniteBurnSegment> {
+        let _ = &self.guidance;
+        let command = self.command;
+        let finite_end = match &command.duration {
+            PreparedFiniteBurnDuration::FixedSeconds(seconds) => start_time + seconds,
             PreparedFiniteBurnDuration::UntilEvent(condition) => find_nth_event(
                 dynamics,
                 start_state,
                 start_time,
-                t_end,
+                start_time + Self::DEFAULT_SEARCH_HORIZON_S,
                 condition,
                 1,
-                self.integrator,
-                self.steps,
+                *self.integrator,
+                self.default_steps(),
             )?
             .map(|(time, _)| time)
-            .unwrap_or(t_end),
-            PreparedFiniteBurnDuration::UntilDepletion => {
-                Self::find_depletion_time(self, start_state, start_time, t_end, dynamics)?
-                    .unwrap_or(t_end)
-            }
+            .unwrap_or(start_time + Self::DEFAULT_SEARCH_HORIZON_S),
+            PreparedFiniteBurnDuration::UntilDepletion => Self::find_depletion_time(
+                self,
+                start_state,
+                start_time,
+                command.dry_mass_kg,
+                dynamics,
+            )?
+            .unwrap_or(start_time + Self::DEFAULT_SEARCH_HORIZON_S),
         };
 
-        let segment_t_eval =
-            segment_output_grid(requested_t_eval, start_time, finite_end, self.steps);
+        let segment_t_eval = segment_output_grid(&[], start_time, finite_end, self.default_steps());
         let leg = propagate_segment(
             dynamics,
             start_state,
             &segment_t_eval,
-            self.integrator,
+            *self.integrator,
             user_event,
             user_event_options,
         )?;
@@ -172,32 +216,31 @@ impl<'a> FiniteBurnExecutor<'a> {
         } else {
             finite_end
         };
-        let end_state = leg.final_state.clone();
-        let fuel_consumed_kg = if start_state.len() >= 7 && end_state.len() >= 7 {
-            (start_state[6] - end_state[6]).max(0.0)
-        } else {
-            0.0
-        };
-        let achieved_delta_v = if start_state.len() >= 6 && end_state.len() >= 6 {
-            crate::math::numerics::math::norm3([
-                end_state[3] - start_state[3],
-                end_state[4] - start_state[4],
-                end_state[5] - start_state[5],
-            ])
+        let fuel_consumed_kg = if start_state.len() >= 7 && leg.final_state.len() >= 7 {
+            (start_state[6] - leg.final_state[6]).max(0.0)
         } else {
             0.0
         };
 
-        Ok(ExecutedFiniteBurn {
-            segment: leg,
-            metadata: FiniteBurnExecution {
-                command_index: finite.command_index,
-                start_time,
-                end_time: actual_end,
-                actual_duration_s: (actual_end - start_time).max(0.0),
-                fuel_consumed_kg,
-                achieved_delta_v,
+        Ok(FiniteBurnSegment {
+            result: IntegrationResult {
+                dim: leg.final_state.len(),
+                times: leg.times,
+                states_flat: leg.states_flat,
+                derivatives_flat: leg.derivatives_flat,
+                internal_times: None,
+                internal_states_flat: None,
+                accepted_steps: leg.accepted_steps,
+                rejected_steps: leg.rejected_steps,
+                event_hit: leg.event_hit,
+                event_time: leg.event_time,
+                event_state: leg.event_state,
+                event_edge: leg.event_edge,
+                event_value: leg.event_value,
             },
+            fuel_consumed_kg,
+            completed: !(leg.event_hit && user_event_options.terminal),
+            end_epoch: actual_end,
         })
     }
 
@@ -206,17 +249,15 @@ impl<'a> FiniteBurnExecutor<'a> {
         &self,
         start_state: &[f64],
         start_time: f64,
-        t_end: f64,
+        dry_mass_kg: f64,
         dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
     ) -> LeibnizResult<Option<f64>> {
         if start_state.len() < 7 {
             return Ok(None);
         }
 
-        let finite = self.finite;
-        let mut depletion = |_: f64, state: &[f64]| {
-            Ok(state.get(6).copied().unwrap_or(finite.dry_mass_kg) - finite.dry_mass_kg)
-        };
+        let mut depletion =
+            |_: f64, state: &[f64]| Ok(state.get(6).copied().unwrap_or(dry_mass_kg) - dry_mass_kg);
         let mut depletion_event = EventFn::Custom(&mut depletion);
         let depletion_options = EventOptions {
             direction: -1,
@@ -224,23 +265,30 @@ impl<'a> FiniteBurnExecutor<'a> {
             xtol: 1.0e-12,
             gtol: 1.0e-12,
         };
-        let depletion_t_eval =
-            crate::dynamics::maneuvers::segment::linspace(start_time, t_end, self.steps);
+        let depletion_t_eval = crate::dynamics::maneuvers::segment::linspace(
+            start_time,
+            start_time + Self::DEFAULT_SEARCH_HORIZON_S,
+            self.default_steps(),
+        );
         let leg = propagate_segment(
             dynamics,
             start_state,
             &depletion_t_eval,
-            self.integrator,
+            *self.integrator,
             Some(&mut depletion_event),
             &depletion_options,
         )?;
         Ok(leg.event_time)
     }
+
+    fn default_steps(&self) -> usize {
+        self.integrator.max_steps.min(64).max(2)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
+    use std::{any::Any, sync::Arc};
 
     use super::*;
     use crate::dynamics::{
@@ -249,6 +297,11 @@ mod tests {
             context::StateLayout,
         },
         integrators::IntegratorMethod,
+        maneuvers::{
+            event_conditions::PreparedFrameResolver,
+            guidance::{FixedGuidance, SharedGuidanceLaw},
+            types::FrameReference,
+        },
     };
 
     struct ConstantBurnModel;
@@ -297,10 +350,22 @@ mod tests {
     }
 
     fn runtime(duration: PreparedFiniteBurnDuration) -> PreparedFiniteRuntime {
+        let guidance = PreparedFiniteGuidance::new(
+            FrameReference::default(),
+            PreparedFrameResolver::Fixed([0.0; 6]),
+            {
+                let guidance: SharedGuidanceLaw = Arc::new(FixedGuidance {
+                    direction: [1.0, 0.0, 0.0],
+                    throttle: 1.0,
+                });
+                guidance
+            },
+        );
         PreparedFiniteRuntime {
             command_index: 0,
             trigger: super::super::service::PreparedBurnTrigger::Epoch(0.0),
             duration,
+            guidance,
             dynamics: PreparedDynamics {
                 model: Box::new(ConstantBurnModel),
                 environment: None,
@@ -321,35 +386,35 @@ mod tests {
     #[test]
     fn execute_fixed_duration_tracks_fuel_and_delta_v() {
         let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(2.0));
-        let executor = FiniteBurnExecutor::new(&runtime, test_integrator(), 64);
+        let integrator = test_integrator();
+        let executor = FiniteBurnExecutor::new(&runtime, &runtime.guidance, &integrator);
 
         let executed = executor
             .execute(
-                &[0.0, 1.0, 2.0],
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
+                0.0,
                 None,
                 &no_event_options(),
-                0.0,
-                10.0,
-                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
                 runtime.dynamics.model.as_ref(),
             )
             .expect("finite burn should execute");
 
-        assert!((executed.metadata.actual_duration_s - 2.0).abs() < 1.0e-9);
-        assert!((executed.metadata.fuel_consumed_kg - 2.0).abs() < 1.0e-6);
-        assert!((executed.metadata.achieved_delta_v - 1.0).abs() < 1.0e-6);
+        assert!(executed.completed);
+        assert!((executed.end_epoch - 2.0).abs() < 1.0e-9);
+        assert!((executed.fuel_consumed_kg - 2.0).abs() < 1.0e-6);
     }
 
     #[test]
     fn find_depletion_time_resolves_against_dry_mass() {
         let runtime = runtime(PreparedFiniteBurnDuration::UntilDepletion);
-        let executor = FiniteBurnExecutor::new(&runtime, test_integrator(), 128);
+        let integrator = test_integrator();
+        let executor = FiniteBurnExecutor::new(&runtime, &runtime.guidance, &integrator);
 
         let depletion_time = executor
             .find_depletion_time(
                 &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
                 0.0,
-                10.0,
+                runtime.dry_mass_kg,
                 runtime.dynamics.model.as_ref(),
             )
             .expect("depletion search should succeed")

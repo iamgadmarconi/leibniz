@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use super::{
-    catalog::ModelSpec, hamiltonian, n_body, perturbations::PerturbationConfig,
-    providers::EnvironmentQuery,
+    catalog::ModelSpec,
+    hamiltonian, n_body,
+    perturbations::PerturbationConfig,
+    providers::{EnvironmentQuery, validate_requested_perturbations},
 };
 use crate::{
     dynamics::maneuvers::SharedGuidanceLaw,
@@ -101,10 +103,7 @@ impl Validatable for DynamicsRequest {
                     "symbolic perturbation preparation requires a resolved environment",
                 )
             })?;
-            crate::dynamics::dynamics::providers::validate_perturbations(
-                environment.as_ref(),
-                &self.perturbations,
-            )?;
+            validate_requested_perturbations(environment.as_ref(), &self.perturbations)?;
         }
         for force in &self.maneuver_forces {
             match force {
@@ -138,11 +137,17 @@ mod tests {
     use super::DynamicsRequest;
     use crate::{
         dynamics::dynamics::{
-            ModelSpec, prepare_dynamics,
+            ModelSpec,
+            perturbations::{PerturbationConfig, ephemeris::EphemerisProvider, srp::EclipseModel},
+            prepare_dynamics,
             providers::{EnvironmentQuery, ResolvedDynamicsData, ResolvedEnvironment},
         },
         environment::bodies::{BodyRegistry, CelestialBody},
-        runtime::{units::GravParam, validation::Validatable},
+        mission::scenario::BodyId,
+        runtime::{
+            units::{AreaM2, BodyRadiusKm, GravParam},
+            validation::Validatable,
+        },
     };
 
     fn earth_body() -> CelestialBody {
@@ -150,6 +155,27 @@ mod tests {
             .get("earth")
             .expect("earth should exist in the default catalog")
             .clone()
+    }
+
+    fn zero_provider() -> Arc<EphemerisProvider> {
+        Arc::new(
+            EphemerisProvider::new(
+                Arc::<[f64]>::from(vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                Arc::<[f64]>::from(vec![0.0, 60.0]),
+            )
+            .expect("test provider should build"),
+        )
+    }
+
+    fn srp_config() -> PerturbationConfig {
+        PerturbationConfig::Srp {
+            occulting_body: BodyId::new("earth").expect("body id"),
+            cr: 1.2,
+            area_m2: AreaM2::new(12.0),
+            occulting_body_radius_km: BodyRadiusKm::new(6378.137),
+            sun_radius_km: BodyRadiusKm::new(696_340.0),
+            eclipse_model: EclipseModel::Cylindrical,
+        }
     }
 
     #[test]
@@ -175,5 +201,31 @@ mod tests {
         let prepared = prepare_dynamics(validated).expect("dynamics request should prepare");
 
         assert_eq!(prepared.model.dim(), 6);
+    }
+
+    #[test]
+    fn requested_perturbations_require_sun_provider() {
+        let result = Validatable::validate(DynamicsRequest::new(
+            ModelSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            Some(Arc::new(ResolvedEnvironment::new(
+                ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+                Some(earth_body()),
+                Vec::new(),
+                None,
+                Some(zero_provider()),
+                None,
+            )) as Arc<dyn EnvironmentQuery>),
+            vec![srp_config()],
+            Vec::new(),
+            crate::runtime::state_layout::StateLayout::Translational6,
+        ));
+
+        let err = match result {
+            Ok(_) => panic!("missing sun provider should fail validation"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("resolved sun provider"));
     }
 }
