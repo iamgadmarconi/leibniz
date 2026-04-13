@@ -12,7 +12,7 @@ use crate::{
             event_conditions::{PreparedEventCondition, PreparedFrameResolver},
             event_search::find_nth_event,
             guidance::{GuidanceLaw, SharedGuidanceLaw},
-            segment::{SegmentResult, propagate_segment},
+            segment::propagate_segment,
             types::FrameReference,
         },
     },
@@ -113,32 +113,6 @@ impl PartialEq for FiniteBurnSegment {
     }
 }
 
-pub(crate) fn segment_result_from_integration(result: IntegrationResult) -> SegmentResult {
-    let dim = result.dim;
-    let n_states = result.times.len();
-    let final_state = if result.event_hit {
-        result.event_state.clone().unwrap_or_else(|| {
-            result.states_flat[(n_states.saturating_sub(1)) * dim..n_states * dim].to_vec()
-        })
-    } else {
-        result.states_flat[(n_states.saturating_sub(1)) * dim..n_states * dim].to_vec()
-    };
-
-    SegmentResult {
-        times: result.times,
-        states_flat: result.states_flat,
-        derivatives_flat: result.derivatives_flat,
-        final_state,
-        accepted_steps: result.accepted_steps,
-        rejected_steps: result.rejected_steps,
-        event_hit: result.event_hit,
-        event_time: result.event_time,
-        event_state: result.event_state,
-        event_edge: result.event_edge,
-        event_value: result.event_value,
-    }
-}
-
 // ── Executor ────────────────────────────────────────────────────────────────
 
 /// Executes a single finite burn maneuver segment.
@@ -170,19 +144,6 @@ impl<'a> FiniteBurnExecutor<'a> {
         }
     }
 
-    /// Backward-compatible constructor used by the current dispatcher.
-    /// Derives the guidance reference from the command.
-    pub(crate) fn from_runtime(
-        command: &'a PreparedFiniteRuntime,
-        integrator: &'a IntegratorConfig,
-    ) -> Self {
-        Self {
-            command,
-            guidance: &command.guidance,
-            integrator,
-        }
-    }
-
     const DEFAULT_SEARCH_HORIZON_S: f64 = 365.25 * 24.0 * 3600.0;
 
     /// Execute a finite burn segment starting from the given state.
@@ -192,81 +153,44 @@ impl<'a> FiniteBurnExecutor<'a> {
     /// segments when thrust perturbations change the force model.
     /// No event parameters -- the executor is not responsible for user
     /// event detection.
-    pub(crate) fn execute_without_events(
+    pub(crate) fn execute(
         &self,
         state: &[f64],
         t_start: f64,
         dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
     ) -> LeibnizResult<FiniteBurnSegment> {
-        self.execute_core(state, t_start, dynamics, None, &EventOptions::default())
-    }
-
-    /// Backward-compatible execute that accepts event parameters.
-    ///
-    /// This signature is retained as a compatibility shim for the current
-    /// dispatcher while the surrounding event orchestration is still being
-    /// refactored.
-    pub(crate) fn execute(
-        &self,
-        start_state: &[f64],
-        start_time: f64,
-        user_event: Option<&mut EventFn<'_>>,
-        user_event_options: &EventOptions,
-        dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
-    ) -> LeibnizResult<FiniteBurnSegment> {
-        self.execute_core(
-            start_state,
-            start_time,
-            dynamics,
-            user_event,
-            user_event_options,
-        )
-    }
-
-    fn execute_core(
-        &self,
-        start_state: &[f64],
-        start_time: f64,
-        dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
-        user_event: Option<&mut EventFn<'_>>,
-        user_event_options: &EventOptions,
-    ) -> LeibnizResult<FiniteBurnSegment> {
         let command = self.command;
         let finite_end = match &command.duration {
-            PreparedFiniteBurnDuration::FixedSeconds(seconds) => start_time + seconds,
+            PreparedFiniteBurnDuration::FixedSeconds(seconds) => t_start + seconds,
             PreparedFiniteBurnDuration::UntilEvent(condition) => find_nth_event(
                 dynamics,
-                start_state,
-                start_time,
-                start_time + Self::DEFAULT_SEARCH_HORIZON_S,
+                state,
+                t_start,
+                t_start + Self::DEFAULT_SEARCH_HORIZON_S,
                 condition,
                 1,
                 *self.integrator,
                 self.default_steps(),
             )?
             .map(|(time, _)| time)
-            .unwrap_or(start_time + Self::DEFAULT_SEARCH_HORIZON_S),
+            .unwrap_or(t_start + Self::DEFAULT_SEARCH_HORIZON_S),
             PreparedFiniteBurnDuration::UntilDepletion => self
-                .find_depletion_time(start_state, start_time, command.dry_mass_kg, dynamics)?
-                .unwrap_or(start_time + Self::DEFAULT_SEARCH_HORIZON_S),
+                .find_depletion_time(state, t_start, command.dry_mass_kg, dynamics)?
+                .unwrap_or(t_start + Self::DEFAULT_SEARCH_HORIZON_S),
         };
 
-        let segment_t_eval = segment_output_grid(&[], start_time, finite_end, self.default_steps());
+        let segment_t_eval = segment_output_grid(&[], t_start, finite_end, self.default_steps());
+        let no_event_options = EventOptions::default();
         let leg = propagate_segment(
             dynamics,
-            start_state,
+            state,
             &segment_t_eval,
             *self.integrator,
-            user_event,
-            user_event_options,
+            None::<&mut EventFn<'_>>,
+            &no_event_options,
         )?;
-        let actual_end = if leg.event_hit && user_event_options.terminal {
-            leg.event_time.unwrap_or(finite_end)
-        } else {
-            finite_end
-        };
-        let fuel_consumed_kg = if start_state.len() >= 7 && leg.final_state.len() >= 7 {
-            (start_state[6] - leg.final_state[6]).max(0.0)
+        let fuel_consumed_kg = if state.len() >= 7 && leg.final_state.len() >= 7 {
+            (state[6] - leg.final_state[6]).max(0.0)
         } else {
             0.0
         };
@@ -288,8 +212,8 @@ impl<'a> FiniteBurnExecutor<'a> {
                 event_value: leg.event_value,
             },
             fuel_consumed_kg,
-            completed: !(leg.event_hit && user_event_options.terminal),
-            end_epoch: actual_end,
+            completed: true,
+            end_epoch: finite_end,
         })
     }
 
@@ -424,23 +348,14 @@ mod tests {
         }
     }
 
-    fn no_event_options() -> EventOptions {
-        EventOptions {
-            direction: 0,
-            terminal: false,
-            xtol: 1.0e-12,
-            gtol: 1.0e-12,
-        }
-    }
-
     #[test]
     fn execute_fixed_duration_tracks_fuel_and_delta_v() {
         let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(2.0));
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::from_runtime(&runtime, &integrator);
+        let executor = FiniteBurnExecutor::new(&runtime, &runtime.guidance, &integrator);
 
         let executed = executor
-            .execute_without_events(
+            .execute(
                 &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
                 0.0,
                 runtime.dynamics.model.as_ref(),
@@ -456,7 +371,7 @@ mod tests {
     fn find_depletion_time_resolves_against_dry_mass() {
         let runtime = runtime(PreparedFiniteBurnDuration::UntilDepletion);
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::from_runtime(&runtime, &integrator);
+        let executor = FiniteBurnExecutor::new(&runtime, &runtime.guidance, &integrator);
 
         let depletion_time = executor
             .find_depletion_time(
@@ -472,33 +387,6 @@ mod tests {
     }
 
     #[test]
-    fn execute_compatibility_shim_honors_terminal_user_event() {
-        let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(3.0));
-        let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::from_runtime(&runtime, &integrator);
-        let mut event = |t: f64, _state: &[f64]| Ok(t - 1.0);
-        let mut user_event = EventFn::Custom(&mut event);
-        let options = EventOptions {
-            terminal: true,
-            ..no_event_options()
-        };
-
-        let executed = executor
-            .execute(
-                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
-                0.0,
-                Some(&mut user_event),
-                &options,
-                runtime.dynamics.model.as_ref(),
-            )
-            .expect("finite burn should stop at the user event");
-
-        assert!(!executed.completed);
-        assert!((executed.end_epoch - 1.0).abs() < 1.0e-6);
-        assert!((executed.fuel_consumed_kg - 1.0).abs() < 1.0e-5);
-    }
-
-    #[test]
     fn new_constructor_accepts_guidance_reference() {
         let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(2.0));
         let integrator = test_integrator();
@@ -507,7 +395,7 @@ mod tests {
         let executor = FiniteBurnExecutor::new(&runtime, &runtime.guidance, &integrator);
 
         let executed = executor
-            .execute_without_events(
+            .execute(
                 &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
                 0.0,
                 runtime.dynamics.model.as_ref(),
@@ -548,6 +436,29 @@ mod tests {
         assert!(
             production_source.contains("guidance: &'a PreparedFiniteGuidance"),
             "FiniteBurnExecutor should have a guidance field per spec"
+        );
+    }
+
+    #[test]
+    fn legacy_methods_removed() {
+        let source = include_str!("finite_burn.rs");
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            !production_source.contains("fn from_runtime("),
+            "from_runtime shim should be removed per spec"
+        );
+        assert!(
+            !production_source.contains("fn execute_core("),
+            "execute_core internal method should be removed per spec"
+        );
+        assert!(
+            !production_source.contains("fn execute_without_events("),
+            "execute_without_events should be renamed to execute per spec"
+        );
+        assert!(
+            !production_source.contains("user_event: Option<&mut EventFn"),
+            "execute should not accept event parameters per spec"
         );
     }
 }

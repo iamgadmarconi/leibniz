@@ -12,7 +12,10 @@ use numpy::PyReadonlyArray1;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 
 use crate::{
-    support::{common::to_py_err, py_arrays::parse_state_vector_6},
+    support::{
+        common::to_py_err,
+        py_arrays::{parse_fixed_array, parse_state_vector_6},
+    },
     types::{
         dynamics::{
             cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed, PyCr3bpSystemInput},
@@ -369,11 +372,7 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
     let system = system.to_core()?;
     let libration_point = Cr3bpLibrationPointId::parse(libration_point).map_err(to_py_err)?;
     let section_coord = parse_section_coord(section_coord)?;
-    let plane = point.as_slice()?;
-    if plane.len() < 2 {
-        return Err(PyValueError::new_err("point must contain two values"));
-    }
-    let plane_point = [plane[0], plane[1]];
+    let plane_point: [f64; 2] = parse_fixed_array("point", point, 2)?;
     let request = Cr3bpCenterManifoldLiftRequest {
         system: system.clone(),
         libration_point,

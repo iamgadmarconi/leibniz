@@ -2,14 +2,14 @@ use std::sync::Arc;
 
 use super::{
     SharedPropagationContext,
-    event_dispatch::{EventDispatcher, PreparedPlanExecution},
+    event_dispatch::{EventAction, EventDispatcher, segment_output_grid},
     events::EventLocator,
     finite_burn::{
-        FiniteBurnSegment, PreparedFiniteBurnDuration, PreparedFiniteGuidance,
+        FiniteBurnExecutor, FiniteBurnSegment, PreparedFiniteBurnDuration, PreparedFiniteGuidance,
         PreparedFiniteRuntime,
     },
     request::PropagationRequest,
-    response::{ResponseBuilder, build_maneuver_report},
+    response::{EventRecord, IntegrationSegment, ResponseBuilder, build_maneuver_report},
 };
 use crate::{
     analysis::observability::run_observed,
@@ -27,10 +27,12 @@ use crate::{
             event_conditions::{
                 PreparedEventCondition, PreparedFrameResolver, prepare_frame_resolver,
             },
+            event_search::find_nth_event,
             guidance::SharedGuidanceLaw,
+            segment::{apply_dv, propagate_segment, resolve_burn_origin, resolve_dv},
             types::{ManeuverCommand, ManeuverPlan},
         },
-        trajectory::Trajectory,
+        trajectory::{Trajectory, TrajectoryMetadata},
     },
     environment::frames::FrameOrigin,
     runtime::{
@@ -275,99 +277,574 @@ impl PropagationService {
         Self::run(prepared)
     }
 
-    /// Coordination-only entry point. Delegates finite burns to
-    /// `FiniteBurnExecutor`, response assembly to `ResponseBuilder`.
+    /// Coordination-only entry point. Orchestrates the integration loop,
+    /// delegating to EventDispatcher, FiniteBurnExecutor, ResponseBuilder.
     fn run_prepared(prepared: PreparedPropagation<'_>) -> LeibnizResult<PropagationResponse> {
-        run_observed(
-            "propagation.run",
-            || -> LeibnizResult<PropagationResponse> {
-                let steps_per_segment = prepared.t_eval.len().max(2);
-                let PreparedPropagation {
-                    y0,
-                    t_eval,
-                    integrator,
-                    event,
-                    event_options,
-                    dynamics,
-                    diagnostics,
-                    execution_plan,
-                    epoch_et,
-                    origin,
-                    output_sampling,
-                } = prepared;
-                let t_start = t_eval[0];
-                let t_end = t_eval[t_eval.len() - 1];
-                let execution = Self::execute_prepared_runtime(
-                    dynamics.model.as_ref(),
-                    &execution_plan,
-                    &y0,
-                    &t_eval,
-                    [t_start, t_end],
-                    integrator,
-                    steps_per_segment,
-                    event,
-                    event_options,
-                )?;
-                let PreparedPlanExecution {
-                    result,
-                    command_outcomes,
-                    segments,
-                    events,
-                } = execution;
-                let maneuver_report = (!execution_plan.is_empty())
-                    .then(|| build_maneuver_report(&execution_plan, &command_outcomes));
-                let mut builder = ResponseBuilder::new();
-                for segment in segments {
-                    builder.push_segment(segment);
-                }
-                if let Some(maneuver_report) = maneuver_report {
-                    builder.set_maneuver_report(maneuver_report);
-                }
-                for event in events {
-                    builder.push_event(event);
-                }
-                builder.build(
-                    result,
-                    &dynamics,
-                    diagnostics,
-                    output_sampling,
-                    &t_eval,
-                    epoch_et,
-                    origin,
-                )
-            },
-        )
-    }
+        run_observed("propagation.run", || {
+            let steps_per_segment = prepared.t_eval.len().max(2);
+            let PreparedPropagation {
+                y0,
+                t_eval,
+                integrator,
+                event,
+                event_options,
+                dynamics,
+                diagnostics,
+                execution_plan,
+                epoch_et,
+                origin,
+                output_sampling,
+            } = prepared;
+            let t_start = t_eval[0];
+            let t_end = t_eval[t_eval.len() - 1];
+            let steps = steps_per_segment.max(2);
+            let coast_dynamics = dynamics.model.as_ref();
+            let locators: Vec<EventLocator> = event.into_iter().collect();
+            let dispatcher = EventDispatcher::new(locators, event_options);
+            let mut builder = ResponseBuilder::new();
 
-    /// Execute the maneuver command queue, delegating coast segments,
-    /// event tracking, impulsive burns, and finite burns to
-    /// `EventDispatcher::execute_plan`.
-    fn execute_prepared_runtime(
-        coast_dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
-        plan: &PreparedExecutionPlan,
-        y0: &[f64],
-        requested_t_eval: &[f64],
-        t_span: [f64; 2],
-        integrator: crate::dynamics::integrators::IntegratorConfig,
-        steps_per_segment: usize,
-        user_event: Option<EventLocator>,
-        user_event_options: super::events::EventOptions,
-    ) -> LeibnizResult<PreparedPlanExecution> {
-        let locators: Vec<EventLocator> = user_event.into_iter().collect();
-        let dispatcher = EventDispatcher::new(locators, user_event_options);
-        dispatcher.execute_plan(
-            coast_dynamics,
-            plan,
-            y0,
-            requested_t_eval,
-            t_span,
-            integrator,
-            steps_per_segment,
-        )
+            // Execute the command queue (coast/burn orchestration)
+            let command_outcomes = execute_command_queue(
+                &execution_plan,
+                coast_dynamics,
+                y0,
+                &t_eval,
+                [t_start, t_end],
+                integrator,
+                steps,
+                &dispatcher,
+                &mut builder,
+            )?;
+
+            // Build maneuver report
+            if !execution_plan.is_empty() {
+                builder
+                    .set_maneuver_report(build_maneuver_report(&execution_plan, &command_outcomes));
+            }
+
+            // Collect diagnostics
+            if diagnostics.return_accel_diagnostics {
+                if let Some(stitched) = stitch_for_diagnostics(builder.segments()) {
+                    if let Some(diag) = super::diagnostics::collect_requested_accel_diagnostics(
+                        diagnostics,
+                        &stitched,
+                        dynamics.model.as_ref(),
+                    ) {
+                        builder.set_diagnostics(diag);
+                    }
+                }
+            }
+
+            // Build metadata, frame, and assemble response
+            let ctx = dynamics.model.context();
+            let metadata = TrajectoryMetadata {
+                epoch_et,
+                state_layout: ctx.state_layout,
+                accepted_steps: 0,
+                rejected_steps: 0,
+            };
+            let frame = super::response::build_frame_from_context(&ctx, origin);
+            let mut response = builder.build(metadata, frame, ctx.units)?;
+
+            if matches!(
+                output_sampling,
+                crate::dynamics::propagation::options::OutputSampling::RequestedGrid
+            ) && super::response::should_resample_maneuver_output_to_grid(
+                &response.trajectory,
+                &t_eval,
+            ) {
+                response.trajectory = response.trajectory.sample_at(&t_eval)?;
+            }
+            response.provider_cache_stats = dynamics
+                .environment
+                .as_ref()
+                .map(|env| env.cache_stats())
+                .unwrap_or_default();
+            Ok(response)
+        })
     }
 }
 
-// ── PreparedPropagation ─────────────────────────────────────────────��───────
+// ── Command queue execution ─────────────────────────────────────────────────
+
+/// Execute the maneuver command queue, orchestrating coast segments,
+/// impulsive burns, and finite burns. Returns per-command outcomes.
+fn execute_command_queue(
+    execution_plan: &PreparedExecutionPlan,
+    coast_dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
+    y0: Vec<f64>,
+    t_eval: &[f64],
+    t_span: [f64; 2],
+    integrator: IntegratorConfig,
+    steps: usize,
+    dispatcher: &EventDispatcher,
+    builder: &mut ResponseBuilder,
+) -> LeibnizResult<Vec<PreparedCommandOutcome>> {
+    let [t_start, t_end] = t_span;
+    let mut current_state = y0;
+    let mut current_time = t_start;
+    let mut next_segment_index = 0usize;
+    let mut terminal_hit = false;
+    let mut command_outcomes: Vec<Option<PreparedCommandOutcome>> =
+        vec![None; execution_plan.commands().len()];
+
+    // Build command queue
+    let mut queue = Vec::with_capacity(execution_plan.commands().len());
+    for command in execution_plan.commands() {
+        let ci = command.command_index();
+        match command.trigger() {
+            PreparedBurnTrigger::Epoch(epoch)
+                if *epoch >= t_start - 1e-12 && *epoch <= t_end + 1e-12 =>
+            {
+                queue.push(QueueEntry::Epoch {
+                    command_index: ci,
+                    epoch: *epoch,
+                    command,
+                });
+            }
+            PreparedBurnTrigger::Epoch(_) => {
+                command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
+                    message: Some(
+                        "epoch-triggered maneuver lies outside the requested propagation span"
+                            .into(),
+                    ),
+                });
+            }
+            PreparedBurnTrigger::Event(_) => {
+                queue.push(QueueEntry::Event {
+                    command_index: ci,
+                    command,
+                });
+            }
+        }
+    }
+
+    for entry in queue {
+        let ci = entry.command_index();
+        if current_time >= t_end - 1e-12 || terminal_hit {
+            let msg = if terminal_hit {
+                "propagation stopped at a terminal event before the maneuver command could execute"
+            } else {
+                "propagation ended before the maneuver command could execute"
+            };
+            command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
+                message: Some(msg.into()),
+            });
+            continue;
+        }
+
+        let command = entry.command();
+        let start_time = match resolve_command_start(
+            &entry,
+            command,
+            coast_dynamics,
+            &mut current_state,
+            &mut current_time,
+            t_end,
+            t_eval,
+            integrator,
+            steps,
+            dispatcher,
+            builder,
+            &mut next_segment_index,
+            &mut terminal_hit,
+            &mut command_outcomes,
+        )? {
+            Some(t) => t,
+            None => continue, // command was skipped/unresolved
+        };
+
+        // Execute the maneuver
+        match command {
+            PreparedRuntimeCommand::Impulsive(imp) => {
+                let origin = resolve_burn_origin(
+                    &imp.frame_resolver,
+                    &current_state,
+                    start_time,
+                    &imp.burn.frame,
+                )?;
+                let dv = resolve_dv(&current_state, &imp.burn.delta_v, &imp.burn.frame, &origin);
+                apply_dv(&mut current_state, &dv);
+                command_outcomes[ci] = Some(PreparedCommandOutcome::ImpulsiveExecuted {
+                    burn: imp.burn.clone(),
+                    epoch: start_time,
+                });
+            }
+            PreparedRuntimeCommand::Finite(fin) => {
+                let executor = FiniteBurnExecutor::new(fin, &fin.guidance, &integrator);
+                let executed =
+                    executor.execute(&current_state, current_time, fin.dynamics.model.as_ref())?;
+                let n = executed.result.times.len();
+                let dim = executed.result.dim;
+                let final_state = if n > 0 && executed.result.states_flat.len() >= n * dim {
+                    executed.result.states_flat[(n - 1) * dim..n * dim].to_vec()
+                } else {
+                    current_state.clone()
+                };
+                builder.push_segment(IntegrationSegment {
+                    result: executed.result.clone(),
+                    segment_index: next_segment_index,
+                    is_burn_segment: true,
+                });
+                next_segment_index += 1;
+                current_state = final_state;
+                current_time = executed.end_epoch;
+                command_outcomes[ci] = Some(PreparedCommandOutcome::FiniteExecuted(executed));
+            }
+        }
+    }
+
+    // Final coast segment
+    if current_time < t_end - 1e-12 && !terminal_hit {
+        coast_to(
+            coast_dynamics,
+            &current_state,
+            current_time,
+            t_end,
+            t_eval,
+            integrator,
+            steps,
+            dispatcher,
+            builder,
+            &mut next_segment_index,
+        )?;
+    }
+
+    Ok(command_outcomes
+        .into_iter()
+        .enumerate()
+        .map(|(ci, o)| {
+            o.unwrap_or(PreparedCommandOutcome::Skipped {
+                message: Some(format!(
+                    "maneuver command {ci} did not record an execution outcome"
+                )),
+            })
+        })
+        .collect())
+}
+
+/// Resolve the start time for a command: coast to the appropriate epoch
+/// or search for an event trigger. Returns `Some(start_time)` on success,
+/// `None` if the command was skipped/unresolved (outcome already recorded).
+#[allow(clippy::too_many_arguments)]
+fn resolve_command_start<'a>(
+    entry: &QueueEntry<'a>,
+    command: &PreparedRuntimeCommand,
+    coast_dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
+    current_state: &mut Vec<f64>,
+    current_time: &mut f64,
+    t_end: f64,
+    t_eval: &[f64],
+    integrator: IntegratorConfig,
+    steps: usize,
+    dispatcher: &EventDispatcher,
+    builder: &mut ResponseBuilder,
+    next_segment_index: &mut usize,
+    terminal_hit: &mut bool,
+    command_outcomes: &mut [Option<PreparedCommandOutcome>],
+) -> LeibnizResult<Option<f64>> {
+    let ci = entry.command_index();
+    match entry {
+        QueueEntry::Epoch { epoch, .. } => {
+            if *epoch < *current_time - 1e-12 {
+                command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
+                    message: Some(format!(
+                        "maneuver command {ci} fixed epoch {epoch} fell before the current execution time {}",
+                        *current_time
+                    )),
+                });
+                return Ok(None);
+            }
+            let (state, time, stopped) = coast_to(
+                coast_dynamics,
+                current_state,
+                *current_time,
+                *epoch,
+                t_eval,
+                integrator,
+                steps,
+                dispatcher,
+                builder,
+                next_segment_index,
+            )?;
+            *current_state = state;
+            *current_time = time;
+            if stopped {
+                *terminal_hit = true;
+                command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
+                    message: Some("propagation stopped at a terminal event before the maneuver command could execute".into()),
+                });
+                return Ok(None);
+            }
+            Ok(Some(*epoch))
+        }
+        QueueEntry::Event { .. } => {
+            let PreparedBurnTrigger::Event(trigger) = command.trigger() else {
+                unreachable!("event queue entries must carry event triggers")
+            };
+            let search_start = trigger
+                .window
+                .map(|w| w[0].max(*current_time))
+                .unwrap_or(*current_time);
+            let search_end = trigger.window.map(|w| w[1].min(t_end)).unwrap_or(t_end);
+            if search_start >= search_end {
+                command_outcomes[ci] = Some(PreparedCommandOutcome::Unresolved {
+                    message: Some("event-triggered maneuver search window does not overlap the remaining propagation span".into()),
+                });
+                return Ok(None);
+            }
+            // Coast to search window start
+            let (state, time, stopped) = coast_to(
+                coast_dynamics,
+                current_state,
+                *current_time,
+                search_start,
+                t_eval,
+                integrator,
+                steps,
+                dispatcher,
+                builder,
+                next_segment_index,
+            )?;
+            *current_state = state;
+            *current_time = time;
+            if stopped {
+                *terminal_hit = true;
+                command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
+                    message: Some("propagation stopped at a terminal event before the maneuver command could execute".into()),
+                });
+                return Ok(None);
+            }
+            // Search for the event
+            let Some((event_time, _)) = find_nth_event(
+                coast_dynamics,
+                current_state,
+                *current_time,
+                search_end,
+                &trigger.condition,
+                trigger.occurrence,
+                integrator,
+                steps,
+            )?
+            else {
+                command_outcomes[ci] = Some(PreparedCommandOutcome::Unresolved {
+                    message: Some("event-triggered maneuver condition was not resolved within the search window".into()),
+                });
+                return Ok(None);
+            };
+            let offset_time = event_time + trigger.offset;
+            if offset_time > search_end + 1e-12 || offset_time < *current_time - 1e-12 {
+                command_outcomes[ci] = Some(PreparedCommandOutcome::Unresolved {
+                    message: Some(
+                        "event-triggered maneuver offset fell outside the valid execution window"
+                            .into(),
+                    ),
+                });
+                return Ok(None);
+            }
+            // Coast to the offset time
+            let (state, time, stopped) = coast_to(
+                coast_dynamics,
+                current_state,
+                *current_time,
+                offset_time,
+                t_eval,
+                integrator,
+                steps,
+                dispatcher,
+                builder,
+                next_segment_index,
+            )?;
+            *current_state = state;
+            *current_time = time;
+            if stopped {
+                *terminal_hit = true;
+                command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
+                    message: Some("propagation stopped at a terminal event before the maneuver command could execute".into()),
+                });
+                return Ok(None);
+            }
+            Ok(Some(*current_time))
+        }
+    }
+}
+
+// ── Diagnostics helper ──────────────────────────────────────────────────────
+
+/// Stitch segment results into a single IntegrationResult for diagnostics
+/// sampling. Returns None if there are no segments.
+fn stitch_for_diagnostics(
+    segments: &[super::response::IntegrationSegment],
+) -> Option<crate::dynamics::integrators::IntegrationResult> {
+    if segments.is_empty() {
+        return None;
+    }
+    let dim = segments[0].result.dim;
+    let mut times: Vec<f64> = Vec::new();
+    let mut states_flat: Vec<f64> = Vec::new();
+    let mut derivatives_flat: Vec<f64> = Vec::new();
+    let mut accepted_steps = 0usize;
+    let mut rejected_steps = 0usize;
+
+    for seg in segments {
+        let r = &seg.result;
+        let row_offset: usize = match (times.last().copied(), r.times.first().copied()) {
+            (Some(prev), Some(curr)) if (curr - prev).abs() <= 1.0e-12 => {
+                let state_start = states_flat.len().saturating_sub(dim);
+                if r.states_flat.len() >= dim {
+                    states_flat[state_start..].copy_from_slice(&r.states_flat[..dim]);
+                }
+                let deriv_start = derivatives_flat.len().saturating_sub(dim);
+                if r.derivatives_flat.len() >= dim {
+                    derivatives_flat[deriv_start..].copy_from_slice(&r.derivatives_flat[..dim]);
+                }
+                1
+            }
+            _ => 0,
+        };
+        if row_offset < r.times.len() {
+            times.extend(r.times.iter().skip(row_offset));
+            states_flat.extend(r.states_flat.iter().skip(row_offset * dim));
+            derivatives_flat.extend(r.derivatives_flat.iter().skip(row_offset * dim));
+        }
+        accepted_steps += r.accepted_steps;
+        rejected_steps += r.rejected_steps;
+    }
+
+    Some(crate::dynamics::integrators::IntegrationResult {
+        dim,
+        times,
+        states_flat,
+        derivatives_flat,
+        internal_times: None,
+        internal_states_flat: None,
+        accepted_steps,
+        rejected_steps,
+        event_hit: false,
+        event_time: None,
+        event_state: None,
+        event_edge: None,
+        event_value: None,
+    })
+}
+
+// ── Coast helper ────────────────────────────────────────────────────────────
+
+/// Coast from `current_time` to `target_time`, tracking events via the
+/// dispatcher's built-in integrator event detection. Records the resulting
+/// segment into the builder.
+///
+/// Returns `(final_state, arrived_time, terminal_hit)`.
+fn coast_to(
+    coast_dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
+    current_state: &[f64],
+    current_time: f64,
+    target_time: f64,
+    requested_t_eval: &[f64],
+    integrator: IntegratorConfig,
+    steps: usize,
+    dispatcher: &EventDispatcher,
+    builder: &mut ResponseBuilder,
+    next_segment_index: &mut usize,
+) -> LeibnizResult<(Vec<f64>, f64, bool)> {
+    if target_time - current_time <= 1.0e-14 {
+        return Ok((current_state.to_vec(), current_time, false));
+    }
+    let segment_t_eval = segment_output_grid(requested_t_eval, current_time, target_time, steps);
+    let mut event_fn = dispatcher.build_event_fn(coast_dynamics.dim())?;
+    let options = dispatcher.options();
+    let leg = propagate_segment(
+        coast_dynamics,
+        current_state,
+        &segment_t_eval,
+        integrator,
+        event_fn.as_mut(),
+        options,
+    )?;
+    let final_state = leg.final_state.clone();
+    let terminal_hit = leg.event_hit && options.terminal;
+    let arrived_time = if terminal_hit {
+        leg.event_time.unwrap_or(target_time)
+    } else {
+        target_time
+    };
+
+    // Record event if detected
+    if leg.event_hit {
+        let direction = match leg.event_edge {
+            Some(crate::dynamics::events::EventEdge::Rising) => 1,
+            Some(crate::dynamics::events::EventEdge::Falling) => -1,
+            _ => 0,
+        };
+        let action = if options.terminal {
+            EventAction::Stop
+        } else {
+            EventAction::Continue
+        };
+        builder.push_event(EventRecord {
+            event_index: 0,
+            epoch_et: leg.event_time.unwrap_or(f64::NAN),
+            state: leg.event_state.clone().unwrap_or_default(),
+            direction,
+            action_taken: action,
+        });
+    }
+
+    let result = crate::dynamics::integrators::IntegrationResult {
+        dim: leg.final_state.len(),
+        times: leg.times,
+        states_flat: leg.states_flat,
+        derivatives_flat: leg.derivatives_flat,
+        internal_times: None,
+        internal_states_flat: None,
+        accepted_steps: leg.accepted_steps,
+        rejected_steps: leg.rejected_steps,
+        event_hit: leg.event_hit,
+        event_time: leg.event_time,
+        event_state: leg.event_state,
+        event_edge: leg.event_edge,
+        event_value: leg.event_value,
+    };
+
+    builder.push_segment(IntegrationSegment {
+        result,
+        segment_index: *next_segment_index,
+        is_burn_segment: false,
+    });
+    *next_segment_index += 1;
+
+    Ok((final_state, arrived_time, terminal_hit))
+}
+
+// ── Queue entry for command processing ──────────────────────────────────────
+
+enum QueueEntry<'a> {
+    Epoch {
+        command_index: usize,
+        epoch: f64,
+        command: &'a PreparedRuntimeCommand,
+    },
+    Event {
+        command_index: usize,
+        command: &'a PreparedRuntimeCommand,
+    },
+}
+
+impl QueueEntry<'_> {
+    fn command_index(&self) -> usize {
+        match self {
+            Self::Epoch { command_index, .. } | Self::Event { command_index, .. } => *command_index,
+        }
+    }
+
+    fn command(&self) -> &PreparedRuntimeCommand {
+        match self {
+            Self::Epoch { command, .. } | Self::Event { command, .. } => command,
+        }
+    }
+}
+
+// ── PreparedPropagation ─────────────────────────────────────────────────────
 
 struct PreparedRequestParts {
     y0: Vec<f64>,
@@ -1008,6 +1485,15 @@ mod tests {
         assert!(
             production_surface.contains("PropagationContext::from_registered_model_analysis("),
             "registered-model analysis should lower into the same local PropagationContext path"
+        );
+        // Verify legacy methods are removed
+        assert!(
+            !production_surface.contains("fn execute_prepared_runtime("),
+            "execute_prepared_runtime should be removed per spec"
+        );
+        assert!(
+            !production_surface.contains("PreparedPlanExecution"),
+            "PreparedPlanExecution should be removed per spec"
         );
     }
 }
