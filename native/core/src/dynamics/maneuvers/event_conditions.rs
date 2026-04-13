@@ -171,12 +171,17 @@ pub(crate) enum PreparedEventCondition {
 
 pub(crate) fn prepare_frame_resolver(
     frame: &FrameReference,
-    environment: &dyn EnvironmentQuery,
+    environment: Option<&dyn EnvironmentQuery>,
 ) -> LeibnizResult<PreparedFrameResolver> {
     match &frame.origin {
         FrameOriginRef::IntegrationOrigin => Ok(PreparedFrameResolver::Fixed([0.0; 6])),
         FrameOriginRef::CentralBody => {
-            let provider = environment
+            let env = environment.ok_or_else(|| {
+                LeibnizError::validation(
+                    "central-body frame resolver requires a resolved environment",
+                )
+            })?;
+            let provider = env
                 .central_body_provider()
                 .cloned()
                 .ok_or_else(|| {
@@ -189,7 +194,12 @@ pub(crate) fn prepare_frame_resolver(
             ))
         }
         FrameOriginRef::Body(body_name) => {
-            let body = resolve_body_source(&EventBodyRef::Name(body_name.clone()), environment)?;
+            let env = environment.ok_or_else(|| {
+                LeibnizError::validation(
+                    "named-body frame resolver requires a resolved environment",
+                )
+            })?;
+            let body = resolve_body_source(&EventBodyRef::Name(body_name.clone()), env)?;
             Ok(PreparedFrameResolver::Body(body))
         }
     }
@@ -209,38 +219,25 @@ pub(crate) fn build_event_fn(condition: &PreparedEventCondition) -> LeibnizResul
 impl EventCondition {
     pub(crate) fn prepare(
         &self,
-        environment: Option<&ResolvedEnvironment>,
+        environment: &dyn EnvironmentQuery,
     ) -> LeibnizResult<PreparedEventCondition> {
         match self {
             EventCondition::Periapsis => Ok(PreparedEventCondition::Periapsis {
-                frame: prepare_default_event_frame(
-                    self,
-                    require_environment(self, environment)?,
-                )?,
+                frame: prepare_default_event_frame(self, environment)?,
             }),
             EventCondition::Apoapsis => Ok(PreparedEventCondition::Apoapsis {
-                frame: prepare_default_event_frame(
-                    self,
-                    require_environment(self, environment)?,
-                )?,
+                frame: prepare_default_event_frame(self, environment)?,
             }),
             EventCondition::AscendingNode => Ok(PreparedEventCondition::AscendingNode {
-                frame: prepare_default_event_frame(
-                    self,
-                    require_environment(self, environment)?,
-                )?,
+                frame: prepare_default_event_frame(self, environment)?,
             }),
             EventCondition::DescendingNode => Ok(PreparedEventCondition::DescendingNode {
-                frame: prepare_default_event_frame(
-                    self,
-                    require_environment(self, environment)?,
-                )?,
+                frame: prepare_default_event_frame(self, environment)?,
             }),
             EventCondition::TrueAnomaly { angle_deg } => {
-                let env = require_environment(self, environment)?;
                 Ok(PreparedEventCondition::TrueAnomaly {
-                    frame: prepare_default_event_frame(self, env)?,
-                    mu: prepared_event_mu(self, env)?,
+                    frame: prepare_default_event_frame(self, environment)?,
+                    mu: prepared_event_mu(self, environment)?,
                     target_rad: angle_deg.to_radians(),
                 })
             }
@@ -248,55 +245,40 @@ impl EventCondition {
                 radius_km,
                 direction,
             } => Ok(PreparedEventCondition::Radius {
-                frame: prepare_default_event_frame(
-                    self,
-                    require_environment(self, environment)?,
-                )?,
+                frame: prepare_default_event_frame(self, environment)?,
                 radius_km: *radius_km,
                 direction: direction.to_direction_int(),
             }),
             EventCondition::ClosestApproach { body } => {
-                let env = require_environment(self, environment)?;
                 Ok(PreparedEventCondition::ClosestApproach {
-                    body: resolve_body_source(body, env)?,
+                    body: resolve_body_source(body, environment)?,
                 })
             }
-            EventCondition::SoiEntry { body } => {
-                let env = require_environment(self, environment)?;
-                Ok(PreparedEventCondition::SoiEntry {
-                    body: resolve_body_source(body, env)?,
-                    soi_radius_km: resolve_body_soi_radius(body, env)?,
-                })
-            }
-            EventCondition::SoiExit { body } => {
-                let env = require_environment(self, environment)?;
-                Ok(PreparedEventCondition::SoiExit {
-                    body: resolve_body_source(body, env)?,
-                    soi_radius_km: resolve_body_soi_radius(body, env)?,
-                })
-            }
+            EventCondition::SoiEntry { body } => Ok(PreparedEventCondition::SoiEntry {
+                body: resolve_body_source(body, environment)?,
+                soi_radius_km: resolve_body_soi_radius(body, environment)?,
+            }),
+            EventCondition::SoiExit { body } => Ok(PreparedEventCondition::SoiExit {
+                body: resolve_body_source(body, environment)?,
+                soi_radius_km: resolve_body_soi_radius(body, environment)?,
+            }),
             EventCondition::EclipseEntry {
                 occulting_body,
                 sun,
-            } => {
-                let env = require_environment(self, environment)?;
-                Ok(PreparedEventCondition::EclipseEntry {
-                    occulting_body: resolve_body_source(occulting_body, env)?,
-                    occulting_radius_km: resolve_body_radius(occulting_body, env)?,
-                    sun: resolve_body_source(sun, env)?,
-                })
-            }
+            } => Ok(PreparedEventCondition::EclipseEntry {
+                occulting_body: resolve_body_source(occulting_body, environment)?,
+                occulting_radius_km: resolve_body_radius(occulting_body, environment)?,
+                sun: resolve_body_source(sun, environment)?,
+            }),
             EventCondition::EclipseExit {
                 occulting_body,
                 sun,
-            } => {
-                let env = require_environment(self, environment)?;
-                Ok(PreparedEventCondition::EclipseExit {
-                    occulting_body: resolve_body_source(occulting_body, env)?,
-                    occulting_radius_km: resolve_body_radius(occulting_body, env)?,
-                    sun: resolve_body_source(sun, env)?,
-                })
-            }
+            } => Ok(PreparedEventCondition::EclipseExit {
+                occulting_body: resolve_body_source(occulting_body, environment)?,
+                occulting_radius_km: resolve_body_radius(occulting_body, environment)?,
+                sun: resolve_body_source(sun, environment)?,
+            }),
+        }
     }
 }
 
