@@ -80,7 +80,7 @@ impl PyPropagationRequest {
 impl PyPropagationRequest {
     pub(crate) fn to_core(&self) -> PyResult<PropagationRequest> {
         let scenario = self.scenario.to_core()?;
-        let spacecraft = self.spacecraft.to_core_spacecraft()?;
+        let spacecraft = self.spacecraft.to_core()?;
         let initial_state = self.state.to_core()?;
         let options = self.options.to_core_options()?;
         let maneuver_plan = self

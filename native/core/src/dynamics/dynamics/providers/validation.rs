@@ -56,6 +56,41 @@ pub(crate) fn validate_requirements(
     Ok(())
 }
 
+/// Validate dynamics-specific invariants (e.g. CR3BP mass-ratio present).
+pub(crate) fn validate_dynamics(
+    env: &ResolvedEnvironment,
+) -> LeibnizResult<()> {
+    use super::resolution::ResolvedDynamicsData;
+    match env.dynamics() {
+        ResolvedDynamicsData::Cr3bp { mass_ratio, .. } => {
+            if !mass_ratio.is_finite() || *mass_ratio <= 0.0 || *mass_ratio >= 1.0 {
+                return Err(LeibnizError::validation(format!(
+                    "CR3BP mass-ratio must be in (0, 1), got {mass_ratio}"
+                )));
+            }
+            Ok(())
+        }
+        ResolvedDynamicsData::TwoBody { mu } => {
+            if !mu.is_finite() || *mu <= 0.0 {
+                return Err(LeibnizError::validation(format!(
+                    "two-body mu must be positive and finite, got {mu}"
+                )));
+            }
+            Ok(())
+        }
+        ResolvedDynamicsData::NBody(data) => {
+            if !data.central_mu.is_finite() || data.central_mu <= 0.0 {
+                return Err(LeibnizError::validation(format!(
+                    "N-body central_mu must be positive and finite, got {}",
+                    data.central_mu
+                )));
+            }
+            Ok(())
+        }
+        ResolvedDynamicsData::None => Ok(()),
+    }
+}
+
 /// Validate that all perturbation bodies have necessary providers.
 pub(crate) fn validate_perturbation_bodies(
     env: &ResolvedEnvironment,
