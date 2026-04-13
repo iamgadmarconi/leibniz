@@ -1,5 +1,5 @@
 use super::{
-    event_conditions::{BuiltEventFn, PreparedEventCondition, build_event_fn},
+    event_conditions::{PreparedEventCondition, build_event_fn},
     segment::linspace,
 };
 use crate::{
@@ -10,13 +10,6 @@ use crate::{
     },
     runtime::errors::LeibnizResult,
 };
-
-/// Wraps an infallible `BuiltEventFn` into the `LeibnizResult`-returning
-/// closure that `EventFn::Custom` expects.
-fn wrap_event_fn(built: &BuiltEventFn) -> Box<dyn FnMut(f64, &[f64]) -> LeibnizResult<f64> + '_> {
-    let f = &built.func;
-    Box::new(move |t, y| Ok(f(t, y)))
-}
 
 pub(crate) fn find_nth_event(
     model: &dyn DynamicsModel,
@@ -87,8 +80,7 @@ pub(crate) fn find_nth_event(
                 let t_step_start = step_times[step_index - 1];
                 let state_step_start = &step_states[(step_index - 1) * dim..step_index * dim];
                 let refine_built = build_event_fn(condition);
-                let mut refine_func = wrap_event_fn(&refine_built);
-                let mut event_fn = EventFn::Custom(&mut *refine_func);
+                let mut event_fn = EventFn::Infallible(&*refine_built.func);
                 let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
                 let refine_eval = linspace(t_step_start, t_step_end, 5);
                 let refine_result = integrators::dispatch(

@@ -35,6 +35,9 @@ pub enum EventFn<'a> {
     /// Callback event function (e.g. from Python). Returns a scalar whose zero-crossings
     /// define events.
     Custom(&'a mut dyn FnMut(f64, &[f64]) -> LeibnizResult<f64>),
+    /// Infallible event function (e.g. from maneuver event conditions).
+    /// Like `Custom` but the closure cannot fail, so no `Result` wrapping is needed.
+    Infallible(&'a dyn Fn(f64, &[f64]) -> f64),
 }
 
 impl EventFn<'_> {
@@ -43,6 +46,7 @@ impl EventFn<'_> {
         match self {
             EventFn::Surface(ev) => Ok(ev.eval(t, y)),
             EventFn::Custom(f) => f(t, y),
+            EventFn::Infallible(f) => Ok(f(t, y)),
         }
     }
 }

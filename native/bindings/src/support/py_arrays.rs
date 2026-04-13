@@ -328,6 +328,30 @@ pub(crate) fn validate_finite_array(
     Ok(vec)
 }
 
+/// Parse a 1D NumPy array into a `[f64; N]` fixed array.
+///
+/// Requires at least `min_components` elements. Values beyond N are ignored;
+/// missing trailing components are zero-filled.
+pub(crate) fn parse_fixed_array<const N: usize>(
+    label: &str,
+    arr: PyReadonlyArray1<'_, f64>,
+    min_components: usize,
+) -> PyResult<[f64; N]> {
+    let slice = arr.as_slice()?;
+    if slice.len() < min_components {
+        return Err(PyValueError::new_err(format!(
+            "{label} must contain at least {min_components} components, got {}",
+            slice.len()
+        )));
+    }
+    validate_finite_slice(label, slice)?;
+    let mut full = [0.0; N];
+    for (idx, value) in slice.iter().take(N).enumerate() {
+        full[idx] = *value;
+    }
+    Ok(full)
+}
+
 /// Parse a 1D NumPy array into a `[f64; 6]` state vector.
 ///
 /// Requires at least `min_components` elements (typically 3 for position).

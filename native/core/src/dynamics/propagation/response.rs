@@ -5,7 +5,6 @@
 //! helpers.
 
 use super::{
-    diagnostics::collect_requested_accel_diagnostics,
     event_dispatch::EventAction,
     service::{
         EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
@@ -80,6 +79,29 @@ pub(crate) fn build_trajectory_owned(
         Some(result.derivatives_flat),
     )?;
     Ok((trajectory, event))
+}
+
+/// Build a `Frame` from the dynamics context and the prepared frame origin.
+pub(crate) fn build_frame_from_context(
+    ctx: &crate::dynamics::dynamics::DynamicsContext,
+    origin: super::service::PreparedFrameOrigin,
+) -> Frame {
+    let origin = origin.into_frame_origin();
+    let axes = match ctx.frame {
+        StateFrame::InertialCartesian => FrameAxes::Inertial(InertialAxes::J2000),
+        StateFrame::Cr3bpRotating => match &origin {
+            FrameOrigin::SystemBarycenter { primary, secondary } => FrameAxes::Synodic {
+                primary: primary.clone(),
+                secondary: secondary.clone(),
+            },
+            _ => FrameAxes::Synodic {
+                primary: "unknown".into(),
+                secondary: "unknown".into(),
+            },
+        },
+        StateFrame::Unknown => FrameAxes::Unknown,
+    };
+    Frame::new(origin, axes)
 }
 
 pub(crate) fn should_resample_maneuver_output_to_grid(
@@ -229,28 +251,22 @@ pub(crate) fn build_maneuver_report(
 
 /// An accumulated integration segment for response assembly.
 /// Wraps IntegrationResult with segment metadata.
+/// Per target spec: exactly 3 fields.
 #[derive(Debug, Clone)]
 pub(crate) struct IntegrationSegment {
-    /// The raw integration result for this segment (if available).
-    pub(crate) result: Option<IntegrationResult>,
+    /// The raw integration result for this segment.
+    pub(crate) result: IntegrationResult,
     pub(crate) segment_index: usize,
     pub(crate) is_burn_segment: bool,
-    pub(crate) t_start: f64,
-    pub(crate) t_end: f64,
-    pub(crate) accepted_steps: usize,
-    pub(crate) rejected_steps: usize,
-    pub(crate) event_hit: bool,
 }
 
 impl PartialEq for IntegrationSegment {
     fn eq(&self, other: &Self) -> bool {
         self.segment_index == other.segment_index
             && self.is_burn_segment == other.is_burn_segment
-            && self.t_start == other.t_start
-            && self.t_end == other.t_end
-            && self.accepted_steps == other.accepted_steps
-            && self.rejected_steps == other.rejected_steps
-            && self.event_hit == other.event_hit
+            && self.result.dim == other.result.dim
+            && self.result.times == other.result.times
+            && self.result.states_flat == other.result.states_flat
     }
 }
 
@@ -332,7 +348,6 @@ impl ResponseBuilder {
     }
 
     /// Set the already-assembled maneuver execution report.
-    /// Backward-compatible bridge used by service.rs.
     pub(crate) fn set_maneuver_report(&mut self, report: ManeuverExecutionReport) {
         self.maneuver_report = Some(report);
     }
@@ -351,15 +366,18 @@ impl ResponseBuilder {
         self.event_log.push(event);
     }
 
-    /// Spec-compliant build: assemble the final `PropagationResponse` from
-    /// accumulated segments using trajectory metadata, frame, and unit system.
+    /// Access accumulated segments for diagnostics computation.
+    pub(crate) fn segments(&self) -> &[IntegrationSegment] {
+        &self.segments
+    }
+
+    /// Assemble the final `PropagationResponse` from accumulated segments
+    /// using trajectory metadata, frame, and unit system.
     ///
-    /// This is the target API per the spec. `metadata`, `frame`, and `units`
-    /// are constructed by `run_prepared()` from the `PreparedPropagation`'s
-    /// internal fields (all private). `run_prepared()` already derives these
-    /// values today.
-    #[allow(dead_code)]
-    pub(crate) fn build_from_metadata(
+    /// Per target spec: `metadata`, `frame`, and `units` are constructed
+    /// by `run_prepared()` from the `PreparedPropagation`'s internal
+    /// fields (all private).
+    pub(crate) fn build(
         self,
         metadata: TrajectoryMetadata,
         frame: Frame,
@@ -377,8 +395,17 @@ impl ResponseBuilder {
                 "propagation response requires at least one recorded integration segment",
             ));
         }
-        Self::validate_segment_shapes_static(&segments)?;
-        Self::validate_segment_ordering_static(&segments)?;
+
+        // Validate segment ordering
+        for pair in segments.windows(2) {
+            let t_end_prev = pair[0].result.times.last().copied().unwrap_or(f64::NAN);
+            let t_start_next = pair[1].result.times.first().copied().unwrap_or(f64::NAN);
+            if t_start_next + 1.0e-12 < t_end_prev {
+                return Err(crate::runtime::errors::LeibnizError::validation(
+                    "propagation response received non-monotonic segment time bounds",
+                ));
+            }
+        }
 
         let logged_event = Self::logged_event_outcome(&event_log);
         let maneuver_report = maneuver_report.or_else(|| {
@@ -401,26 +428,17 @@ impl ResponseBuilder {
             }
         });
 
-        // Stitch segment results into a single trajectory if we have them
-        // For now, return an error if no result data is available
-        let first_result = segments.iter().find_map(|s| s.result.as_ref());
-        let result = match first_result {
-            Some(r) => r.clone(),
-            None => {
-                return Err(crate::runtime::errors::LeibnizError::validation(
-                    "build_from_metadata requires segment results to be populated",
-                ));
-            }
-        };
+        // Stitch all segment results into a single combined result
+        let stitched = Self::stitch_segments(&segments)?;
 
         let trajectory = Trajectory::new(
-            result.times,
-            result.states_flat,
-            result.dim,
+            stitched.times,
+            stitched.states_flat,
+            stitched.dim,
             frame,
             units,
             metadata,
-            Some(result.derivatives_flat),
+            Some(stitched.derivatives_flat),
         )?;
 
         let provider_cache_stats = Default::default();
@@ -436,80 +454,89 @@ impl ResponseBuilder {
         })
     }
 
-    /// Backward-compatible build: assemble the final `PropagationResponse`
-    /// from accumulated data plus the full integration result and dynamics.
-    ///
-    /// This signature is retained for the current `service.rs` call site.
-    pub(crate) fn build(
-        self,
-        result: IntegrationResult,
-        dynamics: &crate::dynamics::dynamics::PreparedDynamics<'_>,
-        diagnostics: super::diagnostics::DiagnosticsOptions,
-        output_sampling: crate::dynamics::propagation::options::OutputSampling,
-        t_eval: &[f64],
-        epoch_et: Option<f64>,
-        origin: PreparedFrameOrigin,
-    ) -> LeibnizResult<PropagationResponse> {
-        let Self {
-            segments,
-            maneuver_outcomes: _,
-            maneuver_report,
-            accel_diagnostics: accel_diagnostics_override,
-            event_log,
-        } = self;
+    /// Stitch multiple segment results into a single IntegrationResult.
+    fn stitch_segments(segments: &[IntegrationSegment]) -> LeibnizResult<IntegrationResult> {
         if segments.is_empty() {
             return Err(crate::runtime::errors::LeibnizError::validation(
-                "propagation response requires at least one recorded integration segment",
+                "cannot stitch zero segments",
             ));
         }
-        if segments
-            .iter()
-            .enumerate()
-            .any(|(index, segment)| segment.segment_index != index)
-        {
-            return Err(crate::runtime::errors::LeibnizError::validation(
-                "propagation response received non-sequential segment metadata",
-            ));
-        }
-        if segments
-            .windows(2)
-            .any(|pair| pair[1].t_start + 1.0e-12 < pair[0].t_end)
-        {
-            return Err(crate::runtime::errors::LeibnizError::validation(
-                "propagation response received non-monotonic segment time bounds",
-            ));
-        }
-        Self::validate_segment_shapes_static(&segments)?;
-        Self::validate_segment_step_totals(&segments, &result)?;
-        Self::validate_event_records(&segments, &event_log, result.dim)?;
 
-        let logged_event = Self::logged_event_outcome(&event_log);
-        let accel_diagnostics = accel_diagnostics_override.or_else(|| {
-            collect_requested_accel_diagnostics(diagnostics, &result, dynamics.model.as_ref())
-        });
-        let (mut trajectory, event) =
-            build_trajectory_owned(result, dynamics.model.as_ref(), epoch_et, origin)?;
-        let event = logged_event.or(event);
-        if matches!(
-            output_sampling,
-            crate::dynamics::propagation::options::OutputSampling::RequestedGrid
-        ) && should_resample_maneuver_output_to_grid(&trajectory, t_eval)
-        {
-            trajectory = trajectory.sample_at(t_eval)?;
+        let first = &segments[0].result;
+        let dim = first.dim;
+        let mut times: Vec<f64> = Vec::new();
+        let mut states_flat: Vec<f64> = Vec::new();
+        let mut derivatives_flat: Vec<f64> = Vec::new();
+        let mut accepted_steps = 0usize;
+        let mut rejected_steps = 0usize;
+        let mut event_hit = false;
+        let mut event_time = None;
+        let mut event_state = None;
+        let mut event_edge = None;
+        let mut event_value = None;
+
+        for segment in segments {
+            let r = &segment.result;
+            if r.dim != dim {
+                return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                    "segment dimension mismatch: expected {dim}, got {}",
+                    r.dim
+                )));
+            }
+
+            // Handle overlapping boundary points between segments
+            let row_offset: usize = match (times.last().copied(), r.times.first().copied()) {
+                (Some(prev), Some(curr)) if (curr - prev).abs() <= 1.0e-12 => {
+                    // Overlapping boundary: replace the last row
+                    let state_start = states_flat.len().saturating_sub(dim);
+                    if r.states_flat.len() >= dim {
+                        states_flat[state_start..].copy_from_slice(&r.states_flat[..dim]);
+                    }
+                    let deriv_start = derivatives_flat.len().saturating_sub(dim);
+                    if r.derivatives_flat.len() >= dim {
+                        derivatives_flat[deriv_start..].copy_from_slice(&r.derivatives_flat[..dim]);
+                    }
+                    1
+                }
+                (Some(prev), Some(curr)) if curr < prev => {
+                    return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                        "segment stitching found non-monotonic times: {prev} then {curr}"
+                    )));
+                }
+                _ => 0,
+            };
+
+            if row_offset < r.times.len() {
+                times.extend(r.times.iter().skip(row_offset));
+                states_flat.extend(r.states_flat.iter().skip(row_offset * dim));
+                derivatives_flat.extend(r.derivatives_flat.iter().skip(row_offset * dim));
+            }
+
+            accepted_steps += r.accepted_steps;
+            rejected_steps += r.rejected_steps;
+            if r.event_hit {
+                event_hit = true;
+                event_time = r.event_time;
+                event_state = r.event_state.clone();
+                event_edge = r.event_edge;
+                event_value = r.event_value;
+            }
         }
-        let provider_cache_stats = dynamics
-            .environment
-            .as_ref()
-            .map(|env| env.cache_stats())
-            .unwrap_or_default();
-        let egm_cache_stats = gravity_coeff_cache_snapshot().stats;
-        Ok(PropagationResponse {
-            trajectory,
-            event,
-            maneuver_report,
-            accel_diagnostics,
-            provider_cache_stats,
-            egm_cache_stats,
+
+        Ok(IntegrationResult {
+            dim,
+            times,
+            states_flat,
+            derivatives_flat,
+            internal_times: None,
+            internal_states_flat: None,
+            accepted_steps,
+            rejected_steps,
+            event_hit,
+            event_time,
+            event_state,
+            event_edge,
+            event_value,
         })
     }
 
@@ -521,153 +548,15 @@ impl ResponseBuilder {
             .or_else(|| events.last())?;
         Some(logged.to_outcome())
     }
-
-    fn validate_segment_shapes_static(segments: &[IntegrationSegment]) -> LeibnizResult<()> {
-        for segment in segments {
-            if !segment.t_start.is_finite() || !segment.t_end.is_finite() {
-                return Err(crate::runtime::errors::LeibnizError::validation(format!(
-                    "propagation response received non-finite bounds for segment {}",
-                    segment.segment_index
-                )));
-            }
-            if segment.t_end + 1.0e-12 < segment.t_start {
-                return Err(crate::runtime::errors::LeibnizError::validation(format!(
-                    "propagation response received inverted bounds for segment {}",
-                    segment.segment_index
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_segment_ordering_static(segments: &[IntegrationSegment]) -> LeibnizResult<()> {
-        if segments
-            .windows(2)
-            .any(|pair| pair[1].t_start + 1.0e-12 < pair[0].t_end)
-        {
-            return Err(crate::runtime::errors::LeibnizError::validation(
-                "propagation response received non-monotonic segment time bounds",
-            ));
-        }
-        Ok(())
-    }
-
-    fn validate_segment_step_totals(
-        segments: &[IntegrationSegment],
-        result: &IntegrationResult,
-    ) -> LeibnizResult<()> {
-        let accepted_steps = segments
-            .iter()
-            .map(|segment| segment.accepted_steps)
-            .sum::<usize>();
-        let rejected_steps = segments
-            .iter()
-            .map(|segment| segment.rejected_steps)
-            .sum::<usize>();
-        if accepted_steps != result.accepted_steps || rejected_steps != result.rejected_steps {
-            return Err(crate::runtime::errors::LeibnizError::validation(format!(
-                "propagation response segment step totals ({accepted_steps} accepted, {rejected_steps} rejected) do not match integration result ({}, {})",
-                result.accepted_steps, result.rejected_steps
-            )));
-        }
-        Ok(())
-    }
-
-    fn validate_event_records(
-        segments: &[IntegrationSegment],
-        events: &[EventRecord],
-        result_dim: usize,
-    ) -> LeibnizResult<()> {
-        let mut previous_event_time = None;
-        for event in events {
-            if !event.epoch_et.is_finite() {
-                return Err(crate::runtime::errors::LeibnizError::validation(
-                    "propagation response received a non-finite logged event epoch",
-                ));
-            }
-            if let Some(previous_time) = previous_event_time {
-                if event.epoch_et + 1.0e-12 < previous_time {
-                    return Err(crate::runtime::errors::LeibnizError::validation(format!(
-                        "propagation response logged non-monotonic event epochs: {previous_time} then {}",
-                        event.epoch_et
-                    )));
-                }
-            }
-            previous_event_time = Some(event.epoch_et);
-            if !event.state.is_empty() && event.state.len() != result_dim {
-                return Err(crate::runtime::errors::LeibnizError::validation(format!(
-                    "propagation response logged event state length {} does not match trajectory dimension {result_dim}",
-                    event.state.len()
-                )));
-            }
-            if !segments.iter().any(|segment| {
-                segment.event_hit
-                    && event.epoch_et + 1.0e-12 >= segment.t_start
-                    && event.epoch_et - 1.0e-12 <= segment.t_end
-            }) {
-                return Err(crate::runtime::errors::LeibnizError::validation(format!(
-                    "propagation response logged event at {} outside all event-hit segment bounds",
-                    event.epoch_et,
-                )));
-            }
-        }
-        for segment in segments.iter().filter(|segment| segment.event_hit) {
-            if !events.iter().any(|event| {
-                event.epoch_et + 1.0e-12 >= segment.t_start
-                    && event.epoch_et - 1.0e-12 <= segment.t_end
-            }) {
-                return Err(crate::runtime::errors::LeibnizError::validation(format!(
-                    "propagation response recorded an event-hit segment {} without a matching logged event",
-                    segment.segment_index
-                )));
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
-
     use super::*;
-    use crate::dynamics::dynamics::{
-        AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, PreparedDynamics,
+    use crate::{
+        dynamics::{dynamics::context::UnitSystem, trajectory::TrajectoryMetadata},
+        environment::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     };
-
-    struct DummyDynamics;
-
-    impl DynamicsModel for DummyDynamics {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
-        fn name(&self) -> &'static str {
-            "dummy"
-        }
-
-        fn dim(&self) -> usize {
-            6
-        }
-
-        fn rhs(&self, _t: f64, _y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-            dy.fill(0.0);
-            Ok(())
-        }
-
-        fn context(&self) -> DynamicsContext {
-            DynamicsContext::inertial_translational()
-        }
-    }
-
-    impl AccelDiagnosticsProvider for DummyDynamics {}
-
-    fn prepared_dynamics() -> PreparedDynamics<'static> {
-        PreparedDynamics {
-            model: Box::new(DummyDynamics),
-            environment: None,
-        }
-    }
 
     fn sample_result() -> IntegrationResult {
         IntegrationResult {
@@ -689,22 +578,31 @@ mod tests {
         }
     }
 
+    fn test_metadata() -> TrajectoryMetadata {
+        TrajectoryMetadata {
+            epoch_et: None,
+            state_layout: crate::dynamics::dynamics::context::StateLayout::Translational6,
+            accepted_steps: 8,
+            rejected_steps: 0,
+        }
+    }
+
+    fn test_frame() -> Frame {
+        Frame::new(
+            FrameOrigin::Opaque("TEST".into()),
+            FrameAxes::Inertial(InertialAxes::J2000),
+        )
+    }
+
+    fn test_units() -> UnitSystem {
+        UnitSystem::DimensionalKm
+    }
+
     #[test]
     fn build_requires_recorded_segments() {
-        let dynamics = prepared_dynamics();
         let builder = ResponseBuilder::new();
 
-        let error = match builder.build(
-            sample_result(),
-            &dynamics,
-            super::super::diagnostics::DiagnosticsOptions::default(),
-            crate::dynamics::propagation::options::OutputSampling::RuntimeAcceptedSteps,
-            &[0.0, 10.0],
-            None,
-            PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
-                "TEST".into(),
-            )),
-        ) {
+        let error = match builder.build(test_metadata(), test_frame(), test_units()) {
             Ok(_) => panic!("builder should reject an empty segment log"),
             Err(error) => error,
         };
@@ -718,18 +616,29 @@ mod tests {
     }
 
     #[test]
-    fn build_prefers_last_terminal_logged_event() {
-        let dynamics = prepared_dynamics();
+    fn build_assembles_single_segment() {
         let mut builder = ResponseBuilder::new();
         builder.push_segment(IntegrationSegment {
-            result: None,
+            result: sample_result(),
             segment_index: 0,
             is_burn_segment: false,
-            t_start: 0.0,
-            t_end: 10.0,
-            accepted_steps: 8,
-            rejected_steps: 0,
-            event_hit: true,
+        });
+
+        let response = builder
+            .build(test_metadata(), test_frame(), test_units())
+            .expect("builder should assemble a response");
+
+        assert!(response.event.is_none());
+        assert!(response.maneuver_report.is_none());
+    }
+
+    #[test]
+    fn build_prefers_last_terminal_logged_event() {
+        let mut builder = ResponseBuilder::new();
+        builder.push_segment(IntegrationSegment {
+            result: sample_result(),
+            segment_index: 0,
+            is_burn_segment: false,
         });
         builder.push_event(EventRecord {
             event_index: 0,
@@ -747,17 +656,7 @@ mod tests {
         });
 
         let response = builder
-            .build(
-                sample_result(),
-                &dynamics,
-                super::super::diagnostics::DiagnosticsOptions::default(),
-                crate::dynamics::propagation::options::OutputSampling::RuntimeAcceptedSteps,
-                &[0.0, 10.0],
-                None,
-                PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
-                    "TEST".into(),
-                )),
-            )
+            .build(test_metadata(), test_frame(), test_units())
             .expect("builder should assemble a response");
 
         let event = response
@@ -766,125 +665,6 @@ mod tests {
         assert_eq!(event.time, 6.0);
         assert_eq!(event.edge, crate::dynamics::events::EventEdge::Falling);
         assert_eq!(event.state, vec![2.0; 6]);
-    }
-
-    #[test]
-    fn build_rejects_mismatched_segment_step_totals() {
-        let dynamics = prepared_dynamics();
-        let mut builder = ResponseBuilder::new();
-        builder.push_segment(IntegrationSegment {
-            result: None,
-            segment_index: 0,
-            is_burn_segment: false,
-            t_start: 0.0,
-            t_end: 10.0,
-            accepted_steps: 7,
-            rejected_steps: 0,
-            event_hit: false,
-        });
-
-        let error = match builder.build(
-            sample_result(),
-            &dynamics,
-            super::super::diagnostics::DiagnosticsOptions::default(),
-            crate::dynamics::propagation::options::OutputSampling::RuntimeAcceptedSteps,
-            &[0.0, 10.0],
-            None,
-            PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
-                "TEST".into(),
-            )),
-        ) {
-            Ok(_) => panic!("builder should reject inconsistent step totals"),
-            Err(error) => error,
-        };
-
-        assert!(
-            error.to_string().contains("segment step totals"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn build_rejects_event_hit_segment_without_logged_event() {
-        let dynamics = prepared_dynamics();
-        let mut builder = ResponseBuilder::new();
-        builder.push_segment(IntegrationSegment {
-            result: None,
-            segment_index: 0,
-            is_burn_segment: false,
-            t_start: 0.0,
-            t_end: 10.0,
-            accepted_steps: 8,
-            rejected_steps: 0,
-            event_hit: true,
-        });
-
-        let error = match builder.build(
-            sample_result(),
-            &dynamics,
-            super::super::diagnostics::DiagnosticsOptions::default(),
-            crate::dynamics::propagation::options::OutputSampling::RuntimeAcceptedSteps,
-            &[0.0, 10.0],
-            None,
-            PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
-                "TEST".into(),
-            )),
-        ) {
-            Ok(_) => panic!("builder should require a logged event for event-hit segments"),
-            Err(error) => error,
-        };
-
-        assert!(
-            error
-                .to_string()
-                .contains("without a matching logged event"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn build_rejects_logged_event_outside_segment_bounds() {
-        let dynamics = prepared_dynamics();
-        let mut builder = ResponseBuilder::new();
-        builder.push_segment(IntegrationSegment {
-            result: None,
-            segment_index: 0,
-            is_burn_segment: false,
-            t_start: 0.0,
-            t_end: 10.0,
-            accepted_steps: 8,
-            rejected_steps: 0,
-            event_hit: true,
-        });
-        builder.push_event(EventRecord {
-            event_index: 0,
-            epoch_et: 12.0,
-            state: vec![1.0; 6],
-            direction: 1,
-            action_taken: EventAction::Continue,
-        });
-
-        let error = match builder.build(
-            sample_result(),
-            &dynamics,
-            super::super::diagnostics::DiagnosticsOptions::default(),
-            crate::dynamics::propagation::options::OutputSampling::RuntimeAcceptedSteps,
-            &[0.0, 10.0],
-            None,
-            PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
-                "TEST".into(),
-            )),
-        ) {
-            Ok(_) => panic!("builder should reject out-of-bounds logged events"),
-            Err(error) => error,
-        };
-
-        assert!(
-            error
-                .to_string()
-                .contains("outside all event-hit segment bounds"),
-            "unexpected error: {error}"
-        );
     }
 
     #[test]
@@ -937,25 +717,62 @@ mod tests {
     }
 
     #[test]
-    fn build_from_metadata_exists() {
+    fn integration_segment_has_exactly_three_fields() {
         let source = include_str!("response.rs");
         let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
 
         assert!(
-            production_source.contains("fn build_from_metadata("),
-            "ResponseBuilder should have a build_from_metadata method per spec"
+            production_source.contains("pub(crate) result: IntegrationResult"),
+            "IntegrationSegment should have result field per spec"
         );
         assert!(
-            production_source.contains("metadata: TrajectoryMetadata"),
-            "build_from_metadata should accept TrajectoryMetadata"
+            production_source.contains("pub(crate) segment_index: usize"),
+            "IntegrationSegment should have segment_index field per spec"
         );
         assert!(
-            production_source.contains("frame: Frame"),
-            "build_from_metadata should accept Frame"
+            production_source.contains("pub(crate) is_burn_segment: bool"),
+            "IntegrationSegment should have is_burn_segment field per spec"
+        );
+        // Must NOT have legacy fields
+        assert!(
+            !production_source.contains("pub(crate) t_start: f64"),
+            "IntegrationSegment should not have t_start field per spec"
         );
         assert!(
-            production_source.contains("units: crate::dynamics::dynamics::context::UnitSystem"),
-            "build_from_metadata should accept UnitSystem"
+            !production_source.contains("pub(crate) t_end: f64"),
+            "IntegrationSegment should not have t_end field per spec"
+        );
+        assert!(
+            !production_source.contains("pub(crate) accepted_steps: usize"),
+            "IntegrationSegment should not have accepted_steps field per spec"
+        );
+        assert!(
+            !production_source.contains("pub(crate) rejected_steps: usize"),
+            "IntegrationSegment should not have rejected_steps field per spec"
+        );
+        assert!(
+            !production_source.contains("pub(crate) event_hit: bool"),
+            "IntegrationSegment should not have event_hit field per spec"
+        );
+    }
+
+    #[test]
+    fn legacy_build_removed() {
+        let source = include_str!("response.rs");
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            !production_source.contains("fn build_from_metadata("),
+            "build_from_metadata should be renamed to build per spec"
+        );
+        assert!(
+            !production_source.contains("diagnostics: super::diagnostics::DiagnosticsOptions"),
+            "legacy build should not accept DiagnosticsOptions parameter"
+        );
+        assert!(
+            !production_source
+                .contains("output_sampling: crate::dynamics::propagation::options::OutputSampling"),
+            "legacy build should not accept OutputSampling parameter"
         );
     }
 }
