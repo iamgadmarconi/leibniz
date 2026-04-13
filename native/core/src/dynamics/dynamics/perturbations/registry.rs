@@ -1,14 +1,11 @@
 use super::{
-    Perturbation,
-    config::{PerturbationConfig, PerturbationKind},
+    config::PerturbationKind,
     drag, gravity, gravity_egm2008, srp,
 };
-use crate::{dynamics::dynamics::providers::ProviderQuery, runtime::errors::LeibnizResult};
 
 pub(crate) struct PerturbationDescriptor {
     pub kind: PerturbationKind,
     pub id: &'static str,
-    pub build: fn(PerturbationConfig, &dyn ProviderQuery) -> LeibnizResult<Box<dyn Perturbation>>,
 }
 
 const PERTURBATION_DESCRIPTORS: [PerturbationDescriptor; 4] = [
@@ -47,19 +44,6 @@ pub(crate) fn parse_kind(value: &str) -> Option<PerturbationKind> {
 #[cfg(test)]
 mod tests {
     use super::{descriptors, supported_ids};
-    use crate::{
-        dynamics::dynamics::{
-            perturbations::{Perturbation, config::PerturbationConfig},
-            providers::ProviderQuery,
-        },
-        runtime::errors::LeibnizResult,
-    };
-
-    fn assert_provider_query_builder(
-        build: fn(PerturbationConfig, &dyn ProviderQuery) -> LeibnizResult<Box<dyn Perturbation>>,
-    ) {
-        let _ = build;
-    }
 
     #[test]
     fn supported_ids_are_descriptor_driven() {
@@ -70,12 +54,5 @@ mod tests {
                 .collect::<Vec<_>>(),
             supported_ids()
         );
-    }
-
-    #[test]
-    fn descriptor_builders_consume_provider_query() {
-        for descriptor in descriptors() {
-            assert_provider_query_builder(descriptor.build);
-        }
     }
 }

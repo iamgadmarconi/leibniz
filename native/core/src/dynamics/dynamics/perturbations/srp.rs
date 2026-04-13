@@ -2,12 +2,13 @@ use std::sync::Arc;
 
 use super::{
     Perturbation, PerturbationStepContext,
-    config::{PerturbationConfig, PerturbationKind},
+    config::PerturbationKind,
     ephemeris::EphemerisProvider,
     registry::PerturbationDescriptor,
+    build::PerturbationProviders,
 };
 use crate::{
-    dynamics::dynamics::{DynamicsState, providers::ProviderQuery},
+    dynamics::dynamics::DynamicsState,
     runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::math::{dot3, norm3, scale3, sub3},
 };
@@ -67,38 +68,18 @@ pub(crate) const fn descriptor() -> PerturbationDescriptor {
     PerturbationDescriptor {
         kind: PerturbationKind::Srp,
         id: "srp",
-        build,
     }
 }
 
-pub(crate) fn build(
-    config: PerturbationConfig,
-    env: &dyn ProviderQuery,
-) -> LeibnizResult<Box<dyn Perturbation>> {
-    let PerturbationConfig::Srp {
-        occulting_body,
-        cr,
-        area_m2,
-        occulting_body_radius_km,
-        sun_radius_km,
-        eclipse_model,
-    } = config
-    else {
-        unreachable!("srp descriptor received non-srp config")
-    };
-    build_from_parts(occulting_body, cr, area_m2, occulting_body_radius_km, sun_radius_km, eclipse_model, env)
-}
-
-pub(crate) fn build_from_parts(
-    occulting_body: crate::mission::scenario::BodyId,
+pub(crate) fn build_srp(
     cr: f64,
     area_m2: crate::runtime::units::AreaM2,
     occulting_body_radius_km: crate::runtime::units::BodyRadiusKm,
     sun_radius_km: crate::runtime::units::BodyRadiusKm,
     eclipse_model: EclipseModel,
-    env: &dyn ProviderQuery,
+    providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
-    let sun_provider = env.sun_provider().ok_or_else(|| {
+    let sun_provider = providers.sun.as_ref().ok_or_else(|| {
         LeibnizError::ValueError("SRP requires sun ephemeris (sun_positions_flat)".into())
     })?;
     Ok(Box::new(SolarRadiationPressure::new(
@@ -108,7 +89,7 @@ pub(crate) fn build_from_parts(
         eclipse_model,
         sun_radius_km.raw(),
         occulting_body_radius_km.raw(),
-        env.body_provider(&occulting_body).cloned(),
+        providers.ephemeris.clone(),
     )))
 }
 

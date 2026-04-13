@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use super::{
     Perturbation, PerturbationStepContext,
-    config::{PerturbationConfig, PerturbationKind},
+    config::PerturbationKind,
     ephemeris::EphemerisProvider,
     registry::PerturbationDescriptor,
     rotation::RotationProvider,
+    build::PerturbationProviders,
 };
 use crate::{
-    dynamics::dynamics::providers::ProviderQuery, runtime::errors::LeibnizResult, math::numerics::math::sub3,
+    runtime::errors::LeibnizResult, math::numerics::math::sub3,
 };
 
 pub trait GravityFieldModel: Send + Sync {
@@ -39,36 +40,16 @@ pub(crate) const fn zonal_harmonics_descriptor() -> PerturbationDescriptor {
     PerturbationDescriptor {
         kind: PerturbationKind::ZonalHarmonics,
         id: "zonal_harmonics",
-        build: build_zonal_harmonics,
     }
 }
 
-pub(crate) fn build_zonal_harmonics(
-    config: PerturbationConfig,
-    env: &dyn ProviderQuery,
-) -> LeibnizResult<Box<dyn Perturbation>> {
-    let PerturbationConfig::ZonalHarmonics {
-        body,
-        body_mu,
-        body_radius,
-        j_coeffs,
-        pole_ra,
-        pole_dec,
-    } = config
-    else {
-        unreachable!("zonal harmonics descriptor received non-zonal config")
-    };
-    build_zonal_from_parts(body, body_mu, body_radius, j_coeffs, pole_ra, pole_dec, env)
-}
-
-pub(crate) fn build_zonal_from_parts(
-    body: crate::mission::scenario::BodyId,
+pub(crate) fn build_zonal(
     body_mu: crate::runtime::units::GravParam,
     body_radius: crate::runtime::units::BodyRadiusKm,
     j_coeffs: Vec<f64>,
     pole_ra: crate::runtime::units::AngleDeg,
     pole_dec: crate::runtime::units::AngleDeg,
-    env: &dyn ProviderQuery,
+    providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     let field = Box::new(ZonalFieldModel::new(
         body_mu.raw(),
@@ -81,7 +62,7 @@ pub(crate) fn build_zonal_from_parts(
     ));
     Ok(Box::new(GravityModelPerturbation::new(
         field,
-        env.body_provider(&body).cloned(),
+        providers.ephemeris.clone(),
         Some(pole_rotation),
         "gravity.zonal",
     )))

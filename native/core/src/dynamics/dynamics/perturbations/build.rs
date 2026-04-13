@@ -1,12 +1,89 @@
-use super::{Perturbation, config::PerturbationConfig, registry};
-use crate::{dynamics::dynamics::providers::ProviderQuery, runtime::errors::LeibnizResult};
+use std::sync::Arc;
+
+use super::{
+    Perturbation,
+    config::PerturbationConfig,
+    drag, gravity, gravity_egm2008, srp,
+    ephemeris::EphemerisProvider,
+    rotation::RotationProvider,
+};
+use crate::{
+    dynamics::dynamics::providers::ProviderQuery,
+    mission::scenario::BodyId,
+    runtime::errors::LeibnizResult,
+};
+
+/// Bundled provider references for perturbation construction.
+///
+/// Constructed once per body in `build()` and passed to individual
+/// perturbation builders, avoiding repeated lookups against the
+/// environment.
+pub(crate) struct PerturbationProviders {
+    pub ephemeris: Option<Arc<EphemerisProvider>>,
+    pub rotation: Option<Arc<RotationProvider>>,
+    pub sun: Option<Arc<EphemerisProvider>>,
+    pub central_body_rotation: Option<Arc<RotationProvider>>,
+}
+
+impl PerturbationProviders {
+    /// Extract providers from the resolved environment for the given body.
+    pub fn from_env(env: &dyn ProviderQuery, body: &BodyId) -> Self {
+        Self {
+            ephemeris: env.body_provider(body).cloned(),
+            rotation: env.rotation_provider(body).cloned(),
+            sun: env.sun_provider().cloned(),
+            central_body_rotation: env.central_body_rotation().cloned(),
+        }
+    }
+}
 
 pub(crate) fn build(
     config: PerturbationConfig,
     env: &dyn ProviderQuery,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
-    let descriptor = registry::descriptor(config.kind());
-    (descriptor.build)(config, env)
+    match config {
+        PerturbationConfig::Drag {
+            body,
+            drag: drag_params,
+            atmosphere,
+        } => {
+            let providers = PerturbationProviders::from_env(env, &body);
+            drag::build_drag(drag_params, atmosphere, &providers)
+        }
+        PerturbationConfig::ZonalHarmonics {
+            body,
+            body_mu,
+            body_radius,
+            j_coeffs,
+            pole_ra,
+            pole_dec,
+        } => {
+            let providers = PerturbationProviders::from_env(env, &body);
+            gravity::build_zonal(body_mu, body_radius, j_coeffs, pole_ra, pole_dec, &providers)
+        }
+        PerturbationConfig::Egm2008 {
+            body,
+            body_mu,
+            body_radius,
+            coeff_path,
+            degree,
+            order,
+        } => {
+            let providers = PerturbationProviders::from_env(env, &body);
+            gravity_egm2008::build_egm2008(body_mu, body_radius, coeff_path, degree, order, &providers)
+        }
+        PerturbationConfig::Srp {
+            occulting_body,
+            cr,
+            area_m2,
+            occulting_body_radius_km,
+            sun_radius_km,
+            eclipse_model,
+        } => {
+            let providers = PerturbationProviders::from_env(env, &occulting_body);
+            srp::build_srp(cr, area_m2, occulting_body_radius_km, sun_radius_km, eclipse_model, &providers)
+        }
+    }
 }
 
 pub(crate) fn build_many(

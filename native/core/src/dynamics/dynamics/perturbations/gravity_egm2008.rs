@@ -1,16 +1,14 @@
 use std::sync::Arc;
 
 use super::{
-    config::{PerturbationConfig, PerturbationKind},
+    config::PerturbationKind,
     egm_coefficients::EgmCoefficients,
     egm_service::EgmCoefficientService,
     gravity::{GravityFieldModel, GravityModelPerturbation},
     registry::PerturbationDescriptor,
+    build::PerturbationProviders,
 };
-use crate::{
-    dynamics::dynamics::providers::ProviderQuery,
-    runtime::errors::{LeibnizError, LeibnizResult},
-};
+use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 pub struct Egm2008FieldModel {
     mu: f64,
@@ -45,36 +43,16 @@ pub(crate) const fn descriptor() -> PerturbationDescriptor {
     PerturbationDescriptor {
         kind: PerturbationKind::Egm2008,
         id: "egm2008",
-        build,
     }
 }
 
-pub(crate) fn build(
-    config: PerturbationConfig,
-    env: &dyn ProviderQuery,
-) -> LeibnizResult<Box<dyn super::Perturbation>> {
-    let PerturbationConfig::Egm2008 {
-        body,
-        body_mu,
-        body_radius,
-        coeff_path,
-        degree,
-        order,
-    } = config
-    else {
-        unreachable!("egm2008 descriptor received non-egm2008 config")
-    };
-    build_from_parts(body, body_mu, body_radius, coeff_path, degree, order, env)
-}
-
-pub(crate) fn build_from_parts(
-    body: crate::mission::scenario::BodyId,
+pub(crate) fn build_egm2008(
     body_mu: crate::runtime::units::GravParam,
     body_radius: crate::runtime::units::BodyRadiusKm,
     coeff_path: String,
     degree: usize,
     order: usize,
-    env: &dyn ProviderQuery,
+    providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn super::Perturbation>> {
     if coeff_path.trim().is_empty() {
         return Err(LeibnizError::ValueError(
@@ -85,14 +63,14 @@ pub(crate) fn build_from_parts(
         .map_err(LeibnizError::provider_config)?;
     let field = Egm2008FieldModel::new(body_mu.raw(), body_radius.raw(), coeffs)
         .map_err(LeibnizError::provider_config)?;
-    let rot = env.rotation_provider(&body).ok_or_else(|| {
+    let rot = providers.rotation.as_ref().ok_or_else(|| {
         LeibnizError::ValueError(
             "egm2008 perturbation requires sampled body-fixed rotation matrices".into(),
         )
     })?;
     Ok(Box::new(GravityModelPerturbation::new(
         Box::new(field),
-        env.body_provider(&body).cloned(),
+        providers.ephemeris.clone(),
         Some(rot.clone()),
         "gravity.egm2008",
     )))
