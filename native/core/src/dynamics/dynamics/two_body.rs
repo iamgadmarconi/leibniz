@@ -110,10 +110,6 @@ impl DynamicsModel for TwoBody {
         DynamicsContext::inertial_translational()
     }
 
-    fn model_spec(&self) -> Option<ModelSpec> {
-        Some(self.model_spec())
-    }
-
     fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         self.fill_rhs([y[0], y[1], y[2]], [y[3], y[4], y[5]], dy);
         Ok(())
