@@ -10,8 +10,8 @@ use super::{
 };
 use crate::{
     dynamics::dynamics::{
-        AccelDiagnosticsProvider, DynamicsContext, DynamicsModel, DynamicsState,
-        VariationalState42,
+        DynamicsModel, DynamicsState,
+        TimeReversal, VariationalState42,
         cr3bp::{Cr3bp, Cr3bpVariational},
     },
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -241,7 +241,7 @@ fn propagate_branch(
     request: &Cr3bpManifoldRequest,
 ) -> LeibnizResult<Trajectory> {
     if reversed_time {
-        let model = TimeReversedCr3bp { mu };
+        let model = TimeReversal::new(Cr3bp::new(mu, None));
         let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
         let result = crate::dynamics::integrators::dispatch(
             integrator_config(request),
@@ -376,40 +376,6 @@ fn unpack_states<const N: usize>(flat: &[f64]) -> LeibnizResult<Vec<[f64; N]>> {
         })
         .collect())
 }
-
-#[derive(Debug, Clone, Copy)]
-struct TimeReversedCr3bp {
-    mu: f64,
-}
-
-impl DynamicsModel for TimeReversedCr3bp {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn name(&self) -> &'static str {
-        "cr3bp_time_reversed"
-    }
-
-    fn dim(&self) -> usize {
-        6
-    }
-
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-        let model = Cr3bp::new(self.mu, None);
-        model.rhs(t, y, dy)?;
-        for value in &mut dy[..6] {
-            *value = -*value;
-        }
-        Ok(())
-    }
-
-    fn context(&self) -> DynamicsContext {
-        DynamicsContext::cr3bp_rotating(None)
-    }
-}
-
-impl AccelDiagnosticsProvider for TimeReversedCr3bp {}
 
 #[cfg(test)]
 mod tests {

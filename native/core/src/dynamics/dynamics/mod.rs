@@ -38,7 +38,67 @@ pub trait DynamicsModel: Send {
     fn dim(&self) -> usize;
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()>;
     fn context(&self) -> DynamicsContext;
+
+    /// Return the canonical `ModelSpec` that can rebuild this model.
+    ///
+    /// The default returns `None` for models that are not first-class
+    /// registered families. Concrete models override this.
+    fn model_spec(&self) -> Option<ModelSpec> {
+        None
+    }
 }
+
+/// Generic time-reversal wrapper: negates the RHS of any `DynamicsModel`.
+///
+/// Use `TimeReversal::new(model)` instead of defining ad-hoc reversed
+/// structs for individual dynamics families.
+#[derive(Debug, Clone)]
+pub struct TimeReversal<M> {
+    inner: M,
+}
+
+impl<M> TimeReversal<M> {
+    pub fn new(inner: M) -> Self {
+        Self { inner }
+    }
+
+    pub fn inner(&self) -> &M {
+        &self.inner
+    }
+}
+
+impl<M: DynamicsModel + 'static> DynamicsModel for TimeReversal<M> {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+        self.inner.rhs(t, y, dy)?;
+        let dim = self.inner.dim();
+        for value in &mut dy[..dim] {
+            *value = -*value;
+        }
+        Ok(())
+    }
+
+    fn context(&self) -> DynamicsContext {
+        self.inner.context()
+    }
+
+    fn model_spec(&self) -> Option<ModelSpec> {
+        self.inner.model_spec()
+    }
+}
+
+impl<M: DynamicsModel + 'static> AccelDiagnosticsProvider for TimeReversal<M> {}
 
 pub trait AccelDiagnosticsProvider: DynamicsModel + Send {
     fn declare_accel_terms(&self, out: &mut Vec<String>) {
@@ -69,22 +129,7 @@ pub fn list_models() -> &'static [ModelDescriptor] {
 }
 
 pub(crate) fn registered_model_spec(model: &dyn DynamicsModel) -> Option<ModelSpec> {
-    if let Some(two_body) = model.as_any().downcast_ref::<two_body::TwoBody>() {
-        return Some(two_body.model_spec());
-    }
-    if let Some(cr3bp) = model.as_any().downcast_ref::<cr3bp::Cr3bp>() {
-        return Some(cr3bp.model_spec());
-    }
-    if let Some(variational) = model.as_any().downcast_ref::<cr3bp::Cr3bpVariational>() {
-        return Some(variational.model_spec());
-    }
-    if let Some(n_body) = model.as_any().downcast_ref::<n_body::NBody>() {
-        return Some(n_body.model_spec());
-    }
-    model
-        .as_any()
-        .downcast_ref::<hamiltonian::HamiltonianModel>()
-        .map(hamiltonian::HamiltonianModel::model_spec)
+    model.model_spec()
 }
 
 #[cfg(test)]

@@ -2,12 +2,41 @@
 // tree::translate_between for the CentralBody->CentralBody case but
 // operates on pre-fetched position arrays for batch performance.
 
-use super::{FrameTransformResult, require_reference_positions, transform_relative_frame};
-use crate::{runtime::context::Context, runtime::errors::LeibnizResult, environment::frames::FrameContext};
+use super::{FrameEngine, FrameTransformResult, require_reference_positions, transform_relative_frame};
+use crate::{
+    runtime::context::Context,
+    runtime::errors::LeibnizResult,
+    environment::frames::{
+        FrameContext,
+        frame::{Frame, FrameAxes, FrameOrigin, InertialAxes},
+    },
+};
+
+pub(crate) struct BodyInertialEngine;
+
+impl FrameEngine for BodyInertialEngine {
+    fn matches(&self, frame: &Frame) -> bool {
+        // Any inertial axes except Sun+J2000 (handled by SunInertialEngine).
+        matches!(&frame.axes, FrameAxes::Inertial(_))
+            && !matches!(
+                (&frame.origin, &frame.axes),
+                (FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000))
+            )
+    }
+
+    fn transform(
+        &self,
+        ctx: &Context<'_>,
+        frame: &Frame,
+        frame_ctx: &FrameContext<'_>,
+    ) -> LeibnizResult<FrameTransformResult> {
+        transform(ctx, frame, frame_ctx)
+    }
+}
 
 pub(crate) fn transform(
     _ctx: &Context<'_>,
-    frame: &crate::environment::frames::Frame,
+    frame: &Frame,
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
     let (_, ref_positions) = require_reference_positions("body_inertial", frame, frame_ctx)?;
