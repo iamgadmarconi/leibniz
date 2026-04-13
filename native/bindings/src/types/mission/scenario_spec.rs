@@ -309,7 +309,7 @@ impl PyScenarioSpec {
         }
     }
 
-    pub(crate) fn to_core_scenario(&self) -> PyResult<Validated<CoreScenarioSpec>> {
+    pub(crate) fn to_core(&self) -> PyResult<Validated<CoreScenarioSpec>> {
         let body_ids = self
             .body_names
             .iter()
@@ -500,7 +500,7 @@ mod tests {
         )
         .expect("two-body DTO construction should stay transport-only");
         let err = scenario
-            .to_core_scenario()
+            .to_core()
             .expect_err("core conversion should reject missing central_body");
         assert!(
             err.to_string().contains("central_body"),
@@ -522,7 +522,7 @@ mod tests {
         )
         .expect("cr3bp DTO construction should stay transport-only");
         let err = scenario
-            .to_core_scenario()
+            .to_core()
             .expect_err("core conversion should reject missing body_names");
 
         assert!(
@@ -577,7 +577,7 @@ mod tests {
         .expect("symbolic two-body scenario should build");
 
         let core = scenario
-            .to_core_scenario()
+            .to_core()
             .expect("symbolic two-body scenario should convert");
         let dynamics_debug = format!("{:?}", core.dynamics());
         assert!(
@@ -631,7 +631,7 @@ mod tests {
         .expect("hamiltonian scenario should build");
 
         let core = scenario
-            .to_core_scenario()
+            .to_core()
             .expect("hamiltonian scenario should convert");
         assert!(matches!(
             core.dynamics(),
@@ -683,7 +683,7 @@ mod tests {
         .expect("scenario should build");
 
         let core = scenario
-            .to_core_scenario()
+            .to_core()
             .expect("typed perturbation transport should convert");
         let perturbations = core.perturbations();
 
@@ -719,7 +719,7 @@ mod tests {
         .expect("mixed-case symbolic scenario should build");
 
         let core = scenario
-            .to_core_scenario()
+            .to_core()
             .expect("mixed-case symbolic scenario should convert");
 
         assert_eq!(
@@ -874,7 +874,7 @@ mod tests {
         .expect("7-element state should build");
 
         let core = state
-            .to_core_state()
+            .to_core()
             .expect("7-element state should convert to core");
 
         assert_eq!(state.state_vector().len(), 7);
@@ -887,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn py_spacecraft_state_from_core_state_preserves_mass_layout_and_epoch() {
+    fn py_spacecraft_state_from_core_preserves_mass_layout_and_epoch() {
         let core = CoreSpacecraftState::translational_mass(
             TimeTag::EphemerisTime(42.0),
             CoreFrameSpec::physical("J2000"),
@@ -897,7 +897,7 @@ mod tests {
         )
         .expect("core state should build");
 
-        let state = PySpacecraftState::from_core_state(core);
+        let state = PySpacecraftState::from_core(core);
 
         assert_eq!(state.position_components().unwrap(), [7000.0, 1.0, 2.0]);
         assert_eq!(state.translational_velocity().unwrap(), [0.1, 7.5, 0.2]);
@@ -911,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn py_spacecraft_state_from_core_state_preserves_variational_additional_state() {
+    fn py_spacecraft_state_from_core_preserves_variational_additional_state() {
         let mut state_vector = Vec::with_capacity(42);
         state_vector.extend((1..=36).map(|value| value as f64));
         state_vector.extend([7000.0, 0.0, 10.0, 0.0, 7.5, 0.0]);
@@ -923,7 +923,7 @@ mod tests {
         )
         .expect("variational core state should build");
 
-        let state = PySpacecraftState::from_core_state(core);
+        let state = PySpacecraftState::from_core(core);
 
         assert_eq!(state.position_components().unwrap(), [7000.0, 0.0, 10.0]);
         assert_eq!(state.translational_velocity().unwrap(), [0.0, 7.5, 0.0]);
