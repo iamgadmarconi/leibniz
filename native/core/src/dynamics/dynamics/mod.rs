@@ -52,6 +52,11 @@ pub trait DynamicsModel: Send {
 ///
 /// Use `TimeReversal::new(model)` instead of defining ad-hoc reversed
 /// structs for individual dynamics families.
+///
+/// # Safety
+///
+/// Only correct for autonomous conservative systems (CR3BP, two-body,
+/// N-body without drag/thrust).
 #[derive(Debug, Clone)]
 pub struct TimeReversal<M> {
     inner: M,

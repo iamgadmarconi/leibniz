@@ -15,7 +15,7 @@ use crate::mission::recipes::{
 use crate::{
     runtime::context::Context,
     dynamics::dynamics::providers::{
-        EnvironmentResolutionRequirements, ResolvedDynamicsData, ResolvedEnvironment,
+        DynamicsQuery, EnvironmentResolutionRequirements, ResolvedDynamicsData, ResolvedEnvironment,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::integrators::{IntegratorConfig, IntegratorMethod},
@@ -130,7 +130,7 @@ impl PlanningService {
 
 fn planning_dynamics_mode(
     scenario_dynamics: &DynamicsSpec,
-    environment: &ResolvedEnvironment,
+    environment: &dyn DynamicsQuery,
 ) -> LeibnizResult<(f64, DynamicsMode)> {
     match (scenario_dynamics, environment.dynamics()) {
         (DynamicsSpec::TwoBody, ResolvedDynamicsData::TwoBody { mu }) => {
