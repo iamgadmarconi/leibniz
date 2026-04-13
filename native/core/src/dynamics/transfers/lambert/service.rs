@@ -1,22 +1,33 @@
 use super::{
-    izzo, lancaster_blanchard,
+    izzo::IzzoSolver,
+    lancaster_blanchard::LancasterBlanchardSolver,
     request::LambertRequest,
-    types::{LambertSolution, LambertSolveError},
+    types::{LambertSolution, LambertSolveError, LambertSolver},
 };
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 pub struct LambertService;
 
 impl LambertService {
+    /// Solve a Lambert problem using a chain of solvers with fallback.
+    ///
+    /// Architecture decision: Strategy pattern with Chain of Responsibility fallback.
+    /// DegenerateGeometry errors fail immediately (geometry is fundamentally invalid
+    /// for any solver). Only NoSolution/NumericalFailure trigger fallback.
     pub fn solve(request: LambertRequest) -> LeibnizResult<LambertSolution> {
         request.validate()?;
-        match izzo::solve(&request) {
-            Ok(solution) => Ok(solution),
-            Err(LambertSolveError::DegenerateGeometry(message)) => {
-                Err(LeibnizError::validation(message))
+        let solvers: &[&dyn LambertSolver] = &[&IzzoSolver, &LancasterBlanchardSolver];
+        let mut last_err = None;
+        for solver in solvers {
+            match solver.solve(&request) {
+                Ok(solution) => return Ok(solution),
+                Err(LambertSolveError::DegenerateGeometry(msg)) => {
+                    return Err(LeibnizError::validation(msg));
+                }
+                Err(e) => last_err = Some(e),
             }
-            Err(_) => lancaster_blanchard::solve(&request).map_err(map_solve_error),
         }
+        Err(map_solve_error(last_err.unwrap()))
     }
 }
 
