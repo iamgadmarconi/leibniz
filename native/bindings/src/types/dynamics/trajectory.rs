@@ -24,30 +24,114 @@ pub struct Trajectory {
     pub(crate) inner: CoreTrajectory,
 }
 
-fn parse_public_state_layout(state_layout: &str) -> PyResult<StateLayout> {
-    match state_layout {
-        "translational6" => Ok(StateLayout::Translational6),
-        "translational_mass7" => Ok(StateLayout::TranslationalMass7),
-        "variational42" => Ok(StateLayout::Variational42),
-        "hamiltonian6" => Ok(StateLayout::Hamiltonian6),
-        "arbitrary" => Err(pyo3::exceptions::PyValueError::new_err(
-            "state_layout 'arbitrary' is internal-only and is not accepted on the public Python trajectory API",
-        )),
-        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unknown state_layout '{other}'; expected one of translational6, translational_mass7, variational42, hamiltonian6"
-        ))),
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+enum PublicStateLayout {
+    Translational6,
+    TranslationalMass7,
+    Variational42,
+    Hamiltonian6,
+}
+
+impl PublicStateLayout {
+    fn parse(state_layout: &str) -> PyResult<Self> {
+        match state_layout {
+            "translational6" => Ok(Self::Translational6),
+            "translational_mass7" => Ok(Self::TranslationalMass7),
+            "variational42" => Ok(Self::Variational42),
+            "hamiltonian6" => Ok(Self::Hamiltonian6),
+            "arbitrary" => Err(pyo3::exceptions::PyValueError::new_err(
+                "state_layout 'arbitrary' is internal-only and is not accepted on the public Python trajectory API",
+            )),
+            other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown state_layout '{other}'; expected one of translational6, translational_mass7, variational42, hamiltonian6"
+            ))),
+        }
+    }
+
+    fn from_metadata(metadata: &TrajectoryMetadata) -> PyResult<Self> {
+        let dim = metadata.state_vector_dim();
+        match (
+            dim,
+            metadata.supports_frame_conversion(),
+            metadata.is_variational(),
+        ) {
+            (Some(6), true, false) => Ok(Self::Translational6),
+            (Some(7), true, false) => Ok(Self::TranslationalMass7),
+            (Some(42), false, true) => Ok(Self::Variational42),
+            (Some(6), false, false) => Ok(Self::Hamiltonian6),
+            (None, _, _) => Err(pyo3::exceptions::PyValueError::new_err(
+                "state_layout 'arbitrary' is internal-only and is not accepted on the public Python trajectory API",
+            )),
+            _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported trajectory metadata for public state layout: dim={dim:?}, supports_frame_conversion={}, is_variational={}",
+                metadata.supports_frame_conversion(),
+                metadata.is_variational()
+            ))),
+        }
+    }
+
+    fn as_state_layout(self) -> StateLayout {
+        match self {
+            Self::Translational6 => StateLayout::Translational6,
+            Self::TranslationalMass7 => StateLayout::TranslationalMass7,
+            Self::Variational42 => StateLayout::Variational42,
+            Self::Hamiltonian6 => StateLayout::Hamiltonian6,
+        }
+    }
+
+    fn public_name(self) -> &'static str {
+        match self {
+            Self::Translational6 => "translational6",
+            Self::TranslationalMass7 => "translational_mass7",
+            Self::Variational42 => "variational42",
+            Self::Hamiltonian6 => "hamiltonian6",
+        }
+    }
+
+    fn frame_parts(self, central_body: Option<&str>) -> (FrameOrigin, FrameAxes, UnitSystem) {
+        match self {
+            Self::Hamiltonian6 => (
+                match central_body {
+                    Some(name) => FrameOrigin::Opaque(name.to_string()),
+                    None => FrameOrigin::Opaque("CANONICAL".to_string()),
+                },
+                FrameAxes::Unknown,
+                UnitSystem::Unknown,
+            ),
+            _ => (
+                match central_body {
+                    Some(name) => FrameOrigin::CentralBody(name.to_string()),
+                    None => FrameOrigin::CentralBody("UNSPECIFIED".to_string()),
+                },
+                FrameAxes::Inertial(native_core::environment::frames::InertialAxes::J2000),
+                UnitSystem::DimensionalKm,
+            ),
+        }
+    }
+
+    fn translational_offsets(self, projection: &str) -> PyResult<(usize, usize)> {
+        match self {
+            Self::Translational6 | Self::TranslationalMass7 => Ok((0, 3)),
+            Self::Variational42 => Ok((36, 39)),
+            Self::Hamiltonian6 => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{projection} requires translational state semantics, got hamiltonian6"
+            ))),
+        }
     }
 }
 
-fn infer_public_state_layout(state_layout: Option<&str>, dim: usize) -> PyResult<StateLayout> {
+fn infer_public_state_layout(
+    state_layout: Option<&str>,
+    dim: usize,
+) -> PyResult<PublicStateLayout> {
     match state_layout {
-        Some(state_layout) => parse_public_state_layout(state_layout),
+        Some(state_layout) => PublicStateLayout::parse(state_layout),
         None => match dim {
             6 => Err(pyo3::exceptions::PyValueError::new_err(
                 "public 6D trajectory construction requires an explicit state_layout; supported 6D layouts are translational6 and hamiltonian6",
             )),
-            7 => Ok(StateLayout::TranslationalMass7),
-            42 => Ok(StateLayout::Variational42),
+            7 => Ok(PublicStateLayout::TranslationalMass7),
+            42 => Ok(PublicStateLayout::Variational42),
             other => Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "public trajectory construction requires an explicit supported state_layout for dim={other}; supported layouts are translational6, translational_mass7, variational42, hamiltonian6"
             ))),
@@ -55,37 +139,12 @@ fn infer_public_state_layout(state_layout: Option<&str>, dim: usize) -> PyResult
     }
 }
 
-fn public_state_layout_name(state_layout: StateLayout) -> PyResult<&'static str> {
-    match state_layout {
-        StateLayout::Translational6 => Ok("translational6"),
-        StateLayout::TranslationalMass7 => Ok("translational_mass7"),
-        StateLayout::Variational42 => Ok("variational42"),
-        StateLayout::Hamiltonian6 => Ok("hamiltonian6"),
-        StateLayout::Arbitrary => Err(pyo3::exceptions::PyValueError::new_err(
-            "state_layout 'arbitrary' is internal-only and is not accepted on the public Python trajectory API",
-        )),
-    }
-}
-
-fn translational_offsets(state_layout: StateLayout, projection: &str) -> PyResult<(usize, usize)> {
-    match state_layout {
-        StateLayout::Translational6 | StateLayout::TranslationalMass7 => Ok((0, 3)),
-        StateLayout::Variational42 => Ok((36, 39)),
-        StateLayout::Hamiltonian6 => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "{projection} requires translational state semantics, got hamiltonian6"
-        ))),
-        StateLayout::Arbitrary => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "{projection} requires a concrete translational state_layout, got arbitrary"
-        ))),
-    }
-}
-
 fn translational_projection_flat(
     trajectory: &CoreTrajectory,
     projection: &str,
 ) -> PyResult<Vec<f64>> {
-    let (position_offset, velocity_offset) =
-        translational_offsets(trajectory.metadata().state_layout, projection)?;
+    let layout = PublicStateLayout::from_metadata(trajectory.metadata())?;
+    let (position_offset, velocity_offset) = layout.translational_offsets(projection)?;
     let dim = trajectory.dim();
     if dim < velocity_offset + 3 {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -111,7 +170,7 @@ fn translational_projection_flat(
 
 impl Trajectory {
     pub(crate) fn from_core(inner: CoreTrajectory) -> PyResult<Self> {
-        public_state_layout_name(inner.metadata().state_layout)?;
+        PublicStateLayout::from_metadata(inner.metadata())?;
         Ok(Self { inner })
     }
 }
@@ -156,25 +215,7 @@ impl Trajectory {
         }
         let state_layout = infer_public_state_layout(state_layout, dim)?;
 
-        let (origin, axes, units) = if state_layout == StateLayout::Hamiltonian6 {
-            (
-                match central_body {
-                    Some(name) => FrameOrigin::Opaque(name.to_string()),
-                    None => FrameOrigin::Opaque("CANONICAL".to_string()),
-                },
-                FrameAxes::Unknown,
-                UnitSystem::Unknown,
-            )
-        } else {
-            (
-                match central_body {
-                    Some(name) => FrameOrigin::CentralBody(name.to_string()),
-                    None => FrameOrigin::CentralBody("UNSPECIFIED".to_string()),
-                },
-                FrameAxes::Inertial(native_core::environment::frames::InertialAxes::J2000),
-                UnitSystem::DimensionalKm,
-            )
-        };
+        let (origin, axes, units) = state_layout.frame_parts(central_body);
 
         let frame = Frame::new(origin, axes);
 
@@ -186,7 +227,7 @@ impl Trajectory {
             units,
             TrajectoryMetadata {
                 epoch_et,
-                state_layout,
+                state_layout: state_layout.as_state_layout(),
                 accepted_steps: 0,
                 rejected_steps: 0,
             },
@@ -221,8 +262,8 @@ impl Trajectory {
     /// Raises ``ValueError`` if the state dimension is less than 3.
     #[getter]
     fn positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let (position_offset, _) =
-            translational_offsets(self.inner.metadata().state_layout, "positions")?;
+        let layout = PublicStateLayout::from_metadata(self.inner.metadata())?;
+        let (position_offset, _) = layout.translational_offsets("positions")?;
         let dim = self.inner.dim();
         if dim < position_offset + 3 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -247,8 +288,8 @@ impl Trajectory {
     /// Raises ``ValueError`` if the state dimension is less than 6.
     #[getter]
     fn velocities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let (_, velocity_offset) =
-            translational_offsets(self.inner.metadata().state_layout, "velocities")?;
+        let layout = PublicStateLayout::from_metadata(self.inner.metadata())?;
+        let (_, velocity_offset) = layout.translational_offsets("velocities")?;
         let dim = self.inner.dim();
         if dim < velocity_offset + 3 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -311,7 +352,7 @@ impl Trajectory {
 
     #[getter]
     fn state_layout(&self) -> PyResult<&'static str> {
-        public_state_layout_name(self.inner.metadata().state_layout)
+        Ok(PublicStateLayout::from_metadata(self.inner.metadata())?.public_name())
     }
 
     #[getter]
@@ -801,7 +842,9 @@ impl PyFrame {
 
 #[cfg(test)]
 mod tests {
-    use native_core::runtime::state_layout::StateLayout;
+    use native_core::{
+        dynamics::trajectory::TrajectoryMetadata, runtime::state_layout::StateLayout,
+    };
     use numpy::{PyArray1, PyArray2, PyArrayMethods};
     use pyo3::{
         prelude::*,
@@ -947,9 +990,14 @@ mod tests {
     }
 
     #[test]
-    fn state_layout_getter_rejects_internal_arbitrary_layouts() {
-        let err = super::public_state_layout_name(StateLayout::Arbitrary)
-            .expect_err("public state-layout names should reject internal arbitrary layouts");
+    fn from_core_rejects_internal_arbitrary_layouts() {
+        let err = super::PublicStateLayout::from_metadata(&TrajectoryMetadata {
+            epoch_et: None,
+            state_layout: StateLayout::Arbitrary,
+            accepted_steps: 0,
+            rejected_steps: 0,
+        })
+        .expect_err("public trajectory layout helper should reject internal arbitrary layouts");
 
         assert!(err.to_string().contains("internal-only"));
     }

@@ -504,20 +504,21 @@ impl<'event> EventDispatcher<'event> {
                     );
                 }
                 PreparedRuntimeCommand::Finite(finite) => {
-                    let executor = FiniteBurnExecutor::new(finite, integrator, steps);
+                    let executor = FiniteBurnExecutor::new(finite, &finite.guidance, &integrator);
                     let executed = executor.execute(
-                        requested_t_eval,
+                        &current_state,
+                        current_time,
                         self.user_event.as_mut(),
                         &self.user_event_options,
-                        current_time,
-                        t_end,
-                        &current_state,
                         finite.dynamics.model.as_ref(),
                     )?;
-                    current_state = executed.segment.final_state.clone();
-                    current_time = executed.metadata.end_time;
+                    let segment = super::finite_burn::segment_result_from_integration(
+                        executed.result.clone(),
+                    );
+                    current_state = segment.final_state.clone();
+                    current_time = executed.end_epoch;
                     self.record_segment(
-                        &executed.segment,
+                        &segment,
                         true,
                         &mut history,
                         &mut accepted_steps,
@@ -529,7 +530,7 @@ impl<'event> EventDispatcher<'event> {
                     record_command_outcome(
                         &mut command_outcomes,
                         command_index,
-                        PreparedCommandOutcome::FiniteExecuted(executed.metadata.clone()),
+                        PreparedCommandOutcome::FiniteExecuted(executed),
                     );
                 }
             }

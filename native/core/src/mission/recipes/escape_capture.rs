@@ -3,7 +3,7 @@ use super::registry::RecipeRegistry;
 use super::types::{Recipe, RecipeStep, StepConstraints, StepKind, define_recipe};
 use crate::{
     mission::objectives::types::{ManeuverObjective, PlanningContext},
-    runtime::errors::LeibnizResult,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------
@@ -45,7 +45,9 @@ impl Recipe for EscapeRecipe {
         _ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::Escape { energy, direction } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "EscapeRecipe received a non-escape objective",
+            ));
         };
 
         let c3 = energy.to_c3();
@@ -99,7 +101,9 @@ impl Recipe for CaptureRecipe {
         _ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::Capture { target_orbit } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "CaptureRecipe received a non-capture objective",
+            ));
         };
 
         Ok(vec![RecipeStep {

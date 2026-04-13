@@ -19,8 +19,11 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
 }
 
 pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<TwoBody> {
+    debug_assert!(matches!(spec, ModelSpec::TwoBody { .. }));
     let ModelSpec::TwoBody { mu } = spec else {
-        unreachable!("two-body descriptor received non-two-body spec")
+        return Err(LeibnizError::integration(
+            "two-body descriptor received non-two-body spec",
+        ));
     };
     if !mu.is_finite() || mu.raw() <= 0.0 {
         return Err(LeibnizError::ValueError(

@@ -344,6 +344,7 @@ impl Cr3bpService {
             request.libration_point,
             request.degree,
         )?;
+        let solve_opts = CenterEnergySolveOptions::default();
         let origin = [0.0, 0.0];
         let reduced = crate::dynamics::center_manifold::map::lift_plane_to_center_manifold(
             &crate::dynamics::center_manifold::map::LiftContext {
@@ -352,7 +353,11 @@ impl Cr3bpService {
                 h0: request.energy,
                 poly_h: prepared.runtime.energy_polynomial(),
                 tables: prepared.runtime.tables(),
-                solve_opts: CenterEnergySolveOptions::default(),
+                initial_guess: solve_opts.initial_guess,
+                expand_factor: solve_opts.expand_factor,
+                max_expand: solve_opts.max_expand,
+                symmetric: solve_opts.symmetric,
+                xtol: solve_opts.xtol,
             },
         )
         .ok_or_else(|| LeibnizError::ValueError("failed to lift center-manifold seed".into()))?;
@@ -404,6 +409,7 @@ impl Cr3bpService {
             request.libration_point,
             request.degree,
         )?;
+        let solve_opts = CenterEnergySolveOptions::default();
         let reduced = crate::dynamics::center_manifold::map::lift_plane_to_center_manifold(
             &crate::dynamics::center_manifold::map::LiftContext {
                 plane: &request.point,
@@ -411,7 +417,11 @@ impl Cr3bpService {
                 h0: request.energy,
                 poly_h: prepared.runtime.energy_polynomial(),
                 tables: prepared.runtime.tables(),
-                solve_opts: CenterEnergySolveOptions::default(),
+                initial_guess: solve_opts.initial_guess,
+                expand_factor: solve_opts.expand_factor,
+                max_expand: solve_opts.max_expand,
+                symmetric: solve_opts.symmetric,
+                xtol: solve_opts.xtol,
             },
         )
         .ok_or_else(|| LeibnizError::ValueError("failed to lift center-manifold point".into()))?;

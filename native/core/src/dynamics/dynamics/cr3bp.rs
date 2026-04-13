@@ -28,8 +28,11 @@ pub(crate) const fn descriptor() -> ModelDescriptor {
 }
 
 pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bp> {
+    debug_assert!(matches!(spec, ModelSpec::Cr3bp { .. }));
     let ModelSpec::Cr3bp { mu, scaling } = spec else {
-        unreachable!("cr3bp descriptor received non-cr3bp spec")
+        return Err(LeibnizError::integration(
+            "cr3bp descriptor received non-cr3bp spec",
+        ));
     };
     if !mu.is_finite() || mu.raw() <= 0.0 || mu.raw() >= 1.0 {
         return Err(LeibnizError::ValueError(
@@ -41,8 +44,11 @@ pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bp> {
 }
 
 pub(crate) fn variational_from_spec(spec: &ModelSpec) -> LeibnizResult<Cr3bpVariational> {
+    debug_assert!(matches!(spec, ModelSpec::Cr3bpVariational { .. }));
     let ModelSpec::Cr3bpVariational { mu } = spec else {
-        unreachable!("cr3bp variational descriptor received non-variational spec")
+        return Err(LeibnizError::integration(
+            "cr3bp variational descriptor received non-variational spec",
+        ));
     };
     if !mu.is_finite() || mu.raw() <= 0.0 || mu.raw() >= 1.0 {
         return Err(LeibnizError::ValueError(

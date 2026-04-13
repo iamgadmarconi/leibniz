@@ -67,6 +67,7 @@ pub(crate) fn build_spec(
 }
 
 pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<NBody> {
+    debug_assert!(matches!(spec, ModelSpec::NBody { .. }));
     let ModelSpec::NBody {
         central_mu,
         mus,
@@ -74,7 +75,9 @@ pub(crate) fn from_spec(spec: &ModelSpec) -> LeibnizResult<NBody> {
         sample_times,
     } = spec
     else {
-        unreachable!("n-body descriptor received non-n-body spec")
+        return Err(LeibnizError::integration(
+            "n-body descriptor received non-n-body spec",
+        ));
     };
     NBody::new(*central_mu, mus, positions.clone(), sample_times.clone())
 }

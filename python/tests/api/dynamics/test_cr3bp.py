@@ -187,3 +187,24 @@ class TestCR3BPContext:
         assert "system_id" not in captured
         assert captured["axis_x"] == "q2"
         assert captured["axis_y"] == "p2"
+
+    def test_center_manifold_map_forwards_explicit_axes_without_rewriting(
+        self,
+        monkeypatch,
+    ):
+        captured: dict[str, object] = {}
+
+        def fake_center_manifold_map(**kwargs):
+            captured.update(kwargs)
+            return {"points": []}
+
+        monkeypatch.setattr(
+            cr3bp_module._native,
+            "generate_cr3bp_center_manifold_map",
+            fake_center_manifold_map,
+        )
+
+        CR3BP("earth_moon").center_manifold_map(axis_x="q3", axis_y="p3")
+
+        assert captured["axis_x"] == "q3"
+        assert captured["axis_y"] == "p3"

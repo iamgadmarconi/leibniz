@@ -302,15 +302,39 @@ pub(crate) fn build_maneuver_report(
                 None,
                 delta_v_scalar_mps(burn.magnitude()),
             ),
-            PreparedCommandOutcome::FiniteExecuted(metadata) => (
-                ManeuverOutcomeStatus::Executed,
-                Some(metadata.start_time),
-                Some(metadata.end_time),
-                None,
-                Some(-metadata.fuel_consumed_kg),
-                None,
-                delta_v_scalar_mps(metadata.achieved_delta_v),
-            ),
+            PreparedCommandOutcome::FiniteExecuted(segment) => {
+                let dim = segment.result.dim;
+                let n_states = segment.result.times.len();
+                let start_state = if segment.result.states_flat.len() >= dim {
+                    &segment.result.states_flat[..dim]
+                } else {
+                    &segment.result.states_flat
+                };
+                let end_state =
+                    if n_states >= 1 && segment.result.states_flat.len() >= n_states * dim {
+                        &segment.result.states_flat[(n_states - 1) * dim..n_states * dim]
+                    } else {
+                        start_state
+                    };
+                let achieved_delta_v = if start_state.len() >= 6 && end_state.len() >= 6 {
+                    delta_v_scalar_mps(crate::math::numerics::math::norm3([
+                        end_state[3] - start_state[3],
+                        end_state[4] - start_state[4],
+                        end_state[5] - start_state[5],
+                    ]))
+                } else {
+                    0.0
+                };
+                (
+                    ManeuverOutcomeStatus::Executed,
+                    segment.result.times.first().copied(),
+                    Some(segment.end_epoch),
+                    None,
+                    Some(-segment.fuel_consumed_kg),
+                    None,
+                    achieved_delta_v,
+                )
+            }
             PreparedCommandOutcome::Unresolved { message } => {
                 unresolved_command_count += 1;
                 (
@@ -382,48 +406,19 @@ pub(crate) struct EventRecord {
 
 /// Assembles a `PropagationResponse` from accumulated runtime data.
 ///
-/// Architecture decision: extracted from run_prepared() to isolate
-/// trajectory stitching, maneuver report assembly, and diagnostics
-/// collection into a focused, independently-testable builder.
-///
-/// The builder supports two usage patterns:
-/// 1. Batch assembly via `build(result, command_outcomes)` for the
-///    common case where the full integration result is available.
-/// 2. Incremental accumulation via `push_segment`, `push_maneuver_outcome`,
-///    `push_event`, and `set_diagnostics` for streaming builds.
-pub(crate) struct ResponseBuilder<'a> {
-    dynamics: &'a crate::dynamics::dynamics::PreparedDynamics<'a>,
-    execution_plan: &'a PreparedExecutionPlan,
-    diagnostics: super::diagnostics::DiagnosticsOptions,
-    output_sampling: crate::dynamics::propagation::options::OutputSampling,
-    t_eval: &'a [f64],
-    epoch_et: Option<f64>,
-    origin: PreparedFrameOrigin,
-    // Accumulated state for the push_* pattern
+/// Architecture decision: extracted from run_prepared() to isolate the
+/// accumulated trajectory and maneuver data from the orchestration inputs
+/// that are now supplied at build time.
+pub(crate) struct ResponseBuilder {
     segments: Vec<IntegrationSegment>,
     maneuver_outcomes: Vec<PreparedCommandOutcome>,
     events: Vec<EventRecord>,
     accel_diagnostics_override: Option<crate::dynamics::dynamics::perturbations::AccelDiagnostics>,
 }
 
-impl<'a> ResponseBuilder<'a> {
-    pub(crate) fn new(
-        dynamics: &'a crate::dynamics::dynamics::PreparedDynamics<'a>,
-        execution_plan: &'a PreparedExecutionPlan,
-        diagnostics: super::diagnostics::DiagnosticsOptions,
-        output_sampling: crate::dynamics::propagation::options::OutputSampling,
-        t_eval: &'a [f64],
-        epoch_et: Option<f64>,
-        origin: PreparedFrameOrigin,
-    ) -> Self {
+impl ResponseBuilder {
+    pub(crate) fn new() -> Self {
         Self {
-            dynamics,
-            execution_plan,
-            diagnostics,
-            output_sampling,
-            t_eval,
-            epoch_et,
-            origin,
             segments: Vec::new(),
             maneuver_outcomes: Vec::new(),
             events: Vec::new(),
@@ -455,25 +450,24 @@ impl<'a> ResponseBuilder<'a> {
         self.accel_diagnostics_override = Some(diag);
     }
 
-    /// Assemble the final `PropagationResponse` from the execution result.
-    ///
-    /// This is the batch-assembly path used by the standard propagation
-    /// flow.  Accumulated push_* state is ignored when this path is taken.
-    pub(crate) fn build(self, result: IntegrationResult) -> LeibnizResult<PropagationResponse> {
+    /// Assemble the final `PropagationResponse` from accumulated data.
+    pub(crate) fn build(
+        self,
+        result: IntegrationResult,
+        dynamics: &crate::dynamics::dynamics::PreparedDynamics<'_>,
+        execution_plan: &PreparedExecutionPlan,
+        diagnostics: super::diagnostics::DiagnosticsOptions,
+        output_sampling: crate::dynamics::propagation::options::OutputSampling,
+        t_eval: &[f64],
+        epoch_et: Option<f64>,
+        origin: PreparedFrameOrigin,
+    ) -> LeibnizResult<PropagationResponse> {
         let Self {
-            dynamics,
-            execution_plan,
-            diagnostics,
-            output_sampling,
-            t_eval,
-            epoch_et,
-            origin,
             segments,
             maneuver_outcomes,
             events,
             accel_diagnostics_override,
         } = self;
-
         if segments.is_empty() {
             return Err(crate::runtime::errors::LeibnizError::validation(
                 "propagation response requires at least one recorded integration segment",
@@ -634,7 +628,10 @@ mod tests {
     fn build_requires_recorded_segments() {
         let dynamics = prepared_dynamics();
         let plan = empty_plan();
-        let builder = ResponseBuilder::new(
+        let builder = ResponseBuilder::new();
+
+        let error = match builder.build(
+            sample_result(),
             &dynamics,
             &plan,
             super::super::diagnostics::DiagnosticsOptions::default(),
@@ -644,9 +641,7 @@ mod tests {
             PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
                 "TEST".into(),
             )),
-        );
-
-        let error = match builder.build(sample_result()) {
+        ) {
             Ok(_) => panic!("builder should reject an empty segment log"),
             Err(error) => error,
         };
@@ -663,17 +658,7 @@ mod tests {
     fn build_prefers_last_terminal_logged_event() {
         let dynamics = prepared_dynamics();
         let plan = empty_plan();
-        let mut builder = ResponseBuilder::new(
-            &dynamics,
-            &plan,
-            super::super::diagnostics::DiagnosticsOptions::default(),
-            crate::dynamics::propagation::options::OutputSampling::RuntimeAcceptedSteps,
-            &[0.0, 10.0],
-            None,
-            PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
-                "TEST".into(),
-            )),
-        );
+        let mut builder = ResponseBuilder::new();
         builder.push_segment(IntegrationSegment {
             segment_index: 0,
             is_burn_segment: false,
@@ -699,7 +684,18 @@ mod tests {
         });
 
         let response = builder
-            .build(sample_result())
+            .build(
+                sample_result(),
+                &dynamics,
+                &plan,
+                super::super::diagnostics::DiagnosticsOptions::default(),
+                crate::dynamics::propagation::options::OutputSampling::RuntimeAcceptedSteps,
+                &[0.0, 10.0],
+                None,
+                PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
+                    "TEST".into(),
+                )),
+            )
             .expect("builder should assemble a response");
 
         let event = response

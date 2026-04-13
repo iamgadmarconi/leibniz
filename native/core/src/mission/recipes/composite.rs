@@ -41,14 +41,19 @@ impl Recipe for SequenceRecipe {
     }
     fn decompose(
         &self,
-        _obj: &ManeuverObjective,
+        obj: &ManeuverObjective,
         _ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
-        // Sequence decomposition is handled by the planner: it recursively
-        // plans each sub-objective, passing the final state of one as the
-        // initial state of the next. We return an empty step list here;
-        // the planner checks for ManeuverObjective::Sequence and handles it.
-        Ok(vec![])
+        let ManeuverObjective::Sequence { objectives } = obj else {
+            return Err(LeibnizError::validation(
+                "SequenceRecipe received a non-sequence objective",
+            ));
+        };
+
+        Ok(vec![RecipeStep::sequence(
+            objectives.clone(),
+            format!("Sequence ({} objectives)", objectives.len()),
+        )])
     }
 }
 
@@ -82,7 +87,9 @@ impl Recipe for MultiBodyTourRecipe {
         _ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::MultiBodyTour { legs } = obj else {
-            unreachable!()
+            return Err(LeibnizError::validation(
+                "MultiBodyTourRecipe received a non-tour objective",
+            ));
         };
 
         if legs.is_empty() {

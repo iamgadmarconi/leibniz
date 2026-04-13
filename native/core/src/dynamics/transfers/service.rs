@@ -27,7 +27,7 @@ use crate::{
     dynamics::{
         dynamics::{
             context::{StateLayout, UnitSystem},
-            providers::{EnvironmentQuery, ResolvedEnvironment},
+            providers::EnvironmentQuery,
         },
         trajectory::{Trajectory, TrajectoryMetadata},
     },
@@ -582,12 +582,13 @@ fn resolve_transfer_environment(
     start_epoch_et: f64,
     end_epoch_et: f64,
     ctx: Context<'_>,
-) -> LeibnizResult<ResolvedEnvironment> {
+) -> LeibnizResult<Arc<dyn EnvironmentQuery>> {
     let time_origin_epoch = scenario.epoch_et().ok_or_else(|| {
         LeibnizError::validation("transfer environment resolution requires scenario epoch_et")
     })?;
     let resolve_times = resolve_span(start_epoch_et, end_epoch_et, time_origin_epoch)?;
-    ctx.resolve_environment(scenario.as_ref(), &resolve_times)
+    let environment = ctx.resolve_environment(scenario.as_ref(), &resolve_times)?;
+    Ok(Arc::new(environment))
 }
 
 fn build_ephemeris_tables_from_environment(
@@ -859,15 +860,15 @@ fn prepare_lambert_body_lookup(
         request.arrival_et,
         ctx,
     )?;
-    let central = resolved_body_from_environment(&environment, central_body)?;
+    let central = resolved_body_from_environment(environment.as_ref(), central_body)?;
     let departure_state = state_from_environment(
-        &environment,
+        environment.as_ref(),
         time_origin_epoch,
         &request.departure_body,
         request.departure_et,
     )?;
     let arrival_state = state_from_environment(
-        &environment,
+        environment.as_ref(),
         time_origin_epoch,
         &request.arrival_body,
         request.arrival_et,
@@ -944,18 +945,18 @@ fn prepare_lambert_porkchop_body_lookup(
     let central_body = scenario_central_body(&request.scenario)?;
     let environment =
         resolve_transfer_environment(&request.scenario, departure_start, arrival_end, ctx)?;
-    let central = resolved_body_from_environment(&environment, central_body)?;
+    let central = resolved_body_from_environment(environment.as_ref(), central_body)?;
 
     Ok(PreparedLambertPorkchopBodyLookup {
         request: LambertPorkchopRequest {
             departure_states: states_from_environment(
-                &environment,
+                environment.as_ref(),
                 time_origin_epoch,
                 &request.departure_body,
                 &request.departure_epochs,
             )?,
             arrival_states: states_from_environment(
-                &environment,
+                environment.as_ref(),
                 time_origin_epoch,
                 &request.arrival_body,
                 &request.arrival_epochs,
@@ -978,7 +979,7 @@ fn prepare_flyby_body_lookup(
     ctx: Context<'_>,
 ) -> LeibnizResult<PreparedFlybyBodyLookup> {
     let environment = resolve_transfer_environment(&request.scenario, 0.0, 1.0, ctx)?;
-    let body = resolved_body_from_environment(&environment, &request.body)?;
+    let body = resolved_body_from_environment(environment.as_ref(), &request.body)?;
     Ok(PreparedFlybyBodyLookup {
         v_inf_in: request.v_inf_in,
         periapsis_radius_km: request
@@ -997,7 +998,7 @@ fn prepare_tisserand_body_lookup(
     let environment = resolve_transfer_environment(&request.scenario, 0.0, 1.0, ctx)?;
     let mut body_specs = Vec::with_capacity(request.body_names.len());
     for body_name in request.body_names {
-        let body = resolved_body_from_environment(&environment, &body_name)?;
+        let body = resolved_body_from_environment(environment.as_ref(), &body_name)?;
         if body.physical.semi_major_axis_km <= 0.0 {
             continue;
         }
@@ -1098,12 +1099,12 @@ fn prepare_mga_solution_propagation(
         end_epoch,
         ctx,
     )?;
-    resolved_body_from_environment(&environment, &request.solution.central_body)?;
+    resolved_body_from_environment(environment.as_ref(), &request.solution.central_body)?;
 
     Ok(PreparedMgaSolutionPropagation {
         solution: request.solution,
         samples_per_leg: request.samples_per_leg.max(20),
-        environment: Arc::new(environment),
+        environment,
     })
 }
 
@@ -1166,10 +1167,10 @@ fn prepare_mga_named_sequence(
 
     let environment = resolve_transfer_environment(&request.scenario, t_start, t_end, ctx)?;
     let central_body = scenario_central_body(&request.scenario)?;
-    let central = resolved_body_from_environment(&environment, central_body)?;
+    let central = resolved_body_from_environment(environment.as_ref(), central_body)?;
     let mu_central = request.mu_central.unwrap_or(central.mu_km3_s2);
     let ephemeris_tables = build_ephemeris_tables_from_environment(
-        &environment,
+        environment.as_ref(),
         t_start,
         &unique_bodies,
         &sample_times,
@@ -1725,6 +1726,30 @@ mod tests {
         assert!(
             !body.contains("build_transfer_scenario("),
             "MGA sequence enumeration should not rebuild canonical scenarios inside the service layer"
+        );
+    }
+
+    #[test]
+    fn transfer_environment_resolution_stays_facet_based() {
+        let source = include_str!("service.rs");
+        let start = source
+            .find("fn resolve_transfer_environment(")
+            .expect("resolve_transfer_environment should exist");
+        let end = source[start..]
+            .find("fn build_ephemeris_tables_from_environment(")
+            .map(|offset| start + offset)
+            .expect(
+                "build_ephemeris_tables_from_environment should delimit transfer environment resolution",
+            );
+        let body = &source[start..end];
+
+        assert!(
+            body.contains("Arc<dyn EnvironmentQuery>"),
+            "transfer environment resolution should return a trait object handle"
+        );
+        assert!(
+            !body.contains("ResolvedEnvironment"),
+            "transfer environment resolution should not expose the concrete resolved environment type"
         );
     }
 

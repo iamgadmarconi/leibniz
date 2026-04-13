@@ -12,6 +12,7 @@ pub(crate) use resolution::{
 };
 pub use runtime::ProviderCacheStats;
 pub(crate) use spec::MAX_PROVIDER_SAMPLE_POINTS;
+pub(crate) use validation::validate_requested_perturbations;
 
 use crate::{
     dynamics::dynamics::{
@@ -95,51 +96,4 @@ impl std::fmt::Debug for dyn EnvironmentQuery + '_ {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("EnvironmentQuery(..)")
     }
-}
-
-/// Validate that all perturbation configs have their required providers resolved.
-pub(crate) fn validate_perturbations<Q>(
-    env: &Q,
-    configs: &[PerturbationConfig],
-) -> crate::runtime::errors::LeibnizResult<()>
-where
-    Q: ProviderQuery + ?Sized,
-{
-    use crate::runtime::errors::LeibnizError;
-    for config in configs {
-        match config {
-            PerturbationConfig::Srp { .. } if env.sun_provider().is_none() => {
-                return Err(LeibnizError::validation(
-                    "perturbations require a resolved sun provider",
-                ));
-            }
-            PerturbationConfig::ZonalHarmonics { body, .. }
-            | PerturbationConfig::Drag { body, .. }
-            | PerturbationConfig::Egm2008 { body, .. }
-                if env.body_provider(body).is_none() =>
-            {
-                return Err(LeibnizError::validation(format!(
-                    "perturbations require a resolved provider for body '{}'",
-                    body.as_str()
-                )));
-            }
-            PerturbationConfig::Drag { body, .. } | PerturbationConfig::Egm2008 { body, .. }
-                if env.rotation_provider(body).is_none() =>
-            {
-                return Err(LeibnizError::validation(
-                    "perturbations require a resolved body rotation provider",
-                ));
-            }
-            PerturbationConfig::Srp { occulting_body, .. }
-                if env.body_provider(occulting_body).is_none() =>
-            {
-                return Err(LeibnizError::validation(format!(
-                    "perturbations require a resolved provider for occulting body '{}'",
-                    occulting_body.as_str()
-                )));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }

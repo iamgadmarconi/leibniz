@@ -53,7 +53,9 @@ impl Recipe for HohmannTransferRecipe {
         ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::HohmannTransfer { target } = obj else {
-            unreachable!()
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "HohmannTransferRecipe received a non-Hohmann objective",
+            ));
         };
         let target_radius = ctx.resolve_radius(target)?;
         Ok(vec![RecipeStep {
@@ -98,7 +100,9 @@ impl Recipe for BiEllipticTransferRecipe {
             intermediate,
         } = obj
         else {
-            unreachable!()
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "BiEllipticTransferRecipe received a non-bi-elliptic objective",
+            ));
         };
         let target_radius = ctx.resolve_radius(target)?;
         let intermediate_radius = ctx.resolve_radius(intermediate)?;
@@ -149,7 +153,9 @@ impl Recipe for PhasingManeuverRecipe {
             n_revs,
         } = obj
         else {
-            unreachable!()
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "PhasingManeuverRecipe received a non-phasing objective",
+            ));
         };
 
         let (r, v) = split_pos_vel(&ctx.state);
@@ -219,7 +225,9 @@ impl Recipe for GeneralTransferRecipe {
         ctx: &PlanningContext,
     ) -> LeibnizResult<Vec<RecipeStep>> {
         let ManeuverObjective::GeneralTransfer { target_orbit } = obj else {
-            unreachable!()
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "GeneralTransferRecipe received a non-general-transfer objective",
+            ));
         };
         let (r, v) = split_pos_vel(&ctx.state);
         let el = ic2par_ta(r, v, ctx.mu);
