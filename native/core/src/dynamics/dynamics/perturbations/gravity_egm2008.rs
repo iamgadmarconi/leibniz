@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{
-    build::PerturbationProviders,
+    PerturbationProviders,
     config::PerturbationKind,
     egm_coefficients::EgmCoefficients,
     egm_service::EgmCoefficientService,
@@ -70,7 +70,7 @@ pub(crate) fn build_egm2008(
     })?;
     Ok(Box::new(GravityModelPerturbation::new(
         Box::new(field),
-        providers.ephemeris.clone(),
+        providers,
         Some(rot.clone()),
         "gravity.egm2008",
     )))

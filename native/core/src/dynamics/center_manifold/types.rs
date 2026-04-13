@@ -97,6 +97,15 @@ impl CenterSectionCoord {
     pub(crate) fn plane_axes(self) -> [Self; 2] {
         [self.plane_axis(0), self.plane_axis(1)]
     }
+
+    pub(crate) fn resolve_plane_axis(self, axis: Self) -> Self {
+        let [axis0, axis1] = self.plane_axes();
+        if axis == axis0 || axis == axis1 {
+            axis
+        } else {
+            axis0
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

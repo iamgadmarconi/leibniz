@@ -7,7 +7,7 @@ use pyo3::{prelude::*, types::PyDict};
 use crate::{
     modules::environment::frame_input::{extract_frame_params, py_states_to_vec},
     support::{
-        py_arrays::{parse_positions_2d, parse_state_samples},
+        py_arrays::{parse_matrix_2d_flat, parse_positions_2d},
         py_errors::to_py_err,
     },
     types::{
@@ -74,8 +74,11 @@ fn compute_lvlh_basis<'py>(
     ref_velocities: Option<PyReadonlyArray2<'py, f64>>,
     sample_times: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<LvlhBasisResult> {
-    let n_cols = trajectory_states.as_array().shape()[1];
-    let states = parse_state_samples("trajectory_states", &trajectory_states, n_cols)?;
+    let (flat_states, _, n_cols) = parse_matrix_2d_flat("trajectory_states", &trajectory_states)?;
+    let states = flat_states
+        .chunks_exact(n_cols)
+        .map(|row| row.to_vec())
+        .collect::<Vec<_>>();
 
     let traj_times = trajectory_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
 

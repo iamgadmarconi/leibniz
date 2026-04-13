@@ -18,6 +18,16 @@ const NEAR_CIRCULAR_TOL: f64 = 1e-6;
 
 /// Newton/Amsterdam solver convergence tolerance for Kepler's equation.
 const CONVERGENCE_TOL: f64 = 1e-13;
+/// Bracketing epsilon for the hyperbolic Amsterdam solve.
+const HYPERBOLIC_BOUND_EPS: f64 = 1e-8;
+/// Amsterdam solver tolerance for the hyperbolic anomaly solve.
+const HYPERBOLIC_SOLVER_TOL: f64 = 1e-15;
+/// Generic zero threshold for semi-major axis / propagation time checks.
+const ZERO_TOL: f64 = 1e-15;
+/// Near-periapsis tolerance for hyperbolic mean anomaly.
+const PERIAPSIS_TIME_TOL: f64 = 1e-12;
+/// Inclination-alignment threshold for the equatorial frame rotation shortcut.
+const EQUATORIAL_ALIGNMENT_TOL: f64 = 1e-3;
 
 // ---------------------------------------------------------------------------
 // OrbitalElements: named struct for classical orbital elements.
@@ -85,7 +95,14 @@ pub(crate) fn mean_to_eccentric(m: f64, e: f64) -> f64 {
         newton(&mut f, &mut df, x0, CONVERGENCE_TOL, 100).unwrap_or(m)
     } else {
         let mut f = |x: f64| e * x.tan() - (0.5 * x + FRAC_PI_4).tan().ln() - m;
-        amsterdam(&mut f, -FRAC_PI_2 + 1e-8, FRAC_PI_2 - 1e-8, 1e-15, 500).unwrap_or(0.0)
+        amsterdam(
+            &mut f,
+            -FRAC_PI_2 + HYPERBOLIC_BOUND_EPS,
+            FRAC_PI_2 - HYPERBOLIC_BOUND_EPS,
+            HYPERBOLIC_SOLVER_TOL,
+            500,
+        )
+        .unwrap_or(0.0)
     }
 }
 
@@ -188,7 +205,7 @@ pub fn time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
 pub fn signed_time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
     let oe = OrbitalElements::from_array(*el);
 
-    if oe.sma.abs() < 1.0e-15 || mu <= 0.0 {
+    if oe.sma.abs() < ZERO_TOL || mu <= 0.0 {
         return 0.0;
     }
 
@@ -224,7 +241,7 @@ pub fn signed_time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
         // Gudermannian mean anomaly: M = e*tan(G) - ln(tan(G/2 + pi/4))
         let m_hyp = oe.ecc * g.tan() - (0.5 * g + FRAC_PI_4).tan().ln();
 
-        if m_hyp.abs() < 1.0e-12 {
+        if m_hyp.abs() < PERIAPSIS_TIME_TOL {
             return 0.0;
         }
 
@@ -453,7 +470,7 @@ pub fn par2ic(oe: OrbitalElements, mu: f64) -> ([f64; 3], [f64; 3]) {
 
 pub fn propagate_kep(r0_in: [f64; 3], v0_in: [f64; 3], t: f64, mu: f64) -> ([f64; 3], [f64; 3]) {
     // Short-circuit: zero propagation time returns the input unchanged.
-    if t.abs() < 1.0e-15 {
+    if t.abs() < ZERO_TOL {
         return (r0_in, v0_in);
     }
 
@@ -469,7 +486,7 @@ pub fn propagate_kep(r0_in: [f64; 3], v0_in: [f64; 3], t: f64, mu: f64) -> ([f64
         let sin_a = angle.sin();
         let h = cross3(r0_in, v0_in);
         let h_norm = norm2(h);
-        if h_norm > 1.0e-15 {
+        if h_norm > ZERO_TOL {
             let h_hat = scale3(h, 1.0 / h_norm);
             let r1 = rodrigues_rotation(r0_in, h_hat, cos_a, sin_a);
             let v1 = rodrigues_rotation(v0_in, h_hat, cos_a, sin_a);
@@ -486,7 +503,7 @@ pub fn propagate_kep(r0_in: [f64; 3], v0_in: [f64; 3], t: f64, mu: f64) -> ([f64
     let normh = norm2(h);
     let ih = scale3(h, 1.0 / normh);
 
-    if (ih[2].abs() - 1.0).abs() < 1e-3 {
+    if (ih[2].abs() - 1.0).abs() < EQUATORIAL_ALIGNMENT_TOL {
         dd = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0];
 
         let mut temp1 = [0.0; 3];

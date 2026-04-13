@@ -14,7 +14,7 @@ use crate::mission::recipes::{
 /// ObjectivePlanner: stateful entry point for objective-based maneuver planning.
 use crate::{
     dynamics::dynamics::providers::{
-        DynamicsQuery, EnvironmentResolutionRequirements, ResolvedDynamicsData, ResolvedEnvironment,
+        DynamicsQuery, EnvironmentResolutionRequirements, ResolvedDynamicsData,
     },
     dynamics::integrators::{IntegratorConfig, IntegratorMethod},
     dynamics::maneuvers::types::{BurnTrigger, FiniteBurnDuration, ManeuverCommand, ManeuverPlan},
@@ -128,9 +128,9 @@ impl PlanningService {
     }
 }
 
-fn planning_dynamics_mode(
+fn planning_dynamics_mode<E: DynamicsQuery + ?Sized>(
     scenario_dynamics: &DynamicsSpec,
-    environment: &dyn DynamicsQuery,
+    environment: &E,
 ) -> LeibnizResult<(f64, DynamicsMode)> {
     match (scenario_dynamics, environment.dynamics()) {
         (DynamicsSpec::TwoBody, ResolvedDynamicsData::TwoBody { mu }) => {
@@ -670,5 +670,23 @@ impl ObjectivePlanner {
 impl Default for ObjectivePlanner {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod architecture_tests {
+    #[test]
+    fn production_surface_uses_dynamics_facet_without_resolved_environment_signatures() {
+        let source = include_str!("service.rs");
+        let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_surface.contains("DynamicsQuery + ?Sized"),
+            "planning service should narrow dynamics preparation to the dynamics facet",
+        );
+        assert!(
+            !production_surface.contains("ResolvedEnvironment"),
+            "planning service production surface should not depend on ResolvedEnvironment",
+        );
     }
 }

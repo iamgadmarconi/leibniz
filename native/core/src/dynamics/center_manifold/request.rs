@@ -73,18 +73,9 @@ fn resolve_seeding_strategy(
     seeding: &CenterManifoldSeedingOptions,
 ) -> ResolvedSeedingStrategy {
     match seeding.strategy {
-        CenterManifoldSeedingStrategy::SingleAxis { axis } => {
-            let labels = section_coord.plane_labels();
-            let resolved_axis =
-                if axis.section_label() == labels[0] || axis.section_label() == labels[1] {
-                    axis
-                } else {
-                    section_coord.plane_axis(0)
-                };
-            ResolvedSeedingStrategy::SingleAxis {
-                axis: resolved_axis,
-            }
-        }
+        CenterManifoldSeedingStrategy::SingleAxis { axis } => ResolvedSeedingStrategy::SingleAxis {
+            axis: section_coord.resolve_plane_axis(axis),
+        },
         CenterManifoldSeedingStrategy::AxisAligned => ResolvedSeedingStrategy::AxisAligned,
         CenterManifoldSeedingStrategy::LevelSets => ResolvedSeedingStrategy::LevelSets,
         CenterManifoldSeedingStrategy::Radial => ResolvedSeedingStrategy::Radial,

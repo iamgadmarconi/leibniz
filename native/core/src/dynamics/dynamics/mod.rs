@@ -31,7 +31,7 @@ pub use variational::{StmPropagationOptions, StmPropagationResult};
 
 use crate::runtime::errors::LeibnizResult;
 
-pub trait DynamicsModel: Send {
+pub(crate) trait DynamicsModel: Send {
     fn as_any(&self) -> &dyn Any;
 
     fn name(&self) -> &'static str;
@@ -48,7 +48,8 @@ pub trait DynamicsModel: Send {
     }
 }
 
-/// Generic time-reversal wrapper: negates the RHS of any `DynamicsModel`.
+/// Generic time-reversal wrapper: negates every derivative produced by an
+/// inner `DynamicsModel`.
 ///
 /// Use `TimeReversal::new(model)` instead of defining ad-hoc reversed
 /// structs for individual dynamics families.
@@ -58,16 +59,16 @@ pub trait DynamicsModel: Send {
 /// Only correct for autonomous conservative systems (CR3BP, two-body,
 /// N-body without drag/thrust).
 #[derive(Debug, Clone)]
-pub struct TimeReversal<M> {
+pub(crate) struct TimeReversal<M> {
     inner: M,
 }
 
 impl<M> TimeReversal<M> {
-    pub fn new(inner: M) -> Self {
+    pub(crate) fn new(inner: M) -> Self {
         Self { inner }
     }
 
-    pub fn inner(&self) -> &M {
+    pub(crate) fn inner(&self) -> &M {
         &self.inner
     }
 }
@@ -105,7 +106,7 @@ impl<M: DynamicsModel + 'static> DynamicsModel for TimeReversal<M> {
 
 impl<M: DynamicsModel + 'static> AccelDiagnosticsProvider for TimeReversal<M> {}
 
-pub trait AccelDiagnosticsProvider: DynamicsModel + Send {
+pub(crate) trait AccelDiagnosticsProvider: DynamicsModel + Send {
     fn declare_accel_terms(&self, out: &mut Vec<String>) {
         out.push("base.total".to_string());
     }
@@ -125,7 +126,7 @@ pub trait AccelDiagnosticsProvider: DynamicsModel + Send {
     }
 }
 
-pub trait PropagationDynamics: DynamicsModel + AccelDiagnosticsProvider {}
+pub(crate) trait PropagationDynamics: DynamicsModel + AccelDiagnosticsProvider {}
 
 impl<T> PropagationDynamics for T where T: DynamicsModel + AccelDiagnosticsProvider {}
 
@@ -141,11 +142,11 @@ pub(crate) fn registered_model_spec(model: &dyn DynamicsModel) -> Option<ModelSp
 mod tests {
     use std::sync::Arc;
 
-    use super::list_models;
+    use super::{DynamicsContext, DynamicsModel, TimeReversal, list_models};
     use crate::{
         dynamics::dynamics::{Cr3bpScaling, ModelFactory, ModelSpec},
         math::polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
-        runtime::units::GravParam,
+        runtime::{errors::LeibnizResult, units::GravParam},
     };
 
     #[test]
@@ -223,6 +224,40 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(ids, vec!["two_body", "cr3bp", "n_body", "hamiltonian"]);
+    }
+
+    #[test]
+    fn time_reversal_negates_every_derivative_component() {
+        #[derive(Clone)]
+        struct TestModel;
+
+        impl DynamicsModel for TestModel {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn name(&self) -> &'static str {
+                "test"
+            }
+
+            fn dim(&self) -> usize {
+                3
+            }
+
+            fn rhs(&self, _t: f64, _y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+                dy[..3].copy_from_slice(&[1.0, -2.0, 3.5]);
+                Ok(())
+            }
+
+            fn context(&self) -> DynamicsContext {
+                DynamicsContext::arbitrary()
+            }
+        }
+
+        let model = TimeReversal::new(TestModel);
+        let mut dy = [0.0; 3];
+        model.rhs(0.0, &[], &mut dy).unwrap();
+        assert_eq!(dy, [-1.0, 2.0, -3.5]);
     }
 
     #[test]

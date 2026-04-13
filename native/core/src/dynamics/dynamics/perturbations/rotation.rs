@@ -52,20 +52,28 @@ pub(crate) struct RotationSnapshot {
 
 impl RotationProvider {
     fn interpolate_sampled_rotation(&self, t: f64) -> RotationSnapshot {
-        let RotationProviderKind::Sampled { matrices, times } = &self.kind else {
-            unreachable!("constant rotation providers bypass sampled interpolation")
-        };
-        let flat = interpolate_array::<9>(matrices, interpolation_segment(times, t));
-        let mut inertial_to_fixed = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                inertial_to_fixed[i][j] = flat[i * 3 + j];
+        match &self.kind {
+            RotationProviderKind::Constant {
+                inertial_to_fixed,
+                fixed_to_inertial,
+            } => RotationSnapshot {
+                inertial_to_fixed: *inertial_to_fixed,
+                fixed_to_inertial: *fixed_to_inertial,
+            },
+            RotationProviderKind::Sampled { matrices, times } => {
+                let flat = interpolate_array::<9>(matrices, interpolation_segment(times, t));
+                let mut inertial_to_fixed = [[0.0; 3]; 3];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        inertial_to_fixed[i][j] = flat[i * 3 + j];
+                    }
+                }
+                let inertial_to_fixed = orthonormalize_rows(inertial_to_fixed);
+                RotationSnapshot {
+                    inertial_to_fixed,
+                    fixed_to_inertial: transpose3(inertial_to_fixed),
+                }
             }
-        }
-        let inertial_to_fixed = orthonormalize_rows(inertial_to_fixed);
-        RotationSnapshot {
-            inertial_to_fixed,
-            fixed_to_inertial: transpose3(inertial_to_fixed),
         }
     }
 

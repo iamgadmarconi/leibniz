@@ -7,7 +7,7 @@ use pyo3::{
     types::{PyDict, PyList},
 };
 
-use crate::support::py_arrays::{validate_finite_slice, validate_len_limit};
+use crate::support::py_arrays::validate_state_row_list;
 
 pub(crate) fn extract_frame_params(
     dict: Option<&Bound<'_, PyDict>>,
@@ -43,13 +43,9 @@ pub(crate) fn py_states_to_vec(
         return Ok(None);
     };
     let rows: Vec<Vec<f64>> = list.extract()?;
-    validate_len_limit(
-        "trajectory_states rows",
-        rows.len(),
+    Ok(Some(validate_state_row_list(
+        "trajectory_states",
+        rows,
         MAX_FRAME_TRAJECTORY_STATES,
-    )?;
-    for row in &rows {
-        validate_finite_slice("trajectory_states", row)?;
-    }
-    Ok(Some(rows))
+    )?))
 }

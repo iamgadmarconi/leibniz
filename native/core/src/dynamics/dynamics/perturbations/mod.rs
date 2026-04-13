@@ -14,12 +14,41 @@ pub mod srp;
 pub mod thrust;
 mod transforms;
 
+use std::sync::Arc;
+
 pub(crate) use build::build_many;
-pub use composition::compose_dynamics;
+pub(crate) use composition::compose_dynamics;
 pub use config::{DragConfig, PerturbationConfig, PerturbationKind};
-pub use diagnostics::{
-    AccelDiagnostics, AccelTermSample, collect_accel_diagnostics, decimated_indices,
-};
+pub(crate) use diagnostics::collect_accel_diagnostics;
+pub use diagnostics::{AccelDiagnostics, AccelTermSample};
+
+use crate::{dynamics::dynamics::providers::ProviderQuery, mission::scenario::BodyId};
+
+/// Bundled provider references for perturbation construction.
+///
+/// Built once per perturbation body from the provider facet and then threaded
+/// into the specific perturbation constructor for that body.
+#[derive(Clone, Default)]
+pub(crate) struct PerturbationProviders {
+    pub ephemeris: Option<Arc<ephemeris::EphemerisProvider>>,
+    pub rotation: Option<Arc<rotation::RotationProvider>>,
+    pub sun: Option<Arc<ephemeris::EphemerisProvider>>,
+    pub central_body_rotation: Option<Arc<rotation::RotationProvider>>,
+}
+
+impl PerturbationProviders {
+    pub(crate) fn from_providers<Q>(env: &Q, body_id: &BodyId) -> Self
+    where
+        Q: ProviderQuery + ?Sized,
+    {
+        Self {
+            ephemeris: env.body_provider(body_id).cloned(),
+            rotation: env.rotation_provider(body_id).cloned(),
+            sun: env.sun_provider().cloned(),
+            central_body_rotation: env.central_body_rotation().cloned(),
+        }
+    }
+}
 
 /// A perturbation contributes an additive acceleration in an inertial,
 /// dimensional (km, km/s) coordinate system.

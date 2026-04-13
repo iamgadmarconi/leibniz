@@ -25,7 +25,7 @@ pub struct AccelDiagnostics {
 }
 
 /// Select up to `max_points` evenly-spaced indices from `0..n`.
-pub fn decimated_indices(n: usize, max_points: usize) -> Vec<usize> {
+pub(crate) fn decimated_indices(n: usize, max_points: usize) -> Vec<usize> {
     if n == 0 {
         return Vec::new();
     }
@@ -47,7 +47,7 @@ pub fn decimated_indices(n: usize, max_points: usize) -> Vec<usize> {
 }
 
 /// Sample acceleration-term diagnostics from a dynamics model along a trajectory.
-pub fn collect_accel_diagnostics(
+pub(crate) fn collect_accel_diagnostics(
     model: &dyn AccelDiagnosticsProvider,
     sample_times: &[f64],
     sample_states_flat: &[f64],

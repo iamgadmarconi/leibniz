@@ -3,9 +3,7 @@ use std::sync::Arc;
 use crate::{
     dynamics::dynamics::{
         DynamicsModel, ModelSpec,
-        providers::{
-            DynamicsQuery, EnvironmentQuery, EnvironmentResolutionRequirements, ResolvedEnvironment,
-        },
+        providers::{EnvironmentQuery, EnvironmentResolutionRequirements},
         registered_model_spec,
     },
     mission::scenario::{DynamicsSpec, ScenarioSpec},

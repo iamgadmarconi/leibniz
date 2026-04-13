@@ -16,6 +16,12 @@ pub const AMSTERDAM_TOL: f64 = 1.0e-12;
 /// Default tolerance for the golden-section search optimizer.
 pub const GOLDEN_SECTION_TOL: f64 = 1.0e-10;
 
+/// Residual tolerance for treating the initial bracket point as an exact root.
+const BRACKET_ROOT_TOL: f64 = BRENT_TOL;
+
+/// Derivative magnitude below which Newton iteration is considered singular.
+const NEWTON_DERIVATIVE_TOL: f64 = 1.0e-30;
+
 // ---------------------------------------------------------------------------
 // Bracket expansion
 // ---------------------------------------------------------------------------
@@ -28,7 +34,8 @@ pub const GOLDEN_SECTION_TOL: f64 = 1.0e-10;
 ///
 /// Returns `Some((a, b))` with `a < b` such that `crossing_test(f(a), f(b))`
 /// is satisfied.  Returns `None` if no bracket is found within `max_expand`
-/// steps, or `Some((x0, x0))` if `|f(x0)| < 1e-14` (already at the root).
+/// steps, or `Some((x0, x0))` if `|f(x0)| < BRACKET_ROOT_TOL`
+/// (already at the root).
 ///
 /// # Parameters
 /// - `crossing_test`: predicate that accepts `(f_left, f_right)` and returns
@@ -44,7 +51,7 @@ pub fn expand_bracket(
     symmetric: bool,
 ) -> Option<(f64, f64)> {
     let f0 = f(x0);
-    if f0.abs() < 1e-14 {
+    if f0.abs() < BRACKET_ROOT_TOL {
         return Some((x0, x0));
     }
 
@@ -388,7 +395,7 @@ pub fn newton_try<E>(
     let mut x = x0;
     for _ in 0..max_iter {
         let dfx = df(x)?;
-        if dfx.abs() < 1e-30 {
+        if dfx.abs() < NEWTON_DERIVATIVE_TOL {
             return Ok(None);
         }
         let delta = f(x)? / dfx;
@@ -474,4 +481,34 @@ pub fn golden_section_max(
     }
 
     0.5 * (a + b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_bracket_returns_degenerate_root_when_seed_is_exact() {
+        let bracket = expand_bracket(&mut |x| x, 0.0, 0.1, 2.0, 8, |fa, fb| fa * fb <= 0.0, true);
+        assert_eq!(bracket, Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn amsterdam_finds_bracketed_root() {
+        let root = amsterdam(&mut |x| x * x - 2.0, 0.0, 2.0, AMSTERDAM_TOL, 100)
+            .expect("Amsterdam method should converge on sqrt(2)");
+        assert!((root - 2.0_f64.sqrt()).abs() < 1.0e-10);
+    }
+
+    #[test]
+    fn newton_returns_none_for_near_singular_derivative() {
+        let result = newton(
+            &mut |x| x + 1.0,
+            &mut |_x| 0.5 * NEWTON_DERIVATIVE_TOL,
+            0.0,
+            BRENT_TOL,
+            5,
+        );
+        assert!(result.is_none());
+    }
 }

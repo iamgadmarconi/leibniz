@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
-use super::types::{EventBodyRef, EventCondition, FrameOriginRef, FrameReference};
+use super::types::{
+    CrossingDirection, EventBodyRef, EventCondition, FrameOriginRef, FrameReference,
+};
 use crate::{
     dynamics::dynamics::{
-        perturbations::ephemeris::EphemerisProvider, providers::EnvironmentQuery,
+        perturbations::ephemeris::EphemerisProvider,
+        providers::{BodyQuery, ProviderQuery},
     },
     math::numerics::math::{cross3, dot3, norm3},
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -168,10 +171,13 @@ pub(crate) enum PreparedEventCondition {
     },
 }
 
-pub(crate) fn prepare_frame_resolver(
+pub(crate) fn prepare_frame_resolver<E>(
     frame: &FrameReference,
-    environment: Option<&dyn EnvironmentQuery>,
-) -> LeibnizResult<PreparedFrameResolver> {
+    environment: Option<&E>,
+) -> LeibnizResult<PreparedFrameResolver>
+where
+    E: BodyQuery + ProviderQuery + ?Sized,
+{
     match &frame.origin {
         FrameOriginRef::IntegrationOrigin => Ok(PreparedFrameResolver::Fixed([0.0; 6])),
         FrameOriginRef::CentralBody => {
@@ -201,22 +207,25 @@ pub(crate) fn prepare_frame_resolver(
     }
 }
 
-pub(crate) fn prepare_event_condition(
+pub(crate) fn prepare_event_condition<E>(
     condition: &EventCondition,
-    environment: &dyn EnvironmentQuery,
-) -> LeibnizResult<PreparedEventCondition> {
+    environment: &E,
+) -> LeibnizResult<PreparedEventCondition>
+where
+    E: BodyQuery + ProviderQuery + ?Sized,
+{
     condition.prepare(environment)
 }
 
 pub(crate) fn build_event_fn(condition: &PreparedEventCondition) -> LeibnizResult<BuiltEventFn> {
-    condition.build_fn()
+    condition.source_condition().build_fn(condition)
 }
 
 impl EventCondition {
-    pub(crate) fn prepare(
-        &self,
-        environment: &dyn EnvironmentQuery,
-    ) -> LeibnizResult<PreparedEventCondition> {
+    pub(crate) fn prepare<E>(&self, environment: &E) -> LeibnizResult<PreparedEventCondition>
+    where
+        E: BodyQuery + ProviderQuery + ?Sized,
+    {
         match self {
             EventCondition::Periapsis => Ok(PreparedEventCondition::Periapsis {
                 frame: prepare_default_event_frame(self, environment)?,
@@ -274,12 +283,13 @@ impl EventCondition {
             }),
         }
     }
-}
 
-impl PreparedEventCondition {
-    pub(crate) fn build_fn(&self) -> LeibnizResult<BuiltEventFn> {
-        match self {
-            Self::Periapsis { frame } => {
+    pub(crate) fn build_fn(
+        &self,
+        prepared: &PreparedEventCondition,
+    ) -> LeibnizResult<BuiltEventFn> {
+        match (self, prepared) {
+            (Self::Periapsis, PreparedEventCondition::Periapsis { frame }) => {
                 let frame = frame.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -290,7 +300,7 @@ impl PreparedEventCondition {
                     direction: 1,
                 })
             }
-            Self::Apoapsis { frame } => {
+            (Self::Apoapsis, PreparedEventCondition::Apoapsis { frame }) => {
                 let frame = frame.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -301,7 +311,7 @@ impl PreparedEventCondition {
                     direction: -1,
                 })
             }
-            Self::AscendingNode { frame } => {
+            (Self::AscendingNode, PreparedEventCondition::AscendingNode { frame }) => {
                 let frame = frame.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -311,7 +321,7 @@ impl PreparedEventCondition {
                     direction: 1,
                 })
             }
-            Self::DescendingNode { frame } => {
+            (Self::DescendingNode, PreparedEventCondition::DescendingNode { frame }) => {
                 let frame = frame.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -321,11 +331,14 @@ impl PreparedEventCondition {
                     direction: -1,
                 })
             }
-            Self::TrueAnomaly {
-                frame,
-                mu,
-                target_rad,
-            } => {
+            (
+                Self::TrueAnomaly { .. },
+                PreparedEventCondition::TrueAnomaly {
+                    frame,
+                    mu,
+                    target_rad,
+                },
+            ) => {
                 let frame = frame.clone();
                 let mu = *mu;
                 let target_rad = *target_rad;
@@ -340,11 +353,14 @@ impl PreparedEventCondition {
                     direction: 1,
                 })
             }
-            Self::Radius {
-                frame,
-                radius_km,
-                direction,
-            } => {
+            (
+                Self::Radius { .. },
+                PreparedEventCondition::Radius {
+                    frame,
+                    radius_km,
+                    direction,
+                },
+            ) => {
                 let frame = frame.clone();
                 let radius_km = *radius_km;
                 let direction = *direction;
@@ -357,7 +373,7 @@ impl PreparedEventCondition {
                     direction,
                 })
             }
-            Self::ClosestApproach { body } => {
+            (Self::ClosestApproach { .. }, PreparedEventCondition::ClosestApproach { body }) => {
                 let body = body.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -374,10 +390,13 @@ impl PreparedEventCondition {
                     direction: 1,
                 })
             }
-            Self::SoiEntry {
-                body,
-                soi_radius_km,
-            } => {
+            (
+                Self::SoiEntry { .. },
+                PreparedEventCondition::SoiEntry {
+                    body,
+                    soi_radius_km,
+                },
+            ) => {
                 let body = body.clone();
                 let soi_radius_km = *soi_radius_km;
                 Ok(BuiltEventFn {
@@ -389,10 +408,13 @@ impl PreparedEventCondition {
                     direction: -1,
                 })
             }
-            Self::SoiExit {
-                body,
-                soi_radius_km,
-            } => {
+            (
+                Self::SoiExit { .. },
+                PreparedEventCondition::SoiExit {
+                    body,
+                    soi_radius_km,
+                },
+            ) => {
                 let body = body.clone();
                 let soi_radius_km = *soi_radius_km;
                 Ok(BuiltEventFn {
@@ -404,11 +426,14 @@ impl PreparedEventCondition {
                     direction: 1,
                 })
             }
-            Self::EclipseEntry {
-                occulting_body,
-                occulting_radius_km,
-                sun,
-            } => {
+            (
+                Self::EclipseEntry { .. },
+                PreparedEventCondition::EclipseEntry {
+                    occulting_body,
+                    occulting_radius_km,
+                    sun,
+                },
+            ) => {
                 let occulting_body = occulting_body.clone();
                 let occulting_radius_km = *occulting_radius_km;
                 let sun = sun.clone();
@@ -421,11 +446,14 @@ impl PreparedEventCondition {
                     direction: -1,
                 })
             }
-            Self::EclipseExit {
-                occulting_body,
-                occulting_radius_km,
-                sun,
-            } => {
+            (
+                Self::EclipseExit { .. },
+                PreparedEventCondition::EclipseExit {
+                    occulting_body,
+                    occulting_radius_km,
+                    sun,
+                },
+            ) => {
                 let occulting_body = occulting_body.clone();
                 let occulting_radius_km = *occulting_radius_km;
                 let sun = sun.clone();
@@ -438,6 +466,48 @@ impl PreparedEventCondition {
                     direction: 1,
                 })
             }
+            _ => Err(LeibnizError::validation(format!(
+                "prepared event condition does not match the requested variant: {self:?}"
+            ))),
+        }
+    }
+}
+
+impl PreparedEventCondition {
+    fn source_condition(&self) -> EventCondition {
+        match self {
+            Self::Periapsis { .. } => EventCondition::Periapsis,
+            Self::Apoapsis { .. } => EventCondition::Apoapsis,
+            Self::AscendingNode { .. } => EventCondition::AscendingNode,
+            Self::DescendingNode { .. } => EventCondition::DescendingNode,
+            Self::TrueAnomaly { target_rad, .. } => EventCondition::TrueAnomaly {
+                angle_deg: target_rad.to_degrees(),
+            },
+            Self::Radius {
+                radius_km,
+                direction,
+                ..
+            } => EventCondition::Radius {
+                radius_km: *radius_km,
+                direction: crossing_direction_from_int(*direction),
+            },
+            Self::ClosestApproach { .. } => EventCondition::ClosestApproach {
+                body: EventBodyRef::Index(0),
+            },
+            Self::SoiEntry { .. } => EventCondition::SoiEntry {
+                body: EventBodyRef::Index(0),
+            },
+            Self::SoiExit { .. } => EventCondition::SoiExit {
+                body: EventBodyRef::Index(0),
+            },
+            Self::EclipseEntry { .. } => EventCondition::EclipseEntry {
+                occulting_body: EventBodyRef::Index(0),
+                sun: EventBodyRef::Index(1),
+            },
+            Self::EclipseExit { .. } => EventCondition::EclipseExit {
+                occulting_body: EventBodyRef::Index(0),
+                sun: EventBodyRef::Index(1),
+            },
         }
     }
 }
@@ -452,7 +522,7 @@ pub(crate) fn resolve_frame_origin(
 
 fn prepare_default_event_frame(
     condition: &EventCondition,
-    environment: &dyn EnvironmentQuery,
+    environment: &(impl BodyQuery + ProviderQuery + ?Sized),
 ) -> LeibnizResult<PreparedFrameResolver> {
     let bodies = environment
         .body_order()
@@ -493,27 +563,29 @@ fn prepare_default_event_frame(
 
 fn prepared_event_mu(
     condition: &EventCondition,
-    environment: &dyn EnvironmentQuery,
+    environment: &(impl BodyQuery + ?Sized),
 ) -> LeibnizResult<f64> {
-    match environment.dynamics() {
-        crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody { mu } => Ok(*mu),
-        crate::dynamics::dynamics::providers::ResolvedDynamicsData::NBody(data) => {
-            Ok(data.central_mu)
-        }
-        crate::dynamics::dynamics::providers::ResolvedDynamicsData::Cr3bp {
-            mass_ratio, ..
-        } => Ok(*mass_ratio),
-        crate::dynamics::dynamics::providers::ResolvedDynamicsData::None => {
-            Err(LeibnizError::validation(format!(
-                "{condition:?} requires a prepared environment with resolved gravitational semantics"
-            )))
-        }
-    }
+    let resolved_mu = environment
+        .central_body()
+        .or_else(|| {
+            environment
+                .body_order()
+                .iter()
+                .find_map(|body_id| environment.resolved_body(body_id))
+        })
+        .map(|body| body.mu_km3_s2)
+        .filter(|mu| mu.is_finite() && *mu > 0.0);
+
+    resolved_mu.ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "{condition:?} requires a prepared body catalog with gravitational semantics"
+        ))
+    })
 }
 
 fn resolve_body_source(
     body_ref: &EventBodyRef,
-    environment: &dyn EnvironmentQuery,
+    environment: &(impl BodyQuery + ProviderQuery + ?Sized),
 ) -> LeibnizResult<PreparedBodyStateSource> {
     let body_id = resolve_body_id(body_ref, environment)?;
     environment
@@ -530,7 +602,7 @@ fn resolve_body_source(
 
 fn resolve_body_radius(
     body_ref: &EventBodyRef,
-    environment: &dyn EnvironmentQuery,
+    environment: &(impl BodyQuery + ?Sized),
 ) -> LeibnizResult<f64> {
     let body_id = resolve_body_id(body_ref, environment)?;
     environment
@@ -546,7 +618,7 @@ fn resolve_body_radius(
 
 fn resolve_body_soi_radius(
     body_ref: &EventBodyRef,
-    environment: &dyn EnvironmentQuery,
+    environment: &(impl BodyQuery + ?Sized),
 ) -> LeibnizResult<f64> {
     let body_id = resolve_body_id(body_ref, environment)?;
     let soi_radius = environment.soi_radius_km(body_id).ok_or_else(|| {
@@ -566,7 +638,7 @@ fn resolve_body_soi_radius(
 
 fn resolve_body_id<'a>(
     body_ref: &EventBodyRef,
-    environment: &'a dyn EnvironmentQuery,
+    environment: &'a (impl BodyQuery + ?Sized),
 ) -> LeibnizResult<&'a crate::mission::scenario::BodyId> {
     match body_ref {
         EventBodyRef::Index(index) => environment.body_order().get(*index).ok_or_else(|| {
@@ -714,6 +786,14 @@ fn conical_shadow_factor(
     }
 }
 
+fn crossing_direction_from_int(direction: i32) -> CrossingDirection {
+    match direction {
+        1 => CrossingDirection::Ascending,
+        -1 => CrossingDirection::Descending,
+        _ => CrossingDirection::Either,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -725,10 +805,7 @@ mod tests {
                 perturbations::ephemeris::EphemerisProvider,
                 providers::{ResolvedDynamicsData, ResolvedEnvironment},
             },
-            maneuvers::{
-                BurnFrame, CrossingDirection, EventBodyRef, EventCondition, FrameOriginRef,
-                FrameReference,
-            },
+            maneuvers::{CrossingDirection, EventBodyRef, EventCondition},
         },
         environment::bodies::BodyRegistry,
     };

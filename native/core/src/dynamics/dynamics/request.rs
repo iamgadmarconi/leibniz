@@ -1,10 +1,8 @@
 use std::sync::Arc;
 
 use super::{
-    catalog::ModelSpec,
-    hamiltonian, n_body,
-    perturbations::PerturbationConfig,
-    providers::{EnvironmentQuery, ProviderQuery},
+    catalog::ModelSpec, hamiltonian, n_body, perturbations::PerturbationConfig,
+    providers::EnvironmentQuery,
 };
 use crate::{
     dynamics::maneuvers::SharedGuidanceLaw,

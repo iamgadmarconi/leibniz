@@ -5,12 +5,14 @@ use native_core::{
     },
     environment::frames::{Frame, FrameAxes, FrameOrigin},
 };
-use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{prelude::*, types::PyDict};
 
 use crate::{
     support::{
-        py_arrays::{flat_to_pyarray2, validate_finite_slice, validate_non_empty},
+        py_arrays::{
+            flat_to_pyarray2, parse_matrix_2d_flat, validate_finite_array, validate_non_empty,
+        },
         py_errors::to_py_err,
     },
     types::{mission::spacecraft::PySpacecraftState, runtime::context::PyContext},
@@ -141,13 +143,9 @@ impl Trajectory {
         epoch_et: Option<f64>,
         state_layout: Option<&str>,
     ) -> PyResult<Self> {
-        let times_vec: Vec<f64> = times.as_array().iter().copied().collect();
+        let times_vec = validate_finite_array("times", times)?;
         validate_non_empty("times", times_vec.len())?;
-        validate_finite_slice("times", &times_vec)?;
-
-        let shape = states.shape();
-        let n_rows = shape[0];
-        let dim = shape[1];
+        let (states_flat, n_rows, dim) = parse_matrix_2d_flat("states", &states)?;
 
         if n_rows != times_vec.len() {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -156,9 +154,6 @@ impl Trajectory {
                 times_vec.len(),
             )));
         }
-
-        let states_flat: Vec<f64> = states.as_array().iter().copied().collect();
-        validate_finite_slice("states", &states_flat)?;
         let state_layout = infer_public_state_layout(state_layout, dim)?;
 
         let (origin, axes, units) = if state_layout == StateLayout::Hamiltonian6 {
@@ -592,15 +587,12 @@ impl Trajectory {
     ///
     /// Returns a new ``Trajectory`` (without derivative data).
     fn sample_at(&self, target_times: PyReadonlyArray1<'_, f64>) -> PyResult<Trajectory> {
-        let times = target_times.as_slice().map_err(|_| {
-            pyo3::exceptions::PyValueError::new_err("target_times must be contiguous")
-        })?;
+        let times = validate_finite_array("target_times", target_times)?;
         validate_non_empty("target_times", times.len())?;
-        validate_finite_slice("target_times", times)?;
 
         // Out-of-bounds behavior: native core clamps to boundary state.
         // See Trajectory::sample_at() doc comment.
-        let result = self.inner.sample_at(times).map_err(to_py_err)?;
+        let result = self.inner.sample_at(&times).map_err(to_py_err)?;
         Self::from_core(result)
     }
 
@@ -809,14 +801,7 @@ impl PyFrame {
 
 #[cfg(test)]
 mod tests {
-    use native_core::{
-        dynamics::{
-            dynamics::context::UnitSystem,
-            trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
-        },
-        environment::frames::Frame,
-        runtime::state_layout::StateLayout,
-    };
+    use native_core::runtime::state_layout::StateLayout;
     use numpy::{PyArray1, PyArray2, PyArrayMethods};
     use pyo3::{
         prelude::*,
@@ -916,6 +901,33 @@ mod tests {
     }
 
     #[test]
+    fn constructor_rejects_non_finite_state_arrays() {
+        Python::initialize();
+        Python::attach(|py| {
+            let trajectory = trajectory_class(py);
+            let times = PyArray1::from_vec(py, vec![0.0, 1.0]);
+            let states = PyArray2::from_vec2(
+                py,
+                &[
+                    vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                    vec![7.0, 8.0, f64::NAN, 10.0, 11.0, 12.0],
+                ],
+            )
+            .expect("states should allocate");
+            let kwargs = PyDict::new(py);
+            kwargs
+                .set_item("state_layout", "translational6")
+                .expect("kwargs should accept state_layout");
+
+            let err = trajectory
+                .call((times, states), Some(&kwargs))
+                .expect_err("constructor should reject non-finite state rows");
+
+            assert!(err.to_string().contains("finite"));
+        });
+    }
+
+    #[test]
     fn constructor_rejects_public_arbitrary_state_layout() {
         Python::initialize();
         Python::attach(|py| {
@@ -983,11 +995,21 @@ mod tests {
                 .expect("velocities should extract");
 
             assert_eq!(
-                positions.readonly().as_array().to_owned().into_raw_vec(),
+                positions
+                    .readonly()
+                    .as_array()
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
                 vec![7000.0, 10.0, 20.0, 7100.0, 11.0, 21.0,]
             );
             assert_eq!(
-                velocities.readonly().as_array().to_owned().into_raw_vec(),
+                velocities
+                    .readonly()
+                    .as_array()
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
                 vec![1.0, 7.5, 0.5, 1.5, 7.0, 0.25,]
             );
         });
@@ -1020,11 +1042,21 @@ mod tests {
                 .expect("velocity_at should return a numpy array");
 
             assert_eq!(
-                position.readonly().as_array().to_owned().into_raw_vec(),
+                position
+                    .readonly()
+                    .as_array()
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
                 vec![1.0, 2.0, 3.0]
             );
             assert_eq!(
-                velocity.readonly().as_array().to_owned().into_raw_vec(),
+                velocity
+                    .readonly()
+                    .as_array()
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
                 vec![4.0, 5.0, 6.0]
             );
         });

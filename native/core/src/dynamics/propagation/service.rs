@@ -24,8 +24,7 @@ use crate::{
         integrators::{IntegratorConfig, IntegratorMethod, validate_steps, validate_tol},
         maneuvers::{
             event_conditions::{
-                PreparedEventCondition, PreparedFrameResolver, prepare_event_condition,
-                prepare_frame_resolver,
+                PreparedEventCondition, PreparedFrameResolver, prepare_frame_resolver,
             },
             guidance::SharedGuidanceLaw,
             types::{ManeuverCommand, ManeuverPlan},
@@ -180,7 +179,7 @@ pub(crate) struct PreparedExecutionPlan {
 }
 
 impl PreparedExecutionPlan {
-    fn new(commands: Vec<PreparedRuntimeCommand>) -> Self {
+    pub(crate) fn new(commands: Vec<PreparedRuntimeCommand>) -> Self {
         Self { commands }
     }
 
@@ -308,7 +307,13 @@ impl PropagationService {
                     event,
                     event_options,
                 )?;
-                let builder = ResponseBuilder::new(
+                let PreparedPlanExecution {
+                    result,
+                    command_outcomes,
+                    segments,
+                    events,
+                } = execution;
+                let mut builder = ResponseBuilder::new(
                     &dynamics,
                     &execution_plan,
                     diagnostics,
@@ -317,7 +322,16 @@ impl PropagationService {
                     epoch_et,
                     origin,
                 );
-                builder.build(execution.result, execution.command_outcomes)
+                for segment in segments {
+                    builder.push_segment(segment);
+                }
+                for outcome in command_outcomes {
+                    builder.push_maneuver_outcome(outcome);
+                }
+                for event in events {
+                    builder.push_event(event);
+                }
+                builder.build(result)
             },
         )
     }
@@ -716,7 +730,7 @@ impl<'a> PreparedPropagation<'a> {
                     )
                 })?;
                 Ok(PreparedBurnTrigger::Event(PreparedEventTrigger {
-                    condition: prepare_event_condition(&event.condition, env.as_ref())?,
+                    condition: event.condition.prepare(env.as_ref())?,
                     occurrence: event.occurrence,
                     window: event.window,
                     offset: event.offset,
@@ -740,7 +754,7 @@ impl<'a> PreparedPropagation<'a> {
                     )
                 })?;
                 Ok(PreparedFiniteBurnDuration::UntilEvent(
-                    prepare_event_condition(condition, env.as_ref())?,
+                    condition.prepare(env.as_ref())?,
                 ))
             }
             crate::dynamics::maneuvers::types::FiniteBurnDuration::UntilDepletion => {
@@ -882,8 +896,6 @@ impl<'a> PreparedPropagation<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ManeuverOutcomeKind, ManeuverOutcomeStatus};
-
     #[test]
     fn maneuver_outcome_is_executed_returns_true_for_executed_status() {
         let outcome = super::ManeuverOutcome {

@@ -50,18 +50,23 @@ pub struct MsisParameters {
     pub eta_no: [[f64; 5]; 31],
 }
 
-/// Composite state -- owns flags + parameters + init metadata.
-#[derive(Clone)]
-pub struct MsisState {
-    pub flags: MsisFlags,
-    pub params: MsisParameters,
-    pub initialized: bool,
-    pub init_options: MsisInitOptions,
+/// Initialization metadata and precomputed reference factors.
+#[derive(Clone, Default)]
+pub struct MsisInitState {
+    pub options: MsisInitOptions,
     pub nvertparm: usize,
     pub hrfact_o1_ref: f64,
     pub dhrfact_o1_ref: f64,
     pub hrfact_no_ref: f64,
     pub dhrfact_no_ref: f64,
+}
+
+/// Composite state -- owns flags + parameters + init metadata.
+#[derive(Clone)]
+pub struct MsisState {
+    pub flags: MsisFlags,
+    pub params: MsisParameters,
+    pub init: MsisInitState,
 }
 
 impl Default for MsisState {
@@ -108,13 +113,7 @@ impl MsisState {
                 eta_o1: [[0.0; 5]; 31],
                 eta_no: [[0.0; 5]; 31],
             },
-            initialized: false,
-            init_options: MsisInitOptions::default(),
-            nvertparm: 0,
-            hrfact_o1_ref: 0.0,
-            dhrfact_o1_ref: 0.0,
-            hrfact_no_ref: 0.0,
-            dhrfact_no_ref: 0.0,
+            init: MsisInitState::default(),
         }
     }
 
@@ -190,14 +189,13 @@ impl MsisState {
 
         self.flags.n2rflag = options.n2_msis00.unwrap_or(false);
         self.flags.initflag = true;
-        self.initialized = true;
-        self.init_options = options;
+        self.init.options = options;
         Ok(())
     }
 
     fn initparmspace(&mut self) {
         self.params.params = MsisParams::new_empty();
-        self.nvertparm = self.params.params.tn.levels()
+        self.init.nvertparm = self.params.params.tn.levels()
             + self.params.params.n2.levels()
             + self.params.params.o2.levels()
             + self.params.params.o1.levels()
@@ -247,19 +245,19 @@ impl MsisState {
         }
 
         let g0_o1 = ((ZETA_REF_O1 - ZETA_GAMMA) * H_GAMMA).tanh();
-        self.hrfact_o1_ref = 0.5 * (1.0 + g0_o1);
-        self.dhrfact_o1_ref =
-            (1.0 - (ZETA_REF_O1 - ZETA_GAMMA) * (1.0 - g0_o1) * H_GAMMA) / self.hrfact_o1_ref;
+        self.init.hrfact_o1_ref = 0.5 * (1.0 + g0_o1);
+        self.init.dhrfact_o1_ref =
+            (1.0 - (ZETA_REF_O1 - ZETA_GAMMA) * (1.0 - g0_o1) * H_GAMMA) / self.init.hrfact_o1_ref;
         let g0_no = ((ZETA_REF_NO - ZETA_GAMMA) * H_GAMMA).tanh();
-        self.hrfact_no_ref = 0.5 * (1.0 + g0_no);
-        self.dhrfact_no_ref =
-            (1.0 - (ZETA_REF_NO - ZETA_GAMMA) * (1.0 - g0_no) * H_GAMMA) / self.hrfact_no_ref;
+        self.init.hrfact_no_ref = 0.5 * (1.0 + g0_no);
+        self.init.dhrfact_no_ref =
+            (1.0 - (ZETA_REF_NO - ZETA_GAMMA) * (1.0 - g0_no) * H_GAMMA) / self.init.hrfact_no_ref;
 
         self.flags.haveparmspace = true;
     }
 
     fn loadparmset(&mut self, parmin: &[f64]) -> Result<(), String> {
-        let expected = MAXNBF * self.nvertparm;
+        let expected = MAXNBF * self.init.nvertparm;
         if parmin.len() < expected {
             return Err(format!(
                 "msis21.parm too short: got {} doubles, expected at least {}",

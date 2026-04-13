@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{
-    Perturbation, PerturbationStepContext, build::PerturbationProviders, config::PerturbationKind,
+    Perturbation, PerturbationProviders, PerturbationStepContext, config::PerturbationKind,
     ephemeris::EphemerisProvider, registry::PerturbationDescriptor,
 };
 use crate::{
@@ -76,42 +76,39 @@ pub(crate) fn build_srp(
     eclipse_model: EclipseModel,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
-    let sun_provider = providers.sun.as_ref().ok_or_else(|| {
-        LeibnizError::ValueError("SRP requires sun ephemeris (sun_positions_flat)".into())
-    })?;
     Ok(Box::new(SolarRadiationPressure::new(
         cr,
         area_m2.raw(),
-        sun_provider.clone(),
         eclipse_model,
         sun_radius_km.raw(),
         occulting_body_radius_km.raw(),
-        providers.ephemeris.clone(),
-    )))
+        providers,
+    )?))
 }
 
 impl SolarRadiationPressure {
-    #[expect(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         cr: f64,
         area_m2: f64,
-        sun_provider: Arc<EphemerisProvider>,
         eclipse_model: EclipseModel,
         sun_radius_km: f64,
         occulting_body_radius_km: f64,
-        shadow_body_provider: Option<Arc<EphemerisProvider>>,
-    ) -> Self {
-        Self {
+        providers: &PerturbationProviders,
+    ) -> LeibnizResult<Self> {
+        let sun_provider = providers.sun.as_ref().ok_or_else(|| {
+            LeibnizError::ValueError("SRP requires sun ephemeris (sun_positions_flat)".into())
+        })?;
+        Ok(Self {
             cr,
             area_m2,
             au_km: AU_KM,
             p_sr: P_SR_KM,
-            sun_provider,
+            sun_provider: sun_provider.clone(),
             eclipse_model,
             sun_radius_km,
             occulting_body_radius_km,
-            shadow_body_provider,
-        }
+            shadow_body_provider: providers.ephemeris.clone(),
+        })
     }
 
     fn dynamic_mass_kg(&self, state: &[f64]) -> Option<f64> {
@@ -381,12 +378,15 @@ mod tests {
         let srp = SolarRadiationPressure::new(
             1.2,
             2.0,
-            fixed_sun_provider(),
             EclipseModel::Cylindrical,
             0.0,
             0.0,
-            None,
-        );
+            &super::PerturbationProviders {
+                sun: Some(fixed_sun_provider()),
+                ..super::PerturbationProviders::default()
+            },
+        )
+        .expect("sun provider should satisfy SRP construction");
 
         let state_mass_4 = TranslationalMassState7 {
             translational: TranslationalState6 {
@@ -417,12 +417,15 @@ mod tests {
         let srp = SolarRadiationPressure::new(
             1.2,
             2.0,
-            fixed_sun_provider(),
             EclipseModel::Cylindrical,
             0.0,
             0.0,
-            None,
-        );
+            &super::PerturbationProviders {
+                sun: Some(fixed_sun_provider()),
+                ..super::PerturbationProviders::default()
+            },
+        )
+        .expect("sun provider should satisfy SRP construction");
 
         let translational = TranslationalState6 {
             position: [0.0, 0.0, 0.0],

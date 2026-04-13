@@ -8,7 +8,7 @@
 use super::{
     events::EventOptions,
     finite_burn::FiniteBurnExecutor,
-    response::{RuntimeHistory, segment_output_grid},
+    response::{EventRecord, IntegrationSegment, RuntimeHistory, segment_output_grid},
     service::{
         PreparedBurnTrigger, PreparedCommandOutcome, PreparedExecutionPlan, PreparedRuntimeCommand,
     },
@@ -119,8 +119,19 @@ impl<'event> EventDispatcher<'event> {
     }
 
     /// Check for event crossings in a completed segment and record them.
-    pub(crate) fn check_crossings(&mut self, leg: &SegmentResult) {
+    pub(crate) fn check_crossings(&mut self, leg: &SegmentResult) -> Option<EventCrossing> {
+        if !leg.event_hit {
+            return None;
+        }
         self.event_state.record_from_segment(leg);
+        Some(EventCrossing {
+            time: leg.event_time.unwrap_or(f64::NAN),
+            state: leg.event_state.clone().unwrap_or_default(),
+            edge: leg
+                .event_edge
+                .unwrap_or(crate::dynamics::events::EventEdge::AtSurface),
+            value: leg.event_value.unwrap_or(f64::NAN),
+        })
     }
 
     /// Whether the propagation should stop (terminal event was hit).
@@ -136,23 +147,6 @@ impl<'event> EventDispatcher<'event> {
             EventAction::Stop
         } else {
             EventAction::Continue
-        }
-    }
-
-    /// Extract the last detected crossing, if any.
-    pub(crate) fn last_crossing(&self) -> Option<EventCrossing> {
-        if self.event_state.hit {
-            Some(EventCrossing {
-                time: self.event_state.time.unwrap_or(f64::NAN),
-                state: self.event_state.state.clone().unwrap_or_default(),
-                edge: self
-                    .event_state
-                    .edge
-                    .unwrap_or(crate::dynamics::events::EventEdge::AtSurface),
-                value: self.event_state.value.unwrap_or(f64::NAN),
-            })
-        } else {
-            None
         }
     }
 
@@ -175,6 +169,9 @@ impl<'event> EventDispatcher<'event> {
         history: &mut RuntimeHistory,
         accepted_steps: &mut usize,
         rejected_steps: &mut usize,
+        segments: &mut Vec<IntegrationSegment>,
+        event_log: &mut Vec<EventRecord>,
+        next_segment_index: &mut usize,
     ) -> LeibnizResult<(Vec<f64>, f64)> {
         if target_time - current_time <= 1.0e-14 {
             return Ok((current_state.to_vec(), current_time));
@@ -189,16 +186,22 @@ impl<'event> EventDispatcher<'event> {
             self.user_event.as_mut(),
             &self.user_event_options,
         )?;
-        self.check_crossings(&leg);
         let final_state = leg.final_state.clone();
+        self.record_segment(
+            &leg,
+            false,
+            history,
+            accepted_steps,
+            rejected_steps,
+            segments,
+            event_log,
+            next_segment_index,
+        )?;
         let arrived_time = if self.event_state.hit && self.user_event_options.terminal {
             self.event_state.time.unwrap_or(target_time)
         } else {
             target_time
         };
-        *accepted_steps += leg.accepted_steps;
-        *rejected_steps += leg.rejected_steps;
-        history.append_segment(leg.times, leg.states_flat, leg.derivatives_flat)?;
         Ok((final_state, arrived_time))
     }
 
@@ -223,6 +226,9 @@ impl<'event> EventDispatcher<'event> {
         let mut history = RuntimeHistory::new();
         let mut accepted_steps = 0usize;
         let mut rejected_steps = 0usize;
+        let mut segments = Vec::new();
+        let mut event_log = Vec::new();
+        let mut next_segment_index = 0usize;
         let mut command_outcomes: Vec<Option<PreparedCommandOutcome>> =
             std::iter::repeat_with(|| None)
                 .take(plan.commands().len())
@@ -317,6 +323,9 @@ impl<'event> EventDispatcher<'event> {
                         &mut history,
                         &mut accepted_steps,
                         &mut rejected_steps,
+                        &mut segments,
+                        &mut event_log,
+                        &mut next_segment_index,
                     )?;
                     current_state = state;
                     current_time = time;
@@ -374,6 +383,9 @@ impl<'event> EventDispatcher<'event> {
                         &mut history,
                         &mut accepted_steps,
                         &mut rejected_steps,
+                        &mut segments,
+                        &mut event_log,
+                        &mut next_segment_index,
                     )?;
                     current_state = state;
                     current_time = time;
@@ -442,6 +454,9 @@ impl<'event> EventDispatcher<'event> {
                         &mut history,
                         &mut accepted_steps,
                         &mut rejected_steps,
+                        &mut segments,
+                        &mut event_log,
+                        &mut next_segment_index,
                     )?;
                     current_state = state;
                     current_time = time;
@@ -489,32 +504,33 @@ impl<'event> EventDispatcher<'event> {
                     );
                 }
                 PreparedRuntimeCommand::Finite(finite) => {
-                    let executed = FiniteBurnExecutor::execute(
-                        finite,
+                    let executor = FiniteBurnExecutor::new(finite, integrator, steps);
+                    let executed = executor.execute(
                         requested_t_eval,
-                        integrator,
-                        steps,
                         self.user_event.as_mut(),
                         &self.user_event_options,
                         current_time,
                         t_end,
                         &current_state,
+                        finite.dynamics.model.as_ref(),
                     )?;
                     current_state = executed.segment.final_state.clone();
                     current_time = executed.metadata.end_time;
-                    self.check_crossings(&executed.segment);
-                    accepted_steps += executed.segment.accepted_steps;
-                    rejected_steps += executed.segment.rejected_steps;
+                    self.record_segment(
+                        &executed.segment,
+                        true,
+                        &mut history,
+                        &mut accepted_steps,
+                        &mut rejected_steps,
+                        &mut segments,
+                        &mut event_log,
+                        &mut next_segment_index,
+                    )?;
                     record_command_outcome(
                         &mut command_outcomes,
                         command_index,
                         PreparedCommandOutcome::FiniteExecuted(executed.metadata.clone()),
                     );
-                    history.append_segment(
-                        executed.segment.times,
-                        executed.segment.states_flat,
-                        executed.segment.derivatives_flat,
-                    )?;
                 }
             }
         }
@@ -530,11 +546,17 @@ impl<'event> EventDispatcher<'event> {
                 self.user_event.as_mut(),
                 &self.user_event_options,
             )?;
-            self.check_crossings(&leg);
-            current_state = leg.final_state;
-            accepted_steps += leg.accepted_steps;
-            rejected_steps += leg.rejected_steps;
-            history.append_segment(leg.times, leg.states_flat, leg.derivatives_flat)?;
+            current_state = leg.final_state.clone();
+            self.record_segment(
+                &leg,
+                false,
+                &mut history,
+                &mut accepted_steps,
+                &mut rejected_steps,
+                &mut segments,
+                &mut event_log,
+                &mut next_segment_index,
+            )?;
         }
 
         let event_state = self.into_event_state();
@@ -563,7 +585,58 @@ impl<'event> EventDispatcher<'event> {
                 event_state.value,
             ),
             command_outcomes,
+            segments,
+            events: event_log,
         })
+    }
+
+    fn record_segment(
+        &mut self,
+        leg: &SegmentResult,
+        is_burn_segment: bool,
+        history: &mut RuntimeHistory,
+        accepted_steps: &mut usize,
+        rejected_steps: &mut usize,
+        segments: &mut Vec<IntegrationSegment>,
+        event_log: &mut Vec<EventRecord>,
+        next_segment_index: &mut usize,
+    ) -> LeibnizResult<()> {
+        let action_taken = if let Some(crossing) = self.check_crossings(leg) {
+            let action = self.characterize();
+            event_log.push(EventRecord {
+                epoch_et: crossing.time,
+                state: crossing.state,
+                edge: crossing.edge,
+                value: crossing.value,
+                action_taken: action,
+            });
+            Some(action)
+        } else {
+            None
+        };
+
+        *accepted_steps += leg.accepted_steps;
+        *rejected_steps += leg.rejected_steps;
+        history.append_segment(
+            leg.times.clone(),
+            leg.states_flat.clone(),
+            leg.derivatives_flat.clone(),
+        )?;
+        segments.push(IntegrationSegment {
+            segment_index: *next_segment_index,
+            is_burn_segment,
+            t_start: leg.times.first().copied().unwrap_or(f64::NAN),
+            t_end: action_taken
+                .filter(|action| matches!(action, EventAction::Stop))
+                .and_then(|_| leg.event_time)
+                .or_else(|| leg.times.last().copied())
+                .unwrap_or(f64::NAN),
+            accepted_steps: leg.accepted_steps,
+            rejected_steps: leg.rejected_steps,
+            event_hit: leg.event_hit,
+        });
+        *next_segment_index += 1;
+        Ok(())
     }
 }
 
@@ -607,4 +680,65 @@ fn record_command_outcome(
 pub(crate) struct PreparedPlanExecution {
     pub(crate) result: crate::dynamics::integrators::IntegrationResult,
     pub(crate) command_outcomes: Vec<PreparedCommandOutcome>,
+    pub(crate) segments: Vec<IntegrationSegment>,
+    pub(crate) events: Vec<EventRecord>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dynamics::{events::EventEdge, propagation::events::EventOptions};
+
+    fn event_segment(event_time: f64) -> SegmentResult {
+        SegmentResult {
+            times: vec![0.0, event_time],
+            states_flat: vec![0.0; 12],
+            derivatives_flat: vec![0.0; 12],
+            final_state: vec![0.0; 6],
+            accepted_steps: 4,
+            rejected_steps: 0,
+            event_hit: true,
+            event_time: Some(event_time),
+            event_state: Some(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            event_edge: Some(EventEdge::Rising),
+            event_value: Some(0.0),
+        }
+    }
+
+    #[test]
+    fn check_crossings_records_terminal_event() {
+        let mut dispatcher = EventDispatcher::new(
+            None,
+            EventOptions {
+                direction: 0,
+                terminal: true,
+                xtol: 1.0e-12,
+                gtol: 1.0e-12,
+            },
+        );
+
+        let crossing = dispatcher
+            .check_crossings(&event_segment(12.5))
+            .expect("event crossing should be recorded");
+
+        assert_eq!(crossing.time, 12.5);
+        assert_eq!(dispatcher.characterize(), EventAction::Stop);
+    }
+
+    #[test]
+    fn non_terminal_event_characterizes_continue() {
+        let mut dispatcher = EventDispatcher::new(
+            None,
+            EventOptions {
+                direction: 0,
+                terminal: false,
+                xtol: 1.0e-12,
+                gtol: 1.0e-12,
+            },
+        );
+
+        dispatcher.check_crossings(&event_segment(3.0));
+
+        assert_eq!(dispatcher.characterize(), EventAction::Continue);
+    }
 }

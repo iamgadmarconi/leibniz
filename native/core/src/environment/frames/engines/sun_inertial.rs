@@ -7,10 +7,10 @@ use crate::{
     runtime::{context::Context, errors::LeibnizResult},
 };
 
-pub(crate) struct SunInertialEngine;
+pub(super) struct SunInertialEngine;
 
 impl FrameEngine for SunInertialEngine {
-    fn matches(&self, frame: &Frame) -> bool {
+    fn accepts(&self, frame: &Frame) -> bool {
         matches!(
             (&frame.origin, &frame.axes),
             (FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000))

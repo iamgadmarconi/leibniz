@@ -1,5 +1,7 @@
 use native_core::dynamics::propagation;
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2, ndarray::Array2};
+use numpy::{
+    IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, ndarray::Array2,
+};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::support::py_errors::to_py_err;
@@ -108,27 +110,141 @@ pub(crate) fn flat_to_pyarray2<'py>(
 // validation for NumPy arrays.
 // ---------------------------------------------------------------------------
 
+fn parse_matrix_2d_impl(
+    label: &str,
+    values: &PyReadonlyArray2<'_, f64>,
+    expected_dim: Option<usize>,
+    min_dim: Option<usize>,
+    require_non_empty: bool,
+) -> PyResult<(Vec<f64>, usize, usize)> {
+    let arr = values.as_array();
+    let shape = arr.shape();
+    if shape.len() != 2 {
+        return Err(PyValueError::new_err(format!(
+            "{label} must be a 2D array, got shape {shape:?}",
+        )));
+    }
+
+    let rows = shape[0];
+    let cols = shape[1];
+    if let Some(expected_dim) = expected_dim
+        && cols != expected_dim
+    {
+        return Err(PyValueError::new_err(format!(
+            "{label} must have shape (n, {expected_dim}), got shape {shape:?}",
+        )));
+    }
+    if let Some(min_dim) = min_dim
+        && cols < min_dim
+    {
+        return Err(PyValueError::new_err(format!(
+            "{label} must have at least {min_dim} columns, got shape {shape:?}",
+        )));
+    }
+    if require_non_empty && rows == 0 {
+        return Err(PyValueError::new_err(format!(
+            "{label} must contain at least one row"
+        )));
+    }
+
+    let slice = arr
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err(format!("{label} must be C-contiguous")))?;
+    validate_finite_slice(label, slice)?;
+    Ok((slice.to_vec(), rows, cols))
+}
+
+pub(crate) fn parse_matrix_2d_flat(
+    label: &str,
+    values: &PyReadonlyArray2<'_, f64>,
+) -> PyResult<(Vec<f64>, usize, usize)> {
+    parse_matrix_2d_impl(label, values, None, None, false)
+}
+
+pub(crate) fn parse_matrix_2d_flat_with_cols(
+    label: &str,
+    values: &PyReadonlyArray2<'_, f64>,
+    expected_dim: usize,
+) -> PyResult<(Vec<f64>, usize)> {
+    let (flat, rows, _) = parse_matrix_2d_impl(label, values, Some(expected_dim), None, false)?;
+    Ok((flat, rows))
+}
+
+pub(crate) fn parse_matrix_2d_flat_min_cols(
+    label: &str,
+    values: &PyReadonlyArray2<'_, f64>,
+    min_dim: usize,
+) -> PyResult<(Vec<f64>, usize, usize)> {
+    parse_matrix_2d_impl(label, values, None, Some(min_dim), false)
+}
+
+pub(crate) fn validate_state_row_list(
+    name: &str,
+    rows: Vec<Vec<f64>>,
+    max_rows: usize,
+) -> PyResult<Vec<Vec<f64>>> {
+    validate_len_limit(name, rows.len(), max_rows)?;
+    for row in &rows {
+        validate_finite_slice(name, row)?;
+    }
+    Ok(rows)
+}
+
 /// Parse a 2D ``(N, 3)`` array into a `Vec<[f64; 3]>`.
 pub(crate) fn parse_positions_2d(
     name: &str,
     arr: &PyReadonlyArray2<'_, f64>,
 ) -> PyResult<Vec<[f64; 3]>> {
-    let view = arr.as_array();
-    let shape = view.shape();
-    if shape.len() != 2 || shape[1] != 3 {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be (N, 3), got shape {:?}",
-            shape
-        )));
-    }
-    let slice = view
-        .as_slice()
-        .ok_or_else(|| PyValueError::new_err(format!("{name} must be C-contiguous")))?;
-    let n = shape[0];
+    let (slice, n, _) = parse_matrix_2d_impl(name, arr, Some(3), None, false)?;
     Ok((0..n)
         .map(|i| {
             let b = i * 3;
             [slice[b], slice[b + 1], slice[b + 2]]
+        })
+        .collect())
+}
+
+/// Parse a 2D array with at least 3 columns into a `Vec<[f64; 3]>`,
+/// taking the first three values from each row.
+pub(crate) fn parse_vec3_prefix_2d(
+    name: &str,
+    arr: &PyReadonlyArray2<'_, f64>,
+) -> PyResult<Vec<[f64; 3]>> {
+    let (slice, n, cols) = parse_matrix_2d_impl(name, arr, None, Some(3), false)?;
+    Ok((0..n)
+        .map(|i| {
+            let b = i * cols;
+            [slice[b], slice[b + 1], slice[b + 2]]
+        })
+        .collect())
+}
+
+/// Parse a 3D ``(N, 3, 3)`` array into basis matrices.
+pub(crate) fn parse_basis_matrices_3d(
+    label: &str,
+    values: &PyReadonlyArray3<'_, f64>,
+) -> PyResult<Vec<[[f64; 3]; 3]>> {
+    let arr = values.as_array();
+    let shape = arr.shape();
+    if shape.len() != 3 || shape[1] != 3 || shape[2] != 3 {
+        return Err(PyValueError::new_err(format!(
+            "{label} must have shape (n, 3, 3), got shape {shape:?}",
+        )));
+    }
+
+    let slice = arr
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err(format!("{label} must be C-contiguous")))?;
+    validate_finite_slice(label, slice)?;
+    let n = shape[0];
+    Ok((0..n)
+        .map(|i| {
+            let b = i * 9;
+            [
+                [slice[b], slice[b + 1], slice[b + 2]],
+                [slice[b + 3], slice[b + 4], slice[b + 5]],
+                [slice[b + 6], slice[b + 7], slice[b + 8]],
+            ]
         })
         .collect())
 }
@@ -141,32 +257,8 @@ pub(crate) fn parse_vec3(label: &str, values: PyReadonlyArray1<'_, f64>) -> PyRe
             "{label} must have exactly 3 elements"
         )));
     }
+    validate_finite_slice(label, slice)?;
     Ok([slice[0], slice[1], slice[2]])
-}
-
-/// Validate that a 2D array has the expected column count and at least one row.
-fn validate_2d_shape(label: &str, shape: &[usize], expected_dim: usize) -> PyResult<()> {
-    if shape.len() != 2 || shape[1] != expected_dim {
-        return Err(PyValueError::new_err(format!(
-            "{label} must have shape (n, {expected_dim}), got shape {shape:?}",
-        )));
-    }
-    if shape[0] == 0 {
-        return Err(PyValueError::new_err(format!(
-            "{label} must contain at least one row"
-        )));
-    }
-    Ok(())
-}
-
-/// Validate that all values in a row are finite.
-fn validate_row_finite(label: &str, row: impl Iterator<Item = f64>) -> PyResult<()> {
-    if row.into_iter().any(|v| !v.is_finite()) {
-        return Err(PyValueError::new_err(format!(
-            "{label} must contain only finite values"
-        )));
-    }
-    Ok(())
 }
 
 /// Parse a 2D ``(N, expected_dim)`` array into `Vec<Vec<f64>>`, validating
@@ -176,13 +268,10 @@ pub(crate) fn parse_state_samples(
     values: &PyReadonlyArray2<'_, f64>,
     expected_dim: usize,
 ) -> PyResult<Vec<Vec<f64>>> {
-    let arr = values.as_array();
-    validate_2d_shape(label, arr.shape(), expected_dim)?;
-    let mut out = Vec::with_capacity(arr.shape()[0]);
-    for row in arr.outer_iter() {
-        let sample: Vec<f64> = row.iter().copied().collect();
-        validate_row_finite(label, sample.iter().copied())?;
-        out.push(sample);
+    let (flat, rows, _) = parse_matrix_2d_impl(label, values, Some(expected_dim), None, true)?;
+    let mut out = Vec::with_capacity(rows);
+    for row in flat.chunks_exact(expected_dim) {
+        out.push(row.to_vec());
     }
     Ok(out)
 }
@@ -193,16 +282,10 @@ pub(crate) fn parse_state_samples_6(
     label: &str,
     values: &PyReadonlyArray2<'_, f64>,
 ) -> PyResult<Vec<[f64; 6]>> {
-    let arr = values.as_array();
-    validate_2d_shape(label, arr.shape(), 6)?;
-    let mut out = Vec::with_capacity(arr.shape()[0]);
-    for row in arr.outer_iter() {
-        validate_row_finite(label, row.iter().copied())?;
-        let mut sample = [0.0_f64; 6];
-        for (idx, value) in row.iter().copied().enumerate() {
-            sample[idx] = value;
-        }
-        out.push(sample);
+    let (flat, rows, _) = parse_matrix_2d_impl(label, values, Some(6), None, true)?;
+    let mut out = Vec::with_capacity(rows);
+    for row in flat.chunks_exact(6) {
+        out.push([row[0], row[1], row[2], row[3], row[4], row[5]]);
     }
     Ok(out)
 }
@@ -216,4 +299,50 @@ pub(crate) fn validate_finite_array(
     let vec: Vec<f64> = arr.as_array().iter().copied().collect();
     validate_finite_slice(name, &vec)?;
     Ok(vec)
+}
+
+#[cfg(test)]
+mod tests {
+    use numpy::{IntoPyArray, PyArray2, PyArrayMethods, ndarray::Array3};
+    use pyo3::Python;
+
+    use super::{parse_basis_matrices_3d, parse_positions_2d, validate_state_row_list};
+
+    #[test]
+    fn parse_positions_2d_rejects_non_finite_values() {
+        Python::initialize();
+        Python::attach(|py| {
+            let positions = PyArray2::from_vec2(py, &[vec![1.0, f64::NAN, 3.0]])
+                .expect("positions should allocate");
+
+            let err = parse_positions_2d("positions", &positions.readonly())
+                .expect_err("non-finite positions should be rejected");
+
+            assert!(err.to_string().contains("finite"));
+        });
+    }
+
+    #[test]
+    fn parse_basis_matrices_3d_rejects_wrong_shape() {
+        Python::initialize();
+        Python::attach(|py| {
+            let basis = Array3::from_shape_vec((1, 2, 3), vec![0.0; 6])
+                .expect("basis array should build")
+                .into_pyarray(py);
+
+            let err = parse_basis_matrices_3d("frame_basis", &basis.readonly())
+                .expect_err("non-(n,3,3) basis arrays should be rejected");
+
+            assert!(err.to_string().contains("(n, 3, 3)"));
+        });
+    }
+
+    #[test]
+    fn validate_state_row_list_rejects_non_finite_rows() {
+        let err =
+            validate_state_row_list("trajectory_states", vec![vec![1.0, f64::INFINITY, 3.0]], 8)
+                .expect_err("non-finite state rows should be rejected");
+
+        assert!(err.to_string().contains("finite"));
+    }
 }

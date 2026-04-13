@@ -9,7 +9,7 @@ use crate::{
 
 /// Validate that every body in body_order has resolved metadata and a provider.
 pub(crate) fn validate_body_order(
-    scenario: &ScenarioSpec,
+    _scenario: &ScenarioSpec,
     env: &ResolvedEnvironment,
 ) -> LeibnizResult<()> {
     for body_id in env.body_order() {
@@ -61,7 +61,7 @@ pub(crate) fn validate_requirements(
 /// Validate dynamics-specific invariants (e.g. CR3BP mass-ratio present).
 pub(crate) fn validate_dynamics(
     dynamics: &ResolvedDynamicsData,
-    scenario: &ScenarioSpec,
+    _scenario: &ScenarioSpec,
 ) -> LeibnizResult<()> {
     match dynamics {
         ResolvedDynamicsData::Cr3bp { mass_ratio, .. } => {
@@ -125,6 +125,17 @@ pub(crate) fn validate_perturbations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        environment::bodies::{BodyRegistry, CelestialBody},
+        mission::scenario::BodyId,
+    };
+
+    fn earth_body() -> CelestialBody {
+        BodyRegistry::default_solar_system()
+            .get("earth")
+            .expect("earth should exist in the default catalog")
+            .clone()
+    }
 
     fn two_body_scenario() -> ScenarioSpec {
         ScenarioSpec::new(
@@ -137,6 +148,70 @@ mod tests {
         )
         .expect("test scenario")
         .into_inner()
+    }
+
+    #[test]
+    fn validate_body_order_accepts_resolved_body_order() {
+        let scenario = two_body_scenario();
+        let env = ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            Some(earth_body()),
+            vec![],
+            None,
+            None,
+            None,
+        );
+
+        assert!(validate_body_order(&scenario, &env).is_ok());
+    }
+
+    #[test]
+    fn validate_scenario_bodies_rejects_missing_scenario_body() {
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id")),
+            vec![
+                BodyId::new("earth").expect("body id"),
+                BodyId::new("moon").expect("body id"),
+            ],
+            vec![],
+        )
+        .expect("test scenario")
+        .into_inner();
+        let env = ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            Some(earth_body()),
+            vec![],
+            None,
+            None,
+            None,
+        );
+
+        let err = validate_scenario_bodies(&scenario, &env).expect_err("missing moon should fail");
+        assert!(err.to_string().contains("scenario body 'moon'"));
+    }
+
+    #[test]
+    fn validate_requirements_rejects_missing_rotation_provider() {
+        let earth = BodyId::new("earth").expect("body id");
+        let requirements = EnvironmentResolutionRequirements::default().with_rotation_body(&earth);
+        let env = ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            Some(earth_body()),
+            vec![],
+            None,
+            None,
+            None,
+        );
+
+        let err = validate_requirements(&requirements, &env)
+            .expect_err("missing rotation provider should fail");
+        assert!(
+            err.to_string()
+                .contains("missing a resolved rotation provider")
+        );
     }
 
     #[test]

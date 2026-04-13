@@ -113,7 +113,7 @@ impl CompatibleDynamics {
     }
 }
 
-pub fn compose_dynamics(
+pub(crate) fn compose_dynamics(
     base: Box<dyn PropagationDynamics>,
     perturbations: Vec<Box<dyn Perturbation>>,
 ) -> LeibnizResult<Box<dyn PropagationDynamics>> {

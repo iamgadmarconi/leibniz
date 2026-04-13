@@ -70,7 +70,12 @@ impl TrajectoryMetadata {
     /// Callers needing only the translational prefix should use
     /// `supports_frame_conversion()` to gate frame operations.
     pub fn state_vector_dim(&self) -> Option<usize> {
-        self.state_layout.expected_dim()
+        match self.state_layout {
+            StateLayout::Translational6 | StateLayout::Hamiltonian6 => Some(6),
+            StateLayout::TranslationalMass7 => Some(7),
+            StateLayout::Variational42 => Some(42),
+            StateLayout::Arbitrary => None,
+        }
     }
 }
 
@@ -932,12 +937,12 @@ impl Trajectory {
 
         // Reject Arbitrary up front with a clear error mentioning the layout name,
         // then validate buffer dimensions.
-        if self.metadata.state_vector_dim().is_none() {
-            return Err(LeibnizError::validation(
+        let expected_dim = self.metadata.state_vector_dim().ok_or_else(|| {
+            LeibnizError::validation(
                 "typed trajectory state queries require a concrete supported state layout, got Arbitrary",
-            ));
-        }
-        self.ensure_layout_dimension(self.metadata.state_layout, flat_state.len())?;
+            )
+        })?;
+        self.ensure_layout_dimension(expected_dim, flat_state.len())?;
 
         // Per-variant decoding: each layout calls a different SpacecraftState constructor.
         match self.metadata.state_layout {
@@ -966,7 +971,7 @@ impl Trajectory {
                 [flat_state[0], flat_state[1], flat_state[2]],
                 [flat_state[3], flat_state[4], flat_state[5]],
             ),
-            // Arbitrary is rejected by ensure_layout_dimension() above; this arm
+            // Arbitrary is rejected by the metadata state-layout guard above; this arm
             // is required for exhaustive matching.
             StateLayout::Arbitrary => Err(LeibnizError::validation(
                 "typed trajectory state queries require a concrete supported state layout, got Arbitrary",
@@ -994,12 +999,8 @@ impl Trajectory {
         }
     }
 
-    fn ensure_layout_dimension(&self, layout: StateLayout, actual_dim: usize) -> LeibnizResult<()> {
-        let expected_dim = layout.expected_dim().ok_or_else(|| {
-            LeibnizError::validation(
-                "typed trajectory state queries require a fixed-dimension layout",
-            )
-        })?;
+    fn ensure_layout_dimension(&self, expected_dim: usize, actual_dim: usize) -> LeibnizResult<()> {
+        let layout = self.metadata.state_layout;
         if self.dim != expected_dim {
             return Err(LeibnizError::validation(format!(
                 "trajectory layout {:?} expects dim {}, got trajectory dim {}",
@@ -2133,6 +2134,34 @@ mod tests {
             accepted_steps: 10,
             rejected_steps: 0,
         }
+    }
+
+    #[test]
+    fn trajectory_metadata_methods_reflect_layout_contract() {
+        let translational = trajectory_metadata_with_layout(StateLayout::Translational6);
+        assert!(!translational.is_variational());
+        assert!(translational.supports_frame_conversion());
+        assert_eq!(translational.state_vector_dim(), Some(6));
+
+        let translational_mass = trajectory_metadata_with_layout(StateLayout::TranslationalMass7);
+        assert!(!translational_mass.is_variational());
+        assert!(translational_mass.supports_frame_conversion());
+        assert_eq!(translational_mass.state_vector_dim(), Some(7));
+
+        let variational = trajectory_metadata_with_layout(StateLayout::Variational42);
+        assert!(variational.is_variational());
+        assert!(!variational.supports_frame_conversion());
+        assert_eq!(variational.state_vector_dim(), Some(42));
+
+        let hamiltonian = trajectory_metadata_with_layout(StateLayout::Hamiltonian6);
+        assert!(!hamiltonian.is_variational());
+        assert!(!hamiltonian.supports_frame_conversion());
+        assert_eq!(hamiltonian.state_vector_dim(), Some(6));
+
+        let arbitrary = trajectory_metadata_with_layout(StateLayout::Arbitrary);
+        assert!(!arbitrary.is_variational());
+        assert!(!arbitrary.supports_frame_conversion());
+        assert_eq!(arbitrary.state_vector_dim(), None);
     }
 
     #[test]

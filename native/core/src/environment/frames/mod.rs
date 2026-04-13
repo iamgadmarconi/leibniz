@@ -12,10 +12,6 @@ pub(crate) mod tree;
 mod types;
 pub mod vectors;
 
-pub(crate) use batch::{
-    BatchFrameItem, BatchFrameItemResult, BatchFrameRequest, BatchFrameResponse, BatchFrameService,
-    MAX_BATCH_FRAME_SIZE,
-};
 pub use frame::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType};
 pub use math::spin_angle_from_pxform;
 pub(crate) use math::{
