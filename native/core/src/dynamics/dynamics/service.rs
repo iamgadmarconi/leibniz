@@ -112,14 +112,15 @@ pub(crate) fn prepare_dynamics(
         let DynamicsRequest {
             model,
             environment,
+            provider_environment,
             perturbations,
             maneuver_forces,
             state_layout,
         } = validated.into_inner();
         let base = align_state_layout(build_model(&model)?, state_layout)?;
-        let mut perturbations = match (&perturbations[..], environment.as_ref()) {
+        let mut perturbations = match (&perturbations[..], provider_environment.as_ref()) {
             ([], _) => Vec::new(),
-            (_, Some(environment)) => build_many(&perturbations, environment.as_ref())?,
+            (_, Some(environment)) => build_many(&perturbations, environment)?,
             (_, None) => {
                 return Err(LeibnizError::validation(
                     "symbolic perturbation preparation requires a resolved environment",

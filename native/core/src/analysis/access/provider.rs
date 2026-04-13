@@ -70,6 +70,7 @@ pub trait StateProvider: Send + Sync {
 pub struct SurfacePoint {
     pub lat_rad: f64,
     pub lon_rad: f64,
+    pub alt_km: f64,
     pub body_name: String,
     pub body_radius_km: f64,
 }
@@ -78,12 +79,14 @@ impl SurfacePoint {
     pub fn new(
         lat_deg: f64,
         lon_deg: f64,
+        alt_km: f64,
         body_name: impl Into<String>,
         body_radius_km: f64,
     ) -> Self {
         Self {
             lat_rad: lat_deg.to_radians(),
             lon_rad: lon_deg.to_radians(),
+            alt_km,
             body_name: body_name.into(),
             body_radius_km,
         }
@@ -270,7 +273,7 @@ impl StateProvider for SurfacePoint {
         body_fixed_point_state(
             self.lat_rad,
             self.lon_rad,
-            0.0,
+            self.alt_km,
             &self.body_name,
             self.body_radius_km,
             epoch_et,
@@ -628,7 +631,7 @@ mod tests {
 
     #[test]
     fn surface_point_new_converts_degrees() {
-        let sp = SurfacePoint::new(45.0, 90.0, "earth", 6378.137);
+        let sp = SurfacePoint::new(45.0, 90.0, 0.0, "earth", 6378.137);
         assert!((sp.lat_rad - 45.0_f64.to_radians()).abs() < 1e-12);
         assert!((sp.lon_rad - 90.0_f64.to_radians()).abs() < 1e-12);
         assert_eq!(sp.body_name, "earth");
@@ -665,7 +668,7 @@ mod tests {
 
     #[test]
     fn surface_point_time_bounds_infinite() {
-        let sp = SurfacePoint::new(0.0, 0.0, "earth", 6378.137);
+        let sp = SurfacePoint::new(0.0, 0.0, 0.0, "earth", 6378.137);
         let (t0, t1) = sp.time_bounds();
         assert!(t0.is_infinite() && t0 < 0.0);
         assert!(t1.is_infinite() && t1 > 0.0);

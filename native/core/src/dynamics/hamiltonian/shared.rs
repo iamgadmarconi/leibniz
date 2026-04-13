@@ -1,6 +1,6 @@
 /// Shared term-selection logic for Lie-series normalization.
 ///
-/// Both center-manifold (partial) and full normal-form reductions need to
+/// Both center-manifold and full normal-form reductions need to
 /// iterate polynomial coefficients, decode multi-indices, and partition
 /// terms into "resonant" (kept) and "non-resonant" (eliminated) sets.
 /// This module extracts that common loop into a single function
@@ -8,7 +8,7 @@
 use crate::math::polynomial::algebra::C64;
 use crate::math::polynomial::{
     base::{IndexTables, decode_multiindex},
-    ops::Poly,
+    ops::{self, Poly},
 };
 
 /// Select terms from degree-`degree` homogeneous part of `hamiltonian`
@@ -23,11 +23,11 @@ pub(super) fn select_and_accumulate_terms(
     degree: usize,
     predicate: impl Fn(&C64, &[usize]) -> bool,
     tables: &IndexTables,
-) -> Vec<C64> {
+) -> Poly {
     let p_n = if degree < hamiltonian.len() {
         &hamiltonian[degree]
     } else {
-        return vec![C64::new(0.0, 0.0); tables.monomial_count(degree)];
+        return ops::zero_list(degree, tables);
     };
 
     let mut result = p_n.to_vec();
@@ -40,7 +40,11 @@ pub(super) fn select_and_accumulate_terms(
             *c = C64::new(0.0, 0.0);
         }
     }
-    result
+    let mut selected = ops::zero_list(degree, tables);
+    if degree < selected.len() && selected[degree].len() == result.len() {
+        selected[degree] = result;
+    }
+    selected
 }
 
 #[cfg(test)]
@@ -69,7 +73,7 @@ mod tests {
 
         if let Some(idx) = encode_multiindex(&k, 3, &tables) {
             // k[0]=2, k[3]=0 -> k[0] != k[3] -> predicate true -> kept
-            assert!((result[idx] - C64::new(5.0, 0.0)).norm() < COEFF_ZERO_TOL);
+            assert!((result[3][idx] - C64::new(5.0, 0.0)).norm() < COEFF_ZERO_TOL);
         }
     }
 
@@ -88,7 +92,7 @@ mod tests {
 
         if let Some(idx) = encode_multiindex(&k, 3, &tables) {
             // k[0]=1, k[3]=1 -> k[0] == k[3] -> predicate false -> zeroed
-            assert!(result[idx].norm() < COEFF_ZERO_TOL);
+            assert!(result[3][idx].norm() < COEFF_ZERO_TOL);
         }
     }
 }

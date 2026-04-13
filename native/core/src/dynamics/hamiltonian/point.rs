@@ -4,7 +4,7 @@ pub type C64 = Complex<f64>;
 
 /// Geometric and spectral data for a collinear libration point (L1, L2, L3).
 ///
-/// Carries the minimal information the Hamiltonian construction and
+/// Carries the minimal information the Hamiltonian assembly and
 /// normal-form routines need, without importing any domain model.
 pub struct CollinearPointData {
     /// Mass parameter mu = m2 / (m1 + m2), in (0, 1).
@@ -53,7 +53,7 @@ pub struct TriangularPointData {
     pub nf_transform_inv: [[C64; 6]; 6],
 }
 
-/// Unified enum for dispatch inside construction / transform routines.
+/// Unified enum for dispatch inside assembly / transform routines.
 pub enum LibrationPoint {
     Collinear(CollinearPointData),
     Triangular(TriangularPointData),

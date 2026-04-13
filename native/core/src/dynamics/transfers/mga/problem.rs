@@ -181,8 +181,8 @@ impl OptimizationProblem for MgaProblemDefinition {
 
     fn objective(&self, x: &[f64]) -> f64 {
         let result = Self::evaluate_flat(self, x);
-        if result.feasible {
-            result.total_dv + self.constraints.penalty_cost(&result)
+        if result.is_feasible() {
+            result.total_delta_v() + self.constraints.penalty_cost(&result)
         } else {
             1.0e8
         }

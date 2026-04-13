@@ -148,26 +148,67 @@ pub(crate) fn segment_result_from_integration(result: IntegrationResult) -> Segm
 /// independently-testable unit.
 pub(crate) struct FiniteBurnExecutor<'a> {
     command: &'a PreparedFiniteRuntime,
-    guidance: &'a PreparedFiniteGuidance,
     integrator: &'a IntegratorConfig,
 }
 
+struct FiniteBurnEventContext<'event, 'hook> {
+    user_event: Option<&'hook mut EventFn<'event>>,
+    user_event_options: EventOptions,
+}
+
+impl<'event, 'hook> FiniteBurnEventContext<'event, 'hook> {
+    fn new(
+        user_event: Option<&'hook mut EventFn<'event>>,
+        user_event_options: EventOptions,
+    ) -> Self {
+        Self {
+            user_event,
+            user_event_options,
+        }
+    }
+}
+
 impl<'a> FiniteBurnExecutor<'a> {
-    pub(crate) fn new(
+    pub(crate) fn from_runtime(
         command: &'a PreparedFiniteRuntime,
-        guidance: &'a PreparedFiniteGuidance,
         integrator: &'a IntegratorConfig,
     ) -> Self {
         Self {
             command,
-            guidance,
             integrator,
         }
     }
 
+    pub(crate) fn new(
+        command: &'a PreparedFiniteRuntime,
+        _guidance: &'a PreparedFiniteGuidance,
+        integrator: &'a IntegratorConfig,
+    ) -> Self {
+        Self::from_runtime(command, integrator)
+    }
+
     const DEFAULT_SEARCH_HORIZON_S: f64 = 365.25 * 24.0 * 3600.0;
 
+    /// Execute a finite burn without coupling the caller to event plumbing.
+    pub(crate) fn execute_without_events(
+        &self,
+        start_state: &[f64],
+        start_time: f64,
+        dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
+    ) -> LeibnizResult<FiniteBurnSegment> {
+        self.execute_with_events(
+            start_state,
+            start_time,
+            dynamics,
+            FiniteBurnEventContext::new(None, EventOptions::default()),
+        )
+    }
+
     /// Execute a finite burn from the given state and time.
+    ///
+    /// This signature is retained as a compatibility shim for the current
+    /// dispatcher while the surrounding event orchestration is still being
+    /// refactored.
     pub(crate) fn execute(
         &self,
         start_state: &[f64],
@@ -176,7 +217,21 @@ impl<'a> FiniteBurnExecutor<'a> {
         user_event_options: &EventOptions,
         dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
     ) -> LeibnizResult<FiniteBurnSegment> {
-        let _ = &self.guidance;
+        self.execute_with_events(
+            start_state,
+            start_time,
+            dynamics,
+            FiniteBurnEventContext::new(user_event, *user_event_options),
+        )
+    }
+
+    fn execute_with_events(
+        &self,
+        start_state: &[f64],
+        start_time: f64,
+        dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
+        event_context: FiniteBurnEventContext<'_, '_>,
+    ) -> LeibnizResult<FiniteBurnSegment> {
         let command = self.command;
         let finite_end = match &command.duration {
             PreparedFiniteBurnDuration::FixedSeconds(seconds) => start_time + seconds,
@@ -208,10 +263,10 @@ impl<'a> FiniteBurnExecutor<'a> {
             start_state,
             &segment_t_eval,
             *self.integrator,
-            user_event,
-            user_event_options,
+            event_context.user_event,
+            &event_context.user_event_options,
         )?;
-        let actual_end = if leg.event_hit && user_event_options.terminal {
+        let actual_end = if leg.event_hit && event_context.user_event_options.terminal {
             leg.event_time.unwrap_or(finite_end)
         } else {
             finite_end
@@ -239,7 +294,7 @@ impl<'a> FiniteBurnExecutor<'a> {
                 event_value: leg.event_value,
             },
             fuel_consumed_kg,
-            completed: !(leg.event_hit && user_event_options.terminal),
+            completed: !(leg.event_hit && event_context.user_event_options.terminal),
             end_epoch: actual_end,
         })
     }
@@ -387,14 +442,12 @@ mod tests {
     fn execute_fixed_duration_tracks_fuel_and_delta_v() {
         let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(2.0));
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &runtime.guidance, &integrator);
+        let executor = FiniteBurnExecutor::from_runtime(&runtime, &integrator);
 
         let executed = executor
-            .execute(
+            .execute_without_events(
                 &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
                 0.0,
-                None,
-                &no_event_options(),
                 runtime.dynamics.model.as_ref(),
             )
             .expect("finite burn should execute");
@@ -408,7 +461,7 @@ mod tests {
     fn find_depletion_time_resolves_against_dry_mass() {
         let runtime = runtime(PreparedFiniteBurnDuration::UntilDepletion);
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &runtime.guidance, &integrator);
+        let executor = FiniteBurnExecutor::from_runtime(&runtime, &integrator);
 
         let depletion_time = executor
             .find_depletion_time(
@@ -421,5 +474,32 @@ mod tests {
             .expect("depletion event should be found");
 
         assert!((depletion_time - 5.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn execute_compatibility_shim_honors_terminal_user_event() {
+        let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(3.0));
+        let integrator = test_integrator();
+        let executor = FiniteBurnExecutor::new(&runtime, &runtime.guidance, &integrator);
+        let mut event = |t: f64, _state: &[f64]| Ok(t - 1.0);
+        let mut user_event = EventFn::Custom(&mut event);
+        let options = EventOptions {
+            terminal: true,
+            ..no_event_options()
+        };
+
+        let executed = executor
+            .execute(
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
+                0.0,
+                Some(&mut user_event),
+                &options,
+                runtime.dynamics.model.as_ref(),
+            )
+            .expect("finite burn should stop at the user event");
+
+        assert!(!executed.completed);
+        assert!((executed.end_epoch - 1.0).abs() < 1.0e-6);
+        assert!((executed.fuel_consumed_kg - 1.0).abs() < 1.0e-5);
     }
 }

@@ -734,10 +734,15 @@ pub(crate) fn refine_with_primer(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{build_dynamics_model, execute_step, merge_steps};
     use crate::{
         dynamics::{
-            dynamics::context::StateFrame,
+            dynamics::{
+                context::StateFrame,
+                providers::{EnvironmentQuery, ResolvedDynamicsData, ResolvedEnvironment},
+            },
             integrators::{IntegratorConfig, IntegratorMethod},
             maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         },
@@ -766,6 +771,17 @@ mod tests {
             final_epoch,
             metadata: None,
         }
+    }
+
+    fn erased_environment(dynamics: ResolvedDynamicsData) -> Arc<dyn EnvironmentQuery> {
+        Arc::new(ResolvedEnvironment::new(
+            dynamics,
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+        ))
     }
 
     fn cr3bp_context() -> PreparedPlanningContext {
@@ -797,22 +813,13 @@ mod tests {
                 }),
             },
             time_origin_epoch: 0.0,
-            environment: std::sync::Arc::new(
-                crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
-                    crate::dynamics::dynamics::providers::ResolvedDynamicsData::Cr3bp {
-                        mass_ratio: 0.0121505856,
-                        scaling: Some(crate::dynamics::dynamics::Cr3bpScaling {
-                            l_star: 384400.0,
-                            t_star: 375200.0,
-                        }),
-                    },
-                    None,
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                ),
-            ),
+            environment: erased_environment(ResolvedDynamicsData::Cr3bp {
+                mass_ratio: 0.0121505856,
+                scaling: Some(crate::dynamics::dynamics::Cr3bpScaling {
+                    l_star: 384400.0,
+                    t_star: 375200.0,
+                }),
+            }),
         }
     }
 
@@ -839,18 +846,7 @@ mod tests {
                 mu: crate::runtime::units::GravParam::new(398600.4418),
             },
             time_origin_epoch: 0.0,
-            environment: std::sync::Arc::new(
-                crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
-                    crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody {
-                        mu: 398600.4418,
-                    },
-                    None,
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                ),
-            ),
+            environment: erased_environment(ResolvedDynamicsData::TwoBody { mu: 398600.4418 }),
         }
     }
 
@@ -930,18 +926,7 @@ mod tests {
                     mu: crate::runtime::units::GravParam::new(398600.4418),
                 },
                 time_origin_epoch: 0.0,
-                environment: std::sync::Arc::new(
-                    crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
-                        crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody {
-                            mu: 398600.4418,
-                        },
-                        None,
-                        Vec::new(),
-                        None,
-                        None,
-                        None,
-                    ),
-                ),
+                environment: erased_environment(ResolvedDynamicsData::TwoBody { mu: 398600.4418 }),
             },
             IntegratorConfig {
                 method: IntegratorMethod::Dop853,
@@ -995,18 +980,7 @@ mod tests {
                 mu: crate::runtime::units::GravParam::new(398600.4418),
             },
             time_origin_epoch: 0.0,
-            environment: std::sync::Arc::new(
-                crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
-                    crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody {
-                        mu: 398600.4418,
-                    },
-                    None,
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                ),
-            ),
+            environment: erased_environment(ResolvedDynamicsData::TwoBody { mu: 398600.4418 }),
         }) {
             Ok(_) => {
                 panic!("missing n-body runtime should fail instead of falling back to two-body")

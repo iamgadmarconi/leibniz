@@ -5,7 +5,7 @@ use crate::{
         dynamics::providers::EnvironmentQuery,
         transfers::{
             MultiRevBranch, TransferPath,
-            kepler::ic2par_ta,
+            kepler::ic2par_true_anomaly,
             lambert::porkchop::{
                 LambertPorkchopRequest, build_departure_grid, find_best_cell, solve_porkchop,
             },
@@ -57,14 +57,14 @@ pub(crate) fn scan_state_to_body(
     let hohmann_tof = std::f64::consts::PI * (a_t.powi(3) / request.mu).sqrt();
 
     let sc_period = {
-        let el = ic2par_ta(r, v, request.mu);
-        orbital_period(el[0].abs(), request.mu)
+        let elements = ic2par_true_anomaly(r, v, request.mu);
+        orbital_period(elements.sma.abs(), request.mu)
     };
     let body_period = {
         let body_state = provider.state_at(request.epoch - request.time_origin_epoch);
         let (body_r, body_v) = crate::math::numerics::math::split_pos_vel(&body_state);
-        let body_el = ic2par_ta(body_r, body_v, request.mu);
-        orbital_period(body_el[0].abs(), request.mu)
+        let body_elements = ic2par_true_anomaly(body_r, body_v, request.mu);
+        orbital_period(body_elements.sma.abs(), request.mu)
     };
     let dep_span = (body_period * 0.05)
         .max(sc_period)

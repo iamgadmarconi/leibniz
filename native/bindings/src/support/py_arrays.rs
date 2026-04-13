@@ -190,6 +190,18 @@ pub(crate) fn validate_state_row_list(
     Ok(rows)
 }
 
+pub(crate) fn parse_state_row_list(
+    name: &str,
+    values: Option<&Bound<'_, pyo3::types::PyList>>,
+    max_rows: usize,
+) -> PyResult<Option<Vec<Vec<f64>>>> {
+    let Some(list) = values else {
+        return Ok(None);
+    };
+    let rows: Vec<Vec<f64>> = list.extract()?;
+    Ok(Some(validate_state_row_list(name, rows, max_rows)?))
+}
+
 /// Parse a 2D ``(N, 3)`` array into a `Vec<[f64; 3]>`.
 pub(crate) fn parse_positions_2d(
     name: &str,

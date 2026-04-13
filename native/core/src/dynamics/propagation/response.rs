@@ -404,6 +404,17 @@ pub(crate) struct EventRecord {
     pub(crate) action_taken: EventAction,
 }
 
+impl EventRecord {
+    fn to_outcome(&self) -> EventOutcome {
+        EventOutcome {
+            time: self.epoch_et,
+            state: self.state.clone(),
+            edge: self.edge,
+            value: self.value,
+        }
+    }
+}
+
 /// Assembles a `PropagationResponse` from accumulated runtime data.
 ///
 /// Architecture decision: extracted from run_prepared() to isolate the
@@ -498,20 +509,13 @@ impl ResponseBuilder {
                 execution_plan.commands().len()
             )));
         }
+        Self::validate_segment_shapes(&segments)?;
+        Self::validate_segment_step_totals(&segments, &result)?;
+        Self::validate_event_records(&segments, &events, result.dim)?;
 
         let maneuver_report = (!execution_plan.is_empty())
             .then(|| build_maneuver_report(execution_plan, &maneuver_outcomes));
-        let logged_event = events
-            .iter()
-            .rev()
-            .find(|event| matches!(event.action_taken, EventAction::Stop))
-            .or_else(|| events.last())
-            .map(|logged| EventOutcome {
-                time: logged.epoch_et,
-                state: logged.state.clone(),
-                edge: logged.edge,
-                value: logged.value,
-            });
+        let logged_event = Self::logged_event_outcome(&events);
         let accel_diagnostics = accel_diagnostics_override.or_else(|| {
             collect_requested_accel_diagnostics(diagnostics, &result, dynamics.model.as_ref())
         });
@@ -541,19 +545,104 @@ impl ResponseBuilder {
         })
     }
 
-    fn logged_event_outcome(&self) -> Option<EventOutcome> {
-        let logged = self
-            .events
+    fn logged_event_outcome(events: &[EventRecord]) -> Option<EventOutcome> {
+        let logged = events
             .iter()
             .rev()
             .find(|event| matches!(event.action_taken, EventAction::Stop))
-            .or_else(|| self.events.last())?;
-        Some(EventOutcome {
-            time: logged.epoch_et,
-            state: logged.state.clone(),
-            edge: logged.edge,
-            value: logged.value,
-        })
+            .or_else(|| events.last())?;
+        Some(logged.to_outcome())
+    }
+
+    fn validate_segment_shapes(segments: &[IntegrationSegment]) -> LeibnizResult<()> {
+        for segment in segments {
+            if !segment.t_start.is_finite() || !segment.t_end.is_finite() {
+                return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                    "propagation response received non-finite bounds for segment {}",
+                    segment.segment_index
+                )));
+            }
+            if segment.t_end + 1.0e-12 < segment.t_start {
+                return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                    "propagation response received inverted bounds for segment {}",
+                    segment.segment_index
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_segment_step_totals(
+        segments: &[IntegrationSegment],
+        result: &IntegrationResult,
+    ) -> LeibnizResult<()> {
+        let accepted_steps = segments
+            .iter()
+            .map(|segment| segment.accepted_steps)
+            .sum::<usize>();
+        let rejected_steps = segments
+            .iter()
+            .map(|segment| segment.rejected_steps)
+            .sum::<usize>();
+        if accepted_steps != result.accepted_steps || rejected_steps != result.rejected_steps {
+            return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                "propagation response segment step totals ({accepted_steps} accepted, {rejected_steps} rejected) do not match integration result ({}, {})",
+                result.accepted_steps, result.rejected_steps
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_event_records(
+        segments: &[IntegrationSegment],
+        events: &[EventRecord],
+        result_dim: usize,
+    ) -> LeibnizResult<()> {
+        let mut previous_event_time = None;
+        for event in events {
+            if !event.epoch_et.is_finite() {
+                return Err(crate::runtime::errors::LeibnizError::validation(
+                    "propagation response received a non-finite logged event epoch",
+                ));
+            }
+            if let Some(previous_time) = previous_event_time
+                && event.epoch_et + 1.0e-12 < previous_time
+            {
+                return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                    "propagation response logged non-monotonic event epochs: {previous_time} then {}",
+                    event.epoch_et
+                )));
+            }
+            previous_event_time = Some(event.epoch_et);
+            if !event.state.is_empty() && event.state.len() != result_dim {
+                return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                    "propagation response logged event state length {} does not match trajectory dimension {result_dim}",
+                    event.state.len()
+                )));
+            }
+            if !segments.iter().any(|segment| {
+                segment.event_hit
+                    && event.epoch_et + 1.0e-12 >= segment.t_start
+                    && event.epoch_et - 1.0e-12 <= segment.t_end
+            }) {
+                return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                    "propagation response logged event at {} outside all event-hit segment bounds",
+                    event.epoch_et,
+                )));
+            }
+        }
+        for segment in segments.iter().filter(|segment| segment.event_hit) {
+            if !events.iter().any(|event| {
+                event.epoch_et + 1.0e-12 >= segment.t_start
+                    && event.epoch_et - 1.0e-12 <= segment.t_end
+            }) {
+                return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                    "propagation response recorded an event-hit segment {} without a matching logged event",
+                    segment.segment_index
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -704,5 +793,127 @@ mod tests {
         assert_eq!(event.time, 6.0);
         assert_eq!(event.edge, crate::dynamics::events::EventEdge::Falling);
         assert_eq!(event.state, vec![2.0; 6]);
+    }
+
+    #[test]
+    fn build_rejects_mismatched_segment_step_totals() {
+        let dynamics = prepared_dynamics();
+        let plan = empty_plan();
+        let mut builder = ResponseBuilder::new();
+        builder.push_segment(IntegrationSegment {
+            segment_index: 0,
+            is_burn_segment: false,
+            t_start: 0.0,
+            t_end: 10.0,
+            accepted_steps: 7,
+            rejected_steps: 0,
+            event_hit: false,
+        });
+
+        let error = match builder.build(
+            sample_result(),
+            &dynamics,
+            &plan,
+            super::super::diagnostics::DiagnosticsOptions::default(),
+            crate::dynamics::propagation::options::OutputSampling::RuntimeAcceptedSteps,
+            &[0.0, 10.0],
+            None,
+            PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
+                "TEST".into(),
+            )),
+        ) {
+            Ok(_) => panic!("builder should reject inconsistent step totals"),
+            Err(error) => error,
+        };
+
+        assert!(
+            error.to_string().contains("segment step totals"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn build_rejects_event_hit_segment_without_logged_event() {
+        let dynamics = prepared_dynamics();
+        let plan = empty_plan();
+        let mut builder = ResponseBuilder::new();
+        builder.push_segment(IntegrationSegment {
+            segment_index: 0,
+            is_burn_segment: false,
+            t_start: 0.0,
+            t_end: 10.0,
+            accepted_steps: 8,
+            rejected_steps: 0,
+            event_hit: true,
+        });
+
+        let error = match builder.build(
+            sample_result(),
+            &dynamics,
+            &plan,
+            super::super::diagnostics::DiagnosticsOptions::default(),
+            crate::dynamics::propagation::options::OutputSampling::RuntimeAcceptedSteps,
+            &[0.0, 10.0],
+            None,
+            PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
+                "TEST".into(),
+            )),
+        ) {
+            Ok(_) => panic!("builder should require a logged event for event-hit segments"),
+            Err(error) => error,
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains("without a matching logged event"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn build_rejects_logged_event_outside_segment_bounds() {
+        let dynamics = prepared_dynamics();
+        let plan = empty_plan();
+        let mut builder = ResponseBuilder::new();
+        builder.push_segment(IntegrationSegment {
+            segment_index: 0,
+            is_burn_segment: false,
+            t_start: 0.0,
+            t_end: 10.0,
+            accepted_steps: 8,
+            rejected_steps: 0,
+            event_hit: true,
+        });
+        builder.push_event(EventRecord {
+            epoch_et: 12.0,
+            state: vec![1.0; 6],
+            edge: crate::dynamics::events::EventEdge::Rising,
+            value: 0.0,
+            action_taken: EventAction::Continue,
+        });
+
+        let error = match builder.build(
+            sample_result(),
+            &dynamics,
+            &plan,
+            super::super::diagnostics::DiagnosticsOptions::default(),
+            crate::dynamics::propagation::options::OutputSampling::RuntimeAcceptedSteps,
+            &[0.0, 10.0],
+            None,
+            PreparedFrameOrigin::Fixed(crate::environment::frames::FrameOrigin::Opaque(
+                "TEST".into(),
+            )),
+        ) {
+            Ok(_) => panic!("builder should reject out-of-bounds logged events"),
+            Err(error) => error,
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains("outside all event-hit segment bounds"),
+            "unexpected error: {error}"
+        );
     }
 }

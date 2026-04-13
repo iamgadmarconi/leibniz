@@ -97,10 +97,22 @@ impl PyStateProvider {
 
     /// Create a surface-point provider on a body.
     #[staticmethod]
-    #[pyo3(signature = (lat_deg, lon_deg, body, body_radius_km))]
-    fn surface_point(lat_deg: f64, lon_deg: f64, body: &str, body_radius_km: f64) -> Self {
+    #[pyo3(signature = (lat_deg, lon_deg, body, body_radius_km, alt_km=0.0))]
+    fn surface_point(
+        lat_deg: f64,
+        lon_deg: f64,
+        body: &str,
+        body_radius_km: f64,
+        alt_km: f64,
+    ) -> Self {
         Self {
-            inner: Arc::new(SurfacePoint::new(lat_deg, lon_deg, body, body_radius_km)),
+            inner: Arc::new(SurfacePoint::new(
+                lat_deg,
+                lon_deg,
+                alt_km,
+                body,
+                body_radius_km,
+            )),
         }
     }
 

@@ -25,7 +25,7 @@ use crate::math::polynomial::{
 ///
 /// Delegates to `shared::select_and_accumulate_terms` with the center-manifold
 /// resonance predicate.
-pub fn select_terms_for_elimination(poly: &Poly, n: usize, tables: &IndexTables) -> Vec<C64> {
+pub fn select_terms_for_elimination(poly: &Poly, n: usize, tables: &IndexTables) -> Poly {
     select_and_accumulate_terms(poly, n, |_c, k| k[0] != k[3], tables)
 }
 
@@ -42,7 +42,7 @@ pub fn get_homogeneous_terms(poly: &Poly, n: usize, tables: &IndexTables) -> Vec
 // Center-manifold Lie transform
 // ---------------------------------------------------------------------------
 
-/// Partial normal-form reduction: eliminate non-resonant terms (k[0] != k[3])
+/// Center-manifold normal-form reduction: eliminate non-resonant terms (k[0] != k[3])
 /// degree by degree from degree 3 up to `degree`.
 ///
 /// Returns (normalized_H, generating_function_G, eliminated_terms).
@@ -71,15 +71,15 @@ pub fn lie_transform_center(
         }
 
         let p_elim = select_terms_for_elimination(&poly_trans, n, tables);
-        if p_elim.iter().all(|c| c.norm() == 0.0) {
+        if p_elim[n].iter().all(|c| c.norm() == 0.0) {
             continue;
         }
 
-        if n < poly_elim_total.len() && poly_elim_total[n].len() == p_elim.len() {
-            poly_elim_total[n] = p_elim.clone();
+        if n < poly_elim_total.len() && poly_elim_total[n].len() == p_elim[n].len() {
+            poly_elim_total[n] = p_elim[n].clone();
         }
 
-        let mut p_g_n = solve_homological_equation(&p_elim, n, &eta, tables);
+        let mut p_g_n = solve_homological_equation(&p_elim[n], n, &eta, tables);
 
         // Clean generating function
         for c in p_g_n.iter_mut() {
@@ -288,7 +288,7 @@ mod tests {
         let elim = select_terms_for_elimination(&poly, 3, &tables);
         // The resonant term should be zeroed in elimination set
         if let Some(idx) = crate::math::polynomial::base::encode_multiindex(&k, 3, &tables) {
-            assert!(elim[idx].norm() < COEFF_ZERO_TOL);
+            assert!(elim[3][idx].norm() < COEFF_ZERO_TOL);
         }
     }
 

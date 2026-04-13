@@ -5,9 +5,9 @@ use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{prelude::*, types::PyDict};
 
 use crate::{
-    modules::environment::frame_input::{extract_frame_params, py_states_to_vec},
+    modules::environment::frame_input::extract_frame_params,
     support::{
-        py_arrays::{parse_matrix_2d_flat, parse_positions_2d},
+        py_arrays::{parse_matrix_2d_flat, parse_positions_2d, parse_state_row_list},
         py_errors::to_py_err,
     },
     types::{
@@ -130,7 +130,11 @@ fn compute_frame_vectors<'py>(
     let ctx = ctx.inner;
     let times: Vec<f64> = sample_times.as_slice()?.to_vec();
     let frame_params_map = extract_frame_params(frame_params)?;
-    let states = py_states_to_vec(trajectory_states)?;
+    let states = parse_state_row_list(
+        "trajectory_states",
+        trajectory_states,
+        native_core::environment::frames::MAX_FRAME_TRAJECTORY_STATES,
+    )?;
     let traj_times = trajectory_times.map(|a| a.as_slice().unwrap_or_default().to_vec());
     let frame_type = frame_type.to_owned();
     let reference_body = reference_body.to_owned();

@@ -101,6 +101,7 @@ pub(crate) fn generate_manifold(
         request.system.mu,
         corrected.initial_state,
         &orbit_times,
+        request.stable,
         &request,
     )?;
     let monodromy = final_monodromy(&variational_samples)?;
@@ -219,21 +220,37 @@ fn propagate_variational_samples(
     mu: f64,
     initial_state: [f64; 6],
     t_eval: &[f64],
+    reversed_time: bool,
     request: &Cr3bpManifoldRequest,
 ) -> LeibnizResult<Vec<[f64; 42]>> {
-    let prepared = crate::dynamics::dynamics::cr3bp::prepare_variational_runtime(mu)?;
     let y0 = Cr3bpVariational::initial_state(&initial_state).to_vec();
-    let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
-    let result = crate::dynamics::integrators::dispatch(
-        integrator_config(request),
-        &mut rhs,
-        &y0,
-        t_eval,
-        false,
-        None,
-        &EventOptions::default(),
-    )?;
-    unpack_states::<42>(&result.states_flat)
+    if reversed_time {
+        let model = TimeReversal::new(Cr3bpVariational::new(mu));
+        let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
+        let result = crate::dynamics::integrators::dispatch(
+            integrator_config(request),
+            &mut rhs,
+            &y0,
+            t_eval,
+            false,
+            None,
+            &EventOptions::default(),
+        )?;
+        unpack_states::<42>(&result.states_flat)
+    } else {
+        let prepared = crate::dynamics::dynamics::cr3bp::prepare_variational_runtime(mu)?;
+        let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
+        let result = crate::dynamics::integrators::dispatch(
+            integrator_config(request),
+            &mut rhs,
+            &y0,
+            t_eval,
+            false,
+            None,
+            &EventOptions::default(),
+        )?;
+        unpack_states::<42>(&result.states_flat)
+    }
 }
 
 fn propagate_branch(

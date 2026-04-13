@@ -1,13 +1,10 @@
 use crate::{
-    analysis::{
-        access::{
-            AccessConstraint, AccessEndpointSpec, AccessWindow, ScenarioAccessRequest,
-            StateProvider, compute_access,
-        },
-        coverage::station::geodetic_to_ecef_spherical,
+    analysis::access::{
+        AccessConstraint, AccessEndpointSpec, AccessWindow, ScenarioAccessRequest, StateProvider,
+        SurfacePoint, compute_access,
     },
     dynamics::dynamics::{
-        perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
+        perturbations::ephemeris::EphemerisProvider,
         providers::{BodyQuery, EnvironmentResolutionRequirements, ProviderQuery},
     },
     mission::scenario::{BodyId, ScenarioSpec},
@@ -19,22 +16,11 @@ use crate::{
 
 pub struct AccessService;
 
-const SURFACE_POINT_VELOCITY_DT_S: f64 = 1.0;
-
 /// Unified adapter that provides inertial state vectors from a resolved
-/// ephemeris provider, optionally accounting for surface-point rotation.
+/// ephemeris provider.
 struct EphemerisStateAdapter {
     provider: std::sync::Arc<EphemerisProvider>,
     time_origin_epoch: f64,
-    surface: Option<SurfacePointParams>,
-}
-
-struct SurfacePointParams {
-    rotation_provider: std::sync::Arc<RotationProvider>,
-    lat_deg: f64,
-    lon_deg: f64,
-    alt_km: f64,
-    body_radius_km: f64,
 }
 
 impl EphemerisStateAdapter {
@@ -42,72 +28,13 @@ impl EphemerisStateAdapter {
         Self {
             provider,
             time_origin_epoch,
-            surface: None,
         }
-    }
-
-    fn surface_point(
-        provider: std::sync::Arc<EphemerisProvider>,
-        time_origin_epoch: f64,
-        rotation_provider: std::sync::Arc<RotationProvider>,
-        lat_deg: f64,
-        lon_deg: f64,
-        alt_km: f64,
-        body_radius_km: f64,
-    ) -> Self {
-        Self {
-            provider,
-            time_origin_epoch,
-            surface: Some(SurfacePointParams {
-                rotation_provider,
-                lat_deg,
-                lon_deg,
-                alt_km,
-                body_radius_km,
-            }),
-        }
-    }
-
-    fn relative_inertial_position(params: &SurfacePointParams, sample_time: f64) -> [f64; 3] {
-        let fixed = geodetic_to_ecef_spherical(
-            params.lat_deg.to_radians(),
-            params.lon_deg.to_radians(),
-            params.alt_km,
-            params.body_radius_km,
-        );
-        params
-            .rotation_provider
-            .fixed_to_inertial(sample_time, &fixed)
     }
 }
 
 impl StateProvider for EphemerisStateAdapter {
     fn state_at(&self, epoch_et: f64, _ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
-        let sample_time = epoch_et - self.time_origin_epoch;
-        let body_state = self.provider.state_at(sample_time);
-
-        let Some(ref params) = self.surface else {
-            return Ok(body_state);
-        };
-
-        let rel_position = Self::relative_inertial_position(params, sample_time);
-        let rel_before =
-            Self::relative_inertial_position(params, sample_time - SURFACE_POINT_VELOCITY_DT_S);
-        let rel_after =
-            Self::relative_inertial_position(params, sample_time + SURFACE_POINT_VELOCITY_DT_S);
-        let rel_velocity = [
-            (rel_after[0] - rel_before[0]) / (2.0 * SURFACE_POINT_VELOCITY_DT_S),
-            (rel_after[1] - rel_before[1]) / (2.0 * SURFACE_POINT_VELOCITY_DT_S),
-            (rel_after[2] - rel_before[2]) / (2.0 * SURFACE_POINT_VELOCITY_DT_S),
-        ];
-        Ok([
-            body_state[0] + rel_position[0],
-            body_state[1] + rel_position[1],
-            body_state[2] + rel_position[2],
-            body_state[3] + rel_velocity[0],
-            body_state[4] + rel_velocity[1],
-            body_state[5] + rel_velocity[2],
-        ])
+        Ok(self.provider.state_at(epoch_et - self.time_origin_epoch))
     }
 
     fn time_bounds(&self) -> (f64, f64) {
@@ -209,13 +136,13 @@ fn resolve_endpoint<E: BodyQuery + ProviderQuery + ?Sized>(
             alt_km,
         } => {
             require_body_in_scenario(body, scenario)?;
-            let body_provider = environment.body_provider(body).cloned().ok_or_else(|| {
+            let _body_provider = environment.body_provider(body).cloned().ok_or_else(|| {
                 LeibnizError::validation(format!(
                     "surface-point body '{}' is missing a resolved ephemeris provider",
                     body.as_str()
                 ))
             })?;
-            let rotation_provider =
+            let _rotation_provider =
                 environment
                     .rotation_provider(body)
                     .cloned()
@@ -231,13 +158,11 @@ fn resolve_endpoint<E: BodyQuery + ProviderQuery + ?Sized>(
                     body.as_str()
                 ))
             })?;
-            Ok(Box::new(EphemerisStateAdapter::surface_point(
-                body_provider,
-                time_origin_epoch,
-                rotation_provider,
+            Ok(Box::new(SurfacePoint::new(
                 *lat_deg,
                 *lon_deg,
                 *alt_km,
+                body.as_str(),
                 resolved_body.radius_km,
             )))
         }

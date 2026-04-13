@@ -99,15 +99,18 @@ impl DragWithAtmosphereModel {
         self.area_m2 / current_mass_kg
     }
 
-    fn add_acceleration_impl(
+    fn acceleration_impl(
         &self,
         t: f64,
         r: &[f64; 3],
         v: &[f64; 3],
-        current_mass_kg: f64,
+        current_mass_kg: Option<f64>,
         mut step: Option<&mut PerturbationStepContext>,
         a_out: &mut [f64; 3],
     ) {
+        let Some(current_mass_kg) = current_mass_kg else {
+            return;
+        };
         if !current_mass_kg.is_finite() || current_mass_kg <= 0.0 {
             return;
         }
@@ -164,6 +167,29 @@ impl DragWithAtmosphereModel {
         a_out[1] += a_drag[1];
         a_out[2] += a_drag[2];
     }
+
+    fn acceleration_for_state_impl(
+        &self,
+        t: f64,
+        state: &[f64],
+        step: Option<&mut PerturbationStepContext>,
+        a_out: &mut [f64; 3],
+    ) {
+        let Some(position) = state.get(0..3) else {
+            return;
+        };
+        let Some(velocity) = state.get(3..6) else {
+            return;
+        };
+        self.acceleration_impl(
+            t,
+            &[position[0], position[1], position[2]],
+            &[velocity[0], velocity[1], velocity[2]],
+            self.dynamic_mass_kg(state),
+            step,
+            a_out,
+        );
+    }
 }
 
 impl Perturbation for DragWithAtmosphereModel {
@@ -171,39 +197,23 @@ impl Perturbation for DragWithAtmosphereModel {
         "drag"
     }
 
-    fn acceleration(&self, _t: f64, _r: &[f64; 3], _v: &[f64; 3], _a_out: &mut [f64; 3]) {
-        // Drag requires runtime mass from a TranslationalMass7 state.
+    fn acceleration(&self, t: f64, r: &[f64; 3], v: &[f64; 3], a_out: &mut [f64; 3]) {
+        self.acceleration_impl(t, r, v, None, None, a_out);
     }
 
     fn acceleration_for_state(&self, t: f64, state: &[f64], a_out: &mut [f64; 3]) {
-        let Some(current_mass_kg) = self.dynamic_mass_kg(state) else {
-            return;
-        };
-        let Some(position) = state.get(0..3) else {
-            return;
-        };
-        let Some(velocity) = state.get(3..6) else {
-            return;
-        };
-        self.add_acceleration_impl(
-            t,
-            &[position[0], position[1], position[2]],
-            &[velocity[0], velocity[1], velocity[2]],
-            current_mass_kg,
-            None,
-            a_out,
-        );
+        self.acceleration_for_state_impl(t, state, None, a_out);
     }
 
     fn acceleration_with_context(
         &self,
-        _t: f64,
-        _r: &[f64; 3],
-        _v: &[f64; 3],
-        _step: &mut PerturbationStepContext,
-        _a_out: &mut [f64; 3],
+        t: f64,
+        r: &[f64; 3],
+        v: &[f64; 3],
+        step: &mut PerturbationStepContext,
+        a_out: &mut [f64; 3],
     ) {
-        // Drag requires runtime mass from a TranslationalMass7 state.
+        self.acceleration_impl(t, r, v, None, Some(step), a_out);
     }
 
     fn acceleration_for_state_with_context(
@@ -213,23 +223,7 @@ impl Perturbation for DragWithAtmosphereModel {
         step: &mut PerturbationStepContext,
         a_out: &mut [f64; 3],
     ) {
-        let Some(current_mass_kg) = self.dynamic_mass_kg(state) else {
-            return;
-        };
-        let Some(position) = state.get(0..3) else {
-            return;
-        };
-        let Some(velocity) = state.get(3..6) else {
-            return;
-        };
-        self.add_acceleration_impl(
-            t,
-            &[position[0], position[1], position[2]],
-            &[velocity[0], velocity[1], velocity[2]],
-            current_mass_kg,
-            Some(step),
-            a_out,
-        );
+        self.acceleration_for_state_impl(t, state, Some(step), a_out);
     }
 }
 
@@ -338,6 +332,112 @@ mod tests {
         drag.acceleration_for_state(0.0, &state_mass_2.encode(), &mut accel_mass_2);
 
         assert!((accel_mass_2[1] - 2.0 * accel_mass_4[1]).abs() < 1.0e-18);
+    }
+
+    #[test]
+    fn drag_acceleration_for_state_with_context_uses_live_mass_from_mass_extended_state() {
+        let drag = DragWithAtmosphereModel::new(
+            DragParameters {
+                cd: 2.2,
+                area_m2: AreaM2::new(2.0),
+                body_radius_km: BodyRadiusKm::new(6378.0),
+                omega: [0.0, 0.0, 0.0],
+            },
+            &super::PerturbationProviders::default(),
+            Box::new(FixedAtmosphere(1.0e-12)),
+        );
+
+        let state_mass_4 = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [6878.0, 0.0, 0.0],
+                velocity: [0.0, 7.5, 0.0],
+            },
+            mass_kg: 4.0,
+        };
+        let state_mass_2 = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [6878.0, 0.0, 0.0],
+                velocity: [0.0, 7.5, 0.0],
+            },
+            mass_kg: 2.0,
+        };
+
+        let mut accel_mass_4 = [0.0; 3];
+        let mut accel_mass_2 = [0.0; 3];
+        let mut step = super::PerturbationStepContext::default();
+
+        drag.acceleration_for_state_with_context(
+            0.0,
+            &state_mass_4.encode(),
+            &mut step,
+            &mut accel_mass_4,
+        );
+        drag.acceleration_for_state_with_context(
+            0.0,
+            &state_mass_2.encode(),
+            &mut step,
+            &mut accel_mass_2,
+        );
+
+        assert!((accel_mass_2[1] - 2.0 * accel_mass_4[1]).abs() < 1.0e-18);
+    }
+
+    #[test]
+    fn drag_acceleration_trait_path_preserves_no_op_without_runtime_mass() {
+        let drag = DragWithAtmosphereModel::new(
+            DragParameters {
+                cd: 2.2,
+                area_m2: AreaM2::new(2.0),
+                body_radius_km: BodyRadiusKm::new(6378.0),
+                omega: [0.0, 0.0, 0.0],
+            },
+            &super::PerturbationProviders::default(),
+            Box::new(FixedAtmosphere(1.0e-12)),
+        );
+
+        let translational = TranslationalState6 {
+            position: [6878.0, 0.0, 0.0],
+            velocity: [0.0, 7.5, 0.0],
+        };
+        let mut accel = [0.0; 3];
+        drag.acceleration(
+            0.0,
+            &translational.position,
+            &translational.velocity,
+            &mut accel,
+        );
+
+        assert_eq!(accel, [0.0; 3]);
+    }
+
+    #[test]
+    fn drag_acceleration_with_context_trait_path_preserves_no_op_without_runtime_mass() {
+        let drag = DragWithAtmosphereModel::new(
+            DragParameters {
+                cd: 2.2,
+                area_m2: AreaM2::new(2.0),
+                body_radius_km: BodyRadiusKm::new(6378.0),
+                omega: [0.0, 0.0, 0.0],
+            },
+            &super::PerturbationProviders::default(),
+            Box::new(FixedAtmosphere(1.0e-12)),
+        );
+
+        let translational = TranslationalState6 {
+            position: [6878.0, 0.0, 0.0],
+            velocity: [0.0, 7.5, 0.0],
+        };
+        let mut accel = [0.0; 3];
+        let mut step = super::PerturbationStepContext::default();
+        drag.acceleration_with_context(
+            0.0,
+            &translational.position,
+            &translational.velocity,
+            &mut step,
+            &mut accel,
+        );
+
+        assert_eq!(accel, [0.0; 3]);
     }
 
     #[test]

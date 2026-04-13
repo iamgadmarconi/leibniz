@@ -8,7 +8,7 @@ use super::{
     ephemeris::BodyEphemerisTable, problem::MgaCustomTargetSpec, provider::MgaStateProvider,
 };
 use crate::{
-    dynamics::transfers::kepler::propagate_keplerian_elements,
+    dynamics::transfers::kepler::{MeanOrbitalElements, propagate_mean_orbital_elements},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -37,9 +37,9 @@ impl CustomTargetState {
         let aop = self.spec.keplerian[4] * DEG2RAD;
         let mean_anomaly_0 = self.spec.keplerian[5] * DEG2RAD;
         let dt = et - self.spec.epoch;
+        let elements = MeanOrbitalElements::new(a_km, e, i, raan, aop, mean_anomaly_0);
 
-        let (r, v) =
-            propagate_keplerian_elements(a_km, e, i, raan, aop, mean_anomaly_0, dt, MU_SUN);
+        let (r, v) = propagate_mean_orbital_elements(elements, dt, MU_SUN);
         [r[0], r[1], r[2], v[0], v[1], v[2]]
     }
 }

@@ -1,7 +1,4 @@
-use super::{
-    event_conditions::{PreparedEventCondition, build_event_fn},
-    segment::linspace,
-};
+use super::{event_conditions::PreparedEventCondition, segment::linspace};
 use crate::{
     dynamics::{
         dynamics::DynamicsModel,
@@ -54,7 +51,7 @@ pub(crate) fn find_nth_event(
         return Ok(None);
     }
 
-    let built = build_event_fn(condition)?;
+    let built = condition.build_fn()?;
     let direction = built.direction;
     let mut func = built.func;
 
@@ -79,7 +76,7 @@ pub(crate) fn find_nth_event(
             if count == occurrence {
                 let t_step_start = step_times[step_index - 1];
                 let state_step_start = &step_states[(step_index - 1) * dim..step_index * dim];
-                let built = build_event_fn(condition)?;
+                let built = condition.build_fn()?;
                 let mut refine_func = built.func;
                 let mut event_fn = EventFn::Custom(&mut *refine_func);
                 let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);

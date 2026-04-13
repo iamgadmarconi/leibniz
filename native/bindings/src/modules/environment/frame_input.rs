@@ -1,13 +1,7 @@
 use std::collections::HashMap;
 
-use native_core::environment::frames::{self, MAX_FRAME_TRAJECTORY_STATES};
-use pyo3::{
-    exceptions::PyValueError,
-    prelude::*,
-    types::{PyDict, PyList},
-};
-
-use crate::support::py_arrays::validate_state_row_list;
+use native_core::environment::frames;
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
 pub(crate) fn extract_frame_params(
     dict: Option<&Bound<'_, PyDict>>,
@@ -34,18 +28,4 @@ pub(crate) fn extract_frame_params(
         out.insert(key, val);
     }
     Ok(out)
-}
-
-pub(crate) fn py_states_to_vec(
-    states: Option<&Bound<'_, PyList>>,
-) -> PyResult<Option<Vec<Vec<f64>>>> {
-    let Some(list) = states else {
-        return Ok(None);
-    };
-    let rows: Vec<Vec<f64>> = list.extract()?;
-    Ok(Some(validate_state_row_list(
-        "trajectory_states",
-        rows,
-        MAX_FRAME_TRAJECTORY_STATES,
-    )?))
 }

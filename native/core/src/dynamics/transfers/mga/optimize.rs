@@ -195,17 +195,17 @@ pub fn optimize_problem_with_provider(
         }
     }
 
-    results.sort_by(|a, b| match (a.feasible, b.feasible) {
+    results.sort_by(|a, b| match (a.is_feasible(), b.is_feasible()) {
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
         _ => a
-            .total_dv
-            .partial_cmp(&b.total_dv)
+            .total_delta_v()
+            .partial_cmp(&b.total_delta_v())
             .unwrap_or(std::cmp::Ordering::Equal),
     });
 
     MgaOptimizationResult {
-        converged: results.iter().any(|result| result.feasible),
+        converged: results.iter().any(MgaResult::is_feasible),
         results,
         f_evals: total_f_evals,
         family_assignments_considered: family_assignments.len(),

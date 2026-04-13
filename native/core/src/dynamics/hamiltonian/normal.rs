@@ -39,7 +39,7 @@ pub fn select_nonresonant_terms(
     eta: &[C64; 3],
     resonance_tol: f64,
     tables: &IndexTables,
-) -> Vec<C64> {
+) -> Poly {
     select_and_accumulate_terms(
         poly,
         n,
@@ -92,15 +92,15 @@ pub fn lie_transform_normal(
         }
 
         let p_elim = select_nonresonant_terms(&poly_trans, n, &eta, resonance_tol, tables);
-        if p_elim.iter().all(|c| c.norm() == 0.0) {
+        if p_elim[n].iter().all(|c| c.norm() == 0.0) {
             continue;
         }
 
-        if n < poly_elim_total.len() && poly_elim_total[n].len() == p_elim.len() {
-            poly_elim_total[n] = p_elim.clone();
+        if n < poly_elim_total.len() && poly_elim_total[n].len() == p_elim[n].len() {
+            poly_elim_total[n] = p_elim[n].clone();
         }
 
-        let mut p_g_n = solve_homological_equation(&p_elim, n, &eta, tables);
+        let mut p_g_n = solve_homological_equation(&p_elim[n], n, &eta, tables);
 
         for c in p_g_n.iter_mut() {
             if c.norm() <= tol {
@@ -148,10 +148,10 @@ mod tests {
             poly[n][idx] = C64::new(3.0, 0.0);
         }
 
-        let elim = select_nonresonant_terms(&poly, n, &eta, 1e-10, &tables);
+        let elim = select_nonresonant_terms(&poly, n, &eta, COEFF_ZERO_TOL, &tables);
         if let Some(idx) = crate::math::polynomial::base::encode_multiindex(&k_res, n, &tables) {
             assert!(
-                elim[idx].norm() < COEFF_ZERO_TOL,
+                elim[n][idx].norm() < COEFF_ZERO_TOL,
                 "resonant term should be zeroed"
             );
         }
@@ -171,10 +171,10 @@ mod tests {
             poly[n][idx] = C64::new(7.0, 0.0);
         }
 
-        let elim = select_nonresonant_terms(&poly, n, &eta, 1e-10, &tables);
+        let elim = select_nonresonant_terms(&poly, n, &eta, COEFF_ZERO_TOL, &tables);
         if let Some(idx) = crate::math::polynomial::base::encode_multiindex(&k_nonres, n, &tables) {
             assert!(
-                (elim[idx] - C64::new(7.0, 0.0)).norm() < COEFF_ZERO_TOL,
+                (elim[n][idx] - C64::new(7.0, 0.0)).norm() < COEFF_ZERO_TOL,
                 "non-resonant term should be kept"
             );
         }

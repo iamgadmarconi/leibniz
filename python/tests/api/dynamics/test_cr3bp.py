@@ -164,7 +164,7 @@ class TestCR3BPContext:
         assert captured["target_config_role"] == "target"
         assert captured["ctx"] is ctx.native
 
-    def test_center_manifold_map_forwards_native_system_keyword_and_valid_defaults(
+    def test_center_manifold_map_forwards_native_system_keyword_without_python_map_defaults(
         self,
         monkeypatch,
     ):
@@ -184,27 +184,12 @@ class TestCR3BPContext:
 
         assert result == {"points": []}
         assert captured["system"] == "earth_moon"
-        assert "system_id" not in captured
-        assert captured["axis_x"] == "q2"
-        assert captured["axis_y"] == "p2"
-
-    def test_center_manifold_map_forwards_explicit_axes_without_rewriting(
-        self,
-        monkeypatch,
-    ):
-        captured: dict[str, object] = {}
-
-        def fake_center_manifold_map(**kwargs):
-            captured.update(kwargs)
-            return {"points": []}
-
-        monkeypatch.setattr(
-            cr3bp_module._native,
-            "generate_cr3bp_center_manifold_map",
-            fake_center_manifold_map,
-        )
-
-        CR3BP("earth_moon").center_manifold_map(axis_x="q3", axis_y="p3")
-
-        assert captured["axis_x"] == "q3"
-        assert captured["axis_y"] == "p3"
+        assert captured["libration_point"] == 1
+        assert captured["degree"] == 6
+        assert captured["energy"] == 0.7
+        assert captured["section_coord"] == "q3"
+        assert captured["seeding_strategy"] is None
+        assert captured["n_seeds"] is None
+        assert captured["iterations"] is None
+        assert "axis_x" not in captured
+        assert "axis_y" not in captured

@@ -313,7 +313,7 @@ fn generate_cr3bp_center_manifold(
 }
 
 #[pyfunction]
-#[pyo3(signature = (system, libration_point, degree=6, energy=0.7, section_coord="q3", axis_x="p2", axis_y="q3", seeding_strategy=None, n_seeds=None, iterations=None))]
+#[pyo3(signature = (system, libration_point, degree=6, energy=0.7, section_coord="q3", seeding_strategy=None, n_seeds=None, iterations=None))]
 fn generate_cr3bp_center_manifold_map(
     py: Python<'_>,
     system: PyCr3bpSystemInput,
@@ -321,8 +321,6 @@ fn generate_cr3bp_center_manifold_map(
     degree: usize,
     energy: f64,
     section_coord: &str,
-    axis_x: &str,
-    axis_y: &str,
     seeding_strategy: Option<&str>,
     n_seeds: Option<usize>,
     iterations: Option<usize>,
@@ -342,35 +340,19 @@ fn generate_cr3bp_center_manifold_map(
         n_seeds,
         iterations,
     };
-    let axis_x = axis_x.to_string();
-    let axis_y = axis_y.to_string();
     let result = py
         .detach(move || Cr3bpService::generate_center_manifold_map(request))
         .map_err(to_py_err)?;
-    let valid_axes = valid_axes_for_section(section_coord);
     let coefficients = coefficients_to_rows(
         result.prepared.runtime.energy_polynomial(),
         result.prepared.runtime.tables(),
     );
-    if !valid_axes.contains(&axis_x) || !valid_axes.contains(&axis_y) {
-        return Err(PyValueError::new_err(format!(
-            "Axis selection must be in {:?}",
-            valid_axes
-        )));
-    }
-    let idx_x = valid_axes
-        .iter()
-        .position(|label| label == &axis_x)
-        .unwrap_or(0);
-    let idx_y = valid_axes
-        .iter()
-        .position(|label| label == &axis_y)
-        .unwrap_or(1);
+    let labels = result.map.labels.to_vec();
     let points = result
         .map
         .points
         .iter()
-        .map(|point| vec![point.plane_point[idx_x], point.plane_point[idx_y]])
+        .map(|point| point.plane_point.to_vec())
         .collect::<Vec<_>>();
     Ok(Cr3bpCenterManifoldMapResult {
         system: system.key(),
@@ -378,9 +360,7 @@ fn generate_cr3bp_center_manifold_map(
         degree,
         energy,
         section_coord: section_coord.section_label().to_string(),
-        axis_x,
-        axis_y,
-        valid_axes,
+        labels,
         points,
         coefficients,
     })
@@ -563,10 +543,6 @@ fn parse_seeding_strategy(
             "seeding_strategy must be one of axis_aligned, single_axis, level_sets, radial, random",
         )),
     }
-}
-
-fn valid_axes_for_section(coord: CenterSectionCoord) -> Vec<String> {
-    coord.plane_labels().iter().map(|s| s.to_string()).collect()
 }
 
 fn parse_orbit_family_target(value: &str) -> PyResult<Cr3bpOrbitFamilyTarget> {
@@ -1176,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn generate_cr3bp_center_manifold_map_matches_core_service() {
+    fn generate_cr3bp_center_manifold_map_matches_core_service_with_core_default_seeding() {
         Python::initialize();
         Python::attach(|py| {
             let binding_result = generate_cr3bp_center_manifold_map(
@@ -1186,9 +1162,7 @@ mod tests {
                 4,
                 0.7,
                 "q3",
-                "q2",
-                "p2",
-                Some("axis_aligned"),
+                None,
                 Some(6),
                 Some(2),
             )
@@ -1203,17 +1177,21 @@ mod tests {
                     degree: 4,
                     energy: 0.7,
                     section_coord: CenterSectionCoord::Q3,
-                    seeding_strategy: Some(CenterManifoldSeedingStrategy::AxisAligned),
+                    seeding_strategy: None,
                     n_seeds: Some(6),
                     iterations: Some(2),
                 })
                 .expect("core center-manifold service should succeed");
 
-            assert_eq!(binding_result.points.len(), core_result.map.points.len());
-            assert_eq!(
-                binding_result.valid_axes,
-                vec!["q2".to_string(), "p2".to_string()]
-            );
+            let expected_points = core_result
+                .map
+                .points
+                .iter()
+                .map(|point| point.plane_point.to_vec())
+                .collect::<Vec<_>>();
+
+            assert_eq!(binding_result.labels, core_result.map.labels.to_vec());
+            assert_eq!(binding_result.points, expected_points);
         });
     }
 
@@ -1310,8 +1288,6 @@ mod tests {
                 4,
                 0.7,
                 "q3",
-                "q2",
-                "p2",
                 Some("axis_aligned"),
                 Some(6),
                 Some(2),
