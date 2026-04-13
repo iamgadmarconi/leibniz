@@ -306,7 +306,7 @@ fn generate_cr3bp_center_manifold(
         libration_point: libration_point.index(),
         degree,
         energy,
-        section_coord: section_coord_label(section_coord).to_string(),
+        section_coord: section_coord.section_label().to_string(),
         seed_state: PySpacecraftState::from_core_state(result.seed_state),
         coefficients,
     })
@@ -377,7 +377,7 @@ fn generate_cr3bp_center_manifold_map(
         libration_point: libration_point.index(),
         degree,
         energy,
-        section_coord: section_coord_label(section_coord).to_string(),
+        section_coord: section_coord.section_label().to_string(),
         axis_x,
         axis_y,
         valid_axes,
@@ -420,7 +420,7 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
         libration_point: libration_point.index(),
         degree,
         energy,
-        section_coord: section_coord_label(section_coord).to_string(),
+        section_coord: section_coord.section_label().to_string(),
         point: vec![plane_point[0], plane_point[1]],
         seed_state: PySpacecraftState::from_core_state(result.seed_state),
     })
@@ -554,7 +554,7 @@ fn parse_seeding_strategy(
     match value.to_ascii_lowercase().as_str() {
         "axis_aligned" => Ok(CenterManifoldSeedingStrategy::AxisAligned),
         "single_axis" => Ok(CenterManifoldSeedingStrategy::SingleAxis {
-            axis: first_plane_axis(section_coord),
+            axis: section_coord.plane_axis(0),
         }),
         "level_sets" => Ok(CenterManifoldSeedingStrategy::LevelSets),
         "radial" => Ok(CenterManifoldSeedingStrategy::Radial),
@@ -565,27 +565,8 @@ fn parse_seeding_strategy(
     }
 }
 
-fn first_plane_axis(section_coord: CenterSectionCoord) -> CenterSectionCoord {
-    match section_coord {
-        CenterSectionCoord::Q3 | CenterSectionCoord::P3 => CenterSectionCoord::Q2,
-        CenterSectionCoord::Q2 | CenterSectionCoord::P2 => CenterSectionCoord::Q3,
-    }
-}
-
-fn section_coord_label(coord: CenterSectionCoord) -> &'static str {
-    match coord {
-        CenterSectionCoord::Q2 => "q2",
-        CenterSectionCoord::P2 => "p2",
-        CenterSectionCoord::Q3 => "q3",
-        CenterSectionCoord::P3 => "p3",
-    }
-}
-
 fn valid_axes_for_section(coord: CenterSectionCoord) -> Vec<String> {
-    match coord {
-        CenterSectionCoord::Q2 | CenterSectionCoord::P2 => vec!["q3".to_string(), "p3".to_string()],
-        CenterSectionCoord::Q3 | CenterSectionCoord::P3 => vec!["q2".to_string(), "p2".to_string()],
-    }
+    coord.plane_labels().iter().map(|s| s.to_string()).collect()
 }
 
 fn parse_orbit_family_target(value: &str) -> PyResult<Cr3bpOrbitFamilyTarget> {
