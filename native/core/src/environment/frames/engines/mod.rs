@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use crate::{
     runtime::context::Context,
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -20,6 +22,69 @@ pub(crate) mod sun_inertial;
 pub(crate) mod vnb;
 
 pub(crate) type FrameTransformResult = (FrameBundle, Option<Vec<Vec<f64>>>);
+
+/// Trait for per-frame-type transform engines.
+///
+/// Each engine handles a specific subset of `(FrameOrigin, FrameAxes)` pairs.
+/// The `FrameEngineRegistry` dispatches to the first engine whose `accepts()`
+/// returns `true`, so registration order determines priority (specific before
+/// general).
+pub(crate) trait FrameEngine: Send + Sync {
+    /// Return true if this engine handles the given frame.
+    fn accepts(&self, frame: &Frame) -> bool;
+
+    fn transform(
+        &self,
+        ctx: &Context<'_>,
+        frame: &Frame,
+        frame_ctx: &FrameContext<'_>,
+    ) -> LeibnizResult<FrameTransformResult>;
+}
+
+pub(crate) struct FrameEngineRegistry {
+    engines: Vec<Box<dyn FrameEngine>>,
+}
+
+impl FrameEngineRegistry {
+    pub(crate) fn new() -> Self {
+        let mut reg = Self {
+            engines: Vec::new(),
+        };
+        // Registration order = match priority. Specific before general.
+        reg.engines
+            .push(Box::new(sun_inertial::SunInertialEngine));
+        reg.engines
+            .push(Box::new(body_inertial::BodyInertialEngine));
+        reg.engines
+            .push(Box::new(cr3bp_rotating::Cr3bpRotatingEngine));
+        reg.engines
+            .push(Box::new(body_orbital_rotating::BodyOrbitalRotatingEngine));
+        reg.engines
+            .push(Box::new(body_fixed_rotating::BodyFixedRotatingEngine));
+        reg.engines
+            .push(Box::new(local_orbital::LocalOrbitalEngine));
+        reg
+    }
+
+    pub(crate) fn transform(
+        &self,
+        ctx: &Context<'_>,
+        frame: &Frame,
+        frame_ctx: &FrameContext<'_>,
+    ) -> LeibnizResult<FrameTransformResult> {
+        for engine in &self.engines {
+            if engine.accepts(frame) {
+                return engine.transform(ctx, frame, frame_ctx);
+            }
+        }
+        Err(LeibnizError::validation(format!(
+            "no frame engine accepts frame axes {:?}",
+            frame.axes
+        )))
+    }
+}
+
+static FRAME_ENGINES: LazyLock<FrameEngineRegistry> = LazyLock::new(FrameEngineRegistry::new);
 
 pub(crate) fn transform_frame_data(
     ctx: &Context<'_>,
