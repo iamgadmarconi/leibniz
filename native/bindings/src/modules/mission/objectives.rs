@@ -52,7 +52,7 @@ fn plan_objective(
         .unwrap_or_default();
     let strategy = strategy.unwrap_or(PySolverStrategy::Auto).to_core();
     let scenario = scenario.clone_ref().to_core()?;
-    let spacecraft = spacecraft.to_core_spacecraft()?;
+    let spacecraft = spacecraft.to_core()?;
     let initial_state = state.to_core()?;
     let prior_plan = prior_plan
         .as_ref()
@@ -91,7 +91,7 @@ fn list_available_recipes(
 ) -> PyResult<Py<PyAny>> {
     let objective = objective.inner.clone();
     let scenario = scenario.clone_ref().to_core()?;
-    let spacecraft = spacecraft.to_core_spacecraft()?;
+    let spacecraft = spacecraft.to_core()?;
     let initial_state = state.to_core()?;
     let prior_plan = prior_plan
         .as_ref()

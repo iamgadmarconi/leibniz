@@ -340,10 +340,21 @@ struct PerturbationRequirements {
     rotation_bodies: HashSet<BodyId>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct EnvironmentResolutionRequirements {
     vector_bodies: HashSet<BodyId>,
     rotation_bodies: HashSet<BodyId>,
+    egm_path_resolver: Option<Arc<dyn super::egm::EgmPathResolver>>,
+}
+
+impl std::fmt::Debug for EnvironmentResolutionRequirements {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvironmentResolutionRequirements")
+            .field("vector_bodies", &self.vector_bodies)
+            .field("rotation_bodies", &self.rotation_bodies)
+            .field("egm_path_resolver", &self.egm_path_resolver.as_ref().map(|_| ".."))
+            .finish()
+    }
 }
 
 impl EnvironmentResolutionRequirements {
@@ -366,11 +377,23 @@ impl EnvironmentResolutionRequirements {
         &self.rotation_bodies
     }
 
+    pub(crate) fn with_egm_resolver(mut self, resolver: Arc<dyn super::egm::EgmPathResolver>) -> Self {
+        self.egm_path_resolver = Some(resolver);
+        self
+    }
+
+    pub(crate) fn egm_path_resolver(&self) -> Option<&Arc<dyn super::egm::EgmPathResolver>> {
+        self.egm_path_resolver.as_ref()
+    }
+
     pub(crate) fn merge_from(&mut self, other: &Self) {
         self.vector_bodies
             .extend(other.vector_bodies.iter().cloned());
         self.rotation_bodies
             .extend(other.rotation_bodies.iter().cloned());
+        if self.egm_path_resolver.is_none() {
+            self.egm_path_resolver = other.egm_path_resolver.clone();
+        }
     }
 }
 
@@ -676,6 +699,7 @@ impl ResolvedEnvironment {
         super::validation::validate_scenario_bodies(scenario, self)?;
         super::validation::validate_requirements(requirements, self)?;
         super::validation::validate_perturbation_bodies(self)?;
+        super::validation::validate_dynamics(self)?;
         Ok(())
     }
 }
@@ -882,7 +906,7 @@ pub(crate) fn resolve_environment_with_requirements(
     validate_resolution_epoch(scenario, &perturbation_requirements)?;
     let resolved_bodies = resolve_required_bodies(scenario, &perturbation_requirements, ctx)?;
     let dynamics = resolve_dynamics_data(scenario, t_eval, ctx)?;
-    let perturbations = resolve_perturbations(scenario.perturbations(), ctx)?;
+    let perturbations = resolve_perturbations(scenario.perturbations(), ctx, requirements.egm_path_resolver())?;
 
     let body_providers = match (&dynamics, perturbation_requirements.needs_vectors()) {
         (ResolvedDynamicsData::NBody(data), true) => resolve_nbody_body_handles(
@@ -1066,16 +1090,18 @@ fn resolve_required_bodies(
 fn resolve_perturbations(
     specs: &[PerturbationSpec],
     ctx: &Context<'_>,
+    egm_resolver: Option<&Arc<dyn super::egm::EgmPathResolver>>,
 ) -> LeibnizResult<Vec<ResolvedPerturbationSpec>> {
     specs
         .iter()
-        .map(|spec| resolve_perturbation(spec, ctx))
+        .map(|spec| resolve_perturbation(spec, ctx, egm_resolver))
         .collect()
 }
 
 fn resolve_perturbation(
     spec: &PerturbationSpec,
     ctx: &Context<'_>,
+    egm_resolver: Option<&Arc<dyn super::egm::EgmPathResolver>>,
 ) -> LeibnizResult<ResolvedPerturbationSpec> {
     match spec {
         PerturbationSpec::ZonalGravity(decl) => {
@@ -1096,7 +1122,7 @@ fn resolve_perturbation(
             let body = resolve_body(decl.body.as_str(), ctx)?;
             let body_mu = GravParam::new(body.mu_km3_s2);
             let body_radius = crate::runtime::units::BodyRadiusKm::new(body.radius_km);
-            let coeff_path = resolve_default_egm_coeff_path(decl.body.as_str())?;
+            let coeff_path = resolve_default_egm_coeff_path(decl.body.as_str(), egm_resolver)?;
 
             Ok(ResolvedPerturbationSpec::Gravity(GravityPerturbationSpec {
                 body: decl.body.clone(),
@@ -1180,9 +1206,15 @@ fn zonal_coefficients(body: &CelestialBody, degree: usize) -> LeibnizResult<Vec<
     Ok(all_j[..degree - 1].to_vec())
 }
 
-fn resolve_default_egm_coeff_path(body_name: &str) -> LeibnizResult<String> {
+fn resolve_default_egm_coeff_path(
+    body_name: &str,
+    resolver: Option<&Arc<dyn super::egm::EgmPathResolver>>,
+) -> LeibnizResult<String> {
     use super::egm::{EgmPathResolver, EnvVarEgmPathResolver};
-    EnvVarEgmPathResolver.resolve(body_name)
+    match resolver {
+        Some(custom) => custom.resolve(body_name),
+        None => EnvVarEgmPathResolver.resolve(body_name),
+    }
 }
 
 fn resolve_spice_body_handles(
