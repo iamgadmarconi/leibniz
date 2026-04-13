@@ -2,14 +2,15 @@ use std::sync::Arc;
 
 use super::{
     Perturbation, PerturbationStepContext,
-    config::{PerturbationConfig, PerturbationKind},
+    config::PerturbationKind,
     ephemeris::EphemerisProvider,
     registry::PerturbationDescriptor,
     rotation::RotationProvider,
+    build::PerturbationProviders,
 };
 use crate::{
     environment::atmosphere::{AtmosphereConfig, AtmosphereModel, build_atmosphere},
-    dynamics::dynamics::{DynamicsState, providers::ProviderQuery},
+    dynamics::dynamics::DynamicsState,
     runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::math::{cross3, norm3, scale3, sub3},
     runtime::units::{AreaM2, BodyRadiusKm},
@@ -57,35 +58,18 @@ pub(crate) const fn descriptor() -> PerturbationDescriptor {
     PerturbationDescriptor {
         kind: PerturbationKind::Drag,
         id: "drag",
-        build,
     }
 }
 
-pub(crate) fn build(
-    config: PerturbationConfig,
-    env: &dyn ProviderQuery,
-) -> LeibnizResult<Box<dyn Perturbation>> {
-    let PerturbationConfig::Drag {
-        body,
-        drag,
-        atmosphere,
-    } = config
-    else {
-        unreachable!("drag descriptor received non-drag config")
-    };
-    build_from_parts(body, drag, atmosphere, env)
-}
-
-pub(crate) fn build_from_parts(
-    body: crate::mission::scenario::BodyId,
+pub(crate) fn build_drag(
     drag: DragParameters,
     atmosphere: AtmosphereConfig,
-    env: &dyn ProviderQuery,
+    providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     Ok(Box::new(DragWithAtmosphereModel::new(
         drag,
-        env.body_provider(&body).cloned(),
-        env.rotation_provider(&body).cloned(),
+        providers.ephemeris.clone(),
+        providers.rotation.clone(),
         build_atmosphere(atmosphere).map_err(LeibnizError::provider_config)?,
     )))
 }
