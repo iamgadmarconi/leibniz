@@ -114,7 +114,7 @@ not listed, it is frozen by default.
 | `native/core/src/dynamics/hamiltonian/assembly.rs` | hamiltonian.md | Hamiltonian assembly |
 | `native/core/src/dynamics/transfers/mga/custom_target.rs` | transfers.md | CustomTargetStateAdapter |
 | `native/core/src/dynamics/dynamics/providers/validation.rs` | environment.md §2 | Extracted validators |
-| `native/core/src/dynamics/dynamics/providers/egm.rs` | environment.md §3 | EGM path resolver |
+| `native/core/src/environment/gravity/path_resolver.rs` | environment.md §3 | Gravity coeff path resolver (already compliant) |
 | `native/core/src/dynamics/hamiltonian/shared.rs` | hamiltonian.md | Shared term-selection function |
 | `native/core/src/environment/frames/engines/interpolation.rs` | frames.md §3 | Shared bracket/lerp helpers |
 
@@ -166,7 +166,7 @@ Phase 0 — Independent (no cross-doc dependencies):
   ├── cr3bp.md §2-3 (CenterSectionCoord extraction, parameter bundling)
   ├── frames.md §2-3 (FrameContext decomposition, interpolation helpers)
   ├── recipes.md §1-3 (self-registration, define_recipe!, decompose)
-  ├── environment.md §2-3 (validation extraction, EGM resolver)
+  ├── environment.md §2-3 (validation extraction, gravity coeff resolver — §3 already compliant)
   └── propagation.md §1-3 (FiniteBurnExecutor, EventDispatcher, ResponseBuilder)
 
 Phase 1 — Trait definitions (trait-contracts.md §1-4):

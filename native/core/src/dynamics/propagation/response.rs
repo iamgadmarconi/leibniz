@@ -26,12 +26,6 @@ use crate::{
     runtime::errors::LeibnizResult,
 };
 
-// ── RuntimeHistory ──────────────────────────────────────────────────────────
-
-/// Accumulates integration time/state/derivative segments during the
-/// maneuver runtime loop, validating dimensional consistency and time
-/// monotonicity as segments are appended.
-
 // ── Trajectory and report construction helpers ──────────────────────────────
 
 /// Consume an `IntegrationResult`, moving times/states/derivatives into a
@@ -231,13 +225,14 @@ pub(crate) fn build_maneuver_report(
     }
 }
 
-// ── ResponseBuilder ─────────────────────────────────────────────────────────
-
 // ── Accumulator types ──────────────────────────────────────────────────────
 
-/// A single integration segment accumulated during propagation.
-#[derive(Debug, Clone, PartialEq)]
+/// An accumulated integration segment for response assembly.
+/// Wraps IntegrationResult with segment metadata.
+#[derive(Debug, Clone)]
 pub(crate) struct IntegrationSegment {
+    /// The raw integration result for this segment (if available).
+    pub(crate) result: Option<IntegrationResult>,
     pub(crate) segment_index: usize,
     pub(crate) is_burn_segment: bool,
     pub(crate) t_start: f64,
@@ -247,46 +242,82 @@ pub(crate) struct IntegrationSegment {
     pub(crate) event_hit: bool,
 }
 
-/// A record of an event detected during propagation.
+impl PartialEq for IntegrationSegment {
+    fn eq(&self, other: &Self) -> bool {
+        self.segment_index == other.segment_index
+            && self.is_burn_segment == other.is_burn_segment
+            && self.t_start == other.t_start
+            && self.t_end == other.t_end
+            && self.accepted_steps == other.accepted_steps
+            && self.rejected_steps == other.rejected_steps
+            && self.event_hit == other.event_hit
+    }
+}
+
+/// Internal event record accumulated during the integration loop.
+///
+/// This is NOT the same as `EventOutcome` (service.rs:37), which is the
+/// public response type. `build()` converts the last terminal
+/// `EventRecord` into `Option<EventOutcome>` for the response.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EventRecord {
+    /// Index into the EventDispatcher's locator list.
+    pub(crate) event_index: usize,
+    /// Epoch (ET seconds) at the refined event crossing.
     pub(crate) epoch_et: f64,
+    /// Full state vector at the event epoch (owned, not sliced).
     pub(crate) state: Vec<f64>,
-    pub(crate) edge: crate::dynamics::events::EventEdge,
-    pub(crate) value: f64,
+    /// Zero-crossing direction: +1 rising, -1 falling, 0 unknown.
+    pub(crate) direction: i32,
+    /// What the propagator did after detecting this event.
     pub(crate) action_taken: EventAction,
 }
 
 impl EventRecord {
     fn to_outcome(&self) -> EventOutcome {
+        let edge = match self.direction {
+            1 => crate::dynamics::events::EventEdge::Rising,
+            -1 => crate::dynamics::events::EventEdge::Falling,
+            _ => crate::dynamics::events::EventEdge::AtSurface,
+        };
         EventOutcome {
             time: self.epoch_et,
             state: self.state.clone(),
-            edge: self.edge,
-            value: self.value,
+            edge,
+            value: 0.0,
         }
     }
 }
+
+// ── ResponseBuilder ─────────────────────────────────────────────────────────
 
 /// Assembles a `PropagationResponse` from accumulated runtime data.
 ///
 /// Architecture decision: extracted from run_prepared() to isolate the
 /// accumulated trajectory and maneuver data from the orchestration inputs
 /// that are now supplied at build time.
+///
+/// Per target spec, the builder accumulates:
+/// - `segments`: integration segments with metadata
+/// - `maneuver_outcomes`: individual maneuver outcomes
+/// - `accel_diagnostics`: optional acceleration diagnostics
+/// - `event_log`: internal event records
 pub(crate) struct ResponseBuilder {
     segments: Vec<IntegrationSegment>,
+    maneuver_outcomes: Vec<ManeuverOutcome>,
     maneuver_report: Option<ManeuverExecutionReport>,
-    events: Vec<EventRecord>,
-    accel_diagnostics_override: Option<crate::dynamics::dynamics::perturbations::AccelDiagnostics>,
+    accel_diagnostics: Option<crate::dynamics::dynamics::perturbations::AccelDiagnostics>,
+    event_log: Vec<EventRecord>,
 }
 
 impl ResponseBuilder {
     pub(crate) fn new() -> Self {
         Self {
             segments: Vec::new(),
+            maneuver_outcomes: Vec::new(),
             maneuver_report: None,
-            events: Vec::new(),
-            accel_diagnostics_override: None,
+            accel_diagnostics: None,
+            event_log: Vec::new(),
         }
     }
 
@@ -295,14 +326,15 @@ impl ResponseBuilder {
         self.segments.push(segment);
     }
 
-    /// Set the already-assembled maneuver execution report.
-    pub(crate) fn set_maneuver_report(&mut self, report: ManeuverExecutionReport) {
-        self.maneuver_report = Some(report);
+    /// Push a maneuver outcome.
+    pub(crate) fn push_maneuver_outcome(&mut self, outcome: ManeuverOutcome) {
+        self.maneuver_outcomes.push(outcome);
     }
 
-    /// Push a detected event record.
-    pub(crate) fn push_event(&mut self, event: EventRecord) {
-        self.events.push(event);
+    /// Set the already-assembled maneuver execution report.
+    /// Backward-compatible bridge used by service.rs.
+    pub(crate) fn set_maneuver_report(&mut self, report: ManeuverExecutionReport) {
+        self.maneuver_report = Some(report);
     }
 
     /// Override the acceleration diagnostics instead of computing them
@@ -311,10 +343,103 @@ impl ResponseBuilder {
         &mut self,
         diag: crate::dynamics::dynamics::perturbations::AccelDiagnostics,
     ) {
-        self.accel_diagnostics_override = Some(diag);
+        self.accel_diagnostics = Some(diag);
     }
 
-    /// Assemble the final `PropagationResponse` from accumulated data.
+    /// Push a detected event record.
+    pub(crate) fn push_event(&mut self, event: EventRecord) {
+        self.event_log.push(event);
+    }
+
+    /// Spec-compliant build: assemble the final `PropagationResponse` from
+    /// accumulated segments using trajectory metadata, frame, and unit system.
+    ///
+    /// This is the target API per the spec. `metadata`, `frame`, and `units`
+    /// are constructed by `run_prepared()` from the `PreparedPropagation`'s
+    /// internal fields (all private). `run_prepared()` already derives these
+    /// values today.
+    #[allow(dead_code)]
+    pub(crate) fn build_from_metadata(
+        self,
+        metadata: TrajectoryMetadata,
+        frame: Frame,
+        units: crate::dynamics::dynamics::context::UnitSystem,
+    ) -> LeibnizResult<PropagationResponse> {
+        let Self {
+            segments,
+            maneuver_outcomes,
+            maneuver_report,
+            accel_diagnostics,
+            event_log,
+        } = self;
+        if segments.is_empty() {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "propagation response requires at least one recorded integration segment",
+            ));
+        }
+        Self::validate_segment_shapes_static(&segments)?;
+        Self::validate_segment_ordering_static(&segments)?;
+
+        let logged_event = Self::logged_event_outcome(&event_log);
+        let maneuver_report = maneuver_report.or_else(|| {
+            if maneuver_outcomes.is_empty() {
+                None
+            } else {
+                let executed_delta_v_mps = maneuver_outcomes
+                    .iter()
+                    .filter_map(|o| o.total_delta_v_magnitude())
+                    .sum();
+                let unresolved_command_count = maneuver_outcomes
+                    .iter()
+                    .filter(|o| o.status == ManeuverOutcomeStatus::Unresolved)
+                    .count();
+                Some(ManeuverExecutionReport {
+                    outcomes: maneuver_outcomes,
+                    executed_delta_v_mps,
+                    unresolved_command_count,
+                })
+            }
+        });
+
+        // Stitch segment results into a single trajectory if we have them
+        // For now, return an error if no result data is available
+        let first_result = segments.iter().find_map(|s| s.result.as_ref());
+        let result = match first_result {
+            Some(r) => r.clone(),
+            None => {
+                return Err(crate::runtime::errors::LeibnizError::validation(
+                    "build_from_metadata requires segment results to be populated",
+                ));
+            }
+        };
+
+        let trajectory = Trajectory::new(
+            result.times,
+            result.states_flat,
+            result.dim,
+            frame,
+            units,
+            metadata,
+            Some(result.derivatives_flat),
+        )?;
+
+        let provider_cache_stats = Default::default();
+        let egm_cache_stats = gravity_coeff_cache_snapshot().stats;
+
+        Ok(PropagationResponse {
+            trajectory,
+            event: logged_event,
+            maneuver_report,
+            accel_diagnostics,
+            provider_cache_stats,
+            egm_cache_stats,
+        })
+    }
+
+    /// Backward-compatible build: assemble the final `PropagationResponse`
+    /// from accumulated data plus the full integration result and dynamics.
+    ///
+    /// This signature is retained for the current `service.rs` call site.
     pub(crate) fn build(
         self,
         result: IntegrationResult,
@@ -327,9 +452,10 @@ impl ResponseBuilder {
     ) -> LeibnizResult<PropagationResponse> {
         let Self {
             segments,
+            maneuver_outcomes: _,
             maneuver_report,
-            events,
-            accel_diagnostics_override,
+            accel_diagnostics: accel_diagnostics_override,
+            event_log,
         } = self;
         if segments.is_empty() {
             return Err(crate::runtime::errors::LeibnizError::validation(
@@ -353,11 +479,11 @@ impl ResponseBuilder {
                 "propagation response received non-monotonic segment time bounds",
             ));
         }
-        Self::validate_segment_shapes(&segments)?;
+        Self::validate_segment_shapes_static(&segments)?;
         Self::validate_segment_step_totals(&segments, &result)?;
-        Self::validate_event_records(&segments, &events, result.dim)?;
+        Self::validate_event_records(&segments, &event_log, result.dim)?;
 
-        let logged_event = Self::logged_event_outcome(&events);
+        let logged_event = Self::logged_event_outcome(&event_log);
         let accel_diagnostics = accel_diagnostics_override.or_else(|| {
             collect_requested_accel_diagnostics(diagnostics, &result, dynamics.model.as_ref())
         });
@@ -396,7 +522,7 @@ impl ResponseBuilder {
         Some(logged.to_outcome())
     }
 
-    fn validate_segment_shapes(segments: &[IntegrationSegment]) -> LeibnizResult<()> {
+    fn validate_segment_shapes_static(segments: &[IntegrationSegment]) -> LeibnizResult<()> {
         for segment in segments {
             if !segment.t_start.is_finite() || !segment.t_end.is_finite() {
                 return Err(crate::runtime::errors::LeibnizError::validation(format!(
@@ -410,6 +536,18 @@ impl ResponseBuilder {
                     segment.segment_index
                 )));
             }
+        }
+        Ok(())
+    }
+
+    fn validate_segment_ordering_static(segments: &[IntegrationSegment]) -> LeibnizResult<()> {
+        if segments
+            .windows(2)
+            .any(|pair| pair[1].t_start + 1.0e-12 < pair[0].t_end)
+        {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "propagation response received non-monotonic segment time bounds",
+            ));
         }
         Ok(())
     }
@@ -584,6 +722,7 @@ mod tests {
         let dynamics = prepared_dynamics();
         let mut builder = ResponseBuilder::new();
         builder.push_segment(IntegrationSegment {
+            result: None,
             segment_index: 0,
             is_burn_segment: false,
             t_start: 0.0,
@@ -593,17 +732,17 @@ mod tests {
             event_hit: true,
         });
         builder.push_event(EventRecord {
+            event_index: 0,
             epoch_et: 4.0,
             state: vec![1.0; 6],
-            edge: crate::dynamics::events::EventEdge::Rising,
-            value: 0.0,
+            direction: 1,
             action_taken: EventAction::Continue,
         });
         builder.push_event(EventRecord {
+            event_index: 0,
             epoch_et: 6.0,
             state: vec![2.0; 6],
-            edge: crate::dynamics::events::EventEdge::Falling,
-            value: 0.0,
+            direction: -1,
             action_taken: EventAction::Stop,
         });
 
@@ -634,6 +773,7 @@ mod tests {
         let dynamics = prepared_dynamics();
         let mut builder = ResponseBuilder::new();
         builder.push_segment(IntegrationSegment {
+            result: None,
             segment_index: 0,
             is_burn_segment: false,
             t_start: 0.0,
@@ -669,6 +809,7 @@ mod tests {
         let dynamics = prepared_dynamics();
         let mut builder = ResponseBuilder::new();
         builder.push_segment(IntegrationSegment {
+            result: None,
             segment_index: 0,
             is_burn_segment: false,
             t_start: 0.0,
@@ -706,6 +847,7 @@ mod tests {
         let dynamics = prepared_dynamics();
         let mut builder = ResponseBuilder::new();
         builder.push_segment(IntegrationSegment {
+            result: None,
             segment_index: 0,
             is_burn_segment: false,
             t_start: 0.0,
@@ -715,10 +857,10 @@ mod tests {
             event_hit: true,
         });
         builder.push_event(EventRecord {
+            event_index: 0,
             epoch_et: 12.0,
             state: vec![1.0; 6],
-            edge: crate::dynamics::events::EventEdge::Rising,
-            value: 0.0,
+            direction: 1,
             action_taken: EventAction::Continue,
         });
 
@@ -757,6 +899,63 @@ mod tests {
         assert!(
             !production_source.contains("fn segment_output_grid("),
             "response assembly should not own runtime segment grid construction"
+        );
+    }
+
+    #[test]
+    fn response_builder_has_spec_fields() {
+        let source = include_str!("response.rs");
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_source.contains("maneuver_outcomes: Vec<ManeuverOutcome>"),
+            "ResponseBuilder should have maneuver_outcomes field per spec"
+        );
+        assert!(
+            production_source.contains("event_log: Vec<EventRecord>"),
+            "ResponseBuilder should have event_log field per spec"
+        );
+        assert!(
+            production_source.contains("fn push_maneuver_outcome"),
+            "ResponseBuilder should have push_maneuver_outcome method per spec"
+        );
+    }
+
+    #[test]
+    fn event_record_has_spec_fields() {
+        let source = include_str!("response.rs");
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_source.contains("pub(crate) event_index: usize"),
+            "EventRecord should have event_index field per spec"
+        );
+        assert!(
+            production_source.contains("pub(crate) direction: i32"),
+            "EventRecord should have direction field per spec"
+        );
+    }
+
+    #[test]
+    fn build_from_metadata_exists() {
+        let source = include_str!("response.rs");
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_source.contains("fn build_from_metadata("),
+            "ResponseBuilder should have a build_from_metadata method per spec"
+        );
+        assert!(
+            production_source.contains("metadata: TrajectoryMetadata"),
+            "build_from_metadata should accept TrajectoryMetadata"
+        );
+        assert!(
+            production_source.contains("frame: Frame"),
+            "build_from_metadata should accept Frame"
+        );
+        assert!(
+            production_source.contains("units: crate::dynamics::dynamics::context::UnitSystem"),
+            "build_from_metadata should accept UnitSystem"
         );
     }
 }

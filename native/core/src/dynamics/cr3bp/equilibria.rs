@@ -65,6 +65,17 @@ pub struct Cr3bpEquilibriumPoint {
     pub linear_modes: (Option<f64>, f64, f64),
 }
 
+impl Cr3bpEquilibriumPoint {
+    /// Dimensionalized position in the rotating frame [km].
+    pub fn position_rot_km(&self, distance_scale_km: f64) -> [f64; 3] {
+        [
+            self.position_rot_nd[0] * distance_scale_km,
+            self.position_rot_nd[1] * distance_scale_km,
+            self.position_rot_nd[2] * distance_scale_km,
+        ]
+    }
+}
+
 pub(crate) fn libration_point(
     mu: f64,
     id: Cr3bpLibrationPointId,

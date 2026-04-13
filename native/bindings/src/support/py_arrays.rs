@@ -328,6 +328,30 @@ pub(crate) fn validate_finite_array(
     Ok(vec)
 }
 
+/// Parse a 1D NumPy array into a `[f64; 6]` state vector.
+///
+/// Requires at least `min_components` elements (typically 3 for position).
+/// Values beyond 6 are ignored; missing trailing components are zero-filled.
+pub(crate) fn parse_state_vector_6(
+    label: &str,
+    arr: PyReadonlyArray1<'_, f64>,
+    min_components: usize,
+) -> PyResult<[f64; 6]> {
+    let slice = arr.as_slice()?;
+    if slice.len() < min_components {
+        return Err(PyValueError::new_err(format!(
+            "{label} must contain at least {min_components} components, got {}",
+            slice.len()
+        )));
+    }
+    validate_finite_slice(label, slice)?;
+    let mut full = [0.0; 6];
+    for (idx, value) in slice.iter().take(6).enumerate() {
+        full[idx] = *value;
+    }
+    Ok(full)
+}
+
 #[cfg(test)]
 mod tests {
     use numpy::{IntoPyArray, PyArray2, PyArrayMethods, ndarray::Array3};

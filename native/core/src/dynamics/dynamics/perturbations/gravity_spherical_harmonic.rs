@@ -65,15 +65,14 @@ pub(crate) fn build_spherical_harmonics(
     let field =
         SphericalHarmonicFieldModel::new(config.body_mu.raw(), config.body_radius.raw(), coeffs)
             .map_err(LeibnizError::provider_config)?;
-    let rot = providers.rotation.as_ref().ok_or_else(|| {
-        LeibnizError::ValueError(
+    if providers.rotation.is_none() {
+        return Err(LeibnizError::ValueError(
             "spherical_harmonics perturbation requires sampled body-fixed rotation matrices".into(),
-        )
-    })?;
+        ));
+    }
     Ok(Box::new(GravityModelPerturbation::new(
         Box::new(field),
         providers,
-        Some(rot.clone()),
         "gravity.spherical_harmonics",
     )))
 }

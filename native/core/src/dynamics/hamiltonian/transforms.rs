@@ -314,6 +314,10 @@ mod tests {
     use super::*;
     use crate::dynamics::hamiltonian::{COEFF_ZERO_TOL, SMALL_DIVISOR_TOL};
 
+    /// Tolerance for complex-real coordinate roundtrip (slightly looser
+    /// because the complexification path accumulates floating-point error).
+    const COMPLEX_ROUNDTRIP_TOL: f64 = 1e-12;
+
     #[test]
     fn complexification_matrix_is_unitary() {
         let m = m_matrix(&[1, 2]);
@@ -402,7 +406,7 @@ mod tests {
 
         for i in 0..6 {
             assert!(
-                (back[i] - original[i]).norm() < 1e-12,
+                (back[i] - original[i]).norm() < COMPLEX_ROUNDTRIP_TOL,
                 "roundtrip failed at [{i}]: {} vs {}",
                 back[i],
                 original[i]
