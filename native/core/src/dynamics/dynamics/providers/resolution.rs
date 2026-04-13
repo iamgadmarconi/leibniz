@@ -1320,6 +1320,99 @@ impl PerturbationRequirements {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Facet trait implementations for ResolvedEnvironment
+// ---------------------------------------------------------------------------
+
+impl super::DynamicsQuery for ResolvedEnvironment {
+    fn dynamics(&self) -> &ResolvedDynamicsData {
+        self.dynamics()
+    }
+
+    fn nbody_ephemeris(&self) -> Option<&crate::dynamics::dynamics::NBodyEphemerisData> {
+        self.nbody_ephemeris()
+    }
+}
+
+impl super::BodyQuery for ResolvedEnvironment {
+    fn central_body(&self) -> Option<&CelestialBody> {
+        self.central_body()
+    }
+
+    fn central_body_id(&self) -> Option<&BodyId> {
+        self.central_body_id()
+    }
+
+    fn body_order(&self) -> &[BodyId] {
+        self.body_order()
+    }
+
+    fn resolved_body(&self, id: &BodyId) -> Option<&CelestialBody> {
+        self.resolved_body(id)
+    }
+
+    fn resolved_body_by_name(&self, name: &str) -> Option<&CelestialBody> {
+        self.resolved_body_by_name(name)
+    }
+
+    fn body_id_by_name(&self, name: &str) -> Option<&BodyId> {
+        self.body_id_by_name(name)
+    }
+
+    fn soi_radius_km(&self, id: &BodyId) -> Option<f64> {
+        self.soi_radius_km(id)
+    }
+
+    fn soi_radius_km_by_name(&self, name: &str) -> Option<f64> {
+        self.soi_radius_km_by_name(name)
+    }
+}
+
+impl super::ProviderQuery for ResolvedEnvironment {
+    fn body_provider(&self, id: &BodyId) -> Option<&Arc<EphemerisProvider>> {
+        self.body_provider(id)
+    }
+
+    fn body_provider_by_name(&self, name: &str) -> Option<&Arc<EphemerisProvider>> {
+        self.body_provider_by_name(name)
+    }
+
+    fn rotation_provider(&self, id: &BodyId) -> Option<&Arc<RotationProvider>> {
+        self.rotation_provider(id)
+    }
+
+    fn rotation_provider_by_name(&self, name: &str) -> Option<&Arc<RotationProvider>> {
+        self.rotation_provider_by_name(name)
+    }
+
+    fn sun_provider(&self) -> Option<&Arc<EphemerisProvider>> {
+        self.sun_provider()
+    }
+
+    fn central_body_provider(&self) -> Option<&Arc<EphemerisProvider>> {
+        self.central_body_provider()
+    }
+
+    fn central_body_rotation(&self) -> Option<&Arc<RotationProvider>> {
+        self.central_body_rotation()
+    }
+}
+
+impl super::PerturbationQuery for ResolvedEnvironment {
+    fn perturbation_configs(
+        &self,
+        spacecraft: &crate::mission::spacecraft::Spacecraft,
+    ) -> Vec<crate::dynamics::dynamics::perturbations::PerturbationConfig> {
+        self.perturbation_configs(spacecraft)
+    }
+}
+
+impl super::EnvironmentQuery for ResolvedEnvironment {
+    fn cache_stats(&self) -> super::ProviderCacheStats {
+        self.cache_stats()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

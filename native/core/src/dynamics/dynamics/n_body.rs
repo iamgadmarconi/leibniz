@@ -247,6 +247,10 @@ impl DynamicsModel for NBody {
         DynamicsContext::inertial_translational()
     }
 
+    fn model_spec(&self) -> Option<ModelSpec> {
+        Some(self.model_spec())
+    }
+
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         self.fill_rhs(t, [y[0], y[1], y[2]], [y[3], y[4], y[5]], dy);
         Ok(())

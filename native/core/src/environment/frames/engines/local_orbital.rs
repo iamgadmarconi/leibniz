@@ -4,8 +4,8 @@
 // orientation module calls.
 
 use super::{
-    FrameTransformResult, frame_body, require_reference_positions, resolve_reference_velocities,
-    validate_body_length,
+    FrameEngine, FrameTransformResult, frame_body, require_reference_positions,
+    resolve_reference_velocities, validate_body_length,
 };
 use crate::{
     runtime::context::Context,
@@ -13,12 +13,41 @@ use crate::{
     environment::frames::{
         FrameBundle, FrameContext, finite_difference_rotation_rate, mul_mat3_vec3,
         resolve_trajectory_times,
+        frame::{Frame, FrameAxes, LocalOrbitalType},
     },
     math::numerics::{
         interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
         math::{add3, sub3},
     },
 };
+
+pub(super) struct LocalOrbitalEngine;
+
+impl FrameEngine for LocalOrbitalEngine {
+    fn accepts(&self, frame: &Frame) -> bool {
+        matches!(&frame.axes, FrameAxes::LocalOrbital(_))
+    }
+
+    fn transform(
+        &self,
+        ctx: &Context<'_>,
+        frame: &Frame,
+        frame_ctx: &FrameContext<'_>,
+    ) -> LeibnizResult<FrameTransformResult> {
+        let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match &frame.axes {
+            FrameAxes::LocalOrbital(lot) => match lot {
+                LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
+                    crate::environment::frames::rsw_basis_from_rv
+                }
+                LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => {
+                    crate::environment::frames::vnb_basis_from_rv
+                }
+            },
+            _ => unreachable!("accepts() guarantees LocalOrbital axes"),
+        };
+        transform_local_orbital(&frame.axes.to_string(), basis_fn, ctx, frame, frame_ctx)
+    }
+}
 
 /// Generic local-orbital frame transform used by VNB, RTN, and similar
 /// spacecraft-centered frames that differ only in how their basis vectors are
@@ -30,7 +59,7 @@ pub(crate) fn transform_local_orbital(
     frame_name: &str,
     basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3],
     _ctx: &Context<'_>,
-    frame: &crate::environment::frames::Frame,
+    frame: &Frame,
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
     let sample_times = frame_ctx.sample_times.ok_or_else(|| {
