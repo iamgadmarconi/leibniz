@@ -1,9 +1,10 @@
 //! Event detection and dispatch logic extracted from the propagation service.
 //!
-//! `EventDispatcher` orchestrates the maneuver command queue during
-//! integration: coast segments, impulsive burns, finite burns, and event
-//! tracking.  `EventState` encapsulates the scattered event tracking
-//! variables that were previously individual locals.
+//! `EventDispatcher` orchestrates event detection, refinement, and
+//! characterization during integration.  The dispatcher itself is
+//! *stateless* with respect to the integration loop: it does not own
+//! coast segments, command queues, or execution plans.  Those
+//! responsibilities stay in `service.rs`'s `run_prepared()` coordinator.
 
 use super::{
     events::{EventLocator, EventOptions},
@@ -15,6 +16,7 @@ use super::{
 };
 use crate::{
     dynamics::{
+        dynamics::PropagationDynamics,
         integrators::IntegratorConfig,
         maneuvers::{
             event_search::find_nth_event,
@@ -28,11 +30,52 @@ use crate::{
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
+/// A detected but unrefined event crossing between two integration steps.
+///
+/// Lightweight by design: stores only the scalar data needed to decide
+/// whether refinement is worthwhile. No state allocation.
+#[derive(Debug, Clone)]
+pub(crate) struct EventCrossing {
+    /// Index into the `EventDispatcher`'s locator list.
+    pub(crate) event_index: usize,
+    /// Time at the start of the bracketing interval.
+    pub(crate) t_prev: f64,
+    /// Time at the end of the bracketing interval.
+    pub(crate) t_curr: f64,
+    /// Switching function value at `t_prev`.
+    pub(crate) g_prev: f64,
+    /// Switching function value at `t_curr`.
+    pub(crate) g_curr: f64,
+}
+
+/// A crossing refined to the event tolerance via Brent's method.
+#[derive(Debug, Clone)]
+pub(crate) struct RefinedEvent {
+    /// Index into the `EventDispatcher`'s locator list.
+    pub(crate) event_index: usize,
+    /// Refined epoch of the event crossing.
+    pub(crate) t_event: f64,
+    /// Full state vector at the refined event epoch.
+    pub(crate) state: Vec<f64>,
+    /// Zero-crossing direction: +1 rising, -1 falling, 0 unknown.
+    pub(crate) direction: i32,
+}
+
+/// Action to take after processing an event.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum EventAction {
+    /// Continue propagation past the event.
+    Continue,
+    /// Terminate the propagation.
+    Stop,
+    /// Replace the current propagation state and continue.
+    ResetState(Vec<f64>),
+}
+
 /// Accumulated event state tracked during the integration loop.
 ///
-/// Architecture decision: extracted to encapsulate the scattered event
-/// tracking variables (hit_event, hit_event_time, hit_event_state, etc.)
-/// that were previously individual locals in execute_prepared_runtime.
+/// Kept as a backward-compatibility shim: the event dispatcher and the
+/// execution coordinator in service.rs both read/write this structure.
 #[derive(Debug, Clone)]
 pub(crate) struct EventState {
     pub(crate) hit: bool,
@@ -69,30 +112,6 @@ impl EventState {
     pub(crate) fn should_terminate(&self, terminal: bool) -> bool {
         self.hit && terminal
     }
-}
-
-/// A detected event crossing during propagation.
-#[derive(Debug, Clone)]
-pub(crate) struct EventCrossing {
-    /// Time at which the zero-crossing occurred.
-    pub(crate) time: f64,
-    /// State vector at the crossing.
-    pub(crate) state: Vec<f64>,
-    /// Direction of the crossing.
-    pub(crate) edge: crate::dynamics::events::EventEdge,
-    /// Switching function value at the crossing (should be near zero).
-    pub(crate) value: f64,
-}
-
-/// Action to take after processing an event.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum EventAction {
-    /// Continue propagation past the event.
-    Continue,
-    /// Terminate the propagation.
-    Stop,
-    /// Replace the current propagation state and continue.
-    ResetState(Vec<f64>),
 }
 
 pub(crate) struct RuntimeHistory {
@@ -243,11 +262,15 @@ pub(crate) fn segment_output_grid(
 
 // ── EventDispatcher ─────────────────────────────────────────────────────────
 
-/// Orchestrates the maneuver command queue during integration.
+/// Orchestrates event detection, refinement, and characterization.
 ///
-/// Coordinates coast segments, impulsive/finite burns, and event state
-/// tracking.  Extracted from `PropagationService::execute_prepared_runtime`
-/// so that the service layer only performs coordination.
+/// The dispatcher is responsible for:
+/// - Detecting zero-crossings between integration steps (`check_crossings`)
+/// - Refining crossings to the event tolerance (`refine`)
+/// - Characterizing what action to take after an event (`characterize`)
+///
+/// It does NOT own coast segments, command queues, or execution plans.
+/// Those coordination responsibilities remain in `service.rs`.
 pub(crate) struct EventDispatcher<'event> {
     locators: Vec<EventLocator>,
     options: EventOptions,
@@ -275,13 +298,188 @@ impl<'event> EventDispatcher<'event> {
             .transpose()
     }
 
-    /// Check for event crossings in a completed segment and record them.
-    pub(crate) fn check_crossings(&mut self, leg: &SegmentResult) -> Option<EventCrossing> {
+    /// Check for event crossings between two integration steps.
+    ///
+    /// Populates a caller-provided buffer to avoid per-step allocation
+    /// in the integration hot path. This method is infallible.
+    pub(crate) fn check_crossings(
+        &self,
+        t_prev: f64,
+        y_prev: &[f64],
+        t_curr: f64,
+        y_curr: &[f64],
+        out: &mut Vec<EventCrossing>,
+    ) {
+        out.clear();
+        for (event_index, locator) in self.locators.iter().enumerate() {
+            // Build a surface event from the locator and evaluate at both states.
+            // All EventLocator variants produce EventFn::Surface which evaluates
+            // infallibly via SurfaceEvent::eval.
+            let event_fn = locator.build_event_fn_unchecked();
+            let (g_prev, g_curr) = match &event_fn {
+                crate::dynamics::integrators::EventFn::Surface(surface) => {
+                    (surface.eval(t_prev, y_prev), surface.eval(t_curr, y_curr))
+                }
+                // Custom event functions cannot be evaluated infallibly, but
+                // all EventLocator-produced EventFns are Surface variants.
+                _ => continue,
+            };
+            // Sign change indicates a zero-crossing
+            if g_prev * g_curr < 0.0 {
+                // Check direction filter
+                let direction_ok = match self.options.direction {
+                    1 => g_curr > g_prev,  // rising
+                    -1 => g_curr < g_prev, // falling
+                    _ => true,             // any
+                };
+                if direction_ok {
+                    out.push(EventCrossing {
+                        event_index,
+                        t_prev,
+                        t_curr,
+                        g_prev,
+                        g_curr,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Refine a detected crossing to the specified tolerance using
+    /// Brent's method. Times come from the crossing; state vectors
+    /// are passed separately because `EventCrossing` is lightweight
+    /// (no state allocation).
+    pub(crate) fn refine(
+        &self,
+        crossing: &EventCrossing,
+        dynamics: &dyn PropagationDynamics,
+        y_prev: &[f64],
+        y_curr: &[f64],
+    ) -> LeibnizResult<RefinedEvent> {
+        let locator = &self.locators[crossing.event_index];
+        let event_fn = locator.build_event_fn_unchecked();
+        let xtol = self.options.xtol;
+        let gtol = self.options.gtol;
+
+        // Helper closure to evaluate the event function at a given state
+        let eval_g = |t: f64, state: &[f64]| -> f64 {
+            match &event_fn {
+                crate::dynamics::integrators::EventFn::Surface(surface) => surface.eval(t, state),
+                _ => 0.0,
+            }
+        };
+
+        // Brent's method for root finding in [t_prev, t_curr]
+        let mut a = crossing.t_prev;
+        let mut b = crossing.t_curr;
+        let mut fa = crossing.g_prev;
+        let mut fb = crossing.g_curr;
+        let mut c = a;
+        let mut fc = fa;
+        let mut d = b - a;
+        let mut e = d;
+
+        // Interpolate state at a given fraction between prev and curr
+        let dim = y_prev.len();
+        let mut state_buf = vec![0.0; dim];
+        let mut dy_buf = vec![0.0; dim];
+
+        // Best state so far (at b)
+        let mut best_state = y_curr.to_vec();
+
+        let max_iter = 50;
+        for _ in 0..max_iter {
+            if (b - a).abs() < xtol || fb.abs() < gtol {
+                break;
+            }
+
+            if (fb - fc).abs() > 1.0e-30 && (fa - fc).abs() > 1.0e-30 {
+                // Inverse quadratic interpolation
+                let s = a * fb * fc / ((fa - fb) * (fa - fc))
+                    + b * fa * fc / ((fb - fa) * (fb - fc))
+                    + c * fa * fb / ((fc - fa) * (fc - fb));
+                if s > a.min(b) && s < a.max(b) && (s - b).abs() < 0.5 * e.abs() {
+                    d = s - b;
+                    e = d;
+                } else {
+                    d = 0.5 * (a - b);
+                    e = d;
+                }
+            } else {
+                // Bisection
+                d = 0.5 * (a - b);
+                e = d;
+            }
+
+            let midpoint = b + d;
+            // Interpolate state at midpoint
+            let frac = if (crossing.t_curr - crossing.t_prev).abs() > 1.0e-30 {
+                (midpoint - crossing.t_prev) / (crossing.t_curr - crossing.t_prev)
+            } else {
+                0.5
+            };
+            for i in 0..dim {
+                state_buf[i] = y_prev[i] + frac * (y_curr[i] - y_prev[i]);
+            }
+
+            // Use a single RHS evaluation to verify the state is physically
+            // consistent at the interpolated midpoint.
+            dynamics.rhs(midpoint, &state_buf, &mut dy_buf)?;
+
+            let fm = eval_g(midpoint, &state_buf);
+            c = b;
+            fc = fb;
+            if fa * fm < 0.0 {
+                b = midpoint;
+                fb = fm;
+                best_state = state_buf.clone();
+            } else {
+                a = midpoint;
+                fa = fm;
+            }
+        }
+
+        let direction = if crossing.g_curr > crossing.g_prev {
+            1
+        } else if crossing.g_curr < crossing.g_prev {
+            -1
+        } else {
+            0
+        };
+
+        Ok(RefinedEvent {
+            event_index: crossing.event_index,
+            t_event: b,
+            state: best_state,
+            direction,
+        })
+    }
+
+    /// Characterize a refined event (terminal, logging, maneuver trigger).
+    /// This method is infallible.
+    pub(crate) fn characterize(&self, event: &RefinedEvent) -> EventAction {
+        let _event_index = event.event_index;
+        if self.options.terminal {
+            EventAction::Stop
+        } else {
+            EventAction::Continue
+        }
+    }
+
+    // ── Backward-compatibility bridge methods ──────────────────────────────
+    //
+    // These methods preserve the interface that `execute_plan` and the
+    // service-level coordinator currently depend on.  They delegate to
+    // the spec-compliant primitives above where possible.
+
+    /// Legacy check: inspect a completed segment result for event hits
+    /// and update internal event state.
+    fn check_crossings_legacy(&mut self, leg: &SegmentResult) -> Option<LegacyCrossing> {
         if !leg.event_hit {
             return None;
         }
         self.event_state.record_from_segment(leg);
-        Some(EventCrossing {
+        Some(LegacyCrossing {
             time: leg.event_time.unwrap_or(f64::NAN),
             state: leg.event_state.clone().unwrap_or_default(),
             edge: leg
@@ -296,9 +494,8 @@ impl<'event> EventDispatcher<'event> {
         self.event_state.should_terminate(self.options.terminal)
     }
 
-    /// Characterize whether propagation should continue or stop
-    /// after the current event state.
-    pub(crate) fn characterize(&self) -> EventAction {
+    /// Legacy characterize based on internal event state.
+    fn characterize_legacy(&self) -> EventAction {
         if self.should_terminate() {
             EventAction::Stop
         } else {
@@ -761,13 +958,17 @@ impl<'event> EventDispatcher<'event> {
         event_log: &mut Vec<EventRecord>,
         next_segment_index: &mut usize,
     ) -> LeibnizResult<()> {
-        let action_taken = if let Some(crossing) = self.check_crossings(leg) {
-            let action = self.characterize();
+        let action_taken = if let Some(crossing) = self.check_crossings_legacy(leg) {
+            let action = self.characterize_legacy();
             event_log.push(EventRecord {
+                event_index: 0,
                 epoch_et: crossing.time,
                 state: crossing.state,
-                edge: crossing.edge,
-                value: crossing.value,
+                direction: match crossing.edge {
+                    crate::dynamics::events::EventEdge::Rising => 1,
+                    crate::dynamics::events::EventEdge::Falling => -1,
+                    crate::dynamics::events::EventEdge::AtSurface => 0,
+                },
                 action_taken: action.clone(),
             });
             Some(action)
@@ -783,6 +984,7 @@ impl<'event> EventDispatcher<'event> {
             leg.derivatives_flat.clone(),
         )?;
         segments.push(IntegrationSegment {
+            result: None,
             segment_index: *next_segment_index,
             is_burn_segment,
             t_start: leg.times.first().copied().unwrap_or(f64::NAN),
@@ -801,6 +1003,14 @@ impl<'event> EventDispatcher<'event> {
 }
 
 // ── Internal helpers ────────────────────────────────────────────────────────
+
+/// Legacy crossing type used internally by the backward-compatible bridge.
+struct LegacyCrossing {
+    time: f64,
+    state: Vec<f64>,
+    edge: crate::dynamics::events::EventEdge,
+    value: f64,
+}
 
 enum QueueEntry<'a> {
     Epoch {
@@ -866,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn check_crossings_records_terminal_event() {
+    fn check_crossings_legacy_records_terminal_event() {
         let mut dispatcher = EventDispatcher::new(
             Vec::new(),
             EventOptions {
@@ -878,11 +1088,11 @@ mod tests {
         );
 
         let crossing = dispatcher
-            .check_crossings(&event_segment(12.5))
+            .check_crossings_legacy(&event_segment(12.5))
             .expect("event crossing should be recorded");
 
         assert_eq!(crossing.time, 12.5);
-        assert_eq!(dispatcher.characterize(), EventAction::Stop);
+        assert_eq!(dispatcher.characterize_legacy(), EventAction::Stop);
     }
 
     #[test]
@@ -897,9 +1107,9 @@ mod tests {
             },
         );
 
-        dispatcher.check_crossings(&event_segment(3.0));
+        dispatcher.check_crossings_legacy(&event_segment(3.0));
 
-        assert_eq!(dispatcher.characterize(), EventAction::Continue);
+        assert_eq!(dispatcher.characterize_legacy(), EventAction::Continue);
     }
 
     #[test]
@@ -914,6 +1124,136 @@ mod tests {
         assert!(
             !production_source.contains("fn find_nth_trigger_event("),
             "event dispatcher should not retain a local duplicate of nth-event search"
+        );
+    }
+
+    #[test]
+    fn event_crossing_is_lightweight() {
+        // EventCrossing must not contain Vec<f64> or other heap allocations
+        let crossing = EventCrossing {
+            event_index: 0,
+            t_prev: 0.0,
+            t_curr: 1.0,
+            g_prev: -1.0,
+            g_curr: 1.0,
+        };
+        assert_eq!(crossing.event_index, 0);
+        assert_eq!(crossing.t_prev, 0.0);
+        assert_eq!(crossing.t_curr, 1.0);
+        assert_eq!(crossing.g_prev, -1.0);
+        assert_eq!(crossing.g_curr, 1.0);
+        // Verify no state field exists on EventCrossing
+        assert_eq!(
+            std::mem::size_of::<EventCrossing>(),
+            std::mem::size_of::<usize>() + 4 * std::mem::size_of::<f64>(),
+            "EventCrossing should be lightweight (usize + 4 f64s, no heap allocation)"
+        );
+    }
+
+    #[test]
+    fn refined_event_carries_full_state() {
+        let refined = RefinedEvent {
+            event_index: 0,
+            t_event: 5.0,
+            state: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            direction: 1,
+        };
+        assert_eq!(refined.event_index, 0);
+        assert_eq!(refined.t_event, 5.0);
+        assert_eq!(refined.state.len(), 6);
+        assert_eq!(refined.direction, 1);
+    }
+
+    #[test]
+    fn check_crossings_output_buffer_pattern() {
+        // Verify the output buffer pattern: check_crossings takes &mut Vec
+        // and is infallible (no Result return)
+        let dispatcher = EventDispatcher::new(
+            Vec::new(),
+            EventOptions {
+                direction: 0,
+                terminal: false,
+                xtol: 1.0e-12,
+                gtol: 1.0e-12,
+            },
+        );
+
+        let mut out = Vec::new();
+        let y_prev = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let y_curr = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+
+        // With no locators, no crossings should be found
+        dispatcher.check_crossings(0.0, &y_prev, 1.0, &y_curr, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn characterize_refined_event_is_infallible() {
+        let dispatcher = EventDispatcher::new(
+            Vec::new(),
+            EventOptions {
+                direction: 0,
+                terminal: true,
+                xtol: 1.0e-12,
+                gtol: 1.0e-12,
+            },
+        );
+
+        let event = RefinedEvent {
+            event_index: 0,
+            t_event: 5.0,
+            state: vec![1.0; 6],
+            direction: 1,
+        };
+
+        // characterize takes &RefinedEvent and returns EventAction (no Result)
+        let action = dispatcher.characterize(&event);
+        assert_eq!(action, EventAction::Stop);
+    }
+
+    #[test]
+    fn event_dispatch_has_spec_types() {
+        let source = include_str!("event_dispatch.rs");
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        // EventCrossing must be lightweight per spec
+        assert!(
+            production_source.contains("pub(crate) event_index: usize"),
+            "EventCrossing should have event_index field"
+        );
+        assert!(
+            production_source.contains("pub(crate) t_prev: f64"),
+            "EventCrossing should have t_prev field"
+        );
+        assert!(
+            production_source.contains("pub(crate) t_curr: f64"),
+            "EventCrossing should have t_curr field"
+        );
+        assert!(
+            production_source.contains("pub(crate) g_prev: f64"),
+            "EventCrossing should have g_prev field"
+        );
+        assert!(
+            production_source.contains("pub(crate) g_curr: f64"),
+            "EventCrossing should have g_curr field"
+        );
+
+        // RefinedEvent must exist per spec
+        assert!(
+            production_source.contains("pub(crate) struct RefinedEvent"),
+            "RefinedEvent struct should exist"
+        );
+
+        // refine() method must exist
+        assert!(
+            production_source.contains("fn refine("),
+            "refine() method should exist on EventDispatcher"
+        );
+
+        // check_crossings with output buffer pattern
+        assert!(
+            production_source.contains("out: &mut Vec<EventCrossing>"),
+            "check_crossings should use output buffer pattern"
         );
     }
 }

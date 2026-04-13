@@ -89,7 +89,10 @@ pub(crate) fn validate_requirements(
 }
 
 /// Validate dynamics-specific invariants (e.g. CR3BP mass-ratio present).
-pub(crate) fn validate_dynamics(dynamics: &ResolvedDynamicsData) -> LeibnizResult<()> {
+pub(crate) fn validate_dynamics(
+    dynamics: &ResolvedDynamicsData,
+    _scenario: &ScenarioSpec,
+) -> LeibnizResult<()> {
     match dynamics {
         ResolvedDynamicsData::Cr3bp { mass_ratio, .. } => {
             if !mass_ratio.is_finite() || *mass_ratio <= 0.0 || *mass_ratio >= 1.0 {
@@ -130,7 +133,7 @@ pub(crate) fn validate_complete_for_scenario(
     validate_scenario_bodies(scenario, env)?;
     validate_requirements(requirements, env)?;
     validate_perturbations(env.resolved_perturbation_specs(), env)?;
-    validate_dynamics(env.dynamics())?;
+    validate_dynamics(env.dynamics(), scenario)?;
     Ok(())
 }
 
@@ -373,29 +376,33 @@ mod tests {
 
     #[test]
     fn validate_dynamics_rejects_invalid_cr3bp_mass_ratio() {
+        let scenario = two_body_scenario();
         let dynamics = ResolvedDynamicsData::Cr3bp {
             mass_ratio: -0.1,
             scaling: None,
         };
-        assert!(validate_dynamics(&dynamics).is_err());
+        assert!(validate_dynamics(&dynamics, &scenario).is_err());
     }
 
     #[test]
     fn validate_dynamics_accepts_valid_two_body() {
+        let scenario = two_body_scenario();
         let dynamics = ResolvedDynamicsData::TwoBody { mu: 398600.4418 };
-        assert!(validate_dynamics(&dynamics).is_ok());
+        assert!(validate_dynamics(&dynamics, &scenario).is_ok());
     }
 
     #[test]
     fn validate_dynamics_rejects_zero_mu() {
+        let scenario = two_body_scenario();
         let dynamics = ResolvedDynamicsData::TwoBody { mu: 0.0 };
-        assert!(validate_dynamics(&dynamics).is_err());
+        assert!(validate_dynamics(&dynamics, &scenario).is_err());
     }
 
     #[test]
     fn validate_dynamics_passes_none_variant() {
+        let scenario = two_body_scenario();
         let dynamics = ResolvedDynamicsData::None;
-        assert!(validate_dynamics(&dynamics).is_ok());
+        assert!(validate_dynamics(&dynamics, &scenario).is_ok());
     }
 
     #[test]
@@ -435,6 +442,71 @@ mod tests {
     }
 
     #[test]
+    fn validate_dynamics_rejects_nbody_zero_central_mu() {
+        let scenario = two_body_scenario();
+        let dynamics = ResolvedDynamicsData::NBody(crate::dynamics::dynamics::NBodyEphemerisData {
+            central_mu: 0.0,
+            third_body_mus: vec![],
+            third_body_positions_flat: vec![],
+            sample_times_rel: vec![0.0, 60.0],
+            n_third_bodies: 0,
+            all_positions_flat: vec![],
+            all_n_bodies: 1,
+            body_ids: vec!["earth".into()],
+            body_radii: vec![6378.137],
+            soi_radii: vec![],
+            sun_body_index: None,
+            central_body_index: Some(0),
+        });
+        assert!(validate_dynamics(&dynamics, &scenario).is_err());
+    }
+
+    #[test]
+    fn validate_dynamics_accepts_valid_nbody() {
+        let scenario = two_body_scenario();
+        let dynamics = ResolvedDynamicsData::NBody(crate::dynamics::dynamics::NBodyEphemerisData {
+            central_mu: 398600.4418,
+            third_body_mus: vec![4902.800066],
+            third_body_positions_flat: vec![0.0; 6],
+            sample_times_rel: vec![0.0, 60.0],
+            n_third_bodies: 1,
+            all_positions_flat: vec![0.0; 12],
+            all_n_bodies: 2,
+            body_ids: vec!["earth".into(), "moon".into()],
+            body_radii: vec![6378.137, 1737.4],
+            soi_radii: vec![],
+            sun_body_index: None,
+            central_body_index: Some(0),
+        });
+        assert!(validate_dynamics(&dynamics, &scenario).is_ok());
+    }
+
+    #[test]
+    fn validate_dynamics_rejects_cr3bp_mass_ratio_one() {
+        let scenario = two_body_scenario();
+        let dynamics = ResolvedDynamicsData::Cr3bp {
+            mass_ratio: 1.0,
+            scaling: None,
+        };
+        assert!(validate_dynamics(&dynamics, &scenario).is_err());
+    }
+
+    #[test]
+    fn validate_complete_for_scenario_passes_valid_environment() {
+        let scenario = two_body_scenario();
+        let requirements = EnvironmentResolutionRequirements::default();
+        let env = ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            Some(earth_body()),
+            vec![],
+            None,
+            Some(Arc::new(zero_provider())),
+            None,
+        );
+        assert!(validate_complete_for_scenario(&scenario, &env, &requirements).is_ok());
+    }
+
+    #[test]
     fn construction_time_validators_stay_bound_to_resolved_environment() {
         let source = include_str!("validation.rs");
         let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
@@ -454,6 +526,21 @@ mod tests {
         assert!(
             !production_surface.contains("fn validate_requirements<E>("),
             "requirement validation should stay on the concrete resolved environment"
+        );
+    }
+
+    #[test]
+    fn validate_dynamics_signature_accepts_scenario() {
+        let source = include_str!("validation.rs");
+        let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_surface.contains("fn validate_dynamics("),
+            "validation module should expose a validate_dynamics function"
+        );
+        assert!(
+            production_surface.contains("_scenario: &ScenarioSpec"),
+            "validate_dynamics should accept a scenario parameter"
         );
     }
 }

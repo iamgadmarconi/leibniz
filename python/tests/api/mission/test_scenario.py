@@ -56,7 +56,7 @@ def test_nbody_builder_uses_canonical_n_body_identifier():
     assert scenario.dynamics.type == "n_body"
 
 
-def test_scenario_keeps_declared_body_labels_as_transport_only_inputs():
+def test_scenario_canonicalizes_body_names_at_python_boundary():
     scenario = (
         Scenario(epoch=0.0)
         .add_body("Earth Orbit", central=True)
@@ -64,8 +64,8 @@ def test_scenario_keeps_declared_body_labels_as_transport_only_inputs():
         .add_drag("Earth Orbit", atmosphere="nrlmsis21")
     )
 
-    assert scenario.body_names == ["Earth Orbit"]
-    assert scenario.central_body == "Earth Orbit"
+    assert scenario.body_names == ["earth_orbit"]
+    assert scenario.central_body == "earth_orbit"
 
     spec = scenario.to_native_spec()
 

@@ -121,11 +121,20 @@ class Scenario:
             perturbations=perturbations or None,
         )
 
+    @staticmethod
+    def _canonicalize(name: str) -> str:
+        """Canonical body name: collapse whitespace to underscores, lowercase.
+
+        Matches the canonicalization in native ``BodyId::new()``.
+        """
+        return "_".join(name.split()).lower()
+
     def add_body(self, name: str, *, central: bool = False) -> Scenario:
-        if name not in self._body_names:
-            self._body_names.append(name)
+        key = self._canonicalize(name)
+        if key not in self._body_names:
+            self._body_names.append(key)
         if central:
-            self._central_body = name
+            self._central_body = key
         return self
 
     def add_bodies(self, names: list[str]) -> Scenario:
@@ -134,11 +143,12 @@ class Scenario:
         return self
 
     def get_body(self, name: str) -> _native.CelestialBody:
-        if name not in self._body_names:
+        key = self._canonicalize(name)
+        if key not in self._body_names:
             raise ValidationError(
                 f"Body '{name}' not in scenario. Add it with add_body() first."
             )
-        entry = _catalog_context().bodies().get(name)
+        entry = _catalog_context().bodies().get(key)
         if entry is None:
             raise ValidationError(
                 f"Body '{name}' not in body registry. Check registry contents."
@@ -146,15 +156,16 @@ class Scenario:
         return entry
 
     def set_central_body(self, name: str) -> Scenario:
-        if name not in self._body_names:
+        key = self._canonicalize(name)
+        if key not in self._body_names:
             raise ValidationError(
                 f"Body '{name}' not in scenario. Add it with add_body() first."
             )
-        self._central_body = name
+        self._central_body = key
         return self
 
     def set_two_body(self, *, body: Optional[str] = None) -> Scenario:
-        resolved_body = body if body is not None else self._central_body
+        resolved_body = self._canonicalize(body) if body is not None else self._central_body
         if resolved_body is None:
             raise ValidationError(
                 "Provide a body name for declarative two-body dynamics or set central_body first."
@@ -196,12 +207,13 @@ class Scenario:
         model: str = "zonal",
         order: int | None = None,
     ) -> Scenario:
+        key = self._canonicalize(body_name)
         payload: object
         if model == "egm2008":
-            payload = _native.ScenarioEgm2008.declarative(body_name, degree, order=order)
+            payload = _native.ScenarioEgm2008.declarative(key, degree, order=order)
         else:
-            payload = _native.ScenarioZonalHarmonics.declarative(body_name, degree)
-        self._set_perturbation(body_name, "gravity", payload)
+            payload = _native.ScenarioZonalHarmonics.declarative(key, degree)
+        self._set_perturbation(key, "gravity", payload)
         return self
 
     def add_drag(
@@ -210,18 +222,20 @@ class Scenario:
         *,
         atmosphere: str = "exponential",
     ) -> Scenario:
+        key = self._canonicalize(body_name)
         self._set_perturbation(
-            body_name,
+            key,
             "drag",
-            _native.ScenarioAtmosphericDrag.declarative(body_name, atmosphere=atmosphere),
+            _native.ScenarioAtmosphericDrag.declarative(key, atmosphere=atmosphere),
         )
         return self
 
     def add_srp(self, body_name: str, *, eclipse: str = "conical") -> Scenario:
+        key = self._canonicalize(body_name)
         self._set_perturbation(
-            body_name,
+            key,
             "srp",
-            _native.ScenarioSolarRadiationPressure.declarative(body_name, eclipse_model=eclipse),
+            _native.ScenarioSolarRadiationPressure.declarative(key, eclipse_model=eclipse),
         )
         return self
 

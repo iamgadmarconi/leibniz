@@ -1,5 +1,5 @@
 use super::{
-    event_conditions::{PreparedEventCondition, build_event_fn},
+    event_conditions::{BuiltEventFn, PreparedEventCondition, build_event_fn},
     segment::linspace,
 };
 use crate::{
@@ -10,6 +10,13 @@ use crate::{
     },
     runtime::errors::LeibnizResult,
 };
+
+/// Wraps an infallible `BuiltEventFn` into the `LeibnizResult`-returning
+/// closure that `EventFn::Custom` expects.
+fn wrap_event_fn(built: &BuiltEventFn) -> Box<dyn FnMut(f64, &[f64]) -> LeibnizResult<f64> + '_> {
+    let f = &built.func;
+    Box::new(move |t, y| Ok(f(t, y)))
+}
 
 pub(crate) fn find_nth_event(
     model: &dyn DynamicsModel,
@@ -54,17 +61,17 @@ pub(crate) fn find_nth_event(
         return Ok(None);
     }
 
-    let built = build_event_fn(condition)?;
+    let built = build_event_fn(condition);
     let direction = built.direction;
-    let mut func = built.func;
+    let func = &built.func;
 
-    let mut g_prev = func(step_times[0], &step_states[0..dim])?;
+    let mut g_prev = func(step_times[0], &step_states[0..dim]);
     let mut count = 0u32;
 
     for step_index in 1..step_times.len() {
         let t_step_end = step_times[step_index];
         let state_step_end = &step_states[step_index * dim..(step_index + 1) * dim];
-        let g_new = func(t_step_end, state_step_end)?;
+        let g_new = func(t_step_end, state_step_end);
 
         let crossed = if direction == 0 {
             (g_prev < 0.0 && g_new >= 0.0) || (g_prev > 0.0 && g_new <= 0.0)
@@ -79,8 +86,8 @@ pub(crate) fn find_nth_event(
             if count == occurrence {
                 let t_step_start = step_times[step_index - 1];
                 let state_step_start = &step_states[(step_index - 1) * dim..step_index * dim];
-                let built = build_event_fn(condition)?;
-                let mut refine_func = built.func;
+                let refine_built = build_event_fn(condition);
+                let mut refine_func = wrap_event_fn(&refine_built);
                 let mut event_fn = EventFn::Custom(&mut *refine_func);
                 let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
                 let refine_eval = linspace(t_step_start, t_step_end, 5);
@@ -92,7 +99,7 @@ pub(crate) fn find_nth_event(
                     false,
                     Some(&mut event_fn),
                     &EventOptions {
-                        direction: built.direction,
+                        direction: refine_built.direction,
                         terminal: true,
                         xtol: 1.0e-12,
                         gtol: 1.0e-12,

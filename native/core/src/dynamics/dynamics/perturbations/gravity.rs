@@ -49,14 +49,19 @@ pub(crate) fn build_zonal(
         config.body_radius.raw(),
         config.j_coeffs,
     ));
+    // Build a local provider set that includes the pole-derived rotation
+    // alongside the central-body ephemeris from the parent set.
     let pole_rotation = Arc::new(RotationProvider::from_pole_ra_dec(
         config.pole_ra.raw(),
         config.pole_dec.raw(),
     ));
+    let local_providers = PerturbationProviders {
+        rotation: Some(pole_rotation),
+        ..providers.clone()
+    };
     Ok(Box::new(GravityModelPerturbation::new(
         field,
-        providers,
-        Some(pole_rotation),
+        &local_providers,
         "gravity.zonal",
     )))
 }
@@ -127,13 +132,12 @@ impl GravityModelPerturbation {
     pub(crate) fn new(
         field: Box<dyn GravityFieldModel>,
         providers: &PerturbationProviders,
-        rotation_provider: Option<Arc<RotationProvider>>,
         term_label: &'static str,
     ) -> Self {
         Self {
             field,
             cb_provider: providers.ephemeris.clone(),
-            rotation_provider,
+            rotation_provider: providers.rotation.clone(),
             term_label,
         }
     }
@@ -227,10 +231,10 @@ impl ZonalHarmonics {
         ));
         let providers = super::PerturbationProviders {
             ephemeris: cb_provider,
+            rotation: Some(rotation),
             ..super::PerturbationProviders::default()
         };
-        let inner =
-            GravityModelPerturbation::new(field, &providers, Some(rotation), "gravity.zonal");
+        let inner = GravityModelPerturbation::new(field, &providers, "gravity.zonal");
         Self { inner }
     }
 }

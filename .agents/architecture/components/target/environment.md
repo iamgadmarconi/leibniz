@@ -154,68 +154,35 @@ pub(crate) fn validate_complete_for_scenario(
 
 ---
 
-## 3. EGM Path Resolution
+## 3. Gravity Coefficient Path Resolution
 
-### Current
+**ALREADY IMPLEMENTED.** This section documents the current compliant state.
 
-`resolve_default_egm_coeff_path()` in `resolution.rs` reads
-`LEIBNIZ_DATA` environment variable with a hardcoded `EGM_COEFF_FILES` array.
-This is hidden global state. Not injectable. Hard to test.
+The gravity coefficient path resolver was generalized beyond EGM2008/Earth
+to support arbitrary spherical harmonics coefficient files for any body.
 
-### Target
+### Current (Compliant) Implementation
 
-Inject the path resolver at construction time:
+`native/core/src/environment/gravity/path_resolver.rs` defines:
 
 ```rust
-pub(crate) trait EgmPathResolver: Send + Sync {
+pub trait GravityCoeffPathResolver: Send + Sync {
     fn resolve(&self, body_name: &str) -> LeibnizResult<String>;
 }
 
-pub(crate) struct EnvVarEgmPathResolver;
-
-impl EgmPathResolver for EnvVarEgmPathResolver {
-    fn resolve(&self, body_name: &str) -> LeibnizResult<String> {
-        // current logic: read LEIBNIZ_DATA env, search EGM_COEFF_FILES
-    }
-}
+pub struct EnvVarGravityCoeffPathResolver;
 ```
 
-`EnvironmentResolutionRequirements` (defined at
-`native/core/src/dynamics/dynamics/providers/resolution.rs:327`; a struct
-with builder methods like `with_rotation_body()`, `default()`) gains an
-optional `egm_path_resolver: Option<Arc<dyn EgmPathResolver>>` field.
-When `None`, `EnvVarEgmPathResolver` is used. Tests pass a mock.
+`EnvironmentResolutionRequirements` has:
+- Field: `gravity_coeff_resolver: Option<Arc<dyn GravityCoeffPathResolver>>`
+- Builder: `with_gravity_coeff_resolver(resolver)` method
+- Default fallback to `EnvVarGravityCoeffPathResolver` when `None`
 
-Builder method (follows existing builder pattern on the struct):
-
-```rust
-impl EnvironmentResolutionRequirements {
-    pub(crate) fn with_egm_resolver(
-        mut self,
-        resolver: Arc<dyn EgmPathResolver>,
-    ) -> Self {
-        self.egm_path_resolver = Some(resolver);
-        self
-    }
-}
-```
-
-Production code does not call this method — it uses the `None` default
-which falls back to `EnvVarEgmPathResolver`. Tests use it to inject
-a mock resolver without requiring `LEIBNIZ_DATA` to be set.
-
-### Migration
-
-1. Create trait + default impl in a new file
-   `native/core/src/dynamics/dynamics/providers/egm.rs`.
-2. Add `mod egm;` to `providers/mod.rs`.
-3. Move env-var reading logic from `resolution.rs` into
-   `EnvVarEgmPathResolver`.
-4. Wire the resolver into the EGM2008 perturbation resolution path.
-
-### Acceptance
+### Acceptance (all satisfied)
 
 - `resolution.rs` does not read any environment variable directly.
-- A test constructs a mock `EgmPathResolver` and resolves an EGM2008
-  perturbation without `LEIBNIZ_DATA` set.
+- A test constructs a mock `GravityCoeffPathResolver` and resolves a
+  spherical harmonics perturbation without `LEIBNIZ_DATA` set.
 - Production path is unchanged (env-var resolver is the default).
+- Naming is intentionally generalized (`GravityCoeff*`, not `Egm*`)
+  to support non-Earth spherical harmonics.

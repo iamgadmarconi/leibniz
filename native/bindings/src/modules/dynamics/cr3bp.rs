@@ -12,7 +12,7 @@ use numpy::PyReadonlyArray1;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 
 use crate::{
-    support::common::to_py_err,
+    support::{common::to_py_err, py_arrays::parse_state_vector_6},
     types::{
         dynamics::{
             cr3bp::{HeteroclinicSectionConfig, ManifoldConfig, OrbitSeed, PyCr3bpSystemInput},
@@ -61,16 +61,7 @@ fn cr3bp_state_geometry<'py>(
     ctx: &PyContext,
 ) -> PyResult<Cr3bpStateGeometry> {
     let system = system.to_core()?;
-    let values = state.as_slice()?;
-    if values.len() < 3 {
-        return Err(PyValueError::new_err(
-            "state must contain at least 3 position components",
-        ));
-    }
-    let mut full = [0.0; 6];
-    for (idx, value) in values.iter().take(6).enumerate() {
-        full[idx] = *value;
-    }
+    let full = parse_state_vector_6("state", state, 3)?;
     let request = Cr3bpStateGeometryRequest {
         system,
         state: full,
@@ -107,16 +98,15 @@ fn generate_cr3bp_libration_points(
     let typed_points = result
         .points
         .into_iter()
-        .map(|point| Cr3bpLibrationPoint {
-            id: point.id.index(),
-            index: point.id.index(),
-            position_rot_km: point
-                .position_rot_nd
-                .iter()
-                .map(|value| value * system.distance_scale_km)
-                .collect(),
-            position_rot_nd: point.position_rot_nd.to_vec(),
-            jacobi: Some(point.jacobi),
+        .map(|point| {
+            let pos_km = point.position_rot_km(system.distance_scale_km);
+            Cr3bpLibrationPoint {
+                id: point.id.index(),
+                index: point.id.index(),
+                position_rot_km: pos_km.to_vec(),
+                position_rot_nd: point.position_rot_nd.to_vec(),
+                jacobi: Some(point.jacobi),
+            }
         })
         .collect();
     Ok(Cr3bpLibrationPointSet {

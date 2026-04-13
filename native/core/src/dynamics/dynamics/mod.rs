@@ -88,8 +88,7 @@ impl<M: DynamicsModel + 'static> DynamicsModel for TimeReversal<M> {
 
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         self.inner.rhs(t, y, dy)?;
-        let dim = self.inner.dim();
-        for value in &mut dy[..dim] {
+        for value in dy.iter_mut() {
             *value = -*value;
         }
         Ok(())

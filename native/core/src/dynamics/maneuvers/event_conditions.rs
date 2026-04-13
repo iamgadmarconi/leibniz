@@ -11,7 +11,7 @@ use crate::{
 };
 
 pub(crate) struct BuiltEventFn {
-    pub(crate) func: Box<dyn FnMut(f64, &[f64]) -> LeibnizResult<f64>>,
+    pub(crate) func: Box<dyn Fn(f64, &[f64]) -> f64 + Send>,
     pub(crate) direction: i32,
 }
 
@@ -327,7 +327,7 @@ where
     condition.prepare(environment)
 }
 
-pub(crate) fn build_event_fn(condition: &PreparedEventCondition) -> LeibnizResult<BuiltEventFn> {
+pub(crate) fn build_event_fn(condition: &PreparedEventCondition) -> BuiltEventFn {
     condition.condition().build_fn(condition)
 }
 
@@ -425,114 +425,95 @@ impl EventCondition {
         }
     }
 
-    pub(crate) fn build_fn(
-        &self,
-        prepared: &PreparedEventCondition,
-    ) -> LeibnizResult<BuiltEventFn> {
-        if self != prepared.condition() {
-            return Err(LeibnizError::validation(format!(
-                "{self:?} does not match prepared event condition {:?}",
-                prepared.condition()
-            )));
-        }
+    pub(crate) fn build_fn(&self, prepared: &PreparedEventCondition) -> BuiltEventFn {
+        debug_assert_eq!(
+            self,
+            prepared.condition(),
+            "EventCondition::build_fn called with mismatched PreparedEventCondition"
+        );
 
-        match (self, prepared.data()) {
-            (EventCondition::Periapsis, PreparedEventConditionData::Periapsis { frame }) => {
+        match prepared.data() {
+            PreparedEventConditionData::Periapsis { frame } => {
                 let frame = frame.clone();
-                Ok(BuiltEventFn {
+                BuiltEventFn {
                     func: Box::new(move |t, y| {
                         let origin = frame.state_at(y, t);
                         let (r, v) = relative_state(y, &origin);
-                        Ok(radial_velocity(r, v))
+                        radial_velocity(r, v)
                     }),
                     direction: 1,
-                })
+                }
             }
-            (EventCondition::Apoapsis, PreparedEventConditionData::Apoapsis { frame }) => {
+            PreparedEventConditionData::Apoapsis { frame } => {
                 let frame = frame.clone();
-                Ok(BuiltEventFn {
+                BuiltEventFn {
                     func: Box::new(move |t, y| {
                         let origin = frame.state_at(y, t);
                         let (r, v) = relative_state(y, &origin);
-                        Ok(radial_velocity(r, v))
+                        radial_velocity(r, v)
                     }),
                     direction: -1,
-                })
+                }
             }
-            (
-                EventCondition::AscendingNode,
-                PreparedEventConditionData::AscendingNode { frame },
-            ) => {
+            PreparedEventConditionData::AscendingNode { frame } => {
                 let frame = frame.clone();
-                Ok(BuiltEventFn {
+                BuiltEventFn {
                     func: Box::new(move |t, y| {
                         let origin = frame.state_at(y, t);
-                        Ok(y[2] - origin[2])
+                        y[2] - origin[2]
                     }),
                     direction: 1,
-                })
+                }
             }
-            (
-                EventCondition::DescendingNode,
-                PreparedEventConditionData::DescendingNode { frame },
-            ) => {
+            PreparedEventConditionData::DescendingNode { frame } => {
                 let frame = frame.clone();
-                Ok(BuiltEventFn {
+                BuiltEventFn {
                     func: Box::new(move |t, y| {
                         let origin = frame.state_at(y, t);
-                        Ok(y[2] - origin[2])
+                        y[2] - origin[2]
                     }),
                     direction: -1,
-                })
+                }
             }
-            (
-                EventCondition::TrueAnomaly { .. },
-                PreparedEventConditionData::TrueAnomaly {
-                    frame,
-                    mu,
-                    target_rad,
-                },
-            ) => {
+            PreparedEventConditionData::TrueAnomaly {
+                frame,
+                mu,
+                target_rad,
+            } => {
                 let frame = frame.clone();
                 let mu = *mu;
                 let target_rad = *target_rad;
-                Ok(BuiltEventFn {
+                BuiltEventFn {
                     func: Box::new(move |t, y| {
                         let origin = frame.state_at(y, t);
                         let (r, v) = relative_state(y, &origin);
                         let nu = true_anomaly_from_rv(r, v, mu);
                         let diff = nu - target_rad;
-                        Ok(diff.sin().atan2(diff.cos()))
+                        diff.sin().atan2(diff.cos())
                     }),
                     direction: 1,
-                })
+                }
             }
-            (
-                EventCondition::Radius { .. },
-                PreparedEventConditionData::Radius {
-                    frame,
-                    radius_km,
-                    direction,
-                },
-            ) => {
+            PreparedEventConditionData::Radius {
+                frame,
+                radius_km,
+                direction,
+            } => {
                 let frame = frame.clone();
                 let radius_km = *radius_km;
                 let direction = *direction;
-                Ok(BuiltEventFn {
+                BuiltEventFn {
                     func: Box::new(move |t, y| {
                         let origin = frame.state_at(y, t);
                         let (r, _) = relative_state(y, &origin);
-                        Ok(norm3(r) - radius_km)
+                        norm3(r) - radius_km
                     }),
                     direction,
-                })
+                }
             }
-            (
-                EventCondition::ClosestApproach { .. },
-                PreparedEventConditionData::ClosestApproach { body },
-            ) => {
+            PreparedEventConditionData::ClosestApproach { body } => {
                 let body = body.clone();
-                Ok(BuiltEventFn {
+                BuiltEventFn {
                     func: Box::new(move |t, y| {
                         let body_pos = body.position_at(t);
                         let body_vel = body.velocity_at(t);
@@ -540,93 +521,75 @@ impl EventCondition {
                         let dv = [y[3] - body_vel[0], y[4] - body_vel[1], y[5] - body_vel[2]];
                         let dist = norm3(dr);
                         if dist < 1.0e-30 {
-                            return Ok(0.0);
+                            return 0.0;
                         }
-                        Ok(dot3(dr, dv) / dist)
+                        dot3(dr, dv) / dist
                     }),
                     direction: 1,
-                })
+                }
             }
-            (
-                EventCondition::SoiEntry { .. },
-                PreparedEventConditionData::SoiEntry {
-                    body,
-                    soi_radius_km,
-                },
-            ) => {
+            PreparedEventConditionData::SoiEntry {
+                body,
+                soi_radius_km,
+            } => {
                 let body = body.clone();
                 let soi_radius_km = *soi_radius_km;
-                Ok(BuiltEventFn {
+                BuiltEventFn {
                     func: Box::new(move |t, y| {
                         let body_pos = body.position_at(t);
                         let dr = [y[0] - body_pos[0], y[1] - body_pos[1], y[2] - body_pos[2]];
-                        Ok(norm3(dr) - soi_radius_km)
+                        norm3(dr) - soi_radius_km
                     }),
                     direction: -1,
-                })
+                }
             }
-            (
-                EventCondition::SoiExit { .. },
-                PreparedEventConditionData::SoiExit {
-                    body,
-                    soi_radius_km,
-                },
-            ) => {
+            PreparedEventConditionData::SoiExit {
+                body,
+                soi_radius_km,
+            } => {
                 let body = body.clone();
                 let soi_radius_km = *soi_radius_km;
-                Ok(BuiltEventFn {
+                BuiltEventFn {
                     func: Box::new(move |t, y| {
                         let body_pos = body.position_at(t);
                         let dr = [y[0] - body_pos[0], y[1] - body_pos[1], y[2] - body_pos[2]];
-                        Ok(norm3(dr) - soi_radius_km)
+                        norm3(dr) - soi_radius_km
                     }),
                     direction: 1,
-                })
+                }
             }
-            (
-                EventCondition::EclipseEntry { .. },
-                PreparedEventConditionData::EclipseEntry {
-                    occulting_body,
-                    occulting_radius_km,
-                    sun,
-                },
-            ) => {
+            PreparedEventConditionData::EclipseEntry {
+                occulting_body,
+                occulting_radius_km,
+                sun,
+            } => {
                 let occulting_body = occulting_body.clone();
                 let occulting_radius_km = *occulting_radius_km;
                 let sun = sun.clone();
-                Ok(BuiltEventFn {
+                BuiltEventFn {
                     func: Box::new(move |t, y| {
-                        let shadow =
-                            conical_shadow_factor(y, &occulting_body, occulting_radius_km, &sun, t);
-                        Ok(shadow - 0.5)
+                        conical_shadow_factor(y, &occulting_body, occulting_radius_km, &sun, t)
+                            - 0.5
                     }),
                     direction: -1,
-                })
+                }
             }
-            (
-                EventCondition::EclipseExit { .. },
-                PreparedEventConditionData::EclipseExit {
-                    occulting_body,
-                    occulting_radius_km,
-                    sun,
-                },
-            ) => {
+            PreparedEventConditionData::EclipseExit {
+                occulting_body,
+                occulting_radius_km,
+                sun,
+            } => {
                 let occulting_body = occulting_body.clone();
                 let occulting_radius_km = *occulting_radius_km;
                 let sun = sun.clone();
-                Ok(BuiltEventFn {
+                BuiltEventFn {
                     func: Box::new(move |t, y| {
-                        let shadow =
-                            conical_shadow_factor(y, &occulting_body, occulting_radius_km, &sun, t);
-                        Ok(shadow - 0.5)
+                        conical_shadow_factor(y, &occulting_body, occulting_radius_km, &sun, t)
+                            - 0.5
                     }),
                     direction: 1,
-                })
+                }
             }
-            _ => Err(LeibnizError::validation(format!(
-                "{self:?} does not match prepared event condition {:?}",
-                prepared.condition()
-            ))),
         }
     }
 }
@@ -925,18 +888,17 @@ mod tests {
 
     #[test]
     fn periapsis_event_sign() {
-        let mut built = build_event_fn(&PreparedEventCondition::new(
+        let built = build_event_fn(&PreparedEventCondition::new(
             EventCondition::Periapsis,
             PreparedEventConditionData::Periapsis {
                 frame: PreparedFrameResolver::Fixed([0.0; 6]),
             },
-        ))
-        .expect("periapsis event should build");
+        ));
 
         let r = 7000.0;
         let v = (MU_EARTH / r).sqrt();
         let y = [r, 0.0, 0.0, 0.0, v, 0.0];
-        let g = (built.func)(0.0, &y).expect("periapsis event should evaluate");
+        let g = (built.func)(0.0, &y);
         assert!(g.abs() < 1.0e-10);
     }
 
@@ -947,8 +909,7 @@ mod tests {
             PreparedEventConditionData::AscendingNode {
                 frame: PreparedFrameResolver::Fixed([0.0; 6]),
             },
-        ))
-        .expect("ascending node event should build");
+        ));
         assert_eq!(built.direction, 1);
     }
 
@@ -964,17 +925,16 @@ mod tests {
                 radius_km: 8000.0,
                 direction: CrossingDirection::Ascending.to_direction_int(),
             },
-        ))
-        .expect("radius event should build");
+        ));
         assert_eq!(built.direction, 1);
 
-        let mut f = built.func;
+        let f = built.func;
         let y_below = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0];
-        let g = f(0.0, &y_below).expect("radius event should evaluate below target");
+        let g = f(0.0, &y_below);
         assert!(g < 0.0);
 
         let y_above = [9000.0, 0.0, 0.0, 0.0, 7.0, 0.0];
-        let g = f(0.0, &y_above).expect("radius event should evaluate above target");
+        let g = f(0.0, &y_above);
         assert!(g > 0.0);
     }
 
@@ -1031,22 +991,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "mismatched PreparedEventCondition")]
     fn build_fn_rejects_mismatched_event_condition_and_prepared_variant() {
-        let error = match EventCondition::Periapsis.build_fn(&PreparedEventCondition::new(
+        EventCondition::Periapsis.build_fn(&PreparedEventCondition::new(
             EventCondition::Apoapsis,
             PreparedEventConditionData::Apoapsis {
                 frame: PreparedFrameResolver::Fixed([0.0; 6]),
             },
-        )) {
-            Ok(_) => panic!("mismatched build dispatch should fail"),
-            Err(error) => error,
-        };
-
-        assert!(
-            error
-                .to_string()
-                .contains("does not match prepared event condition"),
-            "unexpected error: {error}"
-        );
+        ));
     }
 }
