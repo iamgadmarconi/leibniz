@@ -695,11 +695,11 @@ impl ResolvedEnvironment {
         scenario: &ScenarioSpec,
         requirements: &EnvironmentResolutionRequirements,
     ) -> LeibnizResult<()> {
-        super::validation::validate_body_order(self)?;
+        super::validation::validate_body_order(scenario, self)?;
         super::validation::validate_scenario_bodies(scenario, self)?;
         super::validation::validate_requirements(requirements, self)?;
-        super::validation::validate_perturbation_bodies(self)?;
-        super::validation::validate_dynamics(self)?;
+        super::validation::validate_perturbations(self.resolved_perturbation_specs(), self)?;
+        super::validation::validate_dynamics(self.dynamics(), scenario)?;
         Ok(())
     }
 }

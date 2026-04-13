@@ -1,5 +1,6 @@
 use super::resolution::{
-    EnvironmentResolutionRequirements, ResolvedEnvironment, ResolvedPerturbationSpec,
+    EnvironmentResolutionRequirements, ResolvedDynamicsData, ResolvedEnvironment,
+    ResolvedPerturbationSpec,
 };
 use crate::{
     mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
@@ -8,6 +9,7 @@ use crate::{
 
 /// Validate that every body in body_order has resolved metadata and a provider.
 pub(crate) fn validate_body_order(
+    scenario: &ScenarioSpec,
     env: &ResolvedEnvironment,
 ) -> LeibnizResult<()> {
     for body_id in env.body_order() {
@@ -58,10 +60,10 @@ pub(crate) fn validate_requirements(
 
 /// Validate dynamics-specific invariants (e.g. CR3BP mass-ratio present).
 pub(crate) fn validate_dynamics(
-    env: &ResolvedEnvironment,
+    dynamics: &ResolvedDynamicsData,
+    scenario: &ScenarioSpec,
 ) -> LeibnizResult<()> {
-    use super::resolution::ResolvedDynamicsData;
-    match env.dynamics() {
+    match dynamics {
         ResolvedDynamicsData::Cr3bp { mass_ratio, .. } => {
             if !mass_ratio.is_finite() || *mass_ratio <= 0.0 || *mass_ratio >= 1.0 {
                 return Err(LeibnizError::validation(format!(
@@ -92,10 +94,11 @@ pub(crate) fn validate_dynamics(
 }
 
 /// Validate that all perturbation bodies have necessary providers.
-pub(crate) fn validate_perturbation_bodies(
+pub(crate) fn validate_perturbations(
+    perturbations: &[ResolvedPerturbationSpec],
     env: &ResolvedEnvironment,
 ) -> LeibnizResult<()> {
-    for perturbation in env.resolved_perturbation_specs() {
+    for perturbation in perturbations {
         match perturbation {
             ResolvedPerturbationSpec::Gravity(spec) => {
                 env.validate_addressable_body(spec.body_id(), "gravity perturbation body")?;
@@ -117,4 +120,67 @@ pub(crate) fn validate_perturbation_bodies(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn two_body_scenario() -> ScenarioSpec {
+        ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id")),
+            vec![BodyId::new("earth").expect("body id")],
+            vec![],
+        )
+        .expect("test scenario")
+        .into_inner()
+    }
+
+    #[test]
+    fn validate_dynamics_rejects_invalid_cr3bp_mass_ratio() {
+        let dynamics = ResolvedDynamicsData::Cr3bp {
+            mass_ratio: -0.1,
+            scaling: None,
+        };
+        let scenario = two_body_scenario();
+        assert!(validate_dynamics(&dynamics, &scenario).is_err());
+    }
+
+    #[test]
+    fn validate_dynamics_accepts_valid_two_body() {
+        let dynamics = ResolvedDynamicsData::TwoBody { mu: 398600.4418 };
+        let scenario = two_body_scenario();
+        assert!(validate_dynamics(&dynamics, &scenario).is_ok());
+    }
+
+    #[test]
+    fn validate_dynamics_rejects_zero_mu() {
+        let dynamics = ResolvedDynamicsData::TwoBody { mu: 0.0 };
+        let scenario = two_body_scenario();
+        assert!(validate_dynamics(&dynamics, &scenario).is_err());
+    }
+
+    #[test]
+    fn validate_dynamics_passes_none_variant() {
+        let dynamics = ResolvedDynamicsData::None;
+        let scenario = two_body_scenario();
+        assert!(validate_dynamics(&dynamics, &scenario).is_ok());
+    }
+
+    #[test]
+    fn validate_perturbations_accepts_empty_list() {
+        let perturbations: &[ResolvedPerturbationSpec] = &[];
+        let env = ResolvedEnvironment::new(
+            ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
+            None,
+            vec![],
+            None,
+            None,
+            None,
+        );
+        assert!(validate_perturbations(perturbations, &env).is_ok());
+    }
 }
