@@ -23,7 +23,7 @@ use pyo3::{
 
 use super::transfer_mga::{build_mga_solution, parse_custom_target_spec};
 use crate::{
-    support::{common::to_py_err, py_arrays::flat_to_pyarray2},
+    support::{common::to_py_err, py_arrays::{flat_to_pyarray2, parse_state_samples_6, parse_vec3}},
     types::{
         dynamics::{
             trajectory::Trajectory as PyTrajectory,
@@ -37,45 +37,6 @@ use crate::{
         runtime::context::PyContext,
     },
 };
-
-fn read_vec3(label: &str, values: PyReadonlyArray1<'_, f64>) -> PyResult<[f64; 3]> {
-    let slice = values.as_slice()?;
-    if slice.len() != 3 {
-        return Err(PyValueError::new_err(format!(
-            "{label} must have exactly 3 elements"
-        )));
-    }
-    Ok([slice[0], slice[1], slice[2]])
-}
-
-fn read_state_samples(label: &str, values: PyReadonlyArray2<'_, f64>) -> PyResult<Vec<[f64; 6]>> {
-    let arr = values.as_array();
-    let shape = arr.shape();
-    if shape.len() != 2 || shape[1] != 6 {
-        return Err(PyValueError::new_err(format!(
-            "{label} must have shape (n, 6)"
-        )));
-    }
-    if shape[0] == 0 {
-        return Err(PyValueError::new_err(format!(
-            "{label} must contain at least one row"
-        )));
-    }
-    let mut out = Vec::with_capacity(shape[0]);
-    for row in arr.outer_iter() {
-        let mut sample = [0.0_f64; 6];
-        for (idx, value) in row.iter().copied().enumerate() {
-            if !value.is_finite() {
-                return Err(PyValueError::new_err(format!(
-                    "{label} must contain only finite values"
-                )));
-            }
-            sample[idx] = value;
-        }
-        out.push(sample);
-    }
-    Ok(out)
-}
 
 pub(super) fn normalize_body_id(value: &str) -> String {
     value.trim().to_ascii_lowercase()
@@ -99,8 +60,8 @@ fn solve_lambert<'py>(
     let branch = MultiRevBranch::parse(branch)
         .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
     let request = LambertRequest::from_spec(LambertSpec {
-        r1: read_vec3("r1", r1)?,
-        r2: read_vec3("r2", r2)?,
+        r1: parse_vec3("r1", r1)?,
+        r2: parse_vec3("r2", r2)?,
         tof_seconds,
         revolutions,
         mu,
@@ -199,8 +160,8 @@ fn solve_lambert_transfer(
         arrival_body: normalize_body_id(arrival_body),
         departure_epoch: departure_et,
         arrival_epoch: arrival_et,
-        departure_state: PySpacecraftState::from_core_state(payload.departure_state.clone()),
-        arrival_state: PySpacecraftState::from_core_state(payload.arrival_state.clone()),
+        departure_state: PySpacecraftState::from_core(payload.departure_state.clone()),
+        arrival_state: PySpacecraftState::from_core(payload.arrival_state.clone()),
         mu: payload.mu,
         central_body: payload.central_body.clone(),
     })
@@ -275,8 +236,8 @@ fn solve_lambert_trajectory_transfer(
         revolutions,
         departure_epoch: departure_epoch_et,
         arrival_epoch: arrival_epoch_et,
-        departure_state: PySpacecraftState::from_core_state(payload.departure_state.clone()),
-        arrival_state: PySpacecraftState::from_core_state(payload.arrival_state.clone()),
+        departure_state: PySpacecraftState::from_core(payload.departure_state.clone()),
+        arrival_state: PySpacecraftState::from_core(payload.arrival_state.clone()),
         mu: payload.mu,
     })
 }
@@ -370,7 +331,7 @@ fn compute_flyby_transfer<'py>(
     beta: f64,
     ctx: &PyContext,
 ) -> PyResult<FlybyResult> {
-    let v_inf = read_vec3("v_inf_in", v_inf_in)?;
+    let v_inf = parse_vec3("v_inf_in", v_inf_in)?;
     let request = TransferRequest::from_spec_with_context(
         TransferSpec::flyby_body_lookup(body.into(), v_inf, periapsis_radius_km, beta),
         ctx.inner,
@@ -493,8 +454,8 @@ fn solve_lambert_porkchop<'py>(
     let branch = MultiRevBranch::parse(branch)
         .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
     let request = LambertPorkchopRequest {
-        departure_states: read_state_samples("departure_states", departure_states)?,
-        arrival_states: read_state_samples("arrival_states", arrival_states)?,
+        departure_states: parse_state_samples_6("departure_states", &departure_states)?,
+        arrival_states: parse_state_samples_6("arrival_states", &arrival_states)?,
         departures: departures.as_array().iter().copied().collect(),
         arrivals: arrivals.as_array().iter().copied().collect(),
         mu,
@@ -797,14 +758,14 @@ fn propagate_mga_transfer_solution<'py>(
 
     match transfer_result.outcome() {
         TransferOutcome::MgaSolutionPropagation(payload) => Ok(MgaTransferPropagationResult {
-            trajectory: PyTrajectory::from_core_public(payload.trajectory.clone())?,
+            trajectory: PyTrajectory::from_core(payload.trajectory.clone())?,
             body_ephemeris: payload
                 .body_ephemeris
                 .iter()
                 .map(|entry| {
                     Ok((
                         entry.body_id.clone(),
-                        PyTrajectory::from_core_public(entry.trajectory.clone())?,
+                        PyTrajectory::from_core(entry.trajectory.clone())?,
                     ))
                 })
                 .collect::<PyResult<Vec<_>>>()?,
@@ -827,7 +788,7 @@ fn compute_flyby<'py>(
     beta: f64,
     mu: f64,
 ) -> PyResult<FlybyResult> {
-    let v_inf = read_vec3("v_inf_in", v_inf_in)?;
+    let v_inf = parse_vec3("v_inf_in", v_inf_in)?;
     let result = unpowered_flyby(v_inf, r_p, beta, mu).map_err(to_py_err)?;
 
     Ok(FlybyResult {
@@ -906,8 +867,8 @@ fn cartesian_to_coe<'py>(
     v: PyReadonlyArray1<'py, f64>,
     mu: f64,
 ) -> PyResult<Vec<f64>> {
-    let r_vec = read_vec3("r", r)?;
-    let v_vec = read_vec3("v", v)?;
+    let r_vec = parse_vec3("r", r)?;
+    let v_vec = parse_vec3("v", v)?;
     let el = ic2par_ta(r_vec, v_vec, mu);
     Ok(el.to_vec())
 }

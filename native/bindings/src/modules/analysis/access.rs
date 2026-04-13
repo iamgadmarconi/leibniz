@@ -92,7 +92,7 @@ fn compute_scenario_access_windows(
     sample_step_s: f64,
     config: Option<PyAccessConfig>,
 ) -> PyResult<Vec<Vec<PyAccessWindow>>> {
-    let scenario = scenario.clone_ref().to_core_scenario()?;
+    let scenario = scenario.clone_ref().to_core()?;
     let trajectory = trajectory.inner.clone();
     let resolved_body = reference_body
         .map(BodyId::new)

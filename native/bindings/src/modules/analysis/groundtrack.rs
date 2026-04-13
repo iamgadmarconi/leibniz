@@ -44,7 +44,7 @@ fn compute_scenario_ground_track(
     ctx: &PyContext,
     reference_body: Option<&str>,
 ) -> PyResult<GroundTrackResult> {
-    let scenario = scenario.clone_ref().to_core_scenario()?;
+    let scenario = scenario.clone_ref().to_core()?;
     let trajectory = trajectory.inner.clone();
     let reference_body = reference_body
         .map(native_core::mission::scenario::BodyId::new)
