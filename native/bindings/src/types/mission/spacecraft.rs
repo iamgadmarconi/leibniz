@@ -472,7 +472,7 @@ impl PySpacecraftState {
         Ok(Self { inner })
     }
 
-    pub(crate) fn from_core_state(state: CoreSpacecraftState) -> Self {
+    pub(crate) fn from_core(state: CoreSpacecraftState) -> Self {
         Self { inner: state }
     }
 
@@ -480,7 +480,7 @@ impl PySpacecraftState {
         self.inner.to_state_vector()
     }
 
-    pub(crate) fn to_core_state(&self) -> PyResult<CoreSpacecraftState> {
+    pub(crate) fn to_core(&self) -> PyResult<CoreSpacecraftState> {
         Ok(self.inner.clone())
     }
 
@@ -710,7 +710,7 @@ mod tests {
         .expect("7-element state should build");
 
         let core = state
-            .to_core_state()
+            .to_core()
             .expect("7-element state should convert to core");
 
         assert_eq!(state.state_vector().len(), 7);
@@ -828,7 +828,7 @@ mod tests {
         .expect("explicit hamiltonian state should build");
 
         let core = state
-            .to_core_state()
+            .to_core()
             .expect("explicit hamiltonian state should convert");
 
         assert_eq!(state.state_layout_id(), "hamiltonian6");
@@ -837,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn py_spacecraft_state_from_core_state_preserves_variational_additional_state() {
+    fn py_spacecraft_state_from_core_preserves_variational_additional_state() {
         let mut state_vector = Vec::with_capacity(42);
         state_vector.extend((1..=36).map(|value| value as f64));
         state_vector.extend([7000.0, 0.0, 10.0, 0.0, 7.5, 0.0]);
@@ -849,7 +849,7 @@ mod tests {
         )
         .expect("variational core state should build");
 
-        let state = PySpacecraftState::from_core_state(core);
+        let state = PySpacecraftState::from_core(core);
 
         assert_eq!(state.state_layout_id(), "variational42");
         assert_eq!(state.frame_semantics_id(), "rotating_nondimensional");

@@ -12,7 +12,10 @@ use pyo3::{
 };
 
 use crate::{
-    support::py_errors::to_py_err,
+    support::{
+        py_arrays::parse_positions_2d,
+        py_errors::to_py_err,
+    },
     types::{
         analysis::{
             coverage::{CoverageGrid, GroundStation, Sensor},
@@ -24,27 +27,6 @@ use crate::{
         mission::scenario_spec::PyScenarioSpec,
     },
 };
-
-fn read_positions_2d(name: &str, arr: &PyReadonlyArray2<'_, f64>) -> PyResult<Vec<[f64; 3]>> {
-    let view = arr.as_array();
-    let shape = view.shape();
-    if shape.len() != 2 || shape[1] != 3 {
-        return Err(PyValueError::new_err(format!(
-            "{name} must be (N, 3), got shape {:?}",
-            shape
-        )));
-    }
-    let slice = view
-        .as_slice()
-        .ok_or_else(|| PyValueError::new_err(format!("{name} must be C-contiguous")))?;
-    let n = shape[0];
-    Ok((0..n)
-        .map(|i| {
-            let b = i * 3;
-            [slice[b], slice[b + 1], slice[b + 2]]
-        })
-        .collect())
-}
 
 fn read_times(arr: &PyReadonlyArray1<'_, f64>) -> PyResult<Vec<f64>> {
     Ok(arr.as_array().iter().copied().collect())
@@ -58,7 +40,7 @@ fn compute_elevation_series<'py>(
     body_radius_km: f64,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     use native_core::analysis::coverage::station;
-    let pos = read_positions_2d("positions", &positions)?;
+    let pos = parse_positions_2d("positions", &positions)?;
     let spec = station.spec;
     let degrees = py.detach(move || {
         let elevations = station::compute_elevation_series(&spec, &pos, body_radius_km);
@@ -117,8 +99,8 @@ fn compute_footprint_series<'py>(
     frame_basis: Option<PyReadonlyArray3<'py, f64>>,
     body_center_ecl: Option<PyReadonlyArray2<'py, f64>>,
 ) -> PyResult<FootprintSeriesResult> {
-    let pos = read_positions_2d("positions", &positions)?;
-    let vel = read_positions_2d("velocities", &velocities)?;
+    let pos = parse_positions_2d("positions", &positions)?;
+    let vel = parse_positions_2d("velocities", &velocities)?;
     let t = read_times(&times)?;
     let config = FootprintConfig {
         n_circular_boundary: n_boundary,
@@ -179,8 +161,8 @@ fn compute_swath<'py>(
     times: PyReadonlyArray1<'py, f64>,
     body_radius_km: f64,
 ) -> PyResult<SwathResult> {
-    let pos = read_positions_2d("positions", &positions)?;
-    let vel = read_positions_2d("velocities", &velocities)?;
+    let pos = parse_positions_2d("positions", &positions)?;
+    let vel = parse_positions_2d("velocities", &velocities)?;
     let t = read_times(&times)?;
     let spec = sensor.spec;
     let strip =
@@ -201,7 +183,7 @@ fn compute_scenario_coverage_grid(
     grid: Option<CoverageGrid>,
     sample_step_s: f64,
 ) -> PyResult<crate::types::analysis::coverage_result::CoverageGridResult> {
-    let scenario = scenario.clone_ref().to_core_scenario()?;
+    let scenario = scenario.clone_ref().to_core()?;
     let trajectory = trajectory.inner.clone();
     let sensor = sensor.spec;
     let reference_body = reference_body
@@ -298,8 +280,8 @@ fn parse_batch_item(_py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<Cover
             )
         });
     Ok(CoverageBatchItem {
-        positions_bf: read_positions_2d("positions", &positions)?,
-        velocities_bf: read_positions_2d("velocities", &velocities)?,
+        positions_bf: parse_positions_2d("positions", &positions)?,
+        velocities_bf: parse_positions_2d("velocities", &velocities)?,
         times: read_times(&times)?,
         sensor: sensor.spec,
         body_radius_km,
