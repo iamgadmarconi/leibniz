@@ -19,7 +19,7 @@ use crate::{
         propagation::EventOptions,
         transfers::{
             flyby::bplane_from_rp_beta,
-            kepler::{ic2par_ta, propagate_kep, signed_time_to_periapsis},
+            kepler::{ic2par_true_anomaly, propagate_kep, signed_time_to_periapsis},
         },
     },
     math::numerics::math::{add3, join_state, norm3, split_pos_vel},
@@ -58,8 +58,8 @@ fn solve_hyperbolic_capture_twobody(
     let mu = ctx.mu;
 
     // 1. Locate periapsis on the hyperbola
-    let el = ic2par_ta(r, v, mu);
-    let dt_to_peri = signed_time_to_periapsis(&el, mu);
+    let el = ic2par_true_anomaly(r, v, mu);
+    let dt_to_peri = signed_time_to_periapsis(el, mu);
 
     // 2. Coast to periapsis (dt can be negative for outbound leg)
     let (r_peri, v_peri) = propagate_kep(r, v, dt_to_peri, mu);
@@ -109,8 +109,8 @@ fn solve_hyperbolic_capture_nbody(
     };
 
     // Determine the target periapsis. The two-body solution already found it.
-    let el = ic2par_ta(r, v, mu);
-    let dt_to_peri = signed_time_to_periapsis(&el, mu);
+    let el = ic2par_true_anomaly(r, v, mu);
+    let dt_to_peri = signed_time_to_periapsis(el, mu);
     let (r_peri, _) = propagate_kep(r, v, dt_to_peri, mu);
     let r_peri_mag = norm3(r_peri);
 
@@ -163,8 +163,8 @@ fn solve_hyperbolic_capture_nbody(
     // Re-derive the capture burn from the (possibly corrected) state.
     // Reuse the n-body model built above for B-plane targeting — its time span
     // (1.5× margin + 3600s buffer) covers the post-correction periapsis.
-    let el_corrected = ic2par_ta(r_corrected, v_corrected, mu);
-    let dt_kepler = signed_time_to_periapsis(&el_corrected, mu);
+    let el_corrected = ic2par_true_anomaly(r_corrected, v_corrected, mu);
+    let dt_kepler = signed_time_to_periapsis(el_corrected, mu);
     let kepler_fallback = || {
         let (rp, vp) = propagate_kep(r_corrected, v_corrected, dt_kepler, mu);
         (rp, vp, dt_kepler)
@@ -300,8 +300,8 @@ pub fn solve_multi_burn_insertion(
     let a_capture = {
         // The capture periapsis is wherever the hyperbola's periapsis is.
         let (r, v) = split_pos_vel(&ctx.state);
-        let el = ic2par_ta(r, v, mu);
-        let r_peri_hyp = el[0] * (1.0 - el[1]);
+        let el = ic2par_true_anomaly(r, v, mu);
+        let r_peri_hyp = el.sma * (1.0 - el.ecc);
         (r_peri_hyp + r_apo_target) / 2.0
     };
 
@@ -317,8 +317,8 @@ pub fn solve_multi_burn_insertion(
 
     // --- Coast to apoapsis ---
     let (r_cap, v_cap) = split_pos_vel(&current_state);
-    let el_cap = ic2par_ta(r_cap, v_cap, mu);
-    let a_actual = el_cap[0];
+    let el_cap = ic2par_true_anomaly(r_cap, v_cap, mu);
+    let a_actual = el_cap.sma;
 
     // Half-period coast to apoapsis
     if a_actual > 0.0 {
@@ -411,14 +411,14 @@ pub fn solve_multi_burn_insertion(
         // --- Optional Burn 3 (periapsis): circularize ---
         if e_target < 0.01 {
             let (r_trans, v_trans) = split_pos_vel(&current_state);
-            let el_transfer = ic2par_ta(r_trans, v_trans, mu);
-            let a_trans = el_transfer[0];
+            let el_transfer = ic2par_true_anomaly(r_trans, v_trans, mu);
+            let a_trans = el_transfer.sma;
 
             if a_trans > 0.0 {
                 // Coast to periapsis — use n-body event detection when available.
                 let (r_peri2, v_peri2, dt_peri2) = match ctx.dynamics_mode {
                     DynamicsMode::NBody => {
-                        let dt_est = signed_time_to_periapsis(&el_transfer, mu).abs();
+                        let dt_est = signed_time_to_periapsis(el_transfer, mu).abs();
                         let max_dt = dt_est * 1.5 + 3600.0;
                         ctx.build_nbody_model(current_epoch, current_epoch + max_dt)
                             .ok()

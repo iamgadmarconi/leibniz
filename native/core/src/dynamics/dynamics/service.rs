@@ -2,7 +2,7 @@ use super::{
     AccelDiagnosticsProvider, DynamicsContext, ManeuverForceSpec, PropagationDynamics,
     catalog::{ModelFactory, ModelSpec},
     perturbations::{Perturbation, build_many, compose_dynamics, thrust::ThrustPerturbation},
-    providers::EnvironmentQuery,
+    providers::{DynamicsQuery, EnvironmentQuery, ResolvedDynamicsData},
     request::DynamicsRequest,
     state::{DynamicsState, TranslationalMassState7},
 };
@@ -105,6 +105,55 @@ impl AccelDiagnosticsProvider for MassAugmentedDynamics {
     }
 }
 
+pub(crate) fn validate_model_environment<E>(model: &ModelSpec, environment: &E) -> LeibnizResult<()>
+where
+    E: DynamicsQuery + ?Sized,
+{
+    if model_matches_resolved_dynamics(model, environment.dynamics()) {
+        return Ok(());
+    }
+    Err(LeibnizError::validation(format!(
+        "requested model family '{}' is incompatible with resolved environment dynamics '{}'",
+        model_family_name(model),
+        resolved_dynamics_family_name(environment.dynamics()),
+    )))
+}
+
+fn model_matches_resolved_dynamics(model: &ModelSpec, dynamics: &ResolvedDynamicsData) -> bool {
+    matches!(
+        (model, dynamics),
+        (
+            ModelSpec::TwoBody { .. },
+            ResolvedDynamicsData::TwoBody { .. }
+        ) | (ModelSpec::Cr3bp { .. }, ResolvedDynamicsData::Cr3bp { .. })
+            | (
+                ModelSpec::Cr3bpVariational { .. },
+                ResolvedDynamicsData::Cr3bp { .. }
+            )
+            | (ModelSpec::NBody { .. }, ResolvedDynamicsData::NBody(_))
+            | (ModelSpec::Hamiltonian { .. }, ResolvedDynamicsData::None)
+    )
+}
+
+fn model_family_name(model: &ModelSpec) -> &'static str {
+    match model {
+        ModelSpec::TwoBody { .. } => "two_body",
+        ModelSpec::Cr3bp { .. } => "cr3bp",
+        ModelSpec::Cr3bpVariational { .. } => "cr3bp_variational",
+        ModelSpec::NBody { .. } => "n_body",
+        ModelSpec::Hamiltonian { .. } => "hamiltonian",
+    }
+}
+
+fn resolved_dynamics_family_name(dynamics: &ResolvedDynamicsData) -> &'static str {
+    match dynamics {
+        ResolvedDynamicsData::None => "none",
+        ResolvedDynamicsData::TwoBody { .. } => "two_body",
+        ResolvedDynamicsData::Cr3bp { .. } => "cr3bp",
+        ResolvedDynamicsData::NBody(_) => "n_body",
+    }
+}
+
 pub(crate) fn prepare_dynamics(
     validated: Validated<DynamicsRequest>,
 ) -> LeibnizResult<PreparedDynamics<'static>> {
@@ -112,13 +161,12 @@ pub(crate) fn prepare_dynamics(
         let DynamicsRequest {
             model,
             environment,
-            provider_environment,
             perturbations,
             maneuver_forces,
             state_layout,
         } = validated.into_inner();
         let base = align_state_layout(build_model(&model)?, state_layout)?;
-        let mut perturbations = match (&perturbations[..], provider_environment.as_ref()) {
+        let mut perturbations = match (&perturbations[..], environment.as_deref()) {
             ([], _) => Vec::new(),
             (_, Some(environment)) => build_many(&perturbations, environment)?,
             (_, None) => {
@@ -728,5 +776,20 @@ mod tests {
 
         assert_eq!(dy, base_dy);
         assert!(dy[6].abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn production_surface_uses_dynamics_facet_for_model_environment_compatibility() {
+        let source = include_str!("service.rs");
+        let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_surface.contains("DynamicsQuery + ?Sized"),
+            "dynamics preparation should validate model/environment compatibility through the dynamics facet"
+        );
+        assert!(
+            !production_surface.contains("ResolvedEnvironment"),
+            "dynamics preparation production surface should not depend on ResolvedEnvironment"
+        );
     }
 }

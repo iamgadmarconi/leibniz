@@ -3,7 +3,7 @@
 /// # Module structure
 ///
 /// - `point`        - libration point data types (collinear, triangular)
-/// - `recurrences`  - T/R/A polynomial recurrence builders
+/// - `recurrences`  - reusable T/R/A recurrence facades for assembly consumers
 /// - `assembly`     - kinetic, potential, rotation, and full Hamiltonian assembly
 /// - `shared`       - shared term-selection logic for Lie normalization
 /// - `transforms`   - coordinate system changes (complexification, local/modal/synodic)

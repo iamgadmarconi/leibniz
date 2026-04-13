@@ -2,34 +2,35 @@ use std::sync::Arc;
 
 use super::{
     PerturbationProviders,
-    config::{Egm2008Config, PerturbationKind},
-    egm_coefficients::EgmCoefficients,
-    egm_service::EgmCoefficientService,
+    config::{PerturbationKind, SphericalHarmonicsConfig},
     gravity::{GravityFieldModel, GravityModelPerturbation},
     registry::PerturbationDescriptor,
 };
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    environment::gravity::{SphericalHarmonicCoefficientService, SphericalHarmonicCoefficients},
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
-pub struct Egm2008FieldModel {
+pub struct SphericalHarmonicFieldModel {
     mu: f64,
     body_radius_km: f64,
-    coeffs: Arc<EgmCoefficients>,
+    coeffs: Arc<SphericalHarmonicCoefficients>,
 }
 
-impl Egm2008FieldModel {
+impl SphericalHarmonicFieldModel {
     pub(crate) fn new(
         mu: f64,
         body_radius_km: f64,
-        coeffs: Arc<EgmCoefficients>,
+        coeffs: Arc<SphericalHarmonicCoefficients>,
     ) -> Result<Self, String> {
         if !mu.is_finite() || mu <= 0.0 {
-            return Err("EGM model requires finite positive body_mu".into());
+            return Err("spherical harmonic model requires finite positive body_mu".into());
         }
         if !body_radius_km.is_finite() || body_radius_km <= 0.0 {
-            return Err("EGM model requires finite positive body_radius".into());
+            return Err("spherical harmonic model requires finite positive body_radius".into());
         }
         if coeffs.n_max < 2 {
-            return Err("EGM degree must be >= 2".into());
+            return Err("spherical harmonic degree must be >= 2".into());
         }
         Ok(Self {
             mu,
@@ -41,42 +42,43 @@ impl Egm2008FieldModel {
 
 pub(crate) const fn descriptor() -> PerturbationDescriptor {
     PerturbationDescriptor {
-        kind: PerturbationKind::Egm2008,
-        id: "egm2008",
+        kind: PerturbationKind::SphericalHarmonics,
+        id: "spherical_harmonics",
     }
 }
 
-pub(crate) fn build_egm2008(
-    config: Egm2008Config,
+pub(crate) fn build_spherical_harmonics(
+    config: SphericalHarmonicsConfig,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn super::Perturbation>> {
     if config.coeff_path.trim().is_empty() {
         return Err(LeibnizError::ValueError(
-            "egm2008 perturbation requires non-empty 'coeff_path'".into(),
+            "spherical_harmonics perturbation requires non-empty 'coeff_path'".into(),
         ));
     }
-    let coeffs = EgmCoefficientService::load(
+    let coeffs = SphericalHarmonicCoefficientService::load(
         &config.coeff_path,
         config.degree,
         config.order.min(config.degree),
     )
     .map_err(LeibnizError::provider_config)?;
-    let field = Egm2008FieldModel::new(config.body_mu.raw(), config.body_radius.raw(), coeffs)
-        .map_err(LeibnizError::provider_config)?;
+    let field =
+        SphericalHarmonicFieldModel::new(config.body_mu.raw(), config.body_radius.raw(), coeffs)
+            .map_err(LeibnizError::provider_config)?;
     let rot = providers.rotation.as_ref().ok_or_else(|| {
         LeibnizError::ValueError(
-            "egm2008 perturbation requires sampled body-fixed rotation matrices".into(),
+            "spherical_harmonics perturbation requires sampled body-fixed rotation matrices".into(),
         )
     })?;
     Ok(Box::new(GravityModelPerturbation::new(
         Box::new(field),
         providers,
         Some(rot.clone()),
-        "gravity.egm2008",
+        "gravity.spherical_harmonics",
     )))
 }
 
-impl GravityFieldModel for Egm2008FieldModel {
+impl GravityFieldModel for SphericalHarmonicFieldModel {
     fn acceleration_correction_fixed(&self, r_fixed: &[f64; 3], a_fixed_out: &mut [f64; 3]) {
         let rx = r_fixed[0];
         let ry = r_fixed[1];

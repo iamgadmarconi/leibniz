@@ -1,4 +1,7 @@
-use super::{event_conditions::PreparedEventCondition, segment::linspace};
+use super::{
+    event_conditions::{PreparedEventCondition, build_event_fn},
+    segment::linspace,
+};
 use crate::{
     dynamics::{
         dynamics::DynamicsModel,
@@ -51,7 +54,7 @@ pub(crate) fn find_nth_event(
         return Ok(None);
     }
 
-    let built = condition.build_fn()?;
+    let built = build_event_fn(condition)?;
     let direction = built.direction;
     let mut func = built.func;
 
@@ -76,7 +79,7 @@ pub(crate) fn find_nth_event(
             if count == occurrence {
                 let t_step_start = step_times[step_index - 1];
                 let state_step_start = &step_states[(step_index - 1) * dim..step_index * dim];
-                let built = condition.build_fn()?;
+                let built = build_event_fn(condition)?;
                 let mut refine_func = built.func;
                 let mut event_fn = EventFn::Custom(&mut *refine_func);
                 let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
@@ -122,7 +125,10 @@ mod tests {
     use crate::dynamics::{
         dynamics::{DynamicsContext, DynamicsModel},
         integrators::IntegratorMethod,
-        maneuvers::event_conditions::PreparedFrameResolver,
+        maneuvers::{
+            EventCondition,
+            event_conditions::{PreparedEventConditionData, PreparedFrameResolver},
+        },
     };
 
     struct LinearRadiusModel;
@@ -166,11 +172,17 @@ mod tests {
     #[test]
     fn find_nth_event_locates_radius_crossing() {
         let model = LinearRadiusModel;
-        let condition = PreparedEventCondition::Radius {
-            frame: PreparedFrameResolver::Fixed([0.0; 6]),
-            radius_km: 5.0,
-            direction: 1,
-        };
+        let condition = PreparedEventCondition::new(
+            EventCondition::Radius {
+                radius_km: 5.0,
+                direction: crate::dynamics::maneuvers::CrossingDirection::Ascending,
+            },
+            PreparedEventConditionData::Radius {
+                frame: PreparedFrameResolver::Fixed([0.0; 6]),
+                radius_km: 5.0,
+                direction: 1,
+            },
+        );
 
         let (event_time, event_state) = find_nth_event(
             &model,
@@ -187,5 +199,21 @@ mod tests {
 
         assert!((event_time - 5.0).abs() < 1.0e-6);
         assert!((event_state[0] - 5.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn event_search_routes_build_dispatch_through_event_condition_boundary() {
+        let source = include_str!("event_search.rs");
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_source.contains("build_event_fn(condition)")
+                || production_source.contains("event_conditions::build_event_fn"),
+            "event search should delegate event-function construction through the EventCondition boundary"
+        );
+        assert!(
+            !production_source.contains("condition.build_fn()?"),
+            "event search should not dispatch directly from PreparedEventCondition"
+        );
     }
 }

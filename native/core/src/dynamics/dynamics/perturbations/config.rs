@@ -11,7 +11,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PerturbationKind {
     ZonalHarmonics,
-    Egm2008,
+    SphericalHarmonics,
     Drag,
     Srp,
 }
@@ -41,7 +41,7 @@ pub struct GravityConfig {
 }
 
 #[derive(Debug, Clone)]
-pub struct Egm2008Config {
+pub struct SphericalHarmonicsConfig {
     pub body: BodyId,
     pub body_mu: GravParam,
     pub body_radius: BodyRadiusKm,
@@ -60,6 +60,12 @@ pub struct SrpConfig {
     pub eclipse_model: EclipseModel,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DragPerturbationConfig {
+    pub drag: DragConfig,
+    pub atmosphere: AtmosphereConfig,
+}
+
 /// Pure-data description of a perturbation, free of any Python/FFI types.
 #[derive(Debug, Clone)]
 pub enum PerturbationConfig {
@@ -71,7 +77,7 @@ pub enum PerturbationConfig {
         pole_ra: AngleDeg,
         pole_dec: AngleDeg,
     },
-    Egm2008 {
+    SphericalHarmonics {
         body: BodyId,
         body_mu: GravParam,
         body_radius: BodyRadiusKm,
@@ -98,13 +104,13 @@ impl PerturbationConfig {
     pub fn kind(&self) -> PerturbationKind {
         match self {
             Self::ZonalHarmonics { .. } => PerturbationKind::ZonalHarmonics,
-            Self::Egm2008 { .. } => PerturbationKind::Egm2008,
+            Self::SphericalHarmonics { .. } => PerturbationKind::SphericalHarmonics,
             Self::Drag { .. } => PerturbationKind::Drag,
             Self::Srp { .. } => PerturbationKind::Srp,
         }
     }
 
-    pub fn resolved_egm2008(
+    pub fn resolved_spherical_harmonics(
         body: BodyId,
         body_mu: GravParam,
         body_radius: BodyRadiusKm,
@@ -112,76 +118,13 @@ impl PerturbationConfig {
         degree: usize,
         order: usize,
     ) -> Self {
-        Self::Egm2008 {
+        Self::SphericalHarmonics {
             body,
             body_mu,
             body_radius,
             coeff_path: coefficients_file,
             degree,
             order,
-        }
-    }
-
-    pub fn as_gravity_config(&self) -> Option<GravityConfig> {
-        match self {
-            Self::ZonalHarmonics {
-                body,
-                body_mu,
-                body_radius,
-                j_coeffs,
-                pole_ra,
-                pole_dec,
-            } => Some(GravityConfig {
-                body: body.clone(),
-                body_mu: *body_mu,
-                body_radius: *body_radius,
-                j_coeffs: j_coeffs.clone(),
-                pole_ra: *pole_ra,
-                pole_dec: *pole_dec,
-            }),
-            _ => None,
-        }
-    }
-
-    pub fn as_egm2008_config(&self) -> Option<Egm2008Config> {
-        match self {
-            Self::Egm2008 {
-                body,
-                body_mu,
-                body_radius,
-                coeff_path,
-                degree,
-                order,
-            } => Some(Egm2008Config {
-                body: body.clone(),
-                body_mu: *body_mu,
-                body_radius: *body_radius,
-                coeff_path: coeff_path.clone(),
-                degree: *degree,
-                order: *order,
-            }),
-            _ => None,
-        }
-    }
-
-    pub fn as_srp_config(&self) -> Option<SrpConfig> {
-        match self {
-            Self::Srp {
-                occulting_body,
-                cr,
-                area_m2,
-                occulting_body_radius_km,
-                sun_radius_km,
-                eclipse_model,
-            } => Some(SrpConfig {
-                occulting_body: occulting_body.clone(),
-                cr: *cr,
-                area_m2: *area_m2,
-                occulting_body_radius_km: *occulting_body_radius_km,
-                sun_radius_km: *sun_radius_km,
-                eclipse_model: *eclipse_model,
-            }),
-            _ => None,
         }
     }
 }
@@ -208,7 +151,10 @@ mod tests {
     #[test]
     fn supported_ids_cover_all_registry_kinds() {
         let ids = PerturbationKind::supported_ids();
-        assert_eq!(ids, vec!["zonal_harmonics", "egm2008", "drag", "srp"]);
+        assert_eq!(
+            ids,
+            vec!["zonal_harmonics", "spherical_harmonics", "drag", "srp"]
+        );
     }
 
     #[test]
@@ -226,5 +172,27 @@ mod tests {
         )
         .expect_err("ap stride mismatch should fail");
         assert!(err.to_string().contains("ap_series_flat length"));
+    }
+
+    #[test]
+    fn perturbation_config_surface_avoids_clone_based_builder_accessors() {
+        let source = include_str!("config.rs").replace('\r', "");
+        let production_surface = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("config source should contain production code before tests");
+
+        assert!(
+            !production_surface.contains("pub fn as_gravity_config"),
+            "builder-facing gravity accessors should consume config once instead of cloning it"
+        );
+        assert!(
+            !production_surface.contains("pub fn as_spherical_harmonics_config"),
+            "builder-facing spherical harmonics accessors should consume config once instead of cloning it"
+        );
+        assert!(
+            !production_surface.contains("pub fn as_srp_config"),
+            "builder-facing srp accessors should consume config once instead of cloning it"
+        );
     }
 }

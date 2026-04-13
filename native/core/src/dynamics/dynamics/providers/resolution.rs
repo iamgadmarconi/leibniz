@@ -14,7 +14,11 @@ use crate::{
             rotation::RotationProvider,
         },
     },
-    environment::{atmosphere::AtmosphereConfig, bodies::CelestialBody},
+    environment::{
+        atmosphere::AtmosphereConfig,
+        bodies::CelestialBody,
+        gravity::{EnvVarGravityCoeffPathResolver, GravityCoeffPathResolver},
+    },
     math::numerics::cmp::{
         eq_f64, eq_f64_array, eq_f64_array7, eq_f64_slice, eq_optional_arc_slice,
     },
@@ -101,7 +105,7 @@ pub(crate) enum GravityModel {
         pole_ra: AngleDeg,
         pole_dec: AngleDeg,
     },
-    Egm2008 {
+    SphericalHarmonics {
         coefficients_file: String,
         degree: usize,
         order: usize,
@@ -128,12 +132,12 @@ impl PartialEq for GravityModel {
                     && eq_f64(lhs_pole_dec.raw(), rhs_pole_dec.raw())
             }
             (
-                Self::Egm2008 {
+                Self::SphericalHarmonics {
                     coefficients_file: lhs_coefficients_file,
                     degree: lhs_degree,
                     order: lhs_order,
                 },
-                Self::Egm2008 {
+                Self::SphericalHarmonics {
                     coefficients_file: rhs_coefficients_file,
                     degree: rhs_degree,
                     order: rhs_order,
@@ -272,11 +276,11 @@ impl ResolvedPerturbationSpec {
                     pole_ra: *pole_ra,
                     pole_dec: *pole_dec,
                 },
-                GravityModel::Egm2008 {
+                GravityModel::SphericalHarmonics {
                     coefficients_file,
                     degree,
                     order,
-                } => PerturbationConfig::resolved_egm2008(
+                } => PerturbationConfig::resolved_spherical_harmonics(
                     spec.body.clone(),
                     spec.body_mu,
                     spec.body_radius,
@@ -349,7 +353,7 @@ struct PerturbationRequirements {
 pub(crate) struct EnvironmentResolutionRequirements {
     vector_bodies: HashSet<BodyId>,
     rotation_bodies: HashSet<BodyId>,
-    egm_path_resolver: Option<Arc<dyn super::egm::EgmPathResolver>>,
+    gravity_coeff_resolver: Option<Arc<dyn GravityCoeffPathResolver>>,
 }
 
 impl std::fmt::Debug for EnvironmentResolutionRequirements {
@@ -358,8 +362,8 @@ impl std::fmt::Debug for EnvironmentResolutionRequirements {
             .field("vector_bodies", &self.vector_bodies)
             .field("rotation_bodies", &self.rotation_bodies)
             .field(
-                "egm_path_resolver",
-                &self.egm_path_resolver.as_ref().map(|_| ".."),
+                "gravity_coeff_resolver",
+                &self.gravity_coeff_resolver.as_ref().map(|_| ".."),
             )
             .finish()
     }
@@ -385,16 +389,16 @@ impl EnvironmentResolutionRequirements {
         &self.rotation_bodies
     }
 
-    pub(crate) fn with_egm_resolver(
+    pub(crate) fn with_gravity_coeff_resolver(
         mut self,
-        resolver: Arc<dyn super::egm::EgmPathResolver>,
+        resolver: Arc<dyn GravityCoeffPathResolver>,
     ) -> Self {
-        self.egm_path_resolver = Some(resolver);
+        self.gravity_coeff_resolver = Some(resolver);
         self
     }
 
-    pub(crate) fn egm_path_resolver(&self) -> Option<&Arc<dyn super::egm::EgmPathResolver>> {
-        self.egm_path_resolver.as_ref()
+    pub(crate) fn gravity_coeff_resolver(&self) -> Option<&Arc<dyn GravityCoeffPathResolver>> {
+        self.gravity_coeff_resolver.as_ref()
     }
 
     pub(crate) fn merge_from(&mut self, other: &Self) {
@@ -402,8 +406,8 @@ impl EnvironmentResolutionRequirements {
             .extend(other.vector_bodies.iter().cloned());
         self.rotation_bodies
             .extend(other.rotation_bodies.iter().cloned());
-        if self.egm_path_resolver.is_none() {
-            self.egm_path_resolver = other.egm_path_resolver.clone();
+        if self.gravity_coeff_resolver.is_none() {
+            self.gravity_coeff_resolver = other.gravity_coeff_resolver.clone();
         }
     }
 }
@@ -869,7 +873,7 @@ pub(crate) fn resolve_environment_with_requirements(
     let perturbations = resolve_perturbations(
         scenario.perturbations(),
         ctx,
-        requirements.egm_path_resolver(),
+        requirements.gravity_coeff_resolver(),
     )?;
 
     let body_providers = match (&dynamics, perturbation_requirements.needs_vectors()) {
@@ -1054,18 +1058,18 @@ fn resolve_required_bodies(
 fn resolve_perturbations(
     specs: &[PerturbationSpec],
     ctx: &Context<'_>,
-    egm_resolver: Option<&Arc<dyn super::egm::EgmPathResolver>>,
+    gravity_coeff_resolver: Option<&Arc<dyn GravityCoeffPathResolver>>,
 ) -> LeibnizResult<Vec<ResolvedPerturbationSpec>> {
     specs
         .iter()
-        .map(|spec| resolve_perturbation(spec, ctx, egm_resolver))
+        .map(|spec| resolve_perturbation(spec, ctx, gravity_coeff_resolver))
         .collect()
 }
 
 fn resolve_perturbation(
     spec: &PerturbationSpec,
     ctx: &Context<'_>,
-    egm_resolver: Option<&Arc<dyn super::egm::EgmPathResolver>>,
+    gravity_coeff_resolver: Option<&Arc<dyn GravityCoeffPathResolver>>,
 ) -> LeibnizResult<ResolvedPerturbationSpec> {
     match spec {
         PerturbationSpec::ZonalGravity(decl) => {
@@ -1082,17 +1086,18 @@ fn resolve_perturbation(
                 },
             }))
         }
-        PerturbationSpec::Egm2008(decl) => {
+        PerturbationSpec::SphericalHarmonics(decl) => {
             let body = resolve_body(decl.body.as_str(), ctx)?;
             let body_mu = GravParam::new(body.mu_km3_s2);
             let body_radius = crate::runtime::units::BodyRadiusKm::new(body.radius_km);
-            let coeff_path = resolve_default_egm_coeff_path(decl.body.as_str(), egm_resolver)?;
+            let coeff_path =
+                resolve_default_gravity_coeff_path(decl.body.as_str(), gravity_coeff_resolver)?;
 
             Ok(ResolvedPerturbationSpec::Gravity(GravityPerturbationSpec {
                 body: decl.body.clone(),
                 body_mu,
                 body_radius,
-                model: GravityModel::Egm2008 {
+                model: GravityModel::SphericalHarmonics {
                     coefficients_file: coeff_path,
                     degree: decl.degree,
                     order: decl.order.unwrap_or(decl.degree),
@@ -1170,14 +1175,13 @@ fn zonal_coefficients(body: &CelestialBody, degree: usize) -> LeibnizResult<Vec<
     Ok(all_j[..degree - 1].to_vec())
 }
 
-fn resolve_default_egm_coeff_path(
+fn resolve_default_gravity_coeff_path(
     body_name: &str,
-    resolver: Option<&Arc<dyn super::egm::EgmPathResolver>>,
+    resolver: Option<&Arc<dyn GravityCoeffPathResolver>>,
 ) -> LeibnizResult<String> {
-    use super::egm::{EgmPathResolver, EnvVarEgmPathResolver};
     match resolver {
         Some(custom) => custom.resolve(body_name),
-        None => EnvVarEgmPathResolver.resolve(body_name),
+        None => EnvVarGravityCoeffPathResolver.resolve(body_name),
     }
 }
 
@@ -1398,7 +1402,7 @@ impl PerturbationRequirements {
                 PerturbationSpec::ZonalGravity(spec) => {
                     requirements.vector_bodies.insert(spec.body.clone());
                 }
-                PerturbationSpec::Egm2008(spec) => {
+                PerturbationSpec::SphericalHarmonics(spec) => {
                     requirements.vector_bodies.insert(spec.body.clone());
                     requirements.rotation_bodies.insert(spec.body.clone());
                 }
@@ -1419,7 +1423,10 @@ impl PerturbationRequirements {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        env,
+        sync::{Arc, Mutex},
+    };
 
     use super::{
         GravityModel, ResolvedDynamicsData, ResolvedPerturbationSpec, resolve_environment,
@@ -1433,10 +1440,14 @@ mod tests {
                 perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
             },
         },
-        environment::{atmosphere::AtmosphereConfig, bodies::BodyRegistry, spice::SpiceBackend},
+        environment::{
+            atmosphere::AtmosphereConfig, bodies::BodyRegistry, gravity::GravityCoeffPathResolver,
+            spice::SpiceBackend,
+        },
         mission::scenario::{
-            AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, Egm2008PerturbationDecl,
-            GravityPerturbationDecl, PerturbationSpec, ScenarioSpec, SrpPerturbationDecl,
+            AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl,
+            PerturbationSpec, ScenarioSpec, SphericalHarmonicsPerturbationDecl,
+            SrpPerturbationDecl,
         },
         runtime::{
             context::Context,
@@ -1521,13 +1532,42 @@ mod tests {
         }
     }
 
-    struct MockEgmResolver {
+    struct MockGravityCoeffResolver {
         path: String,
     }
 
-    impl super::super::egm::EgmPathResolver for MockEgmResolver {
+    impl GravityCoeffPathResolver for MockGravityCoeffResolver {
         fn resolve(&self, _body_name: &str) -> LeibnizResult<String> {
             Ok(self.path.clone())
+        }
+    }
+
+    static LEIBNIZ_DATA_LOCK: Mutex<()> = Mutex::new(());
+
+    struct LeibnizDataGuard {
+        original: Option<String>,
+    }
+
+    impl LeibnizDataGuard {
+        fn unset() -> Self {
+            let original = env::var("LEIBNIZ_DATA").ok();
+            unsafe {
+                env::remove_var("LEIBNIZ_DATA");
+            }
+            Self { original }
+        }
+    }
+
+    impl Drop for LeibnizDataGuard {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => unsafe {
+                    env::set_var("LEIBNIZ_DATA", value);
+                },
+                None => unsafe {
+                    env::remove_var("LEIBNIZ_DATA");
+                },
+            }
         }
     }
 
@@ -1583,18 +1623,20 @@ mod tests {
         .expect("scenario should build")
     }
 
-    fn egm_two_body_scenario() -> Validated<ScenarioSpec> {
+    fn spherical_harmonics_two_body_scenario() -> Validated<ScenarioSpec> {
         ScenarioSpec::new(
             DynamicsSpec::TwoBody,
             "J2000",
             Some(0.0),
             Some(BodyId::new("earth").expect("body id should build")),
             vec![BodyId::new("earth").expect("body id should build")],
-            vec![PerturbationSpec::Egm2008(Egm2008PerturbationDecl {
-                body: BodyId::new("earth").expect("body id should build"),
-                degree: 8,
-                order: Some(6),
-            })],
+            vec![PerturbationSpec::SphericalHarmonics(
+                SphericalHarmonicsPerturbationDecl {
+                    body: BodyId::new("earth").expect("body id should build"),
+                    degree: 8,
+                    order: Some(6),
+                },
+            )],
         )
         .expect("scenario should build")
     }
@@ -1678,40 +1720,43 @@ mod tests {
     }
 
     #[test]
-    fn resolve_environment_uses_injected_egm_path_resolver() {
+    fn resolve_environment_uses_injected_gravity_coeff_resolver() {
         let spice = MockSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let requirements = super::EnvironmentResolutionRequirements::default().with_egm_resolver(
-            Arc::new(MockEgmResolver {
-                path: "mock://earth.egm".into(),
-            }),
-        );
+        let _env_lock = LEIBNIZ_DATA_LOCK
+            .lock()
+            .expect("LEIBNIZ_DATA test lock should not be poisoned");
+        let _guard = LeibnizDataGuard::unset();
+        let requirements = super::EnvironmentResolutionRequirements::default()
+            .with_gravity_coeff_resolver(Arc::new(MockGravityCoeffResolver {
+                path: "mock://earth.coefficients".into(),
+            }));
 
         let env = resolve_environment_with_requirements(
-            &egm_two_body_scenario(),
+            &spherical_harmonics_two_body_scenario(),
             &[0.0, 600.0],
             &ctx,
             &requirements,
         )
-        .expect("mock EGM resolver should bypass default env-var resolution");
+        .expect("mock gravity coeff resolver should bypass default env-var resolution");
 
         match env
             .resolved_perturbation_specs()
             .first()
-            .expect("resolved EGM perturbation should exist")
+            .expect("resolved spherical harmonics perturbation should exist")
         {
             ResolvedPerturbationSpec::Gravity(spec) => match &spec.model {
-                GravityModel::Egm2008 {
+                GravityModel::SphericalHarmonics {
                     coefficients_file,
                     degree,
                     order,
                 } => {
-                    assert_eq!(coefficients_file, "mock://earth.egm");
+                    assert_eq!(coefficients_file, "mock://earth.coefficients");
                     assert_eq!(*degree, 8);
                     assert_eq!(*order, 6);
                 }
-                other => panic!("expected injected EGM gravity model, got {other:?}"),
+                other => panic!("expected spherical harmonics gravity model, got {other:?}"),
             },
             other => panic!("expected resolved gravity perturbation, got {other:?}"),
         }

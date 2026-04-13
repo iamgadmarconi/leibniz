@@ -1,6 +1,10 @@
 use super::{
-    Perturbation, PerturbationProviders, config::PerturbationConfig, drag, gravity,
-    gravity_egm2008, srp,
+    Perturbation, PerturbationProviders,
+    config::{
+        DragPerturbationConfig, GravityConfig, PerturbationConfig, SphericalHarmonicsConfig,
+        SrpConfig,
+    },
+    drag, gravity, gravity_spherical_harmonic, srp,
 };
 use crate::{dynamics::dynamics::providers::ProviderQuery, runtime::errors::LeibnizResult};
 
@@ -11,38 +15,72 @@ where
     match config {
         PerturbationConfig::Drag {
             body,
-            drag: drag_params,
+            drag,
             atmosphere,
         } => {
             let providers = PerturbationProviders::from_providers(env, &body);
-            drag::build_drag(drag_params, atmosphere, &providers)
+            drag::build_drag(DragPerturbationConfig { drag, atmosphere }, &providers)
         }
-        ref config @ PerturbationConfig::ZonalHarmonics { ref body, .. } => {
+        PerturbationConfig::ZonalHarmonics {
+            body,
+            body_mu,
+            body_radius,
+            j_coeffs,
+            pole_ra,
+            pole_dec,
+        } => {
             let providers = PerturbationProviders::from_providers(env, &body);
             gravity::build_zonal(
-                config
-                    .as_gravity_config()
-                    .expect("zonal harmonics variant should materialize a concrete config"),
+                GravityConfig {
+                    body,
+                    body_mu,
+                    body_radius,
+                    j_coeffs,
+                    pole_ra,
+                    pole_dec,
+                },
                 &providers,
             )
         }
-        ref config @ PerturbationConfig::Egm2008 { ref body, .. } => {
+        PerturbationConfig::SphericalHarmonics {
+            body,
+            body_mu,
+            body_radius,
+            coeff_path,
+            degree,
+            order,
+        } => {
             let providers = PerturbationProviders::from_providers(env, &body);
-            gravity_egm2008::build_egm2008(
-                config
-                    .as_egm2008_config()
-                    .expect("egm2008 variant should materialize a concrete config"),
+            gravity_spherical_harmonic::build_spherical_harmonics(
+                SphericalHarmonicsConfig {
+                    body,
+                    body_mu,
+                    body_radius,
+                    coeff_path,
+                    degree,
+                    order,
+                },
                 &providers,
             )
         }
-        ref config @ PerturbationConfig::Srp {
-            ref occulting_body, ..
+        PerturbationConfig::Srp {
+            occulting_body,
+            cr,
+            area_m2,
+            occulting_body_radius_km,
+            sun_radius_km,
+            eclipse_model,
         } => {
             let providers = PerturbationProviders::from_providers(env, &occulting_body);
             srp::build_srp(
-                config
-                    .as_srp_config()
-                    .expect("srp variant should materialize a concrete config"),
+                SrpConfig {
+                    occulting_body,
+                    cr,
+                    area_m2,
+                    occulting_body_radius_km,
+                    sun_radius_km,
+                    eclipse_model,
+                },
                 &providers,
             )
         }
@@ -202,5 +240,31 @@ mod tests {
         };
 
         assert!(err.to_string().contains("sun ephemeris"));
+    }
+
+    #[test]
+    fn build_source_consumes_tagged_config_without_rematching_helpers() {
+        let source = include_str!("build.rs").replace('\r', "");
+        let production_surface = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("build source should contain production code before tests");
+
+        assert!(
+            !production_surface.contains("ref config @"),
+            "builder should destructure PerturbationConfig once instead of rematching it"
+        );
+        assert!(
+            !production_surface.contains(".as_gravity_config("),
+            "builder should move zonal gravity config directly into the concrete builder"
+        );
+        assert!(
+            !production_surface.contains(".as_spherical_harmonics_config("),
+            "builder should move spherical harmonics config directly into the concrete builder"
+        );
+        assert!(
+            !production_surface.contains(".as_srp_config("),
+            "builder should move srp config directly into the concrete builder"
+        );
     }
 }

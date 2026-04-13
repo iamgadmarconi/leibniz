@@ -13,7 +13,10 @@ use pyo3::{
 
 use crate::{
     support::{
-        py_arrays::{parse_basis_matrices_3d, parse_positions_2d, parse_vec3_prefix_2d},
+        py_arrays::{
+            parse_basis_matrices_3d, parse_positions_2d, parse_vec3_prefix_2d,
+            validate_finite_array,
+        },
         py_errors::to_py_err,
     },
     types::{
@@ -27,10 +30,6 @@ use crate::{
         mission::scenario_spec::PyScenarioSpec,
     },
 };
-
-fn read_times(arr: &PyReadonlyArray1<'_, f64>) -> PyResult<Vec<f64>> {
-    Ok(arr.as_array().iter().copied().collect())
-}
 
 #[pyfunction]
 fn compute_elevation_series<'py>(
@@ -101,7 +100,7 @@ fn compute_footprint_series<'py>(
 ) -> PyResult<FootprintSeriesResult> {
     let pos = parse_positions_2d("positions", &positions)?;
     let vel = parse_positions_2d("velocities", &velocities)?;
-    let t = read_times(&times)?;
+    let t = validate_finite_array("times", times)?;
     let config = FootprintConfig {
         n_circular_boundary: n_boundary,
         n_rect_edge: n_boundary / 4,
@@ -142,7 +141,7 @@ fn compute_swath<'py>(
 ) -> PyResult<SwathResult> {
     let pos = parse_positions_2d("positions", &positions)?;
     let vel = parse_positions_2d("velocities", &velocities)?;
-    let t = read_times(&times)?;
+    let t = validate_finite_array("times", times)?;
     let spec = sensor.spec;
     let strip =
         py.detach(move || core_footprint::compute_swath(&spec, &pos, &vel, &t, body_radius_km));
@@ -236,7 +235,7 @@ fn parse_batch_item(_py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<Cover
     Ok(CoverageBatchItem {
         positions_bf: parse_positions_2d("positions", &positions)?,
         velocities_bf: parse_positions_2d("velocities", &velocities)?,
-        times: read_times(&times)?,
+        times: validate_finite_array("times", times)?,
         sensor: sensor.spec,
         body_radius_km,
         footprint_stride,

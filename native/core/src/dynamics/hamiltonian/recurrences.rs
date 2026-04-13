@@ -1,19 +1,30 @@
 /// Polynomial recurrence builders for CR3BP Hamiltonian assembly.
-///
-/// Owns the T (Chebyshev), R (Lindstedt-Poincare auxiliary), and A (Legendre)
-/// polynomial families built via classical three-term recurrences. These are
-/// the building blocks consumed by `assembly.rs` to form the full Hamiltonian.
-use crate::math::polynomial::algebra::C64;
+use super::point::LibrationPoint;
 use crate::math::polynomial::{
+    algebra::C64,
     base::IndexTables,
     ops::{self, Poly},
 };
+
+pub(super) struct CollinearRecurrences {
+    pub t: Vec<Poly>,
+    pub r: Vec<Poly>,
+}
+
+pub(super) struct TriangularRecurrences {
+    pub positive_x: Vec<Poly>,
+    pub negative_x: Vec<Poly>,
+}
+
+pub(super) enum RecurrenceSet {
+    Collinear(CollinearRecurrences),
+    Triangular(TriangularRecurrences),
+}
 
 fn build_position_basis(max_degree: usize, tables: &IndexTables) -> [Poly; 3] {
     std::array::from_fn(|axis| ops::poly_variable(axis, max_degree, tables))
 }
 
-/// rho^2 = x^2 + y^2 + z^2, used by all three recurrence families.
 fn build_rho_squared(position: &[Poly; 3], max_degree: usize, tables: &IndexTables) -> Poly {
     let one = C64::new(1.0, 0.0);
     let x2 = ops::multiply(&position[0], &position[0], max_degree, tables);
@@ -26,14 +37,6 @@ fn build_rho_squared(position: &[Poly; 3], max_degree: usize, tables: &IndexTabl
     r
 }
 
-// ---------------------------------------------------------------------------
-// Chebyshev T_n for collinear inverse-distance expansions
-// ---------------------------------------------------------------------------
-
-/// Compute Chebyshev polynomials T_0 .. T_{max_degree} via the recurrence
-///   T_0 = 1,  T_1 = x,
-///   T_n = ((2n-1)/n) x T_{n-1} - ((n-1)/n) rho^2 T_{n-2}
-/// where rho^2 = x^2 + y^2 + z^2.
 fn build_t_recurrence_with_basis(
     position: &[Poly; 3],
     max_degree: usize,
@@ -42,7 +45,6 @@ fn build_t_recurrence_with_basis(
     let one = C64::new(1.0, 0.0);
     let mut ts: Vec<Poly> = Vec::with_capacity(max_degree + 1);
 
-    // T_0 = 1
     let mut t0 = ops::zero_list(max_degree, tables);
     if !t0[0].is_empty() {
         t0[0][0] = one;
@@ -53,7 +55,6 @@ fn build_t_recurrence_with_basis(
         return ts;
     }
 
-    // T_1 = x
     ts.push(position[0].clone());
 
     if max_degree < 2 {
@@ -83,13 +84,6 @@ pub(super) fn build_t_recurrence(max_degree: usize, tables: &IndexTables) -> Vec
     build_t_recurrence_with_basis(&position, max_degree, tables)
 }
 
-// ---------------------------------------------------------------------------
-// Auxiliary R_n for Lindstedt-Poincare
-// ---------------------------------------------------------------------------
-
-/// R_n polynomials with recurrence
-///   R_0 = -1,  R_1 = -3x,
-///   R_n = ((2n+3)/(n+2)) x R_{n-1} - ((2n+2)/(n+2)) T_n - ((n+1)/(n+2)) rho^2 R_{n-2}
 fn build_r_recurrence_with_basis(
     position: &[Poly; 3],
     poly_t: &[Poly],
@@ -98,7 +92,6 @@ fn build_r_recurrence_with_basis(
 ) -> Vec<Poly> {
     let mut rs: Vec<Poly> = Vec::with_capacity(max_degree + 1);
 
-    // R_0 = -1
     let mut r0 = ops::zero_list(max_degree, tables);
     if !r0[0].is_empty() {
         r0[0][0] = C64::new(-1.0, 0.0);
@@ -109,7 +102,6 @@ fn build_r_recurrence_with_basis(
         return rs;
     }
 
-    // R_1 = -3x
     let mut r1 = ops::zero_list(max_degree, tables);
     ops::add_inplace(&mut r1, &position[0], C64::new(-3.0, 0.0), None);
     rs.push(r1);
@@ -144,13 +136,6 @@ pub(super) fn build_r_recurrence(max_degree: usize, tables: &IndexTables) -> Vec
     build_r_recurrence_with_basis(&position, &poly_t, max_degree, tables)
 }
 
-// ---------------------------------------------------------------------------
-// Legendre-type A_n for triangular points
-// ---------------------------------------------------------------------------
-
-/// Legendre-type polynomials A_n for inverse-distance expansions around L4/L5.
-///   A_0 = 1,  A_1 = d_x*x + d_y*y,
-///   A_{n+1} = ((2n+1)/(n+1)) dot*A_n - (n/(n+1)) rho^2*A_{n-1}
 fn build_a_recurrence_with_basis(
     position: &[Poly; 3],
     direction: (f64, f64),
@@ -161,7 +146,6 @@ fn build_a_recurrence_with_basis(
     let one = C64::new(1.0, 0.0);
     let mut as_: Vec<Poly> = Vec::with_capacity(max_degree + 1);
 
-    // A_0 = 1
     let mut a0 = ops::zero_list(max_degree, tables);
     if !a0[0].is_empty() {
         a0[0][0] = one;
@@ -172,7 +156,6 @@ fn build_a_recurrence_with_basis(
         return as_;
     }
 
-    // A_1 = d_x*x + d_y*y
     let mut a1 = ops::zero_list(max_degree, tables);
     if d_x != 0.0 {
         ops::add_inplace(&mut a1, &position[0], C64::new(d_x, 0.0), None);
@@ -186,7 +169,6 @@ fn build_a_recurrence_with_basis(
         return as_;
     }
 
-    // dot product polynomial = d_x*x + d_y*y
     let mut dot = ops::zero_list(max_degree, tables);
     if d_x != 0.0 {
         ops::add_inplace(&mut dot, &position[0], C64::new(d_x, 0.0), None);
@@ -223,10 +205,90 @@ pub(super) fn build_a_recurrence(
     build_a_recurrence_with_basis(&position, direction, max_degree, tables)
 }
 
+pub(super) fn build_collinear_recurrences(
+    max_degree: usize,
+    tables: &IndexTables,
+) -> CollinearRecurrences {
+    let position = build_position_basis(max_degree, tables);
+    let t = build_t_recurrence_with_basis(&position, max_degree, tables);
+    let r = build_r_recurrence_with_basis(&position, &t, max_degree, tables);
+    CollinearRecurrences { t, r }
+}
+
+pub(super) fn build_triangular_recurrences(
+    sign: f64,
+    max_degree: usize,
+    tables: &IndexTables,
+) -> TriangularRecurrences {
+    let position = build_position_basis(max_degree, tables);
+    let sqrt3_half = (3.0_f64).sqrt() / 2.0;
+    TriangularRecurrences {
+        positive_x: build_a_recurrence_with_basis(
+            &position,
+            (0.5, sign * sqrt3_half),
+            max_degree,
+            tables,
+        ),
+        negative_x: build_a_recurrence_with_basis(
+            &position,
+            (-0.5, sign * sqrt3_half),
+            max_degree,
+            tables,
+        ),
+    }
+}
+
+pub(super) fn build_recurrence_set(
+    point: &LibrationPoint,
+    max_degree: usize,
+    tables: &IndexTables,
+) -> RecurrenceSet {
+    match point {
+        LibrationPoint::Collinear(_) => {
+            RecurrenceSet::Collinear(build_collinear_recurrences(max_degree, tables))
+        }
+        LibrationPoint::Triangular(data) => {
+            RecurrenceSet::Triangular(build_triangular_recurrences(data.sign, max_degree, tables))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{dynamics::hamiltonian::COEFF_ZERO_TOL, math::polynomial::base::encode_multiindex};
+    use super::{
+        super::{
+            COEFF_ZERO_TOL,
+            point::{CollinearPointData, LibrationPoint, TriangularPointData},
+        },
+        *,
+    };
+    use crate::math::polynomial::{
+        algebra::C64,
+        base::{IndexTables, encode_multiindex},
+    };
+
+    fn sample_collinear_point() -> LibrationPoint {
+        LibrationPoint::Collinear(CollinearPointData {
+            mu: 0.01215,
+            gamma: 0.15,
+            sign: 1.0,
+            a: -0.8,
+            cn_coeffs: vec![0.0, 0.0, 1.25, -0.5, 0.2],
+            linear_modes: (0.0, 0.0, 0.0),
+            nf_transform: [[C64::new(0.0, 0.0); 6]; 6],
+            nf_transform_inv: [[C64::new(0.0, 0.0); 6]; 6],
+        })
+    }
+
+    fn sample_triangular_point() -> LibrationPoint {
+        LibrationPoint::Triangular(TriangularPointData {
+            mu: 0.01215,
+            sign: 1.0,
+            linear_modes: (0.0, 0.0, 0.0),
+            nf_transform: [[C64::new(0.0, 0.0); 6]; 6],
+            nf_transform_inv: [[C64::new(0.0, 0.0); 6]; 6],
+        })
+    }
 
     #[test]
     fn t_recurrence_builds_identity_seed_terms() {
@@ -264,5 +326,29 @@ mod tests {
 
         assert!((as_[1][1][x_idx] - C64::new(0.5, 0.0)).norm() < COEFF_ZERO_TOL);
         assert!((as_[1][1][y_idx] - C64::new(-0.25, 0.0)).norm() < COEFF_ZERO_TOL);
+    }
+
+    #[test]
+    fn recurrence_set_dispatch_builds_collinear_t_and_r_families() {
+        let tables = IndexTables::new(2);
+        let recurrences = build_recurrence_set(&sample_collinear_point(), 2, &tables);
+        let RecurrenceSet::Collinear(collinear) = recurrences else {
+            panic!("expected collinear recurrence set");
+        };
+
+        assert_eq!(collinear.t.len(), 3);
+        assert_eq!(collinear.r.len(), 3);
+    }
+
+    #[test]
+    fn recurrence_set_dispatch_builds_triangular_inverse_distance_families() {
+        let tables = IndexTables::new(2);
+        let recurrences = build_recurrence_set(&sample_triangular_point(), 2, &tables);
+        let RecurrenceSet::Triangular(triangular) = recurrences else {
+            panic!("expected triangular recurrence set");
+        };
+
+        assert_eq!(triangular.positive_x.len(), 3);
+        assert_eq!(triangular.negative_x.len(), 3);
     }
 }

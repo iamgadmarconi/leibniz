@@ -201,11 +201,12 @@ An implementer starting the full migration should:
 Each phase is independently revertible per the rollback rule in
 trait-contracts.md.
 
-## Exempt (construction/resolution sites)
+## Exempt (construction/resolution/validation sites)
 
-These files construct `ResolvedEnvironment` and are exempt from the facet
-migration. They may reference the concrete type:
+These files construct or validate `ResolvedEnvironment` and are exempt from
+the consumer facet migration. They may reference the concrete type:
 
 - `native/core/src/dynamics/dynamics/providers/resolution.rs`
+- `native/core/src/dynamics/dynamics/providers/validation.rs`
 - `native/core/src/dynamics/dynamics/providers/mod.rs`
 - `native/core/src/runtime/context.rs`

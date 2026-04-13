@@ -8,7 +8,7 @@
 use super::{
     events::{EventLocator, EventOptions},
     finite_burn::FiniteBurnExecutor,
-    response::{EventRecord, IntegrationSegment, RuntimeHistory, segment_output_grid},
+    response::{EventRecord, IntegrationSegment},
     service::{
         PreparedBurnTrigger, PreparedCommandOutcome, PreparedExecutionPlan, PreparedRuntimeCommand,
     },
@@ -16,8 +16,11 @@ use super::{
 use crate::{
     dynamics::{
         integrators::IntegratorConfig,
-        maneuvers::segment::{
-            SegmentResult, apply_dv, propagate_segment, resolve_burn_origin, resolve_dv,
+        maneuvers::{
+            event_search::find_nth_event,
+            segment::{
+                SegmentResult, apply_dv, propagate_segment, resolve_burn_origin, resolve_dv,
+            },
         },
     },
     runtime::errors::LeibnizResult,
@@ -90,6 +93,152 @@ pub(crate) enum EventAction {
     Stop,
     /// Replace the current propagation state and continue.
     ResetState(Vec<f64>),
+}
+
+pub(crate) struct RuntimeHistory {
+    pub(crate) dim: Option<usize>,
+    pub(crate) times: Vec<f64>,
+    pub(crate) states_flat: Vec<f64>,
+    pub(crate) derivatives_flat: Vec<f64>,
+}
+
+impl RuntimeHistory {
+    pub(crate) fn new() -> Self {
+        Self {
+            dim: None,
+            times: Vec::new(),
+            states_flat: Vec::new(),
+            derivatives_flat: Vec::new(),
+        }
+    }
+
+    pub(crate) fn append_segment(
+        &mut self,
+        times: Vec<f64>,
+        states_flat: Vec<f64>,
+        derivatives_flat: Vec<f64>,
+    ) -> LeibnizResult<()> {
+        if times.is_empty() {
+            return Ok(());
+        }
+
+        let dim = states_flat.len() / times.len();
+        if dim == 0 || states_flat.len() != times.len() * dim {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "segment history shape does not match segment time grid",
+            ));
+        }
+        if derivatives_flat.len() != states_flat.len() {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "segment derivatives do not align with segment state history",
+            ));
+        }
+
+        match self.dim {
+            Some(existing) if existing != dim => {
+                return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                    "maneuver runtime produced inconsistent state dimensions: {existing} then {dim}"
+                )));
+            }
+            Some(_) => {}
+            None => self.dim = Some(dim),
+        }
+
+        if times.windows(2).any(|pair| pair[1] <= pair[0]) {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "segment times must be strictly increasing",
+            ));
+        }
+
+        let row_offset = match (self.times.last().copied(), times.first().copied()) {
+            (Some(previous), Some(current)) if (current - previous).abs() <= 1.0e-12 => {
+                let state_start = self.states_flat.len().saturating_sub(dim);
+                self.states_flat[state_start..].copy_from_slice(&states_flat[..dim]);
+                let deriv_start = self.derivatives_flat.len().saturating_sub(dim);
+                self.derivatives_flat[deriv_start..].copy_from_slice(&derivatives_flat[..dim]);
+                1
+            }
+            (Some(previous), Some(current)) if current < previous => {
+                return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                    "maneuver runtime produced non-monotonic segment times: {previous} then {current}"
+                )));
+            }
+            _ => 0,
+        };
+
+        if row_offset >= times.len() {
+            return Ok(());
+        }
+
+        self.times.extend(times.into_iter().skip(row_offset));
+        self.states_flat
+            .extend(states_flat.into_iter().skip(row_offset * dim));
+        self.derivatives_flat
+            .extend(derivatives_flat.into_iter().skip(row_offset * dim));
+        Ok(())
+    }
+
+    pub(crate) fn into_integration_result(
+        self,
+        final_state: Vec<f64>,
+        accepted_steps: usize,
+        rejected_steps: usize,
+        event_hit: bool,
+        event_time: Option<f64>,
+        event_state: Option<Vec<f64>>,
+        event_edge: Option<crate::dynamics::events::EventEdge>,
+        event_value: Option<f64>,
+    ) -> crate::dynamics::integrators::IntegrationResult {
+        crate::dynamics::integrators::IntegrationResult {
+            dim: self.dim.unwrap_or(final_state.len()),
+            times: self.times,
+            states_flat: self.states_flat,
+            derivatives_flat: self.derivatives_flat,
+            internal_times: None,
+            internal_states_flat: None,
+            accepted_steps,
+            rejected_steps,
+            event_hit,
+            event_time,
+            event_state,
+            event_edge,
+            event_value,
+        }
+    }
+}
+
+pub(crate) fn segment_output_grid(
+    requested_t_eval: &[f64],
+    t_start: f64,
+    t_end: f64,
+    min_steps: usize,
+) -> Vec<f64> {
+    let mut times: Vec<f64> = requested_t_eval
+        .iter()
+        .copied()
+        .filter(|time| *time > t_start + 1.0e-12 && *time < t_end - 1.0e-12)
+        .collect();
+    times.insert(0, t_start);
+    times.push(t_end);
+
+    if times.len() < min_steps {
+        times.extend(crate::dynamics::maneuvers::segment::linspace(
+            t_start, t_end, min_steps,
+        ));
+    }
+
+    times.sort_by(|left, right| left.total_cmp(right));
+    let mut deduped: Vec<f64> = Vec::with_capacity(times.len());
+    for time in times {
+        let should_push = match deduped.last().copied() {
+            Some(previous) => (time - previous).abs() > 1.0e-12,
+            None => true,
+        };
+        if should_push {
+            deduped.push(time);
+        }
+    }
+    deduped
 }
 
 // ── EventDispatcher ─────────────────────────────────────────────────────────
@@ -412,7 +561,7 @@ impl<'event> EventDispatcher<'event> {
                     }
 
                     // Search for the event
-                    let Some((event_time, _)) = self.find_nth_trigger_event(
+                    let Some((event_time, _)) = find_nth_event(
                         coast_dynamics,
                         &current_state,
                         current_time,
@@ -512,7 +661,7 @@ impl<'event> EventDispatcher<'event> {
                     );
                 }
                 PreparedRuntimeCommand::Finite(finite) => {
-                    let executor = FiniteBurnExecutor::new(finite, &finite.guidance, &integrator);
+                    let executor = FiniteBurnExecutor::from_runtime(finite, &integrator);
                     let mut event_fn = self.build_event_fn(finite.dynamics.model.dim())?;
                     let executed = executor.execute(
                         &current_state,
@@ -649,113 +798,6 @@ impl<'event> EventDispatcher<'event> {
         *next_segment_index += 1;
         Ok(())
     }
-
-    fn find_nth_trigger_event(
-        &self,
-        model: &dyn crate::dynamics::dynamics::DynamicsModel,
-        y0: &[f64],
-        t_start: f64,
-        t_end: f64,
-        condition: &crate::dynamics::maneuvers::event_conditions::PreparedEventCondition,
-        occurrence: u32,
-        integrator: IntegratorConfig,
-        steps: usize,
-    ) -> LeibnizResult<Option<(f64, Vec<f64>)>> {
-        if t_end - t_start < 1.0e-14 || occurrence == 0 {
-            return Ok(None);
-        }
-
-        let t_eval = crate::dynamics::maneuvers::segment::linspace(t_start, t_end, steps.max(10));
-        let no_event_options = EventOptions {
-            direction: 0,
-            terminal: false,
-            xtol: 1.0e-12,
-            gtol: 1.0e-12,
-        };
-        let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
-        let result = crate::dynamics::integrators::dispatch(
-            integrator,
-            &mut rhs_cb,
-            y0,
-            &t_eval,
-            true,
-            None,
-            &no_event_options,
-        )?;
-
-        let dim = model.dim();
-        let step_times = result.internal_times.as_ref().unwrap_or(&result.times);
-        let step_states = result
-            .internal_states_flat
-            .as_ref()
-            .unwrap_or(&result.states_flat);
-        if step_times.len() < 2 {
-            return Ok(None);
-        }
-
-        let built = condition.build_fn()?;
-        let direction = built.direction;
-        let mut func = built.func;
-        let mut g_prev = func(step_times[0], &step_states[0..dim])?;
-        let mut count = 0u32;
-
-        for step_index in 1..step_times.len() {
-            let t_step_end = step_times[step_index];
-            let state_step_end = &step_states[step_index * dim..(step_index + 1) * dim];
-            let g_new = func(t_step_end, state_step_end)?;
-
-            let crossed = if direction == 0 {
-                (g_prev < 0.0 && g_new >= 0.0) || (g_prev > 0.0 && g_new <= 0.0)
-            } else if direction > 0 {
-                g_prev < 0.0 && g_new >= 0.0
-            } else {
-                g_prev > 0.0 && g_new <= 0.0
-            };
-
-            if crossed {
-                count += 1;
-                if count == occurrence {
-                    let t_step_start = step_times[step_index - 1];
-                    let state_step_start = &step_states[(step_index - 1) * dim..step_index * dim];
-                    let built = condition.build_fn()?;
-                    let mut refine_func = built.func;
-                    let mut event_fn =
-                        crate::dynamics::integrators::EventFn::Custom(&mut *refine_func);
-                    let mut rhs_cb = |t: f64, y: &[f64], out: &mut [f64]| model.rhs(t, y, out);
-                    let refine_eval =
-                        crate::dynamics::maneuvers::segment::linspace(t_step_start, t_step_end, 5);
-                    let refine_result = crate::dynamics::integrators::dispatch(
-                        integrator,
-                        &mut rhs_cb,
-                        state_step_start,
-                        &refine_eval,
-                        false,
-                        Some(&mut event_fn),
-                        &EventOptions {
-                            direction: built.direction,
-                            terminal: true,
-                            xtol: 1.0e-12,
-                            gtol: 1.0e-12,
-                        },
-                    )?;
-
-                    if refine_result.event_hit {
-                        let t_event = refine_result.event_time.unwrap_or(f64::NAN);
-                        let state_event = refine_result.event_state.unwrap_or_else(|| {
-                            let n = refine_result.times.len();
-                            refine_result.states_flat[(n - 1) * dim..n * dim].to_vec()
-                        });
-                        return Ok(Some((t_event, state_event)));
-                    }
-                    return Ok(None);
-                }
-            }
-
-            g_prev = g_new;
-        }
-
-        Ok(None)
-    }
 }
 
 // ── Internal helpers ────────────────────────────────────────────────────────
@@ -858,5 +900,20 @@ mod tests {
         dispatcher.check_crossings(&event_segment(3.0));
 
         assert_eq!(dispatcher.characterize(), EventAction::Continue);
+    }
+
+    #[test]
+    fn dispatcher_routes_trigger_search_through_shared_event_search() {
+        let source = include_str!("event_dispatch.rs");
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_source.contains("event_search::find_nth_event"),
+            "event dispatcher should reuse the shared maneuver event search helper"
+        );
+        assert!(
+            !production_source.contains("fn find_nth_trigger_event("),
+            "event dispatcher should not retain a local duplicate of nth-event search"
+        );
     }
 }

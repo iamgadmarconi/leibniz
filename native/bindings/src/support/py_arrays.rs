@@ -178,6 +178,21 @@ pub(crate) fn parse_matrix_2d_flat_min_cols(
     parse_matrix_2d_impl(label, values, None, Some(min_dim), false)
 }
 
+pub(crate) fn parse_matrix_rows_2d(
+    label: &str,
+    values: &PyReadonlyArray2<'_, f64>,
+) -> PyResult<Vec<Vec<f64>>> {
+    let (flat, rows, cols) = parse_matrix_2d_impl(label, values, None, None, false)?;
+    if cols == 0 {
+        return Ok(vec![Vec::new(); rows]);
+    }
+    Ok(flat
+        .chunks_exact(cols)
+        .take(rows)
+        .map(|row| row.to_vec())
+        .collect())
+}
+
 pub(crate) fn validate_state_row_list(
     name: &str,
     rows: Vec<Vec<f64>>,
@@ -318,7 +333,9 @@ mod tests {
     use numpy::{IntoPyArray, PyArray2, PyArrayMethods, ndarray::Array3};
     use pyo3::Python;
 
-    use super::{parse_basis_matrices_3d, parse_positions_2d, validate_state_row_list};
+    use super::{
+        parse_basis_matrices_3d, parse_matrix_rows_2d, parse_positions_2d, validate_state_row_list,
+    };
 
     #[test]
     fn parse_positions_2d_rejects_non_finite_values() {
@@ -346,6 +363,24 @@ mod tests {
                 .expect_err("non-(n,3,3) basis arrays should be rejected");
 
             assert!(err.to_string().contains("(n, 3, 3)"));
+        });
+    }
+
+    #[test]
+    fn parse_matrix_rows_2d_preserves_rows_for_variable_width_samples() {
+        Python::initialize();
+        Python::attach(|py| {
+            let states =
+                PyArray2::from_vec2(py, &[vec![1.0, 2.0, 3.0, 4.0], vec![5.0, 6.0, 7.0, 8.0]])
+                    .expect("state matrix should allocate");
+
+            let rows = parse_matrix_rows_2d("trajectory_states", &states.readonly())
+                .expect("generic row parsing should succeed");
+
+            assert_eq!(
+                rows,
+                vec![vec![1.0, 2.0, 3.0, 4.0], vec![5.0, 6.0, 7.0, 8.0]]
+            );
         });
     }
 

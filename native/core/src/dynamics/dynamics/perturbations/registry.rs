@@ -1,4 +1,4 @@
-use super::{config::PerturbationKind, drag, gravity, gravity_egm2008, srp};
+use super::{config::PerturbationKind, drag, gravity, gravity_spherical_harmonic, srp};
 
 pub(crate) struct PerturbationDescriptor {
     pub kind: PerturbationKind,
@@ -7,7 +7,7 @@ pub(crate) struct PerturbationDescriptor {
 
 const PERTURBATION_DESCRIPTORS: [PerturbationDescriptor; 4] = [
     gravity::zonal_harmonics_descriptor(),
-    gravity_egm2008::descriptor(),
+    gravity_spherical_harmonic::descriptor(),
     drag::descriptor(),
     srp::descriptor(),
 ];

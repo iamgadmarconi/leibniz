@@ -74,37 +74,23 @@ pub(crate) fn build_srp(
     config: SrpConfig,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
-    Ok(Box::new(SolarRadiationPressure::new(
-        config.cr,
-        config.area_m2.raw(),
-        config.eclipse_model,
-        config.sun_radius_km.raw(),
-        config.occulting_body_radius_km.raw(),
-        providers,
-    )?))
+    Ok(Box::new(SolarRadiationPressure::new(config, providers)?))
 }
 
 impl SolarRadiationPressure {
-    pub(crate) fn new(
-        cr: f64,
-        area_m2: f64,
-        eclipse_model: EclipseModel,
-        sun_radius_km: f64,
-        occulting_body_radius_km: f64,
-        providers: &PerturbationProviders,
-    ) -> LeibnizResult<Self> {
+    pub(crate) fn new(config: SrpConfig, providers: &PerturbationProviders) -> LeibnizResult<Self> {
         let sun_provider = providers.sun.as_ref().ok_or_else(|| {
             LeibnizError::ValueError("SRP requires sun ephemeris (sun_positions_flat)".into())
         })?;
         Ok(Self {
-            cr,
-            area_m2,
+            cr: config.cr,
+            area_m2: config.area_m2.raw(),
             au_km: AU_KM,
             p_sr: P_SR_KM,
             sun_provider: sun_provider.clone(),
-            eclipse_model,
-            sun_radius_km,
-            occulting_body_radius_km,
+            eclipse_model: config.eclipse_model,
+            sun_radius_km: config.sun_radius_km.raw(),
+            occulting_body_radius_km: config.occulting_body_radius_km.raw(),
             shadow_body_provider: providers.ephemeris.clone(),
         })
     }
@@ -358,7 +344,7 @@ mod tests {
     use super::{AU_KM, EclipseModel, SolarRadiationPressure};
     use crate::dynamics::dynamics::{
         DynamicsState, TranslationalMassState7, TranslationalState6,
-        perturbations::{Perturbation, ephemeris::EphemerisProvider},
+        perturbations::{Perturbation, config::SrpConfig, ephemeris::EphemerisProvider},
     };
 
     fn fixed_sun_provider() -> Arc<EphemerisProvider> {
@@ -371,14 +357,26 @@ mod tests {
         )
     }
 
+    fn srp_config() -> SrpConfig {
+        SrpConfig {
+            occulting_body: crate::mission::scenario::BodyId::new("earth")
+                .expect("body id should build"),
+            cr: 1.2,
+            area_m2: crate::runtime::units::AreaM2::new(2.0),
+            occulting_body_radius_km: crate::runtime::units::BodyRadiusKm::new(6378.0),
+            sun_radius_km: crate::runtime::units::BodyRadiusKm::new(696_340.0),
+            eclipse_model: EclipseModel::Cylindrical,
+        }
+    }
+
     #[test]
     fn srp_acceleration_for_state_uses_live_mass_from_mass_extended_state() {
         let srp = SolarRadiationPressure::new(
-            1.2,
-            2.0,
-            EclipseModel::Cylindrical,
-            0.0,
-            0.0,
+            SrpConfig {
+                occulting_body_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
+                sun_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
+                ..srp_config()
+            },
             &super::PerturbationProviders {
                 sun: Some(fixed_sun_provider()),
                 ..super::PerturbationProviders::default()
@@ -413,11 +411,11 @@ mod tests {
     #[test]
     fn srp_state_path_ignores_non_mass_extended_state() {
         let srp = SolarRadiationPressure::new(
-            1.2,
-            2.0,
-            EclipseModel::Cylindrical,
-            0.0,
-            0.0,
+            SrpConfig {
+                occulting_body_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
+                sun_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
+                ..srp_config()
+            },
             &super::PerturbationProviders {
                 sun: Some(fixed_sun_provider()),
                 ..super::PerturbationProviders::default()
@@ -433,5 +431,19 @@ mod tests {
         srp.acceleration_for_state(0.0, &translational.encode(), &mut accel);
 
         assert_eq!(accel, [0.0; 3]);
+    }
+
+    #[test]
+    fn solar_radiation_pressure_constructor_accepts_typed_config() {
+        let srp = SolarRadiationPressure::new(
+            srp_config(),
+            &super::PerturbationProviders {
+                sun: Some(fixed_sun_provider()),
+                ..super::PerturbationProviders::default()
+            },
+        )
+        .expect("typed srp config should build the perturbation");
+
+        assert_eq!(srp.term_id(), "srp");
     }
 }
