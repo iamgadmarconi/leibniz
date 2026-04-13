@@ -19,6 +19,13 @@ use super::types::{TisserandBodySpec, TisserandContour, TisserandGrid};
 const AU_KM: f64 = 149_597_870.7;
 const MU_SUN: f64 = 132_712_440_041.94;
 
+/// Maximum iterations for the Newton solver in Tisserand r_a computation.
+const NEWTON_MAX_ITER: usize = 50;
+/// Convergence tolerance for the Newton solver (applied to step size).
+const NEWTON_CONVERGENCE_TOL: f64 = 1e-6;
+/// Tolerance for the final Tisserand parameter residual check.
+const NEWTON_STEP_TOL: f64 = 1e-3;
+
 /// Compute Tisserand contour grid for a single body.
 ///
 /// Returns contours of constant v-infinity in the (r_p, r_a) plane
@@ -122,7 +129,7 @@ fn solve_ra_from_tisserand(tisserand: f64, a_p: f64, r_p: f64) -> Option<f64> {
     // Initial guess: assume circular orbit, r_a = r_p
     let mut r_a = r_p.max(a_p);
 
-    for _ in 0..50 {
+    for _ in 0..NEWTON_MAX_ITER {
         let s = r_p + r_a;
         if s <= 0.0 {
             return None;
@@ -138,10 +145,6 @@ fn solve_ra_from_tisserand(tisserand: f64, a_p: f64, r_p: f64) -> Option<f64> {
         // Derivative with respect to r_a
         let df_ds = -2.0 * a_p / (s * s);
         let dsqrt_dra = if sqrt_arg > 1.0e-30 {
-            // d/dr_a sqrt(2*r_p*r_a / (s*a_p))
-            // = 1/(2*sqrt_val) * (2*r_p*s - 2*r_p*r_a) / (s^2 * a_p)
-            // = r_p / (sqrt_val * s^2 * a_p) * (s - r_a)
-            // = r_p^2 / (sqrt_val * s^2 * a_p)
             r_p * r_p / (sqrt_val * s * s * a_p)
         } else {
             0.0
@@ -159,7 +162,7 @@ fn solve_ra_from_tisserand(tisserand: f64, a_p: f64, r_p: f64) -> Option<f64> {
             r_a = r_p;
         }
 
-        if delta.abs() < 1.0e-6 {
+        if delta.abs() < NEWTON_CONVERGENCE_TOL {
             return Some(r_a);
         }
     }
@@ -171,7 +174,7 @@ fn solve_ra_from_tisserand(tisserand: f64, a_p: f64, r_p: f64) -> Option<f64> {
         return None;
     }
     let t_check = 2.0 * a_p / s + 2.0 * sqrt_arg.sqrt();
-    if (t_check - tisserand).abs() < 1.0e-3 {
+    if (t_check - tisserand).abs() < NEWTON_STEP_TOL {
         Some(r_a)
     } else {
         None

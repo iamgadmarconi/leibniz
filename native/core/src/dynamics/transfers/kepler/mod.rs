@@ -6,15 +6,76 @@ use crate::math::numerics::{
 };
 
 // ---------------------------------------------------------------------------
-// Mean anomaly → Eccentric anomaly (elliptic) or Gudermannian (hyperbolic).
+// Named constants for algorithm-controlling tolerances and thresholds.
+// ---------------------------------------------------------------------------
+
+/// Eccentricity below which an orbit is treated as elliptic vs hyperbolic.
+const ECCENTRICITY_THRESHOLD: f64 = 1.0;
+
+/// Eccentricity below which an orbit is considered near-circular and the
+/// Rodrigues rotation shortcut is used instead of ic2par/par2ic round-trip.
+const NEAR_CIRCULAR_TOL: f64 = 1e-6;
+
+/// Newton/Amsterdam solver convergence tolerance for Kepler's equation.
+const CONVERGENCE_TOL: f64 = 1e-13;
+
+// ---------------------------------------------------------------------------
+// OrbitalElements: named struct for classical orbital elements.
+// ---------------------------------------------------------------------------
+
+/// Classical orbital elements.
+/// All angles in radians. Semi-major axis in km.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrbitalElements {
+    /// Semi-major axis [km]
+    pub sma: f64,
+    /// Eccentricity [-]
+    pub ecc: f64,
+    /// Inclination [rad]
+    pub inc: f64,
+    /// Right ascension of ascending node [rad]
+    pub raan: f64,
+    /// Argument of periapsis [rad]
+    pub aop: f64,
+    /// Anomaly (eccentric or true, depending on context) [rad]
+    pub anomaly: f64,
+}
+
+impl OrbitalElements {
+    pub fn from_array(a: [f64; 6]) -> Self {
+        Self {
+            sma: a[0],
+            ecc: a[1],
+            inc: a[2],
+            raan: a[3],
+            aop: a[4],
+            anomaly: a[5],
+        }
+    }
+
+    pub fn to_array(&self) -> [f64; 6] {
+        [self.sma, self.ecc, self.inc, self.raan, self.aop, self.anomaly]
+    }
+
+    pub fn is_circular(&self, tol: f64) -> bool {
+        self.ecc < tol
+    }
+
+    pub fn is_hyperbolic(&self) -> bool {
+        self.ecc >= ECCENTRICITY_THRESHOLD
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mean anomaly -> Eccentric anomaly (elliptic) or Gudermannian (hyperbolic).
 // ---------------------------------------------------------------------------
 
 pub(crate) fn mean_to_eccentric(m: f64, e: f64) -> f64 {
-    if e < 1.0 {
+    if e < ECCENTRICITY_THRESHOLD {
         let x0 = m + e * m.cos();
         let mut f = |ea: f64| ea - e * ea.sin() - m;
         let mut df = |ea: f64| 1.0 - e * ea.cos();
-        newton(&mut f, &mut df, x0, 1e-13, 100).unwrap_or(m)
+        newton(&mut f, &mut df, x0, CONVERGENCE_TOL, 100).unwrap_or(m)
     } else {
         let mut f = |x: f64| e * x.tan() - (0.5 * x + FRAC_PI_4).tan().ln() - m;
         amsterdam(&mut f, -FRAC_PI_2 + 1e-8, FRAC_PI_2 - 1e-8, 1e-15, 500).unwrap_or(0.0)
@@ -36,23 +97,24 @@ pub fn propagate_keplerian_elements(
     dt: f64,
     mu: f64,
 ) -> ([f64; 3], [f64; 3]) {
-    let n = if e < 1.0 {
-        (mu / a_km.powi(3)).sqrt()
+    let elements = OrbitalElements { sma: a_km, ecc: e, inc: i, raan, aop, anomaly: mean_anomaly_0 };
+    let n = if !elements.is_hyperbolic() {
+        (mu / elements.sma.powi(3)).sqrt()
     } else {
-        (-mu / a_km.powi(3)).sqrt()
+        (-mu / elements.sma.powi(3)).sqrt()
     };
-    let m = mean_anomaly_0 + n * dt;
-    let m_wrapped = if e < 1.0 { m.rem_euclid(2.0 * PI) } else { m };
-    let ea = mean_to_eccentric(m_wrapped, e);
-    let elements = [a_km, e, i, raan, aop, ea];
-    par2ic(elements, mu)
+    let m = elements.anomaly + n * dt;
+    let m_wrapped = if !elements.is_hyperbolic() { m.rem_euclid(2.0 * PI) } else { m };
+    let ea = mean_to_eccentric(m_wrapped, elements.ecc);
+    let propagated = OrbitalElements { anomaly: ea, ..elements };
+    par2ic(propagated, mu)
 }
 
 /// Convert true anomaly to eccentric anomaly (elliptic) or Gudermannian (hyperbolic).
 ///
 /// All angles in radians.
 pub fn true_anomaly_to_eccentric_anomaly(ta_rad: f64, e: f64) -> f64 {
-    if e < 1.0 {
+    if e < ECCENTRICITY_THRESHOLD {
         let cos_ta = ta_rad.cos();
         let sin_ta = ta_rad.sin();
         let denom = 1.0 + e * cos_ta;
@@ -68,21 +130,20 @@ pub fn true_anomaly_to_eccentric_anomaly(ta_rad: f64, e: f64) -> f64 {
 
 /// Forward coast time from the current true anomaly to the next periapsis.
 ///
-/// `el`: Keplerian elements `[a, e, i, Ω, ω, ν]` (angles in radians).
+/// `el`: Keplerian elements `[a, e, i, Omega, omega, nu]` (angles in radians).
 /// Returns seconds until the next periapsis passage (always positive).
 pub fn time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
-    let a = el[0].abs();
-    let e = el[1];
-    let nu = el[5];
+    let oe = OrbitalElements::from_array(*el);
+    let a = oe.sma.abs();
 
-    if a <= 0.0 || e >= 1.0 || mu <= 0.0 {
+    if a <= 0.0 || oe.is_hyperbolic() || mu <= 0.0 {
         return 0.0;
     }
 
     let n = (mu / a.powi(3)).sqrt();
-    let ea = true_anomaly_to_eccentric_anomaly(nu, e);
-    let m_current = ea - e * ea.sin();
-    // Mean anomaly at periapsis is 0; forward delta is (2π - m_current) mod 2π
+    let ea = true_anomaly_to_eccentric_anomaly(oe.anomaly, oe.ecc);
+    let m_current = ea - oe.ecc * ea.sin();
+    // Mean anomaly at periapsis is 0; forward delta is (2pi - m_current) mod 2pi
     let dm = (std::f64::consts::TAU - m_current).rem_euclid(std::f64::consts::TAU);
     let dt = dm / n;
     // If essentially at periapsis already, return one full period
@@ -104,20 +165,18 @@ pub fn time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
 /// inbound leg (positive, approaching periapsis) from the outbound leg
 /// (negative, receding from periapsis).
 pub fn signed_time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
-    let a = el[0];
-    let e = el[1];
-    let nu = el[5];
+    let oe = OrbitalElements::from_array(*el);
 
-    if a.abs() < 1.0e-15 || mu <= 0.0 {
+    if oe.sma.abs() < 1.0e-15 || mu <= 0.0 {
         return 0.0;
     }
 
-    if e < 1.0 {
+    if !oe.is_hyperbolic() {
         // Elliptic: forward time to next periapsis (always positive).
-        let a_abs = a.abs();
+        let a_abs = oe.sma.abs();
         let n = (mu / a_abs.powi(3)).sqrt();
-        let ea = true_anomaly_to_eccentric_anomaly(nu, e);
-        let m_current = ea - e * ea.sin();
+        let ea = true_anomaly_to_eccentric_anomaly(oe.anomaly, oe.ecc);
+        let m_current = ea - oe.ecc * ea.sin();
         let dm = (std::f64::consts::TAU - m_current).rem_euclid(std::f64::consts::TAU);
         let dt = dm / n;
         if dt < 1.0 {
@@ -128,21 +187,21 @@ pub fn signed_time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
     } else {
         // Hyperbolic: signed time using Gudermannian parameterization
         // (consistent with propagate_kep's hyperbolic mean anomaly).
-        let a_abs = a.abs();
+        let a_abs = oe.sma.abs();
         let n = (mu / a_abs.powi(3)).sqrt();
 
-        // ic2par_ta normalises ν to [0, 2π).  Map back to signed range:
-        // ν ∈ (π, 2π) → inbound leg (approaching periapsis, ν_signed < 0).
-        // ν ∈ (0, π)  → outbound leg (receding from periapsis, ν_signed > 0).
-        let nu_signed = if nu > PI {
-            nu - std::f64::consts::TAU
+        // ic2par_ta normalises nu to [0, 2pi). Map back to signed range:
+        // nu in (pi, 2pi) -> inbound leg (approaching periapsis, nu_signed < 0).
+        // nu in (0, pi)   -> outbound leg (receding from periapsis, nu_signed > 0).
+        let nu_signed = if oe.anomaly > PI {
+            oe.anomaly - std::f64::consts::TAU
         } else {
-            nu
+            oe.anomaly
         };
 
-        let g = true_anomaly_to_eccentric_anomaly(nu_signed, e);
-        // Gudermannian mean anomaly: M = e·tan(G) − ln(tan(G/2 + π/4))
-        let m_hyp = e * g.tan() - (0.5 * g + FRAC_PI_4).tan().ln();
+        let g = true_anomaly_to_eccentric_anomaly(nu_signed, oe.ecc);
+        // Gudermannian mean anomaly: M = e*tan(G) - ln(tan(G/2 + pi/4))
+        let m_hyp = oe.ecc * g.tan() - (0.5 * g + FRAC_PI_4).tan().ln();
 
         if m_hyp.abs() < 1.0e-12 {
             return 0.0;
@@ -161,7 +220,7 @@ pub fn signed_time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
 // inclination (the caller rotates the frame to avoid this).
 // ---------------------------------------------------------------------------
 
-pub fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
+pub fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> OrbitalElements {
     // Clamp helper: acos argument must be in [-1, 1] to avoid NaN from
     // floating-point drift in near-circular or near-equatorial orbits.
     #[inline]
@@ -235,35 +294,34 @@ pub fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
         ni = 2.0 * PI - ni;
     }
 
-    let ea = if e < 1.0 {
+    let ea = if e < ECCENTRICITY_THRESHOLD {
         2.0 * (((1.0 - e) / (1.0 + e)).sqrt() * (ni / 2.0).tan()).atan()
     } else {
         2.0 * (((e - 1.0) / (e + 1.0)).sqrt() * (ni / 2.0).tan()).atan()
     };
 
-    [a, e, incl, omg, omp, ea]
+    OrbitalElements { sma: a, ecc: e, inc: incl, raan: omg, aop: omp, anomaly: ea }
 }
 
-/// Convert state vector to classical orbital elements [a, e, i, OM, om, true_anomaly].
+/// Convert state vector to classical orbital elements with true anomaly.
 ///
 /// Wrapper around `ic2par` that converts the eccentric anomaly output to true anomaly.
-/// All angles in radians.
+/// All angles in radians. Returns `[a, e, i, OM, om, true_anomaly]` for boundary
+/// compatibility with callers that use `[f64; 6]`.
 pub fn ic2par_ta(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
-    let mut el = ic2par(r0, v0, mu);
-    let ecc = el[1];
-    let ea = el[5];
-    let ta = if ecc < 1.0 {
-        let sin_ta = (1.0 - ecc * ecc).sqrt() * ea.sin() / (1.0 - ecc * ea.cos());
-        let cos_ta = (ea.cos() - ecc) / (1.0 - ecc * ea.cos());
+    let oe = ic2par(r0, v0, mu);
+    let ta = if !oe.is_hyperbolic() {
+        let sin_ta = (1.0 - oe.ecc * oe.ecc).sqrt() * oe.anomaly.sin() / (1.0 - oe.ecc * oe.anomaly.cos());
+        let cos_ta = (oe.anomaly.cos() - oe.ecc) / (1.0 - oe.ecc * oe.anomaly.cos());
         sin_ta.atan2(cos_ta)
     } else {
-        // Inverse of ic2par's Gudermannian: g = 2·atan(√((e−1)/(e+1))·tan(ν/2))
-        // ⇒ tan(ν/2) = √((e+1)/(e−1))·tan(g/2)
-        let tan_half = ((ecc + 1.0) / (ecc - 1.0)).sqrt() * (ea / 2.0).tan();
+        // Inverse of ic2par's Gudermannian: g = 2*atan(sqrt((e-1)/(e+1))*tan(nu/2))
+        // => tan(nu/2) = sqrt((e+1)/(e-1))*tan(g/2)
+        let tan_half = ((oe.ecc + 1.0) / (oe.ecc - 1.0)).sqrt() * (oe.anomaly / 2.0).tan();
         2.0 * tan_half.atan()
     };
-    el[5] = if ta < 0.0 { ta + 2.0 * PI } else { ta };
-    el
+    let ta_wrapped = if ta < 0.0 { ta + 2.0 * PI } else { ta };
+    OrbitalElements { anomaly: ta_wrapped, ..oe }.to_array()
 }
 
 // ---------------------------------------------------------------------------
@@ -273,17 +331,17 @@ pub fn ic2par_ta(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
 // For hyperbolas, a is negative and EA is the Gudermannian.
 // ---------------------------------------------------------------------------
 
-pub fn par2ic(e: [f64; 6], mu: f64) -> ([f64; 3], [f64; 3]) {
-    let a = e[0];
-    let ecc = e[1];
-    let i = e[2];
-    let omg = e[3];
-    let omp = e[4];
-    let ea = e[5];
+pub fn par2ic(oe: OrbitalElements, mu: f64) -> ([f64; 3], [f64; 3]) {
+    let a = oe.sma;
+    let ecc = oe.ecc;
+    let i = oe.inc;
+    let omg = oe.raan;
+    let omp = oe.aop;
+    let ea = oe.anomaly;
 
     let (xper, yper, xdotper, ydotper);
 
-    if ecc < 1.0 {
+    if !oe.is_hyperbolic() {
         let b = a * (1.0 - ecc * ecc).sqrt();
         let n = (mu / (a * a * a)).sqrt();
         let cos_ea = ea.cos();
@@ -366,13 +424,13 @@ pub fn propagate_kep(r0_in: [f64; 3], v0_in: [f64; 3], t: f64, mu: f64) -> ([f64
         return (r0_in, v0_in);
     }
 
-    // For near-circular orbits the ic2par → par2ic round-trip produces NaN
+    // For near-circular orbits the ic2par -> par2ic round-trip produces NaN
     // because the argument of periapsis and eccentric anomaly are undefined
-    // when e ≈ 0.  Use Rodrigues rotation about the angular momentum vector
-    // instead — this is exact for circular orbits and accurate for near-circular.
-    let el = ic2par_ta(r0_in, v0_in, mu);
-    if el[1] < 1.0e-6 && el[0] > 0.0 {
-        let period = 2.0 * PI * (el[0].powi(3) / mu).sqrt();
+    // when e ~ 0. Use Rodrigues rotation about the angular momentum vector
+    // instead -- this is exact for circular orbits and accurate for near-circular.
+    let oe_check = ic2par(r0_in, v0_in, mu);
+    if oe_check.is_circular(NEAR_CIRCULAR_TOL) && oe_check.sma > 0.0 {
+        let period = 2.0 * PI * (oe_check.sma.powi(3) / mu).sqrt();
         let angle = 2.0 * PI * t / period;
         let cos_a = angle.cos();
         let sin_a = angle.sin();
@@ -417,18 +475,18 @@ pub fn propagate_kep(r0_in: [f64; 3], v0_in: [f64; 3], t: f64, mu: f64) -> ([f64
         dd = [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0];
     }
 
-    let mut e = ic2par(r0, v0, mu);
+    let oe = ic2par(r0, v0, mu);
 
-    let m = if e[1] < 1.0 {
-        let m0 = e[5] - e[1] * e[5].sin();
-        m0 + (mu / e[0].powi(3)).sqrt() * t
+    let m = if !oe.is_hyperbolic() {
+        let m0 = oe.anomaly - oe.ecc * oe.anomaly.sin();
+        m0 + (mu / oe.sma.powi(3)).sqrt() * t
     } else {
-        let m0 = e[1] * e[5].tan() - (0.5 * e[5] + FRAC_PI_4).tan().ln();
-        m0 + (mu / (-e[0]).powi(3)).sqrt() * t
+        let m0 = oe.ecc * oe.anomaly.tan() - (0.5 * oe.anomaly + FRAC_PI_4).tan().ln();
+        m0 + (mu / (-oe.sma).powi(3)).sqrt() * t
     };
 
-    e[5] = mean_to_eccentric(m, e[1]);
-    let (r_prop, v_prop) = par2ic(e, mu);
+    let propagated = OrbitalElements { anomaly: mean_to_eccentric(m, oe.ecc), ..oe };
+    let (r_prop, v_prop) = par2ic(propagated, mu);
 
     let mut temp1 = [0.0; 3];
     let mut temp2 = [0.0; 3];

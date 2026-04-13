@@ -3,7 +3,7 @@ use std::f64::consts::PI;
 use super::{
     helpers::{lambert_geometry, lancaster_transfer_angle, minmax_distances},
     request::LambertRequest,
-    types::{LambertSolution, LambertSolveError, LambertSolverKind, MultiRevBranch},
+    types::{LambertSolution, LambertSolveError, LambertSolver, LambertSolverKind, MultiRevBranch},
 };
 use crate::math::numerics::math::{add3, cross3, scale3};
 
@@ -34,6 +34,15 @@ const SIGMA_FACTORS: [f64; 25] = [
     3.541_295_006_766_86e-31,
     7.105336187804402e-033,
 ];
+
+/// Lancaster-Blanchard algorithm for Lambert's problem.
+pub(crate) struct LancasterBlanchardSolver;
+
+impl LambertSolver for LancasterBlanchardSolver {
+    fn solve(&self, request: &LambertRequest) -> Result<LambertSolution, LambertSolveError> {
+        solve(request)
+    }
+}
 
 pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, LambertSolveError> {
     let tol = 1.0e-12;
