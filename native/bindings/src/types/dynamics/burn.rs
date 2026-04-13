@@ -551,7 +551,7 @@ impl PyImpulsiveBurn {
 
 impl PyImpulsiveBurn {
     /// Convert to the core `ImpulsiveBurnSpec`.
-    pub(crate) fn to_core_spec(&self) -> PyResult<ImpulsiveBurnSpec> {
+    pub(crate) fn to_core(&self) -> PyResult<ImpulsiveBurnSpec> {
         Ok(ImpulsiveBurnSpec {
             trigger: self.trigger.to_core(),
             delta_v: self.dv,
@@ -569,7 +569,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn to_core_spec_preserves_named_frame_origin_without_body_lookup() {
+    fn to_core_preserves_named_frame_origin_without_body_lookup() {
         let burn = PyImpulsiveBurn::new(
             [0.0, 0.1, 0.0],
             "vnb",
@@ -580,7 +580,7 @@ mod tests {
         .expect("burn should build");
 
         let spec = burn
-            .to_core_spec()
+            .to_core()
             .expect("frame-origin conversion should not need body_names");
 
         assert_eq!(spec.frame.basis, CoreBurnFrame::Vnb);
@@ -593,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn to_core_spec_preserves_central_body_frame_origin() {
+    fn to_core_preserves_central_body_frame_origin() {
         let burn = PyImpulsiveBurn::new(
             [0.0, 0.1, 0.0],
             "vnb",
@@ -603,13 +603,13 @@ mod tests {
         )
         .expect("burn should build");
 
-        let spec = burn.to_core_spec().expect("burn should convert");
+        let spec = burn.to_core().expect("burn should convert");
 
         assert_eq!(spec.frame.origin, FrameOriginRef::CentralBody);
     }
 
     #[test]
-    fn to_core_spec_preserves_symbolic_event_body_refs() {
+    fn to_core_preserves_symbolic_event_body_refs() {
         let trigger = PyEventTrigger::closest_approach("moon", None, None, None);
         let burn = PyImpulsiveBurn::new(
             [0.0, 0.1, 0.0],
@@ -621,7 +621,7 @@ mod tests {
         .expect("event-triggered burn should build");
 
         let spec = burn
-            .to_core_spec()
+            .to_core()
             .expect("event-trigger conversion should preserve symbolic body refs");
 
         assert_eq!(spec.frame.origin, FrameOriginRef::IntegrationOrigin);

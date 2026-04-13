@@ -30,7 +30,7 @@ impl PyManeuverCommand {
     #[pyo3(signature = (burn))]
     pub(crate) fn impulsive(burn: PyImpulsiveBurn) -> PyResult<Self> {
         Ok(Self {
-            inner: ManeuverCommand::Impulsive(burn.to_core_spec()?),
+            inner: ManeuverCommand::Impulsive(burn.to_core()?),
         })
     }
 

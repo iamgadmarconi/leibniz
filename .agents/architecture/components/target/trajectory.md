@@ -85,10 +85,18 @@ let expected = self.metadata.state_vector_dim()
 
 ### StateLayout Adapter Trait
 
-Do NOT create a `StateLayoutAdapter` trait. Current call-site count (3
-sites outside Trajectory) is below the extraction threshold. The
-`TrajectoryMetadata` enrichment above is sufficient. If future work adds
-a 4th+ call site, revisit then — not now.
+Do NOT create a `StateLayoutAdapter` trait. Current production
+call-site count (2 sites outside Trajectory) is below the extraction
+threshold of 3. The `TrajectoryMetadata` enrichment above is sufficient.
+
+The 2 production external sites are:
+- `transfers/manifold/types.rs` — validates `!= Translational6`
+- `transfers/request.rs` — rejects `== Arbitrary`
+
+Test assertions that read `metadata().state_layout` for verification
+do NOT count toward the extraction threshold — they verify the field
+value, not dispatch on it. If future work adds a 3rd+ production
+dispatch site, revisit then — not now.
 
 ## Industry Precedent
 

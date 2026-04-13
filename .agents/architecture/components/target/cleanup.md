@@ -386,13 +386,38 @@ pub(crate) struct MsisState {
 }
 ```
 
-Encapsulate `MsisCalcCache` behind methods:
+Encapsulate `MsisCalcCache` behind methods. The cache has two
+independent invalidation domains (altitude-dependent splines and
+globe-dependent profiles), so it exposes separate check/store methods
+for each rather than a single `is_valid_for`/`update` pair:
 
 ```rust
 impl MsisCalcCache {
-    pub(crate) fn invalidate(&mut self);
-    pub(crate) fn is_valid_for(&self, day: f64, utsec: f64, z: f64) -> bool;
-    pub(crate) fn update(&mut self, day: f64, utsec: f64, z: f64, result: &MsisOutput);
+    pub fn invalidate(&mut self);
+
+    // --- altitude-dependent cache ---
+    pub fn altitude_matches(&self, z: f64) -> bool;
+    pub fn store_altitude_spline(&mut self, z: f64, sz: SplineTable, iz: isize);
+    pub fn altitude_spline(&self) -> (&SplineTable, isize);
+
+    // --- globe-dependent cache ---
+    pub fn globe_matches(&self, input: &MsisCalcInput) -> bool;
+    pub fn store_globe_state(
+        &mut self,
+        input: &MsisCalcInput,
+        gf: [f64; MAXNBF],
+        tpro: TnProfile,
+        dpro: Vec<DnProfile>,
+    );
+    pub fn globe_factors(&self) -> &[f64; MAXNBF];
+    pub fn temperature_profile(&self) -> &TnProfile;
+    pub fn density_profile(&self, ispec: usize) -> &DnProfile;
+
+    // --- telemetry ---
+    pub fn record_hit(&mut self);
+    pub fn record_miss(&mut self);
+    pub fn stats(&self) -> CacheStats;
+    pub fn snapshot(&self) -> CacheSnapshot;
 }
 ```
 

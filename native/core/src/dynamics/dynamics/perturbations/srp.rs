@@ -106,6 +106,55 @@ impl SolarRadiationPressure {
         (self.area_m2 * 1.0e-6) / current_mass_kg
     }
 
+    fn acceleration_for_state_impl(
+        &self,
+        t: f64,
+        state: &[f64],
+        mut step: Option<&mut PerturbationStepContext>,
+        a_out: &mut [f64; 3],
+    ) {
+        let Some(current_mass_kg) = self.dynamic_mass_kg(state) else {
+            return;
+        };
+        let Some(position) = state.get(0..3) else {
+            return;
+        };
+
+        let sun = match step.as_mut() {
+            Some(s) => self.sun_provider.position_at_in_step(t, s),
+            None => self.sun_provider.position_at(t),
+        };
+        let r = [position[0], position[1], position[2]];
+        let to_sun = sub3(r, sun);
+        let r_sun = norm3(to_sun);
+        let r_sun2 = r_sun * r_sun;
+        if r_sun < 1.0 {
+            return;
+        }
+
+        let body_pos = if let Some(ref prov) = self.shadow_body_provider {
+            match step.as_mut() {
+                Some(s) => prov.position_at_in_step(t, s),
+                None => prov.position_at(t),
+            }
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let nu = self.shadow_function(&r, &sun, &body_pos);
+        if nu < 1.0e-10 {
+            return;
+        }
+
+        let au2_r2 = (self.au_km * self.au_km) / r_sun2;
+        let factor =
+            -nu * self.p_sr * self.cr * self.area_over_mass_km2_per_kg(current_mass_kg) * au2_r2
+                / r_sun;
+
+        a_out[0] += factor * to_sun[0];
+        a_out[1] += factor * to_sun[1];
+        a_out[2] += factor * to_sun[2];
+    }
+
     /// Cylindrical shadow test.  Returns 1.0 (sunlit) or 0.0 (eclipsed).
     fn cylindrical_shadow_function(&self, sc: &[f64; 3], sun: &[f64; 3], body: &[f64; 3]) -> f64 {
         if self.occulting_body_radius_km <= 0.0 {
@@ -246,40 +295,7 @@ impl Perturbation for SolarRadiationPressure {
     }
 
     fn acceleration_for_state(&self, t: f64, state: &[f64], a_out: &mut [f64; 3]) {
-        let Some(current_mass_kg) = self.dynamic_mass_kg(state) else {
-            return;
-        };
-        let Some(position) = state.get(0..3) else {
-            return;
-        };
-        let sun = self.sun_provider.position_at(t);
-
-        let r = [position[0], position[1], position[2]];
-        let to_sun = sub3(r, sun);
-        let r_sun = norm3(to_sun);
-        let r_sun2 = r_sun * r_sun;
-        if r_sun < 1.0 {
-            return;
-        }
-
-        let body_pos = if let Some(ref prov) = self.shadow_body_provider {
-            prov.position_at(t)
-        } else {
-            [0.0, 0.0, 0.0]
-        };
-        let nu = self.shadow_function(&r, &sun, &body_pos);
-        if nu < 1.0e-10 {
-            return;
-        }
-
-        let au2_r2 = (self.au_km * self.au_km) / r_sun2;
-        let factor =
-            -nu * self.p_sr * self.cr * self.area_over_mass_km2_per_kg(current_mass_kg) * au2_r2
-                / r_sun;
-
-        a_out[0] += factor * to_sun[0];
-        a_out[1] += factor * to_sun[1];
-        a_out[2] += factor * to_sun[2];
+        self.acceleration_for_state_impl(t, state, None, a_out);
     }
 
     fn acceleration_with_context(
@@ -300,40 +316,7 @@ impl Perturbation for SolarRadiationPressure {
         step: &mut PerturbationStepContext,
         a_out: &mut [f64; 3],
     ) {
-        let Some(current_mass_kg) = self.dynamic_mass_kg(state) else {
-            return;
-        };
-        let Some(position) = state.get(0..3) else {
-            return;
-        };
-
-        let sun = self.sun_provider.position_at_in_step(t, step);
-        let r = [position[0], position[1], position[2]];
-        let to_sun = sub3(r, sun);
-        let r_sun = norm3(to_sun);
-        let r_sun2 = r_sun * r_sun;
-        if r_sun < 1.0 {
-            return;
-        }
-
-        let body_pos = if let Some(ref prov) = self.shadow_body_provider {
-            prov.position_at_in_step(t, step)
-        } else {
-            [0.0, 0.0, 0.0]
-        };
-        let nu = self.shadow_function(&r, &sun, &body_pos);
-        if nu < 1.0e-10 {
-            return;
-        }
-
-        let au2_r2 = (self.au_km * self.au_km) / r_sun2;
-        let factor =
-            -nu * self.p_sr * self.cr * self.area_over_mass_km2_per_kg(current_mass_kg) * au2_r2
-                / r_sun;
-
-        a_out[0] += factor * to_sun[0];
-        a_out[1] += factor * to_sun[1];
-        a_out[2] += factor * to_sun[2];
+        self.acceleration_for_state_impl(t, state, Some(step), a_out);
     }
 }
 

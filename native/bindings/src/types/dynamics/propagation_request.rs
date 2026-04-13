@@ -82,7 +82,7 @@ impl PyPropagationRequest {
         let scenario = self.scenario.to_core()?;
         let spacecraft = self.spacecraft.to_core()?;
         let initial_state = self.state.to_core()?;
-        let options = self.options.to_core_options()?;
+        let options = self.options.to_core()?;
         let maneuver_plan = self
             .maneuver_plan
             .as_ref()

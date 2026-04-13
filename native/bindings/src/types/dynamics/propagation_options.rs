@@ -131,7 +131,7 @@ impl PyPropagationOptions {
 }
 
 impl PyPropagationOptions {
-    pub(crate) fn to_core_options(&self) -> PyResult<CorePropagationOptions> {
+    pub(crate) fn to_core(&self) -> PyResult<CorePropagationOptions> {
         CorePropagationOptions::new(
             self.t_eval.clone(),
             self.integrator.config.clone(),
