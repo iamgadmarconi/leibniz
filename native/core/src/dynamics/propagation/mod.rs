@@ -1,8 +1,11 @@
 pub mod batch;
 pub mod diagnostics;
+pub(crate) mod event_dispatch;
 pub mod events;
+pub(crate) mod finite_burn;
 pub mod options;
 pub mod request;
+pub(crate) mod response;
 pub mod service;
 mod shared_context;
 pub use batch::{
