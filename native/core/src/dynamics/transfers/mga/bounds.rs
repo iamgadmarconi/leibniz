@@ -5,8 +5,8 @@ use super::{
     variables::MgaVariableLayout,
 };
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     math::optimization::Bounds,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 #[derive(Debug, Clone)]

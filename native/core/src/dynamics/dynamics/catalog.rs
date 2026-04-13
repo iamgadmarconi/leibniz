@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use crate::{
-    dynamics::dynamics::{TypedDynamicsAdapter, Cr3bpScaling, cr3bp, hamiltonian, n_body, two_body},
-    runtime::errors::LeibnizResult,
-    runtime::units::GravParam,
+    dynamics::dynamics::{
+        Cr3bpScaling, TypedDynamicsAdapter, cr3bp, hamiltonian, n_body, two_body,
+    },
+    runtime::{errors::LeibnizResult, units::GravParam},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,14 +1,23 @@
 use crate::{
-    analysis::access::{self, StateProvider},
-    runtime::context::Context,
-    analysis::coverage::{
-        CoverageGridRequest, CoverageResult, GroundTrack, GroundTrackRequest, GroundTrackService,
+    analysis::{
+        access::{self, StateProvider},
+        coverage::{
+            CoverageGridRequest, CoverageResult, GroundTrack, GroundTrackRequest,
+            GroundTrackService,
+        },
     },
-    dynamics::dynamics::providers::{EnvironmentQuery, EnvironmentResolutionRequirements, ResolvedEnvironment},
-    runtime::errors::{LeibnizError, LeibnizResult},
+    dynamics::{
+        dynamics::providers::{
+            EnvironmentQuery, EnvironmentResolutionRequirements, ResolvedEnvironment,
+        },
+        trajectory::Trajectory,
+    },
     environment::frames::FrameOrigin,
     mission::scenario::BodyId,
-    dynamics::trajectory::Trajectory,
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 pub struct CoverageService;
@@ -244,15 +253,17 @@ fn require_body_in_scenario(
 #[cfg(test)]
 mod tests {
     use crate::{
-        environment::bodies::BodyRegistry,
-        runtime::context::Context,
         analysis::coverage::{CoverageService, GroundTrackRequest},
-        dynamics::dynamics::context::{StateLayout, UnitSystem},
-        runtime::errors::{LeibnizError, LeibnizResult},
-        environment::frames::Frame,
+        dynamics::{
+            dynamics::context::{StateLayout, UnitSystem},
+            trajectory::{Trajectory, TrajectoryMetadata},
+        },
+        environment::{bodies::BodyRegistry, frames::Frame, spice::SpiceBackend},
         mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-        environment::spice::SpiceBackend,
-        dynamics::trajectory::{Trajectory, TrajectoryMetadata},
+        runtime::{
+            context::Context,
+            errors::{LeibnizError, LeibnizResult},
+        },
     };
 
     #[derive(Clone, Copy)]

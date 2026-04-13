@@ -1,6 +1,6 @@
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::math::{norm, normalize},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 #[derive(Debug, Clone)]

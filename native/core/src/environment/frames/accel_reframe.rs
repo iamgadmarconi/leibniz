@@ -1,7 +1,5 @@
 use crate::{
-    runtime::context::Context,
     dynamics::dynamics::perturbations::AccelDiagnostics,
-    runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::{
         Frame, FrameBundle,
         frame::{FrameAxes, InertialAxes},
@@ -9,6 +7,10 @@ use crate::{
     math::numerics::{
         interpolation::interp_vector_at,
         math::{mul_mat3_vec3, sub3},
+    },
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
     },
 };
 
@@ -134,8 +136,9 @@ pub(crate) fn reframe_accel_constant(
     {
         return Ok(diagnostics.clone());
     }
-    let rot =
-        crate::environment::frames::orientation::rotation_between(from_axes, to_axes, epoch_et, ctx, None)?;
+    let rot = crate::environment::frames::orientation::rotation_between(
+        from_axes, to_axes, epoch_et, ctx, None,
+    )?;
     let n_samples = diagnostics.sample_times.len();
     let rotations = vec![rot; n_samples];
     Ok(apply_rotations(diagnostics, &rotations))
@@ -348,8 +351,9 @@ fn apply_rotations(diag: &AccelDiagnostics, rotations: &[[[f64; 3]; 3]]) -> Acce
 mod tests {
     use super::*;
     use crate::{
-        environment::bodies::BodyRegistry, runtime::errors::LeibnizResult, environment::frames::frame::FrameOrigin,
-        math::numerics::math::norm3, environment::spice::SpiceBackend,
+        environment::{bodies::BodyRegistry, frames::frame::FrameOrigin, spice::SpiceBackend},
+        math::numerics::math::norm3,
+        runtime::errors::LeibnizResult,
     };
 
     fn make_diagnostics(

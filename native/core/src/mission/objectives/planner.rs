@@ -16,7 +16,6 @@ use super::{
 /// the next so that each sub-problem starts from the output of the prior one.
 use crate::{
     dynamics::dynamics::{DynamicsModel, ModelFactory, PropagationDynamics},
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::integrators::IntegratorConfig,
     dynamics::maneuvers::types::{ManeuverCommand, ManeuverPlan},
     math::numerics::math::{join_state, position, split_pos_vel},
@@ -24,6 +23,7 @@ use crate::{
         DynamicsMode, PlanningContext, PlanningResult, SolverStrategy, StepResult,
     },
     mission::recipes::types::{CoastUntil, RecipeStep, StepKind},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 /// Execute a sequence of recipe steps, threading state between them.
@@ -169,7 +169,8 @@ fn execute_step(
                 let energy = v_rel_mag.powi(2) / 2.0 - body_mu / r_rel_mag;
 
                 let sma_target = target_elements.iter().find_map(|t| {
-                    if t.element == crate::mission::objectives::types::OrbitalElement::SemiMajorAxis {
+                    if t.element == crate::mission::objectives::types::OrbitalElement::SemiMajorAxis
+                    {
                         Some(t.value)
                     } else {
                         None
@@ -197,7 +198,8 @@ fn execute_step(
                     let angular_targets: Vec<_> = target_elements
                         .iter()
                         .filter(|t| {
-                            t.element != crate::mission::objectives::types::OrbitalElement::SemiMajorAxis
+                            t.element
+                                != crate::mission::objectives::types::OrbitalElement::SemiMajorAxis
                         })
                         .copied()
                         .collect();
@@ -674,13 +676,17 @@ pub(crate) fn refine_with_primer(
 mod tests {
     use super::{build_dynamics_model, execute_step, merge_steps};
     use crate::{
-        dynamics::dynamics::context::StateFrame,
-        dynamics::integrators::{IntegratorConfig, IntegratorMethod},
-        dynamics::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
-        mission::objectives::types::{
-            DynamicsMode, PreparedPlanningContext, SolverStrategy, StepResult, TimeWindow,
+        dynamics::{
+            dynamics::context::StateFrame,
+            integrators::{IntegratorConfig, IntegratorMethod},
+            maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         },
-        mission::recipes::types::{RecipeStep, StepConstraints, StepKind},
+        mission::{
+            objectives::types::{
+                DynamicsMode, PreparedPlanningContext, SolverStrategy, StepResult, TimeWindow,
+            },
+            recipes::types::{RecipeStep, StepConstraints, StepKind},
+        },
     };
 
     fn step_result(
@@ -730,20 +736,22 @@ mod tests {
                 }),
             },
             time_origin_epoch: 0.0,
-            environment: std::sync::Arc::new(crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
-                crate::dynamics::dynamics::providers::ResolvedDynamicsData::Cr3bp {
-                    mass_ratio: 0.0121505856,
-                    scaling: Some(crate::dynamics::dynamics::Cr3bpScaling {
-                        l_star: 384400.0,
-                        t_star: 375200.0,
-                    }),
-                },
-                None,
-                Vec::new(),
-                None,
-                None,
-                None,
-            )),
+            environment: std::sync::Arc::new(
+                crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
+                    crate::dynamics::dynamics::providers::ResolvedDynamicsData::Cr3bp {
+                        mass_ratio: 0.0121505856,
+                        scaling: Some(crate::dynamics::dynamics::Cr3bpScaling {
+                            l_star: 384400.0,
+                            t_star: 375200.0,
+                        }),
+                    },
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                ),
+            ),
         }
     }
 
@@ -819,14 +827,18 @@ mod tests {
                     mu: crate::runtime::units::GravParam::new(398600.4418),
                 },
                 time_origin_epoch: 0.0,
-                environment: std::sync::Arc::new(crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
-                    crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
-                    None,
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                )),
+                environment: std::sync::Arc::new(
+                    crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
+                        crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody {
+                            mu: 398600.4418,
+                        },
+                        None,
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                    ),
+                ),
             },
             IntegratorConfig {
                 method: IntegratorMethod::Dop853,
@@ -880,14 +892,18 @@ mod tests {
                 mu: crate::runtime::units::GravParam::new(398600.4418),
             },
             time_origin_epoch: 0.0,
-            environment: std::sync::Arc::new(crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
-                crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
-                None,
-                Vec::new(),
-                None,
-                None,
-                None,
-            )),
+            environment: std::sync::Arc::new(
+                crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
+                    crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody {
+                        mu: 398600.4418,
+                    },
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                ),
+            ),
         }) {
             Ok(_) => {
                 panic!("missing n-body runtime should fail instead of falling back to two-body")

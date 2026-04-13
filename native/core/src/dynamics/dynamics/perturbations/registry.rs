@@ -1,7 +1,4 @@
-use super::{
-    config::PerturbationKind,
-    drag, gravity, gravity_egm2008, srp,
-};
+use super::{config::PerturbationKind, drag, gravity, gravity_egm2008, srp};
 
 pub(crate) struct PerturbationDescriptor {
     pub kind: PerturbationKind,

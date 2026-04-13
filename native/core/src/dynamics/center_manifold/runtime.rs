@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use crate::{
-    runtime::errors::LeibnizResult,
     math::polynomial::{IndexTables, Poly, PolynomialSystem},
+    runtime::errors::LeibnizResult,
 };
 
 #[derive(Debug, Clone)]

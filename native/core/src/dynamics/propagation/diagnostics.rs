@@ -1,6 +1,6 @@
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::integrators::IntegrationResult,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 pub const DEFAULT_ACCEL_DIAGNOSTIC_POINTS: usize = 4_000;
@@ -68,13 +68,15 @@ pub fn collect_requested_accel_diagnostics(
         .internal_states_flat
         .as_ref()
         .unwrap_or(&result.states_flat);
-    Some(crate::dynamics::dynamics::perturbations::collect_accel_diagnostics(
-        model,
-        sample_times,
-        sample_states,
-        result.dim,
-        diagnostics.max_points.max(1),
-    ))
+    Some(
+        crate::dynamics::dynamics::perturbations::collect_accel_diagnostics(
+            model,
+            sample_times,
+            sample_states,
+            result.dim,
+            diagnostics.max_points.max(1),
+        ),
+    )
 }
 
 #[cfg(test)]

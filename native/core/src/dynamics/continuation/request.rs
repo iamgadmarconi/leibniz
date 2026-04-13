@@ -3,16 +3,18 @@ use super::types::{
     ContinuationSpec, Cr3bpPeriodicOrbitContinuationSpec, PseudoArclengthOptions,
 };
 use crate::{
-    environment::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
     dynamics::correctors::{
         cr3bp_operator::{TARGET_JACOBI_INDEX, family_definition},
         request::CorrectionRequest,
         types::CorrectionSpec,
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
-    runtime::validation::{
-        Validatable, Validated, require_all_finite, require_in_open_interval,
-        require_positive_finite,
+    environment::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{
+            Validatable, Validated, require_all_finite, require_in_open_interval,
+            require_positive_finite,
+        },
     },
 };
 
@@ -388,12 +390,12 @@ fn validate_pseudo_arclength(request: &Cr3bpPeriodicOrbitContinuationRequest) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        dynamics::continuation::types::{
+    use crate::dynamics::{
+        continuation::types::{
             ContinuationParameterSelector, ContinuationPredictor, ContinuationSpec,
             Cr3bpPeriodicOrbitContinuationSpec,
         },
-        dynamics::correctors::types::Cr3bpPeriodicOrbitCorrectionSpec,
+        correctors::types::Cr3bpPeriodicOrbitCorrectionSpec,
     };
 
     const MU: f64 = 0.012150585609624;

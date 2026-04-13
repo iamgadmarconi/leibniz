@@ -1,7 +1,9 @@
 use crate::{
+    dynamics::{
+        events::{SectionHit, SurfaceEvent},
+        integrators::{EventFn, RhsCallback, dop853::integrate_dop853},
+    },
     runtime::errors::LeibnizResult,
-    dynamics::events::{SectionHit, SurfaceEvent},
-    dynamics::integrators::{EventFn, RhsCallback, dop853::integrate_dop853},
 };
 
 #[derive(Debug, Clone, Copy)]

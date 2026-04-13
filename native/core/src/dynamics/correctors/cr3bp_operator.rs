@@ -4,14 +4,16 @@ use super::{
     types::{CorrectionResult, Cr3bpPeriodicOrbitFamily},
 };
 use crate::{
-    environment::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
-    dynamics::dynamics::{
-        Cr3bpScaling, DynamicsModel,
-        cr3bp::{Cr3bp, Cr3bpVariational},
+    dynamics::{
+        dynamics::{
+            Cr3bpScaling, DynamicsModel,
+            cr3bp::{Cr3bp, Cr3bpVariational},
+        },
+        events::{SectionHit, SurfaceEvent},
+        poincare::singlehit::find_crossing_with_guess,
     },
+    environment::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
     runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::events::{SectionHit, SurfaceEvent},
-    dynamics::poincare::singlehit::find_crossing_with_guess,
 };
 
 pub(crate) const X: usize = 0;
@@ -285,13 +287,15 @@ impl Cr3bpPeriodicOrbitOperator {
 
     fn state_transition_matrix(&self, state: &[f64], time: f64) -> LeibnizResult<Vec<f64>> {
         let dynamics = Cr3bpVariational::new(self.mu);
-        Ok(crate::dynamics::dynamics::variational::propagate_variational_state42(
-            &dynamics,
-            state,
-            time,
-            self.stm_options,
-        )?
-        .stm)
+        Ok(
+            crate::dynamics::dynamics::variational::propagate_variational_state42(
+                &dynamics,
+                state,
+                time,
+                self.stm_options,
+            )?
+            .stm,
+        )
     }
 
     fn analytic_extra_jacobian(&self, event_state: &[f64], phi: &[f64]) -> LeibnizResult<[f64; 4]> {

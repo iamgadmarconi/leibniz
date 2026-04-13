@@ -1,8 +1,10 @@
 /// Recipe for WaitFor objectives: produces a Coast step.
 use super::registry::RecipeRegistry;
-use super::types::{define_recipe, CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind};
-use crate::runtime::errors::LeibnizResult;
-use crate::mission::objectives::types::{ManeuverObjective, PlanningContext, WaitCondition};
+use super::types::{CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind, define_recipe};
+use crate::{
+    mission::objectives::types::{ManeuverObjective, PlanningContext, WaitCondition},
+    runtime::errors::LeibnizResult,
+};
 
 // ---------------------------------------------------------------------------
 // Self-registration
@@ -24,9 +26,15 @@ define_recipe!(
 );
 
 impl Recipe for WaitForRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::WaitFor { .. })
     }

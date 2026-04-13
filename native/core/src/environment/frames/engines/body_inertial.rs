@@ -2,14 +2,15 @@
 // tree::translate_between for the CentralBody->CentralBody case but
 // operates on pre-fetched position arrays for batch performance.
 
-use super::{FrameEngine, FrameTransformResult, require_reference_positions, transform_relative_frame};
+use super::{
+    FrameEngine, FrameTransformResult, require_reference_positions, transform_relative_frame,
+};
 use crate::{
-    runtime::context::Context,
-    runtime::errors::LeibnizResult,
     environment::frames::{
         FrameContext,
         frame::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     },
+    runtime::{context::Context, errors::LeibnizResult},
 };
 
 pub(crate) struct BodyInertialEngine;

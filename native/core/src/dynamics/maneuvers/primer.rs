@@ -21,16 +21,20 @@ use crate::{
     dynamics::propagation::SharedPropagationContext,
 };
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::integrators::{self, IntegratorConfig},
-    math::linalg,
-    math::numerics::math::{dot3, mul_mat3_vec3, norm3, normalize3, scale3},
-    dynamics::propagation::{
-        EventOptions, ManeuverExecutionReport, ManeuverOutcomeKind, ManeuverOutcomeStatus,
-        PropagationResponse,
+    dynamics::{
+        integrators::{self, IntegratorConfig},
+        propagation::{
+            EventOptions, ManeuverExecutionReport, ManeuverOutcomeKind, ManeuverOutcomeStatus,
+            PropagationResponse,
+        },
+        trajectory::Trajectory,
+    },
+    math::{
+        linalg,
+        numerics::math::{dot3, mul_mat3_vec3, norm3, normalize3, scale3},
     },
     mission::spacecraft::SpacecraftState,
-    dynamics::trajectory::Trajectory,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------
@@ -1090,10 +1094,10 @@ mod tests {
     use std::f64::consts::PI;
 
     use super::*;
-    use crate::{
-        dynamics::dynamics::two_body::TwoBody,
-        dynamics::integrators::{IntegratorConfig, IntegratorMethod},
-        dynamics::maneuvers::impulsive,
+    use crate::dynamics::{
+        dynamics::two_body::TwoBody,
+        integrators::{IntegratorConfig, IntegratorMethod},
+        maneuvers::impulsive,
     };
 
     const MU_EARTH: f64 = 398_600.4418;

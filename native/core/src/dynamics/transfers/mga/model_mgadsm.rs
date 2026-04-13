@@ -13,8 +13,8 @@ use super::{
     variables::MgaVariables,
 };
 use crate::{
-    math::numerics::math::{add3, cross3, norm3, normalize3, scale3},
     dynamics::transfers::flyby,
+    math::numerics::math::{add3, cross3, norm3, normalize3, scale3},
 };
 
 pub(super) fn evaluate_mgadsm_trajectory(

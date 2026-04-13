@@ -12,18 +12,22 @@
 use rayon::prelude::*;
 
 use crate::{
-    analysis::access::{
-        computation::{AccessConfig, AccessWindow, compute_access},
-        constraint::{AccessConstraint, FovConstraint},
-        provider::{StateProvider, SurfacePoint},
+    analysis::{
+        access::{
+            computation::{AccessConfig, AccessWindow, compute_access},
+            constraint::{AccessConstraint, FovConstraint},
+            provider::{StateProvider, SurfacePoint},
+        },
+        coverage::{
+            grid::{CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary},
+            sensor::SensorSpec,
+        },
     },
-    runtime::context::Context,
-    analysis::coverage::{
-        grid::{CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary},
-        sensor::SensorSpec,
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+        validation::Validatable,
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
-    runtime::validation::Validatable,
 };
 
 // ---------------------------------------------------------------------------
@@ -349,8 +353,9 @@ fn empty_result(n_lat: usize, n_lon: usize, spec: &CoverageGridSpec) -> Coverage
 mod tests {
     use super::*;
     use crate::{
-        analysis::access::constraint::RangeConstraint, environment::bodies::BodyRegistry, runtime::context::Context,
-        environment::spice::SpiceBackend,
+        analysis::access::constraint::RangeConstraint,
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        runtime::context::Context,
     };
 
     /// Stub SPICE that returns errors — safe for tests where SPICE calls may

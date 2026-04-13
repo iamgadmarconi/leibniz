@@ -1,14 +1,18 @@
 use std::sync::Arc;
 
 use crate::{
-    runtime::context::Context,
     dynamics::dynamics::{
         DynamicsModel, ModelSpec,
-        providers::{DynamicsQuery, EnvironmentQuery, EnvironmentResolutionRequirements, ResolvedEnvironment},
+        providers::{
+            DynamicsQuery, EnvironmentQuery, EnvironmentResolutionRequirements, ResolvedEnvironment,
+        },
         registered_model_spec,
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
     mission::scenario::{DynamicsSpec, ScenarioSpec},
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 /// Canonical crate-internal seam for propagation paths that either already own
@@ -40,7 +44,10 @@ impl std::fmt::Debug for SharedPropagationContext {
 }
 
 impl SharedPropagationContext {
-    pub(crate) fn from_resolved(environment: Arc<dyn EnvironmentQuery>, model_spec: ModelSpec) -> Self {
+    pub(crate) fn from_resolved(
+        environment: Arc<dyn EnvironmentQuery>,
+        model_spec: ModelSpec,
+    ) -> Self {
         Self::ScenarioResolved {
             model_spec,
             environment,
@@ -131,12 +138,10 @@ impl SharedPropagationContext {
 mod tests {
     use super::SharedPropagationContext;
     use crate::{
-        environment::bodies::BodyRegistry,
-        runtime::context::Context,
         dynamics::dynamics::two_body::TwoBody,
-        runtime::errors::LeibnizError,
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
         mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-        environment::spice::SpiceBackend,
+        runtime::{context::Context, errors::LeibnizError},
     };
 
     #[derive(Clone, Copy)]

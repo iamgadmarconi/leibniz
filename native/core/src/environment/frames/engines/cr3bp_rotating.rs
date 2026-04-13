@@ -5,15 +5,19 @@
 //   ephemeris available by design, so the orientation module cannot be used.
 // Both paths operate on pre-fetched arrays for batch performance.
 
-use super::{FrameEngine, FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length};
+use super::{
+    FrameEngine, FrameTransformResult, clone_trajectory_states, frame_body, validate_body_length,
+};
 use crate::{
-    runtime::context::Context,
     dynamics::cr3bp::Cr3bpSystemDescriptor,
-    runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::{
         FrameBundle, FrameContext,
         frame::{Frame, FrameAxes, FrameOrigin},
         interp_vector_at, mul_mat3_vec3, resolve_body_positions, synodic_rotation_matrix,
+    },
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
     },
 };
 
@@ -23,7 +27,10 @@ impl FrameEngine for Cr3bpRotatingEngine {
     fn matches(&self, frame: &Frame) -> bool {
         matches!(
             (&frame.origin, &frame.axes),
-            (FrameOrigin::SystemBarycenter { .. }, FrameAxes::Synodic { .. })
+            (
+                FrameOrigin::SystemBarycenter { .. },
+                FrameAxes::Synodic { .. }
+            )
         )
     }
 

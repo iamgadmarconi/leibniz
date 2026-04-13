@@ -1,4 +1,4 @@
-use crate::{runtime::errors::LeibnizResult, dynamics::transfers::kepler::propagate_kep};
+use crate::{dynamics::transfers::kepler::propagate_kep, runtime::errors::LeibnizResult};
 
 #[inline]
 pub fn position_of(state: [f64; 6]) -> [f64; 3] {

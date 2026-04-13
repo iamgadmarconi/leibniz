@@ -8,7 +8,7 @@ use super::{
     registry::TransferStrategyId,
     tisserand::TisserandGrid,
 };
-use crate::{mission::spacecraft::SpacecraftState, dynamics::trajectory::Trajectory};
+use crate::{dynamics::trajectory::Trajectory, mission::spacecraft::SpacecraftState};
 
 #[derive(Debug, Clone)]
 pub struct TransferSpec {

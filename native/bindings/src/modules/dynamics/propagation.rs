@@ -1,10 +1,10 @@
 use native_core::{
     dynamics,
-    math::numerics::interpolation::resample_matrix,
     dynamics::propagation::{
         BatchItemResult as CoreBatchItemResult, BatchPropagationService,
         MAX_ACCEL_DIAGNOSTIC_POINTS, MAX_INTEGRATOR_STEPS, PropagationService,
     },
+    math::numerics::interpolation::resample_matrix,
 };
 use numpy::{PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{
@@ -203,16 +203,15 @@ const REMOVED_LEGACY_EXPORT_PARTS: &[&[&str]] = &[
 #[cfg(test)]
 mod tests {
     use native_core::{
-        environment::{
-            bodies::BodyRegistry,
-            spice::SpiceBackend,
+        dynamics::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        mission::spacecraft::{
+            FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag,
         },
         runtime::{
             context::Context,
             errors::{LeibnizError, LeibnizResult},
         },
-        dynamics::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
-        mission::spacecraft::{FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag},
     };
     use pyo3::{
         prelude::*,
@@ -222,8 +221,7 @@ mod tests {
     use super::{EXPECTED_EXPORTS, REMOVED_LEGACY_EXPORT_PARTS, propagate_batch_typed, register};
     use crate::types::{
         dynamics::{
-            propagation_options::PyPropagationOptions,
-            propagation_request::PyPropagationRequest,
+            propagation_options::PyPropagationOptions, propagation_request::PyPropagationRequest,
         },
         mission::{
             maneuver_plan::PyManeuverPlan,

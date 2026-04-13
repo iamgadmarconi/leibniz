@@ -11,19 +11,23 @@ pub mod quantities;
 pub use quantities::{TrajectoryQuantities, compute_trajectory_quantities};
 
 use crate::{
-    runtime::context::Context,
-    environment::coordinates::cr3bp::dimensionalize_trajectory,
     dynamics::dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
-    runtime::errors::{LeibnizError, LeibnizResult},
-    environment::frames::{
-        Frame, FrameAxes, FrameOrigin, FrameTransformService, InertialAxes, LocalOrbitalType,
-        finite_difference_rotation_rate, rsw_basis_from_rv, vnb_basis_from_rv,
+    environment::{
+        coordinates::cr3bp::dimensionalize_trajectory,
+        frames::{
+            Frame, FrameAxes, FrameOrigin, FrameTransformService, InertialAxes, LocalOrbitalType,
+            finite_difference_rotation_rate, rsw_basis_from_rv, vnb_basis_from_rv,
+        },
     },
     math::numerics::{
         interpolation::{hermite_resample_matrix, resample_matrix},
         math::{add3, mul_mat3_vec3},
     },
     mission::spacecraft::{FrameSpec, SpacecraftState, TimeTag},
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 /// Non-frame metadata from the propagation.
@@ -458,7 +462,9 @@ impl Trajectory {
             )));
         }
         let (states_6, masses, output_dim) = Self::extract_translational_states(
-            &self.states_flat, self.dim, self.metadata.state_layout,
+            &self.states_flat,
+            self.dim,
+            self.metadata.state_layout,
         )?;
         let velocity_km_s = scaling.l_star / scaling.t_star;
 
@@ -530,7 +536,9 @@ impl Trajectory {
             )));
         }
         let (states_6, masses, output_dim) = Self::extract_translational_states(
-            &self.states_flat, self.dim, self.metadata.state_layout,
+            &self.states_flat,
+            self.dim,
+            self.metadata.state_layout,
         )?;
         let svc = FrameTransformService::new(ctx);
 
@@ -610,7 +618,9 @@ impl Trajectory {
             )));
         }
         let (states_6, masses, output_dim) = Self::extract_translational_states(
-            &self.states_flat, self.dim, self.metadata.state_layout,
+            &self.states_flat,
+            self.dim,
+            self.metadata.state_layout,
         )?;
 
         let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
@@ -640,10 +650,12 @@ impl Trajectory {
                 .zip(self.times.iter())
                 .map(|(s, &t)| {
                     let et = epoch_et + t;
-                    let source_node =
-                        crate::environment::frames::tree::EphemerisNode::from_origin(&self.frame.origin);
-                    let target_node =
-                        crate::environment::frames::tree::EphemerisNode::from_origin(&target.origin);
+                    let source_node = crate::environment::frames::tree::EphemerisNode::from_origin(
+                        &self.frame.origin,
+                    );
+                    let target_node = crate::environment::frames::tree::EphemerisNode::from_origin(
+                        &target.origin,
+                    );
                     let shift = crate::environment::frames::tree::translate_between(
                         &source_node,
                         &target_node,
@@ -929,39 +941,31 @@ impl Trajectory {
 
         // Per-variant decoding: each layout calls a different SpacecraftState constructor.
         match self.metadata.state_layout {
-            StateLayout::Translational6 => {
-                SpacecraftState::translational(
-                    time,
-                    frame,
-                    [flat_state[0], flat_state[1], flat_state[2]],
-                    [flat_state[3], flat_state[4], flat_state[5]],
-                )
-            }
-            StateLayout::TranslationalMass7 => {
-                SpacecraftState::translational_mass(
-                    time,
-                    frame,
-                    [flat_state[0], flat_state[1], flat_state[2]],
-                    [flat_state[3], flat_state[4], flat_state[5]],
-                    flat_state[6],
-                )
-            }
-            StateLayout::Variational42 => {
-                SpacecraftState::from_state_vector(
-                    time,
-                    frame,
-                    StateLayout::Variational42,
-                    flat_state.to_vec(),
-                )
-            }
-            StateLayout::Hamiltonian6 => {
-                SpacecraftState::hamiltonian(
-                    time,
-                    frame,
-                    [flat_state[0], flat_state[1], flat_state[2]],
-                    [flat_state[3], flat_state[4], flat_state[5]],
-                )
-            }
+            StateLayout::Translational6 => SpacecraftState::translational(
+                time,
+                frame,
+                [flat_state[0], flat_state[1], flat_state[2]],
+                [flat_state[3], flat_state[4], flat_state[5]],
+            ),
+            StateLayout::TranslationalMass7 => SpacecraftState::translational_mass(
+                time,
+                frame,
+                [flat_state[0], flat_state[1], flat_state[2]],
+                [flat_state[3], flat_state[4], flat_state[5]],
+                flat_state[6],
+            ),
+            StateLayout::Variational42 => SpacecraftState::from_state_vector(
+                time,
+                frame,
+                StateLayout::Variational42,
+                flat_state.to_vec(),
+            ),
+            StateLayout::Hamiltonian6 => SpacecraftState::hamiltonian(
+                time,
+                frame,
+                [flat_state[0], flat_state[1], flat_state[2]],
+                [flat_state[3], flat_state[4], flat_state[5]],
+            ),
             // Arbitrary is rejected by ensure_layout_dimension() above; this arm
             // is required for exhaustive matching.
             StateLayout::Arbitrary => Err(LeibnizError::validation(
@@ -978,9 +982,7 @@ impl Trajectory {
         layout: StateLayout,
     ) -> LeibnizResult<(Vec<[f64; 6]>, Option<Vec<f64>>, usize)> {
         match layout {
-            StateLayout::Translational6 => {
-                Ok((flat_to_states6(states_flat, dim)?, None, 6))
-            }
+            StateLayout::Translational6 => Ok((flat_to_states6(states_flat, dim)?, None, 6)),
             StateLayout::TranslationalMass7 => {
                 let (states, masses) = flat_to_states6_with_mass(states_flat, dim)?;
                 Ok((states, Some(masses), 7))
@@ -1114,8 +1116,8 @@ fn states6_with_mass_to_flat(states: &[[f64; 6]], masses: &[f64]) -> Vec<f64> {
 mod tests {
     use super::*;
     use crate::{
-        mission::spacecraft::{FrameSpec, TimeTag},
         environment::spice::SpiceBackend,
+        mission::spacecraft::{FrameSpec, TimeTag},
     };
 
     fn sample_frame() -> Frame {

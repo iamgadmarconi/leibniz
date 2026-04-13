@@ -1,8 +1,10 @@
 use super::types::{LambertSpec, MultiRevBranch, TransferPath};
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::math::norm3,
-    runtime::validation::{require_all_finite, require_positive_finite},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{require_all_finite, require_positive_finite},
+    },
 };
 
 #[derive(Debug, Clone, PartialEq)]

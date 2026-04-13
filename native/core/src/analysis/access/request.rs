@@ -1,4 +1,6 @@
-use crate::{mission::scenario::BodyId, dynamics::trajectory::Trajectory, runtime::validation::Validated};
+use crate::{
+    dynamics::trajectory::Trajectory, mission::scenario::BodyId, runtime::validation::Validated,
+};
 
 #[derive(Debug, Clone)]
 pub enum AccessEndpointSpec {

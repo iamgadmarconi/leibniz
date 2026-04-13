@@ -5,8 +5,8 @@ use super::{
     utils::{ensure_finite_vec, ensure_positive_finite_step},
 };
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::events::{event_crossed, event_satisfied},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 pub(crate) const fn fixed_descriptor() -> IntegratorDescriptor {

@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
-    map::{find_turning_point, lift_plane_to_center_manifold, LiftContext},
+    map::{LiftContext, find_turning_point, lift_plane_to_center_manifold},
     request::{CenterManifoldMapRequest, ResolvedSeedingStrategy},
     types::CenterSectionCoord,
 };

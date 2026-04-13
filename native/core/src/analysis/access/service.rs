@@ -1,16 +1,20 @@
 use crate::{
-    analysis::access::{
-        AccessConstraint, AccessEndpointSpec, AccessWindow, ScenarioAccessRequest, StateProvider,
-        compute_access,
+    analysis::{
+        access::{
+            AccessConstraint, AccessEndpointSpec, AccessWindow, ScenarioAccessRequest,
+            StateProvider, compute_access,
+        },
+        coverage::station::geodetic_to_ecef_spherical,
     },
-    runtime::context::Context,
-    analysis::coverage::station::geodetic_to_ecef_spherical,
     dynamics::dynamics::{
         perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
         providers::{EnvironmentQuery, EnvironmentResolutionRequirements, ResolvedEnvironment},
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
     mission::scenario::{BodyId, ScenarioSpec},
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 pub struct AccessService;
@@ -260,11 +264,12 @@ mod tests {
         analysis::access::{
             AccessConfig, AccessEndpointSpec, AccessService, RangeConstraint, ScenarioAccessRequest,
         },
-        environment::bodies::BodyRegistry,
-        runtime::context::Context,
-        runtime::errors::{LeibnizError, LeibnizResult},
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
         mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-        environment::spice::SpiceBackend,
+        runtime::{
+            context::Context,
+            errors::{LeibnizError, LeibnizResult},
+        },
     };
 
     #[derive(Clone, Copy)]

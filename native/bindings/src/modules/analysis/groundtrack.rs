@@ -1,4 +1,6 @@
-use native_core::analysis::coverage::{CoverageService, GroundTrackRequest, terminator::TerminatorService};
+use native_core::analysis::coverage::{
+    CoverageService, GroundTrackRequest, terminator::TerminatorService,
+};
 use numpy::PyReadonlyArray1;
 use pyo3::{prelude::*, types::PyModule};
 

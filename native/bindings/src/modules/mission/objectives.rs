@@ -132,7 +132,8 @@ mod tests {
         let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
 
         assert!(
-            production_surface.contains("native_core::mission::objectives::PlanningService::plan(&request)"),
+            production_surface
+                .contains("native_core::mission::objectives::PlanningService::plan(&request)"),
             "objective bindings should execute through PlanningService::plan"
         );
         assert!(

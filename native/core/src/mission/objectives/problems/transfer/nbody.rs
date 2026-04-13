@@ -3,16 +3,18 @@
 use std::sync::Arc;
 
 use crate::{
-    dynamics::dynamics::{DynamicsModel, n_body::NBody},
-    runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::integrators::{self, IntegratorConfig},
+    dynamics::{
+        dynamics::{DynamicsModel, n_body::NBody},
+        integrators::{self, IntegratorConfig},
+        propagation::EventOptions,
+        transfers::{
+            kepler::{ic2par_ta, propagate_kep, signed_time_to_periapsis},
+            mga::BodyEphemerisTable,
+        },
+    },
     math::numerics::math::{dot3, join_state},
     mission::objectives::types::{DynamicsMode, PlanningContext},
-    dynamics::propagation::EventOptions,
-    dynamics::transfers::{
-        kepler::{ic2par_ta, propagate_kep, signed_time_to_periapsis},
-        mga::BodyEphemerisTable,
-    },
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------

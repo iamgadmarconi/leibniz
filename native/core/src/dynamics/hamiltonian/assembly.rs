@@ -5,9 +5,11 @@
 /// collinear (L1-L3) and triangular (L4-L5) libration points.
 use super::point::{CollinearPointData, TriangularPointData};
 use super::recurrences::{build_a_recurrence, build_r_recurrence, build_t_recurrence};
-use crate::math::polynomial::algebra::C64;
-use crate::math::polynomial::base::IndexTables;
-use crate::math::polynomial::ops::{self, Poly};
+use crate::math::polynomial::{
+    algebra::C64,
+    base::IndexTables,
+    ops::{self, Poly},
+};
 
 // ---------------------------------------------------------------------------
 // Kinetic and rotational terms
@@ -151,10 +153,8 @@ pub(super) fn assemble_cr3bp_hamiltonian_triangular(
     let (d_sx, d_sy) = (0.5, sgn * sqrt3_half);
     let (d_jx, d_jy) = (-0.5, sgn * sqrt3_half);
 
-    let poly_a_s =
-        build_a_recurrence(poly_x, poly_y, poly_z, d_sx, d_sy, max_degree, &tables);
-    let poly_a_j =
-        build_a_recurrence(poly_x, poly_y, poly_z, d_jx, d_jy, max_degree, &tables);
+    let poly_a_s = build_a_recurrence(poly_x, poly_y, poly_z, d_sx, d_sy, max_degree, &tables);
+    let poly_a_j = build_a_recurrence(poly_x, poly_y, poly_z, d_jx, d_jy, max_degree, &tables);
 
     let mut inv_r_s = ops::zero_list(max_degree, &tables);
     let mut inv_r_j = ops::zero_list(max_degree, &tables);
@@ -181,10 +181,7 @@ pub(super) fn assemble_cr3bp_hamiltonian_triangular(
 /// Unified CR3BP Hamiltonian assembly dispatching on point type.
 ///
 /// This is the single public entry point for callers outside the module.
-pub fn assemble_cr3bp_hamiltonian(
-    point: &super::point::LibrationPoint,
-    max_degree: usize,
-) -> Poly {
+pub fn assemble_cr3bp_hamiltonian(point: &super::point::LibrationPoint, max_degree: usize) -> Poly {
     match point {
         super::point::LibrationPoint::Collinear(data) => {
             assemble_cr3bp_hamiltonian_collinear(data, max_degree)

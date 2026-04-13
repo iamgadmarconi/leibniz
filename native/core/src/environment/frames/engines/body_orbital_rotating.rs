@@ -3,14 +3,15 @@
 // (orientation::synodic_to_j2000) is canonical for single-epoch queries.
 // Batch mode operates on pre-fetched position arrays for performance.
 
-use super::{FrameEngine, FrameTransformResult, require_reference_positions, transform_relative_frame};
+use super::{
+    FrameEngine, FrameTransformResult, require_reference_positions, transform_relative_frame,
+};
 use crate::{
-    runtime::context::Context,
-    runtime::errors::LeibnizResult,
     environment::frames::{
         FrameContext,
         frame::{Frame, FrameAxes, FrameOrigin},
     },
+    runtime::{context::Context, errors::LeibnizResult},
 };
 
 pub(crate) struct BodyOrbitalRotatingEngine;

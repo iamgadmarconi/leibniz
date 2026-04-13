@@ -12,12 +12,12 @@ use crate::{
         types::{ConvergenceOptions, LineSearchOptions},
     },
     dynamics::dynamics::DynamicsModel,
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::events::SectionHit,
     dynamics::integrators::{self, IntegratorConfig},
-    math::numerics::math::{cross3, dot3, join_state, norm3, normalize3, scale3},
     dynamics::propagation::EventOptions,
     dynamics::transfers::flyby::{bplane_frame, types::BPlane},
+    math::numerics::math::{cross3, dot3, join_state, norm3, normalize3, scale3},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------
@@ -353,14 +353,16 @@ impl CorrectionOperator for BPlaneTargetingOperator<'_> {
 mod tests {
     use super::*;
     use crate::{
-        dynamics::correctors::{newton, types::ConvergenceOptions},
-        dynamics::dynamics::two_body::TwoBody,
-        math::numerics::math::{norm3, sub3},
-        dynamics::transfers::{
-            LambertRequest, LambertService, MultiRevBranch, TransferPath,
-            flyby::{bplane_from_rp_beta, rp_beta_from_bplane},
-            kepler::propagate_kep,
+        dynamics::{
+            correctors::{newton, types::ConvergenceOptions},
+            dynamics::two_body::TwoBody,
+            transfers::{
+                LambertRequest, LambertService, MultiRevBranch, TransferPath,
+                flyby::{bplane_from_rp_beta, rp_beta_from_bplane},
+                kepler::propagate_kep,
+            },
         },
+        math::numerics::math::{norm3, sub3},
     };
 
     const MU_SUN: f64 = 1.327_124_400_18e11;

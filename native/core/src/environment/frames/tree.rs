@@ -17,9 +17,11 @@
 
 use super::transform::FrameTransform;
 use crate::{
-    runtime::context::Context,
-    runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::frame::FrameOrigin,
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -355,7 +357,10 @@ fn satellite_parent(name: &str) -> EphemerisNode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{environment::bodies::BodyRegistry, runtime::context::Context, environment::spice::SpiceBackend};
+    use crate::{
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        runtime::context::Context,
+    };
 
     // -- parent ---------------------------------------------------------
 

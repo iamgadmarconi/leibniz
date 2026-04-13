@@ -7,11 +7,12 @@ use super::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan};
 /// each burn.
 use crate::dynamics::dynamics::PropagationDynamics;
 use crate::{
+    dynamics::{integrators::IntegratorConfig, propagation::SharedPropagationContext},
+    math::{
+        numerics::math::norm3,
+        optimization::{Bounds, LocalSolver, NlpProblem},
+    },
     runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::integrators::IntegratorConfig,
-    math::numerics::math::norm3,
-    math::optimization::{Bounds, LocalSolver, NlpProblem},
-    dynamics::propagation::SharedPropagationContext,
 };
 
 const PROPAGATION_STEPS: usize = 100;
@@ -166,8 +167,10 @@ pub fn optimize_maneuvers(
 mod tests {
     use super::*;
     use crate::{
-        dynamics::dynamics::two_body::TwoBody,
-        dynamics::integrators::{IntegratorConfig, IntegratorMethod},
+        dynamics::{
+            dynamics::two_body::TwoBody,
+            integrators::{IntegratorConfig, IntegratorMethod},
+        },
         math::optimization::{SqpOptions, SqpSolver},
     };
 

@@ -1,8 +1,8 @@
 use std::f64::consts::FRAC_PI_2;
 
-use crate::{
-    runtime::errors::LeibnizResult,
-    runtime::validation::{
+use crate::runtime::{
+    errors::LeibnizResult,
+    validation::{
         Validatable, Validated, require_finite, require_in_open_interval,
         require_optional_positive_finite,
     },

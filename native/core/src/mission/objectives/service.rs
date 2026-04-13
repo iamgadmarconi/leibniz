@@ -13,11 +13,9 @@ use crate::mission::recipes::{
 };
 /// ObjectivePlanner: stateful entry point for objective-based maneuver planning.
 use crate::{
-    runtime::context::Context,
     dynamics::dynamics::providers::{
         DynamicsQuery, EnvironmentResolutionRequirements, ResolvedDynamicsData, ResolvedEnvironment,
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::integrators::{IntegratorConfig, IntegratorMethod},
     dynamics::maneuvers::types::{BurnTrigger, FiniteBurnDuration, ManeuverCommand, ManeuverPlan},
     dynamics::propagation::{
@@ -26,6 +24,8 @@ use crate::{
     },
     mission::scenario::{DynamicsSpec, ScenarioSpec},
     mission::spacecraft::{Spacecraft, SpacecraftState, TimeTag},
+    runtime::context::Context,
+    runtime::errors::{LeibnizError, LeibnizResult},
     runtime::validation::{Validatable, Validated},
 };
 
@@ -602,7 +602,8 @@ impl ObjectivePlanner {
                     ManeuverCommand::Finite(_) => true,
                 })
                 .collect();
-            result.plan = crate::dynamics::maneuvers::types::ManeuverPlan::new(commands)?.into_inner();
+            result.plan =
+                crate::dynamics::maneuvers::types::ManeuverPlan::new(commands)?.into_inner();
         }
 
         Ok(result)

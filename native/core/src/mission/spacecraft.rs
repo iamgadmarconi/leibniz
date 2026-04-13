@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 
 use crate::{
-    dynamics::dynamics::{DynamicsState, TranslationalMassState7, TranslationalState6, VariationalState42},
-    runtime::errors::{LeibnizError, LeibnizResult},
+    dynamics::dynamics::{
+        DynamicsState, TranslationalMassState7, TranslationalState6, VariationalState42,
+    },
     math::numerics::math::{add3, cross3, is_finite_vec3, norm3, normalize3, scale3},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 #[rustfmt::skip]
 use crate::runtime::state_layout::StateLayout;
@@ -858,9 +860,9 @@ impl SpacecraftState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        dynamics::dynamics::{DynamicsState, TranslationalState6, VariationalState42},
-        dynamics::trajectory::TrajectoryMetadata,
+    use crate::dynamics::{
+        dynamics::{DynamicsState, TranslationalState6, VariationalState42},
+        trajectory::TrajectoryMetadata,
     };
     const MASS_FLOW_TOLERANCE: f64 = 1.0e-12;
 

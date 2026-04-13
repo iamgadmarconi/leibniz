@@ -9,19 +9,22 @@ use super::{
     systems::Cr3bpDynamicSystem,
 };
 use crate::{
-    dynamics::dynamics::{
-        DynamicsModel, DynamicsState,
-        TimeReversal, VariationalState42,
-        cr3bp::{Cr3bp, Cr3bpVariational},
+    dynamics::{
+        dynamics::{
+            DynamicsModel, DynamicsState, TimeReversal, VariationalState42,
+            cr3bp::{Cr3bp, Cr3bpVariational},
+        },
+        integrators::{IntegrationResult, IntegratorConfig, IntegratorMethod},
+        propagation::{self, EventOptions},
+        trajectory::{Trajectory, TrajectoryMetadata},
+        transfers::manifold::TrajectoryTimeDirection,
+    },
+    environment::frames::{Frame, FrameAxes, FrameOrigin},
+    math::{
+        linalg,
+        numerics::math::{add_scaled6, mul_mat6_vec6, normalize6},
     },
     runtime::errors::{LeibnizError, LeibnizResult},
-    environment::frames::{Frame, FrameAxes, FrameOrigin},
-    dynamics::integrators::{IntegrationResult, IntegratorConfig, IntegratorMethod},
-    math::linalg,
-    math::numerics::math::{add_scaled6, mul_mat6_vec6, normalize6},
-    dynamics::propagation::{self, EventOptions},
-    dynamics::trajectory::{Trajectory, TrajectoryMetadata},
-    dynamics::transfers::manifold::TrajectoryTimeDirection,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,7 +384,8 @@ fn unpack_states<const N: usize>(flat: &[f64]) -> LeibnizResult<Vec<[f64; N]>> {
 mod tests {
     use super::*;
     use crate::{
-        dynamics::cr3bp::Cr3bpDynamicSystem, dynamics::dynamics::context::UnitSystem, runtime::state_layout::StateLayout,
+        dynamics::{cr3bp::Cr3bpDynamicSystem, dynamics::context::UnitSystem},
+        runtime::state_layout::StateLayout,
     };
 
     #[test]

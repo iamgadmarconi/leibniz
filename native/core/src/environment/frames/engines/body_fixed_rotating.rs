@@ -1,15 +1,20 @@
-use super::{FrameEngine, FrameTransformResult, frame_body, require_reference_positions, validate_body_length};
+use super::{
+    FrameEngine, FrameTransformResult, frame_body, require_reference_positions,
+    validate_body_length,
+};
 use crate::{
-    runtime::context::Context,
-    runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::{
-        FrameBundle, FrameContext, finite_difference_rotation_rate, mul_mat3_vec3,
-        resolve_trajectory_times,
+        FrameBundle, FrameContext, finite_difference_rotation_rate,
         frame::{Frame, FrameAxes},
+        mul_mat3_vec3, resolve_trajectory_times,
     },
     math::numerics::{
         interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
         math::{add3, position, sub3, velocity},
+    },
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
     },
 };
 
@@ -48,9 +53,11 @@ pub(crate) fn transform(
     validate_body_length("sample_times", sample_times.len(), n_points)?;
 
     // ECLIPJ2000 → body-fixed rotations via rotation_between_batch
-    let source_axes =
-        crate::environment::frames::frame::FrameAxes::Inertial(crate::environment::frames::frame::InertialAxes::EclipJ2000);
-    let target_axes = crate::environment::frames::frame::FrameAxes::BodyFixed(reference_body.to_string());
+    let source_axes = crate::environment::frames::frame::FrameAxes::Inertial(
+        crate::environment::frames::frame::InertialAxes::EclipJ2000,
+    );
+    let target_axes =
+        crate::environment::frames::frame::FrameAxes::BodyFixed(reference_body.to_string());
     let sample_rotations = crate::environment::frames::orientation::rotation_between_batch(
         &source_axes,
         &target_axes,
@@ -80,9 +87,13 @@ pub(crate) fn transform(
 
     let transformed_states = if let Some(states) = frame_ctx.trajectory.trajectory_states {
         let n_traj = states.len();
-        let traj_times =
-            resolve_trajectory_times(n_points, n_traj, sample_times, frame_ctx.trajectory.trajectory_times)
-                .map_err(LeibnizError::ValueError)?;
+        let traj_times = resolve_trajectory_times(
+            n_points,
+            n_traj,
+            sample_times,
+            frame_ctx.trajectory.trajectory_times,
+        )
+        .map_err(LeibnizError::ValueError)?;
 
         // Precompute rotation rates via finite differences of the rotation matrices.
         // This lets us interpolate R and Ṙ instead of calling sxform per trajectory point.

@@ -8,16 +8,18 @@ use super::{
     resolve_reference_velocities, validate_body_length,
 };
 use crate::{
-    runtime::context::Context,
-    runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::{
-        FrameBundle, FrameContext, finite_difference_rotation_rate, mul_mat3_vec3,
-        resolve_trajectory_times,
+        FrameBundle, FrameContext, finite_difference_rotation_rate,
         frame::{Frame, FrameAxes, LocalOrbitalType},
+        mul_mat3_vec3, resolve_trajectory_times,
     },
     math::numerics::{
         interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
         math::{add3, sub3},
+    },
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
     },
 };
 
@@ -47,13 +49,7 @@ impl FrameEngine for LocalOrbitalEngine {
                 crate::environment::frames::vnb_basis_from_rv
             }
         };
-        transform_local_orbital(
-            &frame.axes.to_string(),
-            basis_fn,
-            ctx,
-            frame,
-            frame_ctx,
-        )
+        transform_local_orbital(&frame.axes.to_string(), basis_fn, ctx, frame, frame_ctx)
     }
 }
 
@@ -140,9 +136,13 @@ pub(crate) fn transform_local_orbital(
 
     // Transform trajectory states with rotation-rate correction for velocities.
     let n_traj = trajectory_states.len();
-    let traj_times =
-        resolve_trajectory_times(n_points, n_traj, sample_times, frame_ctx.trajectory.trajectory_times)
-            .map_err(LeibnizError::ValueError)?;
+    let traj_times = resolve_trajectory_times(
+        n_points,
+        n_traj,
+        sample_times,
+        frame_ctx.trajectory.trajectory_times,
+    )
+    .map_err(LeibnizError::ValueError)?;
 
     let brackets_frame = precompute_brackets(&frame_times, &traj_times);
     let brackets_sample = precompute_brackets(sample_times, &traj_times);

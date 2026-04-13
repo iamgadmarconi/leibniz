@@ -1,10 +1,10 @@
 use super::types::{BPlane, FlybyResult, PoweredFlybyResult, PoweredSwingbyInverseResult};
-/// Core flyby geometry: turning angle, v-infinity rotation, B-plane mapping.
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
 use crate::math::numerics::{
     math::{cross3, norm3, scale3},
     rootfinding::{brent, expand_bracket},
 };
+/// Core flyby geometry: turning angle, v-infinity rotation, B-plane mapping.
+use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 // ---------------------------------------------------------------------------
 // Turning angle

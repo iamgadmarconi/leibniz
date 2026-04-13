@@ -6,13 +6,15 @@
 use std::collections::HashMap;
 
 use crate::{
-    runtime::context::Context,
-    runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::{
         Frame, FrameContext, FrameParamValue, FrameRequest,
         orientation::axes_rotation_to_j2000_batch, resolve_body_positions,
     },
     math::numerics::math::{cross3, norm3, position, scale3, transpose3, velocity},
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -142,13 +144,15 @@ fn local_orbital_states(
                 "reference body '{reference_body}' not in ephemeris",
             ))
         })?;
-    let ref_vel = crate::environment::frames::finite_difference_velocity(ref_positions, sample_times);
+    let ref_vel =
+        crate::environment::frames::finite_difference_velocity(ref_positions, sample_times);
 
     let traj_times = ctx
         .frame_defining_times()
         .map_or_else(|| sample_times.to_vec(), |t| t.to_vec());
 
-    let brackets = crate::math::numerics::interpolation::precompute_brackets(&traj_times, sample_times);
+    let brackets =
+        crate::math::numerics::interpolation::precompute_brackets(&traj_times, sample_times);
     let n_traj = states.len();
 
     let mut result = Vec::with_capacity(sample_times.len());
@@ -309,7 +313,9 @@ impl FrameVectorsRequest {
                 if times.len() != positions.len() {
                     return None;
                 }
-                Some(crate::environment::frames::finite_difference_velocity(positions, times))
+                Some(crate::environment::frames::finite_difference_velocity(
+                    positions, times,
+                ))
             });
             Some(lvlh_basis(
                 states,
@@ -355,7 +361,9 @@ pub fn compute_frame_vectors_from_context(
             if times.len() != positions.len() {
                 return None;
             }
-            Some(crate::environment::frames::finite_difference_velocity(positions, times))
+            Some(crate::environment::frames::finite_difference_velocity(
+                positions, times,
+            ))
         });
         Some(lvlh_basis(
             states,

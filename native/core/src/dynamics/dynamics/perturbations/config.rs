@@ -1,6 +1,8 @@
 pub use super::drag::DragParameters as DragConfig;
 use super::srp::EclipseModel;
-pub use crate::environment::atmosphere::{AtmosphereConfig, normalize_atmosphere_name, validate_weather_series};
+pub use crate::environment::atmosphere::{
+    AtmosphereConfig, normalize_atmosphere_name, validate_weather_series,
+};
 use crate::{
     mission::scenario::BodyId,
     runtime::units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam},

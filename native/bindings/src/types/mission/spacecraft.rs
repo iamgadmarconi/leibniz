@@ -540,7 +540,9 @@ impl PySpacecraftState {
 #[cfg(test)]
 mod tests {
     use native_core::{
-        mission::spacecraft::{FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag},
+        mission::spacecraft::{
+            FrameSpec as CoreFrameSpec, SpacecraftState as CoreSpacecraftState, TimeTag,
+        },
         runtime::state_layout::StateLayout,
     };
     use pyo3::types::PyModule;

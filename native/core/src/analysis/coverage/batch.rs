@@ -9,9 +9,11 @@ use super::{
     types::FootprintSeries,
 };
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     analysis::observability::run_observed,
-    runtime::validation::Validatable,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::Validatable,
+    },
 };
 
 /// Maximum number of items in a single sensor coverage batch.

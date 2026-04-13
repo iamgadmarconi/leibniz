@@ -1,9 +1,11 @@
 use std::f64::consts::FRAC_PI_2;
 
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::math::sub3,
-    runtime::validation::{Validatable, Validated, require_finite, require_in_open_interval},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{Validatable, Validated, require_finite, require_in_open_interval},
+    },
 };
 
 /// Ground station specification for access and visibility analysis.

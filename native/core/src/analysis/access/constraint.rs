@@ -10,18 +10,22 @@
 //! The continuity requirement ensures reliable root detection via Brent's method.
 
 use crate::{
-    analysis::access::StateProvider,
-    runtime::context::Context,
-    analysis::coverage::{
-        sensor::{FovGeometry, PointingMode, SensorSpec},
-        station::{GroundStationSpec, geodetic_to_ecef_spherical},
+    analysis::{
+        access::StateProvider,
+        coverage::{
+            sensor::{FovGeometry, PointingMode, SensorSpec},
+            station::{GroundStationSpec, geodetic_to_ecef_spherical},
+        },
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::{
         Frame, FrameTransformService, frame::FrameAxes, orientation::j2000_to_axes_rotation,
         rsw_basis_from_rv,
     },
     math::numerics::math::{dot3, mul_mat3_vec3, norm3, sub3, transpose3},
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -541,7 +545,10 @@ impl AccessConstraint for AngularSeparationConstraint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{environment::bodies::BodyRegistry, runtime::context::Context, environment::spice::SpiceBackend};
+    use crate::{
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        runtime::context::Context,
+    };
 
     /// Stub SPICE backend for tests that don't exercise ephemeris queries.
     struct NullSpice;
@@ -976,7 +983,9 @@ mod tests {
 
     #[test]
     fn elevation_stores_body_fixed_axes() {
-        use crate::{analysis::coverage::station::GroundStationSpec, environment::frames::frame::FrameAxes};
+        use crate::{
+            analysis::coverage::station::GroundStationSpec, environment::frames::frame::FrameAxes,
+        };
         let station = GroundStationSpec::new("eq", 0.0, 0.0);
         let c = ElevationConstraint::new(&station);
         assert_eq!(c.body_axes, FrameAxes::BodyFixed("earth".to_string()));

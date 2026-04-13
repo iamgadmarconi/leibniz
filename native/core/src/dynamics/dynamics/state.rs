@@ -232,7 +232,9 @@ mod tests {
         DynamicsState, HamiltonianState6, StateLayout, TranslationalMassState7,
         TranslationalState6, TypedDynamicsAdapter, VariationalState42,
     };
-    use crate::dynamics::dynamics::{DynamicsModel, cr3bp::Cr3bp, n_body::NBody, two_body::TwoBody};
+    use crate::dynamics::dynamics::{
+        DynamicsModel, cr3bp::Cr3bp, n_body::NBody, two_body::TwoBody,
+    };
 
     fn rhs(model: &dyn DynamicsModel, t: f64, state: &[f64]) -> Vec<f64> {
         let mut dy = vec![0.0; model.dim()];

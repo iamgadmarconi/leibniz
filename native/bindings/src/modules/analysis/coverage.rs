@@ -12,10 +12,7 @@ use pyo3::{
 };
 
 use crate::{
-    support::{
-        py_arrays::parse_positions_2d,
-        py_errors::to_py_err,
-    },
+    support::{py_arrays::parse_positions_2d, py_errors::to_py_err},
     types::{
         analysis::{
             coverage::{CoverageGrid, GroundStation, Sensor},

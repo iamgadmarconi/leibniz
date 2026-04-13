@@ -4,23 +4,25 @@
 //! `ResponseBuilder` for assembling the final `PropagationResponse`, and
 //! trajectory/maneuver report construction helpers.
 
-use crate::{
-    dynamics::dynamics::{
-        PropagationDynamics,
-        context::StateFrame,
-        perturbations::egm_service::egm_cache_snapshot,
+use super::{
+    diagnostics::collect_requested_accel_diagnostics,
+    service::{
+        EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
+        ManeuverOutcomeStatus, PreparedCommandOutcome, PreparedExecutionPlan, PreparedFrameOrigin,
+        PreparedRuntimeCommand, PropagationResponse,
     },
-    dynamics::integrators::IntegrationResult,
-    dynamics::trajectory::{Trajectory, TrajectoryMetadata},
+};
+use crate::{
+    dynamics::{
+        dynamics::{
+            PropagationDynamics, context::StateFrame,
+            perturbations::egm_service::egm_cache_snapshot,
+        },
+        integrators::IntegrationResult,
+        trajectory::{Trajectory, TrajectoryMetadata},
+    },
     environment::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     runtime::errors::LeibnizResult,
-};
-
-use super::diagnostics::collect_requested_accel_diagnostics;
-use super::service::{
-    EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
-    ManeuverOutcomeStatus, PreparedCommandOutcome, PreparedExecutionPlan,
-    PreparedFrameOrigin, PreparedRuntimeCommand, PropagationResponse,
 };
 
 // ── RuntimeHistory ──────────────────────────────────────────────────────────
@@ -88,8 +90,7 @@ impl RuntimeHistory {
                 let state_start = self.states_flat.len().saturating_sub(dim);
                 self.states_flat[state_start..].copy_from_slice(&states_flat[..dim]);
                 let deriv_start = self.derivatives_flat.len().saturating_sub(dim);
-                self.derivatives_flat[deriv_start..]
-                    .copy_from_slice(&derivatives_flat[..dim]);
+                self.derivatives_flat[deriv_start..].copy_from_slice(&derivatives_flat[..dim]);
                 1
             }
             (Some(previous), Some(current)) if current < previous => {
@@ -259,9 +260,7 @@ fn maneuver_outcome_kind(command: &PreparedRuntimeCommand) -> ManeuverOutcomeKin
     }
 }
 
-fn maneuver_scheduled_epoch_et(
-    command: &PreparedRuntimeCommand,
-) -> Option<f64> {
+fn maneuver_scheduled_epoch_et(command: &PreparedRuntimeCommand) -> Option<f64> {
     match command.trigger() {
         super::service::PreparedBurnTrigger::Epoch(epoch) => Some(*epoch),
         super::service::PreparedBurnTrigger::Event(_) => None,

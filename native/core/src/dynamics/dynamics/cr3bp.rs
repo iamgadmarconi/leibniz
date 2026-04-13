@@ -8,11 +8,11 @@ use super::{
     state::{DynamicsState, TranslationalState6, TypedDynamics, VariationalState42},
     variational::augmented_rhs_from_typed,
 };
-use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
-    runtime::state_layout::StateLayout,
-    runtime::units::GravParam,
-    runtime::validation::Validatable,
+use crate::runtime::{
+    errors::{LeibnizError, LeibnizResult},
+    state_layout::StateLayout,
+    units::GravParam,
+    validation::Validatable,
 };
 
 pub(crate) const fn descriptor() -> ModelDescriptor {
@@ -482,12 +482,12 @@ impl AccelDiagnosticsProvider for Cr3bp {
 #[cfg(test)]
 mod tests {
     use super::{Cr3bpVariational, StmPropagationOptions};
-    use crate::{
-        dynamics::dynamics::{
+    use crate::dynamics::{
+        dynamics::{
             DynamicsModel, DynamicsState, StmPropagationResult, TypedDynamicsAdapter,
             state::VariationalState42,
         },
-        dynamics::integrators::fixed_step::{FixedStepMethod, FixedStepOptions, propagate_fixed},
+        integrators::fixed_step::{FixedStepMethod, FixedStepOptions, propagate_fixed},
     };
 
     #[test]

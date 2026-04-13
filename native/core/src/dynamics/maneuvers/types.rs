@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use super::guidance::SharedGuidanceLaw;
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::math::norm3,
     mission::scenario::BodyId,
-    runtime::validation::{
-        Validatable, Validated, require_all_finite, require_finite, require_positive_finite,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{
+            Validatable, Validated, require_all_finite, require_finite, require_positive_finite,
+        },
     },
 };
 

@@ -6,9 +6,9 @@
 use std::f64::consts::PI;
 
 use crate::{
+    dynamics::transfers::kepler::ic2par_ta,
     math::numerics::math::{cross3, norm3, normalize3, position, scale3, split_pos_vel},
     mission::objectives::types::{ElementTarget, OrbitalElement, PlanningContext},
-    dynamics::transfers::kepler::ic2par_ta,
 };
 
 fn is_angular_idx(idx: usize) -> bool {

@@ -7,9 +7,11 @@ use crate::{
         operators::DenseJacobian,
         step::{infinity_norm, plain_step},
     },
+    math::{
+        linalg::{DenseSolveOptions, solve_dense_update},
+        numerics::math::normalize,
+    },
     runtime::errors::{LeibnizError, LeibnizResult},
-    math::linalg::{DenseSolveOptions, solve_dense_update},
-    math::numerics::math::normalize,
 };
 
 pub(crate) trait PalcProblem {

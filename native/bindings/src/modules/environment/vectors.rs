@@ -11,7 +11,9 @@ use crate::{
         py_errors::to_py_err,
     },
     types::{
-        environment::frame_result::{FrameVectorsBundleResult, FrameXyzBasisResult, LvlhBasisResult},
+        environment::frame_result::{
+            FrameVectorsBundleResult, FrameXyzBasisResult, LvlhBasisResult,
+        },
         runtime::context::PyContext,
     },
 };

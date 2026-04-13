@@ -6,8 +6,10 @@
 /// This module extracts that common loop into a single function
 /// parameterized by a caller-supplied predicate.
 use crate::math::polynomial::algebra::C64;
-use crate::math::polynomial::base::{decode_multiindex, IndexTables};
-use crate::math::polynomial::ops::Poly;
+use crate::math::polynomial::{
+    base::{IndexTables, decode_multiindex},
+    ops::Poly,
+};
 
 /// Select terms from degree-`degree` homogeneous part of `hamiltonian`
 /// that satisfy `predicate`, accumulating them into a new polynomial.
@@ -44,9 +46,13 @@ pub(super) fn select_and_accumulate_terms(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamics::hamiltonian::COEFF_ZERO_TOL;
-    use crate::math::polynomial::base::{encode_multiindex, IndexTables};
-    use crate::math::polynomial::ops;
+    use crate::{
+        dynamics::hamiltonian::COEFF_ZERO_TOL,
+        math::polynomial::{
+            base::{IndexTables, encode_multiindex},
+            ops,
+        },
+    };
 
     #[test]
     fn select_keeps_matching_terms() {

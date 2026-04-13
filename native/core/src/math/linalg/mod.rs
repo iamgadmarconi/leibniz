@@ -52,7 +52,9 @@ impl EigenResult {
             return false;
         }
         let mut seen = [false; 6];
-        for &idx in self.stable_idx.iter()
+        for &idx in self
+            .stable_idx
+            .iter()
             .chain(self.unstable_idx.iter())
             .chain(self.center_idx.iter())
         {

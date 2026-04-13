@@ -14,7 +14,9 @@ use pyo3::{FromPyObject, exceptions::PyValueError, prelude::*};
 
 use crate::types::dynamics::cr3bp::{PyCr3bpSystem, PyCr3bpSystemInput};
 #[cfg(test)]
-use crate::types::mission::spacecraft::{PyFuelTankTransport, PyPropulsionTransport, PyThrusterTransport};
+use crate::types::mission::spacecraft::{
+    PyFuelTankTransport, PyPropulsionTransport, PyThrusterTransport,
+};
 
 #[pyclass(name = "ScenarioZonalHarmonics", from_py_object)]
 #[derive(Debug, Clone)]

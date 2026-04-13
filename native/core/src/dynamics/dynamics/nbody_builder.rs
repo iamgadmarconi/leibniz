@@ -5,9 +5,9 @@
 //! [`NBodyEphemerisData`] struct suitable for constructing an N-body
 //! dynamics model.
 
-use crate::{
-    runtime::context::Context,
-    runtime::errors::{LeibnizError, LeibnizResult},
+use crate::runtime::{
+    context::Context,
+    errors::{LeibnizError, LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------
@@ -213,7 +213,8 @@ pub fn build_nbody_ephemeris_from_registry(
 mod tests {
     use super::*;
     use crate::{
-        environment::bodies::BodyRegistry, runtime::context::Context, runtime::errors::LeibnizResult, environment::spice::SpiceBackend,
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        runtime::{context::Context, errors::LeibnizResult},
     };
 
     #[derive(Clone, Copy)]

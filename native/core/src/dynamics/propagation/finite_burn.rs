@@ -3,21 +3,21 @@
 //! `FiniteBurnExecutor` encapsulates thrust guidance, fuel tracking, burn
 //! duration management, and depletion detection for finite-burn maneuvers.
 
+use super::{events::EventOptions, response::segment_output_grid};
 use crate::{
-    dynamics::dynamics::PreparedDynamics,
-    dynamics::integrators::{EventFn, IntegratorConfig},
-    dynamics::maneuvers::{
-        event_conditions::{PreparedEventCondition, PreparedFrameResolver},
-        event_search::find_nth_event,
-        guidance::{GuidanceLaw, SharedGuidanceLaw},
-        segment::{SegmentResult, propagate_segment},
-        types::FrameReference,
+    dynamics::{
+        dynamics::PreparedDynamics,
+        integrators::{EventFn, IntegratorConfig},
+        maneuvers::{
+            event_conditions::{PreparedEventCondition, PreparedFrameResolver},
+            event_search::find_nth_event,
+            guidance::{GuidanceLaw, SharedGuidanceLaw},
+            segment::{SegmentResult, propagate_segment},
+            types::FrameReference,
+        },
     },
     runtime::errors::LeibnizResult,
 };
-
-use super::events::EventOptions;
-use super::response::segment_output_grid;
 
 // ── Types that belong to the finite burn subsystem ──────────────────────────
 
@@ -70,7 +70,10 @@ impl GuidanceLaw for PreparedFiniteGuidance {
         let direction = self.guidance.direction(t, state);
         let frame_origin = self.frame_resolver.state_at(state, t);
         crate::dynamics::maneuvers::segment::resolve_dv(
-            state, &direction, &self.frame, &frame_origin,
+            state,
+            &direction,
+            &self.frame,
+            &frame_origin,
         )
     }
 
@@ -119,9 +122,7 @@ impl FiniteBurnExecutor {
         start_state: &[f64],
     ) -> LeibnizResult<ExecutedFiniteBurn> {
         let finite_end = match &finite.duration {
-            PreparedFiniteBurnDuration::FixedSeconds(seconds) => {
-                (start_time + seconds).min(t_end)
-            }
+            PreparedFiniteBurnDuration::FixedSeconds(seconds) => (start_time + seconds).min(t_end),
             PreparedFiniteBurnDuration::UntilEvent(condition) => find_nth_event(
                 finite.dynamics.model.as_ref(),
                 start_state,
@@ -145,8 +146,7 @@ impl FiniteBurnExecutor {
             .unwrap_or(t_end),
         };
 
-        let segment_t_eval =
-            segment_output_grid(requested_t_eval, start_time, finite_end, steps);
+        let segment_t_eval = segment_output_grid(requested_t_eval, start_time, finite_end, steps);
         let leg = propagate_segment(
             finite.dynamics.model.as_ref(),
             start_state,

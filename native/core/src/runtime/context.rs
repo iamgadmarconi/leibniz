@@ -7,14 +7,13 @@
 //! `Arc` ownership required).
 
 use crate::{
-    environment::bodies::BodyRegistry,
     dynamics::dynamics::providers::{
         EnvironmentResolutionRequirements, ResolvedEnvironment, resolve_environment,
         resolve_environment_with_requirements,
     },
-    runtime::errors::LeibnizResult,
+    environment::{bodies::BodyRegistry, spice::SpiceBackend},
     mission::scenario::ScenarioSpec,
-    environment::spice::SpiceBackend,
+    runtime::errors::LeibnizResult,
 };
 
 /// Shared, immutable context for domain computations.

@@ -24,8 +24,8 @@ use crate::{
             validate_strictly_increasing_times,
         },
     },
-    runtime::errors::LeibnizResult,
     math::numerics::math::{cross3, mul_mat3_vec3, normalize3, orthonormalize_rows, transpose3},
+    runtime::errors::LeibnizResult,
 };
 
 pub struct RotationProvider {

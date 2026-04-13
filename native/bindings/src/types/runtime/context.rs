@@ -1,9 +1,11 @@
-use native_core::{environment::bodies::global_body_registry, runtime::context::Context, environment::spice::global_native_spice};
+use native_core::{
+    environment::{bodies::global_body_registry, spice::global_native_spice},
+    runtime::context::Context,
+};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::{
-    modules::environment::bodies::PyBodyRegistry,
-    support::py_errors::to_py_err,
+    modules::environment::bodies::PyBodyRegistry, support::py_errors::to_py_err,
     types::environment::spice_result::SpiceBodyStates,
 };
 

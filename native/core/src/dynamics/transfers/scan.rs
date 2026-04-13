@@ -1,16 +1,18 @@
 use std::sync::Arc;
 
 use crate::{
-    dynamics::dynamics::providers::EnvironmentQuery,
-    runtime::errors::{LeibnizError, LeibnizResult},
-    math::numerics::math::{norm3, orbital_period, position, velocity},
-    dynamics::transfers::{
-        MultiRevBranch, TransferPath,
-        kepler::ic2par_ta,
-        lambert::porkchop::{
-            LambertPorkchopRequest, build_departure_grid, find_best_cell, solve_porkchop,
+    dynamics::{
+        dynamics::providers::EnvironmentQuery,
+        transfers::{
+            MultiRevBranch, TransferPath,
+            kepler::ic2par_ta,
+            lambert::porkchop::{
+                LambertPorkchopRequest, build_departure_grid, find_best_cell, solve_porkchop,
+            },
         },
     },
+    math::numerics::math::{norm3, orbital_period, position, velocity},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 #[derive(Clone)]

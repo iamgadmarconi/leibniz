@@ -102,12 +102,16 @@ impl<'a> FrameContext<'a> {
     /// Returns the trajectory that defines the frame orientation.
     /// Falls back to `trajectory_states` when no explicit reference is set.
     pub(crate) fn frame_defining_states(&self) -> Option<&'a [Vec<f64>]> {
-        self.reference.reference_states.or(self.trajectory.trajectory_states)
+        self.reference
+            .reference_states
+            .or(self.trajectory.trajectory_states)
     }
 
     /// Returns the time array for the frame-defining trajectory.
     pub(crate) fn frame_defining_times(&self) -> Option<&'a [f64]> {
-        self.reference.reference_times.or(self.trajectory.trajectory_times)
+        self.reference
+            .reference_times
+            .or(self.trajectory.trajectory_times)
     }
 }
 

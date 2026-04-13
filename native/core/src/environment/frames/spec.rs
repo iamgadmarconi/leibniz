@@ -57,7 +57,10 @@ mod tests {
         )
         .expect("cr3bp params should parse");
         match &frame.origin {
-            crate::environment::frames::frame::FrameOrigin::SystemBarycenter { primary, secondary } => {
+            crate::environment::frames::frame::FrameOrigin::SystemBarycenter {
+                primary,
+                secondary,
+            } => {
                 assert_eq!(primary, "earth");
                 assert_eq!(secondary, "moon");
             }

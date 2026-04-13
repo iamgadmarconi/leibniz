@@ -3,11 +3,10 @@ use std::sync::Arc;
 use super::types::{EventBodyRef, EventCondition, FrameOriginRef, FrameReference};
 use crate::{
     dynamics::dynamics::{
-        perturbations::ephemeris::EphemerisProvider,
-        providers::EnvironmentQuery,
+        perturbations::ephemeris::EphemerisProvider, providers::EnvironmentQuery,
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::math::{cross3, dot3, norm3},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 pub(crate) struct BuiltEventFn {
@@ -181,14 +180,11 @@ pub(crate) fn prepare_frame_resolver(
                     "central-body frame resolver requires a resolved environment",
                 )
             })?;
-            let provider = env
-                .central_body_provider()
-                .cloned()
-                .ok_or_else(|| {
-                    LeibnizError::validation(
-                        "prepared environment does not expose a central-body provider",
-                    )
-                })?;
+            let provider = env.central_body_provider().cloned().ok_or_else(|| {
+                LeibnizError::validation(
+                    "prepared environment does not expose a central-body provider",
+                )
+            })?;
             Ok(PreparedFrameResolver::Body(
                 PreparedBodyStateSource::Provider(provider),
             ))
@@ -234,13 +230,11 @@ impl EventCondition {
             EventCondition::DescendingNode => Ok(PreparedEventCondition::DescendingNode {
                 frame: prepare_default_event_frame(self, environment)?,
             }),
-            EventCondition::TrueAnomaly { angle_deg } => {
-                Ok(PreparedEventCondition::TrueAnomaly {
-                    frame: prepare_default_event_frame(self, environment)?,
-                    mu: prepared_event_mu(self, environment)?,
-                    target_rad: angle_deg.to_radians(),
-                })
-            }
+            EventCondition::TrueAnomaly { angle_deg } => Ok(PreparedEventCondition::TrueAnomaly {
+                frame: prepare_default_event_frame(self, environment)?,
+                mu: prepared_event_mu(self, environment)?,
+                target_rad: angle_deg.to_radians(),
+            }),
             EventCondition::Radius {
                 radius_km,
                 direction,
@@ -503,10 +497,12 @@ fn prepared_event_mu(
 ) -> LeibnizResult<f64> {
     match environment.dynamics() {
         crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody { mu } => Ok(*mu),
-        crate::dynamics::dynamics::providers::ResolvedDynamicsData::NBody(data) => Ok(data.central_mu),
-        crate::dynamics::dynamics::providers::ResolvedDynamicsData::Cr3bp { mass_ratio, .. } => {
-            Ok(*mass_ratio)
+        crate::dynamics::dynamics::providers::ResolvedDynamicsData::NBody(data) => {
+            Ok(data.central_mu)
         }
+        crate::dynamics::dynamics::providers::ResolvedDynamicsData::Cr3bp {
+            mass_ratio, ..
+        } => Ok(*mass_ratio),
         crate::dynamics::dynamics::providers::ResolvedDynamicsData::None => {
             Err(LeibnizError::validation(format!(
                 "{condition:?} requires a prepared environment with resolved gravitational semantics"
@@ -724,15 +720,17 @@ mod tests {
 
     use super::*;
     use crate::{
+        dynamics::{
+            dynamics::{
+                perturbations::ephemeris::EphemerisProvider,
+                providers::{ResolvedDynamicsData, ResolvedEnvironment},
+            },
+            maneuvers::{
+                BurnFrame, CrossingDirection, EventBodyRef, EventCondition, FrameOriginRef,
+                FrameReference,
+            },
+        },
         environment::bodies::BodyRegistry,
-        dynamics::dynamics::{
-            perturbations::ephemeris::EphemerisProvider,
-            providers::{ResolvedDynamicsData, ResolvedEnvironment},
-        },
-        dynamics::maneuvers::{
-            BurnFrame, CrossingDirection, EventBodyRef, EventCondition, FrameOriginRef,
-            FrameReference,
-        },
     };
 
     const MU_EARTH: f64 = 398_600.4418;

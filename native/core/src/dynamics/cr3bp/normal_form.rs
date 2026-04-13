@@ -1,16 +1,18 @@
 use super::equilibria::{Cr3bpLibrationPointId, point_data};
 use crate::{
-    dynamics::center_manifold::runtime::PreparedCenterManifold,
-    runtime::errors::LeibnizResult,
-    dynamics::hamiltonian::{
-        assembly::assemble_cr3bp_hamiltonian,
-        center::{lie_expansion, lie_transform_center},
-        transforms::{
-            poly_local_to_real_modal, restrict_to_center_manifold, substitute_complex,
-            substitute_real,
+    dynamics::{
+        center_manifold::runtime::PreparedCenterManifold,
+        hamiltonian::{
+            assembly::assemble_cr3bp_hamiltonian,
+            center::{lie_expansion, lie_transform_center},
+            transforms::{
+                poly_local_to_real_modal, restrict_to_center_manifold, substitute_complex,
+                substitute_real,
+            },
         },
     },
     math::polynomial::{IndexTables, Poly},
+    runtime::errors::LeibnizResult,
 };
 
 #[derive(Debug, Clone)]

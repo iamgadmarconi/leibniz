@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use super::{custom_target::CustomTargetStateAdapter, ephemeris::BodyEphemerisTable, problem::MgaCustomTargetSpec};
+use super::{
+    custom_target::CustomTargetStateAdapter, ephemeris::BodyEphemerisTable,
+    problem::MgaCustomTargetSpec,
+};
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 pub trait MgaStateProvider: Send + Sync {

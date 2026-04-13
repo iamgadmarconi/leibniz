@@ -7,10 +7,12 @@ use super::{
     state::{DynamicsState, TranslationalMassState7},
 };
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     analysis::observability::run_observed,
-    runtime::state_layout::StateLayout,
-    runtime::validation::Validated,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        state_layout::StateLayout,
+        validation::Validated,
+    },
 };
 
 pub(crate) struct PreparedDynamics<'a> {
@@ -168,20 +170,26 @@ mod tests {
 
     use super::prepare_dynamics;
     use crate::{
-        environment::bodies::{BodyRegistry, CelestialBody},
-        dynamics::dynamics::{
-            Cr3bpScaling, DynamicsRequest, ManeuverForceSpec, ModelSpec, NBodyEphemerisData,
-            PropagationDynamics,
-            context::StateFrame,
-            perturbations::{PerturbationConfig, ephemeris::EphemerisProvider},
-            providers::{ResolvedDynamicsData, ResolvedEnvironment},
+        dynamics::{
+            dynamics::{
+                Cr3bpScaling, DynamicsRequest, ManeuverForceSpec, ModelSpec, NBodyEphemerisData,
+                PropagationDynamics,
+                context::StateFrame,
+                perturbations::{PerturbationConfig, ephemeris::EphemerisProvider},
+                providers::{ResolvedDynamicsData, ResolvedEnvironment},
+            },
+            maneuvers::FixedGuidance,
         },
-        dynamics::maneuvers::FixedGuidance,
-        mission::scenario::BodyId,
-        mission::spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
-        runtime::state_layout::StateLayout,
-        runtime::units::{AngleDeg, BodyRadiusKm, GravParam},
-        runtime::validation::Validatable,
+        environment::bodies::{BodyRegistry, CelestialBody},
+        mission::{
+            scenario::BodyId,
+            spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
+        },
+        runtime::{
+            state_layout::StateLayout,
+            units::{AngleDeg, BodyRadiusKm, GravParam},
+            validation::Validatable,
+        },
     };
 
     fn earth_body() -> CelestialBody {
@@ -285,7 +293,8 @@ mod tests {
     ) -> super::PreparedDynamics<'static> {
         let validated = Validatable::validate(DynamicsRequest::new(
             model,
-            environment.map(|e| std::sync::Arc::new(e) as std::sync::Arc<dyn super::EnvironmentQuery>),
+            environment
+                .map(|e| std::sync::Arc::new(e) as std::sync::Arc<dyn super::EnvironmentQuery>),
             perturbations,
             maneuver_forces,
             state_layout,

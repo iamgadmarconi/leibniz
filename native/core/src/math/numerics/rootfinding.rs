@@ -195,7 +195,9 @@ pub fn amsterdam_try<E>(
     let sign = if fa > 0.0 { 1.0 } else { -1.0 };
 
     for _ in 0..max_iter {
-        if let Some(root) = amsterdam_iteration(f, &mut a, &mut c, &mut fa, &mut fc, &mut b, xtol, sign)? {
+        if let Some(root) =
+            amsterdam_iteration(f, &mut a, &mut c, &mut fa, &mut fc, &mut b, xtol, sign)?
+        {
             return Ok(Some(root));
         }
     }

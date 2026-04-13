@@ -24,17 +24,23 @@ use super::{
     },
 };
 use crate::{
-    runtime::context::Context,
-    dynamics::dynamics::{
-        context::{StateLayout, UnitSystem},
-        providers::{BodyQuery, EnvironmentQuery, ProviderQuery, ResolvedEnvironment},
+    dynamics::{
+        dynamics::{
+            context::{StateLayout, UnitSystem},
+            providers::{BodyQuery, EnvironmentQuery, ProviderQuery, ResolvedEnvironment},
+        },
+        trajectory::{Trajectory, TrajectoryMetadata},
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::Frame,
-    mission::scenario::ScenarioSpec,
-    mission::spacecraft::{FrameSpec, SpacecraftState, TimeTag},
-    dynamics::trajectory::{Trajectory, TrajectoryMetadata},
-    runtime::validation::Validated,
+    mission::{
+        scenario::ScenarioSpec,
+        spacecraft::{FrameSpec, SpacecraftState, TimeTag},
+    },
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+        validation::Validated,
+    },
 };
 
 pub struct TransferService;
@@ -1197,8 +1203,12 @@ fn prepare_mga_named_sequence(
         MgaOptimizeOptions {
             trajectory_model: request.trajectory_model,
             mission_mode: request.mission_mode,
-            departure_altitude_km: crate::runtime::units::AltitudeKm::new(request.departure_altitude_km),
-            arrival_altitude_km: crate::runtime::units::AltitudeKm::new(request.arrival_altitude_km),
+            departure_altitude_km: crate::runtime::units::AltitudeKm::new(
+                request.departure_altitude_km,
+            ),
+            arrival_altitude_km: crate::runtime::units::AltitudeKm::new(
+                request.arrival_altitude_km,
+            ),
             arrival_eccentricity: request.arrival_eccentricity,
             mu_central,
         },
@@ -1227,23 +1237,22 @@ fn prepare_mga_named_sequence(
 mod tests {
     use super::TransferService;
     use crate::{
-        environment::bodies::BodyRegistry,
-        runtime::context::Context,
-        dynamics::dynamics::context::{StateLayout, UnitSystem},
-        runtime::errors::LeibnizResult,
-        dynamics::events::SurfaceEvent,
-        environment::frames::Frame,
-        dynamics::poincare::synodic::SynodicDetectionSpec,
-        environment::spice::SpiceBackend,
-        dynamics::trajectory::{Trajectory, TrajectoryMetadata},
-        dynamics::transfers::{
-            ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions,
-            ManifoldConnectionsSectionSpec, ManifoldConnectionsSpec, MultiRevBranch,
-            TrajectoryTimeDirection, TransferPath,
-            registry::TransferStrategyId,
-            request::TransferRequest,
-            types::{TransferKind, TransferOutcome, TransferSpec},
+        dynamics::{
+            dynamics::context::{StateLayout, UnitSystem},
+            events::SurfaceEvent,
+            poincare::synodic::SynodicDetectionSpec,
+            trajectory::{Trajectory, TrajectoryMetadata},
+            transfers::{
+                ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions,
+                ManifoldConnectionsSectionSpec, ManifoldConnectionsSpec, MultiRevBranch,
+                TrajectoryTimeDirection, TransferPath,
+                registry::TransferStrategyId,
+                request::TransferRequest,
+                types::{TransferKind, TransferOutcome, TransferSpec},
+            },
         },
+        environment::{bodies::BodyRegistry, frames::Frame, spice::SpiceBackend},
+        runtime::{context::Context, errors::LeibnizResult},
     };
 
     fn trajectory(times: [f64; 2], states: [[f64; 6]; 2]) -> Trajectory {
@@ -1737,7 +1746,8 @@ mod tests {
                     gamma_bounds_per_flyby: None,
                     total_tof_bounds_days: None,
                     trajectory_model: crate::dynamics::transfers::mga::MgaTrajectoryModel::Mga,
-                    mission_mode: crate::dynamics::transfers::mga::MgaMissionMode::TotalDvOrbitInsertion,
+                    mission_mode:
+                        crate::dynamics::transfers::mga::MgaMissionMode::TotalDvOrbitInsertion,
                     custom_target: None,
                     departure_altitude_km: 200.0,
                     arrival_altitude_km: 300.0,

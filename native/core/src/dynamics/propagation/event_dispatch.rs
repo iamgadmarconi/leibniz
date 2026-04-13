@@ -5,20 +5,25 @@
 //! tracking.  `EventState` encapsulates the scattered event tracking
 //! variables that were previously individual locals.
 
+use super::{
+    events::EventOptions,
+    finite_burn::FiniteBurnExecutor,
+    response::{RuntimeHistory, segment_output_grid},
+    service::{
+        PreparedBurnTrigger, PreparedCommandOutcome, PreparedExecutionPlan, PreparedRuntimeCommand,
+    },
+};
 use crate::{
-    dynamics::integrators::IntegratorConfig,
-    dynamics::maneuvers::{
-        event_search::find_nth_event,
-        segment::{apply_dv, propagate_segment, resolve_burn_origin, resolve_dv, SegmentResult},
+    dynamics::{
+        integrators::IntegratorConfig,
+        maneuvers::{
+            event_search::find_nth_event,
+            segment::{
+                SegmentResult, apply_dv, propagate_segment, resolve_burn_origin, resolve_dv,
+            },
+        },
     },
     runtime::errors::LeibnizResult,
-};
-
-use super::events::EventOptions;
-use super::finite_burn::FiniteBurnExecutor;
-use super::response::{segment_output_grid, RuntimeHistory};
-use super::service::{
-    PreparedBurnTrigger, PreparedCommandOutcome, PreparedExecutionPlan, PreparedRuntimeCommand,
 };
 
 // ── Types ───────────────────────────────────────────────────────────────────

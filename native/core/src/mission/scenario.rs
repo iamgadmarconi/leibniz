@@ -1,10 +1,14 @@
 use crate::{
-    dynamics::cr3bp,
-    dynamics::dynamics::{Cr3bpScaling, ModelSpec, perturbations::srp::EclipseModel as SrpEclipseModel},
-    runtime::errors::{LeibnizError, LeibnizResult},
+    dynamics::{
+        cr3bp,
+        dynamics::{Cr3bpScaling, ModelSpec, perturbations::srp::EclipseModel as SrpEclipseModel},
+    },
     math::numerics::cmp::eq_option_f64,
-    runtime::units::GravParam,
-    runtime::validation::{Validatable, Validated},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        units::GravParam,
+        validation::{Validatable, Validated},
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -86,7 +90,10 @@ impl DynamicsSpec {
                 "n-body scenario dynamics require Context-backed ephemeris resolution",
             )),
             Self::Hamiltonian { jac_h, clmo } => {
-                crate::dynamics::dynamics::request::build_hamiltonian_model_spec(jac_h.clone(), clmo.clone())
+                crate::dynamics::dynamics::request::build_hamiltonian_model_spec(
+                    jac_h.clone(),
+                    clmo.clone(),
+                )
             }
         }
     }
@@ -461,9 +468,9 @@ mod tests {
         AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl,
         PerturbationSpec, ScenarioSpec, SrpPerturbationDecl,
     };
-    use crate::{
-        dynamics::cr3bp::Cr3bpDynamicSystem,
-        dynamics::dynamics::{ModelSpec, perturbations::srp::EclipseModel as SrpEclipseModel},
+    use crate::dynamics::{
+        cr3bp::Cr3bpDynamicSystem,
+        dynamics::{ModelSpec, perturbations::srp::EclipseModel as SrpEclipseModel},
     };
 
     fn body(id: &str) -> BodyId {

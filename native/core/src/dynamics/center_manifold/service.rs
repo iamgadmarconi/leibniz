@@ -1,12 +1,12 @@
 use super::{
-    map::{lift_plane_to_center_manifold, plane_points_from_states, poincare_map, LiftContext},
+    map::{LiftContext, lift_plane_to_center_manifold, plane_points_from_states, poincare_map},
     request::CenterManifoldMapRequest,
     seeding::generate_plane_seeds,
     types::{CenterManifoldMapPoint, CenterManifoldMapResult},
 };
-use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
-    runtime::validation::Validated,
+use crate::runtime::{
+    errors::{LeibnizError, LeibnizResult},
+    validation::Validated,
 };
 
 pub struct CenterManifoldService;

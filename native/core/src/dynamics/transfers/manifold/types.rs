@@ -1,11 +1,16 @@
 use crate::{
-    dynamics::dynamics::context::{StateLayout, UnitSystem},
-    runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::events::SurfaceEvent,
-    dynamics::poincare::synodic::SynodicDetectionSpec,
-    dynamics::trajectory::Trajectory,
-    runtime::validation::{
-        require_all_finite, require_finite, require_positive_finite, require_strictly_increasing,
+    dynamics::{
+        dynamics::context::{StateLayout, UnitSystem},
+        events::SurfaceEvent,
+        poincare::synodic::SynodicDetectionSpec,
+        trajectory::Trajectory,
+    },
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{
+            require_all_finite, require_finite, require_positive_finite,
+            require_strictly_increasing,
+        },
     },
 };
 
@@ -216,9 +221,11 @@ fn validate_surface(surface: &SurfaceEvent) -> LeibnizResult<()> {
 mod tests {
     use super::*;
     use crate::{
-        dynamics::dynamics::context::{StateLayout, UnitSystem},
+        dynamics::{
+            dynamics::context::{StateLayout, UnitSystem},
+            trajectory::{Trajectory, TrajectoryMetadata},
+        },
         environment::frames::Frame,
-        dynamics::trajectory::{Trajectory, TrajectoryMetadata},
     };
 
     fn sample_trajectory() -> Trajectory {

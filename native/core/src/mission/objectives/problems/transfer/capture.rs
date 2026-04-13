@@ -11,18 +11,20 @@ use super::{
     capture_sma_from_targets, tangential_burn,
 };
 use crate::{
-    dynamics::correctors::newton,
-    dynamics::dynamics::{DynamicsModel, two_body::TwoBody},
-    runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::integrators,
-    dynamics::maneuvers::types::{BurnFrame, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+    dynamics::{
+        correctors::newton,
+        dynamics::{DynamicsModel, two_body::TwoBody},
+        integrators,
+        maneuvers::types::{BurnFrame, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+        propagation::EventOptions,
+        transfers::{
+            flyby::bplane_from_rp_beta,
+            kepler::{ic2par_ta, propagate_kep, signed_time_to_periapsis},
+        },
+    },
     math::numerics::math::{add3, join_state, norm3, split_pos_vel},
     mission::objectives::types::{DynamicsMode, OrbitalElement, PlanningContext, StepResult},
-    dynamics::propagation::EventOptions,
-    dynamics::transfers::{
-        flyby::bplane_from_rp_beta,
-        kepler::{ic2par_ta, propagate_kep, signed_time_to_periapsis},
-    },
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------

@@ -1,13 +1,15 @@
 /// Recipes for Tier 2 objectives: standard orbital transfers.
 use std::f64::consts::PI;
 
-use super::registry::RecipeRegistry;
-use super::types::{define_recipe, Recipe, RecipeStep, StepConstraints, StepKind};
+use super::{
+    registry::RecipeRegistry,
+    types::{Recipe, RecipeStep, StepConstraints, StepKind, define_recipe},
+};
 use crate::{
-    runtime::errors::LeibnizResult,
+    dynamics::transfers::kepler::ic2par_ta,
     math::numerics::math::{orbital_period, split_pos_vel},
     mission::objectives::types::{ManeuverObjective, PlanningContext},
-    dynamics::transfers::kepler::ic2par_ta,
+    runtime::errors::LeibnizResult,
 };
 
 // ---------------------------------------------------------------------------
@@ -33,9 +35,15 @@ define_recipe!(
 );
 
 impl Recipe for HohmannTransferRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::HohmannTransfer { .. })
     }
@@ -68,9 +76,15 @@ define_recipe!(
 );
 
 impl Recipe for BiEllipticTransferRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::BiEllipticTransfer { .. })
     }
@@ -113,9 +127,15 @@ define_recipe!(
 );
 
 impl Recipe for PhasingManeuverRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::PhasingManeuver { .. })
     }
@@ -181,9 +201,15 @@ define_recipe!(
 );
 
 impl Recipe for GeneralTransferRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::GeneralTransfer { .. })
     }
@@ -197,7 +223,8 @@ impl Recipe for GeneralTransferRecipe {
         };
         let (r, v) = split_pos_vel(&ctx.state);
         let el = ic2par_ta(r, v, ctx.mu);
-        let filtered = crate::mission::recipes::element::filter_degenerate_targets(target_orbit, &el);
+        let filtered =
+            crate::mission::recipes::element::filter_degenerate_targets(target_orbit, &el);
         let max_burns = if filtered.len() <= 3 { 2 } else { 3 };
         Ok(vec![RecipeStep {
             kind: StepKind::ElementTarget {

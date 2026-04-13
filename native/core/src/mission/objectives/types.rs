@@ -6,16 +6,22 @@
 use std::{fmt, sync::Arc};
 
 use crate::{
-    environment::bodies::CelestialBody,
-    dynamics::dynamics::{ModelSpec, n_body::NBody, providers::{DynamicsQuery, EnvironmentQuery, ResolvedEnvironment}},
-    runtime::errors::LeibnizResult,
-    dynamics::integrators::IntegratorConfig,
-    dynamics::maneuvers::types::{
-        EventBodyRef, EventCondition, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan,
+    dynamics::{
+        dynamics::{
+            ModelSpec,
+            n_body::NBody,
+            providers::{DynamicsQuery, EnvironmentQuery, ResolvedEnvironment},
+        },
+        integrators::IntegratorConfig,
+        maneuvers::types::{
+            EventBodyRef, EventCondition, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan,
+        },
+        propagation::SharedPropagationContext,
     },
+    environment::bodies::CelestialBody,
     math::optimization::types::TerminationReason,
-    dynamics::propagation::SharedPropagationContext,
     mission::scenario::BodyId,
+    runtime::errors::LeibnizResult,
 };
 
 // ---------------------------------------------------------------------------
@@ -403,7 +409,10 @@ impl PreparedPlanningContext {
     }
 
     /// Resolve an `AltitudeOrRadius` to an absolute radius.
-    pub fn resolve_radius(&self, aor: &AltitudeOrRadius) -> crate::runtime::errors::LeibnizResult<f64> {
+    pub fn resolve_radius(
+        &self,
+        aor: &AltitudeOrRadius,
+    ) -> crate::runtime::errors::LeibnizResult<f64> {
         let central_body_radius = self.central_body_radius().ok_or_else(|| {
             crate::runtime::errors::LeibnizError::validation(
                 "prepared planning context is missing central-body radius metadata",

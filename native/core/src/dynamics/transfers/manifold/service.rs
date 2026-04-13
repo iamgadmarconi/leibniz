@@ -4,11 +4,11 @@ use super::{
     types::ManifoldConnectionsRequest,
 };
 use crate::{
-    runtime::errors::LeibnizResult,
     dynamics::transfers::{
         registry::TransferStrategyId,
         types::{TransferOutcome, TransferResult},
     },
+    runtime::errors::LeibnizResult,
 };
 
 pub(crate) fn run_manifold_connections(
@@ -49,19 +49,21 @@ pub(crate) fn run_manifold_connections(
 mod tests {
     use super::run_manifold_connections;
     use crate::{
-        dynamics::dynamics::context::{StateLayout, UnitSystem},
-        dynamics::events::SurfaceEvent,
-        environment::frames::Frame,
-        dynamics::poincare::synodic::SynodicDetectionSpec,
-        dynamics::trajectory::{Trajectory, TrajectoryMetadata},
-        dynamics::transfers::{
-            manifold::types::{
-                ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions,
-                ManifoldConnectionsRequest, ManifoldConnectionsSectionSpec,
-                ManifoldConnectionsSpec, TrajectoryTimeDirection,
+        dynamics::{
+            dynamics::context::{StateLayout, UnitSystem},
+            events::SurfaceEvent,
+            poincare::synodic::SynodicDetectionSpec,
+            trajectory::{Trajectory, TrajectoryMetadata},
+            transfers::{
+                manifold::types::{
+                    ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions,
+                    ManifoldConnectionsRequest, ManifoldConnectionsSectionSpec,
+                    ManifoldConnectionsSpec, TrajectoryTimeDirection,
+                },
+                types::TransferKind,
             },
-            types::TransferKind,
         },
+        environment::frames::Frame,
     };
 
     fn trajectory(times: [f64; 2], states: [[f64; 6]; 2]) -> Trajectory {

@@ -1,7 +1,7 @@
 use super::state::{DynamicsState, TranslationalState6, TypedDynamics, VariationalState42};
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::integrators::fixed_step::{FixedStepMethod, FixedStepOptions, propagate_fixed},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

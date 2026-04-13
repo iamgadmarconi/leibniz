@@ -5,25 +5,29 @@
 use std::f64::consts::{PI, TAU};
 
 use crate::{
-    runtime::errors::LeibnizResult,
-    dynamics::integrators::IntegratorConfig,
-    dynamics::maneuvers::{
-        primer::propagate_plan_response,
-        types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+    dynamics::{
+        integrators::IntegratorConfig,
+        maneuvers::{
+            primer::propagate_plan_response,
+            types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+        },
+        transfers::kepler::ic2par_ta,
     },
-    math::numerics::math::{join_state, norm3, orbital_period, position, split_pos_vel},
+    math::{
+        numerics::math::{join_state, norm3, orbital_period, position, split_pos_vel},
+        optimization::{
+            LocalSolver, MbhSolver, NlpProblem, SqpSolver,
+            de::{DeOptions, solve_de},
+            mbh::MbhOptions,
+            types::{Bounds, OptimizationResult, SqpOptions},
+        },
+    },
     mission::objectives::{
         planner::{build_dynamics_model, primer_analysis_mu},
         seeds::{seed_element_target, seed_element_target_gve, seed_multi_element_gve},
         types::{ElementTarget, OrbitalElement, PlanningContext, SolverStrategy, StepResult},
     },
-    math::optimization::{
-        LocalSolver, MbhSolver, NlpProblem, SqpSolver,
-        de::{DeOptions, solve_de},
-        mbh::MbhOptions,
-        types::{Bounds, OptimizationResult, SqpOptions},
-    },
-    dynamics::transfers::kepler::ic2par_ta,
+    runtime::errors::LeibnizResult,
 };
 
 const PROPAGATION_STEPS: usize = 100;
@@ -243,7 +247,11 @@ fn make_candidate_at_nu(
 ) -> Option<Vec<f64>> {
     let coast = crate::dynamics::gve::coast_time_to_nu(el[0], el[1], el[5], target_nu, ctx.mu);
     let burn_state = [el[0], el[1], el[2], el[3], el[4], target_nu];
-    let b = crate::dynamics::gve::kernel::gve_matrix(&burn_state, ctx.mu, crate::dynamics::gve::ElementSet::COE)?;
+    let b = crate::dynamics::gve::kernel::gve_matrix(
+        &burn_state,
+        ctx.mu,
+        crate::dynamics::gve::ElementSet::COE,
+    )?;
 
     let mut dv_rtn = [0.0; 3];
     for target in targets {

@@ -5,9 +5,11 @@ use super::{
     state::HamiltonianState6,
 };
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     math::polynomial::{IndexTables, Poly, PolynomialSystem},
-    runtime::state_layout::StateLayout,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        state_layout::StateLayout,
+    },
 };
 
 const N_DOF: usize = 3;

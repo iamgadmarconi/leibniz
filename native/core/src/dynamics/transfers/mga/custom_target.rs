@@ -4,7 +4,9 @@
 /// AND the custom target state (for the custom-target leg). This is
 /// necessary because a single MGA sequence may mix standard gravity-
 /// assist legs with a custom-target arrival.
-use super::{ephemeris::BodyEphemerisTable, problem::MgaCustomTargetSpec, provider::MgaStateProvider};
+use super::{
+    ephemeris::BodyEphemerisTable, problem::MgaCustomTargetSpec, provider::MgaStateProvider,
+};
 use crate::{
     dynamics::transfers::kepler::propagate_keplerian_elements,
     runtime::errors::{LeibnizError, LeibnizResult},

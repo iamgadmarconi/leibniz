@@ -3,13 +3,15 @@ use crate::{
         footprint::{circular_footprint_angular_radius, pointing_rotation},
         sensor::{FovGeometry, SensorSpec},
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::rsw_basis_from_rv,
     math::numerics::{
         interpolation::lerp_vec3,
         math::{dot3, mul_mat3_vec3, norm3, scale3, sub3},
     },
-    runtime::validation::{Validatable, Validated},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{Validatable, Validated},
+    },
 };
 
 /// Specification for a lat/lon coverage grid.

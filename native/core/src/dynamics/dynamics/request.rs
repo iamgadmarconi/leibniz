@@ -1,15 +1,19 @@
 use std::sync::Arc;
 
 use super::{
-    catalog::ModelSpec, hamiltonian, n_body, perturbations::PerturbationConfig,
+    catalog::ModelSpec,
+    hamiltonian, n_body,
+    perturbations::PerturbationConfig,
     providers::{EnvironmentQuery, ProviderQuery},
 };
 use crate::{
-    runtime::errors::LeibnizResult,
     dynamics::maneuvers::SharedGuidanceLaw,
     mission::spacecraft::PropulsionSystem,
-    runtime::state_layout::StateLayout,
-    runtime::validation::{Validatable, Validated},
+    runtime::{
+        errors::LeibnizResult,
+        state_layout::StateLayout,
+        validation::{Validatable, Validated},
+    },
 };
 
 #[derive(Debug, Clone)]
@@ -131,17 +135,16 @@ pub(crate) fn build_hamiltonian_model_spec(
 
 #[cfg(test)]
 mod tests {
-    use super::DynamicsRequest;
     use std::sync::Arc;
 
+    use super::DynamicsRequest;
     use crate::{
-        environment::bodies::{BodyRegistry, CelestialBody},
         dynamics::dynamics::{
             ModelSpec, prepare_dynamics,
             providers::{EnvironmentQuery, ResolvedDynamicsData, ResolvedEnvironment},
         },
-        runtime::units::GravParam,
-        runtime::validation::Validatable,
+        environment::bodies::{BodyRegistry, CelestialBody},
+        runtime::{units::GravParam, validation::Validatable},
     };
 
     fn earth_body() -> CelestialBody {

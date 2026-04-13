@@ -134,10 +134,7 @@ pub(crate) fn parse_positions_2d(
 }
 
 /// Parse a 1D array of exactly 3 elements into `[f64; 3]`.
-pub(crate) fn parse_vec3(
-    label: &str,
-    values: PyReadonlyArray1<'_, f64>,
-) -> PyResult<[f64; 3]> {
+pub(crate) fn parse_vec3(label: &str, values: PyReadonlyArray1<'_, f64>) -> PyResult<[f64; 3]> {
     let slice = values.as_slice()?;
     if slice.len() != 3 {
         return Err(PyValueError::new_err(format!(
@@ -148,11 +145,7 @@ pub(crate) fn parse_vec3(
 }
 
 /// Validate that a 2D array has the expected column count and at least one row.
-fn validate_2d_shape(
-    label: &str,
-    shape: &[usize],
-    expected_dim: usize,
-) -> PyResult<()> {
+fn validate_2d_shape(label: &str, shape: &[usize], expected_dim: usize) -> PyResult<()> {
     if shape.len() != 2 || shape[1] != expected_dim {
         return Err(PyValueError::new_err(format!(
             "{label} must have shape (n, {expected_dim}), got shape {shape:?}",

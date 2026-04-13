@@ -1,5 +1,4 @@
 /// Types for Tisserand graph computation.
-
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 /// Request for Tisserand graph contour data for a single body.

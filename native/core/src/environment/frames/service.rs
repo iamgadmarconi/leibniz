@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
 use super::{Frame, FrameContext, FrameParamValue, FrameResult, request::FrameRequest};
-use crate::{runtime::context::Context, runtime::errors::LeibnizResult, analysis::observability::run_observed};
+use crate::{
+    analysis::observability::run_observed,
+    runtime::{context::Context, errors::LeibnizResult},
+};
 
 pub struct FrameService;
 
@@ -32,7 +35,8 @@ impl FrameService {
         diagnostics_list: &[Option<crate::dynamics::dynamics::perturbations::AccelDiagnostics>],
         reference_states: Option<&[Vec<f64>]>,
         reference_times: Option<&[f64]>,
-    ) -> LeibnizResult<Vec<Option<crate::dynamics::dynamics::perturbations::AccelDiagnostics>>> {
+    ) -> LeibnizResult<Vec<Option<crate::dynamics::dynamics::perturbations::AccelDiagnostics>>>
+    {
         run_observed("frames.reframe_accel_diagnostics", || {
             let frame = Frame::parse(frame_type, reference_body, frame_params)?;
             let request = FrameRequest::from_frame(
@@ -85,12 +89,13 @@ mod tests {
 
     use super::FrameService;
     use crate::{
-        environment::bodies::BodyRegistry,
-        runtime::context::Context,
         dynamics::dynamics::perturbations::AccelDiagnostics,
-        runtime::errors::LeibnizResult,
-        environment::frames::{Frame, FrameBody, FrameBundle, FrameContext},
-        environment::spice::SpiceBackend,
+        environment::{
+            bodies::BodyRegistry,
+            frames::{Frame, FrameBody, FrameBundle, FrameContext},
+            spice::SpiceBackend,
+        },
+        runtime::{context::Context, errors::LeibnizResult},
     };
 
     struct MockSpice;
