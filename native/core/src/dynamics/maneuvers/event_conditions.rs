@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use super::types::{EventBodyRef, EventCondition, FrameOriginRef, FrameReference};
 use crate::{
-    dynamics::dynamics::{perturbations::ephemeris::EphemerisProvider, providers::ResolvedEnvironment},
+    dynamics::dynamics::{
+        perturbations::ephemeris::EphemerisProvider,
+        providers::EnvironmentQuery,
+    },
     runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::math::{cross3, dot3, norm3},
 };
@@ -168,16 +171,11 @@ pub(crate) enum PreparedEventCondition {
 
 pub(crate) fn prepare_frame_resolver(
     frame: &FrameReference,
-    environment: Option<&ResolvedEnvironment>,
+    environment: &dyn EnvironmentQuery,
 ) -> LeibnizResult<PreparedFrameResolver> {
     match &frame.origin {
         FrameOriginRef::IntegrationOrigin => Ok(PreparedFrameResolver::Fixed([0.0; 6])),
         FrameOriginRef::CentralBody => {
-            let environment = environment.ok_or_else(|| {
-                LeibnizError::validation(
-                    "central-body frame origin requires a scenario-backed prepared environment",
-                )
-            })?;
             let provider = environment
                 .central_body_provider()
                 .cloned()
@@ -191,11 +189,6 @@ pub(crate) fn prepare_frame_resolver(
             ))
         }
         FrameOriginRef::Body(body_name) => {
-            let environment = environment.ok_or_else(|| {
-                LeibnizError::validation(format!(
-                    "frame origin body '{body_name}' requires a scenario-backed prepared environment"
-                ))
-            })?;
             let body = resolve_body_source(&EventBodyRef::Name(body_name.clone()), environment)?;
             Ok(PreparedFrameResolver::Body(body))
         }
@@ -204,39 +197,39 @@ pub(crate) fn prepare_frame_resolver(
 
 pub(crate) fn prepare_event_condition(
     condition: &EventCondition,
-    environment: Option<&ResolvedEnvironment>,
+    environment: &dyn EnvironmentQuery,
 ) -> LeibnizResult<PreparedEventCondition> {
     match condition {
         EventCondition::Periapsis => Ok(PreparedEventCondition::Periapsis {
             frame: prepare_default_event_frame(
                 condition,
-                require_environment(condition, environment)?,
+                environment,
             )?,
         }),
         EventCondition::Apoapsis => Ok(PreparedEventCondition::Apoapsis {
             frame: prepare_default_event_frame(
                 condition,
-                require_environment(condition, environment)?,
+                environment,
             )?,
         }),
         EventCondition::AscendingNode => Ok(PreparedEventCondition::AscendingNode {
             frame: prepare_default_event_frame(
                 condition,
-                require_environment(condition, environment)?,
+                environment,
             )?,
         }),
         EventCondition::DescendingNode => Ok(PreparedEventCondition::DescendingNode {
             frame: prepare_default_event_frame(
                 condition,
-                require_environment(condition, environment)?,
+                environment,
             )?,
         }),
         EventCondition::TrueAnomaly { angle_deg } => Ok(PreparedEventCondition::TrueAnomaly {
             frame: prepare_default_event_frame(
                 condition,
-                require_environment(condition, environment)?,
+                environment,
             )?,
-            mu: prepared_event_mu(condition, require_environment(condition, environment)?)?,
+            mu: prepared_event_mu(condition, environment)?,
             target_rad: angle_deg.to_radians(),
         }),
         EventCondition::Radius {
@@ -245,26 +238,23 @@ pub(crate) fn prepare_event_condition(
         } => Ok(PreparedEventCondition::Radius {
             frame: prepare_default_event_frame(
                 condition,
-                require_environment(condition, environment)?,
+                environment,
             )?,
             radius_km: *radius_km,
             direction: direction.to_direction_int(),
         }),
         EventCondition::ClosestApproach { body } => {
-            let environment = require_environment(condition, environment)?;
             Ok(PreparedEventCondition::ClosestApproach {
                 body: resolve_body_source(body, environment)?,
             })
         }
         EventCondition::SoiEntry { body } => {
-            let environment = require_environment(condition, environment)?;
             Ok(PreparedEventCondition::SoiEntry {
                 body: resolve_body_source(body, environment)?,
                 soi_radius_km: resolve_body_soi_radius(body, environment)?,
             })
         }
         EventCondition::SoiExit { body } => {
-            let environment = require_environment(condition, environment)?;
             Ok(PreparedEventCondition::SoiExit {
                 body: resolve_body_source(body, environment)?,
                 soi_radius_km: resolve_body_soi_radius(body, environment)?,
@@ -274,7 +264,6 @@ pub(crate) fn prepare_event_condition(
             occulting_body,
             sun,
         } => {
-            let environment = require_environment(condition, environment)?;
             Ok(PreparedEventCondition::EclipseEntry {
                 occulting_body: resolve_body_source(occulting_body, environment)?,
                 occulting_radius_km: resolve_body_radius(occulting_body, environment)?,
@@ -285,7 +274,6 @@ pub(crate) fn prepare_event_condition(
             occulting_body,
             sun,
         } => {
-            let environment = require_environment(condition, environment)?;
             Ok(PreparedEventCondition::EclipseExit {
                 occulting_body: resolve_body_source(occulting_body, environment)?,
                 occulting_radius_km: resolve_body_radius(occulting_body, environment)?,
@@ -467,20 +455,9 @@ pub(crate) fn resolve_frame_origin(
     resolver.state_at(sc_state, t)
 }
 
-fn require_environment<'a>(
-    condition: &EventCondition,
-    environment: Option<&'a ResolvedEnvironment>,
-) -> LeibnizResult<&'a ResolvedEnvironment> {
-    environment.ok_or_else(|| {
-        LeibnizError::validation(format!(
-            "{condition:?} requires a scenario-backed prepared environment"
-        ))
-    })
-}
-
 fn prepare_default_event_frame(
     condition: &EventCondition,
-    environment: &ResolvedEnvironment,
+    environment: &dyn EnvironmentQuery,
 ) -> LeibnizResult<PreparedFrameResolver> {
     let bodies = environment
         .body_order()
@@ -521,7 +498,7 @@ fn prepare_default_event_frame(
 
 fn prepared_event_mu(
     condition: &EventCondition,
-    environment: &ResolvedEnvironment,
+    environment: &dyn EnvironmentQuery,
 ) -> LeibnizResult<f64> {
     match environment.dynamics() {
         crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody { mu } => Ok(*mu),
@@ -539,7 +516,7 @@ fn prepared_event_mu(
 
 fn resolve_body_source(
     body_ref: &EventBodyRef,
-    environment: &ResolvedEnvironment,
+    environment: &dyn EnvironmentQuery,
 ) -> LeibnizResult<PreparedBodyStateSource> {
     let body_id = resolve_body_id(body_ref, environment)?;
     environment
@@ -556,7 +533,7 @@ fn resolve_body_source(
 
 fn resolve_body_radius(
     body_ref: &EventBodyRef,
-    environment: &ResolvedEnvironment,
+    environment: &dyn EnvironmentQuery,
 ) -> LeibnizResult<f64> {
     let body_id = resolve_body_id(body_ref, environment)?;
     environment
@@ -572,7 +549,7 @@ fn resolve_body_radius(
 
 fn resolve_body_soi_radius(
     body_ref: &EventBodyRef,
-    environment: &ResolvedEnvironment,
+    environment: &dyn EnvironmentQuery,
 ) -> LeibnizResult<f64> {
     let body_id = resolve_body_id(body_ref, environment)?;
     let soi_radius = environment.soi_radius_km(body_id).ok_or_else(|| {
@@ -592,7 +569,7 @@ fn resolve_body_soi_radius(
 
 fn resolve_body_id<'a>(
     body_ref: &EventBodyRef,
-    environment: &'a ResolvedEnvironment,
+    environment: &'a dyn EnvironmentQuery,
 ) -> LeibnizResult<&'a crate::mission::scenario::BodyId> {
     match body_ref {
         EventBodyRef::Index(index) => environment.body_order().get(*index).ok_or_else(|| {
@@ -810,39 +787,9 @@ mod tests {
         assert!(nu.abs() < 0.01 || (nu - std::f64::consts::TAU).abs() < 0.01);
     }
 
-    #[test]
-    fn prepare_frame_resolver_rejects_central_body_origin_without_environment() {
-        let err = match prepare_frame_resolver(
-            &FrameReference::new(BurnFrame::Vnb, FrameOriginRef::CentralBody),
-            None,
-        ) {
-            Ok(_) => panic!("central-body frame origin should require a prepared environment"),
-            Err(err) => err.to_string(),
-        };
-
-        assert!(err.contains("scenario-backed prepared environment"));
-    }
-
-    #[test]
-    fn prepare_event_condition_rejects_periapsis_without_environment() {
-        let err = match prepare_event_condition(&EventCondition::Periapsis, None) {
-            Ok(_) => panic!("periapsis should require a prepared environment"),
-            Err(err) => err.to_string(),
-        };
-
-        assert!(err.contains("scenario-backed prepared environment"));
-    }
-
-    #[test]
-    fn prepare_event_condition_rejects_true_anomaly_without_environment() {
-        let err =
-            match prepare_event_condition(&EventCondition::TrueAnomaly { angle_deg: 45.0 }, None) {
-                Ok(_) => panic!("true anomaly should require a prepared environment"),
-                Err(err) => err.to_string(),
-            };
-
-        assert!(err.contains("scenario-backed prepared environment"));
-    }
+    // Architecture decision: Option wrapper removed from prepare_event_condition
+    // and prepare_frame_resolver — the environment is now required at the type level.
+    // Tests that verified Option::None rejection are no longer applicable.
 
     fn zero_body_provider() -> Arc<EphemerisProvider> {
         Arc::new(
@@ -874,7 +821,7 @@ mod tests {
                 occulting_body: EventBodyRef::Name("earth".into()),
                 sun: EventBodyRef::Name("sun".into()),
             },
-            Some(&environment),
+            &environment,
         )
         .expect("named sun should resolve through environment accessors");
 

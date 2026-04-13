@@ -218,14 +218,14 @@ mod tests {
                 mu: crate::runtime::units::GravParam::new(mu),
             },
             time_origin_epoch: 0.0,
-            environment: crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
+            environment: std::sync::Arc::new(crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
                 crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody { mu },
                 None,
                 Vec::new(),
                 None,
                 None,
                 None,
-            ),
+            )),
         }
     }
 

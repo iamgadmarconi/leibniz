@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use crate::{
-    dynamics::dynamics::providers::ResolvedEnvironment,
+    dynamics::dynamics::providers::EnvironmentQuery,
     runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::math::{norm3, orbital_period, position, velocity},
     dynamics::transfers::{
@@ -21,7 +23,7 @@ pub(crate) struct PlanningBodyTransferScanRequest {
     pub latest_epoch: f64,
     pub include_arrival_dv: bool,
     pub time_origin_epoch: f64,
-    pub environment: ResolvedEnvironment,
+    pub environment: Arc<dyn EnvironmentQuery>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

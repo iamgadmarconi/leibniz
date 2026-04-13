@@ -7,7 +7,7 @@ use super::{
     registry::PerturbationDescriptor,
 };
 use crate::{
-    dynamics::dynamics::{DynamicsState, providers::ResolvedEnvironment},
+    dynamics::dynamics::{DynamicsState, providers::ProviderQuery},
     runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::math::{dot3, norm3, scale3, sub3},
 };
@@ -73,7 +73,7 @@ pub(crate) const fn descriptor() -> PerturbationDescriptor {
 
 pub(crate) fn build(
     config: PerturbationConfig,
-    env: &ResolvedEnvironment,
+    env: &dyn ProviderQuery,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     let PerturbationConfig::Srp {
         occulting_body,

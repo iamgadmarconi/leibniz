@@ -7,7 +7,7 @@ use std::{fmt, sync::Arc};
 
 use crate::{
     environment::bodies::CelestialBody,
-    dynamics::dynamics::{ModelSpec, n_body::NBody, providers::ResolvedEnvironment},
+    dynamics::dynamics::{ModelSpec, n_body::NBody, providers::{DynamicsQuery, EnvironmentQuery, ResolvedEnvironment}},
     runtime::errors::LeibnizResult,
     dynamics::integrators::IntegratorConfig,
     dynamics::maneuvers::types::{
@@ -374,7 +374,7 @@ pub(crate) struct PreparedPlanningContext {
     /// Canonical prepared environment projection for planning.
     pub(crate) time_origin_epoch: f64,
     /// Central body equatorial radius (km), for altitude ↔ radius conversion.
-    pub(crate) environment: ResolvedEnvironment,
+    pub(crate) environment: Arc<dyn EnvironmentQuery>,
 }
 
 impl fmt::Debug for PreparedPlanningContext {

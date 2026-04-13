@@ -423,7 +423,7 @@ impl<'a> ResponseBuilder<'a> {
             .dynamics
             .environment
             .as_ref()
-            .map(ResolvedEnvironment::cache_stats)
+            .map(|env| env.cache_stats())
             .unwrap_or_default();
         let egm_cache_stats = egm_cache_snapshot().stats;
         Ok(PropagationResponse {
