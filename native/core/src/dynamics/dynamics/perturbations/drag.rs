@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     environment::atmosphere::{AtmosphereConfig, AtmosphereModel, build_atmosphere},
-    dynamics::dynamics::{DynamicsState, providers::ResolvedEnvironment},
+    dynamics::dynamics::{DynamicsState, providers::ProviderQuery},
     runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::math::{cross3, norm3, scale3, sub3},
     runtime::units::{AreaM2, BodyRadiusKm},
@@ -63,7 +63,7 @@ pub(crate) const fn descriptor() -> PerturbationDescriptor {
 
 pub(crate) fn build(
     config: PerturbationConfig,
-    env: &ResolvedEnvironment,
+    env: &dyn ProviderQuery,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     let PerturbationConfig::Drag {
         body,
@@ -80,7 +80,7 @@ pub(crate) fn build_from_parts(
     body: crate::mission::scenario::BodyId,
     drag: DragParameters,
     atmosphere: AtmosphereConfig,
-    env: &ResolvedEnvironment,
+    env: &dyn ProviderQuery,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     Ok(Box::new(DragWithAtmosphereModel::new(
         drag,

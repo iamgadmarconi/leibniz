@@ -7,7 +7,7 @@ use crate::{
     analysis::coverage::station::geodetic_to_ecef_spherical,
     dynamics::dynamics::{
         perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
-        providers::{EnvironmentResolutionRequirements, ResolvedEnvironment},
+        providers::{EnvironmentQuery, EnvironmentResolutionRequirements, ResolvedEnvironment},
     },
     runtime::errors::{LeibnizError, LeibnizResult},
     mission::scenario::{BodyId, ScenarioSpec},
@@ -151,7 +151,7 @@ fn surface_point_body(spec: &AccessEndpointSpec) -> Option<&BodyId> {
 fn resolve_endpoint(
     spec: &AccessEndpointSpec,
     scenario: &ScenarioSpec,
-    environment: &ResolvedEnvironment,
+    environment: &dyn EnvironmentQuery,
     time_origin_epoch: f64,
 ) -> LeibnizResult<Box<dyn StateProvider>> {
     match spec {

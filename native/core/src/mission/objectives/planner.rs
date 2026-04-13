@@ -730,7 +730,7 @@ mod tests {
                 }),
             },
             time_origin_epoch: 0.0,
-            environment: crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
+            environment: std::sync::Arc::new(crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
                 crate::dynamics::dynamics::providers::ResolvedDynamicsData::Cr3bp {
                     mass_ratio: 0.0121505856,
                     scaling: Some(crate::dynamics::dynamics::Cr3bpScaling {
@@ -743,7 +743,7 @@ mod tests {
                 None,
                 None,
                 None,
-            ),
+            )),
         }
     }
 
@@ -819,14 +819,14 @@ mod tests {
                     mu: crate::runtime::units::GravParam::new(398600.4418),
                 },
                 time_origin_epoch: 0.0,
-                environment: crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
+                environment: std::sync::Arc::new(crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
                     crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
                     None,
                     Vec::new(),
                     None,
                     None,
                     None,
-                ),
+                )),
             },
             IntegratorConfig {
                 method: IntegratorMethod::Dop853,
@@ -880,14 +880,14 @@ mod tests {
                 mu: crate::runtime::units::GravParam::new(398600.4418),
             },
             time_origin_epoch: 0.0,
-            environment: crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
+            environment: std::sync::Arc::new(crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
                 crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
                 None,
                 Vec::new(),
                 None,
                 None,
                 None,
-            ),
+            )),
         }) {
             Ok(_) => {
                 panic!("missing n-body runtime should fail instead of falling back to two-body")

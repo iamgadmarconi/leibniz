@@ -8,7 +8,7 @@ use super::{
     rotation::RotationProvider,
 };
 use crate::{
-    dynamics::dynamics::providers::ResolvedEnvironment, runtime::errors::LeibnizResult, math::numerics::math::sub3,
+    dynamics::dynamics::providers::ProviderQuery, runtime::errors::LeibnizResult, math::numerics::math::sub3,
 };
 
 pub trait GravityFieldModel: Send + Sync {
@@ -45,7 +45,7 @@ pub(crate) const fn zonal_harmonics_descriptor() -> PerturbationDescriptor {
 
 pub(crate) fn build_zonal_harmonics(
     config: PerturbationConfig,
-    env: &ResolvedEnvironment,
+    env: &dyn ProviderQuery,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     let PerturbationConfig::ZonalHarmonics {
         body,

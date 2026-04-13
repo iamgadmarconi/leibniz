@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::{
     catalog::ModelSpec, hamiltonian, n_body, perturbations::PerturbationConfig,
-    providers::ResolvedEnvironment,
+    providers::{EnvironmentQuery, ProviderQuery},
 };
 use crate::{
     runtime::errors::LeibnizResult,
@@ -67,7 +67,7 @@ pub enum ManeuverForceSpec {
 
 pub(crate) struct DynamicsRequest {
     pub model: ModelSpec,
-    pub environment: Option<ResolvedEnvironment>,
+    pub environment: Option<Arc<dyn EnvironmentQuery>>,
     pub perturbations: Vec<PerturbationConfig>,
     pub maneuver_forces: Vec<ManeuverForceSpec>,
     pub state_layout: StateLayout,
@@ -76,7 +76,7 @@ pub(crate) struct DynamicsRequest {
 impl DynamicsRequest {
     pub(crate) fn new(
         model: ModelSpec,
-        environment: Option<ResolvedEnvironment>,
+        environment: Option<Arc<dyn EnvironmentQuery>>,
         perturbations: Vec<PerturbationConfig>,
         maneuver_forces: Vec<ManeuverForceSpec>,
         state_layout: StateLayout,
@@ -99,7 +99,10 @@ impl Validatable for DynamicsRequest {
                     "symbolic perturbation preparation requires a resolved environment",
                 )
             })?;
-            environment.validate_perturbations(&self.perturbations)?;
+            crate::dynamics::dynamics::providers::validate_perturbations(
+                environment.as_ref(),
+                &self.perturbations,
+            )?;
         }
         for force in &self.maneuver_forces {
             match force {
@@ -129,11 +132,13 @@ pub(crate) fn build_hamiltonian_model_spec(
 #[cfg(test)]
 mod tests {
     use super::DynamicsRequest;
+    use std::sync::Arc;
+
     use crate::{
         environment::bodies::{BodyRegistry, CelestialBody},
         dynamics::dynamics::{
             ModelSpec, prepare_dynamics,
-            providers::{ResolvedDynamicsData, ResolvedEnvironment},
+            providers::{EnvironmentQuery, ResolvedDynamicsData, ResolvedEnvironment},
         },
         runtime::units::GravParam,
         runtime::validation::Validatable,
@@ -152,14 +157,14 @@ mod tests {
             ModelSpec::TwoBody {
                 mu: GravParam::new(398600.4418),
             },
-            Some(ResolvedEnvironment::new(
+            Some(Arc::new(ResolvedEnvironment::new(
                 ResolvedDynamicsData::TwoBody { mu: 398600.4418 },
                 Some(earth_body()),
                 Vec::new(),
                 None,
                 None,
                 None,
-            )),
+            )) as Arc<dyn EnvironmentQuery>),
             Vec::new(),
             Vec::new(),
             crate::runtime::state_layout::StateLayout::Translational6,

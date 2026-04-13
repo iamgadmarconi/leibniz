@@ -20,6 +20,12 @@ pub(crate) use resolution::{
 pub use runtime::ProviderCacheStats;
 pub(crate) use spec::MAX_PROVIDER_SAMPLE_POINTS;
 
+// ---------------------------------------------------------------------------
+// Facet traits — ISP-compliant decomposition of ResolvedEnvironment
+// ---------------------------------------------------------------------------
+// Architecture decision: These facet traits allow consumers to depend on the
+// narrowest slice of environment data they need, following Interface Segregation.
+// All traits are object-safe for Arc<dyn EnvironmentQuery> storage.
 /// Resolved dynamics model data.
 pub(crate) trait DynamicsQuery {
     fn dynamics(&self) -> &ResolvedDynamicsData;
@@ -76,7 +82,52 @@ pub(crate) trait PerturbationQuery {
 /// object-safe. The `&impl FacetTrait` bounds in consumer functions are
 /// for static dispatch only and do not affect object safety.
 pub(crate) trait EnvironmentQuery:
-    DynamicsQuery + BodyQuery + ProviderQuery + PerturbationQuery + Send + Sync
+    DynamicsQuery + BodyQuery + ProviderQuery + PerturbationQuery + Send + Sync + std::fmt::Debug
 {
     fn cache_stats(&self) -> ProviderCacheStats;
+}
+
+/// Validate that all perturbation configs have their required providers resolved.
+pub(crate) fn validate_perturbations(
+    env: &dyn ProviderQuery,
+    configs: &[PerturbationConfig],
+) -> crate::runtime::errors::LeibnizResult<()> {
+    use crate::runtime::errors::LeibnizError;
+    for config in configs {
+        match config {
+            PerturbationConfig::Srp { .. } if env.sun_provider().is_none() => {
+                return Err(LeibnizError::validation(
+                    "perturbations require a resolved sun provider",
+                ));
+            }
+            PerturbationConfig::ZonalHarmonics { body, .. }
+            | PerturbationConfig::Drag { body, .. }
+            | PerturbationConfig::Egm2008 { body, .. }
+                if env.body_provider(body).is_none() =>
+            {
+                return Err(LeibnizError::validation(format!(
+                    "perturbations require a resolved provider for body '{}'",
+                    body.as_str()
+                )));
+            }
+            PerturbationConfig::Drag { body, .. }
+            | PerturbationConfig::Egm2008 { body, .. }
+                if env.rotation_provider(body).is_none() =>
+            {
+                return Err(LeibnizError::validation(
+                    "perturbations require a resolved body rotation provider",
+                ));
+            }
+            PerturbationConfig::Srp { occulting_body, .. }
+                if env.body_provider(occulting_body).is_none() =>
+            {
+                return Err(LeibnizError::validation(format!(
+                    "perturbations require a resolved provider for occulting body '{}'",
+                    occulting_body.as_str()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
