@@ -17,7 +17,7 @@ pub(crate) fn transform(
     frame: &crate::environment::frames::Frame,
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
-    let sample_times = frame_ctx.sample_times.ok_or_else(|| {
+    let sample_times = frame_ctx.trajectory.sample_times.ok_or_else(|| {
             LeibnizError::ValueError(
                 "body_fixed_rotating requires cached sample_times; rerun simulation/ephemeris with time-context cache"
                     .into(),
@@ -60,10 +60,10 @@ pub(crate) fn transform(
         transformed_ephem.push(frame_body(&body.name, out));
     }
 
-    let transformed_states = if let Some(states) = frame_ctx.trajectory_states {
+    let transformed_states = if let Some(states) = frame_ctx.trajectory.trajectory_states {
         let n_traj = states.len();
         let traj_times =
-            resolve_trajectory_times(n_points, n_traj, sample_times, frame_ctx.trajectory_times)
+            resolve_trajectory_times(n_points, n_traj, sample_times, frame_ctx.trajectory.trajectory_times)
                 .map_err(LeibnizError::ValueError)?;
 
         // Precompute rotation rates via finite differences of the rotation matrices.

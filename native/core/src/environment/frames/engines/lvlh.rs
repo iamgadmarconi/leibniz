@@ -122,11 +122,15 @@ mod tests {
 
         let ctx = FrameContext {
             body_ephemeris: &bundle,
-            trajectory_states: Some(&states),
-            sample_times: Some(&times),
-            trajectory_times: Some(&times),
-            reference_states: None,
-            reference_times: None,
+            trajectory: crate::environment::frames::TrajectoryData {
+                trajectory_states: Some(&states),
+                sample_times: Some(&times),
+                trajectory_times: Some(&times),
+            },
+            reference: crate::environment::frames::ReferenceData {
+                reference_states: None,
+                reference_times: None,
+            },
         };
 
         let frame = Frame::parse("lvlh", "earth", &HashMap::new()).unwrap();
@@ -241,11 +245,15 @@ mod tests {
         // Transform sc2 in sc1's LVLH
         let ctx = FrameContext {
             body_ephemeris: &bundle,
-            trajectory_states: Some(&sc2_states),
-            sample_times: Some(&times),
-            trajectory_times: Some(&times),
-            reference_states: Some(&sc1_states),
-            reference_times: Some(&times),
+            trajectory: crate::environment::frames::TrajectoryData {
+                trajectory_states: Some(&sc2_states),
+                sample_times: Some(&times),
+                trajectory_times: Some(&times),
+            },
+            reference: crate::environment::frames::ReferenceData {
+                reference_states: Some(&sc1_states),
+                reference_times: Some(&times),
+            },
         };
 
         let frame = Frame::parse("lvlh", "earth", &HashMap::new()).unwrap();

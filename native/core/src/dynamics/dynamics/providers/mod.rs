@@ -1,6 +1,8 @@
+pub(crate) mod egm;
 mod resolution;
 mod runtime;
 mod spec;
+mod validation;
 
 pub(crate) use resolution::{
     EnvironmentResolutionRequirements, ResolvedDynamicsData, ResolvedEnvironment,

@@ -27,7 +27,10 @@ pub use request::{MAX_FRAME_TIME_SAMPLES, MAX_FRAME_TRAJECTORY_STATES, validate_
 pub use service::FrameService;
 pub use spec::{FrameParamValue, normalize_frame_type};
 pub use transform::{FrameTransform, FrameTransformService};
-pub(crate) use types::{FrameBody, FrameBundle, FrameContext, FrameResult, resolve_body_positions};
+pub(crate) use types::{
+    FrameBody, FrameBundle, FrameContext, FrameResult, ReferenceData, TrajectoryData,
+    resolve_body_positions,
+};
 
 pub const FRAME_SUN_INERTIAL: &str = "sun_inertial";
 

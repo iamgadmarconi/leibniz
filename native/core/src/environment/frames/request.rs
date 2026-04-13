@@ -118,11 +118,15 @@ impl FrameRequest {
     pub(crate) fn context(&self) -> FrameContext<'_> {
         FrameContext {
             body_ephemeris: &self.body_ephemeris,
-            trajectory_states: self.trajectory_states.as_deref(),
-            sample_times: self.sample_times.as_deref(),
-            trajectory_times: self.trajectory_times.as_deref(),
-            reference_states: self.reference_states.as_deref(),
-            reference_times: self.reference_times.as_deref(),
+            trajectory: super::TrajectoryData {
+                trajectory_states: self.trajectory_states.as_deref(),
+                sample_times: self.sample_times.as_deref(),
+                trajectory_times: self.trajectory_times.as_deref(),
+            },
+            reference: super::ReferenceData {
+                reference_states: self.reference_states.as_deref(),
+                reference_times: self.reference_times.as_deref(),
+            },
         }
     }
 

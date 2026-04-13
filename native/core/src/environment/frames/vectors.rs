@@ -68,7 +68,7 @@ pub(crate) fn frame_xyz_basis(
         });
     }
 
-    let sample_times = frame_ctx.sample_times.map_or_else(
+    let sample_times = frame_ctx.trajectory.sample_times.map_or_else(
         || (0..n_points).map(|i| i as f64).collect::<Vec<_>>(),
         |t| t.to_vec(),
     );
@@ -289,11 +289,15 @@ impl FrameVectorsRequest {
     ) -> LeibnizResult<FrameVectorsBundle> {
         let frame_ctx = crate::environment::frames::FrameContext {
             body_ephemeris: &self.body_ephemeris,
-            trajectory_states: self.trajectory_states.as_deref(),
-            sample_times: self.sample_times.as_deref(),
-            trajectory_times: self.trajectory_times.as_deref(),
-            reference_states: None,
-            reference_times: None,
+            trajectory: crate::environment::frames::TrajectoryData {
+                trajectory_states: self.trajectory_states.as_deref(),
+                sample_times: self.sample_times.as_deref(),
+                trajectory_times: self.trajectory_times.as_deref(),
+            },
+            reference: crate::environment::frames::ReferenceData {
+                reference_states: None,
+                reference_times: None,
+            },
         };
 
         let frame_xyz = frame_xyz_basis(ctx, frame_type, reference_body, frame_params, &frame_ctx)?;
@@ -344,10 +348,10 @@ pub fn compute_frame_vectors_from_context(
     let frame_ctx = request.context();
     let frame_xyz = frame_xyz_basis(ctx, frame_type, reference_body, frame_params, &frame_ctx)?;
 
-    let lvlh = if let Some(states) = frame_ctx.trajectory_states {
+    let lvlh = if let Some(states) = frame_ctx.trajectory.trajectory_states {
         let ref_pos = resolve_body_positions(frame_ctx.body_ephemeris, reference_body);
         let ref_vel = ref_pos.and_then(|positions| {
-            let times = frame_ctx.sample_times?;
+            let times = frame_ctx.trajectory.sample_times?;
             if times.len() != positions.len() {
                 return None;
             }
@@ -355,10 +359,10 @@ pub fn compute_frame_vectors_from_context(
         });
         Some(lvlh_basis(
             states,
-            frame_ctx.trajectory_times,
+            frame_ctx.trajectory.trajectory_times,
             ref_pos,
             ref_vel.as_deref(),
-            frame_ctx.sample_times,
+            frame_ctx.trajectory.sample_times,
         )?)
     } else {
         None

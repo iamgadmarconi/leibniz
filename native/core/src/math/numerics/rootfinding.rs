@@ -7,6 +7,15 @@
 // helpers that live in `events/`; those refine crossing times within a
 // dense-output step loop.
 
+/// Default tolerance for the Brent bracketed root solver.
+pub const BRENT_TOL: f64 = 1.0e-12;
+
+/// Default tolerance for the Amsterdam (IQI + bisection) root solver.
+pub const AMSTERDAM_TOL: f64 = 1.0e-12;
+
+/// Default tolerance for the golden-section search optimizer.
+pub const GOLDEN_SECTION_TOL: f64 = 1.0e-10;
+
 // ---------------------------------------------------------------------------
 // Bracket expansion
 // ---------------------------------------------------------------------------
@@ -69,6 +78,91 @@ pub fn expand_bracket(
 // ZeroFinder.h. Returns the root in the bracket [a, b] or None if the bracket
 // is invalid (same sign at both ends) or the iteration limit is exceeded.
 
+/// Single iteration of the Amsterdam method.
+/// `sign` is +1.0 when `fa > 0` (positive bracket tracks `a`)
+/// or -1.0 when `fa < 0` (negative bracket tracks `a`).
+/// Returns `Ok(Some(root))` when converged, `Ok(None)` to continue.
+fn amsterdam_iteration<E>(
+    f: &mut impl FnMut(f64) -> Result<f64, E>,
+    a: &mut f64,
+    c: &mut f64,
+    fa: &mut f64,
+    fc: &mut f64,
+    b: &mut f64,
+    xtol: f64,
+    sign: f64,
+) -> Result<Option<f64>, E> {
+    if (*c - *a) < xtol {
+        return Ok(Some(0.5 * (*a + *c)));
+    }
+    let fb = f(*b)?;
+    if (*c - *a) < xtol {
+        return Ok(Some(0.5 * (*a + *c)));
+    }
+    // `a` tracks the bracket endpoint where f has the same sign as `sign`.
+    // When sign > 0: a-side is positive, c-side is negative.
+    // When sign < 0: a-side is negative, c-side is positive.
+    let fb_is_a_side = fb * sign > 0.0;
+    let fb_is_c_side = fb * sign < 0.0;
+
+    if (*b - *a) < xtol {
+        if fb_is_a_side {
+            *a = *b;
+            *fa = fb;
+            *b = 0.5 * (*a + *c);
+            return Ok(None);
+        } else {
+            return Ok(Some(*b));
+        }
+    }
+    if (*c - *b) < xtol {
+        if fb_is_c_side {
+            *c = *b;
+            *fc = fb;
+            *b = 0.5 * (*a + *c);
+            return Ok(None);
+        } else {
+            return Ok(Some(*b));
+        }
+    }
+    // IQI step: check monotonicity in the correct direction
+    let monotonic = if sign > 0.0 {
+        (*fa > fb) && (fb > *fc)
+    } else {
+        (*fa < fb) && (fb < *fc)
+    };
+    if monotonic {
+        let denom = (*fc - fb) * (*fa - fb) * (*fa - *fc);
+        if denom != 0.0 {
+            let dab = *a - *b;
+            let dcb = *c - *b;
+            let delta = fb * (dab * *fc * (*fc - fb) - *fa * dcb * (*fa - fb)) / denom;
+            if delta > dab && delta < dcb {
+                if fb_is_a_side {
+                    *a = *b;
+                    *fa = fb;
+                } else if fb_is_c_side {
+                    *c = *b;
+                    *fc = fb;
+                } else {
+                    return Ok(Some(*b));
+                }
+                *b += delta;
+                return Ok(None);
+            }
+        }
+    }
+    if fb_is_a_side {
+        *a = *b;
+        *fa = fb;
+    } else {
+        *c = *b;
+        *fc = fb;
+    }
+    *b = 0.5 * (*a + *c);
+    Ok(None)
+}
+
 /// Amsterdam-style bracketed scalar root solver — **fallible** closure variant.
 pub fn amsterdam_try<E>(
     f: &mut impl FnMut(f64) -> Result<f64, E>,
@@ -98,121 +192,11 @@ pub fn amsterdam_try<E>(
     }
 
     let mut b = 0.5 * (a + c);
+    let sign = if fa > 0.0 { 1.0 } else { -1.0 };
 
-    if fa > 0.0 {
-        for _ in 0..max_iter {
-            if (c - a) < xtol {
-                return Ok(Some(0.5 * (a + c)));
-            }
-            let fb = f(b)?;
-            if (c - a) < xtol {
-                return Ok(Some(0.5 * (a + c)));
-            }
-            if (b - a) < xtol {
-                if fb > 0.0 {
-                    a = b;
-                    fa = fb;
-                    b = 0.5 * (a + c);
-                    continue;
-                } else {
-                    return Ok(Some(b));
-                }
-            }
-            if (c - b) < xtol {
-                if fb < 0.0 {
-                    c = b;
-                    fc = fb;
-                    b = 0.5 * (a + c);
-                    continue;
-                } else {
-                    return Ok(Some(b));
-                }
-            }
-            if (fa > fb) && (fb > fc) {
-                let denom = (fc - fb) * (fa - fb) * (fa - fc);
-                if denom != 0.0 {
-                    let dab = a - b;
-                    let dcb = c - b;
-                    let delta = fb * (dab * fc * (fc - fb) - fa * dcb * (fa - fb)) / denom;
-                    if delta > dab && delta < dcb {
-                        if fb > 0.0 {
-                            a = b;
-                            fa = fb;
-                        } else if fb < 0.0 {
-                            c = b;
-                            fc = fb;
-                        } else {
-                            return Ok(Some(b));
-                        }
-                        b += delta;
-                        continue;
-                    }
-                }
-            }
-            if fb > 0.0 {
-                a = b;
-                fa = fb;
-            } else {
-                c = b;
-                fc = fb;
-            }
-            b = 0.5 * (a + c);
-        }
-    } else {
-        for _ in 0..max_iter {
-            if (c - a) < xtol {
-                return Ok(Some(0.5 * (a + c)));
-            }
-            let fb = f(b)?;
-            if (b - a) < xtol {
-                if fb < 0.0 {
-                    a = b;
-                    fa = fb;
-                    b = 0.5 * (a + c);
-                    continue;
-                } else {
-                    return Ok(Some(b));
-                }
-            }
-            if (c - b) < xtol {
-                if fb > 0.0 {
-                    c = b;
-                    fc = fb;
-                    b = 0.5 * (a + c);
-                    continue;
-                } else {
-                    return Ok(Some(b));
-                }
-            }
-            if (fa < fb) && (fb < fc) {
-                let denom = (fc - fb) * (fa - fb) * (fa - fc);
-                if denom != 0.0 {
-                    let dab = a - b;
-                    let dcb = c - b;
-                    let delta = fb * (dab * fc * (fc - fb) - fa * dcb * (fa - fb)) / denom;
-                    if delta > dab && delta < dcb {
-                        if fb < 0.0 {
-                            a = b;
-                            fa = fb;
-                        } else if fb > 0.0 {
-                            c = b;
-                            fc = fb;
-                        } else {
-                            return Ok(Some(b));
-                        }
-                        b += delta;
-                        continue;
-                    }
-                }
-            }
-            if fb < 0.0 {
-                a = b;
-                fa = fb;
-            } else {
-                c = b;
-                fc = fb;
-            }
-            b = 0.5 * (a + c);
+    for _ in 0..max_iter {
+        if let Some(root) = amsterdam_iteration(f, &mut a, &mut c, &mut fa, &mut fc, &mut b, xtol, sign)? {
+            return Ok(Some(root));
         }
     }
 

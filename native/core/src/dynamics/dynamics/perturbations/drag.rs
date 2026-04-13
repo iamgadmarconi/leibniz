@@ -73,10 +73,10 @@ pub(crate) fn build(
     else {
         unreachable!("drag descriptor received non-drag config")
     };
-    build_drag(body, drag, atmosphere, env)
+    build_from_parts(body, drag, atmosphere, env)
 }
 
-fn build_drag(
+pub(crate) fn build_from_parts(
     body: crate::mission::scenario::BodyId,
     drag: DragParameters,
     atmosphere: AtmosphereConfig,
@@ -119,12 +119,13 @@ impl DragWithAtmosphereModel {
         self.area_m2 / current_mass_kg
     }
 
-    fn add_acceleration(
+    fn add_acceleration_impl(
         &self,
         t: f64,
         r: &[f64; 3],
         v: &[f64; 3],
         current_mass_kg: f64,
+        mut step: Option<&mut PerturbationStepContext>,
         a_out: &mut [f64; 3],
     ) {
         if !current_mass_kg.is_finite() || current_mass_kg <= 0.0 {
@@ -132,7 +133,11 @@ impl DragWithAtmosphereModel {
         }
 
         let r_rel = if let Some(ref prov) = self.cb_provider {
-            sub3(*r, prov.position_at(t))
+            let body_pos = match step.as_mut() {
+                Some(s) => prov.position_at_in_step(t, s),
+                None => prov.position_at(t),
+            };
+            sub3(*r, body_pos)
         } else {
             *r
         };
@@ -147,66 +152,10 @@ impl DragWithAtmosphereModel {
         }
 
         let (lat, lon) = if let Some(rot) = &self.rotation_provider {
-            let fixed = rot.inertial_to_fixed(t, &r_rel);
-            (
-                fixed[2].atan2(norm3([fixed[0], fixed[1], 0.0])),
-                fixed[1].atan2(fixed[0]),
-            )
-        } else {
-            (
-                r_rel[2].atan2(norm3([r_rel[0], r_rel[1], 0.0])),
-                r_rel[1].atan2(r_rel[0]),
-            )
-        };
-        let rho = self.atmosphere.density_kg_m3(t, h, lat, lon);
-        if !rho.is_finite() || rho < 1.0e-30 {
-            return;
-        }
-
-        let vrel = sub3(*v, cross3(self.omega, r_rel));
-        let vrel_mag = norm3(vrel);
-        let factor = 0.5
-            * self.cd
-            * self.area_over_mass(current_mass_kg)
-            * rho
-            * KG_PER_M3_TO_KG_PER_KM3
-            * vrel_mag;
-        let a_drag = scale3(vrel, -factor);
-        a_out[0] += a_drag[0];
-        a_out[1] += a_drag[1];
-        a_out[2] += a_drag[2];
-    }
-
-    fn add_acceleration_in_step(
-        &self,
-        t: f64,
-        r: &[f64; 3],
-        v: &[f64; 3],
-        current_mass_kg: f64,
-        step: &mut PerturbationStepContext,
-        a_out: &mut [f64; 3],
-    ) {
-        if !current_mass_kg.is_finite() || current_mass_kg <= 0.0 {
-            return;
-        }
-
-        let r_rel = if let Some(ref prov) = self.cb_provider {
-            sub3(*r, prov.position_at_in_step(t, step))
-        } else {
-            *r
-        };
-
-        let r_mag = norm3(r_rel);
-        if r_mag < 1.0 {
-            return;
-        }
-        let h = r_mag - self.body_radius_km;
-        if h < 0.0 {
-            return;
-        }
-
-        let (lat, lon) = if let Some(rot) = &self.rotation_provider {
-            let fixed = rot.inertial_to_fixed_in_step(t, &r_rel, step);
+            let fixed = match step.as_mut() {
+                Some(s) => rot.inertial_to_fixed_in_step(t, &r_rel, s),
+                None => rot.inertial_to_fixed(t, &r_rel),
+            };
             (
                 fixed[2].atan2(norm3([fixed[0], fixed[1], 0.0])),
                 fixed[1].atan2(fixed[0]),
@@ -256,11 +205,12 @@ impl Perturbation for DragWithAtmosphereModel {
         let Some(velocity) = state.get(3..6) else {
             return;
         };
-        self.add_acceleration(
+        self.add_acceleration_impl(
             t,
             &[position[0], position[1], position[2]],
             &[velocity[0], velocity[1], velocity[2]],
             current_mass_kg,
+            None,
             a_out,
         );
     }
@@ -292,12 +242,12 @@ impl Perturbation for DragWithAtmosphereModel {
         let Some(velocity) = state.get(3..6) else {
             return;
         };
-        self.add_acceleration_in_step(
+        self.add_acceleration_impl(
             t,
             &[position[0], position[1], position[2]],
             &[velocity[0], velocity[1], velocity[2]],
             current_mass_kg,
-            step,
+            Some(step),
             a_out,
         );
     }

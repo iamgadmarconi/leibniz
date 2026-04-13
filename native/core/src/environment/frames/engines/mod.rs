@@ -9,6 +9,7 @@ use crate::{
 };
 
 pub(crate) mod body_fixed_rotating;
+mod interpolation;
 pub(crate) mod body_inertial;
 pub(crate) mod body_orbital_rotating;
 pub(crate) mod cr3bp_rotating;
@@ -140,7 +141,7 @@ where
         transformed_ephem.push(frame_body(&body.name, out));
     }
 
-    let transformed_states = ctx.trajectory_states.map(|states: &[Vec<f64>]| {
+    let transformed_states = ctx.trajectory.trajectory_states.map(|states: &[Vec<f64>]| {
         let n_traj = states.len();
         let traj_ref = (n_traj != n_points)
             .then(|| super::math::interpolate_ref_positions(ref_positions, n_traj));
