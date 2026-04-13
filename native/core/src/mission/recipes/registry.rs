@@ -1,23 +1,10 @@
-use super::{
-    body::{
-        CoplanarTransferRecipe, FlybyRecipe, MatchElementRecipe, MatchPlaneRecipe,
-        OrbitInsertionRecipe, RendezvousRecipe,
-    },
-    composite::{MultiBodyTourRecipe, SequenceRecipe},
-    element::{
-        CircularizeRecipe, SetApoapsisRecipe, SetArgPeriapsisRecipe, SetEccentricityRecipe,
-        SetInclinationRecipe, SetPeriapsisRecipe, SetPeriodRecipe, SetRaanRecipe,
-        SetSemiMajorAxisRecipe, TargetOrbitRecipe,
-    },
-    escape_capture::{CaptureRecipe, EscapeRecipe},
-    transfer::{
-        BiEllipticTransferRecipe, GeneralTransferRecipe, HohmannTransferRecipe,
-        PhasingManeuverRecipe,
-    },
-    types::{Recipe, RecipeInfo},
-    wait::WaitForRecipe,
-};
 /// Recipe registry: stores, matches, and ranks recipes for objectives.
+///
+/// Architecture decision: self-registration pattern. Each domain module
+/// (element, transfer, body, escape_capture, wait, composite) owns a
+/// `register()` function that registers its recipes. Adding a new recipe
+/// to an existing domain requires zero edits to this file.
+use super::types::{Recipe, RecipeInfo};
 use crate::mission::objectives::types::{ManeuverObjective, PlanningContext};
 
 /// Internal registry of built-in mission-planning recipes.
@@ -27,12 +14,26 @@ pub(crate) struct RecipeRegistry {
 
 impl RecipeRegistry {
     /// Create a new registry pre-populated with all built-in recipes.
+    ///
+    /// Each domain module registers its own recipes via self-registration.
+    /// To add a new recipe to an existing domain, add one line to that
+    /// domain's `register()` function -- this file stays untouched.
     pub(crate) fn new() -> Self {
         let mut reg = Self {
             recipes: Vec::new(),
         };
-        reg.register_builtins();
+        super::element::register(&mut reg);
+        super::transfer::register(&mut reg);
+        super::body::register(&mut reg);
+        super::escape_capture::register(&mut reg);
+        super::wait::register(&mut reg);
+        super::composite::register(&mut reg);
         reg
+    }
+
+    /// Register a single recipe into the registry.
+    pub(crate) fn register(&mut self, recipe: Box<dyn Recipe>) {
+        self.recipes.push(recipe);
     }
 
     /// Find the best-scoring recipe for the given objective and context.
@@ -70,45 +71,6 @@ impl RecipeRegistry {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         infos
-    }
-
-    fn register_builtins(&mut self) {
-        // Tier 1: Element targeting
-        self.recipes.push(Box::new(SetApoapsisRecipe));
-        self.recipes.push(Box::new(SetPeriapsisRecipe));
-        self.recipes.push(Box::new(SetSemiMajorAxisRecipe));
-        self.recipes.push(Box::new(SetEccentricityRecipe));
-        self.recipes.push(Box::new(SetInclinationRecipe));
-        self.recipes.push(Box::new(SetRaanRecipe));
-        self.recipes.push(Box::new(SetArgPeriapsisRecipe));
-        self.recipes.push(Box::new(SetPeriodRecipe));
-        self.recipes.push(Box::new(CircularizeRecipe));
-        self.recipes.push(Box::new(TargetOrbitRecipe));
-
-        // Tier 2: Transfers
-        self.recipes.push(Box::new(HohmannTransferRecipe));
-        self.recipes.push(Box::new(BiEllipticTransferRecipe));
-        self.recipes.push(Box::new(PhasingManeuverRecipe));
-        self.recipes.push(Box::new(GeneralTransferRecipe));
-
-        // Tier 3: Body-relative
-        self.recipes.push(Box::new(MatchElementRecipe));
-        self.recipes.push(Box::new(MatchPlaneRecipe));
-        self.recipes.push(Box::new(CoplanarTransferRecipe));
-        self.recipes.push(Box::new(RendezvousRecipe));
-        self.recipes.push(Box::new(FlybyRecipe));
-        self.recipes.push(Box::new(OrbitInsertionRecipe));
-
-        // Tier 4: Escape / capture
-        self.recipes.push(Box::new(EscapeRecipe));
-        self.recipes.push(Box::new(CaptureRecipe));
-
-        // Conditions
-        self.recipes.push(Box::new(WaitForRecipe));
-
-        // Composite
-        self.recipes.push(Box::new(SequenceRecipe));
-        self.recipes.push(Box::new(MultiBodyTourRecipe));
     }
 }
 
