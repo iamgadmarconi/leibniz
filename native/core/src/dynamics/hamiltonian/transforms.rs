@@ -312,6 +312,7 @@ pub fn restrict_to_center_manifold(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dynamics::hamiltonian::{COEFF_ZERO_TOL, SMALL_DIVISOR_TOL};
 
     #[test]
     fn complexification_matrix_is_unitary() {
@@ -327,7 +328,7 @@ mod tests {
                 }
                 let expected = if r == c { 1.0 } else { 0.0 };
                 assert!(
-                    (s - C64::new(expected, 0.0)).norm() < 1e-14,
+                    (s - C64::new(expected, 0.0)).norm() < COEFF_ZERO_TOL,
                     "M*M_inv [{r}][{c}] = {s}, expected {expected}"
                 );
             }
@@ -353,7 +354,7 @@ mod tests {
 
         for i in 0..6 {
             assert!(
-                (back[i] - local[i]).abs() < 1e-14,
+                (back[i] - local[i]).abs() < COEFF_ZERO_TOL,
                 "roundtrip failed at [{i}]: {} vs {}",
                 back[i],
                 local[i]
@@ -377,7 +378,7 @@ mod tests {
 
         for i in 0..6 {
             assert!(
-                (back[i] - local[i]).abs() < 1e-14,
+                (back[i] - local[i]).abs() < COEFF_ZERO_TOL,
                 "roundtrip failed at [{i}]: {} vs {}",
                 back[i],
                 local[i]
@@ -396,8 +397,8 @@ mod tests {
             C64::new(-0.3, 0.0),
             C64::new(0.1, 0.0),
         ];
-        let complex = coords_to_complex(&original, 1e-30, pairs);
-        let back = coords_to_real(&complex, 1e-30, pairs);
+        let complex = coords_to_complex(&original, SMALL_DIVISOR_TOL, pairs);
+        let back = coords_to_real(&complex, SMALL_DIVISOR_TOL, pairs);
 
         for i in 0..6 {
             assert!(

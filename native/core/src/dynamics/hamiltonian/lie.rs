@@ -3,6 +3,7 @@
 /// Ports `hiten.algorithms.hamiltonian.lie`:
 ///  - `_solve_homological_equation`  →  `solve_homological_equation`
 ///  - `_apply_poly_transform`        →  `apply_poly_transform`
+use super::COEFF_ZERO_TOL;
 use crate::math::polynomial::algebra::C64;
 use crate::math::polynomial::{
     base::{IndexTables, decode_multiindex, make_poly},
@@ -21,7 +22,7 @@ use crate::math::polynomial::{
 /// where
 ///   denom = (k3 - k0)*eta[0] + (k4 - k1)*eta[1] + (k5 - k2)*eta[2]
 ///
-/// Small-divisor terms (|denom| < 1e-14) are skipped.
+/// Small-divisor terms (|denom| < COEFF_ZERO_TOL) are skipped.
 pub fn solve_homological_equation(
     p_elim: &[C64],
     n: usize,
@@ -38,7 +39,7 @@ pub fn solve_homological_equation(
             + C64::new((k[4] as f64) - (k[1] as f64), 0.0) * eta[1]
             + C64::new((k[5] as f64) - (k[2] as f64), 0.0) * eta[2];
 
-        if denom.norm() < 1e-14 {
+        if denom.norm() < COEFF_ZERO_TOL {
             continue;
         }
         g[i] = -c / denom;
@@ -125,12 +126,13 @@ pub fn apply_poly_transform(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dynamics::hamiltonian::SMALL_DIVISOR_TOL;
     use crate::math::polynomial::{base::IndexTables, ops};
 
     #[test]
     fn homological_skips_small_divisor() {
         let tables = IndexTables::new(4);
-        // All-zero eta means all denominators are zero → g should be all zero
+        // All-zero eta means all denominators are zero -> g should be all zero
         let eta = [C64::new(0.0, 0.0); 3];
         let p = vec![C64::new(1.0, 0.0); tables.monomial_count(3)];
         let g = solve_homological_equation(&p, 3, &eta, &tables);
@@ -142,7 +144,7 @@ mod tests {
         let tables = IndexTables::new(4);
         let h = ops::zero_list(4, &tables);
         let g_coeffs = vec![C64::new(0.0, 0.0); tables.monomial_count(3)];
-        let result = apply_poly_transform(&h, &g_coeffs, 3, 4, 1e-30, &tables);
+        let result = apply_poly_transform(&h, &g_coeffs, 3, 4, SMALL_DIVISOR_TOL, &tables);
         assert_eq!(result.len(), 5); // degrees 0..=4
     }
 }

@@ -1,17 +1,13 @@
+/// Center-manifold Lie normalization for polynomial Hamiltonians.
+///
+/// Uses `shared::select_and_accumulate_terms` for term selection, with the
+/// center-manifold resonance predicate: a term is non-resonant (eliminable)
+/// when k[0] != k[3].
 use super::{
     lie::{apply_poly_transform, solve_homological_equation},
     point::LibrationPoint,
+    shared::select_and_accumulate_terms,
 };
-/// Center-manifold Lie normalization for polynomial Hamiltonians.
-///
-/// Ports `hiten.algorithms.hamiltonian.center._lie`:
-///  - `_select_terms_for_elimination`  →  `select_terms_for_elimination`
-///  - `_get_homogeneous_terms`         →  `get_homogeneous_terms`
-///  - `_lie_transform`                 →  `lie_transform_center`
-///  - `_apply_coord_transform`         →  `apply_coord_transform`
-///  - `_lie_expansion`                 →  `lie_expansion`
-///  - `_evaluate_transform`            →  `evaluate_transform`
-///  - `_zero_q1p1`                     →  `zero_q1p1`
 use crate::math::polynomial::algebra::C64;
 use crate::math::polynomial::{
     base::{IndexTables, N_VARS, decode_multiindex, make_poly},
@@ -26,18 +22,11 @@ use crate::math::polynomial::{
 ///
 /// A term is resonant (kept) if k[0] == k[3]; non-resonant terms have
 /// k[0] != k[3] and can be eliminated via Lie transforms.
-pub fn select_terms_for_elimination(p_n: &[C64], n: usize, tables: &IndexTables) -> Vec<C64> {
-    let mut elim = p_n.to_vec();
-    for (i, c) in elim.iter_mut().enumerate() {
-        if c.norm() == 0.0 {
-            continue;
-        }
-        let k = decode_multiindex(tables.clmo[n][i], n);
-        if k[0] == k[3] {
-            *c = C64::new(0.0, 0.0);
-        }
-    }
-    elim
+///
+/// Delegates to `shared::select_and_accumulate_terms` with the center-manifold
+/// resonance predicate.
+pub fn select_terms_for_elimination(poly: &Poly, n: usize, tables: &IndexTables) -> Vec<C64> {
+    select_and_accumulate_terms(poly, n, |_c, k| k[0] != k[3], tables)
 }
 
 /// Extract the degree-`n` homogeneous part from a polynomial.
@@ -77,12 +66,11 @@ pub fn lie_transform_center(
             break;
         }
 
-        let p_n = &poly_trans[n];
-        if p_n.iter().all(|c| c.norm() == 0.0) {
+        if poly_trans[n].iter().all(|c| c.norm() == 0.0) {
             continue;
         }
 
-        let p_elim = select_terms_for_elimination(p_n, n, tables);
+        let p_elim = select_terms_for_elimination(&poly_trans, n, tables);
         if p_elim.iter().all(|c| c.norm() == 0.0) {
             continue;
         }
@@ -281,24 +269,24 @@ pub fn zero_q1p1(expansions: &mut Vec<Poly>, tol: f64, tables: &IndexTables) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dynamics::hamiltonian::{COEFF_ZERO_TOL, SMALL_DIVISOR_TOL};
     use crate::math::polynomial::{base::IndexTables, ops};
 
     #[test]
     fn select_terms_keeps_resonant() {
         let tables = IndexTables::new(4);
-        // Build a degree-3 poly with a single term where k[0] == k[3] == 1
-        // That term should NOT appear in the elimination set
-        let mut p = vec![C64::new(0.0, 0.0); tables.monomial_count(3)];
-        // Find the index for multi-index [1,1,0,1,0,0] (k0=1, k3=1 -> resonant)
+        // Build a full poly with a single term at degree 3 where k[0] == k[3] == 1
+        // That term should NOT appear in the elimination set (resonant -> zeroed)
+        let mut poly = ops::zero_list(4, &tables);
         let k = [1, 1, 0, 1, 0, 0];
         if let Some(idx) = crate::math::polynomial::base::encode_multiindex(&k, 3, &tables) {
-            p[idx] = C64::new(5.0, 0.0);
+            poly[3][idx] = C64::new(5.0, 0.0);
         }
 
-        let elim = select_terms_for_elimination(&p, 3, &tables);
+        let elim = select_terms_for_elimination(&poly, 3, &tables);
         // The resonant term should be zeroed in elimination set
         if let Some(idx) = crate::math::polynomial::base::encode_multiindex(&k, 3, &tables) {
-            assert!(elim[idx].norm() < 1e-14);
+            assert!(elim[idx].norm() < COEFF_ZERO_TOL);
         }
     }
 
@@ -317,13 +305,13 @@ mod tests {
             expansions[0][2][idx2] = C64::new(2.0, 0.0);
         }
 
-        zero_q1p1(&mut expansions, 1e-30, &tables);
+        zero_q1p1(&mut expansions, SMALL_DIVISOR_TOL, &tables);
 
         if let Some(idx) = crate::math::polynomial::base::encode_multiindex(&k, 2, &tables) {
-            assert!(expansions[0][2][idx].norm() < 1e-14);
+            assert!(expansions[0][2][idx].norm() < COEFF_ZERO_TOL);
         }
         if let Some(idx2) = crate::math::polynomial::base::encode_multiindex(&k2, 2, &tables) {
-            assert!((expansions[0][2][idx2] - C64::new(2.0, 0.0)).norm() < 1e-14);
+            assert!((expansions[0][2][idx2] - C64::new(2.0, 0.0)).norm() < COEFF_ZERO_TOL);
         }
     }
 }
