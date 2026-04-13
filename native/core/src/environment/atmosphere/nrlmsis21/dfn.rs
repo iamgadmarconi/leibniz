@@ -106,15 +106,15 @@ pub fn dfnparm(
             dpro.zref = ZETA_F;
             dpro.zmin = -1.0;
             dpro.zhyd = ZETA_F;
-            dpro.zeta_m = state.params.n2.dot_with_gf(1, gf, MBF);
-            dpro.hml = state.params.n2.get(0, 2);
-            dpro.hmu = state.params.n2.get(0, 3);
+            dpro.zeta_m = state.params.params.n2.dot_with_gf(1, gf, MBF);
+            dpro.hml = state.params.params.n2.get(0, 2);
+            dpro.hmu = state.params.params.n2.get(0, 3);
             dpro.r = 0.0;
-            if state.n2rflag {
-                dpro.r = state.params.n2.dot_with_gf(7, gf, MBF);
+            if state.flags.n2rflag {
+                dpro.r = state.params.params.n2.dot_with_gf(7, gf, MBF);
             }
-            dpro.zeta_r = state.params.n2.get(0, 8);
-            dpro.hr = state.params.n2.get(0, 9);
+            dpro.zeta_r = state.params.params.n2.get(0, 8);
+            dpro.hr = state.params.params.n2.get(0, 9);
         }
         3 => {
             dpro.ln_phi_f = lnvmr[ispec];
@@ -122,48 +122,48 @@ pub fn dfnparm(
             dpro.zref = ZETA_F;
             dpro.zmin = -1.0;
             dpro.zhyd = ZETA_F;
-            dpro.zeta_m = state.params.o2.get(0, 1);
-            dpro.hml = state.params.o2.get(0, 2);
-            dpro.hmu = state.params.o2.get(0, 3);
-            dpro.r = state.params.o2.dot_with_gf(7, gf, MBF)
+            dpro.zeta_m = state.params.params.o2.get(0, 1);
+            dpro.hml = state.params.params.o2.get(0, 2);
+            dpro.hmu = state.params.params.o2.get(0, 3);
+            dpro.r = state.params.params.o2.dot_with_gf(7, gf, MBF)
                 + geomag(
                     state,
-                    &subset_col_window::<NMAG>(&state.params.o2, 7, CMAG),
+                    &subset_col_window::<NMAG>(&state.params.params.o2, 7, CMAG),
                     &gf_window::<13>(gf, CMAG),
                     &gf_window::<14>(gf, CMAG + 13),
                 );
-            dpro.zeta_r = state.params.o2.get(0, 8);
-            dpro.hr = state.params.o2.get(0, 9);
+            dpro.zeta_r = state.params.params.o2.get(0, 8);
+            dpro.hr = state.params.params.o2.get(0, 9);
         }
         4 => {
             dpro.ln_phi_f = 0.0;
-            dpro.lndref = state.params.o1.dot_with_gf(0, gf, MBF);
+            dpro.lndref = state.params.params.o1.dot_with_gf(0, gf, MBF);
             dpro.zref = ZETA_REF_O1;
             dpro.zmin = NODES_O1[3];
             dpro.zhyd = ZETA_REF_O1;
-            dpro.zeta_m = state.params.o1.get(0, 1);
-            dpro.hml = state.params.o1.get(0, 2);
-            dpro.hmu = state.params.o1.get(0, 3);
-            dpro.c = state.params.o1.dot_with_gf(4, gf, MBF);
-            dpro.zeta_c = state.params.o1.get(0, 5);
-            dpro.hc = state.params.o1.get(0, 6);
-            dpro.r = state.params.o1.dot_with_gf(7, gf, MBF)
-                + sfluxmod(state, 7, gf, &state.params.o1, 0.0)
+            dpro.zeta_m = state.params.params.o1.get(0, 1);
+            dpro.hml = state.params.params.o1.get(0, 2);
+            dpro.hmu = state.params.params.o1.get(0, 3);
+            dpro.c = state.params.params.o1.dot_with_gf(4, gf, MBF);
+            dpro.zeta_c = state.params.params.o1.get(0, 5);
+            dpro.hc = state.params.params.o1.get(0, 6);
+            dpro.r = state.params.params.o1.dot_with_gf(7, gf, MBF)
+                + sfluxmod(state, 7, gf, &state.params.params.o1, 0.0)
                 + geomag(
                     state,
-                    &subset_col_window::<NMAG>(&state.params.o1, 7, CMAG),
+                    &subset_col_window::<NMAG>(&state.params.params.o1, 7, CMAG),
                     &gf_window::<13>(gf, CMAG),
                     &gf_window::<14>(gf, CMAG + 13),
                 )
                 + utdep(
                     state,
-                    &subset_col_window::<NUT>(&state.params.o1, 7, CUT),
+                    &subset_col_window::<NUT>(&state.params.params.o1, 7, CUT),
                     &gf_window::<9>(gf, CUT),
                 );
-            dpro.zeta_r = state.params.o1.get(0, 8);
-            dpro.hr = state.params.o1.get(0, 9);
+            dpro.zeta_r = state.params.params.o1.get(0, 8);
+            dpro.hr = state.params.params.o1.get(0, 9);
             for izf in 0..NSPLO1 {
-                dpro.cf[izf] = state.params.o1.dot_with_gf(izf + 10, gf, MBF);
+                dpro.cf[izf] = state.params.params.o1.dot_with_gf(izf + 10, gf, MBF);
             }
         }
         5 => {
@@ -172,52 +172,52 @@ pub fn dfnparm(
             dpro.zref = ZETA_F;
             dpro.zmin = -1.0;
             dpro.zhyd = ZETA_F;
-            dpro.zeta_m = state.params.he.get(0, 1);
-            dpro.hml = state.params.he.get(0, 2);
-            dpro.hmu = state.params.he.get(0, 3);
-            dpro.r = state.params.he.dot_with_gf(7, gf, MBF)
-                + sfluxmod(state, 7, gf, &state.params.he, 1.0)
+            dpro.zeta_m = state.params.params.he.get(0, 1);
+            dpro.hml = state.params.params.he.get(0, 2);
+            dpro.hmu = state.params.params.he.get(0, 3);
+            dpro.r = state.params.params.he.dot_with_gf(7, gf, MBF)
+                + sfluxmod(state, 7, gf, &state.params.params.he, 1.0)
                 + geomag(
                     state,
-                    &subset_col_window::<NMAG>(&state.params.he, 7, CMAG),
+                    &subset_col_window::<NMAG>(&state.params.params.he, 7, CMAG),
                     &gf_window::<13>(gf, CMAG),
                     &gf_window::<14>(gf, CMAG + 13),
                 )
                 + utdep(
                     state,
-                    &subset_col_window::<NUT>(&state.params.he, 7, CUT),
+                    &subset_col_window::<NUT>(&state.params.params.he, 7, CUT),
                     &gf_window::<9>(gf, CUT),
                 );
-            dpro.zeta_r = state.params.he.get(0, 8);
-            dpro.hr = state.params.he.get(0, 9);
+            dpro.zeta_r = state.params.params.he.get(0, 8);
+            dpro.hr = state.params.params.he.get(0, 9);
         }
         6 => {
             dpro.ln_phi_f = 0.0;
-            dpro.lndref = state.params.h1.dot_with_gf(0, gf, MBF);
+            dpro.lndref = state.params.params.h1.dot_with_gf(0, gf, MBF);
             dpro.zref = ZETA_A;
             dpro.zmin = 75.0;
             dpro.zhyd = ZETA_F;
-            dpro.zeta_m = state.params.h1.get(0, 1);
-            dpro.hml = state.params.h1.get(0, 2);
-            dpro.hmu = state.params.h1.get(0, 3);
-            dpro.c = state.params.h1.dot_with_gf(4, gf, MBF);
-            dpro.zeta_c = state.params.h1.dot_with_gf(5, gf, MBF);
-            dpro.hc = state.params.h1.get(0, 6);
-            dpro.r = state.params.h1.dot_with_gf(7, gf, MBF)
-                + sfluxmod(state, 7, gf, &state.params.h1, 0.0)
+            dpro.zeta_m = state.params.params.h1.get(0, 1);
+            dpro.hml = state.params.params.h1.get(0, 2);
+            dpro.hmu = state.params.params.h1.get(0, 3);
+            dpro.c = state.params.params.h1.dot_with_gf(4, gf, MBF);
+            dpro.zeta_c = state.params.params.h1.dot_with_gf(5, gf, MBF);
+            dpro.hc = state.params.params.h1.get(0, 6);
+            dpro.r = state.params.params.h1.dot_with_gf(7, gf, MBF)
+                + sfluxmod(state, 7, gf, &state.params.params.h1, 0.0)
                 + geomag(
                     state,
-                    &subset_col_window::<NMAG>(&state.params.h1, 7, CMAG),
+                    &subset_col_window::<NMAG>(&state.params.params.h1, 7, CMAG),
                     &gf_window::<13>(gf, CMAG),
                     &gf_window::<14>(gf, CMAG + 13),
                 )
                 + utdep(
                     state,
-                    &subset_col_window::<NUT>(&state.params.h1, 7, CUT),
+                    &subset_col_window::<NUT>(&state.params.params.h1, 7, CUT),
                     &gf_window::<9>(gf, CUT),
                 );
-            dpro.zeta_r = state.params.h1.get(0, 8);
-            dpro.hr = state.params.h1.get(0, 9);
+            dpro.zeta_r = state.params.params.h1.get(0, 8);
+            dpro.hr = state.params.params.h1.get(0, 9);
         }
         7 => {
             dpro.ln_phi_f = lnvmr[ispec];
@@ -225,104 +225,104 @@ pub fn dfnparm(
             dpro.zref = ZETA_F;
             dpro.zmin = -1.0;
             dpro.zhyd = ZETA_F;
-            dpro.zeta_m = state.params.ar.get(0, 1);
-            dpro.hml = state.params.ar.get(0, 2);
-            dpro.hmu = state.params.ar.get(0, 3);
-            dpro.r = state.params.ar.dot_with_gf(7, gf, MBF)
+            dpro.zeta_m = state.params.params.ar.get(0, 1);
+            dpro.hml = state.params.params.ar.get(0, 2);
+            dpro.hmu = state.params.params.ar.get(0, 3);
+            dpro.r = state.params.params.ar.dot_with_gf(7, gf, MBF)
                 + geomag(
                     state,
-                    &subset_col_window::<NMAG>(&state.params.ar, 7, CMAG),
+                    &subset_col_window::<NMAG>(&state.params.params.ar, 7, CMAG),
                     &gf_window::<13>(gf, CMAG),
                     &gf_window::<14>(gf, CMAG + 13),
                 )
                 + utdep(
                     state,
-                    &subset_col_window::<NUT>(&state.params.ar, 7, CUT),
+                    &subset_col_window::<NUT>(&state.params.params.ar, 7, CUT),
                     &gf_window::<9>(gf, CUT),
                 );
-            dpro.zeta_r = state.params.ar.get(0, 8);
-            dpro.hr = state.params.ar.get(0, 9);
+            dpro.zeta_r = state.params.params.ar.get(0, 8);
+            dpro.hr = state.params.params.ar.get(0, 9);
         }
         8 => {
             dpro.ln_phi_f = 0.0;
-            dpro.lndref = state.params.n1.dot_with_gf(0, gf, MBF)
-                + sfluxmod(state, 0, gf, &state.params.n1, 0.0)
+            dpro.lndref = state.params.params.n1.dot_with_gf(0, gf, MBF)
+                + sfluxmod(state, 0, gf, &state.params.params.n1, 0.0)
                 + geomag(
                     state,
-                    &subset_col_window::<NMAG>(&state.params.n1, 0, CMAG),
+                    &subset_col_window::<NMAG>(&state.params.params.n1, 0, CMAG),
                     &gf_window::<13>(gf, CMAG),
                     &gf_window::<14>(gf, CMAG + 13),
                 )
                 + utdep(
                     state,
-                    &subset_col_window::<NUT>(&state.params.n1, 0, CUT),
+                    &subset_col_window::<NUT>(&state.params.params.n1, 0, CUT),
                     &gf_window::<9>(gf, CUT),
                 );
             dpro.zref = ZETA_B;
             dpro.zmin = 90.0;
             dpro.zhyd = ZETA_F;
-            dpro.zeta_m = state.params.n1.get(0, 1);
-            dpro.hml = state.params.n1.get(0, 2);
-            dpro.hmu = state.params.n1.get(0, 3);
-            dpro.c = state.params.n1.get(0, 4);
-            dpro.zeta_c = state.params.n1.get(0, 5);
-            dpro.hc = state.params.n1.get(0, 6);
-            dpro.r = state.params.n1.dot_with_gf(7, gf, MBF);
-            dpro.zeta_r = state.params.n1.get(0, 8);
-            dpro.hr = state.params.n1.get(0, 9);
+            dpro.zeta_m = state.params.params.n1.get(0, 1);
+            dpro.hml = state.params.params.n1.get(0, 2);
+            dpro.hmu = state.params.params.n1.get(0, 3);
+            dpro.c = state.params.params.n1.get(0, 4);
+            dpro.zeta_c = state.params.params.n1.get(0, 5);
+            dpro.hc = state.params.params.n1.get(0, 6);
+            dpro.r = state.params.params.n1.dot_with_gf(7, gf, MBF);
+            dpro.zeta_r = state.params.params.n1.get(0, 8);
+            dpro.hr = state.params.params.n1.get(0, 9);
         }
         9 => {
-            dpro.lndref = state.params.oa.dot_with_gf(0, gf, MBF)
+            dpro.lndref = state.params.params.oa.dot_with_gf(0, gf, MBF)
                 + geomag(
                     state,
-                    &subset_col_window::<NMAG>(&state.params.oa, 0, CMAG),
+                    &subset_col_window::<NMAG>(&state.params.params.oa, 0, CMAG),
                     &gf_window::<13>(gf, CMAG),
                     &gf_window::<14>(gf, CMAG + 13),
                 );
             dpro.zref = ZETA_REF_OA;
             dpro.zmin = 120.0;
             dpro.zhyd = 0.0;
-            dpro.c = state.params.oa.get(0, 4);
-            dpro.zeta_c = state.params.oa.get(0, 5);
-            dpro.hc = state.params.oa.get(0, 6);
+            dpro.c = state.params.params.oa.get(0, 4);
+            dpro.zeta_c = state.params.params.oa.get(0, 5);
+            dpro.hc = state.params.params.oa.get(0, 6);
             return Ok(dpro);
         }
         10 => {
-            if state.params.no.get(0, 0) == 0.0 {
+            if state.params.params.no.get(0, 0) == 0.0 {
                 dpro.lndref = 0.0;
                 return Ok(dpro);
             }
             dpro.ln_phi_f = 0.0;
-            dpro.lndref = state.params.no.dot_with_gf(0, gf, MBF)
+            dpro.lndref = state.params.params.no.dot_with_gf(0, gf, MBF)
                 + geomag(
                     state,
-                    &subset_col_window::<NMAG>(&state.params.no, 0, CMAG),
+                    &subset_col_window::<NMAG>(&state.params.params.no, 0, CMAG),
                     &gf_window::<13>(gf, CMAG),
                     &gf_window::<14>(gf, CMAG + 13),
                 );
             dpro.zref = ZETA_REF_NO;
             dpro.zmin = 72.5;
             dpro.zhyd = ZETA_REF_NO;
-            dpro.zeta_m = state.params.no.dot_with_gf(1, gf, MBF);
-            dpro.hml = state.params.no.dot_with_gf(2, gf, MBF);
-            dpro.hmu = state.params.no.dot_with_gf(3, gf, MBF);
-            dpro.c = state.params.no.dot_with_gf(4, gf, MBF)
+            dpro.zeta_m = state.params.params.no.dot_with_gf(1, gf, MBF);
+            dpro.hml = state.params.params.no.dot_with_gf(2, gf, MBF);
+            dpro.hmu = state.params.params.no.dot_with_gf(3, gf, MBF);
+            dpro.c = state.params.params.no.dot_with_gf(4, gf, MBF)
                 + geomag(
                     state,
-                    &subset_col_window::<NMAG>(&state.params.no, 4, CMAG),
+                    &subset_col_window::<NMAG>(&state.params.params.no, 4, CMAG),
                     &gf_window::<13>(gf, CMAG),
                     &gf_window::<14>(gf, CMAG + 13),
                 );
-            dpro.zeta_c = state.params.no.dot_with_gf(5, gf, MBF);
-            dpro.hc = state.params.no.dot_with_gf(6, gf, MBF);
-            dpro.r = state.params.no.dot_with_gf(7, gf, MBF);
-            dpro.zeta_r = state.params.no.dot_with_gf(8, gf, MBF);
-            dpro.hr = state.params.no.dot_with_gf(9, gf, MBF);
+            dpro.zeta_c = state.params.params.no.dot_with_gf(5, gf, MBF);
+            dpro.hc = state.params.params.no.dot_with_gf(6, gf, MBF);
+            dpro.r = state.params.params.no.dot_with_gf(7, gf, MBF);
+            dpro.zeta_r = state.params.params.no.dot_with_gf(8, gf, MBF);
+            dpro.hr = state.params.params.no.dot_with_gf(9, gf, MBF);
             for izf in 0..NSPLNO {
-                dpro.cf[izf] = state.params.no.dot_with_gf(izf + 10, gf, MBF)
+                dpro.cf[izf] = state.params.params.no.dot_with_gf(izf + 10, gf, MBF)
                     + geomag(
                         state,
-                        &subset_col_window::<NMAG>(&state.params.no, izf + 10, CMAG),
+                        &subset_col_window::<NMAG>(&state.params.params.no, izf + 10, CMAG),
                         &gf_window::<13>(gf, CMAG),
                         &gf_window::<14>(gf, CMAG + 13),
                     );
@@ -354,7 +354,7 @@ pub fn dfnparm(
                 &NODES_TN,
                 crate::environment::atmosphere::nrlmsis21::constants::ND + 2,
                 6,
-                &state.eta_tn,
+                &state.params.eta_tn,
             );
             let mut dotv = 0.0;
             for l in -5..=0 {
@@ -483,7 +483,7 @@ pub fn dfnx(
         match dpro.ispec {
             2 | 3 | 5 | 7 => return Ok((lndtotz + dpro.ln_phi_f + ccor).exp()),
             4 => {
-                let (sz, iz) = bspline(z, &NODES_O1, NDO1, 4, &state.eta_o1);
+                let (sz, iz) = bspline(z, &NODES_O1, NDO1, 4, &state.params.eta_o1);
                 let mut dotv = 0.0;
                 for l in -3..=0 {
                     dotv += dpro.cf[(iz + l) as usize] * s_get(&sz, l, 4);
@@ -491,7 +491,7 @@ pub fn dfnx(
                 return Ok(dotv.exp());
             }
             10 => {
-                let (sz, iz) = bspline(z, &NODES_NO, NDNO, 4, &state.eta_no);
+                let (sz, iz) = bspline(z, &NODES_NO, NDNO, 4, &state.params.eta_no);
                 let mut dotv = 0.0;
                 for l in -3..=0 {
                     dotv += dpro.cf[(iz + l) as usize] * s_get(&sz, l, 4);

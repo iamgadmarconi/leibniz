@@ -67,3 +67,21 @@ pub struct MgaResult {
     pub vrelin_vec: Vec<f64>,
     pub decision: MgaVariables,
 }
+
+impl MgaResult {
+    /// Total delta-v for the trajectory (km/s).
+    ///
+    /// Returns the pre-computed `total_dv` field, which is the aggregate
+    /// of all leg DSMs, flyby assists, and departure/arrival maneuvers.
+    pub fn total_delta_v(&self) -> f64 {
+        self.total_dv
+    }
+
+    /// Whether the entire trajectory is feasible.
+    ///
+    /// Returns the pre-computed `feasible` field, which is the conjunction
+    /// of all leg and flyby feasibility checks at construction time.
+    pub fn is_feasible(&self) -> bool {
+        self.feasible
+    }
+}
