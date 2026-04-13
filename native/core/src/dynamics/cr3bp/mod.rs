@@ -28,12 +28,16 @@ mod service_boundary_tests {
         OrbitFamilySeedRequest, named_system,
     };
     use crate::{
-        environment::bodies::BodyRegistry,
         dynamics::center_manifold::types::{CenterManifoldSeedingStrategy, CenterSectionCoord},
-        runtime::context::Context,
-        runtime::errors::{LeibnizError, LeibnizResult},
-        environment::frames::{FrameAxes, FrameOrigin},
-        environment::spice::SpiceBackend,
+        environment::{
+            bodies::BodyRegistry,
+            frames::{FrameAxes, FrameOrigin},
+            spice::SpiceBackend,
+        },
+        runtime::{
+            context::Context,
+            errors::{LeibnizError, LeibnizResult},
+        },
     };
 
     #[derive(Clone, Copy)]

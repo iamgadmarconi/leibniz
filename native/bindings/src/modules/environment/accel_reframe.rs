@@ -1,12 +1,13 @@
-use native_core::{dynamics::dynamics::perturbations::AccelDiagnostics, environment::frames::FrameService};
+use native_core::{
+    dynamics::dynamics::perturbations::AccelDiagnostics, environment::frames::FrameService,
+};
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
 };
 
 use crate::{
-    modules::environment::frame_input::extract_frame_params,
-    support::py_errors::to_py_err,
+    modules::environment::frame_input::extract_frame_params, support::py_errors::to_py_err,
     types::runtime::context::PyContext,
 };
 
@@ -32,7 +33,9 @@ fn parse_accel_dict(dict: &Bound<'_, PyDict>) -> PyResult<AccelDiagnostics> {
 }
 
 /// Convert core AccelDiagnostics to typed PyO3 AccelerationDiagnostics.
-fn pack_accel_result(diag: &AccelDiagnostics) -> crate::types::runtime::result::AccelerationDiagnostics {
+fn pack_accel_result(
+    diag: &AccelDiagnostics,
+) -> crate::types::runtime::result::AccelerationDiagnostics {
     crate::types::runtime::result::AccelerationDiagnostics::from_core(diag.clone())
 }
 

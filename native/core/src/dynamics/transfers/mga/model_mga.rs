@@ -11,8 +11,8 @@ use super::{
     variables::MgaVariables,
 };
 use crate::{
-    math::numerics::math::{dot3, norm3},
     dynamics::transfers::flyby,
+    math::numerics::math::{dot3, norm3},
 };
 
 pub(super) fn evaluate_mga_trajectory(

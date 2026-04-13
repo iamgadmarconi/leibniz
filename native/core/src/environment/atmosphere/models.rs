@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use crate::{
     dynamics::dynamics::providers::MAX_PROVIDER_SAMPLE_POINTS,
-    runtime::errors::{LeibnizError, LeibnizResult},
-    runtime::validation::require_strictly_increasing,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::require_strictly_increasing,
+    },
 };
 pub trait AtmosphereModel: Send + Sync {
     fn density_kg_m3(&self, t: f64, altitude_km: f64, lat_rad: f64, lon_rad: f64) -> f64;

@@ -6,19 +6,23 @@ mod validation;
 
 use std::sync::Arc;
 
-use crate::{
-    dynamics::dynamics::{NBodyEphemerisData, perturbations::{PerturbationConfig, ephemeris::EphemerisProvider, rotation::RotationProvider}},
-    environment::bodies::CelestialBody,
-    mission::scenario::BodyId,
-    mission::spacecraft::Spacecraft,
-};
-
 pub(crate) use resolution::{
     EnvironmentResolutionRequirements, ResolvedDynamicsData, ResolvedEnvironment,
     resolve_environment, resolve_environment_with_requirements,
 };
 pub use runtime::ProviderCacheStats;
 pub(crate) use spec::MAX_PROVIDER_SAMPLE_POINTS;
+
+use crate::{
+    dynamics::dynamics::{
+        NBodyEphemerisData,
+        perturbations::{
+            PerturbationConfig, ephemeris::EphemerisProvider, rotation::RotationProvider,
+        },
+    },
+    environment::bodies::CelestialBody,
+    mission::{scenario::BodyId, spacecraft::Spacecraft},
+};
 
 // ---------------------------------------------------------------------------
 // Facet traits — ISP-compliant decomposition of ResolvedEnvironment
@@ -110,8 +114,7 @@ pub(crate) fn validate_perturbations(
                     body.as_str()
                 )));
             }
-            PerturbationConfig::Drag { body, .. }
-            | PerturbationConfig::Egm2008 { body, .. }
+            PerturbationConfig::Drag { body, .. } | PerturbationConfig::Egm2008 { body, .. }
                 if env.rotation_provider(body).is_none() =>
             {
                 return Err(LeibnizError::validation(

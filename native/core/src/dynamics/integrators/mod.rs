@@ -1,6 +1,6 @@
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::propagation::events::EventOptions,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 pub(crate) mod coefficients;

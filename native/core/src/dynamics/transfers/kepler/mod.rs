@@ -54,7 +54,14 @@ impl OrbitalElements {
     }
 
     pub fn to_array(&self) -> [f64; 6] {
-        [self.sma, self.ecc, self.inc, self.raan, self.aop, self.anomaly]
+        [
+            self.sma,
+            self.ecc,
+            self.inc,
+            self.raan,
+            self.aop,
+            self.anomaly,
+        ]
     }
 
     pub fn is_circular(&self, tol: f64) -> bool {
@@ -97,16 +104,30 @@ pub fn propagate_keplerian_elements(
     dt: f64,
     mu: f64,
 ) -> ([f64; 3], [f64; 3]) {
-    let elements = OrbitalElements { sma: a_km, ecc: e, inc: i, raan, aop, anomaly: mean_anomaly_0 };
+    let elements = OrbitalElements {
+        sma: a_km,
+        ecc: e,
+        inc: i,
+        raan,
+        aop,
+        anomaly: mean_anomaly_0,
+    };
     let n = if !elements.is_hyperbolic() {
         (mu / elements.sma.powi(3)).sqrt()
     } else {
         (-mu / elements.sma.powi(3)).sqrt()
     };
     let m = elements.anomaly + n * dt;
-    let m_wrapped = if !elements.is_hyperbolic() { m.rem_euclid(2.0 * PI) } else { m };
+    let m_wrapped = if !elements.is_hyperbolic() {
+        m.rem_euclid(2.0 * PI)
+    } else {
+        m
+    };
     let ea = mean_to_eccentric(m_wrapped, elements.ecc);
-    let propagated = OrbitalElements { anomaly: ea, ..elements };
+    let propagated = OrbitalElements {
+        anomaly: ea,
+        ..elements
+    };
     par2ic(propagated, mu)
 }
 
@@ -300,7 +321,14 @@ pub fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> OrbitalElements {
         2.0 * (((e - 1.0) / (e + 1.0)).sqrt() * (ni / 2.0).tan()).atan()
     };
 
-    OrbitalElements { sma: a, ecc: e, inc: incl, raan: omg, aop: omp, anomaly: ea }
+    OrbitalElements {
+        sma: a,
+        ecc: e,
+        inc: incl,
+        raan: omg,
+        aop: omp,
+        anomaly: ea,
+    }
 }
 
 /// Convert state vector to classical orbital elements with true anomaly.
@@ -311,7 +339,8 @@ pub fn ic2par(r0: [f64; 3], v0: [f64; 3], mu: f64) -> OrbitalElements {
 pub fn ic2par_ta(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
     let oe = ic2par(r0, v0, mu);
     let ta = if !oe.is_hyperbolic() {
-        let sin_ta = (1.0 - oe.ecc * oe.ecc).sqrt() * oe.anomaly.sin() / (1.0 - oe.ecc * oe.anomaly.cos());
+        let sin_ta =
+            (1.0 - oe.ecc * oe.ecc).sqrt() * oe.anomaly.sin() / (1.0 - oe.ecc * oe.anomaly.cos());
         let cos_ta = (oe.anomaly.cos() - oe.ecc) / (1.0 - oe.ecc * oe.anomaly.cos());
         sin_ta.atan2(cos_ta)
     } else {
@@ -321,7 +350,11 @@ pub fn ic2par_ta(r0: [f64; 3], v0: [f64; 3], mu: f64) -> [f64; 6] {
         2.0 * tan_half.atan()
     };
     let ta_wrapped = if ta < 0.0 { ta + 2.0 * PI } else { ta };
-    OrbitalElements { anomaly: ta_wrapped, ..oe }.to_array()
+    OrbitalElements {
+        anomaly: ta_wrapped,
+        ..oe
+    }
+    .to_array()
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +518,10 @@ pub fn propagate_kep(r0_in: [f64; 3], v0_in: [f64; 3], t: f64, mu: f64) -> ([f64
         m0 + (mu / (-oe.sma).powi(3)).sqrt() * t
     };
 
-    let propagated = OrbitalElements { anomaly: mean_to_eccentric(m, oe.ecc), ..oe };
+    let propagated = OrbitalElements {
+        anomaly: mean_to_eccentric(m, oe.ecc),
+        ..oe
+    };
     let (r_prop, v_prop) = par2ic(propagated, mu);
 
     let mut temp1 = [0.0; 3];

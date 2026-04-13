@@ -4,9 +4,11 @@ use rayon::prelude::*;
 
 use super::{Frame, FrameBundle, FrameContext, FrameResult, service::FrameService};
 use crate::{
-    runtime::context::Context,
-    runtime::errors::{LeibnizError, LeibnizResult},
     analysis::observability::run_observed,
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 /// Maximum number of trajectories in a single batch frame transform.
@@ -235,7 +237,10 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::{environment::bodies::BodyRegistry, runtime::context::Context, environment::frames::FrameBody, environment::spice::SpiceBackend};
+    use crate::{
+        environment::{bodies::BodyRegistry, frames::FrameBody, spice::SpiceBackend},
+        runtime::context::Context,
+    };
 
     #[derive(Clone, Copy)]
     struct MockSpice;

@@ -5,14 +5,15 @@
 //! combinations.
 
 use native_core::{
-    environment::bodies::BodyRegistry,
-    runtime::context::Context,
-    runtime::errors::LeibnizResult,
-    environment::frames::{
-        Frame, FrameTransformService,
-        frame::{FrameAxes, FrameOrigin, InertialAxes},
+    environment::{
+        bodies::BodyRegistry,
+        frames::{
+            Frame, FrameTransformService,
+            frame::{FrameAxes, FrameOrigin, InertialAxes},
+        },
+        spice::SpiceBackend,
     },
-    environment::spice::SpiceBackend,
+    runtime::{context::Context, errors::LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 use super::RhsCallback;
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::interpolation::hermite_basis,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 pub const SAFETY: f64 = 0.9;

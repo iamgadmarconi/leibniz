@@ -4,8 +4,8 @@ use super::{
     types::{ConvergenceOptions, LineSearchOptions},
 };
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     math::linalg::{DenseSolveOptions, solve_dense_update},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 #[derive(Debug, Clone)]
@@ -113,7 +113,7 @@ fn finite_difference_jacobian<O: CorrectionOperator>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{dynamics::correctors::operators::CorrectionOperator, dynamics::events::SectionHit};
+    use crate::dynamics::{correctors::operators::CorrectionOperator, events::SectionHit};
 
     struct LinearProblem;
 

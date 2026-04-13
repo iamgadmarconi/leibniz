@@ -1,12 +1,14 @@
 use nalgebra::Matrix6;
 
 use crate::{
-    environment::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::hamiltonian::point::{CollinearPointData, LibrationPoint, TriangularPointData},
-    math::linalg::eigenvalue_decomposition,
-    math::numerics::rootfinding::{brent, expand_bracket},
-    math::polynomial::algebra::C64,
+    environment::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
+    math::{
+        linalg::eigenvalue_decomposition,
+        numerics::rootfinding::{brent, expand_bracket},
+        polynomial::algebra::C64,
+    },
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,7 +219,8 @@ fn validate_mu(mu: f64) -> LeibnizResult<()> {
 }
 
 fn position_from_collinear(point: &CollinearPointData) -> f64 {
-    let syn = crate::dynamics::hamiltonian::transforms::local_to_synodic_collinear(point, &[0.0; 6]);
+    let syn =
+        crate::dynamics::hamiltonian::transforms::local_to_synodic_collinear(point, &[0.0; 6]);
     syn[0]
 }
 

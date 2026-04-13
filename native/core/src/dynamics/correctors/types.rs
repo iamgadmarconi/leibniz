@@ -1,5 +1,5 @@
 pub use crate::dynamics::cr3bp::families::Cr3bpPeriodicOrbitFamily;
-use crate::{dynamics::dynamics::StmPropagationOptions, dynamics::poincare::singlehit::SingleHitSearchSpec};
+use crate::dynamics::{dynamics::StmPropagationOptions, poincare::singlehit::SingleHitSearchSpec};
 
 /// Armijo sufficient decrease parameter (c1) for backtracking line search.
 /// A value of 0.1 requires at least 10% of the predicted descent at each step.

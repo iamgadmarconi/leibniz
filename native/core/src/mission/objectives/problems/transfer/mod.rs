@@ -29,10 +29,10 @@ use super::targeting::bplane_from_state;
 // Shared private helpers (used across sub-modules)
 // ---------------------------------------------------------------------------
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::maneuvers::types::{BurnFrame, ImpulsiveBurnSpec},
     math::numerics::math::{add3, norm3, normalize3, scale3},
     mission::objectives::types::{BPlaneInfo, OrbitalElement, TransferMetadata},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 /// Build a tangential burn in the actual inertial frame.
@@ -181,11 +181,15 @@ pub(super) fn build_capture_burn(
 mod tests {
     use super::*;
     use crate::{
-        dynamics::dynamics::DynamicsModel,
-        dynamics::integrators::IntegratorMethod,
+        dynamics::{
+            dynamics::DynamicsModel,
+            integrators::IntegratorMethod,
+            transfers::kepler::{ic2par_ta, propagate_kep},
+        },
         math::numerics::math::{add3, cross3, join_state, norm3, normalize3, split_pos_vel, sub3},
-        mission::objectives::types::{DynamicsMode, ElementTarget, OrbitalElement, PlanningContext},
-        dynamics::transfers::kepler::{ic2par_ta, propagate_kep},
+        mission::objectives::types::{
+            DynamicsMode, ElementTarget, OrbitalElement, PlanningContext,
+        },
     };
 
     const MU_MARS: f64 = 4.282_837_362_069_91e4;
@@ -218,14 +222,16 @@ mod tests {
                 mu: crate::runtime::units::GravParam::new(mu),
             },
             time_origin_epoch: 0.0,
-            environment: std::sync::Arc::new(crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
-                crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody { mu },
-                None,
-                Vec::new(),
-                None,
-                None,
-                None,
-            )),
+            environment: std::sync::Arc::new(
+                crate::dynamics::dynamics::providers::ResolvedEnvironment::new(
+                    crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody { mu },
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                ),
+            ),
         }
     }
 

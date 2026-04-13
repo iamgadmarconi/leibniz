@@ -592,8 +592,10 @@ fn coefficients_to_rows(
             if coeff.re.abs() <= 1.0e-12 && coeff.im.abs() <= 1.0e-12 {
                 continue;
             }
-            let exps =
-                native_core::math::polynomial::base::decode_multiindex(tables.clmo[degree][idx], degree);
+            let exps = native_core::math::polynomial::base::decode_multiindex(
+                tables.clmo[degree][idx],
+                degree,
+            );
             let labels = ["q1", "q2", "q3", "p1", "p2", "p3"];
             let term = exps
                 .iter()
@@ -657,16 +659,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use native_core::{
-        environment::{
-            bodies::global_body_registry,
-            coordinates::cr3bp::rotating_to_inertial,
-            frames::FrameOrigin,
-            spice::SpiceBackend,
-        },
-        runtime::{
-            context::Context,
-            errors::{LeibnizError, LeibnizResult},
-        },
         dynamics::{
             cr3bp::{
                 Cr3bpCenterManifoldMapRequest as CoreCenterManifoldMapRequest, Cr3bpDynamicSystem,
@@ -676,6 +668,14 @@ mod tests {
                 service::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest},
             },
             dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
+        },
+        environment::{
+            bodies::global_body_registry, coordinates::cr3bp::rotating_to_inertial,
+            frames::FrameOrigin, spice::SpiceBackend,
+        },
+        runtime::{
+            context::Context,
+            errors::{LeibnizError, LeibnizResult},
         },
     };
     use numpy::PyArrayMethods;
@@ -1257,7 +1257,8 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let system = crate::types::dynamics::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into());
+            let system =
+                crate::types::dynamics::cr3bp::PyCr3bpSystemInput::Named("earth_moon".into());
             let state = vec![1.0, 0.0, 0.0, 0.0, 0.1, 0.0];
             let state_array = numpy::PyArray1::from_vec(py, state.clone());
 

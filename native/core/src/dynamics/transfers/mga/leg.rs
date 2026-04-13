@@ -4,8 +4,8 @@ use super::{
     results::MgaLegResult,
 };
 use crate::{
-    math::numerics::math::{norm3, sub3},
     dynamics::transfers::{LambertService, lambert::request::LambertRequest},
+    math::numerics::math::{norm3, sub3},
 };
 
 /// Evaluate a GTOP-style leg:

@@ -5,15 +5,19 @@ use super::{
     lambert_departure_metadata,
 };
 use crate::{
-    dynamics::correctors::newton,
-    dynamics::dynamics::DynamicsModel,
-    runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::integrators,
-    dynamics::maneuvers::types::ImpulsiveBurnSpec,
+    dynamics::{
+        correctors::newton,
+        dynamics::DynamicsModel,
+        integrators,
+        maneuvers::types::ImpulsiveBurnSpec,
+        propagation::EventOptions,
+        transfers::{
+            LambertRequest, LambertService, LambertSolution, MultiRevBranch, TransferPath,
+        },
+    },
     math::numerics::math::{join_state, norm3, split_pos_vel, sub3},
     mission::objectives::types::{DynamicsMode, PlanningContext, StepResult},
-    dynamics::propagation::EventOptions,
-    dynamics::transfers::{LambertRequest, LambertService, LambertSolution, MultiRevBranch, TransferPath},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------

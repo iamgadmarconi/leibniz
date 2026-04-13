@@ -5,31 +5,38 @@ use super::{
     normal_form::prepare_center_manifold_runtime,
 };
 use crate::{
-    dynamics::center_manifold::{
-        request::CenterManifoldMapRequest as PreparedCenterManifoldMapRequest,
-        service::CenterManifoldService,
-        types::{
-            CenterEnergySolveOptions, CenterManifoldMapResult as CoreCenterManifoldMapResult,
-            CenterManifoldMapSpec, CenterManifoldSeedingStrategy, CenterSectionCoord,
+    dynamics::{
+        center_manifold::{
+            request::CenterManifoldMapRequest as PreparedCenterManifoldMapRequest,
+            service::CenterManifoldService,
+            types::{
+                CenterEnergySolveOptions, CenterManifoldMapResult as CoreCenterManifoldMapResult,
+                CenterManifoldMapSpec, CenterManifoldSeedingStrategy, CenterSectionCoord,
+            },
+        },
+        events::SurfaceEvent,
+        propagation::{
+            DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
+            PropagationRequest, PropagationService,
+        },
+        trajectory::Trajectory,
+        transfers::{
+            ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions,
+            ManifoldConnectionsSectionSpec, ManifoldConnectionsSpec, TransferResult,
+            TransferService, TransferSpec,
         },
     },
-    runtime::context::Context,
     environment::coordinates::cr3bp::{primary_distance, secondary_distance},
-    runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::events::SurfaceEvent,
-    dynamics::propagation::{
-        DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
-        PropagationRequest, PropagationService,
+    mission::{
+        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
-    mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-    mission::spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
-    runtime::state_layout::StateLayout,
-    dynamics::trajectory::Trajectory,
-    dynamics::transfers::{
-        ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
-        ManifoldConnectionsSpec, TransferResult, TransferService, TransferSpec,
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+        state_layout::StateLayout,
+        validation::Validatable,
     },
-    runtime::validation::Validatable,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,7 +238,10 @@ impl Cr3bpService {
                     initial_state: cr3bp_point_state(&request.system, state)?,
                     period_nd: None,
                     jacobi: crate::environment::coordinates::cr3bp::energy_to_jacobi(
-                        crate::environment::coordinates::cr3bp::crtbp_energy(&state, request.system.mu),
+                        crate::environment::coordinates::cr3bp::crtbp_energy(
+                            &state,
+                            request.system.mu,
+                        ),
                     ),
                 })
             }
@@ -492,7 +502,9 @@ impl Cr3bpService {
             },
         };
         let prepared = TransferService::prepare_with_context(
-            crate::dynamics::transfers::TransferRequest::from_spec(TransferSpec::manifold_connections(spec))?,
+            crate::dynamics::transfers::TransferRequest::from_spec(
+                TransferSpec::manifold_connections(spec),
+            )?,
             ctx,
         )?;
         TransferService::run(prepared)
@@ -508,14 +520,14 @@ fn continuation_selector(
             Ok(crate::dynamics::continuation::ContinuationParameterSelector::TargetJacobi)
         }
         Cr3bpOrbitFamilyTarget::Auto => Ok(
-            crate::dynamics::continuation::ContinuationParameterSelector::state_index(continuation_axis(
-                family, target,
-            )?),
+            crate::dynamics::continuation::ContinuationParameterSelector::state_index(
+                continuation_axis(family, target)?,
+            ),
         ),
         Cr3bpOrbitFamilyTarget::X | Cr3bpOrbitFamilyTarget::Y | Cr3bpOrbitFamilyTarget::Z => Ok(
-            crate::dynamics::continuation::ContinuationParameterSelector::state_index(continuation_axis(
-                family, target,
-            )?),
+            crate::dynamics::continuation::ContinuationParameterSelector::state_index(
+                continuation_axis(family, target)?,
+            ),
         ),
     }
 }
@@ -644,9 +656,7 @@ fn reduced_to_synodic(
 ) -> LeibnizResult<[f64; 6]> {
     let point = super::equilibria::collinear_point_data(mu, libration_point, degree)?;
     let local = [0.0, reduced[0], reduced[2], 0.0, reduced[1], reduced[3]];
-    Ok(crate::dynamics::hamiltonian::transforms::local_to_synodic_collinear(
-        &point, &local,
-    ))
+    Ok(crate::dynamics::hamiltonian::transforms::local_to_synodic_collinear(&point, &local))
 }
 
 fn cr3bp_point_state(
@@ -672,14 +682,12 @@ mod tests {
         Cr3bpStateGeometryRequest,
     };
     use crate::{
-        environment::bodies::global_body_registry,
-        runtime::context::Context,
         dynamics::cr3bp::{
             Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
             named_system,
         },
-        runtime::errors::LeibnizResult,
-        environment::spice::SpiceBackend,
+        environment::{bodies::global_body_registry, spice::SpiceBackend},
+        runtime::{context::Context, errors::LeibnizResult},
     };
 
     struct NullSpice;

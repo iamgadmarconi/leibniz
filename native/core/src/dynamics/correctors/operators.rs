@@ -1,4 +1,4 @@
-use crate::{runtime::errors::LeibnizResult, dynamics::events::SectionHit};
+use crate::{dynamics::events::SectionHit, runtime::errors::LeibnizResult};
 
 #[derive(Debug, Clone)]
 pub(crate) struct DenseJacobian {

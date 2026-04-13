@@ -1,7 +1,7 @@
 use super::{Frame, FrameBundle, FrameContext, FrameResult, service::FrameService};
-use crate::{
-    runtime::context::Context,
-    runtime::errors::{LeibnizError, LeibnizResult},
+use crate::runtime::{
+    context::Context,
+    errors::{LeibnizError, LeibnizResult},
 };
 
 pub const MAX_FRAME_TIME_SAMPLES: usize = 250_000;

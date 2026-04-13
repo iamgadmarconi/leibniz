@@ -9,11 +9,13 @@ use super::{
 /// with no dependency on the application-layer `PlanningContext`.
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 use crate::{
+    dynamics::transfers::kepler::ic2par_ta,
     math::numerics::math::{
         cross3, dot3, norm3, normalize3, position, rodrigues_rotation, sub3, velocity,
     },
-    dynamics::transfers::kepler::ic2par_ta,
-    runtime::validation::{require_all_finite, require_positive_finite, require_strictly_increasing},
+    runtime::validation::{
+        require_all_finite, require_positive_finite, require_strictly_increasing,
+    },
 };
 
 // ---------------------------------------------------------------------------

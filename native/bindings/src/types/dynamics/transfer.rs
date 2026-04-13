@@ -639,11 +639,17 @@ impl TransferArcSummary {
 }
 
 impl TransferCandidate {
-    pub(crate) fn from_core(candidate: native_core::dynamics::transfers::TransferCandidate) -> Self {
+    pub(crate) fn from_core(
+        candidate: native_core::dynamics::transfers::TransferCandidate,
+    ) -> Self {
         Self {
             kind: match candidate.kind {
-                native_core::dynamics::transfers::TransferKind::Ballistic => "ballistic".to_string(),
-                native_core::dynamics::transfers::TransferKind::Impulsive => "impulsive".to_string(),
+                native_core::dynamics::transfers::TransferKind::Ballistic => {
+                    "ballistic".to_string()
+                }
+                native_core::dynamics::transfers::TransferKind::Impulsive => {
+                    "impulsive".to_string()
+                }
             },
             delta_v: candidate.delta_v,
             point2d: candidate.point2d,
@@ -654,7 +660,9 @@ impl TransferCandidate {
 }
 
 impl TransferDiagnostics {
-    pub(crate) fn from_core(diagnostics: native_core::dynamics::transfers::TransferDiagnostics) -> Self {
+    pub(crate) fn from_core(
+        diagnostics: native_core::dynamics::transfers::TransferDiagnostics,
+    ) -> Self {
         Self {
             metadata: diagnostics.metadata,
         }

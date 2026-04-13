@@ -3,12 +3,14 @@ use super::{
     types::{BurnFrame, FrameReference},
 };
 use crate::{
-    dynamics::dynamics::DynamicsModel,
-    runtime::errors::LeibnizResult,
+    dynamics::{
+        dynamics::DynamicsModel,
+        integrators::{self, EventFn, IntegratorConfig},
+        propagation::EventOptions,
+    },
     environment::frames::{rsw_basis_from_rv, vnb_basis_from_rv},
-    dynamics::integrators::{self, EventFn, IntegratorConfig},
     math::numerics::math::{mul_mat3_vec3, transpose3},
-    dynamics::propagation::EventOptions,
+    runtime::errors::LeibnizResult,
 };
 
 pub(crate) struct SegmentResult {

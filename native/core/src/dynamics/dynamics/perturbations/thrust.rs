@@ -3,8 +3,8 @@ use crate::{
     dynamics::dynamics::{
         DynamicsState, ManeuverForceSpec, TranslationalMassState7, request::ThrustForceConfig,
     },
-    runtime::errors::LeibnizResult,
     math::numerics::math::{norm3, normalize3, scale3},
+    runtime::errors::LeibnizResult,
 };
 
 const NEWTON_TO_KM_KG_S2: f64 = 1.0e-3;
@@ -147,11 +147,13 @@ mod tests {
 
     use super::ThrustPerturbation;
     use crate::{
-        dynamics::dynamics::{
-            DynamicsState, ManeuverForceSpec, TranslationalMassState7, TranslationalState6,
-            perturbations::Perturbation, request::ThrustForceConfig,
+        dynamics::{
+            dynamics::{
+                DynamicsState, ManeuverForceSpec, TranslationalMassState7, TranslationalState6,
+                perturbations::Perturbation, request::ThrustForceConfig,
+            },
+            maneuvers::FixedGuidance,
         },
-        dynamics::maneuvers::FixedGuidance,
         mission::spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
     };
 

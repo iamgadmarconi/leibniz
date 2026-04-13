@@ -98,7 +98,9 @@ where
                          secant_support: &Option<SecantSupport>|
      -> LeibnizResult<StepProposal> {
         let last = family.last().ok_or_else(|| {
-            crate::runtime::errors::LeibnizError::Runtime("continuation family unexpectedly empty".into())
+            crate::runtime::errors::LeibnizError::Runtime(
+                "continuation family unexpectedly empty".into(),
+            )
         })?;
         match request.spec.predictor {
             ContinuationPredictor::Natural => {
@@ -389,21 +391,22 @@ impl PalcProblem for Cr3bpPalcProblem<'_> {
 mod tests {
     use super::*;
     use crate::{
-        dynamics::continuation::{
-            request::ContinuationRequest,
-            service::ContinuationService,
-            types::{
-                ContinuationDiagnosticsOptions, ContinuationParameterSelector,
-                ContinuationPredictor, ContinuationSpec, Cr3bpPeriodicOrbitContinuationSpec,
+        dynamics::{
+            continuation::{
+                request::ContinuationRequest,
+                service::ContinuationService,
+                types::{
+                    ContinuationDiagnosticsOptions, ContinuationParameterSelector,
+                    ContinuationPredictor, ContinuationSpec, Cr3bpPeriodicOrbitContinuationSpec,
+                },
+            },
+            correctors::types::{CorrectionResult, Cr3bpPeriodicOrbitCorrectionSpec},
+            cr3bp::{
+                Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
+                OrbitFamilySeedRequest, families::corrected_initial_condition,
             },
         },
-        dynamics::correctors::types::{CorrectionResult, Cr3bpPeriodicOrbitCorrectionSpec},
-        dynamics::cr3bp::{
-            Cr3bpLibrationPointId, Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
-            families::corrected_initial_condition,
-        },
-        runtime::errors::LeibnizError,
-        runtime::validation::Validatable,
+        runtime::{errors::LeibnizError, validation::Validatable},
     };
 
     const MU: f64 = 0.012150585609624;

@@ -4,8 +4,8 @@ use std::f64::consts::PI;
 
 use super::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan};
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::transfers::{LambertRequest, LambertService, MultiRevBranch, TransferPath},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------

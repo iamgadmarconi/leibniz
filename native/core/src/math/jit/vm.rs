@@ -38,7 +38,9 @@ const STACK_SIZE: usize = 64;
 #[inline]
 fn pop_binary(stack: &[f64; STACK_SIZE], sp: &mut usize) -> LeibnizResult<(f64, f64)> {
     if *sp < 2 {
-        return Err(LeibnizError::validation("JIT VM stack underflow: binary operation requires at least 2 operands"));
+        return Err(LeibnizError::validation(
+            "JIT VM stack underflow: binary operation requires at least 2 operands",
+        ));
     }
     *sp -= 1;
     let b = stack[*sp];
@@ -51,7 +53,9 @@ fn pop_binary(stack: &[f64; STACK_SIZE], sp: &mut usize) -> LeibnizResult<(f64, 
 #[inline]
 fn check_unary(sp: usize) -> LeibnizResult<()> {
     if sp < 1 {
-        return Err(LeibnizError::validation("JIT VM stack underflow: unary operation requires at least 1 operand"));
+        return Err(LeibnizError::validation(
+            "JIT VM stack underflow: unary operation requires at least 1 operand",
+        ));
     }
     Ok(())
 }

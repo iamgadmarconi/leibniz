@@ -352,14 +352,17 @@ impl Frame {
     pub fn parse(
         frame_type: &str,
         reference_body: &str,
-        frame_params: &std::collections::HashMap<String, crate::environment::frames::FrameParamValue>,
+        frame_params: &std::collections::HashMap<
+            String,
+            crate::environment::frames::FrameParamValue,
+        >,
     ) -> crate::runtime::errors::LeibnizResult<Self> {
         use crate::{
-            runtime::errors::{LeibnizError, LeibnizResult},
             environment::frames::{
                 FrameParamValue,
                 spec::{normalize_body_name, normalize_frame_type},
             },
+            runtime::errors::{LeibnizError, LeibnizResult},
         };
 
         fn expect_no_params(

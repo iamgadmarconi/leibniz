@@ -4,8 +4,8 @@
 ///  - `_solve_homological_equation`  →  `solve_homological_equation`
 ///  - `_apply_poly_transform`        →  `apply_poly_transform`
 use super::COEFF_ZERO_TOL;
-use crate::math::polynomial::algebra::C64;
 use crate::math::polynomial::{
+    algebra::C64,
     base::{IndexTables, decode_multiindex, make_poly},
     ops::{self, Poly},
 };
@@ -126,8 +126,10 @@ pub fn apply_poly_transform(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamics::hamiltonian::SMALL_DIVISOR_TOL;
-    use crate::math::polynomial::{base::IndexTables, ops};
+    use crate::{
+        dynamics::hamiltonian::SMALL_DIVISOR_TOL,
+        math::polynomial::{base::IndexTables, ops},
+    };
 
     #[test]
     fn homological_skips_small_divisor() {

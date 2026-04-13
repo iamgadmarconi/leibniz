@@ -1,7 +1,7 @@
 use crate::{
     analysis::coverage::{CoverageGridSpec, SensorSpec},
-    mission::scenario::BodyId,
     dynamics::trajectory::Trajectory,
+    mission::scenario::BodyId,
     runtime::validation::Validated,
 };
 

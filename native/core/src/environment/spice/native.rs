@@ -7,8 +7,8 @@ use std::{
 
 use super::ffi::CSpiceLibrary;
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     environment::spice::SpiceBackend,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 const CORE_KERNEL_FILES: &[&str] = &[

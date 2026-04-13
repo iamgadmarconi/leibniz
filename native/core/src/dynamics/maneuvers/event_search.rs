@@ -3,10 +3,12 @@ use super::{
     segment::linspace,
 };
 use crate::{
-    dynamics::dynamics::DynamicsModel,
+    dynamics::{
+        dynamics::DynamicsModel,
+        integrators::{self, EventFn, IntegratorConfig},
+        propagation::EventOptions,
+    },
     runtime::errors::LeibnizResult,
-    dynamics::integrators::{self, EventFn, IntegratorConfig},
-    dynamics::propagation::EventOptions,
 };
 
 pub(crate) fn find_nth_event(

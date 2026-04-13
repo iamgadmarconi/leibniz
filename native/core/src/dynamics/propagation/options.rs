@@ -1,5 +1,5 @@
 use super::{DiagnosticsOptions, NativeEventConfig, request::validate_t_eval};
-use crate::{runtime::errors::LeibnizResult, dynamics::integrators::IntegratorConfig};
+use crate::{dynamics::integrators::IntegratorConfig, runtime::errors::LeibnizResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OutputSampling {

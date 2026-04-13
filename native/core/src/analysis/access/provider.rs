@@ -5,14 +5,19 @@
 //! is the only new type, representing an arbitrary point on a body's surface.
 
 use crate::{
-    environment::bodies::CelestialBody,
-    runtime::context::Context,
     analysis::coverage::station::{GroundStationSpec, geodetic_to_ecef_spherical},
-    runtime::errors::{LeibnizError, LeibnizResult},
-    environment::frames::{
-        Frame, FrameAxes, FrameTransformService, InertialAxes, orientation::axes_rotation_to_j2000,
-    },
     dynamics::trajectory::Trajectory,
+    environment::{
+        bodies::CelestialBody,
+        frames::{
+            Frame, FrameAxes, FrameTransformService, InertialAxes,
+            orientation::axes_rotation_to_j2000,
+        },
+    },
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -286,13 +291,16 @@ impl StateProvider for SurfacePoint {
 mod tests {
     use super::*;
     use crate::{
-        environment::bodies::{BodyPhysicalData, BodyRegistry},
-        runtime::context::Context,
-        dynamics::dynamics::context::{StateLayout, UnitSystem},
-        runtime::errors::LeibnizResult,
-        environment::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
-        environment::spice::SpiceBackend,
-        dynamics::trajectory::TrajectoryMetadata,
+        dynamics::{
+            dynamics::context::{StateLayout, UnitSystem},
+            trajectory::TrajectoryMetadata,
+        },
+        environment::{
+            bodies::{BodyPhysicalData, BodyRegistry},
+            frames::{Frame, FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
+            spice::SpiceBackend,
+        },
+        runtime::{context::Context, errors::LeibnizResult},
     };
 
     /// Stub SPICE backend for tests that don't exercise ephemeris queries.

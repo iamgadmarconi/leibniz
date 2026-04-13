@@ -250,11 +250,11 @@ pub(crate) fn solve(request: &LambertRequest) -> Result<LambertSolution, Lambert
 mod tests {
     use super::solve;
     use crate::{
-        math::numerics::math::{cross3, dot3},
         dynamics::transfers::lambert::{
             request::LambertRequest,
             types::{MultiRevBranch, TransferPath},
         },
+        math::numerics::math::{cross3, dot3},
     };
 
     #[test]

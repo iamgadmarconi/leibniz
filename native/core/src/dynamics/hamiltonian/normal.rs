@@ -12,8 +12,8 @@ use super::{
     point::LibrationPoint,
     shared::select_and_accumulate_terms,
 };
-use crate::math::polynomial::algebra::C64;
 use crate::math::polynomial::{
+    algebra::C64,
     base::IndexTables,
     ops::{self, Poly},
 };
@@ -129,8 +129,10 @@ pub fn lie_transform_normal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamics::hamiltonian::COEFF_ZERO_TOL;
-    use crate::math::polynomial::{base::IndexTables, ops};
+    use crate::{
+        dynamics::hamiltonian::COEFF_ZERO_TOL,
+        math::polynomial::{base::IndexTables, ops},
+    };
 
     #[test]
     fn nonresonant_selection_zeroes_resonant() {
@@ -148,7 +150,10 @@ mod tests {
 
         let elim = select_nonresonant_terms(&poly, n, &eta, 1e-10, &tables);
         if let Some(idx) = crate::math::polynomial::base::encode_multiindex(&k_res, n, &tables) {
-            assert!(elim[idx].norm() < COEFF_ZERO_TOL, "resonant term should be zeroed");
+            assert!(
+                elim[idx].norm() < COEFF_ZERO_TOL,
+                "resonant term should be zeroed"
+            );
         }
     }
 

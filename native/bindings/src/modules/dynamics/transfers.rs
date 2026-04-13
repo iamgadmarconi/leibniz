@@ -1,6 +1,4 @@
 use native_core::{
-    math::numerics::math::norm3,
-    math::optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
     dynamics::transfers::{
         LambertPorkchopRequest, LambertRequest, LambertService, LambertSpec, MultiRevBranch,
         TransferOutcome, TransferPath, TransferRequest, TransferService, TransferSpec,
@@ -13,6 +11,10 @@ use native_core::{
         },
         tisserand::{TisserandBodySpec, compute_multi_body_grids},
     },
+    math::{
+        numerics::math::norm3,
+        optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
+    },
 };
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{
@@ -23,7 +25,10 @@ use pyo3::{
 
 use super::transfer_mga::{build_mga_solution, parse_custom_target_spec};
 use crate::{
-    support::{common::to_py_err, py_arrays::{flat_to_pyarray2, parse_state_samples_6, parse_vec3}},
+    support::{
+        common::to_py_err,
+        py_arrays::{flat_to_pyarray2, parse_state_samples_6, parse_vec3},
+    },
     types::{
         dynamics::{
             trajectory::Trajectory as PyTrajectory,
@@ -465,7 +470,9 @@ fn solve_lambert_porkchop<'py>(
         branch,
     };
     let solution = py
-        .detach(move || native_core::dynamics::transfers::lambert::porkchop::solve_porkchop(request))
+        .detach(move || {
+            native_core::dynamics::transfers::lambert::porkchop::solve_porkchop(request)
+        })
         .map_err(to_py_err)?;
 
     Ok(PorkchopResult {
@@ -944,7 +951,10 @@ fn batch_coe_to_cartesian<'py>(
         let aop = slice[b + 4] * DEG2RAD;
         let ta = slice[b + 5] * DEG2RAD;
         let ea = true_anomaly_to_eccentric_anomaly(ta, e);
-        let (r, v) = par2ic(OrbitalElements::from_array([a, e, i_rad, raan, aop, ea]), mu);
+        let (r, v) = par2ic(
+            OrbitalElements::from_array([a, e, i_rad, raan, aop, ea]),
+            mu,
+        );
         out.extend_from_slice(&[r[0], r[1], r[2], v[0], v[1], v[2]]);
     }
     flat_to_pyarray2(py, out, n, 6)
@@ -1054,19 +1064,16 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use native_core::{
+        dynamics::{
+            dynamics::context::{StateLayout, UnitSystem},
+            trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
+        },
         environment::{
             bodies::BodyRegistry,
             frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
             spice::SpiceBackend,
         },
-        runtime::{
-            context::Context,
-            errors::LeibnizResult,
-        },
-        dynamics::{
-            dynamics::context::{StateLayout, UnitSystem},
-            trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
-        },
+        runtime::{context::Context, errors::LeibnizResult},
     };
     use numpy::{PyArray1, PyArrayMethods};
     use pyo3::{
@@ -1078,7 +1085,9 @@ mod tests {
         propagate_mga_transfer_solution, register, solve_lambert,
         solve_lambert_trajectory_transfer, solve_lambert_transfer, solve_mga_transfer,
     };
-    use crate::types::{dynamics::trajectory::Trajectory as PyTrajectory, runtime::context::PyContext};
+    use crate::types::{
+        dynamics::trajectory::Trajectory as PyTrajectory, runtime::context::PyContext,
+    };
 
     struct MockSpice;
 
@@ -1129,9 +1138,9 @@ mod tests {
                     "10" => Ok([0.0; 6]),
                     "3" | "399" => Ok([100_000.0 + et, 5_000.0, 0.0, 0.0, 30.0, 0.0]),
                     "4" | "499" => Ok([10_000.0, 150_000.0 + 0.5 * et, 0.0, -20.0, 0.0, 0.0]),
-                    other => Err(native_core::runtime::errors::LeibnizError::validation(format!(
-                        "unsupported target {other}"
-                    ))),
+                    other => Err(native_core::runtime::errors::LeibnizError::validation(
+                        format!("unsupported target {other}"),
+                    )),
                 }
             }
 

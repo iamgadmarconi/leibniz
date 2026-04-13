@@ -391,10 +391,12 @@ mod tests {
     fn cr3bp_scaling_enables_perturbation_transform() {
         let model = compose_dynamics(
             Box::new(DummyBase {
-                context: DynamicsContext::cr3bp_rotating(Some(crate::dynamics::dynamics::Cr3bpScaling {
-                    l_star: 4.0,
-                    t_star: 2.0,
-                })),
+                context: DynamicsContext::cr3bp_rotating(Some(
+                    crate::dynamics::dynamics::Cr3bpScaling {
+                        l_star: 4.0,
+                        t_star: 2.0,
+                    },
+                )),
             }),
             vec![Box::new(ConstantPerturbation {
                 id: "test",

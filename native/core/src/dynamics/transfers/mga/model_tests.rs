@@ -9,13 +9,13 @@ use super::{
     *,
 };
 use crate::{
-    math::numerics::math::norm3,
     dynamics::transfers::{
         lambert::types::{MultiRevBranch, TransferPath},
         mga::{
             LambertFamily, MgaOptimizeOptions, MgaTrajectoryModel, SequenceSpec, TableStateProvider,
         },
     },
+    math::numerics::math::norm3,
     runtime::units::{EpochS, PeriapsisRadiusKm, TimeOfFlightS, VelocityKmS},
 };
 

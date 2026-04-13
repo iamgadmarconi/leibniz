@@ -1,6 +1,6 @@
 use crate::{
-    math::numerics::math::cross3,
     dynamics::transfers::lambert::types::{MultiRevBranch, TransferPath},
+    math::numerics::math::cross3,
 };
 
 /// Discrete Lambert-family choice for a leg.

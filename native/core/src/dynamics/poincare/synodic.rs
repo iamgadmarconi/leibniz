@@ -1,8 +1,10 @@
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::events::{MapSection, SectionHit, SurfaceEvent, event_crossed},
-    dynamics::integrators::utils::hermite_eval_dense,
+    dynamics::{
+        events::{MapSection, SectionHit, SurfaceEvent, event_crossed},
+        integrators::utils::hermite_eval_dense,
+    },
     math::numerics::interpolation::{hermite_derivative_scalar, hermite_scalar},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 const STATE_DIM: usize = 6;

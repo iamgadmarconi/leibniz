@@ -70,12 +70,30 @@ mod tests {
         let wait_src = include_str!("wait.rs");
         let composite_src = include_str!("composite.rs");
 
-        assert!(element_src.contains("pub(super) fn register("), "element.rs missing register()");
-        assert!(transfer_src.contains("pub(super) fn register("), "transfer.rs missing register()");
-        assert!(body_src.contains("pub(super) fn register("), "body.rs missing register()");
-        assert!(escape_capture_src.contains("pub(super) fn register("), "escape_capture.rs missing register()");
-        assert!(wait_src.contains("pub(super) fn register("), "wait.rs missing register()");
-        assert!(composite_src.contains("pub(super) fn register("), "composite.rs missing register()");
+        assert!(
+            element_src.contains("pub(super) fn register("),
+            "element.rs missing register()"
+        );
+        assert!(
+            transfer_src.contains("pub(super) fn register("),
+            "transfer.rs missing register()"
+        );
+        assert!(
+            body_src.contains("pub(super) fn register("),
+            "body.rs missing register()"
+        );
+        assert!(
+            escape_capture_src.contains("pub(super) fn register("),
+            "escape_capture.rs missing register()"
+        );
+        assert!(
+            wait_src.contains("pub(super) fn register("),
+            "wait.rs missing register()"
+        );
+        assert!(
+            composite_src.contains("pub(super) fn register("),
+            "composite.rs missing register()"
+        );
     }
 
     #[test]
@@ -100,8 +118,7 @@ mod tests {
             assert!(
                 !src.lines().any(|l| {
                     let trimmed = l.trim();
-                    trimmed.starts_with("pub struct ")
-                        && trimmed.ends_with("Recipe;")
+                    trimmed.starts_with("pub struct ") && trimmed.ends_with("Recipe;")
                 }),
                 "{name} has hand-written recipe struct; use define_recipe! macro instead"
             );

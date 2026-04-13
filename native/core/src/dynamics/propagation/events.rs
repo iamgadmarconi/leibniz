@@ -1,7 +1,6 @@
 use crate::{
+    dynamics::{events::SurfaceEvent, integrators::EventFn},
     runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::events::SurfaceEvent,
-    dynamics::integrators::EventFn,
 };
 
 #[derive(Debug, Clone, Copy)]

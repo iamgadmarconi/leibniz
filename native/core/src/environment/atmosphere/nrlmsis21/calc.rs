@@ -1,4 +1,5 @@
 use crate::{
+    dynamics::dynamics::cache::{CacheHandle, CachePolicy, CacheSnapshot, CacheStats},
     environment::atmosphere::nrlmsis21::{
         constants::{
             H_GAMMA, KB, LNP0, MAXNBF, MBAR_G0_DIV_KB, NSPEC, RP_MISSING_DENSITY, ZETA_B, ZETA_F,
@@ -10,7 +11,6 @@ use crate::{
         tfn::{TnProfile, tfnparm, tfnx},
         utils::{SplineTable, alt2gph, bspline, dilog, s_get},
     },
-    dynamics::dynamics::cache::{CacheHandle, CachePolicy, CacheSnapshot, CacheStats},
 };
 
 #[derive(Clone, Copy)]

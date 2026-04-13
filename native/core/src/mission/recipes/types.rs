@@ -7,7 +7,9 @@
 use crate::runtime::errors::LeibnizResult;
 use crate::{
     dynamics::maneuvers::types::EventCondition,
-    mission::objectives::types::{ElementTarget, ManeuverObjective, PlanningContext, TimeWindow, TourLeg},
+    mission::objectives::types::{
+        ElementTarget, ManeuverObjective, PlanningContext, TimeWindow, TourLeg,
+    },
 };
 
 // ---------------------------------------------------------------------------

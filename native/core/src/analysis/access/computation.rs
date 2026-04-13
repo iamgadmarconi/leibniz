@@ -13,11 +13,13 @@
 
 use crate::{
     analysis::access::{AccessConstraint, StateProvider},
-    runtime::context::Context,
-    runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::{
         math::{norm3, sub3},
         rootfinding,
+    },
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
     },
 };
 
@@ -262,8 +264,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        analysis::access::constraint::RangeConstraint, environment::bodies::BodyRegistry, runtime::context::Context,
-        environment::spice::SpiceBackend,
+        analysis::access::constraint::RangeConstraint,
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        runtime::context::Context,
     };
 
     struct NullSpice;

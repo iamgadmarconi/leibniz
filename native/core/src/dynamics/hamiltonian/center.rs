@@ -8,8 +8,8 @@ use super::{
     point::LibrationPoint,
     shared::select_and_accumulate_terms,
 };
-use crate::math::polynomial::algebra::C64;
 use crate::math::polynomial::{
+    algebra::C64,
     base::{IndexTables, N_VARS, decode_multiindex, make_poly},
     ops::{self, Poly},
 };
@@ -269,8 +269,10 @@ pub fn zero_q1p1(expansions: &mut Vec<Poly>, tol: f64, tables: &IndexTables) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamics::hamiltonian::{COEFF_ZERO_TOL, SMALL_DIVISOR_TOL};
-    use crate::math::polynomial::{base::IndexTables, ops};
+    use crate::{
+        dynamics::hamiltonian::{COEFF_ZERO_TOL, SMALL_DIVISOR_TOL},
+        math::polynomial::{base::IndexTables, ops},
+    };
 
     #[test]
     fn select_terms_keeps_resonant() {

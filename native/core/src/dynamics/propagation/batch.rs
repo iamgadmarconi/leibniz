@@ -8,11 +8,13 @@ use super::{
     service::{PropagationResponse, PropagationService},
 };
 use crate::{
-    runtime::context::Context,
-    dynamics::dynamics::providers::EnvironmentResolutionRequirements,
-    runtime::errors::{LeibnizError, LeibnizResult},
     analysis::observability::run_observed,
+    dynamics::dynamics::providers::EnvironmentResolutionRequirements,
     mission::scenario::ScenarioSpec,
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 /// Maximum number of items in a single batch.
@@ -318,18 +320,21 @@ mod tests {
 
     use super::*;
     use crate::{
-        environment::bodies::BodyRegistry,
-        dynamics::integrators::{IntegratorConfig, IntegratorMethod},
-        math::polynomial::{IndexTables, algebra::C64, ops},
-        dynamics::propagation::{
-            EventOptions,
-            diagnostics::DiagnosticsOptions,
-            options::PropagationOptions,
-            request::{NativeEventConfig, PropagationRequest},
+        dynamics::{
+            integrators::{IntegratorConfig, IntegratorMethod},
+            propagation::{
+                EventOptions,
+                diagnostics::DiagnosticsOptions,
+                options::PropagationOptions,
+                request::{NativeEventConfig, PropagationRequest},
+            },
         },
-        mission::scenario::{BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec, SrpPerturbationDecl},
-        mission::spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
-        environment::spice::SpiceBackend,
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        math::polynomial::{IndexTables, algebra::C64, ops},
+        mission::{
+            scenario::{BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec, SrpPerturbationDecl},
+            spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+        },
         runtime::units::GravParam,
     };
 
@@ -628,7 +633,10 @@ mod tests {
             self.vector_batch_calls.load(Ordering::SeqCst)
         }
 
-        fn absolute_state(target: &str, et: f64) -> crate::runtime::errors::LeibnizResult<[f64; 6]> {
+        fn absolute_state(
+            target: &str,
+            et: f64,
+        ) -> crate::runtime::errors::LeibnizResult<[f64; 6]> {
             let naif_id = target.parse::<i32>().map_err(|_| {
                 crate::runtime::errors::LeibnizError::validation(format!(
                     "counting spice requires numeric NAIF ids, got '{target}'"

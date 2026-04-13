@@ -280,7 +280,8 @@ impl MsisState {
 
         i0 = i1 + 1;
         i1 = i0;
-        self.params.params
+        self.params
+            .params
             .pr
             .fill_level_from_linear_colmajor(parmin, i0, 0)?;
 
@@ -431,7 +432,12 @@ impl MsisState {
         }
 
         self.flags.swg[0] = true;
-        set_range_bool(&mut self.flags.swg, CSFX, CSFX + NSFX - 1, self.params.swleg[0] == 1.0);
+        set_range_bool(
+            &mut self.flags.swg,
+            CSFX,
+            CSFX + NSFX - 1,
+            self.params.swleg[0] == 1.0,
+        );
         self.flags.swg[310] = self.params.swleg[0] == 1.0;
         set_range_bool(&mut self.flags.swg, 1, 6, self.params.swleg[1] == 1.0);
         set_range_bool(&mut self.flags.swg, 304, 305, self.params.swleg[1] == 1.0);
@@ -473,8 +479,18 @@ impl MsisState {
             self.flags.swg[CMAG] = false;
             self.flags.swg[CMAG + 1] = true;
         }
-        set_range_bool(&mut self.flags.swg, CMAG + 2, CMAG + 12, self.params.swleg[8] == 1.0);
-        set_range_bool(&mut self.flags.swg, CMAG + 28, CMAG + 40, self.params.swleg[8] == -1.0);
+        set_range_bool(
+            &mut self.flags.swg,
+            CMAG + 2,
+            CMAG + 12,
+            self.params.swleg[8] == 1.0,
+        );
+        set_range_bool(
+            &mut self.flags.swg,
+            CMAG + 28,
+            CMAG + 40,
+            self.params.swleg[8] == -1.0,
+        );
         set_range_bool(
             &mut self.flags.swg,
             CSPW,

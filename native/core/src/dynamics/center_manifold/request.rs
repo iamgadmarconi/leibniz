@@ -2,9 +2,9 @@ use super::types::{
     CenterEnergySolveOptions, CenterManifoldMapSpec, CenterManifoldSeedingOptions,
     CenterManifoldSeedingStrategy, CenterSectionCoord, CenterStepMethod,
 };
-use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
-    runtime::validation::{
+use crate::runtime::{
+    errors::{LeibnizError, LeibnizResult},
+    validation::{
         Validatable, Validated, require_finite, require_finite_gt, require_positive_finite,
     },
 };

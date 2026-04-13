@@ -11,8 +11,8 @@ use super::{
     validate_steps, validate_tol,
 };
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::events::{event_crossed, event_satisfied},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 const S: usize = dop853_coeff::N_STAGES; // 12

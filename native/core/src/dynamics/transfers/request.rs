@@ -5,15 +5,16 @@ use super::{
     types::{MgaTransferSolution, TransferSpec, TransferStrategySpec},
 };
 use crate::{
-    runtime::context::Context,
-    dynamics::dynamics::context::UnitSystem,
-    runtime::errors::{LeibnizError, LeibnizResult},
+    dynamics::{dynamics::context::UnitSystem, trajectory::Trajectory},
     mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-    runtime::state_layout::StateLayout,
-    dynamics::trajectory::Trajectory,
-    runtime::validation::{
-        Validated, require_all_finite, require_optional_positive_finite, require_positive_finite,
-        require_strictly_increasing,
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+        state_layout::StateLayout,
+        validation::{
+            Validated, require_all_finite, require_optional_positive_finite,
+            require_positive_finite, require_strictly_increasing,
+        },
     },
 };
 
@@ -797,12 +798,10 @@ impl From<ManifoldConnectionsSpec> for TransferSpec {
 mod tests {
     use super::{PreparedTransferRequest, TransferRequest};
     use crate::{
-        environment::bodies::BodyRegistry,
-        runtime::context::Context,
-        runtime::errors::LeibnizResult,
-        mission::scenario::BodyId,
-        environment::spice::SpiceBackend,
         dynamics::transfers::{MultiRevBranch, TransferPath, TransferSpec},
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        mission::scenario::BodyId,
+        runtime::{context::Context, errors::LeibnizResult},
     };
 
     struct MockSpice;

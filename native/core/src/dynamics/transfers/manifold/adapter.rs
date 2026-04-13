@@ -3,10 +3,12 @@ use super::types::{
     TrajectoryTimeDirection,
 };
 use crate::{
+    dynamics::{
+        events::{SectionHit, SurfaceEvent},
+        poincare::synodic::{TrajectorySamples, detect_trajectories},
+        trajectory::Trajectory,
+    },
     runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::events::{SectionHit, SurfaceEvent},
-    dynamics::poincare::synodic::{TrajectorySamples, detect_trajectories},
-    dynamics::trajectory::Trajectory,
 };
 
 #[derive(Debug, Clone)]
@@ -160,10 +162,12 @@ fn section_data_from_hits(
 mod tests {
     use super::*;
     use crate::{
-        dynamics::dynamics::context::{StateLayout, UnitSystem},
+        dynamics::{
+            dynamics::context::{StateLayout, UnitSystem},
+            poincare::synodic::{SampleInterpolation, SynodicDetectionSpec},
+            trajectory::{Trajectory, TrajectoryMetadata},
+        },
         environment::frames::Frame,
-        dynamics::poincare::synodic::{SampleInterpolation, SynodicDetectionSpec},
-        dynamics::trajectory::{Trajectory, TrajectoryMetadata},
     };
 
     fn trajectory(times: [f64; 2], states: [[f64; 6]; 2]) -> Trajectory {

@@ -1,40 +1,44 @@
 use std::sync::Arc;
 
-use super::{SharedPropagationContext, request::PropagationRequest};
+use super::{
+    SharedPropagationContext,
+    event_dispatch::{EventDispatcher, PreparedPlanExecution},
+    finite_burn::{
+        FiniteBurnExecution, PreparedFiniteBurnDuration, PreparedFiniteGuidance,
+        PreparedFiniteRuntime,
+    },
+    request::PropagationRequest,
+    response::ResponseBuilder,
+};
 use crate::{
-    runtime::context::Context,
-    dynamics::dynamics::{
-        DynamicsRequest, ManeuverForceSpec, ModelSpec, PreparedDynamics, PropagationDynamics,
-        cache::CacheStats,
-        context::StateLayout,
-        perturbations::{AccelDiagnostics, PerturbationConfig},
-        prepare_dynamics,
-        providers::{EnvironmentQuery, ProviderCacheStats},
-    },
-    runtime::errors::LeibnizResult,
-    environment::frames::FrameOrigin,
-    dynamics::integrators::{
-        IntegratorConfig, IntegratorMethod, validate_steps, validate_tol,
-    },
-    dynamics::maneuvers::{
-        event_conditions::{
-            PreparedEventCondition, PreparedFrameResolver, prepare_event_condition,
-            prepare_frame_resolver,
-        },
-        guidance::SharedGuidanceLaw,
-        types::{ManeuverCommand, ManeuverPlan},
-    },
     analysis::observability::run_observed,
-    dynamics::trajectory::Trajectory,
-    runtime::validation::{Validatable, Validated, require_all_finite},
+    dynamics::{
+        dynamics::{
+            DynamicsRequest, ManeuverForceSpec, ModelSpec, PreparedDynamics, PropagationDynamics,
+            cache::CacheStats,
+            context::StateLayout,
+            perturbations::{AccelDiagnostics, PerturbationConfig},
+            prepare_dynamics,
+            providers::{EnvironmentQuery, ProviderCacheStats},
+        },
+        integrators::{IntegratorConfig, IntegratorMethod, validate_steps, validate_tol},
+        maneuvers::{
+            event_conditions::{
+                PreparedEventCondition, PreparedFrameResolver, prepare_event_condition,
+                prepare_frame_resolver,
+            },
+            guidance::SharedGuidanceLaw,
+            types::{ManeuverCommand, ManeuverPlan},
+        },
+        trajectory::Trajectory,
+    },
+    environment::frames::FrameOrigin,
+    runtime::{
+        context::Context,
+        errors::LeibnizResult,
+        validation::{Validatable, Validated, require_all_finite},
+    },
 };
-
-use super::event_dispatch::{EventDispatcher, PreparedPlanExecution};
-use super::finite_burn::{
-    FiniteBurnExecution, PreparedFiniteBurnDuration, PreparedFiniteGuidance,
-    PreparedFiniteRuntime,
-};
-use super::response::ResponseBuilder;
 
 // ── Public types ────────────────────────────────────────────────────────────
 
@@ -92,8 +96,7 @@ impl ManeuverOutcome {
     /// Returns `None` for finite burns (which track delta-v differently)
     /// or unexecuted maneuvers.
     pub fn total_delta_v_magnitude(&self) -> Option<f64> {
-        self.delta_v_mps
-            .map(crate::math::numerics::math::norm3)
+        self.delta_v_mps.map(crate::math::numerics::math::norm3)
     }
 }
 
@@ -425,7 +428,8 @@ impl PropagationContext {
                 event: None,
                 event_options: super::events::EventOptions::default(),
                 diagnostics: super::diagnostics::DiagnosticsOptions::default(),
-                output_sampling: crate::dynamics::propagation::options::OutputSampling::RequestedGrid,
+                output_sampling:
+                    crate::dynamics::propagation::options::OutputSampling::RequestedGrid,
                 maneuver_plan,
                 spacecraft: None,
                 reference_mass_kg: None,
@@ -791,7 +795,8 @@ impl<'a> PreparedPropagation<'a> {
                             "finite burn preparation requires a resolved environment",
                         )
                     })?;
-                    let frame_resolver = prepare_frame_resolver(&finite_burn.frame, Some(env_ref.as_ref()))?;
+                    let frame_resolver =
+                        prepare_frame_resolver(&finite_burn.frame, Some(env_ref.as_ref()))?;
                     let prepared_guidance: SharedGuidanceLaw =
                         std::sync::Arc::new(PreparedFiniteGuidance::new(
                             finite_burn.frame.clone(),
@@ -803,13 +808,14 @@ impl<'a> PreparedPropagation<'a> {
                         finite_burn,
                         &propulsion,
                     )?;
-                    let force =
-                        ManeuverForceSpec::Thrust(crate::dynamics::dynamics::request::ThrustForceConfig {
+                    let force = ManeuverForceSpec::Thrust(
+                        crate::dynamics::dynamics::request::ThrustForceConfig {
                             propulsion,
                             throttles,
                             guidance: prepared_guidance,
                             reference_mass_kg,
-                        });
+                        },
+                    );
                     let dry_mass_kg = match &force {
                         ManeuverForceSpec::Thrust(config) => {
                             config.reference_mass_kg - config.propulsion.total_fuel_mass()
@@ -875,14 +881,8 @@ impl<'a> PreparedPropagation<'a> {
 }
 
 #[cfg(test)]
-#[path = "service_integration_tests.rs"]
-mod service_integration_tests;
-
-#[cfg(test)]
 mod tests {
-    use super::{
-        ManeuverOutcomeKind, ManeuverOutcomeStatus,
-    };
+    use super::{ManeuverOutcomeKind, ManeuverOutcomeStatus};
 
     #[test]
     fn maneuver_outcome_is_executed_returns_true_for_executed_status() {
@@ -917,7 +917,6 @@ mod tests {
         assert!(!outcome.is_executed());
         assert_eq!(outcome.total_delta_v_magnitude(), None);
     }
-
 
     #[test]
     fn propagation_service_architecture_surface_is_canonical() {

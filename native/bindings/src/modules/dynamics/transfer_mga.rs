@@ -1,6 +1,6 @@
 use native_core::{
-    math::numerics::math::norm3,
     dynamics::transfers::{MgaTransferSolution, mga::MgaCustomTargetSpec},
+    math::numerics::math::norm3,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 

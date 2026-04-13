@@ -1,16 +1,18 @@
 use super::equilibria::{Cr3bpLibrationPointId, collinear_point_data, collinear_won_primary};
 use crate::{
-    environment::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
-    dynamics::correctors::{
-        CorrectionRequest, CorrectionService,
-        types::{CorrectionSpec, Cr3bpPeriodicOrbitCorrectionSpec},
+    dynamics::{
+        correctors::{
+            CorrectionRequest, CorrectionService,
+            types::{CorrectionSpec, Cr3bpPeriodicOrbitCorrectionSpec},
+        },
+        dynamics::{Cr3bpScaling, DynamicsModel, cr3bp::Cr3bp},
+        events::SurfaceEvent,
+        integrators::{IntegratorConfig, IntegratorMethod},
+        poincare::singlehit::{SingleHitSearchSpec, find_crossing_in_window},
+        propagation::EventOptions,
     },
-    dynamics::dynamics::{Cr3bpScaling, DynamicsModel, cr3bp::Cr3bp},
+    environment::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
     runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::events::SurfaceEvent,
-    dynamics::integrators::{IntegratorConfig, IntegratorMethod},
-    dynamics::poincare::singlehit::{SingleHitSearchSpec, find_crossing_in_window},
-    dynamics::propagation::EventOptions,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +96,8 @@ pub(crate) fn lyapunov_seed(
         ));
     }
     let point = collinear_point_data(mu, libration_point, 4)?;
-    let x_li = crate::dynamics::hamiltonian::transforms::local_to_synodic_collinear(&point, &[0.0; 6])[0];
+    let x_li =
+        crate::dynamics::hamiltonian::transforms::local_to_synodic_collinear(&point, &[0.0; 6])[0];
     let c2 = point.cn(2);
     let nu_1 = point.linear_modes.1;
     let a = 2.0 * c2 + 1.0;

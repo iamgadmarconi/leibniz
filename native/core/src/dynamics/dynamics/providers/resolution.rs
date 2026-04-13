@@ -5,9 +5,6 @@ use std::{
 
 use super::runtime::ProviderCacheStats;
 use crate::{
-    environment::atmosphere::AtmosphereConfig,
-    environment::bodies::CelestialBody,
-    runtime::context::Context,
     dynamics::dynamics::{
         Cr3bpScaling, ModelSpec, NBodyEphemerisData, build_n_body_model_spec,
         build_nbody_ephemeris_from_registry,
@@ -17,11 +14,19 @@ use crate::{
             rotation::RotationProvider,
         },
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
-    math::numerics::cmp::{eq_f64, eq_f64_array, eq_f64_array7, eq_f64_slice, eq_optional_arc_slice},
-    mission::scenario::{AtmosphereModelId, BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec},
-    mission::spacecraft::Spacecraft,
-    runtime::units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam},
+    environment::{atmosphere::AtmosphereConfig, bodies::CelestialBody},
+    math::numerics::cmp::{
+        eq_f64, eq_f64_array, eq_f64_array7, eq_f64_slice, eq_optional_arc_slice,
+    },
+    mission::{
+        scenario::{AtmosphereModelId, BodyId, DynamicsSpec, PerturbationSpec, ScenarioSpec},
+        spacecraft::Spacecraft,
+    },
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+        units::{AngleDeg, AreaM2, BodyRadiusKm, GravParam},
+    },
 };
 
 const SPICE_PROVIDER_SAMPLES: usize = 200;
@@ -352,7 +357,10 @@ impl std::fmt::Debug for EnvironmentResolutionRequirements {
         f.debug_struct("EnvironmentResolutionRequirements")
             .field("vector_bodies", &self.vector_bodies)
             .field("rotation_bodies", &self.rotation_bodies)
-            .field("egm_path_resolver", &self.egm_path_resolver.as_ref().map(|_| ".."))
+            .field(
+                "egm_path_resolver",
+                &self.egm_path_resolver.as_ref().map(|_| ".."),
+            )
             .finish()
     }
 }
@@ -377,7 +385,10 @@ impl EnvironmentResolutionRequirements {
         &self.rotation_bodies
     }
 
-    pub(crate) fn with_egm_resolver(mut self, resolver: Arc<dyn super::egm::EgmPathResolver>) -> Self {
+    pub(crate) fn with_egm_resolver(
+        mut self,
+        resolver: Arc<dyn super::egm::EgmPathResolver>,
+    ) -> Self {
         self.egm_path_resolver = Some(resolver);
         self
     }
@@ -664,7 +675,11 @@ impl ResolvedEnvironment {
             .map(|(_, provider)| provider)
     }
 
-    pub(crate) fn validate_addressable_body(&self, body_id: &BodyId, label: &str) -> LeibnizResult<()> {
+    pub(crate) fn validate_addressable_body(
+        &self,
+        body_id: &BodyId,
+        label: &str,
+    ) -> LeibnizResult<()> {
         if self.resolved_body(body_id).is_none() {
             return Err(LeibnizError::validation(format!(
                 "{label} '{}' is missing resolved body metadata",
@@ -680,7 +695,11 @@ impl ResolvedEnvironment {
         Ok(())
     }
 
-    pub(crate) fn validate_resolved_body_metadata(&self, body_id: &BodyId, label: &str) -> LeibnizResult<()> {
+    pub(crate) fn validate_resolved_body_metadata(
+        &self,
+        body_id: &BodyId,
+        label: &str,
+    ) -> LeibnizResult<()> {
         if self.resolved_body(body_id).is_none() {
             return Err(LeibnizError::validation(format!(
                 "{label} '{}' is missing resolved body metadata",
@@ -735,10 +754,7 @@ impl super::BodyQuery for ResolvedEnvironment {
     }
 
     fn resolved_body(&self, id: &BodyId) -> Option<&CelestialBody> {
-        self.inner
-            .resolved_bodies
-            .get(id)
-            .map(|info| &info.body)
+        self.inner.resolved_bodies.get(id).map(|info| &info.body)
     }
 
     fn resolved_body_by_name(&self, name: &str) -> Option<&CelestialBody> {
@@ -906,7 +922,11 @@ pub(crate) fn resolve_environment_with_requirements(
     validate_resolution_epoch(scenario, &perturbation_requirements)?;
     let resolved_bodies = resolve_required_bodies(scenario, &perturbation_requirements, ctx)?;
     let dynamics = resolve_dynamics_data(scenario, t_eval, ctx)?;
-    let perturbations = resolve_perturbations(scenario.perturbations(), ctx, requirements.egm_path_resolver())?;
+    let perturbations = resolve_perturbations(
+        scenario.perturbations(),
+        ctx,
+        requirements.egm_path_resolver(),
+    )?;
 
     let body_providers = match (&dynamics, perturbation_requirements.needs_vectors()) {
         (ResolvedDynamicsData::NBody(data), true) => resolve_nbody_body_handles(
@@ -1461,21 +1481,23 @@ mod tests {
         GravityModel, ResolvedDynamicsData, ResolvedPerturbationSpec, resolve_environment,
     };
     use crate::{
-        environment::atmosphere::AtmosphereConfig,
-        environment::bodies::BodyRegistry,
-        runtime::context::Context,
-        dynamics::cr3bp::named_system,
-        dynamics::dynamics::{
-            ModelSpec,
-            perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
+        dynamics::{
+            cr3bp::named_system,
+            dynamics::{
+                ModelSpec,
+                perturbations::{ephemeris::EphemerisProvider, rotation::RotationProvider},
+            },
         },
-        runtime::errors::{LeibnizError, LeibnizResult},
+        environment::{atmosphere::AtmosphereConfig, bodies::BodyRegistry, spice::SpiceBackend},
         mission::scenario::{
             AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl,
             PerturbationSpec, ScenarioSpec, SrpPerturbationDecl,
         },
-        environment::spice::SpiceBackend,
-        runtime::validation::Validated,
+        runtime::{
+            context::Context,
+            errors::{LeibnizError, LeibnizResult},
+            validation::Validated,
+        },
     };
 
     #[derive(Clone, Copy)]

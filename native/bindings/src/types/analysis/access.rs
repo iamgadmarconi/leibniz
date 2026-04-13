@@ -9,10 +9,7 @@ use native_core::{
         },
         coverage::station::GroundStationSpec,
     },
-    runtime::{
-        context::Context,
-        errors::LeibnizResult,
-    },
+    runtime::{context::Context, errors::LeibnizResult},
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 

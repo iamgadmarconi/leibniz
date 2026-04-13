@@ -14,9 +14,8 @@
 
 use super::{frame::Frame, orientation, tree};
 use crate::{
-    runtime::context::Context,
-    runtime::errors::LeibnizResult,
     math::numerics::math::{add_mat3, add3, mul_mat3, mul_mat3_vec3, sub3, transpose3},
+    runtime::{context::Context, errors::LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------
@@ -405,10 +404,10 @@ mod tests {
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
     use super::*;
-    use crate::{
-        environment::bodies::BodyRegistry,
-        environment::frames::frame::{FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
-        environment::spice::SpiceBackend,
+    use crate::environment::{
+        bodies::BodyRegistry,
+        frames::frame::{FrameAxes, FrameOrigin, InertialAxes, LocalOrbitalType},
+        spice::SpiceBackend,
     };
 
     const TOL: f64 = 1e-12;

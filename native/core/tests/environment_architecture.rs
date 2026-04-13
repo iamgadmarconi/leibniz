@@ -1,13 +1,15 @@
 use native_core::{
-    environment::bodies::BodyRegistry,
-    runtime::context::Context,
     analysis::coverage::{CoverageService, GroundTrackRequest},
-    dynamics::dynamics::context::{StateLayout, UnitSystem},
-    runtime::errors::{LeibnizError, LeibnizResult},
-    environment::frames::Frame,
+    dynamics::{
+        dynamics::context::{StateLayout, UnitSystem},
+        trajectory::{Trajectory, TrajectoryMetadata},
+    },
+    environment::{bodies::BodyRegistry, frames::Frame, spice::SpiceBackend},
     mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-    environment::spice::SpiceBackend,
-    dynamics::trajectory::{Trajectory, TrajectoryMetadata},
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 #[derive(Clone, Copy)]

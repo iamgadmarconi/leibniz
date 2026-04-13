@@ -3,14 +3,20 @@ use super::{
     events::{EventLocator, EventOptions},
 };
 use crate::{
-    dynamics::dynamics::providers::EnvironmentResolutionRequirements,
-    runtime::errors::{LeibnizError, LeibnizResult},
+    dynamics::{
+        dynamics::providers::EnvironmentResolutionRequirements,
+        integrators::{EventFn, IntegratorConfig, IntegratorMethod},
+        maneuvers::types::ManeuverPlan,
+    },
     environment::frames::FrameOrigin,
-    dynamics::integrators::{EventFn, IntegratorConfig, IntegratorMethod},
-    dynamics::maneuvers::types::ManeuverPlan,
-    mission::scenario::ScenarioSpec,
-    mission::spacecraft::{Spacecraft, SpacecraftState},
-    runtime::validation::{Validatable, Validated, require_all_finite, require_strictly_increasing},
+    mission::{
+        scenario::ScenarioSpec,
+        spacecraft::{Spacecraft, SpacecraftState},
+    },
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{Validatable, Validated, require_all_finite, require_strictly_increasing},
+    },
 };
 
 pub const MAX_T_EVAL_POINTS: usize = 250_000;
@@ -175,7 +181,8 @@ impl PropagationRequest {
     fn model_dim(&self) -> LeibnizResult<usize> {
         let declared_dim = self.scenario_spec().expected_dim();
 
-        if self.initial_state.state_layout() == crate::runtime::state_layout::StateLayout::TranslationalMass7
+        if self.initial_state.state_layout()
+            == crate::runtime::state_layout::StateLayout::TranslationalMass7
             && declared_dim == 6
         {
             return Ok(7);
@@ -305,7 +312,8 @@ impl PropagationRequest {
         if matches!(
             scenario.dynamics(),
             crate::mission::scenario::DynamicsSpec::Hamiltonian { .. }
-        ) && initial_state.state_layout() != crate::runtime::state_layout::StateLayout::Hamiltonian6
+        ) && initial_state.state_layout()
+            != crate::runtime::state_layout::StateLayout::Hamiltonian6
         {
             return Err(LeibnizError::validation(
                 "hamiltonian scenario-backed propagation requires a Hamiltonian6 initial_state layout",
@@ -397,12 +405,18 @@ impl Validatable for PropagationRequest {
 mod tests {
     use super::*;
     use crate::{
-        dynamics::cr3bp::Cr3bpDynamicSystem,
-        dynamics::integrators::{IntegratorConfig, IntegratorMethod},
-        dynamics::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand},
+        dynamics::{
+            cr3bp::Cr3bpDynamicSystem,
+            integrators::{IntegratorConfig, IntegratorMethod},
+            maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand},
+        },
         math::polynomial::{IndexTables, algebra::C64, ops},
-        mission::scenario::{BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec},
-        mission::spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+        mission::{
+            scenario::{
+                BodyId, DynamicsSpec, GravityPerturbationDecl, PerturbationSpec, ScenarioSpec,
+            },
+            spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+        },
         runtime::state_layout::StateLayout,
     };
 
@@ -556,7 +570,9 @@ mod tests {
             .expect("event should validate for six-dimensional model")
         {
             EventFn::Surface(crate::dynamics::events::SurfaceEvent::Plane {
-                component, value, ..
+                component,
+                value,
+                ..
             }) => {
                 assert_eq!(component, 2);
                 assert!((value - 3.5).abs() < 1e-12);

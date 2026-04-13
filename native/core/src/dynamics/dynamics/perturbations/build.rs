@@ -1,15 +1,11 @@
 use std::sync::Arc;
 
 use super::{
-    Perturbation,
-    config::PerturbationConfig,
-    drag, gravity, gravity_egm2008, srp,
-    ephemeris::EphemerisProvider,
-    rotation::RotationProvider,
+    Perturbation, config::PerturbationConfig, drag, ephemeris::EphemerisProvider, gravity,
+    gravity_egm2008, rotation::RotationProvider, srp,
 };
 use crate::{
-    dynamics::dynamics::providers::ProviderQuery,
-    mission::scenario::BodyId,
+    dynamics::dynamics::providers::ProviderQuery, mission::scenario::BodyId,
     runtime::errors::LeibnizResult,
 };
 
@@ -59,7 +55,14 @@ pub(crate) fn build(
             pole_dec,
         } => {
             let providers = PerturbationProviders::from_env(env, &body);
-            gravity::build_zonal(body_mu, body_radius, j_coeffs, pole_ra, pole_dec, &providers)
+            gravity::build_zonal(
+                body_mu,
+                body_radius,
+                j_coeffs,
+                pole_ra,
+                pole_dec,
+                &providers,
+            )
         }
         PerturbationConfig::Egm2008 {
             body,
@@ -70,7 +73,14 @@ pub(crate) fn build(
             order,
         } => {
             let providers = PerturbationProviders::from_env(env, &body);
-            gravity_egm2008::build_egm2008(body_mu, body_radius, coeff_path, degree, order, &providers)
+            gravity_egm2008::build_egm2008(
+                body_mu,
+                body_radius,
+                coeff_path,
+                degree,
+                order,
+                &providers,
+            )
         }
         PerturbationConfig::Srp {
             occulting_body,
@@ -81,7 +91,14 @@ pub(crate) fn build(
             eclipse_model,
         } => {
             let providers = PerturbationProviders::from_env(env, &occulting_body);
-            srp::build_srp(cr, area_m2, occulting_body_radius_km, sun_radius_km, eclipse_model, &providers)
+            srp::build_srp(
+                cr,
+                area_m2,
+                occulting_body_radius_km,
+                sun_radius_km,
+                eclipse_model,
+                &providers,
+            )
         }
     }
 }
@@ -103,11 +120,11 @@ mod tests {
 
     use super::build_many;
     use crate::{
-        environment::bodies::{BodyRegistry, CelestialBody},
         dynamics::dynamics::{
             perturbations::{PerturbationConfig, ephemeris::EphemerisProvider, srp::EclipseModel},
             providers::{ResolvedDynamicsData, ResolvedEnvironment},
         },
+        environment::bodies::{BodyRegistry, CelestialBody},
         mission::scenario::BodyId,
         runtime::units::{AreaM2, BodyRadiusKm},
     };

@@ -5,7 +5,7 @@ use super::{
     request::Cr3bpPeriodicOrbitCorrectionRequest,
     types::CorrectionResult,
 };
-use crate::{runtime::errors::LeibnizResult, dynamics::events::SectionHit};
+use crate::{dynamics::events::SectionHit, runtime::errors::LeibnizResult};
 
 pub(crate) fn correct_periodic_orbit(
     request: &Cr3bpPeriodicOrbitCorrectionRequest,
@@ -76,17 +76,19 @@ impl CorrectionOperator for Cr3bpSingleShootingOperator {
 #[cfg(test)]
 mod tests {
     use crate::{
+        dynamics::{
+            correctors::{
+                cr3bp_operator::{VX, VZ, Z, family_definition},
+                request::CorrectionRequest,
+                service::CorrectionService,
+                types::{Cr3bpPeriodicOrbitCorrectionSpec, Cr3bpPeriodicOrbitFamily},
+            },
+            cr3bp::{
+                Cr3bpLibrationPointId, Cr3bpZenith, OrbitFamilySeedRequest,
+                families::corrected_initial_condition,
+            },
+        },
         environment::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
-        dynamics::correctors::{
-            cr3bp_operator::{VX, VZ, Z, family_definition},
-            request::CorrectionRequest,
-            service::CorrectionService,
-            types::{Cr3bpPeriodicOrbitCorrectionSpec, Cr3bpPeriodicOrbitFamily},
-        },
-        dynamics::cr3bp::{
-            Cr3bpLibrationPointId, Cr3bpZenith, OrbitFamilySeedRequest,
-            families::corrected_initial_condition,
-        },
     };
 
     const EARTH_MOON_MU: f64 = 0.012150585609624;

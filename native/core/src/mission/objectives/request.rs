@@ -1,13 +1,13 @@
 use super::types::{ManeuverObjective, ObjectiveConstraints, PlanningContext, SolverStrategy};
 use crate::{
-    runtime::context::Context,
-    runtime::errors::LeibnizResult,
     dynamics::maneuvers::types::ManeuverPlan,
-    mission::objectives::{PlanningService, service::ObjectivePlanner, types::PlanningResult},
-    mission::recipes::types::RecipeInfo,
-    mission::scenario::ScenarioSpec,
-    mission::spacecraft::{Spacecraft, SpacecraftState},
-    runtime::validation::Validated,
+    mission::{
+        objectives::{PlanningService, service::ObjectivePlanner, types::PlanningResult},
+        recipes::types::RecipeInfo,
+        scenario::ScenarioSpec,
+        spacecraft::{Spacecraft, SpacecraftState},
+    },
+    runtime::{context::Context, errors::LeibnizResult, validation::Validated},
 };
 
 /// Typed request boundary for objective-based maneuver planning.
@@ -111,24 +111,26 @@ mod tests {
     };
 
     use crate::{
-        environment::bodies::BodyRegistry,
-        runtime::context::Context,
-        runtime::errors::LeibnizResult,
-        dynamics::maneuvers::types::{
-            BurnFrame, EventBodyRef, EventCondition, EventTrigger, FrameOriginRef,
-            ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan,
+        dynamics::{
+            maneuvers::types::{
+                BurnFrame, EventBodyRef, EventCondition, EventTrigger, FrameOriginRef,
+                ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan,
+            },
+            propagation::{
+                DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
+                PropagationRequest, PropagationResponse, PropagationService,
+            },
         },
-        mission::objectives::{
-            CircularizeLocation, ManeuverObjective, ObjectiveConstraints, PlanningRequest,
-            SolverStrategy, TimeWindow, WaitCondition,
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        mission::{
+            objectives::{
+                CircularizeLocation, ManeuverObjective, ObjectiveConstraints, PlanningRequest,
+                SolverStrategy, TimeWindow, WaitCondition,
+            },
+            scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+            spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         },
-        dynamics::propagation::{
-            DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
-            PropagationRequest, PropagationResponse, PropagationService,
-        },
-        mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-        mission::spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
-        environment::spice::SpiceBackend,
+        runtime::{context::Context, errors::LeibnizResult},
     };
 
     #[test]

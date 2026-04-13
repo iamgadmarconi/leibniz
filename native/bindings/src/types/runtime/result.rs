@@ -93,15 +93,23 @@ impl ManeuverOutcome {
         Self {
             command_index: outcome.command_index,
             kind: match outcome.kind {
-                native_core::dynamics::propagation::ManeuverOutcomeKind::Impulsive => "impulsive".to_string(),
-                native_core::dynamics::propagation::ManeuverOutcomeKind::Finite => "finite".to_string(),
+                native_core::dynamics::propagation::ManeuverOutcomeKind::Impulsive => {
+                    "impulsive".to_string()
+                }
+                native_core::dynamics::propagation::ManeuverOutcomeKind::Finite => {
+                    "finite".to_string()
+                }
             },
             status: match outcome.status {
-                native_core::dynamics::propagation::ManeuverOutcomeStatus::Executed => "executed".to_string(),
+                native_core::dynamics::propagation::ManeuverOutcomeStatus::Executed => {
+                    "executed".to_string()
+                }
                 native_core::dynamics::propagation::ManeuverOutcomeStatus::Unresolved => {
                     "unresolved".to_string()
                 }
-                native_core::dynamics::propagation::ManeuverOutcomeStatus::Skipped => "skipped".to_string(),
+                native_core::dynamics::propagation::ManeuverOutcomeStatus::Skipped => {
+                    "skipped".to_string()
+                }
             },
             scheduled_epoch_et: outcome.scheduled_epoch_et,
             executed_epoch_et: outcome.executed_epoch_et,
@@ -635,7 +643,9 @@ impl AccelerationDiagnostics {
 }
 
 impl AccelerationDiagnostics {
-    pub(crate) fn from_core(diag: native_core::dynamics::dynamics::perturbations::AccelDiagnostics) -> Self {
+    pub(crate) fn from_core(
+        diag: native_core::dynamics::dynamics::perturbations::AccelDiagnostics,
+    ) -> Self {
         Self {
             term_ids: diag.term_ids,
             sample_times: diag.sample_times,
@@ -880,7 +890,10 @@ impl TrajectoryQuantities {
 }
 
 impl TrajectoryQuantities {
-    pub(crate) fn from_core(r: native_core::dynamics::trajectory::TrajectoryQuantities, n: usize) -> Self {
+    pub(crate) fn from_core(
+        r: native_core::dynamics::trajectory::TrajectoryQuantities,
+        n: usize,
+    ) -> Self {
         Self {
             radius: r.radius,
             speed: r.speed,

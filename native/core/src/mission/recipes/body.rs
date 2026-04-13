@@ -1,16 +1,16 @@
 /// Recipes for Tier 3 objectives: body-relative maneuvers.
 use super::registry::RecipeRegistry;
-use super::types::{define_recipe, CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind};
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
+use super::types::{CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind, define_recipe};
 use crate::{
-    math::numerics::math::{orbit_normal, split_pos_vel},
-    mission::objectives::types::{
-        ElementTarget, EpochRef, ManeuverObjective, OrbitalElement, PlanningContext,
-    },
     dynamics::transfers::{
         kepler::ic2par_ta,
         scan::{PlanningBodyTransferScanRequest, scan_state_to_body},
     },
+    math::numerics::math::{orbit_normal, split_pos_vel},
+    mission::objectives::types::{
+        ElementTarget, EpochRef, ManeuverObjective, OrbitalElement, PlanningContext,
+    },
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------
@@ -59,9 +59,15 @@ define_recipe!(
 );
 
 impl Recipe for MatchElementRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::MatchElement { .. })
     }
@@ -172,9 +178,15 @@ define_recipe!(
 );
 
 impl Recipe for MatchPlaneRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::MatchPlane { .. })
     }
@@ -210,9 +222,15 @@ define_recipe!(
 );
 
 impl Recipe for CoplanarTransferRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::CoplanarTransfer { .. })
     }
@@ -258,9 +276,15 @@ define_recipe!(
 );
 
 impl Recipe for RendezvousRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Rendezvous { .. })
     }
@@ -321,9 +345,15 @@ define_recipe!(
 );
 
 impl Recipe for FlybyRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Flyby { .. })
     }
@@ -390,9 +420,15 @@ define_recipe!(
 );
 
 impl Recipe for OrbitInsertionRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::OrbitInsertion { .. })
     }

@@ -1,16 +1,10 @@
 use std::sync::Arc;
 
 use super::{
-    Perturbation, PerturbationStepContext,
-    config::PerturbationKind,
-    ephemeris::EphemerisProvider,
-    registry::PerturbationDescriptor,
-    rotation::RotationProvider,
-    build::PerturbationProviders,
+    Perturbation, PerturbationStepContext, build::PerturbationProviders, config::PerturbationKind,
+    ephemeris::EphemerisProvider, registry::PerturbationDescriptor, rotation::RotationProvider,
 };
-use crate::{
-    runtime::errors::LeibnizResult, math::numerics::math::sub3,
-};
+use crate::{math::numerics::math::sub3, runtime::errors::LeibnizResult};
 
 pub trait GravityFieldModel: Send + Sync {
     /// Add gravitational correction acceleration in body-fixed coordinates.

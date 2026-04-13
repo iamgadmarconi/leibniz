@@ -1,11 +1,10 @@
 use super::{FrameEngine, FrameTransformResult, clone_trajectory_states};
 use crate::{
-    runtime::context::Context,
-    runtime::errors::LeibnizResult,
     environment::frames::{
         FrameContext,
         frame::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     },
+    runtime::{context::Context, errors::LeibnizResult},
 };
 
 pub(crate) struct SunInertialEngine;

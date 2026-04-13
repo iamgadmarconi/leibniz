@@ -1,14 +1,14 @@
 use std::{path::PathBuf, sync::Arc};
 
 use crate::{
+    dynamics::dynamics::{
+        cache::{CacheSnapshot, CacheStats},
+        sampled::{interpolate_array, interpolate_scalar, interpolation_segment},
+    },
     environment::atmosphere::nrlmsis21::{
         calc::{MsisCalcCache, MsisCalcInput, MsisCalcOutput, msiscalc},
         gfn::GfnCache,
         state::{MsisInitOptions, MsisState},
-    },
-    dynamics::dynamics::{
-        cache::{CacheSnapshot, CacheStats},
-        sampled::{interpolate_array, interpolate_scalar, interpolation_segment},
     },
 };
 

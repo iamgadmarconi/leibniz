@@ -11,13 +11,12 @@
 use rayon::prelude::*;
 
 use crate::{
-    runtime::context::Context,
-    runtime::errors::LeibnizResult,
     environment::frames::{FrameBundle, resolve_body_positions, resolve_trajectory_times},
     math::numerics::{
         interpolation::{lerp_mat3, lerp_vec3, precompute_brackets},
         math::{mul_mat3_vec3, position, sub3},
     },
+    runtime::{context::Context, errors::LeibnizResult},
 };
 
 // ── Public types ─────────────────────────────────────────────────────
@@ -169,9 +168,11 @@ pub(crate) fn body_fixed_rotations<'a>(
     }
 
     // ECLIPJ2000 → body-fixed rotations via rotation_between_batch
-    let source_axes =
-        crate::environment::frames::frame::FrameAxes::Inertial(crate::environment::frames::frame::InertialAxes::EclipJ2000);
-    let target_axes = crate::environment::frames::frame::FrameAxes::BodyFixed(reference_body.to_string());
+    let source_axes = crate::environment::frames::frame::FrameAxes::Inertial(
+        crate::environment::frames::frame::InertialAxes::EclipJ2000,
+    );
+    let target_axes =
+        crate::environment::frames::frame::FrameAxes::BodyFixed(reference_body.to_string());
     let rotations = crate::environment::frames::orientation::rotation_between_batch(
         &source_axes,
         &target_axes,
@@ -247,10 +248,12 @@ fn positions_to_ground_track(states: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>, Vec<f6
 mod tests {
     use super::*;
     use crate::{
-        environment::bodies::BodyRegistry,
+        environment::{
+            bodies::BodyRegistry,
+            frames::{FrameBody, FrameBundle},
+            spice::SpiceBackend,
+        },
         runtime::context::Context,
-        environment::frames::{FrameBody, FrameBundle},
-        environment::spice::SpiceBackend,
     };
 
     #[derive(Clone, Copy)]

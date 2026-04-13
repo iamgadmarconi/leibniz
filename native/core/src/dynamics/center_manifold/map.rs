@@ -1,16 +1,18 @@
 use super::types::{CenterEnergySolveOptions, CenterSectionCoord, CenterStepMethod};
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::integrators::{fixed::advance_fixed_step, symplectic::integrate_symplectic},
-    math::numerics::{
-        interpolation::hermite_scalar,
-        rootfinding::{brent, expand_bracket},
+    math::{
+        numerics::{
+            interpolation::hermite_scalar,
+            rootfinding::{brent, expand_bracket},
+        },
+        polynomial::{
+            IndexTables, PolynomialSystem,
+            algebra::C64,
+            ops::{self, Poly},
+        },
     },
-    math::polynomial::{
-        IndexTables, PolynomialSystem,
-        algebra::C64,
-        ops::{self, Poly},
-    },
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 // Architecture decision: bundle 10+ parameter lists into context structs
@@ -118,8 +120,14 @@ fn propagate_one_fixed_step(
     };
 
     advance_fixed_step(
-        &mut rhs, 0.0, state, dt, order,
-        &mut scratch.k_flat, &mut scratch.y_stage, &mut scratch.y_out,
+        &mut rhs,
+        0.0,
+        state,
+        dt,
+        order,
+        &mut scratch.k_flat,
+        &mut scratch.y_stage,
+        &mut scratch.y_out,
     )?;
     let mut out = [0.0; 6];
     out.copy_from_slice(&scratch.y_out);

@@ -1,8 +1,10 @@
 /// Recipes for Tier 5 objectives: composite/sequence and multi-body tours.
 use super::registry::RecipeRegistry;
-use super::types::{define_recipe, Recipe, RecipeStep, StepConstraints, StepKind};
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
-use crate::mission::objectives::types::{ManeuverObjective, PlanningContext};
+use super::types::{Recipe, RecipeStep, StepConstraints, StepKind, define_recipe};
+use crate::{
+    mission::objectives::types::{ManeuverObjective, PlanningContext},
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 // ---------------------------------------------------------------------------
 // Self-registration
@@ -25,9 +27,15 @@ define_recipe!(
 );
 
 impl Recipe for SequenceRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Sequence { .. })
     }
@@ -56,9 +64,15 @@ define_recipe!(
 );
 
 impl Recipe for MultiBodyTourRecipe {
-    fn name(&self) -> &'static str { Self::NAME }
-    fn description(&self) -> &'static str { Self::DESCRIPTION }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+    fn description(&self) -> &'static str {
+        Self::DESCRIPTION
+    }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
+        Self::BASE_SCORE
+    }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::MultiBodyTour { .. })
     }

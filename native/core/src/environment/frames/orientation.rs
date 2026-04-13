@@ -6,13 +6,15 @@
 
 use super::transform::FrameTransform;
 use crate::{
-    runtime::context::Context,
-    runtime::errors::{LeibnizError, LeibnizResult},
     environment::frames::{
         frame::{FrameAxes, InertialAxes, LocalOrbitalType},
         rsw_basis_from_rv, synodic_rotation_matrix, vnb_basis_from_rv,
     },
     math::numerics::math::{mul_mat3, transpose3},
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -254,7 +256,7 @@ fn local_orbital_basis(lot: LocalOrbitalType, sc_state: &[f64; 6]) -> [[f64; 3];
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{environment::bodies::BodyRegistry, environment::spice::SpiceBackend};
+    use crate::environment::{bodies::BodyRegistry, spice::SpiceBackend};
 
     #[derive(Clone, Copy)]
     struct MockSpice;

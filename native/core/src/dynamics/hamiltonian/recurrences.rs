@@ -4,8 +4,10 @@
 /// polynomial families built via classical three-term recurrences. These are
 /// the building blocks consumed by `assembly.rs` to form the full Hamiltonian.
 use crate::math::polynomial::algebra::C64;
-use crate::math::polynomial::ops::{self, Poly};
-use crate::math::polynomial::base::IndexTables;
+use crate::math::polynomial::{
+    base::IndexTables,
+    ops::{self, Poly},
+};
 
 /// rho^2 = x^2 + y^2 + z^2, used by all three recurrence families.
 fn build_rho_squared(

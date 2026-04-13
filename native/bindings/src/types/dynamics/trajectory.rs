@@ -1,7 +1,9 @@
 use native_core::{
-    dynamics::dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
+    dynamics::{
+        dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
+        trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
+    },
     environment::frames::{Frame, FrameAxes, FrameOrigin},
-    dynamics::trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
 };
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{prelude::*, types::PyDict};
@@ -808,10 +810,12 @@ impl PyFrame {
 #[cfg(test)]
 mod tests {
     use native_core::{
-        dynamics::dynamics::context::UnitSystem,
+        dynamics::{
+            dynamics::context::UnitSystem,
+            trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
+        },
         environment::frames::Frame,
         runtime::state_layout::StateLayout,
-        dynamics::trajectory::{Trajectory as CoreTrajectory, TrajectoryMetadata},
     };
     use numpy::{PyArray1, PyArray2, PyArrayMethods};
     use pyo3::{

@@ -1,11 +1,11 @@
 use native_core::{
+    math::optimization::types::TerminationReason,
     mission::objectives::types::{
         BPlaneInfo as CoreBPlaneInfo, ElementTarget as CoreElementTarget, OrbitalElement,
         PlanningReport as CorePlanningReport, PlanningResult as CorePlanningResult,
         SolverDiagnostics as CoreSolverDiagnostics, StepResult as CoreStepResult,
         TransferMetadata as CoreTransferMetadata,
     },
-    math::optimization::types::TerminationReason,
 };
 use pyo3::{
     prelude::*,
@@ -522,16 +522,18 @@ fn orbital_element_name(element: OrbitalElement) -> &'static str {
 mod tests {
     use native_core::{
         dynamics::maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+        math::optimization::types::TerminationReason,
         mission::objectives::types::{
             BPlaneInfo, ElementTarget, OrbitalElement, PlanningReport as CorePlanningReport,
             PlanningResult as CorePlanningResult, SolverDiagnostics, StepResult, TransferMetadata,
         },
-        math::optimization::types::TerminationReason,
     };
     use pyo3::Python;
 
     use super::*;
-    use crate::types::{dynamics::burn::PyBurnTrigger, mission::maneuver_command::PyManeuverCommand};
+    use crate::types::{
+        dynamics::burn::PyBurnTrigger, mission::maneuver_command::PyManeuverCommand,
+    };
 
     #[test]
     fn from_core_preserves_the_native_canonical_plan_and_report() {

@@ -11,8 +11,8 @@ use super::{
     state::{TranslationalState6, TypedDynamics},
 };
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     math::numerics::math::{scale3, sub3},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 pub(crate) const fn descriptor() -> ModelDescriptor {

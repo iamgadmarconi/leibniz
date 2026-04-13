@@ -1,11 +1,12 @@
 use super::types::{CorrectionSpec, Cr3bpPeriodicOrbitCorrectionSpec, LineSearchOptions};
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
-    dynamics::integrators::fixed_step::FixedStepMethod,
-    dynamics::propagation::validate_event_tolerances,
-    runtime::validation::{
-        require_all_finite, require_in_open_interval, require_optional_finite,
-        require_optional_positive_finite, require_positive_finite,
+    dynamics::{integrators::fixed_step::FixedStepMethod, propagation::validate_event_tolerances},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{
+            require_all_finite, require_in_open_interval, require_optional_finite,
+            require_optional_positive_finite, require_positive_finite,
+        },
     },
 };
 

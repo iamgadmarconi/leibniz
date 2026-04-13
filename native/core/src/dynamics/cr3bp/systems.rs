@@ -1,7 +1,9 @@
 use crate::{
     environment::bodies::CelestialBody,
-    runtime::context::Context,
-    runtime::errors::{LeibnizError, LeibnizResult},
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,7 +450,8 @@ pub fn named_system(value: &str) -> LeibnizResult<Cr3bpSystemDescriptor> {
 mod tests {
     use super::*;
     use crate::{
-        environment::bodies::BodyRegistry, runtime::context::Context, runtime::errors::LeibnizResult, environment::spice::SpiceBackend,
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        runtime::{context::Context, errors::LeibnizResult},
     };
 
     struct NullSpice;

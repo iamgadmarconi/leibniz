@@ -11,9 +11,11 @@ use super::{
     variables::{MgaVariableLayout, MgaVariables},
 };
 use crate::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     math::optimization::{Bounds, OptimizationProblem},
-    runtime::units::AltitudeKm,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        units::AltitudeKm,
+    },
 };
 
 #[derive(Debug, Clone)]

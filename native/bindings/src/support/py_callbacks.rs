@@ -1,6 +1,6 @@
 use native_core::{
-    runtime::errors::{LeibnizError, LeibnizResult},
     dynamics::{integrators, propagation},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 use pyo3::{exceptions::PyTypeError, prelude::*, types::PyAny};
 
