@@ -7,9 +7,7 @@ use crate::{
         },
         dynamics::{Cr3bpScaling, DynamicsModel, cr3bp::Cr3bp},
         events::SurfaceEvent,
-        integrators::{IntegratorConfig, IntegratorMethod},
         poincare::singlehit::{SingleHitSearchSpec, find_crossing_in_window},
-        propagation::EventOptions,
     },
     environment::coordinates::cr3bp::{crtbp_energy, energy_to_jacobi},
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -380,35 +378,6 @@ pub(crate) fn corrected_initial_condition(
     })
 }
 
-pub(crate) fn propagate_periodic_orbit(
-    mu: f64,
-    initial_state: [f64; 6],
-    period: f64,
-    propagation_steps: usize,
-) -> LeibnizResult<Vec<[f64; 6]>> {
-    if propagation_steps == 0 {
-        return Err(LeibnizError::validation(
-            "propagation_steps must be greater than zero",
-        ));
-    }
-
-    let t_eval: Vec<f64> = (0..=propagation_steps)
-        .map(|idx| period * idx as f64 / propagation_steps as f64)
-        .collect();
-    let prepared = crate::dynamics::dynamics::cr3bp::prepare_runtime(mu, None)?;
-    let mut rhs = |t: f64, y: &[f64], out: &mut [f64]| prepared.model.rhs(t, y, out);
-    let result = crate::dynamics::integrators::dispatch(
-        periodic_orbit_integrator_config(),
-        &mut rhs,
-        &initial_state,
-        &t_eval,
-        false,
-        None,
-        &EventOptions::default(),
-    )?;
-    unpack_periodic_orbit_states(&result.states_flat)
-}
-
 pub(crate) fn initial_seed(request: OrbitFamilySeedRequest) -> LeibnizResult<[f64; 6]> {
     match request.family {
         Cr3bpPeriodicOrbitFamily::Halo => halo_seed(
@@ -460,32 +429,6 @@ pub(crate) fn correction_spec(
         spec.line_search.enabled = false;
     }
     Ok(spec)
-}
-
-fn periodic_orbit_integrator_config() -> IntegratorConfig {
-    IntegratorConfig {
-        method: IntegratorMethod::Dop853,
-        order: 8,
-        rtol: 1.0e-10,
-        atol: 1.0e-10,
-        max_step: 1.0e-2,
-        min_step: 1.0e-12,
-        max_steps: crate::dynamics::propagation::MAX_INTEGRATOR_STEPS,
-    }
-}
-
-fn unpack_periodic_orbit_states(flat: &[f64]) -> LeibnizResult<Vec<[f64; 6]>> {
-    if flat.len() % 6 != 0 {
-        return Err(LeibnizError::Runtime("state history is not 6D".into()));
-    }
-    Ok(flat
-        .chunks_exact(6)
-        .map(|chunk| {
-            let mut out = [0.0; 6];
-            out.copy_from_slice(chunk);
-            out
-        })
-        .collect())
 }
 
 struct CollinearThirdOrderCoefficients {
@@ -604,5 +547,20 @@ mod tests {
     fn lissajous_seed_is_finite() {
         let seed = lissajous_seed(MU, Cr3bpLibrationPointId::L1, 0.01, 0.01, 0.0, 0.0).unwrap();
         assert!(seed.into_iter().all(f64::is_finite));
+    }
+
+    #[test]
+    fn families_module_does_not_duplicate_shared_periodic_orbit_propagation() {
+        let source = include_str!("families.rs");
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            !production_source.contains("pub(crate) fn propagate_periodic_orbit("),
+            "CR3BP families should route periodic-orbit propagation through the shared propagation boundary"
+        );
+        assert!(
+            !production_source.contains("fn unpack_periodic_orbit_states("),
+            "CR3BP families should not retain local propagation unpacking helpers once the shared boundary is used"
+        );
     }
 }

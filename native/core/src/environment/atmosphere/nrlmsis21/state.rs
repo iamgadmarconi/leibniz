@@ -117,6 +117,33 @@ impl MsisState {
         }
     }
 
+    pub fn ensure_initialized(&mut self) -> Result<(), String> {
+        if !self.flags.initflag {
+            self.msisinit(MsisInitOptions::default())?;
+        }
+        Ok(())
+    }
+
+    pub fn uses_geodetic_altitude(&self) -> bool {
+        self.flags.zaltflag
+    }
+
+    pub fn temperature_eta(&self) -> &[[f64; 5]; 31] {
+        &self.params.eta_tn
+    }
+
+    pub fn species_enabled(&self, ispec: usize) -> bool {
+        self.flags.specflag[ispec]
+    }
+
+    pub fn mass_density_enabled(&self) -> bool {
+        self.flags.specflag[1]
+    }
+
+    pub fn mass_weight(&self, ispec: usize) -> f64 {
+        self.params.masswgt[ispec]
+    }
+
     pub fn msisinit(&mut self, options: MsisInitOptions) -> Result<(), String> {
         if !self.flags.haveparmspace {
             self.initparmspace();

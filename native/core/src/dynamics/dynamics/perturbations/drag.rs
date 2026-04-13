@@ -1,12 +1,15 @@
 use std::sync::Arc;
 
 use super::{
-    Perturbation, PerturbationProviders, PerturbationStepContext, config::PerturbationKind,
-    ephemeris::EphemerisProvider, registry::PerturbationDescriptor, rotation::RotationProvider,
+    Perturbation, PerturbationProviders, PerturbationStepContext,
+    config::{DragPerturbationConfig, PerturbationKind},
+    ephemeris::EphemerisProvider,
+    registry::PerturbationDescriptor,
+    rotation::RotationProvider,
 };
 use crate::{
     dynamics::dynamics::DynamicsState,
-    environment::atmosphere::{AtmosphereConfig, AtmosphereModel, build_atmosphere},
+    environment::atmosphere::{AtmosphereModel, build_atmosphere},
     math::numerics::math::{cross3, norm3, scale3, sub3},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
@@ -60,14 +63,13 @@ pub(crate) const fn descriptor() -> PerturbationDescriptor {
 }
 
 pub(crate) fn build_drag(
-    drag: DragParameters,
-    atmosphere: AtmosphereConfig,
+    config: DragPerturbationConfig,
     providers: &PerturbationProviders,
 ) -> LeibnizResult<Box<dyn Perturbation>> {
     Ok(Box::new(DragWithAtmosphereModel::new(
-        drag,
+        config.drag,
         providers,
-        build_atmosphere(atmosphere).map_err(LeibnizError::provider_config)?,
+        build_atmosphere(config.atmosphere).map_err(LeibnizError::provider_config)?,
     )))
 }
 
@@ -233,9 +235,9 @@ mod tests {
     use crate::{
         dynamics::dynamics::{
             DynamicsState, TranslationalMassState7, TranslationalState6,
-            perturbations::Perturbation,
+            perturbations::{Perturbation, config::DragPerturbationConfig},
         },
-        environment::atmosphere::AtmosphereModel,
+        environment::atmosphere::{AtmosphereConfig, AtmosphereModel, ExponentialAtmosphereConfig},
         runtime::units::{AreaM2, BodyRadiusKm},
     };
 
@@ -461,5 +463,28 @@ mod tests {
         drag.acceleration_for_state(0.0, &translational.encode(), &mut accel);
 
         assert_eq!(accel, [0.0; 3]);
+    }
+
+    #[test]
+    fn build_drag_accepts_typed_drag_config() {
+        let perturbation = super::build_drag(
+            DragPerturbationConfig {
+                drag: DragParameters {
+                    cd: 2.2,
+                    area_m2: AreaM2::new(2.0),
+                    body_radius_km: BodyRadiusKm::new(6378.0),
+                    omega: [0.0, 0.0, 0.0],
+                },
+                atmosphere: AtmosphereConfig::Exponential(ExponentialAtmosphereConfig {
+                    rho0: 1.225,
+                    h0: 0.0,
+                    scale_height: 8.5,
+                }),
+            },
+            &super::PerturbationProviders::default(),
+        )
+        .expect("typed drag config should build a perturbation");
+
+        assert_eq!(perturbation.term_id(), "drag");
     }
 }

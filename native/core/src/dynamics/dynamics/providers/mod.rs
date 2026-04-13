@@ -1,4 +1,3 @@
-pub(crate) mod egm;
 mod resolution;
 mod runtime;
 mod spec;

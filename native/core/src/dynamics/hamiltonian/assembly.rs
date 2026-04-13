@@ -4,7 +4,10 @@
 /// terms into the complete CR3BP rotating-frame Hamiltonian for both
 /// collinear (L1-L3) and triangular (L4-L5) libration points.
 use super::point::{CollinearPointData, LibrationPoint, TriangularPointData};
-use super::recurrences::{build_a_recurrence, build_r_recurrence, build_t_recurrence};
+use super::recurrences::{
+    CollinearRecurrences, RecurrenceSet, TriangularRecurrences, build_collinear_recurrences,
+    build_recurrence_set,
+};
 use crate::math::polynomial::{
     algebra::C64,
     base::IndexTables,
@@ -52,15 +55,15 @@ pub(super) fn build_rotational_terms(max_degree: usize, tables: &IndexTables) ->
 /// U = -sum_{n>=2} c_n T_n
 fn build_collinear_potential_hamiltonian(
     point: &CollinearPointData,
+    recurrences: &CollinearRecurrences,
     max_degree: usize,
     tables: &IndexTables,
 ) -> Poly {
-    let poly_t = build_t_recurrence(max_degree, tables);
     let mut poly_u = ops::zero_list(max_degree, tables);
     for n in 2..=max_degree {
-        if n < poly_t.len() {
+        if n < recurrences.t.len() {
             let cn = point.cn(n);
-            ops::add_inplace(&mut poly_u, &poly_t[n], C64::new(-cn, 0.0), None);
+            ops::add_inplace(&mut poly_u, &recurrences.t[n], C64::new(-cn, 0.0), None);
         }
     }
     poly_u
@@ -68,6 +71,7 @@ fn build_collinear_potential_hamiltonian(
 
 fn build_triangular_potential_hamiltonian(
     point: &TriangularPointData,
+    recurrences: &TriangularRecurrences,
     max_degree: usize,
     tables: &IndexTables,
 ) -> Poly {
@@ -84,14 +88,10 @@ fn build_triangular_potential_hamiltonian(
         None,
     );
 
-    let sqrt3_half = (3.0_f64).sqrt() / 2.0;
-    let inv_r_s = build_a_recurrence((0.5, sgn * sqrt3_half), max_degree, tables);
-    let inv_r_j = build_a_recurrence((-0.5, sgn * sqrt3_half), max_degree, tables);
-
-    for term in inv_r_s.iter().take(max_degree + 1) {
+    for term in recurrences.positive_x.iter().take(max_degree + 1) {
         ops::add_inplace(&mut potential, term, C64::new(-(1.0 - mu), 0.0), None);
     }
-    for term in inv_r_j.iter().take(max_degree + 1) {
+    for term in recurrences.negative_x.iter().take(max_degree + 1) {
         ops::add_inplace(&mut potential, term, C64::new(-mu, 0.0), None);
     }
     potential
@@ -99,16 +99,18 @@ fn build_triangular_potential_hamiltonian(
 
 pub(super) fn build_potential_hamiltonian(
     point: &LibrationPoint,
+    recurrences: &RecurrenceSet,
     max_degree: usize,
     tables: &IndexTables,
 ) -> Poly {
-    match point {
-        LibrationPoint::Collinear(data) => {
-            build_collinear_potential_hamiltonian(data, max_degree, tables)
+    match (point, recurrences) {
+        (LibrationPoint::Collinear(data), RecurrenceSet::Collinear(recurrences)) => {
+            build_collinear_potential_hamiltonian(data, recurrences, max_degree, tables)
         }
-        LibrationPoint::Triangular(data) => {
-            build_triangular_potential_hamiltonian(data, max_degree, tables)
+        (LibrationPoint::Triangular(data), RecurrenceSet::Triangular(recurrences)) => {
+            build_triangular_potential_hamiltonian(data, recurrences, max_degree, tables)
         }
+        _ => unreachable!("recurrence dispatch must match the libration-point family"),
     }
 }
 
@@ -140,9 +142,10 @@ fn assemble_components(
 /// This is the single public entry point for callers outside the module.
 pub fn assemble_cr3bp_hamiltonian(point: &LibrationPoint, max_degree: usize) -> Poly {
     let tables = IndexTables::new(max_degree);
+    let recurrences = build_recurrence_set(point, max_degree, &tables);
     let kinetic = build_kinetic_hamiltonian(max_degree, &tables);
     let rotation = build_rotational_terms(max_degree, &tables);
-    let potential = build_potential_hamiltonian(point, max_degree, &tables);
+    let potential = build_potential_hamiltonian(point, &recurrences, max_degree, &tables);
     assemble_components(&kinetic, &potential, &rotation, max_degree, &tables)
 }
 
@@ -150,43 +153,56 @@ pub fn assemble_cr3bp_hamiltonian(point: &LibrationPoint, max_degree: usize) -> 
 // Lindstedt-Poincare RHS polynomials
 // ---------------------------------------------------------------------------
 
+pub(super) fn build_lindstedt_poincare_rhs_from_recurrences(
+    point: &CollinearPointData,
+    recurrences: &CollinearRecurrences,
+    max_degree: usize,
+    tables: &IndexTables,
+) -> (Poly, Poly, Poly) {
+    let (position, _) = build_canonical_basis(max_degree, tables);
+    let mut rhs_x = ops::zero_list(max_degree, tables);
+    let mut sum_yz = ops::zero_list(max_degree, tables);
+
+    for n in 2..=max_degree {
+        let cn1 = point.cn(n + 1);
+        let coeff = cn1 * (n + 1) as f64;
+        if n < recurrences.t.len() {
+            ops::add_inplace(&mut rhs_x, &recurrences.t[n], C64::new(coeff, 0.0), None);
+        }
+        if (n - 1) < recurrences.r.len() {
+            ops::add_inplace(&mut sum_yz, &recurrences.r[n - 1], C64::new(cn1, 0.0), None);
+        }
+    }
+
+    let rhs_y = ops::multiply(&position[1], &sum_yz, max_degree, tables);
+    let rhs_z = ops::multiply(&position[2], &sum_yz, max_degree, tables);
+    (rhs_x, rhs_y, rhs_z)
+}
+
 /// Compute the LP right-hand side polynomials (rhs_x, rhs_y, rhs_z).
 pub(super) fn build_lindstedt_poincare_rhs(
     point: &CollinearPointData,
     max_degree: usize,
 ) -> (Poly, Poly, Poly) {
     let tables = IndexTables::new(max_degree);
-    let (position, _) = build_canonical_basis(max_degree, &tables);
-    let ts = build_t_recurrence(max_degree, &tables);
-    let rs = build_r_recurrence(max_degree, &tables);
-
-    let mut rhs_x = ops::zero_list(max_degree, &tables);
-    let mut sum_yz = ops::zero_list(max_degree, &tables);
-
-    for n in 2..=max_degree {
-        let cn1 = point.cn(n + 1);
-        let coeff = cn1 * (n + 1) as f64;
-        if n < ts.len() {
-            ops::add_inplace(&mut rhs_x, &ts[n], C64::new(coeff, 0.0), None);
-        }
-        if n >= 1 && (n - 1) < rs.len() {
-            ops::add_inplace(&mut sum_yz, &rs[n - 1], C64::new(cn1, 0.0), None);
-        }
-    }
-
-    let rhs_y = ops::multiply(&position[1], &sum_yz, max_degree, &tables);
-    let rhs_z = ops::multiply(&position[2], &sum_yz, max_degree, &tables);
-
-    (rhs_x, rhs_y, rhs_z)
+    let recurrences = build_collinear_recurrences(max_degree, &tables);
+    build_lindstedt_poincare_rhs_from_recurrences(point, &recurrences, max_degree, &tables)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::dynamics::hamiltonian::COEFF_ZERO_TOL;
+    use super::{
+        super::{
+            COEFF_ZERO_TOL,
+            point::{CollinearPointData, LibrationPoint},
+            recurrences::build_collinear_recurrences,
+        },
+        *,
+    };
+    use crate::math::polynomial::{algebra::C64, base::IndexTables, ops};
 
-    fn sample_collinear_point() -> LibrationPoint {
-        LibrationPoint::Collinear(CollinearPointData {
+    fn sample_collinear_data() -> CollinearPointData {
+        CollinearPointData {
             mu: 0.01215,
             gamma: 0.15,
             sign: 1.0,
@@ -195,7 +211,11 @@ mod tests {
             linear_modes: (0.0, 0.0, 0.0),
             nf_transform: [[C64::new(0.0, 0.0); 6]; 6],
             nf_transform_inv: [[C64::new(0.0, 0.0); 6]; 6],
-        })
+        }
+    }
+
+    fn sample_collinear_point() -> LibrationPoint {
+        LibrationPoint::Collinear(sample_collinear_data())
     }
 
     #[test]
@@ -235,5 +255,42 @@ mod tests {
         let point = sample_collinear_point();
         let h = assemble_cr3bp_hamiltonian(&point, 4);
         assert!(h[0][0].norm() < COEFF_ZERO_TOL);
+    }
+
+    #[test]
+    fn lindstedt_poincare_rhs_matches_recurrence_backed_builder() {
+        let point = sample_collinear_data();
+        let tables = IndexTables::new(4);
+        let recurrences = build_collinear_recurrences(4, &tables);
+        let expected =
+            build_lindstedt_poincare_rhs_from_recurrences(&point, &recurrences, 4, &tables);
+        let actual = build_lindstedt_poincare_rhs(&point, 4);
+        let sample = [
+            C64::new(0.1, 0.0),
+            C64::new(-0.2, 0.0),
+            C64::new(0.3, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+            C64::new(0.0, 0.0),
+        ];
+
+        assert!(
+            (ops::evaluate(&actual.0, &sample, &tables)
+                - ops::evaluate(&expected.0, &sample, &tables))
+            .norm()
+                < COEFF_ZERO_TOL
+        );
+        assert!(
+            (ops::evaluate(&actual.1, &sample, &tables)
+                - ops::evaluate(&expected.1, &sample, &tables))
+            .norm()
+                < COEFF_ZERO_TOL
+        );
+        assert!(
+            (ops::evaluate(&actual.2, &sample, &tables)
+                - ops::evaluate(&expected.2, &sample, &tables))
+            .norm()
+                < COEFF_ZERO_TOL
+        );
     }
 }

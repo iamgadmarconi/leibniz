@@ -189,7 +189,7 @@ mod tests {
                 providers::{EnvironmentQuery, ResolvedDynamicsData, ResolvedEnvironment},
             },
             integrators::IntegratorMethod,
-            transfers::kepler::{ic2par_ta, propagate_kep},
+            transfers::kepler::{ic2par_true_anomaly, propagate_kep},
         },
         math::numerics::math::{add3, cross3, join_state, norm3, normalize3, split_pos_vel, sub3},
         mission::objectives::types::{
@@ -409,9 +409,9 @@ mod tests {
 
         // Final orbit should be roughly circular at target SMA
         let (r_f, v_f) = split_pos_vel(&result.final_state);
-        let el_f = ic2par_ta(r_f, v_f, MU_MARS);
-        let a_final = el_f[0];
-        let e_final = el_f[1];
+        let el_f = ic2par_true_anomaly(r_f, v_f, MU_MARS);
+        let a_final = el_f.sma;
+        let e_final = el_f.ecc;
 
         assert!(
             (a_final - 10_000.0).abs() < 500.0,

@@ -85,7 +85,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<mission::scenario_spec::PyDynamicsSpec>()?;
     m.add_class::<mission::scenario_spec::PyScenarioSpec>()?;
     m.add_class::<mission::scenario_spec::PyScenarioZonalHarmonics>()?;
-    m.add_class::<mission::scenario_spec::PyScenarioEgm2008>()?;
+    m.add_class::<mission::scenario_spec::PyScenarioSphericalHarmonics>()?;
     m.add_class::<mission::scenario_spec::PyScenarioAtmosphericDrag>()?;
     m.add_class::<mission::scenario_spec::PyScenarioSolarRadiationPressure>()?;
     m.add_class::<mission::spacecraft::PyThrusterSpec>()?;

@@ -3,7 +3,7 @@
 //! `FiniteBurnExecutor` encapsulates thrust guidance, fuel tracking, burn
 //! duration management, and depletion detection for finite-burn maneuvers.
 
-use super::{events::EventOptions, response::segment_output_grid};
+use super::{event_dispatch::segment_output_grid, events::EventOptions};
 use crate::{
     dynamics::{
         dynamics::PreparedDynamics,
@@ -177,14 +177,6 @@ impl<'a> FiniteBurnExecutor<'a> {
             command,
             integrator,
         }
-    }
-
-    pub(crate) fn new(
-        command: &'a PreparedFiniteRuntime,
-        _guidance: &'a PreparedFiniteGuidance,
-        integrator: &'a IntegratorConfig,
-    ) -> Self {
-        Self::from_runtime(command, integrator)
     }
 
     const DEFAULT_SEARCH_HORIZON_S: f64 = 365.25 * 24.0 * 3600.0;
@@ -480,7 +472,7 @@ mod tests {
     fn execute_compatibility_shim_honors_terminal_user_event() {
         let runtime = runtime(PreparedFiniteBurnDuration::FixedSeconds(3.0));
         let integrator = test_integrator();
-        let executor = FiniteBurnExecutor::new(&runtime, &runtime.guidance, &integrator);
+        let executor = FiniteBurnExecutor::from_runtime(&runtime, &integrator);
         let mut event = |t: f64, _state: &[f64]| Ok(t - 1.0);
         let mut user_event = EventFn::Custom(&mut event);
         let options = EventOptions {
@@ -501,5 +493,16 @@ mod tests {
         assert!(!executed.completed);
         assert!((executed.end_epoch - 1.0).abs() < 1.0e-6);
         assert!((executed.fuel_consumed_kg - 1.0).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn finite_burn_module_does_not_depend_on_response_runtime_helpers() {
+        let source = include_str!("finite_burn.rs");
+        let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            !production_source.contains("response::segment_output_grid"),
+            "finite burn execution should not depend on response assembly helpers"
+        );
     }
 }

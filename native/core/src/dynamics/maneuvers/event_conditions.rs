@@ -123,7 +123,27 @@ impl PreparedFrameResolver {
 }
 
 #[derive(Clone)]
-pub(crate) enum PreparedEventCondition {
+pub(crate) struct PreparedEventCondition {
+    condition: EventCondition,
+    data: PreparedEventConditionData,
+}
+
+impl PreparedEventCondition {
+    pub(crate) fn new(condition: EventCondition, data: PreparedEventConditionData) -> Self {
+        Self { condition, data }
+    }
+
+    pub(crate) fn condition(&self) -> &EventCondition {
+        &self.condition
+    }
+
+    pub(crate) fn data(&self) -> &PreparedEventConditionData {
+        &self.data
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum PreparedEventConditionData {
     Periapsis {
         frame: PreparedFrameResolver,
     },
@@ -167,6 +187,98 @@ pub(crate) enum PreparedEventCondition {
         occulting_radius_km: f64,
         sun: PreparedBodyStateSource,
     },
+}
+
+impl std::fmt::Debug for PreparedEventCondition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedEventCondition")
+            .field("condition", &self.condition)
+            .field("data", &self.data)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for PreparedEventConditionData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Periapsis { frame } => f
+                .debug_struct("PreparedEventConditionData::Periapsis")
+                .field("frame", frame)
+                .finish(),
+            Self::Apoapsis { frame } => f
+                .debug_struct("PreparedEventConditionData::Apoapsis")
+                .field("frame", frame)
+                .finish(),
+            Self::AscendingNode { frame } => f
+                .debug_struct("PreparedEventConditionData::AscendingNode")
+                .field("frame", frame)
+                .finish(),
+            Self::DescendingNode { frame } => f
+                .debug_struct("PreparedEventConditionData::DescendingNode")
+                .field("frame", frame)
+                .finish(),
+            Self::TrueAnomaly {
+                frame,
+                mu,
+                target_rad,
+            } => f
+                .debug_struct("PreparedEventConditionData::TrueAnomaly")
+                .field("frame", frame)
+                .field("mu", mu)
+                .field("target_rad", target_rad)
+                .finish(),
+            Self::Radius {
+                frame,
+                radius_km,
+                direction,
+            } => f
+                .debug_struct("PreparedEventConditionData::Radius")
+                .field("frame", frame)
+                .field("radius_km", radius_km)
+                .field("direction", direction)
+                .finish(),
+            Self::ClosestApproach { body } => f
+                .debug_struct("PreparedEventConditionData::ClosestApproach")
+                .field("body", body)
+                .finish(),
+            Self::SoiEntry {
+                body,
+                soi_radius_km,
+            } => f
+                .debug_struct("PreparedEventConditionData::SoiEntry")
+                .field("body", body)
+                .field("soi_radius_km", soi_radius_km)
+                .finish(),
+            Self::SoiExit {
+                body,
+                soi_radius_km,
+            } => f
+                .debug_struct("PreparedEventConditionData::SoiExit")
+                .field("body", body)
+                .field("soi_radius_km", soi_radius_km)
+                .finish(),
+            Self::EclipseEntry {
+                occulting_body,
+                occulting_radius_km,
+                sun,
+            } => f
+                .debug_struct("PreparedEventConditionData::EclipseEntry")
+                .field("occulting_body", occulting_body)
+                .field("occulting_radius_km", occulting_radius_km)
+                .field("sun", sun)
+                .finish(),
+            Self::EclipseExit {
+                occulting_body,
+                occulting_radius_km,
+                sun,
+            } => f
+                .debug_struct("PreparedEventConditionData::EclipseExit")
+                .field("occulting_body", occulting_body)
+                .field("occulting_radius_km", occulting_radius_km)
+                .field("sun", sun)
+                .finish(),
+        }
+    }
 }
 
 pub(crate) fn prepare_frame_resolver<E>(
@@ -216,7 +328,7 @@ where
 }
 
 pub(crate) fn build_event_fn(condition: &PreparedEventCondition) -> LeibnizResult<BuiltEventFn> {
-    condition.build_fn()
+    condition.condition().build_fn(condition)
 }
 
 impl EventCondition {
@@ -225,60 +337,91 @@ impl EventCondition {
         E: BodyQuery + ProviderQuery + ?Sized,
     {
         match self {
-            EventCondition::Periapsis => Ok(PreparedEventCondition::Periapsis {
-                frame: prepare_default_event_frame(self, environment)?,
-            }),
-            EventCondition::Apoapsis => Ok(PreparedEventCondition::Apoapsis {
-                frame: prepare_default_event_frame(self, environment)?,
-            }),
-            EventCondition::AscendingNode => Ok(PreparedEventCondition::AscendingNode {
-                frame: prepare_default_event_frame(self, environment)?,
-            }),
-            EventCondition::DescendingNode => Ok(PreparedEventCondition::DescendingNode {
-                frame: prepare_default_event_frame(self, environment)?,
-            }),
-            EventCondition::TrueAnomaly { angle_deg } => Ok(PreparedEventCondition::TrueAnomaly {
-                frame: prepare_default_event_frame(self, environment)?,
-                mu: prepared_event_mu(self, environment)?,
-                target_rad: angle_deg.to_radians(),
-            }),
+            EventCondition::Periapsis => Ok(PreparedEventCondition::new(
+                self.clone(),
+                PreparedEventConditionData::Periapsis {
+                    frame: prepare_default_event_frame(self, environment)?,
+                },
+            )),
+            EventCondition::Apoapsis => Ok(PreparedEventCondition::new(
+                self.clone(),
+                PreparedEventConditionData::Apoapsis {
+                    frame: prepare_default_event_frame(self, environment)?,
+                },
+            )),
+            EventCondition::AscendingNode => Ok(PreparedEventCondition::new(
+                self.clone(),
+                PreparedEventConditionData::AscendingNode {
+                    frame: prepare_default_event_frame(self, environment)?,
+                },
+            )),
+            EventCondition::DescendingNode => Ok(PreparedEventCondition::new(
+                self.clone(),
+                PreparedEventConditionData::DescendingNode {
+                    frame: prepare_default_event_frame(self, environment)?,
+                },
+            )),
+            EventCondition::TrueAnomaly { angle_deg } => Ok(PreparedEventCondition::new(
+                self.clone(),
+                PreparedEventConditionData::TrueAnomaly {
+                    frame: prepare_default_event_frame(self, environment)?,
+                    mu: prepared_event_mu(self, environment)?,
+                    target_rad: angle_deg.to_radians(),
+                },
+            )),
             EventCondition::Radius {
                 radius_km,
                 direction,
-            } => Ok(PreparedEventCondition::Radius {
-                frame: prepare_default_event_frame(self, environment)?,
-                radius_km: *radius_km,
-                direction: direction.to_direction_int(),
-            }),
-            EventCondition::ClosestApproach { body } => {
-                Ok(PreparedEventCondition::ClosestApproach {
+            } => Ok(PreparedEventCondition::new(
+                self.clone(),
+                PreparedEventConditionData::Radius {
+                    frame: prepare_default_event_frame(self, environment)?,
+                    radius_km: *radius_km,
+                    direction: direction.to_direction_int(),
+                },
+            )),
+            EventCondition::ClosestApproach { body } => Ok(PreparedEventCondition::new(
+                self.clone(),
+                PreparedEventConditionData::ClosestApproach {
                     body: resolve_body_source(body, environment)?,
-                })
-            }
-            EventCondition::SoiEntry { body } => Ok(PreparedEventCondition::SoiEntry {
-                body: resolve_body_source(body, environment)?,
-                soi_radius_km: resolve_body_soi_radius(body, environment)?,
-            }),
-            EventCondition::SoiExit { body } => Ok(PreparedEventCondition::SoiExit {
-                body: resolve_body_source(body, environment)?,
-                soi_radius_km: resolve_body_soi_radius(body, environment)?,
-            }),
+                },
+            )),
+            EventCondition::SoiEntry { body } => Ok(PreparedEventCondition::new(
+                self.clone(),
+                PreparedEventConditionData::SoiEntry {
+                    body: resolve_body_source(body, environment)?,
+                    soi_radius_km: resolve_body_soi_radius(body, environment)?,
+                },
+            )),
+            EventCondition::SoiExit { body } => Ok(PreparedEventCondition::new(
+                self.clone(),
+                PreparedEventConditionData::SoiExit {
+                    body: resolve_body_source(body, environment)?,
+                    soi_radius_km: resolve_body_soi_radius(body, environment)?,
+                },
+            )),
             EventCondition::EclipseEntry {
                 occulting_body,
                 sun,
-            } => Ok(PreparedEventCondition::EclipseEntry {
-                occulting_body: resolve_body_source(occulting_body, environment)?,
-                occulting_radius_km: resolve_body_radius(occulting_body, environment)?,
-                sun: resolve_body_source(sun, environment)?,
-            }),
+            } => Ok(PreparedEventCondition::new(
+                self.clone(),
+                PreparedEventConditionData::EclipseEntry {
+                    occulting_body: resolve_body_source(occulting_body, environment)?,
+                    occulting_radius_km: resolve_body_radius(occulting_body, environment)?,
+                    sun: resolve_body_source(sun, environment)?,
+                },
+            )),
             EventCondition::EclipseExit {
                 occulting_body,
                 sun,
-            } => Ok(PreparedEventCondition::EclipseExit {
-                occulting_body: resolve_body_source(occulting_body, environment)?,
-                occulting_radius_km: resolve_body_radius(occulting_body, environment)?,
-                sun: resolve_body_source(sun, environment)?,
-            }),
+            } => Ok(PreparedEventCondition::new(
+                self.clone(),
+                PreparedEventConditionData::EclipseExit {
+                    occulting_body: resolve_body_source(occulting_body, environment)?,
+                    occulting_radius_km: resolve_body_radius(occulting_body, environment)?,
+                    sun: resolve_body_source(sun, environment)?,
+                },
+            )),
         }
     }
 
@@ -286,15 +429,15 @@ impl EventCondition {
         &self,
         prepared: &PreparedEventCondition,
     ) -> LeibnizResult<BuiltEventFn> {
-        let _ = self;
-        prepared.build_fn()
-    }
-}
+        if self != prepared.condition() {
+            return Err(LeibnizError::validation(format!(
+                "{self:?} does not match prepared event condition {:?}",
+                prepared.condition()
+            )));
+        }
 
-impl PreparedEventCondition {
-    pub(crate) fn build_fn(&self) -> LeibnizResult<BuiltEventFn> {
-        match self {
-            Self::Periapsis { frame } => {
+        match (self, prepared.data()) {
+            (EventCondition::Periapsis, PreparedEventConditionData::Periapsis { frame }) => {
                 let frame = frame.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -305,7 +448,7 @@ impl PreparedEventCondition {
                     direction: 1,
                 })
             }
-            Self::Apoapsis { frame } => {
+            (EventCondition::Apoapsis, PreparedEventConditionData::Apoapsis { frame }) => {
                 let frame = frame.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -316,7 +459,10 @@ impl PreparedEventCondition {
                     direction: -1,
                 })
             }
-            Self::AscendingNode { frame } => {
+            (
+                EventCondition::AscendingNode,
+                PreparedEventConditionData::AscendingNode { frame },
+            ) => {
                 let frame = frame.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -326,7 +472,10 @@ impl PreparedEventCondition {
                     direction: 1,
                 })
             }
-            Self::DescendingNode { frame } => {
+            (
+                EventCondition::DescendingNode,
+                PreparedEventConditionData::DescendingNode { frame },
+            ) => {
                 let frame = frame.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -336,11 +485,14 @@ impl PreparedEventCondition {
                     direction: -1,
                 })
             }
-            Self::TrueAnomaly {
-                frame,
-                mu,
-                target_rad,
-            } => {
+            (
+                EventCondition::TrueAnomaly { .. },
+                PreparedEventConditionData::TrueAnomaly {
+                    frame,
+                    mu,
+                    target_rad,
+                },
+            ) => {
                 let frame = frame.clone();
                 let mu = *mu;
                 let target_rad = *target_rad;
@@ -355,11 +507,14 @@ impl PreparedEventCondition {
                     direction: 1,
                 })
             }
-            Self::Radius {
-                frame,
-                radius_km,
-                direction,
-            } => {
+            (
+                EventCondition::Radius { .. },
+                PreparedEventConditionData::Radius {
+                    frame,
+                    radius_km,
+                    direction,
+                },
+            ) => {
                 let frame = frame.clone();
                 let radius_km = *radius_km;
                 let direction = *direction;
@@ -372,7 +527,10 @@ impl PreparedEventCondition {
                     direction,
                 })
             }
-            Self::ClosestApproach { body } => {
+            (
+                EventCondition::ClosestApproach { .. },
+                PreparedEventConditionData::ClosestApproach { body },
+            ) => {
                 let body = body.clone();
                 Ok(BuiltEventFn {
                     func: Box::new(move |t, y| {
@@ -389,10 +547,13 @@ impl PreparedEventCondition {
                     direction: 1,
                 })
             }
-            Self::SoiEntry {
-                body,
-                soi_radius_km,
-            } => {
+            (
+                EventCondition::SoiEntry { .. },
+                PreparedEventConditionData::SoiEntry {
+                    body,
+                    soi_radius_km,
+                },
+            ) => {
                 let body = body.clone();
                 let soi_radius_km = *soi_radius_km;
                 Ok(BuiltEventFn {
@@ -404,10 +565,13 @@ impl PreparedEventCondition {
                     direction: -1,
                 })
             }
-            Self::SoiExit {
-                body,
-                soi_radius_km,
-            } => {
+            (
+                EventCondition::SoiExit { .. },
+                PreparedEventConditionData::SoiExit {
+                    body,
+                    soi_radius_km,
+                },
+            ) => {
                 let body = body.clone();
                 let soi_radius_km = *soi_radius_km;
                 Ok(BuiltEventFn {
@@ -419,11 +583,14 @@ impl PreparedEventCondition {
                     direction: 1,
                 })
             }
-            Self::EclipseEntry {
-                occulting_body,
-                occulting_radius_km,
-                sun,
-            } => {
+            (
+                EventCondition::EclipseEntry { .. },
+                PreparedEventConditionData::EclipseEntry {
+                    occulting_body,
+                    occulting_radius_km,
+                    sun,
+                },
+            ) => {
                 let occulting_body = occulting_body.clone();
                 let occulting_radius_km = *occulting_radius_km;
                 let sun = sun.clone();
@@ -436,11 +603,14 @@ impl PreparedEventCondition {
                     direction: -1,
                 })
             }
-            Self::EclipseExit {
-                occulting_body,
-                occulting_radius_km,
-                sun,
-            } => {
+            (
+                EventCondition::EclipseExit { .. },
+                PreparedEventConditionData::EclipseExit {
+                    occulting_body,
+                    occulting_radius_km,
+                    sun,
+                },
+            ) => {
                 let occulting_body = occulting_body.clone();
                 let occulting_radius_km = *occulting_radius_km;
                 let sun = sun.clone();
@@ -453,6 +623,10 @@ impl PreparedEventCondition {
                     direction: 1,
                 })
             }
+            _ => Err(LeibnizError::validation(format!(
+                "{self:?} does not match prepared event condition {:?}",
+                prepared.condition()
+            ))),
         }
     }
 }
@@ -751,9 +925,12 @@ mod tests {
 
     #[test]
     fn periapsis_event_sign() {
-        let mut built = build_event_fn(&PreparedEventCondition::Periapsis {
-            frame: PreparedFrameResolver::Fixed([0.0; 6]),
-        })
+        let mut built = build_event_fn(&PreparedEventCondition::new(
+            EventCondition::Periapsis,
+            PreparedEventConditionData::Periapsis {
+                frame: PreparedFrameResolver::Fixed([0.0; 6]),
+            },
+        ))
         .expect("periapsis event should build");
 
         let r = 7000.0;
@@ -765,20 +942,29 @@ mod tests {
 
     #[test]
     fn ascending_node_positive_z() {
-        let built = build_event_fn(&PreparedEventCondition::AscendingNode {
-            frame: PreparedFrameResolver::Fixed([0.0; 6]),
-        })
+        let built = build_event_fn(&PreparedEventCondition::new(
+            EventCondition::AscendingNode,
+            PreparedEventConditionData::AscendingNode {
+                frame: PreparedFrameResolver::Fixed([0.0; 6]),
+            },
+        ))
         .expect("ascending node event should build");
         assert_eq!(built.direction, 1);
     }
 
     #[test]
     fn radius_crossing_event() {
-        let built = build_event_fn(&PreparedEventCondition::Radius {
-            frame: PreparedFrameResolver::Fixed([0.0; 6]),
-            radius_km: 8000.0,
-            direction: CrossingDirection::Ascending.to_direction_int(),
-        })
+        let built = build_event_fn(&PreparedEventCondition::new(
+            EventCondition::Radius {
+                radius_km: 8000.0,
+                direction: CrossingDirection::Ascending,
+            },
+            PreparedEventConditionData::Radius {
+                frame: PreparedFrameResolver::Fixed([0.0; 6]),
+                radius_km: 8000.0,
+                direction: CrossingDirection::Ascending.to_direction_int(),
+            },
+        ))
         .expect("radius event should build");
         assert_eq!(built.direction, 1);
 
@@ -838,9 +1024,29 @@ mod tests {
         )
         .expect("named sun should resolve through environment accessors");
 
-        match prepared {
-            PreparedEventCondition::EclipseEntry { .. } => {}
+        match prepared.data() {
+            PreparedEventConditionData::EclipseEntry { .. } => {}
             _ => panic!("expected eclipse entry condition"),
         }
+    }
+
+    #[test]
+    fn build_fn_rejects_mismatched_event_condition_and_prepared_variant() {
+        let error = match EventCondition::Periapsis.build_fn(&PreparedEventCondition::new(
+            EventCondition::Apoapsis,
+            PreparedEventConditionData::Apoapsis {
+                frame: PreparedFrameResolver::Fixed([0.0; 6]),
+            },
+        )) {
+            Ok(_) => panic!("mismatched build dispatch should fail"),
+            Err(error) => error,
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains("does not match prepared event condition"),
+            "unexpected error: {error}"
+        );
     }
 }

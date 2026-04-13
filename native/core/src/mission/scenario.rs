@@ -167,19 +167,19 @@ impl PartialEq for GravityPerturbationDecl {
 impl Eq for GravityPerturbationDecl {}
 
 #[derive(Debug, Clone)]
-pub struct Egm2008PerturbationDecl {
+pub struct SphericalHarmonicsPerturbationDecl {
     pub body: BodyId,
     pub degree: usize,
     pub order: Option<usize>,
 }
 
-impl PartialEq for Egm2008PerturbationDecl {
+impl PartialEq for SphericalHarmonicsPerturbationDecl {
     fn eq(&self, other: &Self) -> bool {
         self.body == other.body && self.degree == other.degree && self.order == other.order
     }
 }
 
-impl Eq for Egm2008PerturbationDecl {}
+impl Eq for SphericalHarmonicsPerturbationDecl {}
 
 #[derive(Debug, Clone)]
 pub struct DragPerturbationDecl {
@@ -212,7 +212,7 @@ impl Eq for SrpPerturbationDecl {}
 #[derive(Debug, Clone)]
 pub enum PerturbationSpec {
     ZonalGravity(GravityPerturbationDecl),
-    Egm2008(Egm2008PerturbationDecl),
+    SphericalHarmonics(SphericalHarmonicsPerturbationDecl),
     Drag(DragPerturbationDecl),
     Srp(SrpPerturbationDecl),
 }
@@ -221,7 +221,7 @@ impl PartialEq for PerturbationSpec {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::ZonalGravity(lhs), Self::ZonalGravity(rhs)) => lhs == rhs,
-            (Self::Egm2008(lhs), Self::Egm2008(rhs)) => lhs == rhs,
+            (Self::SphericalHarmonics(lhs), Self::SphericalHarmonics(rhs)) => lhs == rhs,
             (Self::Drag(lhs), Self::Drag(rhs)) => lhs == rhs,
             (Self::Srp(lhs), Self::Srp(rhs)) => lhs == rhs,
             _ => false,
@@ -235,7 +235,7 @@ impl PerturbationSpec {
     pub fn body_id(&self) -> &BodyId {
         match self {
             Self::ZonalGravity(spec) => &spec.body,
-            Self::Egm2008(spec) => &spec.body,
+            Self::SphericalHarmonics(spec) => &spec.body,
             Self::Drag(spec) => &spec.body,
             Self::Srp(spec) => &spec.body,
         }
@@ -251,17 +251,17 @@ impl PerturbationSpec {
                 }
                 Ok(())
             }
-            Self::Egm2008(spec) => {
+            Self::SphericalHarmonics(spec) => {
                 if spec.degree < 2 {
                     return Err(LeibnizError::validation(
-                        "egm2008 perturbation degree must be at least 2",
+                        "spherical harmonics perturbation degree must be at least 2",
                     ));
                 }
                 if let Some(order) = spec.order
                     && order > spec.degree
                 {
                     return Err(LeibnizError::validation(
-                        "egm2008 perturbation order must be less than or equal to degree",
+                        "spherical harmonics perturbation order must be less than or equal to degree",
                     ));
                 }
                 Ok(())
@@ -272,7 +272,7 @@ impl PerturbationSpec {
 
     fn kind_name(&self) -> &'static str {
         match self {
-            Self::ZonalGravity(_) | Self::Egm2008(_) => "gravity",
+            Self::ZonalGravity(_) | Self::SphericalHarmonics(_) => "gravity",
             Self::Drag(_) => "drag",
             Self::Srp(_) => "srp",
         }

@@ -9,7 +9,7 @@ use super::{
         PreparedFiniteRuntime,
     },
     request::PropagationRequest,
-    response::ResponseBuilder,
+    response::{ResponseBuilder, build_maneuver_report},
 };
 use crate::{
     analysis::observability::run_observed,
@@ -20,7 +20,7 @@ use crate::{
             context::StateLayout,
             perturbations::{AccelDiagnostics, PerturbationConfig},
             prepare_dynamics,
-            providers::{EnvironmentQuery, ProviderCacheStats},
+            providers::{BodyQuery, EnvironmentQuery, ProviderCacheStats, ProviderQuery},
         },
         integrators::{IntegratorConfig, IntegratorMethod, validate_steps, validate_tol},
         maneuvers::{
@@ -314,12 +314,14 @@ impl PropagationService {
                     segments,
                     events,
                 } = execution;
+                let maneuver_report = (!execution_plan.is_empty())
+                    .then(|| build_maneuver_report(&execution_plan, &command_outcomes));
                 let mut builder = ResponseBuilder::new();
                 for segment in segments {
                     builder.push_segment(segment);
                 }
-                for outcome in command_outcomes {
-                    builder.push_maneuver_outcome(outcome);
+                if let Some(maneuver_report) = maneuver_report {
+                    builder.set_maneuver_report(maneuver_report);
                 }
                 for event in events {
                     builder.push_event(event);
@@ -327,7 +329,6 @@ impl PropagationService {
                 builder.build(
                     result,
                     &dynamics,
-                    &execution_plan,
                     diagnostics,
                     output_sampling,
                     &t_eval,
@@ -718,10 +719,13 @@ impl<'a> PreparedPropagation<'a> {
         Ok(throttles)
     }
 
-    fn prepare_trigger(
+    fn prepare_trigger<E>(
         trigger: &crate::dynamics::maneuvers::types::BurnTrigger,
-        environment: Option<&Arc<dyn EnvironmentQuery>>,
-    ) -> LeibnizResult<PreparedBurnTrigger> {
+        environment: Option<&E>,
+    ) -> LeibnizResult<PreparedBurnTrigger>
+    where
+        E: BodyQuery + ProviderQuery + ?Sized,
+    {
         match trigger {
             crate::dynamics::maneuvers::types::BurnTrigger::Epoch(epoch) => {
                 Ok(PreparedBurnTrigger::Epoch(*epoch))
@@ -733,7 +737,7 @@ impl<'a> PreparedPropagation<'a> {
                     )
                 })?;
                 Ok(PreparedBurnTrigger::Event(PreparedEventTrigger {
-                    condition: event.condition.prepare(env.as_ref())?,
+                    condition: event.condition.prepare(env)?,
                     occurrence: event.occurrence,
                     window: event.window,
                     offset: event.offset,
@@ -742,10 +746,13 @@ impl<'a> PreparedPropagation<'a> {
         }
     }
 
-    fn prepare_finite_burn_duration(
+    fn prepare_finite_burn_duration<E>(
         duration: &crate::dynamics::maneuvers::types::FiniteBurnDuration,
-        environment: Option<&Arc<dyn EnvironmentQuery>>,
-    ) -> LeibnizResult<PreparedFiniteBurnDuration> {
+        environment: Option<&E>,
+    ) -> LeibnizResult<PreparedFiniteBurnDuration>
+    where
+        E: BodyQuery + ProviderQuery + ?Sized,
+    {
         match duration {
             crate::dynamics::maneuvers::types::FiniteBurnDuration::FixedSeconds(seconds) => {
                 Ok(PreparedFiniteBurnDuration::FixedSeconds(*seconds))
@@ -757,7 +764,7 @@ impl<'a> PreparedPropagation<'a> {
                     )
                 })?;
                 Ok(PreparedFiniteBurnDuration::UntilEvent(
-                    condition.prepare(env.as_ref())?,
+                    condition.prepare(env)?,
                 ))
             }
             crate::dynamics::maneuvers::types::FiniteBurnDuration::UntilDepletion => {
@@ -783,7 +790,10 @@ impl<'a> PreparedPropagation<'a> {
                         PreparedImpulsiveRuntime {
                             command_index,
                             burn: burn.clone(),
-                            trigger: Self::prepare_trigger(&burn.trigger, environment)?,
+                            trigger: Self::prepare_trigger(
+                                &burn.trigger,
+                                environment.map(|env| env.as_ref()),
+                            )?,
                             frame_resolver: prepare_frame_resolver(
                                 &burn.frame,
                                 environment.map(|e| e.as_ref()),
@@ -848,10 +858,13 @@ impl<'a> PreparedPropagation<'a> {
                     )?;
                     commands.push(PreparedRuntimeCommand::Finite(PreparedFiniteRuntime {
                         command_index,
-                        trigger: Self::prepare_trigger(&finite_burn.trigger, environment)?,
+                        trigger: Self::prepare_trigger(
+                            &finite_burn.trigger,
+                            environment.map(|env| env.as_ref()),
+                        )?,
                         duration: Self::prepare_finite_burn_duration(
                             &finite_burn.duration,
-                            environment,
+                            environment.map(|env| env.as_ref()),
                         )?,
                         guidance,
                         dynamics,

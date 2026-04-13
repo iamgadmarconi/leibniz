@@ -3,9 +3,9 @@ use native_core::{
     mission::scenario::{
         AtmosphereModelId as CoreAtmosphereModelId, BodyId as CoreBodyId,
         DragPerturbationDecl as CoreDragPerturbationDecl, DynamicsSpec as CoreDynamicsSpec,
-        Egm2008PerturbationDecl as CoreEgm2008PerturbationDecl,
         GravityPerturbationDecl as CoreGravityPerturbationDecl,
         PerturbationSpec as CorePerturbationSpec, ScenarioSpec as CoreScenarioSpec,
+        SphericalHarmonicsPerturbationDecl as CoreSphericalHarmonicsPerturbationDecl,
         SrpPerturbationDecl as CoreSrpPerturbationDecl,
     },
     runtime::validation::Validated,
@@ -47,16 +47,16 @@ impl PyScenarioZonalHarmonics {
     }
 }
 
-#[pyclass(name = "ScenarioEgm2008", from_py_object)]
+#[pyclass(name = "ScenarioSphericalHarmonics", from_py_object)]
 #[derive(Debug, Clone)]
-pub struct PyScenarioEgm2008 {
+pub struct PyScenarioSphericalHarmonics {
     pub(crate) body_name: String,
     pub(crate) degree: usize,
     pub(crate) order: Option<usize>,
 }
 
 #[pymethods]
-impl PyScenarioEgm2008 {
+impl PyScenarioSphericalHarmonics {
     #[new]
     #[pyo3(signature = (body_name, degree, order = None))]
     fn new(body_name: String, degree: usize, order: Option<usize>) -> PyResult<Self> {
@@ -74,7 +74,7 @@ impl PyScenarioEgm2008 {
     }
 
     fn __repr__(&self) -> String {
-        format!("ScenarioEgm2008(body={})", self.body_name)
+        format!("ScenarioSphericalHarmonics(body={})", self.body_name)
     }
 }
 
@@ -156,7 +156,7 @@ impl PyScenarioSolarRadiationPressure {
 #[derive(Debug, Clone, FromPyObject)]
 pub(crate) enum PyScenarioPerturbationTransport {
     Zonal(PyScenarioZonalHarmonics),
-    Egm2008(PyScenarioEgm2008),
+    SphericalHarmonics(PyScenarioSphericalHarmonics),
     Drag(PyScenarioAtmosphericDrag),
     Srp(PyScenarioSolarRadiationPressure),
 }
@@ -403,15 +403,15 @@ fn extract_scenario_perturbations(
                 };
                 specs.push(CorePerturbationSpec::ZonalGravity(decl));
             }
-            PyScenarioPerturbationTransport::Egm2008(spec) => {
+            PyScenarioPerturbationTransport::SphericalHarmonics(spec) => {
                 let body = CoreBodyId::new(spec.body_name.clone())
                     .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                let decl = CoreEgm2008PerturbationDecl {
+                let decl = CoreSphericalHarmonicsPerturbationDecl {
                     body,
                     degree: spec.degree,
                     order: spec.order,
                 };
-                specs.push(CorePerturbationSpec::Egm2008(decl));
+                specs.push(CorePerturbationSpec::SphericalHarmonics(decl));
             }
             PyScenarioPerturbationTransport::Drag(spec) => {
                 let body = CoreBodyId::new(spec.body_name.clone())
@@ -660,20 +660,22 @@ mod tests {
     }
 
     #[test]
-    fn egm2008_constructor_is_declarative() {
-        let payload =
-            PyScenarioEgm2008::new("earth".into(), 8, Some(6)).expect("constructor should build");
+    fn spherical_harmonics_constructor_is_declarative() {
+        let payload = PyScenarioSphericalHarmonics::new("earth".into(), 8, Some(6))
+            .expect("constructor should build");
         let specs =
-            extract_scenario_perturbations(&[PyScenarioPerturbationTransport::Egm2008(payload)])
-                .expect("payload should convert to core perturbation spec");
+            extract_scenario_perturbations(&[PyScenarioPerturbationTransport::SphericalHarmonics(
+                payload,
+            )])
+            .expect("payload should convert to core perturbation spec");
 
         match &specs[0] {
-            CorePerturbationSpec::Egm2008(decl) => {
+            CorePerturbationSpec::SphericalHarmonics(decl) => {
                 assert_eq!(decl.body.as_str(), "earth");
                 assert_eq!(decl.degree, 8);
                 assert_eq!(decl.order, Some(6));
             }
-            other => panic!("expected declarative egm2008 spec, got {other:?}"),
+            other => panic!("expected declarative spherical harmonics spec, got {other:?}"),
         }
     }
 

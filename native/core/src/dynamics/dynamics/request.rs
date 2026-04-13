@@ -4,7 +4,7 @@ use super::{
     catalog::ModelSpec,
     hamiltonian, n_body,
     perturbations::PerturbationConfig,
-    providers::{EnvironmentQuery, ProviderQuery, validate_requested_perturbations},
+    providers::{EnvironmentQuery, validate_requested_perturbations},
 };
 use crate::{
     dynamics::maneuvers::SharedGuidanceLaw,
@@ -69,67 +69,9 @@ pub enum ManeuverForceSpec {
     Thrust(ThrustForceConfig),
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ProviderEnvironment(Arc<dyn EnvironmentQuery>);
-
-impl ProviderEnvironment {
-    fn new(environment: Arc<dyn EnvironmentQuery>) -> Self {
-        Self(environment)
-    }
-}
-
-impl ProviderQuery for ProviderEnvironment {
-    fn body_provider(
-        &self,
-        id: &crate::mission::scenario::BodyId,
-    ) -> Option<&Arc<crate::dynamics::dynamics::perturbations::ephemeris::EphemerisProvider>> {
-        self.0.body_provider(id)
-    }
-
-    fn body_provider_by_name(
-        &self,
-        name: &str,
-    ) -> Option<&Arc<crate::dynamics::dynamics::perturbations::ephemeris::EphemerisProvider>> {
-        self.0.body_provider_by_name(name)
-    }
-
-    fn rotation_provider(
-        &self,
-        id: &crate::mission::scenario::BodyId,
-    ) -> Option<&Arc<crate::dynamics::dynamics::perturbations::rotation::RotationProvider>> {
-        self.0.rotation_provider(id)
-    }
-
-    fn rotation_provider_by_name(
-        &self,
-        name: &str,
-    ) -> Option<&Arc<crate::dynamics::dynamics::perturbations::rotation::RotationProvider>> {
-        self.0.rotation_provider_by_name(name)
-    }
-
-    fn sun_provider(
-        &self,
-    ) -> Option<&Arc<crate::dynamics::dynamics::perturbations::ephemeris::EphemerisProvider>> {
-        self.0.sun_provider()
-    }
-
-    fn central_body_provider(
-        &self,
-    ) -> Option<&Arc<crate::dynamics::dynamics::perturbations::ephemeris::EphemerisProvider>> {
-        self.0.central_body_provider()
-    }
-
-    fn central_body_rotation(
-        &self,
-    ) -> Option<&Arc<crate::dynamics::dynamics::perturbations::rotation::RotationProvider>> {
-        self.0.central_body_rotation()
-    }
-}
-
 pub(crate) struct DynamicsRequest {
     pub model: ModelSpec,
     pub environment: Option<Arc<dyn EnvironmentQuery>>,
-    pub provider_environment: Option<ProviderEnvironment>,
     pub perturbations: Vec<PerturbationConfig>,
     pub maneuver_forces: Vec<ManeuverForceSpec>,
     pub state_layout: StateLayout,
@@ -145,7 +87,6 @@ impl DynamicsRequest {
     ) -> Self {
         Self {
             model,
-            provider_environment: environment.clone().map(ProviderEnvironment::new),
             environment,
             perturbations,
             maneuver_forces,
@@ -156,8 +97,11 @@ impl DynamicsRequest {
 
 impl Validatable for DynamicsRequest {
     fn validate(self) -> LeibnizResult<Validated<Self>> {
+        if let Some(environment) = self.environment.as_deref() {
+            super::service::validate_model_environment(&self.model, environment)?;
+        }
         if !self.perturbations.is_empty() {
-            let environment = self.provider_environment.as_ref().ok_or_else(|| {
+            let environment = self.environment.as_deref().ok_or_else(|| {
                 crate::runtime::errors::LeibnizError::validation(
                     "symbolic perturbation preparation requires a resolved environment",
                 )
@@ -286,5 +230,38 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("resolved sun provider"));
+    }
+
+    #[test]
+    fn resolved_environment_must_match_requested_model_family() {
+        let result = Validatable::validate(DynamicsRequest::new(
+            ModelSpec::TwoBody {
+                mu: GravParam::new(398600.4418),
+            },
+            Some(Arc::new(ResolvedEnvironment::new(
+                ResolvedDynamicsData::Cr3bp {
+                    mass_ratio: 0.0121505856,
+                    scaling: None,
+                },
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+            )) as Arc<dyn EnvironmentQuery>),
+            Vec::new(),
+            Vec::new(),
+            crate::runtime::state_layout::StateLayout::Translational6,
+        ));
+
+        let err = match result {
+            Ok(_) => panic!("mismatched resolved dynamics family should fail validation"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("incompatible with resolved environment dynamics"),
+            "unexpected error: {err}"
+        );
     }
 }

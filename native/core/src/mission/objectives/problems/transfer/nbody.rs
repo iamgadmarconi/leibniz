@@ -8,7 +8,7 @@ use crate::{
         integrators::{self, IntegratorConfig},
         propagation::EventOptions,
         transfers::{
-            kepler::{ic2par_ta, propagate_kep, signed_time_to_periapsis},
+            kepler::{ic2par_true_anomaly, propagate_kep, signed_time_to_periapsis},
             mga::BodyEphemerisTable,
         },
     },
@@ -232,8 +232,8 @@ pub(super) fn coast_to_periapsis(
     v: [f64; 3],
     ctx: &PlanningContext,
 ) -> ([f64; 3], [f64; 3], f64) {
-    let el = ic2par_ta(r, v, ctx.mu);
-    let dt_kepler = signed_time_to_periapsis(&el, ctx.mu);
+    let el = ic2par_true_anomaly(r, v, ctx.mu);
+    let dt_kepler = signed_time_to_periapsis(el, ctx.mu);
 
     match ctx.dynamics_mode {
         DynamicsMode::NBody => {

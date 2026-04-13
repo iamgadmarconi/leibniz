@@ -376,8 +376,8 @@ pub fn time_to_periapsis_true_anomaly(el: TrueAnomalyOrbitalElements, mu: f64) -
     }
 }
 
-pub fn time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
-    time_to_periapsis_true_anomaly(TrueAnomalyOrbitalElements::from_array(*el), mu)
+pub fn time_to_periapsis(el: TrueAnomalyOrbitalElements, mu: f64) -> f64 {
+    time_to_periapsis_true_anomaly(el, mu)
 }
 
 /// Signed time from the current true anomaly to periapsis.
@@ -416,8 +416,8 @@ pub fn signed_time_to_periapsis_true_anomaly(el: TrueAnomalyOrbitalElements, mu:
     -m_hyp / n
 }
 
-pub fn signed_time_to_periapsis(el: &[f64; 6], mu: f64) -> f64 {
-    signed_time_to_periapsis_true_anomaly(TrueAnomalyOrbitalElements::from_array(*el), mu)
+pub fn signed_time_to_periapsis(el: TrueAnomalyOrbitalElements, mu: f64) -> f64 {
+    signed_time_to_periapsis_true_anomaly(el, mu)
 }
 
 // ---------------------------------------------------------------------------
@@ -838,13 +838,13 @@ mod tests {
     }
 
     #[test]
-    fn typed_periapsis_time_matches_array_boundary_helper() {
+    fn typed_periapsis_time_matches_public_typed_helper() {
         let elements = TrueAnomalyOrbitalElements::new(7000.0, 0.1, 0.2, 0.3, 0.4, 1.2);
 
         let typed = time_to_periapsis_true_anomaly(elements, 398_600.4418);
-        let array = time_to_periapsis(&elements.to_array(), 398_600.4418);
+        let public = time_to_periapsis(elements, 398_600.4418);
 
-        assert!((typed - array).abs() < 1e-12);
+        assert!((typed - public).abs() < 1e-12);
     }
 
     #[test]
@@ -853,9 +853,9 @@ mod tests {
         let v_inf = 3.0_f64;
         let r_peri = 3600.0_f64;
         let v_peri = (v_inf * v_inf + 2.0 * mu_mars / r_peri).sqrt();
-        let elements = ic2par_ta([r_peri, 0.0, 0.0], [0.0, v_peri, 0.0], mu_mars);
+        let elements = ic2par_true_anomaly([r_peri, 0.0, 0.0], [0.0, v_peri, 0.0], mu_mars);
 
-        let dt = signed_time_to_periapsis(&elements, mu_mars);
+        let dt = signed_time_to_periapsis(elements, mu_mars);
 
         assert!(
             dt >= 0.0,

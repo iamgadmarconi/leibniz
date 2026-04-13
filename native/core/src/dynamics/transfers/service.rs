@@ -244,14 +244,17 @@ fn make_translational_trajectory(
     )
 }
 
-fn materialize_body_ephemeris(
-    environment: &dyn EnvironmentQuery,
+fn materialize_body_ephemeris<E>(
+    environment: &E,
     time_origin_epoch: f64,
     central_body: &str,
     sequence: &[String],
     sample_times: &[f64],
     launch_epoch: f64,
-) -> LeibnizResult<Vec<NamedTrajectory>> {
+) -> LeibnizResult<Vec<NamedTrajectory>>
+where
+    E: EnvironmentQuery + ?Sized,
+{
     let absolute_epochs = sample_times
         .iter()
         .map(|offset| launch_epoch + *offset)
@@ -519,10 +522,13 @@ impl PreparedTransfer {
     }
 }
 
-fn resolved_body_from_environment<'a>(
-    environment: &'a dyn EnvironmentQuery,
+fn resolved_body_from_environment<'a, E>(
+    environment: &'a E,
     body_id: &str,
-) -> LeibnizResult<&'a crate::environment::bodies::CelestialBody> {
+) -> LeibnizResult<&'a crate::environment::bodies::CelestialBody>
+where
+    E: EnvironmentQuery + ?Sized,
+{
     environment.resolved_body_by_name(body_id).ok_or_else(|| {
         LeibnizError::validation(format!(
             "body '{body_id}' is missing resolved environment metadata"
@@ -530,12 +536,15 @@ fn resolved_body_from_environment<'a>(
     })
 }
 
-fn state_from_environment(
-    environment: &dyn EnvironmentQuery,
+fn state_from_environment<E>(
+    environment: &E,
     time_origin_epoch: f64,
     body_id: &str,
     epoch_et: f64,
-) -> LeibnizResult<[f64; 6]> {
+) -> LeibnizResult<[f64; 6]>
+where
+    E: EnvironmentQuery + ?Sized,
+{
     let provider = environment.body_provider_by_name(body_id).ok_or_else(|| {
         LeibnizError::validation(format!(
             "body '{body_id}' is missing a resolved ephemeris provider"
@@ -544,12 +553,15 @@ fn state_from_environment(
     Ok(provider.state_at(epoch_et - time_origin_epoch))
 }
 
-fn states_from_environment(
-    environment: &dyn EnvironmentQuery,
+fn states_from_environment<E>(
+    environment: &E,
     time_origin_epoch: f64,
     body_id: &str,
     epochs: &[f64],
-) -> LeibnizResult<Vec<[f64; 6]>> {
+) -> LeibnizResult<Vec<[f64; 6]>>
+where
+    E: EnvironmentQuery + ?Sized,
+{
     epochs
         .iter()
         .map(|&epoch| state_from_environment(environment, time_origin_epoch, body_id, epoch))
@@ -591,12 +603,15 @@ fn resolve_transfer_environment(
     Ok(Arc::new(environment))
 }
 
-fn build_ephemeris_tables_from_environment(
-    environment: &dyn EnvironmentQuery,
+fn build_ephemeris_tables_from_environment<E>(
+    environment: &E,
     time_origin_epoch: f64,
     names: &[&str],
     sample_times: &[f64],
-) -> LeibnizResult<Vec<BodyEphemerisTable>> {
+) -> LeibnizResult<Vec<BodyEphemerisTable>>
+where
+    E: EnvironmentQuery + ?Sized,
+{
     names
         .iter()
         .map(|&name| {
@@ -1750,6 +1765,21 @@ mod tests {
         assert!(
             !body.contains("ResolvedEnvironment"),
             "transfer environment resolution should not expose the concrete resolved environment type"
+        );
+    }
+
+    #[test]
+    fn transfer_helpers_use_generic_environment_query_bounds() {
+        let source = include_str!("service.rs");
+        let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_surface.contains("EnvironmentQuery + ?Sized"),
+            "transfer helpers should accept the full environment facet through generic query bounds"
+        );
+        assert!(
+            !production_surface.contains("&dyn EnvironmentQuery"),
+            "transfer helpers should avoid borrowed dyn-environment signatures"
         );
     }
 

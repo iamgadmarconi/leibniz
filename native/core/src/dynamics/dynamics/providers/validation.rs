@@ -3,18 +3,16 @@ use super::resolution::{
     ResolvedPerturbationSpec,
 };
 use crate::{
-    dynamics::dynamics::{
-        perturbations::config::PerturbationConfig,
-        providers::{BodyQuery, ProviderQuery},
-    },
+    dynamics::dynamics::{perturbations::config::PerturbationConfig, providers::ProviderQuery},
     mission::scenario::{BodyId, DynamicsSpec, ScenarioSpec},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
-fn validate_resolved_body_metadata<E>(env: &E, body_id: &BodyId, label: &str) -> LeibnizResult<()>
-where
-    E: BodyQuery + ?Sized,
-{
+fn validate_resolved_body_metadata(
+    env: &ResolvedEnvironment,
+    body_id: &BodyId,
+    label: &str,
+) -> LeibnizResult<()> {
     if env.resolved_body(body_id).is_none() {
         return Err(LeibnizError::validation(format!(
             "{label} '{}' is missing resolved body metadata",
@@ -24,10 +22,11 @@ where
     Ok(())
 }
 
-fn validate_addressable_body<E>(env: &E, body_id: &BodyId, label: &str) -> LeibnizResult<()>
-where
-    E: BodyQuery + ProviderQuery + ?Sized,
-{
+fn validate_addressable_body(
+    env: &ResolvedEnvironment,
+    body_id: &BodyId,
+    label: &str,
+) -> LeibnizResult<()> {
     validate_resolved_body_metadata(env, body_id, label)?;
     if env.body_provider(body_id).is_none() {
         return Err(LeibnizError::validation(format!(
@@ -39,10 +38,10 @@ where
 }
 
 /// Validate that every body in body_order has resolved metadata and a provider.
-pub(crate) fn validate_body_order<E>(_scenario: &ScenarioSpec, env: &E) -> LeibnizResult<()>
-where
-    E: BodyQuery + ProviderQuery + ?Sized,
-{
+pub(crate) fn validate_body_order(
+    _scenario: &ScenarioSpec,
+    env: &ResolvedEnvironment,
+) -> LeibnizResult<()> {
     for body_id in env.body_order() {
         validate_addressable_body(env, body_id, "prepared environment body_order entry")?;
     }
@@ -50,10 +49,10 @@ where
 }
 
 /// Validate that every scenario body has the appropriate resolved data for the dynamics type.
-pub(crate) fn validate_scenario_bodies<E>(scenario: &ScenarioSpec, env: &E) -> LeibnizResult<()>
-where
-    E: BodyQuery + ProviderQuery + ?Sized,
-{
+pub(crate) fn validate_scenario_bodies(
+    scenario: &ScenarioSpec,
+    env: &ResolvedEnvironment,
+) -> LeibnizResult<()> {
     for body_id in scenario.body_ids() {
         match scenario.dynamics() {
             DynamicsSpec::TwoBody | DynamicsSpec::NBody => {
@@ -69,13 +68,10 @@ where
 }
 
 /// Validate that all resolution requirements (vector/rotation bodies) are met.
-pub(crate) fn validate_requirements<E>(
+pub(crate) fn validate_requirements(
     requirements: &EnvironmentResolutionRequirements,
-    env: &E,
-) -> LeibnizResult<()>
-where
-    E: BodyQuery + ProviderQuery + ?Sized,
-{
+    env: &ResolvedEnvironment,
+) -> LeibnizResult<()> {
     for body_id in requirements.vector_bodies() {
         validate_addressable_body(env, body_id, "environment resolution body")?;
     }
@@ -155,7 +151,7 @@ where
             }
             PerturbationConfig::ZonalHarmonics { body, .. }
             | PerturbationConfig::Drag { body, .. }
-            | PerturbationConfig::Egm2008 { body, .. }
+            | PerturbationConfig::SphericalHarmonics { body, .. }
                 if env.body_provider(body).is_none() =>
             {
                 return Err(LeibnizError::validation(format!(
@@ -163,7 +159,8 @@ where
                     body.as_str()
                 )));
             }
-            PerturbationConfig::Drag { body, .. } | PerturbationConfig::Egm2008 { body, .. }
+            PerturbationConfig::Drag { body, .. }
+            | PerturbationConfig::SphericalHarmonics { body, .. }
                 if env.rotation_provider(body).is_none() =>
             {
                 return Err(LeibnizError::validation(
@@ -185,13 +182,10 @@ where
 }
 
 /// Validate that all perturbation bodies have necessary providers.
-pub(crate) fn validate_perturbations<E>(
+pub(crate) fn validate_perturbations(
     perturbations: &[ResolvedPerturbationSpec],
-    env: &E,
-) -> LeibnizResult<()>
-where
-    E: BodyQuery + ProviderQuery + ?Sized,
-{
+    env: &ResolvedEnvironment,
+) -> LeibnizResult<()> {
     for perturbation in perturbations {
         match perturbation {
             ResolvedPerturbationSpec::Gravity(spec) => {
@@ -438,5 +432,28 @@ mod tests {
         };
 
         assert!(validate_requested_perturbations(&env, &[]).is_ok());
+    }
+
+    #[test]
+    fn construction_time_validators_stay_bound_to_resolved_environment() {
+        let source = include_str!("validation.rs");
+        let production_surface = source.split("#[cfg(test)]").next().unwrap_or(source);
+
+        assert!(
+            production_surface.contains("fn validate_body_order("),
+            "validation module should expose a concrete body-order validator"
+        );
+        assert!(
+            production_surface.contains("env: &ResolvedEnvironment"),
+            "construction-time validators should run on the concrete resolved environment"
+        );
+        assert!(
+            !production_surface.contains("fn validate_body_order<E>("),
+            "body-order validation should not widen to generic query facets"
+        );
+        assert!(
+            !production_surface.contains("fn validate_requirements<E>("),
+            "requirement validation should stay on the concrete resolved environment"
+        );
     }
 }

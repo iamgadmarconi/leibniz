@@ -100,9 +100,9 @@ impl SharedPropagationContext {
         }
     }
 
-    pub(crate) fn environment(&self) -> Option<&dyn EnvironmentQuery> {
+    pub(crate) fn environment(&self) -> Option<&Arc<dyn EnvironmentQuery>> {
         match self {
-            Self::ScenarioResolved { environment, .. } => Some(environment.as_ref()),
+            Self::ScenarioResolved { environment, .. } => Some(environment),
             Self::ModelOnly { .. } => None,
         }
     }
@@ -114,7 +114,10 @@ impl SharedPropagationContext {
         }
     }
 
-    pub(crate) fn require_environment(&self, reason: &str) -> LeibnizResult<&dyn EnvironmentQuery> {
+    pub(crate) fn require_environment(
+        &self,
+        reason: &str,
+    ) -> LeibnizResult<&Arc<dyn EnvironmentQuery>> {
         self.environment()
             .ok_or_else(|| LeibnizError::validation(reason))
     }
@@ -247,8 +250,13 @@ mod tests {
             "shared propagation context should provide an explicit environment gate"
         );
         assert!(
-            production_surface.contains("fn environment(&self) -> Option<&dyn EnvironmentQuery>"),
-            "shared propagation context should expose optional environment access by variant"
+            production_surface
+                .contains("fn environment(&self) -> Option<&Arc<dyn EnvironmentQuery>>"),
+            "shared propagation context should expose the stored environment handle by variant"
+        );
+        assert!(
+            !production_surface.contains("fn require_environment(&self, reason: &str) -> LeibnizResult<&dyn EnvironmentQuery>"),
+            "shared propagation context should not expose borrowed dyn-environment signatures"
         );
     }
 
