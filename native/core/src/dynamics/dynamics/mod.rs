@@ -39,27 +39,25 @@ pub trait DynamicsModel: Send {
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()>;
     fn context(&self) -> DynamicsContext;
 
-    /// Returns the model specification for this dynamics model, if available.
+    /// Return the canonical `ModelSpec` that can rebuild this model.
     ///
-    /// Default implementation returns `None`. Concrete model types override
-    /// this to return their specific `ModelSpec` variant, eliminating the
-    /// need for runtime downcasting in `registered_model_spec()`.
+    /// The default returns `None` for models that are not first-class
+    /// registered families. Concrete models override this.
     fn model_spec(&self) -> Option<ModelSpec> {
         None
     }
 }
 
-/// Generic time-reversal wrapper for any `DynamicsModel`.
+/// Generic time-reversal wrapper: negates the RHS of any `DynamicsModel`.
 ///
-/// Negates ALL derivatives unconditionally. Only correct for autonomous
-/// conservative systems (e.g., CR3BP, two-body, N-body without drag or
-/// thrust). For time-dependent, dissipative, or thrust models, blanket
-/// negation produces incorrect results.
-pub struct TimeReversal<M: DynamicsModel> {
+/// Use `TimeReversal::new(model)` instead of defining ad-hoc reversed
+/// structs for individual dynamics families.
+#[derive(Debug, Clone)]
+pub struct TimeReversal<M> {
     inner: M,
 }
 
-impl<M: DynamicsModel> TimeReversal<M> {
+impl<M> TimeReversal<M> {
     pub fn new(inner: M) -> Self {
         Self { inner }
     }
@@ -82,6 +80,15 @@ impl<M: DynamicsModel + 'static> DynamicsModel for TimeReversal<M> {
         self.inner.dim()
     }
 
+    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+        self.inner.rhs(t, y, dy)?;
+        let dim = self.inner.dim();
+        for value in &mut dy[..dim] {
+            *value = -*value;
+        }
+        Ok(())
+    }
+
     fn context(&self) -> DynamicsContext {
         self.inner.context()
     }
@@ -89,15 +96,9 @@ impl<M: DynamicsModel + 'static> DynamicsModel for TimeReversal<M> {
     fn model_spec(&self) -> Option<ModelSpec> {
         self.inner.model_spec()
     }
-
-    fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
-        self.inner.rhs(t, y, dy)?;
-        for d in dy.iter_mut() {
-            *d = -*d;
-        }
-        Ok(())
-    }
 }
+
+impl<M: DynamicsModel + 'static> AccelDiagnosticsProvider for TimeReversal<M> {}
 
 pub trait AccelDiagnosticsProvider: DynamicsModel + Send {
     fn declare_accel_terms(&self, out: &mut Vec<String>) {
@@ -128,22 +129,7 @@ pub fn list_models() -> &'static [ModelDescriptor] {
 }
 
 pub(crate) fn registered_model_spec(model: &dyn DynamicsModel) -> Option<ModelSpec> {
-    if let Some(two_body) = model.as_any().downcast_ref::<two_body::TwoBody>() {
-        return Some(two_body.model_spec());
-    }
-    if let Some(cr3bp) = model.as_any().downcast_ref::<cr3bp::Cr3bp>() {
-        return Some(cr3bp.model_spec());
-    }
-    if let Some(variational) = model.as_any().downcast_ref::<cr3bp::Cr3bpVariational>() {
-        return Some(variational.model_spec());
-    }
-    if let Some(n_body) = model.as_any().downcast_ref::<n_body::NBody>() {
-        return Some(n_body.model_spec());
-    }
-    model
-        .as_any()
-        .downcast_ref::<hamiltonian::HamiltonianModel>()
-        .map(hamiltonian::HamiltonianModel::model_spec)
+    model.model_spec()
 }
 
 #[cfg(test)]

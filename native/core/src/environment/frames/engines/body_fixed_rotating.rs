@@ -13,10 +13,10 @@ use crate::{
     },
 };
 
-pub(super) struct BodyFixedRotatingEngine;
+pub(crate) struct BodyFixedRotatingEngine;
 
 impl FrameEngine for BodyFixedRotatingEngine {
-    fn accepts(&self, frame: &Frame) -> bool {
+    fn matches(&self, frame: &Frame) -> bool {
         matches!(&frame.axes, FrameAxes::BodyFixed(_))
     }
 

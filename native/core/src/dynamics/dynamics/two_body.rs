@@ -47,7 +47,7 @@ impl TwoBody {
         Self { mu }
     }
 
-    pub(crate) fn model_spec(&self) -> ModelSpec {
+    pub(crate) fn inherent_model_spec(&self) -> ModelSpec {
         ModelSpec::TwoBody {
             mu: crate::runtime::units::GravParam::new(self.mu),
         }
@@ -117,6 +117,10 @@ impl DynamicsModel for TwoBody {
     fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         self.fill_rhs([y[0], y[1], y[2]], [y[3], y[4], y[5]], dy);
         Ok(())
+    }
+
+    fn model_spec(&self) -> Option<ModelSpec> {
+        Some(self.inherent_model_spec())
     }
 }
 

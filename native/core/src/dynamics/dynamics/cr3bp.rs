@@ -249,7 +249,7 @@ impl Cr3bpVariational {
         Self { mu }
     }
 
-    pub(crate) fn model_spec(&self) -> ModelSpec {
+    pub(crate) fn inherent_model_spec(&self) -> ModelSpec {
         ModelSpec::Cr3bpVariational {
             mu: crate::runtime::units::GravParam::new(self.mu),
         }
@@ -310,6 +310,10 @@ impl DynamicsModel for Cr3bpVariational {
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
         augmented_rhs_from_typed(self, t, y, dy)
     }
+
+    fn model_spec(&self) -> Option<ModelSpec> {
+        Some(self.inherent_model_spec())
+    }
 }
 
 impl AccelDiagnosticsProvider for Cr3bpVariational {}
@@ -356,7 +360,7 @@ impl Cr3bp {
         Self { mu, scaling }
     }
 
-    pub(crate) fn model_spec(&self) -> ModelSpec {
+    pub(crate) fn inherent_model_spec(&self) -> ModelSpec {
         ModelSpec::Cr3bp {
             mu: crate::runtime::units::GravParam::new(self.mu),
             scaling: self.scaling,
@@ -461,6 +465,10 @@ impl DynamicsModel for Cr3bp {
         let a = cr3bp_accel(y[0], y[1], y[2], y[3], y[4], y[5], self.mu);
         dy[..6].copy_from_slice(&a);
         Ok(())
+    }
+
+    fn model_spec(&self) -> Option<ModelSpec> {
+        Some(self.inherent_model_spec())
     }
 }
 

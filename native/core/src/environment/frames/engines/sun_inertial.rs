@@ -8,10 +8,10 @@ use crate::{
     },
 };
 
-pub(super) struct SunInertialEngine;
+pub(crate) struct SunInertialEngine;
 
 impl FrameEngine for SunInertialEngine {
-    fn accepts(&self, frame: &Frame) -> bool {
+    fn matches(&self, frame: &Frame) -> bool {
         matches!(
             (&frame.origin, &frame.axes),
             (FrameOrigin::Sun, FrameAxes::Inertial(InertialAxes::J2000))
