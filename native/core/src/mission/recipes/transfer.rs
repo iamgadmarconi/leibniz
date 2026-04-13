@@ -1,7 +1,8 @@
 /// Recipes for Tier 2 objectives: standard orbital transfers.
 use std::f64::consts::PI;
 
-use super::types::{Recipe, RecipeStep, StepConstraints, StepKind};
+use super::registry::RecipeRegistry;
+use super::types::{define_recipe, Recipe, RecipeStep, StepConstraints, StepKind};
 use crate::{
     runtime::errors::LeibnizResult,
     math::numerics::math::{orbital_period, split_pos_vel},
@@ -10,23 +11,33 @@ use crate::{
 };
 
 // ---------------------------------------------------------------------------
+// Self-registration
+// ---------------------------------------------------------------------------
+
+pub(super) fn register(registry: &mut RecipeRegistry) {
+    registry.register(Box::new(HohmannTransferRecipe));
+    registry.register(Box::new(BiEllipticTransferRecipe));
+    registry.register(Box::new(PhasingManeuverRecipe));
+    registry.register(Box::new(GeneralTransferRecipe));
+}
+
+// ---------------------------------------------------------------------------
 // Hohmann Transfer
 // ---------------------------------------------------------------------------
 
-pub struct HohmannTransferRecipe;
+define_recipe!(
+    HohmannTransferRecipe,
+    "Hohmann transfer",
+    "Two-burn coplanar transfer between circular orbits",
+    1.0
+);
 
 impl Recipe for HohmannTransferRecipe {
-    fn name(&self) -> &'static str {
-        "Hohmann transfer"
-    }
-    fn description(&self) -> &'static str {
-        "Two-burn coplanar transfer between circular orbits"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::HohmannTransfer { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -49,20 +60,19 @@ impl Recipe for HohmannTransferRecipe {
 // Bi-Elliptic Transfer
 // ---------------------------------------------------------------------------
 
-pub struct BiEllipticTransferRecipe;
+define_recipe!(
+    BiEllipticTransferRecipe,
+    "Bi-elliptic transfer",
+    "Three-burn transfer via an intermediate apoapsis",
+    1.0
+);
 
 impl Recipe for BiEllipticTransferRecipe {
-    fn name(&self) -> &'static str {
-        "Bi-elliptic transfer"
-    }
-    fn description(&self) -> &'static str {
-        "Three-burn transfer via an intermediate apoapsis"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::BiEllipticTransfer { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -95,20 +105,19 @@ impl Recipe for BiEllipticTransferRecipe {
 // Phasing Maneuver
 // ---------------------------------------------------------------------------
 
-pub struct PhasingManeuverRecipe;
+define_recipe!(
+    PhasingManeuverRecipe,
+    "Phasing maneuver",
+    "Two-burn maneuver to change phase angle by briefly changing the orbital period",
+    1.0
+);
 
 impl Recipe for PhasingManeuverRecipe {
-    fn name(&self) -> &'static str {
-        "Phasing maneuver"
-    }
-    fn description(&self) -> &'static str {
-        "Two-burn maneuver to change phase angle by briefly changing the orbital period"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::PhasingManeuver { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -164,20 +173,19 @@ impl Recipe for PhasingManeuverRecipe {
 // General Transfer
 // ---------------------------------------------------------------------------
 
-pub struct GeneralTransferRecipe;
+define_recipe!(
+    GeneralTransferRecipe,
+    "General transfer",
+    "Multi-burn optimized transfer to an arbitrary target orbit",
+    0.8
+);
 
 impl Recipe for GeneralTransferRecipe {
-    fn name(&self) -> &'static str {
-        "General transfer"
-    }
-    fn description(&self) -> &'static str {
-        "Multi-burn optimized transfer to an arbitrary target orbit"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::GeneralTransfer { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        0.8
     }
     fn decompose(
         &self,

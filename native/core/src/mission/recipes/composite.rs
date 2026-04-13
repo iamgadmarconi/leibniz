@@ -1,26 +1,35 @@
-use super::types::{Recipe, RecipeStep, StepConstraints, StepKind};
 /// Recipes for Tier 5 objectives: composite/sequence and multi-body tours.
+use super::registry::RecipeRegistry;
+use super::types::{define_recipe, Recipe, RecipeStep, StepConstraints, StepKind};
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 use crate::mission::objectives::types::{ManeuverObjective, PlanningContext};
+
+// ---------------------------------------------------------------------------
+// Self-registration
+// ---------------------------------------------------------------------------
+
+pub(super) fn register(registry: &mut RecipeRegistry) {
+    registry.register(Box::new(SequenceRecipe));
+    registry.register(Box::new(MultiBodyTourRecipe));
+}
 
 // ---------------------------------------------------------------------------
 // Sequence
 // ---------------------------------------------------------------------------
 
-pub struct SequenceRecipe;
+define_recipe!(
+    SequenceRecipe,
+    "Sequence",
+    "Execute a chain of sub-objectives in order",
+    1.0
+);
 
 impl Recipe for SequenceRecipe {
-    fn name(&self) -> &'static str {
-        "Sequence"
-    }
-    fn description(&self) -> &'static str {
-        "Execute a chain of sub-objectives in order"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Sequence { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -39,20 +48,19 @@ impl Recipe for SequenceRecipe {
 // MultiBodyTour
 // ---------------------------------------------------------------------------
 
-pub struct MultiBodyTourRecipe;
+define_recipe!(
+    MultiBodyTourRecipe,
+    "Multi-body tour",
+    "Multi-gravity-assist trajectory via the MGA optimizer",
+    1.0
+);
 
 impl Recipe for MultiBodyTourRecipe {
-    fn name(&self) -> &'static str {
-        "Multi-body tour"
-    }
-    fn description(&self) -> &'static str {
-        "Multi-gravity-assist trajectory via the MGA optimizer"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::MultiBodyTour { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,

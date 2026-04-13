@@ -11,13 +11,36 @@ use crate::{
 };
 
 // ---------------------------------------------------------------------------
+// define_recipe! macro
+// ---------------------------------------------------------------------------
+
+/// Generates a recipe struct with associated constants for name, description,
+/// and base score. The three trivial `Recipe` methods (`name`, `description`,
+/// `score`) become one-liner delegations to these constants. Only `matches()`
+/// and `decompose()` carry unique domain logic per recipe.
+macro_rules! define_recipe {
+    ($name:ident, $display:expr, $desc:expr, $score:expr) => {
+        pub(crate) struct $name;
+
+        impl $name {
+            pub(crate) const NAME: &'static str = $display;
+            pub(crate) const DESCRIPTION: &'static str = $desc;
+            pub(crate) const BASE_SCORE: f64 = $score;
+        }
+    };
+}
+
+pub(crate) use define_recipe;
+
+// ---------------------------------------------------------------------------
 // Recipe trait
 // ---------------------------------------------------------------------------
 
 /// A recipe converts a `ManeuverObjective` into concrete planning steps.
 ///
 /// Multiple recipes may apply to the same objective type. The registry selects
-/// the best one via `score()`.
+/// the best one via `score()`. All five methods are required: `name`,
+/// `description`, `matches`, `score`, and `decompose`.
 pub(crate) trait Recipe: Send + Sync {
     /// Human-readable name (e.g., "Hohmann transfer").
     fn name(&self) -> &'static str;

@@ -1,22 +1,34 @@
-use super::types::{CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind};
 /// Recipe for WaitFor objectives: produces a Coast step.
+use super::registry::RecipeRegistry;
+use super::types::{define_recipe, CoastUntil, Recipe, RecipeStep, StepConstraints, StepKind};
 use crate::runtime::errors::LeibnizResult;
 use crate::mission::objectives::types::{ManeuverObjective, PlanningContext, WaitCondition};
 
-pub struct WaitForRecipe;
+// ---------------------------------------------------------------------------
+// Self-registration
+// ---------------------------------------------------------------------------
+
+pub(super) fn register(registry: &mut RecipeRegistry) {
+    registry.register(Box::new(WaitForRecipe));
+}
+
+// ---------------------------------------------------------------------------
+// WaitFor
+// ---------------------------------------------------------------------------
+
+define_recipe!(
+    WaitForRecipe,
+    "Wait for condition",
+    "Coast until a condition is met (event, duration, or epoch)",
+    1.0
+);
 
 impl Recipe for WaitForRecipe {
-    fn name(&self) -> &'static str {
-        "Wait for condition"
-    }
-    fn description(&self) -> &'static str {
-        "Coast until a condition is met (event, duration, or epoch)"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::WaitFor { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,

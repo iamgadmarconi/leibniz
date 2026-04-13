@@ -1,26 +1,35 @@
-use super::types::{Recipe, RecipeStep, StepConstraints, StepKind};
 /// Recipes for Tier 4 objectives: escape and capture maneuvers.
+use super::registry::RecipeRegistry;
+use super::types::{define_recipe, Recipe, RecipeStep, StepConstraints, StepKind};
 use crate::runtime::errors::LeibnizResult;
 use crate::mission::objectives::types::{ManeuverObjective, PlanningContext};
+
+// ---------------------------------------------------------------------------
+// Self-registration
+// ---------------------------------------------------------------------------
+
+pub(super) fn register(registry: &mut RecipeRegistry) {
+    registry.register(Box::new(EscapeRecipe));
+    registry.register(Box::new(CaptureRecipe));
+}
 
 // ---------------------------------------------------------------------------
 // Escape
 // ---------------------------------------------------------------------------
 
-pub struct EscapeRecipe;
+define_recipe!(
+    EscapeRecipe,
+    "Escape",
+    "Single burn at periapsis to achieve the desired escape energy (C3 or V∞)",
+    1.0
+);
 
 impl Recipe for EscapeRecipe {
-    fn name(&self) -> &'static str {
-        "Escape"
-    }
-    fn description(&self) -> &'static str {
-        "Single burn at periapsis to achieve the desired escape energy (C3 or V∞)"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Escape { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
@@ -56,20 +65,19 @@ impl Recipe for EscapeRecipe {
 // Capture
 // ---------------------------------------------------------------------------
 
-pub struct CaptureRecipe;
+define_recipe!(
+    CaptureRecipe,
+    "Capture",
+    "Burn(s) to capture into a target orbit from a hyperbolic approach",
+    1.0
+);
 
 impl Recipe for CaptureRecipe {
-    fn name(&self) -> &'static str {
-        "Capture"
-    }
-    fn description(&self) -> &'static str {
-        "Burn(s) to capture into a target orbit from a hyperbolic approach"
-    }
+    fn name(&self) -> &'static str { Self::NAME }
+    fn description(&self) -> &'static str { Self::DESCRIPTION }
+    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 { Self::BASE_SCORE }
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Capture { .. })
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        1.0
     }
     fn decompose(
         &self,
