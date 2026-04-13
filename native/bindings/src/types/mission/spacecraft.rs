@@ -305,7 +305,7 @@ impl PySpacecraftSpec {
         }
     }
 
-    pub(crate) fn to_core_spacecraft(&self) -> PyResult<CoreSpacecraft> {
+    pub(crate) fn to_core(&self) -> PyResult<CoreSpacecraft> {
         let physical = CorePhysicalProperties::new(self.mass_kg, self.area_m2, self.cd, self.cr)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         let mut spacecraft =
@@ -675,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn py_spacecraft_spec_transports_payload_names_into_core_spacecraft() {
+    fn py_spacecraft_spec_transports_payload_names_into_core() {
         let spec = PySpacecraftSpec::from_parts(
             "orbiter".into(),
             500.0,
@@ -688,7 +688,7 @@ mod tests {
         .expect("spacecraft should build");
 
         let spacecraft = spec
-            .to_core_spacecraft()
+            .to_core()
             .expect("payload-bearing spacecraft should convert");
 
         assert_eq!(spec.payloads(), &["camera".to_string(), "sar".to_string()]);
