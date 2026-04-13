@@ -3,9 +3,8 @@ use crate::{
     dynamics::center_manifold::runtime::PreparedCenterManifold,
     runtime::errors::LeibnizResult,
     dynamics::hamiltonian::{
+        assembly::assemble_cr3bp_hamiltonian,
         center::{lie_expansion, lie_transform_center},
-        construction::{build_hamiltonian_collinear, build_hamiltonian_triangular},
-        point::LibrationPoint,
         transforms::{
             poly_local_to_real_modal, restrict_to_center_manifold, substitute_complex,
             substitute_real,
@@ -29,10 +28,7 @@ pub(crate) fn prepare_center_manifold_runtime(
     let point = point_data(mu, libration_point, degree)?;
     let tables = IndexTables::new(degree);
     let tol = 1.0e-12;
-    let local = match &point {
-        LibrationPoint::Collinear(data) => build_hamiltonian_collinear(data, degree),
-        LibrationPoint::Triangular(data) => build_hamiltonian_triangular(data, degree),
-    };
+    let local = assemble_cr3bp_hamiltonian(&point, degree);
     let real_modal = poly_local_to_real_modal(&point, &local, degree, tol, &tables);
     let complex_modal = substitute_complex(&real_modal, degree, tol, point.mix_pairs(), &tables);
     let (complex_partial, generating_poly, _) =
