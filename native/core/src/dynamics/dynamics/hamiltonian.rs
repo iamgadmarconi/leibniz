@@ -108,7 +108,7 @@ impl HamiltonianModel {
         &self.system
     }
 
-    pub(crate) fn model_spec(&self) -> ModelSpec {
+    pub(crate) fn inherent_model_spec(&self) -> ModelSpec {
         ModelSpec::Hamiltonian {
             jac_h: self.system.jac_h.clone(),
             clmo: self.system.clmo.clone(),
@@ -202,6 +202,10 @@ impl DynamicsModel for HamiltonianModel {
 
     fn context(&self) -> DynamicsContext {
         <Self as TypedDynamics>::context(self)
+    }
+
+    fn model_spec(&self) -> Option<ModelSpec> {
+        Some(self.inherent_model_spec())
     }
 }
 

@@ -13,12 +13,11 @@ use crate::{
     },
 };
 
-pub(super) struct BodyOrbitalRotatingEngine;
+pub(crate) struct BodyOrbitalRotatingEngine;
 
 impl FrameEngine for BodyOrbitalRotatingEngine {
-    fn accepts(&self, frame: &Frame) -> bool {
-        // Matches Synodic axes for non-SystemBarycenter origins
-        // (SystemBarycenter+Synodic is handled by Cr3bpRotatingEngine).
+    fn matches(&self, frame: &Frame) -> bool {
+        // Synodic axes without SystemBarycenter origin (CR3BP handled separately).
         matches!(&frame.axes, FrameAxes::Synodic { .. })
             && !matches!(&frame.origin, FrameOrigin::SystemBarycenter { .. })
     }

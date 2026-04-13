@@ -12,11 +12,11 @@ use crate::{
     },
 };
 
-pub(super) struct BodyInertialEngine;
+pub(crate) struct BodyInertialEngine;
 
 impl FrameEngine for BodyInertialEngine {
-    fn accepts(&self, frame: &Frame) -> bool {
-        // Matches any inertial axes EXCEPT Sun+J2000 (handled by SunInertialEngine).
+    fn matches(&self, frame: &Frame) -> bool {
+        // Any inertial axes except Sun+J2000 (handled by SunInertialEngine).
         matches!(&frame.axes, FrameAxes::Inertial(_))
             && !matches!(
                 (&frame.origin, &frame.axes),

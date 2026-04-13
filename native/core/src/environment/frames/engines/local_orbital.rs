@@ -21,10 +21,10 @@ use crate::{
     },
 };
 
-pub(super) struct LocalOrbitalEngine;
+pub(crate) struct LocalOrbitalEngine;
 
 impl FrameEngine for LocalOrbitalEngine {
-    fn accepts(&self, frame: &Frame) -> bool {
+    fn matches(&self, frame: &Frame) -> bool {
         matches!(&frame.axes, FrameAxes::LocalOrbital(_))
     }
 
@@ -34,18 +34,26 @@ impl FrameEngine for LocalOrbitalEngine {
         frame: &Frame,
         frame_ctx: &FrameContext<'_>,
     ) -> LeibnizResult<FrameTransformResult> {
-        let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match &frame.axes {
-            FrameAxes::LocalOrbital(lot) => match lot {
-                LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
-                    crate::environment::frames::rsw_basis_from_rv
-                }
-                LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => {
-                    crate::environment::frames::vnb_basis_from_rv
-                }
-            },
-            _ => unreachable!("accepts() guarantees LocalOrbital axes"),
+        let FrameAxes::LocalOrbital(lot) = &frame.axes else {
+            return Err(LeibnizError::validation(
+                "LocalOrbitalEngine received non-LocalOrbital axes",
+            ));
         };
-        transform_local_orbital(&frame.axes.to_string(), basis_fn, ctx, frame, frame_ctx)
+        let basis_fn: fn([f64; 3], [f64; 3]) -> [[f64; 3]; 3] = match lot {
+            LocalOrbitalType::Lvlh | LocalOrbitalType::Rtn | LocalOrbitalType::Qsw => {
+                crate::environment::frames::rsw_basis_from_rv
+            }
+            LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => {
+                crate::environment::frames::vnb_basis_from_rv
+            }
+        };
+        transform_local_orbital(
+            &frame.axes.to_string(),
+            basis_fn,
+            ctx,
+            frame,
+            frame_ctx,
+        )
     }
 }
 

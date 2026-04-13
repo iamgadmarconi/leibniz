@@ -13,15 +13,14 @@ use crate::{
     environment::frames::{
         FrameBundle, FrameContext,
         frame::{Frame, FrameAxes, FrameOrigin},
-        interp_vector_at, mul_mat3_vec3,
-        resolve_body_positions, synodic_rotation_matrix,
+        interp_vector_at, mul_mat3_vec3, resolve_body_positions, synodic_rotation_matrix,
     },
 };
 
-pub(super) struct Cr3bpRotatingEngine;
+pub(crate) struct Cr3bpRotatingEngine;
 
 impl FrameEngine for Cr3bpRotatingEngine {
-    fn accepts(&self, frame: &Frame) -> bool {
+    fn matches(&self, frame: &Frame) -> bool {
         matches!(
             (&frame.origin, &frame.axes),
             (FrameOrigin::SystemBarycenter { .. }, FrameAxes::Synodic { .. })
