@@ -1,5 +1,7 @@
 use std::fmt;
 
+use super::request::LambertRequest;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferPath {
     ShortWay,
@@ -113,3 +115,11 @@ impl fmt::Display for LambertSolveError {
 }
 
 impl std::error::Error for LambertSolveError {}
+
+/// Strategy trait for Lambert problem solvers.
+///
+/// Each implementation encapsulates a different numerical algorithm.
+/// `LambertService` dispatches through a chain of solvers with fallback.
+pub(crate) trait LambertSolver: Send + Sync {
+    fn solve(&self, request: &LambertRequest) -> Result<LambertSolution, LambertSolveError>;
+}

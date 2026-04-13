@@ -7,7 +7,7 @@ use std::f64::consts::TAU;
 use super::kernel::{ElementSet, gve_matrix};
 use crate::{
     math::numerics::math::{cross3, normalize3},
-    dynamics::transfers::kepler::{par2ic, true_anomaly_to_eccentric_anomaly},
+    dynamics::transfers::kepler::{OrbitalElements, par2ic, true_anomaly_to_eccentric_anomaly},
 };
 
 /// Result of finding the optimal burn location for a target element.
@@ -172,7 +172,9 @@ pub fn rtn_to_inertial(elements: &[f64; 6], dv_rtn: [f64; 3], mu: f64) -> [f64; 
     let nu = elements[5];
     let e = elements[1];
     let ea = true_anomaly_to_eccentric_anomaly(nu, e);
-    let el_ea = [elements[0], e, elements[2], elements[3], elements[4], ea];
+    let el_ea = OrbitalElements::from_array(
+        [elements[0], e, elements[2], elements[3], elements[4], ea],
+    );
     let (r, v) = par2ic(el_ea, mu);
 
     let r_hat = normalize3(r).unwrap_or([1.0, 0.0, 0.0]);

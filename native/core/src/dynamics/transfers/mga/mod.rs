@@ -1,6 +1,7 @@
 /// MGA-family trajectory models, optimization, and sequence enumeration.
 mod bounds;
 mod constraints;
+mod custom_target;
 mod domain;
 mod ephemeris;
 mod family;

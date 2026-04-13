@@ -6,7 +6,7 @@ use native_core::{
         TransferOutcome, TransferPath, TransferRequest, TransferService, TransferSpec,
         TransferStrategySpec,
         flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby},
-        kepler::{ic2par_ta, par2ic, true_anomaly_to_eccentric_anomaly},
+        kepler::{OrbitalElements, ic2par_ta, par2ic, true_anomaly_to_eccentric_anomaly},
         mga::{
             MgaAlgorithmKind, MgaAlgorithmOptions, MgaFamilySearchOptions, MgaMissionMode,
             MgaTrajectoryModel,
@@ -896,8 +896,7 @@ fn coe_to_cartesian_ta_deg(
     let ta = ta_deg * DEG2RAD;
     let ea = true_anomaly_to_eccentric_anomaly(ta, e);
 
-    let elements = [a, e, i, raan, aop, ea];
-    let (r, v) = par2ic(elements, mu);
+    let (r, v) = par2ic(OrbitalElements::from_array([a, e, i, raan, aop, ea]), mu);
     Ok([r[0], r[1], r[2], v[0], v[1], v[2]].to_vec())
 }
 
@@ -984,7 +983,7 @@ fn batch_coe_to_cartesian<'py>(
         let aop = slice[b + 4] * DEG2RAD;
         let ta = slice[b + 5] * DEG2RAD;
         let ea = true_anomaly_to_eccentric_anomaly(ta, e);
-        let (r, v) = par2ic([a, e, i_rad, raan, aop, ea], mu);
+        let (r, v) = par2ic(OrbitalElements::from_array([a, e, i_rad, raan, aop, ea]), mu);
         out.extend_from_slice(&[r[0], r[1], r[2], v[0], v[1], v[2]]);
     }
     flat_to_pyarray2(py, out, n, 6)

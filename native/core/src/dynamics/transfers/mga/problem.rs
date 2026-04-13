@@ -5,7 +5,7 @@ use super::{
     ephemeris::BodyEphemerisTable,
     family::MgaLambertMode,
     model,
-    provider::{ExactStateProvider, SharedStateProvider},
+    provider::{SharedStateProvider, create_state_provider},
     results::MgaResult,
     sequence::SequenceSpec,
     variables::{MgaVariableLayout, MgaVariables},
@@ -102,8 +102,7 @@ impl MgaProblemDefinition {
     ) -> LeibnizResult<Self> {
         let mut kernel: MgaKernelProblem = (sequence, options).into();
         kernel.custom_target = custom_target.clone();
-        let provider: SharedStateProvider =
-            std::sync::Arc::new(ExactStateProvider::new(ephemeris, custom_target));
+        let provider: SharedStateProvider = create_state_provider(ephemeris, custom_target);
         Self::new(kernel, variable_bounds, constraints, provider)
     }
 
