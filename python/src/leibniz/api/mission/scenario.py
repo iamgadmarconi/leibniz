@@ -156,34 +156,16 @@ class Scenario:
         return entry
 
     def set_central_body(self, name: str) -> Scenario:
-        key = self._canonicalize(name)
-        if key not in self._body_names:
-            raise ValidationError(
-                f"Body '{name}' not in scenario. Add it with add_body() first."
-            )
-        self._central_body = key
+        self._central_body = self._canonicalize(name)
         return self
 
     def set_two_body(self, *, body: Optional[str] = None) -> Scenario:
-        resolved_body = self._canonicalize(body) if body is not None else self._central_body
-        if resolved_body is None:
-            raise ValidationError(
-                "Provide a body name for declarative two-body dynamics or set central_body first."
-            )
-        if resolved_body not in self._body_names:
-            raise ValidationError(
-                f"Body '{resolved_body}' not in scenario. Add it with add_body() first."
-            )
-        if self._central_body is None:
-            self._central_body = resolved_body
+        if body is not None:
+            self._central_body = self._canonicalize(body)
         self._dynamics = TwoBodyDynamics()
         return self
 
     def set_nbody(self) -> Scenario:
-        if not self._body_names:
-            raise ValidationError("Add at least one body before setting n-body dynamics.")
-        if self._epoch is None:
-            raise ValidationError("N-body dynamics requires an epoch on the scenario.")
         self._dynamics = NBodyDynamics()
         return self
 
@@ -244,11 +226,17 @@ class Scenario:
 
     def _native_perturbations(self) -> list[object]:
         payloads: list[object] = []
+        seen: set[tuple[str, str]] = set()
         for body_name in self.body_names:
             for kind in ("gravity", "drag", "srp"):
-                payload = self._typed_perturbations.get((body_name, kind))
+                key = (body_name, kind)
+                payload = self._typed_perturbations.get(key)
                 if payload is not None:
                     payloads.append(payload)
+                    seen.add(key)
+        for key, payload in self._typed_perturbations.items():
+            if key not in seen:
+                payloads.append(payload)
         return payloads
 
     def __repr__(self) -> str:
