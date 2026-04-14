@@ -73,6 +73,68 @@ def test_scenario_canonicalizes_body_names_at_python_boundary():
     assert 'central_body=Some("earth_orbit")' in repr(spec)
 
 
+def test_set_central_body_is_declarative_and_order_agnostic():
+    scenario = Scenario(epoch=0.0).set_central_body("Earth")
+
+    assert scenario.central_body == "earth"
+    assert scenario.body_names == []
+
+    spec = scenario.set_nbody().to_native_spec()
+
+    assert isinstance(spec, _native.PyScenarioSpec)
+    assert 'central_body=Some("earth")' in repr(spec)
+
+
+def test_set_two_body_keeps_body_selection_symbolic_without_python_world_validation():
+    scenario = Scenario(epoch=0.0).set_two_body(body="Earth")
+
+    assert scenario.dynamics is not None
+    assert scenario.dynamics.type == "two_body"
+    assert scenario.central_body == "earth"
+    assert scenario.body_names == []
+
+    spec = scenario.to_native_spec()
+
+    assert isinstance(spec, _native.PyScenarioSpec)
+    assert 'central_body=Some("earth")' in repr(spec)
+
+
+def test_set_two_body_without_body_defers_missing_central_body_validation():
+    scenario = Scenario(epoch=0.0).set_two_body()
+
+    assert scenario.dynamics is not None
+    assert scenario.dynamics.type == "two_body"
+    assert scenario.central_body is None
+
+    spec = scenario.to_native_spec()
+
+    assert isinstance(spec, _native.PyScenarioSpec)
+    assert "central_body=None" in repr(spec)
+
+
+def test_set_nbody_defers_epoch_and_body_membership_validation_to_native_core():
+    scenario = Scenario().set_nbody()
+
+    assert scenario.dynamics is not None
+    assert scenario.dynamics.type == "n_body"
+    assert scenario.body_names == []
+    assert scenario.epoch is None
+
+    spec = scenario.to_native_spec()
+
+    assert isinstance(spec, _native.PyScenarioSpec)
+    assert spec.dynamics.kind == "n_body"
+
+
+def test_declarative_perturbations_are_not_dropped_when_python_body_membership_is_unset():
+    scenario = Scenario(epoch=0.0).set_two_body(body="earth").add_drag("earth")
+
+    perturbations = scenario.perturbations
+
+    assert len(perturbations) == 1
+    assert isinstance(perturbations[0], _native.ScenarioAtmosphericDrag)
+
+
 def test_add_drag_is_declarative_only_and_does_not_expose_weather_policy():
     parameter_names = inspect.signature(Scenario.add_drag).parameters
     for name in (

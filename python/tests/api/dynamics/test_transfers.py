@@ -25,10 +25,10 @@ class TestTransferContext:
         ctx = _ctx()
         captured: dict[str, object] = {}
 
-        def fake_solve_lambert_transfer(dep, arr, dep_epoch, arr_epoch, native_ctx, **kwargs):
+        def fake_solve_lambert_transfer(dep, arr, dep_epoch, arr_epoch, **kwargs):
             captured["dep"] = dep
             captured["arr"] = arr
-            captured["ctx"] = native_ctx
+            captured["ctx"] = kwargs.get("ctx")
             captured["kwargs"] = kwargs
             return SimpleNamespace(
                 mu=1.0,
@@ -54,10 +54,10 @@ class TestTransferContext:
         ctx = _ctx()
         captured: dict[str, object] = {}
 
-        def fake_solve_lambert_transfer(dep, arr, dep_epoch, arr_epoch, native_ctx, **kwargs):
+        def fake_solve_lambert_transfer(dep, arr, dep_epoch, arr_epoch, **kwargs):
             captured["dep"] = dep
             captured["arr"] = arr
-            captured["ctx"] = native_ctx
+            captured["ctx"] = kwargs.get("ctx")
             captured["kwargs"] = kwargs
             return SimpleNamespace(
                 mu=1.0,
