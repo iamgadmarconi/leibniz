@@ -5,10 +5,7 @@
 //! SPICE kernels.  This is sufficient for analytical dynamics (two-body, CR3BP)
 //! and any computation that does not query planetary ephemerides.
 
-use native_core::{
-    environment::spice::SpiceBackend,
-    runtime::errors::LeibnizResult,
-};
+use native_core::{environment::spice::SpiceBackend, runtime::errors::LeibnizResult};
 
 /// A SPICE backend that returns identity transforms and zero-state vectors.
 ///
@@ -30,21 +27,11 @@ impl SpiceBackend for NullSpice {
         Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
     }
 
-    fn pxform(
-        &self,
-        _from_frame: &str,
-        _to_frame: &str,
-        _et: f64,
-    ) -> LeibnizResult<[[f64; 3]; 3]> {
+    fn pxform(&self, _from_frame: &str, _to_frame: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
         Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     }
 
-    fn sxform(
-        &self,
-        _from_frame: &str,
-        _to_frame: &str,
-        _et: f64,
-    ) -> LeibnizResult<[[f64; 6]; 6]> {
+    fn sxform(&self, _from_frame: &str, _to_frame: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
         let mut m = [[0.0f64; 6]; 6];
         for i in 0..6 {
             m[i][i] = 1.0;

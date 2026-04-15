@@ -26,8 +26,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tof = 3600.0; // seconds
 
     println!("Lambert Problem");
-    println!("  Departure: [{:.1}, {:.1}, {:.1}] km  (|r1| = {:.1} km)", r1[0], r1[1], r1[2], norm3(r1));
-    println!("  Arrival:   [{:.1}, {:.1}, {:.1}] km  (|r2| = {:.1} km)", r2[0], r2[1], r2[2], norm3(r2));
+    println!(
+        "  Departure: [{:.1}, {:.1}, {:.1}] km  (|r1| = {:.1} km)",
+        r1[0],
+        r1[1],
+        r1[2],
+        norm3(r1)
+    );
+    println!(
+        "  Arrival:   [{:.1}, {:.1}, {:.1}] km  (|r2| = {:.1} km)",
+        r2[0],
+        r2[1],
+        r2[2],
+        norm3(r2)
+    );
     println!("  TOF:       {:.0} s ({:.1} min)", tof, tof / 60.0);
 
     // ── 2. Solve short-way transfer ────────────────────────────────────
@@ -46,12 +58,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n--- Short-way solution ---");
     println!(
         "  v1 = [{:.6}, {:.6}, {:.6}] km/s  (|v1| = {:.4} km/s)",
-        solution_short.v1[0], solution_short.v1[1], solution_short.v1[2],
+        solution_short.v1[0],
+        solution_short.v1[1],
+        solution_short.v1[2],
         norm3(solution_short.v1)
     );
     println!(
         "  v2 = [{:.6}, {:.6}, {:.6}] km/s  (|v2| = {:.4} km/s)",
-        solution_short.v2[0], solution_short.v2[1], solution_short.v2[2],
+        solution_short.v2[0],
+        solution_short.v2[1],
+        solution_short.v2[2],
         norm3(solution_short.v2)
     );
     println!(
@@ -76,12 +92,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n--- Long-way solution ---");
     println!(
         "  v1 = [{:.6}, {:.6}, {:.6}] km/s  (|v1| = {:.4} km/s)",
-        solution_long.v1[0], solution_long.v1[1], solution_long.v1[2],
+        solution_long.v1[0],
+        solution_long.v1[1],
+        solution_long.v1[2],
         norm3(solution_long.v1)
     );
     println!(
         "  v2 = [{:.6}, {:.6}, {:.6}] km/s  (|v2| = {:.4} km/s)",
-        solution_long.v2[0], solution_long.v2[1], solution_long.v2[2],
+        solution_long.v2[0],
+        solution_long.v2[1],
+        solution_long.v2[2],
         norm3(solution_long.v2)
     );
 

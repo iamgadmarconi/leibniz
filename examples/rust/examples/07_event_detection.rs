@@ -16,8 +16,7 @@ use native_core::{
         integrators::{IntegratorConfig, IntegratorMethod},
         propagation::{
             DiagnosticsOptions, NativeEventConfig, PropagationOptions, PropagationRequest,
-            PropagationService,
-            events::EventOptions,
+            PropagationService, events::EventOptions,
         },
     },
     mission::{
@@ -69,9 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let period = 2.0 * PI * (r0.powi(3) / mu).sqrt();
-    let t_eval: Vec<f64> = (0..1000)
-        .map(|i| i as f64 * 2.0 * period / 999.0)
-        .collect();
+    let t_eval: Vec<f64> = (0..1000).map(|i| i as f64 * 2.0 * period / 999.0).collect();
 
     // Detect when z-component (index 2) crosses zero from negative to positive
     let event_options = EventOptions {
@@ -93,20 +90,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         DiagnosticsOptions::default(),
     )?;
 
-    let request = PropagationRequest::new(
-        spacecraft.clone(),
-        state.clone(),
-        scenario.clone(),
-        options,
-    )?;
+    let request =
+        PropagationRequest::new(spacecraft.clone(), state.clone(), scenario.clone(), options)?;
     let response = PropagationService::propagate(request, ctx)?;
 
     if let Some(event) = &response.event {
-        println!("  Event detected at t = {:.4} s ({:.2} min)", event.time, event.time / 60.0);
+        println!(
+            "  Event detected at t = {:.4} s ({:.2} min)",
+            event.time,
+            event.time / 60.0
+        );
         println!("  State at event: z = {:.6e} km", event.state[2]);
         println!("  Edge: {:?}", event.edge);
         println!("  Switching function value: {:.2e}", event.value);
-        println!("  Trajectory points until event: {}", response.trajectory.n_points());
+        println!(
+            "  Trajectory points until event: {}",
+            response.trajectory.n_points()
+        );
     } else {
         println!("  No event detected (unexpected for 2 orbits with inclined orbit)");
     }
@@ -128,9 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let period_ecc = 2.0 * PI * (a_ecc.powi(3) / mu).sqrt();
-    let t_eval_ecc: Vec<f64> = (0..1000)
-        .map(|i| i as f64 * period_ecc / 999.0)
-        .collect();
+    let t_eval_ecc: Vec<f64> = (0..1000).map(|i| i as f64 * period_ecc / 999.0).collect();
 
     // Detect when orbit crosses 600 km altitude (from below)
     let target_radius = earth.radius_km + 600.0;
@@ -162,11 +160,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let response_sphere = PropagationService::propagate(request_sphere, ctx)?;
 
     if let Some(event) = &response_sphere.event {
-        let r_event = (event.state[0].powi(2) + event.state[1].powi(2) + event.state[2].powi(2)).sqrt();
+        let r_event =
+            (event.state[0].powi(2) + event.state[1].powi(2) + event.state[2].powi(2)).sqrt();
         let alt_event = r_event - earth.radius_km;
-        println!("  Target altitude: {:.0} km (r = {:.2} km)", 600.0, target_radius);
+        println!(
+            "  Target altitude: {:.0} km (r = {:.2} km)",
+            600.0, target_radius
+        );
         println!("  Event detected at t = {:.4} s", event.time);
-        println!("  Radius at event: {:.6} km (altitude = {:.4} km)", r_event, alt_event);
+        println!(
+            "  Radius at event: {:.6} km (altitude = {:.4} km)",
+            r_event, alt_event
+        );
         println!("  Edge: {:?}", event.edge);
         println!("  Error: {:.2e} km", (r_event - target_radius).abs());
     } else {
@@ -179,9 +184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  In this API, terminal=false still reports the first detected event,");
     println!("  but the trajectory extends to the full time span.");
 
-    let t_eval_full: Vec<f64> = (0..1000)
-        .map(|i| i as f64 * 2.0 * period / 999.0)
-        .collect();
+    let t_eval_full: Vec<f64> = (0..1000).map(|i| i as f64 * 2.0 * period / 999.0).collect();
 
     let non_terminal_options = EventOptions {
         direction: 0, // either direction
@@ -193,21 +196,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options_nt = PropagationOptions::new(
         t_eval_full,
         integrator,
-        NativeEventConfig::from_parts(
-            Some("plane_crossing"),
-            2,
-            0.0,
-            non_terminal_options,
-        ),
+        NativeEventConfig::from_parts(Some("plane_crossing"), 2, 0.0, non_terminal_options),
         DiagnosticsOptions::default(),
     )?;
 
-    let request_nt = PropagationRequest::new(
-        spacecraft,
-        state,
-        scenario,
-        options_nt,
-    )?;
+    let request_nt = PropagationRequest::new(spacecraft, state, scenario, options_nt)?;
     let response_nt = PropagationService::propagate(request_nt, ctx)?;
     println!(
         "  Trajectory spans {} points over {:.1} s",

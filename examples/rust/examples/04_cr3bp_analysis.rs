@@ -37,15 +37,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n--- Earth-Moon system ---");
     println!("  mu (mass ratio):     {:.15}", em.mu);
     println!("  Distance scale:      {:.1} km", em.distance_scale_km);
-    println!("  Time scale:          {:.4} s ({:.2} days)", em.time_scale_s(), em.time_scale_s() / 86400.0);
-    println!("  Velocity scale:      {:.6} km/s", em.velocity_scale_km_s());
+    println!(
+        "  Time scale:          {:.4} s ({:.2} days)",
+        em.time_scale_s(),
+        em.time_scale_s() / 86400.0
+    );
+    println!(
+        "  Velocity scale:      {:.6} km/s",
+        em.velocity_scale_km_s()
+    );
     println!("  mu_Earth:            {:.6} km³/s²", em.mu_primary);
     println!("  mu_Moon:             {:.6} km³/s²", em.mu_secondary);
 
     // ── 3. Build a dynamic system from the body registry ───────────────
     let bodies = default_bodies();
     let mars = bodies.get("mars").expect("mars should be in the registry");
-    let phobos = bodies.get("phobos").expect("phobos should be in the registry");
+    let phobos = bodies
+        .get("phobos")
+        .expect("phobos should be in the registry");
     let mars_phobos = Cr3bpDynamicSystem::from_bodies(mars, phobos, 9376.0);
     println!("\n--- Mars-Phobos (from registry) ---");
     println!("  mu = {:.12e}", mars_phobos.mu);

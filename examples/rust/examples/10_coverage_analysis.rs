@@ -16,7 +16,9 @@ use native_core::{
 };
 
 fn ground_track_from_eci(
-    x: f64, y: f64, z: f64,
+    x: f64,
+    y: f64,
+    z: f64,
     gmst_rad: f64,
     body_radius_km: f64,
 ) -> (f64, f64, f64) {
@@ -80,11 +82,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let footprint_radius_km = r_eq * lambda;
     let footprint_area_km2 = 2.0 * PI * r_eq * r_eq * (1.0 - lambda.cos());
 
-    println!("Altitude: {:.0} km, Sensor half-angle: {:.1}°", altitude, half_angle_deg);
+    println!(
+        "Altitude: {:.0} km, Sensor half-angle: {:.1}°",
+        altitude, half_angle_deg
+    );
     println!("  Earth angular radius (rho): {:.2}°", rho.to_degrees());
     println!("  Nadir angle (lambda):       {:.2}°", lambda.to_degrees());
-    println!("  Footprint radius:           {:.1} km", footprint_radius_km);
-    println!("  Footprint area:             {:.0} km²", footprint_area_km2);
+    println!(
+        "  Footprint radius:           {:.1} km",
+        footprint_radius_km
+    );
+    println!(
+        "  Footprint area:             {:.0} km²",
+        footprint_area_km2
+    );
 
     // ── 2. Ground track simulation (synthetic orbit) ───────────────────
     println!("\n=== Ground Track (Synthetic ISS-like Orbit) ===\n");
@@ -94,14 +105,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let inc = 51.6_f64.to_radians();
     let period = 2.0 * PI * (r0.powi(3) / earth.mu_km3_s2).sqrt();
 
-    println!("Orbit: {:.0} km altitude, {:.1}° inc, period={:.1} min",
-        400.0, 51.6, period / 60.0);
+    println!(
+        "Orbit: {:.0} km altitude, {:.1}° inc, period={:.1} min",
+        400.0,
+        51.6,
+        period / 60.0
+    );
 
     // Simulate 3 orbits worth of ground track points
     let n_points = 100;
     let t_span = 3.0 * period;
-    println!("\nGround track (sampled every {:.1} min):", t_span / n_points as f64 / 60.0);
-    println!("{:>8} {:>8} {:>8} {:>8}", "t(min)", "lat(°)", "lon(°)", "alt(km)");
+    println!(
+        "\nGround track (sampled every {:.1} min):",
+        t_span / n_points as f64 / 60.0
+    );
+    println!(
+        "{:>8} {:>8} {:>8} {:>8}",
+        "t(min)", "lat(°)", "lon(°)", "alt(km)"
+    );
     println!("{}", "-".repeat(36));
 
     for i in (0..n_points).step_by(10) {
@@ -133,7 +154,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let min_elevation = 5.0; // degrees
 
     println!("Station visibility for a satellite at (lat=0°, lon=0°, alt=500km):");
-    println!("{:12} {:>8} {:>8} {:>10} {:>8}", "Station", "lat(°)", "lon(°)", "el(°)", "Visible");
+    println!(
+        "{:12} {:>8} {:>8} {:>10} {:>8}",
+        "Station", "lat(°)", "lon(°)", "el(°)", "Visible"
+    );
     println!("{}", "-".repeat(52));
 
     for (name, lat, lon, alt) in &stations {
@@ -141,7 +165,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let visible = el >= min_elevation;
         println!(
             "{:12} {:>8.2} {:>8.2} {:>10.2} {:>8}",
-            name, lat, lon, el,
+            name,
+            lat,
+            lon,
+            el,
             if visible { "YES" } else { "no" }
         );
     }
@@ -164,8 +191,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let result = size_walker(*alt, min_el, inc_deg, r_eq);
         println!(
             "{:>8.0} {:>8.2} {:>8.2} {:>6} {:>6} {:>6}",
-            alt, result.theta_deg, result.theta_street_deg,
-            result.min_t, result.min_p, result.min_s,
+            alt,
+            result.theta_deg,
+            result.theta_street_deg,
+            result.min_t,
+            result.min_p,
+            result.min_s,
         );
     }
 

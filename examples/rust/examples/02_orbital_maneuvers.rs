@@ -60,7 +60,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dv1 = (mu * (2.0 / r0 - 1.0 / a_transfer)).sqrt() - v0;
     let dv2 = (mu / r_target).sqrt() - (mu * (2.0 / r_target - 1.0 / a_transfer)).sqrt();
 
-    println!("Hohmann transfer: {:.2} km → {:.2} km altitude", r0 - earth.radius_km, r_target - earth.radius_km);
+    println!(
+        "Hohmann transfer: {:.2} km → {:.2} km altitude",
+        r0 - earth.radius_km,
+        r_target - earth.radius_km
+    );
     println!("  dV1 (prograde at periapsis): {:.4} km/s", dv1);
     println!("  dV2 (prograde at apoapsis):  {:.4} km/s", dv2);
     println!("  Total dV:                    {:.4} km/s", dv1 + dv2);
@@ -119,7 +123,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(report) = &response.maneuver_report {
         println!("\n--- Maneuver execution report ---");
-        println!("  Total executed dV: {:.4} km/s", report.executed_delta_v_mps / 1000.0);
+        println!(
+            "  Total executed dV: {:.4} km/s",
+            report.executed_delta_v_mps / 1000.0
+        );
         println!("  Unresolved commands: {}", report.unresolved_command_count);
         for (i, outcome) in report.outcomes.iter().enumerate() {
             println!(
