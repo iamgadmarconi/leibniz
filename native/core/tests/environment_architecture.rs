@@ -134,18 +134,18 @@ fn sample_trajectory() -> Trajectory {
 }
 
 #[test]
-fn coverage_service_rejects_reference_body_outside_scenario_body_ids() {
+fn coverage_service_allows_reference_body_outside_scenario_body_ids_when_requirements_resolve_it() {
     let request = GroundTrackRequest {
         scenario: two_body_scenario(),
         trajectory: sample_trajectory(),
         reference_body: Some(body("mars")),
     };
 
-    let err = CoverageService::ground_track(&request, test_context())
-        .expect_err("reference body outside scenario body_ids should fail");
-
-    assert!(
-        err.to_string().contains("scenario body_ids"),
-        "unexpected error: {err}"
+    let track = CoverageService::ground_track(&request, test_context()).expect(
+        "ground track should resolve a non-scenario reference body from runtime requirements",
     );
+
+    assert_eq!(track.sc_lat.len(), request.trajectory.n_points());
+    assert_eq!(track.sc_lon.len(), request.trajectory.n_points());
+    assert_eq!(track.sc_r.len(), request.trajectory.n_points());
 }

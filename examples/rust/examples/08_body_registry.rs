@@ -9,9 +9,7 @@
 //!
 //! Run with: `cargo run --example 08_body_registry`
 
-use native_core::environment::bodies::{
-    BodyPhysicalData, BodyRegistry, CelestialBody,
-};
+use native_core::environment::bodies::{BodyPhysicalData, BodyRegistry, CelestialBody};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let registry = BodyRegistry::default_solar_system();
@@ -29,8 +27,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", "-".repeat(70));
 
     let planet_names = [
-        "sun", "mercury", "venus", "earth", "mars",
-        "jupiter", "saturn", "uranus", "neptune", "pluto",
+        "sun", "mercury", "venus", "earth", "mars", "jupiter", "saturn", "uranus", "neptune",
+        "pluto",
     ];
 
     for name in &planet_names {
@@ -78,7 +76,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  mu: {:.6} km³/s²", moon.mu_km3_s2);
     println!("  Radius: {:.2} km", moon.radius_km);
     println!("  Parent: {:?}", moon.physical.orbital_parent_key);
-    println!("  Semi-major axis: {:.1} km", moon.physical.semi_major_axis_km);
+    println!(
+        "  Semi-major axis: {:.1} km",
+        moon.physical.semi_major_axis_km
+    );
     println!("  SOI: {:.1} km", moon.soi_km(earth));
     println!("  Min flyby radius: {:.1} km", moon.min_flyby_radius_km());
 
@@ -87,7 +88,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let soi_bodies = ["mercury", "venus", "earth", "mars", "jupiter", "saturn"];
     for name in &soi_bodies {
         let soi = registry.soi_km(name);
-        println!("  {:10} SOI = {:>12.1} km ({:.4} AU)", name, soi, soi / 149597870.7);
+        println!(
+            "  {:10} SOI = {:>12.1} km ({:.4} AU)",
+            name,
+            soi,
+            soi / 149597870.7
+        );
     }
 
     // ── 6. Central body inference for transfers ────────────────────────
@@ -125,10 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         apophis.name, apophis.naif_id, apophis.mu_km3_s2, apophis.radius_km
     );
     println!("  SOI: {:.6} km", custom_registry.soi_km("apophis"));
-    println!(
-        "  Catalog now has {} bodies",
-        custom_registry.len()
-    );
+    println!("  Catalog now has {} bodies", custom_registry.len());
 
     Ok(())
 }

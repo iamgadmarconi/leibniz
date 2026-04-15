@@ -41,7 +41,11 @@ fn orbital_elements(state: &[f64], mu: f64) -> (f64, f64, f64) {
     let raan = if n_mag > 1e-10 {
         let cos_raan = n[0] / n_mag;
         let raan_rad = cos_raan.acos();
-        if n[1] >= 0.0 { raan_rad.to_degrees() } else { 360.0 - raan_rad.to_degrees() }
+        if n[1] >= 0.0 {
+            raan_rad.to_degrees()
+        } else {
+            360.0 - raan_rad.to_degrees()
+        }
     } else {
         0.0
     };
@@ -141,8 +145,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── 4. Compare results ─────────────────────────────────────────────
     println!("--- Keplerian vs J2 comparison over 7 days ---\n");
-    println!("{:>8}  {:>12} {:>8} {:>8}  {:>12} {:>8} {:>8}",
-        "Day", "SMA(kep)", "i(kep)", "Ω(kep)", "SMA(J2)", "i(J2)", "Ω(J2)");
+    println!(
+        "{:>8}  {:>12} {:>8} {:>8}  {:>12} {:>8} {:>8}",
+        "Day", "SMA(kep)", "i(kep)", "Ω(kep)", "SMA(J2)", "i(J2)", "Ω(J2)"
+    );
     println!("{}", "-".repeat(80));
 
     let traj_kep = &resp_kep.trajectory;
@@ -174,17 +180,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\n--- J2 effects after 7 days ---");
     println!("  RAAN drift: {:.4}°", raan_drift);
-    println!(
-        "  RAAN drift rate: {:.4}°/day",
-        raan_drift / 7.0
-    );
+    println!("  RAAN drift rate: {:.4}°/day", raan_drift / 7.0);
 
     // Analytical J2 RAAN rate for comparison
     let n = (mu / r0.powi(3)).sqrt();
     let p = r0; // circular orbit: p = a
     let re_p2 = (earth.radius_km / p).powi(2);
-    let analytical_raan_rate =
-        -1.5 * n * earth.physical.j2 * re_p2 * inc.cos(); // rad/s
+    let analytical_raan_rate = -1.5 * n * earth.physical.j2 * re_p2 * inc.cos(); // rad/s
     let analytical_raan_deg_per_day = analytical_raan_rate.to_degrees() * 86400.0;
     println!(
         "  Analytical J2 RAAN rate: {:.4}°/day",

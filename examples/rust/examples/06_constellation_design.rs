@@ -34,7 +34,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let inclination = 86.4; // deg (near-polar)
 
     let result = size_walker(altitude, elevation, inclination, r_eq);
-    println!("Orbit: {:.0} km altitude, {:.1}° inclination", altitude, inclination);
+    println!(
+        "Orbit: {:.0} km altitude, {:.1}° inclination",
+        altitude, inclination
+    );
     println!("Minimum elevation: {:.1}°", elevation);
     println!("  Earth central angle:  {:.2}°", result.theta_deg);
     println!("  Street half-width:    {:.2}°", result.theta_street_deg);
@@ -49,7 +52,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // GPS-like altitude comparison
     let result_gps = size_walker(20200.0, 5.0, 55.0, r_eq);
     println!("\nGPS-like ({:.0} km, {:.1}° inc):", 20200.0, 55.0);
-    println!("  T={}, P={}, S={}", result_gps.min_t, result_gps.min_p, result_gps.min_s);
+    println!(
+        "  T={}, P={}, S={}",
+        result_gps.min_t, result_gps.min_p, result_gps.min_s
+    );
 
     // ── 2. J2 secular rates ────────────────────────────────────────────
     println!("\n=== J2 Secular Rates ===\n");
@@ -101,7 +107,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let i_sso = cos_i_sso.acos();
 
     println!("At {:.0} km altitude:", alt_sso);
-    println!("  Required RAAN rate: {:.6}°/day", required_rate.to_degrees() * 86400.0);
+    println!(
+        "  Required RAAN rate: {:.6}°/day",
+        required_rate.to_degrees() * 86400.0
+    );
     println!("  SSO inclination:    {:.4}°", i_sso.to_degrees());
 
     let (actual_rate, _, _) = j2_secular_rates(a_sso, 0.0, i_sso, mu, j2, r_eq);
@@ -119,9 +128,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t_day = nodal_day(a_iss, 0.0, i_iss, mu, j2, r_eq, omega_earth);
 
     println!("ISS orbit (400 km, 51.6°):");
-    println!("  Keplerian period:  {:.2} s ({:.2} min)", t_kep, t_kep / 60.0);
-    println!("  Nodal period:      {:.2} s ({:.2} min)", t_nod, t_nod / 60.0);
-    println!("  Nodal day:         {:.2} s ({:.2} hr)", t_day, t_day / 3600.0);
+    println!(
+        "  Keplerian period:  {:.2} s ({:.2} min)",
+        t_kep,
+        t_kep / 60.0
+    );
+    println!(
+        "  Nodal period:      {:.2} s ({:.2} min)",
+        t_nod,
+        t_nod / 60.0
+    );
+    println!(
+        "  Nodal day:         {:.2} s ({:.2} hr)",
+        t_day,
+        t_day / 3600.0
+    );
 
     // ── 5. Repeat ground track orbit (Landsat-like) ────────────────────
     println!("\n=== Repeat Ground Track Orbit ===\n");
@@ -147,14 +168,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── 6. CGT constellation sizing ────────────────────────────────────
     println!("\n=== CGT Sizing ===\n");
-    let cgt = size_cgt(233, 16, 98.2, 2.0, Some(2.0), mu, j2, r_eq, omega_earth, 0.0);
-    println!("RGT params: R={}, D={}, K={}, K'={}", cgt.rgt.r, cgt.rgt.d, cgt.rgt.k, cgt.rgt.k_prime);
+    let cgt = size_cgt(
+        233,
+        16,
+        98.2,
+        2.0,
+        Some(2.0),
+        mu,
+        j2,
+        r_eq,
+        omega_earth,
+        0.0,
+    );
+    println!(
+        "RGT params: R={}, D={}, K={}, K'={}",
+        cgt.rgt.r, cgt.rgt.d, cgt.rgt.k, cgt.rgt.k_prime
+    );
     println!("Ground track spacing: {:.4}°", cgt.ground_track_spacing_deg);
-    println!("Single-sat revisit:   {:.1} days", cgt.single_sat_revisit_days);
+    println!(
+        "Single-sat revisit:   {:.1} days",
+        cgt.single_sat_revisit_days
+    );
     if let Some(scaling) = &cgt.constellation_scaling {
         println!("To achieve ≤2-day MRT: {} satellites", scaling.n_sat);
-        println!("  Effective spacing:   {:.4}°", scaling.effective_spacing_deg);
-        println!("  Achieved revisit:    {:.1} days", scaling.achieved_revisit_days);
+        println!(
+            "  Effective spacing:   {:.4}°",
+            scaling.effective_spacing_deg
+        );
+        println!(
+            "  Achieved revisit:    {:.1} days",
+            scaling.achieved_revisit_days
+        );
     }
 
     Ok(())

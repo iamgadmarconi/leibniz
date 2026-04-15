@@ -32,7 +32,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bodies = default_bodies();
     let ctx = Context::new(&spice, &bodies);
 
-    let earth = bodies.get("earth").expect("earth should be in the registry");
+    let earth = bodies
+        .get("earth")
+        .expect("earth should be in the registry");
     println!("Earth  mu = {:.4} km³/s²", earth.mu_km3_s2);
     println!("       R  = {:.2} km", earth.radius_km);
 
@@ -63,7 +65,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── 4. Propagate for one orbital period ────────────────────────────
     let period = 2.0 * PI * (r0.powi(3) / earth.mu_km3_s2).sqrt();
-    println!("\nOrbital period: {:.1} s  ({:.1} min)", period, period / 60.0);
+    println!(
+        "\nOrbital period: {:.1} s  ({:.1} min)",
+        period,
+        period / 60.0
+    );
 
     let n_points = 500;
     let t_eval: Vec<f64> = (0..n_points)
@@ -91,11 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let response = PropagationService::propagate(request, ctx)?;
 
     let traj = &response.trajectory;
-    println!(
-        "Trajectory: {} points, dim={}",
-        traj.n_points(),
-        traj.dim()
-    );
+    println!("Trajectory: {} points, dim={}", traj.n_points(), traj.dim());
 
     // ── 5. Inspect first and last states ───────────────────────────────
     let first = traj.state_at_index(0)?;
