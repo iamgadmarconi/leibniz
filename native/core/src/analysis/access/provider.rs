@@ -9,10 +9,7 @@ use crate::{
     dynamics::trajectory::Trajectory,
     environment::{
         bodies::CelestialBody,
-        frames::{
-            Frame, FrameAxes, FrameTransformService, InertialAxes,
-            orientation::axes_rotation_to_j2000,
-        },
+        frames::{FrameAxes, InertialAxes, orientation::axes_rotation_to_j2000},
     },
     runtime::{
         context::Context,
@@ -133,55 +130,6 @@ fn trajectory_query_time(trajectory: &Trajectory, epoch_et: f64) -> f64 {
         .unwrap_or(epoch_et)
 }
 
-fn normalize_trajectory_state_to_j2000(
-    trajectory: &Trajectory,
-    state: [f64; 6],
-    epoch_et: f64,
-    ctx: &Context<'_>,
-) -> LeibnizResult<[f64; 6]> {
-    match &trajectory.frame().axes {
-        FrameAxes::Inertial(InertialAxes::J2000 | InertialAxes::Icrf) => Ok(state),
-        FrameAxes::Inertial(_) => {
-            let target = Frame::new(
-                trajectory.frame().origin.clone(),
-                FrameAxes::Inertial(InertialAxes::J2000),
-            );
-            let transform = FrameTransformService::new(ctx).compute(
-                trajectory.frame(),
-                &target,
-                trajectory.metadata().epoch_et.unwrap_or(epoch_et),
-                None,
-            )?;
-            Ok(transform.apply(&state))
-        }
-        FrameAxes::BodyFixed(_) | FrameAxes::Synodic { .. } => {
-            trajectory.metadata().epoch_et.ok_or_else(|| {
-                LeibnizError::validation(
-                    "trajectory-backed state providers require trajectory metadata epoch_et \
-                     before access/coverage can normalize time-dependent frame axes to J2000",
-                )
-            })?;
-            let target = Frame::new(
-                trajectory.frame().origin.clone(),
-                FrameAxes::Inertial(InertialAxes::J2000),
-            );
-            let transform = FrameTransformService::new(ctx).compute(
-                trajectory.frame(),
-                &target,
-                epoch_et,
-                None,
-            )?;
-            Ok(transform.apply(&state))
-        }
-        FrameAxes::LocalOrbital(_) => Err(LeibnizError::validation(
-            "trajectory-backed state providers do not support local orbital frames; convert the full trajectory to a non-local-orbital J2000 frame first",
-        )),
-        FrameAxes::Unknown => Err(LeibnizError::validation(
-            "trajectory-backed state providers require explicit frame semantics; got Unknown axes",
-        )),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Impl: Trajectory
 // ---------------------------------------------------------------------------
@@ -200,8 +148,7 @@ impl StateProvider for Trajectory {
         let sampled = self.sample_at(&[query_time])?;
         let state = sampled.typed_state_at_index(0)?;
         let (position, velocity) = state.translational_components()?;
-        normalize_trajectory_state_to_j2000(
-            self,
+        self.normalize_translational_state_to_inertial_axes(
             [
                 position[0],
                 position[1],
@@ -211,6 +158,7 @@ impl StateProvider for Trajectory {
                 velocity[2],
             ],
             epoch_et,
+            InertialAxes::J2000,
             ctx,
         )
     }

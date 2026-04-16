@@ -1,5 +1,6 @@
 """Regression checks for frame transforms and ground tracks on propagated trajectories."""
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -246,6 +247,47 @@ class TestGroundTrack:
         assert gt.longitudes == []
         assert gt.altitudes is None
         assert gt.terminator is None
+
+    def test_ground_track_matches_body_fixed_latitudes_for_j2000_inclined_orbit(self):
+        ctx = _ctx()
+        earth = ctx.bodies().get("earth")
+        inclination_deg = 55.4
+        radius_km = earth.radius_km + 420.0
+        circular_speed = np.sqrt(earth.mu / radius_km)
+        state = SpacecraftState.translational(
+            [
+                radius_km,
+                0.0,
+                0.0,
+                0.0,
+                circular_speed * math.cos(math.radians(inclination_deg)),
+                circular_speed * math.sin(math.radians(inclination_deg)),
+            ],
+            frame="J2000",
+            epoch=0.0,
+        )
+        scenario = _leo_scenario()
+        result = Propagator().propagate(
+            scenario,
+            Spacecraft("iss-like", mass_kg=500.0),
+            state,
+            time_span=(0, 2 * np.pi * np.sqrt(radius_km**3 / earth.mu)),
+            num_points=300,
+            ctx=ctx,
+        )
+        trajectory = result.trajectory
+        frames = Frames("earth")
+        ground_track = frames.ground_track(trajectory, scenario=scenario, ctx=ctx)
+        body_fixed = frames.transform(trajectory, "body_fixed_rotating", ctx=ctx)
+
+        max_ground_track_lat = max(abs(lat) for lat in ground_track.latitudes)
+        max_body_fixed_lat = max(
+            abs(math.degrees(math.atan2(state[2], np.hypot(state[0], state[1]))))
+            for state in body_fixed.states
+        )
+
+        assert max_ground_track_lat == pytest.approx(inclination_deg, abs=0.3)
+        assert max_ground_track_lat == pytest.approx(max_body_fixed_lat, abs=0.1)
 
 
 # ---------------------------------------------------------------------------

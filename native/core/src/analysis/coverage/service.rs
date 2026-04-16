@@ -10,7 +10,7 @@ use crate::{
         dynamics::providers::{BodyQuery, EnvironmentResolutionRequirements, ProviderQuery},
         trajectory::Trajectory,
     },
-    environment::frames::FrameOrigin,
+    environment::frames::{FrameAxes, FrameOrigin, InertialAxes},
     mission::scenario::BodyId,
     runtime::{
         context::Context,
@@ -79,29 +79,41 @@ impl CoverageService {
             .ok_or_else(|| {
                 LeibnizError::validation("coverage ground track requires a reference body")
             })?;
+        let normalized_trajectory = match &request.trajectory.frame().axes {
+            FrameAxes::Inertial(InertialAxes::EclipJ2000) => None,
+            FrameAxes::Inertial(_) => Some(
+                request
+                    .trajectory
+                    .to_inertial_axes(InertialAxes::EclipJ2000, &ctx)?,
+            ),
+            _ => {
+                return Err(LeibnizError::validation(
+                    "coverage ground track requires an inertial trajectory frame",
+                ));
+            }
+        };
+        let trajectory = normalized_trajectory
+            .as_ref()
+            .unwrap_or(&request.trajectory);
         let scenario_epoch = request.scenario.epoch_et().ok_or_else(|| {
             LeibnizError::validation(
                 "scenario-backed ground track requires scenario epoch_et to prepare a resolved environment",
             )
         })?;
-        let trajectory_epoch = request
-            .trajectory
-            .metadata()
-            .epoch_et
-            .unwrap_or(scenario_epoch);
-        let sample_times = request.trajectory.times();
+        let trajectory_epoch = trajectory.metadata().epoch_et.unwrap_or(scenario_epoch);
+        let sample_times = trajectory.times();
         let resolve_times = [
             trajectory_epoch + sample_times[0] - scenario_epoch,
             trajectory_epoch + sample_times[sample_times.len() - 1] - scenario_epoch,
         ];
-        let requirements = ground_track_environment_requirements(request, reference_body)?;
+        let requirements = ground_track_environment_requirements(trajectory, reference_body)?;
         let environment = ctx.resolve_environment_with_requirements(
             request.scenario.as_ref(),
             &resolve_times,
             &requirements,
         )?;
         let body_fixed_states = trajectory_body_fixed_states(
-            &request.trajectory,
+            trajectory,
             reference_body.as_str(),
             &environment,
             scenario_epoch,
@@ -122,12 +134,12 @@ fn absolute_trajectory_time_span(trajectory: &Trajectory) -> (f64, f64) {
 }
 
 fn ground_track_environment_requirements(
-    request: &GroundTrackRequest,
+    trajectory: &Trajectory,
     reference_body: &BodyId,
 ) -> LeibnizResult<EnvironmentResolutionRequirements> {
     let mut requirements =
         EnvironmentResolutionRequirements::default().with_rotation_body(reference_body);
-    match &request.trajectory.frame().origin {
+    match &trajectory.frame().origin {
         FrameOrigin::CentralBody(name) => {
             let body_id = BodyId::new(name.clone())?;
             requirements = requirements.with_vector_body(&body_id);
@@ -148,9 +160,12 @@ fn trajectory_body_fixed_states<E: BodyQuery + ProviderQuery + ?Sized>(
     scenario_epoch: f64,
     trajectory_epoch: f64,
 ) -> LeibnizResult<Vec<Vec<f64>>> {
-    if !trajectory.frame().is_inertial() {
+    if !matches!(
+        &trajectory.frame().axes,
+        FrameAxes::Inertial(InertialAxes::EclipJ2000)
+    ) {
         return Err(LeibnizError::validation(
-            "coverage ground track requires an inertial trajectory frame",
+            "coverage ground track requires ECLIPJ2000 inertial trajectory axes after service normalization",
         ));
     }
 
@@ -286,6 +301,9 @@ mod tests {
 
     #[derive(Clone, Copy)]
     struct CentralBodyOnlyBatchSpice;
+
+    #[derive(Clone, Copy)]
+    struct TiltedAxesSpice;
 
     impl SpiceBackend for CentralBodyOnlyBatchSpice {
         fn load_kernels(&self) -> LeibnizResult<()> {
@@ -433,6 +451,113 @@ mod tests {
         }
     }
 
+    impl SpiceBackend for TiltedAxesSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn pxform_batch(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            ets: &[f64],
+        ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+            Ok(vec![
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                ets.len()
+            ])
+        }
+
+        fn sxform(
+            &self,
+            from_frame: &str,
+            to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            let rot_x_pos_90 = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
+            let rot_x_neg_90 = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
+            let rotation = match (from_frame, to_frame) {
+                ("J2000", "ECLIPJ2000") => rot_x_pos_90,
+                ("ECLIPJ2000", "J2000") => rot_x_neg_90,
+                _ => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            };
+            Ok([
+                [
+                    rotation[0][0],
+                    rotation[0][1],
+                    rotation[0][2],
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+                [
+                    rotation[1][0],
+                    rotation[1][1],
+                    rotation[1][2],
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+                [
+                    rotation[2][0],
+                    rotation[2][1],
+                    rotation[2][2],
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+                [
+                    0.0,
+                    0.0,
+                    0.0,
+                    rotation[0][0],
+                    rotation[0][1],
+                    rotation[0][2],
+                ],
+                [
+                    0.0,
+                    0.0,
+                    0.0,
+                    rotation[1][0],
+                    rotation[1][1],
+                    rotation[1][2],
+                ],
+                [
+                    0.0,
+                    0.0,
+                    0.0,
+                    rotation[2][0],
+                    rotation[2][1],
+                    rotation[2][2],
+                ],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
+
     fn body(id: &str) -> BodyId {
         BodyId::new(id).expect("body id should build")
     }
@@ -446,6 +571,13 @@ mod tests {
 
     fn central_body_batch_context() -> Context<'static> {
         let spice: &'static dyn SpiceBackend = Box::leak(Box::new(CentralBodyOnlyBatchSpice));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        Context::new(spice, bodies)
+    }
+
+    fn tilted_axes_context() -> Context<'static> {
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(TiltedAxesSpice));
         let bodies: &'static BodyRegistry =
             Box::leak(Box::new(BodyRegistry::default_solar_system()));
         Context::new(spice, bodies)
@@ -493,6 +625,26 @@ mod tests {
             ],
             6,
             Frame::body_j2000("moon"),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: Some(0.0),
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 2,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .expect("trajectory should build")
+    }
+
+    fn y_axis_trajectory() -> Trajectory {
+        Trajectory::new(
+            vec![0.0, 60.0],
+            vec![
+                0.0, 7000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 7000.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            6,
+            Frame::body_j2000("earth"),
             UnitSystem::DimensionalKm,
             TrajectoryMetadata {
                 epoch_et: Some(0.0),
@@ -582,6 +734,26 @@ mod tests {
         assert_eq!(track.sc_lat.len(), request.trajectory.n_points());
         assert_eq!(track.sc_lon.len(), request.trajectory.n_points());
         assert_eq!(track.sc_r.len(), request.trajectory.n_points());
+    }
+
+    #[test]
+    fn coverage_service_normalizes_inertial_axes_before_body_fixed_projection() {
+        let ctx = tilted_axes_context();
+        let request = GroundTrackRequest {
+            scenario: two_body_scenario(),
+            trajectory: y_axis_trajectory(),
+            reference_body: None,
+        };
+
+        let track = CoverageService::ground_track(&request, ctx)
+            .expect("ground track should normalize inertial axes before body-fixed projection");
+
+        assert_eq!(track.sc_lat.len(), 2);
+        assert!(
+            (track.sc_lat[0] - 90.0).abs() < 1.0e-6,
+            "expected rotated ecliptic latitude, got {}",
+            track.sc_lat[0]
+        );
     }
 
     #[test]

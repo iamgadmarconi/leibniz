@@ -435,6 +435,79 @@ impl Trajectory {
         })
     }
 
+    /// Convert the trajectory to a different inertial axis set while preserving origin.
+    ///
+    /// This is the canonical trajectory-owned path for analysis services that
+    /// need a stable inertial axis convention before mixing trajectory states
+    /// with pre-resolved environment providers.
+    pub fn to_inertial_axes(
+        &self,
+        target_axes: InertialAxes,
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<Trajectory> {
+        let target = Frame::new(self.frame.origin.clone(), FrameAxes::Inertial(target_axes));
+        self.transform_frame(&target, ctx)
+    }
+
+    /// Normalize one translational state vector into the requested inertial axes.
+    ///
+    /// This keeps point-query frame policy inside `Trajectory` instead of
+    /// duplicating axis-conversion logic across analysis consumers.
+    pub fn normalize_translational_state_to_inertial_axes(
+        &self,
+        state: [f64; 6],
+        epoch_et: f64,
+        target_axes: InertialAxes,
+        ctx: &Context<'_>,
+    ) -> LeibnizResult<[f64; 6]> {
+        match &self.frame.axes {
+            FrameAxes::Inertial(current_axes)
+                if *current_axes == target_axes
+                    || matches!(
+                        (*current_axes, target_axes),
+                        (InertialAxes::J2000, InertialAxes::Icrf)
+                            | (InertialAxes::Icrf, InertialAxes::J2000)
+                    ) =>
+            {
+                Ok(state)
+            }
+            FrameAxes::Inertial(_) => {
+                let target =
+                    Frame::new(self.frame.origin.clone(), FrameAxes::Inertial(target_axes));
+                let transform = FrameTransformService::new(ctx).compute(
+                    &self.frame,
+                    &target,
+                    self.metadata.epoch_et.unwrap_or(epoch_et),
+                    None,
+                )?;
+                Ok(transform.apply(&state))
+            }
+            FrameAxes::BodyFixed(_) | FrameAxes::Synodic { .. } => {
+                self.metadata.epoch_et.ok_or_else(|| {
+                    LeibnizError::validation(
+                        "trajectory-backed state normalization requires trajectory metadata epoch_et \
+                         before time-dependent frame axes can be converted to inertial axes",
+                    )
+                })?;
+                let target =
+                    Frame::new(self.frame.origin.clone(), FrameAxes::Inertial(target_axes));
+                let transform = FrameTransformService::new(ctx).compute(
+                    &self.frame,
+                    &target,
+                    epoch_et,
+                    None,
+                )?;
+                Ok(transform.apply(&state))
+            }
+            FrameAxes::LocalOrbital(_) => Err(LeibnizError::validation(
+                "trajectory-backed state normalization does not support local orbital frames; convert the full trajectory to a non-local-orbital inertial frame first",
+            )),
+            FrameAxes::Unknown => Err(LeibnizError::validation(
+                "trajectory-backed state normalization requires explicit frame semantics; got Unknown axes",
+            )),
+        }
+    }
+
     // ------------------------------------------------------------------
     // Frame conversion
     // ------------------------------------------------------------------
