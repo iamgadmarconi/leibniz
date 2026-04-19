@@ -92,20 +92,32 @@ class Frames:
     ) -> dict[str, Any]:
         """Compute XYZ basis vectors for a frame at each trajectory point.
 
-        Body positions are resolved from SPICE internally by the Rust
-        backend — no Python-side ephemeris fetching needed.
+        For local-orbital frames (``lvlh``, ``rtn``, ``vnb``, ``qsw``,
+        ``tnw``) the basis is built from spacecraft r, v at each sample.
+        The trajectory is rotated/shifted into the native engine's frame
+        convention (Sun-centered ECLIPJ2000) before the states are
+        forwarded — the native side subtracts the body ephemeris, which is
+        also Sun-centered ECLIPJ2000, to recover the correct relative r, v.
 
         Returns dict with 'basis' key: ndarray (n_times, 3, 3) where
         basis[i, axis, :] is the axis vector (0=x, 1=y, 2=z) in ECLIPJ2000.
         """
         resolved_epoch = epoch_et if epoch_et is not None else _extract_epoch_et(trajectory)
         times = self._times_to_et(trajectory.times, resolved_epoch)
+        times_array = np.asarray(times, dtype=np.float64)
+
+        helio = trajectory.to_frame(_native.Frame.sun_eclipj2000(), ctx.native)
+        positions = np.asarray(helio.positions, dtype=np.float64)
+        velocities = np.asarray(helio.velocities, dtype=np.float64)
+        trajectory_states = np.concatenate((positions, velocities), axis=1).tolist()
 
         return _native.compute_frame_xyz_basis(
             frame_type,
             self._reference_body,
-            np.asarray(times, dtype=np.float64),
+            times_array,
             ctx.native,
+            trajectory_states,
+            times_array,
             self._frame_params or {},
         )
 
