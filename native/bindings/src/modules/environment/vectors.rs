@@ -1,5 +1,5 @@
 use native_core::environment::frames::vectors::{
-    compute_frame_vectors_from_context, frame_xyz_basis_from_context, lvlh_basis,
+    compute_frame_vectors_from_context, frame_xyz_basis_with_trajectory, lvlh_basis,
 };
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{prelude::*, types::PyDict};
@@ -26,6 +26,8 @@ use crate::{
     reference_body,
     sample_times,
     ctx,
+    trajectory_states = None,
+    trajectory_times = None,
     frame_params = None,
 ))]
 fn compute_frame_xyz_basis<'py>(
@@ -34,22 +36,34 @@ fn compute_frame_xyz_basis<'py>(
     reference_body: &str,
     sample_times: PyReadonlyArray1<'py, f64>,
     ctx: &PyContext,
+    trajectory_states: Option<&Bound<'py, pyo3::types::PyList>>,
+    trajectory_times: Option<PyReadonlyArray1<'py, f64>>,
     frame_params: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<FrameXyzBasisResult> {
     let ctx = ctx.inner;
     let times = validate_finite_array("sample_times", sample_times)?;
     let frame_params_map = extract_frame_params(frame_params)?;
+    let states = parse_state_row_list(
+        "trajectory_states",
+        trajectory_states,
+        native_core::environment::frames::MAX_FRAME_TRAJECTORY_STATES,
+    )?;
+    let traj_times = trajectory_times
+        .map(|a| validate_finite_array("trajectory_times", a))
+        .transpose()?;
     let frame_type = frame_type.to_owned();
     let reference_body = reference_body.to_owned();
 
     let result = py
         .detach(move || {
-            frame_xyz_basis_from_context(
+            frame_xyz_basis_with_trajectory(
                 &ctx,
                 &frame_type,
                 &reference_body,
                 &frame_params_map,
                 &times,
+                states,
+                traj_times,
             )
         })
         .map_err(to_py_err)?;

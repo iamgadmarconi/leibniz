@@ -4,17 +4,18 @@
 // orientation module calls.
 
 use super::{
-    FrameEngine, FrameTransformResult, frame_body,
+    Basis3, FrameEngine, FrameTransformResult, frame_body,
     interpolation::{lerp_rotation, lerp_state, lerp_vec3, precompute_brackets},
-    require_reference_positions, resolve_reference_velocities, validate_body_length,
+    require_reference_positions, resolve_reference_velocities, resolved_sample_times,
+    validate_body_length,
 };
 use crate::{
     environment::frames::{
         FrameBundle, FrameContext, finite_difference_rotation_rate,
         frame::{Frame, FrameAxes, LocalOrbitalType},
-        mul_mat3_vec3, resolve_trajectory_times,
+        mul_mat3_vec3, orientation::axes_rotation_to_j2000_batch, resolve_trajectory_times,
     },
-    math::numerics::math::{add3, sub3},
+    math::numerics::math::{add3, sub3, transpose3},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -49,6 +50,76 @@ impl FrameEngine for LocalOrbitalEngine {
         };
         transform_local_orbital(&frame.axes.to_string(), basis_fn, ctx, frame, frame_ctx)
     }
+
+    /// Compute LOF basis at every sample. Fails fast when no spacecraft
+    /// trajectory is available — silently substituting zero r,v would
+    /// degenerate every sample to the identity basis (the bug this method
+    /// exists to prevent).
+    fn basis(
+        &self,
+        ctx: &Context<'_>,
+        frame: &Frame,
+        frame_ctx: &FrameContext<'_>,
+    ) -> LeibnizResult<Vec<Basis3>> {
+        let frame_name = frame.axes.to_string();
+        let sample_times = resolved_sample_times(frame_ctx)?;
+        let sc_states =
+            relative_spacecraft_states_at_samples(&frame_name, frame, frame_ctx, &sample_times)?;
+        let sc_refs: Vec<&[f64; 6]> = sc_states.iter().collect();
+        let rotations =
+            axes_rotation_to_j2000_batch(&frame.axes, &sample_times, ctx, Some(&sc_refs))?;
+        Ok(rotations.into_iter().map(transpose3).collect())
+    }
+}
+
+/// Compute spacecraft state (relative to the reference body) at each sample
+/// time by interpolating the frame-defining trajectory.
+///
+/// Errors when the frame-defining trajectory is missing — the previous silent
+/// zero-fallback produced an identity basis for every sample and was the
+/// proximate cause of LVLH frames appearing to ignore orbital motion.
+pub(crate) fn relative_spacecraft_states_at_samples(
+    frame_name: &str,
+    frame: &Frame,
+    frame_ctx: &FrameContext<'_>,
+    sample_times: &[f64],
+) -> LeibnizResult<Vec<[f64; 6]>> {
+    let frame_states = frame_ctx.frame_defining_states().ok_or_else(|| {
+        LeibnizError::ValueError(format!(
+            "{frame_name} requires trajectory data to define the basis"
+        ))
+    })?;
+
+    let (reference_body, ref_positions) = require_reference_positions(frame_name, frame, frame_ctx)?;
+    let ref_vel = resolve_reference_velocities(frame_ctx, reference_body, ref_positions, sample_times);
+
+    let frame_times = frame_ctx
+        .frame_defining_times()
+        .map(|t| t.to_vec())
+        .unwrap_or_else(|| sample_times.to_vec());
+
+    let brackets = precompute_brackets(sample_times, &frame_times);
+    let flat_states = flatten_state_rows(frame_states, 6);
+    let mut out = Vec::with_capacity(sample_times.len());
+    for (i, bracket) in brackets.iter().enumerate() {
+        let mut traj_state = [0.0; 6];
+        lerp_state(bracket, &flat_states, 6, &mut traj_state);
+        let traj_pos = [traj_state[0], traj_state[1], traj_state[2]];
+
+        let has_vel =
+            frame_states[bracket.lo].len() >= 6 && frame_states[bracket.hi].len() >= 6;
+        let traj_vel = if has_vel {
+            [traj_state[3], traj_state[4], traj_state[5]]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+
+        let rel_pos = sub3(traj_pos, ref_positions[i]);
+        let rel_vel = sub3(traj_vel, ref_vel[i]);
+        out.push([rel_pos[0], rel_pos[1], rel_pos[2], rel_vel[0], rel_vel[1], rel_vel[2]]);
+    }
+
+    Ok(out)
 }
 
 /// Generic local-orbital frame transform used by VNB, RTN, and similar

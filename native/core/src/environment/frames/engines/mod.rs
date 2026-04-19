@@ -2,13 +2,18 @@ use std::sync::LazyLock;
 
 use crate::{
     environment::frames::{
-        FrameBody, FrameBundle, FrameContext, frame::Frame, resolve_body_positions,
+        FrameBody, FrameBundle, FrameContext, frame::Frame,
+        orientation::axes_rotation_to_j2000_batch, resolve_body_positions,
     },
+    math::numerics::math::transpose3,
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
     },
 };
+
+/// 3x3 matrix where rows are the frame's x/y/z axes expressed in J2000.
+pub type Basis3 = [[f64; 3]; 3];
 
 pub(crate) mod body_fixed_rotating;
 pub(crate) mod body_inertial;
@@ -36,6 +41,64 @@ pub(crate) trait FrameEngine: Send + Sync {
         frame: &Frame,
         frame_ctx: &FrameContext<'_>,
     ) -> LeibnizResult<FrameTransformResult>;
+
+    /// Compute the per-sample basis (rows = frame axes expressed in J2000).
+    ///
+    /// Engines whose basis depends on the spacecraft trajectory (e.g.
+    /// LocalOrbital frames) must error when the required trajectory data is
+    /// absent rather than substitute defaults — silently producing an
+    /// identity basis is a correctness hazard.
+    ///
+    /// The default implementation handles every frame whose orientation is a
+    /// pure function of epoch (inertial, body-fixed, synodic): it dispatches
+    /// through `axes_rotation_to_j2000_batch` with no spacecraft state.
+    fn basis(
+        &self,
+        ctx: &Context<'_>,
+        frame: &Frame,
+        frame_ctx: &FrameContext<'_>,
+    ) -> LeibnizResult<Vec<Basis3>> {
+        default_basis(ctx, frame, frame_ctx)
+    }
+}
+
+/// Default basis computation used by every engine whose orientation does not
+/// depend on spacecraft state. Local-orbital engines override this.
+pub(crate) fn default_basis(
+    ctx: &Context<'_>,
+    frame: &Frame,
+    frame_ctx: &FrameContext<'_>,
+) -> LeibnizResult<Vec<Basis3>> {
+    let sample_times = resolved_sample_times(frame_ctx)?;
+    let rotations = axes_rotation_to_j2000_batch(&frame.axes, &sample_times, ctx, None)?;
+    Ok(rotations.into_iter().map(transpose3).collect())
+}
+
+/// Resolve the time grid the basis series is sampled on.
+///
+/// Prefers `frame_ctx.trajectory.sample_times` when present; falls back to
+/// `[0..n_points)` derived from the body ephemeris length, matching the
+/// historical behaviour of `frame_xyz_basis` for callers that pass no times.
+pub(crate) fn resolved_sample_times(frame_ctx: &FrameContext<'_>) -> LeibnizResult<Vec<f64>> {
+    let n_points = frame_ctx
+        .body_ephemeris
+        .bodies()
+        .first()
+        .map(|b| b.positions.len())
+        .unwrap_or(0);
+
+    if let Some(times) = frame_ctx.trajectory.sample_times {
+        if !times.is_empty() && n_points != 0 && times.len() != n_points {
+            return Err(LeibnizError::ValueError(format!(
+                "sample_times length {} does not match ephemeris length {}",
+                times.len(),
+                n_points
+            )));
+        }
+        Ok(times.to_vec())
+    } else {
+        Ok((0..n_points).map(|i| i as f64).collect())
+    }
 }
 
 /// Registry of all frame engines, initialised once via `LazyLock`.
@@ -79,6 +142,23 @@ impl FrameEngineRegistry {
             frame.axes
         )))
     }
+
+    pub(crate) fn basis(
+        &self,
+        ctx: &Context<'_>,
+        frame: &Frame,
+        frame_ctx: &FrameContext<'_>,
+    ) -> LeibnizResult<Vec<Basis3>> {
+        for engine in &self.engines {
+            if engine.accepts(frame) {
+                return engine.basis(ctx, frame, frame_ctx);
+            }
+        }
+        Err(LeibnizError::validation(format!(
+            "no frame engine accepts frame axes {:?}",
+            frame.axes
+        )))
+    }
 }
 
 static FRAME_ENGINES: LazyLock<FrameEngineRegistry> = LazyLock::new(FrameEngineRegistry::new);
@@ -89,6 +169,14 @@ pub(crate) fn transform_frame_data(
     frame_ctx: &FrameContext<'_>,
 ) -> LeibnizResult<FrameTransformResult> {
     FRAME_ENGINES.transform(ctx, frame, frame_ctx)
+}
+
+pub(crate) fn frame_basis(
+    ctx: &Context<'_>,
+    frame: &Frame,
+    frame_ctx: &FrameContext<'_>,
+) -> LeibnizResult<Vec<Basis3>> {
+    FRAME_ENGINES.basis(ctx, frame, frame_ctx)
 }
 
 pub(crate) fn require_reference_positions<'a>(
