@@ -106,3 +106,5 @@ GAP ANALYSIS.md
 # graphify (knowledge graph output and cache)
 graphify-out/
 .graphify_*
+
+uv.lock
