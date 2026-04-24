@@ -609,6 +609,17 @@ impl Trajectory {
         Self::from_core(result)
     }
 
+    /// Dimensionalize a nondimensional CR3BP trajectory in its synodic frame.
+    #[pyo3(signature = (l_star, t_star))]
+    fn dimensionalize_synodic(&self, l_star: f64, t_star: f64) -> PyResult<Trajectory> {
+        let scaling = Cr3bpScaling { l_star, t_star };
+        let result = self
+            .inner
+            .dimensionalize_synodic(&scaling)
+            .map_err(to_py_err)?;
+        Self::from_core(result)
+    }
+
     /// Convenience wrapper: shift origin to the Sun.
     fn to_heliocentric(&self, ctx: &PyContext) -> PyResult<Trajectory> {
         let target = PyFrame {

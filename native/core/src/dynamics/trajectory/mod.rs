@@ -13,7 +13,7 @@ pub use quantities::{TrajectoryQuantities, compute_trajectory_quantities};
 use crate::{
     dynamics::dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
     environment::{
-        coordinates::cr3bp::dimensionalize_trajectory,
+        coordinates::cr3bp::{dimensionalize_synodic_trajectory, dimensionalize_trajectory},
         frames::{
             Frame, FrameAxes, FrameOrigin, FrameTransformService, InertialAxes, LocalOrbitalType,
             finite_difference_rotation_rate, rsw_basis_from_rv, vnb_basis_from_rv,
@@ -580,6 +580,71 @@ impl Trajectory {
         )
     }
 
+    /// Dimensionalize a nondimensional CR3BP trajectory without changing its
+    /// synodic rotating frame.
+    ///
+    /// Converts nondimensional coordinates to km, km/s, and seconds while
+    /// preserving the original CR3BP barycentric synodic origin/axes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the trajectory is not nondimensional, not in a
+    /// synodic frame, or does not use a supported translational state layout.
+    pub fn dimensionalize_synodic(&self, scaling: &Cr3bpScaling) -> LeibnizResult<Trajectory> {
+        if self.units != UnitSystem::Nondimensional {
+            return Err(LeibnizError::validation(
+                "dimensionalize_synodic requires a nondimensional trajectory",
+            ));
+        }
+        if !self.frame.is_synodic() {
+            return Err(LeibnizError::validation(
+                "dimensionalize_synodic requires a CR3BP rotating-frame trajectory",
+            ));
+        }
+
+        if !self.metadata.supports_frame_conversion() {
+            return Err(LeibnizError::validation(format!(
+                "dimensionalization requires a translational state layout, got {:?}",
+                self.metadata.state_layout,
+            )));
+        }
+        let (states_6, masses, output_dim) = Self::extract_translational_states(
+            &self.states_flat,
+            self.dim,
+            self.metadata.state_layout,
+        )?;
+        let velocity_km_s = scaling.l_star / scaling.t_star;
+
+        let (dim_states, dim_times) = dimensionalize_synodic_trajectory(
+            &states_6,
+            &self.times,
+            scaling.l_star,
+            velocity_km_s,
+            scaling.t_star,
+        );
+
+        let new_flat = match masses.as_deref() {
+            Some(masses) => states6_with_mass_to_flat(&dim_states, masses),
+            None => states6_to_flat(&dim_states),
+        };
+        let new_metadata = TrajectoryMetadata {
+            epoch_et: self.metadata.epoch_et,
+            state_layout: self.metadata.state_layout,
+            accepted_steps: self.metadata.accepted_steps,
+            rejected_steps: self.metadata.rejected_steps,
+        };
+
+        Trajectory::new_internal(
+            dim_times,
+            new_flat,
+            output_dim,
+            self.frame.clone(),
+            UnitSystem::DimensionalKm,
+            new_metadata,
+            None,
+        )
+    }
+
     /// Convert this trajectory to a different reference frame.
     ///
     /// Computes a [`FrameTransform`] at each epoch via
@@ -807,21 +872,25 @@ impl Trajectory {
         scaling: Option<&Cr3bpScaling>,
         ctx: &Context<'_>,
     ) -> LeibnizResult<Trajectory> {
-        // 1. Dimensionalize if nondimensional.
-        let traj = if self.units == UnitSystem::Nondimensional {
+        if self.units == UnitSystem::Nondimensional {
             let s = scaling.ok_or_else(|| {
                 LeibnizError::validation("scaling is required for nondimensional trajectories")
             })?;
-            self.dimensionalize(s)?
-        } else {
-            self.clone()
-        };
+            if self.frame == *target {
+                return self.dimensionalize_synodic(s);
+            }
 
-        // 2. Frame transform if needed.
-        if traj.frame == *target {
-            return Ok(traj);
+            let traj = self.dimensionalize(s)?;
+            if traj.frame == *target {
+                return Ok(traj);
+            }
+            return traj.transform_frame(target, ctx);
         }
-        traj.transform_frame(target, ctx)
+
+        if self.frame == *target {
+            return Ok(self.clone());
+        }
+        self.transform_frame(target, ctx)
     }
 
     // ------------------------------------------------------------------
@@ -2272,6 +2341,49 @@ mod tests {
     }
 
     #[test]
+    fn dimensionalize_synodic_should_scale_without_rotating_axes() {
+        let scaling = earth_moon_scaling();
+        let state = [1.0, 0.5, -0.25, 0.1, 0.2, -0.3];
+        let traj = Trajectory::new(
+            vec![1.0],
+            state.to_vec(),
+            6,
+            cr3bp_nondim_frame(),
+            UnitSystem::Nondimensional,
+            TrajectoryMetadata {
+                epoch_et: None,
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 10,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .unwrap();
+
+        let result = traj.dimensionalize_synodic(&scaling).unwrap();
+
+        let v_star = scaling.l_star / scaling.t_star;
+        let s = result.state_at_index(0).unwrap();
+        assert!((s[0] - scaling.l_star).abs() < 1e-6, "x position: {}", s[0]);
+        assert!(
+            (s[1] - 0.5 * scaling.l_star).abs() < 1e-6,
+            "y position: {}",
+            s[1]
+        );
+        assert!(
+            (s[2] + 0.25 * scaling.l_star).abs() < 1e-6,
+            "z position: {}",
+            s[2]
+        );
+        assert!((s[3] - 0.1 * v_star).abs() < 1e-12, "vx: {}", s[3]);
+        assert!((s[4] - 0.2 * v_star).abs() < 1e-12, "vy: {}", s[4]);
+        assert!((s[5] + 0.3 * v_star).abs() < 1e-12, "vz: {}", s[5]);
+        assert!((result.times()[0] - scaling.t_star).abs() < 1e-6);
+        assert_eq!(*result.frame(), cr3bp_nondim_frame());
+        assert_eq!(result.units(), UnitSystem::DimensionalKm);
+    }
+
+    #[test]
     fn dimensionalize_should_fail_for_dimensional_trajectory() {
         let scaling = earth_moon_scaling();
         let traj = Trajectory::new(
@@ -2343,6 +2455,43 @@ mod tests {
         let result = traj.to_target_frame(&target, None, &ctx).unwrap();
         assert_eq!(result.states_flat(), traj.states_flat());
         assert_eq!(*result.frame(), sample_frame());
+    }
+
+    #[test]
+    fn to_target_frame_should_dimensionalize_synodic_when_target_is_same_cr3bp_frame() {
+        let mock = MockSpice;
+        let bodies = crate::environment::bodies::BodyRegistry::new();
+        let ctx = crate::runtime::context::Context::new(&mock, &bodies);
+        let scaling = earth_moon_scaling();
+        let target = cr3bp_nondim_frame();
+        let state = [1.0, 0.5, 0.0, 0.0, 0.25, 0.0];
+        let traj = Trajectory::new(
+            vec![1.0],
+            state.to_vec(),
+            6,
+            target.clone(),
+            UnitSystem::Nondimensional,
+            TrajectoryMetadata {
+                epoch_et: None,
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 10,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .unwrap();
+
+        let result = traj.to_target_frame(&target, Some(&scaling), &ctx).unwrap();
+
+        let s = result.state_at_index(0).unwrap();
+        assert!((s[0] - scaling.l_star).abs() < 1e-6, "x position: {}", s[0]);
+        assert!(
+            (s[1] - 0.5 * scaling.l_star).abs() < 1e-6,
+            "y position: {}",
+            s[1]
+        );
+        assert_eq!(*result.frame(), target);
+        assert_eq!(result.units(), UnitSystem::DimensionalKm);
     }
 
     #[test]
