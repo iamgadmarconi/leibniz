@@ -13,7 +13,9 @@ use crate::{
     environment::frames::{
         FrameBundle, FrameContext, finite_difference_rotation_rate,
         frame::{Frame, FrameAxes, LocalOrbitalType},
-        mul_mat3_vec3, orientation::axes_rotation_to_j2000_batch, resolve_trajectory_times,
+        mul_mat3_vec3,
+        orientation::axes_rotation_to_j2000_batch,
+        resolve_trajectory_times,
     },
     math::numerics::math::{add3, sub3, transpose3},
     runtime::{
@@ -90,8 +92,10 @@ pub(crate) fn relative_spacecraft_states_at_samples(
         ))
     })?;
 
-    let (reference_body, ref_positions) = require_reference_positions(frame_name, frame, frame_ctx)?;
-    let ref_vel = resolve_reference_velocities(frame_ctx, reference_body, ref_positions, sample_times);
+    let (reference_body, ref_positions) =
+        require_reference_positions(frame_name, frame, frame_ctx)?;
+    let ref_vel =
+        resolve_reference_velocities(frame_ctx, reference_body, ref_positions, sample_times);
 
     let frame_times = frame_ctx
         .frame_defining_times()
@@ -106,8 +110,7 @@ pub(crate) fn relative_spacecraft_states_at_samples(
         lerp_state(bracket, &flat_states, 6, &mut traj_state);
         let traj_pos = [traj_state[0], traj_state[1], traj_state[2]];
 
-        let has_vel =
-            frame_states[bracket.lo].len() >= 6 && frame_states[bracket.hi].len() >= 6;
+        let has_vel = frame_states[bracket.lo].len() >= 6 && frame_states[bracket.hi].len() >= 6;
         let traj_vel = if has_vel {
             [traj_state[3], traj_state[4], traj_state[5]]
         } else {
@@ -116,7 +119,9 @@ pub(crate) fn relative_spacecraft_states_at_samples(
 
         let rel_pos = sub3(traj_pos, ref_positions[i]);
         let rel_vel = sub3(traj_vel, ref_vel[i]);
-        out.push([rel_pos[0], rel_pos[1], rel_pos[2], rel_vel[0], rel_vel[1], rel_vel[2]]);
+        out.push([
+            rel_pos[0], rel_pos[1], rel_pos[2], rel_vel[0], rel_vel[1], rel_vel[2],
+        ]);
     }
 
     Ok(out)

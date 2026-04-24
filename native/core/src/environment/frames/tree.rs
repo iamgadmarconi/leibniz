@@ -287,8 +287,8 @@ fn accumulate_to_ancestor(
 /// `child` relative to `parent` in J2000.
 ///
 /// For [`Barycenter`](EphemerisNode::Barycenter) children: queries SPICE for
-/// both primary and secondary relative to the parent, then averages the states
-/// (simple 0.5 weighting).
+/// both primary and secondary relative to the parent, then returns the
+/// mass-weighted barycenter using registered gravitational parameters.
 ///
 /// For all other cases: calls `spice.spkezr(child_target, et, "J2000", "NONE",
 /// parent_target)`.
@@ -315,13 +315,24 @@ fn spkezr_hop(
             let state_secondary =
                 ctx.spice()
                     .spkezr(&secondary_upper, et, "J2000", "NONE", &parent_target)?;
+            let primary_mu = body_mu(ctx, primary)?;
+            let secondary_mu = body_mu(ctx, secondary)?;
+            let total_mu = primary_mu + secondary_mu;
+            if !total_mu.is_finite() || total_mu <= 0.0 {
+                return Err(LeibnizError::runtime(format!(
+                    "invalid barycenter gravitational parameters for {}-{}",
+                    primary, secondary
+                )));
+            }
+            let primary_weight = primary_mu / total_mu;
+            let secondary_weight = secondary_mu / total_mu;
             Ok([
-                0.5 * (state_primary[0] + state_secondary[0]),
-                0.5 * (state_primary[1] + state_secondary[1]),
-                0.5 * (state_primary[2] + state_secondary[2]),
-                0.5 * (state_primary[3] + state_secondary[3]),
-                0.5 * (state_primary[4] + state_secondary[4]),
-                0.5 * (state_primary[5] + state_secondary[5]),
+                primary_weight * state_primary[0] + secondary_weight * state_secondary[0],
+                primary_weight * state_primary[1] + secondary_weight * state_secondary[1],
+                primary_weight * state_primary[2] + secondary_weight * state_secondary[2],
+                primary_weight * state_primary[3] + secondary_weight * state_secondary[3],
+                primary_weight * state_primary[4] + secondary_weight * state_secondary[4],
+                primary_weight * state_primary[5] + secondary_weight * state_secondary[5],
             ])
         }
         _ => {
@@ -332,6 +343,19 @@ fn spkezr_hop(
                 .spkezr(&child_target, et, "J2000", "NONE", &parent_target)
         }
     }
+}
+
+fn body_mu(ctx: &Context<'_>, name: &str) -> LeibnizResult<f64> {
+    ctx.bodies()
+        .get(name)
+        .map(|body| body.mu_km3_s2)
+        .filter(|mu| mu.is_finite() && *mu > 0.0)
+        .ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "missing positive gravitational parameter for barycenter body '{}'",
+                name
+            ))
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -581,6 +605,39 @@ mod tests {
             "vy: expected -1, got {}",
             result[4]
         );
+    }
+
+    #[test]
+    fn barycenter_hop_uses_mass_weighted_origin() {
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let barycenter = EphemerisNode::Barycenter {
+            primary: "earth".into(),
+            secondary: "moon".into(),
+        };
+
+        let state = spkezr_hop(&barycenter, &EphemerisNode::Ssb, 0.0, &ctx).unwrap();
+
+        let earth_mu = bodies.get("earth").unwrap().mu_km3_s2;
+        let moon_mu = bodies.get("moon").unwrap().mu_km3_s2;
+        let total_mu = earth_mu + moon_mu;
+        let expected_x = (earth_mu * 1.5e8 + moon_mu * (1.5e8 + 384_400.0)) / total_mu;
+        let expected_vy = (earth_mu * 30.0 + moon_mu * 31.0) / total_mu;
+
+        assert!(
+            (state[0] - expected_x).abs() < 1e-6,
+            "x: expected {}, got {}",
+            expected_x,
+            state[0]
+        );
+        assert!(
+            (state[4] - expected_vy).abs() < 1e-12,
+            "vy: expected {}, got {}",
+            expected_vy,
+            state[4]
+        );
+        assert!((state[0] - (1.5e8 + 192_200.0)).abs() > 100_000.0);
     }
 
     #[test]

@@ -265,6 +265,37 @@ pub fn dimensionalize_trajectory(
     (out_states, out_times)
 }
 
+/// Convert a nondimensional CR3BP synodic trajectory to dimensional synodic
+/// coordinates (km, km/s, seconds), preserving rotating-frame axes.
+///
+/// This is used when the target frame is still the CR3BP rotating frame. It
+/// intentionally does not apply [`rotating_to_inertial`]; it only changes the
+/// unit system.
+pub fn dimensionalize_synodic_trajectory(
+    states: &[[f64; 6]],
+    times: &[f64],
+    distance_km: f64,
+    velocity_km_s: f64,
+    time_scale_s: f64,
+) -> (Vec<[f64; 6]>, Vec<f64>) {
+    let mut out_states = Vec::with_capacity(states.len());
+    let mut out_times = Vec::with_capacity(times.len());
+
+    for (state, &t) in states.iter().zip(times.iter()) {
+        out_states.push([
+            state[0] * distance_km,
+            state[1] * distance_km,
+            state[2] * distance_km,
+            state[3] * velocity_km_s,
+            state[4] * velocity_km_s,
+            state[5] * velocity_km_s,
+        ]);
+        out_times.push(t * time_scale_s);
+    }
+
+    (out_states, out_times)
+}
+
 /// Maximum relative deviation of the Jacobi constant along a trajectory.
 ///
 /// Computes C at every row of `states` and returns
