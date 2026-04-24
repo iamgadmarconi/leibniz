@@ -11,7 +11,7 @@ def _ctx() -> Context:
 
 class TestCoverageAnalyzerContext:
     def test_create_analyzer_without_hidden_context(self):
-        analyzer = CoverageAnalyzer(reference_body="earth")
+        analyzer = CoverageAnalyzer()
         assert not hasattr(analyzer, "_ctx")
 
     def test_access_windows_requires_scenario_and_forwards_explicit_context(self, monkeypatch):
@@ -25,7 +25,6 @@ class TestCoverageAnalyzerContext:
             stations,
             native_ctx,
             *,
-            reference_body=None,
             time_span=None,
             sample_step_s,
         ):
@@ -33,7 +32,6 @@ class TestCoverageAnalyzerContext:
             captured["trajectory"] = trajectory
             captured["stations"] = stations
             captured["ctx"] = native_ctx
-            captured["reference_body"] = reference_body
             captured["time_span"] = time_span
             captured["sample_step_s"] = sample_step_s
             return [["window"]]
@@ -53,7 +51,7 @@ class TestCoverageAnalyzerContext:
             alt_km=0.1,
             to_native=lambda: "native-station",
         )
-        analyzer = CoverageAnalyzer(reference_body="earth")
+        analyzer = CoverageAnalyzer()
 
         result = analyzer.access_windows(
             "trajectory",
@@ -68,7 +66,7 @@ class TestCoverageAnalyzerContext:
         assert captured["trajectory"] == "trajectory"
         assert captured["stations"] == ["native-station"]
         assert captured["ctx"] is ctx.native
-        assert captured["reference_body"] == "earth"
+        assert "reference_body" not in captured
         assert captured["time_span"] is None
         assert captured["sample_step_s"] == 45.0
 
@@ -115,11 +113,12 @@ class TestCoverageAnalyzerContext:
         )
 
         instrument = SimpleNamespace(to_native=lambda: "native-instrument")
-        analyzer = CoverageAnalyzer(reference_body="earth")
+        analyzer = CoverageAnalyzer()
 
         result = analyzer.coverage_grid(
             "trajectory",
             instrument,
+            reference_body="earth",
             scenario=scenario,
             ctx=ctx,
             grid=CoverageGridConfig(resolution_deg=2.5),

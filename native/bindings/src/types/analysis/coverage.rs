@@ -200,12 +200,30 @@ pub struct GroundStation {
 #[pymethods]
 impl GroundStation {
     #[new]
-    #[pyo3(signature = (id, lat_deg, lon_deg, min_elevation_deg = 5.0, alt_km = 0.0))]
-    fn new(id: String, lat_deg: f64, lon_deg: f64, min_elevation_deg: f64, alt_km: f64) -> Self {
+    #[pyo3(signature = (
+        id,
+        lat_deg,
+        lon_deg,
+        min_elevation_deg = 5.0,
+        alt_km = 0.0,
+        body_name = "earth",
+        body_radius_km = 6378.137,
+    ))]
+    #[expect(clippy::too_many_arguments)]
+    fn new(
+        id: String,
+        lat_deg: f64,
+        lon_deg: f64,
+        min_elevation_deg: f64,
+        alt_km: f64,
+        body_name: &str,
+        body_radius_km: f64,
+    ) -> Self {
         Self {
             spec: GroundStationSpec::new(id, lat_deg, lon_deg)
                 .with_altitude(alt_km)
-                .with_min_elevation_deg(min_elevation_deg),
+                .with_min_elevation_deg(min_elevation_deg)
+                .with_body(body_name, body_radius_km),
         }
     }
 
@@ -232,6 +250,16 @@ impl GroundStation {
     #[getter]
     fn alt_km(&self) -> f64 {
         self.spec.alt_km
+    }
+
+    #[getter]
+    fn body_name(&self) -> &str {
+        &self.spec.body_name
+    }
+
+    #[getter]
+    fn body_radius_km(&self) -> f64 {
+        self.spec.body_radius_km
     }
 
     fn __repr__(&self) -> String {

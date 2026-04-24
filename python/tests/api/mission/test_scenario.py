@@ -162,6 +162,20 @@ def test_add_drag_is_declarative_only_and_does_not_expose_weather_policy():
     assert isinstance(perturbations[0], _native.ScenarioAtmosphericDrag)
 
 
+def test_add_gravity_egm2008_uses_spherical_harmonics_transport():
+    scenario = (
+        Scenario(epoch=0.0)
+        .add_body("earth", central=True)
+        .set_two_body(body="earth")
+        .add_gravity("earth", model="egm2008", degree=8, order=6)
+    )
+
+    perturbations = scenario.perturbations
+
+    assert len(perturbations) == 1
+    assert isinstance(perturbations[0], _native.ScenarioSphericalHarmonics)
+
+
 def test_nbody_builder_does_not_duplicate_world_metadata_on_python_dynamics():
     scenario = Scenario(epoch=0.0).add_body("earth", central=True).add_body("moon").set_nbody()
 

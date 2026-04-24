@@ -19,6 +19,8 @@ class GroundStation:
     lon_deg: float = 0.0  # geodetic longitude (degrees east)
     alt_km: float = 0.0  # altitude above reference sphere (km)
     min_elevation_deg: float = 5.0  # minimum elevation mask (degrees)
+    body_name: str = "earth"  # parent body catalog key (lowercase)
+    body_radius_km: float = 6378.137  # equatorial radius of the parent body (km)
 
     def to_native(self):
 
@@ -28,6 +30,8 @@ class GroundStation:
             lon_deg=self.lon_deg,
             min_elevation_deg=self.min_elevation_deg,
             alt_km=self.alt_km,
+            body_name=self.body_name,
+            body_radius_km=self.body_radius_km,
         )
 
 
