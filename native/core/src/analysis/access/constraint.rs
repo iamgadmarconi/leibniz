@@ -22,6 +22,7 @@ use crate::{
         rsw_basis_from_rv,
     },
     math::numerics::math::{dot3, mul_mat3_vec3, norm3, sub3, transpose3},
+    mission::scenario::BodyId,
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -335,6 +336,156 @@ impl AccessConstraint for LineOfSightConstraint {
 }
 
 // ---------------------------------------------------------------------------
+// OcclusionConstraint
+// ---------------------------------------------------------------------------
+
+/// Line of sight not blocked by any of several occulting bodies.
+///
+/// Unlike [`LineOfSightConstraint`] (single body, built from explicit radius),
+/// this constraint takes a list of body keys and resolves each body's radius
+/// from the [`BodyRegistry`] in the context at evaluation time. This is the
+/// typical entry point for inter-satellite access: pass every scenario body
+/// and let each one be checked as a potential occluder.
+///
+/// The resulting switching function is `max(g_i)` across all configured
+/// occluders — so it is satisfied (negative) only when *every* occluder is
+/// clear, and violated (positive) as soon as *any* occluder blocks the line
+/// of sight. This mirrors [`CompositeConstraint::and`] of per-body line-of-sight
+/// checks but avoids per-body allocation and reuses a single transform service.
+///
+/// Each occluder's geometric test is identical to [`LineOfSightConstraint`]:
+/// transform observer and target to that body's body-fixed frame (where the
+/// body is at the origin) and compute the minimum distance from the origin to
+/// the observer-target segment. If that distance is less than the body's
+/// radius (plus an optional skimming altitude), the line of sight is blocked.
+pub struct OcclusionConstraint {
+    occluders: Vec<OcclusionBody>,
+    /// Source frame for the input observer/target states. Defaults to
+    /// `Frame::j2000_earth_centered()` — override via
+    /// [`with_source_frame`](Self::with_source_frame) for multi-body scenarios.
+    source_frame: Frame,
+    skimming_altitude_km: f64,
+}
+
+struct OcclusionBody {
+    body_key: String,
+    body_frame: Frame,
+    radius_km: f64,
+}
+
+impl OcclusionConstraint {
+    /// Create an occlusion constraint from a list of body keys.
+    ///
+    /// Body radii are resolved from the registry's default solar system at
+    /// construction time. Returns a validation error if any body key is
+    /// unknown.
+    pub fn new(bodies: &[BodyId]) -> LeibnizResult<Self> {
+        let registry = crate::environment::bodies::global_body_registry();
+        let occluders: Vec<OcclusionBody> = bodies
+            .iter()
+            .map(|body_id| {
+                let body = registry.get(body_id.as_str()).ok_or_else(|| {
+                    LeibnizError::validation(format!(
+                        "OcclusionConstraint: body '{}' not found in registry",
+                        body_id.as_str()
+                    ))
+                })?;
+                Ok::<_, LeibnizError>(OcclusionBody {
+                    body_key: body.key.clone(),
+                    body_frame: Frame::body_fixed(&body.key),
+                    radius_km: body.radius_km,
+                })
+            })
+            .collect::<LeibnizResult<Vec<_>>>()?;
+
+        Ok(Self {
+            occluders,
+            source_frame: Frame::body_j2000("earth"),
+            skimming_altitude_km: 0.0,
+        })
+    }
+
+    /// Override the source frame for the input observer/target states.
+    ///
+    /// Use this when the states are not body-centered J2000 around Earth
+    /// (e.g., heliocentric or centered on a different scenario body).
+    pub fn with_source_frame(mut self, frame: Frame) -> Self {
+        self.source_frame = frame;
+        self
+    }
+
+    /// Set a minimum skimming altitude above the body surface for all occluders.
+    ///
+    /// A line of sight is considered blocked if it passes within
+    /// `body_radius + skimming_altitude` of the body center.
+    pub fn with_skimming_altitude(mut self, alt_km: f64) -> Self {
+        self.skimming_altitude_km = alt_km;
+        self
+    }
+
+    /// Number of configured occluders.
+    pub fn len(&self) -> usize {
+        self.occluders.len()
+    }
+
+    /// True when no occluders are configured.
+    pub fn is_empty(&self) -> bool {
+        self.occluders.is_empty()
+    }
+
+    /// Keys of the configured occluder bodies, in construction order.
+    pub fn body_keys(&self) -> Vec<&str> {
+        self.occluders.iter().map(|b| b.body_key.as_str()).collect()
+    }
+}
+
+impl AccessConstraint for OcclusionConstraint {
+    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
+        if self.occluders.is_empty() {
+            // No occluders configured: geometry alone, never blocked.
+            return f64::NEG_INFINITY;
+        }
+
+        let svc = FrameTransformService::new(ctx);
+        let mut worst = f64::NEG_INFINITY;
+        for body in &self.occluders {
+            let xf = match svc.compute(&self.source_frame, &body.body_frame, epoch_et, None) {
+                Ok(t) => t,
+                Err(_) => return f64::INFINITY,
+            };
+
+            let obs_bf = xf.apply(observer);
+            let tgt_bf = xf.apply(target);
+
+            let a = [obs_bf[0], obs_bf[1], obs_bf[2]];
+            let b = [tgt_bf[0], tgt_bf[1], tgt_bf[2]];
+
+            let ab = sub3(b, a);
+            let ab_sq = dot3(ab, ab);
+
+            let min_dist = if ab_sq < 1e-30 {
+                norm3(a)
+            } else {
+                let t = (-dot3(a, ab) / ab_sq).clamp(0.0, 1.0);
+                let closest = [a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2]];
+                norm3(closest)
+            };
+
+            let g_body = (body.radius_km + self.skimming_altitude_km) - min_dist;
+            // AND across occluders: max(g_i). Any g_body > 0 means blocked.
+            if g_body > worst {
+                worst = g_body;
+            }
+        }
+        worst
+    }
+
+    fn name(&self) -> &str {
+        "occlusion"
+    }
+}
+
+// ---------------------------------------------------------------------------
 // FovConstraint
 // ---------------------------------------------------------------------------
 
@@ -434,6 +585,7 @@ const _: () = {
     assert_send_sync::<CompositeConstraint>();
     assert_send_sync::<ElevationConstraint>();
     assert_send_sync::<LineOfSightConstraint>();
+    assert_send_sync::<OcclusionConstraint>();
     assert_send_sync::<FovConstraint>();
 };
 

@@ -26,22 +26,20 @@ class CoverageAnalyzer:
 
     Usage::
 
-        analyzer = CoverageAnalyzer(reference_body="earth")
+        analyzer = CoverageAnalyzer()
 
         windows = analyzer.access_windows(trajectory, stations, scenario=scenario, ctx=ctx)
-        grid    = analyzer.coverage_grid(trajectory, instrument, scenario=scenario, ctx=ctx)
+        grid    = analyzer.coverage_grid(
+            trajectory, instrument, reference_body="earth", scenario=scenario, ctx=ctx
+        )
     """
 
     def __init__(
         self,
         *,
-        reference_body: str | None = None,
         body_radius_km: float | None = None,
     ) -> None:
         self._body_radius_km = body_radius_km
-        self._reference_body = (
-            reference_body.strip().lower() if reference_body is not None else None
-        )
 
     # -- Access windows --------------------------------------------------------
 
@@ -56,6 +54,9 @@ class CoverageAnalyzer:
         sample_step_s: float = 30.0,
     ) -> list[list]:
         """Compute access windows between a trajectory and ground stations.
+
+        Each station's parent body is read from ``station.body_name``; all
+        stations in one call must share the same body.
 
         Args:
             trajectory: Trajectory object (must have epoch_et).
@@ -72,7 +73,48 @@ class CoverageAnalyzer:
             trajectory,
             [station.to_native() for station in stations],
             ctx.native,
-            reference_body=self._reference_body,
+            time_span=time_span,
+            sample_step_s=sample_step_s,
+        )
+
+    # -- Inter-satellite access -----------------------------------------------
+
+    def inter_satellite_access(
+        self,
+        trajectory_a,
+        trajectory_b,
+        *,
+        scenario: Scenario,
+        ctx: Context,
+        occluder_bodies: list[str] | None = None,
+        time_span: tuple[float, float] | None = None,
+        sample_step_s: float = 30.0,
+    ):
+        """Compute inter-satellite access windows between two trajectories.
+
+        Args:
+            trajectory_a: Observer trajectory (must have epoch_et).
+            trajectory_b: Target trajectory (must have epoch_et).
+            scenario: Scenario describing the world (bodies, central body).
+            ctx: Runtime context with a loaded SPICE backend.
+            occluder_bodies: List of body keys that may occlude the line of
+                sight. When ``None`` (default), every body in the scenario is
+                treated as a potential occluder. When ``[]``, no occlusion
+                constraint is applied — the resulting windows span the full
+                time range (pure geometry, no occlusion).
+            time_span: Optional ``(start_et, end_et)`` override. Defaults to
+                ``trajectory_a``'s absolute time bounds.
+            sample_step_s: Sample interval for coarse search (seconds).
+
+        Returns:
+            List of access windows.
+        """
+        return _native.compute_inter_satellite_access(
+            scenario.to_native_spec(),
+            trajectory_a,
+            trajectory_b,
+            ctx.native,
+            occluder_bodies=occluder_bodies,
             time_span=time_span,
             sample_step_s=sample_step_s,
         )
@@ -84,6 +126,7 @@ class CoverageAnalyzer:
         trajectory,
         instrument: Instrument,
         *,
+        reference_body: str,
         scenario: Scenario,
         ctx: Context,
         time_span: tuple[float, float] | None = None,
@@ -95,6 +138,9 @@ class CoverageAnalyzer:
         Args:
             trajectory: Trajectory object (must have epoch_et).
             instrument: Sensor instrument.
+            reference_body: Parent body (catalog key) that the coverage grid
+                is expressed over. Passed directly through to the native
+                scenario-backed coverage service.
             time_span: Optional (start_et, end_et) override.
             grid: Coverage grid config.
             sample_step_s: Sample interval for coarse search (seconds).
@@ -116,7 +162,7 @@ class CoverageAnalyzer:
             trajectory,
             instrument.to_native(),
             ctx.native,
-            reference_body=self._reference_body,
+            reference_body=reference_body,
             time_span=time_span,
             grid=native_grid,
             sample_step_s=sample_step_s,

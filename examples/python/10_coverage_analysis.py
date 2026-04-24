@@ -76,7 +76,7 @@ stations = [
 station_labels = ["Goldstone (DSS-14)", "Canberra (DSS-43)", "Madrid (DSS-63)"]
 station_colors = ["tab:blue", "tab:green", "tab:orange"]
 
-analyzer = CoverageAnalyzer(reference_body="earth", body_radius_km=R)
+analyzer = CoverageAnalyzer(body_radius_km=R)
 
 print("\n  Computing access windows...")
 try:

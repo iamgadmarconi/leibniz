@@ -192,7 +192,7 @@ class Scenario:
         key = self._canonicalize(body_name)
         payload: object
         if model == "egm2008":
-            payload = _native.ScenarioEgm2008.declarative(key, degree, order=order)
+            payload = _native.ScenarioSphericalHarmonics.declarative(key, degree, order=order)
         else:
             payload = _native.ScenarioZonalHarmonics.declarative(key, degree)
         self._set_perturbation(key, "gravity", payload)
