@@ -19,8 +19,9 @@ use crate::{
 
 /// Atmospheric drag perturbation backed by a pluggable atmosphere model.
 ///
-/// Works in km / km/s.  Density is converted from kg/m^3 to kg/km^3
-/// internally so the resulting acceleration comes out in km/s^2.
+/// Works in km / km/s.  Density is converted from kg/m^3 to kg/km^3 and
+/// reference area from m^2 to km^2 so the resulting acceleration comes
+/// out in km/s^2.
 #[derive(Debug, Clone, Copy)]
 pub struct DragParameters {
     pub cd: f64,
@@ -97,8 +98,8 @@ impl DragWithAtmosphereModel {
         }
     }
 
-    fn area_over_mass(&self, current_mass_kg: f64) -> f64 {
-        self.area_m2 / current_mass_kg
+    fn area_over_mass_km2_per_kg(&self, current_mass_kg: f64) -> f64 {
+        (self.area_m2 * 1.0e-6) / current_mass_kg
     }
 
     fn acceleration_impl(
@@ -160,7 +161,7 @@ impl DragWithAtmosphereModel {
         let vrel_mag = norm3(vrel);
         let factor = 0.5
             * self.cd
-            * self.area_over_mass(current_mass_kg)
+            * self.area_over_mass_km2_per_kg(current_mass_kg)
             * rho
             * KG_PER_M3_TO_KG_PER_KM3
             * vrel_mag;
@@ -463,6 +464,42 @@ mod tests {
         drag.acceleration_for_state(0.0, &translational.encode(), &mut accel);
 
         assert_eq!(accel, [0.0; 3]);
+    }
+
+    #[test]
+    fn drag_magnitude_matches_si_formula_at_400km() {
+        let drag = DragWithAtmosphereModel::new(
+            DragParameters {
+                cd: 2.2,
+                area_m2: AreaM2::new(10.0),
+                body_radius_km: BodyRadiusKm::new(6378.0),
+                omega: [0.0, 0.0, 0.0],
+            },
+            &super::PerturbationProviders::default(),
+            Box::new(FixedAtmosphere(2.36e-12)),
+        );
+
+        let state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [6778.0, 0.0, 0.0],
+                velocity: [0.0, 7.67, 0.0],
+            },
+            mass_kg: 1000.0,
+        };
+        let mut accel = [0.0; 3];
+        drag.acceleration_for_state(0.0, &state.encode(), &mut accel);
+
+        // Reference SI calculation:
+        //   a_si = 0.5 * Cd * (A/m) * rho * v^2
+        //        = 0.5 * 2.2 * (10/1000) * 2.36e-12 * 7670^2 m/s^2
+        //        = 1.527e-6 m/s^2 = 1.527e-9 km/s^2
+        let a_mag = (accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2]).sqrt();
+        let expected_km_s2 = 1.527e-9;
+        let rel_err = (a_mag - expected_km_s2).abs() / expected_km_s2;
+        assert!(
+            rel_err < 1.0e-3,
+            "drag magnitude {a_mag} km/s^2 should match SI formula {expected_km_s2} km/s^2"
+        );
     }
 
     #[test]
