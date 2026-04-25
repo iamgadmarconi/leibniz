@@ -389,7 +389,7 @@ class Transfer:
 
         return _native.compute_tisserand_grids_transfer(
             body_names, [v_inf_min, v_inf_max], n_contours, n_points,
-            ctx.native,
+            ctx=ctx.native,
             colors=colors,
         )
 
