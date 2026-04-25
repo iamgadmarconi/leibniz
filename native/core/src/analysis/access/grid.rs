@@ -9,6 +9,8 @@
 //! The grid is embarrassingly parallel — cells are evaluated via rayon
 //! `par_iter`.
 
+use std::sync::Arc;
+
 use rayon::prelude::*;
 
 use crate::{
@@ -16,7 +18,7 @@ use crate::{
         access::{
             computation::{AccessConfig, AccessWindow, compute_access},
             constraint::{AccessConstraint, FovConstraint},
-            provider::{StateProvider, SurfacePoint},
+            provider::{BatchedSurfacePoint, StateProvider, SurfacePoint},
         },
         coverage::{
             grid::{CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary},
@@ -111,11 +113,53 @@ pub fn compute_coverage_grid(
         .map(|(_, sensor)| FovConstraint::from_sensor(sensor))
         .collect();
 
+    // --- 2b. Precompute body_fixed → J2000 rotations on the uniform sample
+    // grid.  Every cell on the same body shares this cache; without it,
+    // each cell would issue its own SPICE sxform calls per sample step
+    // (≈1M serialized lock acquisitions for a 90×180 globe at 30s sampling
+    // — the exact bottleneck this batch path was added to dissolve).
+    //
+    // If the SPICE backend can't satisfy the batched lookup (NullSpice in
+    // unit tests, missing kernels at runtime), fall through to per-cell
+    // uncached `SurfacePoint`s.  The per-cell `compute_access` already
+    // swallows SPICE errors silently, so the result is consistent with
+    // the legacy behaviour.
+    let n_samples = ((time_span.1 - time_span.0) / sample_step_s).ceil() as usize + 1;
+    let sample_times_vec: Vec<f64> = (0..n_samples)
+        .map(|i| (time_span.0 + i as f64 * sample_step_s).min(time_span.1))
+        .collect();
+    let cache: Option<(Arc<Vec<f64>>, Arc<Vec<[[f64; 3]; 3]>>)> = ctx
+        .spice()
+        .validate_body_fixed_frame(body_name)
+        .and_then(|frame| ctx.spice().pxform_batch(&frame, "J2000", &sample_times_vec))
+        .ok()
+        .map(|rotations| (Arc::new(sample_times_vec), Arc::new(rotations)));
+
     // --- 3. Parallel per-cell computation ---
     let cells: Vec<CoverageCell> = grid_points
         .par_iter()
         .map(|&(lat_deg, lon_deg)| {
-            let point = SurfacePoint::new(lat_deg, lon_deg, 0.0, body_name, body_radius_km);
+            // Box the provider so the same `&dyn StateProvider` reference
+            // works whether or not the rotation cache is available.
+            let point: Box<dyn StateProvider> = match &cache {
+                Some((times, rotations)) => Box::new(BatchedSurfacePoint::new(
+                    lat_deg,
+                    lon_deg,
+                    0.0,
+                    body_name,
+                    body_radius_km,
+                    Arc::clone(times),
+                    sample_step_s,
+                    Arc::clone(rotations),
+                )),
+                None => Box::new(SurfacePoint::new(
+                    lat_deg,
+                    lon_deg,
+                    0.0,
+                    body_name,
+                    body_radius_km,
+                )),
+            };
 
             // Collect windows from all assets
             let mut all_windows: Vec<AccessWindow> = Vec::new();
@@ -136,7 +180,7 @@ pub fn compute_coverage_grid(
                 // which captures per-item failures without aborting the batch.
                 if let Ok(windows) = compute_access(
                     provider.as_ref(),
-                    &point,
+                    point.as_ref(),
                     &per_asset,
                     time_span,
                     sample_step_s,
