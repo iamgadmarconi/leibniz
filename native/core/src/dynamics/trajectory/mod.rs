@@ -446,7 +446,7 @@ impl Trajectory {
         ctx: &Context<'_>,
     ) -> LeibnizResult<Trajectory> {
         let target = Frame::new(self.frame.origin.clone(), FrameAxes::Inertial(target_axes));
-        self.transform_frame(&target, ctx)
+        self.transform_frame(&target, ctx, None)
     }
 
     /// Normalize one translational state vector into the requested inertial axes.
@@ -657,15 +657,26 @@ impl Trajectory {
     ///
     /// Returns an error if `epoch_et` is missing, the state layout does not
     /// support full-state frame conversion, or any SPICE call fails.
-    pub fn transform_frame(&self, target: &Frame, ctx: &Context<'_>) -> LeibnizResult<Trajectory> {
-        if self.frame == *target {
+    pub fn transform_frame(
+        &self,
+        target: &Frame,
+        ctx: &Context<'_>,
+        reference: Option<&Trajectory>,
+    ) -> LeibnizResult<Trajectory> {
+        if self.frame == *target && reference.is_none() {
             return Ok(self.clone());
         }
 
         // Local orbital frames need the full trajectory for batch basis
         // computation and finite-differenced rotation rates (R_dot).
         if let FrameAxes::LocalOrbital(lot) = &target.axes {
-            return self.transform_to_local_orbital(target, *lot, ctx);
+            return self.transform_to_local_orbital(target, *lot, ctx, reference);
+        }
+
+        if reference.is_some() {
+            return Err(LeibnizError::validation(
+                "reference trajectory is only meaningful for local orbital target frames",
+            ));
         }
 
         let epoch_et = self.metadata.epoch_et.ok_or_else(|| {
@@ -730,23 +741,33 @@ impl Trajectory {
 
     /// Transform this trajectory to a local orbital frame (LVLH, VNB, RTN, etc.).
     ///
-    /// Computes basis matrices from the trajectory's own states (position and
-    /// velocity relative to the frame origin), finite-differences R_dot across
-    /// the full time series, then applies the transport theorem at each point:
+    /// Computes basis matrices from the basis-defining trajectory's position
+    /// and velocity (relative to the frame origin), finite-differences R_dot
+    /// across the full time series, then applies the transport theorem at
+    /// each point:
     ///
     /// ```text
-    /// r' = R * r
-    /// v' = R_dot * r + R * v
+    /// r' = R * (r_self - r_basis)
+    /// v' = R_dot * (r_self - r_basis) + R * (v_self - v_basis)
     /// ```
     ///
-    /// When the trajectory origin matches the target origin (the common case),
-    /// no ephemeris/SPICE queries are needed — the trajectory states are already
-    /// the relative position and velocity.
+    /// When `reference` is `None`, the basis-defining trajectory is `self` and
+    /// `r_basis = v_basis = 0` is implied — the result is body-centered LVLH
+    /// where `self` lies along the radial axis at `[|r|, 0, 0]`.
+    ///
+    /// When `reference` is `Some(ref)`, the basis is computed from `ref`'s
+    /// states and the output is centered on `ref` — `ref` itself maps to the
+    /// origin and other trajectories are placed relative to it. The reference
+    /// must share the same time grid as `self`.
+    ///
+    /// When trajectory origins match the target origin (the common case), no
+    /// ephemeris/SPICE queries are needed.
     fn transform_to_local_orbital(
         &self,
         target: &Frame,
         lot: LocalOrbitalType,
         ctx: &Context<'_>,
+        reference: Option<&Trajectory>,
     ) -> LeibnizResult<Trajectory> {
         let epoch_et = self.metadata.epoch_et.ok_or_else(|| {
             LeibnizError::validation(
@@ -773,60 +794,121 @@ impl Trajectory {
             LocalOrbitalType::Vnb | LocalOrbitalType::Tnw => vnb_basis_from_rv,
         };
 
-        let origins_match = self.frame.origin == target.origin;
+        // Resolve the basis-defining trajectory. When a reference is provided,
+        // its time grid must match self's so the same R_dot can be applied to
+        // every output sample.
+        let ref_data = match reference {
+            None => None,
+            Some(ref_traj) => {
+                if ref_traj.times.len() != self.times.len()
+                    || ref_traj
+                        .times
+                        .iter()
+                        .zip(self.times.iter())
+                        .any(|(a, b)| (a - b).abs() > 1e-9)
+                {
+                    return Err(LeibnizError::validation(
+                        "reference trajectory must share the same time grid as self",
+                    ));
+                }
+                if !ref_traj.metadata.supports_frame_conversion() {
+                    return Err(LeibnizError::validation(format!(
+                        "reference trajectory layout does not support frame conversion: {:?}",
+                        ref_traj.metadata.state_layout,
+                    )));
+                }
+                let (ref_states, _, _) = Self::extract_translational_states(
+                    &ref_traj.states_flat,
+                    ref_traj.dim,
+                    ref_traj.metadata.state_layout,
+                )?;
+                Some((ref_traj, ref_states))
+            }
+        };
 
-        // Compute relative states (relative to target origin) and basis matrices.
-        let (rel_states, bases): (Vec<[f64; 6]>, Vec<[[f64; 3]; 3]>) = if origins_match {
-            // Common case: trajectory is already body-centered, no SPICE needed.
-            states_6
+        let abs_times: Vec<f64> = self.times.iter().map(|&t| epoch_et + t).collect();
+
+        // Bring an arbitrary trajectory's states into target-origin coords. When
+        // origins already match, the input states are returned untouched.
+        let shift_to_target = |source_origin: &FrameOrigin,
+                               src_states: &[[f64; 6]]|
+         -> LeibnizResult<Vec<[f64; 6]>> {
+            if *source_origin == target.origin {
+                return Ok(src_states.to_vec());
+            }
+            let source_node =
+                crate::environment::frames::tree::EphemerisNode::from_origin(source_origin);
+            let target_node =
+                crate::environment::frames::tree::EphemerisNode::from_origin(&target.origin);
+            src_states
                 .iter()
-                .map(|s| {
-                    let r = [s[0], s[1], s[2]];
-                    let v = [s[3], s[4], s[5]];
-                    (*s, basis_fn(r, v))
-                })
-                .unzip()
-        } else {
-            // Origin mismatch: shift origin via SPICE, then compute basis.
-            states_6
-                .iter()
-                .zip(self.times.iter())
-                .map(|(s, &t)| {
-                    let et = epoch_et + t;
-                    let source_node = crate::environment::frames::tree::EphemerisNode::from_origin(
-                        &self.frame.origin,
-                    );
-                    let target_node = crate::environment::frames::tree::EphemerisNode::from_origin(
-                        &target.origin,
-                    );
+                .zip(abs_times.iter())
+                .map(|(s, &et)| {
                     let shift = crate::environment::frames::tree::translate_between(
                         &source_node,
                         &target_node,
                         et,
                         ctx,
                     )?;
-                    let rel = shift.apply(s);
-                    let r = [rel[0], rel[1], rel[2]];
-                    let v = [rel[3], rel[4], rel[5]];
-                    Ok((rel, basis_fn(r, v)))
+                    Ok(shift.apply(s))
                 })
-                .collect::<LeibnizResult<Vec<_>>>()?
-                .into_iter()
-                .unzip()
+                .collect::<LeibnizResult<Vec<_>>>()
         };
 
-        // Finite-difference R_dot for velocity transport theorem.
-        let abs_times: Vec<f64> = self.times.iter().map(|&t| epoch_et + t).collect();
+        let self_target = shift_to_target(&self.frame.origin, &states_6)?;
+
+        // Decide what defines the basis at each sample, and what (if anything)
+        // to subtract from `self` before rotating into the local-orbital axes.
+        //   - No reference: basis = self's own r,v; the implicit centre is the
+        //     target origin (origin term is zero); result = R * self_target.
+        //   - With reference: basis = ref's r,v in target-origin coords;
+        //     result = R * (self_target - ref_target).
+        let (bases, origin_term): (Vec<[[f64; 3]; 3]>, Vec<[f64; 6]>) = match &ref_data {
+            None => {
+                let bases = self_target
+                    .iter()
+                    .map(|s| {
+                        let r = [s[0], s[1], s[2]];
+                        let v = [s[3], s[4], s[5]];
+                        basis_fn(r, v)
+                    })
+                    .collect();
+                let zeros = vec![[0.0_f64; 6]; self_target.len()];
+                (bases, zeros)
+            }
+            Some((ref_traj, ref_states)) => {
+                let ref_target = shift_to_target(&ref_traj.frame.origin, ref_states)?;
+                let bases = ref_target
+                    .iter()
+                    .map(|s| {
+                        let r = [s[0], s[1], s[2]];
+                        let v = [s[3], s[4], s[5]];
+                        basis_fn(r, v)
+                    })
+                    .collect();
+                (bases, ref_target)
+            }
+        };
+
         let basis_rates = finite_difference_rotation_rate(&bases, &abs_times);
 
-        // Apply: r' = R * r, v' = R_dot * r + R * v
-        let transformed: Vec<[f64; 6]> = rel_states
+        // Apply: r' = R * (r_self - r_origin), v' = R_dot * (...) + R * (v_self - v_origin)
+        let transformed: Vec<[f64; 6]> = self_target
             .iter()
+            .zip(origin_term.iter())
             .zip(bases.iter())
             .zip(basis_rates.iter())
-            .map(|((s, basis), r_dot)| {
-                let r = [s[0], s[1], s[2]];
-                let v = [s[3], s[4], s[5]];
+            .map(|(((self_s, origin_s), basis), r_dot)| {
+                let r = [
+                    self_s[0] - origin_s[0],
+                    self_s[1] - origin_s[1],
+                    self_s[2] - origin_s[2],
+                ];
+                let v = [
+                    self_s[3] - origin_s[3],
+                    self_s[4] - origin_s[4],
+                    self_s[5] - origin_s[5],
+                ];
                 let r_new = mul_mat3_vec3(*basis, r);
                 let v_new = add3(mul_mat3_vec3(*r_dot, r), mul_mat3_vec3(*basis, v));
                 [r_new[0], r_new[1], r_new[2], v_new[0], v_new[1], v_new[2]]
@@ -871,26 +953,27 @@ impl Trajectory {
         target: &Frame,
         scaling: Option<&Cr3bpScaling>,
         ctx: &Context<'_>,
+        reference: Option<&Trajectory>,
     ) -> LeibnizResult<Trajectory> {
         if self.units == UnitSystem::Nondimensional {
             let s = scaling.ok_or_else(|| {
                 LeibnizError::validation("scaling is required for nondimensional trajectories")
             })?;
-            if self.frame == *target {
+            if self.frame == *target && reference.is_none() {
                 return self.dimensionalize_synodic(s);
             }
 
             let traj = self.dimensionalize(s)?;
-            if traj.frame == *target {
+            if traj.frame == *target && reference.is_none() {
                 return Ok(traj);
             }
-            return traj.transform_frame(target, ctx);
+            return traj.transform_frame(target, ctx, reference);
         }
 
-        if self.frame == *target {
+        if self.frame == *target && reference.is_none() {
             return Ok(self.clone());
         }
-        self.transform_frame(target, ctx)
+        self.transform_frame(target, ctx, reference)
     }
 
     // ------------------------------------------------------------------
@@ -2452,7 +2535,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = traj.to_target_frame(&target, None, &ctx).unwrap();
+        let result = traj.to_target_frame(&target, None, &ctx, None).unwrap();
         assert_eq!(result.states_flat(), traj.states_flat());
         assert_eq!(*result.frame(), sample_frame());
     }
@@ -2481,7 +2564,9 @@ mod tests {
         )
         .unwrap();
 
-        let result = traj.to_target_frame(&target, Some(&scaling), &ctx).unwrap();
+        let result = traj
+            .to_target_frame(&target, Some(&scaling), &ctx, None)
+            .unwrap();
 
         let s = result.state_at_index(0).unwrap();
         assert!((s[0] - scaling.l_star).abs() < 1e-6, "x position: {}", s[0]);
@@ -2507,7 +2592,7 @@ mod tests {
             FrameAxes::Inertial(InertialAxes::EclipJ2000),
         );
 
-        let result = traj.transform_frame(&target, &ctx).unwrap();
+        let result = traj.transform_frame(&target, &ctx, None).unwrap();
 
         assert_eq!(*result.frame(), target);
         assert_eq!(result.times(), traj.times());
@@ -2547,7 +2632,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = traj.transform_frame(&target, &ctx).unwrap();
+        let result = traj.transform_frame(&target, &ctx, None).unwrap();
 
         assert_eq!(result.dim(), 7);
         assert_eq!(
@@ -2578,7 +2663,10 @@ mod tests {
         )
         .unwrap();
 
-        let err = traj.transform_frame(&target, &ctx).unwrap_err().to_string();
+        let err = traj
+            .transform_frame(&target, &ctx, None)
+            .unwrap_err()
+            .to_string();
 
         assert!(err.contains("Variational42"), "unexpected error: {err}");
         assert!(!err.contains("dim="), "unexpected error: {err}");
@@ -2604,7 +2692,10 @@ mod tests {
         )
         .unwrap();
 
-        let err = traj.transform_frame(&target, &ctx).unwrap_err().to_string();
+        let err = traj
+            .transform_frame(&target, &ctx, None)
+            .unwrap_err()
+            .to_string();
 
         assert!(err.contains("Hamiltonian6"), "unexpected error: {err}");
         assert!(!err.contains("dim="), "unexpected error: {err}");
@@ -2632,7 +2723,10 @@ mod tests {
         )
         .unwrap();
 
-        let err = traj.transform_frame(&target, &ctx).unwrap_err().to_string();
+        let err = traj
+            .transform_frame(&target, &ctx, None)
+            .unwrap_err()
+            .to_string();
 
         assert!(err.contains("Arbitrary"), "unexpected error: {err}");
     }
@@ -2690,7 +2784,9 @@ mod tests {
         .unwrap();
 
         let target = Frame::sun_eclipj2000();
-        let result = traj.to_target_frame(&target, Some(&scaling), &ctx).unwrap();
+        let result = traj
+            .to_target_frame(&target, Some(&scaling), &ctx, None)
+            .unwrap();
 
         // After dimensionalize: x = 1.0 * 384400 = 384400 km (at t=0, rotating-to-inertial is identity)
         // After heliocentric: mock spkezr returns [100, 200, 300, 0, 0, 0] for each body,
@@ -2762,7 +2858,7 @@ mod tests {
         let ctx = crate::runtime::context::Context::new(&mock, &bodies);
         let traj = circular_orbit_trajectory(100);
         let target = Frame::lvlh("earth");
-        let result = traj.transform_frame(&target, &ctx).unwrap();
+        let result = traj.transform_frame(&target, &ctx, None).unwrap();
 
         let radius = 7000.0;
         for i in 0..result.n_points() {
@@ -2808,7 +2904,7 @@ mod tests {
         let ctx = crate::runtime::context::Context::new(&mock, &bodies);
         let traj = circular_orbit_trajectory(200);
         let target = Frame::lvlh("earth");
-        let result = traj.transform_frame(&target, &ctx).unwrap();
+        let result = traj.transform_frame(&target, &ctx, None).unwrap();
 
         // Skip first/last points (finite-difference edge effects)
         for i in 2..result.n_points() - 2 {
@@ -2832,7 +2928,7 @@ mod tests {
         let ctx = crate::runtime::context::Context::new(&mock, &bodies);
         let traj = circular_orbit_trajectory(100);
         let target = Frame::vnb("earth");
-        let result = traj.transform_frame(&target, &ctx).unwrap();
+        let result = traj.transform_frame(&target, &ctx, None).unwrap();
 
         let radius: f64 = 7000.0;
 
@@ -2881,7 +2977,7 @@ mod tests {
         // Same frame → should return clone
         let (mock, bodies) = mock_ctx();
         let ctx = crate::runtime::context::Context::new(&mock, &bodies);
-        let result = traj.transform_frame(&target, &ctx).unwrap();
+        let result = traj.transform_frame(&target, &ctx, None).unwrap();
         assert_eq!(result.states_flat(), traj.states_flat());
     }
 
@@ -2891,8 +2987,12 @@ mod tests {
         let (mock, bodies) = mock_ctx();
         let ctx = crate::runtime::context::Context::new(&mock, &bodies);
         let traj = circular_orbit_trajectory(50);
-        let lvlh_result = traj.transform_frame(&Frame::lvlh("earth"), &ctx).unwrap();
-        let rtn_result = traj.transform_frame(&Frame::rtn("earth"), &ctx).unwrap();
+        let lvlh_result = traj
+            .transform_frame(&Frame::lvlh("earth"), &ctx, None)
+            .unwrap();
+        let rtn_result = traj
+            .transform_frame(&Frame::rtn("earth"), &ctx, None)
+            .unwrap();
 
         for i in 0..traj.n_points() {
             let l = lvlh_result.state_at_index(i).unwrap();
@@ -2906,5 +3006,136 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn coplanar_circular_orbit_trajectory(
+        n: usize,
+        radius_km: f64,
+        time_span_s: f64,
+    ) -> Trajectory {
+        let mu: f64 = 398_600.4418;
+        let v_circ = (mu / radius_km).sqrt();
+
+        let mut times = Vec::with_capacity(n);
+        let mut states_flat = Vec::with_capacity(n * 6);
+        for i in 0..n {
+            let t = (i as f64) / ((n - 1) as f64) * time_span_s;
+            let theta = v_circ * t / radius_km;
+            times.push(t);
+            states_flat.extend_from_slice(&[
+                radius_km * theta.cos(),
+                radius_km * theta.sin(),
+                0.0,
+                -v_circ * theta.sin(),
+                v_circ * theta.cos(),
+                0.0,
+            ]);
+        }
+
+        Trajectory::new(
+            times,
+            states_flat,
+            6,
+            Frame::body_j2000("earth"),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: Some(0.0),
+                state_layout: StateLayout::Translational6,
+                accepted_steps: n,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn transform_to_lvlh_with_reference_centers_on_reference() {
+        // Two co-planar circular orbits, sc_2 starts 100 km radially above
+        // sc_1. In sc_1's LVLH frame:
+        //   - sc_1 itself sits at the origin (it IS the reference).
+        //   - sc_2 sits at [+100, 0, 0] at t=0 (radial offset).
+        //   - W component stays ~0 (coplanar), independent of orbital drift.
+        // Different orbital periods cause along-track drift, so the S
+        // component is only tested at t=0 where the geometry is exact.
+        let (mock, bodies) = mock_ctx();
+        let ctx = crate::runtime::context::Context::new(&mock, &bodies);
+        let sc1 = coplanar_circular_orbit_trajectory(50, 7000.0, 200.0);
+        let sc2 = coplanar_circular_orbit_trajectory(50, 7100.0, 200.0);
+        let target = Frame::lvlh("earth");
+
+        let sc1_in_sc1 = sc1.transform_frame(&target, &ctx, Some(&sc1)).unwrap();
+        let sc2_in_sc1 = sc2.transform_frame(&target, &ctx, Some(&sc1)).unwrap();
+
+        for i in 1..sc1.n_points() - 1 {
+            let s = sc1_in_sc1.state_at_index(i).unwrap();
+            let mag = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+            assert!(
+                mag < 1e-9,
+                "sc1 in own LVLH should be ~origin, got |r|={mag}"
+            );
+        }
+
+        let s0 = sc2_in_sc1.state_at_index(0).unwrap();
+        assert!(
+            (s0[0] - 100.0).abs() < 1e-6,
+            "sc2 t=0 R should be +100 km, got {}",
+            s0[0],
+        );
+        assert!(s0[1].abs() < 1e-6, "sc2 t=0 S should be 0, got {}", s0[1]);
+        assert!(s0[2].abs() < 1e-9, "sc2 t=0 W should be 0, got {}", s0[2]);
+
+        for i in 0..sc2.n_points() {
+            let s = sc2_in_sc1.state_at_index(i).unwrap();
+            assert!(
+                s[2].abs() < 1e-9,
+                "point {i}: sc2 W should stay 0 (coplanar), got {}",
+                s[2],
+            );
+            // Sanity: sc_2 must never collapse to sc_1's origin (the bug).
+            let mag = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+            assert!(
+                mag > 50.0,
+                "point {i}: sc2 should stay separated from sc1, got |r|={mag}",
+            );
+        }
+    }
+
+    #[test]
+    fn transform_to_lvlh_rejects_mismatched_reference_time_grid() {
+        let (mock, bodies) = mock_ctx();
+        let ctx = crate::runtime::context::Context::new(&mock, &bodies);
+        let sc1 = coplanar_circular_orbit_trajectory(50, 7000.0, 1000.0);
+        let sc2 = coplanar_circular_orbit_trajectory(40, 7100.0, 1000.0);
+        let err = sc2
+            .transform_frame(&Frame::lvlh("earth"), &ctx, Some(&sc1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("time grid"),
+            "expected time-grid validation error, got: {err}",
+        );
+    }
+
+    #[test]
+    fn transform_frame_rejects_reference_for_non_local_orbital_target() {
+        let (mock, bodies) = mock_ctx();
+        let ctx = crate::runtime::context::Context::new(&mock, &bodies);
+        let sc1 = coplanar_circular_orbit_trajectory(50, 7000.0, 1000.0);
+        let sc2 = coplanar_circular_orbit_trajectory(50, 7100.0, 1000.0);
+        // Pick a different inertial axis convention so the target frame
+        // doesn't match self.frame and the transform is actually attempted.
+        let target = Frame::new(
+            sc1.frame.origin.clone(),
+            FrameAxes::Inertial(InertialAxes::EclipJ2000),
+        );
+        let err = sc2
+            .transform_frame(&target, &ctx, Some(&sc1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("local orbital"),
+            "expected local-orbital-only error, got: {err}",
+        );
     }
 }

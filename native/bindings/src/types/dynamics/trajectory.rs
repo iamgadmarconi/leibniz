@@ -573,13 +573,21 @@ impl Trajectory {
     ///
     /// For CR3BP trajectories, pass ``l_star`` and ``t_star`` to
     /// dimensionalise before frame conversion.
-    #[pyo3(signature = (target, ctx, *, l_star=None, t_star=None))]
+    ///
+    /// For local-orbital targets (LVLH, RTN, VNB, QSW, TNW), passing a
+    /// ``reference`` trajectory expresses ``self`` in the local-orbital frame
+    /// defined by ``reference``: ``reference`` itself maps to the origin and
+    /// other trajectories sit at their relative position. The reference must
+    /// share the same time grid as ``self``. Without ``reference``, the
+    /// trajectory's own r/v defines the basis (body-centered LVLH).
+    #[pyo3(signature = (target, ctx, *, l_star=None, t_star=None, reference=None))]
     fn to_frame(
         &self,
         target: &PyFrame,
         ctx: &PyContext,
         l_star: Option<f64>,
         t_star: Option<f64>,
+        reference: Option<PyRef<'_, Trajectory>>,
     ) -> PyResult<Trajectory> {
         let ctx = &ctx.inner;
         let scaling = match (l_star, t_star) {
@@ -594,9 +602,10 @@ impl Trajectory {
                 ));
             }
         };
+        let reference_inner = reference.as_ref().map(|t| &t.inner);
         let result = self
             .inner
-            .to_target_frame(&target.inner, scaling.as_ref(), ctx)
+            .to_target_frame(&target.inner, scaling.as_ref(), ctx, reference_inner)
             .map_err(to_py_err)?;
         Self::from_core(result)
     }
@@ -625,7 +634,7 @@ impl Trajectory {
         let target = PyFrame {
             inner: Frame::new(FrameOrigin::Sun, self.inner.frame().axes.clone()),
         };
-        self.to_frame(&target, ctx, None, None)
+        self.to_frame(&target, ctx, None, None, None)
     }
 
     // ------------------------------------------------------------------

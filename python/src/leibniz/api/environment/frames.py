@@ -70,15 +70,24 @@ class Frames:
         frame_type: str,
         *,
         ctx: Context,
+        reference: Optional[Any] = None,
     ) -> _native.Trajectory:
         """Transform a trajectory into a different reference frame.
 
         Delegates to ``trajectory.to_frame()`` which performs the entire
         transform in Rust — no Python-side ephemeris fetching or data
         repacking needed.
+
+        For local-orbital targets (LVLH, RTN, VNB, QSW, TNW), pass
+        ``reference`` to express ``trajectory`` in the local-orbital frame
+        defined by another spacecraft's trajectory. Without ``reference``,
+        the trajectory's own r/v defines the basis (body-centered LVLH,
+        spacecraft on the radial axis at ``[|r|, 0, 0]``).
         """
         target = self._resolve_frame(frame_type)
-        return trajectory.to_frame(target, ctx.native)
+        if reference is None:
+            return trajectory.to_frame(target, ctx.native)
+        return trajectory.to_frame(target, ctx.native, reference=reference)
 
     # -- Basis vectors -------------------------------------------------------
 
