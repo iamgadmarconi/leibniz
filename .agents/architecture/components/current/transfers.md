@@ -35,6 +35,7 @@ Transfer analysis is split into two lanes: direct numeric utilities (Lambert, fl
 | `LambertBodyLookupTransferResult` | `native/core/src/dynamics/transfers/types.rs:281` | Named-body Lambert solution + states |
 | `LambertTrajectoryLookupTransferResult` | `native/core/src/dynamics/transfers/types.rs:290` | Trajectory-backed Lambert solution |
 | `LambertPorkchopBodyLookupTransferResult` | `native/core/src/dynamics/transfers/types.rs:298` | Named-body porkchop solution |
+| `LambertPropagationBodyLookupTransferResult` | `native/core/src/dynamics/transfers/types.rs` | Named-body Lambert solve + rendered arc + body ephemeris |
 | `FlybyBodyLookupTransferResult` | `native/core/src/dynamics/transfers/types.rs:305` | Flyby result + body radius |
 | `MgaSequenceEnumerationTransferResult` | `native/core/src/dynamics/transfers/types.rs:311` | Enumerated flyby sequences |
 | `MgaNamedSequenceTransferResult` | `native/core/src/dynamics/transfers/types.rs:402` | Optimized MGA solutions |
@@ -95,6 +96,7 @@ Transfer analysis is split into two lanes: direct numeric utilities (Lambert, fl
 | `TransferSpec::lambert_body_lookup` | `native/core/src/dynamics/transfers/types.rs:26` | Build named-body Lambert spec |
 | `TransferSpec::lambert_trajectory_lookup` | `native/core/src/dynamics/transfers/types.rs:53` | Build trajectory-backed Lambert spec |
 | `TransferSpec::lambert_porkchop_body_lookup` | `native/core/src/dynamics/transfers/types.rs:80` | Build porkchop spec |
+| `TransferSpec::lambert_propagation_body_lookup` | `native/core/src/dynamics/transfers/types.rs` | Build named-body Lambert solve+render spec |
 | `TransferSpec::flyby_body_lookup` | `native/core/src/dynamics/transfers/types.rs:106` | Build flyby spec |
 | `TransferSpec::tisserand_body_lookup` | `native/core/src/dynamics/transfers/types.rs:122` | Build Tisserand spec |
 | `TransferSpec::mga_sequence_enumeration` | `native/core/src/dynamics/transfers/types.rs:138` | Build MGA enumeration spec |
@@ -179,6 +181,7 @@ Transfer analysis is split into two lanes: direct numeric utilities (Lambert, fl
 | `PorkchopResult` | `native/bindings/src/types/dynamics/transfer.rs:750` | Porkchop grid DTO |
 | `MgaSequenceEnumResult` | `native/bindings/src/types/dynamics/transfer.rs:862` | MGA enumeration DTO |
 | `MgaTransferPropagationResult` | `native/bindings/src/types/dynamics/transfer.rs:922` | MGA propagation DTO |
+| `LambertTransferPropagationResult` | `native/bindings/src/types/dynamics/transfer.rs` | Lambert solve + rendered arc + body ephemeris DTO |
 | `TisserandContour` | `native/bindings/src/types/dynamics/transfer.rs:994` | Single contour DTO |
 | `TisserandBodyGrid` | `native/bindings/src/types/dynamics/transfer.rs:1034` | Per-body grid DTO |
 | `MgaDecisionVector` | `native/bindings/src/types/dynamics/transfer.rs:1082` | Decision vector DTO |
@@ -193,6 +196,7 @@ Transfer analysis is split into two lanes: direct numeric utilities (Lambert, fl
 |----------|----------|-------------|
 | `solve_lambert` | `native/bindings/src/modules/dynamics/transfers.rs:86` | Direct Lambert solver (r1, r2, tof, mu) |
 | `solve_lambert_transfer` | `native/bindings/src/modules/dynamics/transfers.rs:142` | Named-body Lambert via TransferService |
+| `solve_lambert_propagation_transfer` | `native/bindings/src/modules/dynamics/transfers.rs` | Named-body Lambert + arc + body ephemeris via TransferService |
 | `solve_lambert_trajectory_transfer` | `native/bindings/src/modules/dynamics/transfers.rs:223` | Trajectory-backed Lambert via service |
 | `solve_porkchop_transfer` | `native/bindings/src/modules/dynamics/transfers.rs:298` | Named-body porkchop via service |
 | `solve_lambert_porkchop` | `native/bindings/src/modules/dynamics/transfers.rs:479` | Direct porkchop grid evaluation |
@@ -233,6 +237,7 @@ Transfer analysis is split into two lanes: direct numeric utilities (Lambert, fl
 | `Transfer.set_branch` | `python/src/leibniz/api/dynamics/transfers.py:274` | Set right/left multi-rev branch |
 | `Transfer.set_revolutions` | `python/src/leibniz/api/dynamics/transfers.py:279` | Set revolution count |
 | `Transfer.lambert` | `python/src/leibniz/api/dynamics/transfers.py:286` | Solve Lambert -> `solve_lambert_transfer` |
+| `Transfer.propagate_lambert` | `python/src/leibniz/api/dynamics/transfers.py` | Solve Lambert + render arc + body ephemeris -> `solve_lambert_propagation_transfer` |
 | `Transfer.porkchop` | `python/src/leibniz/api/dynamics/transfers.py:311` | Porkchop plot -> `solve_porkchop_transfer` |
 | `Transfer.flyby` | `python/src/leibniz/api/dynamics/transfers.py:351` | Flyby -> `compute_flyby_transfer` |
 | `Transfer.tisserand` | `python/src/leibniz/api/dynamics/transfers.py:375` | Tisserand -> `compute_tisserand_grids_transfer` |

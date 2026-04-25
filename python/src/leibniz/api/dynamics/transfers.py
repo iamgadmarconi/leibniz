@@ -306,6 +306,35 @@ class Transfer:
         self._cached_lambert_key = cache_key
         return raw
 
+    # -- Lambert with rendered arc -------------------------------------------
+
+    def propagate_lambert(
+        self,
+        *,
+        ctx: Context,
+        samples_per_arc: int = 400,
+    ):
+        """Solve the Lambert transfer and render the two-body arc + body ephemeris.
+
+        Mirrors :meth:`propagate_mga` for the single-leg case. Returns the
+        native ``LambertTransferPropagationResult`` which exposes
+        ``trajectory``, ``body_ephemeris``, plus the underlying solver
+        scalars (``v1``, ``v2``, ``c3_departure``, etc.).
+        """
+        return _native.solve_lambert_propagation_transfer(
+            self._dep_key,
+            self._arr_key,
+            self._departure_epoch,
+            self._arrival_epoch,
+            central_body=self._central_body,
+            revolutions=self._revolutions,
+            prograde=(self._direction == "prograde"),
+            path=self._path,
+            branch=self._branch,
+            samples_per_arc=max(int(samples_per_arc), 2),
+            ctx=ctx.native,
+        )
+
     # -- Porkchop ------------------------------------------------------------
 
     def porkchop(

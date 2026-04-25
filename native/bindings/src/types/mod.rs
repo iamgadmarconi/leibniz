@@ -50,6 +50,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<dynamics::transfer::PorkchopResult>()?;
     m.add_class::<dynamics::transfer::MgaSequenceEnumResult>()?;
     m.add_class::<dynamics::transfer::MgaTransferPropagationResult>()?;
+    m.add_class::<dynamics::transfer::LambertTransferPropagationResult>()?;
     m.add_class::<dynamics::transfer::TisserandContour>()?;
     m.add_class::<dynamics::transfer::TisserandBodyGrid>()?;
     m.add_class::<dynamics::transfer::MgaDecisionVector>()?;

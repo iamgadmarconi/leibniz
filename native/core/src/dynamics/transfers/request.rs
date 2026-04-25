@@ -29,6 +29,7 @@ pub(crate) enum PreparedTransferRequest {
     LambertBodyLookup(LambertBodyLookupRequest),
     LambertTrajectoryLookup(LambertTrajectoryLookupRequest),
     LambertPorkchopBodyLookup(LambertPorkchopBodyLookupRequest),
+    LambertPropagationBodyLookup(LambertPropagationBodyLookupRequest),
     FlybyBodyLookup(FlybyBodyLookupRequest),
     TisserandBodyLookup(TisserandBodyLookupRequest),
     MgaSequenceEnumeration(MgaSequenceEnumerationRequest),
@@ -73,6 +74,20 @@ pub(crate) struct LambertPorkchopBodyLookupRequest {
     pub prograde: bool,
     pub path: TransferPath,
     pub branch: MultiRevBranch,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LambertPropagationBodyLookupRequest {
+    pub(crate) scenario: Validated<ScenarioSpec>,
+    pub departure_body: String,
+    pub arrival_body: String,
+    pub departure_et: f64,
+    pub arrival_et: f64,
+    pub revolutions: usize,
+    pub prograde: bool,
+    pub path: TransferPath,
+    pub branch: MultiRevBranch,
+    pub samples_per_arc: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +276,21 @@ impl LambertPorkchopBodyLookupRequest {
         }
         require_strictly_increasing(&self.departure_epochs, "departure_epochs")?;
         require_strictly_increasing(&self.arrival_epochs, "arrival_epochs")?;
+        Ok(())
+    }
+}
+
+impl LambertPropagationBodyLookupRequest {
+    fn validate(&self) -> LeibnizResult<()> {
+        require_positive_finite(
+            self.arrival_et - self.departure_et,
+            "Lambert propagation transfer time of flight",
+        )?;
+        if self.samples_per_arc < 2 {
+            return Err(LeibnizError::validation(
+                "samples_per_arc must be at least 2",
+            ));
+        }
         Ok(())
     }
 }
@@ -565,6 +595,51 @@ impl TransferRequest {
                         },
                     )
                 }
+                TransferStrategySpec::LambertPropagationBodyLookup {
+                    departure_body,
+                    arrival_body,
+                    departure_et,
+                    arrival_et,
+                    central_body,
+                    revolutions,
+                    prograde,
+                    path,
+                    branch,
+                    samples_per_arc,
+                } => {
+                    let ctx = ctx.ok_or_else(|| {
+                        LeibnizError::validation(
+                            "named-body Lambert propagation requests require Context-backed normalization",
+                        )
+                    })?;
+                    let departure_body = normalize_body_id(departure_body)?;
+                    let arrival_body = normalize_body_id(arrival_body)?;
+                    let central_body = resolve_central_body(
+                        central_body.map(normalize_body_id).transpose()?,
+                        &departure_body,
+                        &arrival_body,
+                        ctx,
+                    )?;
+                    let scenario = build_transfer_scenario(
+                        &central_body,
+                        [departure_body.as_str(), arrival_body.as_str()],
+                        departure_et.min(arrival_et),
+                    )?;
+                    PreparedTransferRequest::LambertPropagationBodyLookup(
+                        LambertPropagationBodyLookupRequest {
+                            scenario,
+                            departure_body,
+                            arrival_body,
+                            departure_et,
+                            arrival_et,
+                            revolutions,
+                            prograde,
+                            path,
+                            branch,
+                            samples_per_arc,
+                        },
+                    )
+                }
                 TransferStrategySpec::FlybyBodyLookup {
                     body,
                     v_inf_in,
@@ -779,6 +854,7 @@ impl TransferRequest {
             PreparedTransferRequest::LambertBodyLookup(request) => request.validate(),
             PreparedTransferRequest::LambertTrajectoryLookup(request) => request.validate(),
             PreparedTransferRequest::LambertPorkchopBodyLookup(request) => request.validate(),
+            PreparedTransferRequest::LambertPropagationBodyLookup(request) => request.validate(),
             PreparedTransferRequest::FlybyBodyLookup(request) => request.validate(),
             PreparedTransferRequest::TisserandBodyLookup(request) => request.validate(),
             PreparedTransferRequest::MgaSequenceEnumeration(request) => request.validate(),

@@ -13,9 +13,9 @@ use super::{
     },
     request::{
         FlybyBodyLookupRequest, LambertBodyLookupRequest, LambertPorkchopBodyLookupRequest,
-        LambertTrajectoryLookupRequest, MgaNamedSequenceRequest, MgaSequenceEnumerationRequest,
-        MgaSolutionPropagationRequest, PreparedTransferRequest, TisserandBodyLookupRequest,
-        TransferRequest,
+        LambertPropagationBodyLookupRequest, LambertTrajectoryLookupRequest,
+        MgaNamedSequenceRequest, MgaSequenceEnumerationRequest, MgaSolutionPropagationRequest,
+        PreparedTransferRequest, TisserandBodyLookupRequest, TransferRequest,
     },
     tisserand::{TisserandBodySpec, compute_multi_body_grids},
     types::{
@@ -70,6 +70,11 @@ impl TransferService {
                     prepare_lambert_porkchop_body_lookup(request, ctx)?,
                 )
             }
+            PreparedTransferRequest::LambertPropagationBodyLookup(request) => {
+                PreparedTransferStrategy::LambertPropagationBodyLookup(
+                    prepare_lambert_propagation_body_lookup(request, ctx)?,
+                )
+            }
             PreparedTransferRequest::FlybyBodyLookup(request) => {
                 PreparedTransferStrategy::FlybyBodyLookup(prepare_flyby_body_lookup(request, ctx)?)
             }
@@ -111,6 +116,7 @@ enum PreparedTransferStrategy {
     LambertBodyLookup(PreparedLambertBodyLookup),
     LambertTrajectoryLookup(PreparedLambertTrajectoryLookup),
     LambertPorkchopBodyLookup(PreparedLambertPorkchopBodyLookup),
+    LambertPropagationBodyLookup(PreparedLambertPropagationBodyLookup),
     FlybyBodyLookup(PreparedFlybyBodyLookup),
     TisserandBodyLookup(PreparedTisserandBodyLookup),
     MgaSequenceEnumeration(PreparedMgaSequenceEnumeration),
@@ -323,6 +329,37 @@ struct PreparedLambertPorkchopBodyLookup {
     mu: f64,
 }
 
+#[derive(Clone)]
+struct PreparedLambertPropagationBodyLookup {
+    request: LambertRequest,
+    central_body: String,
+    mu: f64,
+    departure_body: String,
+    arrival_body: String,
+    departure_et: f64,
+    arrival_et: f64,
+    samples_per_arc: usize,
+    /// Spacecraft state at the departure body at `departure_et` (the position
+    /// component anchors the Lambert arc; the velocity component is the body's
+    /// heliocentric velocity, used downstream for `v_inf_departure`).
+    departure_state: SpacecraftState,
+    arrival_state: SpacecraftState,
+    /// Scenario time origin for `materialize_body_ephemeris` lookups.
+    time_origin_epoch: f64,
+    environment: Arc<dyn EnvironmentQuery>,
+}
+
+impl std::fmt::Debug for PreparedLambertPropagationBodyLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedLambertPropagationBodyLookup")
+            .field("central_body", &self.central_body)
+            .field("departure_body", &self.departure_body)
+            .field("arrival_body", &self.arrival_body)
+            .field("samples_per_arc", &self.samples_per_arc)
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 struct PreparedFlybyBodyLookup {
     v_inf_in: [f64; 3],
@@ -406,6 +443,67 @@ impl PreparedTransfer {
                     solution,
                     prepared.central_body,
                     prepared.mu,
+                ))
+            }
+            PreparedTransferStrategy::LambertPropagationBodyLookup(prepared) => {
+                let PreparedLambertPropagationBodyLookup {
+                    request,
+                    central_body,
+                    mu,
+                    departure_body,
+                    arrival_body,
+                    departure_et,
+                    arrival_et,
+                    samples_per_arc,
+                    departure_state,
+                    arrival_state,
+                    time_origin_epoch,
+                    environment,
+                } = prepared;
+
+                let solution = LambertService::solve(request)?;
+                let (departure_position, _) = departure_state.translational_components()?;
+                let state0 = [
+                    departure_position[0],
+                    departure_position[1],
+                    departure_position[2],
+                    solution.v1[0],
+                    solution.v1[1],
+                    solution.v1[2],
+                ];
+                let tof_seconds = arrival_et - departure_et;
+                let (sample_times, sample_states) =
+                    sample_two_body_segment(state0, tof_seconds, mu, samples_per_arc)?;
+                let states_flat = sample_states
+                    .iter()
+                    .flat_map(|state| state.iter().copied())
+                    .collect::<Vec<_>>();
+                let trajectory = make_translational_trajectory(
+                    sample_times.clone(),
+                    states_flat,
+                    &central_body,
+                    departure_et,
+                )?;
+                let body_ephemeris = materialize_body_ephemeris(
+                    environment.as_ref(),
+                    time_origin_epoch,
+                    &central_body,
+                    &[departure_body.clone(), arrival_body.clone()],
+                    &sample_times,
+                    departure_et,
+                )?;
+                Ok(TransferResult::with_lambert_propagation_body_lookup(
+                    solution,
+                    central_body,
+                    mu,
+                    departure_body,
+                    arrival_body,
+                    departure_et,
+                    arrival_et,
+                    departure_state,
+                    arrival_state,
+                    trajectory,
+                    body_ephemeris,
                 ))
             }
             PreparedTransferStrategy::FlybyBodyLookup(prepared) => {
@@ -986,6 +1084,72 @@ fn prepare_lambert_porkchop_body_lookup(
         },
         central_body: central_body.to_string(),
         mu: central.mu_km3_s2,
+    })
+}
+
+fn prepare_lambert_propagation_body_lookup(
+    request: LambertPropagationBodyLookupRequest,
+    ctx: Context<'_>,
+) -> LeibnizResult<PreparedLambertPropagationBodyLookup> {
+    let time_origin_epoch = request.scenario.epoch_et().ok_or_else(|| {
+        LeibnizError::validation(
+            "named-body Lambert propagation request requires scenario epoch_et",
+        )
+    })?;
+    let central_body = scenario_central_body(&request.scenario)?.to_string();
+    let environment = resolve_transfer_environment(
+        &request.scenario,
+        request.departure_et,
+        request.arrival_et,
+        ctx,
+    )?;
+    let central = resolved_body_from_environment(environment.as_ref(), &central_body)?;
+    let mu = central.mu_km3_s2;
+
+    let departure_state_vec = state_from_environment(
+        environment.as_ref(),
+        time_origin_epoch,
+        &request.departure_body,
+        request.departure_et,
+    )?;
+    let arrival_state_vec = state_from_environment(
+        environment.as_ref(),
+        time_origin_epoch,
+        &request.arrival_body,
+        request.arrival_et,
+    )?;
+    let lambert_request = LambertRequest::from_spec(LambertSpec {
+        r1: [
+            departure_state_vec[0],
+            departure_state_vec[1],
+            departure_state_vec[2],
+        ],
+        r2: [
+            arrival_state_vec[0],
+            arrival_state_vec[1],
+            arrival_state_vec[2],
+        ],
+        tof_seconds: request.arrival_et - request.departure_et,
+        revolutions: request.revolutions,
+        mu,
+        prograde: request.prograde,
+        path: request.path,
+        branch: request.branch,
+    })?;
+
+    Ok(PreparedLambertPropagationBodyLookup {
+        request: lambert_request,
+        central_body,
+        mu,
+        departure_body: request.departure_body,
+        arrival_body: request.arrival_body,
+        departure_et: request.departure_et,
+        arrival_et: request.arrival_et,
+        samples_per_arc: request.samples_per_arc.max(2),
+        departure_state: inertial_ephemeris_state(request.departure_et, departure_state_vec)?,
+        arrival_state: inertial_ephemeris_state(request.arrival_et, arrival_state_vec)?,
+        time_origin_epoch,
+        environment,
     })
 }
 

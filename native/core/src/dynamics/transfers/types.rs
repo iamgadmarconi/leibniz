@@ -161,6 +161,38 @@ impl TransferSpec {
             },
         }
     }
+
+    /// Solve a named-body Lambert AND render the resulting two-body arc plus
+    /// body ephemeris over the transfer window. Mirrors
+    /// [`Self::mga_solution_propagation`] for the single-leg Lambert case.
+    #[expect(clippy::too_many_arguments)]
+    pub fn lambert_propagation_body_lookup(
+        departure_body: String,
+        arrival_body: String,
+        departure_et: f64,
+        arrival_et: f64,
+        central_body: Option<String>,
+        revolutions: usize,
+        prograde: bool,
+        path: super::TransferPath,
+        branch: super::MultiRevBranch,
+        samples_per_arc: usize,
+    ) -> Self {
+        Self {
+            strategy: TransferStrategySpec::LambertPropagationBodyLookup {
+                departure_body,
+                arrival_body,
+                departure_et,
+                arrival_et,
+                central_body,
+                revolutions,
+                prograde,
+                path,
+                branch,
+                samples_per_arc,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +279,18 @@ pub enum TransferStrategySpec {
     MgaSolutionPropagation {
         solution: MgaTransferSolution,
         samples_per_leg: usize,
+    },
+    LambertPropagationBodyLookup {
+        departure_body: String,
+        arrival_body: String,
+        departure_et: f64,
+        arrival_et: f64,
+        central_body: Option<String>,
+        revolutions: usize,
+        prograde: bool,
+        path: super::TransferPath,
+        branch: super::MultiRevBranch,
+        samples_per_arc: usize,
     },
 }
 
@@ -430,6 +474,24 @@ pub struct MgaSolutionPropagationTransferResult {
     pub mu: f64,
 }
 
+/// Result of a single-leg Lambert solve combined with the rendered two-body
+/// arc and body ephemeris over the transfer window. Parallels
+/// [`MgaSolutionPropagationTransferResult`] for the Lambert lane.
+#[derive(Debug, Clone)]
+pub struct LambertPropagationBodyLookupTransferResult {
+    pub solution: LambertSolution,
+    pub central_body: String,
+    pub mu: f64,
+    pub departure_body: String,
+    pub arrival_body: String,
+    pub departure_epoch: f64,
+    pub arrival_epoch: f64,
+    pub departure_state: SpacecraftState,
+    pub arrival_state: SpacecraftState,
+    pub trajectory: Trajectory,
+    pub body_ephemeris: Vec<NamedTrajectory>,
+}
+
 #[derive(Debug, Clone)]
 pub enum TransferOutcome {
     ManifoldConnections,
@@ -441,6 +503,7 @@ pub enum TransferOutcome {
     MgaSequenceEnumeration(MgaSequenceEnumerationTransferResult),
     MgaNamedSequence(MgaNamedSequenceTransferResult),
     MgaSolutionPropagation(MgaSolutionPropagationTransferResult),
+    LambertPropagationBodyLookup(LambertPropagationBodyLookupTransferResult),
 }
 
 #[derive(Debug, Clone)]
@@ -609,6 +672,40 @@ impl TransferResult {
                 central_body,
                 mu,
             }),
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn with_lambert_propagation_body_lookup(
+        solution: LambertSolution,
+        central_body: String,
+        mu: f64,
+        departure_body: String,
+        arrival_body: String,
+        departure_epoch: f64,
+        arrival_epoch: f64,
+        departure_state: SpacecraftState,
+        arrival_state: SpacecraftState,
+        trajectory: Trajectory,
+        body_ephemeris: Vec<NamedTrajectory>,
+    ) -> Self {
+        Self::new(
+            TransferStrategyId::LambertPropagationBodyLookup,
+            TransferOutcome::LambertPropagationBodyLookup(
+                LambertPropagationBodyLookupTransferResult {
+                    solution,
+                    central_body,
+                    mu,
+                    departure_body,
+                    arrival_body,
+                    departure_epoch,
+                    arrival_epoch,
+                    departure_state,
+                    arrival_state,
+                    trajectory,
+                    body_ephemeris,
+                },
+            ),
         )
     }
 

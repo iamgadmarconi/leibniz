@@ -95,6 +95,14 @@ pub struct LambertPorkchopSolution {
     pub best_c3_departure: Option<f64>,
     pub best_v_inf_arrival: Option<f64>,
     pub best_tof_days: Option<f64>,
+    /// Departure epoch grid (ET seconds), one entry per departure column.
+    pub departures: Vec<f64>,
+    /// Arrival epoch grid (ET seconds), one entry per arrival row.
+    pub arrivals: Vec<f64>,
+    /// ET seconds at the best (lowest C3) departure cell.
+    pub best_departure_epoch: Option<f64>,
+    /// ET seconds at the best (lowest C3) arrival cell.
+    pub best_arrival_epoch: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -182,6 +190,9 @@ pub fn solve_porkchop(request: LambertPorkchopRequest) -> LeibnizResult<LambertP
         }
     }
 
+    let best_departure_epoch = best_departure_index.map(|idx| request.departures[idx]);
+    let best_arrival_epoch = best_arrival_index.map(|idx| request.arrivals[idx]);
+
     Ok(LambertPorkchopSolution {
         c3_departure_grid,
         v_inf_arrival_grid,
@@ -194,6 +205,10 @@ pub fn solve_porkchop(request: LambertPorkchopRequest) -> LeibnizResult<LambertP
         best_c3_departure: best_departure_index.map(|_| best_c3_departure),
         best_v_inf_arrival: best_departure_index.map(|_| best_v_inf_arrival),
         best_tof_days: best_departure_index.map(|_| best_tof_days),
+        departures: request.departures,
+        arrivals: request.arrivals,
+        best_departure_epoch,
+        best_arrival_epoch,
     })
 }
 
@@ -352,6 +367,10 @@ mod tests {
             best_c3_departure: Some(2.0),
             best_v_inf_arrival: Some(10.0),
             best_tof_days: Some(1.0),
+            departures: vec![0.0, 1.0],
+            arrivals: vec![0.0, 1.0],
+            best_departure_epoch: Some(1.0),
+            best_arrival_epoch: Some(1.0),
         };
         let best = find_best_cell(&sol, false);
         assert_eq!(best.dep_idx, 1);
@@ -373,6 +392,10 @@ mod tests {
             best_c3_departure: Some(2.0),
             best_v_inf_arrival: Some(10.0),
             best_tof_days: Some(1.0),
+            departures: vec![0.0, 1.0],
+            arrivals: vec![0.0, 1.0],
+            best_departure_epoch: Some(1.0),
+            best_arrival_epoch: Some(1.0),
         };
         let best = find_best_cell(&sol, true);
         assert_eq!(best.dep_idx, 1);
@@ -406,5 +429,9 @@ mod tests {
         assert_eq!(solution.best_departure_index, Some(0));
         assert_eq!(solution.best_arrival_index, Some(0));
         assert!(solution.best_c3_departure.is_some_and(f64::is_finite));
+        assert_eq!(solution.departures, vec![0.0]);
+        assert_eq!(solution.arrivals, vec![3600.0]);
+        assert_eq!(solution.best_departure_epoch, Some(0.0));
+        assert_eq!(solution.best_arrival_epoch, Some(3600.0));
     }
 }

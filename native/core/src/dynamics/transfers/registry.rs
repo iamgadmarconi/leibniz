@@ -4,6 +4,7 @@ pub enum TransferStrategyId {
     LambertBodyLookup,
     LambertTrajectoryLookup,
     LambertPorkchopBodyLookup,
+    LambertPropagationBodyLookup,
     FlybyBodyLookup,
     TisserandBodyLookup,
     MgaSequenceEnumeration,
@@ -18,6 +19,7 @@ impl TransferStrategyId {
             Self::LambertBodyLookup => "lambert_body_lookup",
             Self::LambertTrajectoryLookup => "lambert_trajectory_lookup",
             Self::LambertPorkchopBodyLookup => "lambert_porkchop_body_lookup",
+            Self::LambertPropagationBodyLookup => "lambert_propagation_body_lookup",
             Self::FlybyBodyLookup => "flyby_body_lookup",
             Self::TisserandBodyLookup => "tisserand_body_lookup",
             Self::MgaSequenceEnumeration => "mga_sequence_enumeration",
@@ -37,7 +39,7 @@ pub struct TransferStrategyDescriptor {
 pub struct TransferStrategyRegistry;
 
 impl TransferStrategyRegistry {
-    const DESCRIPTORS: [TransferStrategyDescriptor; 9] = [
+    const DESCRIPTORS: [TransferStrategyDescriptor; 10] = [
         TransferStrategyDescriptor {
             id: TransferStrategyId::ManifoldConnections,
             display_name: "Manifold Connections",
@@ -83,6 +85,11 @@ impl TransferStrategyRegistry {
             display_name: "MGA Solution Propagation",
             description: "Transfer-owned propagation and body-ephemeris materialization for solved MGA trajectories.",
         },
+        TransferStrategyDescriptor {
+            id: TransferStrategyId::LambertPropagationBodyLookup,
+            display_name: "Named-Body Lambert Propagation",
+            description: "Context-backed Lambert solve combined with two-body arc rendering and body-ephemeris materialization.",
+        },
     ];
 
     pub fn descriptors() -> Vec<TransferStrategyDescriptor> {
@@ -104,7 +111,7 @@ mod tests {
     #[test]
     fn descriptors_cover_known_transfer_strategies() {
         let descriptors = TransferStrategyRegistry::descriptors();
-        assert_eq!(descriptors.len(), 9);
+        assert_eq!(descriptors.len(), 10);
         assert_eq!(
             TransferStrategyRegistry::descriptor(TransferStrategyId::ManifoldConnections).id,
             TransferStrategyId::ManifoldConnections
@@ -140,6 +147,11 @@ mod tests {
         assert_eq!(
             TransferStrategyRegistry::descriptor(TransferStrategyId::MgaSolutionPropagation).id,
             TransferStrategyId::MgaSolutionPropagation
+        );
+        assert_eq!(
+            TransferStrategyRegistry::descriptor(TransferStrategyId::LambertPropagationBodyLookup)
+                .id,
+            TransferStrategyId::LambertPropagationBodyLookup
         );
     }
 }
