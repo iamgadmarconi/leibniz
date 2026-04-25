@@ -249,3 +249,50 @@ form at the FFI boundary.
 - `LambertSolver` trait exists; `LambertService` dispatches through it.
 - Zero bare numeric tolerance literals in kepler and tisserand modules.
 - All transfer tests pass.
+
+### Lambert Arc Rendering Strategy
+
+`LambertPropagationBodyLookup` is a transfer strategy that solves a
+named-body Lambert AND renders the resulting two-body arc plus body
+ephemeris over the transfer window. It mirrors the
+`MgaSolutionPropagation` pattern for the single-leg case so the
+solve-then-render workflow is consistent across both lanes.
+
+Implementation reuses existing native primitives:
+
+- `LambertService::solve()` for the boundary-value solve.
+- `sample_two_body_segment()` from `mga/propagation.rs` for the Kepler
+  arc samples (`(state0 = [r0; v1], dt = tof, mu, samples_per_arc)`).
+- `materialize_body_ephemeris()` from `service.rs` for body trajectories
+  in the central-body frame.
+
+Surface (additive only — does not change `LambertBodyLookup`):
+
+- `TransferSpec::lambert_propagation_body_lookup(...)` in `types.rs`.
+- `TransferStrategySpec::LambertPropagationBodyLookup { …, samples_per_arc }`
+  variant.
+- `LambertPropagationBodyLookupTransferResult` with `solution`,
+  `central_body`, `mu`, `departure_body`, `arrival_body`, `*_epoch`,
+  `*_state`, `trajectory: Trajectory`, `body_ephemeris: Vec<NamedTrajectory>`.
+- `TransferOutcome::LambertPropagationBodyLookup(...)` variant.
+- `TransferStrategyId::LambertPropagationBodyLookup` registry entry.
+- `LambertPropagationBodyLookupRequest` (request layer) with
+  `samples_per_arc: usize` and the same scenario-backed normalization as
+  `LambertBodyLookupRequest`.
+- Bindings: `LambertTransferPropagationResult` pyclass and
+  `solve_lambert_propagation_transfer` pyfunction.
+- Python: `Transfer.propagate_lambert(*, ctx, samples_per_arc=400)`.
+
+The "solve only" `LambertBodyLookup` variant remains the canonical
+direct-numeric utility for callers that don't need arc rendering (e.g.
+porkchop sweeps that already evaluate many Lambert solves and only need
+the scalar fields).
+
+### Porkchop Result Enrichment
+
+`LambertPorkchopSolution` and the `PorkchopResult` binding carry the
+`departures`/`arrivals` ET arrays (from the request) plus
+`best_departure_epoch`/`best_arrival_epoch` derived from the best-cell
+indices. This eliminates a class of consumer-side bugs where the
+porkchop axes had to be reconstructed from the request via the same
+`linspace` formula `Transfer.porkchop` already uses internally.

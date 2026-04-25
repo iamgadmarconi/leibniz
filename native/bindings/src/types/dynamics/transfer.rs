@@ -768,6 +768,10 @@ pub struct PorkchopResult {
     pub(crate) best_c3_departure: Option<f64>,
     pub(crate) best_v_inf_arrival: Option<f64>,
     pub(crate) best_tof_days: Option<f64>,
+    pub(crate) departures: Vec<f64>,
+    pub(crate) arrivals: Vec<f64>,
+    pub(crate) best_departure_epoch: Option<f64>,
+    pub(crate) best_arrival_epoch: Option<f64>,
 }
 
 #[pymethods]
@@ -835,6 +839,22 @@ impl PorkchopResult {
     fn best_tof_days(&self) -> Option<f64> {
         self.best_tof_days
     }
+    #[getter]
+    fn departure_epochs(&self) -> Vec<f64> {
+        self.departures.clone()
+    }
+    #[getter]
+    fn arrival_epochs(&self) -> Vec<f64> {
+        self.arrivals.clone()
+    }
+    #[getter]
+    fn best_departure_epoch(&self) -> Option<f64> {
+        self.best_departure_epoch
+    }
+    #[getter]
+    fn best_arrival_epoch(&self) -> Option<f64> {
+        self.best_arrival_epoch
+    }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
@@ -850,6 +870,10 @@ impl PorkchopResult {
         d.set_item("best_c3_departure", self.best_c3_departure)?;
         d.set_item("best_v_inf_arrival", self.best_v_inf_arrival)?;
         d.set_item("best_tof_days", self.best_tof_days)?;
+        d.set_item("departure_epochs", self.departures.clone())?;
+        d.set_item("arrival_epochs", self.arrivals.clone())?;
+        d.set_item("best_departure_epoch", self.best_departure_epoch)?;
+        d.set_item("best_arrival_epoch", self.best_arrival_epoch)?;
         Ok(d)
     }
 
@@ -989,6 +1013,212 @@ impl MgaTransferPropagationResult {
         format!(
             "MgaTransferPropagationResult(sequence={:?}, tof={:.1}d)",
             self.sequence, self.total_tof_days,
+        )
+    }
+}
+
+/// Lambert transfer with the rendered two-body arc and body ephemeris over
+/// the transfer window. Mirrors `MgaTransferPropagationResult` for the
+/// single-leg Lambert case.
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct LambertTransferPropagationResult {
+    pub(crate) v1: [f64; 3],
+    pub(crate) v2: [f64; 3],
+    pub(crate) extremal_distances: [f64; 2],
+    pub(crate) solver: String,
+    pub(crate) prograde: bool,
+    pub(crate) path: String,
+    pub(crate) branch: String,
+    pub(crate) revolutions: usize,
+    pub(crate) departure_body: String,
+    pub(crate) arrival_body: String,
+    pub(crate) central_body: String,
+    pub(crate) mu: f64,
+    pub(crate) departure_epoch: f64,
+    pub(crate) arrival_epoch: f64,
+    pub(crate) departure_state: PySpacecraftState,
+    pub(crate) arrival_state: PySpacecraftState,
+    pub(crate) trajectory: PyTrajectory,
+    pub(crate) body_ephemeris: Vec<(String, PyTrajectory)>,
+}
+
+#[pymethods]
+impl LambertTransferPropagationResult {
+    #[getter]
+    fn v1(&self) -> Vec<f64> {
+        self.v1.to_vec()
+    }
+    #[getter]
+    fn v2(&self) -> Vec<f64> {
+        self.v2.to_vec()
+    }
+    #[getter]
+    fn extremal_distances(&self) -> Vec<f64> {
+        self.extremal_distances.to_vec()
+    }
+    #[getter]
+    fn solver(&self) -> &str {
+        &self.solver
+    }
+    #[getter]
+    fn prograde(&self) -> bool {
+        self.prograde
+    }
+    #[getter]
+    fn path(&self) -> &str {
+        &self.path
+    }
+    #[getter]
+    fn branch(&self) -> &str {
+        &self.branch
+    }
+    #[getter]
+    fn revolutions(&self) -> usize {
+        self.revolutions
+    }
+    #[getter]
+    fn departure_body(&self) -> &str {
+        &self.departure_body
+    }
+    #[getter]
+    fn arrival_body(&self) -> &str {
+        &self.arrival_body
+    }
+    #[getter]
+    fn central_body(&self) -> &str {
+        &self.central_body
+    }
+    #[getter]
+    fn mu(&self) -> f64 {
+        self.mu
+    }
+    #[getter]
+    fn departure_epoch(&self) -> f64 {
+        self.departure_epoch
+    }
+    #[getter]
+    fn arrival_epoch(&self) -> f64 {
+        self.arrival_epoch
+    }
+    #[getter]
+    fn departure_state(&self) -> PySpacecraftState {
+        self.departure_state.clone()
+    }
+    #[getter]
+    fn arrival_state(&self) -> PySpacecraftState {
+        self.arrival_state.clone()
+    }
+    #[getter]
+    fn trajectory(&self) -> PyTrajectory {
+        self.trajectory.clone()
+    }
+    #[getter]
+    fn body_ephemeris<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, trajectory) in &self.body_ephemeris {
+            d.set_item(name, Py::new(py, trajectory.clone())?)?;
+        }
+        Ok(d)
+    }
+    #[getter]
+    fn tof_seconds(&self) -> f64 {
+        self.arrival_epoch - self.departure_epoch
+    }
+    #[getter]
+    fn v_inf_departure(&self) -> Vec<f64> {
+        let velocity = self
+            .departure_state
+            .translational_velocity()
+            .expect("Lambert departure states should remain translational");
+        [
+            self.v1[0] - velocity[0],
+            self.v1[1] - velocity[1],
+            self.v1[2] - velocity[2],
+        ]
+        .to_vec()
+    }
+    #[getter]
+    fn v_inf_arrival(&self) -> Vec<f64> {
+        let velocity = self
+            .arrival_state
+            .translational_velocity()
+            .expect("Lambert arrival states should remain translational");
+        [
+            self.v2[0] - velocity[0],
+            self.v2[1] - velocity[1],
+            self.v2[2] - velocity[2],
+        ]
+        .to_vec()
+    }
+    #[getter]
+    fn v_inf_departure_mag(&self) -> f64 {
+        let v_inf = self.v_inf_departure();
+        v_inf.iter().map(|c| c * c).sum::<f64>().sqrt()
+    }
+    #[getter]
+    fn v_inf_arrival_mag(&self) -> f64 {
+        let v_inf = self.v_inf_arrival();
+        v_inf.iter().map(|c| c * c).sum::<f64>().sqrt()
+    }
+    #[getter]
+    fn c3_departure(&self) -> f64 {
+        let v_inf = self.v_inf_departure();
+        v_inf.iter().map(|c| c * c).sum()
+    }
+
+    fn serialized_body_ephemeris<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, trajectory) in &self.body_ephemeris {
+            d.set_item(name, trajectory.to_dict(py)?)?;
+        }
+        Ok(d)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("v1", self.v1.to_vec())?;
+        d.set_item("v2", self.v2.to_vec())?;
+        d.set_item("extremal_distances", self.extremal_distances.to_vec())?;
+        d.set_item("solver", &self.solver)?;
+        d.set_item("prograde", self.prograde)?;
+        d.set_item("path", &self.path)?;
+        d.set_item("branch", &self.branch)?;
+        d.set_item("revolutions", self.revolutions)?;
+        d.set_item("departure_body", &self.departure_body)?;
+        d.set_item("arrival_body", &self.arrival_body)?;
+        d.set_item("central_body", &self.central_body)?;
+        d.set_item("mu", self.mu)?;
+        d.set_item("departure_epoch", self.departure_epoch)?;
+        d.set_item("arrival_epoch", self.arrival_epoch)?;
+        let departure_state = Py::new(py, self.departure_state.clone())?;
+        d.set_item(
+            "departure_state",
+            departure_state.bind(py).call_method0("to_dict")?,
+        )?;
+        let arrival_state = Py::new(py, self.arrival_state.clone())?;
+        d.set_item(
+            "arrival_state",
+            arrival_state.bind(py).call_method0("to_dict")?,
+        )?;
+        let trajectory = Py::new(py, self.trajectory.clone())?;
+        d.set_item("trajectory", trajectory.bind(py).call_method0("to_dict")?)?;
+        d.set_item("body_ephemeris", self.serialized_body_ephemeris(py)?)?;
+        d.set_item("tof_seconds", self.tof_seconds())?;
+        d.set_item("v_inf_departure", self.v_inf_departure())?;
+        d.set_item("v_inf_arrival", self.v_inf_arrival())?;
+        d.set_item("v_inf_departure_mag", self.v_inf_departure_mag())?;
+        d.set_item("v_inf_arrival_mag", self.v_inf_arrival_mag())?;
+        d.set_item("c3_departure", self.c3_departure())?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LambertTransferPropagationResult(solver={}, central_body={}, samples={})",
+            self.solver,
+            self.central_body,
+            self.trajectory.inner.n_points(),
         )
     }
 }

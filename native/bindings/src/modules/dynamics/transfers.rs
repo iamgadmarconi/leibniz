@@ -37,8 +37,9 @@ use crate::{
             trajectory::Trajectory as PyTrajectory,
             transfer::{
                 DeltaVResult, FlybyResult, LambertSolution, LambertTrajectoryTransferSolution,
-                LambertTransferSolution, MgaOptimizeResult, MgaSequenceEnumResult, MgaSolution,
-                MgaTransferPropagationResult, PorkchopResult, TisserandBodyGrid, TisserandContour,
+                LambertTransferPropagationResult, LambertTransferSolution, MgaOptimizeResult,
+                MgaSequenceEnumResult, MgaSolution, MgaTransferPropagationResult, PorkchopResult,
+                TisserandBodyGrid, TisserandContour,
             },
         },
         mission::spacecraft::PySpacecraftState,
@@ -172,6 +173,104 @@ fn solve_lambert_transfer(
         arrival_state: PySpacecraftState::from_core(payload.arrival_state.clone()),
         mu: payload.mu,
         central_body: payload.central_body.clone(),
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    departure_body,
+    arrival_body,
+    departure_et,
+    arrival_et,
+    *,
+    central_body = None,
+    revolutions = 0,
+    prograde = true,
+    path = "short",
+    branch = "right",
+    samples_per_arc = 400,
+    ctx,
+))]
+#[expect(clippy::too_many_arguments)]
+fn solve_lambert_propagation_transfer(
+    py: Python<'_>,
+    departure_body: &str,
+    arrival_body: &str,
+    departure_et: f64,
+    arrival_et: f64,
+    central_body: Option<&str>,
+    revolutions: usize,
+    prograde: bool,
+    path: &str,
+    branch: &str,
+    samples_per_arc: usize,
+    ctx: &PyContext,
+) -> PyResult<LambertTransferPropagationResult> {
+    let path = TransferPath::parse(path)
+        .ok_or_else(|| PyValueError::new_err("path must be 'short' or 'long'"))?;
+    let branch = MultiRevBranch::parse(branch)
+        .ok_or_else(|| PyValueError::new_err("branch must be 'right' or 'left'"))?;
+    let request = TransferRequest::from_spec_with_context(
+        TransferSpec::lambert_propagation_body_lookup(
+            departure_body.into(),
+            arrival_body.into(),
+            departure_et,
+            arrival_et,
+            central_body.map(|body| body.to_string()),
+            revolutions,
+            prograde,
+            path,
+            branch,
+            samples_per_arc,
+        ),
+        ctx.inner,
+    )
+    .map_err(to_py_err)?;
+    let result = py
+        .detach(move || {
+            let prepared = TransferService::prepare_with_context(request, ctx.inner)?;
+            TransferService::run(prepared)
+        })
+        .map_err(to_py_err)?;
+    let payload = match result.outcome() {
+        TransferOutcome::LambertPropagationBodyLookup(payload) => payload,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "transfer service returned unexpected outcome for Lambert propagation: {other:?}"
+            )));
+        }
+    };
+
+    let body_ephemeris = payload
+        .body_ephemeris
+        .iter()
+        .map(|entry| {
+            Ok((
+                entry.body_id.clone(),
+                PyTrajectory::from_core(entry.trajectory.clone())?,
+            ))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+
+    Ok(LambertTransferPropagationResult {
+        v1: payload.solution.v1,
+        v2: payload.solution.v2,
+        extremal_distances: payload.solution.extremal_distances,
+        solver: payload.solution.solver.as_str().to_owned(),
+        prograde,
+        path: path.as_str().to_owned(),
+        branch: branch.as_str().to_owned(),
+        revolutions,
+        departure_body: normalize_body_id(departure_body),
+        arrival_body: normalize_body_id(arrival_body),
+        central_body: payload.central_body.clone(),
+        mu: payload.mu,
+        departure_epoch: payload.departure_epoch,
+        arrival_epoch: payload.arrival_epoch,
+        departure_state: PySpacecraftState::from_core(payload.departure_state.clone()),
+        arrival_state: PySpacecraftState::from_core(payload.arrival_state.clone()),
+        trajectory: PyTrajectory::from_core(payload.trajectory.clone())?,
+        body_ephemeris,
     })
 }
 
@@ -326,6 +425,10 @@ fn solve_porkchop_transfer<'py>(
         best_c3_departure: payload.solution.best_c3_departure,
         best_v_inf_arrival: payload.solution.best_v_inf_arrival,
         best_tof_days: payload.solution.best_tof_days,
+        departures: payload.solution.departures.clone(),
+        arrivals: payload.solution.arrivals.clone(),
+        best_departure_epoch: payload.solution.best_departure_epoch,
+        best_arrival_epoch: payload.solution.best_arrival_epoch,
     })
 }
 
@@ -491,6 +594,10 @@ fn solve_lambert_porkchop<'py>(
         best_c3_departure: solution.best_c3_departure,
         best_v_inf_arrival: solution.best_v_inf_arrival,
         best_tof_days: solution.best_tof_days,
+        departures: solution.departures,
+        arrivals: solution.arrivals,
+        best_departure_epoch: solution.best_departure_epoch,
+        best_arrival_epoch: solution.best_arrival_epoch,
     })
 }
 
@@ -1019,6 +1126,7 @@ fn compute_tisserand_grids<'py>(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_lambert, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_transfer, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_lambert_propagation_transfer, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_trajectory_transfer, m)?)?;
     m.add_function(wrap_pyfunction!(solve_lambert_porkchop, m)?)?;
     m.add_function(wrap_pyfunction!(solve_porkchop_transfer, m)?)?;
@@ -1184,6 +1292,7 @@ mod tests {
             for name in [
                 "solve_lambert",
                 "solve_lambert_transfer",
+                "solve_lambert_propagation_transfer",
                 "solve_lambert_trajectory_transfer",
                 "solve_porkchop_transfer",
                 "solve_mga_transfer",
