@@ -451,6 +451,33 @@ impl PySpacecraftState {
     fn get_state_vector(&self) -> Vec<f64> {
         self.state_vector()
     }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("state_vector", self.state_vector())?;
+        d.set_item("frame", self.frame_name().to_string())?;
+        d.set_item("epoch", self.epoch_value())?;
+        d.set_item("state_layout", self.state_layout()?)?;
+        d.set_item("frame_semantics", self.frame_semantics_id().to_string())?;
+        d.set_item("time_tag", self.time_tag_id().to_string())?;
+        if let Ok(position) = self.position_components() {
+            d.set_item("position", position.to_vec())?;
+        }
+        if let Ok(velocity) = self.translational_velocity() {
+            d.set_item("velocity", velocity.to_vec())?;
+        }
+        d.set_item("mass_kg", self.inner.mass_kg())?;
+        d.set_item("attitude", self.inner.attitude().map(|a| a.to_vec()))?;
+        d.set_item(
+            "angular_rate",
+            self.inner.angular_rate().map(|a| a.to_vec()),
+        )?;
+        let additional = self.inner.additional_state();
+        if !additional.is_empty() {
+            d.set_item("additional_state", additional.to_vec())?;
+        }
+        Ok(d)
+    }
 }
 
 impl PySpacecraftState {
