@@ -356,6 +356,22 @@ class ManeuverCommand:
     def kind(self) -> str:
         return str(self._native_command.kind)
 
+    @property
+    def delta_v(self) -> list[float] | None:
+        """Δv vector for impulsive commands; ``None`` for finite."""
+        dv = self._native_command.delta_v
+        return None if dv is None else list(dv)
+
+    @property
+    def frame(self) -> str:
+        """Frame basis: ``'vnb'``, ``'inertial'``, or ``'lvlh'``."""
+        return str(self._native_command.frame)
+
+    @property
+    def epoch(self) -> float | None:
+        """Resolved firing epoch (ET seconds); ``None`` for unresolved event triggers."""
+        return self._native_command.epoch
+
     @classmethod
     def impulsive(
         cls,

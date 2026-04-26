@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use native_core::dynamics::maneuvers::{
     guidance::{FixedGuidance, VelocityAlignedGuidance},
-    types::{FiniteBurnDuration, FiniteBurnSpec, FrameReference, ManeuverCommand},
+    types::{
+        BurnFrame as CoreBurnFrame, BurnTrigger, FiniteBurnDuration, FiniteBurnSpec,
+        FrameReference, ManeuverCommand,
+    },
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -127,6 +130,43 @@ impl PyManeuverCommand {
         match &self.inner {
             ManeuverCommand::Impulsive(_) => "impulsive",
             ManeuverCommand::Finite(_) => "finite",
+        }
+    }
+
+    /// Δv vector for impulsive commands; `None` for finite (whose achieved Δv
+    /// is a runtime result of integrating thrust over duration, not a spec).
+    #[getter]
+    fn delta_v(&self) -> Option<[f64; 3]> {
+        match &self.inner {
+            ManeuverCommand::Impulsive(spec) => Some(spec.delta_v),
+            ManeuverCommand::Finite(_) => None,
+        }
+    }
+
+    /// Frame basis the command's vector/direction is expressed in.
+    #[getter]
+    fn frame(&self) -> &'static str {
+        let basis = match &self.inner {
+            ManeuverCommand::Impulsive(spec) => spec.frame.basis,
+            ManeuverCommand::Finite(spec) => spec.frame.basis,
+        };
+        match basis {
+            CoreBurnFrame::Inertial => "inertial",
+            CoreBurnFrame::Lvlh => "lvlh",
+            CoreBurnFrame::Vnb => "vnb",
+        }
+    }
+
+    /// Resolved firing epoch for epoch-triggered commands; `None` if the
+    /// trigger is event-based and unresolved.
+    #[getter]
+    fn epoch(&self) -> Option<f64> {
+        match &self.inner {
+            ManeuverCommand::Impulsive(spec) => spec.epoch(),
+            ManeuverCommand::Finite(spec) => match &spec.trigger {
+                BurnTrigger::Epoch(t) => Some(*t),
+                BurnTrigger::Event(_) => None,
+            },
         }
     }
 
