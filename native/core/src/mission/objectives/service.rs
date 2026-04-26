@@ -69,7 +69,10 @@ impl PlanningService {
         let epoch = state_epoch.or(scenario.epoch_et()).unwrap_or(0.0);
         let time_origin_epoch = scenario.epoch_et().unwrap_or(epoch);
         let planning_window = derive_planning_window(objective, constraints, prior_plan, epoch);
-        let resolve_times = planning_window_bounds(&planning_window);
+        let mut resolve_times = planning_window_bounds(&planning_window);
+        for t in resolve_times.iter_mut() {
+            *t -= time_origin_epoch;
+        }
         let requirements = planning_environment_requirements(objective, constraints, prior_plan)?;
         let environment =
             ctx.resolve_environment_with_requirements(scenario, &resolve_times, &requirements)?;
