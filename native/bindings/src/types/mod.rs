@@ -19,6 +19,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<mission::objective_spec::PyManeuverObjective>()?;
     m.add_class::<mission::objective_spec::PyObjectiveConstraints>()?;
     m.add_class::<mission::objective_spec::PySolverStrategy>()?;
+    m.add_class::<mission::objective_spec::PyTourLeg>()?;
     m.add_class::<dynamics::cr3bp::PyCr3bpSystem>()?;
     m.add_class::<dynamics::cr3bp::OrbitFamily>()?;
     m.add_class::<dynamics::cr3bp::Zenith>()?;
