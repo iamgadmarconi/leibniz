@@ -7,10 +7,13 @@ use crate::{
         },
     },
     dynamics::{
-        dynamics::providers::{BodyQuery, EnvironmentResolutionRequirements, ProviderQuery},
-        trajectory::Trajectory,
+        dynamics::{
+            context::{StateLayout, UnitSystem},
+            providers::{BodyQuery, EnvironmentResolutionRequirements, ProviderQuery},
+        },
+        trajectory::{Trajectory, TrajectoryMetadata},
     },
-    environment::frames::{FrameAxes, FrameOrigin, InertialAxes},
+    environment::frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
     mission::scenario::BodyId,
     runtime::{
         context::Context,
@@ -41,7 +44,7 @@ impl CoverageService {
             .unwrap_or_else(|| absolute_trajectory_time_span(&request.trajectory));
         let resolve_times = [time_span.0 - scenario_epoch, time_span.1 - scenario_epoch];
         let requirements =
-            EnvironmentResolutionRequirements::default().with_rotation_body(reference_body);
+            coverage_grid_environment_requirements(&request.trajectory, reference_body)?;
         let environment = ctx.resolve_environment_with_requirements(
             request.scenario.as_ref(),
             &resolve_times,
@@ -53,8 +56,21 @@ impl CoverageService {
                 reference_body.as_str()
             ))
         })?;
+        let trajectory_epoch = request
+            .trajectory
+            .metadata()
+            .epoch_et
+            .unwrap_or(scenario_epoch);
+        let normalized_trajectory = reference_body_centered_j2000_trajectory(
+            &request.trajectory,
+            reference_body.as_str(),
+            &environment,
+            scenario_epoch,
+            trajectory_epoch,
+            &ctx,
+        )?;
         let assets: Vec<(Box<dyn StateProvider>, _)> =
-            vec![(Box::new(request.trajectory.clone()), request.sensor.clone())];
+            vec![(Box::new(normalized_trajectory), request.sensor.clone())];
 
         access::compute_coverage_grid(
             &assets,
@@ -123,6 +139,157 @@ impl CoverageService {
         GroundTrackService::from_body_fixed(Some(&body_fixed_states))
             .ok_or_else(|| LeibnizError::runtime("ground track computation returned no result"))
     }
+}
+
+/// Where the trajectory's frame origin sits relative to the coverage reference body.
+enum TrajectoryOriginRelation<'a> {
+    /// Origin already coincides with the reference body — no offset needed.
+    SameAsReference,
+    /// Origin is the named body, distinct from the reference body.
+    OtherBody(&'a str),
+}
+
+/// Classify the trajectory frame origin against the reference body, rejecting
+/// origins coverage cannot resolve (opaque / barycentric).
+fn classify_trajectory_origin<'a>(
+    trajectory: &'a Trajectory,
+    reference_body: &str,
+) -> LeibnizResult<TrajectoryOriginRelation<'a>> {
+    match &trajectory.frame().origin {
+        FrameOrigin::CentralBody(name)
+            if name.eq_ignore_ascii_case(reference_body) || is_unspecified_origin_name(name) =>
+        {
+            Ok(TrajectoryOriginRelation::SameAsReference)
+        }
+        FrameOrigin::CentralBody(name) => Ok(TrajectoryOriginRelation::OtherBody(name.as_str())),
+        FrameOrigin::Sun => Ok(TrajectoryOriginRelation::OtherBody("sun")),
+        FrameOrigin::Opaque(_) => Err(LeibnizError::validation(
+            "coverage grid does not support opaque trajectory origins",
+        )),
+        FrameOrigin::SystemBarycenter { .. } => Err(LeibnizError::validation(
+            "coverage grid does not support barycentric trajectory origins",
+        )),
+    }
+}
+
+fn coverage_grid_environment_requirements(
+    trajectory: &Trajectory,
+    reference_body: &BodyId,
+) -> LeibnizResult<EnvironmentResolutionRequirements> {
+    let mut requirements =
+        EnvironmentResolutionRequirements::default().with_rotation_body(reference_body);
+    if let TrajectoryOriginRelation::OtherBody(name) =
+        classify_trajectory_origin(trajectory, reference_body.as_str())?
+    {
+        let body_id = BodyId::new(name.to_string())?;
+        requirements = requirements.with_vector_body(&body_id);
+    }
+    Ok(requirements)
+}
+
+fn reference_body_centered_j2000_trajectory<E: BodyQuery + ProviderQuery + ?Sized>(
+    trajectory: &Trajectory,
+    reference_body: &str,
+    environment: &E,
+    scenario_epoch: f64,
+    trajectory_epoch: f64,
+    ctx: &Context<'_>,
+) -> LeibnizResult<Trajectory> {
+    let origin = classify_trajectory_origin(trajectory, reference_body)?;
+
+    // Short-circuit when the trajectory is already body-centered J2000 around
+    // the reference body — no per-point translation or axis rotation needed,
+    // saving the full O(n_points) state-by-state rebuild.
+    if matches!(origin, TrajectoryOriginRelation::SameAsReference)
+        && matches!(
+            trajectory.frame().axes,
+            FrameAxes::Inertial(InertialAxes::J2000)
+        )
+    {
+        return Ok(trajectory.clone());
+    }
+
+    let origin_body = match origin {
+        TrajectoryOriginRelation::SameAsReference => None,
+        TrajectoryOriginRelation::OtherBody(name) => Some(name),
+    };
+
+    let reference_body_is_environment_origin = environment
+        .central_body_id()
+        .is_some_and(|body_id| body_id.as_str().eq_ignore_ascii_case(reference_body));
+
+    let mut states_flat = Vec::with_capacity(trajectory.n_points() * 6);
+    for index in 0..trajectory.n_points() {
+        let relative_time = trajectory.times()[index];
+        let absolute_epoch = trajectory_epoch + relative_time;
+        let sample_time = absolute_epoch - scenario_epoch;
+        let state = trajectory.state_at(relative_time)?;
+        let (position, velocity) = state.translational_components()?;
+        let mut normalized = trajectory.normalize_translational_state_to_inertial_axes(
+            [
+                position[0],
+                position[1],
+                position[2],
+                velocity[0],
+                velocity[1],
+                velocity[2],
+            ],
+            absolute_epoch,
+            InertialAxes::J2000,
+            ctx,
+        )?;
+
+        if let Some(origin_body) = origin_body {
+            let origin_provider = environment.body_provider_by_name(origin_body).ok_or_else(
+                || {
+                    LeibnizError::validation(format!(
+                        "coverage trajectory origin '{}' is missing a resolved ephemeris provider",
+                        origin_body
+                    ))
+                },
+            )?;
+            let origin_state = origin_provider.state_at(sample_time);
+            for component in 0..6 {
+                normalized[component] += origin_state[component];
+            }
+
+            if !reference_body_is_environment_origin {
+                let reference_provider = environment
+                    .body_provider_by_name(reference_body)
+                    .ok_or_else(|| {
+                        LeibnizError::validation(format!(
+                            "coverage reference body '{}' is missing a resolved ephemeris provider",
+                            reference_body
+                        ))
+                    })?;
+                let reference_state = reference_provider.state_at(sample_time);
+                for component in 0..6 {
+                    normalized[component] -= reference_state[component];
+                }
+            }
+        }
+
+        states_flat.extend_from_slice(&normalized);
+    }
+
+    Trajectory::new(
+        trajectory.times().to_vec(),
+        states_flat,
+        6,
+        Frame::body_j2000(reference_body),
+        UnitSystem::DimensionalKm,
+        TrajectoryMetadata {
+            epoch_et: Some(trajectory_epoch),
+            state_layout: StateLayout::Translational6,
+            accepted_steps: trajectory.metadata().accepted_steps,
+            rejected_steps: trajectory.metadata().rejected_steps,
+        },
+        None,
+    )
+}
+
+fn is_unspecified_origin_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("UNSPECIFIED")
 }
 
 fn absolute_trajectory_time_span(trajectory: &Trajectory) -> (f64, f64) {
@@ -265,7 +432,9 @@ fn require_body_in_scenario(
 #[cfg(test)]
 mod tests {
     use crate::{
-        analysis::coverage::{CoverageService, GroundTrackRequest},
+        analysis::coverage::{
+            CoverageGridRequest, CoverageGridSpec, CoverageService, GroundTrackRequest, SensorSpec,
+        },
         dynamics::{
             dynamics::context::{StateLayout, UnitSystem},
             trajectory::{Trajectory, TrajectoryMetadata},
@@ -304,6 +473,9 @@ mod tests {
 
     #[derive(Clone, Copy)]
     struct TiltedAxesSpice;
+
+    #[derive(Clone, Copy)]
+    struct OffsetMoonSpice;
 
     impl SpiceBackend for CentralBodyOnlyBatchSpice {
         fn load_kernels(&self) -> LeibnizResult<()> {
@@ -558,6 +730,82 @@ mod tests {
         }
     }
 
+    impl SpiceBackend for OffsetMoonSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn pxform_batch(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            ets: &[f64],
+        ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+            Ok(vec![
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                ets.len()
+            ])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+
+        fn spkezr(
+            &self,
+            target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            match (target, observer) {
+                ("301", "399") => Ok([100_000.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                ("399", "301") => Ok([-100_000.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                _ if target == observer => Ok([0.0; 6]),
+                _ => Ok([0.0; 6]),
+            }
+        }
+
+        fn spkezr_batch(
+            &self,
+            target: &str,
+            ets: &[f64],
+            frame: &str,
+            abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<Vec<[f64; 6]>> {
+            ets.iter()
+                .map(|&et| self.spkezr(target, et, frame, abcorr, observer))
+                .collect()
+        }
+    }
+
     fn body(id: &str) -> BodyId {
         BodyId::new(id).expect("body id should build")
     }
@@ -578,6 +826,13 @@ mod tests {
 
     fn tilted_axes_context() -> Context<'static> {
         let spice: &'static dyn SpiceBackend = Box::leak(Box::new(TiltedAxesSpice));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        Context::new(spice, bodies)
+    }
+
+    fn offset_moon_context() -> Context<'static> {
+        let spice: &'static dyn SpiceBackend = Box::leak(Box::new(OffsetMoonSpice));
         let bodies: &'static BodyRegistry =
             Box::leak(Box::new(BodyRegistry::default_solar_system()));
         Context::new(spice, bodies)
@@ -622,6 +877,42 @@ mod tests {
             vec![
                 7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 6990.0, 450.0, 0.0, -0.5, 7.4, 0.0, 6960.0, 900.0,
                 0.0, -1.0, 7.3, 0.0,
+            ],
+            6,
+            Frame::body_j2000("moon"),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: Some(0.0),
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 2,
+                rejected_steps: 0,
+            },
+            None,
+        )
+        .expect("trajectory should build")
+    }
+
+    fn moon_centered_visible_earth_trajectory() -> Trajectory {
+        let earth_radius = 6378.137;
+        let altitude = 500.0;
+        let moon_x = 100_000.0;
+        let moon_relative_x = earth_radius + altitude - moon_x;
+
+        Trajectory::new(
+            vec![0.0, 60.0],
+            vec![
+                moon_relative_x,
+                0.0,
+                0.0,
+                0.0,
+                7.5,
+                0.0,
+                moon_relative_x,
+                0.0,
+                0.0,
+                0.0,
+                7.5,
+                0.0,
             ],
             6,
             Frame::body_j2000("moon"),
@@ -754,6 +1045,26 @@ mod tests {
             "expected rotated ecliptic latitude, got {}",
             track.sc_lat[0]
         );
+    }
+
+    #[test]
+    fn coverage_service_normalizes_trajectory_origin_before_surface_horizon() {
+        let ctx = offset_moon_context();
+        let request = CoverageGridRequest {
+            scenario: two_body_scenario(),
+            trajectory: moon_centered_visible_earth_trajectory(),
+            sensor: SensorSpec::circular("cam", 10.0_f64.to_radians()),
+            reference_body: Some(body("earth")),
+            grid: CoverageGridSpec::region(-10.0, 10.0, -10.0, 10.0, 20.0),
+            time_span: Some((0.0, 60.0)),
+            sample_step_s: 60.0,
+        };
+
+        let grid = CoverageService::coverage_grid(&request, ctx)
+            .expect("coverage grid should normalize trajectory origin before access");
+
+        assert_eq!(grid.cells.len(), 1);
+        assert_eq!(grid.cells[0].num_passes, 1);
     }
 
     #[test]

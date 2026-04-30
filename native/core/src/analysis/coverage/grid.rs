@@ -1,6 +1,7 @@
 use crate::{
     analysis::coverage::{
         footprint::{circular_footprint_angular_radius, pointing_rotation},
+        scan,
         sensor::{FovGeometry, SensorSpec},
     },
     environment::frames::rsw_basis_from_rv,
@@ -138,9 +139,10 @@ pub struct CoverageResult {
 // ---------------------------------------------------------------------------
 
 struct CellScan {
-    lon_rad: f64,
     sin_lat: f64,
     cos_lat: f64,
+    sin_lon: f64,
+    cos_lon: f64,
     was_visible: bool,
     pass_start_s: f64,
     num_passes: u32,
@@ -154,10 +156,12 @@ struct CellScan {
 impl CellScan {
     fn new(lat_rad: f64, lon_rad: f64) -> Self {
         let (sin_lat, cos_lat) = lat_rad.sin_cos();
+        let (sin_lon, cos_lon) = lon_rad.sin_cos();
         Self {
-            lon_rad,
             sin_lat,
             cos_lat,
+            sin_lon,
+            cos_lon,
             was_visible: false,
             pass_start_s: 0.0,
             num_passes: 0,
@@ -234,16 +238,30 @@ impl CellScan {
 // ---------------------------------------------------------------------------
 
 /// Fast circular nadir visibility: cosine angular distance comparison.
+///
+/// `sin_lon_s` / `cos_lon_s` are precomputed once per sample so that the
+/// `cos(cell_lon - lon_s)` term collapses to two multiplies + an add per cell
+/// (`cos(a-b) = cos(a)cos(b) + sin(a)sin(b)`).
 #[inline]
 fn is_visible_circular(
     sin_lat_s: f64,
     cos_lat_s: f64,
-    lon_s: f64,
+    sin_lon_s: f64,
+    cos_lon_s: f64,
     cell: &CellScan,
     cos_lambda: f64,
 ) -> bool {
-    let cos_d = sin_lat_s * cell.sin_lat + cos_lat_s * cell.cos_lat * (cell.lon_rad - lon_s).cos();
-    cos_d >= cos_lambda
+    scan::inside_circular_cap(
+        sin_lat_s,
+        cos_lat_s,
+        sin_lon_s,
+        cos_lon_s,
+        cell.sin_lat,
+        cell.cos_lat,
+        cell.sin_lon,
+        cell.cos_lon,
+        cos_lambda,
+    )
 }
 
 /// General visibility test for rectangular/off-nadir FOV.
@@ -294,21 +312,15 @@ fn is_visible_general(
     }
 }
 
-/// Compute sub-satellite point from body-fixed ECEF position.
-fn sub_satellite_point(pos: [f64; 3]) -> (f64, f64, f64) {
-    let r = norm3(pos);
-    let lat = if r > 1e-15 { (pos[2] / r).asin() } else { 0.0 };
-    let lon = pos[1].atan2(pos[0]);
-    (lat, lon, r)
-}
-
 /// Compute ECEF position of a grid cell on the body surface.
+///
+/// Uses the precomputed `sin_lon` / `cos_lon` cached on the cell — no trig in
+/// the per-(cell, sample) loop.
 #[inline]
 fn cell_ecef(cell: &CellScan, body_radius: f64) -> [f64; 3] {
-    let (slon, clon) = cell.lon_rad.sin_cos();
     [
-        body_radius * cell.cos_lat * clon,
-        body_radius * cell.cos_lat * slon,
+        body_radius * cell.cos_lat * cell.cos_lon,
+        body_radius * cell.cos_lat * cell.sin_lon,
         body_radius * cell.sin_lat,
     ]
 }
@@ -396,12 +408,10 @@ fn estimate_substep_count(
 // ---------------------------------------------------------------------------
 
 /// Shared context for the grid scan loop, avoiding repeated parameter passing.
-struct GridScanCtx {
+struct GridScanCtx<'a> {
+    spec: &'a CoverageGridSpec,
     n_lat: usize,
     n_lon: usize,
-    res_rad: f64,
-    lat_min_rad: f64,
-    lon_min_rad: f64,
     body_radius_km: f64,
     bounding_half_angle: f64,
     is_circular_nadir: bool,
@@ -423,7 +433,7 @@ fn scan_sample(
     t: f64,
     sweep_invisible: bool,
 ) {
-    let (lat_s, lon_s, r_s) = sub_satellite_point(pos);
+    let (lat_s, lon_s, r_s) = scan::sub_satellite_point(pos);
     let altitude = r_s - ctx.body_radius_km;
     if altitude < 0.0 {
         return;
@@ -433,23 +443,10 @@ fn scan_sample(
         circular_footprint_angular_radius(ctx.bounding_half_angle, altitude, ctx.body_radius_km);
     let cos_lambda = lambda.cos();
 
-    // Spatial culling: lat/lon index bounds
-    let i_min = ((lat_s - lambda - ctx.lat_min_rad) / ctx.res_rad)
-        .floor()
-        .max(0.0) as usize;
-    let i_max = ((lat_s + lambda - ctx.lat_min_rad) / ctx.res_rad)
-        .ceil()
-        .clamp(0.0, ctx.n_lat as f64) as usize;
-    let cos_lat_s_clamped = lat_s.cos().max(1e-10);
-    let lon_half = lambda / cos_lat_s_clamped;
-    let j_min = ((lon_s - lon_half - ctx.lon_min_rad) / ctx.res_rad)
-        .floor()
-        .clamp(0.0, ctx.n_lon as f64) as usize;
-    let j_max = ((lon_s + lon_half - ctx.lon_min_rad) / ctx.res_rad)
-        .ceil()
-        .clamp(0.0, ctx.n_lon as f64) as usize;
+    let (i_min, i_max, j_min, j_max) = scan::spatial_window(lat_s, lon_s, lambda, ctx.spec);
 
     let (sin_lat_s, cos_lat_s) = lat_s.sin_cos();
+    let (sin_lon_s, cos_lon_s) = lon_s.sin_cos();
 
     let rsw = if !ctx.is_circular_nadir {
         rsw_basis_from_rv(pos, vel)
@@ -465,7 +462,7 @@ fn scan_sample(
             let cell = &cells[idx];
 
             let visible = if ctx.is_circular_nadir {
-                is_visible_circular(sin_lat_s, cos_lat_s, lon_s, cell, cos_lambda)
+                is_visible_circular(sin_lat_s, cos_lat_s, sin_lon_s, cos_lon_s, cell, cos_lambda)
             } else {
                 let ce = cell_ecef(cell, ctx.body_radius_km);
                 is_visible_general(pos, rsw, ctx.pointing_rot, ce, &sensor.fov)
@@ -527,22 +524,15 @@ pub fn compute_coverage_grid(
     let n_lat = grid_spec.n_lat();
     let n_lon = grid_spec.n_lon();
     let n_cells = n_lat * n_lon;
-    let res_rad = grid_spec.resolution_deg.to_radians();
 
     if n_times == 0 || n_cells == 0 {
-        return empty_result(n_lat, n_lon, grid_spec);
+        return scan::empty_result(n_lat, n_lon, grid_spec);
     }
 
     // Generate grid cells
     let mut cells: Vec<CellScan> = Vec::with_capacity(n_cells);
-    for i in 0..n_lat {
-        let lat_deg = grid_spec.lat_bounds_deg[0] + (i as f64 + 0.5) * grid_spec.resolution_deg;
-        let lat_rad = lat_deg.to_radians();
-        for j in 0..n_lon {
-            let lon_deg = grid_spec.lon_bounds_deg[0] + (j as f64 + 0.5) * grid_spec.resolution_deg;
-            let lon_rad = lon_deg.to_radians();
-            cells.push(CellScan::new(lat_rad, lon_rad));
-        }
+    for (lat_deg, lon_deg) in scan::cell_centers(grid_spec) {
+        cells.push(CellScan::new(lat_deg.to_radians(), lon_deg.to_radians()));
     }
 
     // Determine fast vs general path
@@ -553,9 +543,6 @@ pub fn compute_coverage_grid(
     // Pre-compute bounding half-angle for spatial culling
     let bounding_half_angle = sensor.fov.max_half_angle_rad();
 
-    let lat_min_rad = grid_spec.lat_bounds_deg[0].to_radians();
-    let lon_min_rad = grid_spec.lon_bounds_deg[0].to_radians();
-
     // Estimate sub-step count for temporal interpolation.
     // When the trajectory sample rate is too coarse relative to the footprint
     // size, we linearly interpolate positions/velocities between consecutive
@@ -563,11 +550,9 @@ pub fn compute_coverage_grid(
     let n_sub = estimate_substep_count(positions_bf, times, bounding_half_angle, body_radius_km);
 
     let scan_ctx = GridScanCtx {
+        spec: grid_spec,
         n_lat,
         n_lon,
-        res_rad,
-        lat_min_rad,
-        lon_min_rad,
         body_radius_km,
         bounding_half_angle,
         is_circular_nadir,
@@ -611,6 +596,29 @@ pub fn compute_coverage_grid(
     build_result(&cells, n_lat, n_lon, grid_spec)
 }
 
+/// Walk per-cell `CellScan` state into `CoverageCell`s and aggregate via
+/// [`scan::build_summary`]. Centers come from [`scan::cell_centers`] so the
+/// row-major ordering matches the public docs in [`CoverageResult`].
+fn build_result(
+    scans: &[CellScan],
+    n_lat: usize,
+    n_lon: usize,
+    spec: &CoverageGridSpec,
+) -> CoverageResult {
+    let cells: Vec<CoverageCell> = scans
+        .iter()
+        .zip(scan::cell_centers(spec))
+        .map(|(s, (lat_deg, lon_deg))| s.to_cell(lat_deg, lon_deg))
+        .collect();
+    let summary = scan::build_summary(&cells);
+    CoverageResult {
+        cells,
+        n_lat,
+        n_lon,
+        summary,
+    }
+}
+
 /// Compute coverage grid for multiple satellites.
 ///
 /// Interleaves all satellites' timesteps into a single chronological scan,
@@ -636,23 +644,15 @@ pub fn compute_coverage_grid_multi(
     let n_lat = grid_spec.n_lat();
     let n_lon = grid_spec.n_lon();
     let n_cells = n_lat * n_lon;
-    let res_rad = grid_spec.resolution_deg.to_radians();
 
     if timeline.is_empty() || n_cells == 0 {
-        return empty_result(n_lat, n_lon, grid_spec);
+        return scan::empty_result(n_lat, n_lon, grid_spec);
     }
 
     let mut cells: Vec<CellScan> = Vec::with_capacity(n_cells);
-    for i in 0..n_lat {
-        let lat_deg = grid_spec.lat_bounds_deg[0] + (i as f64 + 0.5) * grid_spec.resolution_deg;
-        for j in 0..n_lon {
-            let lon_deg = grid_spec.lon_bounds_deg[0] + (j as f64 + 0.5) * grid_spec.resolution_deg;
-            cells.push(CellScan::new(lat_deg.to_radians(), lon_deg.to_radians()));
-        }
+    for (lat_deg, lon_deg) in scan::cell_centers(grid_spec) {
+        cells.push(CellScan::new(lat_deg.to_radians(), lon_deg.to_radians()));
     }
-
-    let lat_min_rad = grid_spec.lat_bounds_deg[0].to_radians();
-    let lon_min_rad = grid_spec.lon_bounds_deg[0].to_radians();
 
     // Track which cells are currently visible by ANY satellite
     let mut any_visible = vec![false; n_cells];
@@ -662,7 +662,7 @@ pub fn compute_coverage_grid_multi(
         let pos = positions[ti];
         let vel = velocities[ti];
 
-        let (lat_s, lon_s, r_s) = sub_satellite_point(pos);
+        let (lat_s, lon_s, r_s) = scan::sub_satellite_point(pos);
         let altitude = r_s - body_radius_km;
         if altitude < 0.0 {
             continue;
@@ -679,18 +679,9 @@ pub fn compute_coverage_grid_multi(
             [[0.0; 3]; 3]
         };
         let (sin_lat_s, cos_lat_s) = lat_s.sin_cos();
+        let (sin_lon_s, cos_lon_s) = lon_s.sin_cos();
 
-        let i_min = ((lat_s - lambda - lat_min_rad) / res_rad).floor().max(0.0) as usize;
-        let i_max = ((lat_s + lambda - lat_min_rad) / res_rad)
-            .ceil()
-            .clamp(0.0, n_lat as f64) as usize;
-        let lon_half = lambda / lat_s.cos().max(1e-10);
-        let j_min = ((lon_s - lon_half - lon_min_rad) / res_rad)
-            .floor()
-            .clamp(0.0, n_lon as f64) as usize;
-        let j_max = ((lon_s + lon_half - lon_min_rad) / res_rad)
-            .ceil()
-            .clamp(0.0, n_lon as f64) as usize;
+        let (i_min, i_max, j_min, j_max) = scan::spatial_window(lat_s, lon_s, lambda, grid_spec);
 
         // Reset visibility for this timestep
         any_visible.fill(false);
@@ -700,7 +691,14 @@ pub fn compute_coverage_grid_multi(
             for j in j_min..j_max {
                 let idx = row + j;
                 let visible = if is_circ_nadir {
-                    is_visible_circular(sin_lat_s, cos_lat_s, lon_s, &cells[idx], cos_lambda)
+                    is_visible_circular(
+                        sin_lat_s,
+                        cos_lat_s,
+                        sin_lon_s,
+                        cos_lon_s,
+                        &cells[idx],
+                        cos_lambda,
+                    )
                 } else {
                     let ce = cell_ecef(&cells[idx], body_radius_km);
                     is_visible_general(pos, rsw, pointing_rot, ce, &sensor.fov)
@@ -726,111 +724,6 @@ pub fn compute_coverage_grid_multi(
     }
 
     build_result(&cells, n_lat, n_lon, grid_spec)
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-fn empty_result(n_lat: usize, n_lon: usize, spec: &CoverageGridSpec) -> CoverageResult {
-    let mut cells = Vec::with_capacity(n_lat * n_lon);
-    for i in 0..n_lat {
-        let lat = spec.lat_bounds_deg[0] + (i as f64 + 0.5) * spec.resolution_deg;
-        for j in 0..n_lon {
-            let lon = spec.lon_bounds_deg[0] + (j as f64 + 0.5) * spec.resolution_deg;
-            cells.push(CoverageCell {
-                lat_deg: lat,
-                lon_deg: lon,
-                num_passes: 0,
-                total_dwell_s: 0.0,
-                mean_revisit_s: 0.0,
-                max_gap_s: 0.0,
-            });
-        }
-    }
-    CoverageResult {
-        cells,
-        n_lat,
-        n_lon,
-        summary: CoverageSummary {
-            coverage_fraction: 0.0,
-            mean_revisit_s: 0.0,
-            max_gap_s: 0.0,
-            total_passes: 0,
-            n_cells: n_lat * n_lon,
-            n_covered_cells: 0,
-        },
-    }
-}
-
-fn build_result(
-    scans: &[CellScan],
-    n_lat: usize,
-    n_lon: usize,
-    spec: &CoverageGridSpec,
-) -> CoverageResult {
-    let n_cells = n_lat * n_lon;
-    let mut out_cells = Vec::with_capacity(n_cells);
-    let mut weight_sum = 0.0_f64;
-    let mut covered_weight = 0.0_f64;
-    let mut revisit_weight_sum = 0.0_f64;
-    let mut revisit_weighted = 0.0_f64;
-    let mut max_gap = 0.0_f64;
-    let mut total_passes = 0_u32;
-    let mut n_covered = 0_usize;
-
-    for (idx, scan) in scans.iter().enumerate() {
-        let i = idx / n_lon;
-        let j = idx % n_lon;
-        let lat_deg = spec.lat_bounds_deg[0] + (i as f64 + 0.5) * spec.resolution_deg;
-        let lon_deg = spec.lon_bounds_deg[0] + (j as f64 + 0.5) * spec.resolution_deg;
-        let cell = scan.to_cell(lat_deg, lon_deg);
-
-        // Area weight: cos(lat)
-        let w = scan.cos_lat.abs();
-        weight_sum += w;
-
-        if cell.num_passes > 0 {
-            covered_weight += w;
-            n_covered += 1;
-        }
-
-        total_passes += cell.num_passes;
-        max_gap = max_gap.max(cell.max_gap_s);
-
-        if cell.mean_revisit_s > 0.0 {
-            revisit_weighted += w * cell.mean_revisit_s;
-            revisit_weight_sum += w;
-        }
-
-        out_cells.push(cell);
-    }
-
-    let coverage_fraction = if weight_sum > 0.0 {
-        covered_weight / weight_sum
-    } else {
-        0.0
-    };
-
-    let mean_revisit = if revisit_weight_sum > 0.0 {
-        revisit_weighted / revisit_weight_sum
-    } else {
-        0.0
-    };
-
-    CoverageResult {
-        cells: out_cells,
-        n_lat,
-        n_lon,
-        summary: CoverageSummary {
-            coverage_fraction,
-            mean_revisit_s: mean_revisit,
-            max_gap_s: max_gap,
-            total_passes,
-            n_cells,
-            n_covered_cells: n_covered,
-        },
-    }
 }
 
 #[cfg(test)]
@@ -896,8 +789,9 @@ mod tests {
     #[test]
     fn circular_vis_directly_below_is_visible() {
         let cell = CellScan::new(0.0, 0.0); // equator, lon=0
-        // Satellite directly above
-        let visible = is_visible_circular(0.0, 1.0, 0.0, &cell, 0.99);
+        // Satellite directly above the cell — sub-satellite at (0, 0).
+        let (sin_lon_s, cos_lon_s) = 0.0_f64.sin_cos();
+        let visible = is_visible_circular(0.0, 1.0, sin_lon_s, cos_lon_s, &cell, 0.99);
         assert!(visible);
     }
 
@@ -906,7 +800,8 @@ mod tests {
         let cell = CellScan::new(1.0, 0.0); // ~57° latitude
         // Satellite at equator, small footprint
         let cos_lambda = 0.999; // very small footprint
-        let visible = is_visible_circular(0.0, 1.0, 0.0, &cell, cos_lambda);
+        let (sin_lon_s, cos_lon_s) = 0.0_f64.sin_cos();
+        let visible = is_visible_circular(0.0, 1.0, sin_lon_s, cos_lon_s, &cell, cos_lambda);
         assert!(!visible);
     }
 

@@ -197,7 +197,10 @@ pub fn compute_access(
 // ---------------------------------------------------------------------------
 
 /// Refine a sign-change crossing to sub-second precision via Brent's method.
-fn refine_crossing(
+///
+/// Falls back to the bracket midpoint if Brent fails to converge. Shared with
+/// the access-grid path in [`super::grid`].
+pub(crate) fn refine_crossing(
     eval_g: &impl Fn(f64) -> f64,
     t_lo: f64,
     t_hi: f64,
