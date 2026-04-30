@@ -1,0 +1,55 @@
+use super::{config::PerturbationKind, drag, gravity, gravity_spherical_harmonic, srp};
+
+pub(crate) struct PerturbationDescriptor {
+    pub kind: PerturbationKind,
+    pub id: &'static str,
+}
+
+const PERTURBATION_DESCRIPTORS: [PerturbationDescriptor; 4] = [
+    gravity::zonal_harmonics_descriptor(),
+    gravity_spherical_harmonic::descriptor(),
+    drag::descriptor(),
+    srp::descriptor(),
+];
+
+pub(crate) fn descriptors() -> &'static [PerturbationDescriptor] {
+    &PERTURBATION_DESCRIPTORS
+}
+
+pub(crate) fn descriptor(kind: PerturbationKind) -> &'static PerturbationDescriptor {
+    descriptors()
+        .iter()
+        .find(|descriptor| descriptor.kind == kind)
+        .expect("perturbation descriptor must exist for every kind")
+}
+
+pub(crate) fn supported_ids() -> Vec<&'static str> {
+    descriptors()
+        .iter()
+        .map(|descriptor| descriptor.id)
+        .collect()
+}
+
+pub(crate) fn parse_kind(value: &str) -> Option<PerturbationKind> {
+    let normalized = value.trim().to_ascii_lowercase();
+    descriptors()
+        .iter()
+        .find(|descriptor| descriptor.id == normalized)
+        .map(|descriptor| descriptor.kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{descriptors, supported_ids};
+
+    #[test]
+    fn supported_ids_are_descriptor_driven() {
+        assert_eq!(
+            descriptors()
+                .iter()
+                .map(|descriptor| descriptor.id)
+                .collect::<Vec<_>>(),
+            supported_ids()
+        );
+    }
+}

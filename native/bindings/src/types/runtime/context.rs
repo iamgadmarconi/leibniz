@@ -1,0 +1,156 @@
+use native_core::{
+    environment::{bodies::global_body_registry, spice::global_native_spice},
+    runtime::context::Context,
+};
+use pyo3::{exceptions::PyValueError, prelude::*};
+
+use crate::{
+    modules::environment::bodies::PyBodyRegistry, support::py_errors::to_py_err,
+    types::environment::spice_result::SpiceBodyStates,
+};
+
+/// Python-visible context wrapping the core `Context<'static>`.
+///
+/// Holds two `'static` references (SPICE backend + body registry) obtained
+/// from the global singletons at construction time.  Because `Context` is
+/// `Copy`, the wrapper is cheap to clone and can be moved into `py.detach`
+/// closures without issue.
+///
+/// This is the **only** site in the crate that touches the global singletons.
+/// Every other function receives `&PyContext` as an explicit parameter.
+#[pyclass(name = "Context", frozen)]
+pub struct PyContext {
+    pub(crate) inner: Context<'static>,
+}
+
+#[pymethods]
+impl PyContext {
+    #[new]
+    fn new() -> PyResult<Self> {
+        let spice = global_native_spice().map_err(to_py_err)?;
+        let bodies = global_body_registry();
+        Ok(Self {
+            inner: Context::new(spice, bodies),
+        })
+    }
+
+    /// Load a single SPICE kernel file.
+    fn load_kernel(&self, path: &str) -> PyResult<()> {
+        self.inner.spice().furnsh(path).map_err(to_py_err)
+    }
+
+    /// Convert UTC time string to ephemeris time (ET seconds past J2000).
+    fn epoch_to_et(&self, utc: &str) -> PyResult<f64> {
+        self.inner.spice().utc2et(utc).map_err(to_py_err)
+    }
+
+    /// Convert ephemeris time to UTC string.
+    #[pyo3(signature = (et, fmt = "ISOC", prec = 3))]
+    fn et_to_utc(&self, et: f64, fmt: &str, prec: i32) -> PyResult<String> {
+        self.inner.spice().et2utc(et, fmt, prec).map_err(to_py_err)
+    }
+
+    /// Get body state `[x, y, z, vx, vy, vz]` (km, km/s) at an epoch.
+    ///
+    /// Resolves the body's SPICE ID from the body registry automatically.
+    #[pyo3(signature = (name, epoch_et, observer = "10", frame = "ECLIPJ2000"))]
+    fn body_state(
+        &self,
+        name: &str,
+        epoch_et: f64,
+        observer: &str,
+        frame: &str,
+    ) -> PyResult<[f64; 6]> {
+        let body = self.inner.bodies().get(name).ok_or_else(|| {
+            PyValueError::new_err(format!("Unknown body '{name}' — not in body registry"))
+        })?;
+        let target = body.naif_id.to_string();
+        self.inner
+            .spice()
+            .spkezr(&target, epoch_et, frame, "NONE", observer)
+            .map_err(to_py_err)
+    }
+
+    /// Batch-compute states for multiple bodies at an array of times.
+    ///
+    /// Returns a dict-like `SpiceBodyStates` mapping body name → ndarray(n_times, 6).
+    /// Resolves SPICE IDs from the body registry automatically.
+    #[pyo3(signature = (names, times, observer = "10", frame = "ECLIPJ2000"))]
+    fn body_states_batch(
+        &self,
+        names: Vec<String>,
+        times: Vec<f64>,
+        observer: &str,
+        frame: &str,
+    ) -> PyResult<SpiceBodyStates> {
+        let spice = self.inner.spice();
+        let n_times = times.len();
+        let mut out_names = Vec::with_capacity(names.len());
+        let mut all_rows = Vec::with_capacity(names.len());
+
+        for name in &names {
+            let body = self.inner.bodies().get(name).ok_or_else(|| {
+                PyValueError::new_err(format!("Unknown body '{name}' — not in body registry"))
+            })?;
+            let target_id = body.naif_id.to_string();
+            let rows: Vec<Vec<f64>> = if target_id == observer {
+                vec![vec![0.0; 6]; n_times]
+            } else {
+                let states = spice
+                    .spkezr_batch(&target_id, &times, frame, "NONE", observer)
+                    .map_err(to_py_err)?;
+                states.into_iter().map(|s| s.to_vec()).collect()
+            };
+            out_names.push(name.clone());
+            all_rows.push(rows);
+        }
+
+        Ok(SpiceBodyStates {
+            names: out_names,
+            rows: all_rows,
+        })
+    }
+
+    /// Query SPK coverage intervals for a body.
+    ///
+    /// Resolves the SPICE ID from the body registry. Returns list of (start_et, end_et) tuples.
+    fn spk_coverage(
+        &self,
+        body_name: &str,
+        kernel_paths: Vec<String>,
+    ) -> PyResult<Vec<(f64, f64)>> {
+        let body = self.inner.bodies().get(body_name).ok_or_else(|| {
+            PyValueError::new_err(format!("Unknown body '{body_name}' — not in body registry"))
+        })?;
+        self.inner
+            .spice()
+            .spk_coverage(&kernel_paths, body.naif_id)
+            .map_err(to_py_err)
+    }
+
+    /// Batch-compute frame transformation matrices at an array of times.
+    ///
+    /// Returns a list of 3×3 rotation matrices, one per time.
+    fn pxform_batch(
+        &self,
+        from_frame: &str,
+        to_frame: &str,
+        times: Vec<f64>,
+    ) -> PyResult<Vec<[[f64; 3]; 3]>> {
+        self.inner
+            .spice()
+            .pxform_batch(from_frame, to_frame, &times)
+            .map_err(to_py_err)
+    }
+
+    /// Access the body registry.
+    fn bodies(&self) -> PyBodyRegistry {
+        PyBodyRegistry {
+            inner: self.inner.bodies(),
+        }
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "Context()"
+    }
+}

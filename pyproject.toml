@@ -8,9 +8,12 @@ version = "0.1.0"
 description = "Native Runge-Kutta integrators exposed through PyO3."
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.24"]
+dependencies = [
+    "numpy>=1.24",
+    "requests>=2.33.1",
+]
 
 [tool.maturin]
-manifest-path = "native/python/Cargo.toml"
+manifest-path = "native/bindings/Cargo.toml"
 module-name = "leibniz._native"
-python-source = "python"
+python-source = "python/src"
