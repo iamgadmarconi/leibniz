@@ -717,11 +717,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let body_radius = 6378.137;
         let altitude = 500.0;
-        let sensor = SensorSpec::rectangular(
-            "rect",
-            10.0_f64.to_radians(),
-            10.0_f64.to_radians(),
-        );
+        let sensor = SensorSpec::rectangular("rect", 10.0_f64.to_radians(), 10.0_f64.to_radians());
         let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset_with_sensor(
             [body_radius + altitude, 0.0, 0.0, 0.0, 7.5, 0.0],
             sensor,
