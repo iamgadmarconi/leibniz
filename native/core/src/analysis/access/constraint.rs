@@ -577,6 +577,48 @@ impl AccessConstraint for FovConstraint {
     }
 }
 
+// ---------------------------------------------------------------------------
+// SurfaceHorizonConstraint
+// ---------------------------------------------------------------------------
+
+/// Target surface point must be above the local horizon from the observer.
+///
+/// This is the coverage-grid counterpart to a ground-station elevation mask.
+/// The target provider supplies a body-centered surface point in the same
+/// inertial axes as the observer.  A point is visible when the observer lies in
+/// the outward half-space defined by the target's local surface normal.
+///
+/// `g = -sin(elevation)` (negative = observer above the target horizon).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SurfaceHorizonConstraint;
+
+impl SurfaceHorizonConstraint {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl AccessConstraint for SurfaceHorizonConstraint {
+    fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], _ctx: &Context<'_>) -> f64 {
+        let obs_pos = [observer[0], observer[1], observer[2]];
+        let tgt_pos = [target[0], target[1], target[2]];
+        let tgt_norm = norm3(tgt_pos);
+        let look_from_target = sub3(obs_pos, tgt_pos);
+        let range = norm3(look_from_target);
+
+        if tgt_norm < 1e-15 || range < 1e-15 {
+            return f64::INFINITY;
+        }
+
+        let sin_elevation = dot3(tgt_pos, look_from_target) / (tgt_norm * range);
+        -sin_elevation
+    }
+
+    fn name(&self) -> &str {
+        "surface_horizon"
+    }
+}
+
 // Compile-time Send + Sync assertions (always checked, not just during tests).
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -587,6 +629,7 @@ const _: () = {
     assert_send_sync::<LineOfSightConstraint>();
     assert_send_sync::<OcclusionConstraint>();
     assert_send_sync::<FovConstraint>();
+    assert_send_sync::<SurfaceHorizonConstraint>();
 };
 
 // ---------------------------------------------------------------------------

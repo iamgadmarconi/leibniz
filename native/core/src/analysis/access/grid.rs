@@ -17,7 +17,7 @@ use crate::{
     analysis::{
         access::{
             computation::{AccessConfig, AccessWindow, compute_access},
-            constraint::{AccessConstraint, FovConstraint},
+            constraint::{AccessConstraint, FovConstraint, SurfaceHorizonConstraint},
             provider::{BatchedSurfacePoint, StateProvider, SurfacePoint},
         },
         coverage::{
@@ -163,13 +163,15 @@ pub fn compute_coverage_grid(
 
             // Collect windows from all assets
             let mut all_windows: Vec<AccessWindow> = Vec::new();
+            let horizon = SurfaceHorizonConstraint::new();
 
             for (asset_idx, (provider, _sensor)) in assets.iter().enumerate() {
-                // Per-asset constraints = FovConstraint + global constraints
+                // Per-asset constraints = FOV + local surface horizon + global constraints.
                 let fov = &fov_constraints[asset_idx];
                 let mut per_asset: Vec<&dyn AccessConstraint> =
-                    Vec::with_capacity(1 + constraints.len());
+                    Vec::with_capacity(2 + constraints.len());
                 per_asset.push(fov as &dyn AccessConstraint);
+                per_asset.push(&horizon as &dyn AccessConstraint);
                 for c in constraints.iter() {
                     per_asset.push(c.as_ref());
                 }
@@ -423,8 +425,38 @@ mod tests {
         }
     }
 
+    struct IdentitySpice;
+    impl SpiceBackend for IdentitySpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+        fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+        fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok([
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+        fn spkezr(&self, _: &str, _: f64, _: &str, _: &str, _: &str) -> LeibnizResult<[f64; 6]> {
+            Err(crate::runtime::errors::LeibnizError::runtime("unused"))
+        }
+    }
+
     fn test_ctx() -> (NullSpice, BodyRegistry) {
         (NullSpice, BodyRegistry::new())
+    }
+
+    fn identity_ctx() -> (IdentitySpice, BodyRegistry) {
+        (IdentitySpice, BodyRegistry::new())
     }
 
     // -------------------------------------------------------------------
@@ -462,6 +494,13 @@ mod tests {
             Box::new(FixedProvider { state }),
             test_sensor(half_angle_rad),
         )
+    }
+
+    fn fixed_asset_with_sensor(
+        state: [f64; 6],
+        sensor: SensorSpec,
+    ) -> (Box<dyn StateProvider>, SensorSpec) {
+        (Box::new(FixedProvider { state }), sensor)
     }
 
     // -------------------------------------------------------------------
@@ -641,6 +680,98 @@ mod tests {
         assert_eq!(result.cells.len(), 1);
         assert!((result.cells[0].lat_deg - 0.5).abs() < 1e-10);
         assert!((result.cells[0].lon_deg - 0.5).abs() < 1e-10);
+    }
+
+    #[test]
+    fn coverage_grid_rejects_antipodal_circular_fov_surface_point() {
+        let (spice, bodies) = identity_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let body_radius = 6378.137;
+        let altitude = 500.0;
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset(
+            [body_radius + altitude, 0.0, 0.0, 0.0, 7.5, 0.0],
+            10.0_f64.to_radians(),
+        )];
+        let grid_spec = CoverageGridSpec::region(-10.0, 10.0, 170.0, 190.0, 20.0);
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![];
+
+        let result = compute_coverage_grid(
+            &assets,
+            "earth",
+            body_radius,
+            &grid_spec,
+            &constraints,
+            (0.0, 60.0),
+            60.0,
+            &ctx,
+        )
+        .expect("coverage grid should compute");
+
+        assert_eq!(result.cells.len(), 1);
+        assert_eq!(result.cells[0].num_passes, 0);
+    }
+
+    #[test]
+    fn coverage_grid_rejects_antipodal_rectangular_fov_surface_point() {
+        let (spice, bodies) = identity_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let body_radius = 6378.137;
+        let altitude = 500.0;
+        let sensor = SensorSpec::rectangular(
+            "rect",
+            10.0_f64.to_radians(),
+            10.0_f64.to_radians(),
+        );
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset_with_sensor(
+            [body_radius + altitude, 0.0, 0.0, 0.0, 7.5, 0.0],
+            sensor,
+        )];
+        let grid_spec = CoverageGridSpec::region(-10.0, 10.0, 170.0, 190.0, 20.0);
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![];
+
+        let result = compute_coverage_grid(
+            &assets,
+            "earth",
+            body_radius,
+            &grid_spec,
+            &constraints,
+            (0.0, 60.0),
+            60.0,
+            &ctx,
+        )
+        .expect("coverage grid should compute");
+
+        assert_eq!(result.cells.len(), 1);
+        assert_eq!(result.cells[0].num_passes, 0);
+    }
+
+    #[test]
+    fn coverage_grid_keeps_subsatellite_surface_point_visible() {
+        let (spice, bodies) = identity_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let body_radius = 6378.137;
+        let altitude = 500.0;
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset(
+            [body_radius + altitude, 0.0, 0.0, 0.0, 7.5, 0.0],
+            10.0_f64.to_radians(),
+        )];
+        let grid_spec = CoverageGridSpec::region(-10.0, 10.0, -10.0, 10.0, 20.0);
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![];
+
+        let result = compute_coverage_grid(
+            &assets,
+            "earth",
+            body_radius,
+            &grid_spec,
+            &constraints,
+            (0.0, 60.0),
+            60.0,
+            &ctx,
+        )
+        .expect("coverage grid should compute");
+
+        assert_eq!(result.cells.len(), 1);
+        assert_eq!(result.cells[0].num_passes, 1);
     }
 
     // -------------------------------------------------------------------
