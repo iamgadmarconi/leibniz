@@ -151,6 +151,7 @@
 
 ## Cross-References
 
+- Analysis current state: `current/analysis.md`
 - Propagation service: `native/core/src/dynamics/propagation/service.rs`
 - Maneuver event conditions: `native/core/src/dynamics/maneuvers/event_conditions.rs`
 - Transfer service: `native/core/src/dynamics/transfers/service.rs`

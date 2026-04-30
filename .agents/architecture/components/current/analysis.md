@@ -86,6 +86,9 @@ The path assumes all asset states and generated surface targets share the same
 reference-body-centered J2000 origin. `CoverageService::coverage_grid()` is the
 owner of that normalization.
 
+This keeps provider resolution and frame-origin repair at the service boundary
+while preserving the grid kernel as a numeric/access-constraint engine.
+
 ### Explicit Body-Fixed Path
 
 `analysis/coverage/grid.rs` computes grid coverage from explicit body-fixed
