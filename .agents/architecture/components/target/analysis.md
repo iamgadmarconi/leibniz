@@ -170,6 +170,12 @@ coverage grid implementations:
 analysis hot path, but those helpers must stay domain-free. Coverage-specific
 geometry stays in `analysis/coverage/scan.rs` or `analysis/coverage/grid.rs`.
 
+Non-goals for this target:
+
+- Do not move environment resolution into grid kernels.
+- Do not make `analysis/coverage/scan.rs` part of the public coverage API.
+- Do not add coverage-specific semantics to generic math helpers.
+
 ### Acceptance
 
 - `CoverageService::coverage_grid()` passes only reference-body-centered J2000

@@ -157,6 +157,8 @@
 
 ## Cross-References
 
+- `current/analysis.md` - access and coverage consumers of trajectory state
+
 - `native/core/src/analysis/access/provider.rs:36` — `StateProvider` trait definition
 - `native/core/src/analysis/access/provider.rs:189` — `impl StateProvider for Trajectory`; normalizes to J2000 6-element translational state
 - `native/core/src/dynamics/dynamics/context.rs` — `StateLayout`, `UnitSystem`, `Cr3bpScaling` definitions
