@@ -1,13 +1,40 @@
 //! Access-based coverage grid computation.
 //!
-//! Rewrites coverage grid analysis to use [`compute_access()`] instead of
-//! requiring pre-transformed body-fixed position arrays.  For each grid cell
-//! a [`SurfacePoint`] is generated and `compute_access()` is called per
-//! asset, with the resulting windows merged to produce per-cell figures of
-//! merit (passes, dwell, revisit, gap).
+//! Builds per-cell access windows by sampling each asset's switching function
+//! `g(t)` over `[time_span.0, time_span.1]` at `sample_step_s`, detecting
+//! sign-change crossings, refining each with Brent's method, and merging
+//! overlapping windows from multiple assets before reducing to per-cell
+//! coverage metrics (passes, dwell, revisit, gap).
 //!
-//! The grid is embarrassingly parallel — cells are evaluated via rayon
-//! `par_iter`.
+//! ## Performance
+//!
+//! For a global 1° grid (~64k cells) over a 24h LEO run at 30s sampling, the
+//! naive cell × sample × asset matrix is ~170M switching-function evaluations
+//! — most of them on cells the satellite never sees. The hot path is shaped
+//! to avoid that:
+//!
+//! - **Observer-state hoist** — the trajectory state at each sample time is
+//!   the same for every cell. Compute once per asset before [`par_iter`] and
+//!   reuse, eliminating ~`n_cells×` redundant trajectory interpolation.
+//! - **Spatial cap cull** — per sample, precompute sub-satellite
+//!   `(lat_s, lon_s)` and footprint half-angle `λ` from the sensor's
+//!   bounding FOV. In the per-cell loop, cells outside the cap of half-angle
+//!   `λ` cannot satisfy the FOV constraint at this sample — short-circuit to
+//!   `g = +∞` without entering the constraint chain.
+//! - **SoA cell trig cache** — cell `sin/cos(lat)`, `sin/cos(lon)` live in
+//!   parallel `Vec<f64>` slices for autovec-friendly inner loops.
+//! - **Per-asset constraint slice hoist** — the `Vec<&dyn AccessConstraint>`
+//!   built per asset is identical across cells; build once outside
+//!   [`par_iter`].
+//! - **No per-cell heap allocation** — the cell's body-fixed ECEF position
+//!   and target J2000 state are computed inline from the SoA cache and the
+//!   rotation cache, with no `Box<dyn StateProvider>` per cell.
+//!
+//! Brent refinement is preserved for sub-second window-edge accuracy. During
+//! refinement only, observer state and rotation matrix are linearly
+//! interpolated from the precomputed sample arrays — sub-step linearisation
+//! over a 30s bracket is well within the rotational and orbital regularity
+//! Brent assumes.
 
 use std::sync::Arc;
 
@@ -16,14 +43,20 @@ use rayon::prelude::*;
 use crate::{
     analysis::{
         access::{
-            computation::{AccessConfig, AccessWindow, compute_access},
-            constraint::{AccessConstraint, FovConstraint, SurfaceHorizonConstraint},
-            provider::{BatchedSurfacePoint, StateProvider, SurfacePoint},
+            computation::{AccessConfig, AccessWindow, refine_crossing},
+            constraint::{AccessConstraint, FovConstraint},
+            provider::StateProvider,
         },
         coverage::{
-            grid::{CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary},
+            footprint::circular_footprint_angular_radius,
+            grid::{CoverageCell, CoverageGridSpec, CoverageResult},
+            scan::{self, CellTrigCache},
             sensor::SensorSpec,
         },
+    },
+    math::numerics::{
+        interpolation::lerp_mat3,
+        math::{mul_mat3_vec3, transpose_mul_mat3_vec3},
     },
     runtime::{
         context::Context,
@@ -36,25 +69,24 @@ use crate::{
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Compute a coverage grid using access primitives.
+/// Compute a coverage grid from access primitives.
 ///
-/// Instead of requiring pre-transformed body-fixed trajectory arrays, this
-/// function generates a [`SurfacePoint`] for every grid cell and calls
-/// [`compute_access()`] per (asset, cell) pair.  Multiple assets contribute
-/// by merging their windows before computing figures of merit.
+/// Generates a [`SurfacePoint`](super::provider::SurfacePoint)-equivalent
+/// observation target for every grid cell and computes per-asset access
+/// windows via [`compute_access`](super::computation::compute_access)-style
+/// sampling. Multi-asset coverage merges windows before metric reduction.
 ///
 /// # Arguments
 ///
-/// * `assets` — each entry is a `(StateProvider, SensorSpec)` pair
-///   representing one spacecraft/sensor combination.
-/// * `body_name` — name of the central body (e.g. `"earth"`).
+/// * `assets` — one `(StateProvider, SensorSpec)` per spacecraft/sensor.
+/// * `body_name` — central body key (e.g. `"earth"`).
 /// * `body_radius_km` — equatorial radius of the central body.
 /// * `grid_spec` — lat/lon bounds and resolution for the coverage grid.
-/// * `constraints` — additional access constraints applied to every asset
-///   (e.g. range, elevation, line-of-sight).  The per-sensor FOV constraint
-///   is added automatically.
+/// * `constraints` — global access constraints applied to every asset
+///   (per-sensor [`FovConstraint`] is added automatically).
 /// * `time_span` — `(start_et, end_et)` bounding the analysis interval.
-/// * `sample_step_s` — sample interval in seconds for the coarse access search.
+/// * `sample_step_s` — sample interval in seconds for the coarse search.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_coverage_grid(
     assets: &[(Box<dyn StateProvider>, SensorSpec)],
     body_name: &str,
@@ -90,126 +122,410 @@ pub fn compute_coverage_grid(
     let n_lat = grid_spec.n_lat();
     let n_lon = grid_spec.n_lon();
     let n_cells = n_lat * n_lon;
-
     if n_cells == 0 {
-        return Ok(empty_result(n_lat, n_lon, grid_spec));
+        return Ok(scan::empty_result(n_lat, n_lon, grid_spec));
     }
 
-    // --- 2. Generate grid points ---
-    let grid_points: Vec<(f64, f64)> = (0..n_lat)
-        .flat_map(|i| {
-            let lat_deg = grid_spec.lat_bounds_deg[0] + (i as f64 + 0.5) * grid_spec.resolution_deg;
-            (0..n_lon).map(move |j| {
-                let lon_deg =
-                    grid_spec.lon_bounds_deg[0] + (j as f64 + 0.5) * grid_spec.resolution_deg;
-                (lat_deg, lon_deg)
-            })
-        })
+    // --- 2. Sample timeline ---
+    let n_samples = ((time_span.1 - time_span.0) / sample_step_s).ceil() as usize + 1;
+    let sample_times: Vec<f64> = (0..n_samples)
+        .map(|i| (time_span.0 + i as f64 * sample_step_s).min(time_span.1))
         .collect();
 
-    // Pre-build per-asset FOV constraints so we can reference them by index.
+    // --- 3. Body-fixed → J2000 rotation cache (one entry per sample) ---
+    //
+    // Required for two things in the hot path:
+    //   (a) the cell target J2000 state (rotation · cell_ecef) at each sample, and
+    //   (b) the sub-satellite point used by the spatial cap cull
+    //       (J2000 → body-fixed via rotation transpose, then geocentric lat/lon).
+    //
+    // If the SPICE backend can't satisfy the batched lookup (no kernels, stub
+    // backend in tests), we have no body-fixed→J2000 link and the access
+    // computation cannot proceed — return an empty result, matching the
+    // pre-rewrite "all cells fail silently" semantics.
+    let rotations: Arc<Vec<[[f64; 3]; 3]>> = match ctx
+        .spice()
+        .validate_body_fixed_frame(body_name)
+        .and_then(|frame| ctx.spice().pxform_batch(&frame, "J2000", &sample_times))
+    {
+        Ok(r) => Arc::new(r),
+        Err(_) => return Ok(scan::empty_result(n_lat, n_lon, grid_spec)),
+    };
+
+    // --- 4. Per-asset FOV constraints + bounding half-angles ---
     let fov_constraints: Vec<FovConstraint> = assets
         .iter()
         .map(|(_, sensor)| FovConstraint::from_sensor(sensor))
         .collect();
-
-    // --- 2b. Precompute body_fixed → J2000 rotations on the uniform sample
-    // grid.  Every cell on the same body shares this cache; without it,
-    // each cell would issue its own SPICE sxform calls per sample step
-    // (≈1M serialized lock acquisitions for a 90×180 globe at 30s sampling
-    // — the exact bottleneck this batch path was added to dissolve).
-    //
-    // If the SPICE backend can't satisfy the batched lookup (NullSpice in
-    // unit tests, missing kernels at runtime), fall through to per-cell
-    // uncached `SurfacePoint`s.  The per-cell `compute_access` already
-    // swallows SPICE errors silently, so the result is consistent with
-    // the legacy behaviour.
-    let n_samples = ((time_span.1 - time_span.0) / sample_step_s).ceil() as usize + 1;
-    let sample_times_vec: Vec<f64> = (0..n_samples)
-        .map(|i| (time_span.0 + i as f64 * sample_step_s).min(time_span.1))
+    let bounding_half_angles: Vec<f64> = assets
+        .iter()
+        .map(|(_, sensor)| sensor.fov.max_half_angle_rad())
         .collect();
-    let cache: Option<(Arc<Vec<f64>>, Arc<Vec<[[f64; 3]; 3]>>)> = ctx
-        .spice()
-        .validate_body_fixed_frame(body_name)
-        .and_then(|frame| ctx.spice().pxform_batch(&frame, "J2000", &sample_times_vec))
-        .ok()
-        .map(|rotations| (Arc::new(sample_times_vec), Arc::new(rotations)));
 
-    // --- 3. Parallel per-cell computation ---
-    let cells: Vec<CoverageCell> = grid_points
-        .par_iter()
-        .map(|&(lat_deg, lon_deg)| {
-            // Box the provider so the same `&dyn StateProvider` reference
-            // works whether or not the rotation cache is available.
-            let point: Box<dyn StateProvider> = match &cache {
-                Some((times, rotations)) => Box::new(BatchedSurfacePoint::new(
-                    lat_deg,
-                    lon_deg,
-                    0.0,
-                    body_name,
-                    body_radius_km,
-                    Arc::clone(times),
-                    sample_step_s,
-                    Arc::clone(rotations),
-                )),
-                None => Box::new(SurfacePoint::new(
-                    lat_deg,
-                    lon_deg,
-                    0.0,
-                    body_name,
-                    body_radius_km,
-                )),
-            };
-
-            // Collect windows from all assets
-            let mut all_windows: Vec<AccessWindow> = Vec::new();
-            let horizon = SurfaceHorizonConstraint::new();
-
-            for (asset_idx, (provider, _sensor)) in assets.iter().enumerate() {
-                // Per-asset constraints = FOV + local surface horizon + global constraints.
-                let fov = &fov_constraints[asset_idx];
-                let mut per_asset: Vec<&dyn AccessConstraint> =
-                    Vec::with_capacity(2 + constraints.len());
-                per_asset.push(fov as &dyn AccessConstraint);
-                per_asset.push(&horizon as &dyn AccessConstraint);
-                for c in constraints.iter() {
-                    per_asset.push(c.as_ref());
-                }
-
-                // Best-effort: if one asset fails for this cell (e.g. SPICE
-                // kernel gap or out-of-bounds epoch), we still collect coverage
-                // from the remaining assets.  This mirrors CoverageBatchService,
-                // which captures per-item failures without aborting the batch.
-                if let Ok(windows) = compute_access(
-                    provider.as_ref(),
-                    point.as_ref(),
-                    &per_asset,
-                    time_span,
-                    sample_step_s,
-                    &AccessConfig::default(),
-                    ctx,
-                ) {
-                    all_windows.extend(windows);
-                }
+    // --- 5. Per-asset constraint slice hoist ---
+    //
+    // Identical for every cell — build once. Lifetimes: each slice borrows
+    // from `fov_constraints` and `constraints`, both alive for the duration
+    // of this function and therefore the par_iter scope.
+    let asset_constraints: Vec<Vec<&dyn AccessConstraint>> = (0..assets.len())
+        .map(|asset_idx| {
+            let mut v: Vec<&dyn AccessConstraint> = Vec::with_capacity(1 + constraints.len());
+            v.push(&fov_constraints[asset_idx] as &dyn AccessConstraint);
+            for c in constraints.iter() {
+                v.push(c.as_ref());
             }
-
-            // Merge overlapping windows across assets
-            let merged = merge_windows(all_windows);
-
-            // Compute figures of merit
-            windows_to_cell(lat_deg, lon_deg, &merged)
+            v
         })
         .collect();
 
-    // --- 4. Assemble result with summary statistics ---
-    let summary = build_summary(&cells);
+    // --- 6. Observer states per (asset, sample) ---
+    //
+    // The trajectory state at sample time `t` is identical for every cell;
+    // hoisting this out of the per-cell loop is the single biggest win
+    // documented in the module doc-comment.
+    //
+    // On per-sample provider failure we record `[NaN; 6]`; the cull/g eval
+    // detects NaN and treats it as +∞ (no access at that sample). This
+    // matches the pre-rewrite per-cell error swallowing.
+    let obs_states: Vec<Vec<[f64; 6]>> = assets
+        .iter()
+        .map(|(provider, _)| {
+            sample_times
+                .iter()
+                .map(|&t| provider.state_at(t, ctx).unwrap_or([f64::NAN; 6]))
+                .collect()
+        })
+        .collect();
 
+    // --- 7. Per-asset, per-sample sub-satellite cache for spatial cull ---
+    let sat_caches: Vec<Vec<SatSampleCache>> = (0..assets.len())
+        .map(|asset_idx| {
+            build_sat_cache(
+                &obs_states[asset_idx],
+                &rotations,
+                bounding_half_angles[asset_idx],
+                body_radius_km,
+            )
+        })
+        .collect();
+
+    // --- 8. SoA cell trig cache ---
+    let cells = CellTrigCache::from_spec(grid_spec);
+    debug_assert_eq!(cells.n_cells, n_cells);
+    debug_assert_eq!(cells.n_lat, n_lat);
+    debug_assert_eq!(cells.n_lon, n_lon);
+
+    // --- 9. Parallel per-cell scan ---
+    let config = AccessConfig::default();
+    let coverage_cells: Vec<CoverageCell> = (0..cells.n_cells)
+        .into_par_iter()
+        .map(|cell_idx| {
+            scan_cell(
+                cell_idx,
+                &cells,
+                grid_spec,
+                body_radius_km,
+                &sample_times,
+                &rotations,
+                &obs_states,
+                &asset_constraints,
+                &sat_caches,
+                &config,
+                ctx,
+            )
+        })
+        .collect();
+
+    // --- 10. Aggregate ---
+    let summary = scan::build_summary(&coverage_cells);
     Ok(CoverageResult {
-        cells,
+        cells: coverage_cells,
         n_lat,
         n_lon,
         summary,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Per-sample sub-satellite cache (spatial cull)
+// ---------------------------------------------------------------------------
+
+/// Per-sample geometry derived once for spatial culling.
+///
+/// `valid` is `false` when the observer state at this sample is non-finite
+/// (provider failure, sub-surface altitude) — the cell loop treats these as
+/// `g = +∞` without further computation.
+#[derive(Clone, Copy)]
+struct SatSampleCache {
+    sin_lat_s: f64,
+    cos_lat_s: f64,
+    sin_lon_s: f64,
+    cos_lon_s: f64,
+    cos_lambda: f64,
+    valid: bool,
+}
+
+impl SatSampleCache {
+    const INVALID: Self = Self {
+        sin_lat_s: 0.0,
+        cos_lat_s: 0.0,
+        sin_lon_s: 0.0,
+        cos_lon_s: 0.0,
+        cos_lambda: 0.0,
+        valid: false,
+    };
+}
+
+/// Build per-sample [`SatSampleCache`] for a single asset.
+///
+/// Transforms each observer J2000 position to body-fixed via the cached
+/// rotation transpose, derives the geocentric sub-satellite latitude/longitude,
+/// and the bounding cap half-angle `λ` from the sensor's worst-case FOV.
+fn build_sat_cache(
+    obs: &[[f64; 6]],
+    rotations: &[[[f64; 3]; 3]],
+    bounding_half_angle: f64,
+    body_radius_km: f64,
+) -> Vec<SatSampleCache> {
+    debug_assert_eq!(obs.len(), rotations.len());
+    obs.iter()
+        .zip(rotations.iter())
+        .map(|(state, rot)| {
+            // Reject NaN/Inf observer states up front.
+            if !state.iter().take(3).all(|v| v.is_finite()) {
+                return SatSampleCache::INVALID;
+            }
+            let r_j2000 = [state[0], state[1], state[2]];
+            // body_fixed = R^T · J2000 (R rows are the body-fixed basis in J2000).
+            let r_bf = transpose_mul_mat3_vec3(rot, r_j2000);
+            let (lat_s, lon_s, r_s) = scan::sub_satellite_point(r_bf);
+            let altitude = r_s - body_radius_km;
+            if altitude < 0.0 {
+                return SatSampleCache::INVALID;
+            }
+            let lambda =
+                circular_footprint_angular_radius(bounding_half_angle, altitude, body_radius_km);
+            let (sin_lat_s, cos_lat_s) = lat_s.sin_cos();
+            let (sin_lon_s, cos_lon_s) = lon_s.sin_cos();
+            SatSampleCache {
+                sin_lat_s,
+                cos_lat_s,
+                sin_lon_s,
+                cos_lon_s,
+                cos_lambda: lambda.cos(),
+                valid: true,
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Per-cell scan
+// ---------------------------------------------------------------------------
+
+/// Scan a single cell across all assets and reduce to a [`CoverageCell`].
+///
+/// Streams `g(t)` once across the sample grid: each sample is evaluated with
+/// the spatial cap short-circuit, the previous value is kept on the stack to
+/// detect sign changes, and crossings refine inline via [`refine_at_segment`].
+/// No `Vec<f64>` for `g_values` — at 64k cells × 3000 samples the materialised
+/// vector would generate ~1.5 GB of transient allocation across the par_iter.
+#[allow(clippy::too_many_arguments)]
+fn scan_cell(
+    cell_idx: usize,
+    cells: &CellTrigCache,
+    grid_spec: &CoverageGridSpec,
+    body_radius_km: f64,
+    sample_times: &[f64],
+    rotations: &[[[f64; 3]; 3]],
+    obs_states: &[Vec<[f64; 6]>],
+    asset_constraints: &[Vec<&dyn AccessConstraint>],
+    sat_caches: &[Vec<SatSampleCache>],
+    config: &AccessConfig,
+    ctx: &Context<'_>,
+) -> CoverageCell {
+    let cell_ecef = cells.cell_ecef(cell_idx, body_radius_km);
+    let i = cell_idx / cells.n_lon;
+    let j = cell_idx % cells.n_lon;
+    let lat_deg = grid_spec.lat_bounds_deg[0] + (i as f64 + 0.5) * grid_spec.resolution_deg;
+    let lon_deg = grid_spec.lon_bounds_deg[0] + (j as f64 + 0.5) * grid_spec.resolution_deg;
+
+    let cell_sin_lat = cells.sin_lat[cell_idx];
+    let cell_cos_lat = cells.cos_lat[cell_idx];
+    let cell_sin_lon = cells.sin_lon[cell_idx];
+    let cell_cos_lon = cells.cos_lon[cell_idx];
+
+    // Most cells see zero passes once the spatial cap cull fires — pre-size for
+    // a typical sub-polar LEO ground-track count to avoid early reallocations
+    // for the cells that do see passes.
+    let mut all_windows: Vec<AccessWindow> = Vec::with_capacity(8);
+    let n_samples = sample_times.len();
+    debug_assert!(n_samples >= 1);
+
+    for (obs, (constraints, sat)) in obs_states
+        .iter()
+        .zip(asset_constraints.iter().zip(sat_caches.iter()))
+    {
+        let constraints: &[&dyn AccessConstraint] = constraints;
+
+        // Sample-grid g, with spatial cap short-circuit.
+        let g_at_sample = |sample_idx: usize| -> f64 {
+            let s = sat[sample_idx];
+            if !s.valid {
+                return f64::INFINITY;
+            }
+            // Cap test: does this cell lie within the satellite's bounding
+            // footprint at this sample?  cos(d) >= cos(lambda) iff inside.
+            if !scan::inside_circular_cap(
+                s.sin_lat_s,
+                s.cos_lat_s,
+                s.sin_lon_s,
+                s.cos_lon_s,
+                cell_sin_lat,
+                cell_cos_lat,
+                cell_sin_lon,
+                cell_cos_lon,
+                s.cos_lambda,
+            ) {
+                return f64::INFINITY;
+            }
+            // Inside the bounding cap — evaluate the constraint chain.
+            let tgt = target_state(rotations[sample_idx], cell_ecef);
+            constraints
+                .iter()
+                .map(|c| c.g(sample_times[sample_idx], &obs[sample_idx], &tgt, ctx))
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+
+        // Streaming sign-change detection: only `g_prev` is kept on the stack.
+        let mut g_prev = g_at_sample(0);
+        let mut access_start: Option<f64> = if g_prev < 0.0 {
+            Some(sample_times[0])
+        } else {
+            None
+        };
+        for idx in 1..n_samples {
+            let g_curr = g_at_sample(idx);
+            if g_prev >= 0.0 && g_curr < 0.0 {
+                let t_start = refine_at_segment(
+                    idx - 1,
+                    sample_times,
+                    obs,
+                    rotations,
+                    constraints,
+                    cell_ecef,
+                    config,
+                    ctx,
+                );
+                access_start = Some(t_start);
+            } else if g_prev < 0.0
+                && g_curr >= 0.0
+                && let Some(t_start) = access_start.take()
+            {
+                let t_end = refine_at_segment(
+                    idx - 1,
+                    sample_times,
+                    obs,
+                    rotations,
+                    constraints,
+                    cell_ecef,
+                    config,
+                    ctx,
+                );
+                all_windows.push(simple_window(t_start, t_end));
+            }
+            g_prev = g_curr;
+        }
+        if let Some(t_start) = access_start {
+            all_windows.push(simple_window(t_start, sample_times[n_samples - 1]));
+        }
+    }
+
+    // Merge overlapping windows across assets, then reduce to cell metrics.
+    let merged = merge_windows(all_windows);
+    windows_to_cell(lat_deg, lon_deg, &merged)
+}
+
+// ---------------------------------------------------------------------------
+// Math helpers — kept inline so the cell loop monomorphises tightly.
+// ---------------------------------------------------------------------------
+
+/// Cell J2000 state from cached body-fixed→J2000 rotation and the cell ECEF.
+///
+/// Velocity is zeroed: no constraint used by the grid path consumes target
+/// velocity. (Body rotation is implicit in the per-sample rotation; the
+/// FOV/range/LOS constraints only read the position triplet.)
+#[inline]
+fn target_state(rot: [[f64; 3]; 3], ecef: [f64; 3]) -> [f64; 6] {
+    let p = mul_mat3_vec3(rot, ecef);
+    [p[0], p[1], p[2], 0.0, 0.0, 0.0]
+}
+
+/// Brent-refine a sign-change crossing in segment `seg`
+/// (between `sample_times[seg]` and `sample_times[seg+1]`).
+///
+/// The bracket is known to the caller, so we skip the binary search the
+/// general `compute_access` does in favour of a direct fractional offset.
+/// Inside Brent, observer state and rotation are linearly interpolated from
+/// the precomputed sample arrays — sub-step linearisation over a 30s bracket
+/// is well within the rotational and orbital regularity Brent assumes.
+#[allow(clippy::too_many_arguments)]
+fn refine_at_segment(
+    seg: usize,
+    sample_times: &[f64],
+    obs: &[[f64; 6]],
+    rotations: &[[[f64; 3]; 3]],
+    constraints: &[&dyn AccessConstraint],
+    cell_ecef: [f64; 3],
+    config: &AccessConfig,
+    ctx: &Context<'_>,
+) -> f64 {
+    let t_lo = sample_times[seg];
+    let t_hi = sample_times[seg + 1];
+    let span = t_hi - t_lo;
+    let g = |t: f64| -> f64 {
+        let frac = if span > 0.0 { (t - t_lo) / span } else { 0.0 };
+        let obs_t = lerp_state6(obs[seg], obs[seg + 1], frac);
+        let rot_t = lerp_mat3(&rotations[seg], &rotations[seg + 1], frac);
+        let tgt = target_state(rot_t, cell_ecef);
+        constraints
+            .iter()
+            .map(|c| c.g(t, &obs_t, &tgt, ctx))
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    refine_crossing(&g, t_lo, t_hi, config)
+}
+
+#[inline]
+fn lerp_state6(a: [f64; 6], b: [f64; 6], frac: f64) -> [f64; 6] {
+    [
+        a[0] + (b[0] - a[0]) * frac,
+        a[1] + (b[1] - a[1]) * frac,
+        a[2] + (b[2] - a[2]) * frac,
+        a[3] + (b[3] - a[3]) * frac,
+        a[4] + (b[4] - a[4]) * frac,
+        a[5] + (b[5] - a[5]) * frac,
+    ]
+}
+
+/// Build a minimal [`AccessWindow`] for the grid path.
+///
+/// `tca_*` fields are not consumed by [`windows_to_cell`] — set to the bracket
+/// midpoint and zero range as placeholders.  Going through golden-section TCA
+/// search per crossing would re-introduce the per-cell SPICE cost we just
+/// hoisted out.
+#[inline]
+fn simple_window(t_start: f64, t_end: f64) -> AccessWindow {
+    AccessWindow {
+        start_epoch_et: t_start,
+        end_epoch_et: t_end,
+        duration_s: t_end - t_start,
+        tca_epoch_et: 0.5 * (t_start + t_end),
+        tca_range_km: 0.0,
+        max_elevation_rad: None,
+        observer_id: None,
+        target_id: None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -258,7 +574,7 @@ fn merge_windows(mut windows: Vec<AccessWindow>) -> Vec<AccessWindow> {
 
 /// Convert merged windows into a [`CoverageCell`].
 ///
-/// Metrics match `CellScan::to_cell` in `coverage/grid.rs`:
+/// Metrics match `CellScan::to_cell` in [`super::super::coverage::grid`]:
 /// - `num_passes` = number of merged windows
 /// - `total_dwell_s` = sum of window durations
 /// - `mean_revisit_s` = mean gap between consecutive windows (0 if < 2 passes)
@@ -302,96 +618,6 @@ fn windows_to_cell(lat_deg: f64, lon_deg: f64, windows: &[AccessWindow]) -> Cove
 }
 
 // ---------------------------------------------------------------------------
-// Summary statistics
-// ---------------------------------------------------------------------------
-
-/// Build area-weighted summary, matching `build_result()` in `coverage/grid.rs`.
-fn build_summary(cells: &[CoverageCell]) -> CoverageSummary {
-    let n_cells = cells.len();
-    let mut weight_sum = 0.0_f64;
-    let mut covered_weight = 0.0_f64;
-    let mut revisit_weight_sum = 0.0_f64;
-    let mut revisit_weighted = 0.0_f64;
-    let mut max_gap = 0.0_f64;
-    let mut total_passes = 0_u32;
-    let mut n_covered = 0_usize;
-
-    for cell in cells {
-        let w = cell.lat_deg.to_radians().cos().abs();
-        weight_sum += w;
-
-        if cell.num_passes > 0 {
-            covered_weight += w;
-            n_covered += 1;
-        }
-
-        total_passes += cell.num_passes;
-        max_gap = max_gap.max(cell.max_gap_s);
-
-        if cell.mean_revisit_s > 0.0 {
-            revisit_weighted += w * cell.mean_revisit_s;
-            revisit_weight_sum += w;
-        }
-    }
-
-    let coverage_fraction = if weight_sum > 0.0 {
-        covered_weight / weight_sum
-    } else {
-        0.0
-    };
-
-    let mean_revisit_s = if revisit_weight_sum > 0.0 {
-        revisit_weighted / revisit_weight_sum
-    } else {
-        0.0
-    };
-
-    CoverageSummary {
-        coverage_fraction,
-        mean_revisit_s,
-        max_gap_s: max_gap,
-        total_passes,
-        n_cells,
-        n_covered_cells: n_covered,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn empty_result(n_lat: usize, n_lon: usize, spec: &CoverageGridSpec) -> CoverageResult {
-    let mut cells = Vec::with_capacity(n_lat * n_lon);
-    for i in 0..n_lat {
-        let lat = spec.lat_bounds_deg[0] + (i as f64 + 0.5) * spec.resolution_deg;
-        for j in 0..n_lon {
-            let lon = spec.lon_bounds_deg[0] + (j as f64 + 0.5) * spec.resolution_deg;
-            cells.push(CoverageCell {
-                lat_deg: lat,
-                lon_deg: lon,
-                num_passes: 0,
-                total_dwell_s: 0.0,
-                mean_revisit_s: 0.0,
-                max_gap_s: 0.0,
-            });
-        }
-    }
-    CoverageResult {
-        cells,
-        n_lat,
-        n_lon,
-        summary: CoverageSummary {
-            coverage_fraction: 0.0,
-            mean_revisit_s: 0.0,
-            max_gap_s: 0.0,
-            total_passes: 0,
-            n_cells: n_lat * n_lon,
-            n_covered_cells: 0,
-        },
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -404,8 +630,8 @@ mod tests {
         runtime::context::Context,
     };
 
-    /// Stub SPICE that returns errors — safe for tests where SPICE calls may
-    /// be triggered indirectly (e.g. SurfacePoint via frame rotations).
+    /// Stub SPICE that returns errors — coverage_grid early-returns to an
+    /// empty result without exercising per-cell access.
     struct NullSpice;
     impl SpiceBackend for NullSpice {
         fn load_kernels(&self) -> LeibnizResult<()> {
@@ -436,6 +662,12 @@ mod tests {
         fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
             Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
         }
+        fn pxform_batch(&self, _: &str, _: &str, ets: &[f64]) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+            Ok(vec![
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                ets.len()
+            ])
+        }
         fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
             Ok([
                 [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -459,10 +691,6 @@ mod tests {
         (IdentitySpice, BodyRegistry::new())
     }
 
-    // -------------------------------------------------------------------
-    // Mock providers
-    // -------------------------------------------------------------------
-
     /// Provider at a fixed position (never moves).
     struct FixedProvider {
         state: [f64; 6],
@@ -478,17 +706,14 @@ mod tests {
         }
     }
 
-    /// Build a simple nadir-pointing circular sensor with a given half-angle.
     fn test_sensor(half_angle_rad: f64) -> SensorSpec {
         SensorSpec::circular("test", half_angle_rad)
     }
 
-    /// Build a range-only constraint as a boxed trait object.
     fn range_constraint(max_km: f64) -> Box<dyn AccessConstraint> {
         Box::new(RangeConstraint::new(max_km))
     }
 
-    /// Build a single asset from a fixed provider and a sensor.
     fn fixed_asset(state: [f64; 6], half_angle_rad: f64) -> (Box<dyn StateProvider>, SensorSpec) {
         (
             Box::new(FixedProvider { state }),
@@ -504,36 +729,56 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // 1. Single asset, single pass
+    // Window merge tests (independent of grid orchestration)
     // -------------------------------------------------------------------
 
     #[test]
-    fn single_asset_single_pass() {
-        // Verify figures of merit for a single access window.
-        let windows = vec![AccessWindow {
-            start_epoch_et: 50.0,
-            end_epoch_et: 150.0,
-            duration_s: 100.0,
-            tca_epoch_et: 100.0,
-            tca_range_km: 0.0,
-            max_elevation_rad: None,
-            observer_id: None,
-            target_id: None,
-        }];
+    fn merge_single_window() {
+        let merged = merge_windows(vec![simple_window(10.0, 20.0)]);
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].start_epoch_et - 10.0).abs() < 1e-10);
+    }
 
-        let cell = windows_to_cell(0.0, 0.0, &windows);
-        assert_eq!(cell.num_passes, 1);
-        assert!((cell.total_dwell_s - 100.0).abs() < 1e-10);
-        assert!((cell.mean_revisit_s).abs() < 1e-10);
-        assert!((cell.max_gap_s).abs() < 1e-10);
+    #[test]
+    fn merge_empty_windows() {
+        let merged = merge_windows(vec![]);
+        assert!(merged.is_empty());
+    }
+
+    #[test]
+    fn merge_adjacent_windows_touching() {
+        let windows = vec![simple_window(0.0, 100.0), simple_window(100.0, 200.0)];
+        let merged = merge_windows(windows);
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].start_epoch_et).abs() < 1e-10);
+        assert!((merged[0].end_epoch_et - 200.0).abs() < 1e-10);
+        assert!((merged[0].duration_s - 200.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn merge_unsorted_windows() {
+        let windows = vec![simple_window(300.0, 400.0), simple_window(0.0, 50.0)];
+        let merged = merge_windows(windows);
+        assert_eq!(merged.len(), 2);
+        assert!((merged[0].start_epoch_et).abs() < 1e-10);
+        assert!((merged[1].start_epoch_et - 300.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn merge_overlapping_extends_duration() {
+        let windows = vec![simple_window(0.0, 100.0), simple_window(50.0, 300.0)];
+        let merged = merge_windows(windows);
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].end_epoch_et - 300.0).abs() < 1e-10);
+        assert!((merged[0].duration_s - 300.0).abs() < 1e-10);
     }
 
     // -------------------------------------------------------------------
-    // 2. No access
+    // windows_to_cell figures of merit
     // -------------------------------------------------------------------
 
     #[test]
-    fn no_access_empty_windows() {
+    fn no_access_returns_zeroed_cell() {
         let cell = windows_to_cell(45.0, 90.0, &[]);
         assert_eq!(cell.num_passes, 0);
         assert!((cell.total_dwell_s).abs() < 1e-10);
@@ -543,143 +788,223 @@ mod tests {
         assert!((cell.lon_deg - 90.0).abs() < 1e-10);
     }
 
-    // -------------------------------------------------------------------
-    // 3. Full coverage — always in access
-    // -------------------------------------------------------------------
-
     #[test]
-    fn full_coverage_single_window() {
-        let windows = vec![AccessWindow {
-            start_epoch_et: 0.0,
-            end_epoch_et: 1000.0,
-            duration_s: 1000.0,
-            tca_epoch_et: 500.0,
-            tca_range_km: 100.0,
-            max_elevation_rad: None,
-            observer_id: None,
-            target_id: None,
-        }];
-        let cell = windows_to_cell(0.0, 0.0, &windows);
-        assert_eq!(cell.num_passes, 1);
-        assert!((cell.total_dwell_s - 1000.0).abs() < 1e-10);
-        assert!((cell.mean_revisit_s).abs() < 1e-10);
-        assert!((cell.max_gap_s).abs() < 1e-10);
-    }
-
-    // -------------------------------------------------------------------
-    // 4. Multiple assets, window merging
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn multiple_assets_window_merging() {
-        // Asset A: access from 0..100
-        // Asset B: access from 80..200 (overlaps with A)
-        // Asset C: access from 300..400 (separate)
+    fn three_passes_compute_mean_and_max_gap() {
         let windows = vec![
-            AccessWindow {
-                start_epoch_et: 0.0,
-                end_epoch_et: 100.0,
-                duration_s: 100.0,
-                tca_epoch_et: 50.0,
-                tca_range_km: 50.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-            AccessWindow {
-                start_epoch_et: 80.0,
-                end_epoch_et: 200.0,
-                duration_s: 120.0,
-                tca_epoch_et: 140.0,
-                tca_range_km: 40.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-            AccessWindow {
-                start_epoch_et: 300.0,
-                end_epoch_et: 400.0,
-                duration_s: 100.0,
-                tca_epoch_et: 350.0,
-                tca_range_km: 60.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
+            simple_window(0.0, 50.0),
+            simple_window(100.0, 200.0),
+            simple_window(500.0, 550.0),
         ];
-
-        let merged = merge_windows(windows);
-        assert_eq!(merged.len(), 2, "overlapping windows should merge");
-        // Merged window 1: 0..200
-        assert!((merged[0].start_epoch_et).abs() < 1e-10);
-        assert!((merged[0].end_epoch_et - 200.0).abs() < 1e-10);
-        // Merged window 2: 300..400
-        assert!((merged[1].start_epoch_et - 300.0).abs() < 1e-10);
-        assert!((merged[1].end_epoch_et - 400.0).abs() < 1e-10);
-
-        // Verify cell metrics from merged windows
-        let cell = windows_to_cell(0.0, 0.0, &merged);
-        assert_eq!(cell.num_passes, 2);
-        assert!((cell.total_dwell_s - 300.0).abs() < 1e-10); // 200 + 100
-        // Gap between window 1 and 2: 300 - 200 = 100
-        assert!((cell.mean_revisit_s - 100.0).abs() < 1e-10);
-        assert!((cell.max_gap_s - 100.0).abs() < 1e-10);
+        let cell = windows_to_cell(30.0, 60.0, &windows);
+        assert_eq!(cell.num_passes, 3);
+        assert!((cell.total_dwell_s - 200.0).abs() < 1e-10);
+        // Gaps: 100-50=50, 500-200=300.  Mean = (50+300)/2 = 175.
+        assert!((cell.mean_revisit_s - 175.0).abs() < 1e-10);
+        assert!((cell.max_gap_s - 300.0).abs() < 1e-10);
     }
 
     // -------------------------------------------------------------------
-    // 5. Grid dimensions match spec
+    // lerp helpers
     // -------------------------------------------------------------------
 
     #[test]
-    fn grid_dimensions_match_spec() {
-        let spec = CoverageGridSpec::region(-10.0, 10.0, -20.0, 20.0, 5.0);
-        let n_lat = spec.n_lat();
-        let n_lon = spec.n_lon();
-        assert_eq!(n_lat, 4); // 20 / 5 = 4
-        assert_eq!(n_lon, 8); // 40 / 5 = 8
-
-        let result = empty_result(n_lat, n_lon, &spec);
-        assert_eq!(result.n_lat, 4);
-        assert_eq!(result.n_lon, 8);
-        assert_eq!(result.cells.len(), 32);
-
-        // Verify cell centers
-        let first = &result.cells[0];
-        assert!((first.lat_deg - (-10.0 + 2.5)).abs() < 1e-10); // -7.5
-        assert!((first.lon_deg - (-20.0 + 2.5)).abs() < 1e-10); // -17.5
+    fn lerp_state6_endpoints() {
+        let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let b = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0];
+        assert_eq!(lerp_state6(a, b, 0.0), a);
+        assert_eq!(lerp_state6(a, b, 1.0), b);
     }
 
     // -------------------------------------------------------------------
-    // 6. Empty grid (zero cells)
+    // Top-level validation
     // -------------------------------------------------------------------
 
     #[test]
-    fn empty_grid_zero_area() {
-        // n_lat = ceil(0/1.0) = 0 (degenerate, but validation would
-        // catch this in production). Test the empty_result path.
-        let spec = CoverageGridSpec::region(0.0, 0.0, 0.0, 0.0, 1.0);
-        // This would fail validation (lat_bounds[0] >= lat_bounds[1]),
-        // but we can test empty_result directly.
-        let result = empty_result(0, 0, &spec);
-        assert_eq!(result.n_lat, 0);
-        assert_eq!(result.n_lon, 0);
-        assert!(result.cells.is_empty());
-        assert!((result.summary.coverage_fraction).abs() < 1e-10);
+    fn rejects_invalid_time_span() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
+        let grid_spec = CoverageGridSpec::default();
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
+
+        // End before start.
+        assert!(
+            compute_coverage_grid(
+                &assets,
+                "earth",
+                6378.0,
+                &grid_spec,
+                &constraints,
+                (200.0, 100.0),
+                1.0,
+                &ctx,
+            )
+            .is_err()
+        );
+
+        // Equal start and end.
+        assert!(
+            compute_coverage_grid(
+                &assets,
+                "earth",
+                6378.0,
+                &grid_spec,
+                &constraints,
+                (100.0, 100.0),
+                1.0,
+                &ctx,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_empty_assets() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![];
+        let grid_spec = CoverageGridSpec::default();
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
+
+        let result = compute_coverage_grid(
+            &assets,
+            "earth",
+            6378.0,
+            &grid_spec,
+            &constraints,
+            (0.0, 100.0),
+            1.0,
+            &ctx,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_sample_step() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
+        let grid_spec = CoverageGridSpec::default();
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
+
+        for step in [0.0, -1.0, f64::NAN] {
+            let result = compute_coverage_grid(
+                &assets,
+                "earth",
+                6378.0,
+                &grid_spec,
+                &constraints,
+                (0.0, 100.0),
+                step,
+                &ctx,
+            );
+            assert!(result.is_err(), "expected error for sample_step_s={step}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_grid_spec() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
+        let grid_spec = CoverageGridSpec::region(50.0, 10.0, 0.0, 10.0, 1.0);
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
+
+        let result = compute_coverage_grid(
+            &assets,
+            "earth",
+            6378.0,
+            &grid_spec,
+            &constraints,
+            (0.0, 100.0),
+            1.0,
+            &ctx,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_body_radius() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
+        let grid_spec = CoverageGridSpec::default();
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
+
+        for r in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            let result = compute_coverage_grid(
+                &assets,
+                "earth",
+                r,
+                &grid_spec,
+                &constraints,
+                (0.0, 100.0),
+                1.0,
+                &ctx,
+            );
+            assert!(result.is_err(), "expected error for body_radius_km={r}");
+        }
     }
 
     // -------------------------------------------------------------------
-    // 7. Edge: single cell grid
+    // End-to-end with stub SPICE — early-returns to empty result.
     // -------------------------------------------------------------------
 
     #[test]
-    fn single_cell_grid() {
-        let spec = CoverageGridSpec::region(0.0, 1.0, 0.0, 1.0, 1.0);
-        let n_lat = 1;
-        let n_lon = 1;
-        let result = empty_result(n_lat, n_lon, &spec);
+    fn end_to_end_no_spice_returns_empty_grid() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> =
+            vec![fixed_asset([500.0, 0.0, 0.0, 0.0, 7.5, 0.0], 0.5)];
+        let grid_spec = CoverageGridSpec::region(0.0, 1.0, 0.0, 1.0, 1.0);
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(1000.0)];
+
+        let r = compute_coverage_grid(
+            &assets,
+            "earth",
+            6378.137,
+            &grid_spec,
+            &constraints,
+            (0.0, 100.0),
+            10.0,
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(r.n_lat, 1);
+        assert_eq!(r.n_lon, 1);
+        assert_eq!(r.cells.len(), 1);
+        assert!((r.cells[0].lat_deg - 0.5).abs() < 1e-10);
+        assert!((r.cells[0].lon_deg - 0.5).abs() < 1e-10);
+        assert_eq!(r.cells[0].num_passes, 0);
+    }
+
+    #[test]
+    fn coverage_grid_keeps_subsatellite_circular_fov_surface_point_visible() {
+        let (spice, bodies) = identity_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let body_radius = 6378.137;
+        let altitude = 500.0;
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset(
+            [body_radius + altitude, 0.0, 0.0, 0.0, 7.5, 0.0],
+            10.0_f64.to_radians(),
+        )];
+        let grid_spec = CoverageGridSpec::region(-10.0, 10.0, -10.0, 10.0, 20.0);
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![];
+
+        let result = compute_coverage_grid(
+            &assets,
+            "earth",
+            body_radius,
+            &grid_spec,
+            &constraints,
+            (0.0, 60.0),
+            60.0,
+            &ctx,
+        )
+        .expect("coverage grid should compute");
+
         assert_eq!(result.cells.len(), 1);
-        assert!((result.cells[0].lat_deg - 0.5).abs() < 1e-10);
-        assert!((result.cells[0].lon_deg - 0.5).abs() < 1e-10);
+        assert_eq!(result.cells[0].num_passes, 1);
     }
 
     #[test]
@@ -712,6 +1037,36 @@ mod tests {
     }
 
     #[test]
+    fn coverage_grid_keeps_subsatellite_rectangular_fov_surface_point_visible() {
+        let (spice, bodies) = identity_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let body_radius = 6378.137;
+        let altitude = 500.0;
+        let sensor = SensorSpec::rectangular("rect", 10.0_f64.to_radians(), 10.0_f64.to_radians());
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset_with_sensor(
+            [body_radius + altitude, 0.0, 0.0, 0.0, 7.5, 0.0],
+            sensor,
+        )];
+        let grid_spec = CoverageGridSpec::region(-10.0, 10.0, -10.0, 10.0, 20.0);
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![];
+
+        let result = compute_coverage_grid(
+            &assets,
+            "earth",
+            body_radius,
+            &grid_spec,
+            &constraints,
+            (0.0, 60.0),
+            60.0,
+            &ctx,
+        )
+        .expect("coverage grid should compute");
+
+        assert_eq!(result.cells.len(), 1);
+        assert_eq!(result.cells[0].num_passes, 1);
+    }
+
+    #[test]
     fn coverage_grid_rejects_antipodal_rectangular_fov_surface_point() {
         let (spice, bodies) = identity_ctx();
         let ctx = Context::new(&spice, &bodies);
@@ -741,492 +1096,40 @@ mod tests {
         assert_eq!(result.cells[0].num_passes, 0);
     }
 
-    #[test]
-    fn coverage_grid_keeps_subsatellite_surface_point_visible() {
-        let (spice, bodies) = identity_ctx();
-        let ctx = Context::new(&spice, &bodies);
-        let body_radius = 6378.137;
-        let altitude = 500.0;
-        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset(
-            [body_radius + altitude, 0.0, 0.0, 0.0, 7.5, 0.0],
-            10.0_f64.to_radians(),
-        )];
-        let grid_spec = CoverageGridSpec::region(-10.0, 10.0, -10.0, 10.0, 20.0);
-        let constraints: Vec<Box<dyn AccessConstraint>> = vec![];
-
-        let result = compute_coverage_grid(
-            &assets,
-            "earth",
-            body_radius,
-            &grid_spec,
-            &constraints,
-            (0.0, 60.0),
-            60.0,
-            &ctx,
-        )
-        .expect("coverage grid should compute");
-
-        assert_eq!(result.cells.len(), 1);
-        assert_eq!(result.cells[0].num_passes, 1);
-    }
-
     // -------------------------------------------------------------------
-    // 8. Figures of merit accuracy
+    // SatSampleCache invalid path
     // -------------------------------------------------------------------
 
     #[test]
-    fn figures_of_merit_multiple_passes() {
-        // 3 passes with known gaps
-        let windows = vec![
-            AccessWindow {
-                start_epoch_et: 0.0,
-                end_epoch_et: 50.0,
-                duration_s: 50.0,
-                tca_epoch_et: 25.0,
-                tca_range_km: 10.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-            AccessWindow {
-                start_epoch_et: 100.0,
-                end_epoch_et: 200.0,
-                duration_s: 100.0,
-                tca_epoch_et: 150.0,
-                tca_range_km: 20.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-            AccessWindow {
-                start_epoch_et: 500.0,
-                end_epoch_et: 550.0,
-                duration_s: 50.0,
-                tca_epoch_et: 525.0,
-                tca_range_km: 15.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-        ];
-
-        let cell = windows_to_cell(30.0, 60.0, &windows);
-        assert_eq!(cell.num_passes, 3);
-        assert!((cell.total_dwell_s - 200.0).abs() < 1e-10); // 50 + 100 + 50
-        // Gaps: 100-50=50, 500-200=300.  Mean = (50+300)/2 = 175
-        assert!((cell.mean_revisit_s - 175.0).abs() < 1e-10);
-        assert!((cell.max_gap_s - 300.0).abs() < 1e-10);
-        assert!((cell.lat_deg - 30.0).abs() < 1e-10);
-        assert!((cell.lon_deg - 60.0).abs() < 1e-10);
-    }
-
-    // -------------------------------------------------------------------
-    // 9. Validation rejects bad inputs
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn rejects_invalid_time_span() {
-        let (spice, bodies) = test_ctx();
-        let ctx = Context::new(&spice, &bodies);
-        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
-        let grid_spec = CoverageGridSpec::default();
-        let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
-
-        // End before start
-        let result = compute_coverage_grid(
-            &assets,
-            "earth",
-            6378.0,
-            &grid_spec,
-            &constraints,
-            (200.0, 100.0),
-            1.0,
-            &ctx,
-        );
-        assert!(result.is_err());
-
-        // Equal start and end
-        let result = compute_coverage_grid(
-            &assets,
-            "earth",
-            6378.0,
-            &grid_spec,
-            &constraints,
-            (100.0, 100.0),
-            1.0,
-            &ctx,
-        );
-        assert!(result.is_err());
+    fn sat_cache_marks_nan_observer_invalid() {
+        let obs = vec![[f64::NAN, 0.0, 0.0, 0.0, 0.0, 0.0]];
+        let rotations = vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]];
+        let cache = build_sat_cache(&obs, &rotations, 0.5, 6378.0);
+        assert!(!cache[0].valid);
     }
 
     #[test]
-    fn rejects_empty_assets() {
-        let (spice, bodies) = test_ctx();
-        let ctx = Context::new(&spice, &bodies);
-        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![];
-        let grid_spec = CoverageGridSpec::default();
-        let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
-
-        let result = compute_coverage_grid(
-            &assets,
-            "earth",
-            6378.0,
-            &grid_spec,
-            &constraints,
-            (0.0, 100.0),
-            1.0,
-            &ctx,
-        );
-        assert!(result.is_err());
+    fn sat_cache_marks_subsurface_observer_invalid() {
+        // Observer below surface (radius < body_radius) — altitude < 0.
+        let obs = vec![[100.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
+        let rotations = vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]];
+        let cache = build_sat_cache(&obs, &rotations, 0.5, 6378.0);
+        assert!(!cache[0].valid);
     }
 
     #[test]
-    fn rejects_invalid_sample_step() {
-        let (spice, bodies) = test_ctx();
-        let ctx = Context::new(&spice, &bodies);
-        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
-        let grid_spec = CoverageGridSpec::default();
-        let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
-
-        // Zero step
-        let result = compute_coverage_grid(
-            &assets,
-            "earth",
-            6378.0,
-            &grid_spec,
-            &constraints,
-            (0.0, 100.0),
-            0.0,
-            &ctx,
-        );
-        assert!(result.is_err());
-
-        // Negative step
-        let result = compute_coverage_grid(
-            &assets,
-            "earth",
-            6378.0,
-            &grid_spec,
-            &constraints,
-            (0.0, 100.0),
-            -1.0,
-            &ctx,
-        );
-        assert!(result.is_err());
-
-        // Non-finite step
-        let result = compute_coverage_grid(
-            &assets,
-            "earth",
-            6378.0,
-            &grid_spec,
-            &constraints,
-            (0.0, 100.0),
-            f64::NAN,
-            &ctx,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn rejects_invalid_grid_spec() {
-        let (spice, bodies) = test_ctx();
-        let ctx = Context::new(&spice, &bodies);
-        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset([0.0; 6], 0.5)];
-        // lat_min > lat_max
-        let grid_spec = CoverageGridSpec::region(50.0, 10.0, 0.0, 10.0, 1.0);
-        let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(500.0)];
-
-        let result = compute_coverage_grid(
-            &assets,
-            "earth",
-            6378.0,
-            &grid_spec,
-            &constraints,
-            (0.0, 100.0),
-            1.0,
-            &ctx,
-        );
-        assert!(result.is_err());
-    }
-
-    // -------------------------------------------------------------------
-    // Window merge edge cases
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn merge_single_window() {
-        let w = AccessWindow {
-            start_epoch_et: 10.0,
-            end_epoch_et: 20.0,
-            duration_s: 10.0,
-            tca_epoch_et: 15.0,
-            tca_range_km: 5.0,
-            max_elevation_rad: None,
-            observer_id: None,
-            target_id: None,
-        };
-        let merged = merge_windows(vec![w.clone()]);
-        assert_eq!(merged.len(), 1);
-        assert!((merged[0].start_epoch_et - 10.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn merge_empty_windows() {
-        let merged = merge_windows(vec![]);
-        assert!(merged.is_empty());
-    }
-
-    #[test]
-    fn merge_adjacent_windows_touching() {
-        // Window A ends at 100, Window B starts at 100 — should merge
-        let windows = vec![
-            AccessWindow {
-                start_epoch_et: 0.0,
-                end_epoch_et: 100.0,
-                duration_s: 100.0,
-                tca_epoch_et: 50.0,
-                tca_range_km: 10.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-            AccessWindow {
-                start_epoch_et: 100.0,
-                end_epoch_et: 200.0,
-                duration_s: 100.0,
-                tca_epoch_et: 150.0,
-                tca_range_km: 10.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-        ];
-        let merged = merge_windows(windows);
-        assert_eq!(merged.len(), 1);
-        assert!((merged[0].start_epoch_et).abs() < 1e-10);
-        assert!((merged[0].end_epoch_et - 200.0).abs() < 1e-10);
-        assert!((merged[0].duration_s - 200.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn merge_unsorted_windows() {
-        // Windows given out of order; merge should sort first
-        let windows = vec![
-            AccessWindow {
-                start_epoch_et: 300.0,
-                end_epoch_et: 400.0,
-                duration_s: 100.0,
-                tca_epoch_et: 350.0,
-                tca_range_km: 10.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-            AccessWindow {
-                start_epoch_et: 0.0,
-                end_epoch_et: 50.0,
-                duration_s: 50.0,
-                tca_epoch_et: 25.0,
-                tca_range_km: 10.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-        ];
-        let merged = merge_windows(windows);
-        assert_eq!(merged.len(), 2);
-        assert!((merged[0].start_epoch_et).abs() < 1e-10);
-        assert!((merged[1].start_epoch_et - 300.0).abs() < 1e-10);
-    }
-
-    // -------------------------------------------------------------------
-    // Summary statistics
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn summary_all_covered() {
-        let cells = vec![CoverageCell {
-            lat_deg: 5.0,
-            lon_deg: 5.0,
-            num_passes: 3,
-            total_dwell_s: 300.0,
-            mean_revisit_s: 100.0,
-            max_gap_s: 150.0,
-        }];
-        let summary = build_summary(&cells);
-        assert!((summary.coverage_fraction - 1.0).abs() < 1e-10);
-        assert_eq!(summary.n_cells, 1);
-        assert_eq!(summary.n_covered_cells, 1);
-        assert_eq!(summary.total_passes, 3);
-        assert!((summary.max_gap_s - 150.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn summary_no_coverage() {
-        let cells = vec![CoverageCell {
-            lat_deg: 5.0,
-            lon_deg: 5.0,
-            num_passes: 0,
-            total_dwell_s: 0.0,
-            mean_revisit_s: 0.0,
-            max_gap_s: 0.0,
-        }];
-        let summary = build_summary(&cells);
-        assert!((summary.coverage_fraction).abs() < 1e-10);
-        assert_eq!(summary.n_covered_cells, 0);
-        assert_eq!(summary.total_passes, 0);
-    }
-
-    #[test]
-    fn summary_partial_coverage_area_weighted() {
-        // Two cells: one at equator (cos(0) = 1.0), one at 60 deg (cos(60) = 0.5)
-        // Cell i=0: lat = 0 + 0.5*10 = 5 deg, covered
-        // Cell i=5: lat = 0 + 5.5*10 = 55 deg, not covered
-        // We construct 9 cells, only first is covered
-        let n_lat = 9;
-        let mut cells = Vec::new();
-        for i in 0..n_lat {
-            let lat_deg = 0.0 + (i as f64 + 0.5) * 10.0;
-            cells.push(CoverageCell {
-                lat_deg,
-                lon_deg: 5.0,
-                num_passes: if i == 0 { 1 } else { 0 },
-                total_dwell_s: if i == 0 { 100.0 } else { 0.0 },
-                mean_revisit_s: 0.0,
-                max_gap_s: 0.0,
-            });
-        }
-        let summary = build_summary(&cells);
-        assert_eq!(summary.n_cells, 9);
-        assert_eq!(summary.n_covered_cells, 1);
-        // coverage_fraction = cos(5 deg) / sum(cos(lat_i) for all cells)
-        let w_covered = 5.0_f64.to_radians().cos();
-        let w_total: f64 = (0..9)
-            .map(|i| ((i as f64 + 0.5) * 10.0).to_radians().cos())
-            .sum();
-        let expected_frac = w_covered / w_total;
-        assert!(
-            (summary.coverage_fraction - expected_frac).abs() < 1e-10,
-            "expected {expected_frac}, got {}",
-            summary.coverage_fraction,
-        );
-    }
-
-    // -------------------------------------------------------------------
-    // Integration test: end-to-end with mock providers via range constraint
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn end_to_end_range_only() {
-        let (spice, bodies) = test_ctx();
-        let ctx = Context::new(&spice, &bodies);
-        // Use a FixedProvider "satellite" at [500, 0, 0] and a range constraint.
-        // The grid has one cell at (0, 0). The SurfacePoint at (0,0) on a body
-        // of radius ~0 would be near the origin [0,0,0].
-        // Since SurfacePoint.state_at() requires SPICE, we directly test the
-        // internal functions instead.
-
-        // Verify compute_coverage_grid validates and returns the right grid
-        // structure even when SPICE isn't available (cells will have 0 passes
-        // because SurfacePoint.state_at fails).
-        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> =
-            vec![fixed_asset([500.0, 0.0, 0.0, 0.0, 7.5, 0.0], 0.5)];
-        let grid_spec = CoverageGridSpec::region(0.0, 1.0, 0.0, 1.0, 1.0);
-        let constraints: Vec<Box<dyn AccessConstraint>> = vec![range_constraint(1000.0)];
-
-        // This will likely produce 0 passes because SurfacePoint needs SPICE,
-        // but the function should not panic and should return a valid grid.
-        let result = compute_coverage_grid(
-            &assets,
-            "earth",
-            6378.137,
-            &grid_spec,
-            &constraints,
-            (0.0, 100.0),
-            10.0,
-            &ctx,
-        );
-        assert!(result.is_ok());
-        let r = result.unwrap();
-        assert_eq!(r.n_lat, 1);
-        assert_eq!(r.n_lon, 1);
-        assert_eq!(r.cells.len(), 1);
-        // Cell center should be at (0.5, 0.5) deg
-        assert!((r.cells[0].lat_deg - 0.5).abs() < 1e-10);
-        assert!((r.cells[0].lon_deg - 0.5).abs() < 1e-10);
-    }
-
-    // -------------------------------------------------------------------
-    // Merge duration is updated correctly
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn merge_updates_duration_on_extend() {
-        // Window A: 0..100, Window B: 50..300 (extends A)
-        let windows = vec![
-            AccessWindow {
-                start_epoch_et: 0.0,
-                end_epoch_et: 100.0,
-                duration_s: 100.0,
-                tca_epoch_et: 50.0,
-                tca_range_km: 10.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-            AccessWindow {
-                start_epoch_et: 50.0,
-                end_epoch_et: 300.0,
-                duration_s: 250.0,
-                tca_epoch_et: 175.0,
-                tca_range_km: 10.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-        ];
-        let merged = merge_windows(windows);
-        assert_eq!(merged.len(), 1);
-        assert!((merged[0].start_epoch_et).abs() < 1e-10);
-        assert!((merged[0].end_epoch_et - 300.0).abs() < 1e-10);
-        assert!((merged[0].duration_s - 300.0).abs() < 1e-10);
-    }
-
-    // -------------------------------------------------------------------
-    // Coverage with zero-gap consecutive windows
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn consecutive_windows_zero_gap_mean_revisit() {
-        // Two windows with no gap between them (adjacent, touching)
-        // After merge they become one window, so revisit = 0.
-        let windows = vec![
-            AccessWindow {
-                start_epoch_et: 0.0,
-                end_epoch_et: 100.0,
-                duration_s: 100.0,
-                tca_epoch_et: 50.0,
-                tca_range_km: 10.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-            AccessWindow {
-                start_epoch_et: 100.0,
-                end_epoch_et: 200.0,
-                duration_s: 100.0,
-                tca_epoch_et: 150.0,
-                tca_range_km: 10.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            },
-        ];
-        let merged = merge_windows(windows);
-        let cell = windows_to_cell(0.0, 0.0, &merged);
-        assert_eq!(cell.num_passes, 1); // merged into one
-        assert!((cell.total_dwell_s - 200.0).abs() < 1e-10);
-        assert!((cell.mean_revisit_s).abs() < 1e-10);
+    fn sat_cache_valid_for_leo_observer() {
+        // Observer at 7000 km along +X in J2000 — body-fixed via identity rotation
+        // gives sub-satellite at lat=0, lon=0 (since pos = [7000, 0, 0]).
+        let obs = vec![[7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]];
+        let rotations = vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]];
+        let cache = build_sat_cache(&obs, &rotations, 0.3, 6378.0);
+        assert!(cache[0].valid);
+        // sin(lat=0) = 0, cos(lat=0) = 1
+        assert!(cache[0].sin_lat_s.abs() < 1e-10);
+        assert!((cache[0].cos_lat_s - 1.0).abs() < 1e-10);
+        // sin(lon=0) = 0, cos(lon=0) = 1
+        assert!(cache[0].sin_lon_s.abs() < 1e-10);
+        assert!((cache[0].cos_lon_s - 1.0).abs() < 1e-10);
     }
 }

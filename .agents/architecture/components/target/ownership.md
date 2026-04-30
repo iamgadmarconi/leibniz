@@ -49,7 +49,11 @@ not listed, it is frozen by default.
 | `native/core/src/mission/objectives/types.rs` | planning.md §2 | Arc<dyn EnvironmentQuery> field |
 | `native/core/src/mission/objectives/service.rs` | planning.md §1 | Facet adoption |
 | `native/core/src/analysis/access/service.rs` | analysis.md §1, spacecraft.md | Facet adoption, wrapper cleanup |
-| `native/core/src/analysis/coverage/service.rs` | analysis.md §2 | Facet adoption |
+| `native/core/src/analysis/access/grid.rs` | analysis.md §4 | Access-primitive coverage grid hot path |
+| `native/core/src/analysis/coverage/grid.rs` | analysis.md §4 | Explicit body-fixed coverage grid path |
+| `native/core/src/analysis/coverage/mod.rs` | analysis.md §4 | Coverage module export boundary |
+| `native/core/src/analysis/coverage/service.rs` | analysis.md §2, §4 | Facet adoption, coverage-grid frame normalization |
+| `native/core/src/math/numerics/math.rs` | analysis.md §4 | Domain-free matrix helper for analysis hot path |
 | `native/core/src/dynamics/transfers/scan.rs` | trait-contracts.md §3 | Facet adoption |
 | `native/core/src/dynamics/transfers/service.rs` | trait-contracts.md §3 | Facet adoption |
 | `native/core/src/dynamics/dynamics/request.rs` | trait-contracts.md §3 | Facet adoption (DynamicsQuery) |
@@ -117,6 +121,7 @@ not listed, it is frozen by default.
 | `native/core/src/environment/gravity/path_resolver.rs` | environment.md §3 | Gravity coeff path resolver (already compliant) |
 | `native/core/src/dynamics/hamiltonian/shared.rs` | hamiltonian.md | Shared term-selection function |
 | `native/core/src/environment/frames/engines/interpolation.rs` | frames.md §3 | Shared bracket/lerp helpers |
+| `native/core/src/analysis/coverage/scan.rs` | analysis.md §4 | Shared coverage grid scan helpers |
 
 ## Frozen (no changes)
 
@@ -179,7 +184,7 @@ Phase 3 — Consumer migration (trait-contracts.md Phase 3):
   Depends on: Phase 2
   Steps 8-14 are independent of each other (parallelizable).
   ├── perturbations.md §2-3 (PerturbationProviders, config refinement)
-  ├── analysis.md §1-2 (access, coverage facet adoption)
+  ├── analysis.md §1-2, §4 (access/coverage facet adoption and grid hot path)
   ├── planning.md §1-2 (objectives facet adoption, Arc<dyn> field)
   ├── maneuver.md §1 (EventCondition facet adoption)
   └── cleanup.md §1 (anemic enrichment — independent of facet migration)

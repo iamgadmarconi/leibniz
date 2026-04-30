@@ -19,6 +19,7 @@ pub mod footprint;
 pub mod grid;
 pub mod groundtrack;
 pub mod request;
+pub(crate) mod scan;
 pub mod sensor;
 pub mod service;
 pub mod station;

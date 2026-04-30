@@ -231,6 +231,21 @@ pub fn transpose3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     ]
 }
 
+/// Apply `mᵀ · v` (transpose-multiply) without materialising the transpose.
+///
+/// Used in coverage / access hot paths where the rotation matrix is stored
+/// as `body_fixed → J2000` rows but we need the inverse direction. Equivalent
+/// to `mul_mat3_vec3(transpose3(m), v)` but avoids the intermediate matrix
+/// allocation, which matters for tight per-cell loops.
+#[inline]
+pub fn transpose_mul_mat3_vec3(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+    ]
+}
+
 #[inline]
 pub fn transpose6(m: [[f64; 6]; 6]) -> [[f64; 6]; 6] {
     [
