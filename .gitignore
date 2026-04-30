@@ -86,6 +86,7 @@ Cargo.lock
 # IDE
 .cursor/
 .idea/
+.worktrees/
 
 # Data (downloaded separately)
 data/
@@ -97,3 +98,13 @@ _scripts/
 # Claude
 .claude/
 CLAUDE.md
+GAP_ANALYSIS.md
+SESSION_PROMPTS.md
+docs/
+GAP ANALYSIS.md
+
+# graphify (knowledge graph output and cache)
+graphify-out/
+.graphify_*
+
+uv.lock

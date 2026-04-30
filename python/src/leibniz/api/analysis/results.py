@@ -1,0 +1,665 @@
+"""Native-backed result helpers and serialization utilities."""
+
+from __future__ import annotations
+
+from functools import cached_property
+from typing import Optional
+
+import numpy as np
+
+import leibniz._native as _native
+
+
+def _epoch_dict(et: float | None) -> dict | None:
+    """Serialize an epoch (ET seconds) to a JSON-compatible dict."""
+    if et is None:
+        return None
+    return {"value": et, "unit": "et_seconds"}
+
+
+def _nullable_grid(grid) -> list[list[float | None]]:
+    """Convert a numpy grid to a JSON-compatible list, replacing non-finite values with None."""
+    arr = np.asarray(grid, dtype=np.float64)
+    return [
+        [None if not np.isfinite(v) else float(v) for v in row]
+        for row in arr
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Lambert porkchop result
+# ---------------------------------------------------------------------------
+
+
+class LambertPorkchopResult:
+    """Rich wrapper around a native ``PorkchopResult`` with numpy grids.
+
+    Grids are kept as numpy arrays.  NaN-to-None conversion for JSON
+    serialization only happens when ``model_dump()`` is called.
+    """
+
+    def __init__(
+        self,
+        native: _native.PorkchopResult,
+        *,
+        dep_key: str,
+        arr_key: str,
+        cb_key: str,
+        dep_epoch: float,
+        arr_epoch: float,
+        direction: str,
+        path: str,
+        branch: str,
+        revolutions: int,
+        departure_window_days: float,
+        arrival_window_days: float,
+        departure_grid_size: int,
+        arrival_grid_size: int,
+        dep_epochs_et: np.ndarray,
+        arr_epochs_et: np.ndarray,
+    ) -> None:
+        self._native = native
+        self._dep_key = dep_key
+        self._arr_key = arr_key
+        self._cb_key = cb_key
+        self._dep_epoch = dep_epoch
+        self._arr_epoch = arr_epoch
+        self._direction = direction
+        self._path = path
+        self._branch = branch
+        self._revolutions = revolutions
+        self._departure_window_days = departure_window_days
+        self._arrival_window_days = arrival_window_days
+        self._departure_grid_size = departure_grid_size
+        self._arrival_grid_size = arrival_grid_size
+        self._dep_epochs_et = dep_epochs_et
+        self._arr_epochs_et = arr_epochs_et
+
+    # -- Delegated to native (numpy grids) ------------------------------------
+
+    @property
+    def c3_departure_grid(self):
+        return self._native.c3_departure_grid
+
+    @property
+    def v_inf_arrival_grid(self):
+        return self._native.v_inf_arrival_grid
+
+    @property
+    def tof_days_grid(self):
+        return self._native.tof_days_grid
+
+    @property
+    def feasible_count(self) -> int:
+        return self._native.feasible_count
+
+    @property
+    def best_departure_index(self) -> Optional[int]:
+        idx = self._native.best_departure_index
+        return int(idx) if idx is not None else None
+
+    @property
+    def best_arrival_index(self) -> Optional[int]:
+        idx = self._native.best_arrival_index
+        return int(idx) if idx is not None else None
+
+    @property
+    def best_c3_departure(self) -> Optional[float]:
+        v = self._native.best_c3_departure
+        if v is None:
+            return None
+        f = float(v)
+        return None if not np.isfinite(f) else f
+
+    @property
+    def best_v_inf_arrival(self) -> Optional[float]:
+        v = self._native.best_v_inf_arrival
+        if v is None:
+            return None
+        f = float(v)
+        return None if not np.isfinite(f) else f
+
+    @property
+    def best_tof_days(self) -> Optional[float]:
+        v = self._native.best_tof_days
+        if v is None:
+            return None
+        f = float(v)
+        return None if not np.isfinite(f) else f
+
+    # -- Context properties ---------------------------------------------------
+
+    @property
+    def departure_body(self) -> str:
+        return self._dep_key
+
+    @property
+    def arrival_body(self) -> str:
+        return self._arr_key
+
+    @property
+    def central_body(self) -> str:
+        return self._cb_key
+
+    @property
+    def departure_window_days(self) -> float:
+        return self._departure_window_days
+
+    @property
+    def arrival_window_days(self) -> float:
+        return self._arrival_window_days
+
+    # -- Lazy derived ---------------------------------------------------------
+
+    @cached_property
+    def departure_epochs(self) -> list[float]:
+        return self._dep_epochs_et.tolist()
+
+    @cached_property
+    def arrival_epochs(self) -> list[float]:
+        return self._arr_epochs_et.tolist()
+
+    @cached_property
+    def best_departure_epoch(self) -> Optional[float]:
+        idx = self.best_departure_index
+        if idx is None:
+            return None
+        return self.departure_epochs[idx]
+
+    @cached_property
+    def best_arrival_epoch(self) -> Optional[float]:
+        idx = self.best_arrival_index
+        if idx is None:
+            return None
+        return self.arrival_epochs[idx]
+
+    # -- Serialization --------------------------------------------------------
+
+    def model_dump(self, **kwargs) -> dict:
+        """Serialize to a plain dict for JSON responses."""
+        return {
+            "departure_body": self._dep_key,
+            "arrival_body": self._arr_key,
+            "central_body": self._cb_key,
+            "departure_epoch": _epoch_dict(self._dep_epoch),
+            "arrival_epoch": _epoch_dict(self._arr_epoch),
+            "path": self._path,
+            "branch": self._branch,
+            "direction": self._direction,
+            "revolutions": self._revolutions,
+            "departure_window_days": self._departure_window_days,
+            "arrival_window_days": self._arrival_window_days,
+            "departure_grid_size": self._departure_grid_size,
+            "arrival_grid_size": self._arrival_grid_size,
+            "departure_epochs": [_epoch_dict(e) for e in self.departure_epochs],
+            "arrival_epochs": [_epoch_dict(e) for e in self.arrival_epochs],
+            "c3_departure_grid": _nullable_grid(self._native.c3_departure_grid),
+            "v_inf_arrival_grid": _nullable_grid(self._native.v_inf_arrival_grid),
+            "tof_days_grid": _nullable_grid(self._native.tof_days_grid),
+            "feasible_count": self.feasible_count,
+            "best_departure_epoch": _epoch_dict(self.best_departure_epoch),
+            "best_arrival_epoch": _epoch_dict(self.best_arrival_epoch),
+            "best_c3_departure": self.best_c3_departure,
+            "best_v_inf_arrival": self.best_v_inf_arrival,
+            "best_tof_days": self.best_tof_days,
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"LambertPorkchopResult({self._dep_key} -> {self._arr_key}, "
+            f"feasible={self.feasible_count})"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Flyby result
+# ---------------------------------------------------------------------------
+
+
+class FlybyResultWrapper:
+    """Rich wrapper around a native ``FlybyResult``."""
+
+    def __init__(
+        self,
+        native: _native.FlybyResult,
+        *,
+        body: str,
+        v_inf_in: list[float],
+        beta_rad: float,
+        periapsis_altitude_km: float,
+    ) -> None:
+        self._native = native
+        self._body = body
+        self._v_inf_in = v_inf_in
+        self._beta_rad = beta_rad
+        self._periapsis_altitude_km = periapsis_altitude_km
+
+    # -- Delegated to native --------------------------------------------------
+
+    @property
+    def v_inf_out(self) -> list[float]:
+        return list(self._native.v_inf_out)
+
+    @property
+    def v_inf_mag(self) -> float:
+        return self._native.v_inf_mag
+
+    @property
+    def turning_angle_deg(self) -> float:
+        return self._native.turning_angle_deg
+
+    @property
+    def turning_angle_rad(self) -> float:
+        return self._native.turning_angle_rad
+
+    @property
+    def eccentricity(self) -> float:
+        return self._native.eccentricity
+
+    @property
+    def semi_major_axis_km(self) -> float:
+        return self._native.semi_major_axis_km
+
+    @property
+    def periapsis_radius_km(self) -> float:
+        return self._native.periapsis_radius_km
+
+    @property
+    def impact_parameter_km(self) -> float:
+        return self._native.impact_parameter_km
+
+    # -- Context properties ---------------------------------------------------
+
+    @property
+    def body(self) -> str:
+        return self._body
+
+    @property
+    def v_inf_in(self) -> list[float]:
+        return self._v_inf_in
+
+    @property
+    def beta_rad(self) -> float:
+        return self._beta_rad
+
+    @property
+    def periapsis_altitude_km(self) -> float:
+        return self._periapsis_altitude_km
+
+    # -- Serialization --------------------------------------------------------
+
+    def model_dump(self, **kwargs) -> dict:
+        """Serialize to a plain dict for JSON responses."""
+        return {
+            "body": self._body,
+            "v_inf_in": self._v_inf_in,
+            "v_inf_out": self.v_inf_out,
+            "v_inf_mag": self.v_inf_mag,
+            "turning_angle_deg": self.turning_angle_deg,
+            "turning_angle_rad": self.turning_angle_rad,
+            "eccentricity": self.eccentricity,
+            "semi_major_axis_km": self.semi_major_axis_km,
+            "periapsis_radius_km": self.periapsis_radius_km,
+            "periapsis_altitude_km": self._periapsis_altitude_km,
+            "impact_parameter_km": self.impact_parameter_km,
+            "beta_rad": self._beta_rad,
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"FlybyResultWrapper({self._body}, "
+            f"v_inf={self.v_inf_mag:.3f} km/s, "
+            f"turn={self.turning_angle_deg:.2f} deg)"
+        )
+
+
+# ---------------------------------------------------------------------------
+# MGA result wrappers
+# ---------------------------------------------------------------------------
+
+
+class MgaLegResult:
+    """Wrapper around a native ``MgaLeg`` preserving all fields."""
+
+    def __init__(self, native) -> None:
+        self._native = native
+
+    @property
+    def departure_body(self) -> str:
+        return self._native.departure_body
+
+    @property
+    def arrival_body(self) -> str:
+        return self._native.arrival_body
+
+    @property
+    def departure_epoch(self) -> float:
+        return self._native.departure_epoch
+
+    @property
+    def arrival_epoch(self) -> float:
+        return self._native.arrival_epoch
+
+    @property
+    def dsm_epoch(self) -> Optional[float]:
+        return self._native.dsm_epoch
+
+    @property
+    def alpha(self) -> Optional[float]:
+        return self._native.alpha
+
+    @property
+    def dsm_state_pre(self) -> Optional[list[float]]:
+        return self._native.dsm_state_pre
+
+    @property
+    def dsm_state_post(self) -> Optional[list[float]]:
+        return self._native.dsm_state_post
+
+    @property
+    def dsm_delta_v(self) -> Optional[list[float]]:
+        return self._native.dsm_delta_v
+
+    @property
+    def tof_days(self) -> float:
+        return self._native.tof_days
+
+    @property
+    def revolutions(self) -> int:
+        return self._native.revolutions
+
+    @property
+    def path(self) -> str:
+        return self._native.path
+
+    @property
+    def branch(self) -> str:
+        return self._native.branch
+
+    @property
+    def departure_state(self) -> list[float]:
+        return self._native.departure_state
+
+    @property
+    def arrival_state(self) -> list[float]:
+        return self._native.arrival_state
+
+    @property
+    def v_inf_dep(self) -> list[float]:
+        return self._native.v_inf_dep
+
+    @property
+    def v_inf_arr(self) -> list[float]:
+        return self._native.v_inf_arr
+
+    @property
+    def v_inf_dep_mag(self) -> float:
+        return self._native.v_inf_dep_mag
+
+    @property
+    def v_inf_arr_mag(self) -> float:
+        return self._native.v_inf_arr_mag
+
+    @property
+    def dsm_dv(self) -> float:
+        return self._native.dsm_dv
+
+    @property
+    def feasible(self) -> bool:
+        return self._native.feasible
+
+    def to_native_dict(self) -> dict:
+        """Dict with the keys that ``_native.propagate_mga`` reads."""
+        return self._native.to_dict()
+
+    def __repr__(self) -> str:
+        return (
+            f"MgaLegResult({self.departure_body} -> {self.arrival_body}, "
+            f"tof={self.tof_days:.1f}d)"
+        )
+
+
+class MgaFlybyResult:
+    """Wrapper around a native ``MgaSolutionFlyby`` preserving all fields."""
+
+    def __init__(self, native) -> None:
+        self._native = native
+
+    @property
+    def body(self) -> str:
+        return self._native.body
+
+    @property
+    def body_index(self) -> int:
+        return self._native.body_index
+
+    @property
+    def epoch(self) -> float:
+        return self._native.epoch
+
+    @property
+    def body_state(self) -> list[float]:
+        return self._native.body_state
+
+    @property
+    def v_inf_in(self) -> list[float]:
+        return self._native.v_inf_in
+
+    @property
+    def v_inf_out(self) -> list[float]:
+        return self._native.v_inf_out
+
+    @property
+    def v_inf_in_mag(self) -> float:
+        return self._native.v_inf_in_mag
+
+    @property
+    def v_inf_out_mag(self) -> float:
+        return self._native.v_inf_out_mag
+
+    @property
+    def periapsis_radius_km(self) -> float:
+        return self._native.periapsis_radius_km
+
+    @property
+    def periapsis_altitude_km(self) -> Optional[float]:
+        return self._native.periapsis_altitude_km
+
+    @property
+    def gamma_rad(self) -> Optional[float]:
+        return self._native.gamma_rad
+
+    @property
+    def delta_v(self) -> float:
+        return self._native.delta_v
+
+    @property
+    def turning_angle_rad(self) -> float:
+        return self._native.turning_angle_rad
+
+    @property
+    def turning_angle_deg(self) -> float:
+        return self._native.turning_angle_deg
+
+    @property
+    def eccentricity(self) -> float:
+        return self._native.eccentricity
+
+    @property
+    def semi_major_axis_km(self) -> float:
+        return self._native.semi_major_axis_km
+
+    @property
+    def impact_parameter_km(self) -> float:
+        return self._native.impact_parameter_km
+
+    @property
+    def feasible(self) -> bool:
+        return self._native.feasible
+
+    def __repr__(self) -> str:
+        return (
+            f"MgaFlybyResult({self.body}, "
+            f"v_inf={self.v_inf_in_mag:.3f} km/s, "
+            f"turn={self.turning_angle_deg:.2f} deg)"
+        )
+
+
+class MgaSolutionResult:
+    """Rich wrapper around a native ``MgaSolution``.
+
+    Preserves fields lost in the current Pydantic round-trip
+    (``feasible``, ``encounter_epochs``, flyby ``body_index``).
+    """
+
+    def __init__(self, native) -> None:
+        self._native = native
+
+    # -- Scalar fields --------------------------------------------------------
+
+    @property
+    def trajectory_model(self) -> str:
+        return self._native.trajectory_model
+
+    @property
+    def mission_mode(self) -> str:
+        return self._native.mission_mode
+
+    @property
+    def feasible(self) -> bool:
+        return self._native.feasible
+
+    @property
+    def total_dv(self) -> float:
+        return self._native.total_dv
+
+    @property
+    def onboard_dv(self) -> float:
+        return self._native.onboard_dv
+
+    @property
+    def departure_dv(self) -> float:
+        return self._native.departure_dv
+
+    @property
+    def arrival_dv(self) -> float:
+        return self._native.arrival_dv
+
+    @property
+    def total_dsm_dv(self) -> float:
+        return self._native.total_dsm_dv
+
+    @property
+    def launch_vinf(self) -> float:
+        return self._native.launch_vinf
+
+    @property
+    def c3_departure(self) -> float:
+        return self._native.c3_departure
+
+    @property
+    def v_inf_arrival(self) -> float:
+        return self._native.v_inf_arrival
+
+    @property
+    def launch_epoch_et(self) -> float:
+        """Launch epoch as ET seconds (for native calls and propagation)."""
+        return self._native.launch_epoch
+
+    @property
+    def launch_epoch(self) -> float:
+        return self.launch_epoch_et
+
+    @property
+    def tof_days(self) -> list[float]:
+        return self._native.tof_days
+
+    @property
+    def total_tof_days(self) -> float:
+        return self._native.total_tof_days
+
+    @property
+    def encounter_epochs(self) -> Optional[list[float]]:
+        return self._native.encounter_epochs
+
+    @property
+    def departure_state(self) -> list[float]:
+        return self._native.departure_state
+
+    @property
+    def arrival_state(self) -> list[float]:
+        return self._native.arrival_state
+
+    @property
+    def decision(self):
+        """Native ``MgaDecisionVector``."""
+        return self._native.decision
+
+    # -- Nested wrappers (lazy) -----------------------------------------------
+
+    @cached_property
+    def legs(self) -> list[MgaLegResult]:
+        return [MgaLegResult(leg) for leg in self._native.legs]
+
+    @cached_property
+    def flybys(self) -> list[MgaFlybyResult]:
+        return [MgaFlybyResult(fb) for fb in self._native.flybys]
+
+    # -- Serialization --------------------------------------------------------
+
+    def model_dump(self, **kwargs) -> dict:
+        """Serialize to a plain dict for JSON responses."""
+        return self._native.to_dict()
+
+    def __repr__(self) -> str:
+        return (
+            f"MgaSolutionResult(dv={self.total_dv:.4f}, "
+            f"tof={self.total_tof_days:.1f}d, "
+            f"feasible={self.feasible})"
+        )
+
+
+# ---------------------------------------------------------------------------
+# MGA propagation result (plain class, replaces Pydantic MGAPropagation)
+# ---------------------------------------------------------------------------
+
+
+class MGAPropagation:
+    """A propagated MGA trajectory with body ephemeris.
+
+    Thin wrapper over the native MGA propagation result. Call
+    ``model_dump()`` for the canonical native serialization.
+    """
+
+    def __init__(self, native: object) -> None:
+        self._native = native
+
+    @property
+    def trajectory(self) -> _native.Trajectory:
+        return self._native.trajectory
+
+    @property
+    def body_ephemeris(self) -> dict[str, _native.Trajectory]:
+        return self._native.body_ephemeris
+
+    @property
+    def sequence(self) -> list[str]:
+        return self._native.sequence
+
+    @property
+    def launch_epoch(self) -> float:
+        return self._native.launch_epoch
+
+    @property
+    def total_tof_days(self) -> float:
+        return self._native.total_tof_days
+
+    def model_dump(self, **kwargs) -> dict:
+        """Serialize to a plain dict for JSON responses."""
+        return self._native.to_dict()
+
+    def __repr__(self) -> str:
+        return (
+            f"MGAPropagation(sequence={self.sequence}, "
+            f"tof={self.total_tof_days:.1f}d)"
+        )
