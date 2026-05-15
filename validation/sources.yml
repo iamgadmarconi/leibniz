@@ -1,0 +1,56 @@
+sources:
+  closed_form_solution:
+    title: "Analytic Astrodynamics and ODE Reference Solutions"
+    organization: "Leibniz validation"
+    url: ""
+    usage: "Closed-form oscillator, two-body, element-conversion, and CR3BP geometry checks derived from standard equations."
+  frame_transform_identity:
+    title: "Identity and Round-Trip Frame Transform Contracts"
+    organization: "Leibniz validation"
+    url: ""
+    usage: "Frame round-trip and identity-transform invariants used when no external kernel is needed."
+  cr3bp_first_integral:
+    title: "CR3BP Jacobi Integral"
+    organization: "Leibniz validation"
+    url: ""
+    usage: "Jacobi constant conservation for velocity-state CR3BP equations in the rotating frame."
+  gmat_vnv:
+    title: "Verification and Validation of the General Mission Analysis Tool (GMAT)"
+    organization: "NASA"
+    url: "https://ntrs.nasa.gov/citations/20140017798"
+    usage: "Validation taxonomy and GMAT-style propagation, force-model, frame, maneuver, solver, and closure cases."
+  orekit_validation:
+    title: "Orekit FAQ: Validation"
+    organization: "Orekit"
+    url: "https://www.orekit.org/site-orekit-latest/faq.html"
+    usage: "Validation strategy: independent references first, then tight non-regression tests."
+  orekit_development:
+    title: "Orekit Development Guidelines"
+    organization: "Orekit"
+    url: "https://www.orekit.org/site-orekit-latest/guidelines.html"
+    usage: "Continuous test and coverage practice."
+  vallado_sgp4:
+    title: "Vallado SGP4 Reference Cases"
+    organization: "CelesTrak / AIAA"
+    url: "https://celestrak.org/publications/AIAA/2006-6753/"
+    usage: "Future TLE/SGP4 validation when the model is present."
+  vallado_lambert_reference:
+    title: "Fundamentals of Astrodynamics and Applications Lambert Example"
+    organization: "Vallado"
+    url: "https://celestrak.org/publications/AIAA/2006-6753/"
+    usage: "Standard single-revolution Lambert endpoint and velocity reference case."
+  spice_naif:
+    title: "NAIF SPICE Toolkit and Kernels"
+    organization: "NASA NAIF"
+    url: "https://naif.jpl.nasa.gov/naif/"
+    usage: "Ephemeris, frame, body-state, and time conversion truth data."
+  nrlmsis21:
+    title: "NRLMSIS 2.1 Reference Distribution"
+    organization: "NRL"
+    url: "https://map.nrl.navy.mil/map/pub/nrl/NRLMSIS/NRLMSIS2.1/"
+    usage: "Atmospheric density reference cases."
+  egm2008:
+    title: "Earth Gravitational Model 2008"
+    organization: "NGA"
+    url: "https://earth-info.nga.mil/"
+    usage: "Gravity coefficient and geoid reference data."

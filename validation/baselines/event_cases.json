@@ -1,0 +1,229 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "orekit_event_ascending_node_eccentric",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit Keplerian reference event: eccentric inclined orbit ascending node.",
+      "expected": "orekit_events/orekit_event_ascending_node_eccentric.json",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "EME2000/J2000"
+      },
+      "tolerances": {
+        "time_abs_s": 0.001,
+        "position_rss_km": 0.005,
+        "velocity_rss_km_s": 5e-06,
+        "surface_abs_km": 1e-06
+      },
+      "generator": {
+        "kind": "leibniz_two_body_event",
+        "central_body": "earth",
+        "frame": "J2000",
+        "spacecraft": {
+          "name": "orekit_event_ascending_node_eccentric",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 60.0
+        },
+        "initial_state": [
+          112.73077593026012,
+          5902.015507943698,
+          4773.402477197412,
+          -7.714480262130494,
+          -0.9094738516836945,
+          2.193399563034841
+        ],
+        "time_span": {
+          "start_s": 0.0,
+          "end_s": 9952.014129051093,
+          "num_points": 800
+        },
+        "event": {
+          "event_type": "plane_crossing",
+          "event_component": 2,
+          "event_value": 0.0,
+          "direction": 1,
+          "terminal": true,
+          "xtol": 1e-11,
+          "gtol": 1e-11
+        }
+      }
+    },
+    {
+      "id": "orekit_event_descending_node_eccentric",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit Keplerian reference event: eccentric inclined orbit descending node.",
+      "expected": "orekit_events/orekit_event_descending_node_eccentric.json",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "EME2000/J2000"
+      },
+      "tolerances": {
+        "time_abs_s": 0.001,
+        "position_rss_km": 0.005,
+        "velocity_rss_km_s": 5e-06,
+        "surface_abs_km": 1e-06
+      },
+      "generator": {
+        "kind": "leibniz_two_body_event",
+        "central_body": "earth",
+        "frame": "J2000",
+        "spacecraft": {
+          "name": "orekit_event_descending_node_eccentric",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 60.0
+        },
+        "initial_state": [
+          112.73077593026012,
+          5902.015507943698,
+          4773.402477197412,
+          -7.714480262130494,
+          -0.9094738516836945,
+          2.193399563034841
+        ],
+        "time_span": {
+          "start_s": 0.0,
+          "end_s": 9952.014129051093,
+          "num_points": 800
+        },
+        "event": {
+          "event_type": "plane_crossing",
+          "event_component": 2,
+          "event_value": 0.0,
+          "direction": -1,
+          "terminal": true,
+          "xtol": 1e-11,
+          "gtol": 1e-11
+        }
+      }
+    },
+    {
+      "id": "orekit_event_radius_outbound_eccentric",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit Keplerian reference event: eccentric orbit outbound radius crossing.",
+      "expected": "orekit_events/orekit_event_radius_outbound_eccentric.json",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "EME2000/J2000"
+      },
+      "tolerances": {
+        "time_abs_s": 0.001,
+        "position_rss_km": 0.005,
+        "velocity_rss_km_s": 5e-06,
+        "surface_abs_km": 1e-06
+      },
+      "generator": {
+        "kind": "leibniz_two_body_event",
+        "central_body": "earth",
+        "frame": "J2000",
+        "spacecraft": {
+          "name": "orekit_event_radius_outbound_eccentric",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 60.0
+        },
+        "initial_state": [
+          2288.8053443420395,
+          6765.846029898462,
+          3431.145886342484,
+          -7.542984587593695,
+          2.215957503781671,
+          2.3629322148986973
+        ],
+        "time_span": {
+          "start_s": 0.0,
+          "end_s": 13082.26231461939,
+          "num_points": 800
+        },
+        "event": {
+          "event_type": "sphere_crossing",
+          "event_component": 0,
+          "event_value": 11000.0,
+          "direction": 1,
+          "terminal": true,
+          "xtol": 1e-11,
+          "gtol": 1e-11
+        }
+      }
+    },
+    {
+      "id": "orekit_event_radius_inbound_eccentric",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit Keplerian reference event: eccentric orbit inbound radius crossing.",
+      "expected": "orekit_events/orekit_event_radius_inbound_eccentric.json",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "EME2000/J2000"
+      },
+      "tolerances": {
+        "time_abs_s": 0.001,
+        "position_rss_km": 0.005,
+        "velocity_rss_km_s": 5e-06,
+        "surface_abs_km": 1e-06
+      },
+      "generator": {
+        "kind": "leibniz_two_body_event",
+        "central_body": "earth",
+        "frame": "J2000",
+        "spacecraft": {
+          "name": "orekit_event_radius_inbound_eccentric",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 60.0
+        },
+        "initial_state": [
+          2288.8053443420395,
+          6765.846029898462,
+          3431.145886342484,
+          -7.542984587593695,
+          2.215957503781671,
+          2.3629322148986973
+        ],
+        "time_span": {
+          "start_s": 0.0,
+          "end_s": 13082.26231461939,
+          "num_points": 800
+        },
+        "event": {
+          "event_type": "sphere_crossing",
+          "event_component": 0,
+          "event_value": 11000.0,
+          "direction": -1,
+          "terminal": true,
+          "xtol": 1e-11,
+          "gtol": 1e-11
+        }
+      }
+    }
+  ]
+}

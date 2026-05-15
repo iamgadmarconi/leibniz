@@ -1,0 +1,198 @@
+cases:
+  - id: analytic_harmonic_oscillator_dop853
+    class: analytic
+    model: integrator
+    source: closed_form_solution
+    description: "DOP853 integrates x'' = -x over one period and matches cos/sin truth."
+    tolerance:
+      state_abs: 1.0e-10
+    ci: fast
+  - id: hamiltonian_oscillator_public_api_closed_form
+    class: analytic
+    model: hamiltonian
+    source: closed_form_solution
+    description: "The public Python Hamiltonian API propagates a canonical oscillator to the closed-form quarter-period state."
+    tolerance:
+      state_abs: 1.0e-10
+    ci: fast
+  - id: gmat_style_two_body_forward_backward_closure
+    class: analytic
+    model: integrator
+    source: gmat_vnv
+    description: "Propagate a two-body orbit forward and then backward; final state must return to initial state."
+    tolerance:
+      position_abs_km: 1.0e-6
+      velocity_abs_km_s: 1.0e-9
+    ci: fast
+  - id: fixed_rk4_harmonic_oscillator_order
+    class: analytic
+    model: integrator
+    source: closed_form_solution
+    description: "Fixed-step RK4 harmonic-oscillator error decreases at fourth-order rate when the step is halved."
+    tolerance:
+      error_ratio_min: 12.0
+    ci: fast
+  - id: two_body_eccentric_orbit_invariants
+    class: analytic
+    model: propagation
+    source: closed_form_solution
+    description: "An eccentric two-body orbit preserves specific orbital energy and angular momentum over one period."
+    tolerance:
+      energy_abs_km2_s2: 1.0e-9
+      angular_momentum_rel: 1.0e-10
+    ci: fast
+  - id: orekit_style_two_body_one_period_closure
+    class: analytic
+    model: propagation
+    source: closed_form_solution
+    description: "A circular Earth orbit propagated for one analytic period closes on the requested grid."
+    tolerance:
+      position_rss_km: 1.0e-3
+      velocity_rss_km_s: 1.0e-6
+    ci: fast
+  - id: baseline_harness_two_body_circular_quarter_arc
+    class: analytic
+    model: validation_harness
+    source: closed_form_solution
+    description: "Manifest-driven trajectory baseline harness can compare a circular two-body quarter arc against CSV truth."
+    tolerance:
+      time_abs_s: 1.0e-9
+      position_rss_km: 1.0e-3
+      velocity_rss_km_s: 1.0e-6
+    ci: fast
+  - id: event_plane_crossing_refinement
+    class: analytic
+    model: events
+    source: closed_form_solution
+    description: "A linear plane-crossing event is refined to its analytic crossing time and state."
+    tolerance:
+      event_time_abs_s: 1.0e-12
+      event_state_abs: 1.0e-12
+    ci: fast
+  - id: frame_inertial_round_trip
+    class: analytic
+    model: frames
+    source: frame_transform_identity
+    description: "J2000 to ecliptic J2000 to J2000 round-trip preserves a translational trajectory."
+    tolerance:
+      state_abs: 1.0e-12
+    ci: fast
+  - id: spice_body_state_contract
+    class: external_contract
+    model: environment
+    source: spice_naif
+    description: "Body registry state lookup forwards numeric NAIF IDs to the configured SPICE backend."
+    tolerance:
+      state_abs: 0.0
+    ci: fast
+  - id: lambert_vallado_single_revolution
+    class: analytic
+    model: transfers
+    source: vallado_lambert_reference
+    description: "A standard single-revolution Lambert case matches reference departure and arrival velocities."
+    tolerance:
+      velocity_abs_km_s: 1.0e-9
+    ci: fast
+  - id: keplerian_cartesian_round_trip
+    class: analytic
+    model: elements
+    source: closed_form_solution
+    description: "Public Python API round-trips non-singular Keplerian elements through Cartesian state conversion."
+    tolerance:
+      semi_major_axis_abs_km: 1.0e-8
+      eccentricity_abs: 1.0e-12
+      angle_abs_deg: 1.0e-10
+    ci: fast
+  - id: cr3bp_jacobi_conservation
+    class: analytic
+    model: cr3bp
+    source: cr3bp_first_integral
+    description: "CR3BP propagation preserves Jacobi constant over a short Earth-Moon arc."
+    tolerance:
+      jacobi_abs: 1.0e-9
+    ci: fast
+  - id: cr3bp_triangular_libration_geometry
+    class: analytic
+    model: cr3bp
+    source: closed_form_solution
+    description: "Earth-Moon L4/L5 triangular libration point geometry matches the analytic CR3BP locations."
+    tolerance:
+      position_abs_nd: 1.0e-12
+      rhs_abs_nd: 1.0e-12
+    ci: fast
+  - id: j2_zonal_gravity_raan_regression
+    class: analytic
+    model: force_model
+    source: closed_form_solution
+    description: "Earth J2 perturbation drives RAAN regression with the correct secular sign and approximate one-day scale."
+    tolerance:
+      raan_abs_deg_per_day: 0.7
+    ci: fast
+  - id: degree_four_zonal_gravity_short_arc
+    class: analytic
+    model: force_model
+    source: gmat_vnv
+    description: "Degree-4 zonal gravity produces a finite short-arc departure from the J2-only perturbation case."
+    tolerance:
+      position_delta_range_km: [1.0e-3, 1.0]
+      velocity_delta_range_km_s: [1.0e-7, 1.0e-3]
+    ci: fast
+  - id: srp_conical_eclipse_shadow_suppression
+    class: analytic
+    model: force_model
+    source: gmat_vnv
+    description: "Conical eclipse SRP produces a much smaller perturbation in Earth shadow than in direct sunlight."
+    tolerance:
+      shadow_to_sunlight_ratio_max: 0.1
+    ci: fast
+  - id: exponential_drag_low_orbit_energy_decay
+    class: analytic
+    model: force_model
+    source: gmat_vnv
+    description: "Exponential drag on a high-area low-orbit spacecraft decreases specific orbital energy relative to two-body propagation."
+    tolerance:
+      energy_drop_min_km2_s2: 1.0e-3
+    ci: fast
+  - id: nbody_third_body_moon_sun_perturbation
+    class: analytic
+    model: force_model
+    source: spice_naif
+    description: "Earth-only N-body matches two-body propagation, while Moon/Sun third bodies produce a measurable departure."
+    tolerance:
+      earth_only_state_abs: 1.0e-12
+      third_body_position_delta_min_km: 1.0e-3
+    ci: fast
+  - id: spice_time_utc_round_trip
+    class: analytic
+    model: time_systems
+    source: spice_naif
+    description: "SPICE UTC-to-ET and ET-to-UTC conversions round-trip a modern UTC epoch, and J2000 UTC noon maps to the expected ET offset."
+    tolerance:
+      j2000_et_abs_s: 1.0e-3
+    ci: fast
+  - id: lvlh_basis_orthonormal_public_api
+    class: analytic
+    model: frames
+    source: frame_transform_identity
+    description: "Public LVLH frame basis output is orthonormal and its radial axis tracks the spacecraft position."
+    tolerance:
+      basis_abs: 1.0e-12
+    ci: fast
+  - id: impulsive_maneuver_epoch_delta_v
+    class: analytic
+    model: maneuvers
+    source: gmat_vnv
+    description: "An epoch-triggered VNB impulsive burn reports the requested delta-v and changes the along-track state."
+    tolerance:
+      delta_v_abs_mps: 1.0e-12
+      velocity_abs_km_s: 1.0e-5
+      position_abs_km: 1.0e-3
+    ci: fast
+  - id: access_elevation_geometry_raw
+    class: analytic
+    model: access
+    source: closed_form_solution
+    description: "Raw spherical-body elevation geometry gives zenith, below-horizon, and nadir cases for an equatorial station."
+    tolerance:
+      elevation_abs_deg: 1.0e-12
+    ci: fast

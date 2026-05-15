@@ -169,6 +169,49 @@ class AccelerationDiagnosticsConfig:
         return NativeDiagnosticsConfig(enabled=self.enabled, max_points=self.max_points)
 
 
+@dataclass
+class EventConfig:
+    """Configuration for native propagation event detection."""
+
+    event_type: str
+    event_component: int = 0
+    event_value: float = 0.0
+    direction: int = 0
+    terminal: bool = True
+    xtol: float = 1e-12
+    gtol: float = 1e-12
+
+    def __post_init__(self) -> None:
+        event_type = self.event_type.strip().lower()
+        if event_type not in {"plane_crossing", "sphere_crossing"}:
+            raise ValueError(
+                "event_type must be 'plane_crossing' or 'sphere_crossing', "
+                f"got {self.event_type!r}"
+            )
+        if self.event_component < 0:
+            raise ValueError(f"event_component must be >= 0, got {self.event_component}")
+        if not np.isfinite(self.event_value):
+            raise ValueError(f"event_value must be finite, got {self.event_value}")
+        if self.direction not in (-1, 0, 1):
+            raise ValueError(f"direction must be -1, 0, or 1, got {self.direction}")
+        if not np.isfinite(self.xtol) or self.xtol <= 0:
+            raise ValueError(f"xtol must be finite and positive, got {self.xtol}")
+        if not np.isfinite(self.gtol) or self.gtol <= 0:
+            raise ValueError(f"gtol must be finite and positive, got {self.gtol}")
+        self.event_type = event_type
+
+    def to_native_kwargs(self) -> dict[str, Any]:
+        return {
+            "event_type": self.event_type,
+            "event_component": self.event_component,
+            "event_value": self.event_value,
+            "direction": self.direction,
+            "terminal": self.terminal,
+            "xtol": self.xtol,
+            "gtol": self.gtol,
+        }
+
+
 class Propagator:
     """Stateless propagation engine.
 
@@ -217,6 +260,7 @@ class Propagator:
         ctx: Context,
         maneuver_plan: ManeuverPlan | None = None,
         diagnostics: AccelerationDiagnosticsConfig | None = None,
+        event: EventConfig | None = None,
         max_threads: int | None = None,
     ) -> PropagationResponse:
         request = self._build_native_request(
@@ -227,6 +271,7 @@ class Propagator:
             num_points,
             maneuver_plan=maneuver_plan,
             diagnostics=diagnostics,
+            event=event,
         )
         return PropagationResponse(_native.propagate_typed(request, ctx.native))
 
@@ -241,6 +286,7 @@ class Propagator:
         ctx: Context,
         maneuver_plans_per_spacecraft: list[ManeuverPlan | None] | None = None,
         diagnostics: AccelerationDiagnosticsConfig | None = None,
+        event: EventConfig | None = None,
         max_threads: int | None = None,
     ) -> BatchPropagationResponse:
         if len(states) != len(spacecraft_list):
@@ -259,6 +305,7 @@ class Propagator:
         native_diag = None
         if diag_cfg is not None:
             native_diag = diag_cfg.to_native()
+        event_kwargs = {} if event is None else event.to_native_kwargs()
 
         t_eval = (
             [time_span[0]]
@@ -278,6 +325,7 @@ class Propagator:
                         t_eval=t_eval,
                         integrator=integrator,
                         diagnostics=native_diag,
+                        **event_kwargs,
                     ),
                     maneuver_plan=maneuver_plan.native if maneuver_plan is not None else None,
                 )
@@ -297,9 +345,11 @@ class Propagator:
         *,
         maneuver_plan: ManeuverPlan | None,
         diagnostics: AccelerationDiagnosticsConfig | None,
+        event: EventConfig | None,
     ):
         diag_cfg = diagnostics or self._diagnostics
         native_diag = None if diag_cfg is None else diag_cfg.to_native()
+        event_kwargs = {} if event is None else event.to_native_kwargs()
         t_eval = (
             [time_span[0]]
             if num_points < 2
@@ -313,6 +363,7 @@ class Propagator:
                 t_eval=t_eval,
                 integrator=self._config.to_native(),
                 diagnostics=native_diag,
+                **event_kwargs,
             ),
             maneuver_plan=maneuver_plan.native if maneuver_plan is not None else None,
         )

@@ -17,3 +17,10 @@ dependencies = [
 manifest-path = "native/bindings/Cargo.toml"
 module-name = "leibniz._native"
 python-source = "python/src"
+
+[tool.pytest.ini_options]
+markers = [
+    "validation: GMAT/Orekit-style correctness validation cases",
+    "slow: long-running validation cases for nightly runs",
+    "external: validation cases requiring external kernels or reference data",
+]
