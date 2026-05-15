@@ -1,0 +1,15 @@
+{
+  "id": "orekit_event_radius_inbound_eccentric",
+  "source": "orekit_validation",
+  "time_s": 10688.74082983474,
+  "state": [
+    7853.110916505969,
+    -6168.139944004296,
+    -4613.317522589742,
+    2.527217841889538,
+    5.15952656419563,
+    2.499711805368033
+  ],
+  "edge": "falling",
+  "event_value": 11000.0
+}

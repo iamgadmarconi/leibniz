@@ -1,0 +1,578 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "baseline_harness_two_body_circular_quarter_arc",
+      "class": "analytic",
+      "source": "closed_form_solution",
+      "description": "Canary trajectory baseline for the manifest loader and CSV comparison harness.",
+      "expected": "closed_form/two_body_circular_quarter_arc.csv",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s"
+      },
+      "tolerances": {
+        "time_abs_s": 1e-09,
+        "position_rss_km": 0.001,
+        "velocity_rss_km_s": 1e-06
+      },
+      "generator": {
+        "kind": "leibniz_two_body",
+        "central_body": "earth",
+        "frame": "J2000",
+        "spacecraft": {
+          "name": "baseline-canary",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 120.0
+        },
+        "initial_state": [
+          7000.0,
+          0.0,
+          0.0,
+          0.0,
+          7.54605323053998,
+          0.0
+        ],
+        "times_s": [
+          0.0,
+          728.564585461946,
+          1457.129170923892
+        ]
+      }
+    },
+    {
+      "id": "orekit_two_body_leo_circular_one_period",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit Keplerian propagator: circular LEO over one period.",
+      "expected": "orekit/orekit_two_body_leo_circular_one_period.csv",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "EME2000/J2000"
+      },
+      "tolerances": {
+        "time_abs_s": 1e-09,
+        "position_rss_km": 0.001,
+        "velocity_rss_km_s": 1e-06
+      },
+      "generator": {
+        "kind": "leibniz_two_body",
+        "central_body": "earth",
+        "frame": "J2000",
+        "spacecraft": {
+          "name": "orekit_two_body_leo_circular_one_period",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 120.0
+        },
+        "initial_state": [
+          5362.311101832846,
+          4499.513267805774,
+          0.0,
+          -4.2627107700984395,
+          5.080100874454847,
+          3.6006654043374695
+        ],
+        "time_grid": {
+          "start_s": 0.0,
+          "end_s": 5828.516683695568,
+          "count": 241
+        }
+      }
+    },
+    {
+      "id": "orekit_two_body_eccentric_one_period",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit Keplerian propagator: eccentric Earth orbit over one period.",
+      "expected": "orekit/orekit_two_body_eccentric_one_period.csv",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "EME2000/J2000"
+      },
+      "tolerances": {
+        "time_abs_s": 1e-09,
+        "position_rss_km": 0.001,
+        "velocity_rss_km_s": 1e-06
+      },
+      "generator": {
+        "kind": "leibniz_two_body",
+        "central_body": "earth",
+        "frame": "J2000",
+        "spacecraft": {
+          "name": "orekit_two_body_eccentric_one_period",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 120.0
+        },
+        "initial_state": [
+          1704.1125334188716,
+          6282.255794833615,
+          3725.4882366911556,
+          -7.7747677802556385,
+          0.7227804078049651,
+          2.3375158529998155
+        ],
+        "time_grid": {
+          "start_s": 0.0,
+          "end_s": 9952.014129051093,
+          "count": 361
+        }
+      }
+    },
+    {
+      "id": "orekit_two_body_geo_circular_one_period",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit Keplerian propagator: near-equatorial GEO-radius circular orbit over one period.",
+      "expected": "orekit/orekit_two_body_geo_circular_one_period.csv",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "EME2000/J2000"
+      },
+      "tolerances": {
+        "time_abs_s": 1e-09,
+        "position_rss_km": 0.001,
+        "velocity_rss_km_s": 1e-06
+      },
+      "generator": {
+        "kind": "leibniz_two_body",
+        "central_body": "earth",
+        "frame": "J2000",
+        "spacecraft": {
+          "name": "orekit_two_body_geo_circular_one_period",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 120.0
+        },
+        "initial_state": [
+          40727.29653965227,
+          10912.846217702687,
+          0.0,
+          -0.7957809733397696,
+          2.9698950242006346,
+          0.0053663022389983045
+        ],
+        "time_grid": {
+          "start_s": 0.0,
+          "end_s": 86163.5712307423,
+          "count": 289
+        }
+      }
+    },
+    {
+      "id": "orekit_two_body_molniya_one_period",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit Keplerian propagator: Molniya-like high-eccentricity inclined orbit over one period.",
+      "expected": "orekit/orekit_two_body_molniya_one_period.csv",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "EME2000/J2000"
+      },
+      "tolerances": {
+        "time_abs_s": 1e-09,
+        "position_rss_km": 0.001,
+        "velocity_rss_km_s": 1e-06
+      },
+      "generator": {
+        "kind": "leibniz_two_body",
+        "central_body": "earth",
+        "frame": "J2000",
+        "spacecraft": {
+          "name": "orekit_two_body_molniya_one_period",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 120.0
+        },
+        "initial_state": [
+          -3096.7018514929314,
+          1.8393034909871395e-12,
+          -6183.970701981069,
+          -2.6632652764666234e-15,
+          -10.014194363409686,
+          -1.6448661595588648e-15
+        ],
+        "time_grid": {
+          "start_s": 0.0,
+          "end_s": 43175.10862296418,
+          "count": 361
+        }
+      }
+    },
+    {
+      "id": "orekit_zonal_j2_leo_one_day",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit numerical propagator with Holmes-Featherstone J2 gravity: inclined LEO over one day.",
+      "expected": "orekit/orekit_zonal_j2_leo_one_day.csv",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "Leibniz J2000, generated from Orekit EME2000 pole-aligned axes"
+      },
+      "tolerances": {
+        "time_abs_s": 1e-09,
+        "position_rss_km": 0.001,
+        "velocity_rss_km_s": 1e-06
+      },
+      "generator": {
+        "kind": "leibniz_propagation",
+        "central_body": "earth",
+        "frame": "J2000",
+        "spacecraft": {
+          "name": "orekit_zonal_j2_leo_one_day",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 120.0
+        },
+        "initial_state": [
+          4576.833360037936,
+          5092.184638300999,
+          1423.3008878386397,
+          -2.0542016336524225,
+          -0.1829293189943673,
+          7.266497197806469
+        ],
+        "time_grid": {
+          "start_s": 0.0,
+          "end_s": 86400.0,
+          "count": 145
+        },
+        "dynamics": {
+          "kind": "two_body"
+        },
+        "perturbations": [
+          {
+            "kind": "gravity",
+            "body": "earth",
+            "degree": 2,
+            "model": "zonal"
+          }
+        ]
+      }
+    },
+    {
+      "id": "orekit_zonal_j2_j3_j4_short_arc",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit numerical propagator with Holmes-Featherstone J2/J3/J4 gravity over a short LEO arc.",
+      "expected": "orekit/orekit_zonal_j2_j3_j4_short_arc.csv",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "Leibniz J2000, generated from Orekit EME2000 pole-aligned axes"
+      },
+      "tolerances": {
+        "time_abs_s": 1e-09,
+        "position_rss_km": 0.001,
+        "velocity_rss_km_s": 1e-06
+      },
+      "generator": {
+        "kind": "leibniz_propagation",
+        "central_body": "earth",
+        "frame": "J2000",
+        "spacecraft": {
+          "name": "orekit_zonal_j2_j3_j4_short_arc",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 120.0
+        },
+        "initial_state": [
+          2720.632889728947,
+          4755.1091995056995,
+          4270.2760551162755,
+          -5.87366191313557,
+          -0.8398042179950836,
+          4.756220881743143
+        ],
+        "time_grid": {
+          "start_s": 0.0,
+          "end_s": 3600.0,
+          "count": 61
+        },
+        "dynamics": {
+          "kind": "two_body"
+        },
+        "perturbations": [
+          {
+            "kind": "gravity",
+            "body": "earth",
+            "degree": 4,
+            "model": "zonal"
+          }
+        ]
+      }
+    },
+    {
+      "id": "orekit_drag_exponential_leo_short_arc",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit numerical propagator with DragForce, an exponential atmosphere, and a co-rotating Earth atmosphere over a low-altitude LEO arc.",
+      "expected": "orekit/orekit_drag_exponential_leo_short_arc.csv",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "Leibniz J2000, generated from Orekit EME2000 pole-aligned axes"
+      },
+      "tolerances": {
+        "time_abs_s": 1e-09,
+        "position_rss_km": 0.001,
+        "velocity_rss_km_s": 1e-06
+      },
+      "generator": {
+        "kind": "leibniz_propagation",
+        "central_body": "earth",
+        "frame": "J2000",
+        "state_layout": "translational_mass7",
+        "spacecraft": {
+          "name": "orekit_drag_exponential_leo_short_arc",
+          "mass_kg": 100.0,
+          "area_m2": 100.0,
+          "cd": 2.5
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 30.0
+        },
+        "initial_state": [
+          4620.719356697082,
+          4630.6632412381805,
+          -691.2285900188333,
+          -2.197127591392716,
+          3.19963315836613,
+          6.747570526682397,
+          100.0
+        ],
+        "time_grid": {
+          "start_s": 0.0,
+          "end_s": 600.0,
+          "count": 31
+        },
+        "dynamics": {
+          "kind": "two_body"
+        },
+        "perturbations": [
+          {
+            "kind": "drag",
+            "body": "earth",
+            "atmosphere": "exponential"
+          }
+        ]
+      }
+    },
+    {
+      "id": "orekit_egm2008_8x8_leo_short_arc",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit numerical propagator with Holmes-Featherstone EGM2008 8x8 gravity and SPICE IAU_EARTH body-fixed rotation over a LEO arc.",
+      "expected": "orekit/orekit_egm2008_8x8_leo_short_arc.csv",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "Leibniz J2000/ECLIPJ2000 numeric axes with SPICE IAU_EARTH rotation"
+      },
+      "tolerances": {
+        "time_abs_s": 1e-09,
+        "position_rss_km": 0.002,
+        "velocity_rss_km_s": 2e-06
+      },
+      "generator": {
+        "kind": "leibniz_propagation",
+        "central_body": "earth",
+        "frame": "J2000",
+        "spacecraft": {
+          "name": "orekit_egm2008_8x8_leo_short_arc",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 60.0
+        },
+        "initial_state": [
+          -2060.366943737117,
+          3899.9430947700507,
+          5353.45273909136,
+          -7.1739702155529805,
+          -2.344622807381633,
+          -1.0116638616725115
+        ],
+        "time_grid": {
+          "start_s": 0.0,
+          "end_s": 1800.0,
+          "count": 61
+        },
+        "dynamics": {
+          "kind": "two_body"
+        },
+        "perturbations": [
+          {
+            "kind": "gravity",
+            "body": "earth",
+            "degree": 8,
+            "order": 8,
+            "model": "egm2008"
+          }
+        ]
+      }
+    },
+    {
+      "id": "orekit_third_body_moon_leo_six_hours",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit numerical propagator with lunar ThirdBodyAttraction using SPICE Moon ephemerides over a six-hour LEO arc.",
+      "expected": "orekit/orekit_third_body_moon_leo_six_hours.csv",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "Leibniz J2000/ECLIPJ2000 numeric axes"
+      },
+      "tolerances": {
+        "time_abs_s": 1e-09,
+        "position_rss_km": 0.002,
+        "velocity_rss_km_s": 2e-06
+      },
+      "generator": {
+        "kind": "leibniz_propagation",
+        "central_body": "earth",
+        "frame": "J2000",
+        "bodies": [
+          "moon"
+        ],
+        "spacecraft": {
+          "name": "orekit_third_body_moon_leo_six_hours",
+          "mass_kg": 500.0
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 120.0
+        },
+        "initial_state": [
+          5219.3986447373545,
+          5077.862681804319,
+          2180.396030014634,
+          -4.175241805989655,
+          1.8231442161827618,
+          5.856132732720247
+        ],
+        "time_grid": {
+          "start_s": 0.0,
+          "end_s": 21600.0,
+          "count": 73
+        },
+        "dynamics": {
+          "kind": "n_body"
+        }
+      }
+    },
+    {
+      "id": "orekit_srp_cannonball_geo_short_arc",
+      "class": "external",
+      "source": "orekit_validation",
+      "description": "Orekit numerical propagator with SolarRadiationPressure and an isotropic cannonball spacecraft over a sunlit GEO-radius arc.",
+      "expected": "orekit/orekit_srp_cannonball_geo_short_arc.csv",
+      "units": {
+        "time": "s",
+        "position": "km",
+        "velocity": "km/s",
+        "frame": "Leibniz J2000/ECLIPJ2000 numeric axes"
+      },
+      "tolerances": {
+        "time_abs_s": 1e-09,
+        "position_rss_km": 0.002,
+        "velocity_rss_km_s": 2e-06
+      },
+      "generator": {
+        "kind": "leibniz_propagation",
+        "central_body": "earth",
+        "frame": "J2000",
+        "state_layout": "translational_mass7",
+        "spacecraft": {
+          "name": "orekit_srp_cannonball_geo_short_arc",
+          "mass_kg": 100.0,
+          "area_m2": 50.0,
+          "cr": 1.4
+        },
+        "integrator": {
+          "method": "dop853",
+          "rtol": 1e-12,
+          "atol": 1e-12,
+          "max_step": 120.0
+        },
+        "initial_state": [
+          7600.0,
+          -41473.0,
+          0.0,
+          3.024,
+          0.5542,
+          0.0,
+          100.0
+        ],
+        "time_grid": {
+          "start_s": 0.0,
+          "end_s": 7200.0,
+          "count": 49
+        },
+        "dynamics": {
+          "kind": "two_body"
+        },
+        "perturbations": [
+          {
+            "kind": "srp",
+            "body": "earth",
+            "eclipse": "conical"
+          }
+        ]
+      }
+    }
+  ]
+}

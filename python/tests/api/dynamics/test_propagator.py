@@ -11,6 +11,7 @@ from leibniz.api.mission.planner import Planner
 from leibniz.api.dynamics.propagator import (
     AccelerationDiagnosticsConfig,
     BatchPropagationResponse,
+    EventConfig,
     IntegratorConfig,
     PropagationResponse,
     Propagator,
@@ -198,6 +199,29 @@ class TestAccelDiagConfig:
     def test_bad_max_points_uses_native_ceiling(self):
         with pytest.raises(ValueError, match=str(_native.MAX_ACCEL_DIAGNOSTIC_POINTS)):
             AccelerationDiagnosticsConfig(max_points=_native.MAX_ACCEL_DIAGNOSTIC_POINTS + 1)
+
+
+class TestEventConfig:
+    def test_event_type_is_normalized(self):
+        cfg = EventConfig(" Plane_Crossing ", event_component=2, direction=1)
+
+        assert cfg.event_type == "plane_crossing"
+        assert cfg.to_native_kwargs()["event_component"] == 2
+        assert cfg.to_native_kwargs()["direction"] == 1
+
+    @pytest.mark.parametrize(
+        ("kwargs", "message"),
+        [
+            ({"event_type": "unknown"}, "event_type"),
+            ({"event_type": "plane_crossing", "event_component": -1}, "event_component"),
+            ({"event_type": "plane_crossing", "direction": 2}, "direction"),
+            ({"event_type": "plane_crossing", "xtol": 0.0}, "xtol"),
+            ({"event_type": "plane_crossing", "gtol": -1.0}, "gtol"),
+        ],
+    )
+    def test_bad_event_config_raises(self, kwargs, message):
+        with pytest.raises(ValueError, match=message):
+            EventConfig(**kwargs)
 
 
 class TestNativeConversion:
