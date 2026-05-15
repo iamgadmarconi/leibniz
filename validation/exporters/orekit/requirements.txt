@@ -1,0 +1,3 @@
+orekit-jpype[jdk4py]==13.1.4.2
+numpy
+spiceypy

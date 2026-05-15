@@ -1,0 +1,145 @@
+cases:
+  - id: orekit_two_body_leo_circular_one_period
+    class: external
+    model: propagation
+    source: orekit_validation
+    description: "Orekit Keplerian propagator reference for a circular LEO over one period."
+    tolerance:
+      time_abs_s: 1.0e-9
+      position_rss_km: 1.0e-3
+      velocity_rss_km_s: 1.0e-6
+    ci: fast
+  - id: orekit_two_body_eccentric_one_period
+    class: external
+    model: propagation
+    source: orekit_validation
+    description: "Orekit Keplerian propagator reference for an eccentric Earth orbit over one period."
+    tolerance:
+      time_abs_s: 1.0e-9
+      position_rss_km: 1.0e-3
+      velocity_rss_km_s: 1.0e-6
+    ci: fast
+  - id: orekit_two_body_geo_circular_one_period
+    class: external
+    model: propagation
+    source: orekit_validation
+    description: "Orekit Keplerian propagator reference for a near-equatorial GEO-radius circular orbit over one period."
+    tolerance:
+      time_abs_s: 1.0e-9
+      position_rss_km: 1.0e-3
+      velocity_rss_km_s: 1.0e-6
+    ci: fast
+  - id: orekit_two_body_molniya_one_period
+    class: external
+    model: propagation
+    source: orekit_validation
+    description: "Orekit Keplerian propagator reference for a Molniya-like high-eccentricity inclined orbit over one period."
+    tolerance:
+      time_abs_s: 1.0e-9
+      position_rss_km: 1.0e-3
+      velocity_rss_km_s: 1.0e-6
+    ci: fast
+  - id: orekit_zonal_j2_leo_one_day
+    class: external
+    model: propagation_gravity
+    source: orekit_validation
+    description: "Orekit numerical propagator reference with Holmes-Featherstone J2 gravity over one day."
+    tolerance:
+      time_abs_s: 1.0e-9
+      position_rss_km: 1.0e-3
+      velocity_rss_km_s: 1.0e-6
+    ci: fast
+  - id: orekit_zonal_j2_j3_j4_short_arc
+    class: external
+    model: propagation_gravity
+    source: orekit_validation
+    description: "Orekit numerical propagator reference with Holmes-Featherstone J2/J3/J4 gravity over a short LEO arc."
+    tolerance:
+      time_abs_s: 1.0e-9
+      position_rss_km: 1.0e-3
+      velocity_rss_km_s: 1.0e-6
+    ci: fast
+  - id: orekit_drag_exponential_leo_short_arc
+    class: external
+    model: propagation_drag
+    source: orekit_validation
+    description: "Orekit DragForce reference with an exponential co-rotating Earth atmosphere over a low-altitude LEO arc."
+    tolerance:
+      time_abs_s: 1.0e-9
+      position_rss_km: 1.0e-3
+      velocity_rss_km_s: 1.0e-6
+    ci: fast
+  - id: orekit_egm2008_8x8_leo_short_arc
+    class: external
+    model: propagation_gravity
+    source: orekit_validation
+    description: "Orekit Holmes-Featherstone EGM2008 8x8 reference with SPICE IAU_EARTH rotation over a LEO arc."
+    tolerance:
+      time_abs_s: 1.0e-9
+      position_rss_km: 2.0e-3
+      velocity_rss_km_s: 2.0e-6
+    ci: fast
+  - id: orekit_third_body_moon_leo_six_hours
+    class: external
+    model: propagation_nbody
+    source: orekit_validation
+    description: "Orekit ThirdBodyAttraction reference using SPICE Moon ephemerides over a six-hour LEO arc."
+    tolerance:
+      time_abs_s: 1.0e-9
+      position_rss_km: 2.0e-3
+      velocity_rss_km_s: 2.0e-6
+    ci: fast
+  - id: orekit_srp_cannonball_geo_short_arc
+    class: external
+    model: propagation_srp
+    source: orekit_validation
+    description: "Orekit SolarRadiationPressure reference for a sunlit cannonball spacecraft over a GEO-radius arc."
+    tolerance:
+      time_abs_s: 1.0e-9
+      position_rss_km: 2.0e-3
+      velocity_rss_km_s: 2.0e-6
+    ci: fast
+  - id: orekit_event_ascending_node_eccentric
+    class: external
+    model: propagation_event
+    source: orekit_validation
+    description: "Orekit Keplerian propagator reference for ascending node event timing and state."
+    tolerance:
+      time_abs_s: 1.0e-3
+      position_rss_km: 5.0e-3
+      velocity_rss_km_s: 5.0e-6
+      surface_abs_km: 1.0e-6
+    ci: fast
+  - id: orekit_event_descending_node_eccentric
+    class: external
+    model: propagation_event
+    source: orekit_validation
+    description: "Orekit Keplerian propagator reference for descending node event timing and state."
+    tolerance:
+      time_abs_s: 1.0e-3
+      position_rss_km: 5.0e-3
+      velocity_rss_km_s: 5.0e-6
+      surface_abs_km: 1.0e-6
+    ci: fast
+  - id: orekit_event_radius_outbound_eccentric
+    class: external
+    model: propagation_event
+    source: orekit_validation
+    description: "Orekit Keplerian propagator reference for outbound radius-crossing event timing and state."
+    tolerance:
+      time_abs_s: 1.0e-3
+      position_rss_km: 5.0e-3
+      velocity_rss_km_s: 5.0e-6
+      surface_abs_km: 1.0e-6
+    ci: fast
+  - id: orekit_event_radius_inbound_eccentric
+    class: external
+    model: propagation_event
+    source: orekit_validation
+    description: "Orekit Keplerian propagator reference for inbound radius-crossing event timing and state."
+    tolerance:
+      time_abs_s: 1.0e-3
+      position_rss_km: 5.0e-3
+      velocity_rss_km_s: 5.0e-6
+      surface_abs_km: 1.0e-6
+    ci: fast

@@ -100,7 +100,7 @@ impl GravityFieldModel for ZonalFieldModel {
             let dp_next = ((2.0 * n - 1.0) * (p_curr + s * dp_curr) - (n - 1.0) * dp_prev) / n;
             let pn = p_next;
             let d_p_dphi = dp_next * cos_phi;
-            a_radial += -(n + 1.0) * re_r_n * jn * pn * mu_r2;
+            a_radial += (n + 1.0) * re_r_n * jn * pn * mu_r2;
             a_phi += -re_r_n * jn * d_p_dphi * mu_r2;
             p_prev = p_curr;
             p_curr = p_next;
@@ -273,5 +273,35 @@ mod tests {
         let mut accel = [0.0; 3];
         model.acceleration_correction_fixed(&[7000.0, 0.0, 500.0], &mut accel);
         assert!(accel.into_iter().all(f64::is_finite));
+    }
+
+    #[test]
+    fn zonal_j2_matches_standard_cartesian_acceleration() {
+        let mu = 398600.4418;
+        let radius = 6378.1363;
+        let j2 = 1.08262668e-3;
+        let r = [7000.0, 0.0, 1000.0];
+        let r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+        let r_mag = f64::sqrt(r2);
+        let z2_r2 = r[2] * r[2] / r2;
+        let factor = 1.5 * j2 * mu * radius * radius / f64::powi(r_mag, 5);
+        let expected = [
+            factor * r[0] * (5.0 * z2_r2 - 1.0),
+            factor * r[1] * (5.0 * z2_r2 - 1.0),
+            factor * r[2] * (5.0 * z2_r2 - 3.0),
+        ];
+
+        let model = ZonalFieldModel::new(mu, radius, vec![j2]);
+        let mut actual = [0.0; 3];
+        model.acceleration_correction_fixed(&r, &mut actual);
+
+        for idx in 0..3 {
+            assert!(
+                (actual[idx] - expected[idx]).abs() < 1.0e-15,
+                "component {idx}: actual={:.16e}, expected={:.16e}",
+                actual[idx],
+                expected[idx]
+            );
+        }
     }
 }

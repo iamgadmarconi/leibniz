@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{f64::consts::SQRT_2, sync::Arc};
 
 use super::{
     PerturbationProviders,
@@ -164,8 +164,9 @@ impl GravityFieldModel for SphericalHarmonicFieldModel {
             let m_lim = n.min(m_max);
             for m in 0..=m_lim {
                 let idx = self.coeffs.idx(n, m);
-                let p_nm = p[idx];
-                let d_p_dphi = dpdx[idx] * cos_phi;
+                let normalization = if m == 0 { 1.0 } else { SQRT_2 };
+                let p_nm = normalization * p[idx];
+                let d_p_dphi = normalization * dpdx[idx] * cos_phi;
                 let c_nm = self.coeffs.c[idx];
                 let s_nm = self.coeffs.s[idx];
                 let t_nm = c_nm * cos_m[m] + s_nm * sin_m[m];
@@ -197,5 +198,36 @@ impl GravityFieldModel for SphericalHarmonicFieldModel {
         a_fixed_out[0] += a_r * e_r[0] + a_phi * e_phi[0] + a_lambda * e_lambda[0];
         a_fixed_out[1] += a_r * e_r[1] + a_phi * e_phi[1] + a_lambda * e_lambda[1];
         a_fixed_out[2] += a_r * e_r[2] + a_phi * e_phi[2] + a_lambda * e_lambda[2];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{GravityFieldModel, SphericalHarmonicFieldModel};
+    use crate::environment::gravity::SphericalHarmonicCoefficients;
+
+    #[test]
+    fn sectoral_terms_use_fully_normalized_associated_legendre_functions() {
+        let mut c = vec![0.0; 9];
+        let s = vec![0.0; 9];
+        c[2 * 3 + 2] = 1.0;
+        let coeffs = Arc::new(SphericalHarmonicCoefficients {
+            n_max: 2,
+            m_max: 2,
+            c,
+            s,
+        });
+        let model = SphericalHarmonicFieldModel::new(1.0, 1.0, coeffs)
+            .expect("valid normalized sectoral model should build");
+
+        let mut accel = [0.0; 3];
+        model.acceleration_correction_fixed(&[1.0, 0.0, 0.0], &mut accel);
+
+        let expected_x = -3.0 * (15.0_f64 / 4.0).sqrt();
+        assert!((accel[0] - expected_x).abs() < 1.0e-14);
+        assert!(accel[1].abs() < 1.0e-14);
+        assert!(accel[2].abs() < 1.0e-14);
     }
 }

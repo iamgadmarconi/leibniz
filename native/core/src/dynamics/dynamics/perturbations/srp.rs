@@ -102,8 +102,8 @@ impl SolarRadiationPressure {
         }
     }
 
-    fn area_over_mass_km2_per_kg(&self, current_mass_kg: f64) -> f64 {
-        (self.area_m2 * 1.0e-6) / current_mass_kg
+    fn area_over_mass_m2_per_kg(&self, current_mass_kg: f64) -> f64 {
+        self.area_m2 / current_mass_kg
     }
 
     fn acceleration_for_state_impl(
@@ -147,7 +147,7 @@ impl SolarRadiationPressure {
 
         let au2_r2 = (self.au_km * self.au_km) / r_sun2;
         let factor =
-            -nu * self.p_sr * self.cr * self.area_over_mass_km2_per_kg(current_mass_kg) * au2_r2
+            nu * self.p_sr * self.cr * self.area_over_mass_m2_per_kg(current_mass_kg) * au2_r2
                 / r_sun;
 
         a_out[0] += factor * to_sun[0];
@@ -389,6 +389,38 @@ mod tests {
         srp.acceleration_for_state(0.0, &state_mass_2.encode(), &mut accel_mass_2);
 
         assert!((accel_mass_2[0] - 2.0 * accel_mass_4[0]).abs() < 1.0e-24);
+    }
+
+    #[test]
+    fn srp_acceleration_matches_cannonball_pressure_at_one_au() {
+        let srp = SolarRadiationPressure::new(
+            SrpConfig {
+                occulting_body_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
+                sun_radius_km: crate::runtime::units::BodyRadiusKm::new(0.0),
+                ..srp_config()
+            },
+            &super::PerturbationProviders {
+                sun: Some(fixed_sun_provider()),
+                ..super::PerturbationProviders::default()
+            },
+        )
+        .expect("sun provider should satisfy SRP construction");
+
+        let state = TranslationalMassState7 {
+            translational: TranslationalState6 {
+                position: [0.0, 0.0, 0.0],
+                velocity: [0.0, 7.5, 0.0],
+            },
+            mass_kg: 4.0,
+        };
+
+        let mut accel = [0.0; 3];
+        srp.acceleration_for_state(0.0, &state.encode(), &mut accel);
+
+        let expected = -4.56e-9 * 1.2 * 2.0 / 4.0;
+        assert!((accel[0] - expected).abs() < 1.0e-20);
+        assert!(accel[1].abs() < 1.0e-20);
+        assert!(accel[2].abs() < 1.0e-20);
     }
 
     #[test]
