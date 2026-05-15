@@ -1,0 +1,15 @@
+{
+  "id": "orekit_event_ascending_node_eccentric",
+  "source": "orekit_validation",
+  "time_s": 8783.209614820335,
+  "state": [
+    7320.28791128979,
+    3413.506312933883,
+    -3.969365418470783e-12,
+    -3.508726817532575,
+    4.569683011542833,
+    5.064224696823228
+  ],
+  "edge": "rising",
+  "event_value": 0.0
+}

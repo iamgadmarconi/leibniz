@@ -1,5 +1,5 @@
 from .runtime.context import Context
-from .dynamics.propagator import Propagator
+from .dynamics.propagator import EventConfig, Propagator
 from .dynamics.transfers import Transfer, lambert_from_trajectories
 from .dynamics.cr3bp import CR3BP
 from .dynamics.elements import KeplerianElements
@@ -12,6 +12,7 @@ from .mission.planner import BurnTrigger, EventTrigger, ImpulsiveBurn, ManeuverC
 
 __all__ = [
     "Propagator",
+    "EventConfig",
     "Simulation",
     "Context",
     "Scenario",
