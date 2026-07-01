@@ -31,6 +31,7 @@ fn parse_state_layout_name(state_layout: &str) -> PyResult<StateLayout> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn state_layout_name(state_layout: StateLayout) -> &'static str {
     match state_layout {
         StateLayout::Translational6 => "translational6",
@@ -230,8 +231,11 @@ impl PyPropulsionSpec {
     }
 }
 
+#[cfg(test)]
 pub(crate) type PyThrusterTransport = PyThrusterSpec;
+#[cfg(test)]
 pub(crate) type PyFuelTankTransport = PyFuelTankSpec;
+#[cfg(test)]
 pub(crate) type PyPropulsionTransport = PyPropulsionSpec;
 
 #[pyclass(from_py_object)]
@@ -523,6 +527,7 @@ impl PySpacecraftState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn state_layout_id(&self) -> &'static str {
         state_layout_name(self.inner.state_layout())
     }

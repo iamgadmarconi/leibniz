@@ -10,7 +10,10 @@ crate-type = ["cdylib"]
 [dependencies]
 native-core = { path = "../core" }
 numpy = "0.28.0"
-pyo3 = { version = "0.28.2", features = ["extension-module"] }
+pyo3 = { version = "0.28.2" }
+
+[features]
+extension-module = ["pyo3/extension-module"]
 
 [lints]
 workspace = true

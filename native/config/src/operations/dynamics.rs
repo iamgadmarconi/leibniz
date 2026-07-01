@@ -14,22 +14,32 @@
 //! members for `continuation` — is surfaced through `OperationOutput.rows` for
 //! ndjson; `correct` produces a single corrected orbit.
 
+use native_core::{
+    dynamics::{
+        continuation::{
+            request::ContinuationRequest,
+            service::ContinuationService,
+            types::{
+                ContinuationPoint, ContinuationPointDiagnostics, ContinuationResult,
+                ContinuationSpec,
+            },
+        },
+        correctors::{
+            request::CorrectionRequest,
+            service::CorrectionService,
+            types::{CorrectionResult, CorrectionSpec},
+        },
+    },
+    runtime::validation::Validatable,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use native_core::dynamics::continuation::request::ContinuationRequest;
-use native_core::dynamics::continuation::service::ContinuationService;
-use native_core::dynamics::continuation::types::{
-    ContinuationPoint, ContinuationPointDiagnostics, ContinuationResult, ContinuationSpec,
+use crate::{
+    dto::dynamics::{ContinuationDto, CorrectionDto},
+    error::CliError,
+    registry::OperationOutput,
 };
-use native_core::dynamics::correctors::request::CorrectionRequest;
-use native_core::dynamics::correctors::service::CorrectionService;
-use native_core::dynamics::correctors::types::{CorrectionResult, CorrectionSpec};
-use native_core::runtime::validation::Validatable;
-
-use crate::dto::dynamics::{ContinuationDto, CorrectionDto};
-use crate::error::CliError;
-use crate::registry::OperationOutput;
 
 // ── DTO -> core request ──────────────────────────────────────────────────────
 
@@ -407,16 +417,14 @@ mod tests {
     fn continuation_rejects_empty_state_indices() {
         let mut spec = continuation_spec_value();
         spec["parameter"] = json!({ "kind": "state_indices", "indices": [] });
-        let err =
-            validate("continuation", spec).expect_err("empty state indices must be rejected");
+        let err = validate("continuation", spec).expect_err("empty state indices must be rejected");
         assert_eq!(err.kind, crate::error::ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec"));
     }
 
     #[test]
     fn correct_run_converges_on_halo_seed() {
-        let dto: CorrectionDto =
-            serde_json::from_value(correct_spec_value()).expect("deserialize");
+        let dto: CorrectionDto = serde_json::from_value(correct_spec_value()).expect("deserialize");
         let request = correction_request_from_dto(dto).expect("lower");
         let result = CorrectionService::run(request).expect("correction service");
         let out = build_correction_output(&result).expect("build output");

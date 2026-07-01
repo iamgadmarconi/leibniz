@@ -12,31 +12,38 @@
 //! resolved environment, so they require a full SPICE backend; the analytic
 //! `NullSpice` backend is rejected up front with an actionable message.
 
+use native_core::{
+    analysis::{
+        access::{
+            AccessConfig, AccessConstraint, AccessEndpointSpec, AccessService, AccessWindow,
+            ElevationConstraint, RangeConstraint, ScenarioAccessRequest,
+        },
+        coverage::{
+            CoverageCell, CoverageGridRequest, CoverageGridSpec, CoverageResult, CoverageService,
+            CoverageSummary, FovGeometry, GroundStationSpec, GroundTrack, GroundTrackRequest,
+            PointingMode, SensorSpec,
+        },
+    },
+    dynamics::{propagation::PropagationService, trajectory::Trajectory},
+    mission::scenario::{BodyId, ScenarioSpec},
+    runtime::{
+        context::Context,
+        validation::{Validatable, Validated},
+    },
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use native_core::analysis::access::{
-    AccessConfig, AccessConstraint, AccessEndpointSpec, AccessService, AccessWindow,
-    ElevationConstraint, RangeConstraint, ScenarioAccessRequest,
+use crate::{
+    dto::analysis::{
+        AccessConfigDto, AccessConstraintDto, AccessDto, AccessEndpointDto, AnalysisPropagationDto,
+        CoverageGridDto, CoverageGridSpecDto, FovGeometryDto, GroundTrackDto, PointingModeDto,
+        SensorDto,
+    },
+    error::CliError,
+    registry::{Backend, OperationOutput},
+    translate::analysis_propagation_into_core,
 };
-use native_core::analysis::coverage::{
-    CoverageCell, CoverageGridRequest, CoverageGridSpec, CoverageResult, CoverageService,
-    CoverageSummary, FovGeometry, GroundStationSpec, GroundTrack, GroundTrackRequest, PointingMode,
-    SensorSpec,
-};
-use native_core::dynamics::propagation::PropagationService;
-use native_core::dynamics::trajectory::Trajectory;
-use native_core::mission::scenario::{BodyId, ScenarioSpec};
-use native_core::runtime::context::Context;
-use native_core::runtime::validation::{Validatable, Validated};
-
-use crate::dto::analysis::{
-    AccessConfigDto, AccessConstraintDto, AccessDto, AccessEndpointDto, AnalysisPropagationDto,
-    CoverageGridDto, CoverageGridSpecDto, FovGeometryDto, GroundTrackDto, PointingModeDto, SensorDto,
-};
-use crate::error::CliError;
-use crate::registry::{Backend, OperationOutput};
-use crate::translate::analysis_propagation_into_core;
 
 // ── Backend guard ────────────────────────────────────────────────────────────
 
@@ -89,9 +96,10 @@ fn endpoint_into_core(
 ) -> Result<AccessEndpointSpec, CliError> {
     match dto {
         AccessEndpointDto::Trajectory => Ok(AccessEndpointSpec::Trajectory(trajectory.clone())),
-        AccessEndpointDto::Body { body } => {
-            Ok(AccessEndpointSpec::Body(body_id(body, &format!("{path}/body"))?))
-        }
+        AccessEndpointDto::Body { body } => Ok(AccessEndpointSpec::Body(body_id(
+            body,
+            &format!("{path}/body"),
+        )?)),
         AccessEndpointDto::SurfacePoint {
             body,
             lat_deg,
@@ -198,8 +206,9 @@ pub fn run_access(
     let dto: AccessDto = serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
 
     if dto.constraints.is_empty() {
-        return Err(CliError::validation("access requires at least one constraint")
-            .at("/spec/constraints"));
+        return Err(
+            CliError::validation("access requires at least one constraint").at("/spec/constraints"),
+        );
     }
 
     let (trajectory, scenario) = propagate_trajectory(dto.propagation, ctx)?;
@@ -211,8 +220,11 @@ pub fn run_access(
         None => absolute_trajectory_span(&trajectory),
     };
 
-    let owned_constraints: Vec<Box<dyn AccessConstraint>> =
-        dto.constraints.into_iter().map(constraint_into_core).collect();
+    let owned_constraints: Vec<Box<dyn AccessConstraint>> = dto
+        .constraints
+        .into_iter()
+        .map(constraint_into_core)
+        .collect();
     let constraint_refs: Vec<&dyn AccessConstraint> =
         owned_constraints.iter().map(|c| c.as_ref()).collect();
 
@@ -250,7 +262,10 @@ fn fov_into_core(dto: FovGeometryDto) -> FovGeometry {
 fn pointing_into_core(dto: Option<PointingModeDto>) -> PointingMode {
     match dto {
         None | Some(PointingModeDto::Nadir) => PointingMode::Nadir,
-        Some(PointingModeDto::OffNadir { roll_deg, pitch_deg }) => PointingMode::OffNadir {
+        Some(PointingModeDto::OffNadir {
+            roll_deg,
+            pitch_deg,
+        }) => PointingMode::OffNadir {
             roll_rad: roll_deg.to_radians(),
             pitch_rad: pitch_deg.to_radians(),
         },
@@ -265,7 +280,10 @@ fn sensor_into_core(dto: SensorDto, path: &str) -> Result<SensorSpec, CliError> 
         pointing: pointing_into_core(dto.pointing),
         constraints: Default::default(),
     };
-    Ok(sensor.validate().map_err(|e| CliError::from(e).at(path))?.into_inner())
+    Ok(sensor
+        .validate()
+        .map_err(|e| CliError::from(e).at(path))?
+        .into_inner())
 }
 
 // ── Coverage grid ─────────────────────────────────────────────────────────────
@@ -295,7 +313,10 @@ fn coverage_grid_spec_into_core(
             resolution_deg,
         ),
     };
-    Ok(spec.validate().map_err(|e| CliError::from(e).at(path))?.into_inner())
+    Ok(spec
+        .validate()
+        .map_err(|e| CliError::from(e).at(path))?
+        .into_inner())
 }
 
 /// Mirror of [`CoverageCell`].
@@ -349,7 +370,8 @@ fn build_coverage_output(result: &CoverageResult) -> Result<OperationOutput, Cli
         .iter()
         .map(|c| serde_json::to_value(coverage_cell_dto(c)).map_err(CliError::from))
         .collect::<Result<_, _>>()?;
-    let summary = serde_json::to_value(coverage_summary_dto(&result.summary)).map_err(CliError::from)?;
+    let summary =
+        serde_json::to_value(coverage_summary_dto(&result.summary)).map_err(CliError::from)?;
     // Cells go through `OperationOutput.rows`; the top-level json keeps the grid
     // dimensions and summary (no duplicated cell vector).
     let json = json!({
@@ -490,8 +512,10 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             let dto: AccessDto =
                 serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
             if dto.constraints.is_empty() {
-                return Err(CliError::validation("access requires at least one constraint")
-                    .at("/spec/constraints"));
+                return Err(
+                    CliError::validation("access requires at least one constraint")
+                        .at("/spec/constraints"),
+                );
             }
             // Lower the scenario / options / spacecraft / state constructors.
             analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
@@ -530,8 +554,7 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
 fn validate_endpoint(dto: &AccessEndpointDto, path: &str) -> Result<(), CliError> {
     match dto {
         AccessEndpointDto::Trajectory => Ok(()),
-        AccessEndpointDto::Body { body }
-        | AccessEndpointDto::SurfacePoint { body, .. } => {
+        AccessEndpointDto::Body { body } | AccessEndpointDto::SurfacePoint { body, .. } => {
             body_id(body.clone(), &format!("{path}/body")).map(|_| ())
         }
     }
@@ -664,7 +687,8 @@ mod tests {
 
     #[test]
     fn ground_track_example_validates() {
-        validate("ground-track", ground_track_spec()).expect("ground-track example should validate");
+        validate("ground-track", ground_track_spec())
+            .expect("ground-track example should validate");
     }
 
     #[test]
@@ -724,7 +748,9 @@ mod tests {
 
     #[test]
     fn fov_lowering_converts_degrees_to_radians() {
-        let fov = fov_into_core(FovGeometryDto::Circular { half_angle_deg: 90.0 });
+        let fov = fov_into_core(FovGeometryDto::Circular {
+            half_angle_deg: 90.0,
+        });
         match fov {
             FovGeometry::Circular { half_angle_rad } => {
                 assert!((half_angle_rad - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
@@ -736,7 +762,9 @@ mod tests {
     #[test]
     fn coverage_global_grid_spans_full_body() {
         let grid = coverage_grid_spec_into_core(
-            CoverageGridSpecDto::Global { resolution_deg: 10.0 },
+            CoverageGridSpecDto::Global {
+                resolution_deg: 10.0,
+            },
             "/spec/grid",
         )
         .expect("global grid should validate");
