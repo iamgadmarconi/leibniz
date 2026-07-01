@@ -1,0 +1,50 @@
+//! Serde mirror DTOs for the JSON-config-driven interface.
+//!
+//! These DTOs are the ONLY place serde lives. `native-core` has no serde
+//! derives, so each DTO is a faithful, public-surface mirror of a core type
+//! that converts into the real core type through the core's *validated*
+//! constructors (see [`crate::translate`]). DTOs do only string-enum parsing;
+//! all structural validation is delegated to the core `::new()` constructors
+//! and the `Validatable`/`Validated<T>` pattern.
+
+pub mod analysis;
+pub mod cr3bp;
+pub mod dynamics;
+pub mod maneuvers;
+pub mod options;
+pub mod planning;
+pub mod scenario;
+pub mod spacecraft;
+pub mod state;
+pub mod transfers;
+
+pub use maneuvers::{ManeuverCommandDto, ManeuverPlanDto};
+pub use options::PropagationOptionsDto;
+pub use scenario::ScenarioSpecDto;
+pub use spacecraft::SpacecraftDto;
+pub use state::SpacecraftStateDto;
+
+use serde::Deserialize;
+
+/// Top-level mirror DTO for the `propagate` operation spec.
+///
+/// This is the structural mirror of a [`native_core::dynamics::propagation::PropagationRequest`]
+/// (spacecraft + initial state + scenario + options) plus an optional maneuver
+/// plan. It is deserialized from the envelope `spec` and lowered to a core
+/// request by [`crate::translate::propagation_request_from_dto`].
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PropagationDto {
+    /// Spacecraft physical/propulsion properties.
+    pub spacecraft: SpacecraftDto,
+    /// Initial spacecraft state (position/velocity/mass + frame + time).
+    pub initial_state: SpacecraftStateDto,
+    /// Dynamics scenario (model, frame, bodies, perturbations).
+    pub scenario: ScenarioSpecDto,
+    /// Propagation options (t_eval, integrator, event, diagnostics).
+    pub options: PropagationOptionsDto,
+    /// Optional maneuver plan applied during propagation.
+    #[serde(default)]
+    pub maneuvers: Option<ManeuverPlanDto>,
+}
