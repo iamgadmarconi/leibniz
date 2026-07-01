@@ -21,10 +21,9 @@ pub mod transfers;
 pub use maneuvers::{ManeuverCommandDto, ManeuverPlanDto};
 pub use options::PropagationOptionsDto;
 pub use scenario::ScenarioSpecDto;
+use serde::Deserialize;
 pub use spacecraft::SpacecraftDto;
 pub use state::SpacecraftStateDto;
-
-use serde::Deserialize;
 
 /// Top-level mirror DTO for the `propagate` operation spec.
 ///

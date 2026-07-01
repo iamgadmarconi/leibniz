@@ -6,10 +6,10 @@
 //! build. During Phase 0 every operation is `implemented = false` and
 //! [`dispatch`] returns an `unsupported` error for all of them.
 
-use crate::OutputOptions;
-use crate::error::CliError;
 use native_core::runtime::context::Context;
 use serde_json::Value;
+
+use crate::{OutputOptions, error::CliError};
 
 /// Metadata describing a single operation in the catalog.
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -312,9 +312,7 @@ pub fn dispatch(
         "access" | "coverage-grid" | "ground-track" => {
             crate::operations::analysis::run(operation, spec, ctx, backend)
         }
-        "plan" | "list-recipes" => {
-            crate::operations::planning::run(operation, spec, ctx, backend)
-        }
+        "plan" | "list-recipes" => crate::operations::planning::run(operation, spec, ctx, backend),
         "correct" | "continuation" => crate::operations::dynamics::run(operation, spec),
         other => {
             let known = operations().iter().any(|o| o.operation == other);
@@ -323,7 +321,9 @@ pub fn dispatch(
                     "operation '{other}' is not implemented in this build"
                 )))
             } else {
-                Err(CliError::unsupported(format!("unknown operation '{other}'")))
+                Err(CliError::unsupported(format!(
+                    "unknown operation '{other}'"
+                )))
             }
         }
     }
@@ -379,7 +379,9 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
                     "validation for operation '{other}' is not yet available in this build"
                 )))
             } else {
-                Err(CliError::unsupported(format!("unknown operation '{other}'")))
+                Err(CliError::unsupported(format!(
+                    "unknown operation '{other}'"
+                )))
             }
         }
     }

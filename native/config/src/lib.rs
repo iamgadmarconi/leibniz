@@ -47,7 +47,6 @@ pub fn schema_for(_operation: Option<&str>) -> Result<serde_json::Value, CliErro
 /// Re-export the core error type so downstream crates can map it without a
 /// direct `native-core` dependency.
 pub use native_core::runtime::errors::LeibnizError;
-
 use serde::{Deserialize, Serialize};
 
 /// Top-level envelope for a JSON-config-driven run.

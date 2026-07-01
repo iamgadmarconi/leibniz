@@ -12,10 +12,10 @@
 
 use serde::Deserialize;
 
-use crate::dto::options::PropagationOptionsDto;
-use crate::dto::scenario::ScenarioSpecDto;
-use crate::dto::spacecraft::SpacecraftDto;
-use crate::dto::state::SpacecraftStateDto;
+use crate::dto::{
+    options::PropagationOptionsDto, scenario::ScenarioSpecDto, spacecraft::SpacecraftDto,
+    state::SpacecraftStateDto,
+};
 
 /// The propagation inputs shared by every analysis operation.
 ///

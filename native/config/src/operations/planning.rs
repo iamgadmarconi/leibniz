@@ -17,34 +17,44 @@
 //! SPICE backend; the analytic `NullSpice` backend is rejected up front with an
 //! actionable message (the same guard `propagate` applies).
 
+use native_core::{
+    dynamics::maneuvers::types::{
+        BurnFrame, BurnTrigger, EventCondition, FrameOriginRef, ImpulsiveBurnSpec, ManeuverCommand,
+        ManeuverPlan,
+    },
+    mission::{
+        objectives::{
+            AltitudeOrRadius, ArrivalType, BurnTimingHint, C3OrVinf, CircularizeLocation,
+            DepartureDirection, ElementRepr, ElementTarget, EpochRef, ManeuverObjective,
+            ObjectiveConstraints, OrbitalElement, PlanningRequest, PlanningResult, SolverStrategy,
+            TimeWindow, TourLeg, WaitCondition,
+        },
+        recipes::types::RecipeInfo,
+        scenario::ScenarioSpec,
+        spacecraft::{Spacecraft, SpacecraftState},
+    },
+    runtime::{context::Context, validation::Validated},
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use native_core::dynamics::maneuvers::types::{
-    BurnFrame, BurnTrigger, EventCondition, FrameOriginRef, ImpulsiveBurnSpec, ManeuverCommand,
-    ManeuverPlan,
+use crate::{
+    dto::{
+        planning::{
+            AltitudeOrRadiusDto, ArrivalTypeDto, BurnTimingHintDto, C3OrVinfDto,
+            CircularizeLocationDto, CrossingDirectionDto, DepartureDirectionDto, ElementReprDto,
+            ElementTargetDto, EpochRefDto, EventBodyRefDto, EventConditionDto,
+            ManeuverObjectiveDto, ObjectiveConstraintsDto, OrbitalElementDto, PlanningDto,
+            SolverStrategyDto, TimeWindowDto, TourLegDto, WaitConditionDto,
+        },
+        scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
+    },
+    error::CliError,
+    registry::{Backend, OperationOutput},
+    translate::{
+        maneuver_plan_into_core, scenario_into_core, spacecraft_into_core, state_into_core,
+    },
 };
-use native_core::mission::objectives::{
-    AltitudeOrRadius, ArrivalType, BurnTimingHint, C3OrVinf, CircularizeLocation, DepartureDirection,
-    ElementRepr, ElementTarget, EpochRef, ManeuverObjective, ObjectiveConstraints, OrbitalElement,
-    PlanningRequest, PlanningResult, SolverStrategy, TimeWindow, TourLeg, WaitCondition,
-};
-use native_core::mission::recipes::types::RecipeInfo;
-use native_core::mission::scenario::ScenarioSpec;
-use native_core::mission::spacecraft::{Spacecraft, SpacecraftState};
-use native_core::runtime::context::Context;
-use native_core::runtime::validation::Validated;
-
-use crate::dto::planning::{
-    AltitudeOrRadiusDto, ArrivalTypeDto, BurnTimingHintDto, C3OrVinfDto, CircularizeLocationDto,
-    CrossingDirectionDto, DepartureDirectionDto, ElementReprDto, ElementTargetDto, EpochRefDto,
-    EventBodyRefDto, EventConditionDto, ManeuverObjectiveDto, ObjectiveConstraintsDto, PlanningDto,
-    OrbitalElementDto, SolverStrategyDto, TimeWindowDto, TourLegDto, WaitConditionDto,
-};
-use crate::dto::scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto};
-use crate::error::CliError;
-use crate::registry::{Backend, OperationOutput};
-use crate::translate::{maneuver_plan_into_core, scenario_into_core, spacecraft_into_core, state_into_core};
 
 // ── Enum / value lowering ─────────────────────────────────────────────────────
 
@@ -350,7 +360,10 @@ fn burn_timing_into_core(dto: BurnTimingHintDto) -> BurnTimingHint {
         BurnTimingHintDto::AtEvent { event } => {
             BurnTimingHint::AtEvent(event_condition_into_core(event))
         }
-        BurnTimingHintDto::NearEpoch { epoch_s, tolerance_s } => BurnTimingHint::NearEpoch {
+        BurnTimingHintDto::NearEpoch {
+            epoch_s,
+            tolerance_s,
+        } => BurnTimingHint::NearEpoch {
             epoch: epoch_s,
             tolerance_s,
         },
@@ -534,7 +547,9 @@ fn plan_burn_rows(plan: &ManeuverPlan) -> (Vec<BurnDto>, f64, usize) {
     (rows, total_dv, finite_count)
 }
 
-fn termination_str(reason: native_core::math::optimization::types::TerminationReason) -> &'static str {
+fn termination_str(
+    reason: native_core::math::optimization::types::TerminationReason,
+) -> &'static str {
     use native_core::math::optimization::types::TerminationReason;
     match reason {
         TerminationReason::Converged => "converged",
@@ -646,7 +661,8 @@ pub fn run(
     ctx: Context<'_>,
     backend: Backend,
 ) -> Result<OperationOutput, CliError> {
-    let dto: PlanningDto = serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    let dto: PlanningDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
 
     if !backend.is_full() {
         if let Some(reason) = analytic_backend_gap(&dto.scenario) {
@@ -703,7 +719,8 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             "planning validation received an unexpected operation '{operation}'"
         )));
     }
-    let dto: PlanningDto = serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    let dto: PlanningDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
 
     // Lower the context-free components through their core validated constructors.
     let _ = objective_into_core(dto.objective);
@@ -810,10 +827,12 @@ fn list_recipes_example() -> Value {
 
 #[cfg(test)]
 mod tests {
+    use native_core::{
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        runtime::errors::LeibnizResult,
+    };
+
     use super::*;
-    use native_core::environment::bodies::BodyRegistry;
-    use native_core::environment::spice::SpiceBackend;
-    use native_core::runtime::errors::LeibnizResult;
 
     /// Analytic backend: identity frames, zero ephemeris. Adequate for two-body
     /// planning (mu / body radii come from the body registry, not SPICE).
@@ -896,7 +915,10 @@ mod tests {
     fn solver_string_aliases_deserialize() {
         for (text, expect_local) in [(r#""local""#, true), (r#""optimize""#, true)] {
             let dto: SolverStrategyDto = serde_json::from_str(text).expect("solver should parse");
-            assert_eq!(matches!(solver_into_core(dto), SolverStrategy::Local), expect_local);
+            assert_eq!(
+                matches!(solver_into_core(dto), SolverStrategy::Local),
+                expect_local
+            );
         }
         let dto: SolverStrategyDto = serde_json::from_str(r#""global""#).expect("global");
         assert!(matches!(solver_into_core(dto), SolverStrategy::Global));
@@ -936,7 +958,10 @@ mod tests {
         assert_eq!(out.json["ok"], true);
         assert_eq!(out.json["operation"], "list-recipes");
         let rows = out.rows.expect("list-recipes emits rows");
-        assert!(!rows.is_empty(), "circularize should have applicable recipes");
+        assert!(
+            !rows.is_empty(),
+            "circularize should have applicable recipes"
+        );
         assert!(rows[0]["name"].is_string());
     }
 
@@ -951,7 +976,10 @@ mod tests {
         assert_eq!(out.json["operation"], "plan");
         assert!(out.json["plan"]["total_delta_v_kms"].as_f64().unwrap() > 0.0);
         let rows = out.rows.expect("plan emits burn rows");
-        assert!(!rows.is_empty(), "apoapsis raise should require at least one burn");
+        assert!(
+            !rows.is_empty(),
+            "apoapsis raise should require at least one burn"
+        );
         assert!(rows[0]["delta_v_kms"].is_array());
     }
 

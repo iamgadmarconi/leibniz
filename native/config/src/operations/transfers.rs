@@ -13,24 +13,27 @@
 //! sequence enumeration is purely combinatorial (it only reads the body
 //! registry) and so runs under the analytic backend.
 
+use native_core::{
+    dynamics::transfers::{
+        LambertRequest, LambertService, LambertSolution, LambertSpec, MultiRevBranch,
+        TransferOutcome, TransferPath, TransferResult, TransferService, TransferSpec,
+        flyby::types::FlybyResult,
+        lambert::porkchop::LambertPorkchopSolution,
+        tisserand::types::{TisserandContour, TisserandGrid},
+    },
+    runtime::context::Context,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use native_core::dynamics::transfers::lambert::porkchop::LambertPorkchopSolution;
-use native_core::dynamics::transfers::{
-    LambertRequest, LambertService, LambertSolution, LambertSpec, MultiRevBranch, TransferOutcome,
-    TransferPath, TransferResult, TransferService, TransferSpec,
+use crate::{
+    dto::transfers::{
+        FlybyDto, LambertDto, MgaEnumerationDto, MultiRevBranchDto, PorkchopDto, TisserandDto,
+        TransferDto, TransferPathDto,
+    },
+    error::CliError,
+    registry::{Backend, OperationOutput},
 };
-use native_core::dynamics::transfers::flyby::types::FlybyResult;
-use native_core::dynamics::transfers::tisserand::types::{TisserandContour, TisserandGrid};
-use native_core::runtime::context::Context;
-
-use crate::dto::transfers::{
-    FlybyDto, LambertDto, MgaEnumerationDto, MultiRevBranchDto, PorkchopDto, TisserandDto,
-    TransferDto, TransferPathDto,
-};
-use crate::error::CliError;
-use crate::registry::{Backend, OperationOutput};
 
 // ── Enum lowering ──────────────────────────────────────────────────────────
 
@@ -83,11 +86,21 @@ fn porkchop_spec_from_dto(dto: PorkchopDto) -> TransferSpec {
 }
 
 fn flyby_spec_from_dto(dto: FlybyDto) -> TransferSpec {
-    TransferSpec::flyby_body_lookup(dto.body, dto.v_inf_in_kms, dto.periapsis_radius_km, dto.beta_rad)
+    TransferSpec::flyby_body_lookup(
+        dto.body,
+        dto.v_inf_in_kms,
+        dto.periapsis_radius_km,
+        dto.beta_rad,
+    )
 }
 
 fn tisserand_spec_from_dto(dto: TisserandDto) -> TransferSpec {
-    TransferSpec::tisserand_body_lookup(dto.body_names, dto.v_inf_range_kms, dto.n_vinf, dto.n_points)
+    TransferSpec::tisserand_body_lookup(
+        dto.body_names,
+        dto.v_inf_range_kms,
+        dto.n_vinf,
+        dto.n_points,
+    )
 }
 
 fn mga_enumeration_spec_from_dto(dto: MgaEnumerationDto) -> TransferSpec {
@@ -226,7 +239,10 @@ pub struct FlybyDtoOut {
     pub body_radius_km: f64,
 }
 
-fn build_flyby_output(result: &FlybyResult, body_radius_km: f64) -> Result<OperationOutput, CliError> {
+fn build_flyby_output(
+    result: &FlybyResult,
+    body_radius_km: f64,
+) -> Result<OperationOutput, CliError> {
     let out = FlybyDtoOut {
         v_inf_out_kms: result.v_inf_out,
         turning_angle_rad: result.turning_angle,
@@ -323,8 +339,9 @@ fn merge(into: &mut Value, extra: Value) {
 /// Prepare and run a [`TransferSpec`] through the core service, then shape the
 /// resulting [`TransferResult`] into an [`OperationOutput`].
 fn run_transfer_service(spec: TransferSpec, ctx: Context<'_>) -> Result<OperationOutput, CliError> {
-    let request = native_core::dynamics::transfers::TransferRequest::from_spec_with_context(spec, ctx)
-        .map_err(|e| CliError::from(e).at("/spec"))?;
+    let request =
+        native_core::dynamics::transfers::TransferRequest::from_spec_with_context(spec, ctx)
+            .map_err(|e| CliError::from(e).at("/spec"))?;
     let prepared = TransferService::prepare_with_context(request, ctx).map_err(CliError::from)?;
     let result = TransferService::run(prepared).map_err(CliError::from)?;
     transfer_result_into_output(result)
@@ -397,7 +414,8 @@ pub fn run(
     ctx: Context<'_>,
     backend: Backend,
 ) -> Result<OperationOutput, CliError> {
-    let dto: TransferDto = serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    let dto: TransferDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
 
     // Guard: the spec discriminant must match the routed operation name so a
     // `leibniz transfer` invocation with a `type` that disagrees with an
@@ -420,7 +438,9 @@ pub fn run(
             let solution = LambertService::solve(request).map_err(CliError::from)?;
             build_lambert_output(solution)
         }
-        TransferDto::Porkchop(porkchop) => run_transfer_service(porkchop_spec_from_dto(porkchop), ctx),
+        TransferDto::Porkchop(porkchop) => {
+            run_transfer_service(porkchop_spec_from_dto(porkchop), ctx)
+        }
         TransferDto::Flyby(flyby) => run_transfer_service(flyby_spec_from_dto(flyby), ctx),
         TransferDto::Tisserand(tisserand) => {
             run_transfer_service(tisserand_spec_from_dto(tisserand), ctx)
@@ -439,7 +459,8 @@ pub fn run(
 /// `Context`), so validation here is limited to deserialization plus the
 /// operation/spec discriminant check.
 pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
-    let dto: TransferDto = serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    let dto: TransferDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
     if dto.operation() != operation {
         return Err(CliError::validation(format!(
             "transfer spec type '{}' does not match operation '{operation}'",
@@ -580,7 +601,8 @@ mod tests {
 
     /// Deserialize a Lambert spec (with its `type` tag) and extract the variant.
     fn lambert_dto(spec: Value) -> LambertDto {
-        match serde_json::from_value::<TransferDto>(spec).expect("lambert spec should deserialize") {
+        match serde_json::from_value::<TransferDto>(spec).expect("lambert spec should deserialize")
+        {
             TransferDto::Lambert(dto) => dto,
             other => panic!("expected lambert variant, got {:?}", other.operation()),
         }
@@ -588,8 +610,8 @@ mod tests {
 
     #[test]
     fn lambert_request_lowers_from_example() {
-        let request =
-            lambert_request_from_dto(lambert_dto(lambert_spec())).expect("lambert DTO should lower");
+        let request = lambert_request_from_dto(lambert_dto(lambert_spec()))
+            .expect("lambert DTO should lower");
         assert_eq!(request.r1, [5000.0, 10000.0, 2100.0]);
         assert_eq!(request.tof_seconds, 3600.0);
         assert_eq!(request.mu, 398600.4418);
@@ -652,8 +674,8 @@ mod tests {
             mga_enumeration_example(),
         ] {
             let operation = spec_value["operation"].as_str().unwrap().to_string();
-            let dto: TransferDto =
-                serde_json::from_value(spec_value["spec"].clone()).expect("spec should deserialize");
+            let dto: TransferDto = serde_json::from_value(spec_value["spec"].clone())
+                .expect("spec should deserialize");
             assert_eq!(dto.operation(), operation);
         }
     }
@@ -737,7 +759,11 @@ mod tests {
 
     #[test]
     fn unsupported_carries_unsupported_kind() {
-        for op in ["transfer-mga-named", "transfer-mga-propagation", "transfer-manifold"] {
+        for op in [
+            "transfer-mga-named",
+            "transfer-mga-propagation",
+            "transfer-manifold",
+        ] {
             assert_eq!(unsupported(op).kind, crate::error::ErrorKind::Unsupported);
         }
     }

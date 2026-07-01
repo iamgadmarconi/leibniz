@@ -6,19 +6,21 @@
 //! mirrors. The same per-sample rows are surfaced through `OperationOutput.rows`
 //! for ndjson emission.
 
+use native_core::{
+    dynamics::{
+        dynamics::perturbations::AccelDiagnostics,
+        propagation::{
+            EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
+            ManeuverOutcomeStatus, PropagationResponse,
+        },
+        trajectory::Trajectory,
+    },
+    environment::frames::{Frame, FrameOrigin},
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use native_core::dynamics::propagation::{
-    EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
-    ManeuverOutcomeStatus, PropagationResponse,
-};
-use native_core::dynamics::dynamics::perturbations::AccelDiagnostics;
-use native_core::dynamics::trajectory::Trajectory;
-use native_core::environment::frames::{Frame, FrameOrigin};
-
-use crate::error::CliError;
-use crate::registry::OperationOutput;
+use crate::{error::CliError, registry::OperationOutput};
 
 /// Top-level success envelope for `propagate`.
 #[derive(Debug, Serialize)]
@@ -272,7 +274,10 @@ pub fn build_propagation_output(
         trajectory,
         event: response.event.as_ref().map(event_dto),
         maneuver_report: response.maneuver_report.as_ref().map(maneuver_report_dto),
-        accel_diagnostics: response.accel_diagnostics.as_ref().map(accel_diagnostics_dto),
+        accel_diagnostics: response
+            .accel_diagnostics
+            .as_ref()
+            .map(accel_diagnostics_dto),
     };
 
     let json = serde_json::to_value(&dto).map_err(CliError::from)?;

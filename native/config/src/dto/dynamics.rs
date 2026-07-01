@@ -14,21 +14,22 @@
 //! shared [`Cr3bpSystemDto`] (so a named system resolves it), matching the rest
 //! of the CR3BP surface, rather than being passed as a bare number.
 
+use native_core::dynamics::{
+    continuation::types::{
+        ContinuationDiagnosticsOptions, ContinuationParameterSelector, ContinuationPredictor,
+        Cr3bpPeriodicOrbitContinuationSpec, PseudoArclengthOptions,
+    },
+    correctors::types::{ConvergenceOptions, Cr3bpPeriodicOrbitCorrectionSpec, LineSearchOptions},
+    dynamics::variational::StmPropagationOptions,
+    integrators::fixed_step::FixedStepMethod,
+    poincare::singlehit::SingleHitSearchSpec,
+};
 use serde::Deserialize;
 
-use native_core::dynamics::correctors::types::{
-    ConvergenceOptions, Cr3bpPeriodicOrbitCorrectionSpec, LineSearchOptions,
+use crate::{
+    dto::cr3bp::{Cr3bpPeriodicOrbitFamilyDto, Cr3bpSystemDto},
+    error::CliError,
 };
-use native_core::dynamics::dynamics::variational::StmPropagationOptions;
-use native_core::dynamics::integrators::fixed_step::FixedStepMethod;
-use native_core::dynamics::poincare::singlehit::SingleHitSearchSpec;
-use native_core::dynamics::continuation::types::{
-    ContinuationDiagnosticsOptions, ContinuationParameterSelector, ContinuationPredictor,
-    Cr3bpPeriodicOrbitContinuationSpec, PseudoArclengthOptions,
-};
-
-use crate::dto::cr3bp::{Cr3bpPeriodicOrbitFamilyDto, Cr3bpSystemDto};
-use crate::error::CliError;
 
 // ── Shared sub-specs (correction options) ─────────────────────────────────────
 
