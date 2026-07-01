@@ -23,7 +23,7 @@ use crate::error::CliError;
     dead_code,
     reason = "schema-only wrapper for operation-specific transfer specs"
 )]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum TransferLambertSchema {
     Lambert(crate::dto::transfers::LambertDto),
 }
@@ -33,7 +33,7 @@ enum TransferLambertSchema {
     dead_code,
     reason = "schema-only wrapper for operation-specific transfer specs"
 )]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum TransferPorkchopSchema {
     Porkchop(crate::dto::transfers::PorkchopDto),
 }
@@ -43,7 +43,7 @@ enum TransferPorkchopSchema {
     dead_code,
     reason = "schema-only wrapper for operation-specific transfer specs"
 )]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum TransferFlybySchema {
     Flyby(crate::dto::transfers::FlybyDto),
 }
@@ -53,7 +53,7 @@ enum TransferFlybySchema {
     dead_code,
     reason = "schema-only wrapper for operation-specific transfer specs"
 )]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum TransferTisserandSchema {
     Tisserand(crate::dto::transfers::TisserandDto),
 }
@@ -63,7 +63,7 @@ enum TransferTisserandSchema {
     dead_code,
     reason = "schema-only wrapper for operation-specific transfer specs"
 )]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum TransferMgaEnumerationSchema {
     MgaEnumeration(crate::dto::transfers::MgaEnumerationDto),
 }
@@ -217,21 +217,33 @@ mod tests {
 
     #[test]
     fn transfer_schema_preserves_operation_type_discriminant() {
-        let schema = schema_for(Some("transfer-lambert")).expect("transfer-lambert schema");
-        let variant = schema["oneOf"][0]
-            .as_object()
-            .expect("transfer schema has one variant object");
-        let required = variant["required"]
-            .as_array()
-            .expect("transfer variant has required fields");
-        assert!(
-            required.iter().any(|value| value == "type"),
-            "transfer operation schema must require its type tag"
-        );
-        assert_eq!(
-            variant["properties"]["type"]["enum"][0], "lambert",
-            "transfer-lambert schema must constrain type to lambert"
-        );
+        for (operation, type_tag) in [
+            ("transfer-lambert", "lambert"),
+            ("transfer-porkchop", "porkchop"),
+            ("transfer-flyby", "flyby"),
+            ("transfer-tisserand", "tisserand"),
+            ("transfer-mga-enumeration", "mga_enumeration"),
+        ] {
+            let schema = schema_for(Some(operation)).expect("transfer schema");
+            let variant = schema["oneOf"][0]
+                .as_object()
+                .expect("transfer schema has one variant object");
+            let required = variant["required"]
+                .as_array()
+                .expect("transfer variant has required fields");
+            assert!(
+                required.iter().any(|value| value == "type"),
+                "{operation} schema must require its type tag"
+            );
+            assert_eq!(
+                variant["properties"]["type"]["enum"][0], type_tag,
+                "{operation} schema must constrain type to {type_tag}"
+            );
+            assert_eq!(
+                variant["additionalProperties"], false,
+                "{operation} schema must reject unknown fields like its DTO"
+            );
+        }
     }
 
     #[test]
