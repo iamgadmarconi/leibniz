@@ -13,10 +13,10 @@
 
 use serde::Deserialize;
 
-use crate::dto::maneuvers::ManeuverPlanDto;
-use crate::dto::scenario::ScenarioSpecDto;
-use crate::dto::spacecraft::SpacecraftDto;
-use crate::dto::state::SpacecraftStateDto;
+use crate::dto::{
+    maneuvers::ManeuverPlanDto, scenario::ScenarioSpecDto, spacecraft::SpacecraftDto,
+    state::SpacecraftStateDto,
+};
 
 // ── Top-level request ─────────────────────────────────────────────────────────
 

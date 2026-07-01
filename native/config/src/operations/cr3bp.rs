@@ -13,35 +13,42 @@
 //! fields. Family members and libration points are natural arrays and are
 //! surfaced through `OperationOutput.rows` for ndjson.
 
+use native_core::{
+    dynamics::{
+        center_manifold::{
+            CenterManifoldMapPoint, CenterManifoldMapResult, PreparedCenterManifold,
+        },
+        cr3bp::{
+            Cr3bpEquilibriumPoint, Cr3bpManifoldRequest, Cr3bpManifoldResult,
+            OrbitFamilySeedRequest, PreparedCr3bpCenterManifold,
+            service::{
+                Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldLiftResult,
+                Cr3bpCenterManifoldMapRequest, Cr3bpCenterManifoldMapResult,
+                Cr3bpCenterManifoldRequest, Cr3bpCenterManifoldResult,
+                Cr3bpHeteroclinicConnectionsRequest, Cr3bpInitialConditionRequest,
+                Cr3bpLibrationPointsRequest, Cr3bpOrbitFamilyMember, Cr3bpOrbitFamilyRequest,
+                Cr3bpOrbitFamilyResult, Cr3bpService, Cr3bpStateGeometryRequest,
+                Cr3bpStateGeometryResult,
+            },
+        },
+        transfers::{TransferCandidate, TransferKind, TransferResult},
+    },
+    mission::spacecraft::SpacecraftState,
+    runtime::context::Context,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use native_core::dynamics::cr3bp::{
-    Cr3bpEquilibriumPoint, Cr3bpManifoldRequest, Cr3bpManifoldResult, OrbitFamilySeedRequest,
+use crate::{
+    dto::cr3bp::{
+        Cr3bpCenterManifoldDto, Cr3bpCenterManifoldLiftDto, Cr3bpCenterManifoldMapDto,
+        Cr3bpHeteroclinicDto, Cr3bpInitialConditionDto, Cr3bpLibrationPointsDto, Cr3bpManifoldDto,
+        Cr3bpOrbitFamilyDto, Cr3bpStateGeometryDto, libration_point_from_index,
+    },
+    error::CliError,
+    output::trajectory_dto,
+    registry::OperationOutput,
 };
-use native_core::dynamics::cr3bp::service::{
-    Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldLiftResult, Cr3bpCenterManifoldMapRequest,
-    Cr3bpCenterManifoldMapResult, Cr3bpCenterManifoldRequest, Cr3bpCenterManifoldResult,
-    Cr3bpHeteroclinicConnectionsRequest, Cr3bpInitialConditionRequest, Cr3bpLibrationPointsRequest,
-    Cr3bpOrbitFamilyMember, Cr3bpOrbitFamilyRequest, Cr3bpOrbitFamilyResult, Cr3bpService,
-    Cr3bpStateGeometryRequest, Cr3bpStateGeometryResult,
-};
-use native_core::dynamics::center_manifold::{
-    CenterManifoldMapPoint, CenterManifoldMapResult, PreparedCenterManifold,
-};
-use native_core::dynamics::cr3bp::PreparedCr3bpCenterManifold;
-use native_core::dynamics::transfers::{TransferCandidate, TransferKind, TransferResult};
-use native_core::mission::spacecraft::SpacecraftState;
-use native_core::runtime::context::Context;
-
-use crate::dto::cr3bp::{
-    Cr3bpCenterManifoldDto, Cr3bpCenterManifoldLiftDto, Cr3bpCenterManifoldMapDto,
-    Cr3bpHeteroclinicDto, Cr3bpInitialConditionDto, Cr3bpLibrationPointsDto, Cr3bpManifoldDto,
-    Cr3bpOrbitFamilyDto, Cr3bpStateGeometryDto, libration_point_from_index,
-};
-use crate::error::CliError;
-use crate::output::trajectory_dto;
-use crate::registry::OperationOutput;
 
 // ── DTO -> core request ──────────────────────────────────────────────────────
 
@@ -101,9 +108,7 @@ fn orbit_family_request_from_dto(
     })
 }
 
-fn manifold_request_from_dto(
-    dto: Cr3bpManifoldDto,
-) -> Result<Cr3bpManifoldRequest, CliError> {
+fn manifold_request_from_dto(dto: Cr3bpManifoldDto) -> Result<Cr3bpManifoldRequest, CliError> {
     let system = dto.system.into_core()?;
     let libration_point = libration_point_from_index(dto.libration_point)?;
     Ok(Cr3bpManifoldRequest {
@@ -338,9 +343,7 @@ fn build_initial_condition_output(
     Ok(OperationOutput::single(json))
 }
 
-fn build_orbit_family_output(
-    result: &Cr3bpOrbitFamilyResult,
-) -> Result<OperationOutput, CliError> {
+fn build_orbit_family_output(result: &Cr3bpOrbitFamilyResult) -> Result<OperationOutput, CliError> {
     let members: Vec<OrbitFamilyMemberDto> = result
         .members
         .iter()
@@ -654,8 +657,11 @@ fn build_center_manifold_map_output(
     result: &Cr3bpCenterManifoldMapResult,
 ) -> Result<OperationOutput, CliError> {
     let map: &CenterManifoldMapResult = &result.map;
-    let points: Vec<CenterManifoldMapPointDto> =
-        map.points.iter().map(center_manifold_map_point_dto).collect();
+    let points: Vec<CenterManifoldMapPointDto> = map
+        .points
+        .iter()
+        .map(center_manifold_map_point_dto)
+        .collect();
 
     // One row per map point for ndjson — the natural array result.
     let rows: Vec<Value> = points
@@ -737,8 +743,7 @@ pub fn run(operation: &str, spec: Value, ctx: Context<'_>) -> Result<OperationOu
             let dto: Cr3bpStateGeometryDto =
                 serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
             let request = state_geometry_request_from_dto(dto)?;
-            let result =
-                Cr3bpService::state_geometry(request, ctx).map_err(CliError::from)?;
+            let result = Cr3bpService::state_geometry(request, ctx).map_err(CliError::from)?;
             build_state_geometry_output(&result)
         }
         "cr3bp-heteroclinic" => {
@@ -753,8 +758,7 @@ pub fn run(operation: &str, spec: Value, ctx: Context<'_>) -> Result<OperationOu
             let dto: Cr3bpCenterManifoldDto =
                 serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
             let request = center_manifold_request_from_dto(dto)?;
-            let result =
-                Cr3bpService::generate_center_manifold(request).map_err(CliError::from)?;
+            let result = Cr3bpService::generate_center_manifold(request).map_err(CliError::from)?;
             build_center_manifold_output(&result)
         }
         "cr3bp-center-manifold-map" => {
@@ -1033,8 +1037,7 @@ mod tests {
     fn libration_points_request_lowers_named_system() {
         let dto: Cr3bpLibrationPointsDto =
             serde_json::from_value(libration_spec()).expect("spec should deserialize");
-        let request =
-            libration_points_request_from_dto(dto).expect("named system should lower");
+        let request = libration_points_request_from_dto(dto).expect("named system should lower");
         assert_eq!(request.system.primary, "earth");
         assert_eq!(request.system.secondary, "moon");
     }
@@ -1093,8 +1096,7 @@ mod tests {
     fn initial_condition_request_lowers_halo() {
         let dto: Cr3bpInitialConditionDto =
             serde_json::from_value(ic_spec()).expect("spec should deserialize");
-        let request =
-            initial_condition_request_from_dto(dto).expect("halo IC should lower");
+        let request = initial_condition_request_from_dto(dto).expect("halo IC should lower");
         assert!(matches!(
             request.family,
             native_core::dynamics::cr3bp::service::Cr3bpInitialConditionFamily::Periodic(_)
@@ -1236,8 +1238,7 @@ mod tests {
     #[test]
     fn manifold_run_emits_branch_rows_and_corrected_orbit() {
         // `run_manifold` is fully analytic; no Context required.
-        let dto: Cr3bpManifoldDto =
-            serde_json::from_value(manifold_spec()).expect("deserialize");
+        let dto: Cr3bpManifoldDto = serde_json::from_value(manifold_spec()).expect("deserialize");
         let request = manifold_request_from_dto(dto).expect("lower");
         let result = Cr3bpService::run_manifold(request).expect("manifold service");
         let out = build_manifold_output(&result).expect("build output");
@@ -1256,15 +1257,15 @@ mod tests {
     fn state_geometry_request_lowers_from_example() {
         let dto: Cr3bpStateGeometryDto =
             serde_json::from_value(state_geometry_spec()).expect("spec should deserialize");
-        let request = state_geometry_request_from_dto(dto).expect("state-geometry spec should lower");
+        let request =
+            state_geometry_request_from_dto(dto).expect("state-geometry spec should lower");
         assert_eq!(request.state[0], 0.8);
         assert_eq!(request.system.primary, "earth");
     }
 
     #[test]
     fn state_geometry_run_reports_secondary_surface() {
-        use native_core::environment::bodies::BodyRegistry;
-        use native_core::runtime::context::Context;
+        use native_core::{environment::bodies::BodyRegistry, runtime::context::Context};
 
         let spice = NullSpice;
         let bodies = BodyRegistry::default_solar_system();
@@ -1298,7 +1299,10 @@ mod tests {
         assert!(request.target.stable, "target is the stable branch");
         assert_eq!(request.section_component, 0);
         assert_eq!(request.projection, [1, 4]);
-        assert_eq!(request.labels, ("unstable".to_string(), "stable".to_string()));
+        assert_eq!(
+            request.labels,
+            ("unstable".to_string(), "stable".to_string())
+        );
     }
 
     #[test]
@@ -1379,7 +1383,9 @@ mod tests {
         let request = center_manifold_map_request_from_dto(dto).expect("lower");
         assert!(matches!(
             request.seeding_strategy,
-            Some(native_core::dynamics::center_manifold::CenterManifoldSeedingStrategy::SingleAxis { .. })
+            Some(
+                native_core::dynamics::center_manifold::CenterManifoldSeedingStrategy::SingleAxis { .. }
+            )
         ));
         assert_eq!(request.n_seeds, Some(8));
         assert_eq!(request.iterations, Some(4));
@@ -1432,7 +1438,13 @@ mod tests {
                 .unwrap()
                 >= 1
         );
-        assert_eq!(out.json["seed_state"]["state_vector"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            out.json["seed_state"]["state_vector"]
+                .as_array()
+                .unwrap()
+                .len(),
+            6
+        );
         assert!(out.rows.is_none());
     }
 
@@ -1441,18 +1453,15 @@ mod tests {
         let dto: Cr3bpCenterManifoldMapDto =
             serde_json::from_value(center_manifold_map_spec()).expect("deserialize");
         let request = center_manifold_map_request_from_dto(dto).expect("lower");
-        let result =
-            Cr3bpService::generate_center_manifold_map(request).expect("center-manifold-map service");
+        let result = Cr3bpService::generate_center_manifold_map(request)
+            .expect("center-manifold-map service");
         let out = build_center_manifold_map_output(&result).expect("build output");
         assert_eq!(out.json["ok"], true);
         assert_eq!(out.json["operation"], "cr3bp-center-manifold-map");
         assert_eq!(out.json["section_coord"], "q3");
         assert_eq!(out.json["plane_labels"], json!(["q2", "p2"]));
         let rows = out.rows.expect("map emits per-point rows");
-        assert_eq!(
-            rows.len() as u64,
-            out.json["point_count"].as_u64().unwrap()
-        );
+        assert_eq!(rows.len() as u64, out.json["point_count"].as_u64().unwrap());
         assert!(!rows.is_empty(), "map should produce at least one point");
         // Each row carries a 4D reduced state and an iteration index.
         assert_eq!(rows[0]["reduced_state"].as_array().unwrap().len(), 4);
@@ -1464,12 +1473,18 @@ mod tests {
         let dto: Cr3bpCenterManifoldLiftDto =
             serde_json::from_value(center_manifold_lift_spec()).expect("deserialize");
         let request = center_manifold_lift_request_from_dto(dto).expect("lower");
-        let result =
-            Cr3bpService::lift_center_manifold_point(request).expect("center-manifold-lift service");
+        let result = Cr3bpService::lift_center_manifold_point(request)
+            .expect("center-manifold-lift service");
         let out = build_center_manifold_lift_output(&result).expect("build output");
         assert_eq!(out.json["ok"], true);
         assert_eq!(out.json["operation"], "cr3bp-center-manifold-lift");
-        assert_eq!(out.json["seed_state"]["state_vector"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            out.json["seed_state"]["state_vector"]
+                .as_array()
+                .unwrap()
+                .len(),
+            6
+        );
         assert!(out.rows.is_none());
     }
 }

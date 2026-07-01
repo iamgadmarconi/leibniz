@@ -1,7 +1,8 @@
 //! Input helpers.
 
-use leibniz_config::CliError;
 use std::io::Read;
+
+use leibniz_config::CliError;
 
 /// Read input from a path, or from stdin when `path == "-"`.
 pub fn read_input(path: &str) -> Result<String, CliError> {

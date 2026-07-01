@@ -51,16 +51,6 @@ pub(crate) fn read_vec1_bounded(
     read_vec1_impl(name, arr, require_non_empty, Some(max_len))
 }
 
-pub(crate) fn read_opt_vec1_bounded(
-    name: &str,
-    values: Option<PyReadonlyArray1<'_, f64>>,
-    max_len: usize,
-) -> PyResult<Option<Vec<f64>>> {
-    values
-        .map(|arr| read_vec1_bounded(name, arr, false, max_len))
-        .transpose()
-}
-
 fn read_vec1_impl(
     name: &str,
     arr: PyReadonlyArray1<'_, f64>,
@@ -286,21 +276,6 @@ pub(crate) fn parse_vec3(label: &str, values: PyReadonlyArray1<'_, f64>) -> PyRe
     }
     validate_finite_slice(label, slice)?;
     Ok([slice[0], slice[1], slice[2]])
-}
-
-/// Parse a 2D ``(N, expected_dim)`` array into `Vec<Vec<f64>>`, validating
-/// shape and finiteness.
-pub(crate) fn parse_state_samples(
-    label: &str,
-    values: &PyReadonlyArray2<'_, f64>,
-    expected_dim: usize,
-) -> PyResult<Vec<Vec<f64>>> {
-    let (flat, rows, _) = parse_matrix_2d_impl(label, values, Some(expected_dim), None, true)?;
-    let mut out = Vec::with_capacity(rows);
-    for row in flat.chunks_exact(expected_dim) {
-        out.push(row.to_vec());
-    }
-    Ok(out)
 }
 
 /// Parse a 2D ``(N, 6)`` array into `Vec<[f64; 6]>`, validating shape and

@@ -1,15 +1,18 @@
 //! The `propagate` operation: run a real propagation from a JSON config.
 
-use native_core::dynamics::propagation::PropagationService;
-use native_core::runtime::context::Context;
+use native_core::{dynamics::propagation::PropagationService, runtime::context::Context};
 use serde_json::{Value, json};
 
-use crate::dto::PropagationDto;
-use crate::dto::scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto};
-use crate::error::CliError;
-use crate::output::build_propagation_output;
-use crate::registry::{Backend, OperationOutput};
-use crate::translate::propagation_request_from_dto;
+use crate::{
+    dto::{
+        PropagationDto,
+        scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
+    },
+    error::CliError,
+    output::build_propagation_output,
+    registry::{Backend, OperationOutput},
+    translate::propagation_request_from_dto,
+};
 
 /// Deserialize, lower, run, and shape a `propagate` operation.
 pub fn run(spec: Value, ctx: Context<'_>, backend: Backend) -> Result<OperationOutput, CliError> {
@@ -142,8 +145,7 @@ pub fn example() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::PropagationDto;
-    use crate::translate::propagation_request_from_dto;
+    use crate::{dto::PropagationDto, translate::propagation_request_from_dto};
 
     fn example_spec() -> Value {
         // The example envelope's `spec` object.

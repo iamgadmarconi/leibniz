@@ -12,16 +12,15 @@
 //! definition through `Cr3bpDynamicSystem::new`. It is reused by every CR3BP
 //! operation.
 
+use native_core::dynamics::{
+    center_manifold::{CenterManifoldSeedingStrategy, CenterSectionCoord},
+    cr3bp::{
+        Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection,
+        Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
+        service::{Cr3bpInitialConditionFamily, Cr3bpOrbitFamilyTarget},
+    },
+};
 use serde::Deserialize;
-
-use native_core::dynamics::center_manifold::{
-    CenterManifoldSeedingStrategy, CenterSectionCoord,
-};
-use native_core::dynamics::cr3bp::{
-    Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpPeriodicOrbitFamily,
-    Cr3bpZenith,
-};
-use native_core::dynamics::cr3bp::service::{Cr3bpInitialConditionFamily, Cr3bpOrbitFamilyTarget};
 
 use crate::error::CliError;
 
@@ -128,8 +127,7 @@ impl Cr3bpSystemDto {
 /// Delegates to the core `Cr3bpLibrationPointId::parse` validated constructor so
 /// out-of-range indices are rejected there.
 pub(crate) fn libration_point_from_index(index: usize) -> Result<Cr3bpLibrationPointId, CliError> {
-    Cr3bpLibrationPointId::parse(index)
-        .map_err(|e| CliError::from(e).at("/spec/libration_point"))
+    Cr3bpLibrationPointId::parse(index).map_err(|e| CliError::from(e).at("/spec/libration_point"))
 }
 
 // ── Enum DTOs ────────────────────────────────────────────────────────────────

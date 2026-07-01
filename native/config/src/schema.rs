@@ -10,11 +10,63 @@
 //!   * the definitions path / key to `$defs` (2019-09+ renamed `definitions`),
 //! producing a document that validates against the 2020-12 dialect.
 
-use schemars::JsonSchema;
-use schemars::r#gen::{SchemaGenerator, SchemaSettings};
+use schemars::{
+    JsonSchema,
+    r#gen::{SchemaGenerator, SchemaSettings},
+};
 use serde_json::Value;
 
 use crate::error::CliError;
+
+#[derive(JsonSchema)]
+#[expect(
+    dead_code,
+    reason = "schema-only wrapper for operation-specific transfer specs"
+)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TransferLambertSchema {
+    Lambert(crate::dto::transfers::LambertDto),
+}
+
+#[derive(JsonSchema)]
+#[expect(
+    dead_code,
+    reason = "schema-only wrapper for operation-specific transfer specs"
+)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TransferPorkchopSchema {
+    Porkchop(crate::dto::transfers::PorkchopDto),
+}
+
+#[derive(JsonSchema)]
+#[expect(
+    dead_code,
+    reason = "schema-only wrapper for operation-specific transfer specs"
+)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TransferFlybySchema {
+    Flyby(crate::dto::transfers::FlybyDto),
+}
+
+#[derive(JsonSchema)]
+#[expect(
+    dead_code,
+    reason = "schema-only wrapper for operation-specific transfer specs"
+)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TransferTisserandSchema {
+    Tisserand(crate::dto::transfers::TisserandDto),
+}
+
+#[derive(JsonSchema)]
+#[expect(
+    dead_code,
+    reason = "schema-only wrapper for operation-specific transfer specs"
+)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TransferMgaEnumerationSchema {
+    MgaEnumeration(crate::dto::transfers::MgaEnumerationDto),
+}
 
 /// The 2020-12 meta-schema URI emitted as the document `$schema`.
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -56,6 +108,11 @@ pub fn schema_for(operation: Option<&str>) -> Result<Value, CliError> {
     match operation {
         None => schema_value::<crate::OperationEnvelope>(),
         Some("propagate") => schema_value::<crate::dto::PropagationDto>(),
+        Some("transfer-lambert") => schema_value::<TransferLambertSchema>(),
+        Some("transfer-porkchop") => schema_value::<TransferPorkchopSchema>(),
+        Some("transfer-flyby") => schema_value::<TransferFlybySchema>(),
+        Some("transfer-tisserand") => schema_value::<TransferTisserandSchema>(),
+        Some("transfer-mga-enumeration") => schema_value::<TransferMgaEnumerationSchema>(),
         Some("cr3bp-libration-points") => {
             schema_value::<crate::dto::cr3bp::Cr3bpLibrationPointsDto>()
         }
@@ -63,6 +120,20 @@ pub fn schema_for(operation: Option<&str>) -> Result<Value, CliError> {
             schema_value::<crate::dto::cr3bp::Cr3bpInitialConditionDto>()
         }
         Some("cr3bp-orbit-family") => schema_value::<crate::dto::cr3bp::Cr3bpOrbitFamilyDto>(),
+        Some("cr3bp-manifold") => schema_value::<crate::dto::cr3bp::Cr3bpManifoldDto>(),
+        Some("cr3bp-center-manifold") => {
+            schema_value::<crate::dto::cr3bp::Cr3bpCenterManifoldDto>()
+        }
+        Some("cr3bp-center-manifold-map") => {
+            schema_value::<crate::dto::cr3bp::Cr3bpCenterManifoldMapDto>()
+        }
+        Some("cr3bp-center-manifold-lift") => {
+            schema_value::<crate::dto::cr3bp::Cr3bpCenterManifoldLiftDto>()
+        }
+        Some("cr3bp-state-geometry") => schema_value::<crate::dto::cr3bp::Cr3bpStateGeometryDto>(),
+        Some("cr3bp-heteroclinic") => schema_value::<crate::dto::cr3bp::Cr3bpHeteroclinicDto>(),
+        Some("continuation") => schema_value::<crate::dto::dynamics::ContinuationDto>(),
+        Some("correct") => schema_value::<crate::dto::dynamics::CorrectionDto>(),
         Some("access") => schema_value::<crate::dto::analysis::AccessDto>(),
         Some("coverage-grid") => schema_value::<crate::dto::analysis::CoverageGridDto>(),
         Some("ground-track") => schema_value::<crate::dto::analysis::GroundTrackDto>(),
@@ -76,7 +147,9 @@ pub fn schema_for(operation: Option<&str>) -> Result<Value, CliError> {
                     "schema for operation '{other}' is not yet available in this build"
                 )))
             } else {
-                Err(CliError::unsupported(format!("unknown operation '{other}'")))
+                Err(CliError::unsupported(format!(
+                    "unknown operation '{other}'"
+                )))
             }
         }
     }
@@ -99,7 +172,10 @@ mod tests {
         assert_eq!(obj["$schema"], DRAFT_2020_12);
         assert_eq!(obj["type"], "object");
         // Reusable subschemas must be under `$defs`, not `definitions`.
-        assert!(!obj.contains_key("definitions"), "legacy key must be renamed");
+        assert!(
+            !obj.contains_key("definitions"),
+            "legacy key must be renamed"
+        );
         assert!(obj.contains_key("$defs"), "expected $defs map");
         // The top-level spec requires the four core sections.
         let props = obj["properties"].as_object().expect("properties");
@@ -125,9 +201,48 @@ mod tests {
     }
 
     #[test]
-    fn known_but_unimplemented_operation_is_unsupported() {
-        let err = schema_for(Some("transfer-lambert")).expect_err("should fail");
-        assert_eq!(err.kind, crate::error::ErrorKind::Unsupported);
+    fn every_implemented_operation_has_a_schema() {
+        for info in crate::registry::operations()
+            .iter()
+            .filter(|op| op.implemented)
+        {
+            schema_for(Some(info.operation)).unwrap_or_else(|err| {
+                panic!(
+                    "implemented operation '{}' should have schema, got {:?}: {}",
+                    info.operation, err.kind, err.message
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn transfer_schema_preserves_operation_type_discriminant() {
+        let schema = schema_for(Some("transfer-lambert")).expect("transfer-lambert schema");
+        let variant = schema["oneOf"][0]
+            .as_object()
+            .expect("transfer schema has one variant object");
+        let required = variant["required"]
+            .as_array()
+            .expect("transfer variant has required fields");
+        assert!(
+            required.iter().any(|value| value == "type"),
+            "transfer operation schema must require its type tag"
+        );
+        assert_eq!(
+            variant["properties"]["type"]["enum"][0], "lambert",
+            "transfer-lambert schema must constrain type to lambert"
+        );
+    }
+
+    #[test]
+    fn known_but_unimplemented_operations_are_unsupported() {
+        for info in crate::registry::operations()
+            .iter()
+            .filter(|op| !op.implemented)
+        {
+            let err = schema_for(Some(info.operation)).expect_err("should fail");
+            assert_eq!(err.kind, crate::error::ErrorKind::Unsupported);
+        }
     }
 
     #[test]

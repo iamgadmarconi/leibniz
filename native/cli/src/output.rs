@@ -164,7 +164,10 @@ mod tests {
     fn ndjson_frames_rows_with_meta_header_and_summary_footer() {
         let out = OperationOutput {
             json: json!({ "ok": true, "operation": "propagate" }),
-            rows: Some(vec![json!({ "i": 0, "t": 0.0 }), json!({ "i": 1, "t": 1.0 })]),
+            rows: Some(vec![
+                json!({ "i": 0, "t": 0.0 }),
+                json!({ "i": 1, "t": 1.0 }),
+            ]),
         };
         let rendered = render_ndjson(&out, meta()).expect("ndjson should render");
         let lines: Vec<&str> = rendered.lines().collect();

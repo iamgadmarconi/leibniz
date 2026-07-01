@@ -176,10 +176,9 @@ fn transfer_operation_from_spec(spec: &Value) -> Result<String, CliError> {
         "mga_propagation" => "transfer-mga-propagation",
         "manifold" => "transfer-manifold",
         other => {
-            return Err(CliError::validation(format!(
-                "unknown transfer type '{other}'"
-            ))
-            .at("/spec/type"));
+            return Err(
+                CliError::validation(format!("unknown transfer type '{other}'")).at("/spec/type"),
+            );
         }
     };
     Ok(operation.to_string())
@@ -264,7 +263,11 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             run_envelope(cli, env, format)
         }
         Command::Plan { file, list_recipes } => {
-            let operation = if *list_recipes { "list-recipes" } else { "plan" };
+            let operation = if *list_recipes {
+                "list-recipes"
+            } else {
+                "plan"
+            };
             let env = envelope_from_spec(operation.to_string(), file)?;
             run_envelope(cli, env, format)
         }

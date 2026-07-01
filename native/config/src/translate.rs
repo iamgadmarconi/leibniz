@@ -6,43 +6,47 @@
 //! is wrapped with a JSON-pointer path via [`CliError::at`] so failures point at
 //! the offending input field.
 
-use crate::dto::analysis::AnalysisPropagationDto;
-use crate::dto::maneuvers::{
-    BurnFrameDto, FiniteBurnDto, ImpulsiveBurnDto, ManeuverCommandDto, ManeuverPlanDto,
+use native_core::{
+    dynamics::{
+        cr3bp::Cr3bpDynamicSystem,
+        dynamics::perturbations::srp::EclipseModel,
+        integrators::IntegratorConfig,
+        maneuvers::types::{BurnFrame, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+        propagation::{
+            DiagnosticsOptions, EventOptions, NativeEventConfig, OutputSampling,
+            PropagationOptions, PropagationRequest,
+        },
+    },
+    mission::{
+        scenario::{
+            AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl,
+            PerturbationSpec, ScenarioSpec, SphericalHarmonicsPerturbationDecl,
+            SrpPerturbationDecl,
+        },
+        spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+    },
+    runtime::{state_layout::StateLayout, validation::Validated},
 };
-use crate::dto::options::{
-    DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, OutputSamplingDto,
-    PropagationOptionsDto, TEvalDto,
-};
-use crate::dto::scenario::{
-    Cr3bpSystemDto, DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto,
-};
-use crate::dto::spacecraft::SpacecraftDto;
-use crate::dto::state::{
-    FrameSemanticsDto, SpacecraftStateDto, StateLayoutDto, StateVectorLayoutDto, TimeTagDto,
-};
-use crate::dto::PropagationDto;
-use crate::error::CliError;
 
-use native_core::dynamics::cr3bp::Cr3bpDynamicSystem;
-use native_core::dynamics::dynamics::perturbations::srp::EclipseModel;
-use native_core::dynamics::integrators::IntegratorConfig;
-use native_core::dynamics::maneuvers::types::{
-    BurnFrame, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan,
+use crate::{
+    dto::{
+        PropagationDto,
+        analysis::AnalysisPropagationDto,
+        maneuvers::{
+            BurnFrameDto, FiniteBurnDto, ImpulsiveBurnDto, ManeuverCommandDto, ManeuverPlanDto,
+        },
+        options::{
+            DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, OutputSamplingDto,
+            PropagationOptionsDto, TEvalDto,
+        },
+        scenario::{Cr3bpSystemDto, DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
+        spacecraft::SpacecraftDto,
+        state::{
+            FrameSemanticsDto, SpacecraftStateDto, StateLayoutDto, StateVectorLayoutDto, TimeTagDto,
+        },
+    },
+    error::CliError,
 };
-use native_core::dynamics::propagation::{
-    DiagnosticsOptions, EventOptions, NativeEventConfig, OutputSampling, PropagationOptions,
-    PropagationRequest,
-};
-use native_core::mission::scenario::{
-    AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl,
-    PerturbationSpec, ScenarioSpec, SphericalHarmonicsPerturbationDecl, SrpPerturbationDecl,
-};
-use native_core::mission::spacecraft::{
-    FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag,
-};
-use native_core::runtime::state_layout::StateLayout;
-use native_core::runtime::validation::Validated;
 
 /// Maximum number of points a `linspace` t_eval generator may expand to.
 ///
@@ -92,10 +96,7 @@ fn state_vector_layout_into_core(dto: StateVectorLayoutDto) -> StateLayout {
 }
 
 /// Lower a [`SpacecraftStateDto`] into a validated [`SpacecraftState`].
-pub fn state_into_core(
-    dto: SpacecraftStateDto,
-    path: &str,
-) -> Result<SpacecraftState, CliError> {
+pub fn state_into_core(dto: SpacecraftStateDto, path: &str) -> Result<SpacecraftState, CliError> {
     let time = time_tag_into_core(dto.time);
     let frame = frame_spec_into_core(dto.frame.name, dto.frame.semantics);
     let state = match dto.layout {
@@ -157,7 +158,9 @@ fn dynamics_into_core(dto: DynamicsSpecDto, path: &str) -> Result<DynamicsSpec, 
             let system = cr3bp_into_core(system, path)?;
             Ok(DynamicsSpec::Cr3bp { system })
         }
-        DynamicsSpecDto::Hamiltonian { jac_h, clmo } => Ok(DynamicsSpec::Hamiltonian { jac_h, clmo }),
+        DynamicsSpecDto::Hamiltonian { jac_h, clmo } => {
+            Ok(DynamicsSpec::Hamiltonian { jac_h, clmo })
+        }
     }
 }
 
@@ -245,7 +248,10 @@ pub fn scenario_into_core(
 
     let mut perturbations = Vec::with_capacity(dto.perturbations.len());
     for (i, p) in dto.perturbations.into_iter().enumerate() {
-        perturbations.push(perturbation_into_core(p, &format!("{path}/perturbations/{i}"))?);
+        perturbations.push(perturbation_into_core(
+            p,
+            &format!("{path}/perturbations/{i}"),
+        )?);
     }
 
     ScenarioSpec::new(
@@ -270,10 +276,9 @@ fn t_eval_into_vec(dto: TEvalDto, path: &str) -> Result<Vec<f64>, CliError> {
         TEvalDto::Explicit(values) => Ok(values),
         TEvalDto::Linspace { start, stop, num } => {
             if num < 2 {
-                return Err(CliError::validation(
-                    "t_eval_s linspace 'num' must be at least 2",
-                )
-                .at(path));
+                return Err(
+                    CliError::validation("t_eval_s linspace 'num' must be at least 2").at(path),
+                );
             }
             if num > MAX_T_EVAL_POINTS {
                 return Err(CliError::validation(format!(
@@ -406,10 +411,7 @@ fn finite_unsupported(_dto: &FiniteBurnDto, path: &str) -> CliError {
 
 /// Lower a [`ManeuverPlanDto`] into a validated [`ManeuverPlan`], returning the
 /// inner plain `ManeuverPlan` (ready for `PropagationRequest::with_plan`).
-pub fn maneuver_plan_into_core(
-    dto: ManeuverPlanDto,
-    path: &str,
-) -> Result<ManeuverPlan, CliError> {
+pub fn maneuver_plan_into_core(dto: ManeuverPlanDto, path: &str) -> Result<ManeuverPlan, CliError> {
     let mut commands = Vec::with_capacity(dto.commands.len());
     for (i, cmd) in dto.commands.into_iter().enumerate() {
         let cmd_path = format!("{path}/commands/{i}");
@@ -432,9 +434,7 @@ pub fn maneuver_plan_into_core(
 /// Each component is lowered through its core validated constructor; the
 /// maneuver plan (if any) is attached with `.with_plan`. The final
 /// `PropagationRequest::new` performs the cross-field validation.
-pub fn propagation_request_from_dto(
-    dto: PropagationDto,
-) -> Result<PropagationRequest, CliError> {
+pub fn propagation_request_from_dto(dto: PropagationDto) -> Result<PropagationRequest, CliError> {
     let spacecraft = spacecraft_into_core(dto.spacecraft, "/spec/spacecraft")?;
     let initial_state = state_into_core(dto.initial_state, "/spec/initial_state")?;
     let scenario = scenario_into_core(dto.scenario, "/spec/scenario")?;

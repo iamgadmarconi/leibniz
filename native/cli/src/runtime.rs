@@ -14,12 +14,16 @@
 use std::path::Path;
 
 use leibniz_config::{Backend, CliError};
-use native_core::environment::bodies::BodyRegistry;
-use native_core::environment::spice::{
-    NativeSpiceBackend, SpiceBackend, global_native_spice, init_native_spice,
+use native_core::{
+    environment::{
+        bodies::BodyRegistry,
+        spice::{NativeSpiceBackend, SpiceBackend, global_native_spice, init_native_spice},
+    },
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
-use native_core::runtime::context::Context;
-use native_core::runtime::errors::{LeibnizError, LeibnizResult};
 
 /// A SPICE backend that returns identity transforms and zero-state vectors.
 ///
