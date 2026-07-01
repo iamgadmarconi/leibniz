@@ -1,0 +1,248 @@
+# leibniz CLI
+
+`leibniz` is the agent-native command-line interface to the leibniz
+orbital-mechanics engine (`native-core`). It is a thin, honest wrapper around
+`leibniz-config`, which owns every serde mirror DTO and lowers JSON specs into
+`native-core` through the core's public *validated* constructors. The CLI adds
+no orbital-mechanics logic of its own: it reads JSON, dispatches to a config
+operation, and emits JSON.
+
+The design contract is **machine-first I/O**:
+
+- **stdout** carries pure machine output — a single JSON object (or, for
+  streaming operations, newline-delimited JSON rows). Nothing else is ever
+  written to stdout.
+- **stderr** carries a short human summary and logs. Suppress it with
+  `--quiet`.
+- On **any** error, a structured error envelope is written to stdout and the
+  process exits with a mapped non-zero code.
+
+## Build
+
+The workspace pins a nightly toolchain via `rust-toolchain.toml`, so plain
+`cargo` selects the correct compiler.
+
+```sh
+# Build the CLI binary (named `leibniz`).
+cargo build -p leibniz-cli --bin leibniz
+
+# Run it.
+./target/debug/leibniz operations
+
+# Build with JSON Schema support (needed for the `schema` subcommand).
+cargo build -p leibniz-cli --bin leibniz --features leibniz-config/schema
+```
+
+The `schema` subcommand is feature-gated: without `--features
+leibniz-config/schema` it returns a `config` error explaining how to enable it.
+Every other subcommand works in the default build.
+
+### Tests
+
+```sh
+cargo test -p leibniz-config -p leibniz-cli
+```
+
+This includes a round-trip integration test
+(`native/config/tests/roundtrip_examples.rs`) that asserts, for **every**
+operation the catalog marks `implemented = true`, that its `example` envelope
+deserializes into an `OperationEnvelope` and its `spec` passes `validate`. A
+companion test asserts that operations marked `implemented = false` report
+`unsupported` from `validate` rather than silently succeeding, keeping the
+catalog flags honest.
+
+## The operation envelope
+
+Every run — whether via `run` or a domain subcommand — is an
+`OperationEnvelope`:
+
+```json
+{
+  "schema_version": "1",
+  "operation": "propagate",
+  "spec": { "...operation-specific..." },
+  "output": { "include": null, "trajectory_format": null }
+}
+```
+
+- `schema_version` — envelope version, currently `"1"`.
+- `operation` — one of the names in `leibniz operations`.
+- `spec` — the operation-specific payload; deserialized into that operation's
+  mirror DTO only when the operation runs.
+- `output` — optional output shaping (`include` field allow-list;
+  `trajectory_format` hint). Defaults to no shaping.
+
+The domain subcommands (`propagate`, `transfer`, `cr3bp`, …) read a bare
+**spec** file and construct the envelope for you with the right `operation`
+name. The `run` subcommand reads a **full envelope**.
+
+### Success output
+
+Successful results carry `"ok": true` plus the result payload, e.g.:
+
+```json
+{ "ok": true, "operation": "propagate", "trajectory": { "...": "..." } }
+```
+
+Streaming operations (porkchop grids, ground tracks, family continuation, …)
+emit newline-delimited JSON rows when `--format ndjson` is selected.
+
+### Error output
+
+Any failure prints this envelope to stdout and exits with `exit_code`:
+
+```json
+{
+  "ok": false,
+  "error": {
+    "kind": "validation",
+    "message": "physical mass must be positive",
+    "path": "/spec/spacecraft/mass_kg",
+    "exit_code": 2
+  }
+}
+```
+
+`kind` is one of `validation`, `parse`, `config`, `runtime`, `unsupported`.
+`path` is an optional JSON-pointer-ish locator into the offending input.
+
+## Subcommands
+
+### Discovery commands
+
+These let an agent explore the surface with no prior knowledge:
+
+| Command | Purpose |
+| --- | --- |
+| `leibniz operations` | Print the full operation catalog (array of `{operation, domain, summary, needs_spice, implemented}`). |
+| `leibniz example <operation>` | Print a canonical, runnable envelope for an operation. |
+| `leibniz validate <file\|->` | Run the full lowering/validation chain on an envelope **without** invoking the solver; prints `{"ok":true,"valid":true}` on success. |
+| `leibniz schema [operation]` | Print the JSON Schema (draft 2020-12) for an operation spec, or the envelope schema if omitted. Requires the `schema` feature. |
+
+A typical agent loop is: `operations` → `example <op>` → edit the spec →
+`validate` → `run`.
+
+### Domain run commands
+
+Each reads a spec file path, or `-` for stdin.
+
+| Command | Operation(s) |
+| --- | --- |
+| `leibniz run <file\|->` | Any operation (reads a full envelope). |
+| `leibniz propagate <file>` | `propagate` |
+| `leibniz transfer <file>` | `transfer-*`, selected by the spec's `type` field (`lambert`, `porkchop`, `flyby`, `tisserand`, `mga_enumeration`, `mga_named`, `mga_propagation`, `manifold`). |
+| `leibniz cr3bp <sub> <file>` | `cr3bp-<sub>` (e.g. `cr3bp libration-points`, `cr3bp manifold`). |
+| `leibniz access <file>` | `access` |
+| `leibniz coverage <sub> <file>` | `coverage-<sub>` (`grid`) or `ground-track`. |
+| `leibniz plan <file> [--list-recipes]` | `plan`, or `list-recipes` with the flag. |
+| `leibniz correct <file>` | `correct` |
+| `leibniz continuation <file>` | `continuation` |
+
+### Global flags
+
+Available on every subcommand:
+
+| Flag | Effect |
+| --- | --- |
+| `--format <json\|json-pretty\|ndjson>` | Output format. Default `json`. |
+| `--out <path>` | Write machine output to a file instead of stdout. |
+| `--quiet` | Suppress the human summary on stderr. |
+| `--cspice <dll>` | Path to the CSPICE shared library. Selects the real native SPICE backend (`Backend::Full`) instead of the analytic `NullSpice`. |
+| `--kernels-dir <dir>` | Sets `LEIBNIZ_KERNELS` before backend init. |
+| `--data-dir <dir>` | Sets `LEIBNIZ_DATA` (gravity coefficients under `$LEIBNIZ_DATA/gravity`). |
+| `--nrlmsis-param-file <file>` | Sets `LEIBNIZ_NRLMSIS_PARAM`. |
+
+### Backends
+
+- **Analytic (`NullSpice`, default).** Identity frames and zero ephemeris.
+  Sufficient for two-body, CR3BP, Hamiltonian dynamics, and anything needing
+  only body physical constants from the registry. Operations that genuinely
+  need real ephemerides/frames (`needs_spice = true`) are rejected with a
+  `validation`/`config` error under this backend rather than producing wrong
+  results.
+- **Full native SPICE.** Enabled with `--cspice <dll>`. Kernels resolve from
+  `LEIBNIZ_KERNELS` (then `LEIBNIZ_DATA/kernels`); gravity coefficients from
+  `$LEIBNIZ_DATA/gravity`. Environment variables are set from the flags
+  **before** the process-global backend is constructed.
+
+## Exit codes
+
+Mirrors `native/bindings/src/support/py_errors.rs`:
+
+| Kind | Exit code | Meaning |
+| --- | --- | --- |
+| `validation` | 2 | Domain/value validation failed (bad physical values, inconsistent state). |
+| `parse` | 2 | Malformed JSON or bad enum string. |
+| `unsupported` | 2 | Known operation not implemented in this build, or unknown operation. |
+| `config` | 1 | Setup failure (missing kernels, missing feature, bad options). |
+| `runtime` | 1 | Failure during computation/integration. |
+| (success) | 0 | — |
+
+## Operations implemented in v1
+
+`leibniz operations` is the authoritative source; the `implemented` flag is
+honest (true only when the operation actually runs and produces a result given
+an appropriate backend).
+
+**Implemented (`implemented = true`):**
+
+| Operation | Domain | Needs SPICE |
+| --- | --- | --- |
+| `propagate` | propagation | no |
+| `transfer-lambert` | transfer | no |
+| `transfer-porkchop` | transfer | yes |
+| `transfer-mga-enumeration` | transfer | no |
+| `transfer-flyby` | transfer | yes |
+| `transfer-tisserand` | transfer | yes |
+| `cr3bp-libration-points` | cr3bp | no |
+| `cr3bp-initial-condition` | cr3bp | no |
+| `cr3bp-orbit-family` | cr3bp | no |
+| `cr3bp-manifold` | cr3bp | no |
+| `cr3bp-center-manifold` | cr3bp | no |
+| `cr3bp-center-manifold-map` | cr3bp | no |
+| `cr3bp-center-manifold-lift` | cr3bp | no |
+| `cr3bp-state-geometry` | cr3bp | no |
+| `cr3bp-heteroclinic` | cr3bp | no |
+| `continuation` | continuation | no |
+| `correct` | correction | no |
+| `access` | access | yes |
+| `coverage-grid` | coverage | yes |
+| `ground-track` | coverage | yes |
+| `plan` | planning | no |
+| `list-recipes` | planning | no |
+
+**Not yet implemented in v1 (`implemented = false`)** — these are enumerable in
+the catalog and return a structured `unsupported` error from `run`/`validate`:
+
+| Operation | Domain | Reason |
+| --- | --- | --- |
+| `transfer-mga-named` | transfer | MGA-along-named-sequence request not yet mirrored. |
+| `transfer-mga-propagation` | transfer | Propagated-MGA trajectory request not yet mirrored. |
+| `transfer-manifold` | transfer | Manifold-connection transfers belong to the CR3BP domain and are not wired yet. |
+
+### Notes on partially-modeled inputs
+
+- **Finite burns.** Maneuver plans support **impulsive** burns as plain data.
+  Finite burns carry an `Arc<dyn GuidanceLaw>` that is not serializable; the
+  `propagate` handler rejects finite-burn specs as `unsupported` in v1.
+  Impulsive burns are always supported.
+
+## Examples
+
+```sh
+# Discover, then run a two-body LEO propagation on the analytic backend.
+leibniz example propagate > prop.json
+leibniz validate prop.json          # {"ok":true,"valid":true}
+leibniz run prop.json               # {"ok":true,"operation":"propagate","trajectory":{...}}
+
+# Solve a Lambert transfer from a bare spec via the domain subcommand.
+leibniz example transfer-lambert | jq .spec > lambert.json
+leibniz transfer lambert.json
+
+# CR3BP libration points, pretty-printed.
+leibniz example cr3bp-libration-points | jq .spec > lp.json
+leibniz cr3bp libration-points lp.json --format json-pretty
+
+# Run something that needs real ephemerides against native SPICE.
+leibniz access access.json --cspice /path/to/libcspice.so --kernels-dir /path/to/kernels
+```

@@ -1,4 +1,20 @@
 [env]
 # Make PyO3 use the repo-local virtualenv so cargo commands work without
 # requiring the caller to preconfigure PATH or PYO3_PYTHON.
-PYO3_PYTHON = { value = ".venv/Scripts/python.exe", relative = true }
+#
+# Unix (macOS/Linux) venvs place the interpreter under `bin/`; Windows venvs
+# use `Scripts/python.exe`. Cargo's `[env]` table cannot be `cfg`-gated, so we
+# point at the Unix layout that this checkout actually provides. Windows users
+# should override PYO3_PYTHON to `.venv\Scripts\python.exe` (or run from an
+# activated venv).
+PYO3_PYTHON = { value = ".venv/bin/python", relative = true }
+
+# The bindings crate (`native-python`) builds PyO3 with the `extension-module`
+# feature, which deliberately does NOT link against libpython. On macOS the
+# linker then fails on unresolved `_Py*` symbols when producing the cdylib and
+# its test binaries. Allowing dynamic lookup defers those symbols to load time
+# (the Python interpreter provides them), which is the correct behavior for a
+# Python extension module. Scoped to macOS so Windows/Linux builds are
+# unaffected.
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]

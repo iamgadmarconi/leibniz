@@ -1,0 +1,18 @@
+[package]
+name = "leibniz-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "leibniz"
+path = "src/main.rs"
+
+[dependencies]
+leibniz-config = { path = "../config" }
+native-core = { path = "../core" }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+
+[lints]
+workspace = true
