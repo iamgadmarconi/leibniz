@@ -1,10 +1,7 @@
 use std::collections::HashMap;
 
 use super::{Frame, FrameContext, FrameParamValue, FrameResult, request::FrameRequest};
-use crate::{
-    analysis::observability::run_observed,
-    runtime::{context::Context, errors::LeibnizResult},
-};
+use crate::runtime::{context::Context, errors::LeibnizResult, observability::run_observed};
 
 pub struct FrameService;
 

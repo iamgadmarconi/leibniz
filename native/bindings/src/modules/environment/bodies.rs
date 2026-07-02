@@ -237,7 +237,9 @@ impl PyMultiBodyStates {
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
         for name in &self.inner.body_names {
-            let states = self.inner.body_states(name).unwrap();
+            let states = self.inner.body_states(name).ok_or_else(|| {
+                PyKeyError::new_err(format!("Unknown body: '{name}'"))
+            })?;
             let n = self.inner.n_times;
             let rows: Vec<Vec<f64>> = (0..n)
                 .map(|i| states[i * 6..(i + 1) * 6].to_vec())
@@ -314,7 +316,7 @@ impl PyBodyRegistry {
         frame: &str,
     ) -> PyResult<PyMultiBodyStates> {
         let ctx = ctx.inner;
-        let registry = self.inner.clone();
+        let registry = self.inner;
         let observer = observer.to_owned();
         let frame = frame.to_owned();
         let inner = py
@@ -330,18 +332,28 @@ impl PyBodyRegistry {
     ///
     /// Returns a dict-like `SpiceSpinAngles` mapping body name → angle (radians).
     /// Bodies without IAU frame coverage are silently skipped.
-    fn spin_angles(&self, names: Vec<String>, epoch_et: f64, ctx: &PyContext) -> SpiceSpinAngles {
-        let ctx = &ctx.inner;
-        let mut out_names = Vec::new();
-        let mut out_angles = Vec::new();
-        for name in &names {
-            if let Some(body) = self.inner.get(name) {
-                if let Some(angle) = body.spin_angle_at(epoch_et, ctx) {
-                    out_names.push(name.clone());
-                    out_angles.push(angle);
+    fn spin_angles(
+        &self,
+        py: Python<'_>,
+        names: Vec<String>,
+        epoch_et: f64,
+        ctx: &PyContext,
+    ) -> SpiceSpinAngles {
+        let ctx = ctx.inner;
+        let registry = self.inner;
+        let (out_names, out_angles) = py.detach(move || {
+            let mut out_names = Vec::new();
+            let mut out_angles = Vec::new();
+            for name in &names {
+                if let Some(body) = registry.get(name) {
+                    if let Some(angle) = body.spin_angle_at(epoch_et, &ctx) {
+                        out_names.push(name.clone());
+                        out_angles.push(angle);
+                    }
                 }
             }
-        }
+            (out_names, out_angles)
+        });
         SpiceSpinAngles {
             names: out_names,
             angles: out_angles,

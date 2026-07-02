@@ -187,6 +187,10 @@ fn solve_active_set_qp(
 /// Solve the KKT system for equality-constrained QP:
 ///   [H  A_eq^T] [p]      [-g    ]
 ///   [A_eq  0  ] [lambda] = [-c_eq ]
+///
+/// This is the special case of [`solve_augmented_kkt`] with an empty active
+/// set, so it simply forwards to that routine (no inequality rows). Keeping a
+/// single KKT-assembly/solve path avoids the two implementations drifting apart.
 fn solve_eq_kkt(
     h: &[f64],
     g: &[f64],
@@ -195,44 +199,7 @@ fn solve_eq_kkt(
     n: usize,
     m_eq: usize,
 ) -> Vec<f64> {
-    if m_eq == 0 {
-        return solve_symmetric_positive_definite(h, g, n);
-    }
-
-    let dim = n + m_eq;
-    let mut kkt = DMatrix::<f64>::zeros(dim, dim);
-    let mut rhs = DVector::<f64>::zeros(dim);
-
-    // Fill H block
-    for i in 0..n {
-        for j in 0..n {
-            kkt[(i, j)] = h[i * n + j];
-        }
-        rhs[i] = -g[i];
-    }
-
-    // Fill A_eq and A_eq^T blocks
-    for i in 0..m_eq {
-        for j in 0..n {
-            let val = a_eq[i * n + j];
-            kkt[(n + i, j)] = val;
-            kkt[(j, n + i)] = val;
-        }
-        rhs[n + i] = -c_eq[i];
-    }
-
-    // Add small regularization to the (m_eq x m_eq) zero block for numerical stability
-    for i in 0..m_eq {
-        kkt[(n + i, n + i)] = -1.0e-12;
-    }
-
-    let solution = kkt.clone().lu().solve(&rhs).unwrap_or_else(|| {
-        kkt.svd(true, true)
-            .solve(&rhs, 1.0e-12)
-            .unwrap_or_else(|_| DVector::zeros(dim))
-    });
-
-    solution.rows(0, n).as_slice().to_vec()
+    solve_augmented_kkt(h, g, a_eq, c_eq, &[], &[], &[], n, m_eq)
 }
 
 /// Solve H*p = -g for positive definite H.

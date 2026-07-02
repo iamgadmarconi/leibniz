@@ -1,3 +1,6 @@
+//! Fixed-step explicit Runge-Kutta integrators (forward Euler-style `Fixed`,
+//! plus classical RK4/RK6/RK8) with optional event detection.
+
 use super::{
     EventFn, IntegrationResult, IntegratorDescriptor, IntegratorInput, IntegratorMethod,
     RhsCallback,
@@ -213,6 +216,13 @@ pub(crate) fn advance_fixed_step(
 
 use super::utils::hermite_refine_in_step;
 
+/// Integrate an ODE system with a fixed-step Runge-Kutta method of the given
+/// `order` (4, 6, or 8) over the sample grid `t_vals`.
+///
+/// # Errors
+///
+/// Returns [`LeibnizError::ValueError`] if `order` is not 4, 6, or 8. RHS and
+/// event evaluation errors are propagated.
 pub fn integrate_fixed(
     rhs: &mut RhsCallback<'_>,
     y0: &[f64],

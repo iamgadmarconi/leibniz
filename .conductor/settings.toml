@@ -1,0 +1,34 @@
+"$schema" = "https://conductor.build/schemas/settings.repo.schema.json"
+
+# Shared Conductor configuration for the `leibniz` repository.
+#
+# `leibniz` is a Python package whose numerical core is a Rust/PyO3 extension
+# built with maturin. Each Conductor workspace is an isolated git worktree with
+# its own `.venv` and Cargo `target/`, and the core SPICE kernels under
+# `data/kernels/` are git-tracked, so workspaces are fully independent.
+
+[scripts]
+# One-time bootstrap for a newly created workspace. Reuses the repo's own
+# setup.py, which: (1) creates `.venv`, (2) pip-installs requirements.txt
+# (numpy, maturin, pytest, spiceypy), (3) downloads SPICE kernels into
+# data/kernels, and (4) runs `maturin build --release` and installs the wheel
+# into `.venv`. This also satisfies `.cargo/config.toml` (PYO3_PYTHON=.venv/bin/python),
+# so plain `cargo build`/`cargo test` work afterward with no extra setup.
+setup = "python3 setup.py"
+
+# Every workspace runs independently — separate `.venv`, Cargo target, and
+# per-worktree kernels, with no shared port, database, or service — so multiple
+# workspaces can run at the same time.
+run_mode = "concurrent"
+
+# On archive, reclaim the large, fully-regenerable build caches (all gitignored
+# and recreated by `setup`). Tracked source and `data/` kernels are left untouched.
+archive = "rm -rf target native/target .venv"
+
+[scripts.run.test]
+# The Run button executes the fast test suite against the freshly built
+# extension. There is no server, so CONDUCTOR_PORT is intentionally unused.
+# `slow` and `external` cases (nightly / external-kernel validation) are skipped.
+command = ".venv/bin/python -m pytest -m 'not slow and not external'"
+default = true
+icon = "test-tube"

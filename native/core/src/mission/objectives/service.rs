@@ -46,10 +46,11 @@ impl PlanningService {
         ctx: Context<'_>,
     ) -> LeibnizResult<PreparedPlanningContext> {
         let state_epoch = Some(initial_state_epoch(initial_state));
-        let state = initial_state
-            .to_state_vector()
-            .try_into()
-            .expect("translational planning state must have six elements");
+        let state: [f64; 6] = initial_state.to_state_vector().try_into().map_err(|_| {
+            LeibnizError::validation(
+                "objective planning requires a six-element translational spacecraft state",
+            )
+        })?;
         if let (Some(scenario_epoch), Some(spacecraft_epoch)) = (scenario.epoch_et(), state_epoch)
             && (scenario_epoch - spacecraft_epoch).abs() > f64::EPSILON
         {
@@ -89,7 +90,7 @@ impl PlanningService {
             dynamics_mode,
             integrator: planning_integrator(),
             planning_window,
-            model_spec,
+            model_spec: std::sync::Arc::new(model_spec),
             time_origin_epoch,
             environment: std::sync::Arc::new(environment),
         })

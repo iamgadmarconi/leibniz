@@ -114,22 +114,25 @@ impl Runtime {
 }
 
 /// Options controlling which SPICE backend to construct.
-#[derive(Debug, Clone, Default)]
-pub struct SpiceOptions {
+///
+/// Borrows the flag strings from the long-lived `Cli` so no allocation is
+/// required to pass them down to [`build_runtime`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpiceOptions<'a> {
     /// Path to the CSPICE shared library (`--cspice <dll>`). When `Some`, the
     /// real native SPICE backend is initialized and used.
-    pub cspice: Option<String>,
+    pub cspice: Option<&'a str>,
     /// Override kernel directory (`--kernels-dir` => `LEIBNIZ_KERNELS`).
-    pub kernels_dir: Option<String>,
+    pub kernels_dir: Option<&'a str>,
     /// Override data directory (`--data-dir` => `LEIBNIZ_DATA`).
-    pub data_dir: Option<String>,
+    pub data_dir: Option<&'a str>,
     /// NRLMSIS parameter file path (`--nrlmsis-param-file` => `LEIBNIZ_NRLMSIS_PARAM`).
-    pub nrlmsis_param_file: Option<String>,
+    pub nrlmsis_param_file: Option<&'a str>,
 }
 
 /// Set an environment variable from a CLI flag, with precedence flag > existing
 /// env. Only overwrites when the flag is provided.
-fn set_env_from_flag(var: &str, value: &Option<String>) {
+fn set_env_from_flag(var: &str, value: Option<&str>) {
     if let Some(v) = value {
         // SAFETY: the CLI is single-threaded at this point (flags are applied
         // before any SPICE backend or worker threads are constructed), so the
@@ -146,14 +149,21 @@ fn set_env_from_flag(var: &str, value: &Option<String>) {
 /// backend resolves kernel/data/parameter paths from process-global env via an
 /// `OnceLock`), and only THEN is the native backend initialized. Without a
 /// `--cspice` DLL path the analytic [`NullSpice`] backend is used.
+///
+/// # Errors
+///
+/// Returns a [`CliError`] (config kind) when `--cspice` is set but the native
+/// SPICE backend cannot be brought up: the CSPICE shared library fails to load,
+/// the process-global backend `OnceLock` cannot be resolved, or the standard
+/// kernel set fails to load (e.g. a missing/unreachable kernel directory).
 pub fn build_runtime(opts: &SpiceOptions) -> Result<Runtime, CliError> {
     // 1. Env-setup first: flag overrides existing env for every provided flag.
-    set_env_from_flag("LEIBNIZ_KERNELS", &opts.kernels_dir);
-    set_env_from_flag("LEIBNIZ_DATA", &opts.data_dir);
-    set_env_from_flag("LEIBNIZ_NRLMSIS_PARAM", &opts.nrlmsis_param_file);
+    set_env_from_flag("LEIBNIZ_KERNELS", opts.kernels_dir);
+    set_env_from_flag("LEIBNIZ_DATA", opts.data_dir);
+    set_env_from_flag("LEIBNIZ_NRLMSIS_PARAM", opts.nrlmsis_param_file);
 
     // 2. Backend selection.
-    let Some(dll) = opts.cspice.as_deref() else {
+    let Some(dll) = opts.cspice else {
         return Ok(Runtime::null_spice());
     };
 
@@ -191,6 +201,7 @@ fn spice_config_error(err: LeibnizError) -> CliError {
         | LeibnizError::Config(m)
         | LeibnizError::Integration(m)
         | LeibnizError::Runtime(m) => m.clone(),
+        LeibnizError::DimensionMismatch { .. } => err.to_string(),
         LeibnizError::External(e) => e.to_string(),
     };
     CliError::config(format!(

@@ -15,7 +15,10 @@
 use super::{frame::Frame, orientation, tree};
 use crate::{
     math::numerics::math::{add_mat3, add3, mul_mat3, mul_mat3_vec3, sub3, transpose3},
-    runtime::{context::Context, errors::LeibnizResult},
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 
 // ---------------------------------------------------------------------------
@@ -379,6 +382,12 @@ impl<'s> FrameTransformService<'s> {
     /// `spacecraft_states` supplies per-epoch spacecraft state vectors, required
     /// when either the source or target frame has `LocalOrbital` axes. Pass
     /// `None` if neither frame is state-dependent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError::validation`] when `spacecraft_states` is `Some`
+    /// but its length does not match `epochs.len()`; this is a public entry
+    /// point that must not panic on inconsistent caller input.
     pub fn compute_batch(
         &self,
         source: &Frame,
@@ -386,6 +395,15 @@ impl<'s> FrameTransformService<'s> {
         epochs: &[f64],
         spacecraft_states: Option<&[&[f64; 6]]>,
     ) -> LeibnizResult<Vec<FrameTransform>> {
+        if let Some(states) = spacecraft_states {
+            if states.len() != epochs.len() {
+                return Err(LeibnizError::validation(format!(
+                    "spacecraft_states length {} does not match epochs length {}",
+                    states.len(),
+                    epochs.len()
+                )));
+            }
+        }
         let mut transforms = Vec::with_capacity(epochs.len());
         for (i, &et) in epochs.iter().enumerate() {
             let sc = spacecraft_states.map(|ss| ss[i]);

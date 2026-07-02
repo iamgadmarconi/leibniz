@@ -1,10 +1,14 @@
+//! High-order explicit symplectic integrator for polynomial Hamiltonian systems.
+//!
+//! Direct port of hiten's `symplectic.py` -- Tao recursive operator-splitting
+//! in the extended phase space [Q, P, X, Y] with 3 DOF (hardcoded).
+
 use super::{EventFn, IntegrationResult};
-/// High-order explicit symplectic integrator for polynomial Hamiltonian systems.
-///
-/// Direct port of hiten's `symplectic.py` -- Tao recursive operator-splitting
-/// in the extended phase space [Q, P, X, Y] with 3 DOF (hardcoded).
-use crate::runtime::errors::LeibnizResult;
-use crate::{dynamics::events::event_crossed, math::polynomial::PolynomialSystem};
+use crate::{
+    dynamics::events::event_crossed,
+    math::polynomial::PolynomialSystem,
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 /// Fixed to 3 degrees of freedom (position + momentum in 3D).
 /// Generalising to N-DOF would require const-generic refactoring of the
@@ -139,6 +143,50 @@ fn recursive_update(
 
 use super::utils::hermite_refine_in_step;
 
+/// Validate the shared preconditions of the public symplectic integrators.
+///
+/// # Errors
+///
+/// Returns [`LeibnizError::ValueError`] when:
+/// - `order` is less than 2 or odd (the Tao recursive splitting is only defined for
+///   even orders `>= 2`; odd/`<2` orders would underflow `order - 2` and index the
+///   gamma table out of bounds),
+/// - `y0.len()` is not exactly `N_VARS` (2 * `N_DOF` = 6), or
+/// - `t_vals` is empty (the integrators unconditionally read `t_vals[0]`).
+fn validate_symplectic_inputs(y0: &[f64], t_vals: &[f64], order: usize) -> LeibnizResult<()> {
+    if order < 2 || order % 2 != 0 {
+        return Err(LeibnizError::ValueError(format!(
+            "symplectic integrator order must be even and >= 2 (got {order})"
+        )));
+    }
+    if y0.len() != N_VARS {
+        return Err(LeibnizError::ValueError(format!(
+            "symplectic integrator requires y0 of length {N_VARS} (got {})",
+            y0.len()
+        )));
+    }
+    if t_vals.is_empty() {
+        return Err(LeibnizError::ValueError(
+            "symplectic integrator requires a non-empty t_vals".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Integrate a polynomial Hamiltonian system with the high-order explicit
+/// symplectic (Tao operator-splitting) integrator over the sample grid `t_vals`.
+///
+/// `y0` is the 6-element extended-phase-space state `[q0, q1, q2, p0, p1, p2]`.
+///
+/// # Errors
+///
+/// Returns [`LeibnizError::ValueError`] if `order` is odd or less than 2, if
+/// `y0.len()` is not exactly `N_VARS` (6), or if `t_vals` is empty. See
+/// [`validate_symplectic_inputs`]. Event evaluation errors are propagated.
+///
+/// # Panics
+///
+/// Does not panic for valid inputs; the preconditions above are validated up front.
 pub fn integrate_symplectic(
     y0: &[f64],
     t_vals: &[f64],
@@ -146,6 +194,8 @@ pub fn integrate_symplectic(
     order: usize,
     c_omega: f64,
 ) -> LeibnizResult<IntegrationResult> {
+    validate_symplectic_inputs(y0, t_vals, order)?;
+
     let n_pts = t_vals.len();
     let dim = 2 * N_DOF;
 
@@ -237,6 +287,20 @@ pub fn integrate_symplectic(
     })
 }
 
+/// Integrate a polynomial Hamiltonian system with the symplectic integrator,
+/// refining and (optionally) terminating on a scalar event crossing.
+///
+/// `y0` is the 6-element extended-phase-space state `[q0, q1, q2, p0, p1, p2]`.
+///
+/// # Errors
+///
+/// Returns [`LeibnizError::ValueError`] if `order` is odd or less than 2, if
+/// `y0.len()` is not exactly `N_VARS` (6), or if `t_vals` is empty. See
+/// [`validate_symplectic_inputs`]. Event evaluation errors are propagated.
+///
+/// # Panics
+///
+/// Does not panic for valid inputs; the preconditions above are validated up front.
 pub fn integrate_symplectic_until_event(
     y0: &[f64],
     t_vals: &[f64],
@@ -249,6 +313,8 @@ pub fn integrate_symplectic_until_event(
     gtol: f64,
     terminal: bool,
 ) -> LeibnizResult<IntegrationResult> {
+    validate_symplectic_inputs(y0, t_vals, order)?;
+
     let n_pts = t_vals.len();
     let dim = 2 * N_DOF;
 

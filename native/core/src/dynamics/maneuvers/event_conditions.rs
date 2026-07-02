@@ -124,17 +124,12 @@ impl PreparedFrameResolver {
 
 #[derive(Clone)]
 pub(crate) struct PreparedEventCondition {
-    condition: EventCondition,
     data: PreparedEventConditionData,
 }
 
 impl PreparedEventCondition {
-    pub(crate) fn new(condition: EventCondition, data: PreparedEventConditionData) -> Self {
-        Self { condition, data }
-    }
-
-    pub(crate) fn condition(&self) -> &EventCondition {
-        &self.condition
+    pub(crate) fn new(data: PreparedEventConditionData) -> Self {
+        Self { data }
     }
 
     pub(crate) fn data(&self) -> &PreparedEventConditionData {
@@ -192,7 +187,6 @@ pub(crate) enum PreparedEventConditionData {
 impl std::fmt::Debug for PreparedEventCondition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedEventCondition")
-            .field("condition", &self.condition)
             .field("data", &self.data)
             .finish()
     }
@@ -328,7 +322,7 @@ where
 }
 
 pub(crate) fn build_event_fn(condition: &PreparedEventCondition) -> BuiltEventFn {
-    condition.condition().build_fn(condition)
+    condition.data().build_fn()
 }
 
 impl EventCondition {
@@ -338,31 +332,26 @@ impl EventCondition {
     {
         match self {
             EventCondition::Periapsis => Ok(PreparedEventCondition::new(
-                self.clone(),
                 PreparedEventConditionData::Periapsis {
                     frame: prepare_default_event_frame(self, environment)?,
                 },
             )),
             EventCondition::Apoapsis => Ok(PreparedEventCondition::new(
-                self.clone(),
                 PreparedEventConditionData::Apoapsis {
                     frame: prepare_default_event_frame(self, environment)?,
                 },
             )),
             EventCondition::AscendingNode => Ok(PreparedEventCondition::new(
-                self.clone(),
                 PreparedEventConditionData::AscendingNode {
                     frame: prepare_default_event_frame(self, environment)?,
                 },
             )),
             EventCondition::DescendingNode => Ok(PreparedEventCondition::new(
-                self.clone(),
                 PreparedEventConditionData::DescendingNode {
                     frame: prepare_default_event_frame(self, environment)?,
                 },
             )),
             EventCondition::TrueAnomaly { angle_deg } => Ok(PreparedEventCondition::new(
-                self.clone(),
                 PreparedEventConditionData::TrueAnomaly {
                     frame: prepare_default_event_frame(self, environment)?,
                     mu: prepared_event_mu(self, environment)?,
@@ -373,7 +362,6 @@ impl EventCondition {
                 radius_km,
                 direction,
             } => Ok(PreparedEventCondition::new(
-                self.clone(),
                 PreparedEventConditionData::Radius {
                     frame: prepare_default_event_frame(self, environment)?,
                     radius_km: *radius_km,
@@ -381,20 +369,17 @@ impl EventCondition {
                 },
             )),
             EventCondition::ClosestApproach { body } => Ok(PreparedEventCondition::new(
-                self.clone(),
                 PreparedEventConditionData::ClosestApproach {
                     body: resolve_body_source(body, environment)?,
                 },
             )),
             EventCondition::SoiEntry { body } => Ok(PreparedEventCondition::new(
-                self.clone(),
                 PreparedEventConditionData::SoiEntry {
                     body: resolve_body_source(body, environment)?,
                     soi_radius_km: resolve_body_soi_radius(body, environment)?,
                 },
             )),
             EventCondition::SoiExit { body } => Ok(PreparedEventCondition::new(
-                self.clone(),
                 PreparedEventConditionData::SoiExit {
                     body: resolve_body_source(body, environment)?,
                     soi_radius_km: resolve_body_soi_radius(body, environment)?,
@@ -404,7 +389,6 @@ impl EventCondition {
                 occulting_body,
                 sun,
             } => Ok(PreparedEventCondition::new(
-                self.clone(),
                 PreparedEventConditionData::EclipseEntry {
                     occulting_body: resolve_body_source(occulting_body, environment)?,
                     occulting_radius_km: resolve_body_radius(occulting_body, environment)?,
@@ -415,7 +399,6 @@ impl EventCondition {
                 occulting_body,
                 sun,
             } => Ok(PreparedEventCondition::new(
-                self.clone(),
                 PreparedEventConditionData::EclipseExit {
                     occulting_body: resolve_body_source(occulting_body, environment)?,
                     occulting_radius_km: resolve_body_radius(occulting_body, environment)?,
@@ -424,15 +407,16 @@ impl EventCondition {
             )),
         }
     }
+}
 
-    pub(crate) fn build_fn(&self, prepared: &PreparedEventCondition) -> BuiltEventFn {
-        debug_assert_eq!(
-            self,
-            prepared.condition(),
-            "EventCondition::build_fn called with mismatched PreparedEventCondition"
-        );
-
-        match prepared.data() {
+impl PreparedEventConditionData {
+    /// Builds the scalar event function and its crossing direction directly
+    /// from this prepared variant.
+    ///
+    /// The direction/sign convention is derived from the variant itself, so
+    /// there is no separate `EventCondition` discriminant to keep in sync.
+    pub(crate) fn build_fn(&self) -> BuiltEventFn {
+        match self {
             PreparedEventConditionData::Periapsis { frame } => {
                 let frame = frame.clone();
                 BuiltEventFn {
@@ -766,8 +750,21 @@ fn find_dominant_body(
     best_idx
 }
 
+/// Computes the spacecraft state relative to `origin`.
+///
+/// # Panics
+///
+/// Requires `y.len() >= 6` (translational layout `[x, y, z, vx, vy, vz, ...]`);
+/// indexing `y[0..=5]` panics on shorter slices. Callers guard this once when
+/// building the event machinery (see [`super::event_search::find_nth_event`],
+/// which rejects models with `dim() < 6`).
 #[inline]
 fn relative_state(y: &[f64], origin: &[f64; 6]) -> ([f64; 3], [f64; 3]) {
+    debug_assert!(
+        y.len() >= 6,
+        "event state must have at least 6 components (got {})",
+        y.len()
+    );
     let r = [y[0] - origin[0], y[1] - origin[1], y[2] - origin[2]];
     let v = [y[3] - origin[3], y[4] - origin[4], y[5] - origin[5]];
     (r, v)
@@ -889,7 +886,6 @@ mod tests {
     #[test]
     fn periapsis_event_sign() {
         let built = build_event_fn(&PreparedEventCondition::new(
-            EventCondition::Periapsis,
             PreparedEventConditionData::Periapsis {
                 frame: PreparedFrameResolver::Fixed([0.0; 6]),
             },
@@ -905,7 +901,6 @@ mod tests {
     #[test]
     fn ascending_node_positive_z() {
         let built = build_event_fn(&PreparedEventCondition::new(
-            EventCondition::AscendingNode,
             PreparedEventConditionData::AscendingNode {
                 frame: PreparedFrameResolver::Fixed([0.0; 6]),
             },
@@ -916,10 +911,6 @@ mod tests {
     #[test]
     fn radius_crossing_event() {
         let built = build_event_fn(&PreparedEventCondition::new(
-            EventCondition::Radius {
-                radius_km: 8000.0,
-                direction: CrossingDirection::Ascending,
-            },
             PreparedEventConditionData::Radius {
                 frame: PreparedFrameResolver::Fixed([0.0; 6]),
                 radius_km: 8000.0,
@@ -990,15 +981,9 @@ mod tests {
         }
     }
 
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "mismatched PreparedEventCondition")]
-    fn build_fn_rejects_mismatched_event_condition_and_prepared_variant() {
-        EventCondition::Periapsis.build_fn(&PreparedEventCondition::new(
-            EventCondition::Apoapsis,
-            PreparedEventConditionData::Apoapsis {
-                frame: PreparedFrameResolver::Fixed([0.0; 6]),
-            },
-        ));
-    }
+    // The former `build_fn_rejects_mismatched_event_condition_and_prepared_variant`
+    // test asserted a `debug_assert_eq!` between the stored `EventCondition`
+    // discriminant and the prepared variant. That duplicated discriminant (and
+    // the release-invisible assertion guarding it) has been removed: `build_fn`
+    // now lives on `PreparedEventConditionData`, so the two can no longer diverge.
 }

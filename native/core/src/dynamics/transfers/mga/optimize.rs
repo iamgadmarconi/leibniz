@@ -1,11 +1,9 @@
 use super::{
-    ephemeris::BodyEphemerisTable,
     family::{
         MgaFamilySearchOptions, MgaLambertMode, enumerate_family_assignments,
         enumerate_leg_families,
     },
     problem::MgaProblemDefinition,
-    provider::{SharedStateProvider, TableStateProvider},
     results::MgaResult,
 };
 /// Core MGA-family optimizer orchestration.
@@ -105,10 +103,10 @@ fn optimize_family_with_jde_sqp(
         .sqp_refinement_count
         .max(1)
         .min(de_result.population.len());
-    let candidates: Vec<Vec<f64>> = de_result.population[..k].to_vec();
+    let candidates = &de_result.population[..k];
     let mut results = Vec::with_capacity(candidates.len());
 
-    for candidate in &candidates {
+    for candidate in candidates {
         if options.enable_sqp_refinement {
             let opt_result = solve_problem_sqp(problem, &options.sqp_options, Some(candidate));
             total_f_evals += opt_result.f_evals;
@@ -211,18 +209,6 @@ pub fn optimize_problem_with_provider(
         family_assignments_considered: family_assignments.len(),
         algorithm_used: algorithm.kind.as_str().to_string(),
     }
-}
-
-pub fn optimize_problem(
-    problem: &MgaProblemDefinition,
-    ephemeris: &[BodyEphemerisTable],
-    algorithm: &MgaAlgorithmOptions,
-) -> MgaOptimizationResult {
-    let provider: SharedStateProvider =
-        std::sync::Arc::new(TableStateProvider::new(ephemeris.to_vec()));
-    let mut owned_problem = problem.clone();
-    owned_problem.provider = provider;
-    optimize_problem_with_provider(&owned_problem, algorithm)
 }
 
 #[cfg(test)]

@@ -1,4 +1,7 @@
-use crate::environment::atmosphere::nrlmsis21::constants::{MAXNBF, NL, NLS, NSPLNO, NSPLO1};
+use crate::environment::atmosphere::nrlmsis21::{
+    constants::{MAXNBF, NL, NLS, NSPLNO, NSPLO1},
+    error::Nrlmsis21Error,
+};
 
 #[derive(Clone)]
 pub struct BasisSubset {
@@ -59,20 +62,20 @@ impl BasisSubset {
         linear: &[f64],
         source_col: usize,
         target_iz: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), Nrlmsis21Error> {
         if target_iz < self.bl || target_iz > self.nl {
-            return Err(format!(
+            return Err(Nrlmsis21Error::ParameterRange(format!(
                 "subset '{}' level index {} out of range [{}..={}]",
                 self.name, target_iz, self.bl, self.nl
-            ));
+            )));
         }
         let need = MAXNBF * (source_col + 1);
         if linear.len() < need {
-            return Err(format!(
+            return Err(Nrlmsis21Error::ParameterSize(format!(
                 "parameter table too short for column {} (len={})",
                 source_col,
                 linear.len()
-            ));
+            )));
         }
         let mut j = 0usize;
         while j < MAXNBF {

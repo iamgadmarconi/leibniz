@@ -487,57 +487,48 @@ impl ResolvedEnvironment {
         }
     }
 
+    // The following inherent accessors are thin delegations to the facet-trait
+    // implementations (`DynamicsQuery`, `BodyQuery`, `ProviderQuery`,
+    // `PerturbationQuery`, `EnvironmentQuery`) defined below. The trait `impl`s
+    // hold the single source of truth for each accessor body; the inherent
+    // methods exist only so call sites that do not import the facet traits can
+    // still use the ergonomic `env.method()` syntax. Delegation is via UFCS to
+    // avoid recursing into the inherent method of the same name.
+
     pub(crate) fn dynamics(&self) -> &ResolvedDynamicsData {
-        &self.inner.dynamics
+        <Self as super::DynamicsQuery>::dynamics(self)
     }
 
     pub(crate) fn nbody_ephemeris(&self) -> Option<&NBodyEphemerisData> {
-        match &self.inner.dynamics {
-            ResolvedDynamicsData::NBody(data) => Some(data),
-            _ => None,
-        }
+        <Self as super::DynamicsQuery>::nbody_ephemeris(self)
     }
 
     pub(crate) fn central_body(&self) -> Option<&CelestialBody> {
-        self.inner.central_body.as_ref()
+        <Self as super::BodyQuery>::central_body(self)
     }
 
     pub(crate) fn central_body_id(&self) -> Option<&BodyId> {
-        self.inner.central_body_id.as_ref()
+        <Self as super::BodyQuery>::central_body_id(self)
     }
 
     pub(crate) fn body_order(&self) -> &[BodyId] {
-        &self.inner.body_order
+        <Self as super::BodyQuery>::body_order(self)
     }
 
     pub(crate) fn resolved_body(&self, body_id: &BodyId) -> Option<&CelestialBody> {
-        self.inner
-            .resolved_bodies
-            .get(body_id)
-            .map(|info| &info.body)
+        <Self as super::BodyQuery>::resolved_body(self, body_id)
     }
 
     pub(crate) fn resolved_body_by_name(&self, name: &str) -> Option<&CelestialBody> {
-        self.inner
-            .resolved_bodies
-            .iter()
-            .find(|(body_id, _)| body_id.as_str().eq_ignore_ascii_case(name))
-            .map(|(_, info)| &info.body)
+        <Self as super::BodyQuery>::resolved_body_by_name(self, name)
     }
 
     pub(crate) fn soi_radius_km(&self, body_id: &BodyId) -> Option<f64> {
-        self.inner
-            .resolved_bodies
-            .get(body_id)
-            .map(|info| info.soi_radius_km)
+        <Self as super::BodyQuery>::soi_radius_km(self, body_id)
     }
 
     pub(crate) fn soi_radius_km_by_name(&self, name: &str) -> Option<f64> {
-        self.inner
-            .resolved_bodies
-            .iter()
-            .find(|(body_id, _)| body_id.as_str().eq_ignore_ascii_case(name))
-            .map(|(_, info)| info.soi_radius_km)
+        <Self as super::BodyQuery>::soi_radius_km_by_name(self, name)
     }
 
     pub(crate) fn resolved_perturbation_specs(&self) -> &[ResolvedPerturbationSpec] {
@@ -548,84 +539,43 @@ impl ResolvedEnvironment {
         &self,
         spacecraft: &crate::mission::spacecraft::Spacecraft,
     ) -> Vec<PerturbationConfig> {
-        self.inner
-            .perturbations
-            .iter()
-            .map(|perturbation| perturbation.to_config(spacecraft))
-            .collect()
+        <Self as super::PerturbationQuery>::perturbation_configs(self, spacecraft)
     }
 
     pub(crate) fn body_provider(&self, body: &BodyId) -> Option<&Arc<EphemerisProvider>> {
-        self.inner.body_providers.get(body)
+        <Self as super::ProviderQuery>::body_provider(self, body)
     }
 
     pub(crate) fn body_provider_by_name(&self, name: &str) -> Option<&Arc<EphemerisProvider>> {
-        self.inner
-            .body_providers
-            .iter()
-            .find(|(body_id, _)| body_id.as_str().eq_ignore_ascii_case(name))
-            .map(|(_, provider)| provider)
+        <Self as super::ProviderQuery>::body_provider_by_name(self, name)
     }
 
     pub(crate) fn body_id_by_name(&self, name: &str) -> Option<&BodyId> {
-        self.inner
-            .resolved_bodies
-            .keys()
-            .find(|body_id| body_id.as_str().eq_ignore_ascii_case(name))
-            .or_else(|| {
-                self.inner
-                    .body_providers
-                    .keys()
-                    .find(|body_id| body_id.as_str().eq_ignore_ascii_case(name))
-            })
-            .or_else(|| {
-                self.inner
-                    .rotation_providers
-                    .keys()
-                    .find(|body_id| body_id.as_str().eq_ignore_ascii_case(name))
-            })
+        <Self as super::BodyQuery>::body_id_by_name(self, name)
     }
 
     pub(crate) fn rotation_provider(&self, body: &BodyId) -> Option<&Arc<RotationProvider>> {
-        self.inner.rotation_providers.get(body)
+        <Self as super::ProviderQuery>::rotation_provider(self, body)
     }
 
     pub(crate) fn rotation_provider_by_name(&self, name: &str) -> Option<&Arc<RotationProvider>> {
-        self.inner
-            .rotation_providers
-            .iter()
-            .find(|(body_id, _)| body_id.as_str().eq_ignore_ascii_case(name))
-            .map(|(_, provider)| provider)
+        <Self as super::ProviderQuery>::rotation_provider_by_name(self, name)
     }
 
     pub(crate) fn sun_provider(&self) -> Option<&Arc<EphemerisProvider>> {
-        self.provider_for_name("sun")
+        <Self as super::ProviderQuery>::sun_provider(self)
     }
 
     pub(crate) fn central_body_provider(&self) -> Option<&Arc<EphemerisProvider>> {
-        self.inner
-            .central_body_id
-            .as_ref()
-            .and_then(|body_id| self.inner.body_providers.get(body_id))
+        <Self as super::ProviderQuery>::central_body_provider(self)
     }
 
     pub(crate) fn central_body_rotation(&self) -> Option<&Arc<RotationProvider>> {
-        self.inner
-            .central_body_id
-            .as_ref()
-            .and_then(|body_id| self.inner.rotation_providers.get(body_id))
+        <Self as super::ProviderQuery>::central_body_rotation(self)
     }
 
     pub(crate) fn cache_stats(&self) -> ProviderCacheStats {
-        ProviderCacheStats {
-            sun: self.sun_provider().map(|provider| provider.cache_stats()),
-            central_body: self
-                .central_body_provider()
-                .map(|provider| provider.cache_stats()),
-            rotation: self
-                .central_body_rotation()
-                .map(|provider| provider.cache_stats()),
-        }
+        <Self as super::EnvironmentQuery>::cache_stats(self)
     }
 
     fn provider_for_name(&self, name: &str) -> Option<&Arc<EphemerisProvider>> {
@@ -838,8 +788,8 @@ impl ResolvedDynamicsData {
             Self::NBody(data) => build_n_body_model_spec(
                 data.central_mu,
                 data.third_body_mus.clone(),
-                Arc::<[f64]>::from(data.third_body_positions_flat.clone()),
-                Arc::<[f64]>::from(data.sample_times_rel.clone()),
+                data.third_body_positions_flat.clone(),
+                data.sample_times_rel.clone(),
             ),
         }
     }
@@ -973,12 +923,12 @@ fn resolve_dynamics_data(
                 .iter()
                 .map(|body| body.as_str())
                 .collect();
-            let central_body = scenario
-                .central_body()
-                .expect("n-body scenario validation guarantees central_body");
+            let central_body = scenario.central_body().ok_or_else(|| {
+                LeibnizError::validation("n-body scenario requires a central_body")
+            })?;
             let epoch_et = scenario
                 .epoch_et()
-                .expect("n-body scenario validation guarantees epoch_et");
+                .ok_or_else(|| LeibnizError::validation("n-body scenario requires an epoch_et"))?;
             let t0 = t_eval.first().copied().unwrap_or(0.0);
             let tf = t_eval.last().copied().unwrap_or(t0);
             let ephemeris = build_nbody_ephemeris_from_registry(
@@ -1255,7 +1205,7 @@ fn resolve_nbody_body_handles(
     }
 
     let positions = Arc::<[f64]>::from(data.all_positions_flat.clone());
-    let times = Arc::<[f64]>::from(data.sample_times_rel.clone());
+    let times = data.sample_times_rel.clone();
     let n_samples = data.sample_times_rel.len();
 
     for body_id in &requirements.vector_bodies {
@@ -2063,11 +2013,8 @@ mod tests {
             } => {
                 assert!((central_mu - nbody.central_mu).abs() < 1.0e-12);
                 assert_eq!(mus, nbody.third_body_mus);
-                assert_eq!(
-                    positions.as_ref(),
-                    nbody.third_body_positions_flat.as_slice()
-                );
-                assert_eq!(sample_times.as_ref(), nbody.sample_times_rel.as_slice());
+                assert_eq!(positions.as_ref(), nbody.third_body_positions_flat.as_ref());
+                assert_eq!(sample_times.as_ref(), nbody.sample_times_rel.as_ref());
             }
             _ => panic!("expected n-body model spec"),
         }

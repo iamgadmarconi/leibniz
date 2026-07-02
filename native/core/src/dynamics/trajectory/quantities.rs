@@ -20,6 +20,15 @@ pub struct TrajectoryQuantities {
 ///
 /// `states_flat` is row-major n × 6: `[x₀, y₀, z₀, vx₀, vy₀, vz₀, x₁, …]`.
 /// `mu` is optional — if `None`, `specific_energy` is not computed.
+///
+/// # Panics
+///
+/// This function does not panic on a short `states_flat`. It iterates whole
+/// 6-element rows via `chunks_exact(6)` and processes at most `n_states` of
+/// them, so a trailing partial row or a `states_flat` shorter than
+/// `n_states * 6` simply yields fewer output rows instead of an out-of-bounds
+/// index. Callers that require exactly `n_states` rows must ensure
+/// `states_flat.len() >= n_states * 6`.
 pub fn compute_trajectory_quantities(
     states_flat: &[f64],
     n_states: usize,
@@ -31,26 +40,17 @@ pub fn compute_trajectory_quantities(
     let mut h_flat = Vec::with_capacity(n_states * 3);
     let mut h_mag = Vec::with_capacity(n_states);
 
-    for i in 0..n_states {
-        let base = i * 6;
-        let r = [
-            states_flat[base],
-            states_flat[base + 1],
-            states_flat[base + 2],
-        ];
-        let v = [
-            states_flat[base + 3],
-            states_flat[base + 4],
-            states_flat[base + 5],
-        ];
+    for row in states_flat.chunks_exact(6).take(n_states) {
+        let r = [row[0], row[1], row[2]];
+        let v = [row[3], row[4], row[5]];
 
         let r_mag = norm3(r);
         let v_mag = norm3(v);
         radius.push(r_mag);
         speed.push(v_mag);
 
-        if let Some(ref mut e) = energy {
-            e.push(0.5 * v_mag * v_mag - mu.unwrap() / r_mag);
+        if let (Some(e), Some(mu)) = (energy.as_mut(), mu) {
+            e.push(0.5 * v_mag * v_mag - mu / r_mag);
         }
 
         let h = cross3(r, v);

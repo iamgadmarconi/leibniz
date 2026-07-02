@@ -153,130 +153,13 @@ fn execute_step(
             v_inf: _,
             target_elements,
             body,
-        } => {
-            // When a target body is specified, convert to body-relative
-            // coordinates and switch to the body's mu for capture solving.
-            if let Some(body_name) = body {
-                let body_table = ctx.find_body(body_name).ok_or_else(|| {
-                    LeibnizError::validation(format!(
-                        "Capture body '{}' not found in ephemerides",
-                        body_name
-                    ))
-                })?;
-
-                let body_mu = body_table.mu();
-                let body_state = body_table.state_at(ctx.epoch);
-
-                // Convert spacecraft state to body-relative
-                let rel_state = [
-                    ctx.state[0] - body_state[0],
-                    ctx.state[1] - body_state[1],
-                    ctx.state[2] - body_state[2],
-                    ctx.state[3] - body_state[3],
-                    ctx.state[4] - body_state[4],
-                    ctx.state[5] - body_state[5],
-                ];
-
-                let mut capture_ctx = ctx.clone();
-                capture_ctx.state = rel_state;
-                capture_ctx.mu = body_mu;
-                capture_ctx.dynamics_mode = match ctx.dynamics_mode {
-                    DynamicsMode::NBody => DynamicsMode::NBody,
-                    _ => DynamicsMode::TwoBody { mu: body_mu },
-                };
-
-                // Use analytical capture for hyperbolic approach, NLP for bound orbits
-                let (r_rel, v_rel) = split_pos_vel(&capture_ctx.state);
-                let r_rel_mag = crate::math::numerics::math::norm3(r_rel);
-                let v_rel_mag = crate::math::numerics::math::norm3(v_rel);
-                let energy = v_rel_mag.powi(2) / 2.0 - body_mu / r_rel_mag;
-
-                let sma_target = target_elements.iter().find_map(|t| {
-                    if t.element == crate::mission::objectives::types::OrbitalElement::SemiMajorAxis
-                    {
-                        Some(t.value)
-                    } else {
-                        None
-                    }
-                });
-
-                let mut result = if energy > 0.0 {
-                    // Hyperbolic approach: select insertion strategy based on targets.
-                    let has_ecc = target_elements.iter().any(|t| {
-                        t.element == crate::mission::objectives::types::OrbitalElement::Eccentricity
-                    });
-                    let mut capture_result = if has_ecc && sma_target.is_some() {
-                        // Full multi-burn insertion when both SMA and eccentricity are targeted
-                        solve_multi_burn_insertion(&capture_ctx, target_elements)?
-                    } else if let Some(a_target) = sma_target {
-                        solve_capture_and_circularize(&capture_ctx, target_elements, a_target)?
-                    } else {
-                        solve_hyperbolic_capture(&capture_ctx, target_elements)?
-                    };
-
-                    // Tag VNB capture burns with the body's state at each burn's epoch
-                    retarget_step_plan_vnb_origins(&mut capture_result, body_name)?;
-
-                    // NLP only for remaining angular targets (if any)
-                    let angular_targets: Vec<_> = target_elements
-                        .iter()
-                        .filter(|t| {
-                            t.element
-                                != crate::mission::objectives::types::OrbitalElement::SemiMajorAxis
-                        })
-                        .copied()
-                        .collect();
-
-                    if !angular_targets.is_empty() {
-                        let mut phase2_ctx = capture_ctx;
-                        phase2_ctx.state = capture_result.final_state;
-                        phase2_ctx.epoch = capture_result.final_epoch;
-                        let refine = solve_element_targeting(
-                            &phase2_ctx,
-                            &angular_targets,
-                            2,
-                            integrator,
-                            strategy,
-                        )?;
-                        append_step_plan(&mut capture_result, &refine)?;
-                        capture_result.final_state = refine.final_state;
-                        capture_result.final_epoch = refine.final_epoch;
-                        capture_result.label = format!(
-                            "Capture + orbit adjust ({} commands, Δv {:.3} km/s)",
-                            capture_result.command_count(),
-                            capture_result.delta_v,
-                        );
-                    }
-
-                    capture_result
-                } else {
-                    // Already in bound orbit → NLP element targeting directly
-                    solve_element_targeting(&capture_ctx, target_elements, 2, integrator, strategy)?
-                };
-
-                // Convert final state back to heliocentric
-                let body_state_final = body_table.state_at(result.final_epoch);
-                result.final_state = [
-                    result.final_state[0] + body_state_final[0],
-                    result.final_state[1] + body_state_final[1],
-                    result.final_state[2] + body_state_final[2],
-                    result.final_state[3] + body_state_final[3],
-                    result.final_state[4] + body_state_final[4],
-                    result.final_state[5] + body_state_final[5],
-                ];
-
-                Ok(vec![result])
-            } else {
-                // Generic capture (no body switch) — same frame/mu
-                Ok(vec![solve_element_targeting(
-                    ctx,
-                    target_elements,
-                    2,
-                    integrator,
-                    strategy,
-                )?])
-            }
-        }
+        } => Ok(vec![solve_capture_step(
+            ctx,
+            target_elements,
+            body.as_deref(),
+            integrator,
+            strategy,
+        )?]),
 
         StepKind::MgaTour { .. } => {
             // MGA tour planning is expected to execute through the transfer
@@ -308,6 +191,133 @@ fn execute_step(
             }])
         }
     }
+}
+
+/// Solve a `StepKind::Capture` step.
+///
+/// When `body` is set, the spacecraft state is rotated into body-relative
+/// coordinates using the body's `mu`, the appropriate insertion strategy is
+/// selected from the target elements (hyperbolic-vs-bound energy classification,
+/// multi-burn / capture+circularize / hyperbolic-capture, plus phase-2 angular
+/// refinement), and the final state is round-tripped back to the heliocentric
+/// frame. Without a body it degrades to plain element targeting in the current
+/// frame.
+fn solve_capture_step(
+    ctx: &PlanningContext,
+    target_elements: &[crate::mission::objectives::types::ElementTarget],
+    body: Option<&str>,
+    integrator: IntegratorConfig,
+    strategy: SolverStrategy,
+) -> LeibnizResult<StepResult> {
+    // When a target body is specified, convert to body-relative
+    // coordinates and switch to the body's mu for capture solving.
+    let Some(body_name) = body else {
+        // Generic capture (no body switch) — same frame/mu
+        return solve_element_targeting(ctx, target_elements, 2, integrator, strategy);
+    };
+
+    let body_table = ctx.find_body(body_name).ok_or_else(|| {
+        LeibnizError::validation(format!(
+            "Capture body '{}' not found in ephemerides",
+            body_name
+        ))
+    })?;
+
+    let body_mu = body_table.mu();
+    let body_state = body_table.state_at(ctx.epoch);
+
+    // Convert spacecraft state to body-relative
+    let rel_state = [
+        ctx.state[0] - body_state[0],
+        ctx.state[1] - body_state[1],
+        ctx.state[2] - body_state[2],
+        ctx.state[3] - body_state[3],
+        ctx.state[4] - body_state[4],
+        ctx.state[5] - body_state[5],
+    ];
+
+    let mut capture_ctx = ctx.clone();
+    capture_ctx.state = rel_state;
+    capture_ctx.mu = body_mu;
+    capture_ctx.dynamics_mode = match ctx.dynamics_mode {
+        DynamicsMode::NBody => DynamicsMode::NBody,
+        _ => DynamicsMode::TwoBody { mu: body_mu },
+    };
+
+    // Use analytical capture for hyperbolic approach, NLP for bound orbits
+    let (r_rel, v_rel) = split_pos_vel(&capture_ctx.state);
+    let r_rel_mag = crate::math::numerics::math::norm3(r_rel);
+    let v_rel_mag = crate::math::numerics::math::norm3(v_rel);
+    let energy = v_rel_mag.powi(2) / 2.0 - body_mu / r_rel_mag;
+
+    let sma_target = target_elements.iter().find_map(|t| {
+        if t.element == crate::mission::objectives::types::OrbitalElement::SemiMajorAxis {
+            Some(t.value)
+        } else {
+            None
+        }
+    });
+
+    let mut result = if energy > 0.0 {
+        // Hyperbolic approach: select insertion strategy based on targets.
+        let has_ecc = target_elements
+            .iter()
+            .any(|t| t.element == crate::mission::objectives::types::OrbitalElement::Eccentricity);
+        let mut capture_result = if has_ecc && sma_target.is_some() {
+            // Full multi-burn insertion when both SMA and eccentricity are targeted
+            solve_multi_burn_insertion(&capture_ctx, target_elements)?
+        } else if let Some(a_target) = sma_target {
+            solve_capture_and_circularize(&capture_ctx, target_elements, a_target)?
+        } else {
+            solve_hyperbolic_capture(&capture_ctx, target_elements)?
+        };
+
+        // Tag VNB capture burns with the body's state at each burn's epoch
+        retarget_step_plan_vnb_origins(&mut capture_result, body_name)?;
+
+        // NLP only for remaining angular targets (if any)
+        let angular_targets: Vec<_> = target_elements
+            .iter()
+            .filter(|t| {
+                t.element != crate::mission::objectives::types::OrbitalElement::SemiMajorAxis
+            })
+            .copied()
+            .collect();
+
+        if !angular_targets.is_empty() {
+            let mut phase2_ctx = capture_ctx;
+            phase2_ctx.state = capture_result.final_state;
+            phase2_ctx.epoch = capture_result.final_epoch;
+            let refine =
+                solve_element_targeting(&phase2_ctx, &angular_targets, 2, integrator, strategy)?;
+            append_step_plan(&mut capture_result, &refine)?;
+            capture_result.final_state = refine.final_state;
+            capture_result.final_epoch = refine.final_epoch;
+            capture_result.label = format!(
+                "Capture + orbit adjust ({} commands, Δv {:.3} km/s)",
+                capture_result.command_count(),
+                capture_result.delta_v,
+            );
+        }
+
+        capture_result
+    } else {
+        // Already in bound orbit → NLP element targeting directly
+        solve_element_targeting(&capture_ctx, target_elements, 2, integrator, strategy)?
+    };
+
+    // Convert final state back to heliocentric
+    let body_state_final = body_table.state_at(result.final_epoch);
+    result.final_state = [
+        result.final_state[0] + body_state_final[0],
+        result.final_state[1] + body_state_final[1],
+        result.final_state[2] + body_state_final[2],
+        result.final_state[3] + body_state_final[3],
+        result.final_state[4] + body_state_final[4],
+        result.final_state[5] + body_state_final[5],
+    ];
+
+    Ok(result)
 }
 
 fn execute_sequence_objectives(
@@ -450,18 +460,18 @@ fn propagate_with_model(
     )?;
     let n = result.times.len();
     let dim = 6;
-    let idx = (n - 1) * dim;
+    let Some(last) = n.checked_sub(1) else {
+        return Err(LeibnizError::runtime(
+            "propagation returned no integration steps",
+        ));
+    };
+    let idx = last * dim;
+    let last_state = result.states_flat.get(idx..idx + dim).ok_or_else(|| {
+        LeibnizError::runtime("propagation state buffer is shorter than the reported step count")
+    })?;
     Ok((
-        [
-            result.states_flat[idx],
-            result.states_flat[idx + 1],
-            result.states_flat[idx + 2],
-        ],
-        [
-            result.states_flat[idx + 3],
-            result.states_flat[idx + 4],
-            result.states_flat[idx + 5],
-        ],
+        [last_state[0], last_state[1], last_state[2]],
+        [last_state[3], last_state[4], last_state[5]],
     ))
 }
 
@@ -607,9 +617,8 @@ pub(crate) fn refine_with_primer(
     // based on primer violations instead of heuristic magnitude tweaking.
     if let Some(ref targets) = result.report.element_targets
         && !targets.is_empty()
-        && !result.report.steps_completed.is_empty()
+        && let Some(last_step) = result.report.steps_completed.last()
     {
-        let last_step = result.report.steps_completed.last().unwrap();
         match solve_element_targeting_with_primer_loop(
             ctx,
             targets,
@@ -805,13 +814,13 @@ mod tests {
                 earliest: 0.0,
                 latest: 10.0,
             },
-            model_spec: crate::dynamics::dynamics::ModelSpec::Cr3bp {
+            model_spec: Arc::new(crate::dynamics::dynamics::ModelSpec::Cr3bp {
                 mu: crate::runtime::units::GravParam::new(0.0121505856),
                 scaling: Some(crate::dynamics::dynamics::Cr3bpScaling {
                     l_star: 384400.0,
                     t_star: 375200.0,
                 }),
-            },
+            }),
             time_origin_epoch: 0.0,
             environment: erased_environment(ResolvedDynamicsData::Cr3bp {
                 mass_ratio: 0.0121505856,
@@ -842,9 +851,9 @@ mod tests {
                 earliest: 0.0,
                 latest: 100.0,
             },
-            model_spec: crate::dynamics::dynamics::ModelSpec::TwoBody {
+            model_spec: Arc::new(crate::dynamics::dynamics::ModelSpec::TwoBody {
                 mu: crate::runtime::units::GravParam::new(398600.4418),
-            },
+            }),
             time_origin_epoch: 0.0,
             environment: erased_environment(ResolvedDynamicsData::TwoBody { mu: 398600.4418 }),
         }
@@ -922,9 +931,9 @@ mod tests {
                     earliest: 0.0,
                     latest: 10.0,
                 },
-                model_spec: crate::dynamics::dynamics::ModelSpec::TwoBody {
+                model_spec: Arc::new(crate::dynamics::dynamics::ModelSpec::TwoBody {
                     mu: crate::runtime::units::GravParam::new(398600.4418),
-                },
+                }),
                 time_origin_epoch: 0.0,
                 environment: erased_environment(ResolvedDynamicsData::TwoBody { mu: 398600.4418 }),
             },
@@ -976,9 +985,9 @@ mod tests {
                 earliest: 0.0,
                 latest: 60.0,
             },
-            model_spec: crate::dynamics::dynamics::ModelSpec::TwoBody {
+            model_spec: Arc::new(crate::dynamics::dynamics::ModelSpec::TwoBody {
                 mu: crate::runtime::units::GravParam::new(398600.4418),
-            },
+            }),
             time_origin_epoch: 0.0,
             environment: erased_environment(ResolvedDynamicsData::TwoBody { mu: 398600.4418 }),
         }) {

@@ -9,9 +9,7 @@ use crate::{
     dynamics::{
         dynamics::{ModelSpec, n_body::NBody, providers::EnvironmentQuery},
         integrators::IntegratorConfig,
-        maneuvers::types::{
-            EventBodyRef, EventCondition, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan,
-        },
+        maneuvers::types::{EventCondition, ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         propagation::SharedPropagationContext,
     },
     environment::bodies::CelestialBody,
@@ -356,6 +354,10 @@ impl PreparedPlanningBody<'_> {
 }
 
 /// Everything the planner needs to formulate an optimization problem.
+///
+/// Cloning is cheap: every field is either `Copy` or reference-counted, so
+/// step threading and optimizer closures may clone the context freely without
+/// deep-copying model tables or resolved environment data.
 #[derive(Clone)]
 pub(crate) struct PreparedPlanningContext {
     /// Current spacecraft state [x, y, z, vx, vy, vz] (km, km/s).
@@ -370,8 +372,9 @@ pub(crate) struct PreparedPlanningContext {
     pub integrator: IntegratorConfig,
     /// Planning window prepared for time-varying body access.
     pub planning_window: TimeWindow,
-    /// Canonical model identity for repeated propagation reuse.
-    pub(crate) model_spec: ModelSpec,
+    /// Canonical model identity for repeated propagation reuse, shared so
+    /// context clones never deep-copy potentially large model tables.
+    pub(crate) model_spec: Arc<ModelSpec>,
     /// Scenario epoch used as the relative-time origin for prepared body access.
     /// Canonical prepared environment projection for planning.
     pub(crate) time_origin_epoch: f64,
@@ -397,11 +400,14 @@ impl fmt::Debug for PreparedPlanningContext {
 
 impl PreparedPlanningContext {
     pub(crate) fn model_spec(&self) -> &ModelSpec {
-        &self.model_spec
+        self.model_spec.as_ref()
     }
 
     pub(crate) fn shared_propagation_context(&self) -> SharedPropagationContext {
-        SharedPropagationContext::from_resolved(self.environment.clone(), self.model_spec.clone())
+        SharedPropagationContext::from_resolved(
+            self.environment.clone(),
+            self.model_spec.as_ref().clone(),
+        )
     }
 
     /// Resolve an `AltitudeOrRadius` to an absolute radius.
@@ -421,102 +427,12 @@ impl PreparedPlanningContext {
         self.environment.central_body().map(|body| body.radius_km)
     }
 
-    pub fn has_body(&self, name: &str) -> bool {
-        self.environment.body_provider_by_name(name).is_some()
-    }
-
     pub(crate) fn find_body(&self, name: &str) -> Option<PreparedPlanningBody<'_>> {
         Some(PreparedPlanningBody {
             provider: self.environment.body_provider_by_name(name)?,
             body: self.environment.resolved_body_by_name(name)?,
             time_origin_epoch: self.time_origin_epoch,
         })
-    }
-
-    pub fn body_state(&self, name: &str, epoch_et: f64) -> Option<[f64; 6]> {
-        let sample_time = self.relative_time(epoch_et);
-        self.environment
-            .body_provider_by_name(name)
-            .map(|provider| provider.state_at(sample_time))
-    }
-
-    pub fn body_position(&self, name: &str, epoch_et: f64) -> Option<[f64; 3]> {
-        let sample_time = self.relative_time(epoch_et);
-        self.environment
-            .body_provider_by_name(name)
-            .map(|provider| provider.position_at(sample_time))
-    }
-
-    pub fn body_velocity(&self, name: &str, epoch_et: f64) -> Option<[f64; 3]> {
-        let sample_time = self.relative_time(epoch_et);
-        self.environment
-            .body_provider_by_name(name)
-            .map(|provider| provider.velocity_at(sample_time))
-    }
-
-    pub fn body_mu(&self, name: &str) -> Option<f64> {
-        self.environment
-            .resolved_body_by_name(name)
-            .map(|body| body.mu_km3_s2)
-    }
-
-    pub fn body_radius(&self, name: &str) -> Option<f64> {
-        self.environment
-            .resolved_body_by_name(name)
-            .map(|body| body.radius_km)
-    }
-
-    pub fn body_soi_radius(&self, name: &str) -> Option<f64> {
-        self.environment.soi_radius_km_by_name(name)
-    }
-
-    pub fn minimum_flyby_radius(&self, name: &str) -> Option<f64> {
-        self.environment
-            .resolved_body_by_name(name)
-            .map(|body| body.radius_km + body.physical.min_flyby_altitude_km)
-    }
-
-    pub(crate) fn body_state_by_ref(
-        &self,
-        body_ref: &EventBodyRef,
-        epoch_et: f64,
-    ) -> Option<[f64; 6]> {
-        let sample_time = self.relative_time(epoch_et);
-        match body_ref {
-            EventBodyRef::Index(index) => self
-                .environment
-                .body_order()
-                .get(*index)
-                .and_then(|body_id| self.environment.body_provider(body_id))
-                .map(|provider| provider.state_at(sample_time)),
-            EventBodyRef::Name(name) => self
-                .environment
-                .body_provider_by_name(name)
-                .map(|provider| provider.state_at(sample_time)),
-        }
-    }
-
-    pub(crate) fn body_radius_by_ref(&self, body_ref: &EventBodyRef) -> Option<f64> {
-        match body_ref {
-            EventBodyRef::Index(index) => self
-                .environment
-                .body_order()
-                .get(*index)
-                .and_then(|body_id| self.environment.resolved_body(body_id))
-                .map(|body| body.radius_km),
-            EventBodyRef::Name(name) => self.body_radius(name),
-        }
-    }
-
-    pub(crate) fn body_soi_radius_by_ref(&self, body_ref: &EventBodyRef) -> Option<f64> {
-        match body_ref {
-            EventBodyRef::Index(index) => self
-                .environment
-                .body_order()
-                .get(*index)
-                .and_then(|body_id| self.environment.soi_radius_km(body_id)),
-            EventBodyRef::Name(name) => self.body_soi_radius(name),
-        }
     }
 
     pub(crate) fn build_nbody_model(
@@ -620,8 +536,8 @@ mod architecture_tests {
             "prepared planning context should store Arc<dyn EnvironmentQuery>",
         );
         assert!(
-            production_surface.contains("model_spec: ModelSpec"),
-            "prepared planning context should cache canonical model identity"
+            production_surface.contains("model_spec: Arc<ModelSpec>"),
+            "prepared planning context should cache shared canonical model identity"
         );
         assert!(
             production_surface.contains("fn model_spec(&self) -> &ModelSpec"),

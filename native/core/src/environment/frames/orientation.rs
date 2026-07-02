@@ -82,12 +82,29 @@ pub fn axes_rotation_to_j2000(
 /// For `BodyFixed` axes, uses `pxform_batch` under a single SPICE lock.
 /// For `LocalOrbital` axes, `spacecraft_states[i]` supplies the state at `epochs[i]`.
 /// For all other axes, loops over [`axes_rotation_to_j2000`].
+///
+/// # Errors
+///
+/// Returns [`LeibnizError::validation`] when `spacecraft_states` is `Some` but
+/// its length does not match `epochs.len()`; each epoch index is used to key
+/// into `spacecraft_states`, so a shorter slice must be rejected rather than
+/// indexed out of bounds.
 pub fn axes_rotation_to_j2000_batch(
     axes: &FrameAxes,
     epochs: &[f64],
     ctx: &Context<'_>,
     spacecraft_states: Option<&[&[f64; 6]]>,
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+    if let Some(states) = spacecraft_states {
+        if states.len() != epochs.len() {
+            return Err(LeibnizError::validation(format!(
+                "spacecraft_states length {} does not match epochs length {}",
+                states.len(),
+                epochs.len()
+            )));
+        }
+    }
+
     // Body-fixed fast path: pxform_batch under single lock
     if let FrameAxes::BodyFixed(body) = axes {
         let sp = ctx.spice();
@@ -145,6 +162,13 @@ pub fn rotation_between(
 /// Batch variant of [`rotation_between`].
 ///
 /// For `BodyFixed` target axes, uses `pxform_batch` internally.
+///
+/// # Errors
+///
+/// Returns [`LeibnizError::validation`] when `spacecraft_states` is `Some` but
+/// its length does not match `epochs.len()`; each epoch index is used to key
+/// into `spacecraft_states`, so a length mismatch must be rejected rather than
+/// indexed out of bounds.
 pub fn rotation_between_batch(
     source: &FrameAxes,
     target: &FrameAxes,
@@ -152,6 +176,16 @@ pub fn rotation_between_batch(
     ctx: &Context<'_>,
     spacecraft_states: Option<&[&[f64; 6]]>,
 ) -> LeibnizResult<Vec<[[f64; 3]; 3]>> {
+    if let Some(states) = spacecraft_states {
+        if states.len() != epochs.len() {
+            return Err(LeibnizError::validation(format!(
+                "spacecraft_states length {} does not match epochs length {}",
+                states.len(),
+                epochs.len()
+            )));
+        }
+    }
+
     if source == target {
         let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         return Ok(vec![id; epochs.len()]);

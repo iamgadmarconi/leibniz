@@ -23,6 +23,12 @@ use crate::{
     },
 };
 
+/// Upper bound on the number of coarse samples [`compute_access`] will
+/// materialize, to keep caller-controlled `time_span`/`sample_step_s` inputs
+/// from triggering an unbounded allocation. Chosen generously (100 million
+/// samples ≈ 1.6 GiB of `f64` scratch) so only pathological inputs are rejected.
+const MAX_ACCESS_SAMPLES: usize = 100_000_000;
+
 // ---------------------------------------------------------------------------
 // AccessConfig
 // ---------------------------------------------------------------------------
@@ -103,6 +109,15 @@ pub struct AccessWindow {
 /// * `time_span` — `(start_et, end_et)` bounding the search interval.
 /// * `sample_step_s` — Sample interval in seconds for the coarse pass.
 /// * `config` — Algorithm tuning parameters.
+///
+/// # Errors
+///
+/// Returns [`LeibnizError::validation`] when:
+/// - `time_span.1 <= time_span.0` (the end epoch is not after the start),
+/// - `sample_step_s` is not positive and finite,
+/// - `constraints` is empty (at least one constraint is required), or
+/// - the requested `time_span`/`sample_step_s` would require more than
+///   [`MAX_ACCESS_SAMPLES`] coarse samples (guards against unbounded allocation).
 pub fn compute_access(
     observer: &dyn StateProvider,
     target: &dyn StateProvider,
@@ -129,8 +144,21 @@ pub fn compute_access(
         ));
     }
 
-    // Build sample times
-    let n_samples = ((time_span.1 - time_span.0) / sample_step_s).ceil() as usize + 1;
+    // Build sample times.
+    //
+    // `n_samples` is derived from caller-controlled inputs. Guard against an
+    // astronomically large sample count (a tiny `sample_step_s` over a huge
+    // `time_span`) that would otherwise abort the process via allocation
+    // failure while materializing `times`/`g_values`. Return a validation error
+    // instead so a library caller cannot trigger an OOM abort.
+    let raw_n_samples = ((time_span.1 - time_span.0) / sample_step_s).ceil();
+    if !raw_n_samples.is_finite() || raw_n_samples > MAX_ACCESS_SAMPLES as f64 {
+        return Err(LeibnizError::validation(format!(
+            "access sampling requires too many samples ({raw_n_samples}); \
+             reduce time_span or increase sample_step_s (max {MAX_ACCESS_SAMPLES})"
+        )));
+    }
+    let n_samples = raw_n_samples as usize + 1;
     let times: Vec<f64> = (0..n_samples)
         .map(|i| (time_span.0 + i as f64 * sample_step_s).min(time_span.1))
         .collect();

@@ -257,16 +257,34 @@ pub fn poly_poisson(
 // Evaluation
 // ---------------------------------------------------------------------------
 
+/// Maximum polynomial degree supported by [`poly_evaluate`]'s fixed power table.
+///
+/// The power table is `[[C64; POW_TABLE_LEN]; N_VARS]` and is indexed by
+/// exponent `e` in `0..=degree`, so `degree` must be strictly less than this.
+const POW_TABLE_LEN: usize = 64;
+
 /// Evaluate a homogeneous degree-`degree` polynomial at a complex point.
 /// Uses a pre-computed power table to avoid redundant exponentiation.
 /// Matches Python's `_poly_evaluate`.
+///
+/// # Panics
+/// Panics (in debug builds) if `degree >= 64`: the internal power table has a
+/// fixed capacity of 64 exponents (`0..=63`), so a homogeneous degree of 64 or
+/// more would index out of bounds. This mirrors the crate-wide `max_deg`
+/// clamp of 63 (see `IndexTables`), so within-contract polynomials never hit
+/// this bound.
 pub fn poly_evaluate(p: &[C64], degree: usize, point: &[C64; N_VARS], tables: &IndexTables) -> C64 {
     if p.is_empty() {
         return C64::new(0.0, 0.0);
     }
 
+    debug_assert!(
+        degree < POW_TABLE_LEN,
+        "poly_evaluate: degree {degree} exceeds power-table capacity {POW_TABLE_LEN}"
+    );
+
     // Build power table: pow_table[v][e] = point[v]^e
-    let mut pow_table = [[C64::new(0.0, 0.0); 64]; N_VARS];
+    let mut pow_table = [[C64::new(0.0, 0.0); POW_TABLE_LEN]; N_VARS];
     for v in 0..N_VARS {
         pow_table[v][0] = C64::new(1.0, 0.0);
         for e in 1..=degree {

@@ -169,6 +169,13 @@ impl NativeSpiceBackend {
         input_frame: &str,
         output_frame: &str,
     ) -> LeibnizResult<Vec<[f64; 6]>> {
+        if states.len() != times.len() {
+            return Err(LeibnizError::validation(format!(
+                "offset_to_heliocentric: states.len() ({}) != times.len() ({})",
+                states.len(),
+                times.len()
+            )));
+        }
         // Rotation matrix (identity when frames match)
         let needs_rotation = input_frame != output_frame;
         let rot = if needs_rotation && !times.is_empty() {

@@ -1,6 +1,6 @@
 use native_core::dynamics::cr3bp::{
-    Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpPeriodicOrbitFamily,
-    Cr3bpZenith, OrbitFamilySeedRequest,
+    Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpManifoldIntegrator,
+    Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest,
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -309,11 +309,11 @@ impl ManifoldConfig {
         }
     }
 
-    pub(crate) fn method_str(&self) -> &'static str {
+    pub(crate) fn manifold_integrator(&self) -> Cr3bpManifoldIntegrator {
         match self.method.as_str() {
-            "fixed" => "fixed",
-            "symplectic" => "symplectic",
-            _ => "adaptive",
+            "fixed" => Cr3bpManifoldIntegrator::Fixed,
+            "symplectic" => Cr3bpManifoldIntegrator::Symplectic,
+            _ => Cr3bpManifoldIntegrator::Adaptive,
         }
     }
 }

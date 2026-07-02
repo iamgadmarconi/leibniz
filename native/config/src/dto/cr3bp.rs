@@ -16,7 +16,7 @@ use native_core::dynamics::{
     center_manifold::{CenterManifoldSeedingStrategy, CenterSectionCoord},
     cr3bp::{
         Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection,
-        Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
+        Cr3bpManifoldIntegrator, Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
         service::{Cr3bpInitialConditionFamily, Cr3bpOrbitFamilyTarget},
     },
 };
@@ -385,11 +385,10 @@ impl Cr3bpManifoldDirectionDto {
 
 /// Integrator family for manifold-branch propagation.
 ///
-/// The core manifold routine keys off a `&'static str` method tag: `fixed`
-/// selects a fixed-step Runge-Kutta of the requested `order` (4/6/8), while
-/// `adaptive` and `symplectic` both resolve to DOP853. This enum enumerates the
-/// exact vocabulary the core matcher understands (the core helper is not
-/// public, so the vocabulary is mirrored here) and lowers to that static tag.
+/// Mirrors the core [`Cr3bpManifoldIntegrator`] enum: `fixed` selects a
+/// fixed-step Runge-Kutta of the requested `order` (4/6/8), while `adaptive`
+/// and `symplectic` both resolve to DOP853 in the current core build. Lowers to
+/// that enum via [`Cr3bpManifoldMethodDto::into_core`].
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -403,11 +402,11 @@ pub enum Cr3bpManifoldMethodDto {
 }
 
 impl Cr3bpManifoldMethodDto {
-    pub(crate) fn into_core(self) -> &'static str {
+    pub(crate) fn into_core(self) -> Cr3bpManifoldIntegrator {
         match self {
-            Cr3bpManifoldMethodDto::Fixed => "fixed",
-            Cr3bpManifoldMethodDto::Adaptive => "adaptive",
-            Cr3bpManifoldMethodDto::Symplectic => "symplectic",
+            Cr3bpManifoldMethodDto::Fixed => Cr3bpManifoldIntegrator::Fixed,
+            Cr3bpManifoldMethodDto::Adaptive => Cr3bpManifoldIntegrator::Adaptive,
+            Cr3bpManifoldMethodDto::Symplectic => Cr3bpManifoldIntegrator::Symplectic,
         }
     }
 }

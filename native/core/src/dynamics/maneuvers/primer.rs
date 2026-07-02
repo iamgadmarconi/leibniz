@@ -1,31 +1,28 @@
+//! Primer vector theory for fuel-optimal impulsive trajectory analysis.
+//!
+//! The primer vector p(t) is the costate associated with velocity in the
+//! optimal control formulation of impulsive trajectory design. It satisfies
+//! the adjoint equations and provides necessary conditions (Lawden, 1963)
+//! for a multi-impulse trajectory to be fuel-optimal:
+//!
+//! 1. At each impulse: |p| = 1, p aligned with delta-v direction
+//! 2. On coast arcs: |p(t)| <= 1
+//! 3. At each impulse: d|p|/dt = 0 (primer magnitude at local max)
+//!
+//! Violations of these conditions indicate how to improve the trajectory:
+//! add burns where |p| > 1 on coasts, remove burns where |p| < 1, or
+//! shift burn times where d|p|/dt != 0.
 use super::{
     segment::linspace,
     types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
 };
-/// Primer vector theory for fuel-optimal impulsive trajectory analysis.
-///
-/// The primer vector p(t) is the costate associated with velocity in the
-/// optimal control formulation of impulsive trajectory design. It satisfies
-/// the adjoint equations and provides necessary conditions (Lawden, 1963)
-/// for a multi-impulse trajectory to be fuel-optimal:
-///
-/// 1. At each impulse: |p| = 1, p aligned with delta-v direction
-/// 2. On coast arcs: |p(t)| <= 1
-/// 3. At each impulse: d|p|/dt = 0 (primer magnitude at local max)
-///
-/// Violations of these conditions indicate how to improve the trajectory:
-/// add burns where |p| > 1 on coasts, remove burns where |p| < 1, or
-/// shift burn times where d|p|/dt != 0.
-use crate::{
-    dynamics::dynamics::{DynamicsModel, PropagationDynamics},
-    dynamics::propagation::SharedPropagationContext,
-};
 use crate::{
     dynamics::{
+        dynamics::{DynamicsModel, PropagationDynamics},
         integrators::{self, IntegratorConfig},
         propagation::{
             EventOptions, ManeuverExecutionReport, ManeuverOutcomeKind, ManeuverOutcomeStatus,
-            PropagationResponse,
+            PropagationResponse, SharedPropagationContext,
         },
         trajectory::Trajectory,
     },
@@ -932,6 +929,18 @@ fn improve_trajectory(
 // Primer optimization
 // ---------------------------------------------------------------------------
 
+/// Reduce a plan to its validated, impulsive-only form used by the primer
+/// optimization loop: the impulsive burns of `plan`, re-wrapped and re-validated
+/// through [`ManeuverPlan::new`]. This is idempotent for plans that are already
+/// impulsive-only (such as those returned by [`improve_trajectory`]).
+fn prepared_impulsive_plan(plan: &ManeuverPlan) -> LeibnizResult<ManeuverPlan> {
+    let burns = plan.impulsive_burns().cloned().collect::<Vec<_>>();
+    Ok(
+        ManeuverPlan::new(burns.into_iter().map(ManeuverCommand::Impulsive).collect())?
+            .into_inner(),
+    )
+}
+
 /// Iteratively optimize a trajectory using primer vector theory.
 ///
 /// Starting from an initial maneuver plan, repeatedly analyze the trajectory
@@ -952,8 +961,13 @@ pub(crate) fn optimize_primer(
     }
 
     let initial_dv = initial_plan.impulsive_delta_v_sum_km_s();
-    let mut current_plan = initial_plan.clone();
-    let mut best_plan = initial_plan.clone();
+    // Normalize the initial plan to its validated, impulsive-only form once.
+    // Every plan produced inside the loop (`improve_trajectory`) is already in
+    // this form, so `current_plan`/`best_plan` can be borrowed directly by the
+    // propagate/analyze passes without re-cloning and re-validating each
+    // iteration.
+    let mut current_plan = prepared_impulsive_plan(initial_plan)?;
+    let mut best_plan = current_plan.clone();
     let mut best_dv = initial_dv;
     let mut dv_history = vec![initial_dv];
     let mut converged = false;
@@ -964,18 +978,10 @@ pub(crate) fn optimize_primer(
         iterations = iter + 1;
 
         // Propagate trajectory with current plan
-        let current_burns = current_plan.impulsive_burns().cloned().collect::<Vec<_>>();
-        let prepared_plan = ManeuverPlan::new(
-            current_burns
-                .into_iter()
-                .map(ManeuverCommand::Impulsive)
-                .collect(),
-        )?
-        .into_inner();
         let response = propagate_plan_response(
             model,
             y0,
-            &prepared_plan,
+            &current_plan,
             t_span,
             spec.analysis.integrator,
             spec.steps_per_segment,
@@ -983,7 +989,7 @@ pub(crate) fn optimize_primer(
         )?;
 
         // Analyze primer
-        let analysis = analyze_primer(model, &response, &prepared_plan, &spec.analysis)?;
+        let analysis = analyze_primer(model, &response, &current_plan, &spec.analysis)?;
 
         if analysis.is_optimal {
             converged = true;
@@ -1005,7 +1011,7 @@ pub(crate) fn optimize_primer(
         }
 
         // Improve
-        let new_plan = improve_trajectory(&prepared_plan, &analysis)?;
+        let new_plan = improve_trajectory(&current_plan, &analysis)?;
         let dv_new = new_plan.impulsive_delta_v_sum_km_s();
         dv_history.push(dv_new);
 
@@ -1026,25 +1032,17 @@ pub(crate) fn optimize_primer(
             current_plan = new_plan;
 
             // Re-analyze final state
-            let current_burns = current_plan.impulsive_burns().cloned().collect::<Vec<_>>();
-            let prepared_plan = ManeuverPlan::new(
-                current_burns
-                    .into_iter()
-                    .map(ManeuverCommand::Impulsive)
-                    .collect(),
-            )?
-            .into_inner();
             let response_final = propagate_plan_response(
                 model,
                 y0,
-                &prepared_plan,
+                &current_plan,
                 t_span,
                 spec.analysis.integrator,
                 spec.steps_per_segment,
                 shared_context,
             )?;
             let analysis_final =
-                analyze_primer(model, &response_final, &prepared_plan, &spec.analysis)?;
+                analyze_primer(model, &response_final, &current_plan, &spec.analysis)?;
             converged = analysis_final.is_optimal;
             final_analysis = Some(analysis_final);
             break;

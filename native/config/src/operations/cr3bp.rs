@@ -699,85 +699,197 @@ fn build_center_manifold_lift_output(
 
 // ── Dispatch entry points ────────────────────────────────────────────────────
 
+/// Per-sub-operation descriptor: one entry wires the run, validate, and
+/// example handlers for a `cr3bp-*` operation, so the three dispatch surfaces
+/// below cannot list diverging operation sets.
+struct Cr3bpOperation {
+    /// Full catalog name (`cr3bp-<sub>`).
+    name: &'static str,
+    /// Deserialize, lower, run, and shape the operation.
+    run: fn(Value, Context<'_>) -> Result<OperationOutput, CliError>,
+    /// Deserialize + lower without invoking the (expensive) service.
+    validate: fn(Value) -> Result<(), CliError>,
+    /// Canonical example envelope.
+    example: fn() -> Value,
+}
+
+/// The CR3BP sub-operation table: each operation is defined exactly once.
+static CR3BP_OPERATIONS: &[Cr3bpOperation] = &[
+    Cr3bpOperation {
+        name: "cr3bp-libration-points",
+        run: run_libration_points,
+        validate: validate_libration_points,
+        example: libration_points_example,
+    },
+    Cr3bpOperation {
+        name: "cr3bp-initial-condition",
+        run: run_initial_condition,
+        validate: validate_initial_condition,
+        example: initial_condition_example,
+    },
+    Cr3bpOperation {
+        name: "cr3bp-orbit-family",
+        run: run_orbit_family,
+        validate: validate_orbit_family,
+        example: orbit_family_example,
+    },
+    Cr3bpOperation {
+        name: "cr3bp-manifold",
+        run: run_manifold,
+        validate: validate_manifold,
+        example: manifold_example,
+    },
+    Cr3bpOperation {
+        name: "cr3bp-state-geometry",
+        run: run_state_geometry,
+        validate: validate_state_geometry,
+        example: state_geometry_example,
+    },
+    Cr3bpOperation {
+        name: "cr3bp-heteroclinic",
+        run: run_heteroclinic,
+        validate: validate_heteroclinic,
+        example: heteroclinic_example,
+    },
+    Cr3bpOperation {
+        name: "cr3bp-center-manifold",
+        run: run_center_manifold,
+        validate: validate_center_manifold,
+        example: center_manifold_example,
+    },
+    Cr3bpOperation {
+        name: "cr3bp-center-manifold-map",
+        run: run_center_manifold_map,
+        validate: validate_center_manifold_map,
+        example: center_manifold_map_example,
+    },
+    Cr3bpOperation {
+        name: "cr3bp-center-manifold-lift",
+        run: run_center_manifold_lift,
+        validate: validate_center_manifold_lift,
+        example: center_manifold_lift_example,
+    },
+];
+
+/// Look up a CR3BP sub-operation descriptor by its full catalog name.
+fn find(operation: &str) -> Option<&'static Cr3bpOperation> {
+    CR3BP_OPERATIONS.iter().find(|op| op.name == operation)
+}
+
+/// Deserialize an operation `spec` into its mirror DTO, rooting errors at
+/// `/spec`.
+fn spec_dto<T: serde::de::DeserializeOwned>(spec: Value) -> Result<T, CliError> {
+    serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))
+}
+
+// ── Per-sub-operation run handlers ───────────────────────────────────────────
+
+fn run_libration_points(spec: Value, _ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+    let request = libration_points_request_from_dto(spec_dto(spec)?)?;
+    // Capture the distance scale before the request is consumed so the
+    // output can dimensionalize the libration-point positions.
+    let distance_scale_km = request.system.distance_scale_km;
+    let result = Cr3bpService::generate_libration_points(request).map_err(CliError::from)?;
+    build_libration_points_output(&result.points, distance_scale_km)
+}
+
+fn run_initial_condition(spec: Value, _ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+    let request = initial_condition_request_from_dto(spec_dto(spec)?)?;
+    let result = Cr3bpService::generate_initial_condition(request).map_err(CliError::from)?;
+    build_initial_condition_output(&result)
+}
+
+fn run_orbit_family(spec: Value, ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+    let request = orbit_family_request_from_dto(spec_dto(spec)?)?;
+    let result = Cr3bpService::generate_orbit_family(request, ctx).map_err(CliError::from)?;
+    build_orbit_family_output(&result)
+}
+
+fn run_manifold(spec: Value, _ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+    let request = manifold_request_from_dto(spec_dto(spec)?)?;
+    let result = Cr3bpService::run_manifold(request).map_err(CliError::from)?;
+    build_manifold_output(&result)
+}
+
+fn run_state_geometry(spec: Value, ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+    let request = state_geometry_request_from_dto(spec_dto(spec)?)?;
+    let result = Cr3bpService::state_geometry(request, ctx).map_err(CliError::from)?;
+    build_state_geometry_output(&result)
+}
+
+fn run_heteroclinic(spec: Value, ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+    let request = heteroclinic_request_from_dto(spec_dto(spec)?)?;
+    let result =
+        Cr3bpService::generate_heteroclinic_connections(request, ctx).map_err(CliError::from)?;
+    build_heteroclinic_output(&result)
+}
+
+fn run_center_manifold(spec: Value, _ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+    let request = center_manifold_request_from_dto(spec_dto(spec)?)?;
+    let result = Cr3bpService::generate_center_manifold(request).map_err(CliError::from)?;
+    build_center_manifold_output(&result)
+}
+
+fn run_center_manifold_map(spec: Value, _ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+    let request = center_manifold_map_request_from_dto(spec_dto(spec)?)?;
+    let result = Cr3bpService::generate_center_manifold_map(request).map_err(CliError::from)?;
+    build_center_manifold_map_output(&result)
+}
+
+fn run_center_manifold_lift(spec: Value, _ctx: Context<'_>) -> Result<OperationOutput, CliError> {
+    let request = center_manifold_lift_request_from_dto(spec_dto(spec)?)?;
+    let result = Cr3bpService::lift_center_manifold_point(request).map_err(CliError::from)?;
+    build_center_manifold_lift_output(&result)
+}
+
+// ── Per-sub-operation validate handlers ──────────────────────────────────────
+
+fn validate_libration_points(spec: Value) -> Result<(), CliError> {
+    libration_points_request_from_dto(spec_dto(spec)?).map(|_| ())
+}
+
+fn validate_initial_condition(spec: Value) -> Result<(), CliError> {
+    initial_condition_request_from_dto(spec_dto(spec)?).map(|_| ())
+}
+
+fn validate_orbit_family(spec: Value) -> Result<(), CliError> {
+    orbit_family_request_from_dto(spec_dto(spec)?).map(|_| ())
+}
+
+fn validate_manifold(spec: Value) -> Result<(), CliError> {
+    manifold_request_from_dto(spec_dto(spec)?).map(|_| ())
+}
+
+fn validate_state_geometry(spec: Value) -> Result<(), CliError> {
+    state_geometry_request_from_dto(spec_dto(spec)?).map(|_| ())
+}
+
+fn validate_heteroclinic(spec: Value) -> Result<(), CliError> {
+    heteroclinic_request_from_dto(spec_dto(spec)?).map(|_| ())
+}
+
+fn validate_center_manifold(spec: Value) -> Result<(), CliError> {
+    center_manifold_request_from_dto(spec_dto(spec)?).map(|_| ())
+}
+
+fn validate_center_manifold_map(spec: Value) -> Result<(), CliError> {
+    center_manifold_map_request_from_dto(spec_dto(spec)?).map(|_| ())
+}
+
+fn validate_center_manifold_lift(spec: Value) -> Result<(), CliError> {
+    center_manifold_lift_request_from_dto(spec_dto(spec)?).map(|_| ())
+}
+
+// ── Public dispatch surface ──────────────────────────────────────────────────
+
 /// Deserialize, lower, run, and shape a CR3BP operation.
 ///
 /// The concrete sub-operation is the full catalog name (`cr3bp-<sub>`) the CLI
 /// selected. All Chunk A operations run under the analytic backend.
 pub fn run(operation: &str, spec: Value, ctx: Context<'_>) -> Result<OperationOutput, CliError> {
-    match operation {
-        "cr3bp-libration-points" => {
-            let dto: Cr3bpLibrationPointsDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            let request = libration_points_request_from_dto(dto)?;
-            // Capture the distance scale before the request is consumed so the
-            // output can dimensionalize the libration-point positions.
-            let distance_scale_km = request.system.distance_scale_km;
-            let result =
-                Cr3bpService::generate_libration_points(request).map_err(CliError::from)?;
-            build_libration_points_output(&result.points, distance_scale_km)
-        }
-        "cr3bp-initial-condition" => {
-            let dto: Cr3bpInitialConditionDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            let request = initial_condition_request_from_dto(dto)?;
-            let result =
-                Cr3bpService::generate_initial_condition(request).map_err(CliError::from)?;
-            build_initial_condition_output(&result)
-        }
-        "cr3bp-orbit-family" => {
-            let dto: Cr3bpOrbitFamilyDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            let request = orbit_family_request_from_dto(dto)?;
-            let result =
-                Cr3bpService::generate_orbit_family(request, ctx).map_err(CliError::from)?;
-            build_orbit_family_output(&result)
-        }
-        "cr3bp-manifold" => {
-            let dto: Cr3bpManifoldDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            let request = manifold_request_from_dto(dto)?;
-            let result = Cr3bpService::run_manifold(request).map_err(CliError::from)?;
-            build_manifold_output(&result)
-        }
-        "cr3bp-state-geometry" => {
-            let dto: Cr3bpStateGeometryDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            let request = state_geometry_request_from_dto(dto)?;
-            let result = Cr3bpService::state_geometry(request, ctx).map_err(CliError::from)?;
-            build_state_geometry_output(&result)
-        }
-        "cr3bp-heteroclinic" => {
-            let dto: Cr3bpHeteroclinicDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            let request = heteroclinic_request_from_dto(dto)?;
-            let result = Cr3bpService::generate_heteroclinic_connections(request, ctx)
-                .map_err(CliError::from)?;
-            build_heteroclinic_output(&result)
-        }
-        "cr3bp-center-manifold" => {
-            let dto: Cr3bpCenterManifoldDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            let request = center_manifold_request_from_dto(dto)?;
-            let result = Cr3bpService::generate_center_manifold(request).map_err(CliError::from)?;
-            build_center_manifold_output(&result)
-        }
-        "cr3bp-center-manifold-map" => {
-            let dto: Cr3bpCenterManifoldMapDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            let request = center_manifold_map_request_from_dto(dto)?;
-            let result =
-                Cr3bpService::generate_center_manifold_map(request).map_err(CliError::from)?;
-            build_center_manifold_map_output(&result)
-        }
-        "cr3bp-center-manifold-lift" => {
-            let dto: Cr3bpCenterManifoldLiftDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            let request = center_manifold_lift_request_from_dto(dto)?;
-            let result =
-                Cr3bpService::lift_center_manifold_point(request).map_err(CliError::from)?;
-            build_center_manifold_lift_output(&result)
-        }
-        other => Err(unsupported(other)),
+    match find(operation) {
+        Some(op) => (op.run)(spec, ctx),
+        None => Err(unsupported(operation)),
     }
 }
 
@@ -785,53 +897,9 @@ pub fn run(operation: &str, spec: Value, ctx: Context<'_>) -> Result<OperationOu
 /// (deserialization + `into_core` request construction) without invoking the
 /// (expensive) service.
 pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
-    match operation {
-        "cr3bp-libration-points" => {
-            let dto: Cr3bpLibrationPointsDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            libration_points_request_from_dto(dto).map(|_| ())
-        }
-        "cr3bp-initial-condition" => {
-            let dto: Cr3bpInitialConditionDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            initial_condition_request_from_dto(dto).map(|_| ())
-        }
-        "cr3bp-orbit-family" => {
-            let dto: Cr3bpOrbitFamilyDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            orbit_family_request_from_dto(dto).map(|_| ())
-        }
-        "cr3bp-manifold" => {
-            let dto: Cr3bpManifoldDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            manifold_request_from_dto(dto).map(|_| ())
-        }
-        "cr3bp-state-geometry" => {
-            let dto: Cr3bpStateGeometryDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            state_geometry_request_from_dto(dto).map(|_| ())
-        }
-        "cr3bp-heteroclinic" => {
-            let dto: Cr3bpHeteroclinicDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            heteroclinic_request_from_dto(dto).map(|_| ())
-        }
-        "cr3bp-center-manifold" => {
-            let dto: Cr3bpCenterManifoldDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            center_manifold_request_from_dto(dto).map(|_| ())
-        }
-        "cr3bp-center-manifold-map" => {
-            let dto: Cr3bpCenterManifoldMapDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            center_manifold_map_request_from_dto(dto).map(|_| ())
-        }
-        "cr3bp-center-manifold-lift" => {
-            let dto: Cr3bpCenterManifoldLiftDto =
-                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-            center_manifold_lift_request_from_dto(dto).map(|_| ())
-        }
-        other => Err(unsupported(other)),
+    match find(operation) {
+        Some(op) => (op.validate)(spec),
+        None => Err(unsupported(operation)),
     }
 }
 
@@ -846,18 +914,7 @@ pub fn unsupported(operation: &str) -> CliError {
 
 /// Canonical example envelopes for the implemented CR3BP operations.
 pub fn example(operation: &str) -> Option<Value> {
-    match operation {
-        "cr3bp-libration-points" => Some(libration_points_example()),
-        "cr3bp-initial-condition" => Some(initial_condition_example()),
-        "cr3bp-orbit-family" => Some(orbit_family_example()),
-        "cr3bp-manifold" => Some(manifold_example()),
-        "cr3bp-state-geometry" => Some(state_geometry_example()),
-        "cr3bp-heteroclinic" => Some(heteroclinic_example()),
-        "cr3bp-center-manifold" => Some(center_manifold_example()),
-        "cr3bp-center-manifold-map" => Some(center_manifold_map_example()),
-        "cr3bp-center-manifold-lift" => Some(center_manifold_lift_example()),
-        _ => None,
-    }
+    Some((find(operation)?.example)())
 }
 
 fn libration_points_example() -> Value {
@@ -1019,6 +1076,8 @@ fn center_manifold_lift_example() -> Value {
 
 #[cfg(test)]
 mod tests {
+    use native_core::dynamics::cr3bp::Cr3bpManifoldIntegrator;
+
     use super::*;
 
     fn libration_spec() -> Value {
@@ -1215,17 +1274,17 @@ mod tests {
         let request = manifold_request_from_dto(dto).expect("manifold spec should lower");
         assert_eq!(request.system.primary, "earth");
         assert!(!request.stable);
-        assert_eq!(request.method, "adaptive");
+        assert_eq!(request.method, Cr3bpManifoldIntegrator::Adaptive);
         assert_eq!(request.eigenvector_index, 1);
         assert_eq!(request.amplitude_x, Some(0.01));
     }
 
     #[test]
-    fn manifold_method_maps_to_static_tags() {
+    fn manifold_method_maps_to_integrator() {
         for (tag, expected) in [
-            ("fixed", "fixed"),
-            ("adaptive", "adaptive"),
-            ("symplectic", "symplectic"),
+            ("fixed", Cr3bpManifoldIntegrator::Fixed),
+            ("adaptive", Cr3bpManifoldIntegrator::Adaptive),
+            ("symplectic", Cr3bpManifoldIntegrator::Symplectic),
         ] {
             let mut spec = manifold_spec();
             spec["method"] = json!(tag);

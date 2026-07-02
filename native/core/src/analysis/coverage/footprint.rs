@@ -31,18 +31,11 @@ impl Default for FootprintConfig {
 // Pointing rotation
 // ---------------------------------------------------------------------------
 
-/// Build the attitude rotation matrix for a given pointing mode.
-///
-/// Delegates to [`PointingMode::rotation_matrix`].
-pub(crate) fn pointing_rotation(pointing: PointingMode) -> [[f64; 3]; 3] {
-    pointing.rotation_matrix()
-}
-
 /// Compute the boresight direction in LVLH.
 ///
 /// Nadir boresight is `[-1, 0, 0]` (opposite to R̂).
 pub(crate) fn boresight_lvlh(pointing: PointingMode) -> [f64; 3] {
-    let rot = pointing_rotation(pointing);
+    let rot = pointing.rotation_matrix();
     mul_mat3_vec3(rot, [-1.0, 0.0, 0.0])
 }
 
@@ -216,7 +209,7 @@ fn rectangular_corner_rays(sensor: &SensorSpec) -> [[f64; 3]; 4] {
         FovGeometry::Circular { .. } => (0.0, 0.0),
     };
 
-    let rot = pointing_rotation(sensor.pointing);
+    let rot = sensor.pointing.rotation_matrix();
     let inv_norm = 1.0 / (1.0 + at * at + ct * ct).sqrt();
 
     // Corner directions in the body frame (nadir = -R̂ = [-1, 0, 0])
@@ -544,7 +537,7 @@ pub fn compute_swath(
                 cross_track_rad, ..
             } => {
                 // Left/right are the cross-track edge midpoints
-                let rot = pointing_rotation(sensor.pointing);
+                let rot = sensor.pointing.rotation_matrix();
                 let left_dir = mul_mat3_vec3(rot, {
                     let n = (1.0 + cross_track_rad.tan().powi(2)).sqrt();
                     [-1.0 / n, 0.0, cross_track_rad.tan() / n]

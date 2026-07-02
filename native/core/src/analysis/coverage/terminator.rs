@@ -105,6 +105,16 @@ impl TerminatorService {
         Some(terminator_from_sun_positions(&sun_rel, n_curve_points))
     }
 
+    /// Compute the terminator from a `Context`, resolving the reference body's
+    /// rotation and the Sun's ephemeris via the scenario environment.
+    ///
+    /// Returns `Ok(None)` when `sample_times` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError`] when `reference_body` is not a valid body id,
+    /// when environment resolution fails, or when the prepared environment is
+    /// missing a rotation provider for the reference body or a Sun provider.
     pub fn compute_from_context(
         ctx: &Context<'_>,
         reference_body: &str,
@@ -158,11 +168,16 @@ impl TerminatorService {
 }
 
 /// Validate `n_curve_points` is within allowed bounds.
-pub fn validate_curve_points(n_curve_points: usize) -> Result<(), String> {
+///
+/// # Errors
+///
+/// Returns [`LeibnizError::validation`] when `n_curve_points` is not within
+/// `2..=`[`MAX_TERMINATOR_CURVE_POINTS`].
+pub fn validate_curve_points(n_curve_points: usize) -> LeibnizResult<()> {
     if !(2..=MAX_TERMINATOR_CURVE_POINTS).contains(&n_curve_points) {
-        return Err(format!(
+        return Err(LeibnizError::validation(format!(
             "n_curve_points must be in 2..={MAX_TERMINATOR_CURVE_POINTS}"
-        ));
+        )));
     }
     Ok(())
 }

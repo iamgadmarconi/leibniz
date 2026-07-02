@@ -9,6 +9,10 @@ use std::arch::x86_64::*;
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn load3_lo(v: &[f64; 3]) -> __m128d {
+    // SAFETY: `v` is a `&[f64; 3]`, so it points to at least 3 contiguous
+    // `f64` (24 bytes). `_mm_loadu_pd` performs an unaligned 128-bit (2×f64,
+    // 16-byte) load starting at index 0, reading only `v[0..=1]`, which is
+    // fully in bounds.
     unsafe { _mm_loadu_pd(v.as_ptr()) }
 }
 
@@ -19,6 +23,9 @@ unsafe fn load3_lo(v: &[f64; 3]) -> __m128d {
 #[inline]
 pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `a` and `b` are `[f64; 3]`. `load3_lo` reads only lanes 0..=1 of
+    // each (in bounds per its own contract); lane 2 is accessed via safe
+    // indexing `a[2]`/`b[2]`. No out-of-bounds pointer arithmetic occurs.
     unsafe {
         let a01 = load3_lo(&a);
         let b01 = load3_lo(&b);
@@ -37,6 +44,11 @@ pub fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 #[inline]
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `n = min(a.len(), b.len())` and `pairs = n / 2`, so for every
+    // `i` in `0..pairs` we have `i*2 + 1 <= n - 1 <= a.len()-1` and
+    // `<= b.len()-1`; each 128-bit load at offset `i*2` reads two in-bounds
+    // `f64` from both slices. The trailing odd element (if `n` is odd) is
+    // handled via safe indexing `a[n-1]`/`b[n-1]`.
     unsafe {
         let n = a.len().min(b.len());
         let mut acc = _mm_setzero_pd();
@@ -64,6 +76,10 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
 #[inline]
 pub fn norm(values: &[f64]) -> f64 {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `pairs = values.len() / 2`, so for every `i` in `0..pairs`,
+    // `i*2 + 1 <= values.len() - 1`; each 128-bit load at offset `i*2` reads
+    // two in-bounds `f64`. The trailing odd element (if length is odd) is read
+    // via safe indexing `values[n-1]`.
     unsafe {
         let n = values.len();
         let mut acc = _mm_setzero_pd();
@@ -96,6 +112,11 @@ pub fn normalize(values: &[f64]) -> Option<Vec<f64>> {
     }
     let inv = 1.0 / n;
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `out` is allocated with the same `len` as `values`, and
+    // `pairs = len / 2`. For every `i` in `0..pairs`, `i*2 + 1 <= len - 1`, so
+    // both the 128-bit load from `values` and the 128-bit store into `out` at
+    // offset `i*2` stay in bounds. The trailing odd element is handled via safe
+    // indexing.
     unsafe {
         let len = values.len();
         let mut out = vec![0.0; len];
@@ -130,14 +151,21 @@ pub fn norm3(v: [f64; 3]) -> f64 {
     dot3(v, v).sqrt()
 }
 
+/// Deprecated-in-spirit alias for [`norm3`]; the name is misleading (it is the
+/// Euclidean L2 norm of a 3-vector, identical to `norm3`, not a 2-norm variant
+/// or a squared norm). Kept as a thin, behavior-identical alias to avoid a
+/// large call-site churn; new code should prefer [`norm3`].
 #[inline]
 pub fn norm2(v: [f64; 3]) -> f64 {
-    dot3(v, v).sqrt()
+    norm3(v)
 }
 
 #[inline]
 pub fn scale3(v: [f64; 3], scale: f64) -> [f64; 3] {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `load3_lo` reads only lanes 0..=1 of `v` (in bounds). `out` is a
+    // `[f64; 3]`, so the 128-bit store at offset 0 writes only `out[0..=1]`,
+    // in bounds; `out[2]` is written via safe indexing.
     unsafe {
         let s = _mm_set1_pd(scale);
         let v01 = _mm_mul_pd(load3_lo(&v), s);
@@ -155,6 +183,9 @@ pub fn scale3(v: [f64; 3], scale: f64) -> [f64; 3] {
 #[inline]
 pub fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `load3_lo` reads only lanes 0..=1 of `a` and `b` (in bounds).
+    // `out` is a `[f64; 3]`, so the 128-bit store at offset 0 writes only
+    // `out[0..=1]`, in bounds; `out[2]` is written via safe indexing.
     unsafe {
         let r01 = _mm_add_pd(load3_lo(&a), load3_lo(&b));
         let mut out = [0.0; 3];
@@ -171,6 +202,9 @@ pub fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 #[inline]
 pub fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `load3_lo` reads only lanes 0..=1 of `a` and `b` (in bounds).
+    // `out` is a `[f64; 3]`, so the 128-bit store at offset 0 writes only
+    // `out[0..=1]`, in bounds; `out[2]` is written via safe indexing.
     unsafe {
         let r01 = _mm_sub_pd(load3_lo(&a), load3_lo(&b));
         let mut out = [0.0; 3];
@@ -261,6 +295,10 @@ pub fn transpose6(m: [[f64; 6]; 6]) -> [[f64; 6]; 6] {
 #[inline]
 pub fn mul_mat3_vec3(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `v` and each row `m[r]` are `[f64; 3]`. `load3_lo(&v)` and each
+    // `_mm_loadu_pd(m[r].as_ptr())` read only lanes 0..=1 (16 bytes) of a
+    // 24-byte array, in bounds. The third column `m[r][2]` and `v[2]` are read
+    // via safe indexing.
     unsafe {
         let v01 = load3_lo(&v);
         let v2 = v[2];
@@ -357,18 +395,29 @@ pub fn orbital_period(a: f64, mu: f64) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// Extract the position [x, y, z] from a 6D state vector.
+///
+/// # Panics
+/// Panics if `state.len() < 3` (it indexes `state[0..=2]`). Callers must pass a
+/// state buffer of at least 3 elements (typically the 6D `[r, v]` state).
 #[inline]
 pub fn position(state: &[f64]) -> [f64; 3] {
     [state[0], state[1], state[2]]
 }
 
 /// Extract the velocity [vx, vy, vz] from a 6D state vector.
+///
+/// # Panics
+/// Panics if `state.len() < 6` (it indexes `state[3..=5]`). Callers must pass a
+/// full 6D `[r, v]` state buffer.
 #[inline]
 pub fn velocity(state: &[f64]) -> [f64; 3] {
     [state[3], state[4], state[5]]
 }
 
 /// Split a 6D state vector into position and velocity.
+///
+/// # Panics
+/// Panics if `state.len() < 6`; see [`position`] and [`velocity`].
 #[inline]
 pub fn split_pos_vel(state: &[f64]) -> ([f64; 3], [f64; 3]) {
     (position(state), velocity(state))
@@ -387,6 +436,10 @@ pub fn join_state(r: [f64; 3], v: [f64; 3]) -> [f64; 6] {
 #[inline]
 pub fn mul_mat6_vec6(matrix: &[f64; 36], vector: &[f64; 6]) -> [f64; 6] {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `vector` is `[f64; 6]`, so loads at offsets 0, 2, 4 each read two
+    // in-bounds `f64` (last touches index 5). `matrix` is `[f64; 36]`; for
+    // `row` in 0..6, `base = row*6` and loads at `base`, `base+2`, `base+4`
+    // touch indices up to `base+5 = row*6+5 <= 35`, all in bounds.
     unsafe {
         let v01 = _mm_loadu_pd(vector.as_ptr());
         let v23 = _mm_loadu_pd(vector.as_ptr().add(2));
@@ -426,6 +479,9 @@ pub fn mul_mat6_vec6(matrix: &[f64; 36], vector: &[f64; 6]) -> [f64; 6] {
 #[inline]
 pub fn mul_mat6_vec6_2d(matrix: [[f64; 6]; 6], vector: [f64; 6]) -> [f64; 6] {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `vector` and each row `matrix[row]` are `[f64; 6]`. Loads at
+    // offsets 0, 2, 4 within a 6-element array each read two in-bounds `f64`
+    // (last touches index 5). `row` ranges over the valid 0..6 rows.
     unsafe {
         let v01 = _mm_loadu_pd(vector.as_ptr());
         let v23 = _mm_loadu_pd(vector.as_ptr().add(2));
@@ -462,6 +518,8 @@ pub fn mul_mat6_vec6_2d(matrix: [[f64; 6]; 6], vector: [f64; 6]) -> [f64; 6] {
 #[inline]
 pub fn normalize6(mut vector: [f64; 6]) -> [f64; 6] {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `vector` is `[f64; 6]`. The loads and the subsequent stores at
+    // offsets 0, 2, 4 each touch two in-bounds `f64` (last touches index 5).
     unsafe {
         let v01 = _mm_loadu_pd(vector.as_ptr());
         let v23 = _mm_loadu_pd(vector.as_ptr().add(2));
@@ -499,6 +557,9 @@ pub fn normalize6(mut vector: [f64; 6]) -> [f64; 6] {
 #[inline]
 pub fn add_scaled6(state: [f64; 6], direction: &[f64; 6], scale: f64) -> [f64; 6] {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `state`, `direction`, and `out` are all length-6 `f64` arrays.
+    // The loads from `state`/`direction` and the stores into `out` at offsets
+    // 0, 2, 4 each touch two in-bounds `f64` (last touches index 5).
     unsafe {
         let s = _mm_set1_pd(scale);
         let mut out = [0.0; 6];

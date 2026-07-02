@@ -3,7 +3,7 @@ use std::f64::consts::PI;
 
 use super::{
     registry::RecipeRegistry,
-    types::{Recipe, RecipeStep, StepConstraints, StepKind, define_recipe},
+    types::{Recipe, RecipeStep, StepConstraints, StepKind, define_recipe, recipe_meta_methods},
 };
 use crate::{
     dynamics::transfers::kepler::ic2par_ta,
@@ -35,15 +35,7 @@ define_recipe!(
 );
 
 impl Recipe for HohmannTransferRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::HohmannTransfer { .. })
     }
@@ -78,15 +70,7 @@ define_recipe!(
 );
 
 impl Recipe for BiEllipticTransferRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::BiEllipticTransfer { .. })
     }
@@ -131,15 +115,7 @@ define_recipe!(
 );
 
 impl Recipe for PhasingManeuverRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::PhasingManeuver { .. })
     }
@@ -207,15 +183,7 @@ define_recipe!(
 );
 
 impl Recipe for GeneralTransferRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::GeneralTransfer { .. })
     }

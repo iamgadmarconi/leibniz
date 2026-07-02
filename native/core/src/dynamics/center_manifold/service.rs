@@ -1,5 +1,5 @@
 use super::{
-    map::{LiftContext, lift_plane_to_center_manifold, plane_points_from_states, poincare_map},
+    map::{LiftContext, lift_plane_to_center_manifold, poincare_map},
     request::CenterManifoldMapRequest,
     seeding::generate_plane_seeds,
     types::{CenterManifoldMapPoint, CenterManifoldMapResult},
@@ -71,13 +71,15 @@ impl PreparedCenterManifoldMap {
 
             let mut next_states = Vec::new();
 
+            let (plane_i0, plane_i1) = request.spec.section_coord.plane_coords();
+
             for mapped_state in mapped {
                 let Some((state, time)) = mapped_state else {
                     continue;
                 };
                 next_states.push(state);
                 points.push(CenterManifoldMapPoint {
-                    plane_point: plane_points_from_states(&[state], request.spec.section_coord)[0],
+                    plane_point: [state[plane_i0], state[plane_i1]],
                     reduced_state: state,
                     time,
                     iteration: iteration + 1,

@@ -1,3 +1,12 @@
+//! Python-facing DTO types exposed by the native bindings.
+//!
+//! Each submodule wraps a family of core (`native_core`) structures in
+//! `#[pyclass]` data-transfer objects and provides the [`register`] entry point
+//! that adds every DTO class to the extension module. These types are pure
+//! request/response payloads (getters, `to_dict`, `__repr__`) that carry data
+//! across the Python/Rust boundary; the compute entry points live in
+//! [`crate::modules`].
+
 pub mod analysis;
 pub mod dynamics;
 pub mod environment;
@@ -59,7 +68,10 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<dynamics::transfer::MgaSolutionFlyby>()?;
     m.add_class::<dynamics::transfer::MgaSolution>()?;
     m.add_class::<dynamics::transfer::MgaOptimizeResult>()?;
-    m.add_class::<dynamics::transfer::MgaGlobalResult>()?;
+    m.add_class::<dynamics::transfer::MgaSequenceConfig>()?;
+    m.add_class::<dynamics::transfer::MgaBoundsConfig>()?;
+    m.add_class::<dynamics::transfer::MgaMissionConfig>()?;
+    m.add_class::<dynamics::transfer::MgaOptimizerOptions>()?;
     m.add_class::<environment::frames::FrameType>()?;
     m.add_class::<mission::objectives::PyPlanningResult>()?;
     m.add_class::<mission::objectives::PlanningReport>()?;

@@ -1,5 +1,4 @@
 /// Polynomial recurrence builders for CR3BP Hamiltonian assembly.
-use super::point::LibrationPoint;
 use crate::math::polynomial::{
     algebra::C64,
     base::IndexTables,
@@ -14,11 +13,6 @@ pub(super) struct CollinearRecurrences {
 pub(super) struct TriangularRecurrences {
     pub positive_x: Vec<Poly>,
     pub negative_x: Vec<Poly>,
-}
-
-pub(super) enum RecurrenceSet {
-    Collinear(CollinearRecurrences),
-    Triangular(TriangularRecurrences),
 }
 
 fn build_position_basis(max_degree: usize, tables: &IndexTables) -> [Poly; 3] {
@@ -238,21 +232,6 @@ pub(super) fn build_triangular_recurrences(
     }
 }
 
-pub(super) fn build_recurrence_set(
-    point: &LibrationPoint,
-    max_degree: usize,
-    tables: &IndexTables,
-) -> RecurrenceSet {
-    match point {
-        LibrationPoint::Collinear(_) => {
-            RecurrenceSet::Collinear(build_collinear_recurrences(max_degree, tables))
-        }
-        LibrationPoint::Triangular(data) => {
-            RecurrenceSet::Triangular(build_triangular_recurrences(data.sign, max_degree, tables))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -331,10 +310,10 @@ mod tests {
     #[test]
     fn recurrence_set_dispatch_builds_collinear_t_and_r_families() {
         let tables = IndexTables::new(2);
-        let recurrences = build_recurrence_set(&sample_collinear_point(), 2, &tables);
-        let RecurrenceSet::Collinear(collinear) = recurrences else {
-            panic!("expected collinear recurrence set");
+        let LibrationPoint::Collinear(_) = sample_collinear_point() else {
+            panic!("expected collinear sample point");
         };
+        let collinear = build_collinear_recurrences(2, &tables);
 
         assert_eq!(collinear.t.len(), 3);
         assert_eq!(collinear.r.len(), 3);
@@ -343,10 +322,10 @@ mod tests {
     #[test]
     fn recurrence_set_dispatch_builds_triangular_inverse_distance_families() {
         let tables = IndexTables::new(2);
-        let recurrences = build_recurrence_set(&sample_triangular_point(), 2, &tables);
-        let RecurrenceSet::Triangular(triangular) = recurrences else {
-            panic!("expected triangular recurrence set");
+        let LibrationPoint::Triangular(data) = sample_triangular_point() else {
+            panic!("expected triangular sample point");
         };
+        let triangular = build_triangular_recurrences(data.sign, 2, &tables);
 
         assert_eq!(triangular.positive_x.len(), 3);
         assert_eq!(triangular.negative_x.len(), 3);

@@ -5,8 +5,8 @@
 /// collinear (L1-L3) and triangular (L4-L5) libration points.
 use super::point::{CollinearPointData, LibrationPoint, TriangularPointData};
 use super::recurrences::{
-    CollinearRecurrences, RecurrenceSet, TriangularRecurrences, build_collinear_recurrences,
-    build_recurrence_set,
+    CollinearRecurrences, TriangularRecurrences, build_collinear_recurrences,
+    build_triangular_recurrences,
 };
 use crate::math::polynomial::{
     algebra::C64,
@@ -97,20 +97,25 @@ fn build_triangular_potential_hamiltonian(
     potential
 }
 
+/// Builds the gravitational potential Hamiltonian for `point`.
+///
+/// The recurrence set is derived from `point` in the same dispatch so the
+/// point family and its recurrences are guaranteed to agree, making a
+/// mismatched pair unrepresentable (previously guarded by an `unreachable!`).
 pub(super) fn build_potential_hamiltonian(
     point: &LibrationPoint,
-    recurrences: &RecurrenceSet,
     max_degree: usize,
     tables: &IndexTables,
 ) -> Poly {
-    match (point, recurrences) {
-        (LibrationPoint::Collinear(data), RecurrenceSet::Collinear(recurrences)) => {
-            build_collinear_potential_hamiltonian(data, recurrences, max_degree, tables)
+    match point {
+        LibrationPoint::Collinear(data) => {
+            let recurrences = build_collinear_recurrences(max_degree, tables);
+            build_collinear_potential_hamiltonian(data, &recurrences, max_degree, tables)
         }
-        (LibrationPoint::Triangular(data), RecurrenceSet::Triangular(recurrences)) => {
-            build_triangular_potential_hamiltonian(data, recurrences, max_degree, tables)
+        LibrationPoint::Triangular(data) => {
+            let recurrences = build_triangular_recurrences(data.sign, max_degree, tables);
+            build_triangular_potential_hamiltonian(data, &recurrences, max_degree, tables)
         }
-        _ => unreachable!("recurrence dispatch must match the libration-point family"),
     }
 }
 
@@ -142,10 +147,9 @@ fn assemble_components(
 /// This is the single public entry point for callers outside the module.
 pub fn assemble_cr3bp_hamiltonian(point: &LibrationPoint, max_degree: usize) -> Poly {
     let tables = IndexTables::new(max_degree);
-    let recurrences = build_recurrence_set(point, max_degree, &tables);
     let kinetic = build_kinetic_hamiltonian(max_degree, &tables);
     let rotation = build_rotational_terms(max_degree, &tables);
-    let potential = build_potential_hamiltonian(point, &recurrences, max_degree, &tables);
+    let potential = build_potential_hamiltonian(point, max_degree, &tables);
     assemble_components(&kinetic, &potential, &rotation, max_degree, &tables)
 }
 

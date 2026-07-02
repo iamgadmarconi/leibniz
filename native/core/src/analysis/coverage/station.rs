@@ -113,8 +113,11 @@ pub fn surface_normal_spherical(lat_rad: f64, lon_rad: f64) -> [f64; 3] {
 // ---------------------------------------------------------------------------
 
 /// Precomputed station trig constants to avoid redundant sin/cos in loops.
-struct StationGeometry {
-    ecef: [f64; 3],
+///
+/// Shared with [`crate::analysis::access::constraint::ElevationConstraint`] so
+/// the ENU convention lives in exactly one place.
+pub(crate) struct StationGeometry {
+    pub(crate) ecef: [f64; 3],
     sin_lat: f64,
     cos_lat: f64,
     sin_lon: f64,
@@ -122,7 +125,7 @@ struct StationGeometry {
 }
 
 impl StationGeometry {
-    fn from_spec(station: &GroundStationSpec, body_radius_km: f64) -> Self {
+    pub(crate) fn from_spec(station: &GroundStationSpec, body_radius_km: f64) -> Self {
         let (sin_lat, cos_lat) = station.lat_rad.sin_cos();
         let (sin_lon, cos_lon) = station.lon_rad.sin_cos();
         Self {
@@ -142,7 +145,7 @@ impl StationGeometry {
 
 /// Rotate an ECEF range vector into the ENU (East-North-Up) frame.
 #[inline]
-fn ecef_to_enu(range_ecef: [f64; 3], sg: &StationGeometry) -> [f64; 3] {
+pub(crate) fn ecef_to_enu(range_ecef: [f64; 3], sg: &StationGeometry) -> [f64; 3] {
     let [dx, dy, dz] = range_ecef;
     let e = -sg.sin_lon * dx + sg.cos_lon * dy;
     let n = -sg.sin_lat * sg.cos_lon * dx - sg.sin_lat * sg.sin_lon * dy + sg.cos_lat * dz;
@@ -152,14 +155,14 @@ fn ecef_to_enu(range_ecef: [f64; 3], sg: &StationGeometry) -> [f64; 3] {
 
 /// Elevation angle from ENU components (radians, −π/2 to +π/2).
 #[inline]
-fn elevation_from_enu(enu: [f64; 3]) -> f64 {
+pub(crate) fn elevation_from_enu(enu: [f64; 3]) -> f64 {
     let [e, n, u] = enu;
     u.atan2((e * e + n * n).sqrt())
 }
 
 /// Compute elevation for a satellite at `sat_ecef` as seen from a station.
 #[inline]
-fn compute_elevation(sat_ecef: [f64; 3], sg: &StationGeometry) -> f64 {
+pub(crate) fn compute_elevation(sat_ecef: [f64; 3], sg: &StationGeometry) -> f64 {
     let range = sub3(sat_ecef, sg.ecef);
     let enu = ecef_to_enu(range, sg);
     elevation_from_enu(enu)

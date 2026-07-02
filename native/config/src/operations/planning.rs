@@ -47,12 +47,12 @@ use crate::{
             ManeuverObjectiveDto, ObjectiveConstraintsDto, OrbitalElementDto, PlanningDto,
             SolverStrategyDto, TimeWindowDto, TourLegDto, WaitConditionDto,
         },
-        scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
     },
     error::CliError,
     registry::{Backend, OperationOutput},
     translate::{
-        maneuver_plan_into_core, scenario_into_core, spacecraft_into_core, state_into_core,
+        maneuver_plan_into_core, scenario_analytic_backend_gap, scenario_into_core,
+        spacecraft_into_core, state_into_core,
     },
 };
 
@@ -385,43 +385,17 @@ fn constraints_into_core(dto: ObjectiveConstraintsDto) -> ObjectiveConstraints {
 
 // ── Backend guard ─────────────────────────────────────────────────────────────
 
-/// Inspect a planning scenario for capabilities the analytic backend cannot
-/// supply. Mirrors `propagate::analytic_backend_gap`: two-body / CR3BP integrate
-/// purely from scenario data, but n-body and ephemeris-backed perturbations need
-/// the full environment. (The core planner rejects Hamiltonian dynamics itself.)
-fn analytic_backend_gap(scenario: &ScenarioSpecDto) -> Option<String> {
-    if matches!(scenario.dynamics, DynamicsSpecDto::NBody) {
-        return Some(
-            "n-body dynamics require cross-body ephemerides from a real SPICE backend".to_string(),
-        );
-    }
-    for pert in &scenario.perturbations {
-        let reason = match pert {
-            PerturbationSpecDto::SphericalHarmonics { body, .. } => Some(format!(
-                "spherical-harmonics gravity for '{body}' requires gravity coefficients and a real SPICE backend"
-            )),
-            PerturbationSpecDto::Drag { body, .. } => Some(format!(
-                "atmospheric drag for '{body}' requires an atmosphere model and a real SPICE backend"
-            )),
-            PerturbationSpecDto::Srp { body, .. } => Some(format!(
-                "solar-radiation-pressure for '{body}' requires Sun ephemeris and a real SPICE backend"
-            )),
-            PerturbationSpecDto::ZonalGravity { .. } => None,
-        };
-        if reason.is_some() {
-            return reason;
-        }
-    }
-    None
-}
-
 /// Objectives / constraints / prior-plan referencing a named body other than the
 /// scenario central body imply cross-body ephemeris resolution, which the
 /// analytic backend cannot supply. Rather than enumerate every body-referencing
 /// variant, reuse the guard already applied to the scenario and additionally
 /// reject the clearly body-relative objectives under the analytic backend.
 fn objective_needs_full_backend(objective: &ManeuverObjectiveDto) -> bool {
+    // Exhaustive (no wildcard) so that adding a body-referencing objective
+    // variant forces a compile-time decision here instead of silently defaulting
+    // to "analytic-safe" and running against zero ephemeris.
     match objective {
+        // Body-relative: resolve cross-body ephemerides, need the full backend.
         ManeuverObjectiveDto::MatchElement { .. }
         | ManeuverObjectiveDto::MatchPlane { .. }
         | ManeuverObjectiveDto::CoplanarTransfer { .. }
@@ -429,10 +403,29 @@ fn objective_needs_full_backend(objective: &ManeuverObjectiveDto) -> bool {
         | ManeuverObjectiveDto::Flyby { .. }
         | ManeuverObjectiveDto::OrbitInsertion { .. }
         | ManeuverObjectiveDto::MultiBodyTour { .. } => true,
+        // Composite: needs the full backend iff any nested objective does.
         ManeuverObjectiveDto::Sequence { objectives } => {
             objectives.iter().any(objective_needs_full_backend)
         }
-        _ => false,
+        // Element-targeting, standard transfers, escape/capture, and wait
+        // conditions integrate purely about the central body — analytic-safe.
+        ManeuverObjectiveDto::SetApoapsis { .. }
+        | ManeuverObjectiveDto::SetPeriapsis { .. }
+        | ManeuverObjectiveDto::SetSemiMajorAxis { .. }
+        | ManeuverObjectiveDto::SetEccentricity { .. }
+        | ManeuverObjectiveDto::SetInclination { .. }
+        | ManeuverObjectiveDto::SetRaan { .. }
+        | ManeuverObjectiveDto::SetArgPeriapsis { .. }
+        | ManeuverObjectiveDto::SetPeriod { .. }
+        | ManeuverObjectiveDto::Circularize { .. }
+        | ManeuverObjectiveDto::TargetOrbit { .. }
+        | ManeuverObjectiveDto::HohmannTransfer { .. }
+        | ManeuverObjectiveDto::BiEllipticTransfer { .. }
+        | ManeuverObjectiveDto::PhasingManeuver { .. }
+        | ManeuverObjectiveDto::GeneralTransfer { .. }
+        | ManeuverObjectiveDto::Escape { .. }
+        | ManeuverObjectiveDto::Capture { .. }
+        | ManeuverObjectiveDto::WaitFor { .. } => false,
     }
 }
 
@@ -665,7 +658,7 @@ pub fn run(
         serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
 
     if !backend.is_full() {
-        if let Some(reason) = analytic_backend_gap(&dto.scenario) {
+        if let Some(reason) = scenario_analytic_backend_gap(&dto.scenario) {
             return Err(CliError::config(format!(
                 "{reason}; the analytic backend cannot supply this. \
                  Pass --cspice <cspice-dll> together with --kernels-dir (or set LEIBNIZ_KERNELS / \

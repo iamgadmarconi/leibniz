@@ -180,7 +180,12 @@ fn solve_hyperbolic_capture_nbody(
                 ctx.integrator,
                 max_dt,
             )
-            .unwrap_or_else(|_| kepler_fallback())
+            .unwrap_or_else(|err| {
+                tracing::debug!(
+                    "n-body periapsis search failed, falling back to Keplerian propagation: {err}"
+                );
+                kepler_fallback()
+            })
         }
         None => kepler_fallback(),
     };

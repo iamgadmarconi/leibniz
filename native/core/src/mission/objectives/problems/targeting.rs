@@ -222,12 +222,18 @@ impl CorrectionOperator for TransferShootingOperator<'_> {
 
         let n = result.times.len();
         let dim = self.model.dim();
-        let idx = (n - 1) * dim;
-        let r_final = [
-            result.states_flat[idx],
-            result.states_flat[idx + 1],
-            result.states_flat[idx + 2],
-        ];
+        let Some(last) = n.checked_sub(1) else {
+            return Err(LeibnizError::runtime(
+                "transfer shooting propagation returned no integration steps",
+            ));
+        };
+        let idx = last * dim;
+        let final_state = result.states_flat.get(idx..idx + 3).ok_or_else(|| {
+            LeibnizError::runtime(
+                "transfer shooting propagation state buffer is shorter than the reported step count",
+            )
+        })?;
+        let r_final = [final_state[0], final_state[1], final_state[2]];
 
         Ok(vec![
             r_final[0] - self.r_target[0],
@@ -312,17 +318,19 @@ impl CorrectionOperator for BPlaneTargetingOperator<'_> {
         // osculating hyperbolic orbit there.
         let n = result.times.len();
         let dim = self.model.dim();
-        let idx = (n - 1) * dim;
-        let r_f = [
-            result.states_flat[idx],
-            result.states_flat[idx + 1],
-            result.states_flat[idx + 2],
-        ];
-        let v_f = [
-            result.states_flat[idx + 3],
-            result.states_flat[idx + 4],
-            result.states_flat[idx + 5],
-        ];
+        let Some(last) = n.checked_sub(1) else {
+            return Err(LeibnizError::runtime(
+                "B-plane targeting propagation returned no integration steps",
+            ));
+        };
+        let idx = last * dim;
+        let final_state = result.states_flat.get(idx..idx + 6).ok_or_else(|| {
+            LeibnizError::runtime(
+                "B-plane targeting propagation state buffer is shorter than the reported step count",
+            )
+        })?;
+        let r_f = [final_state[0], final_state[1], final_state[2]];
+        let v_f = [final_state[3], final_state[4], final_state[5]];
 
         let (bp, _) = bplane_from_state(r_f, v_f, self.mu_body)?;
 

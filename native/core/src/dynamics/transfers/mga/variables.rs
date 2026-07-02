@@ -105,7 +105,22 @@ impl MgaVariables {
         Self::from_flat_with_layout(x, MgaVariableLayout::mgadsm(n_legs, n_flybys))
     }
 
+    /// Unpack a flat decision vector into typed MGA variables for the given layout.
+    ///
+    /// # Panics
+    ///
+    /// Panics with an out-of-bounds index or slice if
+    /// `x.len() < layout.n_variables()`. Callers must pass a slice at least as
+    /// long as the layout requires; in debug builds this invariant is checked
+    /// via `debug_assert!`.
     pub fn from_flat_with_layout(x: &[f64], layout: MgaVariableLayout) -> Self {
+        debug_assert!(
+            x.len() >= layout.n_variables(),
+            "MgaVariables::from_flat_with_layout requires x.len() >= layout.n_variables() \
+             (got {}, need {})",
+            x.len(),
+            layout.n_variables(),
+        );
         let mut idx = 0;
         let t0 = EpochS::new(x[idx]);
         idx += 1;

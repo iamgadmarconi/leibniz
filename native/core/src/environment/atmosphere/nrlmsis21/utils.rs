@@ -84,6 +84,13 @@ pub fn gph2alt(theta_deg: f64, gph_km: f64) -> f64 {
     x
 }
 
+/// Evaluate the B-spline basis table at `x` over the knot vector `nodes`.
+///
+/// # Panics
+/// Panics if `nd >= nodes.len()` (the code indexes `nodes[nd]` and, during the
+/// bracketing search, `nodes[i + 1]` for `i` up to `nd`). Callers must pass
+/// `nd < nodes.len()`. Because `eta` is a `[_; 31]` array, `nd` must also stay
+/// within the spline order supported by that table (`nd <= 31`).
 pub fn bspline(
     x: f64,
     nodes: &[f64],

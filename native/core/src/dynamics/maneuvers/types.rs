@@ -1,4 +1,4 @@
-/// Maneuver types for impulsive and future finite-burn trajectory planning.
+//! Maneuver types for impulsive and future finite-burn trajectory planning.
 use std::sync::Arc;
 
 use super::guidance::SharedGuidanceLaw;

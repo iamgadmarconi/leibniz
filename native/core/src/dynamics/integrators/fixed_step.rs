@@ -1,3 +1,5 @@
+//! Single fixed-step advancement helpers shared by the fixed-step integrators.
+
 use super::{RhsCallback, fixed};
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 

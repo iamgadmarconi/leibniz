@@ -1,6 +1,8 @@
 /// Recipes for Tier 4 objectives: escape and capture maneuvers.
 use super::registry::RecipeRegistry;
-use super::types::{Recipe, RecipeStep, StepConstraints, StepKind, define_recipe};
+use super::types::{
+    Recipe, RecipeStep, StepConstraints, StepKind, define_recipe, recipe_meta_methods,
+};
 use crate::{
     mission::objectives::types::{ManeuverObjective, PlanningContext},
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -27,15 +29,7 @@ define_recipe!(
 );
 
 impl Recipe for EscapeRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Escape { .. })
     }
@@ -83,15 +77,7 @@ define_recipe!(
 );
 
 impl Recipe for CaptureRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Capture { .. })
     }

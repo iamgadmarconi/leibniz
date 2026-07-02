@@ -1,19 +1,15 @@
+//! Adaptive Runge-Kutta-Fehlberg 4(5) integrator with PI step control and
+//! optional event detection.
+
 use super::{
     EventFn, IntegrationResult, IntegratorDescriptor, IntegratorInput, IntegratorMethod,
     RhsCallback,
+    adaptive::{AdaptiveKernel, AdaptiveOptions, StepSegment, integrate_adaptive},
     coefficients::rk45,
     common::{compute_stages_sparse, rk_error_norm},
-    utils::{
-        adjust_step_to_endpoint, clamp_step, compute_initial_step, ensure_finite_scalar,
-        ensure_finite_vec, ensure_forward_progress, ensure_positive_finite_step, pi_accept_factor,
-        pi_reject_factor,
-    },
     validate_steps, validate_tol,
 };
-use crate::{
-    dynamics::events::{event_crossed, event_satisfied},
-    runtime::errors::{LeibnizError, LeibnizResult},
-};
+use crate::runtime::errors::LeibnizResult;
 
 const S: usize = 6;
 const P_COLS: usize = 4;
@@ -233,6 +229,168 @@ fn rk45_refine_in_step(
     Ok(t0 + alpha * h)
 }
 
+/// Scratch buffers and method-specific callbacks for the shared adaptive
+/// driver ([`integrate_adaptive`]).
+struct Rk45Kernel {
+    dim: usize,
+    k_flat: Vec<f64>,
+    y_stage: Vec<f64>,
+    y_high: Vec<f64>,
+    err_vec: Vec<f64>,
+    q_cache: Vec<f64>,
+}
+
+impl Rk45Kernel {
+    fn new(dim: usize) -> Self {
+        Self {
+            dim,
+            k_flat: vec![0.0; (S + 1) * dim],
+            y_stage: vec![0.0; dim],
+            y_high: vec![0.0; dim],
+            err_vec: vec![0.0; dim],
+            q_cache: vec![0.0; dim * P_COLS],
+        }
+    }
+}
+
+impl AdaptiveKernel for Rk45Kernel {
+    const INITIAL_STEP_ORDER: u8 = 5;
+    const PI_ORDER: f64 = 5.0;
+
+    const MSG_NONFINITE_DERIV: &'static str = "RK45 produced a non-finite derivative";
+    const MSG_MAX_STEPS: &'static str = "RK45 reached max_steps before endpoint";
+    const MSG_NONPOSITIVE_STEP: &'static str = "RK45 produced a non-positive step size";
+    const MSG_NONFINITE_NORM: &'static str = "RK45 produced a non-finite error norm";
+    const MSG_NO_PROGRESS: &'static str =
+        "RK45 step underflow: integrator made no forward progress";
+    const MSG_STEP_UNDERFLOW: &'static str =
+        "RK45 step underflow while trying to satisfy tolerances";
+    const MSG_REFINE_STATE: &'static str = "RK45 event refinement produced a non-finite state";
+    const MSG_REFINE_DERIV: &'static str = "RK45 event refinement produced a non-finite derivative";
+    const MSG_DENSE_STATE: &'static str = "RK45 dense output produced a non-finite state";
+    const MSG_DENSE_DERIV: &'static str = "RK45 dense output produced a non-finite derivative";
+
+    fn eval_initial(&mut self, rhs: &mut RhsCallback<'_>, t: f64, y: &[f64]) -> LeibnizResult<()> {
+        rhs(t, y, &mut self.k_flat[..self.dim])
+    }
+
+    fn f_curr(&self) -> &[f64] {
+        &self.k_flat[..self.dim]
+    }
+
+    fn try_step(
+        &mut self,
+        rhs: &mut RhsCallback<'_>,
+        t: f64,
+        y: &[f64],
+        h: f64,
+    ) -> LeibnizResult<()> {
+        rk45_step(
+            rhs,
+            t,
+            y,
+            h,
+            &mut self.k_flat,
+            &mut self.y_stage,
+            &mut self.y_high,
+            &mut self.err_vec,
+        )
+    }
+
+    fn check_trial_debug(&self) -> LeibnizResult<()> {
+        #[cfg(debug_assertions)]
+        {
+            super::utils::ensure_finite_vec(
+                &self.y_high,
+                "RK45 produced a non-finite trial state",
+            )?;
+            super::utils::ensure_finite_vec(
+                &self.err_vec,
+                "RK45 produced a non-finite error estimate",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn error_norm(&self, y: &[f64], _h: f64, rtol: f64, atol: f64) -> f64 {
+        rk_error_norm(y, &self.y_high, &self.err_vec, rtol, atol)
+    }
+
+    fn y_trial(&self) -> &[f64] {
+        &self.y_high
+    }
+
+    fn f_trial(&self) -> &[f64] {
+        &self.k_flat[S * self.dim..(S + 1) * self.dim]
+    }
+
+    fn advance(&mut self, y: &mut [f64]) {
+        y.copy_from_slice(&self.y_high);
+        self.k_flat.copy_within(S * self.dim..(S + 1) * self.dim, 0);
+    }
+
+    fn build_dense_cache(
+        &mut self,
+        _rhs: &mut RhsCallback<'_>,
+        _seg: &StepSegment<'_>,
+    ) -> LeibnizResult<()> {
+        rk45_build_q_cache_flat(
+            &self.k_flat[..(S + 1) * self.dim],
+            self.dim,
+            &mut self.q_cache,
+        );
+        Ok(())
+    }
+
+    fn eval_dense_pair(
+        &self,
+        y_old: &[f64],
+        x: f64,
+        h: f64,
+        state_out: &mut [f64],
+        deriv_out: &mut [f64],
+    ) {
+        rk45_eval_dense_pair(y_old, &self.q_cache, x, h, state_out, deriv_out);
+    }
+
+    fn refine_event(
+        &mut self,
+        _rhs: &mut RhsCallback<'_>,
+        event_fn: &mut EventFn<'_>,
+        seg: &StepSegment<'_>,
+        opts: &AdaptiveOptions,
+        y_hit: &mut [f64],
+    ) -> LeibnizResult<f64> {
+        rk45_refine_in_step(
+            event_fn,
+            seg.t,
+            seg.y,
+            seg.h,
+            &self.k_flat[..(S + 1) * self.dim],
+            self.dim,
+            opts.direction,
+            opts.xtol,
+            opts.gtol,
+            y_hit,
+            &mut self.q_cache,
+        )
+    }
+}
+
+/// Integrate an ODE system with the RKF4(5) adaptive integrator over the
+/// requested sample grid `t_eval`.
+///
+/// # Errors
+///
+/// Returns [`LeibnizError::ValueError`] if `t_eval` is empty. Tolerance/step
+/// validation and RHS/event evaluation errors are propagated.
+///
+/// # Panics
+///
+/// Does not panic for valid inputs; the non-empty `t_eval` precondition is
+/// validated up front (the integrator reads `t_eval[0]` and `t_eval[len - 1]`).
+///
+/// [`LeibnizError::ValueError`]: crate::runtime::errors::LeibnizError::ValueError
 pub fn integrate_rk45(
     rhs: &mut RhsCallback<'_>,
     y0: &[f64],
@@ -249,362 +407,20 @@ pub fn integrate_rk45(
     xtol: f64,
     gtol: f64,
 ) -> LeibnizResult<IntegrationResult> {
-    let dim = y0.len();
-    let t0 = t_eval[0];
-    let tf = t_eval[t_eval.len() - 1];
-
-    let mut k_flat = vec![0.0; 7 * dim];
-    let mut y_stage = vec![0.0; dim];
-    let mut y_high_buf = vec![0.0; dim];
-    let mut err_vec_buf = vec![0.0; dim];
-
-    if let Some(event_cb) = event_fn {
-        let mut t = t0;
-        let mut y = y0.to_vec();
-
-        rhs(t, &y, &mut k_flat[..dim])?;
-        #[cfg(debug_assertions)]
-        ensure_finite_vec(&k_flat[..dim], "RK45 produced a non-finite derivative")?;
-
-        let mut ts = vec![t];
-        let mut states_flat = Vec::with_capacity(dim * 64);
-        let mut derivatives_flat = Vec::with_capacity(dim * 64);
-        states_flat.extend_from_slice(&y);
-        derivatives_flat.extend_from_slice(&k_flat[..dim]);
-
-        let mut g_prev = event_cb.eval(t, &y)?;
-        let mut h = compute_initial_step(
-            rhs,
-            t,
-            &y,
-            &k_flat[..dim],
-            5,
-            rtol,
-            atol,
-            min_step,
-            max_step,
-        )?;
-        let mut err_prev = -1.0;
-        let mut accepted = 0usize;
-        let mut rejected = 0usize;
-        let mut event_hit = false;
-        let mut event_time: Option<f64> = None;
-        let mut event_state: Option<Vec<f64>> = None;
-        let mut event_edge: Option<crate::dynamics::events::EventEdge> = None;
-        let mut event_value: Option<f64> = None;
-
-        if event_satisfied(g_prev, gtol) {
-            event_hit = true;
-            event_time = Some(t);
-            event_state = Some(y.clone());
-            event_edge = Some(crate::dynamics::events::EventEdge::AtSurface);
-            event_value = Some(g_prev);
-            if terminal {
-                return Ok(IntegrationResult {
-                    dim,
-                    internal_times: None,
-                    internal_states_flat: None,
-                    times: ts,
-                    states_flat,
-                    derivatives_flat,
-                    accepted_steps: accepted,
-                    rejected_steps: rejected,
-                    event_hit,
-                    event_time,
-                    event_state,
-                    event_edge,
-                    event_value,
-                });
-            }
-        }
-
-        let mut y_hit_buf = vec![0.0; dim];
-        let mut f_hit_buf = vec![0.0; dim];
-        let mut q_cache = vec![0.0; dim * P_COLS];
-
-        while t < tf {
-            if accepted + rejected >= max_steps {
-                return Err(LeibnizError::Runtime(
-                    "RK45 reached max_steps before endpoint".into(),
-                ));
-            }
-
-            h = clamp_step(h, max_step, min_step);
-            h = adjust_step_to_endpoint(t, h, tf);
-            ensure_positive_finite_step(h, "RK45 produced a non-positive step size")?;
-
-            rk45_step(
-                rhs,
-                t,
-                &y,
-                h,
-                &mut k_flat,
-                &mut y_stage,
-                &mut y_high_buf,
-                &mut err_vec_buf,
-            )?;
-            #[cfg(debug_assertions)]
-            {
-                ensure_finite_vec(&y_high_buf, "RK45 produced a non-finite trial state")?;
-                ensure_finite_vec(&err_vec_buf, "RK45 produced a non-finite error estimate")?;
-            }
-
-            let err_norm = rk_error_norm(&y, &y_high_buf, &err_vec_buf, rtol, atol);
-            ensure_finite_scalar(err_norm, "RK45 produced a non-finite error norm")?;
-
-            if err_norm <= 1.0 {
-                let t_new = t + h;
-                ensure_forward_progress(
-                    t,
-                    t_new,
-                    "RK45 step underflow: integrator made no forward progress",
-                )?;
-
-                let g_new = event_cb.eval(t_new, &y_high_buf)?;
-                accepted += 1;
-
-                if event_crossed(g_prev, g_new, direction) {
-                    let t_hit = rk45_refine_in_step(
-                        event_cb,
-                        t,
-                        &y,
-                        h,
-                        &k_flat[..7 * dim],
-                        dim,
-                        direction,
-                        xtol,
-                        gtol,
-                        &mut y_hit_buf,
-                        &mut q_cache,
-                    )?;
-                    #[cfg(debug_assertions)]
-                    ensure_finite_vec(
-                        &y_hit_buf,
-                        "RK45 event refinement produced a non-finite state",
-                    )?;
-
-                    rhs(t_hit, &y_hit_buf, &mut f_hit_buf)?;
-                    #[cfg(debug_assertions)]
-                    ensure_finite_vec(
-                        &f_hit_buf,
-                        "RK45 event refinement produced a non-finite derivative",
-                    )?;
-
-                    let g_hit = event_cb.eval(t_hit, &y_hit_buf)?;
-                    let edge = if g_prev < 0.0 {
-                        crate::dynamics::events::EventEdge::Rising
-                    } else {
-                        crate::dynamics::events::EventEdge::Falling
-                    };
-
-                    if !event_hit {
-                        event_hit = true;
-                        event_time = Some(t_hit);
-                        event_state = Some(y_hit_buf.clone());
-                        event_edge = Some(edge);
-                        event_value = Some(g_hit);
-                    }
-                    if terminal {
-                        ts.push(t_hit);
-                        states_flat.extend_from_slice(&y_hit_buf);
-                        derivatives_flat.extend_from_slice(&f_hit_buf);
-                        return Ok(IntegrationResult {
-                            dim,
-                            internal_times: None,
-                            internal_states_flat: None,
-                            times: ts,
-                            states_flat,
-                            derivatives_flat,
-                            accepted_steps: accepted,
-                            rejected_steps: rejected,
-                            event_hit,
-                            event_time,
-                            event_state,
-                            event_edge,
-                            event_value,
-                        });
-                    }
-                }
-
-                ts.push(t_new);
-                states_flat.extend_from_slice(&y_high_buf);
-                derivatives_flat.extend_from_slice(&k_flat[6 * dim..7 * dim]);
-
-                y.copy_from_slice(&y_high_buf);
-                k_flat.copy_within(6 * dim..7 * dim, 0);
-                t = t_new;
-                g_prev = g_new;
-                h *= pi_accept_factor(err_norm, err_prev, 5.0);
-                err_prev = err_norm;
-            } else {
-                rejected += 1;
-                let h_new = clamp_step(h * pi_reject_factor(err_norm, 5.0), max_step, min_step);
-                if h_new <= min_step && err_norm > 1.0 {
-                    return Err(LeibnizError::Runtime(
-                        "RK45 step underflow while trying to satisfy tolerances".into(),
-                    ));
-                }
-                h = h_new;
-            }
-        }
-
-        return Ok(IntegrationResult {
-            dim,
-            internal_times: None,
-            internal_states_flat: None,
-            times: ts,
-            states_flat,
-            derivatives_flat,
-            accepted_steps: accepted,
-            rejected_steps: rejected,
-            event_hit,
-            event_time,
-            event_state,
-            event_edge,
-            event_value,
-        });
-    }
-
-    // ---- non-event path (streaming dense output) ----
-    let mut t = t0;
-    let mut y = y0.to_vec();
-
-    rhs(t, &y, &mut k_flat[..dim])?;
-
-    let mut ts_internal = retain_internal_history.then(|| vec![t]);
-    let mut ys_internal = retain_internal_history.then(|| {
-        let mut ys = Vec::with_capacity(dim * 64);
-        ys.extend_from_slice(&y);
-        ys
-    });
-
-    let mut states_flat = vec![0.0; t_eval.len() * dim];
-    let mut derivatives_flat = vec![0.0; t_eval.len() * dim];
-    let mut q_cache = vec![0.0; dim * P_COLS];
-
-    states_flat[..dim].copy_from_slice(&y);
-    derivatives_flat[..dim].copy_from_slice(&k_flat[..dim]);
-    let mut eval_idx = 1usize;
-
-    let mut h = compute_initial_step(
-        rhs,
-        t,
-        &y,
-        &k_flat[..dim],
-        5,
+    let mut kernel = Rk45Kernel::new(y0.len());
+    let opts = AdaptiveOptions {
         rtol,
         atol,
-        min_step,
         max_step,
-    )?;
-    let mut err_prev = -1.0;
-    let mut accepted = 0usize;
-    let mut rejected = 0usize;
-
-    while t < tf {
-        if accepted + rejected >= max_steps {
-            return Err(LeibnizError::Runtime(
-                "RK45 reached max_steps before endpoint".into(),
-            ));
-        }
-
-        h = clamp_step(h, max_step, min_step);
-        h = adjust_step_to_endpoint(t, h, tf);
-        ensure_positive_finite_step(h, "RK45 produced a non-positive step size")?;
-
-        rk45_step(
-            rhs,
-            t,
-            &y,
-            h,
-            &mut k_flat,
-            &mut y_stage,
-            &mut y_high_buf,
-            &mut err_vec_buf,
-        )?;
-        #[cfg(debug_assertions)]
-        {
-            ensure_finite_vec(&y_high_buf, "RK45 produced a non-finite trial state")?;
-            ensure_finite_vec(&err_vec_buf, "RK45 produced a non-finite error estimate")?;
-        }
-
-        let err_norm = rk_error_norm(&y, &y_high_buf, &err_vec_buf, rtol, atol);
-        ensure_finite_scalar(err_norm, "RK45 produced a non-finite error norm")?;
-
-        if err_norm <= 1.0 {
-            let t_new = t + h;
-            ensure_forward_progress(
-                t,
-                t_new,
-                "RK45 step underflow: integrator made no forward progress",
-            )?;
-
-            if let Some(ts_internal) = ts_internal.as_mut() {
-                ts_internal.push(t_new);
-            }
-            if let Some(ys_internal) = ys_internal.as_mut() {
-                ys_internal.extend_from_slice(&y_high_buf);
-            }
-
-            if eval_idx < t_eval.len() && t_eval[eval_idx] <= t_new {
-                rk45_build_q_cache_flat(&k_flat[..7 * dim], dim, &mut q_cache);
-                while eval_idx < t_eval.len() && t_eval[eval_idx] <= t_new {
-                    let t_q = t_eval[eval_idx];
-                    let x = if h == 0.0 { 0.0 } else { (t_q - t) / h };
-                    let out_off = eval_idx * dim;
-                    rk45_eval_dense_pair(
-                        &y,
-                        &q_cache,
-                        x,
-                        h,
-                        &mut states_flat[out_off..out_off + dim],
-                        &mut derivatives_flat[out_off..out_off + dim],
-                    );
-                    ensure_finite_vec(
-                        &states_flat[out_off..out_off + dim],
-                        "RK45 dense output produced a non-finite state",
-                    )?;
-                    ensure_finite_vec(
-                        &derivatives_flat[out_off..out_off + dim],
-                        "RK45 dense output produced a non-finite derivative",
-                    )?;
-                    eval_idx += 1;
-                }
-            }
-
-            y.copy_from_slice(&y_high_buf);
-            k_flat.copy_within(6 * dim..7 * dim, 0);
-            t = t_new;
-            accepted += 1;
-            h *= pi_accept_factor(err_norm, err_prev, 5.0);
-            err_prev = err_norm;
-        } else {
-            rejected += 1;
-            let h_new = clamp_step(h * pi_reject_factor(err_norm, 5.0), max_step, min_step);
-            if h_new <= min_step && err_norm > 1.0 {
-                return Err(LeibnizError::Runtime(
-                    "RK45 step underflow while trying to satisfy tolerances".into(),
-                ));
-            }
-            h = h_new;
-        }
-    }
-
-    Ok(IntegrationResult {
-        dim,
-        times: t_eval.to_vec(),
-        states_flat,
-        derivatives_flat,
-        internal_times: ts_internal,
-        internal_states_flat: ys_internal,
-        accepted_steps: accepted,
-        rejected_steps: rejected,
-        event_hit: false,
-        event_time: None,
-        event_state: None,
-        event_edge: None,
-        event_value: None,
-    })
+        min_step,
+        max_steps,
+        retain_internal_history,
+        direction,
+        terminal,
+        xtol,
+        gtol,
+    };
+    integrate_adaptive(&mut kernel, rhs, y0, t_eval, event_fn, &opts)
 }
 
 #[cfg(test)]

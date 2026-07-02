@@ -1,3 +1,7 @@
+//! Shared adaptive-step-control utilities: step clamping/adjustment, initial-step
+//! estimation, PI accept/reject factors, finiteness guards, and Hermite event
+//! refinement used by the adaptive integrators.
+
 use super::RhsCallback;
 use crate::{
     math::numerics::interpolation::hermite_basis,

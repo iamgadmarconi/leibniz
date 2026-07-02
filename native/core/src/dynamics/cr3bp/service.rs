@@ -508,7 +508,6 @@ impl Cr3bpService {
                 delta_v_tol: request.delta_v_tol,
                 ballistic_tol: request.ballistic_tol,
                 eps2d: request.eps2d,
-                n_workers: Some(1),
             },
         };
         let prepared = TransferService::prepare_with_context(

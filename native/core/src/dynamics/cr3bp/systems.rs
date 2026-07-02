@@ -186,11 +186,19 @@ impl Cr3bpDynamicSystem {
         }
     }
 
+    /// Builds a dynamic CR3BP system from two celestial bodies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError::validation`] if the body masses or distance
+    /// violate the CR3BP preconditions enforced by [`Cr3bpDynamicSystem::new`]
+    /// (e.g. a secondary whose `mu` is not strictly less than the primary's,
+    /// yielding a mass ratio outside the open interval `(0, 1)`).
     pub fn from_bodies(
         primary: &CelestialBody,
         secondary: &CelestialBody,
         distance_km: f64,
-    ) -> Self {
+    ) -> LeibnizResult<Self> {
         Self::new(
             primary.key.clone(),
             secondary.key.clone(),
@@ -198,7 +206,6 @@ impl Cr3bpDynamicSystem {
             secondary.mu_km3_s2,
             distance_km,
         )
-        .expect("registry-backed CR3BP systems should always validate")
     }
 
     pub fn from_registry(
@@ -224,7 +231,7 @@ impl Cr3bpDynamicSystem {
                 secondary_name
             )));
         }
-        Ok(Self::from_bodies(primary, secondary, distance))
+        Self::from_bodies(primary, secondary, distance)
     }
 
     pub fn key(&self) -> String {
@@ -502,7 +509,7 @@ mod tests {
         let registry = BodyRegistry::default_solar_system();
         let earth = registry.get("earth").unwrap();
         let moon = registry.get("moon").unwrap();
-        let dynamic = Cr3bpDynamicSystem::from_bodies(earth, moon, 384400.0);
+        let dynamic = Cr3bpDynamicSystem::from_bodies(earth, moon, 384400.0).unwrap();
         let hardcoded = named_system("earth_moon").unwrap();
 
         assert_eq!(dynamic.primary, hardcoded.primary);

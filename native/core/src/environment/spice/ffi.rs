@@ -66,6 +66,11 @@ impl SpiceDoubleCell {
     fn new(maxcard: usize) -> Self {
         let mut buf = vec![0.0f64; SPICE_CELL_CTRLSZ + maxcard];
         let base = buf.as_mut_ptr() as *mut c_void;
+        // SAFETY: `buf` was allocated with `SPICE_CELL_CTRLSZ + maxcard`
+        // elements, so offsetting by `SPICE_CELL_CTRLSZ` yields a pointer that
+        // is in-bounds (it points at the first of the `maxcard` data slots).
+        // The `data` pointer stays valid as long as `_buf` is not reallocated,
+        // which it never is once stored in the returned struct.
         let data = unsafe { buf.as_mut_ptr().add(SPICE_CELL_CTRLSZ) as *mut c_void };
         Self {
             _buf: buf,
@@ -110,6 +115,13 @@ unsafe impl Send for CSpiceLibrary {}
 
 impl CSpiceLibrary {
     pub fn load(dll_path: &Path) -> LeibnizResult<Self> {
+        // SAFETY: `Library::new` loads the shared object at `dll_path`, and each
+        // `resolve!` invocation looks up a C symbol and transmutes it to the
+        // matching function-pointer type. This is sound provided the loaded
+        // library actually exports these CSPICE symbols with the declared C ABI
+        // signatures; a mismatch or missing symbol surfaces as a resolve error
+        // rather than UB. The resolved pointers are stored alongside the owning
+        // `Library` (`_lib`), so they remain valid for the lifetime of `Self`.
         unsafe {
             let lib = Library::new(dll_path).map_err(|e| {
                 LeibnizError::Runtime(format!(
@@ -153,6 +165,13 @@ impl CSpiceLibrary {
     }
 
     fn check_error(&self) -> LeibnizResult<()> {
+        // SAFETY: `failed_c`/`getmsg_c`/`reset_c` are valid CSPICE entry points
+        // resolved in `load`. `getmsg_c` writes at most `buf.len()` bytes into
+        // `buf` (we pass its length as the buffer size per the CSPICE contract),
+        // and `option` is a valid null-terminated C string. CSPICE is not
+        // thread-safe, but all access is serialized by the outer Mutex in
+        // NativeSpiceBackend. `CStr::from_ptr` reads the NUL-terminated message
+        // CSPICE wrote into `buf`.
         unsafe {
             if (self.failed_c)() != 0 {
                 let option = CString::new("LONG").unwrap();
@@ -176,6 +195,9 @@ impl CSpiceLibrary {
     pub fn furnsh(&self, path: &str) -> LeibnizResult<()> {
         let c_path = CString::new(path)
             .map_err(|_| LeibnizError::Runtime("Kernel path contains null byte".into()))?;
+        // SAFETY: `c_path` is a valid, non-null, null-terminated C string that
+        // outlives this call, and `furnsh_c` is a valid CSPICE entry point
+        // resolved in `load`. Access is serialized by the outer Mutex.
         unsafe { (self.furnsh_c)(c_path.as_ptr()) };
         self.check_error()
     }
@@ -185,6 +207,8 @@ impl CSpiceLibrary {
             .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
         let c_to = CString::new(to)
             .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
+        // SAFETY: `c_from`/`c_to` are valid, non-null, null-terminated C strings
+        // that outlive the call, satisfying `pxform_raw`'s safety contract.
         unsafe { self.pxform_raw(c_from.as_ptr(), c_to.as_ptr(), et) }
     }
 
@@ -193,6 +217,8 @@ impl CSpiceLibrary {
             .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
         let c_to = CString::new(to)
             .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
+        // SAFETY: `c_from`/`c_to` are valid, non-null, null-terminated C strings
+        // that outlive the call, satisfying `sxform_raw`'s safety contract.
         unsafe { self.sxform_raw(c_from.as_ptr(), c_to.as_ptr(), et) }
     }
 
@@ -205,6 +231,10 @@ impl CSpiceLibrary {
         et: f64,
     ) -> LeibnizResult<[[f64; 3]; 3]> {
         let mut rotate = [[0.0f64; 3]; 3];
+        // SAFETY: the caller guarantees `from_ptr`/`to_ptr` are valid
+        // null-terminated C strings that outlive the call. `pxform_c` writes a
+        // 3x3 matrix into `rotate`, which is a live, correctly-sized stack
+        // buffer. Access is serialized by the outer Mutex.
         unsafe { (self.pxform_c)(from_ptr, to_ptr, et, &mut rotate) };
         self.check_error()?;
         Ok(rotate)
@@ -219,6 +249,10 @@ impl CSpiceLibrary {
         et: f64,
     ) -> LeibnizResult<[[f64; 6]; 6]> {
         let mut xform = [[0.0f64; 6]; 6];
+        // SAFETY: the caller guarantees `from_ptr`/`to_ptr` are valid
+        // null-terminated C strings that outlive the call. `sxform_c` writes a
+        // 6x6 matrix into `xform`, which is a live, correctly-sized stack
+        // buffer. Access is serialized by the outer Mutex.
         unsafe { (self.sxform_c)(from_ptr, to_ptr, et, &mut xform) };
         self.check_error()?;
         Ok(xform)
@@ -228,6 +262,9 @@ impl CSpiceLibrary {
         let c_name = CString::new(name)
             .map_err(|_| LeibnizError::Runtime("Frame name contains null byte".into()))?;
         let mut code: c_int = 0;
+        // SAFETY: `c_name` is a valid, non-null, null-terminated C string that
+        // outlives the call; `namfrm_c` writes the resolved frame code into the
+        // live `code` slot. Access is serialized by the outer Mutex.
         unsafe { (self.namfrm_c)(c_name.as_ptr(), &mut code) };
         self.check_error()?;
         Ok(code)
@@ -237,6 +274,9 @@ impl CSpiceLibrary {
         let c_utc = CString::new(utcstr)
             .map_err(|_| LeibnizError::Runtime("UTC string contains null byte".into()))?;
         let mut et: f64 = 0.0;
+        // SAFETY: `c_utc` is a valid, non-null, null-terminated C string that
+        // outlives the call; `utc2et_c` writes the ephemeris time into the live
+        // `et` slot. Access is serialized by the outer Mutex.
         unsafe { (self.utc2et_c)(c_utc.as_ptr(), &mut et) };
         self.check_error()?;
         Ok(et)
@@ -246,6 +286,10 @@ impl CSpiceLibrary {
         let c_fmt = CString::new(format)
             .map_err(|_| LeibnizError::Runtime("Format string contains null byte".into()))?;
         let mut buf = [0u8; 256];
+        // SAFETY: `c_fmt` is a valid, non-null, null-terminated C string that
+        // outlives the call. `et2utc_c` writes at most `buf.len()` bytes into
+        // `buf` (we pass its length as the output-buffer size per the CSPICE
+        // contract). Access is serialized by the outer Mutex.
         unsafe {
             (self.et2utc_c)(
                 et,
@@ -256,6 +300,8 @@ impl CSpiceLibrary {
             )
         };
         self.check_error()?;
+        // SAFETY: on success CSPICE wrote a NUL-terminated string into `buf`,
+        // which remains a live, initialized buffer here.
         let s = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
             .to_string_lossy()
             .to_string();
@@ -280,6 +326,10 @@ impl CSpiceLibrary {
             .map_err(|_| LeibnizError::Runtime("Observer name contains null byte".into()))?;
         let mut state = [0.0f64; 6];
         let mut lt: f64 = 0.0;
+        // SAFETY: `c_targ`/`c_ref`/`c_abcorr`/`c_obs` are valid, non-null,
+        // null-terminated C strings that outlive the call. `spkezr_c` writes the
+        // 6-element state and light-time into the live `state`/`lt` slots.
+        // Access is serialized by the outer Mutex.
         unsafe {
             (self.spkezr_c)(
                 c_targ.as_ptr(),
@@ -295,6 +345,9 @@ impl CSpiceLibrary {
         Ok((state, lt))
     }
 
+    /// # Safety
+    /// `targ_ptr`, `ref_ptr`, `abcorr_ptr`, and `obs_ptr` must be valid,
+    /// non-null pointers to null-terminated C strings that outlive the call.
     pub unsafe fn spkezr_raw(
         &self,
         targ_ptr: *const c_char,
@@ -305,6 +358,10 @@ impl CSpiceLibrary {
     ) -> LeibnizResult<[f64; 6]> {
         let mut state = [0.0f64; 6];
         let mut lt: f64 = 0.0;
+        // SAFETY: the caller guarantees `targ_ptr`/`ref_ptr`/`abcorr_ptr`/
+        // `obs_ptr` are valid null-terminated C strings that outlive the call.
+        // `spkezr_c` writes the 6-element state and light-time into the live
+        // `state`/`lt` slots. Access is serialized by the outer Mutex.
         unsafe {
             (self.spkezr_c)(
                 targ_ptr, et, ref_ptr, abcorr_ptr, obs_ptr, &mut state, &mut lt,
@@ -332,6 +389,10 @@ impl CSpiceLibrary {
             .map_err(|_| LeibnizError::Runtime("Observer name contains null byte".into()))?;
         let mut pos = [0.0f64; 3];
         let mut lt: f64 = 0.0;
+        // SAFETY: `c_targ`/`c_ref`/`c_abcorr`/`c_obs` are valid, non-null,
+        // null-terminated C strings that outlive the call. `spkpos_c` writes the
+        // 3-element position and light-time into the live `pos`/`lt` slots.
+        // Access is serialized by the outer Mutex.
         unsafe {
             (self.spkpos_c)(
                 c_targ.as_ptr(),
@@ -359,16 +420,25 @@ impl CSpiceLibrary {
         for path in kernel_paths {
             let c_path = CString::new(path.as_str())
                 .map_err(|_| LeibnizError::Runtime("Kernel path contains null byte".into()))?;
+            // SAFETY: `c_path` is a valid null-terminated C string that outlives
+            // the call, and `cell.cell` is a properly-initialized SpiceCell whose
+            // backing buffer is sized `CTRLSZ + maxcard` (see SpiceDoubleCell).
+            // `spkcov_c` may append intervals into that buffer. Access is
+            // serialized by the outer Mutex.
             unsafe {
                 (self.spkcov_c)(c_path.as_ptr(), spice_id as c_int, &mut cell.cell);
             }
             // If spkcov fails for a kernel (e.g. no data for this ID), reset and continue
+            // SAFETY: `failed_c`/`reset_c` are valid CSPICE entry points taking
+            // no arguments; access is serialized by the outer Mutex.
             if unsafe { (self.failed_c)() } != 0 {
                 unsafe { (self.reset_c)() };
                 continue;
             }
         }
 
+        // SAFETY: `cell.cell` is a valid, live SpiceCell; `wncard_c` only reads
+        // its cardinality. Access is serialized by the outer Mutex.
         let n = unsafe { (self.wncard_c)(&cell.cell) };
         self.check_error()?;
 
@@ -376,6 +446,10 @@ impl CSpiceLibrary {
         for i in 0..n {
             let mut left: f64 = 0.0;
             let mut right: f64 = 0.0;
+            // SAFETY: `cell.cell` is a valid, live SpiceCell and `i` is in
+            // `0..n` where `n` is its cardinality, so the interval exists.
+            // `wnfetd_c` writes the endpoints into the live `left`/`right`
+            // slots. Access is serialized by the outer Mutex.
             unsafe { (self.wnfetd_c)(&cell.cell, i, &mut left, &mut right) };
             self.check_error()?;
             intervals.push((left, right));

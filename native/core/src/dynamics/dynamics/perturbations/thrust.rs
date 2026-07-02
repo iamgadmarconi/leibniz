@@ -83,7 +83,10 @@ impl ThrustPerturbation {
             return [0.0; 3];
         };
         let current_mass_kg = self.current_mass_kg(state);
-        let force_magnitude_n = norm3(self.propulsion.total_force_b(&effective_throttles));
+        let Ok(total_force_b) = self.propulsion.total_force_b(&effective_throttles) else {
+            return [0.0; 3];
+        };
+        let force_magnitude_n = norm3(total_force_b);
         if force_magnitude_n <= 0.0 {
             return [0.0; 3];
         }
@@ -102,7 +105,10 @@ impl ThrustPerturbation {
         let Some(effective_throttles) = self.effective_throttles(t, state) else {
             return 0.0;
         };
-        -self.propulsion.total_mass_flow(&effective_throttles)
+        match self.propulsion.total_mass_flow(&effective_throttles) {
+            Ok(mass_flow) => -mass_flow,
+            Err(_) => 0.0,
+        }
     }
 }
 

@@ -49,6 +49,22 @@ impl Cr3bpManifoldDirection {
     }
 }
 
+/// Integrator family used to propagate manifold trajectories.
+///
+/// This replaces the previous stringly-typed selector: every variant is
+/// handled exhaustively in [`integrator_config`], so unknown values can no
+/// longer silently fall through to DOP853.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cr3bpManifoldIntegrator {
+    /// Fixed-step Runge-Kutta; the concrete order is taken from
+    /// [`Cr3bpManifoldRequest::order`] (4/6, otherwise 8).
+    Fixed,
+    /// Adaptive DOP853.
+    Adaptive,
+    /// Symplectic family (resolves to DOP853 in the current core build).
+    Symplectic,
+}
+
 #[derive(Debug, Clone)]
 pub struct Cr3bpManifoldRequest {
     pub system: Cr3bpDynamicSystem,
@@ -65,7 +81,7 @@ pub struct Cr3bpManifoldRequest {
     pub eigenvector_index: usize,
     pub displacement: f64,
     pub dt: f64,
-    pub method: &'static str,
+    pub method: Cr3bpManifoldIntegrator,
     pub order: u8,
     pub propagation_steps: usize,
 }
@@ -196,14 +212,13 @@ fn sample_times(tf: f64, dt: f64) -> Vec<f64> {
 
 fn integrator_config(request: &Cr3bpManifoldRequest) -> IntegratorConfig {
     let method = match request.method {
-        "fixed" => match request.order {
+        Cr3bpManifoldIntegrator::Fixed => match request.order {
             4 => IntegratorMethod::Rk4,
             6 => IntegratorMethod::Rk6,
             _ => IntegratorMethod::Rk8,
         },
-        "adaptive" => IntegratorMethod::Dop853,
-        "symplectic" => IntegratorMethod::Dop853,
-        _ => IntegratorMethod::Dop853,
+        Cr3bpManifoldIntegrator::Adaptive => IntegratorMethod::Dop853,
+        Cr3bpManifoldIntegrator::Symplectic => IntegratorMethod::Dop853,
     };
     IntegratorConfig {
         method,
@@ -423,7 +438,7 @@ mod tests {
             eigenvector_index: 1,
             displacement: 1.0e-6,
             dt: 1.0e-2,
-            method: "adaptive",
+            method: Cr3bpManifoldIntegrator::Adaptive,
             order: 8,
             propagation_steps: 200,
         })

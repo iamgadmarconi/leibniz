@@ -5,7 +5,11 @@
 ///
 /// Reference: Brest et al. "Self-Adapting Control Parameters in Differential
 /// Evolution" (IEEE TEC, 2006) for the jDE adaptation rules.
+use super::rng::Rng;
 use super::types::{Bounds, TerminationReason};
+
+/// Default xorshift64 seed used when `DeOptions::seed == 0`.
+const DE_DEFAULT_SEED: u64 = 0x853c_49e6_748f_ea9b;
 
 /// Configuration for the Differential Evolution solver.
 #[derive(Debug, Clone)]
@@ -82,6 +86,37 @@ pub struct DeResult {
     pub population: Vec<Vec<f64>>,
 }
 
+/// Donor-vector (mutation) strategy, orthogonal to the crossover scheme.
+///
+/// Each DE variant is one of these five mutations combined with either
+/// exponential or binomial crossover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mutation {
+    /// best/1: `best + F*(r1 - r2)`.
+    Best1,
+    /// rand/1: `r0 + F*(r1 - r2)`.
+    Rand1,
+    /// rand-to-best/1: `x + F*(best - x) + F*(r0 - r1)`.
+    RandToBest1,
+    /// best/2: `best + F*(r0 + r1 - r2 - r3)`.
+    Best2,
+    /// rand/2: `r4 + F*(r0 + r1 - r2 - r3)`.
+    Rand2,
+}
+
+/// Map a variant tag (1-10) to its mutation strategy. Variants 1-5 (exp) and
+/// 6-10 (bin) share the same five mutations in the same order.
+fn mutation_strategy(variant: u8) -> Mutation {
+    match variant {
+        1 | 6 => Mutation::Best1,
+        2 | 7 => Mutation::Rand1,
+        3 | 8 => Mutation::RandToBest1,
+        4 | 9 => Mutation::Best2,
+        5 | 10 => Mutation::Rand2,
+        _ => Mutation::Rand1,
+    }
+}
+
 /// Minimum number of distinct donor vectors required by each mutation variant.
 fn variant_donor_count(variant: u8) -> usize {
     match variant {
@@ -91,47 +126,6 @@ fn variant_donor_count(variant: u8) -> usize {
         4 | 9 => 4,  // best/2: r0, r1, r2, r3
         5 | 10 => 5, // rand/2: r0, r1, r2, r3, r4
         _ => 3,
-    }
-}
-
-/// Simple xorshift64 PRNG for reproducibility without external deps.
-struct Rng {
-    state: u64,
-}
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: if seed == 0 {
-                0x853c_49e6_748f_ea9b
-            } else {
-                seed
-            },
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.state = x;
-        x
-    }
-
-    /// Uniform f64 in [0, 1).
-    fn uniform(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    /// Uniform f64 in [lo, hi).
-    fn uniform_range(&mut self, lo: f64, hi: f64) -> f64 {
-        lo + self.uniform() * (hi - lo)
-    }
-
-    /// Random usize in [0, n).
-    fn index(&mut self, n: usize) -> usize {
-        (self.next_u64() % n as u64) as usize
     }
 }
 
@@ -160,20 +154,31 @@ where
     F: FnMut(&[f64]) -> f64,
 {
     let n = bounds.len();
-    assert!(n > 0, "DE requires at least one decision variable");
-    assert!(
-        options.variant >= 1 && options.variant <= 10,
-        "DE variant must be in [1, 10]"
-    );
+    // Zero decision variables has no well-defined search space; return an empty
+    // result instead of panicking on caller input.
+    if n == 0 {
+        return DeResult {
+            x: vec![],
+            f: f64::INFINITY,
+            generations: 0,
+            f_evals: 0,
+            termination: TerminationReason::NumericalFailure,
+            population_fitness: vec![],
+            population: vec![],
+        };
+    }
+    // Clamp the mutation variant into the supported [1, 10] range instead of
+    // panicking; out-of-range tags fall back to the nearest valid variant.
+    let variant = options.variant.clamp(1, 10);
 
-    let min_pop = variant_donor_count(options.variant) + 1; // +1 for the target individual
+    let min_pop = variant_donor_count(variant) + 1; // +1 for the target individual
     let np = if options.population_size == 0 {
         (15 * n).max(min_pop)
     } else {
         options.population_size.max(min_pop)
     };
 
-    let mut rng = Rng::new(options.seed);
+    let mut rng = Rng::new_with_default(options.seed, DE_DEFAULT_SEED);
 
     // Initialize population uniformly within bounds
     let mut pop: Vec<Vec<f64>> = (0..np)
@@ -230,133 +235,66 @@ where
                 options.cr
             };
 
-            let n_donors = variant_donor_count(options.variant);
+            let n_donors = variant_donor_count(variant);
             let r = pick_random_indices(&mut rng, np, i, n_donors);
             let mut tmp = pop[i].clone();
             let j_rand = rng.index(n);
 
-            match options.variant {
-                // --- Exponential crossover variants ---
-                1 => {
-                    // best/1/exp
-                    let mut k = j_rand;
-                    let mut l = 0usize;
-                    loop {
-                        tmp[k] = gb_iter[k] + fi * (pop[r[1]][k] - pop[r[2]][k]);
-                        k = (k + 1) % n;
-                        l += 1;
-                        if !(rng.uniform() < cri && l < n) {
-                            break;
-                        }
+            // Two orthogonal axes:
+            //   * `mutation` selects the donor-vector formula (best/1, rand/1,
+            //     rand-to-best/1, best/2, rand/2).
+            //   * `use_exp` selects exponential vs binomial crossover.
+            // Variants 1-5 are the exp forms; 6-10 are the bin forms of the
+            // same five mutations, in the same order.
+            let mutation = mutation_strategy(variant);
+            let use_exp = variant <= 5;
+
+            // Donor value for coordinate `k`. `cur` is the current value of
+            // `tmp[k]`, needed by the rand-to-best mutation (which blends the
+            // existing trial vector toward the generation best). The arithmetic
+            // is written identically to the original per-variant formulas so
+            // the floating-point result is bit-for-bit unchanged.
+            let donor = |k: usize, cur: f64| -> f64 {
+                match mutation {
+                    Mutation::Best1 => gb_iter[k] + fi * (pop[r[1]][k] - pop[r[2]][k]),
+                    Mutation::Rand1 => pop[r[0]][k] + fi * (pop[r[1]][k] - pop[r[2]][k]),
+                    Mutation::RandToBest1 => {
+                        cur + fi * (gb_iter[k] - cur) + fi * (pop[r[0]][k] - pop[r[1]][k])
+                    }
+                    Mutation::Best2 => {
+                        gb_iter[k]
+                            + fi * (pop[r[0]][k] + pop[r[1]][k] - pop[r[2]][k] - pop[r[3]][k])
+                    }
+                    Mutation::Rand2 => {
+                        pop[r[4]][k]
+                            + fi * (pop[r[0]][k] + pop[r[1]][k] - pop[r[2]][k] - pop[r[3]][k])
                     }
                 }
-                2 => {
-                    // rand/1/exp
-                    let mut k = j_rand;
-                    let mut l = 0usize;
-                    loop {
-                        tmp[k] = pop[r[0]][k] + fi * (pop[r[1]][k] - pop[r[2]][k]);
-                        k = (k + 1) % n;
-                        l += 1;
-                        if !(rng.uniform() < cri && l < n) {
-                            break;
-                        }
+            };
+
+            if use_exp {
+                // Exponential crossover: contiguous (mod n) run of mutated
+                // coordinates starting at `j_rand`, extended while `rng.uniform()
+                // < cri` and fewer than `n` coordinates have been touched.
+                let mut k = j_rand;
+                let mut l = 0usize;
+                loop {
+                    tmp[k] = donor(k, tmp[k]);
+                    k = (k + 1) % n;
+                    l += 1;
+                    if !(rng.uniform() < cri && l < n) {
+                        break;
                     }
                 }
-                3 => {
-                    // rand-to-best/1/exp
-                    let mut k = j_rand;
-                    let mut l = 0usize;
-                    loop {
-                        tmp[k] = tmp[k]
-                            + fi * (gb_iter[k] - tmp[k])
-                            + fi * (pop[r[0]][k] - pop[r[1]][k]);
-                        k = (k + 1) % n;
-                        l += 1;
-                        if !(rng.uniform() < cri && l < n) {
-                            break;
-                        }
+            } else {
+                // Binomial crossover: each coordinate is mutated independently
+                // with probability `cri`, plus the guaranteed `l == 0` slot.
+                for l in 0..n {
+                    if rng.uniform() < cri || l == 0 {
+                        let k = (j_rand + l) % n;
+                        tmp[k] = donor(k, tmp[k]);
                     }
                 }
-                4 => {
-                    // best/2/exp
-                    let mut k = j_rand;
-                    let mut l = 0usize;
-                    loop {
-                        tmp[k] = gb_iter[k]
-                            + fi * (pop[r[0]][k] + pop[r[1]][k] - pop[r[2]][k] - pop[r[3]][k]);
-                        k = (k + 1) % n;
-                        l += 1;
-                        if !(rng.uniform() < cri && l < n) {
-                            break;
-                        }
-                    }
-                }
-                5 => {
-                    // rand/2/exp
-                    let mut k = j_rand;
-                    let mut l = 0usize;
-                    loop {
-                        tmp[k] = pop[r[4]][k]
-                            + fi * (pop[r[0]][k] + pop[r[1]][k] - pop[r[2]][k] - pop[r[3]][k]);
-                        k = (k + 1) % n;
-                        l += 1;
-                        if !(rng.uniform() < cri && l < n) {
-                            break;
-                        }
-                    }
-                }
-                // --- Binomial crossover variants ---
-                6 => {
-                    // best/1/bin
-                    for l in 0..n {
-                        if rng.uniform() < cri || l == 0 {
-                            let k = (j_rand + l) % n;
-                            tmp[k] = gb_iter[k] + fi * (pop[r[1]][k] - pop[r[2]][k]);
-                        }
-                    }
-                }
-                7 => {
-                    // rand/1/bin (default)
-                    for l in 0..n {
-                        if rng.uniform() < cri || l == 0 {
-                            let k = (j_rand + l) % n;
-                            tmp[k] = pop[r[0]][k] + fi * (pop[r[1]][k] - pop[r[2]][k]);
-                        }
-                    }
-                }
-                8 => {
-                    // rand-to-best/1/bin
-                    for l in 0..n {
-                        if rng.uniform() < cri || l == 0 {
-                            let k = (j_rand + l) % n;
-                            tmp[k] = tmp[k]
-                                + fi * (gb_iter[k] - tmp[k])
-                                + fi * (pop[r[0]][k] - pop[r[1]][k]);
-                        }
-                    }
-                }
-                9 => {
-                    // best/2/bin
-                    for l in 0..n {
-                        if rng.uniform() < cri || l == 0 {
-                            let k = (j_rand + l) % n;
-                            tmp[k] = gb_iter[k]
-                                + fi * (pop[r[0]][k] + pop[r[1]][k] - pop[r[2]][k] - pop[r[3]][k]);
-                        }
-                    }
-                }
-                10 => {
-                    // rand/2/bin
-                    for l in 0..n {
-                        if rng.uniform() < cri || l == 0 {
-                            let k = (j_rand + l) % n;
-                            tmp[k] = pop[r[4]][k]
-                                + fi * (pop[r[0]][k] + pop[r[1]][k] - pop[r[2]][k] - pop[r[3]][k]);
-                        }
-                    }
-                }
-                _ => unreachable!(),
             }
 
             // Box-constraint enforcement: random resampling (per PaGMO)

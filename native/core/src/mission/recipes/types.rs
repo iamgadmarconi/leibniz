@@ -17,9 +17,14 @@ use crate::{
 // ---------------------------------------------------------------------------
 
 /// Generates a recipe struct with associated constants for name, description,
-/// and base score. The three trivial `Recipe` methods (`name`, `description`,
-/// `score`) become one-liner delegations to these constants. Only `matches()`
-/// and `decompose()` carry unique domain logic per recipe.
+/// and base score.
+///
+/// `Recipe` must stay object-safe (recipes are stored as `Box<dyn Recipe>`), so
+/// the trivial `name`/`description`/`score` methods cannot be default trait
+/// methods backed by associated constants. Instead, each recipe's `impl Recipe`
+/// block invokes [`recipe_meta_methods!`] to emit those three one-liner methods
+/// from these constants, leaving only `matches()` and `decompose()` to be
+/// hand-written per recipe.
 macro_rules! define_recipe {
     ($name:ident, $display:expr, $desc:expr, $score:expr) => {
         pub(crate) struct $name;
@@ -32,7 +37,32 @@ macro_rules! define_recipe {
     };
 }
 
+/// Emits the trivial `Recipe` accessor methods (`name`, `description`, `score`)
+/// that delegate to the recipe's `NAME`/`DESCRIPTION`/`BASE_SCORE` constants.
+///
+/// Invoke this inside an `impl Recipe for MyRecipe { ... }` block. A recipe with
+/// a context-dependent suitability can hand-write `score()` instead of calling
+/// this macro (the macro is all-or-nothing for the trio).
+macro_rules! recipe_meta_methods {
+    () => {
+        fn name(&self) -> &'static str {
+            Self::NAME
+        }
+        fn description(&self) -> &'static str {
+            Self::DESCRIPTION
+        }
+        fn score(
+            &self,
+            _objective: &$crate::mission::objectives::types::ManeuverObjective,
+            _context: &$crate::mission::objectives::types::PlanningContext,
+        ) -> f64 {
+            Self::BASE_SCORE
+        }
+    };
+}
+
 pub(crate) use define_recipe;
+pub(crate) use recipe_meta_methods;
 
 // ---------------------------------------------------------------------------
 // Recipe trait
@@ -42,7 +72,10 @@ pub(crate) use define_recipe;
 ///
 /// Multiple recipes may apply to the same objective type. The registry selects
 /// the best one via `score()`. All five methods are required: `name`,
-/// `description`, `matches`, `score`, and `decompose`.
+/// `description`, `matches`, `score`, and `decompose`. The three trivial
+/// accessors are emitted by [`recipe_meta_methods!`] from the constants declared
+/// via [`define_recipe!`], so each recipe file only spells out `matches()` and
+/// `decompose()`.
 pub(crate) trait Recipe: Send + Sync {
     /// Human-readable name (e.g., "Hohmann transfer").
     fn name(&self) -> &'static str;

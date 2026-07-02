@@ -5,6 +5,8 @@
 //! [`NBodyEphemerisData`] struct suitable for constructing an N-body
 //! dynamics model.
 
+use std::sync::Arc;
+
 use crate::runtime::{
     context::Context,
     errors::{LeibnizError, LeibnizResult},
@@ -37,9 +39,14 @@ pub struct NBodyEphemerisData {
     pub third_body_mus: Vec<f64>,
     /// Flat array of third-body positions relative to the central body.
     /// Layout: `[body_0_sample_0_x, y, z, body_0_sample_1_x, ..., body_N_sample_M_z]`
-    pub third_body_positions_flat: Vec<f64>,
+    ///
+    /// Stored as `Arc<[f64]>` so consumers (e.g. `ResolvedDynamicsData::to_model_spec`)
+    /// can hand out cheap clones without reallocating and copying the whole array.
+    pub third_body_positions_flat: Arc<[f64]>,
     /// Sample times relative to the epoch (seconds).
-    pub sample_times_rel: Vec<f64>,
+    ///
+    /// Stored as `Arc<[f64]>` so consumers can clone the handle cheaply.
+    pub sample_times_rel: Arc<[f64]>,
     /// Number of third bodies (excludes central body).
     pub n_third_bodies: usize,
     /// Flat array of ALL body positions relative to the central body (including
@@ -192,8 +199,8 @@ pub fn build_nbody_ephemeris_from_registry(
     Ok(NBodyEphemerisData {
         central_mu: body_specs[central_idx].mu,
         third_body_mus,
-        third_body_positions_flat,
-        sample_times_rel,
+        third_body_positions_flat: Arc::from(third_body_positions_flat),
+        sample_times_rel: Arc::from(sample_times_rel),
         n_third_bodies: body_specs.len() - 1,
         all_positions_flat,
         all_n_bodies: body_specs.len(),
@@ -407,7 +414,7 @@ mod tests {
         assert_eq!(ephemeris.sun_body_index, Some(2));
         assert_eq!(ephemeris.all_positions_flat.len(), 3 * 3);
         assert_eq!(ephemeris.third_body_positions_flat.len(), 2 * 3);
-        assert_eq!(ephemeris.sample_times_rel, vec![0.0]);
+        assert_eq!(ephemeris.sample_times_rel.as_ref(), [0.0].as_slice());
         assert_eq!(ephemeris.central_mu, bodies.get("earth").unwrap().mu_km3_s2);
         assert_eq!(
             ephemeris.third_body_mus,
