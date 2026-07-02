@@ -240,9 +240,15 @@ fn attitude_only_magnetic_torque_reports_diagnostics() {
     // Concrete construction: TorqueDiagnosticsProvider is not part of
     // PropagationDynamics, so the concrete RigidBodyDynamics type is needed
     // (M1 gotcha; mirrors the service.rs diagnostics test).
-    let model =
-        RigidBodyDynamics::attitude_only(&props, rigid_layout(false), torques, circular_kepler())
-            .expect("attitude-only model should build");
+    let model = RigidBodyDynamics::attitude_only(
+        &props,
+        rigid_layout(false),
+        torques,
+        circular_kepler(),
+        None,
+        None,
+    )
+    .expect("attitude-only model should build");
 
     let q0 = quat_from_axis_angle([1.0, -2.0, 0.5], 0.9).expect("axis-angle quat");
     let y0 = [q0[0], q0[1], q0[2], q0[3], 0.01, -0.02, 0.005];
@@ -312,6 +318,7 @@ fn coupled_rigid_body_with_all_m2_torques_prepares_through_service() {
         layout: rigid_layout(true),
         torques: torques.clone(),
         reference_orbit: None,
+        actuators: None,
     };
     let request = DynamicsRequest::new(
         two_body_spec(),
@@ -361,7 +368,7 @@ fn coupled_rigid_body_with_all_m2_torques_prepares_through_service() {
     )
     .expect("torque models should build");
     let base = ModelFactory::build(&two_body_spec()).expect("two-body base should build");
-    let concrete = RigidBodyDynamics::coupled(base, &props, rigid_layout(true), built)
+    let concrete = RigidBodyDynamics::coupled(base, &props, rigid_layout(true), built, None, None)
         .expect("coupled model should build");
     let mut channels = Vec::new();
     concrete.declare_torque_terms(&mut channels);
@@ -385,6 +392,7 @@ fn attitude_only_srp_without_environment_fails_cleanly() {
         layout: rigid_layout(false),
         torques: vec![srp_config()],
         reference_orbit: Some(circular_kepler()),
+        actuators: None,
     };
     let request = DynamicsRequest::new(
         two_body_spec(),

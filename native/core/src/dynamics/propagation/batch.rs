@@ -830,7 +830,8 @@ mod tests {
     fn batch_captures_individual_failures() {
         let good = two_body_request(6778.0);
         let bad = two_body_request(6778.0);
-        let (spacecraft, initial_state, scenario, maneuver_plan, mut options) = bad.into_parts();
+        let (spacecraft, initial_state, scenario, maneuver_plan, mut options, _, _) =
+            bad.into_parts();
         options.t_eval = vec![0.0]; // invalid t_eval → validation error
         let bad = PropagationRequest::from_parts_for_test(
             spacecraft,

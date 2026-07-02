@@ -163,6 +163,7 @@ pub(crate) fn prepare_dynamics(
             maneuver_forces,
             state_layout,
             rigid_body,
+            attitude_commands,
         } = validated.into_inner();
         if let Some(spec) = rigid_body.as_ref()
             && !spec.layout.coupled()
@@ -171,6 +172,7 @@ pub(crate) fn prepare_dynamics(
             let model = crate::dynamics::attitude::composition::build_attitude_only(
                 spec,
                 environment.as_deref(),
+                attitude_commands.clone(),
             )?;
             return Ok(PreparedDynamics { model, environment });
         }
@@ -196,6 +198,7 @@ pub(crate) fn prepare_dynamics(
                 model,
                 spec,
                 environment.as_deref(),
+                attitude_commands.clone(),
             )?,
             None => model,
         };
@@ -890,6 +893,7 @@ mod tests {
                 layout: rigid_layout(true),
                 torques: Vec::new(),
                 reference_orbit: None,
+                actuators: None,
             }
         }
 
@@ -899,6 +903,7 @@ mod tests {
                 layout: rigid_layout(false),
                 torques,
                 reference_orbit: Some(circular_kepler()),
+                actuators: None,
             }
         }
 
@@ -1272,6 +1277,8 @@ mod tests {
                 rigid_layout(false),
                 torques,
                 circular_kepler(),
+                None,
+                None,
             )
             .expect("attitude-only model should build");
 

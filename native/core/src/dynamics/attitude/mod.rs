@@ -9,12 +9,22 @@
 //! Composition order is frozen: translational perturbations compose INSIDE
 //! (`compose_dynamics`), the rigid-body decorator wraps OUTSIDE
 //! (`compose_rigid_body`).
+//! M3 adds actuator commands (right-continuous ZOH `commands.rs`) and
+//! actuator suites (RW + MTQ + RCS, `actuators/`) to the rigid-body EOM.
+pub mod actuators;
+pub mod commands;
 pub(crate) mod composition;
 pub mod reference_orbit;
 pub(crate) mod rigid_body;
 pub(crate) mod state;
 pub mod torques;
 
+pub use actuators::ActuatorSuiteSpec;
+#[allow(unused_imports)]
+pub(crate) use actuators::{ActuatorEvaluation, ActuatorSuite};
+pub use commands::{
+    ActuatorCommandSource, ActuatorCommands, MAX_ZOH_COMMAND_TICKS, ZohCommandSchedule,
+};
 pub use composition::RigidBodySpec;
 pub use reference_orbit::ReferenceOrbit;
 #[allow(unused_imports)]

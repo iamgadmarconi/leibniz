@@ -1,6 +1,10 @@
+use std::sync::Arc;
+
 use crate::{
     dynamics::{
         attitude::{
+            actuators::ActuatorSuite,
+            commands::ActuatorCommandSource,
             reference_orbit::ReferenceOrbit,
             state,
             torques::{
@@ -73,14 +77,20 @@ fn invert3(m: &[[f64; 3]; 3]) -> LeibnizResult<[[f64; 3]; 3]> {
 }
 
 /// Decorator over the translational stack adding quaternion kinematics and
-/// Euler rigid-body EOM (M1: no wheel/gimbal states, torques additive).
+/// Euler rigid-body EOM (M3: reaction-wheel momentum states, actuator
+/// torques, environmental torques additive; gimbal/CMG states are M6).
 ///
 /// Conventions: scalar-first Hamilton quaternion [qw, qx, qy, qz],
 /// body-to-inertial (v_I = C_BI(q) v_B); translational km/km/s, rotational
 /// SI (rad, rad/s, N*m, kg*m^2).
 pub(crate) struct RigidBodyDynamics {
     layout: RigidBodyLayout,
+    /// EFFECTIVE body-frame inertia `J_eff = J_total - sum_i I_ws,i s_i
+    /// s_i^T` (kg*m^2). `MassProperties` inertia is interpreted as the TOTAL
+    /// spacecraft inertia including wheel rotors; without an actuator suite
+    /// `J_eff` equals it unchanged.
     inertia_b_kg_m2: [[f64; 3]; 3],
+    /// Precomputed inverse of the EFFECTIVE inertia `J_eff`.
     inertia_inv_b: [[f64; 3]; 3],
     torques: Vec<Box<dyn TorqueModel>>,
     /// Some iff coupled: the composed translational stack (perturbations
@@ -88,16 +98,48 @@ pub(crate) struct RigidBodyDynamics {
     base: Option<Box<dyn PropagationDynamics>>,
     /// Some iff attitude-only: supplies r,v to torque models.
     reference_orbit: Option<ReferenceOrbit>,
+    /// M3: runtime actuator suite (None = torque-only rigid body).
+    actuators: Option<ActuatorSuite>,
+    /// M3: right-continuous ZOH actuator command source (None = zero
+    /// actuation).
+    commands: Option<Arc<dyn ActuatorCommandSource>>,
     context: DynamicsContext,
 }
 
+/// 3x3 determinant (cofactor expansion along the first row).
+fn det3(m: &[[f64; 3]; 3]) -> f64 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
 impl RigidBodyDynamics {
-    /// M1 carries no wheel/gimbal dynamic states.
-    fn validate_m1_actuator_free(layout: RigidBodyLayout) -> LeibnizResult<()> {
-        if layout.wheel_count() > 0 || layout.gimbal_count() > 0 {
+    /// M3 actuator gating: gimbal (CMG) states stay rejected until M6; the
+    /// layout wheel count must agree with the actuator suite (0 without a
+    /// suite); commands require a suite.
+    fn validate_actuator_support(
+        layout: RigidBodyLayout,
+        actuators: Option<&ActuatorSuite>,
+        commands: Option<&Arc<dyn ActuatorCommandSource>>,
+    ) -> LeibnizResult<()> {
+        if layout.gimbal_count() > 0 {
             return Err(LeibnizError::validation(
-                "rigid-body reaction-wheel/CMG dynamic states arrive with actuator support \
-                 (M3); M1 layouts require wheel_count == 0 and gimbal_count == 0",
+                "rigid-body gimbal dynamic states arrive with CMG support (M6); \
+                 M3 layouts require gimbal_count == 0",
+            ));
+        }
+        let suite_wheel_count = actuators.map_or(0, ActuatorSuite::wheel_count);
+        if layout.wheel_count() != suite_wheel_count {
+            return Err(LeibnizError::validation(format!(
+                "rigid-body layout wheel_count {} does not match the actuator \
+                 suite wheel count {}",
+                layout.wheel_count(),
+                suite_wheel_count,
+            )));
+        }
+        if commands.is_some() && actuators.is_none() {
+            return Err(LeibnizError::validation(
+                "actuator commands require an actuator suite",
             ));
         }
         Ok(())
@@ -117,9 +159,38 @@ impl RigidBodyDynamics {
         }
     }
 
-    /// Take the SPD-validated inertia tensor and precompute its inverse.
-    fn inertia_pair(mass_properties: &MassProperties) -> LeibnizResult<InertiaPair> {
-        let inertia = mass_properties.inertia_b_kg_m2();
+    /// EFFECTIVE inertia and its precomputed inverse.
+    ///
+    /// `MassProperties` inertia is interpreted as the TOTAL spacecraft
+    /// inertia including wheel rotors; with an actuator suite the Schaub and
+    /// Junkins wheel decrement is subtracted: `J_eff = J_total - sum_i
+    /// I_ws,i s_i s_i^T`. `J_eff` must stay symmetric positive definite
+    /// (Sylvester's criterion on the three leading principal minors);
+    /// otherwise the declared wheel rotors are unphysically large.
+    fn effective_inertia_pair(
+        mass_properties: &MassProperties,
+        actuators: Option<&ActuatorSuite>,
+    ) -> LeibnizResult<InertiaPair> {
+        let mut inertia = mass_properties.inertia_b_kg_m2();
+        if let Some(suite) = actuators {
+            let delta = suite.delta_inertia_b_kg_m2();
+            for (row, inertia_row) in inertia.iter_mut().enumerate() {
+                for (col, entry) in inertia_row.iter_mut().enumerate() {
+                    *entry -= delta[row][col];
+                }
+            }
+        }
+        let minor1 = inertia[0][0];
+        let minor2 = inertia[0][0] * inertia[1][1] - inertia[0][1] * inertia[1][0];
+        let minor3 = det3(&inertia);
+        if !(minor1 > 0.0 && minor2 > 0.0 && minor3 > 0.0) {
+            return Err(LeibnizError::validation(format!(
+                "effective inertia J_eff = J - sum_i I_ws,i s_i s_i^T is not \
+                 positive definite (leading principal minors {minor1:e}, \
+                 {minor2:e}, {minor3:e}); wheel rotor axial inertia exceeds \
+                 the spacecraft inertia",
+            )));
+        }
         let inverse = invert3(&inertia)?;
         Ok((inertia, inverse))
     }
@@ -129,8 +200,10 @@ impl RigidBodyDynamics {
         mass_properties: &MassProperties,
         layout: RigidBodyLayout,
         torques: Vec<Box<dyn TorqueModel>>,
+        actuators: Option<ActuatorSuite>,
+        commands: Option<Arc<dyn ActuatorCommandSource>>,
     ) -> LeibnizResult<Self> {
-        Self::validate_m1_actuator_free(layout)?;
+        Self::validate_actuator_support(layout, actuators.as_ref(), commands.as_ref())?;
         if !layout.coupled() {
             return Err(LeibnizError::validation(
                 "coupled rigid-body dynamics require a coupled layout \
@@ -168,7 +241,8 @@ impl RigidBodyDynamics {
                 base_context.frame, base_context.units
             )));
         }
-        let (inertia_b_kg_m2, inertia_inv_b) = Self::inertia_pair(mass_properties)?;
+        let (inertia_b_kg_m2, inertia_inv_b) =
+            Self::effective_inertia_pair(mass_properties, actuators.as_ref())?;
         Ok(Self {
             layout,
             inertia_b_kg_m2,
@@ -176,6 +250,8 @@ impl RigidBodyDynamics {
             torques,
             base: Some(base),
             reference_orbit: None,
+            actuators,
+            commands,
             context: Self::context_for(layout),
         })
     }
@@ -185,15 +261,18 @@ impl RigidBodyDynamics {
         layout: RigidBodyLayout,
         torques: Vec<Box<dyn TorqueModel>>,
         reference_orbit: ReferenceOrbit,
+        actuators: Option<ActuatorSuite>,
+        commands: Option<Arc<dyn ActuatorCommandSource>>,
     ) -> LeibnizResult<Self> {
-        Self::validate_m1_actuator_free(layout)?;
+        Self::validate_actuator_support(layout, actuators.as_ref(), commands.as_ref())?;
         if layout.coupled() {
             return Err(LeibnizError::validation(
                 "attitude-only rigid-body dynamics require a non-coupled layout \
                  (coupled layouts use coupled)",
             ));
         }
-        let (inertia_b_kg_m2, inertia_inv_b) = Self::inertia_pair(mass_properties)?;
+        let (inertia_b_kg_m2, inertia_inv_b) =
+            Self::effective_inertia_pair(mass_properties, actuators.as_ref())?;
         Ok(Self {
             layout,
             inertia_b_kg_m2,
@@ -201,6 +280,8 @@ impl RigidBodyDynamics {
             torques,
             base: None,
             reference_orbit: Some(reference_orbit),
+            actuators,
+            commands,
             context: Self::context_for(layout),
         })
     }
@@ -263,32 +344,109 @@ impl DynamicsModel for RigidBodyDynamics {
         let quat = self.layout.quat_offset();
         dy[quat..quat + 4].copy_from_slice(&qdot);
 
-        // 4. Additive body-frame torques. When no models are configured the
-        //    reference orbit is deliberately never sampled (torque-free
-        //    attitude-only propagation must not touch it).
-        let mut tau_b_nm = [0.0; 3];
-        if !self.torques.is_empty() {
-            let (position_i_km, velocity_i_km_s) = self.position_velocity(t, y)?;
-            let snapshot = BodyAttitudeSnapshot {
-                position_i_km,
-                velocity_i_km_s,
-                q_bi: state::normalized_quat(self.layout, y)?,
-                omega_b_rad_s: omega,
+        let Some(suite) = &self.actuators else {
+            // Actuator-free path: EXACTLY the M1 code (bit-identical
+            // regression invariant; `inertia_b_kg_m2` equals the total
+            // inertia when no suite is present).
+            //
+            // 4. Additive body-frame torques. When no models are configured
+            //    the reference orbit is deliberately never sampled
+            //    (torque-free attitude-only propagation must not touch it).
+            let mut tau_b_nm = [0.0; 3];
+            if !self.torques.is_empty() {
+                let (position_i_km, velocity_i_km_s) = self.position_velocity(t, y)?;
+                let snapshot = BodyAttitudeSnapshot {
+                    position_i_km,
+                    velocity_i_km_s,
+                    q_bi: state::normalized_quat(self.layout, y)?,
+                    omega_b_rad_s: omega,
+                };
+                let mut step = PerturbationStepContext::default();
+                for model in &self.torques {
+                    tau_b_nm = add3(tau_b_nm, model.torque_b_nm(t, &snapshot, &mut step));
+                }
+            }
+
+            // 5. Euler equations (M1, no internal momentum):
+            //    omega_dot = J_inv * (tau - omega x (J omega)). Rotational
+            //    units are self-consistent SI (kg*m^2, N*m, rad/s); no km/m
+            //    conversion exists here (mu/r^3-style factors live inside
+            //    torque models).
+            let j_omega = mul_mat3_vec3(self.inertia_b_kg_m2, omega);
+            let omega_dot =
+                mul_mat3_vec3(self.inertia_inv_b, sub3(tau_b_nm, cross3(omega, j_omega)));
+            let omega_offset = self.layout.omega_offset();
+            dy[omega_offset..omega_offset + 3].copy_from_slice(&omega_dot);
+            return Ok(());
+        };
+
+        // 4. Actuated path (M3). Build the snapshot once with the normalized
+        //    quaternion. Position/velocity are sampled only when torque
+        //    models exist OR the suite needs a position (magnetorquers):
+        //    torque-free wheel-only attitude propagation must still never
+        //    sample the reference orbit.
+        let (position_i_km, velocity_i_km_s) =
+            if !self.torques.is_empty() || suite.requires_position() {
+                self.position_velocity(t, y)?
+            } else {
+                ([0.0; 3], [0.0; 3])
             };
+        let snapshot = BodyAttitudeSnapshot {
+            position_i_km,
+            velocity_i_km_s,
+            q_bi: state::normalized_quat(self.layout, y)?,
+            omega_b_rad_s: omega,
+        };
+        let mut tau_env_nm = [0.0; 3];
+        if !self.torques.is_empty() {
             let mut step = PerturbationStepContext::default();
             for model in &self.torques {
-                tau_b_nm = add3(tau_b_nm, model.torque_b_nm(t, &snapshot, &mut step));
+                tau_env_nm = add3(tau_env_nm, model.torque_b_nm(t, &snapshot, &mut step));
             }
         }
 
-        // 5. Euler equations (M1, no internal momentum):
-        //    omega_dot = J_inv * (tau - omega x (J omega)). Rotational units
-        //    are self-consistent SI (kg*m^2, N*m, rad/s); no km/m conversion
-        //    exists here (mu/r^3-style factors live inside torque models).
-        let j_omega = mul_mat3_vec3(self.inertia_b_kg_m2, omega);
-        let omega_dot = mul_mat3_vec3(self.inertia_inv_b, sub3(tau_b_nm, cross3(omega, j_omega)));
+        // 5. Actuator evaluation: fills the wheel block of dy with the
+        //    realized motor torques (hdot_i = u_i) and returns the platform
+        //    torque plus the internal wheel momentum. During service
+        //    propagation the shared ZOH schedule's per-segment hold makes
+        //    this lookup resolve to the active segment's OWN command at
+        //    every stage time — including final stages evaluated exactly at
+        //    the segment's closed right endpoint, where the raw
+        //    right-continuous lookup would return the NEXT command.
+        let commands = self
+            .commands
+            .as_ref()
+            .and_then(|source| source.commands_at(t));
+        let wheel_offset = self.layout.wheel_offset();
+        let wheel_count = self.layout.wheel_count();
+        let evaluation = suite.evaluate(
+            t,
+            &snapshot,
+            commands,
+            state::read_wheel_momenta(self.layout, y),
+            &mut dy[wheel_offset..wheel_offset + wheel_count],
+        )?;
+
+        // 6. Euler equations with wheel momentum (Schaub and Junkins,
+        //    absolute axial wheel momenta): omega_dot = J_eff_inv * (tau_env
+        //    + tau_act - omega x (J_eff omega + sum_i s_i h_i)). The wheel
+        //    reaction -s_i u_i is already inside tau_act; wheel torques are
+        //    internal, so total H_I is conserved through wheel actuation
+        //    while MTQ/RCS torques are external and change it.
+        let momentum_b_nms = add3(
+            mul_mat3_vec3(self.inertia_b_kg_m2, omega),
+            evaluation.internal_momentum_b_nms,
+        );
+        let omega_dot = mul_mat3_vec3(
+            self.inertia_inv_b,
+            sub3(
+                add3(tau_env_nm, evaluation.torque_b_nm),
+                cross3(omega, momentum_b_nms),
+            ),
+        );
         let omega_offset = self.layout.omega_offset();
         dy[omega_offset..omega_offset + 3].copy_from_slice(&omega_dot);
+        // Gimbal block untouched (gimbal_count is validated to 0 until M6).
         Ok(())
     }
 
@@ -363,17 +521,20 @@ mod tests {
     use super::*;
     use crate::{
         dynamics::{
+            attitude::{actuators::ActuatorSuiteSpec, commands::ActuatorCommands},
             dynamics::{Cr3bpScaling, ModelFactory, ModelSpec},
             integrators::{IntegrationResult, IntegratorConfig, IntegratorMethod, dispatch},
             propagation::EventOptions,
         },
+        environment::magnetics::{DipoleFieldModel, MagneticFieldConfig, MagneticFieldModel},
         math::numerics::{
-            math::{dot3, norm3},
+            math::{dot3, norm3, scale3},
             quaternion::{
                 QUAT_IDENTITY, Quat, quat_angle, quat_error, quat_from_axis_angle, quat_mul,
-                quat_norm, quat_normalize, quat_rotate,
+                quat_norm, quat_normalize, quat_rotate, quat_rotate_inv,
             },
         },
+        mission::attitude::{MagnetorquerSpec, ReactionWheelSpec},
         runtime::units::GravParam,
     };
 
@@ -387,6 +548,62 @@ mod tests {
 
     fn layout(coupled: bool, has_mass: bool, wheels: u8, gimbals: u8) -> RigidBodyLayout {
         RigidBodyLayout::new(coupled, has_mass, wheels, gimbals).expect("layout should build")
+    }
+
+    /// Test-local held command source: one command set held for all t
+    /// (frozen right-continuous ZOH degenerate case, no discontinuities).
+    struct Held(ActuatorCommands);
+
+    impl ActuatorCommandSource for Held {
+        fn commands_at(&self, _t: f64) -> Option<&ActuatorCommands> {
+            Some(&self.0)
+        }
+
+        fn discontinuity_times(&self) -> &[f64] {
+            &[]
+        }
+    }
+
+    fn held(commands: ActuatorCommands) -> Arc<dyn ActuatorCommandSource> {
+        Arc::new(Held(commands))
+    }
+
+    fn wheel_commands(wheel_torques_nm: Vec<f64>) -> ActuatorCommands {
+        ActuatorCommands {
+            wheel_torques_nm,
+            mtq_dipoles_a_m2: Vec::new(),
+            rcs_throttles: Vec::new(),
+        }
+    }
+
+    /// Wheel-only actuator suite: per-wheel (axis, rotor inertia), shared
+    /// torque/momentum limits.
+    fn wheel_suite(
+        wheels: &[([f64; 3], f64)],
+        max_torque_nm: f64,
+        max_momentum_nms: f64,
+        props: &MassProperties,
+    ) -> ActuatorSuite {
+        let spec = ActuatorSuiteSpec {
+            reaction_wheels: wheels
+                .iter()
+                .enumerate()
+                .map(|(i, (axis, rotor_inertia))| {
+                    ReactionWheelSpec::new(
+                        format!("rw-{i}"),
+                        *axis,
+                        max_torque_nm,
+                        max_momentum_nms,
+                        *rotor_inertia,
+                    )
+                    .expect("wheel spec should build")
+                })
+                .collect(),
+            magnetorquers: Vec::new(),
+            magnetic_field: None,
+            rcs: None,
+        };
+        ActuatorSuite::build(&spec, props, None).expect("wheel suite should build")
     }
 
     /// Kepler placeholder for attitude-only construction. All attitude-only
@@ -406,18 +623,26 @@ mod tests {
             layout(false, false, 0, 0),
             Vec::new(),
             kepler_placeholder(),
+            None,
+            None,
         )
         .expect("attitude-only model should build")
     }
 
-    /// Plan-mandated integrator settings: DOP853, rtol 1e-12, atol 1e-13.
-    fn propagate(model: &RigidBodyDynamics, y0: &[f64], t_eval: &[f64]) -> IntegrationResult {
+    /// DOP853 at caller-selected tolerances (tick loops use looser ones).
+    fn propagate_with_tols(
+        model: &RigidBodyDynamics,
+        y0: &[f64],
+        t_eval: &[f64],
+        rtol: f64,
+        atol: f64,
+    ) -> IntegrationResult {
         let span = t_eval[t_eval.len() - 1] - t_eval[0];
         let config = IntegratorConfig {
             method: IntegratorMethod::Dop853,
             order: 8,
-            rtol: 1e-12,
-            atol: 1e-13,
+            rtol,
+            atol,
             max_step: span,
             min_step: 1e-12,
             max_steps: 10_000_000,
@@ -432,6 +657,11 @@ mod tests {
             &EventOptions::default(),
         )
         .expect("propagation should succeed")
+    }
+
+    /// Plan-mandated integrator settings: DOP853, rtol 1e-12, atol 1e-13.
+    fn propagate(model: &RigidBodyDynamics, y0: &[f64], t_eval: &[f64]) -> IntegrationResult {
+        propagate_with_tols(model, y0, t_eval, 1e-12, 1e-13)
     }
 
     fn time_grid(samples: usize, step: f64) -> Vec<f64> {
@@ -632,9 +862,15 @@ mod tests {
         .expect("two-body");
         let inertia = diag(10.0, 10.0, 6.0);
         let coupled_layout = layout(true, false, 0, 0);
-        let model =
-            RigidBodyDynamics::coupled(base, &mass_properties(inertia), coupled_layout, Vec::new())
-                .expect("coupled model should build");
+        let model = RigidBodyDynamics::coupled(
+            base,
+            &mass_properties(inertia),
+            coupled_layout,
+            Vec::new(),
+            None,
+            None,
+        )
+        .expect("coupled model should build");
         assert_eq!(model.dim(), 13);
 
         let q0 = QUAT_IDENTITY;
@@ -678,7 +914,406 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 5. M1 constructor rejections
+    // 5. M3 actuated EOM: hand-computed blocks
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn wheel_rhs_blocks_match_hand_computed_euler_equation() {
+        let inertia = diag(10.0, 10.0, 8.0);
+        let props = mass_properties(inertia);
+        let wheel_layout = layout(false, false, 1, 0);
+        let axis = [0.0, 0.0, 1.0];
+        let u = 0.05;
+        let h = 0.3;
+        let suite = wheel_suite(&[(axis, 0.05)], 0.2, 50.0, &props);
+        let model = RigidBodyDynamics::attitude_only(
+            &props,
+            wheel_layout,
+            Vec::new(),
+            kepler_placeholder(),
+            Some(suite),
+            Some(held(wheel_commands(vec![u]))),
+        )
+        .expect("actuated attitude-only model should build");
+
+        let q = quat_from_axis_angle([1.0, -2.0, 0.5], 0.9).expect("quat should build");
+        let omega = [0.05, -0.03, 0.08];
+        let y = [q[0], q[1], q[2], q[3], omega[0], omega[1], omega[2], h];
+        let mut dy = [f64::NAN; 8];
+        model.rhs(0.0, &y, &mut dy).expect("rhs should succeed");
+
+        // Wheel block: hdot = the realized (unclamped here) motor torque.
+        assert_eq!(dy[7], u, "wheel slot must carry hdot = u exactly");
+
+        // Quaternion block: exactly quat_kinematics on the raw state.
+        assert_eq!(
+            &dy[0..4],
+            &quat_kinematics(q, omega),
+            "quaternion kinematics block"
+        );
+
+        // Omega block: hand-computed Euler equation with the SAME math
+        // helpers and the model's own effective inertia pair.
+        let tau_env = [0.0; 3];
+        let actuator_torque = sub3([0.0; 3], scale3(axis, u));
+        let internal = add3([0.0; 3], scale3(axis, h));
+        let expected = mul_mat3_vec3(
+            model.inertia_inv_b,
+            sub3(
+                add3(tau_env, actuator_torque),
+                cross3(
+                    omega,
+                    add3(mul_mat3_vec3(model.inertia_b_kg_m2, omega), internal),
+                ),
+            ),
+        );
+        assert_eq!(&dy[4..7], &expected, "Euler equation block");
+
+        // J_eff must be the total inertia minus I_ws * s s^T (z-axis wheel:
+        // only the zz entry shrinks).
+        assert_eq!(model.inertia_b_kg_m2, diag(10.0, 10.0, 8.0 - 0.05));
+
+        // Regression arm: with actuators None the rhs stays the M1 code
+        // bit-exactly (the coupled delegation arm lives in
+        // coupled_rigid_body_delegates_translational_rhs_exactly).
+        let m1 = attitude_only_torque_free(inertia);
+        let y7 = [q[0], q[1], q[2], q[3], omega[0], omega[1], omega[2]];
+        let mut dy7 = [f64::NAN; 7];
+        m1.rhs(0.0, &y7, &mut dy7).expect("M1 rhs should succeed");
+        assert_eq!(&dy7[0..4], &quat_kinematics(q, omega));
+        let expected_m1 = mul_mat3_vec3(
+            m1.inertia_inv_b,
+            sub3(
+                [0.0; 3],
+                cross3(omega, mul_mat3_vec3(m1.inertia_b_kg_m2, omega)),
+            ),
+        );
+        assert_eq!(&dy7[4..7], &expected_m1, "M1 regression arm");
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Wheel spin-up conserves total inertial angular momentum
+    // -----------------------------------------------------------------------
+
+    /// Inertial angular momentum including wheels:
+    /// H_I = C_BI(q/|q|) * (J_eff omega + sum_i s_i h_i).
+    fn h_inertial_with_wheels(
+        j_eff: [[f64; 3]; 3],
+        axes: &[[f64; 3]],
+        q: Quat,
+        omega: [f64; 3],
+        wheel_momenta: &[f64],
+    ) -> [f64; 3] {
+        let mut internal = [0.0; 3];
+        for (axis, h) in axes.iter().zip(wheel_momenta) {
+            internal = add3(internal, scale3(*axis, *h));
+        }
+        quat_rotate(
+            quat_normalize(q).expect("quaternion should normalize"),
+            add3(mul_mat3_vec3(j_eff, omega), internal),
+        )
+    }
+
+    #[test]
+    fn h_inertial_conserved_through_wheel_spinup() {
+        let inertia = diag(10.0, 12.0, 14.0);
+        let props = mass_properties(inertia);
+        let wheel_layout = layout(false, false, 3, 0);
+        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let u = [0.02, -0.01, 0.015];
+        let omega0 = [0.2, -0.1, 0.15];
+        let suite = wheel_suite(
+            &[(axes[0], 0.05), (axes[1], 0.05), (axes[2], 0.05)],
+            0.1,
+            50.0,
+            &props,
+        );
+        let model = RigidBodyDynamics::attitude_only(
+            &props,
+            wheel_layout,
+            Vec::new(),
+            kepler_placeholder(),
+            Some(suite),
+            Some(held(wheel_commands(u.to_vec()))),
+        )
+        .expect("actuated attitude-only model should build");
+        let j_eff = model.inertia_b_kg_m2;
+
+        let samples = 100; // 0..=500 s, step 5 s
+        let t_eval = time_grid(samples, 5.0);
+        let span = 500.0;
+        let y0 = [
+            1.0, 0.0, 0.0, 0.0, // q
+            omega0[0], omega0[1], omega0[2], // omega
+            0.0, 0.0, 0.0, // h
+        ];
+        let result = propagate(&model, &y0, &t_eval);
+
+        let dim = wheel_layout.dim();
+        let row = |i: usize| &result.states_flat[i * dim..(i + 1) * dim];
+        let decompose = |r: &[f64]| -> (Quat, [f64; 3], [f64; 3]) {
+            (
+                [r[0], r[1], r[2], r[3]],
+                [r[4], r[5], r[6]],
+                [r[7], r[8], r[9]],
+            )
+        };
+
+        let (q0, w0, h0_wheels) = decompose(row(0));
+        let h0 = h_inertial_with_wheels(j_eff, &axes, q0, w0, &h0_wheels);
+        let h0_norm = norm3(h0);
+        for i in 0..=samples {
+            let (q, w, h_wheels) = decompose(row(i));
+            let drift = norm3(sub3(
+                h_inertial_with_wheels(j_eff, &axes, q, w, &h_wheels),
+                h0,
+            )) / h0_norm;
+            assert!(
+                drift <= 1e-10,
+                "sample {i} (t = {}): |H_I(t) - H_I(0)| / |H_I(0)| = {drift:e} > 1e-10",
+                result.times[i]
+            );
+        }
+
+        // Wheel torques do work on the platform: rotational kinetic energy
+        // must change measurably (guards against a no-op implementation).
+        let (_, w_final, h_final) = decompose(row(samples));
+        let ke = |w: [f64; 3]| 0.5 * dot3(w, mul_mat3_vec3(j_eff, w));
+        let ke_drift = (ke(w_final) - ke(omega0)).abs() / ke(omega0);
+        assert!(
+            ke_drift > 1e-6,
+            "wheel spin-up must change rotational kinetic energy \
+             (relative change {ke_drift:e} <= 1e-6)",
+        );
+
+        // Unclamped, unsaturated constant commands integrate to h = u * T.
+        for k in 0..3 {
+            let expected = u[k] * span;
+            assert!(
+                (h_final[k] - expected).abs() <= 1e-12,
+                "wheel {k}: h(T) = {} differs from u*T = {expected} by more than 1e-12",
+                h_final[k]
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Bang-bang rest-to-rest wheel slew vs the analytic double integrator
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bang_bang_wheel_slew_matches_analytic() {
+        let inertia = diag(10.0, 10.0, 8.0);
+        let props = mass_properties(inertia);
+        let wheel_layout = layout(false, false, 1, 0);
+        let axis = [0.0, 0.0, 1.0];
+        let rotor_inertia = 0.05;
+        let u_max = 0.1;
+        let j_eff_zz = 8.0 - rotor_inertia; // 7.95
+
+        let build = |u: f64| {
+            RigidBodyDynamics::attitude_only(
+                &props,
+                wheel_layout,
+                Vec::new(),
+                kepler_placeholder(),
+                Some(wheel_suite(&[(axis, rotor_inertia)], u_max, 50.0, &props)),
+                Some(held(wheel_commands(vec![u]))),
+            )
+            .expect("actuated attitude-only model should build")
+        };
+
+        // Leg 1 on [0, 10): u = -u_max spins the wheel down, the platform
+        // reaction +u_max accelerates the body about +z.
+        let model_accel = build(-u_max);
+        let t_eval_1: Vec<f64> = (0..=20).map(|i| i as f64 * 0.5).collect();
+        let y0 = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let result_1 = propagate(&model_accel, &y0, &t_eval_1);
+
+        // Split exactly at t = 10: renormalize the quaternion between legs.
+        let dim = wheel_layout.dim();
+        let mid_raw = &result_1.states_flat[20 * dim..21 * dim];
+        let q_mid = quat_normalize([mid_raw[0], mid_raw[1], mid_raw[2], mid_raw[3]])
+            .expect("mid quaternion should normalize");
+        let y_mid = [
+            q_mid[0], q_mid[1], q_mid[2], q_mid[3], mid_raw[4], mid_raw[5], mid_raw[6], mid_raw[7],
+        ];
+
+        // Leg 2 on [10, 20): u = +u_max decelerates back to rest.
+        let model_decel = build(u_max);
+        let t_eval_2: Vec<f64> = (0..=20).map(|i| 10.0 + i as f64 * 0.5).collect();
+        let result_2 = propagate(&model_decel, &y_mid, &t_eval_2);
+
+        // Analytic rest-to-rest oracle: theta(T) = u_max T^2 / (4 J_eff_zz)
+        // about +z (~1.2579 rad), omega(T) = 0, h(T) = 0.
+        let theta = u_max * 20.0 * 20.0 / (4.0 * j_eff_zz);
+        let final_raw = &result_2.states_flat[20 * dim..21 * dim];
+        let q_final = quat_normalize([final_raw[0], final_raw[1], final_raw[2], final_raw[3]])
+            .expect("final quaternion should normalize");
+        let q_ref = quat_from_axis_angle(axis, theta).expect("reference quat should build");
+        let angle_err = quat_angle(quat_error(q_ref, q_final));
+        assert!(
+            angle_err <= 1e-9,
+            "final attitude error {angle_err:e} rad > 1e-9 (theta = {theta})",
+        );
+        for k in 0..3 {
+            assert!(
+                final_raw[4 + k].abs() <= 1e-12,
+                "omega[{k}] = {:e} rad/s > 1e-12 at T",
+                final_raw[4 + k]
+            );
+        }
+        assert!(
+            final_raw[7].abs() <= 1e-12,
+            "wheel momentum {:e} N*m*s > 1e-12 at T",
+            final_raw[7]
+        );
+
+        // H_I stays zero across both legs (rest-to-rest, wheel torques are
+        // internal): relative to the 1 N*m*s peak exchanged wheel momentum
+        // the drift must stay below 1e-10.
+        let h_scale = u_max * 10.0; // = 1.0 N*m*s
+        let j_eff = model_accel.inertia_b_kg_m2;
+        for (result, label) in [(&result_1, "leg 1"), (&result_2, "leg 2")] {
+            for i in 0..=20 {
+                let r = &result.states_flat[i * dim..(i + 1) * dim];
+                let h_i = h_inertial_with_wheels(
+                    j_eff,
+                    &[axis],
+                    [r[0], r[1], r[2], r[3]],
+                    [r[4], r[5], r[6]],
+                    &[r[7]],
+                );
+                assert!(
+                    norm3(h_i) <= 1e-10 * h_scale,
+                    "{label} sample {i}: |H_I| = {:e} > 1e-10 (scale {h_scale})",
+                    norm3(h_i)
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Open-loop B-dot detumble dissipates rotational energy (plan key test)
+    // -----------------------------------------------------------------------
+
+    /// Tick-driven open-loop B-dot run; returns the per-tick rotational
+    /// kinetic energies (index 0 = initial state).
+    fn run_bdot(gain: f64) -> Vec<f64> {
+        let mu = 398600.4418_f64;
+        let inertia = diag(8.0, 10.0, 12.0);
+        let props = mass_properties(inertia);
+        let plain_layout = layout(false, false, 0, 0);
+        let r0_km = [6871.0, 0.0, 0.0];
+        let v_circ = (mu / 6871.0).sqrt();
+        let inc = 87.0_f64.to_radians();
+        let orbit = ReferenceOrbit::Kepler {
+            mu_km3_s2: mu,
+            r0_km,
+            v0_km_s: [0.0, v_circ * inc.cos(), v_circ * inc.sin()],
+        };
+        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let suite_spec = ActuatorSuiteSpec {
+            reaction_wheels: Vec::new(),
+            magnetorquers: axes
+                .iter()
+                .enumerate()
+                .map(|(j, axis)| {
+                    MagnetorquerSpec::new(format!("mtq-{j}"), *axis, 20.0)
+                        .expect("mtq spec should build")
+                })
+                .collect(),
+            magnetic_field: Some(MagneticFieldConfig::Dipole {
+                epoch_decimal_year: 2025.0,
+                gmst0_rad: 0.0,
+            }),
+            rcs: None,
+        };
+        let field = DipoleFieldModel::new(2025.0, 0.0).expect("field should build");
+
+        let dt = 10.0;
+        let ticks = 1140usize; // ~2 orbits
+        let mut y = [1.0, 0.0, 0.0, 0.0, 0.06, -0.05, 0.04];
+        let ke = |w: [f64; 3]| 0.5 * dot3(w, mul_mat3_vec3(inertia, w));
+        let mut energies = Vec::with_capacity(ticks + 1);
+        energies.push(ke([y[4], y[5], y[6]]));
+        let mut previous_b_b: Option<[f64; 3]> = None;
+
+        for tick in 0..ticks {
+            let t0 = tick as f64 * dt;
+            // Sample the field along the reference orbit, rotated into the
+            // body frame with the current normalized attitude.
+            let (r_km, _) = orbit.state_at(t0).expect("reference orbit should sample");
+            let q_n =
+                quat_normalize([y[0], y[1], y[2], y[3]]).expect("quaternion should normalize");
+            let b_b = quat_rotate_inv(q_n, field.b_field_i_t(t0, r_km));
+
+            // Open-loop B-dot: m_j = -k * (dB_B/dt . axis_j); the first tick
+            // has no previous sample and commands zero dipole.
+            let dipoles: Vec<f64> = match previous_b_b {
+                None => vec![0.0; 3],
+                Some(prev) => {
+                    let b_dot = scale3(sub3(b_b, prev), 1.0 / dt);
+                    axes.iter().map(|axis| -gain * dot3(b_dot, *axis)).collect()
+                }
+            };
+            previous_b_b = Some(b_b);
+
+            let suite =
+                ActuatorSuite::build(&suite_spec, &props, None).expect("MTQ suite should build");
+            let model = RigidBodyDynamics::attitude_only(
+                &props,
+                plain_layout,
+                Vec::new(),
+                orbit.clone(),
+                Some(suite),
+                Some(held(ActuatorCommands {
+                    wheel_torques_nm: Vec::new(),
+                    mtq_dipoles_a_m2: dipoles,
+                    rcs_throttles: Vec::new(),
+                })),
+            )
+            .expect("actuated attitude-only model should build");
+
+            let result = propagate_with_tols(&model, &y, &[t0, t0 + dt], 1e-10, 1e-12);
+            let end = &result.states_flat[7..14];
+            // Renormalize the quaternion between ticks (frozen convention).
+            let q_end =
+                quat_normalize([end[0], end[1], end[2], end[3]]).expect("q should normalize");
+            y = [
+                q_end[0], q_end[1], q_end[2], q_end[3], end[4], end[5], end[6],
+            ];
+            energies.push(ke([y[4], y[5], y[6]]));
+        }
+        energies
+    }
+
+    #[test]
+    fn bdot_open_loop_detumble_dissipates_rotational_energy() {
+        // Plan key test: open-loop B-dot over ~2 near-polar orbits must at
+        // least halve the rotational kinetic energy.
+        let energies = run_bdot(2.0e6);
+        let (initial, last) = (energies[0], energies[energies.len() - 1]);
+        assert!(
+            last <= 0.5 * initial,
+            "B-dot must dissipate: final KE {last:e} > 0.5 * initial KE {initial:e}",
+        );
+
+        // Zero-gain control run over the same span: zero dipoles exert
+        // exactly zero torque, so KE is conserved to integration accuracy.
+        let energies = run_bdot(0.0);
+        let initial = energies[0];
+        for (tick, energy) in energies.iter().enumerate() {
+            let drift = (energy - initial).abs() / initial;
+            assert!(
+                drift <= 1e-8,
+                "tick {tick}: zero-gain KE drift {drift:e} > 1e-8 relative",
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. M3 constructor rejections
     // -----------------------------------------------------------------------
 
     /// Minimal 7-dim base declaring TranslationalMass7 (mirrors what mass
@@ -725,21 +1360,94 @@ mod tests {
     }
 
     #[test]
-    fn constructor_rejections_cover_m1_limits() {
+    fn constructor_rejections_cover_m3_limits() {
         let props = mass_properties(diag(10.0, 20.0, 25.0));
 
-        // Wheel states are an M3 feature.
+        // Wheel states in the layout demand an actuator suite: with no suite
+        // the wheel counts (1 vs 0) disagree, and both must be named.
         let err = unwrap_err(
             RigidBodyDynamics::attitude_only(
                 &props,
                 layout(false, false, 1, 0),
                 Vec::new(),
                 kepler_placeholder(),
+                None,
+                None,
             ),
-            "wheel_count 1 in M1",
+            "wheel_count 1 without an actuator suite",
         );
         assert!(
-            err.to_string().contains("actuator support"),
+            err.to_string().contains("wheel_count 1") && err.to_string().contains("wheel count 0"),
+            "error must name both wheel counts: {err}"
+        );
+
+        // Layout/suite wheel-count mismatch names both counts.
+        let err = unwrap_err(
+            RigidBodyDynamics::attitude_only(
+                &props,
+                layout(false, false, 2, 0),
+                Vec::new(),
+                kepler_placeholder(),
+                Some(wheel_suite(&[([0.0, 0.0, 1.0], 0.05)], 0.1, 50.0, &props)),
+                None,
+            ),
+            "2-wheel layout with a 1-wheel suite",
+        );
+        assert!(
+            err.to_string().contains("wheel_count 2") && err.to_string().contains("wheel count 1"),
+            "error must name both wheel counts: {err}"
+        );
+
+        // Gimbal (CMG) states are an M6 feature.
+        let err = unwrap_err(
+            RigidBodyDynamics::attitude_only(
+                &props,
+                layout(false, false, 0, 1),
+                Vec::new(),
+                kepler_placeholder(),
+                None,
+                None,
+            ),
+            "gimbal_count 1 in M3",
+        );
+        assert!(
+            err.to_string().contains("CMG support (M6)"),
+            "unexpected error: {err}"
+        );
+
+        // Commands without an actuator suite.
+        let err = unwrap_err(
+            RigidBodyDynamics::attitude_only(
+                &props,
+                layout(false, false, 0, 0),
+                Vec::new(),
+                kepler_placeholder(),
+                None,
+                Some(held(wheel_commands(Vec::new()))),
+            ),
+            "commands without an actuator suite",
+        );
+        assert!(
+            err.to_string().contains("require an actuator suite"),
+            "unexpected error: {err}"
+        );
+
+        // A wheel rotor large enough to break J_eff positive definiteness:
+        // J_zz = 25 minus I_ws 30 goes negative.
+        let err = unwrap_err(
+            RigidBodyDynamics::attitude_only(
+                &props,
+                layout(false, false, 1, 0),
+                Vec::new(),
+                kepler_placeholder(),
+                Some(wheel_suite(&[([0.0, 0.0, 1.0], 30.0)], 0.1, 50.0, &props)),
+                None,
+            ),
+            "wheel rotor inertia exceeding the spacecraft inertia",
+        );
+        assert!(
+            err.to_string()
+                .contains("wheel rotor axial inertia exceeds the spacecraft inertia"),
             "unexpected error: {err}"
         );
 
@@ -750,6 +1458,8 @@ mod tests {
                 &props,
                 layout(true, false, 0, 0),
                 Vec::new(),
+                None,
+                None,
             ),
             "TranslationalMass7 base with a has_mass=false layout",
         );
@@ -768,7 +1478,14 @@ mod tests {
         })
         .expect("cr3bp model should build");
         let err = unwrap_err(
-            RigidBodyDynamics::coupled(cr3bp, &props, layout(true, false, 0, 0), Vec::new()),
+            RigidBodyDynamics::coupled(
+                cr3bp,
+                &props,
+                layout(true, false, 0, 0),
+                Vec::new(),
+                None,
+                None,
+            ),
             "CR3BP base",
         );
         assert!(
@@ -783,6 +1500,8 @@ mod tests {
                 layout(true, false, 0, 0),
                 Vec::new(),
                 kepler_placeholder(),
+                None,
+                None,
             ),
             "attitude_only with a coupled layout",
         );
