@@ -181,6 +181,123 @@ The native Rust validation target currently exercises these core cases:
 | `cr3bp_jacobi_conservation_preserves_jacobi_constant_over_short_arc` | Jacobi drift below `1e-9`. |
 | `cr3bp_triangular_libration_geometry_l4_has_zero_rotating_frame_rhs` | L4 rotating-frame RHS components below `1e-12`. |
 
+## ADCS Foundations (M0) Native Cases
+
+These cases are in-module `cargo test -p native-core` unit tests (`#[cfg(test)]`
+modules inside `native/core/src/math/numerics/quaternion.rs`,
+`native/core/src/math/rng.rs`, `native/core/src/mission/attitude.rs`, and
+`native/core/src/analysis/adcs/`), not part of the
+`cargo test -p native-core --test validation` target above. M0 adds no
+`validation/cases/*.yml` case ids and no baseline entries, so the
+documentation-guard scan is unaffected. External attitude baselines
+(Basilisk / NASA-42 / Orekit attitude) arrive in M12.
+
+| Test Function | Acceptance Criteria |
+| --- | --- |
+| `quat_mul_matches_nalgebra_product_for_fixed_pairs` | Canonicalized Hamilton products match the nalgebra oracle within `1e-14` per component over 20+ fixed pairs. |
+| `quat_mul_conjugate_yields_identity` | `q ⊗ q*` equals identity within `1e-14` per component. |
+| `quat_to_dcm_matches_nalgebra_rotation_matrix` | DCM entries match nalgebra within `1e-14`. |
+| `quat_to_dcm_produces_orthonormal_matrix_with_unit_determinant` | `C·Cᵀ = I` and `det(C) = 1` within `1e-14`. |
+| `quat_from_dcm_roundtrips_fixed_set_and_branch_stress_cases` | Roundtrip error angle below `1e-14 rad`, including 179.9-degree Shepperd branch-stress cases. |
+| `quat_body_to_inertial_convention_rotates_x_to_y` | Frozen sign contract (exact geometry): +90 degrees about body +z maps body +x to inertial +y within `1e-15`, and `quat_rotate_inv` inverts it. |
+| `quat_rotate_matches_dcm_and_inverse_roundtrips` | `quat_rotate` matches the DCM product and rotate/rotate-inv roundtrips within `1e-14`. |
+| `quat_kinematics_rk4_propagation_matches_closed_form_z_spin` | RK4-propagated `q̇ = ½ q ⊗ (0, ω_B)` matches the closed-form z-spin within `1e-9 rad`. |
+| `quat_kinematics_matches_body_rate_right_multiplication_oracle` | Frozen kinematics convention guard: `q̇` matches the explicit right-multiplication oracle `½ q ⊗ (0, ω)` within `1e-14` over the fixed non-identity set, and the flipped (inertial-rate, left-multiplication) order provably disagrees for a generic attitude. |
+| `quat_kinematics_rk4_propagation_from_generic_attitude_matches_closed_form` | RK4 from a non-identity attitude with `ω` not parallel to the initial rotation axis matches `q0 ⊗ exp(½ ω t)` within `1e-9 rad`; the flipped-convention closed form is separated by > 0.1 rad, so a multiplication-order flip fails. |
+| `quat_angle_and_rotation_vector_recover_axis_angle_inputs` | Angle recovered within `1e-14 rad`; rotation vector within `1e-13` per component, including the small-angle branch. |
+| `quat_from_dcm_rejects_non_orthonormal_and_improper_matrices` | Scaled, reflected (`det = -1`), and non-finite matrices raise validation errors (exact). |
+| `stream_seed_42_matches_frozen_regression_values` | First 8 xorshift64 outputs for seed 42 are bit-exact against frozen constants. |
+| `stream_seed_0_is_whitened_well_defined_and_distinct_from_seed_42` | Seed-0 stream is bit-exact, nonzero, and distinct from the seed-42 stream. |
+| `gaussian_seed_7_matches_frozen_bit_patterns` | First 6 Gaussian draws for seed 7 are bit-exact via `f64::to_bits` (tolerance 0 — this is the replay invariant). |
+| `substreams_are_deterministic_and_decorrelated` | Same-named substreams are bit-identical for 100 draws; different names or master seeds diverge within 4 draws. |
+| `gaussian_pair_caching_consumes_two_uniforms_per_pair` | Frozen draw order: 3 Gaussians advance the stream by exactly 4 uniforms (bit-exact stream alignment). |
+| `fixed_seed_statistics_are_sane` | Over 200k draws: Gaussian `abs(mean) < 0.01`, `abs(stddev - 1) < 0.01`; uniform samples in `[0, 1)` with mean within `0.005` of `0.5`. |
+| `mass_properties_diagonal_spd_passes_and_reports_principal_moments` | Diagonal SPD inertia accepted; principal moments within `1e-12 kg·m²`. |
+| `mass_properties_off_diagonal_spd_matches_nalgebra_eigenvalues` | Off-diagonal SPD principal moments match nalgebra `SymmetricEigen` within `1e-10`. |
+| `mass_properties_rejects_non_symmetric_inertia` | Asymmetric inertia rejected (exact accept/reject). |
+| `mass_properties_rejects_negative_definite_inertia` | Non-positive principal moment rejected with a positive-definite error. |
+| `mass_properties_rejects_triangle_inequality_violation` | `I1 + I2 < I3` rejected with a triangle-inequality error. |
+| `attitude_subsystem_rejects_duplicate_wheel_names` | Duplicate per-category component names rejected; cross-category duplicates allowed (`attitude_subsystem_allows_duplicate_names_across_categories`). |
+| `spacecraft_with_attitude_carries_subsystem_through` | `Spacecraft::with_attitude` validates and exposes the subsystem via `Spacecraft::attitude` (exact). |
+| `validate_accepts_well_formed_three_sample_view` | Well-formed `AdcsTelemetryView` passes contract validation (exact). |
+| `validate_rejects_malformed_views` | Non-monotonic/repeated times, wrong channel lengths, non-unit quaternions, malformed wheel channels, bad or chronologically unsorted desat/mode records all raise validation errors (exact). |
+| `wheel_accessors_use_sample_major_flat_indexing` | `wheel_momentum_at`/`wheel_torque_at` follow `[sample * wheel_count + wheel]` indexing (exact). |
+| `constant_offset_series_and_stats_match_closed_form` | Constant cross-boresight offset: per-sample total/cross/about and mean/RMS/max/p95 within `1e-12 rad`; `total² = cross² + about²` within `1e-15`. |
+| `pure_boresight_roll_is_entirely_about_component` | Pure roll: about-boresight equals the roll angle and cross equals zero within `1e-12 rad`. |
+| `sampled_sinusoid_stats_match_analytic_values` | Rectified-sinusoid error: RMS `A/sqrt(2)` and max `A` within `1e-3` relative; nearest-rank p95 within `2e-3` relative. |
+| `compliance_step_yields_exact_fraction_and_interval` | Step compliance: pairwise-compliant-time fraction exactly `49/100`, single interval `(0, 49) s`, `accuracy_pass = false` (exact). |
+| `inertial_direction_errors_match_cone_geometry` | Spin-cone geometry: aligned boresight error `0`, offset boresight error equals the cone half-angle within `1e-12 rad`. |
+| `constant_rate_stability_windows_match_closed_form` | Constant-rate error growth against a held reference: windowed rate RMS equals `ω` within `1e-12 rad/s`; windowed error-boresight drift equals `ω·window` within `1e-9 rad`; pass/fail flips with the drift bound. |
+| `perfect_tracking_of_commanded_motion_has_zero_drift_and_rate_rms` | Perfectly tracked commanded-motion profile (`q_true == q_ref` rotating at orbital-like rate): windowed drift and rate RMS are zero (within `1e-10`/`1e-12`) and pass arbitrarily tight stability bounds — drift is measured relative to the reference, not as absolute inertial motion. |
+| `inertial_direction_reference_drift_is_absolute_boresight_motion` | Inertial-direction reference: windowed drift equals the absolute inertial boresight motion `ω·window` within `1e-9 rad` (the target direction is fixed). |
+| `non_uniform_grid_statistics_are_time_weighted` | Non-uniform sample grid: pointing mean/RMS and the windowed rate RMS equal the trapezoidal time-weighted closed forms within `1e-12` (not the biased arithmetic sample means). |
+| `fully_compliant_non_uniform_grid_passes_accuracy_exactly` | Fully compliant run on an irregular accumulated-tick grid: `accuracy_pass = Some(true)` (sample-level verdict, no float equality on the accumulated fraction) and `compliant_fraction` stays inside `[0, 1]`. |
+| `assess_agility_commanded_angle_matches_transition_quaternions_exactly` | Commanded slew angle from `q_from`/`q_to` within `1e-12 rad`. |
+| `assess_agility_exponential_decay_matches_analytic_entry_and_settle` | Exponential settle closed form: first entry lands on the first grid time at or after `tau·ln(theta0/tol)` (exact to the sample grid, compared within `1e-12`); settle coincides with entry for monotonic decay. |
+| `assess_agility_re_excursion_delays_settle_and_sets_post_entry_peak` | Re-excursion pushes settle to the first grid time after the last out-of-tolerance sample; post-entry peak error equals the excursion amplitude within `1e-12`. |
+| `assess_agility_two_transitions_split_segments_without_leakage` | Segment-per-transition: per-slew entry/settle/peak-rate and max/mean settle aggregates match hand values within `1e-12` with no cross-segment leakage. |
+| `assess_agility_never_settling_and_short_hold_yield_none` | Never-settling and hold-window-does-not-fit cases return `None` for entry/settle (exact). |
+| `assess_budgets_sinusoid_momentum_peak_and_fraction` | Sinusoidal momentum: peak `A` and momentum fraction `A/cap` within `1e-12`; no saturation below capacity; fraction `None` without capacities. |
+| `assess_budgets_torque_rms_matches_sinusoid_closed_form` | Time-weighted torque RMS matches `A/sqrt(2)` within `1e-3` relative over 5 exact periods; peak within `1e-3` relative. |
+| `assess_budgets_non_uniform_grid_metrics_are_time_weighted` | Non-uniform sample grid: torque RMS and mean power equal the trapezoidal time-weighted closed forms within `1e-12` (dense sampling of one interval does not skew the budgets). |
+| `assess_budgets_counts_saturation_runs_and_time` | Two 10-sample saturated runs on a 1 s grid: exactly 2 saturation events and 18 s saturated time (exact). |
+| `assess_budgets_power_matches_linear_ramp_closed_form` | Power model `P = abs(τ·ω_w)/η + P_idle` on a linear momentum ramp: mean 3 W and peak 4 W within `1e-12`; `None` without a power model. |
+| `assess_budgets_summarizes_desat_events` | Desat summary: count 3, mean interval 200 s (exact), total removed momentum `Σ abs(Δh) = 1.5 N·m·s` within `1e-12`; interval `None` for < 2 events; out-of-order desat logs rejected by contract validation (never a negative cadence). |
+| `assess_budgets_validates_config_and_required_channels` | Wrong-length/non-positive limits and out-of-range efficiency rejected; missing momentum channel with `wheel_count > 0` rejected; two-wheel RSS momentum peak `5.0` within `1e-12` (axis-agnostic aggregate). |
+
+## Rigid-Body Attitude Dynamics (M1) Native Cases
+
+These cases are in-module `cargo test -p native-core` unit tests (`#[cfg(test)]`
+modules inside `native/core/src/dynamics/attitude/`,
+`native/core/src/dynamics/dynamics/service.rs`,
+`native/core/src/runtime/rigid_body_layout.rs`, and
+`native/core/src/mission/spacecraft.rs`), plus the
+`native/core/tests/rigid_body_layout_audit.rs` public-API integration file
+(`cargo test -p native-core --test rigid_body_layout_audit`), not part of the
+`cargo test -p native-core --test validation` target above. M1 adds no
+`validation/cases/*.yml` case ids and no baseline entries, so the
+documentation-guard scan (`python/tests/validation/test_validation_documentation.py`)
+is unaffected. External attitude baselines (Basilisk / NASA-42 / Orekit
+attitude) arrive in M12.
+
+| Test Function | Acceptance Criteria |
+| --- | --- |
+| `torque_free_axisymmetric_top_matches_analytic_precession` | Torque-free axisymmetric top (`J = diag(10, 10, 6) kg·m²`, `ω_0 = [0.1, 0, 1] rad/s`): attitude error vs the closed-form precession/spin composition `q(t) = q_H(αt) ⊗ q_z(βt)` below `1e-9 rad` and body rates within `1e-10 rad/s` per component at every 10 s sample over 1000 s. |
+| `torque_free_tri_inertial_conserves_energy_and_momentum` | Torque-free tri-inertial body from a generic attitude: relative drift of inertial angular momentum `H_I = C_BI(q/‖q‖)·(Jω)` and rotational kinetic energy `T = ½ω·Jω` at or below `1e-10` at every 5 s sample over 2000 s; raw quaternion norm drift `≤ 1e-9`. |
+| `dzhanibekov_intermediate_axis_flip_conserves_invariants` | Intermediate-axis spin (`ω_y = 1 rad/s` + `0.02 rad/s` seed): the flip occurs in both signs (`min ω_y < -0.9`, subsequent `max ω_y > 0.9 rad/s`) over 300 s while `H_I` and `T` relative drift stay at or below `1e-10`. |
+| `gravity_gradient_libration_frequency_matches_linearized_analytic` | Attitude-only gravity-gradient pitch libration (0.5 deg offset from LVLH on a circular 7000 km orbit): zero-crossing-estimated frequency within `1e-3` relative of the linearized analytic `n·sqrt(3(I_x - I_z)/I_y)`; out-of-plane roll/yaw error `≤ 1e-6 rad`; amplitude bounded by twice the initial offset. |
+| `gg_torque_matches_closed_form_at_45_degrees` | Gravity-gradient torque at 45 deg off principal axes: `τ_y = 3μ/r³ · (I_1 - I_3)/2` within `1e-12` relative; off-plane components `≤ 1e-25 N·m` absolute. |
+| `gg_torque_vanishes_for_principal_axis_alignment` | Zero torque (exact `0.0` per component) for nadir along each principal axis. |
+| `gg_torque_vanishes_for_spherical_inertia` | Zero torque (exact `0.0` per component) for spherical inertia at a generic attitude/position. |
+| `gg_torque_scales_with_inverse_cube` | Doubling the orbit radius scales the torque by exactly `1/8` within `1e-12` relative. |
+| `gg_torque_rotates_position_into_body_frame` | Frozen body-to-inertial convention guard: torque matches the hand-rotated `u_B` closed form within `1e-12` relative (residuals `≤ 1e-19` on zero components). |
+| `prepared_rigid_body_two_body_passthrough_preserves_translational_state` | `prepare_dynamics`-composed coupled rigid body over two-body: translational block matches a plain `Translational6` run componentwise within `1e-12 km / km/s` on a shared fixed-step RK8 grid over 3600 s. |
+| `rigid_body_wraps_perturbed_base_with_perturbations_inside` | Frozen composition order: J2-perturbed coupled rigid body declares the composed `pert.*` accel term and matches the plain perturbed translational run within `1e-12` on the shared fixed-step grid. |
+| `attitude_only_request_routes_through_prepare_dynamics` | Attitude-only request prepares to a 7-dim model with `StateLayout::RigidBody`; torque-free propagation keeps the quaternion norm drift `≤ 1e-9` over 600 s. |
+| `torque_diagnostics_report_gravity_gradient_term_along_trajectory` | Torque diagnostics declare exactly `torque.gravity_gradient.0`, sample every trajectory point with finite values, and the `t = 0` sample matches a direct `GravityGradientTorque` evaluation within `1e-12` relative. |
+| `rigid_body_request_validation_rejects_unsupported_combinations` | Layout/spec mismatch, non-RigidBody request layout, maneuver forces, and attitude-only perturbations all rejected with named errors (exact accept/reject). |
+| `coupled_rigid_body_delegates_translational_rhs_exactly` | Coupled RHS blocks are bit-exact: translational prefix equals a fresh two-body RHS, quaternion block equals `quat_kinematics(q, ω)`, omega block equals `-J⁻¹(ω × Jω)` (tolerance 0). |
+| `constructor_rejections_cover_m1_limits` | Wheel/gimbal counts > 0, mass-layout/base mismatch, CR3BP (rotating/nondimensional) bases, and coupled-layout `attitude_only` construction all rejected (exact accept/reject). |
+| `layout_dims_and_offsets_cover_all_block_combinations` | `RigidBodyLayout` dims/offsets match hand-computed expectations over all coupled/mass/wheel/gimbal combinations (exact). |
+| `layout_rejects_mass_without_coupling` | `has_mass && !coupled` rejected (exact reject). |
+| `state_layout_expected_dim_delegates_to_rigid_body_layout` | `StateLayout::RigidBody(layout).expected_dim() == Some(layout.dim())`; layouts with different counts are distinct under `Eq` (exact). |
+| `codec_roundtrips_bit_exactly_for_all_modes` | `RigidBodyState` decode/encode/encode_into roundtrips bit-exactly for coupled+mass+wheels+gimbals, coupled-without-mass, and attitude-only layouts (tolerance 0). |
+| `codec_rejects_wrong_length_and_mismatched_blocks` | Wrong vector lengths, wheel/gimbal vector length mismatches, and mass-block presence mismatches rejected (exact reject). |
+| `normalized_quat_projects_and_rejects_degenerate` | Project-on-read: scaled quaternion normalizes within `1e-15`; zero-norm block rejected as degenerate; structural decode accepts drifting norms (exact). |
+| `rigid_body_state_roundtrips_through_state_vector` | `SpacecraftState::rigid_body` encodes the canonical block order `[r, v][m][q, ω][h]` exactly and `from_state_vector` roundtrips to an equal state (tolerance 0). |
+| `attitude_only_rigid_body_state_roundtrips_without_translational_block` | Attitude-only state encodes to the 7-element `[q, ω]` vector, roundtrips exactly, and `translational_components()` rejects with an attitude-only error (exact). |
+| `rigid_body_state_rejects_invalid_inputs` | Non-unit quaternion (norm error `1e-3` vs `1e-9` tolerance), missing/forbidden translational block, mass-block mismatches, and wrong wheel/gimbal lengths rejected (exact reject). |
+| `kepler_reference_orbit_matches_closed_form_circular_motion` | `ReferenceOrbit::Kepler` circular-orbit samples match the closed form within `1e-8 km` / `1e-11 km/s`. |
+| `sampled_reference_orbit_reads_back_trajectory_knots` | `ReferenceOrbit::Sampled` returns trajectory knot r/v exactly; non-translational layouts rejected by `validate` (exact). |
+| `rigid_body_spec_validation_rejects_inconsistent_shapes` | Coupled-with-orbit, attitude-only-without-orbit, M1 wheel counts, invalid torque configs, and invalid reference orbits rejected (exact accept/reject). |
+| `compose_entry_points_enforce_layout_mode` | `compose_rigid_body` yields the 13-dim decorator and rejects attitude-only specs; `build_attitude_only` yields the 7-dim model and rejects coupled specs (exact). |
+| `propagation_service_rejects_rigid_body_initial_state_with_clear_error` | Audit (public API): `PropagationRequest::from_scenario_spec_with_spacecraft_state` with a coupled rigid-body state over a two-body scenario returns an error containing "rigid-body" (exact reject; batch propagation covered transitively). |
+| `trajectory_state_at_materializes_rigid_body_states` | Audit (public API): `Trajectory::new` accepts RigidBody metadata (dim = `layout.dim()`); `state_at(mid)` yields a `StateLayout::RigidBody` state with `attitude()` present and translational components within `1e-12` of the linear interpolant. |
+| `trajectory_frame_conversion_rejects_rigid_body_layout` | Audit (public API): `supports_frame_conversion()` is `false` for RigidBody metadata; `transform_frame` and `to_target_frame` toward an inertial target frame reject with layout-naming errors (exact reject). |
+| `transfer_requests_reject_rigid_body_trajectories` | Audit (public API): `TransferRequest::from_spec` with a Lambert trajectory-lookup spec over rigid-body trajectories returns an error containing "rigid-body" (exact reject). |
+| `rigid_body_state_vector_dimension_mismatches_reject` | Audit (public API): `SpacecraftState::from_state_vector` rejects a wrong-length rigid-body vector and a correct-length vector with a non-unit quaternion (norm error `1e-3`) (exact reject). |
+| `spacecraft_state_rigid_body_roundtrip_is_public_api` | Audit (public API): `SpacecraftState::rigid_body` plus `to_state_vector`/`from_state_vector` roundtrips bit-exactly through the public seam (tolerance 0; keeps the M3/M4 seam open). |
+
 ## Documentation Guard
 
 | Test Function | Acceptance Criteria |

@@ -1,19 +1,36 @@
 use std::collections::HashSet;
 
 use crate::{
-    dynamics::dynamics::{
-        DynamicsState, TranslationalMassState7, TranslationalState6, VariationalState42,
+    dynamics::{
+        attitude::RigidBodyState,
+        dynamics::{
+            DynamicsState, TranslationalMassState7, TranslationalState6, VariationalState42,
+        },
     },
-    math::numerics::math::{add3, cross3, is_finite_vec3, norm3, normalize3, scale3},
-    runtime::errors::{LeibnizError, LeibnizResult},
+    math::numerics::{
+        math::{add3, cross3, is_finite_vec3, norm3, normalize3, scale3},
+        quaternion::quat_norm,
+    },
+    mission::attitude::AttitudeSubsystem,
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        rigid_body_layout::RigidBodyLayout,
+    },
 };
 #[rustfmt::skip]
 use crate::runtime::state_layout::StateLayout;
 
 const STANDARD_GRAVITY_MPS2: f64 = 9.80665;
 const UNIT_VECTOR_TOLERANCE: f64 = 1.0e-9;
+/// Maximum allowed deviation of a stored rigid-body attitude quaternion from
+/// unit norm (inputs are validated tightly; RHS-internal drift is handled by
+/// project-on-read instead).
+const RIGID_BODY_QUAT_NORM_TOL: f64 = 1.0e-9;
 
-fn has_duplicate_names<'a, T>(items: &'a [T], name_for: impl Fn(&'a T) -> &'a str) -> bool {
+pub(crate) fn has_duplicate_names<'a, T>(
+    items: &'a [T],
+    name_for: impl Fn(&'a T) -> &'a str,
+) -> bool {
     let mut seen = HashSet::with_capacity(items.len());
     for item in items {
         if !seen.insert(name_for(item).trim()) {
@@ -403,6 +420,7 @@ pub struct Spacecraft {
     physical: PhysicalProperties,
     propulsion: Option<PropulsionSystem>,
     payloads: Vec<PayloadSpec>,
+    attitude: Option<AttitudeSubsystem>,
 }
 
 impl Spacecraft {
@@ -411,6 +429,7 @@ impl Spacecraft {
             physical,
             propulsion: None,
             payloads: Vec::new(),
+            attitude: None,
         };
         spacecraft.validate()?;
         Ok(spacecraft)
@@ -428,6 +447,12 @@ impl Spacecraft {
         Ok(self)
     }
 
+    pub fn with_attitude(mut self, attitude: AttitudeSubsystem) -> LeibnizResult<Self> {
+        self.attitude = Some(attitude);
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn validate(&self) -> LeibnizResult<()> {
         self.physical.validate()?;
         if let Some(propulsion) = &self.propulsion {
@@ -435,6 +460,9 @@ impl Spacecraft {
         }
         for payload in &self.payloads {
             payload.validate()?;
+        }
+        if let Some(attitude) = &self.attitude {
+            attitude.validate()?;
         }
         Ok(())
     }
@@ -449,6 +477,10 @@ impl Spacecraft {
 
     pub fn payloads(&self) -> &[PayloadSpec] {
         &self.payloads
+    }
+
+    pub fn attitude(&self) -> Option<&AttitudeSubsystem> {
+        self.attitude.as_ref()
     }
 }
 
@@ -606,6 +638,81 @@ impl SpacecraftState {
         Ok(state)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn rigid_body(
+        time: TimeTag,
+        frame: FrameSpec,
+        layout: RigidBodyLayout,
+        translational_km: Option<([f64; 3], [f64; 3])>,
+        mass_kg: Option<f64>,
+        attitude_q_bi: [f64; 4],
+        angular_rate_rad_s: [f64; 3],
+        wheel_momenta_nms: Vec<f64>,
+        gimbal_angles_rad: Vec<f64>,
+    ) -> LeibnizResult<Self> {
+        let (position, velocity) = match (layout.coupled(), translational_km) {
+            (true, Some((position, velocity))) => (position, velocity),
+            (true, None) => {
+                return Err(LeibnizError::validation(
+                    "coupled RigidBody layouts require translational_km position and velocity",
+                ));
+            }
+            (false, None) => ([0.0; 3], [0.0; 3]),
+            (false, Some(_)) => {
+                return Err(LeibnizError::validation(
+                    "attitude-only RigidBody layouts must not supply translational_km",
+                ));
+            }
+        };
+        match (layout.has_mass(), mass_kg) {
+            (true, None) => {
+                return Err(LeibnizError::validation(
+                    "RigidBody layouts with a mass block require mass_kg",
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(LeibnizError::validation(
+                    "RigidBody layouts without a mass block must not supply mass_kg",
+                ));
+            }
+            _ => {}
+        }
+
+        if wheel_momenta_nms.len() != layout.wheel_count() {
+            return Err(LeibnizError::validation(format!(
+                "RigidBody wheel_momenta_nms length {} does not match layout wheel count {}",
+                wheel_momenta_nms.len(),
+                layout.wheel_count()
+            )));
+        }
+        if gimbal_angles_rad.len() != layout.gimbal_count() {
+            return Err(LeibnizError::validation(format!(
+                "RigidBody gimbal_angles_rad length {} does not match layout gimbal count {}",
+                gimbal_angles_rad.len(),
+                layout.gimbal_count()
+            )));
+        }
+
+        let mut additional_state =
+            Vec::with_capacity(wheel_momenta_nms.len() + gimbal_angles_rad.len());
+        additional_state.extend_from_slice(&wheel_momenta_nms);
+        additional_state.extend_from_slice(&gimbal_angles_rad);
+
+        let state = Self {
+            time,
+            frame,
+            state_layout: StateLayout::RigidBody(layout),
+            position,
+            velocity,
+            mass_kg,
+            attitude: Some(attitude_q_bi),
+            angular_rate: Some(angular_rate_rad_s),
+            additional_state,
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
     pub fn from_state_vector(
         time: TimeTag,
         frame: FrameSpec,
@@ -647,6 +754,23 @@ impl SpacecraftState {
                 let state = HamiltonianState6::decode(&state_vector)?;
                 Self::hamiltonian(time, frame, state.q, state.p)
             }
+            StateLayout::RigidBody(layout) => {
+                let state = RigidBodyState::decode(layout, &state_vector)?;
+                let translational_km = layout
+                    .coupled()
+                    .then_some((state.position_km, state.velocity_km_s));
+                Self::rigid_body(
+                    time,
+                    frame,
+                    layout,
+                    translational_km,
+                    state.mass_kg,
+                    state.q_bi,
+                    state.omega_b_rad_s,
+                    state.wheel_momenta_nms,
+                    state.gimbal_angles_rad,
+                )
+            }
             StateLayout::Arbitrary => Err(LeibnizError::validation(
                 "Arbitrary state layout is internal-only and cannot be constructed via the public spacecraft state API",
             )),
@@ -681,6 +805,28 @@ impl SpacecraftState {
                 let mut state = Vec::with_capacity(6);
                 state.extend_from_slice(&self.position);
                 state.extend_from_slice(&self.velocity);
+                state
+            }
+            StateLayout::RigidBody(layout) => {
+                // Canonical flat order: [r, v] [m] [q, omega] [h_wheels]
+                // [delta_gimbals]; attitude-only drops the leading blocks.
+                // Emits exactly the fields that are present; validate()
+                // rejects any layout/field mismatch via the dim check.
+                let mut state = Vec::with_capacity(layout.dim());
+                if layout.coupled() {
+                    state.extend_from_slice(&self.position);
+                    state.extend_from_slice(&self.velocity);
+                    if let Some(mass_kg) = self.mass_kg {
+                        state.push(mass_kg);
+                    }
+                }
+                if let Some(attitude) = self.attitude {
+                    state.extend_from_slice(&attitude);
+                }
+                if let Some(angular_rate) = self.angular_rate {
+                    state.extend_from_slice(&angular_rate);
+                }
+                state.extend_from_slice(&self.additional_state);
                 state
             }
             StateLayout::Arbitrary => {
@@ -755,6 +901,15 @@ impl SpacecraftState {
             StateLayout::Translational6
             | StateLayout::TranslationalMass7
             | StateLayout::Variational42 => Ok((self.position, self.velocity)),
+            StateLayout::RigidBody(layout) => {
+                if layout.coupled() {
+                    Ok((self.position, self.velocity))
+                } else {
+                    Err(LeibnizError::validation(
+                        "attitude-only rigid-body states do not carry translational components",
+                    ))
+                }
+            }
             StateLayout::Hamiltonian6 => Err(LeibnizError::validation(
                 "Hamiltonian6 states do not expose translational position/velocity semantics",
             )),
@@ -830,6 +985,72 @@ impl SpacecraftState {
                 {
                     return Err(LeibnizError::validation(
                         "Hamiltonian6 only supports q1,q2,q3,p1,p2,p3 coordinates",
+                    ));
+                }
+            }
+            StateLayout::RigidBody(layout) => {
+                let attitude = self.attitude.ok_or_else(|| {
+                    LeibnizError::validation(
+                        "RigidBody states require an attitude quaternion [qw, qx, qy, qz]",
+                    )
+                })?;
+                if attitude.iter().any(|component| !component.is_finite()) {
+                    return Err(LeibnizError::validation(
+                        "RigidBody attitude quaternion components must be finite",
+                    ));
+                }
+                if (quat_norm(attitude) - 1.0).abs() > RIGID_BODY_QUAT_NORM_TOL {
+                    return Err(LeibnizError::validation(format!(
+                        "RigidBody attitude quaternion must be unit-norm within \
+                         {RIGID_BODY_QUAT_NORM_TOL:e} (norm = {})",
+                        quat_norm(attitude)
+                    )));
+                }
+                let angular_rate = self.angular_rate.ok_or_else(|| {
+                    LeibnizError::validation("RigidBody states require an angular rate (rad/s)")
+                })?;
+                if !is_finite_vec3(angular_rate) {
+                    return Err(LeibnizError::validation(
+                        "RigidBody angular rate components must be finite",
+                    ));
+                }
+                match (layout.has_mass(), self.mass_kg) {
+                    (true, Some(mass_kg)) => {
+                        if !mass_kg.is_finite() || mass_kg <= 0.0 {
+                            return Err(LeibnizError::validation(
+                                "RigidBody mass_kg must be a finite positive number",
+                            ));
+                        }
+                    }
+                    (true, None) => {
+                        return Err(LeibnizError::validation(
+                            "RigidBody layouts with a mass block require mass_kg",
+                        ));
+                    }
+                    (false, Some(_)) => {
+                        return Err(LeibnizError::validation(
+                            "RigidBody layouts without a mass block must not carry mass_kg",
+                        ));
+                    }
+                    (false, None) => {}
+                }
+                let expected_additional = layout.wheel_count() + layout.gimbal_count();
+                if self.additional_state.len() != expected_additional {
+                    return Err(LeibnizError::validation(format!(
+                        "RigidBody requires {} additional_state values (wheel momenta \
+                         followed by gimbal angles), got {}",
+                        expected_additional,
+                        self.additional_state.len()
+                    )));
+                }
+                if !layout.coupled() && (self.position != [0.0; 3] || self.velocity != [0.0; 3]) {
+                    return Err(LeibnizError::validation(
+                        "attitude-only RigidBody states must store zero position and velocity",
+                    ));
+                }
+                if self.frame.semantics() != FrameSemantics::PhysicalCartesian {
+                    return Err(LeibnizError::validation(
+                        "RigidBody states require FrameSemantics::PhysicalCartesian",
                     ));
                 }
             }
@@ -1353,5 +1574,261 @@ mod tests {
         .validate()
         .expect_err("wrong STM length should fail validation");
         assert!(err.to_string().contains("36"));
+    }
+
+    /// Exactly unit-norm quaternion: 4 * 0.5^2 == 1.0 bit-exactly in f64.
+    const UNIT_QUAT: [f64; 4] = [0.5, 0.5, 0.5, 0.5];
+
+    #[test]
+    fn rigid_body_state_roundtrips_through_state_vector() {
+        let layout = RigidBodyLayout::new(true, true, 2, 0).expect("layout should build");
+        let state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(120.0),
+            FrameSpec::physical("J2000"),
+            layout,
+            Some(([7000.0, 1.0, -2.0], [0.1, 7.4, -0.3])),
+            Some(512.5),
+            UNIT_QUAT,
+            [0.01, -0.02, 0.003],
+            vec![0.15, -0.25],
+            Vec::new(),
+        )
+        .expect("coupled rigid-body state should build");
+
+        assert_eq!(state.state_layout(), StateLayout::RigidBody(layout));
+        assert_eq!(state.expected_dim(), Some(16));
+        assert_eq!(state.attitude(), Some(UNIT_QUAT));
+        assert_eq!(state.angular_rate(), Some([0.01, -0.02, 0.003]));
+        assert_eq!(state.mass_kg(), Some(512.5));
+        assert_eq!(
+            state
+                .translational_components()
+                .expect("coupled state has r/v"),
+            ([7000.0, 1.0, -2.0], [0.1, 7.4, -0.3])
+        );
+
+        let state_vector = state.to_state_vector();
+        assert_eq!(
+            state_vector,
+            vec![
+                7000.0, 1.0, -2.0, // r (km)
+                0.1, 7.4, -0.3,  // v (km/s)
+                512.5, // m (kg)
+                0.5, 0.5, 0.5, 0.5, // q_bi
+                0.01, -0.02, 0.003, // omega (rad/s)
+                0.15, -0.25, // wheel momenta (N*m*s)
+            ]
+        );
+
+        let round_tripped = SpacecraftState::from_state_vector(
+            TimeTag::EphemerisTime(120.0),
+            FrameSpec::physical("J2000"),
+            StateLayout::RigidBody(layout),
+            state_vector,
+        )
+        .expect("rigid-body state should round-trip");
+        assert_eq!(round_tripped, state);
+    }
+
+    #[test]
+    fn attitude_only_rigid_body_state_roundtrips_without_translational_block() {
+        let layout = RigidBodyLayout::new(false, false, 0, 0).expect("layout should build");
+        let state = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            layout,
+            None,
+            None,
+            UNIT_QUAT,
+            [0.05, 0.0, -0.01],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("attitude-only rigid-body state should build");
+
+        let err = state
+            .translational_components()
+            .expect_err("attitude-only states must not expose translational components");
+        assert!(err.to_string().contains("attitude-only"));
+
+        let state_vector = state.to_state_vector();
+        assert_eq!(state_vector.len(), 7);
+        assert_eq!(state_vector, vec![0.5, 0.5, 0.5, 0.5, 0.05, 0.0, -0.01]);
+
+        let round_tripped = SpacecraftState::from_state_vector(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            StateLayout::RigidBody(layout),
+            state_vector,
+        )
+        .expect("attitude-only rigid-body state should round-trip");
+        assert_eq!(round_tripped, state);
+    }
+
+    #[test]
+    fn rigid_body_state_rejects_invalid_inputs() {
+        let coupled_mass = RigidBodyLayout::new(true, true, 2, 0).expect("layout should build");
+        let attitude_only = RigidBodyLayout::new(false, false, 0, 0).expect("layout should build");
+        let translational = Some(([7000.0, 1.0, -2.0], [0.1, 7.4, -0.3]));
+
+        // Non-unit quaternion (unit scaled by 1.001 -> norm error 1e-3,
+        // far above the 1e-9 tolerance).
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_mass,
+            translational,
+            Some(512.5),
+            [0.5005, 0.5005, 0.5005, 0.5005],
+            [0.0; 3],
+            vec![0.0, 0.0],
+            Vec::new(),
+        )
+        .expect_err("non-unit quaternion must be rejected");
+        assert!(err.to_string().contains("unit-norm"), "got: {err}");
+
+        // Missing translational block for a coupled layout.
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_mass,
+            None,
+            Some(512.5),
+            UNIT_QUAT,
+            [0.0; 3],
+            vec![0.0, 0.0],
+            Vec::new(),
+        )
+        .expect_err("coupled layout requires translational_km");
+        assert!(err.to_string().contains("translational_km"), "got: {err}");
+
+        // Supplied translational block for an attitude-only layout.
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            attitude_only,
+            translational,
+            None,
+            UNIT_QUAT,
+            [0.0; 3],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect_err("attitude-only layout must not accept translational_km");
+        assert!(err.to_string().contains("attitude-only"), "got: {err}");
+
+        // Missing mass for a mass-carrying layout.
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_mass,
+            translational,
+            None,
+            UNIT_QUAT,
+            [0.0; 3],
+            vec![0.0, 0.0],
+            Vec::new(),
+        )
+        .expect_err("mass block requires mass_kg");
+        assert!(err.to_string().contains("mass_kg"), "got: {err}");
+
+        // Negative mass.
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_mass,
+            translational,
+            Some(-3.0),
+            UNIT_QUAT,
+            [0.0; 3],
+            vec![0.0, 0.0],
+            Vec::new(),
+        )
+        .expect_err("negative mass must be rejected");
+        assert!(err.to_string().contains("positive"), "got: {err}");
+
+        // Wheel momenta length mismatch (layout expects 2).
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_mass,
+            translational,
+            Some(512.5),
+            UNIT_QUAT,
+            [0.0; 3],
+            vec![0.0],
+            Vec::new(),
+        )
+        .expect_err("wheel momenta length mismatch must be rejected");
+        assert!(err.to_string().contains("wheel"), "got: {err}");
+
+        // Rotating-nondimensional frame semantics.
+        let err = SpacecraftState::rigid_body(
+            TimeTag::Nondimensional(0.0),
+            FrameSpec::rotating_nondimensional("EM_ROTATING"),
+            coupled_mass,
+            translational,
+            Some(512.5),
+            UNIT_QUAT,
+            [0.0; 3],
+            vec![0.0, 0.0],
+            Vec::new(),
+        )
+        .expect_err("non-physical frame semantics must be rejected");
+        assert!(err.to_string().contains("RigidBody"), "got: {err}");
+        assert!(err.to_string().contains("PhysicalCartesian"), "got: {err}");
+
+        // NaN angular rate.
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_mass,
+            translational,
+            Some(512.5),
+            UNIT_QUAT,
+            [f64::NAN, 0.0, 0.0],
+            vec![0.0, 0.0],
+            Vec::new(),
+        )
+        .expect_err("NaN angular rate must be rejected");
+        assert!(err.to_string().contains("angular rate"), "got: {err}");
+    }
+
+    #[test]
+    fn legacy_layouts_still_reject_attitude_fields() {
+        let translational = translational_state();
+        assert_eq!(translational.attitude(), None);
+        assert_eq!(translational.angular_rate(), None);
+        assert!(translational.validate().is_ok());
+
+        let translational_mass = SpacecraftState::translational_mass(
+            TimeTag::RelativeSeconds(15.0),
+            FrameSpec::physical("J2000"),
+            [7000.0, 1.0, -2.0],
+            [0.1, 7.4, -0.3],
+            512.5,
+        )
+        .expect("translational mass state should build");
+        assert_eq!(translational_mass.attitude(), None);
+        assert_eq!(translational_mass.angular_rate(), None);
+        assert!(translational_mass.validate().is_ok());
+
+        // Regression guard: legacy layouts still reject populated attitude
+        // fields on the closed validation path.
+        let err = SpacecraftState {
+            attitude: Some(UNIT_QUAT),
+            ..translational
+        }
+        .validate()
+        .expect_err("Translational6 must reject attitude");
+        assert!(err.to_string().contains("Translational6"));
+
+        let err = SpacecraftState {
+            angular_rate: Some([0.1, 0.0, 0.0]),
+            ..translational_mass
+        }
+        .validate()
+        .expect_err("TranslationalMass7 must reject angular_rate");
+        assert!(err.to_string().contains("TranslationalMass7"));
     }
 }

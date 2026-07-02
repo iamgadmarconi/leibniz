@@ -353,6 +353,14 @@ impl PropagationRequest {
             return Err(LeibnizError::validation("y0 must be non-empty"));
         }
         require_all_finite(&y0, "y0")?;
+        if matches!(
+            initial_state.state_layout(),
+            crate::runtime::state_layout::StateLayout::RigidBody(_)
+        ) {
+            return Err(LeibnizError::validation(
+                "rigid-body state layouts are not yet supported by PropagationService; M1 provides rigid-body composition at the dynamics layer only (tick-driven AOCS propagation arrives in a later milestone)",
+            ));
+        }
         if y0.len() != model_dim {
             return Err(LeibnizError::validation(format!(
                 "y0 length ({}) does not match model dimension ({})",

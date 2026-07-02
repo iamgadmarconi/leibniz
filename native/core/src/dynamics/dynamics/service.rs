@@ -133,7 +133,7 @@ fn model_matches_resolved_dynamics(model: &ModelSpec, dynamics: &ResolvedDynamic
     )
 }
 
-fn model_family_name(model: &ModelSpec) -> &'static str {
+pub(crate) fn model_family_name(model: &ModelSpec) -> &'static str {
     match model {
         ModelSpec::TwoBody { .. } => "two_body",
         ModelSpec::Cr3bp { .. } => "cr3bp",
@@ -162,8 +162,21 @@ pub(crate) fn prepare_dynamics(
             perturbations,
             maneuver_forces,
             state_layout,
+            rigid_body,
         } = validated.into_inner();
-        let base = align_state_layout(build_model(&model)?, state_layout)?;
+        if let Some(spec) = rigid_body.as_ref()
+            && !spec.layout.coupled()
+        {
+            // attitude-only: no translational base is built (model field unused)
+            let model = crate::dynamics::attitude::composition::build_attitude_only(spec)?;
+            return Ok(PreparedDynamics { model, environment });
+        }
+        let base_layout = match rigid_body.as_ref() {
+            Some(spec) if spec.layout.has_mass() => StateLayout::TranslationalMass7,
+            Some(_) => StateLayout::Translational6,
+            None => state_layout,
+        };
+        let base = align_state_layout(build_model(&model)?, base_layout)?;
         let mut perturbations = match (&perturbations[..], environment.as_deref()) {
             ([], _) => Vec::new(),
             (_, Some(environment)) => build_many(&perturbations, environment)?,
@@ -175,6 +188,10 @@ pub(crate) fn prepare_dynamics(
         };
         perturbations.extend(build_maneuver_force_perturbations(maneuver_forces)?);
         let model = compose_dynamics(base, perturbations)?;
+        let model = match rigid_body.as_ref() {
+            Some(spec) => crate::dynamics::attitude::composition::compose_rigid_body(model, spec)?,
+            None => model,
+        };
         Ok(PreparedDynamics { model, environment })
     })
 }
@@ -791,5 +808,635 @@ mod tests {
             !production_surface.contains("ResolvedEnvironment"),
             "dynamics preparation production surface should not depend on ResolvedEnvironment"
         );
+    }
+
+    /// M1 rigid-body preparation-path tests (attitude-composition package).
+    mod rigid_body_prepare {
+        use std::f64::consts::PI;
+
+        use super::*;
+        use crate::{
+            dynamics::{
+                attitude::{
+                    ReferenceOrbit, RigidBodyDynamics, RigidBodySpec,
+                    torques::{
+                        BodyAttitudeSnapshot, TorqueModel, TorqueModelConfig, build_torque_models,
+                        collect_torque_diagnostics, gravity_gradient::GravityGradientTorque,
+                    },
+                },
+                dynamics::{
+                    perturbations::PerturbationStepContext, providers::EnvironmentQuery,
+                    request::ThrustForceConfig,
+                },
+                integrators::{IntegrationResult, IntegratorConfig, IntegratorMethod, dispatch},
+                propagation::EventOptions,
+            },
+            math::numerics::quaternion::{
+                Quat, quat_error, quat_from_axis_angle, quat_from_dcm, quat_mul, quat_norm,
+                quat_normalize, quat_rotate_inv, quat_rotation_vector,
+            },
+            mission::attitude::MassProperties,
+            runtime::{errors::LeibnizError, rigid_body_layout::RigidBodyLayout},
+        };
+
+        const MU_EARTH_KM3_S2: f64 = 398600.4418;
+        const A_KM: f64 = 7000.0;
+
+        fn diag(a: f64, b: f64, c: f64) -> [[f64; 3]; 3] {
+            [[a, 0.0, 0.0], [0.0, b, 0.0], [0.0, 0.0, c]]
+        }
+
+        /// J = diag(120, 100, 80) kg*m^2: body x = along-track (roll),
+        /// body y = negative orbit normal (pitch), body z = nadir (yaw).
+        fn mass_properties() -> MassProperties {
+            MassProperties::new(diag(120.0, 100.0, 80.0), [0.0; 3])
+                .expect("SPD inertia should build")
+        }
+
+        fn rigid_layout(coupled: bool) -> RigidBodyLayout {
+            RigidBodyLayout::new(coupled, false, 0, 0).expect("layout should build")
+        }
+
+        fn two_body_spec() -> ModelSpec {
+            ModelSpec::TwoBody {
+                mu: GravParam::new(MU_EARTH_KM3_S2),
+            }
+        }
+
+        /// Circular LEO in the inertial xy-plane (the libration test orbit).
+        fn circular_kepler() -> ReferenceOrbit {
+            ReferenceOrbit::Kepler {
+                mu_km3_s2: MU_EARTH_KM3_S2,
+                r0_km: [A_KM, 0.0, 0.0],
+                v0_km_s: [0.0, (MU_EARTH_KM3_S2 / A_KM).sqrt(), 0.0],
+            }
+        }
+
+        /// Mean motion of the circular test orbit (rad/s).
+        fn mean_motion() -> f64 {
+            (MU_EARTH_KM3_S2 / (A_KM * A_KM * A_KM)).sqrt()
+        }
+
+        fn coupled_spec() -> RigidBodySpec {
+            RigidBodySpec {
+                mass_properties: mass_properties(),
+                layout: rigid_layout(true),
+                torques: Vec::new(),
+                reference_orbit: None,
+            }
+        }
+
+        fn attitude_only_spec(torques: Vec<TorqueModelConfig>) -> RigidBodySpec {
+            RigidBodySpec {
+                mass_properties: mass_properties(),
+                layout: rigid_layout(false),
+                torques,
+                reference_orbit: Some(circular_kepler()),
+            }
+        }
+
+        fn prepare_rigid(
+            model: ModelSpec,
+            environment: Option<ResolvedEnvironment>,
+            perturbations: Vec<PerturbationConfig>,
+            spec: RigidBodySpec,
+        ) -> super::super::PreparedDynamics<'static> {
+            let state_layout = StateLayout::RigidBody(spec.layout);
+            let validated = Validatable::validate(
+                DynamicsRequest::new(
+                    model,
+                    environment.map(|e| Arc::new(e) as Arc<dyn EnvironmentQuery>),
+                    perturbations,
+                    Vec::new(),
+                    state_layout,
+                )
+                .with_rigid_body(spec),
+            )
+            .expect("rigid-body dynamics request should validate");
+            prepare_dynamics(validated).expect("rigid-body dynamics request should prepare")
+        }
+
+        fn integrate(
+            model: &dyn PropagationDynamics,
+            y0: &[f64],
+            t_eval: &[f64],
+            method: IntegratorMethod,
+            rtol: f64,
+            atol: f64,
+        ) -> IntegrationResult {
+            let config = IntegratorConfig {
+                method,
+                order: 8,
+                rtol,
+                atol,
+                max_step: t_eval[t_eval.len() - 1] - t_eval[0],
+                min_step: 1.0e-12,
+                max_steps: 10_000_000,
+            };
+            dispatch(
+                config,
+                &mut |t, y, dy| model.rhs(t, y, dy),
+                y0,
+                t_eval,
+                false,
+                None,
+                &EventOptions::default(),
+            )
+            .expect("integration should succeed")
+        }
+
+        fn time_grid(samples: usize, step_s: f64) -> Vec<f64> {
+            (0..=samples).map(|i| i as f64 * step_s).collect()
+        }
+
+        fn quat_row(states_flat: &[f64], dim: usize, index: usize) -> Quat {
+            states_flat[index * dim..index * dim + 4]
+                .try_into()
+                .expect("quaternion block")
+        }
+
+        /// Assert the leading translational block of a rigid-body run matches
+        /// a plain translational run componentwise at every shared sample.
+        fn assert_translational_passthrough(
+            rigid_run: &IntegrationResult,
+            plain_run: &IntegrationResult,
+            t_eval: &[f64],
+            label: &str,
+        ) {
+            for (i, t) in t_eval.iter().enumerate() {
+                for k in 0..6 {
+                    let rigid = rigid_run.states_flat[i * 13 + k];
+                    let plain = plain_run.states_flat[i * 6 + k];
+                    let err = (rigid - plain).abs();
+                    assert!(
+                        err <= 1.0e-12,
+                        "{label}: sample {i} (t = {t}), component {k}: \
+                         |{rigid} - {plain}| = {err:e} > 1e-12",
+                    );
+                }
+            }
+        }
+
+        /// y0 for the coupled passthrough runs:
+        /// [r, v] ++ [1,0,0,0] ++ [0, 1e-3, 2e-2].
+        const Y0_COUPLED_13: [f64; 13] = [
+            7000.0,
+            0.0,
+            0.0,
+            0.0,
+            7.546053287267,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0e-3,
+            2.0e-2,
+        ];
+
+        #[test]
+        fn prepared_rigid_body_two_body_passthrough_preserves_translational_state() {
+            let rigid = prepare_rigid(two_body_spec(), None, Vec::new(), coupled_spec());
+            assert_eq!(rigid.model.dim(), 13);
+            assert_eq!(
+                rigid.model.context().state_layout,
+                StateLayout::RigidBody(rigid_layout(true)),
+            );
+            let plain = prepare(
+                two_body_spec(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                StateLayout::Translational6,
+            );
+
+            // Fixed-step RK8, h implied by the shared 10 s t_eval grid;
+            // attitude cannot feed back in torque-free M1 dynamics.
+            let t_eval = time_grid(360, 10.0); // 0..=3600 s
+            let rigid_run = integrate(
+                rigid.model.as_ref(),
+                &Y0_COUPLED_13,
+                &t_eval,
+                IntegratorMethod::Rk8,
+                1.0e-12,
+                1.0e-12,
+            );
+            let plain_run = integrate(
+                plain.model.as_ref(),
+                &Y0_COUPLED_13[..6],
+                &t_eval,
+                IntegratorMethod::Rk8,
+                1.0e-12,
+                1.0e-12,
+            );
+            assert_translational_passthrough(&rigid_run, &plain_run, &t_eval, "two-body");
+        }
+
+        #[test]
+        fn rigid_body_wraps_perturbed_base_with_perturbations_inside() {
+            let environment = || {
+                earth_environment_with_provider(ResolvedDynamicsData::TwoBody {
+                    mu: MU_EARTH_KM3_S2,
+                })
+            };
+            let rigid = prepare_rigid(
+                two_body_spec(),
+                Some(environment()),
+                vec![zonal_perturbation()],
+                coupled_spec(),
+            );
+            let plain = prepare(
+                two_body_spec(),
+                Some(environment()),
+                vec![zonal_perturbation()],
+                Vec::new(),
+                StateLayout::Translational6,
+            );
+
+            // Diagnostics delegation through the wrapper: the prepared
+            // rigid-body model declares the composed pert.* term.
+            let mut terms = Vec::new();
+            rigid.model.declare_accel_terms(&mut terms);
+            assert!(
+                terms.iter().any(|term| term.starts_with("pert.")),
+                "declared accel terms {terms:?} must include a pert.* term",
+            );
+
+            let t_eval = time_grid(360, 10.0); // 0..=3600 s
+            let rigid_run = integrate(
+                rigid.model.as_ref(),
+                &Y0_COUPLED_13,
+                &t_eval,
+                IntegratorMethod::Rk8,
+                1.0e-12,
+                1.0e-12,
+            );
+            let plain_run = integrate(
+                plain.model.as_ref(),
+                &Y0_COUPLED_13[..6],
+                &t_eval,
+                IntegratorMethod::Rk8,
+                1.0e-12,
+                1.0e-12,
+            );
+            assert_translational_passthrough(&rigid_run, &plain_run, &t_eval, "J2-perturbed");
+        }
+
+        #[test]
+        fn attitude_only_request_routes_through_prepare_dynamics() {
+            let prepared = prepare_rigid(
+                two_body_spec(),
+                None,
+                Vec::new(),
+                attitude_only_spec(Vec::new()),
+            );
+            assert_eq!(prepared.model.dim(), 7);
+            assert_eq!(
+                prepared.model.context().state_layout,
+                StateLayout::RigidBody(rigid_layout(false)),
+            );
+
+            // Short torque-free propagation preserves the quaternion norm.
+            let q0 = quat_from_axis_angle([1.0, -2.0, 0.5], 0.9).expect("axis should normalize");
+            let y0 = [q0[0], q0[1], q0[2], q0[3], 0.01, -0.02, 0.005];
+            let t_eval = time_grid(60, 10.0); // 0..=600 s
+            let run = integrate(
+                prepared.model.as_ref(),
+                &y0,
+                &t_eval,
+                IntegratorMethod::Dop853,
+                1.0e-11,
+                1.0e-12,
+            );
+            for (i, t) in t_eval.iter().enumerate() {
+                let drift = (quat_norm(quat_row(&run.states_flat, 7, i)) - 1.0).abs();
+                assert!(
+                    drift <= 1.0e-9,
+                    "sample {i} (t = {t}): quaternion norm drift {drift:e} > 1e-9",
+                );
+            }
+        }
+
+        /// Nominal LVLH-aligned attitude at t = 0: the columns of C_BI are
+        /// the body axes in inertial coordinates: x_B = [0,1,0] (along-track),
+        /// y_B = [0,0,-1] (negative orbit normal), z_B = [-1,0,0] (nadir).
+        fn lvlh_alignment_quat() -> Quat {
+            quat_from_dcm([[0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+                .expect("LVLH alignment DCM is a proper rotation")
+        }
+
+        /// LVLH reference attitude along the circular xy-plane orbit at orbit
+        /// phase `nt`: x_B = s_hat = [-sin, cos, 0], y_B = -w_hat = [0,0,-1],
+        /// z_B = -r_hat = [-cos, -sin, 0] (columns of C_BI).
+        fn lvlh_reference_quat(nt: f64) -> Quat {
+            let (s, c) = nt.sin_cos();
+            quat_from_dcm([[-s, 0.0, -c], [c, 0.0, -s], [0.0, -1.0, 0.0]])
+                .expect("LVLH reference DCM is a proper rotation")
+        }
+
+        /// Pitch angle from the body-frame nadir direction
+        /// n_B = C_BI(q)^T (-r_hat_I). Under the frozen body-to-inertial
+        /// convention a +theta pitch offset about +y_B maps the nadir to
+        /// [-sin(theta), 0, cos(theta)] in body axes, so the raw
+        /// atan2(n_B_x, n_B_z) reads -theta; the x argument is negated to
+        /// make theta(0) = +0.5 deg.
+        fn pitch_angle(q: Quat, nt: f64) -> f64 {
+            let (s, c) = nt.sin_cos();
+            let n_b = quat_rotate_inv(q, [-c, -s, 0.0]);
+            (-n_b[0]).atan2(n_b[2])
+        }
+
+        /// Libration initial state: LVLH-aligned attitude with a +0.5 deg
+        /// pitch offset, body rotating with LVLH (pitch axis = -orbit normal).
+        fn libration_initial_state(theta0: f64) -> [f64; 7] {
+            let q0 = quat_mul(
+                lvlh_alignment_quat(),
+                quat_from_axis_angle([0.0, 1.0, 0.0], theta0).expect("pitch offset quat"),
+            );
+            let n = mean_motion();
+            [q0[0], q0[1], q0[2], q0[3], 0.0, -n, 0.0]
+        }
+
+        /// MILESTONE KEY TEST (plan tolerance 1e-3 relative): gravity-gradient
+        /// pitch libration frequency vs the linearized analytic
+        /// w_ref = n * sqrt(3 (I_x - I_z) / I_y) = n * sqrt(1.2).
+        #[test]
+        fn gravity_gradient_libration_frequency_matches_linearized_analytic() {
+            let n = mean_motion();
+            let w_ref = n * (3.0 * (120.0 - 80.0) / 100.0_f64).sqrt();
+            let theta0 = 0.5_f64.to_radians();
+
+            let prepared = prepare_rigid(
+                two_body_spec(),
+                None,
+                Vec::new(),
+                attitude_only_spec(vec![TorqueModelConfig::GravityGradient {
+                    mu_km3_s2: MU_EARTH_KM3_S2,
+                }]),
+            );
+            let y0 = libration_initial_state(theta0);
+
+            // ~4 libration periods (T_lib = 2 pi / w_ref ~ 5320 s), 1 s samples.
+            let t_eval = time_grid(22_000, 1.0);
+            let run = integrate(
+                prepared.model.as_ref(),
+                &y0,
+                &t_eval,
+                IntegratorMethod::Dop853,
+                1.0e-11,
+                1.0e-12,
+            );
+
+            let mut theta = Vec::with_capacity(t_eval.len());
+            for (i, &t) in t_eval.iter().enumerate() {
+                let q = quat_normalize(quat_row(&run.states_flat, 7, i))
+                    .expect("propagated quaternion should normalize");
+                theta.push(pitch_angle(q, n * t));
+
+                // Planar invariant-subspace check: out-of-plane roll/yaw
+                // components of the LVLH attitude error stay <= 1e-6 rad.
+                let err_vec = quat_rotation_vector(quat_error(lvlh_reference_quat(n * t), q));
+                assert!(
+                    err_vec[0].abs() <= 1.0e-6 && err_vec[2].abs() <= 1.0e-6,
+                    "sample {i} (t = {t}): out-of-plane attitude error \
+                     roll = {:e} rad, yaw = {:e} rad > 1e-6",
+                    err_vec[0],
+                    err_vec[2],
+                );
+            }
+
+            assert!(
+                (theta[0] - theta0).abs() <= 1.0e-12,
+                "theta(0) = {} rad must equal +{theta0} rad",
+                theta[0],
+            );
+
+            // Stability sanity: amplitude bounded by twice the initial offset.
+            let max_theta = theta.iter().fold(0.0_f64, |max, &v| max.max(v.abs()));
+            assert!(
+                max_theta <= 2.0 * theta0,
+                "max |theta| = {max_theta} rad > {} rad",
+                2.0 * theta0,
+            );
+
+            // Zero crossings via linear interpolation between the bracketing
+            // 1 s samples; w_est = pi / mean(half-periods).
+            let mut crossings = Vec::new();
+            for i in 1..theta.len() {
+                let (prev, curr) = (theta[i - 1], theta[i]);
+                if prev * curr < 0.0 {
+                    let fraction = prev / (prev - curr);
+                    crossings.push(t_eval[i - 1] + fraction * (t_eval[i] - t_eval[i - 1]));
+                }
+            }
+            assert!(
+                crossings.len() >= 7,
+                "need >= 7 crossings (6 consecutive half-periods), got {}",
+                crossings.len(),
+            );
+            let half_periods: Vec<f64> = crossings.windows(2).map(|w| w[1] - w[0]).collect();
+            let mean_half_period =
+                half_periods.iter().sum::<f64>() / half_periods.len() as f64;
+            let w_est = PI / mean_half_period;
+            let rel_err = (w_est - w_ref).abs() / w_ref;
+            assert!(
+                rel_err <= 1.0e-3,
+                "libration frequency w_est = {w_est} rad/s vs w_ref = {w_ref} rad/s: \
+                 relative error {rel_err:e} > 1e-3",
+            );
+        }
+
+        #[test]
+        fn torque_diagnostics_report_gravity_gradient_term_along_trajectory() {
+            let props = mass_properties();
+            let torques = build_torque_models(
+                &[TorqueModelConfig::GravityGradient {
+                    mu_km3_s2: MU_EARTH_KM3_S2,
+                }],
+                &props,
+            )
+            .expect("torque models should build");
+            // Directly constructed (same configuration prepare_dynamics
+            // produces) so the concrete TorqueDiagnosticsProvider surface is
+            // available without downcasting.
+            let model = RigidBodyDynamics::attitude_only(
+                &props,
+                rigid_layout(false),
+                torques,
+                circular_kepler(),
+            )
+            .expect("attitude-only model should build");
+
+            let theta0 = 0.5_f64.to_radians();
+            let y0 = libration_initial_state(theta0);
+            // Shortened libration arc (identical dynamics to the key test).
+            let t_eval = time_grid(200, 10.0); // 0..=2000 s
+            let run = integrate(
+                &model,
+                &y0,
+                &t_eval,
+                IntegratorMethod::Dop853,
+                1.0e-11,
+                1.0e-12,
+            );
+
+            let diagnostics = collect_torque_diagnostics(
+                &model,
+                &run.times,
+                &run.states_flat,
+                7,
+                run.times.len(),
+            );
+            assert_eq!(
+                diagnostics.term_ids,
+                vec!["torque.gravity_gradient.0".to_string()],
+            );
+            assert_eq!(diagnostics.sample_times.len(), run.times.len());
+            assert!(
+                diagnostics.values_flat.iter().all(|value| value.is_finite()),
+                "every torque diagnostics sample must be finite",
+            );
+
+            // The t = 0 sample matches a direct GravityGradientTorque
+            // evaluation within 1e-12 relative.
+            let direct = GravityGradientTorque::new(MU_EARTH_KM3_S2, props.inertia_b_kg_m2())
+                .expect("direct torque model should build");
+            let snapshot = BodyAttitudeSnapshot {
+                position_i_km: [A_KM, 0.0, 0.0],
+                velocity_i_km_s: [0.0, (MU_EARTH_KM3_S2 / A_KM).sqrt(), 0.0],
+                q_bi: quat_normalize([y0[0], y0[1], y0[2], y0[3]])
+                    .expect("q0 should normalize"),
+                omega_b_rad_s: [y0[4], y0[5], y0[6]],
+            };
+            let mut step = PerturbationStepContext::default();
+            let expected = direct.torque_b_nm(0.0, &snapshot, &mut step);
+            assert!(
+                expected.iter().any(|&component| component != 0.0),
+                "test geometry must produce a nonzero torque",
+            );
+            for (k, &reference) in expected.iter().enumerate() {
+                let actual = diagnostics.values_flat[k];
+                let err = (actual - reference).abs();
+                assert!(
+                    err <= 1.0e-12 * reference.abs().max(1.0e-30),
+                    "t = 0 torque component {k}: actual {actual:e} vs \
+                     direct {reference:e} (err {err:e})",
+                );
+            }
+        }
+
+        fn rigid_request_validation_err(
+            model: ModelSpec,
+            environment: Option<ResolvedEnvironment>,
+            perturbations: Vec<PerturbationConfig>,
+            maneuver_forces: Vec<ManeuverForceSpec>,
+            state_layout: StateLayout,
+            spec: RigidBodySpec,
+        ) -> LeibnizError {
+            let request = DynamicsRequest::new(
+                model,
+                environment.map(|e| Arc::new(e) as Arc<dyn EnvironmentQuery>),
+                perturbations,
+                maneuver_forces,
+                state_layout,
+            )
+            .with_rigid_body(spec);
+            match Validatable::validate(request) {
+                Ok(_) => panic!("rigid-body request must fail validation"),
+                Err(err) => err,
+            }
+        }
+
+        #[test]
+        fn rigid_body_request_validation_rejects_unsupported_combinations() {
+            // Request state layout disagrees with the spec layout (both named).
+            let err = rigid_request_validation_err(
+                two_body_spec(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                StateLayout::RigidBody(rigid_layout(false)),
+                coupled_spec(),
+            );
+            assert!(
+                err.to_string().contains("state_layout")
+                    && err.to_string().contains("coupled: true")
+                    && err.to_string().contains("coupled: false"),
+                "unexpected error: {err}",
+            );
+
+            // Non-RigidBody request state layout.
+            let err = rigid_request_validation_err(
+                two_body_spec(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                StateLayout::Translational6,
+                coupled_spec(),
+            );
+            assert!(
+                err.to_string().contains("Translational6"),
+                "unexpected error: {err}",
+            );
+
+            // Maneuver forces alongside a rigid body (M1).
+            let err = rigid_request_validation_err(
+                two_body_spec(),
+                None,
+                Vec::new(),
+                vec![ManeuverForceSpec::Thrust(ThrustForceConfig {
+                    propulsion: propulsion_system(10.0, 2000.0, 200.0),
+                    throttles: vec![1.0],
+                    guidance: Arc::new(FixedGuidance {
+                        direction: [0.0, 1.0, 0.0],
+                        throttle: 1.0,
+                    }),
+                    reference_mass_kg: 100.0,
+                })],
+                StateLayout::RigidBody(rigid_layout(true)),
+                coupled_spec(),
+            );
+            assert!(
+                err.to_string().contains("maneuver_forces"),
+                "unexpected error: {err}",
+            );
+
+            // Perturbations on the attitude-only path.
+            let err = rigid_request_validation_err(
+                two_body_spec(),
+                Some(earth_environment_with_provider(
+                    ResolvedDynamicsData::TwoBody {
+                        mu: MU_EARTH_KM3_S2,
+                    },
+                )),
+                vec![zonal_perturbation()],
+                Vec::new(),
+                StateLayout::RigidBody(rigid_layout(false)),
+                attitude_only_spec(Vec::new()),
+            );
+            assert!(
+                err.to_string().contains("perturbations")
+                    && err.to_string().contains("attitude-only"),
+                "unexpected error: {err}",
+            );
+
+            // Rotating/nondimensional model family under a coupled rigid body.
+            let err = rigid_request_validation_err(
+                ModelSpec::Cr3bp {
+                    mu: GravParam::new(0.0121505856),
+                    scaling: None,
+                },
+                None,
+                Vec::new(),
+                Vec::new(),
+                StateLayout::RigidBody(rigid_layout(true)),
+                coupled_spec(),
+            );
+            assert!(
+                err.to_string().contains("cr3bp"),
+                "unexpected error: {err}",
+            );
+        }
     }
 }

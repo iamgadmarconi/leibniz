@@ -498,6 +498,32 @@ pub fn solve_least_squares(
     let a = dense_matrix_from_row_slice(values, rows, cols)?;
     let b = dense_vector_from_slice(rhs, rows)?;
     let at = a.transpose();
+
+    if rows < cols {
+        // Underdetermined system: the normal matrix AᵀA (cols×cols) has rank
+        // at most `rows`, so the normal-equation path below would be singular
+        // and LU could return a garbage "solution". Solve the minimum-norm
+        // problem x = Aᵀ (A Aᵀ + λI)⁻¹ (−b) through the rows×rows Gram matrix
+        // instead (the standard pseudo-inverse formulation for rows < cols).
+        let mut gram = &a * &at;
+        if lambda_reg > 0.0 {
+            for i in 0..rows {
+                gram[(i, i)] += lambda_reg;
+            }
+        }
+        let neg_b = -&b;
+        if let Some(y) = gram.clone().lu().solve(&neg_b) {
+            return Ok((&at * y).as_slice().to_vec());
+        }
+        if let Some(y) = gram.qr().solve(&neg_b) {
+            return Ok((&at * y).as_slice().to_vec());
+        }
+        let x = a.svd(true, true).solve(&neg_b, 1.0e-12).map_err(|err| {
+            LeibnizError::Runtime(format!("minimum-norm least-squares solve failed: {err}"))
+        })?;
+        return Ok(x.as_slice().to_vec());
+    }
+
     let mut normal = &at * &a;
     if lambda_reg > 0.0 {
         for i in 0..cols {
@@ -572,5 +598,22 @@ mod dense_solve_tests {
         let delta = solve_dense_update(&j, 3, 2, &r, DenseSolveOptions::default()).unwrap();
         assert_eq!(delta.len(), 2);
         assert!(delta.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn solves_underdetermined_minimum_norm_update() {
+        // 2x3 underdetermined system: AᵀA is singular, so the update must come
+        // from the minimum-norm (Gram matrix) path and satisfy J·δ = −r exactly.
+        let j = [
+            1.0, 0.0, 2.0, //
+            0.0, 1.0, -1.0,
+        ];
+        let r = [3.0, -4.0];
+        let delta = solve_dense_update(&j, 2, 3, &r, DenseSolveOptions::default()).unwrap();
+        assert_eq!(delta.len(), 3);
+        let jd0 = j[0] * delta[0] + j[1] * delta[1] + j[2] * delta[2];
+        let jd1 = j[3] * delta[0] + j[4] * delta[1] + j[5] * delta[2];
+        assert!((jd0 + r[0]).abs() < 1.0e-10, "row 0 not solved: {jd0}");
+        assert!((jd1 + r[1]).abs() < 1.0e-10, "row 1 not solved: {jd1}");
     }
 }

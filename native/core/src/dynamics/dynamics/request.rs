@@ -7,7 +7,7 @@ use super::{
     providers::{EnvironmentQuery, validate_requested_perturbations},
 };
 use crate::{
-    dynamics::maneuvers::SharedGuidanceLaw,
+    dynamics::{attitude::RigidBodySpec, maneuvers::SharedGuidanceLaw},
     mission::spacecraft::PropulsionSystem,
     runtime::{
         errors::LeibnizResult,
@@ -75,6 +75,7 @@ pub(crate) struct DynamicsRequest {
     pub perturbations: Vec<PerturbationConfig>,
     pub maneuver_forces: Vec<ManeuverForceSpec>,
     pub state_layout: StateLayout,
+    pub rigid_body: Option<RigidBodySpec>,
 }
 
 impl DynamicsRequest {
@@ -91,7 +92,64 @@ impl DynamicsRequest {
             perturbations,
             maneuver_forces,
             state_layout,
+            rigid_body: None,
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_rigid_body(mut self, rigid_body: RigidBodySpec) -> Self {
+        self.rigid_body = Some(rigid_body);
+        self
+    }
+
+    /// Cross-field validation for rigid-body requests. The spec's own shape
+    /// checks live in `RigidBodySpec::validate` (run again during
+    /// composition); this hook validates the spec against the REQUEST fields.
+    fn validate_rigid_body(&self) -> LeibnizResult<()> {
+        let Some(spec) = self.rigid_body.as_ref() else {
+            return Ok(());
+        };
+        match self.state_layout {
+            StateLayout::RigidBody(layout) if layout == spec.layout => {}
+            other => {
+                return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                    "rigid-body requests require state_layout \
+                     StateLayout::RigidBody matching the rigid-body spec layout \
+                     {:?} (request state_layout is {other:?})",
+                    spec.layout,
+                )));
+            }
+        }
+        if !self.maneuver_forces.is_empty() {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "rigid-body requests must not carry maneuver_forces \
+                 (M1: thrust-force coupling to attitude arrives with RCS actuators)",
+            ));
+        }
+        if !spec.layout.coupled() {
+            // Attitude-only requests build no translational stack; the
+            // `model` field is unused on this path (prepare_dynamics returns
+            // before the base ModelSpec is built).
+            if !self.perturbations.is_empty() {
+                return Err(crate::runtime::errors::LeibnizError::validation(
+                    "attitude-only rigid-body requests must not carry perturbations \
+                     (the attitude-only path has no translational stack to perturb)",
+                ));
+            }
+        } else {
+            match &self.model {
+                ModelSpec::TwoBody { .. } | ModelSpec::NBody { .. } => {}
+                other => {
+                    return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                        "coupled rigid-body requests require an inertial dimensional \
+                         model family (two_body or n_body); model family '{}' is \
+                         rotating or nondimensional and is not supported",
+                        super::service::model_family_name(other),
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -113,6 +171,7 @@ impl Validatable for DynamicsRequest {
                 ManeuverForceSpec::Thrust(config) => config.validate()?,
             }
         }
+        self.validate_rigid_body()?;
         Ok(Validated::new(self))
     }
 }

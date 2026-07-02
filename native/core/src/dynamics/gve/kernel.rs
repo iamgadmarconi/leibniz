@@ -1,8 +1,8 @@
-/// Gauss Variational Equation kernels for orbital element sets.
-///
-/// The B matrix maps RTN perturbation accelerations to element rates:
-///   dœ/dt = B(œ) · u + f(œ)
-/// where f(œ) is the Keplerian drift (e.g., dν/dt = h/r²).
+//! Gauss Variational Equation kernels for orbital element sets.
+//!
+//! The B matrix maps RTN perturbation accelerations to element rates:
+//!   dœ/dt = B(œ) · u + f(œ)
+//! where f(œ) is the Keplerian drift (e.g., dν/dt = h/r²).
 
 /// Supported orbital element representations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
