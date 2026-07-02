@@ -7,7 +7,10 @@ use super::{
     providers::{EnvironmentQuery, validate_requested_perturbations},
 };
 use crate::{
-    dynamics::{attitude::RigidBodySpec, maneuvers::SharedGuidanceLaw},
+    dynamics::{
+        attitude::{ActuatorCommandSource, RigidBodySpec},
+        maneuvers::SharedGuidanceLaw,
+    },
     mission::spacecraft::PropulsionSystem,
     runtime::{
         errors::LeibnizResult,
@@ -76,6 +79,9 @@ pub(crate) struct DynamicsRequest {
     pub maneuver_forces: Vec<ManeuverForceSpec>,
     pub state_layout: StateLayout,
     pub rigid_body: Option<RigidBodySpec>,
+    /// M3: right-continuous ZOH actuator command source; requires a
+    /// rigid-body spec carrying an actuator suite.
+    pub attitude_commands: Option<Arc<dyn ActuatorCommandSource>>,
 }
 
 impl DynamicsRequest {
@@ -93,12 +99,19 @@ impl DynamicsRequest {
             maneuver_forces,
             state_layout,
             rigid_body: None,
+            attitude_commands: None,
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn with_rigid_body(mut self, rigid_body: RigidBodySpec) -> Self {
         self.rigid_body = Some(rigid_body);
+        self
+    }
+
+    /// M3: attach a ZOH actuator command source (requires a rigid-body spec
+    /// with an actuator suite; enforced by `validate_rigid_body`).
+    pub(crate) fn with_attitude_commands(mut self, source: Arc<dyn ActuatorCommandSource>) -> Self {
+        self.attitude_commands = Some(source);
         self
     }
 
@@ -106,6 +119,19 @@ impl DynamicsRequest {
     /// checks live in `RigidBodySpec::validate` (run again during
     /// composition); this hook validates the spec against the REQUEST fields.
     fn validate_rigid_body(&self) -> LeibnizResult<()> {
+        // M3: attitude commands only make sense against a rigid-body spec
+        // that carries an actuator suite (the ZOH schedule commands devices
+        // the suite declares).
+        if self.attitude_commands.is_some()
+            && !self
+                .rigid_body
+                .as_ref()
+                .is_some_and(|spec| spec.actuators.is_some())
+        {
+            return Err(crate::runtime::errors::LeibnizError::validation(
+                "attitude commands require a rigid-body spec with an actuator suite",
+            ));
+        }
         let Some(spec) = self.rigid_body.as_ref() else {
             return Ok(());
         };
@@ -322,5 +348,119 @@ mod tests {
                 .contains("incompatible with resolved environment dynamics"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn attitude_commands_require_actuator_suite() {
+        use crate::{
+            dynamics::attitude::{
+                ActuatorCommandSource, ActuatorCommands, ActuatorSuiteSpec, RigidBodySpec,
+                ZohCommandSchedule,
+            },
+            mission::attitude::{MassProperties, ReactionWheelSpec},
+            runtime::{
+                errors::LeibnizError, rigid_body_layout::RigidBodyLayout, state_layout::StateLayout,
+            },
+        };
+
+        fn mass_properties() -> MassProperties {
+            MassProperties::new(
+                [[120.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, 80.0]],
+                [0.0; 3],
+            )
+            .expect("SPD inertia should build")
+        }
+
+        fn schedule(wheel_count: usize) -> Arc<dyn ActuatorCommandSource> {
+            Arc::new(
+                ZohCommandSchedule::new(
+                    vec![0.0],
+                    vec![ActuatorCommands::zeros(wheel_count, 0, 0)],
+                )
+                .expect("schedule should build"),
+            )
+        }
+
+        fn expect_suite_rejection(request: DynamicsRequest) {
+            let err = match Validatable::validate(request) {
+                Ok(_) => panic!("attitude commands without an actuator suite must be rejected"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, LeibnizError::Validation(_)),
+                "expected a validation error, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("actuator suite"),
+                "rejection must name the missing actuator suite: {err}"
+            );
+        }
+
+        // Attitude commands on a request without any rigid-body spec.
+        expect_suite_rejection(
+            DynamicsRequest::new(
+                ModelSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                None,
+                Vec::new(),
+                Vec::new(),
+                StateLayout::Translational6,
+            )
+            .with_attitude_commands(schedule(0)),
+        );
+
+        // Attitude commands against a rigid-body spec without actuators.
+        let bare_layout = RigidBodyLayout::new(true, false, 0, 0).expect("layout should build");
+        expect_suite_rejection(
+            DynamicsRequest::new(
+                ModelSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                None,
+                Vec::new(),
+                Vec::new(),
+                StateLayout::RigidBody(bare_layout),
+            )
+            .with_rigid_body(RigidBodySpec {
+                mass_properties: mass_properties(),
+                layout: bare_layout,
+                torques: Vec::new(),
+                reference_orbit: None,
+                actuators: None,
+            })
+            .with_attitude_commands(schedule(0)),
+        );
+
+        // A rigid-body spec with a matching actuator suite accepts them.
+        let wheel_layout = RigidBodyLayout::new(true, false, 1, 0).expect("layout should build");
+        Validatable::validate(
+            DynamicsRequest::new(
+                ModelSpec::TwoBody {
+                    mu: GravParam::new(398600.4418),
+                },
+                None,
+                Vec::new(),
+                Vec::new(),
+                StateLayout::RigidBody(wheel_layout),
+            )
+            .with_rigid_body(RigidBodySpec {
+                mass_properties: mass_properties(),
+                layout: wheel_layout,
+                torques: Vec::new(),
+                reference_orbit: None,
+                actuators: Some(ActuatorSuiteSpec {
+                    reaction_wheels: vec![
+                        ReactionWheelSpec::new("rw-z", [0.0, 0.0, 1.0], 0.2, 5.0, 0.05)
+                            .expect("wheel spec should build"),
+                    ],
+                    magnetorquers: Vec::new(),
+                    magnetic_field: None,
+                    rcs: None,
+                }),
+            })
+            .with_attitude_commands(schedule(1)),
+        )
+        .expect("attitude commands with an actuator suite should validate");
     }
 }

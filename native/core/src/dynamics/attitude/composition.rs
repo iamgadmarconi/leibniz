@@ -1,6 +1,10 @@
+use std::sync::Arc;
+
 use crate::{
     dynamics::{
         attitude::{
+            actuators::{ActuatorSuite, ActuatorSuiteSpec},
+            commands::ActuatorCommandSource,
             reference_orbit::ReferenceOrbit,
             rigid_body::RigidBodyDynamics,
             torques::{TorqueModelConfig, build_torque_models},
@@ -22,6 +26,8 @@ pub struct RigidBodySpec {
     pub torques: Vec<TorqueModelConfig>,
     /// Some(_) selects attitude-only mode (layout.coupled() must be false).
     pub reference_orbit: Option<ReferenceOrbit>,
+    /// M3: actuator suite (RW + MTQ + RCS); None = torque-only rigid body.
+    pub actuators: Option<ActuatorSuiteSpec>,
 }
 
 impl RigidBodySpec {
@@ -30,7 +36,10 @@ impl RigidBodySpec {
     /// - `layout.coupled()` must equal `reference_orbit.is_none()` (coupled
     ///   layouts read r,v from the translational base; attitude-only layouts
     ///   need a reference orbit),
-    /// - M1 layouts carry no wheel/gimbal dynamic states,
+    /// - gimbal (CMG) dynamic states stay rejected until M6,
+    /// - the layout wheel count must agree with the actuator suite's wheel
+    ///   count (0 when no suite is declared),
+    /// - a present actuator suite spec validates,
     /// - a present reference orbit validates.
     pub fn validate(&self) -> LeibnizResult<()> {
         self.mass_properties.validate()?;
@@ -49,17 +58,54 @@ impl RigidBodySpec {
                  (no translational base supplies r, v to torque models)",
             ));
         }
-        // Message kept identical to RigidBodyDynamics::validate_m1_actuator_free.
-        if self.layout.wheel_count() > 0 || self.layout.gimbal_count() > 0 {
+        // Message kept aligned with RigidBodyDynamics::validate_actuator_support.
+        if self.layout.gimbal_count() > 0 {
             return Err(LeibnizError::validation(
-                "rigid-body reaction-wheel/CMG dynamic states arrive with actuator support \
-                 (M3); M1 layouts require wheel_count == 0 and gimbal_count == 0",
+                "rigid-body gimbal dynamic states arrive with CMG support (M6); \
+                 M3 layouts require gimbal_count == 0",
             ));
+        }
+        let suite_wheel_count = self
+            .actuators
+            .as_ref()
+            .map_or(0, ActuatorSuiteSpec::wheel_count);
+        if self.layout.wheel_count() != suite_wheel_count {
+            return Err(LeibnizError::validation(format!(
+                "rigid-body layout wheel_count {} does not match the actuator \
+                 suite wheel count {}",
+                self.layout.wheel_count(),
+                suite_wheel_count,
+            )));
+        }
+        if let Some(actuators) = &self.actuators {
+            actuators.validate()?;
         }
         if let Some(reference_orbit) = &self.reference_orbit {
             reference_orbit.validate()?;
         }
         Ok(())
+    }
+}
+
+/// Build the optional runtime actuator suite for a spec (M3 seam).
+///
+/// Commands without an actuator suite are rejected here (the frozen M3
+/// invariant, also enforced by the `RigidBodyDynamics` constructors).
+fn build_actuator_suite(
+    spec: &RigidBodySpec,
+    environment: Option<&dyn EnvironmentQuery>,
+    commands: Option<&Arc<dyn ActuatorCommandSource>>,
+) -> LeibnizResult<Option<ActuatorSuite>> {
+    match spec.actuators.as_ref() {
+        Some(actuator_spec) => Ok(Some(ActuatorSuite::build(
+            actuator_spec,
+            &spec.mass_properties,
+            environment,
+        )?)),
+        None if commands.is_some() => Err(LeibnizError::validation(
+            "actuator commands require an actuator suite",
+        )),
+        None => Ok(None),
     }
 }
 
@@ -70,10 +116,13 @@ impl RigidBodySpec {
 ///
 /// `environment` is required only when the spec carries an `Srp` torque
 /// config (sun ephemeris); every other torque model builds with `None`.
+/// `commands` is the right-continuous ZOH actuator command source (M3);
+/// it requires `spec.actuators` to be `Some`.
 pub(crate) fn compose_rigid_body(
     base: Box<dyn PropagationDynamics>,
     spec: &RigidBodySpec,
     environment: Option<&dyn EnvironmentQuery>,
+    commands: Option<Arc<dyn ActuatorCommandSource>>,
 ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
     spec.validate()?;
     if !spec.layout.coupled() {
@@ -82,12 +131,15 @@ pub(crate) fn compose_rigid_body(
              (attitude-only specs use build_attitude_only)",
         ));
     }
+    let actuators = build_actuator_suite(spec, environment, commands.as_ref())?;
     let torques = build_torque_models(&spec.torques, &spec.mass_properties, environment)?;
     Ok(Box::new(RigidBodyDynamics::coupled(
         base,
         &spec.mass_properties,
         spec.layout,
         torques,
+        actuators,
+        commands,
     )?))
 }
 
@@ -96,9 +148,12 @@ pub(crate) fn compose_rigid_body(
 ///
 /// `environment` is required only when the spec carries an `Srp` torque
 /// config (sun ephemeris); every other torque model builds with `None`.
+/// `commands` is the right-continuous ZOH actuator command source (M3);
+/// it requires `spec.actuators` to be `Some`.
 pub(crate) fn build_attitude_only(
     spec: &RigidBodySpec,
     environment: Option<&dyn EnvironmentQuery>,
+    commands: Option<Arc<dyn ActuatorCommandSource>>,
 ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
     spec.validate()?;
     if spec.layout.coupled() {
@@ -107,6 +162,7 @@ pub(crate) fn build_attitude_only(
              (coupled specs use compose_rigid_body)",
         ));
     }
+    let actuators = build_actuator_suite(spec, environment, commands.as_ref())?;
     let torques = build_torque_models(&spec.torques, &spec.mass_properties, environment)?;
     // Unreachable by validate() above; kept as a defensive guard.
     let reference_orbit = spec.reference_orbit.clone().ok_or_else(|| {
@@ -120,6 +176,8 @@ pub(crate) fn build_attitude_only(
         spec.layout,
         torques,
         reference_orbit,
+        actuators,
+        commands,
     )?))
 }
 
@@ -127,7 +185,11 @@ pub(crate) fn build_attitude_only(
 mod tests {
     use super::*;
     use crate::{
-        dynamics::dynamics::{ModelFactory, ModelSpec},
+        dynamics::{
+            attitude::commands::ActuatorCommands,
+            dynamics::{ModelFactory, ModelSpec},
+        },
+        mission::attitude::ReactionWheelSpec,
         runtime::units::GravParam,
     };
 
@@ -143,6 +205,42 @@ mod tests {
 
     fn layout(coupled: bool, wheels: u8, gimbals: u8) -> RigidBodyLayout {
         RigidBodyLayout::new(coupled, false, wheels, gimbals).expect("layout should build")
+    }
+
+    /// Wheel-only actuator suite spec with `count` z-axis reaction wheels.
+    fn wheel_suite_spec(count: usize) -> ActuatorSuiteSpec {
+        ActuatorSuiteSpec {
+            reaction_wheels: (0..count)
+                .map(|i| {
+                    ReactionWheelSpec::new(format!("rw-{i}"), [0.0, 0.0, 1.0], 0.1, 50.0, 0.05)
+                        .expect("wheel spec should build")
+                })
+                .collect(),
+            magnetorquers: Vec::new(),
+            magnetic_field: None,
+            rcs: None,
+        }
+    }
+
+    /// Test-local held command source (one command set for all t).
+    struct Held(ActuatorCommands);
+
+    impl ActuatorCommandSource for Held {
+        fn commands_at(&self, _t: f64) -> Option<&ActuatorCommands> {
+            Some(&self.0)
+        }
+
+        fn discontinuity_times(&self) -> &[f64] {
+            &[]
+        }
+    }
+
+    fn held_wheel_commands(wheel_torques_nm: Vec<f64>) -> Arc<dyn ActuatorCommandSource> {
+        Arc::new(Held(ActuatorCommands {
+            wheel_torques_nm,
+            mtq_dipoles_a_m2: Vec::new(),
+            rcs_throttles: Vec::new(),
+        }))
     }
 
     fn kepler() -> ReferenceOrbit {
@@ -161,6 +259,7 @@ mod tests {
                 mu_km3_s2: MU_EARTH_KM3_S2,
             }],
             reference_orbit,
+            actuators: None,
         }
     }
 
@@ -201,12 +300,52 @@ mod tests {
             "unexpected error: {err}",
         );
 
-        // Wheel states are an M3 feature.
+        // Wheel states in the layout demand an actuator suite with the same
+        // wheel count; the mismatch names both counts.
         let err = unwrap_err(
             spec(layout(false, 2, 0), Some(kepler())).validate(),
-            "wheel_count 2 in M1",
+            "wheel_count 2 without an actuator suite",
         );
-        assert!(err.to_string().contains("M3"), "unexpected error: {err}",);
+        assert!(
+            err.to_string().contains("wheel_count 2") && err.to_string().contains("wheel count 0"),
+            "error must name both wheel counts: {err}",
+        );
+
+        // Suite/layout wheel-count mismatch is symmetric.
+        let mut mismatched = spec(layout(false, 1, 0), Some(kepler()));
+        mismatched.actuators = Some(wheel_suite_spec(2));
+        let err = unwrap_err(mismatched.validate(), "1-wheel layout with a 2-wheel suite");
+        assert!(
+            err.to_string().contains("wheel_count 1") && err.to_string().contains("wheel count 2"),
+            "error must name both wheel counts: {err}",
+        );
+
+        // A matching suite makes wheel states valid.
+        let mut matched = spec(layout(false, 1, 0), Some(kepler()));
+        matched.actuators = Some(wheel_suite_spec(1));
+        matched
+            .validate()
+            .expect("matching layout/suite wheel counts should validate");
+
+        // Gimbal (CMG) states are an M6 feature.
+        let err = unwrap_err(
+            spec(layout(false, 0, 1), Some(kepler())).validate(),
+            "gimbal_count 1 in M3",
+        );
+        assert!(err.to_string().contains("M6"), "unexpected error: {err}",);
+
+        // Invalid actuator suite specs propagate (MTQs without a field).
+        let mut bad_suite = spec(layout(false, 0, 0), Some(kepler()));
+        bad_suite.actuators = Some(ActuatorSuiteSpec {
+            reaction_wheels: Vec::new(),
+            magnetorquers: vec![
+                crate::mission::attitude::MagnetorquerSpec::new("mtq-x", [1.0, 0.0, 0.0], 20.0)
+                    .expect("mtq spec should build"),
+            ],
+            magnetic_field: None,
+            rcs: None,
+        });
+        assert!(bad_suite.validate().is_err(), "invalid actuator suite");
 
         // Invalid torque configs propagate.
         let mut bad_torque = spec(layout(true, 0, 0), None);
@@ -233,7 +372,7 @@ mod tests {
         .expect("two-body base should build");
 
         // Happy path: coupled composition yields the 13-dim decorator.
-        let composed = compose_rigid_body(base, &spec(layout(true, 0, 0), None), None)
+        let composed = compose_rigid_body(base, &spec(layout(true, 0, 0), None), None, None)
             .expect("coupled composition should succeed");
         assert_eq!(composed.dim(), 13);
 
@@ -243,7 +382,7 @@ mod tests {
         })
         .expect("two-body base should build");
         let err = unwrap_err(
-            compose_rigid_body(base, &spec(layout(false, 0, 0), Some(kepler())), None),
+            compose_rigid_body(base, &spec(layout(false, 0, 0), Some(kepler())), None, None),
             "attitude-only spec through compose_rigid_body",
         );
         assert!(
@@ -252,17 +391,74 @@ mod tests {
         );
 
         // Happy path: attitude-only build yields the 7-dim model.
-        let attitude_only = build_attitude_only(&spec(layout(false, 0, 0), Some(kepler())), None)
-            .expect("attitude-only build should succeed");
+        let attitude_only =
+            build_attitude_only(&spec(layout(false, 0, 0), Some(kepler())), None, None)
+                .expect("attitude-only build should succeed");
         assert_eq!(attitude_only.dim(), 7);
 
         // build_attitude_only demands a non-coupled layout.
         let err = unwrap_err(
-            build_attitude_only(&spec(layout(true, 0, 0), None), None),
+            build_attitude_only(&spec(layout(true, 0, 0), None), None, None),
             "coupled spec through build_attitude_only",
         );
         assert!(
             err.to_string().contains("non-coupled rigid-body layout"),
+            "unexpected error: {err}",
+        );
+
+        // M3: a 1-wheel suite plus a held command source composes through
+        // both entry points at the layout's full dimension.
+        let mut actuated = spec(layout(false, 1, 0), Some(kepler()));
+        actuated.actuators = Some(wheel_suite_spec(1));
+        let model = build_attitude_only(&actuated, None, Some(held_wheel_commands(vec![0.05])))
+            .expect("actuated attitude-only build should succeed");
+        assert_eq!(model.dim(), actuated.layout.dim());
+        assert_eq!(model.dim(), 8);
+
+        let mut actuated_coupled = spec(layout(true, 1, 0), None);
+        actuated_coupled.actuators = Some(wheel_suite_spec(1));
+        let base = ModelFactory::build(&ModelSpec::TwoBody {
+            mu: GravParam::new(MU_EARTH_KM3_S2),
+        })
+        .expect("two-body base should build");
+        let model = compose_rigid_body(
+            base,
+            &actuated_coupled,
+            None,
+            Some(held_wheel_commands(vec![0.05])),
+        )
+        .expect("actuated coupled composition should succeed");
+        assert_eq!(model.dim(), actuated_coupled.layout.dim());
+        assert_eq!(model.dim(), 14);
+
+        // Commands without an actuator suite are rejected by both entries.
+        let err = unwrap_err(
+            build_attitude_only(
+                &spec(layout(false, 0, 0), Some(kepler())),
+                None,
+                Some(held_wheel_commands(Vec::new())),
+            ),
+            "commands without actuators through build_attitude_only",
+        );
+        assert!(
+            err.to_string().contains("require an actuator suite"),
+            "unexpected error: {err}",
+        );
+        let base = ModelFactory::build(&ModelSpec::TwoBody {
+            mu: GravParam::new(MU_EARTH_KM3_S2),
+        })
+        .expect("two-body base should build");
+        let err = unwrap_err(
+            compose_rigid_body(
+                base,
+                &spec(layout(true, 0, 0), None),
+                None,
+                Some(held_wheel_commands(Vec::new())),
+            ),
+            "commands without actuators through compose_rigid_body",
+        );
+        assert!(
+            err.to_string().contains("require an actuator suite"),
             "unexpected error: {err}",
         );
     }

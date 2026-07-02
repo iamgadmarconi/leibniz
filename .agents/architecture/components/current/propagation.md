@@ -55,6 +55,9 @@ Propagation is the native-core service boundary for executing typed dynamics req
 | `PropagationRequest::new` | `native/core/src/dynamics/propagation/request.rs:88` | Build request with empty maneuver plan |
 | `PropagationRequest::from_scenario_spec_with_spacecraft_state` | `native/core/src/dynamics/propagation/request.rs:231` | Build request with all parts including maneuver plan |
 | `PropagationRequest::with_plan` | `native/core/src/dynamics/propagation/request.rs:103` | Replace default empty maneuver plan |
+| `PropagationRequest::with_rigid_body` | `native/core/src/dynamics/propagation/request.rs:152` | M3: attach a `RigidBodySpec` for coupled rigid-body propagation (aggregate constructors defer validation for rigid-body states to the service boundary, `:393`-`:406`) |
+| `PropagationRequest::with_attitude_commands` | `native/core/src/dynamics/propagation/request.rs:162` | M3: attach a right-continuous `ZohCommandSchedule` (stored behind `Arc`, shared with the prepared dynamics); requires a rigid-body spec whose actuator suite matches the schedule's per-device counts |
+| `PropagationRequest::rigid_body` / `attitude_commands` | `native/core/src/dynamics/propagation/request.rs:188` / `:193` | M3 accessors for the attached spec / schedule |
 | `PropagationRequest::validate` | `native/core/src/dynamics/propagation/request.rs:252` | Validate dimensions, frames, epochs, maneuvers |
 | `PropagationRequest::execution_inputs` | `native/core/src/dynamics/propagation/request.rs:160` | Flatten request into PropagationExecutionInputs |
 | `PropagationRequest::frame_origin` | `native/core/src/dynamics/propagation/request.rs:190` | Derive FrameOrigin from model spec |
@@ -84,6 +87,59 @@ Propagation is the native-core service boundary for executing typed dynamics req
 | `PreparedRuntimeCommand` | `native/core/src/dynamics/propagation/service.rs:148` | Impulsive or Finite prepared command |
 | `PropagationService::prepare_with_shared_context` | `native/core/src/dynamics/propagation/service.rs:639` | Prepare using pre-resolved shared context (batch path) |
 | `PropagationService::propagate_registered_model_analysis` | `native/core/src/dynamics/propagation/service.rs:651` | Internal path for registered-model analysis |
+| `PropagationRequest::validate_rigid_body` | `native/core/src/dynamics/propagation/request.rs:563` | M3 cross-field validation (runs before dimension checks, `:431`): rigid-body state requires a spec; spec re-validates; state layout must equal the spec layout exactly; coupled-only; two-body/n-body scenarios only; schedule/suite per-device count agreement |
+| `coast_rigid_body_segments` | `native/core/src/dynamics/propagation/service.rs:930` | M3 ZOH tick segmentation: coasts split at every command discontinuity strictly inside `(t_start, t_end)`; renormalizes the flat handoff state's quaternion between segments; stops early on a terminal event |
+| `renormalize_rigid_body_handoff` | `native/core/src/dynamics/propagation/service.rs:985` | Projects the handoff quaternion block back onto the unit sphere via `quat_normalize` (frozen scalar-first Hamilton home); errors on a degenerate norm |
+| `PreparedPropagation.attitude_commands` / `rigid_body_layout` | `native/core/src/dynamics/propagation/service.rs:1232` / `:1235` | M3 fields carried to `run_prepared`, which routes rigid-body-with-schedule runs into `coast_rigid_body_segments` instead of the command queue (`:366`-`:398`) |
+| `PreparedPropagation::promote_runtime_mass_state` (RigidBody arm) | `native/core/src/dynamics/propagation/service.rs:1369` | Mass-sensitive (drag/SRP) rigid-body propagation requires a `has_mass` layout (mass lives in the flat state; no promotion, structural length checks only) |
+
+### Rigid-Body Propagation (M3)
+
+- **Request surface**: a coupled rigid-body run is a normal scenario-backed
+  request over a two-body or n-body scenario whose initial state is
+  `SpacecraftState::rigid_body`, plus `with_rigid_body(RigidBodySpec)` and
+  optionally `with_attitude_commands(ZohCommandSchedule)`. The aggregate
+  constructors deliberately DEFER validation for rigid-body initial states
+  (the spec is attached by builders after construction); the service
+  boundary re-runs full validation on every request
+  (`native/core/src/dynamics/propagation/request.rs:393`-`:406`).
+- **Model dimension**: a rigid-body request wraps a 6-dimensional
+  translational scenario base; the runtime dimension is the layout's full
+  flat dimension (`native/core/src/dynamics/propagation/request.rs:286`).
+- **Tick segmentation**: with a schedule attached, `run_prepared` replaces
+  the maneuver command queue with `coast_rigid_body_segments`
+  (`native/core/src/dynamics/propagation/service.rs:366`-`:398`, `:930`):
+  one coast per ZOH interval, split at every command discontinuity strictly
+  inside the open span, so adaptive integrators never step across a command
+  discontinuity. A rigid body WITHOUT a schedule coasts through the normal
+  path. Exact ZOH semantics via the per-segment hold: the service brackets
+  each segment with `ZohCommandSchedule::begin_segment_hold(segment_start)`
+  / `end_segment_hold`, so every stage evaluation — including final stages
+  evaluated exactly at the segment's closed right endpoint — resolves the
+  segment's OWN command (a raw right-continuous lookup would hand those
+  endpoint stages the NEXT command, leaving an irreducible ~1e-7 N·m·s
+  wheel-momentum artifact per boundary). Each segment's dense-output
+  densification floor is proportional to its share of the requested grid
+  (capped at the full-grid floor), keeping total rows
+  `O(t_eval.len() + 2·segment_count)` instead of
+  `O(tick_count × t_eval.len())`; `ZohCommandSchedule::new` additionally
+  caps tick counts at `MAX_ZOH_COMMAND_TICKS = 250_000`. Request
+  validation rejects schedules whose tick times never intersect the
+  closed `t_eval` span (time-base mismatch guard,
+  `native/core/src/dynamics/propagation/request.rs`).
+- **Quaternion renormalization between coast segments**: the flat handoff
+  state's quaternion block is renormalized between segments
+  (`renormalize_rigid_body_handoff`,
+  `native/core/src/dynamics/propagation/service.rs:976`, `:985`); recorded
+  trajectory rows are deliberately NOT renormalized in the segment loop.
+- **Stitched boundaries and requested-grid resampling**:
+  `stitch_integration_segments` replaces each overlapping boundary row with
+  the NEXT segment's first row (which starts from the renormalized
+  handoff); when segment boundaries densify the output beyond the requested
+  grid, the `OutputSampling::RequestedGrid` policy resamples via
+  `Trajectory::sample_at`, which renormalizes rigid-body quaternion rows
+  (`native/core/src/dynamics/trajectory/mod.rs:1002`, `:1020`, `:1171`) —
+  so every emitted rigid-body quaternion row is unit-norm.
 
 ## Bindings (PyO3)
 
@@ -171,6 +227,24 @@ Propagation is the native-core service boundary for executing typed dynamics req
 - Scenario epoch and state epoch must be compatible when both present
 - Maneuver plan validated against state layout
 - Batch size capped at 100,000
+- Rigid-body requests (M3, `native/core/src/dynamics/propagation/request.rs:563`):
+  - A rigid-body initial-state layout requires an attached `RigidBodySpec`
+    (and attitude commands require a spec with an actuator suite); the spec
+    re-validates at the request boundary
+  - The initial-state layout must equal the spec layout exactly
+  - Coupled layouts only — attitude-only rigid bodies propagate at the
+    dynamics layer
+  - Scenario dynamics family must be two-body or n-body (cr3bp is
+    rotating/nondimensional, hamiltonian has no translational base)
+  - The maneuver plan must be empty (the shared translational-only maneuver
+    guard rejects rigid-body layouts; `run_prepared` re-guards the ZOH path,
+    `native/core/src/dynamics/propagation/service.rs:368`)
+  - Attitude-command schedules must agree with the actuator suite per
+    device: wheel, magnetorquer, and RCS counts
+    (`native/core/src/dynamics/propagation/request.rs:614`-`:638`)
+  - Mass-sensitive propagation (drag or SRP) over a rigid-body layout
+    requires `has_mass = true` so the mass state lives in the flat state
+    (`native/core/src/dynamics/propagation/service.rs:1369`)
 
 ## Cross-References
 
@@ -180,3 +254,4 @@ Propagation is the native-core service boundary for executing typed dynamics req
 - [trajectory.md](../trajectory.md) — Trajectory is the primary output on PropagationResponse
 - [context.md](../context.md) — Context supplies runtime environment (SPICE, bodies)
 - [environment.md](../environment.md) — SharedPropagationContext resolves ResolvedEnvironment from Context
+- [attitude.md](attitude.md) — `RigidBodySpec`, `ActuatorSuiteSpec`, `ActuatorCommands`, and `ZohCommandSchedule` consumed by the M3 rigid-body path; validation coverage in `validation/VALIDATION_MATRIX.md`, section "Actuators and ZOH Command Segmentation (M3) Native Cases" (public-API tests `native/core/tests/attitude_actuators_m3.rs`, `native/core/tests/rigid_body_layout_audit.rs`)
