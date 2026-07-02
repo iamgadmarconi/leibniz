@@ -4,6 +4,8 @@
 
 `ResolvedEnvironment` is the native runtime materialization of a `ScenarioSpec` for prepared execution. It is built in Rust, used internally by native services, and does not cross the Python boundary as a first-class object. Python-visible environment types are result carriers for frame, ground-track, and SPICE queries.
 
+M2 adds two new environment single homes, both native-core domain code (no serde, no PyO3): the `environment/magnetics/` module (planetary magnetic-field models, consumed by the magnetic torque and, from M5 on, FSW-facing environment adapters) and the `environment/eclipse/` module (shared eclipse/shadow geometry, consumed by BOTH the SRP force perturbation and the SRP torque model). See the [Magnetics Module (M2)](#magnetics-module-m2) and [Eclipse Module (M2)](#eclipse-module-m2) sections below.
+
 ## Native Core
 
 ### Source Files
@@ -70,6 +72,124 @@
 | `EnvironmentResolutionRequirements::with_vector_body` | `native/core/src/dynamics/dynamics/providers/resolution.rs:333` | Add a vector body requirement |
 | `EnvironmentResolutionRequirements::with_rotation_body` | `native/core/src/dynamics/dynamics/providers/resolution.rs:338` | Add a rotation body requirement |
 | `EnvironmentResolutionRequirements::merge_from` | `native/core/src/dynamics/dynamics/providers/resolution.rs:344` | Merge requirements from another instance |
+
+## Magnetics Module (M2)
+
+### Overview
+
+`native/core/src/environment/magnetics/` is the single home for planetary
+magnetic-field models (frozen plan mandate: one magnetic-field home). Fields
+are tesla on J2000 inertial axes; positions are km. The magnetic torque model
+(`native/core/src/dynamics/attitude/torques/magnetic.rs`) and future
+FSW-facing environment adapters (M5) both consume `MagneticFieldModel` from
+here. The M2 built-in is the IGRF-14 degree-1 tilted dipole; full IGRF via
+the EGM coefficient-file pattern arrives later (M12).
+
+### Source Files
+
+- `native/core/src/environment/magnetics/mod.rs` — `MagneticFieldModel`
+  trait, `MagneticFieldConfig`, `build_magnetic_field`, epoch-window
+  constants
+- `native/core/src/environment/magnetics/dipole.rs` — `DipoleFieldModel`
+  (IGRF-14 degree-1, hardcoded coefficients, no file I/O)
+
+### Public Types
+
+| Type | Location | Description |
+|------|----------|-------------|
+| `MagneticFieldModel` (trait) | `native/core/src/environment/magnetics/mod.rs:24` | Strategy: `model_id()` + `b_field_i_t(t_s, r_i_km)` → tesla on J2000 inertial axes (`t_s` seconds since the model epoch); `Send + Sync` |
+| `MagneticFieldConfig` | `native/core/src/environment/magnetics/mod.rs:31` | Pure-data config; variant `Dipole { epoch_decimal_year, gmst0_rad }` |
+| `DipoleFieldModel` | `native/core/src/environment/magnetics/dipole.rs:56` | IGRF-14 degree-1 tilted dipole (`model_id "dipole_igrf14_deg1"`): hardcoded epoch-2025 `g10/g11/h11` (nT) + linear secular-variation rates, frozen at the construction epoch |
+
+### Public API
+
+| Function / Method | Location | Description |
+|--------------------|----------|-------------|
+| `MagneticFieldConfig::validate` | `native/core/src/environment/magnetics/mod.rs:39` | Epoch decimal year finite and within the inclusive window `[2020.0, 2035.0]`; `gmst0_rad` finite |
+| `build_magnetic_field` | `native/core/src/environment/magnetics/mod.rs:68` | Validated config → boxed `MagneticFieldModel` (registry entry point used by `build_torque_models`) |
+| `DipoleFieldModel::new` | `native/core/src/environment/magnetics/dipole.rs:64` | Propagates the epoch-2025 coefficients linearly to `epoch_decimal_year` and freezes them (coefficients do NOT evolve with `t_s` during a run) |
+| `DipoleFieldModel::b_field_ecef_t` | `native/core/src/environment/magnetics/dipole.rs:88` | Exact cartesian degree-1 form `B = (a/r)³ (3(m̂·r̂)r̂ − m̂)` on Earth-fixed (ECEF) axes, nT scaled to tesla (named unit-conversion point `NT_TO_TESLA`) |
+| `DipoleFieldModel::b_field_i_t` (trait impl) | `native/core/src/environment/magnetics/dipole.rs:113` | J2000 evaluation via the GMST-only rotation (see caveat below) |
+
+### Validation Rules and Caveats
+
+- **GMST-only rotation caveat**: the inertial evaluation rotates J2000 into
+  ECEF with a plain z-axis rotation `R3(θ)`,
+  `θ = gmst0_rad + Ω_earth · t_s` — precession, nutation, and polar motion
+  are deliberately ignored (far below degree-1 field accuracy; full IGRF with
+  a proper frame chain arrives in M12). `t_s` is propagation time in seconds
+  and `gmst0_rad` anchors the Earth orientation at `t = 0`
+  (`native/core/src/environment/magnetics/dipole.rs:12`-`:19`).
+- Epoch window `[2020.0, 2035.0]` (inclusive) is the sanctioned
+  secular-variation extrapolation range for the hardcoded IGRF-14 epoch-2025
+  coefficients (`native/core/src/environment/magnetics/mod.rs:16`-`:17`).
+- Fail-soft: non-finite positions and radii below 1 km return `[0.0; 3]`
+  (never panic) on both the ECEF and inertial paths
+  (`native/core/src/environment/magnetics/dipole.rs:88`); the inertial path
+  additionally guards non-finite `t_s` (a NaN GMST angle must not turn the
+  zero ECEF field into NaN) (`dipole.rs:113`-`:120`).
+- Frame note: the magnetic torque hands this model positions relative to the
+  propagation origin, so the field (and torque) is physical only for
+  Earth-centered propagation bases; `build_torque_models` rejects Magnetic
+  configs when the resolved environment names a non-Earth central body
+  (`native/core/src/dynamics/attitude/torques/magnetic.rs:13`-`:20`,
+  `native/core/src/dynamics/attitude/torques/build.rs:56`).
+
+## Eclipse Module (M2)
+
+### Overview
+
+`native/core/src/environment/eclipse/` is the shared eclipse/shadow-geometry
+single home. Both the SRP force perturbation
+(`native/core/src/dynamics/dynamics/perturbations/srp.rs`) and the SRP torque
+model (`native/core/src/dynamics/attitude/torques/srp.rs`) use the SAME
+shadow functions defined here (frozen plan mandate). The geometry was
+extracted VERBATIM — identical floating-point operation order — from the SRP
+force perturbation, so the port is bit-identical and the external Orekit SRP
+validation baselines are unaffected. `EclipseModel` itself now lives here;
+`perturbations/srp.rs` re-exports it so every existing
+`perturbations::srp::EclipseModel` path keeps compiling.
+
+Positions are inertial J2000 km; the returned shadow fraction `ν` is the
+visible-Sun fraction in `[0, 1]` (1.0 fully sunlit, 0.0 full umbra, `(0, 1)`
+penumbra).
+
+### Source Files
+
+- `native/core/src/environment/eclipse/mod.rs` — `EclipseModel` + the three
+  shared shadow functions
+
+### Public Types
+
+| Type | Location | Description |
+|------|----------|-------------|
+| `EclipseModel` | `native/core/src/environment/eclipse/mod.rs:36` | Enum `Cylindrical` (binary lit/eclipsed) / `Conical` (smooth umbra/penumbra with finite Sun/body angular radii); pure shadow-geometry selector (no spacecraft optical properties); `as_str`/`parse`/`supported_ids` string surface |
+
+### Public API
+
+| Function / Method | Location | Description |
+|--------------------|----------|-------------|
+| `cylindrical_shadow_fraction` | `native/core/src/environment/eclipse/mod.rs:65` | Binary shadow test: 1.0 sunlit / 0.0 inside the shadow cylinder behind the occulting body |
+| `conical_shadow_fraction` | `native/core/src/environment/eclipse/mod.rs:143` | Visible-Sun fraction from apparent-disk overlap (umbra/penumbra/annular cases; circle-circle `overlap_area` helper at `:114`) |
+| `shadow_fraction` | `native/core/src/environment/eclipse/mod.rs:214` | Dispatch on `EclipseModel` to the two functions above (bit-exact passthrough) |
+
+### Validation Rules and Caveats
+
+- Non-finite inputs are fail-soft: any NaN/inf position or radius returns
+  exactly 1.0 (fully lit) from BOTH models — never NaN, and the two models
+  agree with each other on degenerate inputs
+  (`native/core/src/environment/eclipse/mod.rs:71`, `:151`).
+- Zero radii legitimately disable shadowing: a non-positive occulting-body
+  radius (cylindrical) or non-positive sun/body radius (conical) returns
+  exactly 1.0 (`native/core/src/environment/eclipse/mod.rs:78`, `:160`).
+- Degenerate geometry is fail-soft: body-to-Sun or spacecraft-to-Sun
+  distances below 1 km return 1.0; a spacecraft inside the occulting body
+  returns 0.0 (`native/core/src/environment/eclipse/mod.rs:85`, `:169`-`:174`).
+- Bit-identity contract: the finite-path function bodies must not be
+  "cleaned up" — external Orekit SRP baselines depend on the floating-point
+  operation order staying identical to the pre-M2 force-path implementation;
+  the leading non-finite guards cannot alter any finite-input result
+  (`native/core/src/environment/eclipse/mod.rs:9`-`:13`).
 
 ## Bindings (PyO3)
 
@@ -161,3 +281,8 @@
 - Access service: `native/core/src/analysis/access/service.rs`
 - Perturbation builders: `native/core/src/dynamics/dynamics/perturbations/*`
 - Python scenario spec builder: `python/src/leibniz/api/mission/scenario.py`
+- M2 torque models consuming the magnetics/eclipse single homes:
+  `native/core/src/dynamics/attitude/torques/` — see `current/attitude.md`,
+  section "Environmental Torques (M2)"
+- M2 validation coverage: `validation/VALIDATION_MATRIX.md`, section
+  "Environmental Torques (M2) Native Cases"

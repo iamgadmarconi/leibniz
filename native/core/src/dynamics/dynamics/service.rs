@@ -168,7 +168,10 @@ pub(crate) fn prepare_dynamics(
             && !spec.layout.coupled()
         {
             // attitude-only: no translational base is built (model field unused)
-            let model = crate::dynamics::attitude::composition::build_attitude_only(spec)?;
+            let model = crate::dynamics::attitude::composition::build_attitude_only(
+                spec,
+                environment.as_deref(),
+            )?;
             return Ok(PreparedDynamics { model, environment });
         }
         let base_layout = match rigid_body.as_ref() {
@@ -189,7 +192,11 @@ pub(crate) fn prepare_dynamics(
         perturbations.extend(build_maneuver_force_perturbations(maneuver_forces)?);
         let model = compose_dynamics(base, perturbations)?;
         let model = match rigid_body.as_ref() {
-            Some(spec) => crate::dynamics::attitude::composition::compose_rigid_body(model, spec)?,
+            Some(spec) => crate::dynamics::attitude::composition::compose_rigid_body(
+                model,
+                spec,
+                environment.as_deref(),
+            )?,
             None => model,
         };
         Ok(PreparedDynamics { model, environment })
@@ -1236,8 +1243,7 @@ mod tests {
                 crossings.len(),
             );
             let half_periods: Vec<f64> = crossings.windows(2).map(|w| w[1] - w[0]).collect();
-            let mean_half_period =
-                half_periods.iter().sum::<f64>() / half_periods.len() as f64;
+            let mean_half_period = half_periods.iter().sum::<f64>() / half_periods.len() as f64;
             let w_est = PI / mean_half_period;
             let rel_err = (w_est - w_ref).abs() / w_ref;
             assert!(
@@ -1255,6 +1261,7 @@ mod tests {
                     mu_km3_s2: MU_EARTH_KM3_S2,
                 }],
                 &props,
+                None,
             )
             .expect("torque models should build");
             // Directly constructed (same configuration prepare_dynamics
@@ -1294,7 +1301,10 @@ mod tests {
             );
             assert_eq!(diagnostics.sample_times.len(), run.times.len());
             assert!(
-                diagnostics.values_flat.iter().all(|value| value.is_finite()),
+                diagnostics
+                    .values_flat
+                    .iter()
+                    .all(|value| value.is_finite()),
                 "every torque diagnostics sample must be finite",
             );
 
@@ -1305,8 +1315,7 @@ mod tests {
             let snapshot = BodyAttitudeSnapshot {
                 position_i_km: [A_KM, 0.0, 0.0],
                 velocity_i_km_s: [0.0, (MU_EARTH_KM3_S2 / A_KM).sqrt(), 0.0],
-                q_bi: quat_normalize([y0[0], y0[1], y0[2], y0[3]])
-                    .expect("q0 should normalize"),
+                q_bi: quat_normalize([y0[0], y0[1], y0[2], y0[3]]).expect("q0 should normalize"),
                 omega_b_rad_s: [y0[4], y0[5], y0[6]],
             };
             let mut step = PerturbationStepContext::default();
@@ -1433,10 +1442,7 @@ mod tests {
                 StateLayout::RigidBody(rigid_layout(true)),
                 coupled_spec(),
             );
-            assert!(
-                err.to_string().contains("cr3bp"),
-                "unexpected error: {err}",
-            );
+            assert!(err.to_string().contains("cr3bp"), "unexpected error: {err}",);
         }
     }
 }

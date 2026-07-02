@@ -298,6 +298,68 @@ attitude) arrive in M12.
 | `rigid_body_state_vector_dimension_mismatches_reject` | Audit (public API): `SpacecraftState::from_state_vector` rejects a wrong-length rigid-body vector and a correct-length vector with a non-unit quaternion (norm error `1e-3`) (exact reject). |
 | `spacecraft_state_rigid_body_roundtrip_is_public_api` | Audit (public API): `SpacecraftState::rigid_body` plus `to_state_vector`/`from_state_vector` roundtrips bit-exactly through the public seam (tolerance 0; keeps the M3/M4 seam open). |
 
+## Environmental Torques (M2) Native Cases
+
+These cases are in-module `cargo test -p native-core` unit tests (`#[cfg(test)]`
+modules inside `native/core/src/environment/magnetics/`,
+`native/core/src/environment/eclipse/`,
+`native/core/src/dynamics/attitude/torques/`, and
+`native/core/src/dynamics/dynamics/perturbations/srp.rs`), not part of the
+`cargo test -p native-core --test validation` target above. M2 adds no
+`validation/cases/*.yml` case ids and no baseline entries, so the
+documentation-guard scan (`python/tests/validation/test_validation_documentation.py`)
+is unaffected. The eclipse geometry was ported bit-identically from
+`perturbations/srp.rs`, so the existing external Orekit SRP baselines double
+as regression coverage for the shared shadow home. External field/torque
+baselines (full IGRF, Basilisk / NASA-42 / Orekit attitude) arrive in M12.
+
+| Test Function | Acceptance Criteria |
+| --- | --- |
+| `dipole_equator_point_matches_spherical_harmonic_closed_form` | ECEF field at `[7000, 0, 0] km` matches the degree-1 Schmidt semi-normalized closed form (`B_x = 2C·g11`, `B_y = -C·h11`, `B_z = -C·g10`, `C = (a/r)³`) within `1e-12` relative per component. |
+| `dipole_axis_and_equator_magnitudes_and_ratio` | Along the dipole axis at `r = 2a`: `abs(B) = 2·abs(m)·(a/r)³` parallel to `m̂`; perpendicular: half that magnitude, antiparallel; pole/equator ratio exactly 2 and `1/8` scaling on doubling `r` — all within `1e-12` relative. |
+| `dipole_secular_rates_shift_coefficients_linearly` | `g10/g11/h11` recovered from the epoch-2030 field equal the epoch-2025 values plus 5 years of secular rates within `1e-12` relative. |
+| `dipole_surface_magnitude_is_geophysical` | Surface `abs(B)` over 8 directions inside the geophysical band `[2.2e-5, 7.0e-5] T`. |
+| `dipole_inertial_field_matches_hand_rotated_ecef` | Inertial evaluation matches the hand-rotated `R3(θ)` ECEF composition within `1e-14` relative; `abs(B)` rotation-invariant within `1e-14`. |
+| `dipole_is_fail_soft_and_validates` | Non-finite positions, radii below 1 km, and non-finite `t_s` (inertial path) return exact `[0, 0, 0]`; out-of-window (`2019`, `2036`) and non-finite construction inputs rejected (exact accept/reject). |
+| `config_validate_accepts_and_rejects_epoch_window` | Epoch window `[2020, 2035]`: interior point and both inclusive endpoints accepted; `2019`, `2036`, non-finite epochs, and non-finite `gmst0_rad` rejected (exact accept/reject). |
+| `build_magnetic_field_constructs_dipole` | Registry builds the dipole config into a model with `model_id` exactly `dipole_igrf14_deg1`. |
+| `cylindrical_full_sun_umbra_and_cylinder_edge` | Cylindrical closed forms are exact: sun-side point `1.0`, anti-sun axis point `0.0`, point outside the cylinder radius `1.0`. |
+| `conical_umbra_penumbra_and_annular_closed_forms` | Deep umbra exactly `0.0`, unobstructed exactly `1.0`; annular fraction equals `1 − (α_body/α_sun)²` within `1e-12`; a sun-to-umbra transect is monotonically non-increasing, takes at least one value strictly inside `(0, 1)`, and ends exactly at `0.0`. |
+| `shadow_fraction_dispatch_is_bit_exact` | `shadow_fraction` dispatch equals the direct cylindrical/conical functions bit-exactly via `f64::to_bits` (tolerance 0) at lit/umbra/penumbra/edge points. |
+| `zero_radii_disable_shadowing` | Umbra geometry with a zero occulting-body or sun radius returns exactly `1.0` (shadowing disabled). |
+| `shadow_fractions_fail_soft_to_fully_lit_on_non_finite_inputs` | Umbra geometry poisoned one input at a time (NaN/inf spacecraft, sun, body positions; NaN radii): both cylindrical and conical models return exactly `1.0` via `f64::to_bits` (never NaN, models agree on degenerate input). |
+| `magnetic_torque_matches_hand_cross_product_bit_exactly` | Torque equals the hand-computed `m_res × quat_rotate_inv(q, B_I)` oracle bit-exactly (tolerance 0). |
+| `magnetic_torque_is_perpendicular_to_field` | Over 3 fixed cases: `abs(τ·B_B) <= 1e-15·abs(τ)·abs(B_B)` and `abs(τ·m_res) <= 1e-15·abs(τ)·abs(m_res)` (exact-cancellation bound `1e-15` times the norm product), with nonzero torque. |
+| `magnetic_torque_vanishes_for_aligned_dipole` | Dipole parallel to the body-frame field: every torque component at or below `1e-18 N·m`. |
+| `magnetic_torque_is_fail_soft` | Non-finite positions and non-finite attitude quaternions each return exact `[0, 0, 0]`; NaN residual dipole rejected at construction (exact accept/reject). |
+| `aero_torque_matches_drag_force_times_cp_offset` | Force/torque consistency: torque equals the drag-perturbation force (reconstructed in N from the `km/s²` acceleration) crossed with the CP offset within `1e-12` relative per component over 2 LEO states, all components nonzero. |
+| `aero_torque_matches_drag_force_with_providers` | Force/torque consistency with the SAME ephemeris (position re-centering) and rotation (body-fixed lat/lon) providers as the drag force path over a lat/lon-dependent atmosphere: torque equals the reconstructed drag force crossed with the CP offset within `1e-12` relative per component, and differs from the provider-free fallback. |
+| `aero_torque_magnitude_matches_si_closed_form_at_400km` | `abs(τ)` for a unit CP offset orthogonal to the force equals `½·ρ·c_d·A·v²` (SI, `v = 7670 m/s`, `ρ = 2.36e-12 kg/m³`) within `1e-3` relative. |
+| `aero_force_opposes_relative_wind_with_corotation` | The force direction recovered from two CP offsets opposes the corotating relative wind `v − ω × r`: normalized dot equals `-1` within `1e-15`. |
+| `aero_torque_zero_below_surface_and_in_vacuum` | Sub-surface altitude, zero density, and `r < 1 km` each return exact `[0, 0, 0]`. |
+| `aero_torque_zero_for_zero_cp_offset` | Zero CP offset gives exact `[0, 0, 0]`. |
+| `aero_torque_fail_soft_non_finite` | Non-finite position or velocity returns exact `[0, 0, 0]`. |
+| `aero_constructor_rejects_degenerate_inputs` | Non-positive/non-finite `cd`/area, NaN CP offset, negative/NaN radius, NaN omega rejected; zero body radius (airless point body) accepted (exact accept/reject). |
+| `srp_torque_matches_force_path_times_cp_offset` | Force/torque consistency: torque equals the SRP-perturbation force (reconstructed in N) crossed with the CP offset within `1e-12` relative per component over 2 positions, all components nonzero. |
+| `srp_torque_zero_for_zero_cp_offset` | Zero CP offset gives exact `[0, 0, 0]`. |
+| `srp_torque_zero_in_umbra` | Cylindrical umbra geometry gives exact `[0, 0, 0]`. |
+| `srp_torque_sign_is_anti_sunward_lever` | Sun on `+x` at 1 AU, CP offset `+z`, identity attitude: `τ_x = τ_z = 0` exactly; `τ_y` matches the hand cross product `cp × [-P·c_r·A, 0, 0]` within `1e-15` relative and is negative. |
+| `srp_torque_fail_soft` | Sun distance below 1 km, non-finite position, and non-finite quaternion each return exact `[0, 0, 0]`. |
+| `srp_acceleration_is_zero_in_cylindrical_umbra` | Force path: cylindrical umbra acceleration is exactly `[0, 0, 0]` (shared shadow home wired into the perturbation). |
+| `srp_conical_penumbra_scales_acceleration_by_nu` | Force path: penumbral acceleration equals `ν` times the unshadowed acceleration within `1e-12` relative per component, with `ν` strictly inside `(0, 1)` from the shared `conical_shadow_fraction`. |
+| `srp_acceleration_fails_soft_on_non_finite_position` | Force path: NaN/±inf position components leave the acceleration accumulator at exact `[0, 0, 0]` (no NaN ingestion; mirrors the torque path's fail-soft guards). |
+| `config_validate_rejects_invalid_magnetic_aero_srp_fields` | Exact accept/reject via `matches!` on `LeibnizError::Validation`: Magnetic NaN dipole and out-of-window epoch `2019.0` (delegated `MagneticFieldConfig::validate`) rejected; Aero `cd 0.0`, negative area, NaN CP offset, negative body radius, NaN omega rejected; Srp `cr 0.0`, negative area, NaN CP offset, negative radii rejected; well-formed variants of all four accepted. |
+| `build_constructs_magnetic_and_aero_models_without_environment` | Magnetic + Aero configs build with `environment = None`; term ids exactly `[magnetic, aero]` (exact). |
+| `build_srp_requires_resolved_environment` | Srp config with `environment = None` returns a validation error whose message contains "resolved environment" (exact reject). |
+| `build_subtracts_com_offset_from_cp_offsets` | Reference-point conversion: with a nonzero COM offset, Aero/SRP configs whose CP offset equals the COM offset produce exactly `[0, 0, 0]` torque (zero lever arm) while the zero-COM build is nonzero; a nonzero lever arm matches a direct construction with `cp − com` bit-exactly. |
+| `build_threads_environment_providers_into_aero_torque` | The built Aero torque matches a direct construction carrying the environment's central-body ephemeris + rotation providers bit-exactly, and differs from the provider-free fallback (force/torque atmosphere consistency). |
+| `build_rejects_magnetic_torque_on_non_earth_central_body` | Magnetic config over a moon-centered environment returns a validation error naming the Earth-only constraint and the offending central body; Earth-centered and environment-free builds accept (exact accept/reject). |
+| `build_constructs_all_four_torque_models_with_environment` | With a resolved environment carrying a fixed sun provider (single sample at `[1.495978707e8, 0, 0] km`), configs `[GravityGradient, Magnetic, Aero, Srp]` build with term ids exactly `[gravity_gradient, magnetic, aero, srp]` (exact). |
+| `attitude_only_magnetic_torque_reports_diagnostics` | Attitude-only magnetic torque over a circular 7000 km Kepler orbit, RK4 600 s: diagnostics declare exactly `torque.magnetic.0`; every sampled value finite; quaternion norm drift at or below `1e-9`; the `t = 0` sample equals a direct `MagneticTorque` evaluation within `1e-12` relative. |
+| `coupled_rigid_body_with_all_m2_torques_prepares_through_service` | Coupled rigid-body request with torques `[GravityGradient, Srp, Aero]` and a sun-provider environment prepares through `prepare_dynamics` to dim 13 with a finite RHS at a LEO state; the concrete construction declares channels exactly `[torque.gravity_gradient.0, torque.srp.1, torque.aero.2]` (exact). |
+| `attitude_only_srp_without_environment_fails_cleanly` | `prepare_dynamics` on an attitude-only request whose spec carries an Srp torque and whose environment is `None` returns a validation error containing "resolved environment" (exact reject, no panic). |
+| `torque_stack_is_bit_identical_across_rebuilds` | Deterministic-replay invariant: the four-model stack built twice from identical inputs yields bit-identical torques via `f64::to_bits` (tolerance 0) at 3 fixed snapshots (M2 uses no RNG). |
+
 ## Documentation Guard
 
 | Test Function | Acceptance Criteria |

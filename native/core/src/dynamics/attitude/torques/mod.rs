@@ -1,21 +1,30 @@
 //! Additive body-frame environmental torque models (mirror of the
 //! `Perturbation` architecture). Torques are N*m in body axes; models must
 //! never panic and return [0.0; 3] on degenerate inputs.
+//!
+//! Built-ins: gravity-gradient (M1) plus the M2 environmental models —
+//! magnetic (residual dipole x B), aero and SRP (cannonball force x CP
+//! offset, SRP sharing the `environment::eclipse` shadow functions).
 pub(crate) mod build;
 pub mod config;
 pub mod diagnostics;
 pub(crate) mod gravity_gradient;
 
-pub use config::TorqueModelConfig;
-pub use diagnostics::{TorqueDiagnostics, TorqueTermSample};
+pub(crate) mod aero;
+pub(crate) mod magnetic;
+pub(crate) mod srp;
+#[cfg(test)]
+mod tests_m2;
+
 #[allow(unused_imports)]
 pub(crate) use build::build_torque_models;
+pub use config::TorqueModelConfig;
+pub use diagnostics::{TorqueDiagnostics, TorqueTermSample};
 #[allow(unused_imports)]
 pub(crate) use diagnostics::{TorqueDiagnosticsProvider, collect_torque_diagnostics};
 
 use crate::{
-    dynamics::dynamics::perturbations::PerturbationStepContext,
-    math::numerics::quaternion::Quat,
+    dynamics::dynamics::perturbations::PerturbationStepContext, math::numerics::quaternion::Quat,
 };
 
 /// Truth-state snapshot handed to torque models on every RHS evaluation.
