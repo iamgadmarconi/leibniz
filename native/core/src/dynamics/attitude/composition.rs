@@ -155,6 +155,22 @@ pub(crate) fn build_attitude_only(
     environment: Option<&dyn EnvironmentQuery>,
     commands: Option<Arc<dyn ActuatorCommandSource>>,
 ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
+    Ok(Box::new(build_attitude_only_rigid_body(
+        spec,
+        environment,
+        commands,
+    )?))
+}
+
+/// Concrete-typed attitude-only constructor consumed by the M4 adcs
+/// simulation service, which needs `RigidBodyDynamics::set_command_source`;
+/// the boxed [`build_attitude_only`] wrapper remains the propagation-service
+/// entry.
+pub(crate) fn build_attitude_only_rigid_body(
+    spec: &RigidBodySpec,
+    environment: Option<&dyn EnvironmentQuery>,
+    commands: Option<Arc<dyn ActuatorCommandSource>>,
+) -> LeibnizResult<RigidBodyDynamics> {
     spec.validate()?;
     if spec.layout.coupled() {
         return Err(LeibnizError::validation(
@@ -171,14 +187,14 @@ pub(crate) fn build_attitude_only(
              (no translational base supplies r, v to torque models)",
         )
     })?;
-    Ok(Box::new(RigidBodyDynamics::attitude_only(
+    RigidBodyDynamics::attitude_only(
         &spec.mass_properties,
         spec.layout,
         torques,
         reference_orbit,
         actuators,
         commands,
-    )?))
+    )
 }
 
 #[cfg(test)]

@@ -413,6 +413,33 @@ is unaffected. External attitude baselines arrive in M12.
 | `service_bdot_replay_matches_per_tick_chain_and_is_deterministic` | Public-API cross-stack case (600 ticks × 10 s, DOP853 rtol 1e-10/atol 1e-12, wall time well under 60 s, so the spec's 300-tick fallback was not needed): (a) the per-tick B-dot chain of 600 `PropagationService` calls halves rotational kinetic energy (final at most `0.5` of initial); (b) the ONE-request 600-tick ZOH replay matches the per-tick reference chain's final state within `1e-9` per component (position km, velocity km/s, quaternion, omega) — under the service's per-segment command hold the replay's segment `k` integrates entirely under `cmd_k` (exact ZOH), so the recorded-command reference chain (two-tick sub-schedules `[cmd_k, cmd_{k+1}]`, single-tick for the last) is command-identical to the generating chain; (c) two replay runs are bit-identical via `f64::to_bits` on the trajectory `states_flat` (M3 uses no RNG). |
 | `zoh_schedule_public_surface_holds_frozen_lookup_semantics` | Public contract lock (deliberately duplicating crate-internal coverage): `None` before tick 0; command 0 at exactly 0 and just below 10; command 1 at exactly 10 and at `1e12`; `discontinuity_times`/`tick_times_s` equal `[0, 10]`; equal and decreasing tick times and ragged device counts rejected as `LeibnizError::Validation` naming the ragged field (exact accept/reject). |
 
+## Closed-Loop ADCS with Perfect Navigation (M4) Native Cases
+
+These cases are in-module `cargo test -p native-core` unit tests (`#[cfg(test)]`
+modules inside `native/core/src/adcs/simulation/`,
+`native/core/src/adcs/pipeline.rs`, `native/core/src/adcs/estimation/`,
+`native/core/src/adcs/sensors/`, `native/core/src/adcs/guidance/`,
+`native/core/src/adcs/control/`, and `native/core/src/adcs/allocation/`),
+plus the public-API integration file
+`native/core/tests/adcs_closed_loop_m4.rs`
+(`cargo test -p native-core --test adcs_closed_loop_m4`), not part of the
+`cargo test -p native-core --test validation` target above. M4 adds no
+`validation/cases/*.yml` case ids and no baselines, so the
+documentation-guard scan (`python/tests/validation/test_validation_documentation.py`)
+is unaffected. External attitude baselines arrive in M12.
+
+| Test Function | Acceptance Criteria |
+| --- | --- |
+| `rest_to_rest_settles_within_analytic_pd_settle_time` | MILESTONE KEY TEST: 10° rest-to-rest inertial hold (three body-axis wheels, critically damped PD with `omega_n = 0.1 rad/s`, 300 ticks × 1 s): the initial pointing error equals the 10° offset within `1e-9` rad; the pointing error is below 0.01° (`1.7453292519943295e-4` rad) at EVERY sample from 120 s onward — the analytic critical-damping envelope `theta(t) = theta_0 (1 + omega_n t) exp(-omega_n t)` reaches the 1e-3 ratio at `omega_n t ~ 9.2334`, i.e. 92.3 s, and the 1.3× discretization margin puts the asserted boundary at 120 s; no wheel command exceeds the 0.2 N·m limit (the scenario never clamps). |
+| `closed_loop_momentum_bookkeeping_is_consistent` | MILESTONE KEY TEST (same run): (a) per wheel, the momentum change over the run equals the sum of the ZOH-held wheel torque commands times dt within `1e-9` N·m·s (exact ZOH bookkeeping — the M3 invariant carried into the closed loop; the terminal sample repeats the still-active hold and is excluded from the sum); (b) with zero environmental torque the total inertial angular momentum `H_I = C_BI(q)(J_eff ω + Σ s_i h_i)` starts at exactly zero and its magnitude stays at most `1e-9` N·m·s at EVERY sample (internal wheel torques conserve total angular momentum). |
+| `lvlh_hold_tracks_rotating_reference` | LVLH hold over one 7000 km circular orbit (1170 ticks × 5 s = 5850 s, just over the 5828.5 s period), started exactly on the rotating reference: the tracking error versus the telemetry `q_ref` is below 0.01° at every live tick sample; the terminal sample's apparent error equals the repeated-reference lag `n·dt` within the same 0.01° bound (pins the recorder's FROZEN terminal-repeat contract instead of exempting it silently). |
+| `two_identical_runs_are_bit_identical` | MILESTONE KEY TEST: two requests built independently from the same fixture produce bit-identical telemetry via `f64::to_bits` (tolerance 0) on every channel — `times_s`, `q_true_bi`, `q_ref_bi`, `omega_true_b_rad_s`, `omega_ref_b_rad_s`, `torque_cmd_b_nm`, `torque_achieved_b_nm`, `wheel_momentum_nms`, `wheel_torque_nm` — and on `final_state_flat` (M4 draws nothing from the seeded sensor substream, and the seed plumbing must not perturb anything either). |
+| `mode_timeline_switch_emits_one_transition` | A two-entry timeline (inertial hold from 0 s, LVLH hold from 150 s) over 300 ticks emits EXACTLY one `ModeTransitionRecord`: `time_s == 150.0`, `from_mode == "inertial_hold"`, `to_mode == "lvlh_hold"` (exact equality). |
+| `lvlh_generic_state_matches_rsw_oracle` | Representative unit case (`adcs/guidance/modes.rs`): for a generic (non-axis-aligned) orbit state the LVLH reference `C_BI` reconstructed from `q_ri` matches the transpose of the independent `rsw_basis_from_rv` oracle entrywise within `1e-12` (quaternion unit within `1e-12`); the reference rate matches the hand-computed `(r × v)/(r · r)` mapped into reference axes within `1e-15` per component. |
+| `pd_matches_hand_computed_law_bit_for_bit` | Representative unit case (`adcs/control/pd.rs`): the PD output reproduces the frozen law `tau_i = -kp_i e_i - kd_i (ω - ω_ref)_i` recomputed with the identical quaternion helpers (`quat_error`, `quat_rotation_vector`, `sub3`) bit for bit via `f64::to_bits` (tolerance 0). |
+| `four_wheel_pyramid_matches_nalgebra_pinv_oracle` | Representative unit case (`adcs/allocation/mod.rs`): the four-wheel pyramid allocation `u = -A_pinv tau` matches the nalgebra Moore–Penrose `pseudo_inverse` oracle within `1e-12` per wheel; the achieved torque equals the request within `1e-13` per axis; the singularity measure equals `sqrt(2)` within `1e-15`. |
+| `null_space_unload_adds_zero_torque_and_bleeds_momentum` | Representative unit case (`adcs/allocation/mod.rs`): a pure null-space unload command (`tau = 0`, `k = 0.05`) realizes a net body torque residual at most `1e-13` per axis while commanding nonzero wheel torques with `h · u <= 0` (unloading never grows the stored momentum); `k = 0` produces EXACTLY zero commands (no rounding residue from the projector product). |
+
 ## Documentation Guard
 
 | Test Function | Acceptance Criteria |
