@@ -47,6 +47,7 @@ pub(crate) fn state_layout_name(state_layout: StateLayout) -> &'static str {
         StateLayout::TranslationalMass7 => "translational_mass7",
         StateLayout::Variational42 => "variational42",
         StateLayout::Hamiltonian6 => "hamiltonian6",
+        StateLayout::RigidBody(_) => "rigid_body",
         StateLayout::Arbitrary => "arbitrary",
     }
 }
@@ -57,6 +58,9 @@ fn public_state_layout_name(state_layout: StateLayout) -> PyResult<&'static str>
         StateLayout::TranslationalMass7 => Ok("translational_mass7"),
         StateLayout::Variational42 => Ok("variational42"),
         StateLayout::Hamiltonian6 => Ok("hamiltonian6"),
+        StateLayout::RigidBody(_) => Err(PyValueError::new_err(
+            "state_layout 'rigid_body' is not yet supported on the public Python/binding spacecraft-state API",
+        )),
         StateLayout::Arbitrary => Err(PyValueError::new_err(
             "state_layout 'arbitrary' is internal-only and is not accepted on the public Python/binding spacecraft-state API",
         )),

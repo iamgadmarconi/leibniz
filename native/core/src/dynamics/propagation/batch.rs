@@ -258,14 +258,12 @@ impl BatchPropagationResponse {
 pub struct BatchPropagationService;
 
 impl BatchPropagationService {
-    /// Run a batch of propagation requests in parallel.
+    /// Run a batch of propagation requests in parallel, with an explicit cap
+    /// on the number of rayon threads.
     ///
     /// Each request is independent and may use a different model, integrator,
     /// initial condition, etc. Results are returned in the same order as the
-    /// input. Individual failures do not abort the batch — they are captured
-    /// as `BatchItemResult::Err`.
-
-    /// Run a batch with an explicit cap on the number of rayon threads.
+    /// input.
     ///
     /// `max_threads` of `None` uses the rayon default (typically = CPU cores).
     /// A value of `Some(1)` forces sequential execution. Individual item

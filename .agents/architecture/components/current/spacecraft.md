@@ -2,7 +2,7 @@
 
 ## Overview
 
-The spacecraft component defines configuration types (Spacecraft, PhysicalProperties, propulsion, payloads), a typed state value object (SpacecraftState) with multiple layout semantics, and the bindings/Python layers that transport these across the FFI boundary.
+The spacecraft component defines configuration types (Spacecraft, PhysicalProperties, propulsion, payloads, optional attitude subsystem), a typed state value object (SpacecraftState) with multiple layout semantics, and the bindings/Python layers that transport these across the FFI boundary.
 
 ## Native Core
 
@@ -14,87 +14,90 @@ The spacecraft component defines configuration types (Spacecraft, PhysicalProper
 ### Public Types
 | Type | Location | Description |
 |------|----------|-------------|
-| `PhysicalProperties` | `native/core/src/mission/spacecraft.rs:47` | Mass, area, drag/reflectivity coefficients |
-| `ThrusterSpec` | `native/core/src/mission/spacecraft.rs:110` | Single thruster: position, direction, thrust, Isp |
-| `FuelTank` | `native/core/src/mission/spacecraft.rs:214` | Named fuel tank with mass |
-| `PropulsionSystem` | `native/core/src/mission/spacecraft.rs:252` | Tanks, thrusters, and thruster-to-tank mapping |
-| `PayloadSpec` | `native/core/src/mission/spacecraft.rs:372` | Named payload identifier |
-| `Spacecraft` | `native/core/src/mission/spacecraft.rs:396` | Validated config: physical + optional propulsion + payloads |
-| `TimeTag` | `native/core/src/mission/spacecraft.rs:450` | Enum: EphemerisTime, RelativeSeconds, Nondimensional |
-| `FrameSemantics` | `native/core/src/mission/spacecraft.rs:473` | Enum: PhysicalCartesian, RotatingNondimensional, HamiltonianCanonical |
-| `FrameSpec` | `native/core/src/mission/spacecraft.rs:480` | Frame name + semantics pair |
-| `SpacecraftState` | `native/core/src/mission/spacecraft.rs:526` | Typed state: time, frame, layout, position, velocity, extras |
+| `PhysicalProperties` | `native/core/src/mission/spacecraft.rs:53` | Mass, area, drag/reflectivity coefficients |
+| `ThrusterSpec` | `native/core/src/mission/spacecraft.rs:116` | Single thruster: position, direction, thrust, Isp |
+| `FuelTank` | `native/core/src/mission/spacecraft.rs:220` | Named fuel tank with mass |
+| `PropulsionSystem` | `native/core/src/mission/spacecraft.rs:258` | Tanks, thrusters, and thruster-to-tank mapping |
+| `PayloadSpec` | `native/core/src/mission/spacecraft.rs:382` | Named payload identifier |
+| `Spacecraft` | `native/core/src/mission/spacecraft.rs:406` | Validated config: physical + optional propulsion + payloads + optional attitude |
+| `AttitudeSubsystem` | `native/core/src/mission/attitude.rs:779` | Attitude hardware/sensor config carried by `Spacecraft.attitude`; see [attitude.md](attitude.md) |
+| `TimeTag` | `native/core/src/mission/spacecraft.rs:475` | Enum: EphemerisTime, RelativeSeconds, Nondimensional |
+| `FrameSemantics` | `native/core/src/mission/spacecraft.rs:498` | Enum: PhysicalCartesian, RotatingNondimensional, HamiltonianCanonical |
+| `FrameSpec` | `native/core/src/mission/spacecraft.rs:505` | Frame name + semantics pair |
+| `SpacecraftState` | `native/core/src/mission/spacecraft.rs:551` | Typed state: time, frame, layout, position, velocity, extras |
 | `StateLayout` | `native/core/src/runtime/state_layout.rs:2` | Enum: Translational6, TranslationalMass7, Variational42, Hamiltonian6, Arbitrary |
 
 ### Public API
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
-| `PhysicalProperties::new` | `native/core/src/mission/spacecraft.rs:57` | Construct and validate physical properties |
-| `PhysicalProperties::validate` | `native/core/src/mission/spacecraft.rs:68` | mass_kg finite+positive; area/cd/cr finite+non-negative |
-| `PhysicalProperties::mass_kg` | `native/core/src/mission/spacecraft.rs:92` | Getter |
-| `PhysicalProperties::area_m2` | `native/core/src/mission/spacecraft.rs:96` | Getter |
-| `PhysicalProperties::cd` | `native/core/src/mission/spacecraft.rs:100` | Getter |
-| `PhysicalProperties::cr` | `native/core/src/mission/spacecraft.rs:104` | Getter |
-| `ThrusterSpec::new` | `native/core/src/mission/spacecraft.rs:119` | Construct and validate thruster |
-| `ThrusterSpec::validate` | `native/core/src/mission/spacecraft.rs:141` | Direction must be finite unit vector |
-| `ThrusterSpec::force_b` | `native/core/src/mission/spacecraft.rs:174` | Body-frame thrust force at given throttle |
-| `ThrusterSpec::torque_b` | `native/core/src/mission/spacecraft.rs:179` | Body-frame torque from thrust at given throttle |
-| `ThrusterSpec::mass_flow_rate` | `native/core/src/mission/spacecraft.rs:183` | Propellant mass flow at given throttle |
-| `ThrusterSpec::name` | `native/core/src/mission/spacecraft.rs:192` | Getter |
-| `ThrusterSpec::position_b` | `native/core/src/mission/spacecraft.rs:196` | Getter |
-| `ThrusterSpec::direction_b` | `native/core/src/mission/spacecraft.rs:200` | Getter |
-| `ThrusterSpec::max_thrust_n` | `native/core/src/mission/spacecraft.rs:204` | Getter |
-| `ThrusterSpec::isp_s` | `native/core/src/mission/spacecraft.rs:208` | Getter |
-| `FuelTank::new` | `native/core/src/mission/spacecraft.rs:220` | Construct and validate tank |
-| `FuelTank::validate` | `native/core/src/mission/spacecraft.rs:229` | Name non-empty; fuel_mass_kg finite+non-negative |
-| `FuelTank::name` | `native/core/src/mission/spacecraft.rs:242` | Getter |
-| `FuelTank::fuel_mass_kg` | `native/core/src/mission/spacecraft.rs:246` | Getter |
-| `PropulsionSystem::new` | `native/core/src/mission/spacecraft.rs:259` | Construct and validate propulsion system |
-| `PropulsionSystem::validate` | `native/core/src/mission/spacecraft.rs:281` | Requires 1+ thruster/tank; unique names; map bounds |
-| `PropulsionSystem::total_force_b` | `native/core/src/mission/spacecraft.rs:325` | Aggregate body-frame force from all thrusters |
-| `PropulsionSystem::total_torque_b` | `native/core/src/mission/spacecraft.rs:335` | Aggregate body-frame torque from all thrusters |
-| `PropulsionSystem::total_mass_flow` | `native/core/src/mission/spacecraft.rs:345` | Sum of all thruster mass flow rates |
-| `PropulsionSystem::total_fuel_mass` | `native/core/src/mission/spacecraft.rs:354` | Total fuel across all tanks |
-| `PropulsionSystem::tanks` | `native/core/src/mission/spacecraft.rs:358` | Getter |
-| `PropulsionSystem::thrusters` | `native/core/src/mission/spacecraft.rs:362` | Getter |
-| `PropulsionSystem::thruster_tank_map` | `native/core/src/mission/spacecraft.rs:366` | Getter |
-| `PayloadSpec::new` | `native/core/src/mission/spacecraft.rs:377` | Construct and validate payload |
-| `PayloadSpec::validate` | `native/core/src/mission/spacecraft.rs:383` | Name must be non-empty |
-| `PayloadSpec::name` | `native/core/src/mission/spacecraft.rs:390` | Getter |
-| `Spacecraft::new` | `native/core/src/mission/spacecraft.rs:403` | Construct from PhysicalProperties |
-| `Spacecraft::with_propulsion` | `native/core/src/mission/spacecraft.rs:413` | Builder: attach propulsion system |
-| `Spacecraft::with_payloads` | `native/core/src/mission/spacecraft.rs:419` | Builder: attach payload specs |
-| `Spacecraft::validate` | `native/core/src/mission/spacecraft.rs:425` | Delegate validation to all sub-components |
-| `Spacecraft::physical` | `native/core/src/mission/spacecraft.rs:436` | Getter |
-| `Spacecraft::propulsion` | `native/core/src/mission/spacecraft.rs:440` | Getter |
-| `Spacecraft::payloads` | `native/core/src/mission/spacecraft.rs:444` | Getter |
-| `FrameSpec::physical` | `native/core/src/mission/spacecraft.rs:486` | Construct PhysicalCartesian frame |
-| `FrameSpec::rotating_nondimensional` | `native/core/src/mission/spacecraft.rs:493` | Construct RotatingNondimensional frame |
-| `FrameSpec::hamiltonian` | `native/core/src/mission/spacecraft.rs:500` | Construct HamiltonianCanonical frame |
-| `FrameSpec::name` | `native/core/src/mission/spacecraft.rs:516` | Getter |
-| `FrameSpec::semantics` | `native/core/src/mission/spacecraft.rs:520` | Getter |
-| `SpacecraftState::translational` | `native/core/src/mission/spacecraft.rs:539` | 6-DOF translational state constructor |
-| `SpacecraftState::translational_mass` | `native/core/src/mission/spacecraft.rs:560` | 7-DOF translational + mass constructor |
-| `SpacecraftState::hamiltonian` | `native/core/src/mission/spacecraft.rs:582` | Hamiltonian (q, p) state constructor |
-| `SpacecraftState::from_state_vector` | `native/core/src/mission/spacecraft.rs:603` | Decode flat vector by layout; rejects Arbitrary |
-| `SpacecraftState::to_state_vector` | `native/core/src/mission/spacecraft.rs:650` | Encode state back to flat vector |
-| `SpacecraftState::validate` | `native/core/src/mission/spacecraft.rs:690` | Check time, frame, layout fields, dimension, finiteness |
-| `SpacecraftState::expected_dim` | `native/core/src/mission/spacecraft.rs:715` | Delegates to StateLayout::expected_dim |
-| `SpacecraftState::time` | `native/core/src/mission/spacecraft.rs:719` | Getter |
-| `SpacecraftState::frame` | `native/core/src/mission/spacecraft.rs:723` | Getter |
-| `SpacecraftState::state_layout` | `native/core/src/mission/spacecraft.rs:727` | Getter |
-| `SpacecraftState::mass_kg` | `native/core/src/mission/spacecraft.rs:731` | Getter; Some only for TranslationalMass7 |
-| `SpacecraftState::attitude` | `native/core/src/mission/spacecraft.rs:735` | Getter; currently unused |
-| `SpacecraftState::angular_rate` | `native/core/src/mission/spacecraft.rs:739` | Getter; currently unused |
-| `SpacecraftState::additional_state` | `native/core/src/mission/spacecraft.rs:743` | Getter; holds STM for Variational42 |
-| `SpacecraftState::translational_components` | `native/core/src/mission/spacecraft.rs:747` | (pos, vel) for Trans6/Mass7/Var42; rejects Ham6 |
-| `SpacecraftState::hamiltonian_coordinates` | `native/core/src/mission/spacecraft.rs:761` | (q, p) for Hamiltonian6 only |
+| `PhysicalProperties::new` | `native/core/src/mission/spacecraft.rs:63` | Construct and validate physical properties |
+| `PhysicalProperties::validate` | `native/core/src/mission/spacecraft.rs:74` | mass_kg finite+positive; area/cd/cr finite+non-negative |
+| `PhysicalProperties::mass_kg` | `native/core/src/mission/spacecraft.rs:98` | Getter |
+| `PhysicalProperties::area_m2` | `native/core/src/mission/spacecraft.rs:102` | Getter |
+| `PhysicalProperties::cd` | `native/core/src/mission/spacecraft.rs:106` | Getter |
+| `PhysicalProperties::cr` | `native/core/src/mission/spacecraft.rs:110` | Getter |
+| `ThrusterSpec::new` | `native/core/src/mission/spacecraft.rs:125` | Construct and validate thruster |
+| `ThrusterSpec::validate` | `native/core/src/mission/spacecraft.rs:147` | Direction must be finite unit vector |
+| `ThrusterSpec::force_b` | `native/core/src/mission/spacecraft.rs:180` | Body-frame thrust force at given throttle |
+| `ThrusterSpec::torque_b` | `native/core/src/mission/spacecraft.rs:185` | Body-frame torque from thrust at given throttle |
+| `ThrusterSpec::mass_flow_rate` | `native/core/src/mission/spacecraft.rs:189` | Propellant mass flow at given throttle |
+| `ThrusterSpec::name` | `native/core/src/mission/spacecraft.rs:198` | Getter |
+| `ThrusterSpec::position_b` | `native/core/src/mission/spacecraft.rs:202` | Getter |
+| `ThrusterSpec::direction_b` | `native/core/src/mission/spacecraft.rs:206` | Getter |
+| `ThrusterSpec::max_thrust_n` | `native/core/src/mission/spacecraft.rs:210` | Getter |
+| `ThrusterSpec::isp_s` | `native/core/src/mission/spacecraft.rs:214` | Getter |
+| `FuelTank::new` | `native/core/src/mission/spacecraft.rs:226` | Construct and validate tank |
+| `FuelTank::validate` | `native/core/src/mission/spacecraft.rs:235` | Name non-empty; fuel_mass_kg finite+non-negative |
+| `FuelTank::name` | `native/core/src/mission/spacecraft.rs:248` | Getter |
+| `FuelTank::fuel_mass_kg` | `native/core/src/mission/spacecraft.rs:252` | Getter |
+| `PropulsionSystem::new` | `native/core/src/mission/spacecraft.rs:265` | Construct and validate propulsion system |
+| `PropulsionSystem::validate` | `native/core/src/mission/spacecraft.rs:288` | Requires 1+ thruster/tank; unique names; map bounds |
+| `PropulsionSystem::total_force_b` | `native/core/src/mission/spacecraft.rs:332` | Aggregate body-frame force from all thrusters |
+| `PropulsionSystem::total_torque_b` | `native/core/src/mission/spacecraft.rs:343` | Aggregate body-frame torque from all thrusters |
+| `PropulsionSystem::total_mass_flow` | `native/core/src/mission/spacecraft.rs:354` | Sum of all thruster mass flow rates |
+| `PropulsionSystem::total_fuel_mass` | `native/core/src/mission/spacecraft.rs:364` | Total fuel across all tanks |
+| `PropulsionSystem::tanks` | `native/core/src/mission/spacecraft.rs:368` | Getter |
+| `PropulsionSystem::thrusters` | `native/core/src/mission/spacecraft.rs:372` | Getter |
+| `PropulsionSystem::thruster_tank_map` | `native/core/src/mission/spacecraft.rs:376` | Getter |
+| `PayloadSpec::new` | `native/core/src/mission/spacecraft.rs:387` | Construct and validate payload |
+| `PayloadSpec::validate` | `native/core/src/mission/spacecraft.rs:393` | Name must be non-empty |
+| `PayloadSpec::name` | `native/core/src/mission/spacecraft.rs:400` | Getter |
+| `Spacecraft::new` | `native/core/src/mission/spacecraft.rs:414` | Construct from PhysicalProperties (attitude starts `None`) |
+| `Spacecraft::with_propulsion` | `native/core/src/mission/spacecraft.rs:425` | Builder: attach propulsion system |
+| `Spacecraft::with_payloads` | `native/core/src/mission/spacecraft.rs:431` | Builder: attach payload specs |
+| `Spacecraft::with_attitude` | `native/core/src/mission/spacecraft.rs:437` | Builder: attach `AttitudeSubsystem`; revalidates the spacecraft |
+| `Spacecraft::validate` | `native/core/src/mission/spacecraft.rs:443` | Delegate validation to all sub-components (incl. attitude when present) |
+| `Spacecraft::physical` | `native/core/src/mission/spacecraft.rs:457` | Getter |
+| `Spacecraft::propulsion` | `native/core/src/mission/spacecraft.rs:461` | Getter |
+| `Spacecraft::payloads` | `native/core/src/mission/spacecraft.rs:465` | Getter |
+| `Spacecraft::attitude` | `native/core/src/mission/spacecraft.rs:469` | Getter: `Option<&AttitudeSubsystem>`; `None` when no attitude subsystem is configured |
+| `FrameSpec::physical` | `native/core/src/mission/spacecraft.rs:511` | Construct PhysicalCartesian frame |
+| `FrameSpec::rotating_nondimensional` | `native/core/src/mission/spacecraft.rs:518` | Construct RotatingNondimensional frame |
+| `FrameSpec::hamiltonian` | `native/core/src/mission/spacecraft.rs:525` | Construct HamiltonianCanonical frame |
+| `FrameSpec::name` | `native/core/src/mission/spacecraft.rs:541` | Getter |
+| `FrameSpec::semantics` | `native/core/src/mission/spacecraft.rs:545` | Getter |
+| `SpacecraftState::translational` | `native/core/src/mission/spacecraft.rs:564` | 6-DOF translational state constructor |
+| `SpacecraftState::translational_mass` | `native/core/src/mission/spacecraft.rs:585` | 7-DOF translational + mass constructor |
+| `SpacecraftState::hamiltonian` | `native/core/src/mission/spacecraft.rs:607` | Hamiltonian (q, p) state constructor |
+| `SpacecraftState::from_state_vector` | `native/core/src/mission/spacecraft.rs:628` | Decode flat vector by layout; rejects Arbitrary |
+| `SpacecraftState::to_state_vector` | `native/core/src/mission/spacecraft.rs:675` | Encode state back to flat vector |
+| `SpacecraftState::validate` | `native/core/src/mission/spacecraft.rs:715` | Check time, frame, layout fields, dimension, finiteness |
+| `SpacecraftState::expected_dim` | `native/core/src/mission/spacecraft.rs:740` | Delegates to StateLayout::expected_dim |
+| `SpacecraftState::time` | `native/core/src/mission/spacecraft.rs:744` | Getter |
+| `SpacecraftState::frame` | `native/core/src/mission/spacecraft.rs:748` | Getter |
+| `SpacecraftState::state_layout` | `native/core/src/mission/spacecraft.rs:752` | Getter |
+| `SpacecraftState::mass_kg` | `native/core/src/mission/spacecraft.rs:756` | Getter; Some only for TranslationalMass7 |
+| `SpacecraftState::attitude` | `native/core/src/mission/spacecraft.rs:760` | Getter; stays `None` for all current layouts — config-level attitude lives on `Spacecraft::attitude`; a state-side attitude layout arrives with M1 |
+| `SpacecraftState::angular_rate` | `native/core/src/mission/spacecraft.rs:764` | Getter; currently unused |
+| `SpacecraftState::additional_state` | `native/core/src/mission/spacecraft.rs:768` | Getter; holds STM for Variational42 |
+| `SpacecraftState::translational_components` | `native/core/src/mission/spacecraft.rs:772` | (pos, vel) for Trans6/Mass7/Var42; rejects Ham6 |
+| `SpacecraftState::hamiltonian_coordinates` | `native/core/src/mission/spacecraft.rs:786` | (q, p) for Hamiltonian6 only |
 | `StateLayout::expected_dim` | `native/core/src/runtime/state_layout.rs:11` | 6/7/42/6/None for each variant |
 
 ### Internal Types
 | Type | Location | Description |
 |------|----------|-------------|
-| `HamiltonianState6` | `native/core/src/mission/spacecraft.rs:25` | Internal decode helper for 6-element q/p vectors |
+| `HamiltonianState6` | `native/core/src/mission/spacecraft.rs:31` | Internal decode helper for 6-element q/p vectors |
 
 ## Bindings (PyO3)
 
@@ -105,26 +108,26 @@ The spacecraft component defines configuration types (Spacecraft, PhysicalProper
 ### Types
 | Binding Type | Location | Maps To |
 |--------------|----------|---------|
-| `PyThrusterSpec` | `native/bindings/src/types/mission/spacecraft.rs:129` | `ThrusterSpec` |
-| `PyFuelTankSpec` | `native/bindings/src/types/mission/spacecraft.rs:172` | `FuelTank` |
-| `PyPropulsionSpec` | `native/bindings/src/types/mission/spacecraft.rs:194` | `PropulsionSystem` |
-| `PySpacecraftSpec` | `native/bindings/src/types/mission/spacecraft.rs:239` | `Spacecraft` |
-| `PySpacecraftState` | `native/bindings/src/types/mission/spacecraft.rs:339` | `SpacecraftState` |
+| `PyThrusterSpec` | `native/bindings/src/types/mission/spacecraft.rs:139` | `ThrusterSpec` |
+| `PyFuelTankSpec` | `native/bindings/src/types/mission/spacecraft.rs:182` | `FuelTank` |
+| `PyPropulsionSpec` | `native/bindings/src/types/mission/spacecraft.rs:204` | `PropulsionSystem` |
+| `PySpacecraftSpec` | `native/bindings/src/types/mission/spacecraft.rs:252` | `Spacecraft` |
+| `PySpacecraftState` | `native/bindings/src/types/mission/spacecraft.rs:352` | `SpacecraftState` |
 
 ### Exports
 | Function | Location | Description |
 |----------|----------|-------------|
-| `PyThrusterSpec::new` | `native/bindings/src/types/mission/spacecraft.rs:140` | Python constructor for thruster spec |
-| `PyFuelTankSpec::new` | `native/bindings/src/types/mission/spacecraft.rs:180` | Python constructor for fuel tank |
-| `PyPropulsionSpec::new` | `native/bindings/src/types/mission/spacecraft.rs:203` | Python constructor for propulsion spec |
-| `PySpacecraftSpec::new` | `native/bindings/src/types/mission/spacecraft.rs:253` | Python constructor; delegates to `from_parts` |
-| `PySpacecraftSpec::to_core_spacecraft` | `native/bindings/src/types/mission/spacecraft.rs:308` | Build native Spacecraft from binding fields |
-| `PySpacecraftState::new` | `native/bindings/src/types/mission/spacecraft.rs:346` | Requires explicit state_layout, frame_semantics, time_tag |
-| `PySpacecraftState::from_core_state` | `native/bindings/src/types/mission/spacecraft.rs:475` | Wrap a native SpacecraftState directly |
-| `parse_state_layout_name` | `native/bindings/src/types/mission/spacecraft.rs:19` | String to StateLayout; rejects "arbitrary" |
-| `state_layout_name` | `native/bindings/src/types/mission/spacecraft.rs:34` | StateLayout to string (includes arbitrary) |
-| `parse_frame_spec` | `native/bindings/src/types/mission/spacecraft.rs:64` | String pair to CoreFrameSpec |
-| `parse_time_tag` | `native/bindings/src/types/mission/spacecraft.rs:87` | String + value to TimeTag |
+| `PyThrusterSpec::new` | `native/bindings/src/types/mission/spacecraft.rs:150` | Python constructor for thruster spec |
+| `PyFuelTankSpec::new` | `native/bindings/src/types/mission/spacecraft.rs:190` | Python constructor for fuel tank |
+| `PyPropulsionSpec::new` | `native/bindings/src/types/mission/spacecraft.rs:213` | Python constructor for propulsion spec |
+| `PySpacecraftSpec::new` | `native/bindings/src/types/mission/spacecraft.rs:266` | Python constructor; delegates to `from_parts` |
+| `PySpacecraftSpec::to_core` | `native/bindings/src/types/mission/spacecraft.rs:321` | Build native Spacecraft from binding fields |
+| `PySpacecraftState::new` | `native/bindings/src/types/mission/spacecraft.rs:368` | Requires explicit state_layout, frame_semantics, time_tag |
+| `PySpacecraftState::from_core` | `native/bindings/src/types/mission/spacecraft.rs:515` | Wrap a native SpacecraftState directly |
+| `parse_state_layout_name` | `native/bindings/src/types/mission/spacecraft.rs:28` | String to StateLayout; rejects "arbitrary" |
+| `state_layout_name` | `native/bindings/src/types/mission/spacecraft.rs:44` | StateLayout to string (includes arbitrary) |
+| `parse_frame_spec` | `native/bindings/src/types/mission/spacecraft.rs:74` | String pair to CoreFrameSpec |
+| `parse_time_tag` | `native/bindings/src/types/mission/spacecraft.rs:97` | String + value to TimeTag |
 
 ## Python API
 
@@ -178,22 +181,24 @@ The spacecraft component defines configuration types (Spacecraft, PhysicalProper
 
 ## Validation Rules
 
-- `PhysicalProperties.mass_kg`: finite and positive (`native/core/src/mission/spacecraft.rs:69`)
-- `PhysicalProperties.area_m2`, `cd`, `cr`: finite and non-negative (`native/core/src/mission/spacecraft.rs:74`)
-- Thruster directions: finite unit vectors within 1e-9 tolerance (`native/core/src/mission/spacecraft.rs:161`)
-- Thruster/tank names: unique within propulsion system (`native/core/src/mission/spacecraft.rs:297`)
-- PropulsionSystem: at least one thruster and one tank (`native/core/src/mission/spacecraft.rs:282`)
-- `thruster_tank_map`: must match thruster count, indices in bounds (`native/core/src/mission/spacecraft.rs:292`)
-- Payload names: non-empty (`native/core/src/mission/spacecraft.rs:384`)
-- `SpacecraftState::from_state_vector` rejects `Arbitrary` layout (`native/core/src/mission/spacecraft.rs:644`)
-- Binding `parse_state_layout_name` rejects `"arbitrary"` (`native/bindings/src/types/mission/spacecraft.rs:25`)
-- `Hamiltonian6` requires `HamiltonianCanonical` frame semantics (`native/core/src/mission/spacecraft.rs:582`)
+- `PhysicalProperties.mass_kg`: finite and positive (`native/core/src/mission/spacecraft.rs:75`)
+- `PhysicalProperties.area_m2`, `cd`, `cr`: finite and non-negative (`native/core/src/mission/spacecraft.rs:80`)
+- Thruster directions: finite unit vectors within 1e-9 tolerance (`native/core/src/mission/spacecraft.rs:167`)
+- Thruster/tank names: unique within propulsion system (`native/core/src/mission/spacecraft.rs:304`)
+- PropulsionSystem: at least one thruster and one tank (`native/core/src/mission/spacecraft.rs:289`)
+- `thruster_tank_map`: must match thruster count, indices in bounds (`native/core/src/mission/spacecraft.rs:299`)
+- Payload names: non-empty (`native/core/src/mission/spacecraft.rs:394`)
+- `Spacecraft::validate` delegates to `AttitudeSubsystem::validate` when an attitude subsystem is attached (`native/core/src/mission/spacecraft.rs:451`); see [attitude.md](attitude.md) for its rules
+- `SpacecraftState::from_state_vector` rejects `Arbitrary` layout (`native/core/src/mission/spacecraft.rs:669`)
+- Binding `parse_state_layout_name` rejects `"arbitrary"` (`native/bindings/src/types/mission/spacecraft.rs:34`)
+- `Hamiltonian6` requires `HamiltonianCanonical` frame semantics (`native/core/src/mission/spacecraft.rs:607`)
 
 ## Cross-References
 
-- Trajectory typed queries use SpacecraftState: `native/core/src/dynamics/trajectory/mod.rs:212` (`typed_state_at_index`), `:228` (`state_at`), `:234` (`initial_state`), `:239` (`final_state`)
+- Trajectory typed queries use SpacecraftState: `native/core/src/dynamics/trajectory/mod.rs:232` (`typed_state_at_index`), `:248` (`state_at`), `:254` (`initial_state`), `:259` (`final_state`)
 - StateLayout enum: `native/core/src/runtime/state_layout.rs:2`
 - Unit wrappers (MassKg, AreaM2, etc.): `native/core/src/runtime/units.rs:42`-`:90`
+- `AttitudeSubsystem` and component specs: `native/core/src/mission/attitude.rs` — [attitude.md](attitude.md)
 - [propagation.md](propagation.md)
 - [trajectory.md](../trajectory.md)
 - [dynamics.md](../dynamics.md)

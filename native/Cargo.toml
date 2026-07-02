@@ -21,6 +21,11 @@ manual_memcpy = "warn"
 len_without_is_empty = "warn"
 collapsible_if = "warn"
 
+[profile.release]
+# macOS 27+ dyld requires 8-byte-aligned LINKEDIT string pools; Rust's default
+# release strip=debuginfo can misalign them via rust-objcopy (rust-lang/rust#157750).
+strip = false
+
 [workspace.dependencies]
 nalgebra = "0.33"
 num-complex = "0.4"

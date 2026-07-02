@@ -1,3 +1,4 @@
+pub mod attitude;
 pub mod center_manifold;
 pub mod continuation;
 pub mod correctors;
