@@ -2525,8 +2525,7 @@ mod rigid_body_m3_tests {
             );
             let message = err.to_string();
             assert!(
-                message.contains("intersect the propagation span")
-                    && message.contains("time base"),
+                message.contains("intersect the propagation span") && message.contains("time base"),
                 "{what}: unexpected error message: {message}"
             );
         }

@@ -593,10 +593,8 @@ fn zoh_schedule_public_surface_holds_frozen_lookup_semantics() {
     );
 
     // Construction rejection: non-increasing tick times (decreasing).
-    let decreasing_times = ZohCommandSchedule::new(
-        vec![0.0, 10.0, 5.0],
-        vec![c0.clone(), c1.clone(), c0.clone()],
-    );
+    let decreasing_times =
+        ZohCommandSchedule::new(vec![0.0, 10.0, 5.0], vec![c0.clone(), c1, c0.clone()]);
     assert!(
         matches!(decreasing_times, Err(LeibnizError::Validation(_))),
         "decreasing tick times must be rejected with a validation error"

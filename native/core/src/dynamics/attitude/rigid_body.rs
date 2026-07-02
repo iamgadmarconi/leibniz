@@ -286,6 +286,21 @@ impl RigidBodyDynamics {
         })
     }
 
+    /// M4 closed-loop seam: the ADCS simulation service swaps a fresh held
+    /// command source between integration segments; the exclusive `&mut self`
+    /// borrow statically guarantees no swap can happen while a
+    /// `propagate_segment` call on this model is in flight. The same
+    /// commands-require-a-suite invariant as the constructors is re-enforced.
+    #[allow(dead_code)] // Consumed by the M4 adcs simulation service.
+    pub(crate) fn set_command_source(
+        &mut self,
+        commands: Option<Arc<dyn ActuatorCommandSource>>,
+    ) -> LeibnizResult<()> {
+        Self::validate_actuator_support(self.layout, self.actuators.as_ref(), commands.as_ref())?;
+        self.commands = commands;
+        Ok(())
+    }
+
     /// Inertial (r_km, v_km_s) for torque models: coupled reads the leading
     /// translational block; attitude-only samples the reference orbit.
     fn position_velocity(&self, t: f64, y: &[f64]) -> LeibnizResult<([f64; 3], [f64; 3])> {

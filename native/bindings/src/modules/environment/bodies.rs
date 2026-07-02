@@ -237,9 +237,10 @@ impl PyMultiBodyStates {
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
         for name in &self.inner.body_names {
-            let states = self.inner.body_states(name).ok_or_else(|| {
-                PyKeyError::new_err(format!("Unknown body: '{name}'"))
-            })?;
+            let states = self
+                .inner
+                .body_states(name)
+                .ok_or_else(|| PyKeyError::new_err(format!("Unknown body: '{name}'")))?;
             let n = self.inner.n_times;
             let rows: Vec<Vec<f64>> = (0..n)
                 .map(|i| states[i * 6..(i + 1) * 6].to_vec())
