@@ -13,11 +13,24 @@ use super::{
 
 /// Unified optimization algorithm interface (PaGMO UDA equivalent).
 ///
-/// Both local and global solvers implement this trait. Global solvers
-/// may ignore `x0` and initialize from the problem bounds instead.
-pub trait LocalSolver {
+/// Both local and global solvers implement this trait, mirroring PaGMO's single
+/// `evolve(population)` interface for all UDAs. The name is intent-neutral on
+/// purpose: `x0` is only a *hint*. Local methods (SQP) start from it, whereas
+/// global methods (DE) legitimately ignore it and initialize from the problem
+/// bounds — so the interface does not promise that `x0` is honored.
+pub trait NlpSolver {
+    /// Solve `problem`. `x0` is a starting-point hint; global solvers may
+    /// disregard it (see the impl for `DeSolver`).
     fn solve_local(&self, problem: &mut NlpProblem<'_>, x0: &[f64]) -> OptimizationResult;
 }
+
+/// Backward-compatible alias for [`NlpSolver`].
+///
+/// The trait was originally named `LocalSolver`, which misleadingly implied a
+/// local-only contract even though global solvers (`DeSolver`) implement it.
+/// The alias keeps existing `&dyn LocalSolver` call sites compiling while new
+/// code should prefer [`NlpSolver`].
+pub use self::NlpSolver as LocalSolver;
 
 /// SQP wrapped as a `LocalSolver`.
 pub struct SqpSolver {

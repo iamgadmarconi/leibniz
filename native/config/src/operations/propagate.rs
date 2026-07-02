@@ -4,14 +4,11 @@ use native_core::{dynamics::propagation::PropagationService, runtime::context::C
 use serde_json::{Value, json};
 
 use crate::{
-    dto::{
-        PropagationDto,
-        scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
-    },
+    dto::PropagationDto,
     error::CliError,
     output::build_propagation_output,
     registry::{Backend, OperationOutput},
-    translate::propagation_request_from_dto,
+    translate::{propagation_request_from_dto, scenario_analytic_backend_gap},
 };
 
 /// Deserialize, lower, run, and shape a `propagate` operation.
@@ -23,7 +20,7 @@ pub fn run(spec: Value, ctx: Context<'_>, backend: Backend) -> Result<OperationO
     // NullSpice backend is active, so we never silently integrate against a
     // zero-ephemeris environment and return wrong results.
     if !backend.is_full()
-        && let Some(reason) = analytic_backend_gap(&dto.scenario)
+        && let Some(reason) = scenario_analytic_backend_gap(&dto.scenario)
     {
         return Err(CliError::config(format!(
             "{reason}; the analytic backend cannot supply this. \
@@ -35,43 +32,6 @@ pub fn run(spec: Value, ctx: Context<'_>, backend: Backend) -> Result<OperationO
     let request = propagation_request_from_dto(dto)?;
     let response = PropagationService::propagate(request, ctx).map_err(CliError::from)?;
     build_propagation_output(response)
-}
-
-/// Inspect a scenario for capabilities the analytic [`Backend::AnalyticOnly`]
-/// backend cannot provide. Returns `Some(reason)` describing the first gap
-/// found, or `None` if the scenario is safe to run analytically.
-///
-/// Two-body, CR3BP, and Hamiltonian dynamics integrate purely from the scenario
-/// data (mu / system constants from the body registry), so they are always
-/// allowed. N-body needs cross-body ephemeris; and any perturbation that reads
-/// real frames, spherical-harmonics gravity coefficients, or an atmosphere model
-/// needs the full environment.
-fn analytic_backend_gap(scenario: &ScenarioSpecDto) -> Option<String> {
-    if matches!(scenario.dynamics, DynamicsSpecDto::NBody) {
-        return Some(
-            "n-body dynamics require cross-body ephemerides from a real SPICE backend".to_string(),
-        );
-    }
-    for pert in &scenario.perturbations {
-        let reason = match pert {
-            PerturbationSpecDto::SphericalHarmonics { body, .. } => Some(format!(
-                "spherical-harmonics gravity for '{body}' requires gravity coefficients and a real SPICE backend"
-            )),
-            PerturbationSpecDto::Drag { body, .. } => Some(format!(
-                "atmospheric drag for '{body}' requires an atmosphere model and a real SPICE backend"
-            )),
-            PerturbationSpecDto::Srp { body, .. } => Some(format!(
-                "solar-radiation-pressure for '{body}' requires Sun ephemeris and a real SPICE backend"
-            )),
-            // Zonal gravity is a closed-form expansion about the central body and
-            // needs no ephemeris, so it is allowed analytically.
-            PerturbationSpecDto::ZonalGravity { .. } => None,
-        };
-        if reason.is_some() {
-            return reason;
-        }
-    }
-    None
 }
 
 /// Deserialize and lower a `propagate` spec into a validated core request,
@@ -145,7 +105,10 @@ pub fn example() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{dto::PropagationDto, translate::propagation_request_from_dto};
+    use crate::{
+        dto::{PropagationDto, scenario::ScenarioSpecDto},
+        translate::{propagation_request_from_dto, scenario_analytic_backend_gap},
+    };
 
     fn example_spec() -> Value {
         // The example envelope's `spec` object.
@@ -244,7 +207,7 @@ mod tests {
     fn two_body_scenario_is_allowed_analytically() {
         let scenario = scenario_of(&example_spec());
         assert!(
-            analytic_backend_gap(&scenario).is_none(),
+            scenario_analytic_backend_gap(&scenario).is_none(),
             "two-body must run under the analytic backend"
         );
     }
@@ -256,7 +219,7 @@ mod tests {
             json!([{ "type": "zonal_gravity", "body": "earth", "degree": 4 }]);
         let scenario = scenario_of(&spec);
         assert!(
-            analytic_backend_gap(&scenario).is_none(),
+            scenario_analytic_backend_gap(&scenario).is_none(),
             "zonal gravity needs no ephemeris and must be allowed analytically"
         );
     }
@@ -266,7 +229,7 @@ mod tests {
         let mut spec = example_spec();
         spec["scenario"]["dynamics"] = json!({ "type": "n_body" });
         let scenario = scenario_of(&spec);
-        let reason = analytic_backend_gap(&scenario).expect("n-body must require full backend");
+        let reason = scenario_analytic_backend_gap(&scenario).expect("n-body must require full backend");
         assert!(reason.contains("n-body"), "reason was: {reason}");
     }
 
@@ -281,7 +244,7 @@ mod tests {
             spec["scenario"]["perturbations"] = json!([pert]);
             let scenario = scenario_of(&spec);
             assert!(
-                analytic_backend_gap(&scenario).is_some(),
+                scenario_analytic_backend_gap(&scenario).is_some(),
                 "perturbation requiring real environment must be rejected analytically"
             );
         }

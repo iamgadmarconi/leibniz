@@ -6,6 +6,8 @@
 //! (exit code 1 here). Parse errors (malformed JSON) and unsupported operations
 //! are treated as caller-fixable input problems and therefore use exit code 2.
 
+use std::sync::Arc;
+
 use native_core::runtime::errors::LeibnizError;
 use serde_json::{Value, json};
 
@@ -38,6 +40,12 @@ impl ErrorKind {
 }
 
 /// A structured, serializable error returned by every config/CLI operation.
+///
+/// Only `kind` / `message` / `path` are serialized into the JSON envelope; the
+/// optional `source` preserves the underlying error chain (notably a
+/// [`LeibnizError::External`] wrapping an [`std::io::Error`] or a callback error)
+/// for downstream consumers that walk [`std::error::Error::source`]. It is boxed
+/// behind an [`Arc`] so `CliError` can remain `Clone`.
 #[derive(Debug, Clone)]
 pub struct CliError {
     /// Coarse classification.
@@ -46,6 +54,9 @@ pub struct CliError {
     pub message: String,
     /// Optional JSON-pointer-ish path locating the offending input.
     pub path: Option<String>,
+    /// Optional underlying cause, preserved for the [`std::error::Error`] chain
+    /// (never serialized into the JSON envelope).
+    source: Option<Arc<dyn std::error::Error + Send + Sync>>,
 }
 
 impl CliError {
@@ -55,7 +66,18 @@ impl CliError {
             kind,
             message: message.into(),
             path: None,
+            source: None,
         }
+    }
+
+    /// Attach an underlying cause, preserving it for the [`std::error::Error`]
+    /// chain. The source is never serialized into the JSON envelope.
+    pub fn with_source(
+        mut self,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        self.source = Some(Arc::new(source));
+        self
     }
 
     /// A validation error (exit code 2).
@@ -124,7 +146,13 @@ impl std::fmt::Display for CliError {
     }
 }
 
-impl std::error::Error for CliError {}
+impl std::error::Error for CliError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_ref()
+            .map(|s| &**s as &(dyn std::error::Error + 'static))
+    }
+}
 
 impl From<LeibnizError> for CliError {
     fn from(err: LeibnizError) -> Self {
@@ -139,8 +167,24 @@ impl From<LeibnizError> for CliError {
                 CliError::validation(msg)
             }
             LeibnizError::Config(msg) => CliError::config(msg),
+            // A dimension / length mismatch is a caller-fixable input problem;
+            // map it to a validation error, rendering its structured context via
+            // the `thiserror` `Display` impl.
+            dim @ LeibnizError::DimensionMismatch { .. } => CliError::validation(dim.to_string()),
             LeibnizError::Integration(msg) | LeibnizError::Runtime(msg) => CliError::runtime(msg),
-            LeibnizError::External(err) => CliError::runtime(err.to_string()),
+            // Preserve the boxed underlying cause (e.g. an `io::Error` or a
+            // callback error) as the `source()` of the resulting error rather
+            // than discarding it via `to_string()`, so downstream consumers can
+            // still walk the error chain.
+            LeibnizError::External(err) => {
+                let message = err.to_string();
+                CliError {
+                    kind: ErrorKind::Runtime,
+                    message,
+                    path: None,
+                    source: Some(Arc::from(err)),
+                }
+            }
         }
     }
 }
@@ -186,6 +230,19 @@ mod tests {
             CliError::from(LeibnizError::Runtime("r".into())).kind,
             ErrorKind::Runtime
         );
+    }
+
+    #[test]
+    fn external_error_preserves_source_chain() {
+        use std::error::Error as _;
+
+        let io = std::io::Error::new(std::io::ErrorKind::Other, "disk gone");
+        let leibniz = LeibnizError::External(Box::new(io));
+        let cli = CliError::from(leibniz);
+        assert_eq!(cli.kind, ErrorKind::Runtime);
+        // The underlying cause survives on `source()` rather than being flattened.
+        let source = cli.source().expect("external cause must survive");
+        assert!(source.to_string().contains("disk gone"));
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use crate::analysis::observability::{
+use crate::runtime::observability::{
     record_cache_entries, record_cache_eviction, record_cache_hit, record_cache_miss,
 };
 

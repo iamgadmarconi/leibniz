@@ -8,13 +8,13 @@ use super::{
     event_dispatch::EventAction,
     service::{
         EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
-        ManeuverOutcomeStatus, PreparedCommandOutcome, PreparedExecutionPlan, PreparedFrameOrigin,
+        ManeuverOutcomeStatus, PreparedCommandOutcome, PreparedExecutionPlan,
         PreparedRuntimeCommand, PropagationResponse,
     },
 };
 use crate::{
     dynamics::{
-        dynamics::{PropagationDynamics, context::StateFrame},
+        dynamics::context::StateFrame,
         integrators::IntegrationResult,
         trajectory::{Trajectory, TrajectoryMetadata},
     },
@@ -26,60 +26,6 @@ use crate::{
 };
 
 // ── Trajectory and report construction helpers ──────────────────────────────
-
-/// Consume an `IntegrationResult`, moving times/states/derivatives into a
-/// `Trajectory` and returning the remaining fields.
-pub(crate) fn build_trajectory_owned(
-    result: IntegrationResult,
-    model: &dyn PropagationDynamics,
-    epoch_et: Option<f64>,
-    origin: PreparedFrameOrigin,
-) -> LeibnizResult<(Trajectory, Option<EventOutcome>)> {
-    let ctx = model.context();
-    let origin = origin.into_frame_origin();
-    let event = if result.event_hit {
-        Some(EventOutcome {
-            time: result.event_time.unwrap_or(f64::NAN),
-            state: result.event_state.unwrap_or_default(),
-            edge: result
-                .event_edge
-                .unwrap_or(crate::dynamics::events::EventEdge::AtSurface),
-            value: result.event_value.unwrap_or(f64::NAN),
-        })
-    } else {
-        None
-    };
-    let axes = match ctx.frame {
-        StateFrame::InertialCartesian => FrameAxes::Inertial(InertialAxes::J2000),
-        StateFrame::Cr3bpRotating => match &origin {
-            FrameOrigin::SystemBarycenter { primary, secondary } => FrameAxes::Synodic {
-                primary: primary.clone(),
-                secondary: secondary.clone(),
-            },
-            _ => FrameAxes::Synodic {
-                primary: "unknown".into(),
-                secondary: "unknown".into(),
-            },
-        },
-        StateFrame::Unknown => FrameAxes::Unknown,
-    };
-    let frame = Frame::new(origin, axes);
-    let trajectory = Trajectory::new(
-        result.times,
-        result.states_flat,
-        result.dim,
-        frame,
-        ctx.units,
-        TrajectoryMetadata {
-            epoch_et,
-            state_layout: ctx.state_layout,
-            accepted_steps: result.accepted_steps,
-            rejected_steps: result.rejected_steps,
-        },
-        Some(result.derivatives_flat),
-    )?;
-    Ok((trajectory, event))
-}
 
 /// Build a `Frame` from the dynamics context and the prepared frame origin.
 pub(crate) fn build_frame_from_context(
@@ -305,6 +251,106 @@ impl EventRecord {
     }
 }
 
+// ── Segment stitching ───────────────────────────────────────────────────────
+
+/// Stitch multiple integration segments into a single [`IntegrationResult`].
+///
+/// This is the single source of truth for segment-stitching semantics
+/// (overlap-handling boundary replacement, non-monotonic detection, event
+/// propagation). Both response assembly ([`ResponseBuilder::build`]) and
+/// diagnostics stitching in `service.rs` route through it so the two
+/// consumers cannot drift apart.
+///
+/// # Errors
+/// Returns a validation error when the slice is empty, when segment
+/// dimensions disagree, or when segment time bounds are non-monotonic.
+pub(crate) fn stitch_integration_segments(
+    segments: &[IntegrationSegment],
+) -> LeibnizResult<IntegrationResult> {
+    if segments.is_empty() {
+        return Err(crate::runtime::errors::LeibnizError::validation(
+            "cannot stitch zero segments",
+        ));
+    }
+
+    let first = &segments[0].result;
+    let dim = first.dim;
+    let mut times: Vec<f64> = Vec::new();
+    let mut states_flat: Vec<f64> = Vec::new();
+    let mut derivatives_flat: Vec<f64> = Vec::new();
+    let mut accepted_steps = 0usize;
+    let mut rejected_steps = 0usize;
+    let mut event_hit = false;
+    let mut event_time = None;
+    let mut event_state = None;
+    let mut event_edge = None;
+    let mut event_value = None;
+
+    for segment in segments {
+        let r = &segment.result;
+        if r.dim != dim {
+            return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                "segment dimension mismatch: expected {dim}, got {}",
+                r.dim
+            )));
+        }
+
+        // Handle overlapping boundary points between segments
+        let row_offset: usize = match (times.last().copied(), r.times.first().copied()) {
+            (Some(prev), Some(curr)) if (curr - prev).abs() <= 1.0e-12 => {
+                // Overlapping boundary: replace the last row
+                let state_start = states_flat.len().saturating_sub(dim);
+                if r.states_flat.len() >= dim {
+                    states_flat[state_start..].copy_from_slice(&r.states_flat[..dim]);
+                }
+                let deriv_start = derivatives_flat.len().saturating_sub(dim);
+                if r.derivatives_flat.len() >= dim {
+                    derivatives_flat[deriv_start..].copy_from_slice(&r.derivatives_flat[..dim]);
+                }
+                1
+            }
+            (Some(prev), Some(curr)) if curr < prev => {
+                return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                    "segment stitching found non-monotonic times: {prev} then {curr}"
+                )));
+            }
+            _ => 0,
+        };
+
+        if row_offset < r.times.len() {
+            times.extend(r.times.iter().skip(row_offset));
+            states_flat.extend(r.states_flat.iter().skip(row_offset * dim));
+            derivatives_flat.extend(r.derivatives_flat.iter().skip(row_offset * dim));
+        }
+
+        accepted_steps += r.accepted_steps;
+        rejected_steps += r.rejected_steps;
+        if r.event_hit {
+            event_hit = true;
+            event_time = r.event_time;
+            event_state = r.event_state.clone();
+            event_edge = r.event_edge;
+            event_value = r.event_value;
+        }
+    }
+
+    Ok(IntegrationResult {
+        dim,
+        times,
+        states_flat,
+        derivatives_flat,
+        internal_times: None,
+        internal_states_flat: None,
+        accepted_steps,
+        rejected_steps,
+        event_hit,
+        event_time,
+        event_state,
+        event_edge,
+        event_value,
+    })
+}
+
 // ── ResponseBuilder ─────────────────────────────────────────────────────────
 
 /// Assembles a `PropagationResponse` from accumulated runtime data.
@@ -315,12 +361,11 @@ impl EventRecord {
 ///
 /// Per target spec, the builder accumulates:
 /// - `segments`: integration segments with metadata
-/// - `maneuver_outcomes`: individual maneuver outcomes
+/// - `maneuver_report`: the assembled maneuver execution report
 /// - `accel_diagnostics`: optional acceleration diagnostics
 /// - `event_log`: internal event records
 pub(crate) struct ResponseBuilder {
     segments: Vec<IntegrationSegment>,
-    maneuver_outcomes: Vec<ManeuverOutcome>,
     maneuver_report: Option<ManeuverExecutionReport>,
     accel_diagnostics: Option<crate::dynamics::dynamics::perturbations::AccelDiagnostics>,
     event_log: Vec<EventRecord>,
@@ -330,7 +375,6 @@ impl ResponseBuilder {
     pub(crate) fn new() -> Self {
         Self {
             segments: Vec::new(),
-            maneuver_outcomes: Vec::new(),
             maneuver_report: None,
             accel_diagnostics: None,
             event_log: Vec::new(),
@@ -340,11 +384,6 @@ impl ResponseBuilder {
     /// Push a completed integration segment into the accumulator.
     pub(crate) fn push_segment(&mut self, segment: IntegrationSegment) {
         self.segments.push(segment);
-    }
-
-    /// Push a maneuver outcome.
-    pub(crate) fn push_maneuver_outcome(&mut self, outcome: ManeuverOutcome) {
-        self.maneuver_outcomes.push(outcome);
     }
 
     /// Set the already-assembled maneuver execution report.
@@ -371,6 +410,16 @@ impl ResponseBuilder {
         &self.segments
     }
 
+    /// Access the accumulated event records.
+    ///
+    /// Test-only: lets sibling propagation tests assert on the recorded
+    /// per-event follow-up action (e.g. the refined-event `ResetState`
+    /// produced by the `coast_to` enrichment wiring).
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> &[EventRecord] {
+        &self.event_log
+    }
+
     /// Assemble the final `PropagationResponse` from accumulated segments
     /// using trajectory metadata, frame, and unit system.
     ///
@@ -385,7 +434,6 @@ impl ResponseBuilder {
     ) -> LeibnizResult<PropagationResponse> {
         let Self {
             segments,
-            maneuver_outcomes,
             maneuver_report,
             accel_diagnostics,
             event_log,
@@ -408,28 +456,9 @@ impl ResponseBuilder {
         }
 
         let logged_event = Self::logged_event_outcome(&event_log);
-        let maneuver_report = maneuver_report.or_else(|| {
-            if maneuver_outcomes.is_empty() {
-                None
-            } else {
-                let executed_delta_v_mps = maneuver_outcomes
-                    .iter()
-                    .filter_map(|o| o.total_delta_v_magnitude())
-                    .sum();
-                let unresolved_command_count = maneuver_outcomes
-                    .iter()
-                    .filter(|o| o.status == ManeuverOutcomeStatus::Unresolved)
-                    .count();
-                Some(ManeuverExecutionReport {
-                    outcomes: maneuver_outcomes,
-                    executed_delta_v_mps,
-                    unresolved_command_count,
-                })
-            }
-        });
 
         // Stitch all segment results into a single combined result
-        let stitched = Self::stitch_segments(&segments)?;
+        let stitched = stitch_integration_segments(&segments)?;
 
         let trajectory = Trajectory::new(
             stitched.times,
@@ -451,92 +480,6 @@ impl ResponseBuilder {
             accel_diagnostics,
             provider_cache_stats,
             egm_cache_stats,
-        })
-    }
-
-    /// Stitch multiple segment results into a single IntegrationResult.
-    fn stitch_segments(segments: &[IntegrationSegment]) -> LeibnizResult<IntegrationResult> {
-        if segments.is_empty() {
-            return Err(crate::runtime::errors::LeibnizError::validation(
-                "cannot stitch zero segments",
-            ));
-        }
-
-        let first = &segments[0].result;
-        let dim = first.dim;
-        let mut times: Vec<f64> = Vec::new();
-        let mut states_flat: Vec<f64> = Vec::new();
-        let mut derivatives_flat: Vec<f64> = Vec::new();
-        let mut accepted_steps = 0usize;
-        let mut rejected_steps = 0usize;
-        let mut event_hit = false;
-        let mut event_time = None;
-        let mut event_state = None;
-        let mut event_edge = None;
-        let mut event_value = None;
-
-        for segment in segments {
-            let r = &segment.result;
-            if r.dim != dim {
-                return Err(crate::runtime::errors::LeibnizError::validation(format!(
-                    "segment dimension mismatch: expected {dim}, got {}",
-                    r.dim
-                )));
-            }
-
-            // Handle overlapping boundary points between segments
-            let row_offset: usize = match (times.last().copied(), r.times.first().copied()) {
-                (Some(prev), Some(curr)) if (curr - prev).abs() <= 1.0e-12 => {
-                    // Overlapping boundary: replace the last row
-                    let state_start = states_flat.len().saturating_sub(dim);
-                    if r.states_flat.len() >= dim {
-                        states_flat[state_start..].copy_from_slice(&r.states_flat[..dim]);
-                    }
-                    let deriv_start = derivatives_flat.len().saturating_sub(dim);
-                    if r.derivatives_flat.len() >= dim {
-                        derivatives_flat[deriv_start..].copy_from_slice(&r.derivatives_flat[..dim]);
-                    }
-                    1
-                }
-                (Some(prev), Some(curr)) if curr < prev => {
-                    return Err(crate::runtime::errors::LeibnizError::validation(format!(
-                        "segment stitching found non-monotonic times: {prev} then {curr}"
-                    )));
-                }
-                _ => 0,
-            };
-
-            if row_offset < r.times.len() {
-                times.extend(r.times.iter().skip(row_offset));
-                states_flat.extend(r.states_flat.iter().skip(row_offset * dim));
-                derivatives_flat.extend(r.derivatives_flat.iter().skip(row_offset * dim));
-            }
-
-            accepted_steps += r.accepted_steps;
-            rejected_steps += r.rejected_steps;
-            if r.event_hit {
-                event_hit = true;
-                event_time = r.event_time;
-                event_state = r.event_state.clone();
-                event_edge = r.event_edge;
-                event_value = r.event_value;
-            }
-        }
-
-        Ok(IntegrationResult {
-            dim,
-            times,
-            states_flat,
-            derivatives_flat,
-            internal_times: None,
-            internal_states_flat: None,
-            accepted_steps,
-            rejected_steps,
-            event_hit,
-            event_time,
-            event_state,
-            event_edge,
-            event_value,
         })
     }
 
@@ -688,16 +631,22 @@ mod tests {
         let production_source = source.split("#[cfg(test)]").next().unwrap_or(source);
 
         assert!(
-            production_source.contains("maneuver_outcomes: Vec<ManeuverOutcome>"),
-            "ResponseBuilder should have maneuver_outcomes field per spec"
+            production_source.contains("maneuver_report: Option<ManeuverExecutionReport>"),
+            "ResponseBuilder should hold the assembled maneuver report"
         );
         assert!(
             production_source.contains("event_log: Vec<EventRecord>"),
             "ResponseBuilder should have event_log field per spec"
         );
+        // The dead maneuver-outcome accumulation path must be gone: the report is
+        // attached exclusively through set_maneuver_report.
         assert!(
-            production_source.contains("fn push_maneuver_outcome"),
-            "ResponseBuilder should have push_maneuver_outcome method per spec"
+            !production_source.contains("maneuver_outcomes: Vec<ManeuverOutcome>"),
+            "ResponseBuilder should not carry the dead maneuver_outcomes accumulator"
+        );
+        assert!(
+            !production_source.contains("fn push_maneuver_outcome"),
+            "the dead push_maneuver_outcome accumulation entry point should be removed"
         );
     }
 

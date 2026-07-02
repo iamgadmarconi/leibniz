@@ -84,6 +84,15 @@ impl CenterSectionCoord {
         }
     }
 
+    /// Returns the section coordinate for the requested plane axis.
+    ///
+    /// `axis_index` selects the abscissa (`0`) or ordinate (`1`) of the
+    /// section plane associated with this coordinate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `axis_index` is not `0` or `1`; the section plane only ever
+    /// has two axes.
     pub fn plane_axis(self, axis_index: usize) -> Self {
         match (self, axis_index) {
             (Self::Q3 | Self::P3, 0) => Self::Q2,

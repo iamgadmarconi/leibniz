@@ -1,5 +1,5 @@
-/// Classical impulsive maneuver planning: Hohmann, bi-elliptic, plane change,
-/// and Lambert-based two-impulse transfers.
+//! Classical impulsive maneuver planning: Hohmann, bi-elliptic, plane change,
+//! and Lambert-based two-impulse transfers.
 use std::f64::consts::PI;
 
 use super::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan};

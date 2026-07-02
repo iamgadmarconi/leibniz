@@ -6,13 +6,11 @@ use super::{
     request::DynamicsRequest,
     state::{DynamicsState, TranslationalMassState7},
 };
-use crate::{
-    analysis::observability::run_observed,
-    runtime::{
-        errors::{LeibnizError, LeibnizResult},
-        state_layout::StateLayout,
-        validation::Validated,
-    },
+use crate::runtime::{
+    errors::{LeibnizError, LeibnizResult},
+    observability::run_observed,
+    state_layout::StateLayout,
+    validation::Validated,
 };
 
 pub(crate) struct PreparedDynamics<'a> {
@@ -294,8 +292,10 @@ mod tests {
             ResolvedDynamicsData::NBody(NBodyEphemerisData {
                 central_mu: 398600.4418,
                 third_body_mus: vec![4902.800066],
-                third_body_positions_flat: vec![384400.0, 0.0, 0.0, 384410.0, 10.0, 0.0],
-                sample_times_rel: vec![0.0, 60.0],
+                third_body_positions_flat: [384400.0, 0.0, 0.0, 384410.0, 10.0, 0.0]
+                    .into_iter()
+                    .collect(),
+                sample_times_rel: [0.0, 60.0].into_iter().collect(),
                 n_third_bodies: 1,
                 all_positions_flat: vec![
                     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 384400.0, 0.0, 0.0, 384410.0, 10.0, 0.0,
@@ -546,7 +546,7 @@ mod tests {
 
         assert!(dy.iter().all(|value| value.is_finite()));
         assert_eq!(nbody.n_third_bodies, 1);
-        assert_eq!(nbody.sample_times_rel, vec![0.0, 60.0]);
+        assert_eq!(nbody.sample_times_rel.as_ref(), [0.0, 60.0].as_slice());
     }
 
     #[test]

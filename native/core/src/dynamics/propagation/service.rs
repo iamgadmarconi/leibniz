@@ -12,7 +12,6 @@ use super::{
     response::{EventRecord, IntegrationSegment, ResponseBuilder, build_maneuver_report},
 };
 use crate::{
-    analysis::observability::run_observed,
     dynamics::{
         dynamics::{
             DynamicsRequest, ManeuverForceSpec, ModelSpec, PreparedDynamics, PropagationDynamics,
@@ -38,6 +37,7 @@ use crate::{
     runtime::{
         context::Context,
         errors::LeibnizResult,
+        observability::run_observed,
         validation::{Validatable, Validated, require_all_finite},
     },
 };
@@ -60,29 +60,46 @@ pub struct EventOutcome {
     pub value: f64,
 }
 
+/// Which kind of maneuver a [`ManeuverOutcome`] describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManeuverOutcomeKind {
+    /// An instantaneous delta-v.
     Impulsive,
+    /// A finite-duration thrust arc.
     Finite,
 }
 
+/// Whether a scheduled maneuver command actually executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManeuverOutcomeStatus {
+    /// The maneuver executed as planned.
     Executed,
+    /// The maneuver's trigger could not be resolved within the span/window.
     Unresolved,
+    /// The maneuver was skipped (e.g. it fell outside the propagation span).
     Skipped,
 }
 
+/// Per-command result of a maneuver within a propagation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManeuverOutcome {
+    /// Index of the command within the request's maneuver plan.
     pub command_index: usize,
+    /// Whether the command was impulsive or finite.
     pub kind: ManeuverOutcomeKind,
+    /// Execution status of the command.
     pub status: ManeuverOutcomeStatus,
+    /// Epoch (ET seconds) the command was scheduled for, if epoch-triggered.
     pub scheduled_epoch_et: Option<f64>,
+    /// Epoch (ET seconds) execution began, if executed.
     pub executed_epoch_et: Option<f64>,
+    /// Epoch (ET seconds) execution completed, if executed.
     pub completed_epoch_et: Option<f64>,
+    /// Applied delta-v vector in m/s, for impulsive burns.
     pub delta_v_mps: Option<[f64; 3]>,
+    /// Change in spacecraft mass in kg (negative for fuel consumed).
     pub mass_delta_kg: Option<f64>,
+    /// Human-readable explanation for unresolved/skipped outcomes.
     pub message: Option<String>,
 }
 
@@ -102,19 +119,30 @@ impl ManeuverOutcome {
     }
 }
 
+/// Aggregate report of every maneuver command's outcome for a propagation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManeuverExecutionReport {
+    /// Per-command outcomes, in maneuver-plan order.
     pub outcomes: Vec<ManeuverOutcome>,
+    /// Sum of executed delta-v magnitudes in m/s across all commands.
     pub executed_delta_v_mps: f64,
+    /// Number of commands whose triggers could not be resolved.
     pub unresolved_command_count: usize,
 }
 
+/// Result of a single propagation.
 pub struct PropagationResponse {
+    /// The propagated trajectory (times, states, frame, units, metadata).
     pub trajectory: Trajectory,
+    /// The terminal/last logged event, if any was detected.
     pub event: Option<EventOutcome>,
+    /// The maneuver execution report, present when the plan had commands.
     pub maneuver_report: Option<ManeuverExecutionReport>,
+    /// Optional acceleration diagnostics, when requested.
     pub accel_diagnostics: Option<AccelDiagnostics>,
+    /// Cache statistics for the environment/ephemeris providers.
     pub provider_cache_stats: ProviderCacheStats,
+    /// Cache statistics for the EGM gravity-coefficient cache.
     pub egm_cache_stats: CacheStats,
 }
 
@@ -202,7 +230,7 @@ pub(crate) enum PreparedFrameOrigin {
 
 impl PreparedFrameOrigin {
     fn resolve(request: &PropagationRequest) -> LeibnizResult<Self> {
-        Ok(Self::Fixed(request.frame_origin()))
+        Ok(Self::Fixed(request.frame_origin()?))
     }
 
     fn for_registered_model_analysis(model_spec: &ModelSpec) -> Self {
@@ -230,6 +258,12 @@ impl PreparedFrameOrigin {
 pub struct PropagationService;
 
 impl PropagationService {
+    /// Validate, prepare, and run a propagation request end to end.
+    ///
+    /// # Errors
+    /// Returns a [`LeibnizError`](crate::runtime::errors::LeibnizError) if the
+    /// request fails validation, if environment/dynamics preparation fails, or
+    /// if the integration itself fails.
     pub fn propagate(
         request: PropagationRequest,
         ctx: Context<'_>,
@@ -238,6 +272,12 @@ impl PropagationService {
         Self::run(prepared)
     }
 
+    /// Validate a request and prepare it for execution against `ctx`.
+    ///
+    /// # Errors
+    /// Returns a [`LeibnizError`](crate::runtime::errors::LeibnizError) if the
+    /// request fails validation or if resolving the scenario environment and
+    /// compiling the dynamics/maneuver plan fails.
     pub fn prepare_with_context(
         request: PropagationRequest,
         ctx: Context<'_>,
@@ -254,6 +294,11 @@ impl PropagationService {
         PreparedPropagation::from_validated_request_with_shared_context(validated, shared_context)
     }
 
+    /// Execute an already-prepared propagation.
+    ///
+    /// # Errors
+    /// Returns a [`LeibnizError`](crate::runtime::errors::LeibnizError) if the
+    /// integration loop, event handling, or response assembly fails.
     pub fn run(prepared: PreparedPropagation<'_>) -> LeibnizResult<PropagationResponse> {
         Self::run_prepared(prepared)
     }
@@ -300,7 +345,13 @@ impl PropagationService {
             let steps = steps_per_segment.max(2);
             let coast_dynamics = dynamics.model.as_ref();
             let locators: Vec<EventLocator> = event.into_iter().collect();
-            let dispatcher = EventDispatcher::new(locators, event_options);
+            // Enable post-detection event enrichment: the integrator's built-in
+            // `brent_try`-based detection stays the per-step hot path, and the
+            // EventDispatcher's check_crossings/refine/characterize API runs
+            // only once per detected event to characterize the follow-up action
+            // from already-computed segment state (see `coast_to`).
+            let dispatcher =
+                EventDispatcher::new(locators, event_options).with_refined_events(true);
             let mut builder = ResponseBuilder::new();
 
             // Execute the command queue (coast/burn orchestration)
@@ -672,60 +723,17 @@ fn resolve_command_start<'a>(
 // ── Diagnostics helper ──────────────────────────────────────────────────────
 
 /// Stitch segment results into a single IntegrationResult for diagnostics
-/// sampling. Returns None if there are no segments.
+/// sampling. Returns None when there is nothing to stitch (no segments) or
+/// when the segments cannot be stitched cleanly (dimension mismatch or
+/// non-monotonic bounds); in the latter case the subsequent
+/// `ResponseBuilder::build` fails on the same segments, so skipping diagnostics
+/// here does not change the observable outcome. Shares its stitching semantics
+/// with `ResponseBuilder::build` via `stitch_integration_segments` so the two
+/// consumers cannot drift apart.
 fn stitch_for_diagnostics(
     segments: &[super::response::IntegrationSegment],
 ) -> Option<crate::dynamics::integrators::IntegrationResult> {
-    if segments.is_empty() {
-        return None;
-    }
-    let dim = segments[0].result.dim;
-    let mut times: Vec<f64> = Vec::new();
-    let mut states_flat: Vec<f64> = Vec::new();
-    let mut derivatives_flat: Vec<f64> = Vec::new();
-    let mut accepted_steps = 0usize;
-    let mut rejected_steps = 0usize;
-
-    for seg in segments {
-        let r = &seg.result;
-        let row_offset: usize = match (times.last().copied(), r.times.first().copied()) {
-            (Some(prev), Some(curr)) if (curr - prev).abs() <= 1.0e-12 => {
-                let state_start = states_flat.len().saturating_sub(dim);
-                if r.states_flat.len() >= dim {
-                    states_flat[state_start..].copy_from_slice(&r.states_flat[..dim]);
-                }
-                let deriv_start = derivatives_flat.len().saturating_sub(dim);
-                if r.derivatives_flat.len() >= dim {
-                    derivatives_flat[deriv_start..].copy_from_slice(&r.derivatives_flat[..dim]);
-                }
-                1
-            }
-            _ => 0,
-        };
-        if row_offset < r.times.len() {
-            times.extend(r.times.iter().skip(row_offset));
-            states_flat.extend(r.states_flat.iter().skip(row_offset * dim));
-            derivatives_flat.extend(r.derivatives_flat.iter().skip(row_offset * dim));
-        }
-        accepted_steps += r.accepted_steps;
-        rejected_steps += r.rejected_steps;
-    }
-
-    Some(crate::dynamics::integrators::IntegrationResult {
-        dim,
-        times,
-        states_flat,
-        derivatives_flat,
-        internal_times: None,
-        internal_states_flat: None,
-        accepted_steps,
-        rejected_steps,
-        event_hit: false,
-        event_time: None,
-        event_state: None,
-        event_edge: None,
-        event_value: None,
-    })
+    super::response::stitch_integration_segments(segments).ok()
 }
 
 // ── Coast helper ────────────────────────────────────────────────────────────
@@ -776,13 +784,69 @@ fn coast_to(
             Some(crate::dynamics::events::EventEdge::Falling) => -1,
             _ => 0,
         };
-        let action = if options.terminal {
+        // Built-in follow-up action (fast path, unchanged numerics).
+        let mut action = if options.terminal {
             EventAction::Stop
         } else {
             EventAction::Continue
         };
+
+        // Post-detection enrichment: route the already-computed bracket
+        // (segment start state → final state) through the EventDispatcher's
+        // check_crossings/refine/characterize API. This runs at most once per
+        // detected event (never in the per-step loop) and only refines the
+        // recorded follow-up *action* and locator index; the reported event
+        // epoch/state remain the integrator's own refined values, so response
+        // numerics are unchanged. Terminal events do not bracket (final state
+        // sits on the surface) and keep the built-in `Stop` action.
+        let mut event_index = 0;
+        if dispatcher.refined_events_enabled() && !options.terminal {
+            // For a non-terminal event the integrator continues past the
+            // crossing, so `final_state` (== the integrator's refined event
+            // state) sits exactly on the switching surface and would make the
+            // enrichment bracket degenerate (no sign change). Bracket instead
+            // against the segment's true end-of-coast state at `arrived_time`
+            // (the last row of the dense output), which lies on the far side
+            // of the surface so `check_crossings` can re-locate the crossing.
+            let dim = coast_dynamics.dim();
+            let segment_end_state = leg
+                .states_flat
+                .chunks_exact(dim)
+                .next_back()
+                .map_or(final_state.as_slice(), |row| row);
+            let mut crossings = Vec::new();
+            // Enrichment is best-effort: `refine` evaluates the dynamics RHS
+            // on interpolated bracket states the integrator itself never
+            // sampled, and a model that rejects such states (e.g. inside a
+            // central body) must not turn a successful propagation into an
+            // error. On failure, keep the integrator's own action.
+            match dispatcher.enrich_event(
+                coast_dynamics,
+                current_time,
+                current_state,
+                arrived_time,
+                segment_end_state,
+                &mut crossings,
+            ) {
+                Ok(Some((refined, enriched_action))) => {
+                    tracing::debug!(
+                        "event enrichment: locator {} refined crossing at t={} (direction {})",
+                        refined.event_index,
+                        refined.t_event,
+                        refined.direction
+                    );
+                    event_index = refined.event_index;
+                    action = enriched_action;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::debug!("event enrichment failed; keeping integrator action: {e}");
+                }
+            }
+        }
+
         builder.push_event(EventRecord {
-            event_index: 0,
+            event_index,
             epoch_et: leg.event_time.unwrap_or(f64::NAN),
             state: leg.event_state.clone().unwrap_or_default(),
             direction,
@@ -942,11 +1006,10 @@ impl PropagationContext {
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
         let request = validated.as_ref();
-        let inputs = request.execution_inputs()?;
         let requirements = request.environment_resolution_requirements()?;
         let shared_context = SharedPropagationContext::from_scenario_with_requirements(
             request.scenario_spec().as_ref(),
-            &inputs.t_eval,
+            request.t_eval(),
             ctx,
             &requirements,
         )?;
@@ -1495,5 +1558,106 @@ mod tests {
             !production_surface.contains("PreparedPlanExecution"),
             "PreparedPlanExecution should be removed per spec"
         );
+    }
+
+    /// Minimal constant-velocity model: `x(t) = x0 + vx*t`. A `PlaneCrossing`
+    /// event on component 0 has exactly one zero-crossing over a coast.
+    struct LinearDriftModel;
+
+    impl crate::dynamics::dynamics::DynamicsModel for LinearDriftModel {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &'static str {
+            "linear-drift-coast-test"
+        }
+        fn dim(&self) -> usize {
+            6
+        }
+        fn rhs(
+            &self,
+            _t: f64,
+            y: &[f64],
+            dy: &mut [f64],
+        ) -> crate::runtime::errors::LeibnizResult<()> {
+            dy[0] = y[3];
+            dy[1] = y[4];
+            dy[2] = y[5];
+            dy[3] = 0.0;
+            dy[4] = 0.0;
+            dy[5] = 0.0;
+            Ok(())
+        }
+        fn context(&self) -> crate::dynamics::dynamics::context::DynamicsContext {
+            crate::dynamics::dynamics::context::DynamicsContext::inertial_translational()
+        }
+    }
+
+    /// End-to-end coverage of the production event-enrichment wiring: a
+    /// non-terminal coast that crosses a plane must record an event whose
+    /// follow-up action is the refined-event `ResetState`, produced by
+    /// `coast_to` routing the already-computed segment bracket through the
+    /// `EventDispatcher::enrich_event` (check_crossings / refine → shared
+    /// `brent_try` / characterize) API. This exercises the non-test code path
+    /// in `coast_to`, not just the dispatcher unit itself.
+    #[test]
+    fn coast_to_records_reset_state_for_non_terminal_plane_crossing() {
+        use super::super::{
+            event_dispatch::{EventAction, EventDispatcher},
+            events::{EventLocator, EventOptions},
+        };
+
+        let model = LinearDriftModel;
+        // Start at x = +1 with vx = -1 so x crosses 0 at t = 1 over [0, 2].
+        let current_state = [1.0, 0.0, 0.0, -1.0, 0.0, 0.0];
+        let integrator = super::IntegratorConfig::from_method_str(
+            "rk45", 5, 1.0e-10, 1.0e-12, 1.0e6, 1.0e-15, 100_000,
+        )
+        .expect("valid integrator config");
+
+        let dispatcher = EventDispatcher::new(
+            vec![EventLocator::PlaneCrossing {
+                component: 0,
+                value: 0.0,
+            }],
+            EventOptions {
+                direction: 0,
+                terminal: false,
+                xtol: 1.0e-12,
+                gtol: 1.0e-12,
+            },
+        )
+        .with_refined_events(true);
+
+        let mut builder = super::ResponseBuilder::new();
+        let mut next_segment_index = 0usize;
+        let (_final_state, _arrived, terminal_hit) = super::coast_to(
+            &model,
+            &current_state,
+            0.0,
+            2.0,
+            &[0.0, 2.0],
+            integrator,
+            8,
+            &dispatcher,
+            &mut builder,
+            &mut next_segment_index,
+        )
+        .expect("coast should succeed");
+
+        assert!(!terminal_hit, "non-terminal event must not stop the coast");
+        let events = builder.events();
+        assert_eq!(events.len(), 1, "one plane crossing should be recorded");
+        match &events[0].action_taken {
+            EventAction::ResetState(state) => {
+                assert_eq!(state.len(), 6);
+                assert!(
+                    state[0].abs() < 1.0e-6,
+                    "refined ResetState should sit on the plane, got x = {}",
+                    state[0]
+                );
+            }
+            other => panic!("expected refined-event ResetState from wiring, got {other:?}"),
+        }
     }
 }

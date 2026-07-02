@@ -10,6 +10,7 @@ pub(crate) fn to_py_err(e: LeibnizError) -> PyErr {
         | LeibnizError::Config(msg)
         | LeibnizError::ValueError(msg) => PyValueError::new_err(msg),
         LeibnizError::Runtime(msg) | LeibnizError::Integration(msg) => PyRuntimeError::new_err(msg),
+        err @ LeibnizError::DimensionMismatch { .. } => PyValueError::new_err(err.to_string()),
         LeibnizError::External(err) => match err.downcast::<PyErr>() {
             Ok(pyerr) => *pyerr,
             Err(err) => PyRuntimeError::new_err(err.to_string()),

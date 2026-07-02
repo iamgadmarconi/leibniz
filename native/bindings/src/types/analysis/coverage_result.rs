@@ -106,20 +106,20 @@ impl FootprintSeriesResult {
         PyArray1::from_vec(py, self.areas_km2.clone())
     }
     #[getter]
-    fn boundaries_lat_deg<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
+    fn boundaries_lat_deg<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let list = PyList::empty(py);
         for v in &self.boundaries_lat_deg {
-            let _ = list.append(PyArray1::from_vec(py, v.clone()));
+            list.append(PyArray1::from_vec(py, v.clone()))?;
         }
-        list
+        Ok(list)
     }
     #[getter]
-    fn boundaries_lon_deg<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
+    fn boundaries_lon_deg<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let list = PyList::empty(py);
         for v in &self.boundaries_lon_deg {
-            let _ = list.append(PyArray1::from_vec(py, v.clone()));
+            list.append(PyArray1::from_vec(py, v.clone()))?;
         }
-        list
+        Ok(list)
     }
     #[getter]
     fn boundaries_ecl_km<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
@@ -146,8 +146,8 @@ impl FootprintSeriesResult {
         d.set_item("centers_lat_deg", self.centers_lat_deg(py))?;
         d.set_item("centers_lon_deg", self.centers_lon_deg(py))?;
         d.set_item("areas_km2", self.areas_km2(py))?;
-        d.set_item("boundaries_lat_deg", self.boundaries_lat_deg(py))?;
-        d.set_item("boundaries_lon_deg", self.boundaries_lon_deg(py))?;
+        d.set_item("boundaries_lat_deg", self.boundaries_lat_deg(py)?)?;
+        d.set_item("boundaries_lon_deg", self.boundaries_lon_deg(py)?)?;
         d.set_item("boundaries_ecl_km", self.boundaries_ecl_km(py)?)?;
         Ok(d)
     }

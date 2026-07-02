@@ -127,7 +127,6 @@ mod tests {
                 delta_v_tol: 1.0e-3,
                 ballistic_tol: 1.0e-6,
                 eps2d: 0.1,
-                n_workers: Some(1),
             },
         })
         .unwrap();

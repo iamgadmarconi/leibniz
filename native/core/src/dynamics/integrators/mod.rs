@@ -1,8 +1,17 @@
+//! Numerical integrators for the dynamics engine.
+//!
+//! This module exposes the public integrator surface: the [`IntegratorMethod`]
+//! registry, the [`IntegratorConfig`] parameter bundle, the [`IntegrationResult`]
+//! output type, and the [`dispatch`] entry point that selects and runs an
+//! integrator. Concrete integrators live in the submodules (`fixed`, `rk45`,
+//! `dop853`, `symplectic`).
+
 use crate::{
     dynamics::propagation::events::EventOptions,
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
+pub(crate) mod adaptive;
 pub(crate) mod coefficients;
 pub(crate) mod common;
 pub mod dop853;
@@ -51,6 +60,11 @@ impl EventFn<'_> {
     }
 }
 
+/// Output of an integration run.
+///
+/// Holds the sampled trajectory (`times`, row-major `states_flat`, and matching
+/// `derivatives_flat`, each row of length `dim`), optional retained internal
+/// (per-step) history, step-acceptance statistics, and any event that was hit.
 #[derive(Debug, Clone)]
 pub struct IntegrationResult {
     pub dim: usize,
@@ -68,13 +82,20 @@ pub struct IntegrationResult {
     pub event_value: Option<f64>,
 }
 
+/// Selects which numerical integrator [`dispatch`] runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegratorMethod {
+    /// Fixed-step forward integration.
     Fixed,
+    /// Classic fixed-step 4th-order Runge-Kutta.
     Rk4,
+    /// Fixed-step 6th-order Runge-Kutta.
     Rk6,
+    /// Fixed-step 8th-order Runge-Kutta.
     Rk8,
+    /// Adaptive Runge-Kutta-Fehlberg 4(5).
     Rk45,
+    /// Adaptive Dormand-Prince 8(5,3) with dense output.
     Dop853,
 }
 
@@ -86,10 +107,12 @@ pub struct IntegratorDescriptor {
 }
 
 impl IntegratorMethod {
+    /// Returns the stable string identifier for this method (e.g. `"dop853"`).
     pub fn as_str(self) -> &'static str {
         self.descriptor().id
     }
 
+    /// Parses a method string identifier, returning `None` if it is unknown.
     pub fn parse(method: &str) -> Option<Self> {
         descriptors()
             .iter()
@@ -97,6 +120,13 @@ impl IntegratorMethod {
             .map(|descriptor| descriptor.method)
     }
 
+    /// Returns the static [`IntegratorDescriptor`] for this method.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no descriptor is registered for this method; every
+    /// [`IntegratorMethod`] variant has a registered descriptor, so this cannot
+    /// occur for a value obtained through the public API.
     pub fn descriptor(self) -> &'static IntegratorDescriptor {
         descriptors()
             .iter()
@@ -105,6 +135,8 @@ impl IntegratorMethod {
     }
 }
 
+/// Parameter bundle controlling an integration run: the chosen [`IntegratorMethod`],
+/// method order, relative/absolute tolerances, and step-size limits.
 #[derive(Debug, Clone, Copy)]
 pub struct IntegratorConfig {
     pub method: IntegratorMethod,
@@ -117,6 +149,12 @@ pub struct IntegratorConfig {
 }
 
 impl IntegratorConfig {
+    /// Builds a config from a method string identifier and integrator parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError::ValueError`] if `method` is not a known integrator
+    /// identifier (see [`IntegratorMethod::parse`]).
     pub fn from_method_str(
         method: &str,
         order: u8,
@@ -178,6 +216,16 @@ pub(crate) fn validate_steps(max_step: f64, min_step: f64, max_steps: usize) -> 
     Ok(())
 }
 
+/// Runs the integrator selected by `config.method` over the sample grid `t_vec`.
+///
+/// `rhs` evaluates the system derivative; `event_fn`, when provided, defines a
+/// scalar event whose zero-crossings are detected (and optionally terminate the
+/// run per `event_options`).
+///
+/// # Errors
+///
+/// Propagates any error from the selected integrator, including tolerance/step
+/// validation, empty/invalid sample grids, and RHS or event evaluation failures.
 pub fn dispatch(
     config: IntegratorConfig,
     rhs: &mut RhsCallback<'_>,
@@ -197,6 +245,7 @@ pub fn dispatch(
     (config.method.descriptor().dispatch)(&input, rhs, event_fn)
 }
 
+/// Returns the static registry of all available [`IntegratorDescriptor`]s.
 pub fn descriptors() -> &'static [IntegratorDescriptor] {
     const INTEGRATOR_DESCRIPTORS: [IntegratorDescriptor; 6] = [
         fixed::fixed_descriptor(),

@@ -1,3 +1,24 @@
+//! Linear interpolation over uniformly-strided sampled series.
+//!
+//! An [`InterpolationSegment`] is produced by [`interpolation_segment`] against
+//! a specific `times` slice and encodes the two sample indices (`lo`, `hi`) that
+//! bracket a query time plus the interpolation fraction `frac`. The
+//! `interpolate_*` helpers then read `values` at those indices.
+//!
+//! # Contract
+//!
+//! The `interpolate_*` helpers assume the caller pairs a `segment` with a
+//! `values`/`stride` (and, for the series variants, `samples_per_series` and
+//! `series_index`) describing the **same** series the segment was computed
+//! against. Concretely, `values.len()` must be at least
+//! `(segment.hi + 1) * stride` for [`interpolate_stride`]/[`interpolate_array`],
+//! at least `base + (segment.hi + 1) * stride` for the series variants (where
+//! `base = series_index * samples_per_series * stride`), and at least
+//! `segment.hi + 1` for [`interpolate_scalar`]. Because a segment is normally
+//! obtained from the very slice being interpolated, this holds by construction;
+//! violating it (e.g. reusing a segment against a shorter series) panics via an
+//! out-of-bounds index. See the `# Panics` section on each helper.
+
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,6 +135,13 @@ pub fn interpolation_segment(times: &[f64], t: f64) -> InterpolationSegment {
     InterpolationSegment { lo, hi, frac }
 }
 
+/// Linearly interpolate a single strided record into `out`.
+///
+/// # Panics
+///
+/// Panics if `values.len() < (segment.hi + 1) * stride`, i.e. if `segment` was
+/// computed against a longer series than `values` describes. See the
+/// module-level contract.
 pub fn interpolate_stride(
     values: &[f64],
     stride: usize,
@@ -128,6 +156,15 @@ pub fn interpolate_stride(
     }
 }
 
+/// Linearly interpolate a single strided record from series `series_index`
+/// into `out`.
+///
+/// # Panics
+///
+/// Panics if `values.len() < series_index * samples_per_series * stride
+/// + (segment.hi + 1) * stride`, i.e. if `segment`, `samples_per_series`, or
+/// `series_index` do not match the layout of `values`. See the module-level
+/// contract.
 pub fn interpolate_series_stride(
     values: &[f64],
     samples_per_series: usize,
@@ -145,6 +182,12 @@ pub fn interpolate_series_stride(
     }
 }
 
+/// Linearly interpolate a single `STRIDE`-wide record and return it.
+///
+/// # Panics
+///
+/// Panics if `values.len() < (segment.hi + 1) * STRIDE`. See the module-level
+/// contract.
 pub fn interpolate_array<const STRIDE: usize>(
     values: &[f64],
     segment: InterpolationSegment,
@@ -154,6 +197,13 @@ pub fn interpolate_array<const STRIDE: usize>(
     out
 }
 
+/// Linearly interpolate a single `STRIDE`-wide record from series
+/// `series_index` and return it.
+///
+/// # Panics
+///
+/// Panics if `values.len() < series_index * samples_per_series * STRIDE
+/// + (segment.hi + 1) * STRIDE`. See the module-level contract.
 pub fn interpolate_series_array<const STRIDE: usize>(
     values: &[f64],
     samples_per_series: usize,
@@ -172,6 +222,15 @@ pub fn interpolate_series_array<const STRIDE: usize>(
     out
 }
 
+/// Linearly interpolate a scalar series at `segment`.
+///
+/// Returns `0.0` for an empty `values`.
+///
+/// # Panics
+///
+/// Panics if `values.len() <= segment.hi` for a non-empty `values` (for
+/// example, reusing a `segment` whose `hi == 1` against a single-element
+/// series). See the module-level contract.
 pub fn interpolate_scalar(values: &[f64], segment: InterpolationSegment) -> f64 {
     if values.is_empty() {
         return 0.0;

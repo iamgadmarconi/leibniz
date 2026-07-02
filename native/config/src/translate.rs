@@ -6,6 +6,8 @@
 //! is wrapped with a JSON-pointer path via [`CliError::at`] so failures point at
 //! the offending input field.
 
+use std::sync::Arc;
+
 use native_core::{
     dynamics::{
         cr3bp::Cr3bpDynamicSystem,
@@ -32,6 +34,7 @@ use crate::{
     dto::{
         PropagationDto,
         analysis::AnalysisPropagationDto,
+        cr3bp::Cr3bpSystemDto,
         maneuvers::{
             BurnFrameDto, FiniteBurnDto, ImpulsiveBurnDto, ManeuverCommandDto, ManeuverPlanDto,
         },
@@ -39,7 +42,7 @@ use crate::{
             DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, OutputSamplingDto,
             PropagationOptionsDto, TEvalDto,
         },
-        scenario::{Cr3bpSystemDto, DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
+        scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
         spacecraft::SpacecraftDto,
         state::{
             FrameSemanticsDto, SpacecraftStateDto, StateLayoutDto, StateVectorLayoutDto, TimeTagDto,
@@ -125,29 +128,69 @@ pub fn state_into_core(dto: SpacecraftStateDto, path: &str) -> Result<Spacecraft
 
 // ── Scenario ──────────────────────────────────────────────────────────────────
 
-pub(crate) fn cr3bp_into_core(
+/// Inspect a scenario for capabilities the analytic [`Backend::AnalyticOnly`]
+/// backend cannot provide. Returns `Some(reason)` describing the first gap
+/// found, or `None` if the scenario is safe to run analytically.
+///
+/// [`Backend::AnalyticOnly`]: crate::registry::Backend::AnalyticOnly
+///
+/// Two-body, CR3BP, and Hamiltonian dynamics integrate purely from the scenario
+/// data (mu / system constants from the body registry), so they are always
+/// allowed. N-body needs cross-body ephemeris; and any perturbation that reads
+/// real frames, spherical-harmonics gravity coefficients, or an atmosphere model
+/// needs the full environment. Zonal gravity is a closed-form expansion about the
+/// central body and needs no ephemeris, so it is allowed analytically.
+///
+/// Shared by the `propagate` and `plan` operations so the backend-capability
+/// policy lives in exactly one place.
+pub(crate) fn scenario_analytic_backend_gap(scenario: &ScenarioSpecDto) -> Option<String> {
+    if matches!(scenario.dynamics, DynamicsSpecDto::NBody) {
+        return Some(
+            "n-body dynamics require cross-body ephemerides from a real SPICE backend".to_string(),
+        );
+    }
+    for pert in &scenario.perturbations {
+        let reason = match pert {
+            PerturbationSpecDto::SphericalHarmonics { body, .. } => Some(format!(
+                "spherical-harmonics gravity for '{body}' requires gravity coefficients and a real SPICE backend"
+            )),
+            PerturbationSpecDto::Drag { body, .. } => Some(format!(
+                "atmospheric drag for '{body}' requires an atmosphere model and a real SPICE backend"
+            )),
+            PerturbationSpecDto::Srp { body, .. } => Some(format!(
+                "solar-radiation-pressure for '{body}' requires Sun ephemeris and a real SPICE backend"
+            )),
+            PerturbationSpecDto::ZonalGravity { .. } => None,
+        };
+        if reason.is_some() {
+            return reason;
+        }
+    }
+    None
+}
+
+/// Lower the shared [`Cr3bpSystemDto`] for a *scenario* dynamics block, re-rooting
+/// its `/spec/system[...]` error paths under the scenario dynamics `path`.
+///
+/// The shared `Cr3bpSystemDto::into_core` reports failures under `/spec/system`
+/// (the location used by the standalone `cr3bp-*` operations). For a scenario
+/// dynamics block the system lives under the dynamics path instead, so any
+/// `/spec/system` prefix is rewritten to that base to keep the JSON pointer
+/// accurate.
+fn scenario_cr3bp_into_core(
     dto: Cr3bpSystemDto,
     path: &str,
 ) -> Result<Cr3bpDynamicSystem, CliError> {
-    match dto {
-        Cr3bpSystemDto::Named { system } => {
-            Cr3bpDynamicSystem::named(&system).map_err(|e| CliError::from(e).at(path))
-        }
-        Cr3bpSystemDto::Explicit {
-            primary,
-            secondary,
-            mu_primary_km3_s2,
-            mu_secondary_km3_s2,
-            distance_scale_km,
-        } => Cr3bpDynamicSystem::new(
-            primary,
-            secondary,
-            mu_primary_km3_s2,
-            mu_secondary_km3_s2,
-            distance_scale_km,
-        )
-        .map_err(|e| CliError::from(e).at(path)),
-    }
+    dto.into_core().map_err(|mut err| {
+        err.path = Some(match err.path {
+            Some(p) => match p.strip_prefix("/spec/system") {
+                Some(rest) => format!("{path}{rest}"),
+                None => p,
+            },
+            None => path.to_string(),
+        });
+        err
+    })
 }
 
 fn dynamics_into_core(dto: DynamicsSpecDto, path: &str) -> Result<DynamicsSpec, CliError> {
@@ -155,7 +198,7 @@ fn dynamics_into_core(dto: DynamicsSpecDto, path: &str) -> Result<DynamicsSpec, 
         DynamicsSpecDto::TwoBody => Ok(DynamicsSpec::TwoBody),
         DynamicsSpecDto::NBody => Ok(DynamicsSpec::NBody),
         DynamicsSpecDto::Cr3bp { system } => {
-            let system = cr3bp_into_core(system, path)?;
+            let system = scenario_cr3bp_into_core(system, path)?;
             Ok(DynamicsSpec::Cr3bp { system })
         }
         DynamicsSpecDto::Hamiltonian { jac_h, clmo } => {
@@ -460,19 +503,24 @@ pub fn propagation_request_from_dto(dto: PropagationDto) -> Result<PropagationRe
 /// The analysis services (access / coverage) need both a propagated trajectory
 /// *and* the validated scenario that produced it. Rather than route through
 /// [`propagation_request_from_dto`] (which consumes the scenario into the
-/// request), this lowers the scenario once, clones the validated result for the
-/// analysis request, and moves the other clone into the propagation request.
+/// request), this lowers the scenario once and shares it between the
+/// propagation request and the returned handle via [`Arc`], avoiding a deep
+/// copy of the spec (whose Hamiltonian variant owns large polynomial tables).
 pub fn analysis_propagation_into_core(
     dto: AnalysisPropagationDto,
     base_path: &str,
-) -> Result<(PropagationRequest, Validated<ScenarioSpec>), CliError> {
+) -> Result<(PropagationRequest, Arc<Validated<ScenarioSpec>>), CliError> {
     let spacecraft = spacecraft_into_core(dto.spacecraft, &format!("{base_path}/spacecraft"))?;
     let initial_state = state_into_core(dto.initial_state, &format!("{base_path}/initial_state"))?;
-    let scenario = scenario_into_core(dto.scenario, &format!("{base_path}/scenario"))?;
+    let scenario = Arc::new(scenario_into_core(
+        dto.scenario,
+        &format!("{base_path}/scenario"),
+    )?);
     let options = options_into_core(dto.options, &format!("{base_path}/options"))?;
 
-    let request = PropagationRequest::new(spacecraft, initial_state, scenario.clone(), options)
-        .map_err(|e| CliError::from(e).at(base_path))?;
+    let request =
+        PropagationRequest::new_shared(spacecraft, initial_state, Arc::clone(&scenario), options)
+            .map_err(|e| CliError::from(e).at(base_path))?;
 
     Ok((request, scenario))
 }

@@ -319,6 +319,19 @@ mod tests {
         (Context::new(spice, bodies), spkezr_batch_calls)
     }
 
+    /// Test-side equivalent of the deleted prepared-context forwarder: sample a
+    /// prepared body ephemeris at an absolute epoch through the erased
+    /// environment, applying the context time-origin conversion.
+    fn body_state(
+        ctx: &crate::mission::objectives::types::PlanningContext,
+        name: &str,
+        epoch_et: f64,
+    ) -> Option<[f64; 6]> {
+        ctx.environment
+            .body_provider_by_name(name)
+            .map(|provider| provider.state_at(epoch_et - ctx.time_origin_epoch))
+    }
+
     fn spacecraft() -> Spacecraft {
         Spacecraft::new(
             PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
@@ -628,14 +641,12 @@ mod tests {
             "prior maneuver execution should advance the materialized execution epoch"
         );
         assert!(
-            execution_context
-                .body_state("moon", request.context.epoch)
-                .is_some(),
+            body_state(&execution_context, "moon", request.context.epoch).is_some(),
             "prepared body access should span the prior-plan execution epoch"
         );
         assert_ne!(
-            execution_context.body_state("moon", 0.0),
-            execution_context.body_state("moon", execution_context.epoch),
+            body_state(&execution_context, "moon", 0.0),
+            body_state(&execution_context, "moon", execution_context.epoch),
             "prior-plan-aware execution must keep body motion available through replay"
         );
     }
@@ -703,7 +714,7 @@ mod tests {
         )
         .expect("typed planning request should build");
 
-        assert!(request.context.body_state("moon", 0.0).is_some());
+        assert!(body_state(&request.context, "moon", 0.0).is_some());
     }
 
     #[test]
@@ -727,16 +738,16 @@ mod tests {
         .expect("typed planning request should build");
 
         assert!(
-            request.context.body_state("moon", 0.0).is_some(),
+            body_state(&request.context, "moon", 0.0).is_some(),
             "prepared body access should include the request epoch"
         );
         assert!(
-            request.context.body_state("moon", 86_400.0).is_some(),
+            body_state(&request.context, "moon", 86_400.0).is_some(),
             "prepared body access should span the objective window"
         );
         assert_ne!(
-            request.context.body_state("moon", 0.0),
-            request.context.body_state("moon", 86_400.0),
+            body_state(&request.context, "moon", 0.0),
+            body_state(&request.context, "moon", 86_400.0),
             "body motion over the planning horizon must remain time-varying"
         );
     }
@@ -763,7 +774,7 @@ mod tests {
         .expect("typed planning request should build");
 
         assert!(
-            request.context.body_state("moon", 86_400.0).is_some(),
+            body_state(&request.context, "moon", 86_400.0).is_some(),
             "prepared body access should still span the planning window",
         );
         assert_eq!(
@@ -828,16 +839,16 @@ mod tests {
         .expect("typed planning request should build");
 
         assert!(
-            request.context.body_state("moon", 7_200.0).is_some(),
+            body_state(&request.context, "moon", 7_200.0).is_some(),
             "flyby planning should prepare body access at the window start"
         );
         assert!(
-            request.context.body_state("moon", 43_200.0).is_some(),
+            body_state(&request.context, "moon", 43_200.0).is_some(),
             "flyby planning should prepare body access through the arrival window"
         );
         assert_ne!(
-            request.context.body_state("moon", 7_200.0),
-            request.context.body_state("moon", 43_200.0),
+            body_state(&request.context, "moon", 7_200.0),
+            body_state(&request.context, "moon", 43_200.0),
             "flyby planning must not freeze body state at the request epoch"
         );
     }
@@ -864,14 +875,16 @@ mod tests {
         .expect("typed planning request should build");
 
         assert!(
-            request.context.body_state("moon", 0.0).is_some(),
+            body_state(&request.context, "moon", 0.0).is_some(),
             "event-oriented planning should prepare body access at the request epoch"
         );
         assert_ne!(
-            request.context.body_state("moon", 0.0),
-            request
-                .context
-                .body_state("moon", request.context.planning_window.latest),
+            body_state(&request.context, "moon", 0.0),
+            body_state(
+                &request.context,
+                "moon",
+                request.context.planning_window.latest
+            ),
             "SOI searches must see body motion over the prepared planning horizon"
         );
     }
@@ -898,14 +911,16 @@ mod tests {
         .expect("typed planning request should build");
 
         assert!(
-            request.context.body_state("moon", 0.0).is_some(),
+            body_state(&request.context, "moon", 0.0).is_some(),
             "planning preparation should pre-resolve event bodies even when they are outside scenario body_ids"
         );
         assert_ne!(
-            request.context.body_state("moon", 0.0),
-            request
-                .context
-                .body_state("moon", request.context.planning_window.latest),
+            body_state(&request.context, "moon", 0.0),
+            body_state(
+                &request.context,
+                "moon",
+                request.context.planning_window.latest
+            ),
             "prepared planning body access must stay time-varying across the planning horizon"
         );
     }
@@ -937,11 +952,7 @@ mod tests {
             "execution-context materialization should pre-resolve named-body prior-plan requirements",
         );
 
-        assert!(
-            execution_context
-                .body_state("moon", execution_context.epoch)
-                .is_some()
-        );
+        assert!(body_state(&execution_context, "moon", execution_context.epoch).is_some());
     }
 
     #[test]

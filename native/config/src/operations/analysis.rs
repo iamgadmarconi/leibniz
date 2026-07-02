@@ -31,6 +31,8 @@ use native_core::{
         validation::{Validatable, Validated},
     },
 };
+use std::sync::Arc;
+
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -71,14 +73,30 @@ fn propagate_trajectory(
 ) -> Result<(Trajectory, Validated<ScenarioSpec>), CliError> {
     let (request, scenario) = analysis_propagation_into_core(dto, "/spec/propagation")?;
     let response = PropagationService::propagate(request, ctx).map_err(CliError::from)?;
-    Ok((response.trajectory, scenario))
+    // `propagate` consumed the request (and with it the request's share of the
+    // scenario), so this is the sole remaining handle: unwrapping the Arc
+    // reclaims ownership without deep-copying the spec.
+    Ok((response.trajectory, Arc::unwrap_or_clone(scenario)))
 }
 
 /// Absolute `[start_et, end_et]` span of a trajectory (scenario epoch + times).
-fn absolute_trajectory_span(trajectory: &Trajectory) -> (f64, f64) {
+///
+/// # Errors
+///
+/// Returns a runtime [`CliError`] if the trajectory has no samples. The core
+/// propagation service rejects `t_eval.len() < 2`, so a non-empty grid is the
+/// established invariant; this guard turns any future violation (or an empty
+/// runtime-accepted-steps grid) into a structured error instead of a panic.
+fn absolute_trajectory_span(trajectory: &Trajectory) -> Result<(f64, f64), CliError> {
     let times = trajectory.times();
+    let (Some(first), Some(last)) = (times.first(), times.last()) else {
+        return Err(CliError::runtime(
+            "propagated trajectory has no samples; cannot derive an access time span",
+        )
+        .at("/spec/propagation"));
+    };
     let epoch = trajectory.metadata().epoch_et.unwrap_or(0.0);
-    (epoch + times[0], epoch + times[times.len() - 1])
+    Ok((epoch + first, epoch + last))
 }
 
 // ── Access ──────────────────────────────────────────────────────────────────
@@ -151,15 +169,24 @@ fn constraint_into_core(dto: AccessConstraintDto) -> Box<dyn AccessConstraint> {
 /// Mirror of [`AccessWindow`].
 #[derive(Debug, Serialize)]
 pub struct AccessWindowDto {
+    /// Window start epoch (TDB seconds past J2000).
     pub start_epoch_et_s: f64,
+    /// Window end epoch (TDB seconds past J2000).
     pub end_epoch_et_s: f64,
+    /// Window duration (seconds).
     pub duration_s: f64,
+    /// Epoch of closest approach within the window (TDB seconds past J2000).
     pub tca_epoch_et_s: f64,
+    /// Observer-target range at closest approach (km).
     pub tca_range_km: f64,
+    /// Maximum observed elevation over the window (radians), when defined by an
+    /// elevation constraint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_elevation_rad: Option<f64>,
+    /// Observer endpoint identifier, when the observer resolves to a named body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observer_id: Option<String>,
+    /// Target endpoint identifier, when the target resolves to a named body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_id: Option<String>,
 }
@@ -217,7 +244,7 @@ pub fn run_access(
     let target = endpoint_into_core(dto.target, &trajectory, "/spec/target")?;
     let time_span = match dto.time_span_et_s {
         Some([start, end]) => (start, end),
-        None => absolute_trajectory_span(&trajectory),
+        None => absolute_trajectory_span(&trajectory)?,
     };
 
     let owned_constraints: Vec<Box<dyn AccessConstraint>> = dto
@@ -322,11 +349,17 @@ fn coverage_grid_spec_into_core(
 /// Mirror of [`CoverageCell`].
 #[derive(Debug, Serialize)]
 pub struct CoverageCellDto {
+    /// Cell-center latitude (degrees).
     pub lat_deg: f64,
+    /// Cell-center longitude (degrees).
     pub lon_deg: f64,
+    /// Number of covering passes over the cell.
     pub num_passes: u32,
+    /// Total in-view dwell time across all passes (seconds).
     pub total_dwell_s: f64,
+    /// Mean revisit interval between consecutive passes (seconds).
     pub mean_revisit_s: f64,
+    /// Largest coverage gap between consecutive passes (seconds).
     pub max_gap_s: f64,
 }
 
@@ -344,11 +377,17 @@ fn coverage_cell_dto(cell: &CoverageCell) -> CoverageCellDto {
 /// Mirror of [`CoverageSummary`].
 #[derive(Debug, Serialize)]
 pub struct CoverageSummaryDto {
+    /// Fraction of grid cells covered at least once (0..=1).
     pub coverage_fraction: f64,
+    /// Mean revisit interval across all covered cells (seconds).
     pub mean_revisit_s: f64,
+    /// Largest coverage gap across all covered cells (seconds).
     pub max_gap_s: f64,
+    /// Total number of covering passes summed over all cells.
     pub total_passes: u32,
+    /// Total number of cells in the grid.
     pub n_cells: usize,
+    /// Number of cells covered at least once.
     pub n_covered_cells: usize,
 }
 

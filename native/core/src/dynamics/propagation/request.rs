@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::{
     diagnostics::{DiagnosticsOptions, validate_history_budget},
     events::{EventLocator, EventOptions},
@@ -85,7 +87,7 @@ pub struct PropagationExecutionInputs {
 pub struct PropagationRequest {
     spacecraft: Spacecraft,
     initial_state: SpacecraftState,
-    scenario: Validated<ScenarioSpec>,
+    scenario: Arc<Validated<ScenarioSpec>>,
     maneuver_plan: ManeuverPlan,
     options: super::PropagationOptions,
 }
@@ -98,6 +100,29 @@ impl PropagationRequest {
         options: super::PropagationOptions,
     ) -> LeibnizResult<Self> {
         Self::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft,
+            initial_state,
+            options,
+            ManeuverPlan::default(),
+        )
+    }
+
+    /// Aggregate constructor sharing an already-validated scenario.
+    ///
+    /// Identical to [`Self::new`] but takes the scenario behind an [`Arc`], so
+    /// a caller that also needs the scenario after this request is consumed
+    /// (e.g. the analysis operations, which feed the same scenario to both the
+    /// propagation and the analysis request) can share it instead of
+    /// deep-cloning the spec (whose Hamiltonian variant owns large polynomial
+    /// tables).
+    pub fn new_shared(
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        scenario: Arc<Validated<ScenarioSpec>>,
+        options: super::PropagationOptions,
+    ) -> LeibnizResult<Self> {
+        Self::from_shared_scenario_spec(
             scenario,
             spacecraft,
             initial_state,
@@ -136,7 +161,7 @@ impl PropagationRequest {
     ) -> (
         Spacecraft,
         SpacecraftState,
-        Validated<ScenarioSpec>,
+        Arc<Validated<ScenarioSpec>>,
         ManeuverPlan,
         super::PropagationOptions,
     ) {
@@ -163,16 +188,47 @@ impl PropagationRequest {
         Ok(requirements)
     }
 
+    /// Borrow the requested evaluation grid without cloning.
+    ///
+    /// Prefer this over [`execution_inputs`](Self::execution_inputs) on the
+    /// validation/span-inspection paths: `t_eval` can hold up to
+    /// [`MAX_T_EVAL_POINTS`] f64s, and materializing the owned
+    /// [`PropagationExecutionInputs`] deep-clones that vector on every call.
+    pub fn t_eval(&self) -> &[f64] {
+        &self.options.t_eval
+    }
+
+    /// Derive the initial state vector from the request's initial state.
+    ///
+    /// Cheap relative to [`execution_inputs`](Self::execution_inputs): it
+    /// materializes only the small state vector, not the potentially huge
+    /// `t_eval` grid.
+    pub(crate) fn initial_state_vector(&self) -> Vec<f64> {
+        self.initial_state.to_state_vector()
+    }
+
+    /// Resolve the configured native event locator, if any.
+    pub(crate) fn event_locator(&self) -> LeibnizResult<Option<EventLocator>> {
+        EventLocator::from_native(
+            self.options.event.event_type.as_deref(),
+            self.options.event.event_component,
+            self.options.event.event_value,
+        )
+    }
+
+    /// Materialize the fully-owned execution inputs.
+    ///
+    /// This deep-clones `t_eval` (up to [`MAX_T_EVAL_POINTS`] f64s); call it
+    /// only once, at the actual prepare boundary
+    /// ([`super::service`]'s `split_request`). Cheap validation/span paths
+    /// should use [`t_eval`](Self::t_eval), [`initial_state_vector`](Self::initial_state_vector),
+    /// and [`event_locator`](Self::event_locator) instead.
     pub fn execution_inputs(&self) -> LeibnizResult<PropagationExecutionInputs> {
         Ok(PropagationExecutionInputs {
-            y0: self.initial_state.to_state_vector(),
+            y0: self.initial_state_vector(),
             t_eval: self.options.t_eval.clone(),
             integrator: self.options.integrator.clone(),
-            event: EventLocator::from_native(
-                self.options.event.event_type.as_deref(),
-                self.options.event.event_component,
-                self.options.event.event_value,
-            )?,
+            event: self.event_locator()?,
             event_options: self.options.event.options,
             diagnostics: self.options.diagnostics,
         })
@@ -194,18 +250,23 @@ impl PropagationRequest {
     /// Derive the [`FrameOrigin`] from the model specification.
     ///
     /// Uses the stored validated scenario-backed request origin.
-    pub fn frame_origin(&self) -> FrameOrigin {
+    ///
+    /// # Errors
+    /// Returns the underlying [`ScenarioSpec::origin`] error if the
+    /// non-Hamiltonian scenario does not resolve a valid origin. For a
+    /// request that has passed [`validate`](Self::validate) this cannot fail,
+    /// but the fallible signature keeps the invariant explicit rather than
+    /// panicking on a public accessor.
+    pub fn frame_origin(&self) -> LeibnizResult<FrameOrigin> {
         if matches!(
             self.scenario_spec().dynamics(),
             crate::mission::scenario::DynamicsSpec::Hamiltonian { .. }
         ) {
-            return FrameOrigin::Opaque(self.scenario_spec().frame().to_string());
+            return Ok(FrameOrigin::Opaque(
+                self.scenario_spec().frame().to_string(),
+            ));
         }
-        match self
-            .scenario_spec()
-            .origin()
-            .expect("validated scenario-backed requests must have a valid origin")
-        {
+        let origin = match self.scenario_spec().origin()? {
             crate::mission::scenario::ScenarioOrigin::CentralBody(body) => {
                 FrameOrigin::CentralBody(body.as_str().to_string())
             }
@@ -215,14 +276,15 @@ impl PropagationRequest {
                     secondary: secondary.as_str().to_string(),
                 }
             }
-        }
+        };
+        Ok(origin)
     }
 
     #[cfg(test)]
     pub(crate) fn from_parts_for_test(
         spacecraft: Spacecraft,
         initial_state: SpacecraftState,
-        scenario: Validated<ScenarioSpec>,
+        scenario: Arc<Validated<ScenarioSpec>>,
         maneuver_plan: ManeuverPlan,
         options: super::PropagationOptions,
     ) -> Self {
@@ -237,6 +299,22 @@ impl PropagationRequest {
 
     pub fn from_scenario_spec_with_spacecraft_state(
         scenario: Validated<ScenarioSpec>,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        options: super::PropagationOptions,
+        maneuver_plan: ManeuverPlan,
+    ) -> LeibnizResult<Self> {
+        Self::from_shared_scenario_spec(
+            Arc::new(scenario),
+            spacecraft,
+            initial_state,
+            options,
+            maneuver_plan,
+        )
+    }
+
+    fn from_shared_scenario_spec(
+        scenario: Arc<Validated<ScenarioSpec>>,
         spacecraft: Spacecraft,
         initial_state: SpacecraftState,
         options: super::PropagationOptions,
@@ -258,19 +336,27 @@ impl PropagationRequest {
 
     pub fn validate(&self) -> LeibnizResult<()> {
         let model_dim = self.model_dim()?;
-        let inputs = self.execution_inputs()?;
+        // Borrow t_eval / derive the small state vector directly instead of
+        // materializing the owned execution inputs (which would deep-clone the
+        // up-to-250k-element t_eval grid on this validation-only path).
+        let t_eval = self.t_eval();
+        let integrator = &self.options.integrator;
+        let event_options = self.options.event.options;
+        let diagnostics = self.options.diagnostics;
+        let event = self.event_locator()?;
+        let y0 = self.initial_state_vector();
         self.maneuver_plan.clone().validate()?;
         let spacecraft = &self.spacecraft;
         let initial_state = &self.initial_state;
         let scenario = self.scenario_spec();
-        if inputs.y0.is_empty() {
+        if y0.is_empty() {
             return Err(LeibnizError::validation("y0 must be non-empty"));
         }
-        require_all_finite(&inputs.y0, "y0")?;
-        if inputs.y0.len() != model_dim {
+        require_all_finite(&y0, "y0")?;
+        if y0.len() != model_dim {
             return Err(LeibnizError::validation(format!(
                 "y0 length ({}) does not match model dimension ({})",
-                inputs.y0.len(),
+                y0.len(),
                 model_dim
             )));
         }
@@ -319,7 +405,7 @@ impl PropagationRequest {
                 "hamiltonian scenario-backed propagation requires a Hamiltonian6 initial_state layout",
             ));
         }
-        let initial_state_vector = initial_state.to_state_vector();
+        let initial_state_vector = &y0;
         let initial_state_dim = match initial_state.expected_dim() {
             Some(dim) => dim,
             None if matches!(
@@ -354,9 +440,6 @@ impl PropagationRequest {
                 initial_state.state_layout()
             )));
         }
-        if initial_state_vector != inputs.y0 {
-            return Err(LeibnizError::validation("initial_state does not match y0"));
-        }
         self.options.validate()?;
         if !matches!(
             scenario.dynamics(),
@@ -364,21 +447,21 @@ impl PropagationRequest {
         ) {
             scenario.origin()?;
         }
-        validate_t_eval(&inputs.t_eval)?;
-        if matches!(inputs.integrator.method, IntegratorMethod::Fixed)
-            && !matches!(inputs.integrator.order, 4 | 6 | 8)
+        validate_t_eval(t_eval)?;
+        if matches!(integrator.method, IntegratorMethod::Fixed)
+            && !matches!(integrator.order, 4 | 6 | 8)
         {
             return Err(LeibnizError::validation("order must be 4, 6, or 8"));
         }
-        if inputs.integrator.max_steps == 0 || inputs.integrator.max_steps > MAX_INTEGRATOR_STEPS {
+        if integrator.max_steps == 0 || integrator.max_steps > MAX_INTEGRATOR_STEPS {
             return Err(LeibnizError::validation(format!(
                 "max_steps must be in 1..={MAX_INTEGRATOR_STEPS}"
             )));
         }
-        inputs.event_options.validate()?;
-        inputs.diagnostics.validate()?;
-        validate_history_budget(inputs.diagnostics, inputs.integrator.max_steps, model_dim)?;
-        if let Some(event) = &inputs.event {
+        event_options.validate()?;
+        diagnostics.validate()?;
+        validate_history_budget(diagnostics, integrator.max_steps, model_dim)?;
+        if let Some(event) = &event {
             event.validate_for_dim(model_dim)?;
         }
         Ok(())
@@ -617,7 +700,7 @@ mod tests {
         let request = PropagationRequest::from_parts_for_test(
             spacecraft(),
             initial_state,
-            two_body_scenario(1.0),
+            Arc::new(two_body_scenario(1.0)),
             ManeuverPlan::default(),
             options(
                 vec![0.0, 0.1],
@@ -877,7 +960,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            request.frame_origin(),
+            request.frame_origin().expect("origin should resolve"),
             FrameOrigin::SystemBarycenter {
                 primary: "earth".into(),
                 secondary: "moon".into(),
@@ -1013,7 +1096,7 @@ mod tests {
         assert_eq!(inputs.y0, state.to_state_vector());
         assert_eq!(request.scenario_epoch_et(), Some(0.0));
         assert!(matches!(
-            request.frame_origin(),
+            request.frame_origin().expect("origin should resolve"),
             FrameOrigin::CentralBody(body) if body == "earth"
         ));
         assert!(inputs.diagnostics.return_accel_diagnostics);
@@ -1037,11 +1120,11 @@ mod tests {
         )
         .expect("updated scenario should build");
 
-        request.scenario = updated_scenario;
+        request.scenario = Arc::new(updated_scenario);
 
         assert_eq!(request.scenario_epoch_et(), Some(123.0));
         assert!(matches!(
-            request.frame_origin(),
+            request.frame_origin().expect("origin should resolve"),
             FrameOrigin::CentralBody(body) if body == "moon"
         ));
     }
@@ -1077,7 +1160,7 @@ mod tests {
         .expect("hamiltonian request should build without central body metadata");
 
         assert_eq!(
-            request.frame_origin(),
+            request.frame_origin().expect("origin should resolve"),
             FrameOrigin::Opaque("CANONICAL".into())
         );
     }

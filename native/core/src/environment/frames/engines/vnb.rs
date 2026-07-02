@@ -1,17 +1,8 @@
-use super::FrameTransformResult;
-use crate::{
-    environment::frames::{FrameContext, vnb_basis_from_rv},
-    runtime::{context::Context, errors::LeibnizResult},
-};
-
-#[allow(dead_code)]
-pub(crate) fn transform(
-    ctx: &Context<'_>,
-    frame: &crate::environment::frames::Frame,
-    frame_ctx: &FrameContext<'_>,
-) -> LeibnizResult<FrameTransformResult> {
-    super::local_orbital::transform_local_orbital("vnb", vnb_basis_from_rv, ctx, frame, frame_ctx)
-}
+//! VNB (Velocity-Normal-Binormal) frame.
+//!
+//! Production dispatch flows through `local_orbital::LocalOrbitalEngine`, which
+//! selects `vnb_basis_from_rv` for the VNB/TNW local-orbital types; there is no
+//! separate per-frame transform entry point.
 
 #[cfg(test)]
 mod tests {

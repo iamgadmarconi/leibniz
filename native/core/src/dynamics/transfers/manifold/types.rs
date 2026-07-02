@@ -111,7 +111,6 @@ pub struct ManifoldConnectionsOptions {
     pub delta_v_tol: f64,
     pub ballistic_tol: f64,
     pub eps2d: f64,
-    pub n_workers: Option<usize>,
 }
 
 impl Default for ManifoldConnectionsOptions {
@@ -120,7 +119,6 @@ impl Default for ManifoldConnectionsOptions {
             delta_v_tol: 1.0e-3,
             ballistic_tol: 1.0e-8,
             eps2d: 0.1,
-            n_workers: Some(1),
         }
     }
 }
@@ -137,13 +135,6 @@ impl ManifoldConnectionsOptions {
             ));
         }
         require_positive_finite(self.eps2d, "eps2d")?;
-        if let Some(n_workers) = self.n_workers
-            && n_workers == 0
-        {
-            return Err(LeibnizError::validation(
-                "n_workers must be >= 1 when provided",
-            ));
-        }
         Ok(())
     }
 }

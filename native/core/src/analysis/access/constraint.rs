@@ -13,8 +13,9 @@ use crate::{
     analysis::{
         access::StateProvider,
         coverage::{
-            sensor::{FovGeometry, PointingMode, SensorSpec},
-            station::{GroundStationSpec, geodetic_to_ecef_spherical},
+            scan,
+            sensor::{FovGeometry, IlluminationRequirement, PointingMode, SensorSpec},
+            station::{GroundStationSpec, StationGeometry, compute_elevation},
         },
     },
     environment::frames::{
@@ -166,55 +167,41 @@ impl AccessConstraint for CompositeConstraint {
 /// to body-fixed (ECEF), compute relative to precomputed station constants.
 ///
 /// Precomputed at construction (constant, independent of epoch):
-///   - `station_ecef`: geodetic to ECEF via [`geodetic_to_ecef_spherical`]
-///   - `enu_dcm`: ENU rotation matrix at station lat/lon
+///   - [`StationGeometry`]: station ECEF plus the lat/lon trig constants that
+///     define the ENU rotation
 ///   - `body_axes`: `FrameAxes::BodyFixed` — resolved once, not per-call
 ///
 /// Per-epoch (uses frame infrastructure, not raw SPICE):
 ///   - J2000 to body-fixed via [`j2000_to_axes_rotation`]
 ///   - Transform spacecraft (observer) position to ECEF
-///   - Subtract constant `station_ecef` to get range vector
-///   - Rotate range by constant ENU matrix to get `[E, N, U]`
-///   - `elevation = atan2(U, sqrt(E^2 + N^2))`
+///   - Feed the spacecraft ECEF into the shared [`compute_elevation`] helper,
+///     which subtracts the station ECEF, rotates the range into `[E, N, U]`,
+///     and returns `elevation = atan2(U, sqrt(E^2 + N^2))`
 ///
 /// The `observer` parameter is the spacecraft; the station position is baked
-/// into `station_ecef` at construction.
+/// into the precomputed [`StationGeometry`] at construction.
+///
+/// The ENU rotation and elevation formula are shared with
+/// [`compute_elevation`] in `coverage::station`, so the elevation-series output
+/// and this switching function cannot drift apart.
 ///
 /// `g = min_elevation - elevation` (negative = above threshold = access).
 pub struct ElevationConstraint {
     min_elevation_rad: f64,
     body_axes: FrameAxes,
-    station_ecef: [f64; 3],
-    enu_dcm: [[f64; 3]; 3],
+    geometry: StationGeometry,
 }
 
 impl ElevationConstraint {
     /// Create an elevation constraint from a ground station specification.
     ///
-    /// Precomputes the station ECEF position, ENU rotation matrix, and
+    /// Precomputes the station ECEF position, ENU trig constants, and
     /// body-fixed frame axes from the geodetic coordinates in `station`.
     pub fn new(station: &GroundStationSpec) -> Self {
-        let station_ecef = geodetic_to_ecef_spherical(
-            station.lat_rad,
-            station.lon_rad,
-            station.alt_km,
-            station.body_radius_km,
-        );
-
-        let (sin_lat, cos_lat) = station.lat_rad.sin_cos();
-        let (sin_lon, cos_lon) = station.lon_rad.sin_cos();
-
-        let enu_dcm = [
-            [-sin_lon, cos_lon, 0.0],
-            [-sin_lat * cos_lon, -sin_lat * sin_lon, cos_lat],
-            [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat],
-        ];
-
         Self {
             min_elevation_rad: station.min_elevation_rad,
             body_axes: FrameAxes::BodyFixed(station.body_name.clone()),
-            station_ecef,
-            enu_dcm,
+            geometry: StationGeometry::from_spec(station, station.body_radius_km),
         }
     }
 }
@@ -228,10 +215,10 @@ impl AccessConstraint for ElevationConstraint {
 
         let sc_j2000 = [observer[0], observer[1], observer[2]];
         let sc_ecef = mul_mat3_vec3(transform.rotation, sc_j2000);
-        let range_ecef = sub3(sc_ecef, self.station_ecef);
-        let enu = mul_mat3_vec3(self.enu_dcm, range_ecef);
 
-        let elevation = enu[2].atan2((enu[0] * enu[0] + enu[1] * enu[1]).sqrt());
+        // Reuse the shared ENU/elevation geometry so this switching function and
+        // the elevation-series output stay byte-for-byte consistent.
+        let elevation = compute_elevation(sc_ecef, &self.geometry);
 
         self.min_elevation_rad - elevation
     }
@@ -540,36 +527,8 @@ impl AccessConstraint for FovConstraint {
         let pointing_rot = self.pointing.rotation_matrix();
         let dir_sensor = mul_mat3_vec3(transpose3(pointing_rot), dir_lvlh);
 
-        match self.fov {
-            FovGeometry::Circular { half_angle_rad } => {
-                // Boresight in sensor frame is [-1, 0, 0].
-                let ds = norm3(dir_sensor);
-                if ds < 1e-15 {
-                    return f64::INFINITY;
-                }
-                let cos_angle = (-dir_sensor[0] / ds).clamp(-1.0, 1.0);
-                let angle = cos_angle.acos();
-                angle - half_angle_rad
-            }
-            FovGeometry::Rectangular {
-                cross_track_rad,
-                along_track_rad,
-            } => {
-                // Boresight is [-1, 0, 0]. Target must be "in front" of sensor.
-                if -dir_sensor[0] <= 0.0 {
-                    return f64::INFINITY;
-                }
-                let fwd = (-dir_sensor[0]).max(1e-15);
-                // Cross-track angle (W-axis / index 2 in RSW-derived sensor frame)
-                let cross_angle = dir_sensor[2].abs().atan2(fwd);
-                // Along-track angle (S-axis / index 1 in RSW-derived sensor frame)
-                let along_angle = dir_sensor[1].abs().atan2(fwd);
-                let g_cross = cross_angle - cross_track_rad;
-                let g_along = along_angle - along_track_rad;
-                // AND logic: both must be inside for access
-                g_cross.max(g_along)
-            }
-        }
+        // Canonical FOV membership shared with the footprint-scan engine.
+        scan::fov_boundary_offset(dir_sensor, self.fov)
     }
 
     fn name(&self) -> &str {
@@ -593,6 +552,11 @@ impl AccessConstraint for FovConstraint {
 pub struct SurfaceHorizonConstraint;
 
 impl SurfaceHorizonConstraint {
+    /// Create a surface-horizon constraint.
+    ///
+    /// The constraint is stateless: it derives visibility purely from the
+    /// observer and target geometry supplied to [`AccessConstraint::g`], so no
+    /// configuration is required.
     pub const fn new() -> Self {
         Self
     }
@@ -630,6 +594,7 @@ const _: () = {
     assert_send_sync::<OcclusionConstraint>();
     assert_send_sync::<FovConstraint>();
     assert_send_sync::<SurfaceHorizonConstraint>();
+    assert_send_sync::<IlluminationConstraint>();
 };
 
 // ---------------------------------------------------------------------------
@@ -731,6 +696,153 @@ impl AccessConstraint for AngularSeparationConstraint {
     fn name(&self) -> &str {
         "angular_separation"
     }
+}
+
+// ---------------------------------------------------------------------------
+// IlluminationConstraint
+// ---------------------------------------------------------------------------
+
+/// Solar illumination requirement at a surface target.
+///
+/// The target is assumed to be a point on the central body's surface with the
+/// body center at the coordinate origin (the coverage-grid convention). The
+/// target is sunlit when the Sun is above its local horizon, i.e. when the
+/// solar elevation `asin(t̂ · ŝ)` is positive, where `t̂` is the outward
+/// surface normal and `ŝ` the unit direction from the target to the Sun.
+///
+/// - [`IlluminationRequirement::Sunlit`]: `g = -sin(solar_elevation)`
+/// - [`IlluminationRequirement::Dark`]: `g = sin(solar_elevation)`
+/// - [`IlluminationRequirement::Any`]: `g = -∞` (never constrains)
+///
+/// `g = 0` on the terminator, so the switching function stays continuous for
+/// Brent refinement. On Sun-provider failure the constraint fails safe to
+/// `+∞` (no access), matching the other ephemeris-backed constraints.
+pub struct IlluminationConstraint {
+    requirement: IlluminationRequirement,
+    sun_provider: Box<dyn StateProvider>,
+}
+
+impl IlluminationConstraint {
+    /// Create an illumination constraint.
+    ///
+    /// - `requirement`: sunlit/dark requirement to enforce.
+    /// - `sun_provider`: J2000 position of the Sun relative to the same origin
+    ///   as the observer/target states (the central body's center).
+    pub fn new(requirement: IlluminationRequirement, sun_provider: Box<dyn StateProvider>) -> Self {
+        Self {
+            requirement,
+            sun_provider,
+        }
+    }
+}
+
+impl AccessConstraint for IlluminationConstraint {
+    fn g(&self, epoch_et: f64, _observer: &[f64; 6], target: &[f64; 6], ctx: &Context<'_>) -> f64 {
+        if self.requirement == IlluminationRequirement::Any {
+            return f64::NEG_INFINITY;
+        }
+
+        let sun_pos = match self.sun_provider.position_at(epoch_et, ctx) {
+            Ok(p) => p,
+            Err(_) => return f64::INFINITY,
+        };
+
+        let tgt_pos = [target[0], target[1], target[2]];
+        let tgt_norm = norm3(tgt_pos);
+        let to_sun = sub3(sun_pos, tgt_pos);
+        let sun_range = norm3(to_sun);
+
+        if tgt_norm < 1e-15 || sun_range < 1e-15 {
+            return f64::INFINITY;
+        }
+
+        let sin_solar_elevation = dot3(tgt_pos, to_sun) / (tgt_norm * sun_range);
+        match self.requirement {
+            IlluminationRequirement::Sunlit => -sin_solar_elevation,
+            IlluminationRequirement::Dark => sin_solar_elevation,
+            IlluminationRequirement::Any => f64::NEG_INFINITY,
+        }
+    }
+
+    fn name(&self) -> &str {
+        "illumination"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sensor observation constraints
+// ---------------------------------------------------------------------------
+
+/// J2000 state of the Sun relative to a named registry body.
+///
+/// Feeds the Sun's position into solar-exclusion and illumination constraints
+/// when observer/target states are centered on `observer_body` (the coverage
+/// reference body). Fails with a validation error when either body is missing
+/// from the registry; callers ([`AngularSeparationConstraint`],
+/// [`IlluminationConstraint`]) treat that as "no access" (fail-safe).
+struct SunStateProvider {
+    observer_body: String,
+}
+
+impl StateProvider for SunStateProvider {
+    fn state_at(&self, epoch_et: f64, ctx: &Context<'_>) -> LeibnizResult<[f64; 6]> {
+        let bodies = ctx.bodies();
+        let sun = bodies
+            .get("sun")
+            .ok_or_else(|| LeibnizError::validation("sun not found in body registry"))?;
+        let observer = bodies.get(&self.observer_body).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "body '{}' not found in body registry",
+                self.observer_body
+            ))
+        })?;
+        sun.state_at(epoch_et, observer, "J2000", ctx)
+    }
+
+    fn time_bounds(&self) -> (f64, f64) {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+}
+
+/// Build the access constraints implied by a sensor's
+/// [`ObservationConstraints`](crate::analysis::coverage::sensor::ObservationConstraints).
+///
+/// This is the coverage/access boundary where the sensor's observation
+/// filters become part of the constraint chain:
+///
+/// - `max_range_km` → [`RangeConstraint`]
+/// - `min_solar_exclusion_rad` → [`AngularSeparationConstraint`] against the
+///   Sun (as seen from the observer, relative to `body_name`)
+/// - `illumination` (non-`Any`) → [`IlluminationConstraint`]
+///
+/// `body_name` is the central body the observer/target states are centered
+/// on (the coverage reference body); it anchors the Sun ephemeris lookups.
+/// Returns an empty vector when the sensor carries no observation constraints.
+pub fn sensor_observation_constraints(
+    sensor: &SensorSpec,
+    body_name: &str,
+) -> Vec<Box<dyn AccessConstraint>> {
+    let mut chain: Vec<Box<dyn AccessConstraint>> = Vec::new();
+    if let Some(max_range_km) = sensor.constraints.max_range_km {
+        chain.push(Box::new(RangeConstraint::new(max_range_km)));
+    }
+    if let Some(min_solar_exclusion_rad) = sensor.constraints.min_solar_exclusion_rad {
+        chain.push(Box::new(AngularSeparationConstraint::new(
+            Box::new(SunStateProvider {
+                observer_body: body_name.to_string(),
+            }),
+            min_solar_exclusion_rad,
+        )));
+    }
+    if sensor.constraints.illumination != IlluminationRequirement::Any {
+        chain.push(Box::new(IlluminationConstraint::new(
+            sensor.constraints.illumination,
+            Box::new(SunStateProvider {
+                observer_body: body_name.to_string(),
+            }),
+        )));
+    }
+    chain
 }
 
 // ---------------------------------------------------------------------------
@@ -1150,30 +1262,41 @@ mod tests {
         let c = ElevationConstraint::new(&station);
         // Station at equator, lon=0 => ECEF should be [R, 0, 0]
         let r = station.body_radius_km;
-        assert!((c.station_ecef[0] - r).abs() < 1e-10);
-        assert!(c.station_ecef[1].abs() < 1e-10);
-        assert!(c.station_ecef[2].abs() < 1e-10);
+        assert!((c.geometry.ecef[0] - r).abs() < 1e-10);
+        assert!(c.geometry.ecef[1].abs() < 1e-10);
+        assert!(c.geometry.ecef[2].abs() < 1e-10);
     }
 
     #[test]
     fn elevation_precomputes_enu_dcm_at_equator_zero_lon() {
-        use crate::analysis::coverage::station::GroundStationSpec;
+        use crate::analysis::coverage::station::{GroundStationSpec, ecef_to_enu};
         let station = GroundStationSpec::new("eq", 0.0, 0.0);
         let c = ElevationConstraint::new(&station);
-        // At lat=0, lon=0: sin_lat=0, cos_lat=1, sin_lon=0, cos_lon=1
-        // ENU = [[ 0, 1, 0],
-        //        [ 0, 0, 1],
-        //        [ 1, 0, 0]]
+        // At lat=0, lon=0 the ENU rotation maps ECEF axes as:
+        //   East  = +Y, North = +Z, Up = +X
+        // so applying it to the ECEF basis vectors verifies the shared DCM.
         let tol = 1e-12;
-        assert!((c.enu_dcm[0][0] - 0.0).abs() < tol); // -sin_lon
-        assert!((c.enu_dcm[0][1] - 1.0).abs() < tol); // cos_lon
-        assert!((c.enu_dcm[0][2] - 0.0).abs() < tol);
-        assert!((c.enu_dcm[1][0] - 0.0).abs() < tol); // -sin_lat*cos_lon
-        assert!((c.enu_dcm[1][1] - 0.0).abs() < tol); // -sin_lat*sin_lon
-        assert!((c.enu_dcm[1][2] - 1.0).abs() < tol); // cos_lat
-        assert!((c.enu_dcm[2][0] - 1.0).abs() < tol); // cos_lat*cos_lon
-        assert!((c.enu_dcm[2][1] - 0.0).abs() < tol); // cos_lat*sin_lon
-        assert!((c.enu_dcm[2][2] - 0.0).abs() < tol); // sin_lat
+        let enu_from_x = ecef_to_enu([1.0, 0.0, 0.0], &c.geometry);
+        let enu_from_y = ecef_to_enu([0.0, 1.0, 0.0], &c.geometry);
+        let enu_from_z = ecef_to_enu([0.0, 0.0, 1.0], &c.geometry);
+        // ECEF +X -> Up (U component)
+        assert!(
+            enu_from_x[0].abs() < tol
+                && enu_from_x[1].abs() < tol
+                && (enu_from_x[2] - 1.0).abs() < tol
+        );
+        // ECEF +Y -> East (E component)
+        assert!(
+            (enu_from_y[0] - 1.0).abs() < tol
+                && enu_from_y[1].abs() < tol
+                && enu_from_y[2].abs() < tol
+        );
+        // ECEF +Z -> North (N component)
+        assert!(
+            enu_from_z[0].abs() < tol
+                && (enu_from_z[1] - 1.0).abs() < tol
+                && enu_from_z[2].abs() < tol
+        );
     }
 
     #[test]
@@ -1573,5 +1696,105 @@ mod tests {
         };
         let c = FovConstraint::new(fov, PointingMode::Nadir);
         assert_eq!(c.name(), "fov");
+    }
+
+    // -----------------------------------------------------------------------
+    // IlluminationConstraint tests
+    // -----------------------------------------------------------------------
+
+    /// Surface target on the +X axis of a body centered at the origin.
+    fn surface_target() -> [f64; 6] {
+        [6378.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+
+    #[test]
+    fn illumination_sunlit_satisfied_when_sun_overhead() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        // Sun along +X: directly above the target's local horizon.
+        let sun = FixedStateProvider::new([1.5e8, 0.0, 0.0]);
+        let c = IlluminationConstraint::new(IlluminationRequirement::Sunlit, Box::new(sun));
+        let g = c.g(0.0, &[0.0; 6], &surface_target(), &ctx);
+        assert!(g < 0.0, "sunlit target should satisfy Sunlit, got g={g}");
+    }
+
+    #[test]
+    fn illumination_sunlit_violated_on_night_side() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        // Sun along -X: target on the far side of the body.
+        let sun = FixedStateProvider::new([-1.5e8, 0.0, 0.0]);
+        let c = IlluminationConstraint::new(IlluminationRequirement::Sunlit, Box::new(sun));
+        let g = c.g(0.0, &[0.0; 6], &surface_target(), &ctx);
+        assert!(
+            g > 0.0,
+            "night-side target should violate Sunlit, got g={g}"
+        );
+    }
+
+    #[test]
+    fn illumination_dark_satisfied_on_night_side() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let sun = FixedStateProvider::new([-1.5e8, 0.0, 0.0]);
+        let c = IlluminationConstraint::new(IlluminationRequirement::Dark, Box::new(sun));
+        let g = c.g(0.0, &[0.0; 6], &surface_target(), &ctx);
+        assert!(g < 0.0, "night-side target should satisfy Dark, got g={g}");
+    }
+
+    #[test]
+    fn illumination_any_never_constrains() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let c = IlluminationConstraint::new(
+            IlluminationRequirement::Any,
+            Box::new(FailingStateProvider),
+        );
+        let g = c.g(0.0, &[0.0; 6], &surface_target(), &ctx);
+        assert_eq!(g, f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn illumination_fails_safe_on_provider_error() {
+        let (spice, bodies) = test_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let c = IlluminationConstraint::new(
+            IlluminationRequirement::Sunlit,
+            Box::new(FailingStateProvider),
+        );
+        let g = c.g(0.0, &[0.0; 6], &surface_target(), &ctx);
+        assert_eq!(g, f64::INFINITY);
+    }
+
+    #[test]
+    fn illumination_name() {
+        let c = IlluminationConstraint::new(
+            IlluminationRequirement::Sunlit,
+            Box::new(FailingStateProvider),
+        );
+        assert_eq!(c.name(), "illumination");
+    }
+
+    // -----------------------------------------------------------------------
+    // sensor_observation_constraints builder
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sensor_observation_constraints_empty_for_default_sensor() {
+        let sensor = SensorSpec::circular("cam", 0.3);
+        assert!(sensor_observation_constraints(&sensor, "earth").is_empty());
+    }
+
+    #[test]
+    fn sensor_observation_constraints_maps_all_fields() {
+        use crate::analysis::coverage::sensor::ObservationConstraints;
+        let sensor = SensorSpec::circular("cam", 0.3).with_constraints(ObservationConstraints {
+            illumination: IlluminationRequirement::Sunlit,
+            max_range_km: Some(1200.0),
+            min_solar_exclusion_rad: Some(0.3),
+        });
+        let chain = sensor_observation_constraints(&sensor, "earth");
+        let names: Vec<&str> = chain.iter().map(|c| c.name()).collect();
+        assert_eq!(names, vec!["range", "angular_separation", "illumination"]);
     }
 }

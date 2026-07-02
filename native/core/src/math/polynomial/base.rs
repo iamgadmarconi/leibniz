@@ -119,6 +119,10 @@ impl IndexTables {
     }
 
     /// Number of monomials of `degree` in N_VARS variables.
+    ///
+    /// # Panics
+    /// Panics if `degree > self.max_deg`: `psi` is only built for degrees
+    /// `0..=max_deg`, so a larger index is out of bounds.
     #[inline]
     pub fn monomial_count(&self, degree: usize) -> usize {
         self.psi[N_VARS][degree] as usize
@@ -193,6 +197,9 @@ pub fn encode_multiindex(
 /// Allocate a zero complex coefficient array for a single homogeneous degree.
 ///
 /// Size = `psi[N_VARS][degree]`.  Matches Python's `_make_poly`.
+///
+/// # Panics
+/// Panics if `degree > tables.max_deg` (via [`IndexTables::monomial_count`]).
 #[inline]
 pub fn make_poly(degree: usize, tables: &IndexTables) -> Vec<Complex<f64>> {
     let size = tables.monomial_count(degree);

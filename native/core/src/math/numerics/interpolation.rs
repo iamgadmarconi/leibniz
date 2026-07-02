@@ -252,7 +252,11 @@ pub fn hermite_resample_matrix(
 ) -> Vec<f64> {
     let n_src = source_times.len();
     let n_tgt = target_times.len();
-    if n_src == 0 || dim == 0 || source_flat.len() < n_src * dim {
+    if n_src == 0
+        || dim == 0
+        || source_flat.len() < n_src * dim
+        || source_derivatives_flat.len() < n_src * dim
+    {
         return Vec::new();
     }
 

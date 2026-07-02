@@ -127,10 +127,10 @@ pub(crate) fn build_n_body_model_spec(
 }
 
 pub(crate) fn build_hamiltonian_model_spec(
-    jac_h: Vec<Vec<Vec<f64>>>,
-    clmo: Vec<Vec<u32>>,
+    jac_h: &[Vec<Vec<f64>>],
+    clmo: &[Vec<u32>],
 ) -> LeibnizResult<ModelSpec> {
-    hamiltonian::build_spec(jac_h, clmo)
+    hamiltonian::build_spec(jac_h.to_vec(), clmo.to_vec())
 }
 
 #[cfg(test)]

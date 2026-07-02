@@ -2,9 +2,10 @@ use native_core::dynamics::{
     center_manifold::types::{CenterManifoldSeedingStrategy, CenterSectionCoord},
     cr3bp::{
         Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldMapRequest, Cr3bpCenterManifoldRequest,
-        Cr3bpHeteroclinicConnectionsRequest, Cr3bpLibrationPointId, Cr3bpLibrationPointsRequest,
-        Cr3bpManifoldRequest, Cr3bpOrbitFamilyRequest, Cr3bpOrbitFamilyTarget, Cr3bpService,
-        Cr3bpStateGeometryRequest, Cr3bpZenith, list_named_systems,
+        Cr3bpDynamicSystem, Cr3bpHeteroclinicConnectionsRequest, Cr3bpLibrationPointId,
+        Cr3bpLibrationPointsRequest, Cr3bpManifoldRequest, Cr3bpOrbitFamilyRequest,
+        Cr3bpOrbitFamilyTarget, Cr3bpService, Cr3bpStateGeometryRequest, Cr3bpZenith,
+        OrbitFamilySeedRequest, list_named_systems,
         service::{Cr3bpInitialConditionFamily, Cr3bpInitialConditionRequest},
     },
 };
@@ -13,8 +14,8 @@ use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 
 use crate::{
     support::{
-        common::to_py_err,
         py_arrays::{parse_fixed_array, parse_state_vector_6},
+        py_errors::to_py_err,
     },
     types::{
         dynamics::{
@@ -213,6 +214,38 @@ fn generate_cr3bp_orbit_family(
     })
 }
 
+/// Assemble a [`Cr3bpManifoldRequest`] from a resolved seed request and its
+/// manifold configuration.
+///
+/// This is the single source of truth for the seed+config -> request mapping,
+/// shared by the standalone manifold generator and both endpoints of the
+/// heteroclinic-connection solver.
+fn manifold_request(
+    system: &Cr3bpDynamicSystem,
+    seed_request: &OrbitFamilySeedRequest,
+    config: &ManifoldConfig,
+) -> PyResult<Cr3bpManifoldRequest> {
+    Ok(Cr3bpManifoldRequest {
+        system: system.clone(),
+        family: seed_request.family,
+        libration_point: seed_request.libration_point,
+        amplitude_x: seed_request.amplitude_x,
+        amplitude_z: seed_request.amplitude_z,
+        zenith: seed_request.zenith,
+        target_jacobi: seed_request.target_jacobi,
+        stable: config.stable,
+        direction: config.parse_direction()?,
+        step: config.step,
+        integration_fraction: config.integration_fraction,
+        eigenvector_index: config.eigenvector_index,
+        displacement: config.displacement,
+        dt: config.dt,
+        method: config.manifold_integrator(),
+        order: config.order,
+        propagation_steps: config.propagation_steps,
+    })
+}
+
 #[pyfunction]
 #[pyo3(signature = (system, seed, config))]
 fn generate_cr3bp_manifold(
@@ -228,25 +261,7 @@ fn generate_cr3bp_manifold(
     let direction = config.parse_direction()?;
     let stable = config.stable;
     let direction_str = direction.as_str().to_string();
-    let request = Cr3bpManifoldRequest {
-        system: system.clone(),
-        family,
-        libration_point,
-        amplitude_x: seed_request.amplitude_x,
-        amplitude_z: seed_request.amplitude_z,
-        zenith: seed_request.zenith,
-        target_jacobi: seed_request.target_jacobi,
-        stable,
-        direction,
-        step: config.step,
-        integration_fraction: config.integration_fraction,
-        eigenvector_index: config.eigenvector_index,
-        displacement: config.displacement,
-        dt: config.dt,
-        method: config.method_str(),
-        order: config.order,
-        propagation_steps: config.propagation_steps,
-    };
+    let request = manifold_request(&system, &seed_request, config)?;
     let result = py
         .detach(move || Cr3bpService::run_manifold(request))
         .map_err(to_py_err)?;
@@ -412,44 +427,8 @@ fn generate_cr3bp_heteroclinic_connections(
     let target_seed_request = target_seed.to_seed_request(&system)?;
 
     // Extract all data from borrowed Python types before releasing the GIL
-    let source_request = Cr3bpManifoldRequest {
-        system: system.clone(),
-        family: source_seed_request.family,
-        libration_point: source_seed_request.libration_point,
-        amplitude_x: source_seed_request.amplitude_x,
-        amplitude_z: source_seed_request.amplitude_z,
-        zenith: source_seed_request.zenith,
-        target_jacobi: source_seed_request.target_jacobi,
-        stable: source_config.stable,
-        direction: source_config.parse_direction()?,
-        step: source_config.step,
-        integration_fraction: source_config.integration_fraction,
-        eigenvector_index: source_config.eigenvector_index,
-        displacement: source_config.displacement,
-        dt: source_config.dt,
-        method: source_config.method_str(),
-        order: source_config.order,
-        propagation_steps: source_config.propagation_steps,
-    };
-    let target_request = Cr3bpManifoldRequest {
-        system: system.clone(),
-        family: target_seed_request.family,
-        libration_point: target_seed_request.libration_point,
-        amplitude_x: target_seed_request.amplitude_x,
-        amplitude_z: target_seed_request.amplitude_z,
-        zenith: target_seed_request.zenith,
-        target_jacobi: target_seed_request.target_jacobi,
-        stable: target_config.stable,
-        direction: target_config.parse_direction()?,
-        step: target_config.step,
-        integration_fraction: target_config.integration_fraction,
-        eigenvector_index: target_config.eigenvector_index,
-        displacement: target_config.displacement,
-        dt: target_config.dt,
-        method: target_config.method_str(),
-        order: target_config.order,
-        propagation_steps: target_config.propagation_steps,
-    };
+    let source_request = manifold_request(&system, &source_seed_request, source_config)?;
+    let target_request = manifold_request(&system, &target_seed_request, target_config)?;
 
     let plane_coord0 = section.plane_coord0.clone();
     let plane_coord1 = section.plane_coord1.clone();

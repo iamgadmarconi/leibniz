@@ -1,10 +1,19 @@
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
+/// A single typed value in a frame's `frame_params` map.
+///
+/// Frame types (e.g. `cr3bp_rotating`, `sun_inertial`) accept an optional set
+/// of named parameters; each parameter is carried as one of these variants and
+/// interpreted by [`Frame::parse`](crate::environment::frames::Frame::parse).
 #[derive(Clone, Debug, PartialEq)]
 pub enum FrameParamValue {
+    /// A boolean flag parameter.
     Bool(bool),
+    /// An integer-valued parameter.
     Int(i64),
+    /// A floating-point-valued parameter.
     Float(f64),
+    /// A string-valued parameter (e.g. a body name).
     String(String),
 }
 
@@ -18,6 +27,10 @@ pub(crate) fn normalize_body_name(body_name: &str, label: &str) -> LeibnizResult
     Ok(normalized)
 }
 
+/// Canonicalize a frame-type identifier for lookup.
+///
+/// Trims surrounding whitespace and lowercases the input so that frame-type
+/// parsing is case- and whitespace-insensitive (e.g. `" LVLH "` -> `"lvlh"`).
 pub fn normalize_frame_type(frame_type: &str) -> String {
     frame_type.trim().to_ascii_lowercase()
 }

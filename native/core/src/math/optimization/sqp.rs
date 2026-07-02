@@ -33,10 +33,24 @@ pub struct NlpProblem<'a> {
 }
 
 /// Run the SQP solver.
+///
+/// If the dimensions are inconsistent (`x0.len() != problem.n` or
+/// `problem.bounds.len() != problem.n`), the solver does not panic; it returns
+/// an [`OptimizationResult`] with [`TerminationReason::NumericalFailure`] and no
+/// iterations performed, so a caller-supplied dimension mismatch surfaces as an
+/// error result rather than aborting the process.
 pub fn solve(problem: &mut NlpProblem<'_>, x0: &[f64], options: &SqpOptions) -> OptimizationResult {
     let n = problem.n;
-    assert_eq!(x0.len(), n);
-    assert_eq!(problem.bounds.len(), n);
+    if x0.len() != n || problem.bounds.len() != n {
+        return OptimizationResult {
+            x: x0.to_vec(),
+            f: f64::INFINITY,
+            constraints: vec![],
+            iterations: 0,
+            f_evals: 0,
+            termination: TerminationReason::NumericalFailure,
+        };
+    }
 
     let lb: Vec<f64> = problem.bounds.iter().map(|b| b.lower).collect();
     let ub: Vec<f64> = problem.bounds.iter().map(|b| b.upper).collect();

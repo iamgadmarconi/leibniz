@@ -34,7 +34,8 @@ impl Nrlmsis21Backend {
                 ap: config.ap_history.unwrap_or([config.ap; 7]),
             },
         };
-        let model = MsisModel::new(None, config.epoch_day, config.epoch_utsec, weather)?;
+        let model = MsisModel::new(None, config.epoch_day, config.epoch_utsec, weather)
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             model: Mutex::new(model),
         })
@@ -51,7 +52,9 @@ impl Nrlmsis21Backend {
             .model
             .lock()
             .map_err(|_| "NRLMSIS2.1 model mutex poisoned".to_string())?;
-        let value = model.density_kg_m3(seconds_from_epoch, altitude_km, lat_deg, lon_deg)?;
+        let value = model
+            .density_kg_m3(seconds_from_epoch, altitude_km, lat_deg, lon_deg)
+            .map_err(|e| e.to_string())?;
         if value.is_finite() && value >= 0.0 {
             Ok(value)
         } else {

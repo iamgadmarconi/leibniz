@@ -84,11 +84,15 @@ pub(crate) fn batch_reframe_accel_diagnostics(
             request.reference_states,
             request.reference_times,
         )?;
-        Ok(request
+        request
             .diagnostics_list
             .iter()
-            .map(|d| d.as_ref().map(|diag| apply_rotations(diag, &rotations)))
-            .collect())
+            .map(|d| {
+                d.as_ref()
+                    .map(|diag| apply_rotations(diag, &rotations))
+                    .transpose()
+            })
+            .collect()
     } else {
         // Slow path: per-trajectory rotation matrices.
         request
@@ -107,7 +111,7 @@ pub(crate) fn batch_reframe_accel_diagnostics(
                     request.reference_states,
                     request.reference_times,
                 )?;
-                Ok(Some(apply_rotations(diag, &rotations)))
+                Ok(Some(apply_rotations(diag, &rotations)?))
             })
             .collect()
     }
@@ -141,7 +145,7 @@ pub(crate) fn reframe_accel_constant(
     )?;
     let n_samples = diagnostics.sample_times.len();
     let rotations = vec![rot; n_samples];
-    Ok(apply_rotations(diagnostics, &rotations))
+    apply_rotations(diagnostics, &rotations)
 }
 
 // ---------------------------------------------------------------------------
@@ -181,7 +185,7 @@ pub(crate) fn reframe_accel_diagnostics(
         reframe_ctx.trajectory_states,
         reframe_ctx.trajectory_times,
     )?;
-    Ok(apply_rotations(diag, &rotations))
+    apply_rotations(diag, &rotations)
 }
 
 // ---------------------------------------------------------------------------
@@ -322,9 +326,31 @@ fn compute_rotation_matrices(
 /// Layout of `values_flat`: for sample `i`, term `j` the offset is
 /// `(i * n_terms + j) * 3`.  Each rotation matrix is shared across all
 /// terms at the same sample index.
-fn apply_rotations(diag: &AccelDiagnostics, rotations: &[[[f64; 3]; 3]]) -> AccelDiagnostics {
+///
+/// # Errors
+///
+/// Returns [`LeibnizError::ValueError`] when `diag.values_flat.len()` does not
+/// equal `sample_times.len() * term_ids.len() * 3`. `AccelDiagnostics` has
+/// all-public fields and no enforced invariant tying these lengths together, so
+/// a caller-constructed diagnostics with a mismatched buffer is validated here
+/// rather than triggering an out-of-bounds slice index.
+fn apply_rotations(
+    diag: &AccelDiagnostics,
+    rotations: &[[[f64; 3]; 3]],
+) -> LeibnizResult<AccelDiagnostics> {
     let n_terms = diag.term_ids.len();
     let n_samples = diag.sample_times.len();
+    let expected_len = n_samples * n_terms * 3;
+    if diag.values_flat.len() != expected_len {
+        return Err(LeibnizError::ValueError(format!(
+            "AccelDiagnostics values_flat length {} does not match sample_times ({}) * term_ids ({}) * 3 = {}",
+            diag.values_flat.len(),
+            n_samples,
+            n_terms,
+            expected_len
+        )));
+    }
+
     let mut values_flat = Vec::with_capacity(diag.values_flat.len());
 
     for (i, rotation) in rotations.iter().enumerate().take(n_samples) {
@@ -340,11 +366,11 @@ fn apply_rotations(diag: &AccelDiagnostics, rotations: &[[[f64; 3]; 3]]) -> Acce
         }
     }
 
-    AccelDiagnostics {
+    Ok(AccelDiagnostics {
         sample_times: diag.sample_times.clone(),
         term_ids: diag.term_ids.clone(),
         values_flat,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -567,7 +593,7 @@ mod tests {
     fn apply_rotations_known_angle() {
         let diag = make_diagnostics(vec![0.0], vec!["a".into()], vec![1.0, 0.0, 0.0]);
         let rotations = vec![[[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]];
-        let result = apply_rotations(&diag, &rotations);
+        let result = apply_rotations(&diag, &rotations).unwrap();
         assert!((result.values_flat[0] - 0.0).abs() < 1e-12);
         assert!((result.values_flat[1] - 1.0).abs() < 1e-12);
         assert!((result.values_flat[2] - 0.0).abs() < 1e-12);
@@ -602,7 +628,7 @@ mod tests {
             vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
         );
         let identity = vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]];
-        let result = apply_rotations(&diag, &identity);
+        let result = apply_rotations(&diag, &identity).unwrap();
         assert_eq!(result.values_flat, diag.values_flat);
     }
 

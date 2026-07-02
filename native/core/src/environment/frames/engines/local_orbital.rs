@@ -168,8 +168,7 @@ pub(crate) fn transform_local_orbital(
         n_frame,
         sample_times,
         frame_ctx.frame_defining_times(),
-    )
-    .map_err(LeibnizError::ValueError)?;
+    )?;
 
     // Compute basis matrices + frame-defining spacecraft positions at sample times.
     let (sample_bases, sc_positions) = compute_basis_at_sample_times(
@@ -215,8 +214,7 @@ pub(crate) fn transform_local_orbital(
         n_traj,
         sample_times,
         frame_ctx.trajectory.trajectory_times,
-    )
-    .map_err(LeibnizError::ValueError)?;
+    )?;
 
     let brackets_frame = precompute_brackets(&traj_times, &frame_times);
     let brackets_sample = precompute_brackets(&traj_times, sample_times);

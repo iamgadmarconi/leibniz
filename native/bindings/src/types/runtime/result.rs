@@ -1,3 +1,11 @@
+//! Python-facing DTOs for propagation and maneuver-execution results.
+//!
+//! Wraps the responses returned by the propagation and maneuver services:
+//! single- and batch-propagation responses, per-event outcomes, acceleration
+//! diagnostics, cache statistics, and structured error info. These payloads
+//! carry ndarray state histories plus scalar metadata back to Python via
+//! getters and `to_dict`.
+
 use numpy::{IntoPyArray, PyArray1, PyArray2, ndarray::Array3};
 use pyo3::{
     prelude::*,
@@ -711,6 +719,10 @@ impl LeibnizErrorInfo {
             native_core::runtime::errors::LeibnizError::Integration(message) => Self {
                 kind: "integration".to_string(),
                 message,
+            },
+            err @ native_core::runtime::errors::LeibnizError::DimensionMismatch { .. } => Self {
+                kind: "dimension_mismatch".to_string(),
+                message: err.to_string(),
             },
             native_core::runtime::errors::LeibnizError::Runtime(message) => Self {
                 kind: "runtime".to_string(),

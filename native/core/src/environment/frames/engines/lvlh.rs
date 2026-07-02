@@ -1,27 +1,24 @@
-use super::FrameTransformResult;
-use crate::{
-    environment::frames::{FrameContext, rsw_basis_from_rv},
-    runtime::{context::Context, errors::LeibnizResult},
-};
-
-#[allow(dead_code)]
-pub(crate) fn transform(
-    ctx: &Context<'_>,
-    frame: &crate::environment::frames::Frame,
-    frame_ctx: &FrameContext<'_>,
-) -> LeibnizResult<FrameTransformResult> {
-    super::local_orbital::transform_local_orbital("lvlh", rsw_basis_from_rv, ctx, frame, frame_ctx)
-}
+//! LVLH (Local Vertical Local Horizontal) frame.
+//!
+//! LVLH uses the RSW (Radial-Along-track-Cross-track) basis. Production
+//! dispatch flows through `local_orbital::LocalOrbitalEngine`, which selects
+//! `rsw_basis_from_rv` for the LVLH/RTN/QSW local-orbital types; there is no
+//! separate per-frame transform entry point.
 
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, f64::consts::PI};
 
-    use super::*;
-    use crate::environment::{
-        bodies::BodyRegistry,
-        frames::{Frame, FrameBody, FrameBundle, FrameContext},
-        spice::SpiceBackend,
+    use crate::{
+        environment::{
+            bodies::BodyRegistry,
+            frames::{
+                Frame, FrameBody, FrameBundle, FrameContext,
+                engines::{FrameEngine, local_orbital::LocalOrbitalEngine},
+            },
+            spice::SpiceBackend,
+        },
+        runtime::{context::Context, errors::LeibnizResult},
     };
 
     const MU: f64 = 398_600.4418;
@@ -133,7 +130,9 @@ mod tests {
         };
 
         let frame = Frame::parse("lvlh", "earth", &HashMap::new()).unwrap();
-        let (result_bundle, result_states) = transform(&domain_context(), &frame, &ctx).unwrap();
+        let (result_bundle, result_states) = LocalOrbitalEngine
+            .transform(&domain_context(), &frame, &ctx)
+            .unwrap();
 
         // 1. Trajectory ≈ [0, 0, 0] — spacecraft is the origin
         let traj = result_states.unwrap();
@@ -256,7 +255,9 @@ mod tests {
         };
 
         let frame = Frame::parse("lvlh", "earth", &HashMap::new()).unwrap();
-        let (_result_bundle, result_states) = transform(&domain_context(), &frame, &ctx).unwrap();
+        let (_result_bundle, result_states) = LocalOrbitalEngine
+            .transform(&domain_context(), &frame, &ctx)
+            .unwrap();
         let traj = result_states.unwrap();
 
         // At t=0 both s/c are along +x, sc2 is 100 km further out.

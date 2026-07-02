@@ -150,25 +150,39 @@ fn build_lambert_output(solution: LambertSolution) -> Result<OperationOutput, Cl
 /// Mirror of [`LambertPorkchopSolution`] plus the resolved central body / mu.
 #[derive(Debug, Serialize)]
 pub struct PorkchopDtoOut {
+    /// Resolved central body the transfers are computed about.
     pub central_body: String,
+    /// Gravitational parameter of the central body (km^3/s^2).
     pub mu_km3_s2: f64,
+    /// Number of departure epochs in the grid.
     pub n_departures: usize,
+    /// Number of arrival epochs in the grid.
     pub n_arrivals: usize,
+    /// Count of feasible (finite-C3) grid cells.
     pub feasible_count: usize,
+    /// Departure epochs (TDB seconds past J2000), one per grid column.
     pub departures_et: Vec<f64>,
+    /// Arrival epochs (TDB seconds past J2000), one per grid row.
     pub arrivals_et: Vec<f64>,
+    /// Departure-grid index of the best (minimum-C3) transfer, when one exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_departure_index: Option<usize>,
+    /// Arrival-grid index of the best (minimum-C3) transfer, when one exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_arrival_index: Option<usize>,
+    /// Departure C3 of the best transfer (km^2/s^2), when one exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_c3_departure: Option<f64>,
+    /// Arrival v-infinity of the best transfer (km/s), when one exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_v_inf_arrival: Option<f64>,
+    /// Time of flight of the best transfer (days), when one exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_tof_days: Option<f64>,
+    /// Departure epoch of the best transfer (TDB seconds past J2000), when one exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_departure_epoch_et: Option<f64>,
+    /// Arrival epoch of the best transfer (TDB seconds past J2000), when one exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_arrival_epoch_et: Option<f64>,
 }
@@ -230,12 +244,19 @@ fn build_porkchop_output(
 /// Mirror of [`FlybyResult`] plus the body radius.
 #[derive(Debug, Serialize)]
 pub struct FlybyDtoOut {
+    /// Outgoing hyperbolic-excess velocity vector (km/s).
     pub v_inf_out_kms: [f64; 3],
+    /// Flyby turning angle between incoming and outgoing asymptotes (radians).
     pub turning_angle_rad: f64,
+    /// Eccentricity of the hyperbolic flyby conic.
     pub eccentricity: f64,
+    /// Semi-major axis of the flyby conic (km; negative for a hyperbola).
     pub semi_major_axis_km: f64,
+    /// Periapsis radius of the flyby (km).
     pub periapsis_radius_km: f64,
+    /// Impact parameter (aiming radius) of the flyby (km).
     pub impact_parameter_km: f64,
+    /// Radius of the flyby body (km).
     pub body_radius_km: f64,
 }
 

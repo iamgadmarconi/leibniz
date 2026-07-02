@@ -14,11 +14,11 @@ use pyo3::{
 
 use crate::{
     support::{
-        common::to_py_err,
         py_arrays::{
             flat_to_pyarray2, parse_matrix_2d_flat, parse_matrix_2d_flat_min_cols,
             validate_finite_array,
         },
+        py_errors::to_py_err,
     },
     types::{
         dynamics::propagation_request::PyPropagationRequest,

@@ -300,12 +300,16 @@ pub fn find_best_cell(solution: &LambertPorkchopSolution, include_arrival_dv: bo
     for ai in 0..solution.n_arrivals {
         for di in 0..n_dep {
             let flat = ai * n_dep + di;
-            let c3 = solution.c3_departure_grid[flat];
+            let Some(&c3) = solution.c3_departure_grid.get(flat) else {
+                continue;
+            };
             if !c3.is_finite() || c3 < 0.0 {
                 continue;
             }
             let metric = if include_arrival_dv {
-                let vinf = solution.v_inf_arrival_grid[flat];
+                let Some(&vinf) = solution.v_inf_arrival_grid.get(flat) else {
+                    continue;
+                };
                 if !vinf.is_finite() {
                     continue;
                 }

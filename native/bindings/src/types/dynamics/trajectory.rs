@@ -1,3 +1,13 @@
+//! Python-facing `Trajectory` DTO wrapping the core [`CoreTrajectory`].
+//!
+//! Exposes a propagated state history to Python as ndarrays plus metadata
+//! (epoch, frame, unit system, and state layout). The state matrix is stored
+//! row-major with one row per sample; the number of columns is fixed by the
+//! [`StateLayout`] (e.g. 6 for translational `[x, y, z, vx, vy, vz]`, 7 when a
+//! mass channel is present). Times are relative to the metadata epoch when one
+//! is set. Callers must preserve the column layout when round-tripping a
+//! trajectory back into the core representation.
+
 use native_core::{
     dynamics::{
         dynamics::context::{Cr3bpScaling, StateLayout, UnitSystem},
@@ -49,7 +59,7 @@ impl PublicStateLayout {
     }
 
     fn from_metadata(metadata: &TrajectoryMetadata) -> PyResult<Self> {
-        let dim = metadata.state_vector_dim();
+        let dim = metadata.state_layout.expected_dim();
         match (
             dim,
             metadata.supports_frame_conversion(),

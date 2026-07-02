@@ -1,4 +1,4 @@
-use super::{Frame, FrameBundle, FrameContext, FrameResult, service::FrameService};
+use super::{Frame, FrameBundle, FrameContext};
 use crate::runtime::{
     context::Context,
     errors::{LeibnizError, LeibnizResult},
@@ -111,10 +111,6 @@ impl FrameRequest {
         Ok(req.with_reference(reference_states, reference_times))
     }
 
-    pub(crate) fn body_names(&self) -> Vec<String> {
-        self.body_ephemeris.body_names()
-    }
-
     pub(crate) fn context(&self) -> FrameContext<'_> {
         FrameContext {
             body_ephemeris: &self.body_ephemeris,
@@ -128,10 +124,6 @@ impl FrameRequest {
                 reference_times: self.reference_times.as_deref(),
             },
         }
-    }
-
-    pub(crate) fn execute(&self, ctx: &Context<'_>, frame: &Frame) -> LeibnizResult<FrameResult> {
-        FrameService::execute(ctx, frame, &self.context())
     }
 }
 

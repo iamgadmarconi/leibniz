@@ -4,6 +4,7 @@ use crate::environment::atmosphere::nrlmsis21::{
         NMAG, NODES_NO, NODES_O1, NODES_TN, NSPLNO, NSPLO1, NUT, SPECMASS, TANH1, ZETA_A, ZETA_B,
         ZETA_F, ZETA_REF_NO, ZETA_REF_O1, ZETA_REF_OA, lnvmr,
     },
+    error::Nrlmsis21Error,
     gfn::{geomag, sfluxmod, utdep},
     state::MsisState,
     tfn::TnProfile,
@@ -94,7 +95,7 @@ pub fn dfnparm(
     ispec: usize,
     gf: &[f64; MAXNBF],
     tpro: &TnProfile,
-) -> Result<DnProfile, String> {
+) -> Result<DnProfile, Nrlmsis21Error> {
     let mut dpro = DnProfile::default();
     dpro.ispec = ispec;
     let lnvmr = lnvmr();
@@ -328,7 +329,7 @@ pub fn dfnparm(
                     );
             }
         }
-        _ => return Err(format!("Species {} not implemented", ispec)),
+        _ => return Err(Nrlmsis21Error::SpeciesNotImplemented(ispec)),
     }
 
     dpro.zeta_mi[0] = dpro.zeta_m - 2.0 * dpro.hml;
@@ -358,6 +359,14 @@ pub fn dfnparm(
             );
             let mut dotv = 0.0;
             for l in -5..=0 {
+                // Guard the spline index like `tfnx` does: for out-of-domain
+                // reference heights `bspline` returns `iz < 0` together with an
+                // all-zero basis table, so the corresponding `s_get(&si, l, 6)`
+                // factors are zero and contribute nothing. Skipping negative
+                // indices avoids a `usize` cast panic without changing `dotv`.
+                if iz + l < 0 {
+                    continue;
+                }
                 dotv += tpro.gamma[(iz + l) as usize] * s_get(&si, l, 6);
             }
             dpro.w_mi[i] = dotv + tpro.c_vs * delz + tpro.c_ws;
@@ -413,7 +422,9 @@ pub fn dfnparm(
             dpro.izref -= dpro.x_mi[4];
         }
     } else {
-        return Err("Integrals at reference height not available".into());
+        return Err(Nrlmsis21Error::Evaluation(
+            "Integrals at reference height not available".to_string(),
+        ));
     }
 
     if ispec == 4 {
@@ -455,7 +466,7 @@ pub fn dfnx(
     hrfact: f64,
     _tpro: &TnProfile,
     dpro: &DnProfile,
-) -> Result<f64, String> {
+) -> Result<f64, Nrlmsis21Error> {
     if z < dpro.zmin {
         return Ok(crate::environment::atmosphere::nrlmsis21::constants::RP_MISSING_DENSITY);
     }
@@ -522,7 +533,7 @@ pub fn dfnx(
     Ok(out)
 }
 
-pub fn pwmp(z: f64, zm: &[f64; 5], m: &[f64; 5], dmdz: &[f64; 5]) -> Result<f64, String> {
+pub fn pwmp(z: f64, zm: &[f64; 5], m: &[f64; 5], dmdz: &[f64; 5]) -> Result<f64, Nrlmsis21Error> {
     if z >= zm[4] {
         return Ok(m[4]);
     }
@@ -534,5 +545,5 @@ pub fn pwmp(z: f64, zm: &[f64; 5], m: &[f64; 5], dmdz: &[f64; 5]) -> Result<f64,
             return Ok(m[inode] + dmdz[inode] * (z - zm[inode]));
         }
     }
-    Err("Error in pwmp".into())
+    Err(Nrlmsis21Error::Evaluation("Error in pwmp".to_string()))
 }

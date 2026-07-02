@@ -8,12 +8,12 @@ use super::{
     service::{PropagationResponse, PropagationService},
 };
 use crate::{
-    analysis::observability::run_observed,
     dynamics::dynamics::providers::EnvironmentResolutionRequirements,
     mission::scenario::ScenarioSpec,
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
+        observability::run_observed,
     },
 };
 
@@ -31,14 +31,33 @@ pub enum BatchItemResult {
 }
 
 impl BatchItemResult {
+    /// Whether this item completed successfully.
     pub fn is_ok(&self) -> bool {
         matches!(self, Self::Ok(_))
     }
 
+    /// Whether this item failed.
     pub fn is_err(&self) -> bool {
         matches!(self, Self::Err(_))
     }
 
+    /// Convert into a standard [`Result`], preferable to [`unwrap`](Self::unwrap)
+    /// for non-panicking consumption of a batch item.
+    pub fn into_result(self) -> LeibnizResult<PropagationResponse> {
+        match self {
+            Self::Ok(response) => Ok(response),
+            Self::Err(error) => Err(error),
+        }
+    }
+
+    /// Unwrap the successful [`PropagationResponse`], mirroring
+    /// [`Result::unwrap`].
+    ///
+    /// Prefer [`into_result`](Self::into_result) in library code.
+    ///
+    /// # Panics
+    /// Panics if this is a [`BatchItemResult::Err`], including the contained
+    /// error in the panic message.
     pub fn unwrap(self) -> PropagationResponse {
         match self {
             Self::Ok(r) => r,
@@ -102,12 +121,50 @@ fn shared_scenario(request: &PropagationRequest) -> Option<&ScenarioSpec> {
 }
 
 fn request_time_span(request: &PropagationRequest) -> [f64; 2] {
-    let inputs = request
-        .execution_inputs()
-        .expect("batch propagation requests must expose execution inputs");
-    let start = inputs.t_eval.first().copied().unwrap_or(0.0);
-    let end = inputs.t_eval.last().copied().unwrap_or(start);
+    let t_eval = request.t_eval();
+    let start = t_eval.first().copied().unwrap_or(0.0);
+    let end = t_eval.last().copied().unwrap_or(start);
     [start, end]
+}
+
+/// A cloneable snapshot of an external error's display string and source
+/// chain, used to fan a shared-scenario resolution failure out to each batch
+/// member without losing the `LeibnizError::External` variant.
+///
+/// `LeibnizError::External` wraps a non-`Clone` `Box<dyn Error>`, so we cannot
+/// duplicate the original trait object. Capturing the display of the error and
+/// its `source()` preserves both the error's message and its provenance while
+/// keeping the reconstructed error in the `External` variant (rather than
+/// flattening it into an untyped `Runtime` string).
+#[derive(Debug)]
+struct ClonedExternalError {
+    message: String,
+    source: Option<Box<ClonedExternalError>>,
+}
+
+impl fmt::Display for ClonedExternalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ClonedExternalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
+    }
+}
+
+/// Recursively snapshot an error's display string and `source()` chain into a
+/// cloneable [`ClonedExternalError`].
+fn snapshot_error_chain(error: &(dyn std::error::Error + 'static)) -> ClonedExternalError {
+    ClonedExternalError {
+        message: error.to_string(),
+        source: error
+            .source()
+            .map(|src| Box::new(snapshot_error_chain(src))),
+    }
 }
 
 fn clone_batch_error(error: &LeibnizError) -> LeibnizError {
@@ -117,7 +174,18 @@ fn clone_batch_error(error: &LeibnizError) -> LeibnizError {
         LeibnizError::Integration(message) => LeibnizError::integration(message.clone()),
         LeibnizError::Runtime(message) => LeibnizError::runtime(message.clone()),
         LeibnizError::ValueError(message) => LeibnizError::value_error(message.clone()),
-        LeibnizError::External(error) => LeibnizError::runtime(error.to_string()),
+        LeibnizError::DimensionMismatch {
+            field,
+            expected,
+            actual,
+        } => LeibnizError::DimensionMismatch {
+            field: field.clone(),
+            expected: *expected,
+            actual: *actual,
+        },
+        LeibnizError::External(external) => {
+            LeibnizError::External(Box::new(snapshot_error_chain(external.as_ref())))
+        }
     }
 }
 
@@ -200,7 +268,15 @@ impl BatchPropagationService {
     /// Run a batch with an explicit cap on the number of rayon threads.
     ///
     /// `max_threads` of `None` uses the rayon default (typically = CPU cores).
-    /// A value of `Some(1)` forces sequential execution.
+    /// A value of `Some(1)` forces sequential execution. Individual item
+    /// failures do not abort the batch; they are captured as
+    /// [`BatchItemResult::Err`].
+    ///
+    /// # Errors
+    /// Returns a [`LeibnizError`](crate::runtime::errors::LeibnizError) if the
+    /// batch exceeds [`MAX_BATCH_SIZE`] or if constructing the bounded rayon
+    /// thread pool fails. Per-item propagation errors are reported in the
+    /// returned [`BatchPropagationResponse`], not via this `Err`.
     pub fn run_with_parallelism(
         requests: Vec<PropagationRequest>,
         ctx: Context<'_>,

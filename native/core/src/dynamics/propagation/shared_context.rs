@@ -61,19 +61,6 @@ impl SharedPropagationContext {
         Ok(Self::ModelOnly { model_spec })
     }
 
-    pub(crate) fn from_scenario(
-        scenario: &ScenarioSpec,
-        t_eval: &[f64],
-        ctx: Context<'_>,
-    ) -> LeibnizResult<Self> {
-        Self::from_scenario_with_requirements(
-            scenario,
-            t_eval,
-            ctx,
-            &EnvironmentResolutionRequirements::default(),
-        )
-    }
-
     pub(crate) fn from_scenario_with_requirements(
         scenario: &ScenarioSpec,
         t_eval: &[f64],
@@ -100,26 +87,11 @@ impl SharedPropagationContext {
         }
     }
 
-    pub(crate) fn environment(&self) -> Option<&Arc<dyn EnvironmentQuery>> {
-        match self {
-            Self::ScenarioResolved { environment, .. } => Some(environment),
-            Self::ModelOnly { .. } => None,
-        }
-    }
-
     pub(crate) fn environment_arc(&self) -> Option<Arc<dyn EnvironmentQuery>> {
         match self {
             Self::ScenarioResolved { environment, .. } => Some(Arc::clone(environment)),
             Self::ModelOnly { .. } => None,
         }
-    }
-
-    pub(crate) fn require_environment(
-        &self,
-        reason: &str,
-    ) -> LeibnizResult<&Arc<dyn EnvironmentQuery>> {
-        self.environment()
-            .ok_or_else(|| LeibnizError::validation(reason))
     }
 
     pub(crate) fn is_compatible_with_model(
@@ -246,17 +218,19 @@ mod tests {
             "shared propagation context should provide a model-only constructor"
         );
         assert!(
-            production_surface.contains("fn require_environment("),
-            "shared propagation context should provide an explicit environment gate"
-        );
-        assert!(
             production_surface
-                .contains("fn environment(&self) -> Option<&Arc<dyn EnvironmentQuery>>"),
+                .contains("fn environment_arc(&self) -> Option<Arc<dyn EnvironmentQuery>>"),
             "shared propagation context should expose the stored environment handle by variant"
         );
+        // The speculative convenience methods were trimmed: only the accessors
+        // the service actually consumes remain.
         assert!(
-            !production_surface.contains("fn require_environment(&self, reason: &str) -> LeibnizResult<&dyn EnvironmentQuery>"),
-            "shared propagation context should not expose borrowed dyn-environment signatures"
+            !production_surface.contains("fn require_environment("),
+            "speculative require_environment gate should be removed"
+        );
+        assert!(
+            !production_surface.contains("fn from_scenario("),
+            "speculative from_scenario default should be folded into its call site"
         );
     }
 
@@ -266,18 +240,13 @@ mod tests {
         let shared_context = SharedPropagationContext::from_registered_model(&model)
             .expect("registered two-body model should create a shared propagation context");
 
-        assert!(shared_context.environment().is_none());
-        let err = shared_context
-            .require_environment("registered-model analysis requires runtime world state")
-            .expect_err("model-only shared context should reject environment access");
-        assert!(
-            err.to_string()
-                .contains("registered-model analysis requires runtime world state")
-        );
+        assert!(shared_context.environment_arc().is_none());
     }
 
     #[test]
     fn scenario_context_keeps_environment_and_declared_model_spec() {
+        use crate::dynamics::dynamics::providers::EnvironmentResolutionRequirements;
+
         let ctx = test_context();
         let scenario = ScenarioSpec::new(
             DynamicsSpec::TwoBody,
@@ -288,13 +257,18 @@ mod tests {
             Vec::new(),
         )
         .expect("two-body scenario should build");
-        let shared_context = SharedPropagationContext::from_scenario(&scenario, &[0.0, 60.0], ctx)
-            .expect("scenario-backed context should resolve");
+        let shared_context = SharedPropagationContext::from_scenario_with_requirements(
+            &scenario,
+            &[0.0, 60.0],
+            ctx,
+            &EnvironmentResolutionRequirements::default(),
+        )
+        .expect("scenario-backed context should resolve");
 
-        assert!(shared_context.environment().is_some());
+        assert!(shared_context.environment_arc().is_some());
         assert!(matches!(
             shared_context
-                .require_environment("scenario-backed context should expose an environment")
+                .environment_arc()
                 .expect("scenario-backed context should expose an environment")
                 .dynamics(),
             crate::dynamics::dynamics::providers::ResolvedDynamicsData::TwoBody { .. }

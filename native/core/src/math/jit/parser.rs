@@ -1,12 +1,14 @@
-/// Recursive-descent parser for mathematical expressions.
-///
-/// Grammar (precedence low → high):
-///   expr   = term (('+' | '-') term)*
-///   term   = power (('*' | '/') power)*
-///   power  = unary ('^' power)?          // right-associative
-///   unary  = '-' unary | call
-///   call   = IDENT '(' args ')'  |  atom
-///   atom   = NUMBER | 't' | 'y' '[' NUMBER ']' | IDENT | '(' expr ')'
+//! Recursive-descent parser for mathematical expressions.
+//!
+//! Grammar (precedence low → high):
+//!   expr   = term (('+' | '-') term)*
+//!   term   = power (('*' | '/') power)*
+//!   power  = unary ('^' power)?          // right-associative
+//!   unary  = '-' unary | call
+//!   call   = IDENT '(' args ')'  |  atom
+//!   atom   = NUMBER | 't' | 'y' '[' NUMBER ']' | IDENT | '(' expr ')'
+
+use super::error::JitParseError;
 
 #[derive(Debug, Clone)]
 pub enum Ast {
@@ -97,7 +99,7 @@ impl Lexer {
         }
     }
 
-    fn next_token(&mut self) -> Result<Token, String> {
+    fn next_token(&mut self) -> Result<Token, JitParseError> {
         self.skip_whitespace();
         match self.peek() {
             None => Ok(Token::Eof),
@@ -149,12 +151,15 @@ impl Lexer {
                 }
                 _ if c.is_ascii_digit() || c == '.' => self.read_number(),
                 _ if c.is_ascii_alphabetic() || c == '_' => self.read_ident(),
-                _ => Err(format!("unexpected character: '{c}'")),
+                _ => Err(JitParseError::UnexpectedChar {
+                    ch: c,
+                    pos: self.pos,
+                }),
             },
         }
     }
 
-    fn read_number(&mut self) -> Result<Token, String> {
+    fn read_number(&mut self) -> Result<Token, JitParseError> {
         let start = self.pos;
         while let Some(c) = self.peek() {
             if c.is_ascii_digit() || c == '.' {
@@ -183,11 +188,11 @@ impl Lexer {
         let text: String = self.chars[start..self.pos].iter().collect();
         let value: f64 = text
             .parse()
-            .map_err(|_| format!("invalid number literal: '{text}'"))?;
+            .map_err(|_| JitParseError::InvalidNumber { text: text.clone() })?;
         Ok(Token::Number(value))
     }
 
-    fn read_ident(&mut self) -> Result<Token, String> {
+    fn read_ident(&mut self) -> Result<Token, JitParseError> {
         let start = self.pos;
         while let Some(c) = self.peek() {
             if c.is_ascii_alphanumeric() || c == '_' {
@@ -221,25 +226,29 @@ impl Parser {
         tok
     }
 
-    fn expect_rparen(&mut self) -> Result<(), String> {
+    fn expect_rparen(&mut self) -> Result<(), JitParseError> {
         if matches!(self.peek(), Token::RParen) {
             self.advance();
             Ok(())
         } else {
-            Err("expected ')'".into())
+            Err(JitParseError::ExpectedToken {
+                expected: "')'".into(),
+            })
         }
     }
 
-    fn expect_rbracket(&mut self) -> Result<(), String> {
+    fn expect_rbracket(&mut self) -> Result<(), JitParseError> {
         if matches!(self.peek(), Token::RBracket) {
             self.advance();
             Ok(())
         } else {
-            Err("expected ']'".into())
+            Err(JitParseError::ExpectedToken {
+                expected: "']'".into(),
+            })
         }
     }
 
-    fn parse_expr(&mut self) -> Result<Ast, String> {
+    fn parse_expr(&mut self) -> Result<Ast, JitParseError> {
         let mut node = self.parse_term()?;
         loop {
             match self.peek() {
@@ -259,7 +268,7 @@ impl Parser {
         Ok(node)
     }
 
-    fn parse_term(&mut self) -> Result<Ast, String> {
+    fn parse_term(&mut self) -> Result<Ast, JitParseError> {
         let mut node = self.parse_power()?;
         loop {
             match self.peek() {
@@ -279,7 +288,7 @@ impl Parser {
         Ok(node)
     }
 
-    fn parse_power(&mut self) -> Result<Ast, String> {
+    fn parse_power(&mut self) -> Result<Ast, JitParseError> {
         let base = self.parse_unary()?;
         if matches!(self.peek(), Token::Caret) {
             self.advance();
@@ -290,7 +299,7 @@ impl Parser {
         }
     }
 
-    fn parse_unary(&mut self) -> Result<Ast, String> {
+    fn parse_unary(&mut self) -> Result<Ast, JitParseError> {
         if matches!(self.peek(), Token::Minus) {
             self.advance();
             let inner = self.parse_unary()?;
@@ -300,7 +309,7 @@ impl Parser {
         }
     }
 
-    fn parse_call(&mut self) -> Result<Ast, String> {
+    fn parse_call(&mut self) -> Result<Ast, JitParseError> {
         if let Token::Ident(ref name) = self.peek().clone() {
             let name = name.clone();
 
@@ -308,12 +317,18 @@ impl Parser {
             if name == "pow" {
                 self.advance();
                 if !matches!(self.peek(), Token::LParen) {
-                    return Err("expected '(' after 'pow'".into());
+                    return Err(JitParseError::ExpectedToken {
+                        expected: "'(' after 'pow'".into(),
+                    });
                 }
                 self.advance();
                 let base = self.parse_expr()?;
                 if !matches!(self.peek(), Token::Comma) {
-                    return Err("pow() requires 2 arguments".into());
+                    return Err(JitParseError::ArityMismatch {
+                        name: "pow".into(),
+                        expected: 2,
+                        actual: 1,
+                    });
                 }
                 self.advance();
                 let exp = self.parse_expr()?;
@@ -324,7 +339,9 @@ impl Parser {
             if let Some(func) = resolve_func(&name) {
                 self.advance();
                 if !matches!(self.peek(), Token::LParen) {
-                    return Err(format!("expected '(' after function '{name}'"));
+                    return Err(JitParseError::ExpectedToken {
+                        expected: format!("'(' after function '{name}'"),
+                    });
                 }
                 self.advance();
                 let mut args = vec![self.parse_expr()?];
@@ -335,10 +352,11 @@ impl Parser {
                 self.expect_rparen()?;
                 let expected = func_arity(func);
                 if args.len() != expected {
-                    return Err(format!(
-                        "{name}() expects {expected} argument(s), got {}",
-                        args.len()
-                    ));
+                    return Err(JitParseError::ArityMismatch {
+                        name,
+                        expected,
+                        actual: args.len(),
+                    });
                 }
                 return Ok(Ast::Call(func, args));
             }
@@ -346,7 +364,7 @@ impl Parser {
         self.parse_atom()
     }
 
-    fn parse_atom(&mut self) -> Result<Ast, String> {
+    fn parse_atom(&mut self) -> Result<Ast, JitParseError> {
         match self.peek().clone() {
             Token::Number(v) => {
                 self.advance();
@@ -360,7 +378,9 @@ impl Parser {
                 }
                 if name == "y" {
                     if !matches!(self.peek(), Token::LBracket) {
-                        return Err("expected '[' after 'y'".into());
+                        return Err(JitParseError::ExpectedToken {
+                            expected: "'[' after 'y'".into(),
+                        });
                     }
                     self.advance();
                     if let Token::Number(idx) = self.peek().clone() {
@@ -369,7 +389,9 @@ impl Parser {
                         self.expect_rbracket()?;
                         return Ok(Ast::VarY(i));
                     }
-                    return Err("expected integer index inside y[...]".into());
+                    return Err(JitParseError::ExpectedToken {
+                        expected: "integer index inside y[...]".into(),
+                    });
                 }
                 if name == "pi" {
                     return Ok(Ast::Num(std::f64::consts::PI));
@@ -390,7 +412,9 @@ impl Parser {
                 let inner = self.parse_unary()?;
                 Ok(Ast::UnaryNeg(Box::new(inner)))
             }
-            other => Err(format!("unexpected token: {other:?}")),
+            other => Err(JitParseError::ExpectedToken {
+                expected: format!("an expression, found {other:?}"),
+            }),
         }
     }
 }
@@ -421,7 +445,13 @@ fn func_arity(f: Func) -> usize {
     }
 }
 
-pub fn parse(input: &str) -> Result<Ast, String> {
+/// Parse a mathematical expression into an [`Ast`].
+///
+/// # Errors
+/// Returns a [`JitParseError`] describing the first lexing or parsing failure
+/// (unexpected character, invalid number, missing token, function arity
+/// mismatch, or trailing tokens).
+pub fn parse(input: &str) -> Result<Ast, JitParseError> {
     let mut lexer = Lexer::new(input);
     let mut tokens = Vec::new();
     loop {
@@ -435,10 +465,9 @@ pub fn parse(input: &str) -> Result<Ast, String> {
     let mut parser = Parser::new(tokens);
     let ast = parser.parse_expr()?;
     if !matches!(parser.peek(), Token::Eof) {
-        return Err(format!(
-            "trailing tokens after expression: {:?}",
-            parser.peek()
-        ));
+        return Err(JitParseError::TrailingTokens {
+            detail: format!("{:?}", parser.peek()),
+        });
     }
     Ok(ast)
 }

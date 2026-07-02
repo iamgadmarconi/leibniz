@@ -7,7 +7,10 @@
 //! two paths agree on shape and semantics.
 
 use crate::{
-    analysis::coverage::grid::{CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary},
+    analysis::coverage::{
+        grid::{CoverageCell, CoverageGridSpec, CoverageResult, CoverageSummary},
+        sensor::FovGeometry,
+    },
     math::numerics::math::norm3,
 };
 
@@ -240,16 +243,86 @@ impl CellTrigCache {
     /// `[r·cos(lat)·cos(lon), r·cos(lat)·sin(lon), r·sin(lat)]`.
     #[inline]
     pub fn cell_ecef(&self, idx: usize, body_radius_km: f64) -> [f64; 3] {
-        let cl = self.cos_lat[idx];
-        let sl = self.sin_lat[idx];
-        let cg = self.cos_lon[idx];
-        let sg = self.sin_lon[idx];
-        [
-            body_radius_km * cl * cg,
-            body_radius_km * cl * sg,
-            body_radius_km * sl,
-        ]
+        trig_to_ecef(
+            self.sin_lat[idx],
+            self.cos_lat[idx],
+            self.sin_lon[idx],
+            self.cos_lon[idx],
+            body_radius_km,
+        )
     }
+}
+
+// ---------------------------------------------------------------------------
+// FOV membership
+// ---------------------------------------------------------------------------
+
+/// Continuous FOV switching value for a look direction expressed in the
+/// sensor frame (boresight along `[-1, 0, 0]`).
+///
+/// `g < 0`: inside the FOV. `g > 0`: outside. `g = 0`: FOV boundary.
+///
+/// This is the single canonical circular/rectangular FOV membership test:
+/// the access engine's `FovConstraint` returns it directly as a switching
+/// function, and the footprint-scan engine thresholds it (`g <= 0`) for its
+/// boolean per-cell visibility — so the FOV geometry lives in exactly one
+/// place and the two coverage-grid engines cannot drift apart.
+pub(crate) fn fov_boundary_offset(dir_sensor: [f64; 3], fov: FovGeometry) -> f64 {
+    match fov {
+        FovGeometry::Circular { half_angle_rad } => {
+            // Boresight in sensor frame is [-1, 0, 0].
+            let ds = norm3(dir_sensor);
+            if ds < 1e-15 {
+                return f64::INFINITY;
+            }
+            let cos_angle = (-dir_sensor[0] / ds).clamp(-1.0, 1.0);
+            let angle = cos_angle.acos();
+            angle - half_angle_rad
+        }
+        FovGeometry::Rectangular {
+            cross_track_rad,
+            along_track_rad,
+        } => {
+            // Boresight is [-1, 0, 0]. Target must be "in front" of sensor.
+            if -dir_sensor[0] <= 0.0 {
+                return f64::INFINITY;
+            }
+            let fwd = (-dir_sensor[0]).max(1e-15);
+            // Cross-track angle (W-axis / index 2 in RSW-derived sensor frame)
+            let cross_angle = dir_sensor[2].abs().atan2(fwd);
+            // Along-track angle (S-axis / index 1 in RSW-derived sensor frame)
+            let along_angle = dir_sensor[1].abs().atan2(fwd);
+            let g_cross = cross_angle - cross_track_rad;
+            let g_along = along_angle - along_track_rad;
+            // AND logic: both must be inside for access
+            g_cross.max(g_along)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cell ECEF geometry
+// ---------------------------------------------------------------------------
+
+/// Body-fixed ECEF position on a sphere of `body_radius_km` from precomputed
+/// cell trig values.
+///
+/// `[r·cos(lat)·cos(lon), r·cos(lat)·sin(lon), r·sin(lat)]` — shared by the
+/// SoA [`CellTrigCache`] (access engine) and the footprint engine's per-cell
+/// scan so the two paths use byte-identical geometry.
+#[inline]
+pub(crate) fn trig_to_ecef(
+    sin_lat: f64,
+    cos_lat: f64,
+    sin_lon: f64,
+    cos_lon: f64,
+    body_radius_km: f64,
+) -> [f64; 3] {
+    [
+        body_radius_km * cos_lat * cos_lon,
+        body_radius_km * cos_lat * sin_lon,
+        body_radius_km * sin_lat,
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -367,6 +440,42 @@ mod tests {
                 "cell {idx} ECEF magnitude {mag} != {r}"
             );
         }
+    }
+
+    #[test]
+    fn fov_boundary_offset_circular_signs() {
+        let fov = FovGeometry::Circular {
+            half_angle_rad: 10.0_f64.to_radians(),
+        };
+        // Along boresight: well inside.
+        assert!(fov_boundary_offset([-1.0, 0.0, 0.0], fov) < 0.0);
+        // 90° off boresight: outside.
+        assert!(fov_boundary_offset([0.0, 1.0, 0.0], fov) > 0.0);
+        // Degenerate zero direction: fail-safe outside.
+        assert_eq!(fov_boundary_offset([0.0, 0.0, 0.0], fov), f64::INFINITY);
+    }
+
+    #[test]
+    fn fov_boundary_offset_rectangular_signs() {
+        let fov = FovGeometry::Rectangular {
+            cross_track_rad: 20.0_f64.to_radians(),
+            along_track_rad: 5.0_f64.to_radians(),
+        };
+        // Along boresight: inside both axes.
+        assert!(fov_boundary_offset([-1.0, 0.0, 0.0], fov) < 0.0);
+        // 10° along-track offset exceeds the 5° along-track bound.
+        let a = 10.0_f64.to_radians();
+        assert!(fov_boundary_offset([-a.cos(), a.sin(), 0.0], fov) > 0.0);
+        // Behind the sensor: fail-safe outside.
+        assert_eq!(fov_boundary_offset([1.0, 0.0, 0.0], fov), f64::INFINITY);
+    }
+
+    #[test]
+    fn trig_to_ecef_matches_cell_trig_cache() {
+        let (sl, cl) = 0.7_f64.sin_cos();
+        let (sg, cg) = (-1.2_f64).sin_cos();
+        let p = trig_to_ecef(sl, cl, sg, cg, 6378.137);
+        assert!((norm3(p) - 6378.137).abs() < 1e-9);
     }
 
     #[test]

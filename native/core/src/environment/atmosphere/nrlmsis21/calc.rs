@@ -6,6 +6,7 @@ use crate::{
             ZETA_GAMMA,
         },
         dfn::{DnProfile, dfnparm, dfnx},
+        error::Nrlmsis21Error,
         gfn::{GfnCache, globe},
         state::MsisState,
         tfn::{TnProfile, tfnparm, tfnx},
@@ -179,7 +180,7 @@ pub fn msiscalc(
     gcache: &mut GfnCache,
     cache: &mut MsisCalcCache,
     input: MsisCalcInput,
-) -> Result<MsisCalcOutput, String> {
+) -> Result<MsisCalcOutput, Nrlmsis21Error> {
     state.ensure_initialized()?;
 
     let zeta = if state.uses_geodetic_altitude() {

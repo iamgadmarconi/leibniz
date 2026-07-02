@@ -10,6 +10,7 @@ use native_core::{
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 
+use crate::support::py_errors::to_py_err;
 use crate::types::{
     analysis::{
         access::{
@@ -64,7 +65,7 @@ fn compute_access_windows(
                 &ctx,
             )
         })
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(to_py_err)?;
 
     Ok(windows.into_iter().map(PyAccessWindow::from_core).collect())
 }
@@ -144,7 +145,7 @@ fn compute_scenario_access_windows(
             }
             Ok::<_, native_core::runtime::errors::LeibnizError>(results)
         })
-        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        .map_err(to_py_err)?;
 
     Ok(window_sets
         .into_iter()
@@ -224,7 +225,7 @@ fn compute_inter_satellite_access(
                 vec![&occlusion_constraint as &dyn AccessConstraint];
             AccessService::compute(&request, &constraint_refs, ctx)
         })
-        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        .map_err(to_py_err)?;
 
     Ok(windows.into_iter().map(PyAccessWindow::from_core).collect())
 }
@@ -291,7 +292,7 @@ fn compute_coverage_grid(
                 &ctx,
             )
         })
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(to_py_err)?;
 
     Ok(CoverageGridResult::from_core(&result))
 }

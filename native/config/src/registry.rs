@@ -3,15 +3,31 @@
 //! [`operations`] is the authoritative, static list of every operation the
 //! agent-native interface exposes. Each entry advertises whether the operation
 //! requires SPICE ephemerides and whether it is actually implemented in this
-//! build. During Phase 0 every operation is `implemented = false` and
-//! [`dispatch`] returns an `unsupported` error for all of them.
+//! build, and carries the handlers ([`dispatch`] / [`validate`] / [`example`],
+//! plus the schema emitter under the `schema` feature) that route it. The
+//! catalog is the single source of truth: adding an operation means adding one
+//! entry here, and every routing surface picks it up by lookup.
 
 use native_core::runtime::context::Context;
 use serde_json::Value;
 
 use crate::{OutputOptions, error::CliError};
 
-/// Metadata describing a single operation in the catalog.
+/// Run an operation: deserialize its `spec`, lower it, and execute the service.
+pub(crate) type RunFn =
+    fn(&str, Value, Context<'_>, Backend) -> Result<OperationOutput, CliError>;
+/// Validate an operation `spec` without invoking the (expensive) service.
+pub(crate) type ValidateFn = fn(&str, Value) -> Result<(), CliError>;
+/// Produce the canonical example envelope for an operation, when one exists.
+pub(crate) type ExampleFn = fn(&str) -> Option<Value>;
+/// Emit the JSON Schema for an operation's spec DTO.
+#[cfg(feature = "schema")]
+pub(crate) type SchemaFn = fn(&str) -> Result<Value, CliError>;
+
+/// Metadata describing a single operation in the catalog, together with the
+/// handlers that route it. The handler fields are skipped during
+/// serialization, so the catalog dump (`leibniz operations`) is unchanged by
+/// their presence.
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct OperationInfo {
     /// Stable operation name (e.g. `"propagate"`, `"cr3bp-manifold"`).
@@ -24,217 +40,404 @@ pub struct OperationInfo {
     pub needs_spice: bool,
     /// Whether this build actually implements the operation.
     pub implemented: bool,
+    /// Run the operation.
+    #[serde(skip)]
+    pub(crate) run: RunFn,
+    /// Validate the operation's spec.
+    #[serde(skip)]
+    pub(crate) validate: ValidateFn,
+    /// Canonical example envelope, when one exists.
+    #[serde(skip)]
+    pub(crate) example: ExampleFn,
+    /// JSON Schema for the operation's spec DTO.
+    #[cfg(feature = "schema")]
+    #[serde(skip)]
+    pub(crate) schema: SchemaFn,
+}
+
+// ── Handler adapters ─────────────────────────────────────────────────────────
+//
+// Per-module entry points that already match the shared handler signatures are
+// referenced directly in the catalog; the adapters below bridge the ones whose
+// signatures differ (no `operation` name, no `Context`, …).
+
+fn run_propagate(
+    _operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    crate::operations::propagate::run(spec, ctx, backend)
+}
+
+fn validate_propagate(_operation: &str, spec: Value) -> Result<(), CliError> {
+    crate::operations::propagate::validate(spec)
+}
+
+fn example_propagate(_operation: &str) -> Option<Value> {
+    Some(crate::operations::propagate::example())
+}
+
+fn run_unimplemented_transfer(
+    operation: &str,
+    _spec: Value,
+    _ctx: Context<'_>,
+    _backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    Err(crate::operations::transfers::unsupported(operation))
+}
+
+fn validate_unimplemented_transfer(operation: &str, _spec: Value) -> Result<(), CliError> {
+    Err(crate::operations::transfers::unsupported(operation))
+}
+
+fn run_cr3bp(
+    operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    _backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    crate::operations::cr3bp::run(operation, spec, ctx)
+}
+
+fn run_dynamics(
+    operation: &str,
+    spec: Value,
+    _ctx: Context<'_>,
+    _backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    crate::operations::dynamics::run(operation, spec)
 }
 
 /// The full, authoritative catalog of operations.
 pub fn operations() -> &'static [OperationInfo] {
-    const fn op(
-        operation: &'static str,
-        domain: &'static str,
-        summary: &'static str,
-        needs_spice: bool,
-    ) -> OperationInfo {
-        op_impl(operation, domain, summary, needs_spice, false)
-    }
-
-    const fn op_impl(
-        operation: &'static str,
-        domain: &'static str,
-        summary: &'static str,
-        needs_spice: bool,
-        implemented: bool,
-    ) -> OperationInfo {
-        OperationInfo {
-            operation,
-            domain,
-            summary,
-            needs_spice,
-            implemented,
-        }
-    }
+    use crate::operations::{analysis, cr3bp, dynamics, planning, transfers};
+    #[cfg(feature = "schema")]
+    use crate::schema::{
+        TransferFlybySchema, TransferLambertSchema, TransferMgaEnumerationSchema,
+        TransferPorkchopSchema, TransferTisserandSchema, schema_of, unavailable,
+    };
 
     static OPS: &[OperationInfo] = &[
         // Propagation
-        op_impl(
-            "propagate",
-            "propagation",
-            "Propagate a spacecraft state under a dynamics scenario",
-            false,
-            true,
-        ),
+        OperationInfo {
+            operation: "propagate",
+            domain: "propagation",
+            summary: "Propagate a spacecraft state under a dynamics scenario",
+            needs_spice: false,
+            implemented: true,
+            run: run_propagate,
+            validate: validate_propagate,
+            example: example_propagate,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::PropagationDto>,
+        },
         // Transfers
-        op_impl(
-            "transfer-lambert",
-            "transfer",
-            "Solve a Lambert two-point boundary-value transfer",
-            false,
-            true,
-        ),
-        op_impl(
-            "transfer-porkchop",
-            "transfer",
-            "Compute a porkchop grid of departure/arrival transfers",
-            true,
-            true,
-        ),
-        op(
-            "transfer-mga-named",
-            "transfer",
-            "Multi-gravity-assist transfer along a named body sequence",
-            true,
-        ),
-        op_impl(
-            "transfer-mga-enumeration",
-            "transfer",
-            "Enumerate multi-gravity-assist transfer sequences",
-            false,
-            true,
-        ),
-        op(
-            "transfer-mga-propagation",
-            "transfer",
-            "Propagated multi-gravity-assist transfer trajectory",
-            true,
-        ),
-        op(
-            "transfer-manifold",
-            "transfer",
-            "Manifold-based transfer construction",
-            false,
-        ),
-        op_impl(
-            "transfer-flyby",
-            "transfer",
-            "Single-body flyby transfer geometry",
-            true,
-            true,
-        ),
-        op_impl(
-            "transfer-tisserand",
-            "transfer",
-            "Tisserand-graph transfer exploration",
-            true,
-            true,
-        ),
+        OperationInfo {
+            operation: "transfer-lambert",
+            domain: "transfer",
+            summary: "Solve a Lambert two-point boundary-value transfer",
+            needs_spice: false,
+            implemented: true,
+            run: transfers::run,
+            validate: transfers::validate,
+            example: transfers::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<TransferLambertSchema>,
+        },
+        OperationInfo {
+            operation: "transfer-porkchop",
+            domain: "transfer",
+            summary: "Compute a porkchop grid of departure/arrival transfers",
+            needs_spice: true,
+            implemented: true,
+            run: transfers::run,
+            validate: transfers::validate,
+            example: transfers::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<TransferPorkchopSchema>,
+        },
+        OperationInfo {
+            operation: "transfer-mga-named",
+            domain: "transfer",
+            summary: "Multi-gravity-assist transfer along a named body sequence",
+            needs_spice: true,
+            implemented: false,
+            run: run_unimplemented_transfer,
+            validate: validate_unimplemented_transfer,
+            example: transfers::example,
+            #[cfg(feature = "schema")]
+            schema: unavailable,
+        },
+        OperationInfo {
+            operation: "transfer-mga-enumeration",
+            domain: "transfer",
+            summary: "Enumerate multi-gravity-assist transfer sequences",
+            needs_spice: false,
+            implemented: true,
+            run: transfers::run,
+            validate: transfers::validate,
+            example: transfers::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<TransferMgaEnumerationSchema>,
+        },
+        OperationInfo {
+            operation: "transfer-mga-propagation",
+            domain: "transfer",
+            summary: "Propagated multi-gravity-assist transfer trajectory",
+            needs_spice: true,
+            implemented: false,
+            run: run_unimplemented_transfer,
+            validate: validate_unimplemented_transfer,
+            example: transfers::example,
+            #[cfg(feature = "schema")]
+            schema: unavailable,
+        },
+        OperationInfo {
+            operation: "transfer-manifold",
+            domain: "transfer",
+            summary: "Manifold-based transfer construction",
+            needs_spice: false,
+            implemented: false,
+            run: run_unimplemented_transfer,
+            validate: validate_unimplemented_transfer,
+            example: transfers::example,
+            #[cfg(feature = "schema")]
+            schema: unavailable,
+        },
+        OperationInfo {
+            operation: "transfer-flyby",
+            domain: "transfer",
+            summary: "Single-body flyby transfer geometry",
+            needs_spice: true,
+            implemented: true,
+            run: transfers::run,
+            validate: transfers::validate,
+            example: transfers::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<TransferFlybySchema>,
+        },
+        OperationInfo {
+            operation: "transfer-tisserand",
+            domain: "transfer",
+            summary: "Tisserand-graph transfer exploration",
+            needs_spice: true,
+            implemented: true,
+            run: transfers::run,
+            validate: transfers::validate,
+            example: transfers::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<TransferTisserandSchema>,
+        },
         // CR3BP
-        op_impl(
-            "cr3bp-libration-points",
-            "cr3bp",
-            "Compute the five libration points of a CR3BP system",
-            false,
-            true,
-        ),
-        op_impl(
-            "cr3bp-initial-condition",
-            "cr3bp",
-            "Generate a CR3BP periodic-orbit initial condition",
-            false,
-            true,
-        ),
-        op_impl(
-            "cr3bp-orbit-family",
-            "cr3bp",
-            "Continue a CR3BP periodic-orbit family",
-            false,
-            true,
-        ),
-        op_impl(
-            "cr3bp-manifold",
-            "cr3bp",
-            "Compute stable/unstable manifolds of a CR3BP orbit",
-            false,
-            true,
-        ),
-        op_impl(
-            "cr3bp-center-manifold",
-            "cr3bp",
-            "Compute the CR3BP center manifold normal form",
-            false,
-            true,
-        ),
-        op_impl(
-            "cr3bp-center-manifold-map",
-            "cr3bp",
-            "Evaluate the CR3BP center-manifold Poincare map",
-            false,
-            true,
-        ),
-        op_impl(
-            "cr3bp-center-manifold-lift",
-            "cr3bp",
-            "Lift center-manifold coordinates to full phase space",
-            false,
-            true,
-        ),
-        op_impl(
-            "cr3bp-state-geometry",
-            "cr3bp",
-            "Compute CR3BP state geometry (energy, Jacobi constant, etc.)",
-            false,
-            true,
-        ),
-        op_impl(
-            "cr3bp-heteroclinic",
-            "cr3bp",
-            "Find CR3BP heteroclinic connections",
-            false,
-            true,
-        ),
+        OperationInfo {
+            operation: "cr3bp-libration-points",
+            domain: "cr3bp",
+            summary: "Compute the five libration points of a CR3BP system",
+            needs_spice: false,
+            implemented: true,
+            run: run_cr3bp,
+            validate: cr3bp::validate,
+            example: cr3bp::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::cr3bp::Cr3bpLibrationPointsDto>,
+        },
+        OperationInfo {
+            operation: "cr3bp-initial-condition",
+            domain: "cr3bp",
+            summary: "Generate a CR3BP periodic-orbit initial condition",
+            needs_spice: false,
+            implemented: true,
+            run: run_cr3bp,
+            validate: cr3bp::validate,
+            example: cr3bp::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::cr3bp::Cr3bpInitialConditionDto>,
+        },
+        OperationInfo {
+            operation: "cr3bp-orbit-family",
+            domain: "cr3bp",
+            summary: "Continue a CR3BP periodic-orbit family",
+            needs_spice: false,
+            implemented: true,
+            run: run_cr3bp,
+            validate: cr3bp::validate,
+            example: cr3bp::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::cr3bp::Cr3bpOrbitFamilyDto>,
+        },
+        OperationInfo {
+            operation: "cr3bp-manifold",
+            domain: "cr3bp",
+            summary: "Compute stable/unstable manifolds of a CR3BP orbit",
+            needs_spice: false,
+            implemented: true,
+            run: run_cr3bp,
+            validate: cr3bp::validate,
+            example: cr3bp::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::cr3bp::Cr3bpManifoldDto>,
+        },
+        OperationInfo {
+            operation: "cr3bp-center-manifold",
+            domain: "cr3bp",
+            summary: "Compute the CR3BP center manifold normal form",
+            needs_spice: false,
+            implemented: true,
+            run: run_cr3bp,
+            validate: cr3bp::validate,
+            example: cr3bp::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::cr3bp::Cr3bpCenterManifoldDto>,
+        },
+        OperationInfo {
+            operation: "cr3bp-center-manifold-map",
+            domain: "cr3bp",
+            summary: "Evaluate the CR3BP center-manifold Poincare map",
+            needs_spice: false,
+            implemented: true,
+            run: run_cr3bp,
+            validate: cr3bp::validate,
+            example: cr3bp::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::cr3bp::Cr3bpCenterManifoldMapDto>,
+        },
+        OperationInfo {
+            operation: "cr3bp-center-manifold-lift",
+            domain: "cr3bp",
+            summary: "Lift center-manifold coordinates to full phase space",
+            needs_spice: false,
+            implemented: true,
+            run: run_cr3bp,
+            validate: cr3bp::validate,
+            example: cr3bp::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::cr3bp::Cr3bpCenterManifoldLiftDto>,
+        },
+        OperationInfo {
+            operation: "cr3bp-state-geometry",
+            domain: "cr3bp",
+            summary: "Compute CR3BP state geometry (energy, Jacobi constant, etc.)",
+            needs_spice: false,
+            implemented: true,
+            run: run_cr3bp,
+            validate: cr3bp::validate,
+            example: cr3bp::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::cr3bp::Cr3bpStateGeometryDto>,
+        },
+        OperationInfo {
+            operation: "cr3bp-heteroclinic",
+            domain: "cr3bp",
+            summary: "Find CR3BP heteroclinic connections",
+            needs_spice: false,
+            implemented: true,
+            run: run_cr3bp,
+            validate: cr3bp::validate,
+            example: cr3bp::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::cr3bp::Cr3bpHeteroclinicDto>,
+        },
         // Continuation / correction
-        op_impl(
-            "continuation",
-            "continuation",
-            "Numerical continuation of a solution family",
-            false,
-            true,
-        ),
-        op_impl(
-            "correct",
-            "correction",
-            "Differential correction of a trajectory or orbit",
-            false,
-            true,
-        ),
+        OperationInfo {
+            operation: "continuation",
+            domain: "continuation",
+            summary: "Numerical continuation of a solution family",
+            needs_spice: false,
+            implemented: true,
+            run: run_dynamics,
+            validate: dynamics::validate,
+            example: dynamics::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::dynamics::ContinuationDto>,
+        },
+        OperationInfo {
+            operation: "correct",
+            domain: "correction",
+            summary: "Differential correction of a trajectory or orbit",
+            needs_spice: false,
+            implemented: true,
+            run: run_dynamics,
+            validate: dynamics::validate,
+            example: dynamics::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::dynamics::CorrectionDto>,
+        },
         // Access / coverage / ground-track
-        op_impl(
-            "access",
-            "access",
-            "Compute access windows between observer and target",
-            true,
-            true,
-        ),
-        op_impl(
-            "coverage-grid",
-            "coverage",
-            "Compute coverage over a geographic grid",
-            true,
-            true,
-        ),
-        op_impl(
-            "ground-track",
-            "coverage",
-            "Compute the ground track of a trajectory",
-            true,
-            true,
-        ),
+        OperationInfo {
+            operation: "access",
+            domain: "access",
+            summary: "Compute access windows between observer and target",
+            needs_spice: true,
+            implemented: true,
+            run: analysis::run,
+            validate: analysis::validate,
+            example: analysis::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::analysis::AccessDto>,
+        },
+        OperationInfo {
+            operation: "coverage-grid",
+            domain: "coverage",
+            summary: "Compute coverage over a geographic grid",
+            needs_spice: true,
+            implemented: true,
+            run: analysis::run,
+            validate: analysis::validate,
+            example: analysis::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::analysis::CoverageGridDto>,
+        },
+        OperationInfo {
+            operation: "ground-track",
+            domain: "coverage",
+            summary: "Compute the ground track of a trajectory",
+            needs_spice: true,
+            implemented: true,
+            run: analysis::run,
+            validate: analysis::validate,
+            example: analysis::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::analysis::GroundTrackDto>,
+        },
         // Planning / discovery
-        op_impl(
-            "plan",
-            "planning",
-            "Build a maneuver/mission plan from a high-level spec",
-            false,
-            true,
-        ),
-        op_impl(
-            "list-recipes",
-            "planning",
-            "List available high-level mission recipes",
-            false,
-            true,
-        ),
+        OperationInfo {
+            operation: "plan",
+            domain: "planning",
+            summary: "Build a maneuver/mission plan from a high-level spec",
+            needs_spice: false,
+            implemented: true,
+            run: planning::run,
+            validate: planning::validate,
+            example: planning::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::planning::PlanningDto>,
+        },
+        OperationInfo {
+            operation: "list-recipes",
+            domain: "planning",
+            summary: "List available high-level mission recipes",
+            needs_spice: false,
+            implemented: true,
+            run: planning::run,
+            validate: planning::validate,
+            example: planning::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::planning::PlanningDto>,
+        },
     ];
 
     OPS
+}
+
+/// Look up an operation's catalog entry by name.
+pub(crate) fn find(operation: &str) -> Option<&'static OperationInfo> {
+    operations().iter().find(|info| info.operation == operation)
+}
+
+/// The structured error for an operation name absent from the catalog.
+fn unknown_operation(operation: &str) -> CliError {
+    CliError::unsupported(format!("unknown operation '{operation}'"))
 }
 
 /// Capability level of the active SPICE backend.
@@ -278,9 +481,8 @@ impl OperationOutput {
 
 /// Dispatch an operation by name.
 ///
-/// During Phase 0, every known operation and any unknown name returns an
-/// `unsupported` [`CliError`]. Later phases replace individual match arms with
-/// real implementations that build core requests via the mirror DTOs.
+/// The catalog entry's `run` handler does the work; a name absent from the
+/// catalog returns an `unsupported` [`CliError`].
 pub fn dispatch(
     operation: &str,
     spec: Value,
@@ -288,57 +490,15 @@ pub fn dispatch(
     backend: Backend,
     _out: &OutputOptions,
 ) -> Result<OperationOutput, CliError> {
-    match operation {
-        "propagate" => crate::operations::propagate::run(spec, ctx, backend),
-        "transfer-lambert"
-        | "transfer-porkchop"
-        | "transfer-flyby"
-        | "transfer-tisserand"
-        | "transfer-mga-enumeration" => {
-            crate::operations::transfers::run(operation, spec, ctx, backend)
-        }
-        "transfer-mga-named" | "transfer-mga-propagation" | "transfer-manifold" => {
-            Err(crate::operations::transfers::unsupported(operation))
-        }
-        "cr3bp-libration-points"
-        | "cr3bp-initial-condition"
-        | "cr3bp-orbit-family"
-        | "cr3bp-manifold"
-        | "cr3bp-state-geometry"
-        | "cr3bp-heteroclinic"
-        | "cr3bp-center-manifold"
-        | "cr3bp-center-manifold-map"
-        | "cr3bp-center-manifold-lift" => crate::operations::cr3bp::run(operation, spec, ctx),
-        "access" | "coverage-grid" | "ground-track" => {
-            crate::operations::analysis::run(operation, spec, ctx, backend)
-        }
-        "plan" | "list-recipes" => crate::operations::planning::run(operation, spec, ctx, backend),
-        "correct" | "continuation" => crate::operations::dynamics::run(operation, spec),
-        other => {
-            let known = operations().iter().any(|o| o.operation == other);
-            if known {
-                Err(CliError::unsupported(format!(
-                    "operation '{other}' is not implemented in this build"
-                )))
-            } else {
-                Err(CliError::unsupported(format!(
-                    "unknown operation '{other}'"
-                )))
-            }
-        }
+    match find(operation) {
+        Some(info) => (info.run)(operation, spec, ctx, backend),
+        None => Err(unknown_operation(operation)),
     }
 }
 
 /// Return a canonical example envelope for an operation, when one exists.
 pub fn example(operation: &str) -> Option<Value> {
-    match operation {
-        "propagate" => Some(crate::operations::propagate::example()),
-        _ => crate::operations::transfers::example(operation)
-            .or_else(|| crate::operations::cr3bp::example(operation))
-            .or_else(|| crate::operations::analysis::example(operation))
-            .or_else(|| crate::operations::planning::example(operation))
-            .or_else(|| crate::operations::dynamics::example(operation)),
-    }
+    (find(operation)?.example)(operation)
 }
 
 /// Validate an operation `spec` by running its full `into_core` constructor
@@ -348,42 +508,9 @@ pub fn example(operation: &str) -> Option<Value> {
 /// not yet wired return an `unsupported` [`CliError`] so the caller can report
 /// "validation not yet available" distinctly from a genuine validation failure.
 pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
-    match operation {
-        "propagate" => crate::operations::propagate::validate(spec),
-        "transfer-lambert"
-        | "transfer-porkchop"
-        | "transfer-flyby"
-        | "transfer-tisserand"
-        | "transfer-mga-enumeration" => crate::operations::transfers::validate(operation, spec),
-        "transfer-mga-named" | "transfer-mga-propagation" | "transfer-manifold" => {
-            Err(crate::operations::transfers::unsupported(operation))
-        }
-        "cr3bp-libration-points"
-        | "cr3bp-initial-condition"
-        | "cr3bp-orbit-family"
-        | "cr3bp-manifold"
-        | "cr3bp-state-geometry"
-        | "cr3bp-heteroclinic"
-        | "cr3bp-center-manifold"
-        | "cr3bp-center-manifold-map"
-        | "cr3bp-center-manifold-lift" => crate::operations::cr3bp::validate(operation, spec),
-        "access" | "coverage-grid" | "ground-track" => {
-            crate::operations::analysis::validate(operation, spec)
-        }
-        "plan" | "list-recipes" => crate::operations::planning::validate(operation, spec),
-        "correct" | "continuation" => crate::operations::dynamics::validate(operation, spec),
-        other => {
-            let known = operations().iter().any(|o| o.operation == other);
-            if known {
-                Err(CliError::unsupported(format!(
-                    "validation for operation '{other}' is not yet available in this build"
-                )))
-            } else {
-                Err(CliError::unsupported(format!(
-                    "unknown operation '{other}'"
-                )))
-            }
-        }
+    match find(operation) {
+        Some(info) => (info.validate)(operation, spec),
+        None => Err(unknown_operation(operation)),
     }
 }
 
@@ -430,5 +557,13 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn unknown_operation_is_rejected_by_dispatch_surfaces() {
+        let err = validate("does-not-exist", Value::Null).expect_err("unknown op must fail");
+        assert_eq!(err.kind, crate::error::ErrorKind::Unsupported);
+        assert!(err.message.contains("unknown operation 'does-not-exist'"));
+        assert!(example("does-not-exist").is_none());
     }
 }

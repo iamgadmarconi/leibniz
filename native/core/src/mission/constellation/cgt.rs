@@ -99,9 +99,14 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
 /// and `K' = R % D`. Requires `gcd(K', D) == 1` (coprime).
 ///
 /// For each offset `k` in `1..D`, solve `d * K' ≡ k (mod D)`.
+///
+/// Degenerate inputs (`days == 0` or `revolutions == 0`) have no valid subcycle
+/// decomposition and yield an empty table rather than panicking.
 pub fn bezout_subcycles(revolutions: u32, days: u32) -> Vec<SubcycleEntry> {
-    assert!(days > 0, "days must be > 0");
-    assert!(revolutions > 0, "revolutions must be > 0");
+    if days == 0 || revolutions == 0 {
+        // No valid subcycle decomposition for degenerate inputs.
+        return Vec::new();
+    }
 
     let k_prime = revolutions % days;
     let s_d = 360.0 / revolutions as f64;
@@ -111,7 +116,10 @@ pub fn bezout_subcycles(revolutions: u32, days: u32) -> Vec<SubcycleEntry> {
         return Vec::new();
     }
 
-    let inv = mod_inverse(k_prime as i64, days as i64).expect("K' and D must be coprime");
+    let Some(inv) = mod_inverse(k_prime as i64, days as i64) else {
+        // Coprimality was checked above, but guard defensively rather than panic.
+        return Vec::new();
+    };
 
     let mut table = Vec::with_capacity(days as usize - 1);
     for k in 1..days {

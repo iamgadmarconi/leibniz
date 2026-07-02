@@ -491,27 +491,60 @@ class Transfer:
             config = MgaOptimizeConfig()
 
         tof_upper = config.tof_upper_seconds(len(normalized))
-        native_kwargs = config.to_native_kwargs(len(normalized))
+        kw = config.to_native_kwargs(len(normalized))
 
-        raw = _native.solve_mga_transfer(
-            sequence=normalized,
-            t0_bounds=[t0_lo, t0_hi],
-            total_tof_upper_seconds=tof_upper,
-            ctx=ctx.native,
+        sequence_config = _native.MgaSequenceConfig(
+            normalized,
+            [t0_lo, t0_hi],
+            tof_upper,
             central_body=self._central_body,
+        )
+        bounds = _native.MgaBoundsConfig(
+            launch_vinf_bounds=kw["launch_vinf_bounds"],
+            tof_bounds_days=kw["tof_bounds_days"],
+            launch_dir_u_bounds=kw["launch_dir_u_bounds"],
+            launch_dir_v_bounds=kw["launch_dir_v_bounds"],
+            tof_bounds_per_leg_days=kw.get("tof_bounds_per_leg_days"),
+            alpha_bounds_per_leg=kw.get("alpha_bounds_per_leg"),
+            rp_bounds_per_flyby=kw.get("rp_bounds_per_flyby"),
+            gamma_bounds_per_flyby=kw.get("gamma_bounds_per_flyby"),
+            total_tof_bounds_days=kw.get("total_tof_bounds_days"),
+        )
+        mission = _native.MgaMissionConfig(
             trajectory_model=trajectory_model,
             mission_mode=mission_mode,
             departure_altitude_km=departure_altitude_km,
             arrival_altitude_km=arrival_altitude_km,
             arrival_eccentricity=arrival_eccentricity,
+            max_c3=kw.get("max_c3"),
+            max_arrival_vinf=kw.get("max_arrival_vinf"),
+        )
+        optimizer = _native.MgaOptimizerOptions(
+            algorithm=kw["algorithm"],
             max_revolutions=max_revolutions,
             allow_short_way=allow_short_way,
             allow_long_way=allow_long_way,
             allow_right_branch=allow_right_branch,
             allow_left_branch=allow_left_branch,
             max_family_combinations=max_family_combinations,
+            population_size=kw["population_size"],
+            generations=kw["generations"],
+            enable_sqp_refinement=kw["enable_sqp_refinement"],
+            sqp_refinement_count=kw["sqp_refinement_count"],
+            sqp_max_iterations=kw["sqp_max_iterations"],
+            sqp_finite_diff_step=kw["sqp_finite_diff_step"],
+            mbh_stop=kw["mbh_stop"],
+            mbh_perturb=kw["mbh_perturb"],
+            seed=kw["seed"],
+        )
+
+        raw = _native.solve_mga_transfer(
+            sequence=sequence_config,
+            bounds=bounds,
+            mission=mission,
+            optimizer=optimizer,
             custom_target=custom_target,
-            **native_kwargs,
+            ctx=ctx.native,
         )
 
         return raw

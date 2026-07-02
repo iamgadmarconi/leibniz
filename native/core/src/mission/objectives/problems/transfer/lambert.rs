@@ -230,12 +230,18 @@ fn solve_lambert_arc_nbody(
         )?;
         let n = result.times.len();
         let dim = model.dim();
-        let idx = (n - 1) * dim;
-        [
-            result.states_flat[idx + 3],
-            result.states_flat[idx + 4],
-            result.states_flat[idx + 5],
-        ]
+        let Some(last) = n.checked_sub(1) else {
+            return Err(LeibnizError::runtime(
+                "n-body Lambert propagation returned no integration steps",
+            ));
+        };
+        let idx = last * dim;
+        let last_state = result.states_flat.get(idx..idx + 6).ok_or_else(|| {
+            LeibnizError::runtime(
+                "n-body Lambert propagation state buffer is shorter than the reported step count",
+            )
+        })?;
+        [last_state[3], last_state[4], last_state[5]]
     };
 
     // Departure burn

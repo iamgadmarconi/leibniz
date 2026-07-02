@@ -1,3 +1,11 @@
+//! Transfer and trajectory-design subsystem.
+//!
+//! Groups the transfer strategies (CR3BP manifold connections, Lambert
+//! solves and porkchop scans, flybys, Tisserand grids, and MGA-family
+//! optimization) behind a single [`service::TransferService`] dispatcher.
+//! [`types`] defines the public request ([`types::TransferSpec`]) and result
+//! ([`types::TransferResult`]) surface shared across those strategies.
+
 pub mod flyby;
 pub mod kepler;
 pub mod lambert;
@@ -18,7 +26,7 @@ pub use manifold::{
     ManifoldConnectionsBranchSpec, ManifoldConnectionsOptions, ManifoldConnectionsSectionSpec,
     ManifoldConnectionsSpec, TrajectoryTimeDirection,
 };
-pub use registry::{TransferStrategyDescriptor, TransferStrategyId};
+pub use registry::TransferStrategyId;
 pub use request::TransferRequest;
 pub use service::{PreparedTransfer, TransferService};
 pub use types::{
