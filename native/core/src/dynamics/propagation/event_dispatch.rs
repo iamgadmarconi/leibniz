@@ -8,7 +8,8 @@
 
 use super::events::{EventLocator, EventOptions};
 use crate::{
-    dynamics::{dynamics::PropagationDynamics, integrators::EventFn},
+    dynamics::{dynamics::DynamicsModel, integrators::EventFn},
+    math::numerics::rootfinding::brent_try,
     runtime::errors::LeibnizResult,
 };
 
@@ -104,11 +105,71 @@ pub(crate) fn segment_output_grid(
 pub(crate) struct EventDispatcher {
     locators: Vec<EventLocator>,
     options: EventOptions,
+    /// When enabled, detected events are refined via
+    /// [`check_crossings`](Self::check_crossings)/[`refine`](Self::refine) and
+    /// characterized into an [`EventAction::ResetState`] so the enriched
+    /// crossing state is recorded. Disabled by default so the integrator's
+    /// built-in event detection remains the sole per-step hot path.
+    refined_events: bool,
 }
 
 impl EventDispatcher {
     pub(crate) fn new(locators: Vec<EventLocator>, options: EventOptions) -> Self {
-        Self { locators, options }
+        Self {
+            locators,
+            options,
+            refined_events: false,
+        }
+    }
+
+    /// Enable or disable refined-event enrichment.
+    ///
+    /// This toggles only the *post-detection* enrichment path
+    /// ([`enrich_event`](Self::enrich_event)); it never adds work to the
+    /// integrator's per-step loop, which continues to rely on the built-in
+    /// `brent_try`-based detection via `build_event_fn`.
+    pub(crate) fn with_refined_events(mut self, enabled: bool) -> Self {
+        self.refined_events = enabled;
+        self
+    }
+
+    /// Whether refined-event enrichment is enabled.
+    pub(crate) fn refined_events_enabled(&self) -> bool {
+        self.refined_events
+    }
+
+    /// Enrich an already-detected event using the dispatcher's
+    /// detection/refinement/characterization API.
+    ///
+    /// Given the integrator-reported bracketing states around a crossing
+    /// (`t_prev`/`y_prev` → `t_curr`/`y_curr`), this runs
+    /// [`check_crossings`](Self::check_crossings) to locate the crossing,
+    /// [`refine`](Self::refine) (which delegates to the shared `brent_try`) to
+    /// pin its epoch and state, and [`characterize`](Self::characterize) to
+    /// decide the follow-up [`EventAction`]. It operates purely on
+    /// already-computed state and does not touch the integrator hot loop.
+    ///
+    /// Returns `Ok(None)` when no crossing is bracketed (e.g. the direction
+    /// filter rejected it), in which case the caller keeps its built-in record.
+    ///
+    /// # Errors
+    /// Propagates any error returned by `dynamics.rhs` during refinement.
+    pub(crate) fn enrich_event(
+        &self,
+        dynamics: &dyn DynamicsModel,
+        t_prev: f64,
+        y_prev: &[f64],
+        t_curr: f64,
+        y_curr: &[f64],
+        scratch: &mut Vec<EventCrossing>,
+    ) -> LeibnizResult<Option<(RefinedEvent, EventAction)>> {
+        self.check_crossings(t_prev, y_prev, t_curr, y_curr, scratch);
+        let Some(crossing) = scratch.first() else {
+            return Ok(None);
+        };
+        let refined = self.refine(crossing, dynamics, y_prev, y_curr)?;
+        let action = self.characterize(&refined);
+        Ok(Some((refined, action)))
     }
 
     /// Build an `EventFn` from the first locator for use with the
@@ -175,99 +236,71 @@ impl EventDispatcher {
         }
     }
 
-    /// Refine a detected crossing to the specified tolerance using
-    /// Brent's method. Times come from the crossing; state vectors
-    /// are passed separately because `EventCrossing` is lightweight
-    /// (no state allocation).
+    /// Refine a detected crossing to the specified tolerance.
+    ///
+    /// Delegates the root search to the crate's shared
+    /// [`brent_try`](crate::math::numerics::rootfinding::brent_try) solver —
+    /// the same bracketed root finder the integrators (rk45/dop853/fixed) use
+    /// for event refinement — rather than carrying an inline copy. The
+    /// switching function is evaluated on the linearly interpolated state
+    /// between `y_prev` and `y_curr`, and a single RHS evaluation is performed
+    /// at each probe to surface dynamics errors (propagated via `?`).
+    ///
+    /// Times come from the crossing; state vectors are passed separately
+    /// because `EventCrossing` is lightweight (no state allocation).
+    ///
+    /// # Errors
+    /// Propagates any error returned by `dynamics.rhs` during refinement.
     pub(crate) fn refine(
         &self,
         crossing: &EventCrossing,
-        dynamics: &dyn PropagationDynamics,
+        dynamics: &dyn DynamicsModel,
         y_prev: &[f64],
         y_curr: &[f64],
     ) -> LeibnizResult<RefinedEvent> {
         let locator = &self.locators[crossing.event_index];
         let event_fn = locator.build_event_fn_unchecked();
         let xtol = self.options.xtol;
-        let gtol = self.options.gtol;
 
-        // Helper closure to evaluate the event function at a given state
-        let eval_g = |t: f64, state: &[f64]| -> f64 {
-            match &event_fn {
-                crate::dynamics::integrators::EventFn::Surface(surface) => surface.eval(t, state),
-                _ => 0.0,
-            }
-        };
-
-        // Brent's method for root finding in [t_prev, t_curr]
-        let mut a = crossing.t_prev;
-        let mut b = crossing.t_curr;
-        let mut fa = crossing.g_prev;
-        let mut fb = crossing.g_curr;
-        let mut c = a;
-        let mut fc = fa;
-        let mut d = b - a;
-        let mut e = d;
-
-        // Interpolate state at a given fraction between prev and curr
         let dim = y_prev.len();
-        let mut state_buf = vec![0.0; dim];
-        let mut dy_buf = vec![0.0; dim];
+        let t_prev = crossing.t_prev;
+        let t_curr = crossing.t_curr;
+        let span = t_curr - t_prev;
 
-        // Best state so far (at b)
-        let mut best_state = y_curr.to_vec();
-
-        let max_iter = 50;
-        for _ in 0..max_iter {
-            if (b - a).abs() < xtol || fb.abs() < gtol {
-                break;
-            }
-
-            if (fb - fc).abs() > 1.0e-30 && (fa - fc).abs() > 1.0e-30 {
-                // Inverse quadratic interpolation
-                let s = a * fb * fc / ((fa - fb) * (fa - fc))
-                    + b * fa * fc / ((fb - fa) * (fb - fc))
-                    + c * fa * fb / ((fc - fa) * (fc - fb));
-                if s > a.min(b) && s < a.max(b) && (s - b).abs() < 0.5 * e.abs() {
-                    d = s - b;
-                    e = d;
-                } else {
-                    d = 0.5 * (a - b);
-                    e = d;
-                }
-            } else {
-                // Bisection
-                d = 0.5 * (a - b);
-                e = d;
-            }
-
-            let midpoint = b + d;
-            // Interpolate state at midpoint
-            let frac = if (crossing.t_curr - crossing.t_prev).abs() > 1.0e-30 {
-                (midpoint - crossing.t_prev) / (crossing.t_curr - crossing.t_prev)
+        // Interpolate the state linearly at time `t` between the bracket ends.
+        let interpolate_state = |t: f64, buf: &mut [f64]| {
+            let frac = if span.abs() > 1.0e-30 {
+                (t - t_prev) / span
             } else {
                 0.5
             };
             for i in 0..dim {
-                state_buf[i] = y_prev[i] + frac * (y_curr[i] - y_prev[i]);
+                buf[i] = y_prev[i] + frac * (y_curr[i] - y_prev[i]);
             }
+        };
 
-            // Use a single RHS evaluation to verify the state is physically
-            // consistent at the interpolated midpoint.
-            dynamics.rhs(midpoint, &state_buf, &mut dy_buf)?;
+        // Fallible switching-function closure evaluated on the interpolated
+        // state, with a RHS consistency check at each probe.
+        let mut state_buf = vec![0.0; dim];
+        let mut dy_buf = vec![0.0; dim];
+        let mut g_at = |t: f64| -> LeibnizResult<f64> {
+            interpolate_state(t, &mut state_buf);
+            dynamics.rhs(t, &state_buf, &mut dy_buf)?;
+            let g = match &event_fn {
+                crate::dynamics::integrators::EventFn::Surface(surface) => {
+                    surface.eval(t, &state_buf)
+                }
+                _ => 0.0,
+            };
+            Ok(g)
+        };
 
-            let fm = eval_g(midpoint, &state_buf);
-            c = b;
-            fc = fb;
-            if fa * fm < 0.0 {
-                b = midpoint;
-                fb = fm;
-                best_state = state_buf.clone();
-            } else {
-                a = midpoint;
-                fa = fm;
-            }
-        }
+        // Shared bracketed root finder over [t_prev, t_curr].
+        let t_event = brent_try(&mut g_at, t_prev, t_curr, xtol, 50)?.unwrap_or(t_curr);
+
+        // Refined state at the located crossing time.
+        let mut best_state = vec![0.0; dim];
+        interpolate_state(t_event, &mut best_state);
 
         let direction = if crossing.g_curr > crossing.g_prev {
             1
@@ -279,18 +312,25 @@ impl EventDispatcher {
 
         Ok(RefinedEvent {
             event_index: crossing.event_index,
-            t_event: b,
+            t_event,
             state: best_state,
             direction,
         })
     }
 
-    /// Characterize a refined event (terminal, logging, maneuver trigger).
-    /// This method is infallible.
+    /// Characterize a refined event into the action the propagator should take.
+    ///
+    /// A terminal event stops propagation ([`EventAction::Stop`]). A
+    /// non-terminal event continues past the crossing; when the dispatcher is
+    /// in refined-event mode the refined state is threaded back into the
+    /// propagation via [`EventAction::ResetState`] so downstream consumers see
+    /// the exact crossing state, otherwise it is a plain
+    /// [`EventAction::Continue`]. This method is infallible.
     pub(crate) fn characterize(&self, event: &RefinedEvent) -> EventAction {
-        let _event_index = event.event_index;
         if self.options.terminal {
             EventAction::Stop
+        } else if self.refined_events {
+            EventAction::ResetState(event.state.clone())
         } else {
             EventAction::Continue
         }
@@ -300,7 +340,107 @@ impl EventDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamics::propagation::events::EventOptions;
+    use crate::dynamics::{
+        dynamics::{DynamicsModel, context::DynamicsContext},
+        propagation::events::EventOptions,
+    };
+
+    /// Minimal linear-drift model: constant velocity, so `x(t) = x0 + vx*t`.
+    /// The `plane_crossing` event on component 0 has a single zero-crossing.
+    struct LinearDriftModel;
+
+    impl DynamicsModel for LinearDriftModel {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &'static str {
+            "linear-drift-test"
+        }
+        fn dim(&self) -> usize {
+            6
+        }
+        fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+            // position derivative = velocity, velocity derivative = 0
+            dy[0] = y[3];
+            dy[1] = y[4];
+            dy[2] = y[5];
+            dy[3] = 0.0;
+            dy[4] = 0.0;
+            dy[5] = 0.0;
+            Ok(())
+        }
+        fn context(&self) -> DynamicsContext {
+            DynamicsContext::inertial_translational()
+        }
+    }
+
+    #[test]
+    fn enrich_event_refines_and_resets_state_for_non_terminal_events() {
+        // plane_crossing at x = 0; non-terminal so characterize yields ResetState.
+        let dispatcher = EventDispatcher::new(
+            vec![EventLocator::PlaneCrossing {
+                component: 0,
+                value: 0.0,
+            }],
+            EventOptions {
+                direction: 0,
+                terminal: false,
+                xtol: 1.0e-12,
+                gtol: 1.0e-12,
+            },
+        )
+        .with_refined_events(true);
+        assert!(dispatcher.refined_events_enabled());
+
+        let model = LinearDriftModel;
+        // Start at x = +1, drift to x = -1 over [0, 2]: crosses x = 0 at t = 1.
+        let y_prev = [1.0, 0.0, 0.0, -1.0, 0.0, 0.0];
+        let y_curr = [-1.0, 0.0, 0.0, -1.0, 0.0, 0.0];
+
+        let mut scratch = Vec::new();
+        let (refined, action) = dispatcher
+            .enrich_event(&model, 0.0, &y_prev, 2.0, &y_curr, &mut scratch)
+            .expect("enrichment should not error")
+            .expect("a crossing should be bracketed");
+
+        // brent_try (shared solver) should locate the crossing near t = 1.
+        assert!(
+            (refined.t_event - 1.0).abs() < 1.0e-6,
+            "refined event time should be ~1.0, got {}",
+            refined.t_event
+        );
+        // Refined state on the plane: x ~ 0.
+        assert!(refined.state[0].abs() < 1.0e-6);
+        // Non-terminal + refined mode => ResetState carrying the refined state.
+        match action {
+            EventAction::ResetState(state) => {
+                assert_eq!(state.len(), 6);
+                assert!(state[0].abs() < 1.0e-6);
+            }
+            other => panic!("expected ResetState, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn characterize_stops_on_terminal_regardless_of_refined_mode() {
+        let dispatcher = EventDispatcher::new(
+            Vec::new(),
+            EventOptions {
+                direction: 0,
+                terminal: true,
+                xtol: 1.0e-12,
+                gtol: 1.0e-12,
+            },
+        )
+        .with_refined_events(true);
+        let event = RefinedEvent {
+            event_index: 0,
+            t_event: 1.0,
+            state: vec![0.0; 6],
+            direction: 1,
+        };
+        assert_eq!(dispatcher.characterize(&event), EventAction::Stop);
+    }
 
     #[test]
     fn event_crossing_is_lightweight() {

@@ -1,32 +1,28 @@
-use super::FrameTransformResult;
-use crate::{
-    environment::frames::{FrameContext, rsw_basis_from_rv},
-    runtime::{context::Context, errors::LeibnizResult},
-};
-
-/// RTN uses the RSW (Radial-Along-track-Cross-track) basis, identical to LVLH.
-///
-/// The naming difference is conventional: RTN is common in relative-motion
-/// literature, LVLH in spacecraft attitude control.  Both are computed from
-/// the same (r, v) decomposition.
-#[allow(dead_code)]
-pub(crate) fn transform(
-    ctx: &Context<'_>,
-    frame: &crate::environment::frames::Frame,
-    frame_ctx: &FrameContext<'_>,
-) -> LeibnizResult<FrameTransformResult> {
-    super::local_orbital::transform_local_orbital("rtn", rsw_basis_from_rv, ctx, frame, frame_ctx)
-}
+//! RTN frame.
+//!
+//! RTN uses the RSW (Radial-Along-track-Cross-track) basis, identical to LVLH.
+//! The naming difference is conventional: RTN is common in relative-motion
+//! literature, LVLH in spacecraft attitude control. Both are computed from the
+//! same (r, v) decomposition.
+//!
+//! Production dispatch flows through `local_orbital::LocalOrbitalEngine`, which
+//! selects `rsw_basis_from_rv` for the LVLH/RTN/QSW local-orbital types; there
+//! is no separate per-frame transform entry point.
 
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, f64::consts::PI};
 
-    use super::*;
-    use crate::environment::{
-        bodies::BodyRegistry,
-        frames::{Frame, FrameBody, FrameBundle, FrameContext},
-        spice::SpiceBackend,
+    use crate::{
+        environment::{
+            bodies::BodyRegistry,
+            frames::{
+                Frame, FrameBody, FrameBundle, FrameContext,
+                engines::{FrameEngine, local_orbital::LocalOrbitalEngine},
+            },
+            spice::SpiceBackend,
+        },
+        runtime::{context::Context, errors::LeibnizResult},
     };
 
     const MU: f64 = 398_600.4418;
@@ -123,12 +119,15 @@ mod tests {
         };
 
         let rtn_frame = Frame::parse("rtn", "earth", &HashMap::new()).unwrap();
-        let (rtn_bundle, _) = transform(&domain_context(), &rtn_frame, &ctx).unwrap();
+        let (rtn_bundle, _) = LocalOrbitalEngine
+            .transform(&domain_context(), &rtn_frame, &ctx)
+            .unwrap();
         let rtn_earth = rtn_bundle.body_positions("earth").unwrap();
 
         let lvlh_frame = Frame::parse("lvlh", "earth", &HashMap::new()).unwrap();
-        let (lvlh_bundle, _) =
-            super::super::lvlh::transform(&domain_context(), &lvlh_frame, &ctx).unwrap();
+        let (lvlh_bundle, _) = LocalOrbitalEngine
+            .transform(&domain_context(), &lvlh_frame, &ctx)
+            .unwrap();
         let lvlh_earth = lvlh_bundle.body_positions("earth").unwrap();
 
         for i in 0..n {
@@ -188,7 +187,9 @@ mod tests {
         };
 
         let frame = Frame::parse("rtn", "earth", &HashMap::new()).unwrap();
-        let (result_bundle, _) = transform(&domain_context(), &frame, &ctx).unwrap();
+        let (result_bundle, _) = LocalOrbitalEngine
+            .transform(&domain_context(), &frame, &ctx)
+            .unwrap();
         let earth_rtn = result_bundle.body_positions("earth").unwrap();
 
         for (i, pos) in earth_rtn.iter().enumerate() {
@@ -263,7 +264,9 @@ mod tests {
         };
 
         let frame = Frame::parse("rtn", "earth", &HashMap::new()).unwrap();
-        let (_, result_states) = transform(&domain_context(), &frame, &ctx).unwrap();
+        let (_, result_states) = LocalOrbitalEngine
+            .transform(&domain_context(), &frame, &ctx)
+            .unwrap();
         let traj = result_states.unwrap();
 
         assert!(

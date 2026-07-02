@@ -2,3 +2,4 @@ numpy
 maturin
 pytest
 spiceypy
+requests

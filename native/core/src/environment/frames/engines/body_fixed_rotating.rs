@@ -90,8 +90,7 @@ pub(crate) fn transform(
             n_traj,
             sample_times,
             frame_ctx.trajectory.trajectory_times,
-        )
-        .map_err(LeibnizError::ValueError)?;
+        )?;
 
         // Precompute rotation rates via finite differences of the rotation matrices.
         // This lets us interpolate R and Rdot instead of calling sxform per trajectory point.

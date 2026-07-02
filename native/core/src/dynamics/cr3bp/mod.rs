@@ -7,7 +7,9 @@ pub mod systems;
 
 pub use equilibria::{Cr3bpEquilibriumPoint, Cr3bpLibrationPointId};
 pub use families::{Cr3bpPeriodicOrbitFamily, Cr3bpZenith, OrbitFamilySeedRequest};
-pub use manifolds::{Cr3bpManifoldDirection, Cr3bpManifoldRequest, Cr3bpManifoldResult};
+pub use manifolds::{
+    Cr3bpManifoldDirection, Cr3bpManifoldIntegrator, Cr3bpManifoldRequest, Cr3bpManifoldResult,
+};
 pub use normal_form::PreparedCr3bpCenterManifold;
 pub use service::{
     Cr3bpCenterManifoldLiftRequest, Cr3bpCenterManifoldLiftResult, Cr3bpCenterManifoldMapRequest,
@@ -165,7 +167,7 @@ mod service_boundary_tests {
         let ctx = Context::new(&spice, &bodies);
         let mars = bodies.get("mars").expect("mars should resolve");
         let phobos = bodies.get("phobos").expect("phobos should resolve");
-        let system = Cr3bpDynamicSystem::from_bodies(mars, phobos, 9376.0);
+        let system = Cr3bpDynamicSystem::from_bodies(mars, phobos, 9376.0).unwrap();
         let request = super::service::Cr3bpOrbitFamilyRequest {
             system: system.clone(),
             seed: OrbitFamilySeedRequest {

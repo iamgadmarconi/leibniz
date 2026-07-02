@@ -25,6 +25,11 @@ pub enum Format {
 
 impl Format {
     /// Parse a `--format` value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CliError`] (config kind) when `s` is not one of the known
+    /// format names (`json`, `json-pretty`, `ndjson`).
     pub fn parse(s: &str) -> Result<Self, CliError> {
         match s {
             "json" => Ok(Format::Json),
@@ -121,6 +126,12 @@ fn human_summary(json: &Value, rows: &Option<Vec<Value>>) -> String {
 ///
 /// Writes machine output to `out_path` (if given) or stdout, and a human
 /// summary to stderr unless `quiet`.
+///
+/// # Errors
+///
+/// Returns a [`CliError`] when the output cannot be serialized to the selected
+/// format, or (when `out_path` is `Some`) when writing the rendered output to
+/// that file fails.
 pub fn emit(
     out: OperationOutput,
     format: Format,

@@ -14,10 +14,11 @@ use pyo3::{
 
 use crate::support::{
     common::{
-        PyIntegrateReturn, call_event, call_rhs, make_native_event, pack_result, to_py_err,
-        validate_callable, validate_time_array,
+        PyIntegrateReturn, call_event, call_rhs, make_native_event, pack_result, validate_callable,
+        validate_time_array,
     },
     py_arrays::read_vec1_bounded,
+    py_errors::to_py_err,
 };
 
 const MAX_STATE_VECTOR_LEN: usize = 4096;

@@ -1,3 +1,12 @@
+//! Python-facing DTOs for spacecraft definitions and instantaneous state.
+//!
+//! Wraps the core spacecraft configuration (physical properties, propulsion,
+//! fuel tanks, thrusters) and the [`SpacecraftState`](CoreSpacecraftState)
+//! snapshot. `PySpacecraftState` couples a raw state vector with its
+//! [`StateLayout`], frame semantics (physical Cartesian, rotating
+//! non-dimensional, or Hamiltonian canonical), and time tag, so the vector's
+//! element order and units are unambiguous when crossing the Python boundary.
+
 use native_core::{
     mission::spacecraft::{
         FrameSemantics as CoreFrameSemantics, FrameSpec as CoreFrameSpec, FuelTank as CoreFuelTank,

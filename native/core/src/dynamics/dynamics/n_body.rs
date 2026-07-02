@@ -251,6 +251,13 @@ impl DynamicsModel for NBody {
     }
 
     fn rhs(&self, t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+        if y.len() < 6 || dy.len() < 6 {
+            return Err(LeibnizError::validation(format!(
+                "n_body rhs requires state and derivative buffers of length >= 6, got y={} dy={}",
+                y.len(),
+                dy.len()
+            )));
+        }
         self.fill_rhs(t, [y[0], y[1], y[2]], [y[3], y[4], y[5]], dy);
         Ok(())
     }

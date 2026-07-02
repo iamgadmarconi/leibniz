@@ -1,13 +1,18 @@
+//! Trajectory optimization: find optimal impulsive burn parameters to reach
+//! a target state while minimizing total delta-V.
+//!
+//! Uses the SQP solver from `crate::math::optimization` with finite-difference
+//! gradients. Decision variables are `[t_1, dvx_1, dvy_1, dvz_1, ...]` for
+//! each burn.
+//!
+//! Retained for a future SQP-based maneuver-optimization extension; kept
+//! `pub(crate)` intentionally even though it currently has no production caller.
 use super::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan};
-/// Trajectory optimization: find optimal impulsive burn parameters to reach
-/// a target state while minimizing total delta-V.
-///
-/// Uses the SQP solver from `crate::math::optimization` with finite-difference
-/// gradients. Decision variables are `[t_1, dvx_1, dvy_1, dvz_1, ...]` for
-/// each burn.
-use crate::dynamics::dynamics::PropagationDynamics;
 use crate::{
-    dynamics::{integrators::IntegratorConfig, propagation::SharedPropagationContext},
+    dynamics::{
+        dynamics::PropagationDynamics, integrators::IntegratorConfig,
+        propagation::SharedPropagationContext,
+    },
     math::{
         numerics::math::norm3,
         optimization::{Bounds, LocalSolver, NlpProblem},

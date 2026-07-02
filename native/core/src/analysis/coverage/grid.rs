@@ -1,6 +1,6 @@
 use crate::{
     analysis::coverage::{
-        footprint::{circular_footprint_angular_radius, pointing_rotation},
+        footprint::circular_footprint_angular_radius,
         scan,
         sensor::{FovGeometry, SensorSpec},
     },
@@ -266,7 +266,10 @@ fn is_visible_circular(
 
 /// General visibility test for rectangular/off-nadir FOV.
 ///
-/// Transforms the look vector into the sensor body frame and checks FOV bounds.
+/// Transforms the look vector into the sensor body frame, then delegates the
+/// circular/rectangular FOV membership decision to the shared
+/// [`scan::fov_boundary_offset`] predicate (also used by the access engine's
+/// `FovConstraint`), thresholded at `g <= 0`.
 #[inline]
 fn is_visible_general(
     sat_pos: [f64; 3],
@@ -288,28 +291,12 @@ fn is_visible_general(
     let look_sensor = mul_mat3_vec3(pointing_rot, look_lvlh);
 
     // In the sensor frame, boresight is [-1, 0, 0].
-    // Check if the look direction falls within the FOV.
     // look_sensor[0] is the R-component (should be negative = looking down)
     if look_sensor[0] >= 0.0 {
         return false; // looking away from the body
     }
 
-    let inv_r = -1.0 / look_sensor[0];
-    match fov {
-        FovGeometry::Circular { half_angle_rad } => {
-            let off_axis_sq = look_sensor[1] * look_sensor[1] + look_sensor[2] * look_sensor[2];
-            let tan_angle_sq = off_axis_sq * inv_r * inv_r;
-            tan_angle_sq <= half_angle_rad.tan().powi(2)
-        }
-        FovGeometry::Rectangular {
-            cross_track_rad,
-            along_track_rad,
-        } => {
-            let tan_at = (look_sensor[1] * inv_r).abs();
-            let tan_ct = (look_sensor[2] * inv_r).abs();
-            tan_at <= along_track_rad.tan() && tan_ct <= cross_track_rad.tan()
-        }
-    }
+    scan::fov_boundary_offset(look_sensor, *fov) <= 0.0
 }
 
 /// Compute ECEF position of a grid cell on the body surface.
@@ -318,11 +305,22 @@ fn is_visible_general(
 /// the per-(cell, sample) loop.
 #[inline]
 fn cell_ecef(cell: &CellScan, body_radius: f64) -> [f64; 3] {
-    [
-        body_radius * cell.cos_lat * cell.cos_lon,
-        body_radius * cell.cos_lat * cell.sin_lon,
-        body_radius * cell.sin_lat,
-    ]
+    scan::trig_to_ecef(
+        cell.sin_lat,
+        cell.cos_lat,
+        cell.sin_lon,
+        cell.cos_lon,
+        body_radius,
+    )
+}
+
+/// True when the slant range from the satellite to the cell is within
+/// `max_range_km` (both positions in body-fixed km). Squared comparison —
+/// no `sqrt` in the per-(cell, sample) loop.
+#[inline]
+fn slant_range_within(sat_pos: [f64; 3], cell_ecef: [f64; 3], max_range_km: f64) -> bool {
+    let look = sub3(cell_ecef, sat_pos);
+    dot3(look, look) <= max_range_km * max_range_km
 }
 
 // ---------------------------------------------------------------------------
@@ -416,6 +414,8 @@ struct GridScanCtx<'a> {
     bounding_half_angle: f64,
     is_circular_nadir: bool,
     pointing_rot: [[f64; 3]; 3],
+    /// Optional maximum slant range from the sensor's `ObservationConstraints`.
+    max_range_km: Option<f64>,
 }
 
 /// Evaluate one trajectory sample against the coverage grid.
@@ -463,9 +463,15 @@ fn scan_sample(
 
             let visible = if ctx.is_circular_nadir {
                 is_visible_circular(sin_lat_s, cos_lat_s, sin_lon_s, cos_lon_s, cell, cos_lambda)
+                    && ctx.max_range_km.is_none_or(|max_range_km| {
+                        slant_range_within(pos, cell_ecef(cell, ctx.body_radius_km), max_range_km)
+                    })
             } else {
                 let ce = cell_ecef(cell, ctx.body_radius_km);
                 is_visible_general(pos, rsw, ctx.pointing_rot, ce, &sensor.fov)
+                    && ctx
+                        .max_range_km
+                        .is_none_or(|max_range_km| slant_range_within(pos, ce, max_range_km))
             };
 
             if visible {
@@ -506,7 +512,12 @@ fn scan_sample(
 /// Compute coverage grid for a single satellite trajectory.
 ///
 /// # Arguments
-/// * `sensor` — sensor specification (FOV geometry + pointing)
+/// * `sensor` — sensor specification (FOV geometry + pointing). The sensor's
+///   `ObservationConstraints::max_range_km` is honored as a slant-range filter
+///   on cell visibility. `illumination` and `min_solar_exclusion_rad` require
+///   Sun ephemeris and are only evaluated by the ephemeris-backed access
+///   engine ([`crate::analysis::access::grid::compute_coverage_grid`]); this
+///   pure-geometry scan has no Sun data and does not apply them.
 /// * `positions_bf` — satellite positions in body-fixed ECEF (km)
 /// * `velocities_bf` — satellite velocities in body-fixed frame (km/s)
 /// * `times` — epochs (seconds from propagation t₀, monotonically increasing)
@@ -538,7 +549,7 @@ pub fn compute_coverage_grid(
     // Determine fast vs general path
     let is_circular_nadir = matches!(sensor.fov, FovGeometry::Circular { .. }) && sensor.is_nadir();
 
-    let pointing_rot = pointing_rotation(sensor.pointing);
+    let pointing_rot = sensor.pointing.rotation_matrix();
 
     // Pre-compute bounding half-angle for spatial culling
     let bounding_half_angle = sensor.fov.max_half_angle_rad();
@@ -557,6 +568,7 @@ pub fn compute_coverage_grid(
         bounding_half_angle,
         is_circular_nadir,
         pointing_rot,
+        max_range_km: sensor.constraints.max_range_km,
     };
 
     // Main scan (with optional sub-stepping between trajectory points)
@@ -672,7 +684,8 @@ pub fn compute_coverage_grid_multi(
         let lambda = circular_footprint_angular_radius(bounding, altitude, body_radius_km);
         let cos_lambda = lambda.cos();
         let is_circ_nadir = matches!(sensor.fov, FovGeometry::Circular { .. }) && sensor.is_nadir();
-        let pointing_rot = pointing_rotation(sensor.pointing);
+        let pointing_rot = sensor.pointing.rotation_matrix();
+        let max_range_km = sensor.constraints.max_range_km;
         let rsw = if !is_circ_nadir {
             rsw_basis_from_rv(pos, vel)
         } else {
@@ -698,10 +711,13 @@ pub fn compute_coverage_grid_multi(
                         cos_lon_s,
                         &cells[idx],
                         cos_lambda,
-                    )
+                    ) && max_range_km.is_none_or(|max_km| {
+                        slant_range_within(pos, cell_ecef(&cells[idx], body_radius_km), max_km)
+                    })
                 } else {
                     let ce = cell_ecef(&cells[idx], body_radius_km);
                     is_visible_general(pos, rsw, pointing_rot, ce, &sensor.fov)
+                        && max_range_km.is_none_or(|max_km| slant_range_within(pos, ce, max_km))
                 };
                 if visible {
                     any_visible[idx] = true;
@@ -816,6 +832,42 @@ mod tests {
         assert!(result.summary.coverage_fraction > 0.0);
         assert!(result.summary.total_passes > 0);
         assert!(result.summary.n_covered_cells > 0);
+    }
+
+    #[test]
+    fn sensor_max_range_filters_footprint_coverage() {
+        use crate::analysis::coverage::sensor::ObservationConstraints;
+
+        // 30° half-angle at 500 km altitude: nadir slant range is 500 km and
+        // the FOV-edge slant range is ~585 km (footprint radius ~2.6°).
+        let grid = CoverageGridSpec::region(-10.0, 10.0, -30.0, 30.0, 1.0);
+        let (pos, vel, times) = equatorial_orbit(500.0, 200, 3000.0);
+
+        let run = |max_range_km: Option<f64>| {
+            let sensor = SensorSpec::circular("cam", 30.0_f64.to_radians()).with_constraints(
+                ObservationConstraints {
+                    max_range_km,
+                    ..Default::default()
+                },
+            );
+            compute_coverage_grid(&sensor, &pos, &vel, &times, EARTH_R, &grid)
+        };
+
+        // Baseline: coverage without a range limit.
+        let unlimited = run(None);
+        assert!(unlimited.summary.total_passes > 0);
+
+        // Minimum slant range at 500 km altitude is 500 km (nadir): a 100 km
+        // limit must now filter every cell (previously silently ignored).
+        let filtered = run(Some(100.0));
+        assert_eq!(filtered.summary.total_passes, 0);
+        assert_eq!(filtered.summary.n_covered_cells, 0);
+
+        // A limit between the nadir range and the FOV-edge slant range keeps
+        // near-track cells but drops the footprint fringe.
+        let partial = run(Some(540.0));
+        assert!(partial.summary.total_passes > 0);
+        assert!(partial.summary.n_covered_cells < unlimited.summary.n_covered_cells);
     }
 
     #[test]

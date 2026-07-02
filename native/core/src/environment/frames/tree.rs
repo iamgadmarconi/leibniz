@@ -31,39 +31,6 @@ use crate::{
 /// Maximum depth of the ephemeris tree (safety bound for path_to_root).
 pub const MAX_DEPTH: usize = 8;
 
-/// Lookup table mapping lowercase satellite names to their parent planet.
-const SATELLITE_PARENTS: &[(&str, &str)] = &[
-    // Earth
-    ("moon", "earth"),
-    // Mars
-    ("phobos", "mars"),
-    ("deimos", "mars"),
-    // Jupiter
-    ("io", "jupiter"),
-    ("europa", "jupiter"),
-    ("ganymede", "jupiter"),
-    ("callisto", "jupiter"),
-    // Saturn
-    ("titan", "saturn"),
-    ("enceladus", "saturn"),
-    ("mimas", "saturn"),
-    ("tethys", "saturn"),
-    ("dione", "saturn"),
-    ("rhea", "saturn"),
-    ("iapetus", "saturn"),
-    ("hyperion", "saturn"),
-    // Neptune
-    ("triton", "neptune"),
-    // Pluto
-    ("charon", "pluto"),
-    // Uranus
-    ("ariel", "uranus"),
-    ("umbriel", "uranus"),
-    ("titania", "uranus"),
-    ("oberon", "uranus"),
-    ("miranda", "uranus"),
-];
-
 // ---------------------------------------------------------------------------
 // EphemerisNode
 // ---------------------------------------------------------------------------
@@ -103,34 +70,43 @@ impl EphemerisNode {
     /// Returns the parent of this node in the ephemeris tree, or `None` for the
     /// root ([`Ssb`](Self::Ssb)).
     ///
+    /// The satellite/planet hierarchy is resolved from the authoritative
+    /// [`BodyRegistry`](crate::environment::bodies::BodyRegistry) carried by
+    /// `ctx` (`CelestialBody.physical.orbital_parent_key`), so a body added only
+    /// to the catalog is placed under its true parent rather than silently
+    /// treated as an SSB child.
+    ///
     /// Hierarchy rules:
     /// - `Ssb` has no parent.
     /// - `Sun` is a direct child of `Ssb`.
-    /// - `Body(name)`: if `name` appears in [`SATELLITE_PARENTS`], the parent is
-    ///   the owning planet (`Body`); otherwise the body is assumed to be a planet
-    ///   whose parent is `Ssb`.
+    /// - `Body(name)`: if `name`'s registered `orbital_parent_key` is a body
+    ///   other than the Sun, the parent is that owning body (`Body`); otherwise
+    ///   (parent is the Sun, or the body/parent is unknown) the parent is `Ssb`.
+    ///   Planets orbit the Sun in the catalog but are direct children of `Ssb`
+    ///   in the translation tree, matching the SPICE ephemeris layout.
     /// - `Barycenter { primary, .. }` follows the same logic as `Body(primary)`.
-    pub fn parent(&self) -> Option<Self> {
+    pub fn parent(&self, ctx: &Context<'_>) -> Option<Self> {
         match self {
             Self::Ssb => None,
             Self::Sun => Some(Self::Ssb),
-            Self::Body(name) => Some(satellite_parent(name)),
-            Self::Barycenter { primary, .. } => Some(satellite_parent(primary)),
+            Self::Body(name) => Some(satellite_parent(name, ctx)),
+            Self::Barycenter { primary, .. } => Some(satellite_parent(primary, ctx)),
         }
     }
 
     /// Path from this node up to the root, inclusive on both ends.
     ///
-    /// Example: `Body("moon").path_to_root()` returns
-    /// `[Body("moon"), Body("earth"), Ssb]`.
+    /// Example: `Body("moon").path_to_root(ctx)` returns
+    /// `[Body("moon"), Body("earth"), Ssb]` when the registry records the
+    /// Moon's `orbital_parent_key` as `earth`.
     ///
     /// The path length is bounded by [`MAX_DEPTH`] to guard against
-    /// hypothetical cycles in misconfigured lookup tables.
-    pub fn path_to_root(&self) -> Vec<Self> {
+    /// hypothetical cycles in misconfigured registries.
+    pub fn path_to_root(&self, ctx: &Context<'_>) -> Vec<Self> {
         let mut path = Vec::with_capacity(MAX_DEPTH);
         let mut current = self.clone();
         for _ in 0..MAX_DEPTH {
-            let next = current.parent();
+            let next = current.parent(ctx);
             path.push(current);
             match next {
                 Some(p) => current = p,
@@ -166,13 +142,13 @@ impl EphemerisNode {
 /// 1. If `a == b`, return `a`.
 /// 2. Build both paths to root.
 /// 3. Walk backward from the root end to find the deepest shared node.
-pub fn common_ancestor(a: &EphemerisNode, b: &EphemerisNode) -> EphemerisNode {
+pub fn common_ancestor(a: &EphemerisNode, b: &EphemerisNode, ctx: &Context<'_>) -> EphemerisNode {
     if a == b {
         return a.clone();
     }
 
-    let path_a = a.path_to_root();
-    let path_b = b.path_to_root();
+    let path_a = a.path_to_root(ctx);
+    let path_b = b.path_to_root(ctx);
 
     // Walk from the root (last element) toward the leaves. The paths always
     // share at least SSB, so `ancestor` will always be assigned.
@@ -214,7 +190,7 @@ pub fn translate_between(
     }
 
     // 2. Find common ancestor
-    let lca = common_ancestor(source, target);
+    let lca = common_ancestor(source, target, ctx);
 
     // 3. Accumulate source→LCA and target→LCA state vectors
     let source_to_lca = accumulate_to_ancestor(source, &lca, et, ctx)?;
@@ -258,7 +234,7 @@ fn accumulate_to_ancestor(
     let mut current = node.clone();
 
     for _ in 0..MAX_DEPTH {
-        let parent = current.parent().ok_or_else(|| {
+        let parent = current.parent(ctx).ok_or_else(|| {
             LeibnizError::runtime(format!(
                 "reached root without finding ancestor {:?} from {:?}",
                 ancestor, node
@@ -362,16 +338,24 @@ fn body_mu(ctx: &Context<'_>, name: &str) -> LeibnizResult<f64> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Look up the parent of a body name. Returns `Body(planet)` if the name is a
-/// known satellite, otherwise `Ssb`.
-fn satellite_parent(name: &str) -> EphemerisNode {
-    let lower = name.to_lowercase();
-    for &(sat, planet) in SATELLITE_PARENTS {
-        if sat == lower {
-            return EphemerisNode::Body(planet.to_string());
+/// Resolve the ephemeris-tree parent of a body name from the authoritative
+/// [`BodyRegistry`](crate::environment::bodies::BodyRegistry) in `ctx`.
+///
+/// Returns `Body(parent)` when the body's registered `orbital_parent_key` is a
+/// body other than the Sun (i.e. a natural satellite of a planet). Returns
+/// `Ssb` when the parent is the Sun (planets are direct SSB children in the
+/// translation tree), or when the body or its parent key is not registered.
+fn satellite_parent(name: &str, ctx: &Context<'_>) -> EphemerisNode {
+    match ctx
+        .bodies()
+        .get(name)
+        .and_then(|body| body.physical.orbital_parent_key.as_deref())
+    {
+        Some(parent) if !parent.eq_ignore_ascii_case("sun") => {
+            EphemerisNode::Body(parent.to_string())
         }
+        _ => EphemerisNode::Ssb,
     }
-    EphemerisNode::Ssb
 }
 
 // ---------------------------------------------------------------------------
@@ -386,66 +370,99 @@ mod tests {
         runtime::context::Context,
     };
 
+    /// Build a domain [`Context`] backed by the full solar-system registry so
+    /// tree parent resolution reads real `orbital_parent_key` data.
+    fn tree_context<'a>(spice: &'a TreeMockSpice, bodies: &'a BodyRegistry) -> Context<'a> {
+        Context::new(spice, bodies)
+    }
+
     // -- parent ---------------------------------------------------------
 
     #[test]
     fn sun_parent_is_ssb() {
-        assert_eq!(EphemerisNode::Sun.parent(), Some(EphemerisNode::Ssb));
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = tree_context(&spice, &bodies);
+        assert_eq!(EphemerisNode::Sun.parent(&ctx), Some(EphemerisNode::Ssb));
     }
 
     #[test]
     fn planet_parent_is_ssb() {
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = tree_context(&spice, &bodies);
         assert_eq!(
-            EphemerisNode::Body("earth".into()).parent(),
+            EphemerisNode::Body("earth".into()).parent(&ctx),
             Some(EphemerisNode::Ssb),
         );
     }
 
     #[test]
     fn moon_parent_is_planet() {
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = tree_context(&spice, &bodies);
         assert_eq!(
-            EphemerisNode::Body("moon".into()).parent(),
+            EphemerisNode::Body("moon".into()).parent(&ctx),
             Some(EphemerisNode::Body("earth".into())),
         );
     }
 
     #[test]
     fn barycenter_parent_falls_back_to_ssb() {
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = tree_context(&spice, &bodies);
         let bc = EphemerisNode::Barycenter {
             primary: "earth".into(),
             secondary: "moon".into(),
         };
-        // "earth" is not a satellite, so its parent is SSB.
-        assert_eq!(bc.parent(), Some(EphemerisNode::Ssb));
+        // "earth" orbits the Sun, so its tree parent is SSB.
+        assert_eq!(bc.parent(&ctx), Some(EphemerisNode::Ssb));
     }
 
     // -- path_to_root ---------------------------------------------------
 
     #[test]
     fn ssb_path_is_just_ssb() {
-        assert_eq!(EphemerisNode::Ssb.path_to_root(), vec![EphemerisNode::Ssb]);
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = tree_context(&spice, &bodies);
+        assert_eq!(
+            EphemerisNode::Ssb.path_to_root(&ctx),
+            vec![EphemerisNode::Ssb]
+        );
     }
 
     #[test]
     fn sun_path_is_sun_ssb() {
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = tree_context(&spice, &bodies);
         assert_eq!(
-            EphemerisNode::Sun.path_to_root(),
+            EphemerisNode::Sun.path_to_root(&ctx),
             vec![EphemerisNode::Sun, EphemerisNode::Ssb],
         );
     }
 
     #[test]
     fn earth_path_is_earth_ssb() {
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = tree_context(&spice, &bodies);
         assert_eq!(
-            EphemerisNode::Body("earth".into()).path_to_root(),
+            EphemerisNode::Body("earth".into()).path_to_root(&ctx),
             vec![EphemerisNode::Body("earth".into()), EphemerisNode::Ssb],
         );
     }
 
     #[test]
     fn moon_path_is_moon_earth_ssb() {
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = tree_context(&spice, &bodies);
         assert_eq!(
-            EphemerisNode::Body("moon".into()).path_to_root(),
+            EphemerisNode::Body("moon".into()).path_to_root(&ctx),
             vec![
                 EphemerisNode::Body("moon".into()),
                 EphemerisNode::Body("earth".into()),
@@ -458,29 +475,41 @@ mod tests {
 
     #[test]
     fn same_node_common_ancestor_is_self() {
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = tree_context(&spice, &bodies);
         let earth = EphemerisNode::Body("earth".into());
-        assert_eq!(common_ancestor(&earth, &earth), earth);
+        assert_eq!(common_ancestor(&earth, &earth, &ctx), earth);
     }
 
     #[test]
     fn earth_sun_common_ancestor_is_ssb() {
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = tree_context(&spice, &bodies);
         let earth = EphemerisNode::Body("earth".into());
         let sun = EphemerisNode::Sun;
-        assert_eq!(common_ancestor(&earth, &sun), EphemerisNode::Ssb);
+        assert_eq!(common_ancestor(&earth, &sun, &ctx), EphemerisNode::Ssb);
     }
 
     #[test]
     fn earth_moon_common_ancestor_is_earth() {
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = tree_context(&spice, &bodies);
         let earth = EphemerisNode::Body("earth".into());
         let moon = EphemerisNode::Body("moon".into());
-        assert_eq!(common_ancestor(&earth, &moon), earth);
+        assert_eq!(common_ancestor(&earth, &moon, &ctx), earth);
     }
 
     #[test]
     fn moon_mars_common_ancestor_is_ssb() {
+        let spice = TreeMockSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = tree_context(&spice, &bodies);
         let moon = EphemerisNode::Body("moon".into());
         let mars = EphemerisNode::Body("mars".into());
-        assert_eq!(common_ancestor(&moon, &mars), EphemerisNode::Ssb);
+        assert_eq!(common_ancestor(&moon, &mars, &ctx), EphemerisNode::Ssb);
     }
 
     // -- from_origin ----------------------------------------------------
@@ -579,7 +608,7 @@ mod tests {
     #[test]
     fn translate_earth_to_moon_shifts_by_moon_offset() {
         let spice = TreeMockSpice;
-        let bodies = BodyRegistry::new();
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         let earth = EphemerisNode::Body("earth".into());
         let moon = EphemerisNode::Body("moon".into());
@@ -643,7 +672,7 @@ mod tests {
     #[test]
     fn translate_earth_to_mars_via_ssb() {
         let spice = TreeMockSpice;
-        let bodies = BodyRegistry::new();
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         let earth = EphemerisNode::Body("earth".into());
         let mars = EphemerisNode::Body("mars".into());
@@ -667,7 +696,7 @@ mod tests {
     #[test]
     fn translate_moon_to_mars_via_ssb() {
         let spice = TreeMockSpice;
-        let bodies = BodyRegistry::new();
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         let moon = EphemerisNode::Body("moon".into());
         let mars = EphemerisNode::Body("mars".into());

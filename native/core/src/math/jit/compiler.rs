@@ -1,18 +1,27 @@
 use std::collections::HashMap;
 
 use super::{
+    error::JitCompileError,
     parser::{Ast, BinOp, Func},
     vm::Op,
 };
 
 /// Compile an AST into a flat bytecode sequence, resolving named constants.
-pub fn compile(ast: &Ast, constants: &HashMap<String, f64>) -> Result<Vec<Op>, String> {
+///
+/// # Errors
+/// Returns [`JitCompileError::UndefinedConstant`] if the AST references a named
+/// parameter that is not present in `constants`.
+pub fn compile(ast: &Ast, constants: &HashMap<String, f64>) -> Result<Vec<Op>, JitCompileError> {
     let mut ops = Vec::new();
     emit(ast, constants, &mut ops)?;
     Ok(ops)
 }
 
-fn emit(node: &Ast, constants: &HashMap<String, f64>, ops: &mut Vec<Op>) -> Result<(), String> {
+fn emit(
+    node: &Ast,
+    constants: &HashMap<String, f64>,
+    ops: &mut Vec<Op>,
+) -> Result<(), JitCompileError> {
     match node {
         Ast::Num(v) => ops.push(Op::PushConst(*v)),
         Ast::VarT => ops.push(Op::PushT),
@@ -20,7 +29,7 @@ fn emit(node: &Ast, constants: &HashMap<String, f64>, ops: &mut Vec<Op>) -> Resu
         Ast::Param(name) => {
             let v = constants
                 .get(name)
-                .ok_or_else(|| format!("undefined constant: '{name}'"))?;
+                .ok_or_else(|| JitCompileError::UndefinedConstant { name: name.clone() })?;
             ops.push(Op::PushConst(*v));
         }
         Ast::UnaryNeg(inner) => {

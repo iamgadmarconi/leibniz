@@ -10,11 +10,8 @@ use crate::{
         Frame, FrameContext, FrameParamValue, FrameRequest, engines::frame_basis,
         resolve_body_positions,
     },
-    math::numerics::math::{cross3, norm3, position, scale3, velocity},
-    runtime::{
-        context::Context,
-        errors::{LeibnizError, LeibnizResult},
-    },
+    math::numerics::math::{position, velocity},
+    runtime::{context::Context, errors::LeibnizResult},
 };
 
 // ---------------------------------------------------------------------------
@@ -158,36 +155,13 @@ pub fn lvlh_basis(
             v = [v[0] - rv[0], v[1] - rv[1], v[2] - rv[2]];
         }
 
-        let b = lvlh_basis_single(r, v)?;
+        // LVLH is exactly the RSW triad; delegate to the canonical
+        // `rsw_basis_from_rv` so the (r, v) -> RSW convention lives in one place.
+        let b = crate::environment::frames::rsw_basis_from_rv(r, v);
         basis.push(b);
     }
 
     Ok(LvlhResult { basis })
-}
-
-fn lvlh_basis_single(r: [f64; 3], v: [f64; 3]) -> LeibnizResult<Basis3> {
-    let r_mag = norm3(r);
-    if r_mag < 1e-15 || !r_mag.is_finite() {
-        return Ok(identity_basis());
-    }
-    let r_hat = scale3(r, 1.0 / r_mag);
-
-    let h = cross3(r, v);
-    let h_mag = norm3(h);
-    if h_mag < 1e-15 || !h_mag.is_finite() {
-        return Ok([r_hat, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-    }
-    let w_hat = scale3(h, 1.0 / h_mag);
-
-    let s_hat = cross3(w_hat, r_hat);
-    let s_mag = norm3(s_hat);
-    let s_hat = if s_mag < 1e-15 || !s_mag.is_finite() {
-        [0.0, 1.0, 0.0]
-    } else {
-        scale3(s_hat, 1.0 / s_mag)
-    };
-
-    Ok([r_hat, s_hat, w_hat])
 }
 
 fn identity_basis() -> Basis3 {

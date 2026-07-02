@@ -129,12 +129,12 @@ enum Command {
 }
 
 impl Cli {
-    fn spice_options(&self) -> SpiceOptions {
+    fn spice_options(&self) -> SpiceOptions<'_> {
         SpiceOptions {
-            cspice: self.cspice.clone(),
-            kernels_dir: self.kernels_dir.clone(),
-            data_dir: self.data_dir.clone(),
-            nrlmsis_param_file: self.nrlmsis_param_file.clone(),
+            cspice: self.cspice.as_deref(),
+            kernels_dir: self.kernels_dir.as_deref(),
+            data_dir: self.data_dir.as_deref(),
+            nrlmsis_param_file: self.nrlmsis_param_file.as_deref(),
         }
     }
 }
@@ -349,5 +349,75 @@ fn main() {
             }
             std::process::exit(err.exit_code());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leibniz_config::ErrorKind;
+    use serde_json::json;
+
+    #[test]
+    fn transfer_operation_maps_every_known_kind() {
+        let cases = [
+            ("lambert", "transfer-lambert"),
+            ("porkchop", "transfer-porkchop"),
+            ("flyby", "transfer-flyby"),
+            ("tisserand", "transfer-tisserand"),
+            ("mga_enumeration", "transfer-mga-enumeration"),
+            ("mga_named", "transfer-mga-named"),
+            ("mga_propagation", "transfer-mga-propagation"),
+            ("manifold", "transfer-manifold"),
+        ];
+        for (kind, expected) in cases {
+            let spec = json!({ "type": kind });
+            let op = transfer_operation_from_spec(&spec)
+                .unwrap_or_else(|e| panic!("kind '{kind}' should map: {e}"));
+            assert_eq!(op, expected, "kind '{kind}'");
+        }
+    }
+
+    #[test]
+    fn transfer_operation_rejects_missing_type() {
+        let spec = json!({ "not_type": "lambert" });
+        let err = transfer_operation_from_spec(&spec).expect_err("missing type must error");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/type"));
+    }
+
+    #[test]
+    fn transfer_operation_rejects_non_string_type() {
+        // A non-string `type` is treated as missing (as_str yields None).
+        let spec = json!({ "type": 7 });
+        let err = transfer_operation_from_spec(&spec).expect_err("non-string type must error");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/type"));
+    }
+
+    #[test]
+    fn transfer_operation_rejects_unknown_type() {
+        let spec = json!({ "type": "warp_drive" });
+        let err = transfer_operation_from_spec(&spec).expect_err("unknown type must error");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/type"));
+        assert!(
+            err.message.contains("warp_drive"),
+            "message should name the unknown type: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn format_parse_accepts_known_formats() {
+        assert_eq!(Format::parse("json").unwrap(), Format::Json);
+        assert_eq!(Format::parse("json-pretty").unwrap(), Format::JsonPretty);
+        assert_eq!(Format::parse("ndjson").unwrap(), Format::Ndjson);
+    }
+
+    #[test]
+    fn format_parse_rejects_unknown_format() {
+        let err = Format::parse("yaml").expect_err("unknown format must error");
+        assert_eq!(err.kind, ErrorKind::Config);
     }
 }

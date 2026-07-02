@@ -1,7 +1,25 @@
+//! Python-facing DTOs for interplanetary and multi-gravity-assist transfers.
+//!
+//! Wraps the core Lambert, porkchop, flyby, Tisserand, and MGA (multiple
+//! gravity assist) result structures as `#[pyclass]` payloads. These are
+//! read-only results returned by the transfer solvers in
+//! [`crate::modules::dynamics::transfers`]; they expose delta-v budgets,
+//! per-leg breakdowns, and embedded [`PyTrajectory`] arcs to Python via getters
+//! and `to_dict`. Angles are reported in degrees and velocities/positions in
+//! km-based units unless a getter name states otherwise.
+
 use std::collections::BTreeMap;
 
+use native_core::{
+    dynamics::transfers::mga::{
+        MgaAlgorithmKind, MgaAlgorithmOptions, MgaFamilySearchOptions, MgaMissionMode,
+        MgaTrajectoryModel,
+    },
+    math::optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
+};
 use numpy::PyArray2;
 use pyo3::{
+    exceptions::PyValueError,
     prelude::*,
     types::{PyDict, PyList},
 };
@@ -95,7 +113,6 @@ impl LambertSolution {
         )
     }
 }
-
 // ---------------------------------------------------------------------------
 // LambertTransferSolution — registry-resolved Lambert with body context
 // ---------------------------------------------------------------------------
@@ -1933,64 +1950,414 @@ impl MgaOptimizeResult {
 }
 
 // ---------------------------------------------------------------------------
-// 12. MgaGlobalResult
+// 12. MGA request configuration DTOs
 // ---------------------------------------------------------------------------
 
+/// Named-body MGA problem identity: flyby sequence, launch window, and
+/// ephemeris horizon.
 #[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
-pub struct MgaGlobalResult {
-    pub(crate) solutions: Vec<MgaSolution>,
-    pub(crate) f_evals: usize,
-    pub(crate) family_assignments_considered: usize,
-    pub(crate) converged: bool,
-    pub(crate) algorithm_used: String,
+pub struct MgaSequenceConfig {
+    #[pyo3(get)]
+    pub(crate) sequence: Vec<String>,
+    #[pyo3(get)]
+    pub(crate) t0_bounds: [f64; 2],
+    #[pyo3(get)]
+    pub(crate) total_tof_upper_seconds: f64,
+    #[pyo3(get)]
+    pub(crate) central_body: Option<String>,
 }
 
 #[pymethods]
-impl MgaGlobalResult {
-    #[getter]
-    fn solutions(&self) -> Vec<MgaSolution> {
-        self.solutions.clone()
-    }
-    #[getter]
-    fn f_evals(&self) -> usize {
-        self.f_evals
-    }
-    #[getter]
-    fn family_assignments_considered(&self) -> usize {
-        self.family_assignments_considered
-    }
-    #[getter]
-    fn converged(&self) -> bool {
-        self.converged
-    }
-    #[getter]
-    fn algorithm_used(&self) -> &str {
-        &self.algorithm_used
-    }
-
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        let solutions_list = PyList::empty(py);
-        for sol in &self.solutions {
-            solutions_list.append(sol.to_dict(py)?)?;
+impl MgaSequenceConfig {
+    #[new]
+    #[pyo3(signature = (sequence, t0_bounds, total_tof_upper_seconds, *, central_body = None))]
+    fn new(
+        sequence: Vec<String>,
+        t0_bounds: [f64; 2],
+        total_tof_upper_seconds: f64,
+        central_body: Option<String>,
+    ) -> Self {
+        Self {
+            sequence,
+            t0_bounds,
+            total_tof_upper_seconds,
+            central_body,
         }
-        d.set_item("solutions", solutions_list)?;
-        d.set_item("f_evals", self.f_evals)?;
-        d.set_item(
-            "family_assignments_considered",
-            self.family_assignments_considered,
-        )?;
-        d.set_item("converged", self.converged)?;
-        d.set_item("algorithm_used", &self.algorithm_used)?;
-        Ok(d)
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "MgaGlobalResult(n={}, converged={})",
-            self.solutions.len(),
-            self.converged,
+            "MgaSequenceConfig(sequence={:?}, t0_bounds={:?}, central_body={:?})",
+            self.sequence, self.t0_bounds, self.central_body,
         )
+    }
+}
+
+/// Decision-variable bounds for MGA/MGA-DSM optimization, mirroring the
+/// bounds fields of the core `TransferStrategySpec::MgaNamedSequence`.
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct MgaBoundsConfig {
+    #[pyo3(get)]
+    pub(crate) launch_vinf_bounds: [f64; 2],
+    #[pyo3(get)]
+    pub(crate) tof_bounds_days: [f64; 2],
+    #[pyo3(get)]
+    pub(crate) launch_dir_u_bounds: [f64; 2],
+    #[pyo3(get)]
+    pub(crate) launch_dir_v_bounds: [f64; 2],
+    #[pyo3(get)]
+    pub(crate) tof_bounds_per_leg_days: Option<Vec<[f64; 2]>>,
+    #[pyo3(get)]
+    pub(crate) alpha_bounds_per_leg: Option<Vec<[f64; 2]>>,
+    #[pyo3(get)]
+    pub(crate) rp_bounds_per_flyby: Option<Vec<[f64; 2]>>,
+    #[pyo3(get)]
+    pub(crate) gamma_bounds_per_flyby: Option<Vec<[f64; 2]>>,
+    #[pyo3(get)]
+    pub(crate) total_tof_bounds_days: Option<[f64; 2]>,
+}
+
+impl Default for MgaBoundsConfig {
+    fn default() -> Self {
+        Self {
+            launch_vinf_bounds: [0.0, 20.0],
+            tof_bounds_days: [30.0, 365.25],
+            launch_dir_u_bounds: [0.0, 1.0],
+            launch_dir_v_bounds: [0.0, 1.0],
+            tof_bounds_per_leg_days: None,
+            alpha_bounds_per_leg: None,
+            rp_bounds_per_flyby: None,
+            gamma_bounds_per_flyby: None,
+            total_tof_bounds_days: None,
+        }
+    }
+}
+
+#[pymethods]
+impl MgaBoundsConfig {
+    #[new]
+    #[pyo3(signature = (
+        *,
+        launch_vinf_bounds = [0.0, 20.0],
+        tof_bounds_days = [30.0, 365.25],
+        launch_dir_u_bounds = [0.0, 1.0],
+        launch_dir_v_bounds = [0.0, 1.0],
+        tof_bounds_per_leg_days = None,
+        alpha_bounds_per_leg = None,
+        rp_bounds_per_flyby = None,
+        gamma_bounds_per_flyby = None,
+        total_tof_bounds_days = None,
+    ))]
+    #[expect(clippy::too_many_arguments)]
+    fn new(
+        launch_vinf_bounds: [f64; 2],
+        tof_bounds_days: [f64; 2],
+        launch_dir_u_bounds: [f64; 2],
+        launch_dir_v_bounds: [f64; 2],
+        tof_bounds_per_leg_days: Option<Vec<[f64; 2]>>,
+        alpha_bounds_per_leg: Option<Vec<[f64; 2]>>,
+        rp_bounds_per_flyby: Option<Vec<[f64; 2]>>,
+        gamma_bounds_per_flyby: Option<Vec<[f64; 2]>>,
+        total_tof_bounds_days: Option<[f64; 2]>,
+    ) -> Self {
+        Self {
+            launch_vinf_bounds,
+            tof_bounds_days,
+            launch_dir_u_bounds,
+            launch_dir_v_bounds,
+            tof_bounds_per_leg_days,
+            alpha_bounds_per_leg,
+            rp_bounds_per_flyby,
+            gamma_bounds_per_flyby,
+            total_tof_bounds_days,
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MgaBoundsConfig(launch_vinf_bounds={:?}, tof_bounds_days={:?})",
+            self.launch_vinf_bounds, self.tof_bounds_days,
+        )
+    }
+}
+
+/// Mission shaping and constraint options for MGA optimization: trajectory
+/// model, mission mode, parking-orbit geometry, and launch/arrival limits.
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct MgaMissionConfig {
+    #[pyo3(get)]
+    pub(crate) trajectory_model: String,
+    #[pyo3(get)]
+    pub(crate) mission_mode: String,
+    #[pyo3(get)]
+    pub(crate) departure_altitude_km: f64,
+    #[pyo3(get)]
+    pub(crate) arrival_altitude_km: f64,
+    #[pyo3(get)]
+    pub(crate) arrival_eccentricity: f64,
+    #[pyo3(get)]
+    pub(crate) max_c3: Option<f64>,
+    #[pyo3(get)]
+    pub(crate) max_arrival_vinf: Option<f64>,
+    #[pyo3(get)]
+    pub(crate) mu_central: Option<f64>,
+    #[pyo3(get)]
+    pub(crate) ephemeris_n_samples: usize,
+}
+
+impl Default for MgaMissionConfig {
+    fn default() -> Self {
+        Self {
+            trajectory_model: "mgadsm".to_owned(),
+            mission_mode: "total_dv_orbit_insertion".to_owned(),
+            departure_altitude_km: 200.0,
+            arrival_altitude_km: 300.0,
+            arrival_eccentricity: 0.0,
+            max_c3: None,
+            max_arrival_vinf: None,
+            mu_central: None,
+            ephemeris_n_samples: 1000,
+        }
+    }
+}
+
+#[pymethods]
+impl MgaMissionConfig {
+    #[new]
+    #[pyo3(signature = (
+        *,
+        trajectory_model = "mgadsm",
+        mission_mode = "total_dv_orbit_insertion",
+        departure_altitude_km = 200.0,
+        arrival_altitude_km = 300.0,
+        arrival_eccentricity = 0.0,
+        max_c3 = None,
+        max_arrival_vinf = None,
+        mu_central = None,
+        ephemeris_n_samples = 1000,
+    ))]
+    #[expect(clippy::too_many_arguments)]
+    fn new(
+        trajectory_model: &str,
+        mission_mode: &str,
+        departure_altitude_km: f64,
+        arrival_altitude_km: f64,
+        arrival_eccentricity: f64,
+        max_c3: Option<f64>,
+        max_arrival_vinf: Option<f64>,
+        mu_central: Option<f64>,
+        ephemeris_n_samples: usize,
+    ) -> Self {
+        Self {
+            trajectory_model: trajectory_model.to_owned(),
+            mission_mode: mission_mode.to_owned(),
+            departure_altitude_km,
+            arrival_altitude_km,
+            arrival_eccentricity,
+            max_c3,
+            max_arrival_vinf,
+            mu_central,
+            ephemeris_n_samples,
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MgaMissionConfig(trajectory_model='{}', mission_mode='{}')",
+            self.trajectory_model, self.mission_mode,
+        )
+    }
+}
+
+impl MgaMissionConfig {
+    pub(crate) fn parse_trajectory_model(&self) -> PyResult<MgaTrajectoryModel> {
+        MgaTrajectoryModel::parse(&self.trajectory_model)
+            .ok_or_else(|| PyValueError::new_err("trajectory_model must be one of: mgadsm, mga"))
+    }
+
+    pub(crate) fn parse_mission_mode(&self) -> PyResult<MgaMissionMode> {
+        MgaMissionMode::parse(&self.mission_mode).ok_or_else(|| {
+            PyValueError::new_err(
+                "mission_mode must be one of: orbit_insertion, total_dv_orbit_insertion, rendezvous, total_dv_rendezvous, asteroid_target, time2aus",
+            )
+        })
+    }
+}
+
+/// Optimizer selection and knobs for MGA optimization, mirroring the core
+/// `MgaAlgorithmOptions` (family search, differential evolution, SQP, MBH).
+#[pyclass(from_py_object)]
+#[derive(Debug, Clone)]
+pub struct MgaOptimizerOptions {
+    #[pyo3(get)]
+    pub(crate) algorithm: String,
+    #[pyo3(get)]
+    pub(crate) max_revolutions: usize,
+    #[pyo3(get)]
+    pub(crate) allow_short_way: bool,
+    #[pyo3(get)]
+    pub(crate) allow_long_way: bool,
+    #[pyo3(get)]
+    pub(crate) allow_right_branch: bool,
+    #[pyo3(get)]
+    pub(crate) allow_left_branch: bool,
+    #[pyo3(get)]
+    pub(crate) max_family_combinations: usize,
+    #[pyo3(get)]
+    pub(crate) population_size: usize,
+    #[pyo3(get)]
+    pub(crate) generations: usize,
+    #[pyo3(get)]
+    pub(crate) enable_sqp_refinement: bool,
+    #[pyo3(get)]
+    pub(crate) sqp_refinement_count: usize,
+    #[pyo3(get)]
+    pub(crate) sqp_max_iterations: usize,
+    #[pyo3(get)]
+    pub(crate) sqp_finite_diff_step: f64,
+    #[pyo3(get)]
+    pub(crate) mbh_stop: usize,
+    #[pyo3(get)]
+    pub(crate) mbh_perturb: f64,
+    #[pyo3(get)]
+    pub(crate) seed: u64,
+}
+
+impl Default for MgaOptimizerOptions {
+    fn default() -> Self {
+        Self {
+            algorithm: "jde_sqp".to_owned(),
+            max_revolutions: 0,
+            allow_short_way: true,
+            allow_long_way: false,
+            allow_right_branch: true,
+            allow_left_branch: true,
+            max_family_combinations: 256,
+            population_size: 0,
+            generations: 500,
+            enable_sqp_refinement: false,
+            sqp_refinement_count: 5,
+            sqp_max_iterations: 150,
+            sqp_finite_diff_step: 1e-5,
+            mbh_stop: 5,
+            mbh_perturb: 0.01,
+            seed: 42,
+        }
+    }
+}
+
+#[pymethods]
+impl MgaOptimizerOptions {
+    #[new]
+    #[pyo3(signature = (
+        *,
+        algorithm = "jde_sqp",
+        max_revolutions = 0,
+        allow_short_way = true,
+        allow_long_way = false,
+        allow_right_branch = true,
+        allow_left_branch = true,
+        max_family_combinations = 256,
+        population_size = 0,
+        generations = 500,
+        enable_sqp_refinement = false,
+        sqp_refinement_count = 5,
+        sqp_max_iterations = 150,
+        sqp_finite_diff_step = 1e-5,
+        mbh_stop = 5,
+        mbh_perturb = 0.01,
+        seed = 42,
+    ))]
+    #[expect(clippy::too_many_arguments)]
+    fn new(
+        algorithm: &str,
+        max_revolutions: usize,
+        allow_short_way: bool,
+        allow_long_way: bool,
+        allow_right_branch: bool,
+        allow_left_branch: bool,
+        max_family_combinations: usize,
+        population_size: usize,
+        generations: usize,
+        enable_sqp_refinement: bool,
+        sqp_refinement_count: usize,
+        sqp_max_iterations: usize,
+        sqp_finite_diff_step: f64,
+        mbh_stop: usize,
+        mbh_perturb: f64,
+        seed: u64,
+    ) -> Self {
+        Self {
+            algorithm: algorithm.to_owned(),
+            max_revolutions,
+            allow_short_way,
+            allow_long_way,
+            allow_right_branch,
+            allow_left_branch,
+            max_family_combinations,
+            population_size,
+            generations,
+            enable_sqp_refinement,
+            sqp_refinement_count,
+            sqp_max_iterations,
+            sqp_finite_diff_step,
+            mbh_stop,
+            mbh_perturb,
+            seed,
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MgaOptimizerOptions(algorithm='{}', generations={}, seed={})",
+            self.algorithm, self.generations, self.seed,
+        )
+    }
+}
+
+impl MgaOptimizerOptions {
+    pub(crate) fn parse_algorithm(&self) -> PyResult<MgaAlgorithmKind> {
+        MgaAlgorithmKind::parse(&self.algorithm)
+            .ok_or_else(|| PyValueError::new_err("algorithm must be one of: jde_sqp, mbh_sqp, sqp"))
+    }
+
+    /// Assemble the core optimizer option bundle (family search, DE, SQP,
+    /// MBH) exactly as the flat scalar entry point used to.
+    pub(crate) fn to_algorithm_options(&self) -> PyResult<MgaAlgorithmOptions> {
+        let sqp_options = SqpOptions {
+            max_iterations: self.sqp_max_iterations,
+            finite_diff_step: self.sqp_finite_diff_step,
+            ..Default::default()
+        };
+        Ok(MgaAlgorithmOptions {
+            kind: self.parse_algorithm()?,
+            family_search: MgaFamilySearchOptions {
+                max_revolutions: self.max_revolutions,
+                allow_short_way: self.allow_short_way,
+                allow_long_way: self.allow_long_way,
+                allow_right_branch: self.allow_right_branch,
+                allow_left_branch: self.allow_left_branch,
+                max_family_combinations: self.max_family_combinations,
+            },
+            de_options: DeOptions {
+                generations: self.generations,
+                population_size: self.population_size,
+                seed: self.seed,
+                self_adaptive: true,
+                ..Default::default()
+            },
+            mbh_options: MbhOptions {
+                stop: self.mbh_stop,
+                perturb: self.mbh_perturb,
+                constraint_tolerance: sqp_options.constraint_tolerance,
+                seed: self.seed,
+            },
+            sqp_options,
+            enable_sqp_refinement: self.enable_sqp_refinement,
+            sqp_refinement_count: self.sqp_refinement_count,
+        })
     }
 }

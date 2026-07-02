@@ -7,7 +7,10 @@ use std::{
 };
 
 use super::coefficients::SphericalHarmonicCoefficients;
-use crate::dynamics::dynamics::cache::{CacheHandle, CachePolicy, CacheScope, CacheSnapshot};
+use crate::{
+    dynamics::dynamics::cache::{CacheHandle, CachePolicy, CacheScope, CacheSnapshot},
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 const MAX_CACHE_ENTRIES: usize = 8;
 
@@ -43,13 +46,13 @@ impl SphericalHarmonicCoefficientService {
         path: &str,
         n_max: usize,
         m_max: usize,
-    ) -> Result<Arc<SphericalHarmonicCoefficients>, String> {
+    ) -> LeibnizResult<Arc<SphericalHarmonicCoefficients>> {
         let key = cache_key(path, n_max, m_max);
         let cache = COEFF_CACHE.get_or_init(|| Mutex::new(CacheState::default()));
         {
-            let guard = cache
-                .lock()
-                .map_err(|_| "gravity coefficient cache mutex is poisoned".to_string())?;
+            let guard = cache.lock().map_err(|_| {
+                LeibnizError::runtime("gravity coefficient cache mutex is poisoned")
+            })?;
             if let Some(v) = guard.entries.get(&key) {
                 cache_handle().record_hit();
                 return Ok(Arc::clone(v));
@@ -60,7 +63,7 @@ impl SphericalHarmonicCoefficientService {
         let coeffs = Arc::new(load_coefficients(path, n_max, m_max)?);
         let mut guard = cache
             .lock()
-            .map_err(|_| "gravity coefficient cache mutex is poisoned".to_string())?;
+            .map_err(|_| LeibnizError::runtime("gravity coefficient cache mutex is poisoned"))?;
         if let Some(existing) = guard.entries.get(&key) {
             cache_handle().record_hit();
             return Ok(Arc::clone(existing));
@@ -85,25 +88,66 @@ pub fn gravity_coeff_cache_snapshot() -> CacheSnapshot {
     SphericalHarmonicCoefficientService::cache_snapshot()
 }
 
-fn parse_fortran_float(token: &str) -> Result<f64, String> {
+/// Error raised while loading a gravity spherical-harmonic coefficient file.
+///
+/// Preserves the underlying [`std::io::Error`] / [`std::num::ParseFloatError`]
+/// as the error `source`, unlike the previous stringly-typed representation.
+#[derive(Debug, thiserror::Error)]
+enum CoefficientLoadError {
+    #[error("gravity coefficient file not found: {0}")]
+    NotFound(String),
+    #[error("failed to open gravity coefficient file '{path}'")]
+    Open {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("error reading gravity coefficient file '{path}'")]
+    Read {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse float '{token}'")]
+    ParseFloat {
+        token: String,
+        #[source]
+        source: std::num::ParseFloatError,
+    },
+    #[error("no spherical harmonic data lines found in '{0}'")]
+    NoData(String),
+}
+
+impl From<CoefficientLoadError> for LeibnizError {
+    fn from(err: CoefficientLoadError) -> Self {
+        LeibnizError::External(Box::new(err))
+    }
+}
+
+fn parse_fortran_float(token: &str) -> Result<f64, CoefficientLoadError> {
     token
         .replace('D', "E")
         .replace('d', "e")
         .parse::<f64>()
-        .map_err(|e| format!("failed to parse float '{token}': {e}"))
+        .map_err(|source| CoefficientLoadError::ParseFloat {
+            token: token.to_string(),
+            source,
+        })
 }
 
 fn load_coefficients(
     path: &str,
     n_max: usize,
     m_max: usize,
-) -> Result<SphericalHarmonicCoefficients, String> {
+) -> Result<SphericalHarmonicCoefficients, CoefficientLoadError> {
     let p = Path::new(path);
     if !p.exists() {
-        return Err(format!("gravity coefficient file not found: {path}"));
+        return Err(CoefficientLoadError::NotFound(path.to_string()));
     }
-    let file = File::open(p)
-        .map_err(|e| format!("failed to open gravity coefficient file '{path}': {e}"))?;
+    let file = File::open(p).map_err(|source| CoefficientLoadError::Open {
+        path: path.to_string(),
+        source,
+    })?;
     let reader = BufReader::new(file);
 
     let mut c = vec![0.0; (n_max + 1) * (m_max + 1)];
@@ -111,8 +155,10 @@ fn load_coefficients(
     let mut saw_data = false;
 
     for line_res in reader.lines() {
-        let line = line_res
-            .map_err(|e| format!("error reading gravity coefficient file '{path}': {e}"))?;
+        let line = line_res.map_err(|source| CoefficientLoadError::Read {
+            path: path.to_string(),
+            source,
+        })?;
         let l = line.trim();
         if l.is_empty() {
             continue;
@@ -160,9 +206,7 @@ fn load_coefficients(
     }
 
     if !saw_data {
-        return Err(format!(
-            "no spherical harmonic data lines found in '{path}'"
-        ));
+        return Err(CoefficientLoadError::NoData(path.to_string()));
     }
 
     Ok(SphericalHarmonicCoefficients { n_max, m_max, c, s })

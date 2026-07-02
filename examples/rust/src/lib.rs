@@ -51,11 +51,11 @@ impl SpiceBackend for NullSpice {
     }
 }
 
-/// Build a [`Context`](native_core::runtime::context::Context) backed by
-/// [`NullSpice`] and the default solar-system body registry.
+/// Build the default solar-system [`BodyRegistry`](native_core::environment::bodies::BodyRegistry).
 ///
-/// Returns `(spice, bodies)` so the caller can borrow both when constructing
-/// the context (avoids lifetime issues with temporaries).
+/// Returns the registry only; callers construct a [`NullSpice`] backend
+/// separately when they need to assemble a
+/// [`Context`](native_core::runtime::context::Context).
 pub fn default_bodies() -> native_core::environment::bodies::BodyRegistry {
     native_core::environment::bodies::BodyRegistry::default_solar_system()
 }

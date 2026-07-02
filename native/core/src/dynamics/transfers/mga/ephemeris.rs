@@ -25,6 +25,14 @@ pub struct BodyEphemerisTable {
 
 impl BodyEphemerisTable {
     /// Linearly interpolate position and velocity at a given ET.
+    ///
+    /// # Panics
+    ///
+    /// Panics with an out-of-bounds index if the table is internally
+    /// inconsistent, i.e. if `positions.len() < 3 * times.len()` or
+    /// `velocities.len() < 3 * times.len()`. Because all fields are public,
+    /// callers are responsible for constructing tables where `positions` and
+    /// `velocities` each contain exactly three components per entry in `times`.
     pub fn state_at(&self, et: f64) -> [f64; 6] {
         let n = self.times.len();
         if n == 0 {

@@ -90,10 +90,7 @@ impl DynamicsSpec {
                 "n-body scenario dynamics require Context-backed ephemeris resolution",
             )),
             Self::Hamiltonian { jac_h, clmo } => {
-                crate::dynamics::dynamics::request::build_hamiltonian_model_spec(
-                    jac_h.clone(),
-                    clmo.clone(),
-                )
+                crate::dynamics::dynamics::request::build_hamiltonian_model_spec(jac_h, clmo)
             }
         }
     }

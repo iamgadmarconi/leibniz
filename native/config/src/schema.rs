@@ -24,7 +24,7 @@ use crate::error::CliError;
     reason = "schema-only wrapper for operation-specific transfer specs"
 )]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum TransferLambertSchema {
+pub(crate) enum TransferLambertSchema {
     Lambert(crate::dto::transfers::LambertDto),
 }
 
@@ -34,7 +34,7 @@ enum TransferLambertSchema {
     reason = "schema-only wrapper for operation-specific transfer specs"
 )]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum TransferPorkchopSchema {
+pub(crate) enum TransferPorkchopSchema {
     Porkchop(crate::dto::transfers::PorkchopDto),
 }
 
@@ -44,7 +44,7 @@ enum TransferPorkchopSchema {
     reason = "schema-only wrapper for operation-specific transfer specs"
 )]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum TransferFlybySchema {
+pub(crate) enum TransferFlybySchema {
     Flyby(crate::dto::transfers::FlybyDto),
 }
 
@@ -54,7 +54,7 @@ enum TransferFlybySchema {
     reason = "schema-only wrapper for operation-specific transfer specs"
 )]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum TransferTisserandSchema {
+pub(crate) enum TransferTisserandSchema {
     Tisserand(crate::dto::transfers::TisserandDto),
 }
 
@@ -64,7 +64,7 @@ enum TransferTisserandSchema {
     reason = "schema-only wrapper for operation-specific transfer specs"
 )]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum TransferMgaEnumerationSchema {
+pub(crate) enum TransferMgaEnumerationSchema {
     MgaEnumeration(crate::dto::transfers::MgaEnumerationDto),
 }
 
@@ -99,6 +99,21 @@ fn schema_value<T: JsonSchema>() -> Result<Value, CliError> {
     Ok(value)
 }
 
+/// Catalog handler: emit the schema derived for `T` regardless of the routed
+/// operation name. Referenced by the per-operation entries in
+/// [`crate::registry::operations`].
+pub(crate) fn schema_of<T: JsonSchema>(_operation: &str) -> Result<Value, CliError> {
+    schema_value::<T>()
+}
+
+/// Catalog handler for known-but-unimplemented operations, whose DTOs do not
+/// yet derive `JsonSchema`.
+pub(crate) fn unavailable(operation: &str) -> Result<Value, CliError> {
+    Err(CliError::unsupported(format!(
+        "schema for operation '{operation}' is not yet available in this build"
+    )))
+}
+
 /// Emit the JSON Schema for an operation spec, or the envelope when `operation`
 /// is `None`.
 ///
@@ -107,51 +122,12 @@ fn schema_value<T: JsonSchema>() -> Result<Value, CliError> {
 pub fn schema_for(operation: Option<&str>) -> Result<Value, CliError> {
     match operation {
         None => schema_value::<crate::OperationEnvelope>(),
-        Some("propagate") => schema_value::<crate::dto::PropagationDto>(),
-        Some("transfer-lambert") => schema_value::<TransferLambertSchema>(),
-        Some("transfer-porkchop") => schema_value::<TransferPorkchopSchema>(),
-        Some("transfer-flyby") => schema_value::<TransferFlybySchema>(),
-        Some("transfer-tisserand") => schema_value::<TransferTisserandSchema>(),
-        Some("transfer-mga-enumeration") => schema_value::<TransferMgaEnumerationSchema>(),
-        Some("cr3bp-libration-points") => {
-            schema_value::<crate::dto::cr3bp::Cr3bpLibrationPointsDto>()
-        }
-        Some("cr3bp-initial-condition") => {
-            schema_value::<crate::dto::cr3bp::Cr3bpInitialConditionDto>()
-        }
-        Some("cr3bp-orbit-family") => schema_value::<crate::dto::cr3bp::Cr3bpOrbitFamilyDto>(),
-        Some("cr3bp-manifold") => schema_value::<crate::dto::cr3bp::Cr3bpManifoldDto>(),
-        Some("cr3bp-center-manifold") => {
-            schema_value::<crate::dto::cr3bp::Cr3bpCenterManifoldDto>()
-        }
-        Some("cr3bp-center-manifold-map") => {
-            schema_value::<crate::dto::cr3bp::Cr3bpCenterManifoldMapDto>()
-        }
-        Some("cr3bp-center-manifold-lift") => {
-            schema_value::<crate::dto::cr3bp::Cr3bpCenterManifoldLiftDto>()
-        }
-        Some("cr3bp-state-geometry") => schema_value::<crate::dto::cr3bp::Cr3bpStateGeometryDto>(),
-        Some("cr3bp-heteroclinic") => schema_value::<crate::dto::cr3bp::Cr3bpHeteroclinicDto>(),
-        Some("continuation") => schema_value::<crate::dto::dynamics::ContinuationDto>(),
-        Some("correct") => schema_value::<crate::dto::dynamics::CorrectionDto>(),
-        Some("access") => schema_value::<crate::dto::analysis::AccessDto>(),
-        Some("coverage-grid") => schema_value::<crate::dto::analysis::CoverageGridDto>(),
-        Some("ground-track") => schema_value::<crate::dto::analysis::GroundTrackDto>(),
-        Some("plan") | Some("list-recipes") => schema_value::<crate::dto::planning::PlanningDto>(),
-        Some(other) => {
-            let known = crate::registry::operations()
-                .iter()
-                .any(|o| o.operation == other);
-            if known {
-                Err(CliError::unsupported(format!(
-                    "schema for operation '{other}' is not yet available in this build"
-                )))
-            } else {
-                Err(CliError::unsupported(format!(
-                    "unknown operation '{other}'"
-                )))
-            }
-        }
+        Some(other) => match crate::registry::find(other) {
+            Some(info) => (info.schema)(other),
+            None => Err(CliError::unsupported(format!(
+                "unknown operation '{other}'"
+            ))),
+        },
     }
 }
 

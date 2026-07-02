@@ -7,6 +7,7 @@ use crate::{
     },
     environment::atmosphere::nrlmsis21::{
         calc::{MsisCalcCache, MsisCalcInput, MsisCalcOutput, msiscalc},
+        error::Nrlmsis21Error,
         gfn::GfnCache,
         state::{MsisInitOptions, MsisState},
     },
@@ -109,7 +110,7 @@ impl MsisModel {
         epoch_day: f64,
         epoch_utsec: f64,
         weather: SpaceWeather,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Nrlmsis21Error> {
         let mut state = MsisState::new();
         let init = MsisInitOptions {
             parameter_file,
@@ -133,7 +134,7 @@ impl MsisModel {
         f107: f64,
         f107a: f64,
         ap_daily: f64,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Nrlmsis21Error> {
         Self::new(
             parameter_file,
             epoch_day,
@@ -152,7 +153,7 @@ impl MsisModel {
         sfluxavg: f64,
         sflux: f64,
         ap: [f64; 7],
-    ) -> Result<MsisCalcOutput, String> {
+    ) -> Result<MsisCalcOutput, Nrlmsis21Error> {
         let input = MsisCalcInput {
             day,
             utsec,
@@ -166,7 +167,7 @@ impl MsisModel {
         msiscalc(&mut self.state, &mut self.gcache, &mut self.cache, input)
     }
 
-    pub fn evaluate(&mut self, input: MsisInput) -> Result<MsisOutput, String> {
+    pub fn evaluate(&mut self, input: MsisInput) -> Result<MsisOutput, Nrlmsis21Error> {
         let (day, utsec) =
             normalize_day_ut(self.epoch_day, self.epoch_utsec + input.seconds_from_epoch);
         let (f107, f107a, ap) = self.weather.sample(input.seconds_from_epoch);
@@ -193,7 +194,7 @@ impl MsisModel {
         altitude_km: f64,
         lat_deg: f64,
         lon_deg: f64,
-    ) -> Result<f64, String> {
+    ) -> Result<f64, Nrlmsis21Error> {
         let out = self.evaluate(MsisInput {
             seconds_from_epoch,
             altitude_km,

@@ -234,9 +234,9 @@ mod tests {
                 earliest: 0.0,
                 latest: 86_400.0,
             },
-            model_spec: crate::dynamics::dynamics::ModelSpec::TwoBody {
+            model_spec: Arc::new(crate::dynamics::dynamics::ModelSpec::TwoBody {
                 mu: crate::runtime::units::GravParam::new(mu),
-            },
+            }),
             time_origin_epoch: 0.0,
             environment: erased_environment(mu),
         }

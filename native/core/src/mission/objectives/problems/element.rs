@@ -524,11 +524,16 @@ fn best_of_candidates(
 }
 
 /// Dispatch to the appropriate solver based on strategy.
+///
+/// `extra_candidates` are appended (after the analytical seed `x0`) to the SQP
+/// refinement candidate list used by the `Global` strategy; they are ignored by
+/// the other strategies. Callers with no additional warm starts pass `&[]`.
 fn dispatch_solver(
     strategy: SolverStrategy,
     problem: &mut NlpProblem<'_>,
     x0: &[f64],
     bounds: &[Bounds],
+    extra_candidates: &[&[f64]],
 ) -> OptimizationResult {
     let sqp_opts = element_sqp_options();
 
@@ -565,6 +570,7 @@ fn dispatch_solver(
                 .map(|v| v.as_slice())
                 .collect();
             candidates.push(&x0_vec);
+            candidates.extend_from_slice(extra_candidates);
             best_of_candidates(&sqp, problem, &candidates)
         }
 
@@ -704,63 +710,12 @@ pub(crate) fn solve_element_targeting(
                 sqp.solve_local(&mut problem, &x0)
             }
         }
-        SolverStrategy::Global => {
-            let penalty_weight = 1.0e4;
-            let de_objective = {
-                let f = &mut *problem.f;
-                let c = &mut *problem.c_eq;
-                move |x: &[f64]| -> f64 {
-                    let fval = f(x);
-                    let cvals = c(x);
-                    let violation: f64 = cvals.iter().map(|ci| ci * ci).sum();
-                    fval + penalty_weight * violation
-                }
-            };
-            let de_result = solve_de(
-                de_objective,
-                &bounds,
-                &DeOptions {
-                    generations: 500,
-                    seed: 42,
-                    ..DeOptions::default()
-                },
-            );
-            let sqp = SqpSolver {
-                options: element_sqp_options(),
-            };
-            let x0_vec = x0.to_vec();
-            let mut candidates: Vec<&[f64]> = de_result
-                .population
-                .iter()
-                .take(3)
-                .map(|v| v.as_slice())
-                .collect();
-            candidates.push(&x0_vec);
-            for c in &multistart {
-                candidates.push(c.as_slice());
-            }
-            best_of_candidates(&sqp, &mut problem, &candidates)
-        }
-        SolverStrategy::Hybrid => {
-            let sqp = SqpSolver {
-                options: element_sqp_options(),
-            };
-            let mbh = MbhSolver {
-                options: MbhOptions {
-                    stop: 5,
-                    perturb: 0.05,
-                    seed: 42,
-                    ..MbhOptions::default()
-                },
-                inner: &sqp,
-            };
-            mbh.solve_local(&mut problem, &x0)
-        }
+        // Global/Hybrid/default share their solver configuration with
+        // `dispatch_solver`; the multi-start candidates are threaded in as extra
+        // SQP warm starts (used only by the Global strategy).
         _ => {
-            let sqp = SqpSolver {
-                options: element_sqp_options(),
-            };
-            sqp.solve_local(&mut problem, &x0)
+            let extra: Vec<&[f64]> = multistart.iter().map(|c| c.as_slice()).collect();
+            dispatch_solver(strategy, &mut problem, &x0, &bounds, &extra)
         }
     };
 
@@ -905,7 +860,7 @@ pub(crate) fn solve_element_targeting_with_primer_loop(
         let bounds = build_bounds(n_burns, t_end, None);
         let mut problem = build_nlp(ctx, targets, n_burns, t_end, integrator, bounds.clone());
 
-        let result = dispatch_solver(strategy, &mut problem, &warm_x0, &bounds);
+        let result = dispatch_solver(strategy, &mut problem, &warm_x0, &bounds, &[]);
         let step = extract_result(&result, ctx, targets, n_burns, t_end, integrator)?;
 
         // Guard: abort if dv > 2x initial

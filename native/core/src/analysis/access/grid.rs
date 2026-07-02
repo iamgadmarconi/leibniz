@@ -44,7 +44,7 @@ use crate::{
     analysis::{
         access::{
             computation::{AccessConfig, AccessWindow, refine_crossing},
-            constraint::{AccessConstraint, FovConstraint},
+            constraint::{AccessConstraint, FovConstraint, sensor_observation_constraints},
             provider::StateProvider,
         },
         coverage::{
@@ -82,8 +82,11 @@ use crate::{
 /// * `body_name` — central body key (e.g. `"earth"`).
 /// * `body_radius_km` — equatorial radius of the central body.
 /// * `grid_spec` — lat/lon bounds and resolution for the coverage grid.
-/// * `constraints` — global access constraints applied to every asset
-///   (per-sensor [`FovConstraint`] is added automatically).
+/// * `constraints` — global access constraints applied to every asset.
+///   Per-sensor constraints are added automatically: the [`FovConstraint`]
+///   plus any constraints implied by the sensor's `ObservationConstraints`
+///   (`max_range_km`, `min_solar_exclusion_rad`, `illumination`) via
+///   [`sensor_observation_constraints`].
 /// * `time_span` — `(start_et, end_et)` bounding the analysis interval.
 /// * `sample_step_s` — sample interval in seconds for the coarse search.
 #[allow(clippy::too_many_arguments)]
@@ -152,10 +155,17 @@ pub fn compute_coverage_grid(
         Err(_) => return Ok(scan::empty_result(n_lat, n_lon, grid_spec)),
     };
 
-    // --- 4. Per-asset FOV constraints + bounding half-angles ---
+    // --- 4. Per-asset FOV + observation constraints + bounding half-angles ---
     let fov_constraints: Vec<FovConstraint> = assets
         .iter()
         .map(|(_, sensor)| FovConstraint::from_sensor(sensor))
+        .collect();
+    // Sensor ObservationConstraints become part of the constraint chain here:
+    // max_range_km → RangeConstraint, min_solar_exclusion_rad →
+    // AngularSeparationConstraint (vs the Sun), illumination → IlluminationConstraint.
+    let observation_constraints: Vec<Vec<Box<dyn AccessConstraint>>> = assets
+        .iter()
+        .map(|(_, sensor)| sensor_observation_constraints(sensor, body_name))
         .collect();
     let bounding_half_angles: Vec<f64> = assets
         .iter()
@@ -165,12 +175,18 @@ pub fn compute_coverage_grid(
     // --- 5. Per-asset constraint slice hoist ---
     //
     // Identical for every cell — build once. Lifetimes: each slice borrows
-    // from `fov_constraints` and `constraints`, both alive for the duration
-    // of this function and therefore the par_iter scope.
+    // from `fov_constraints`, `observation_constraints`, and `constraints`,
+    // all alive for the duration of this function and therefore the par_iter
+    // scope.
     let asset_constraints: Vec<Vec<&dyn AccessConstraint>> = (0..assets.len())
         .map(|asset_idx| {
-            let mut v: Vec<&dyn AccessConstraint> = Vec::with_capacity(1 + constraints.len());
+            let observation = &observation_constraints[asset_idx];
+            let mut v: Vec<&dyn AccessConstraint> =
+                Vec::with_capacity(1 + observation.len() + constraints.len());
             v.push(&fov_constraints[asset_idx] as &dyn AccessConstraint);
+            for c in observation.iter() {
+                v.push(c.as_ref());
+            }
             for c in constraints.iter() {
                 v.push(c.as_ref());
             }
@@ -1093,6 +1109,90 @@ mod tests {
         .expect("coverage grid should compute");
 
         assert_eq!(result.cells.len(), 1);
+        assert_eq!(result.cells[0].num_passes, 0);
+    }
+
+    // -------------------------------------------------------------------
+    // Sensor ObservationConstraints wiring
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn sensor_max_range_filters_coverage() {
+        use crate::analysis::coverage::sensor::ObservationConstraints;
+
+        let (spice, bodies) = identity_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let body_radius = 6378.137;
+        let altitude = 500.0;
+        let grid_spec = CoverageGridSpec::region(-10.0, 10.0, -10.0, 10.0, 20.0);
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![];
+
+        let run = |max_range_km: Option<f64>| {
+            let sensor =
+                test_sensor(10.0_f64.to_radians()).with_constraints(ObservationConstraints {
+                    max_range_km,
+                    ..Default::default()
+                });
+            let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset_with_sensor(
+                [body_radius + altitude, 0.0, 0.0, 0.0, 7.5, 0.0],
+                sensor,
+            )];
+            compute_coverage_grid(
+                &assets,
+                "earth",
+                body_radius,
+                &grid_spec,
+                &constraints,
+                (0.0, 60.0),
+                60.0,
+                &ctx,
+            )
+            .expect("coverage grid should compute")
+        };
+
+        // Baseline: the sub-satellite cell is visible without a range limit.
+        assert_eq!(run(None).cells[0].num_passes, 1);
+        // Slant range to the sub-satellite cell is ~500 km: a 100 km limit
+        // must now filter the pass (previously silently ignored).
+        assert_eq!(run(Some(100.0)).cells[0].num_passes, 0);
+        // A generous limit keeps the pass.
+        assert_eq!(run(Some(1000.0)).cells[0].num_passes, 1);
+    }
+
+    #[test]
+    fn sensor_illumination_requirement_fails_safe_without_sun_ephemeris() {
+        use crate::analysis::coverage::sensor::{IlluminationRequirement, ObservationConstraints};
+
+        // IdentitySpice has no Sun ephemeris and the registry is empty, so an
+        // illumination requirement must fail safe to "no access" — proving the
+        // requirement is consumed by the constraint chain (it used to be
+        // silently ignored, yielding a pass).
+        let (spice, bodies) = identity_ctx();
+        let ctx = Context::new(&spice, &bodies);
+        let body_radius = 6378.137;
+        let sensor = test_sensor(10.0_f64.to_radians()).with_constraints(ObservationConstraints {
+            illumination: IlluminationRequirement::Sunlit,
+            ..Default::default()
+        });
+        let assets: Vec<(Box<dyn StateProvider>, SensorSpec)> = vec![fixed_asset_with_sensor(
+            [body_radius + 500.0, 0.0, 0.0, 0.0, 7.5, 0.0],
+            sensor,
+        )];
+        let grid_spec = CoverageGridSpec::region(-10.0, 10.0, -10.0, 10.0, 20.0);
+        let constraints: Vec<Box<dyn AccessConstraint>> = vec![];
+
+        let result = compute_coverage_grid(
+            &assets,
+            "earth",
+            body_radius,
+            &grid_spec,
+            &constraints,
+            (0.0, 60.0),
+            60.0,
+            &ctx,
+        )
+        .expect("coverage grid should compute");
+
         assert_eq!(result.cells[0].num_passes, 0);
     }
 

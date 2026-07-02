@@ -24,6 +24,16 @@ use crate::{
 pub struct CoverageService;
 
 impl CoverageService {
+    /// Compute a lat/lon coverage grid for the request's sensor over its
+    /// trajectory, relative to the resolved reference body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError::validation`] when the reference body cannot be
+    /// determined or is absent from the scenario, the scenario lacks an
+    /// `epoch_et`, the trajectory origin is opaque/barycentric, or a required
+    /// resolved body/rotation/ephemeris provider is missing. Also propagates
+    /// errors from environment resolution and the underlying grid computation.
     pub fn coverage_grid(
         request: &CoverageGridRequest,
         ctx: Context<'_>,
@@ -84,6 +94,17 @@ impl CoverageService {
         )
     }
 
+    /// Compute the spacecraft ground track (sub-satellite lat/lon/radius) for
+    /// the request's trajectory relative to the resolved reference body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError::validation`] when the reference body cannot be
+    /// determined, the trajectory frame is not inertial, the scenario lacks an
+    /// `epoch_et`, the trajectory origin is opaque/barycentric, or a required
+    /// resolved rotation/ephemeris provider is missing. Also returns
+    /// [`LeibnizError::runtime`] when the ground-track computation yields no
+    /// result, and propagates errors from environment resolution.
     pub fn ground_track(
         request: &GroundTrackRequest,
         ctx: Context<'_>,
@@ -214,9 +235,11 @@ fn reference_body_centered_j2000_trajectory<E: BodyQuery + ProviderQuery + ?Size
         TrajectoryOriginRelation::OtherBody(name) => Some(name),
     };
 
-    let reference_body_is_environment_origin = environment
-        .central_body_id()
-        .is_some_and(|body_id| body_id.as_str().eq_ignore_ascii_case(reference_body));
+    // When the trajectory is already reference-centered (no origin shift),
+    // the reference-body subtraction is skipped entirely — matching the
+    // nested structure this path has always used.
+    let subtract_reference =
+        origin_body.is_some() && !reference_body_is_environment_origin(environment, reference_body);
 
     let mut states_flat = Vec::with_capacity(trajectory.n_points() * 6);
     for index in 0..trajectory.n_points() {
@@ -239,35 +262,14 @@ fn reference_body_centered_j2000_trajectory<E: BodyQuery + ProviderQuery + ?Size
             ctx,
         )?;
 
-        if let Some(origin_body) = origin_body {
-            let origin_provider = environment.body_provider_by_name(origin_body).ok_or_else(
-                || {
-                    LeibnizError::validation(format!(
-                        "coverage trajectory origin '{}' is missing a resolved ephemeris provider",
-                        origin_body
-                    ))
-                },
-            )?;
-            let origin_state = origin_provider.state_at(sample_time);
-            for component in 0..6 {
-                normalized[component] += origin_state[component];
-            }
-
-            if !reference_body_is_environment_origin {
-                let reference_provider = environment
-                    .body_provider_by_name(reference_body)
-                    .ok_or_else(|| {
-                        LeibnizError::validation(format!(
-                            "coverage reference body '{}' is missing a resolved ephemeris provider",
-                            reference_body
-                        ))
-                    })?;
-                let reference_state = reference_provider.state_at(sample_time);
-                for component in 0..6 {
-                    normalized[component] -= reference_state[component];
-                }
-            }
-        }
+        apply_reference_body_offset(
+            environment,
+            origin_body,
+            reference_body,
+            subtract_reference,
+            sample_time,
+            &mut normalized,
+        )?;
 
         states_flat.extend_from_slice(&normalized);
     }
@@ -290,6 +292,65 @@ fn reference_body_centered_j2000_trajectory<E: BodyQuery + ProviderQuery + ?Size
 
 fn is_unspecified_origin_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("UNSPECIFIED")
+}
+
+/// True when the coverage reference body is the resolved environment's
+/// central body (its origin), in which case samples shifted to the
+/// environment origin need no further reference-body offset.
+fn reference_body_is_environment_origin<E: BodyQuery + ?Sized>(
+    environment: &E,
+    reference_body: &str,
+) -> bool {
+    environment
+        .central_body_id()
+        .is_some_and(|body_id| body_id.as_str().eq_ignore_ascii_case(reference_body))
+}
+
+/// Shift one trajectory sample into reference-body-relative coordinates.
+///
+/// Adds the frame-origin body's ephemeris components (when `origin_body` is
+/// set) and then, when `subtract_reference` is set, subtracts the reference
+/// body's components. This is the single per-point origin-offset computation
+/// shared by the coverage-grid path (6-component state) and the ground-track
+/// path (3-component position), so the offset numerics cannot diverge
+/// between them.
+fn apply_reference_body_offset<E: ProviderQuery + ?Sized, const N: usize>(
+    environment: &E,
+    origin_body: Option<&str>,
+    reference_body: &str,
+    subtract_reference: bool,
+    sample_time: f64,
+    components: &mut [f64; N],
+) -> LeibnizResult<()> {
+    if let Some(origin_body) = origin_body {
+        let origin_provider = environment
+            .body_provider_by_name(origin_body)
+            .ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "coverage trajectory origin '{origin_body}' is missing a resolved ephemeris provider"
+                ))
+            })?;
+        let origin_state = origin_provider.state_at(sample_time);
+        for (component, origin_value) in components.iter_mut().zip(origin_state) {
+            *component += origin_value;
+        }
+    }
+
+    if subtract_reference {
+        let reference_provider = environment
+            .body_provider_by_name(reference_body)
+            .ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "coverage reference body '{reference_body}' is missing a resolved ephemeris provider"
+                ))
+            })?;
+        let reference_state = reference_provider.state_at(sample_time);
+        for (component, reference_value) in components.iter_mut().zip(reference_state) {
+            *component -= reference_value;
+        }
+    }
+
+    Ok(())
 }
 
 fn absolute_trajectory_time_span(trajectory: &Trajectory) -> (f64, f64) {
@@ -361,9 +422,10 @@ fn trajectory_body_fixed_states<E: BodyQuery + ProviderQuery + ?Sized>(
         }
     };
 
-    let reference_body_is_environment_origin = environment
-        .central_body_id()
-        .is_some_and(|body_id| body_id.as_str().eq_ignore_ascii_case(reference_body));
+    // Unlike the coverage-grid path, this path has always subtracted the
+    // reference body whenever it is not the environment origin, regardless
+    // of the trajectory origin.
+    let subtract_reference = !reference_body_is_environment_origin(environment, reference_body);
 
     (0..trajectory.n_points())
         .map(|index| {
@@ -374,37 +436,14 @@ fn trajectory_body_fixed_states<E: BodyQuery + ProviderQuery + ?Sized>(
             let (position, _) = state.translational_components()?;
             let mut inertial_position = [position[0], position[1], position[2]];
 
-            if let Some(origin_body) = reference_origin {
-                let origin_provider = environment.body_provider_by_name(origin_body).ok_or_else(|| {
-                    LeibnizError::validation(format!(
-                        "coverage trajectory origin '{}' is missing a resolved ephemeris provider",
-                        origin_body
-                    ))
-                })?;
-                let origin_position = origin_provider.position_at(sample_time);
-                inertial_position = [
-                    inertial_position[0] + origin_position[0],
-                    inertial_position[1] + origin_position[1],
-                    inertial_position[2] + origin_position[2],
-                ];
-            }
-
-            if !reference_body_is_environment_origin {
-                let reference_provider = environment
-                    .body_provider_by_name(reference_body)
-                    .ok_or_else(|| {
-                        LeibnizError::validation(format!(
-                            "coverage reference body '{}' is missing a resolved ephemeris provider",
-                            reference_body
-                        ))
-                    })?;
-                let reference_position = reference_provider.position_at(sample_time);
-                inertial_position = [
-                    inertial_position[0] - reference_position[0],
-                    inertial_position[1] - reference_position[1],
-                    inertial_position[2] - reference_position[2],
-                ];
-            }
+            apply_reference_body_offset(
+                environment,
+                reference_origin,
+                reference_body,
+                subtract_reference,
+                sample_time,
+                &mut inertial_position,
+            )?;
 
             let body_fixed = rotation_provider.inertial_to_fixed(sample_time, &inertial_position);
             Ok(vec![body_fixed[0], body_fixed[1], body_fixed[2]])

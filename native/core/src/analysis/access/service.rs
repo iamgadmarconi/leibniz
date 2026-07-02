@@ -43,6 +43,17 @@ impl StateProvider for EphemerisStateAdapter {
 }
 
 impl AccessService {
+    /// Resolve the scenario environment and compute access windows between the
+    /// request's observer and target under the supplied `constraints`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError`] when:
+    /// - the scenario has no `epoch_et` to anchor environment resolution,
+    /// - resolving the environment or either endpoint provider fails, or
+    /// - the underlying [`compute_access`] validation fails (invalid
+    ///   `time_span`, non-positive/non-finite sample step, empty `constraints`,
+    ///   or an excessive sample count).
     pub fn compute(
         request: &ScenarioAccessRequest,
         constraints: &[&dyn AccessConstraint],

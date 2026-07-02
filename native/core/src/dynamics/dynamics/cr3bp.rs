@@ -195,6 +195,14 @@ pub fn jacobian(x: f64, y: f64, z: f64, mu: f64) -> [f64; 36] {
 ///   - `[36..42]` physical state [x, y, z, vx, vy, vz]
 ///
 /// The STM evolves as dΦ/dt = F(x) · Φ where F is the Jacobian.
+///
+/// # Panics
+///
+/// Panics if `phi_vec.len() < 42` or `out.len() < 42`: the function reads
+/// `phi_vec[..42]` and writes `out[..42]` via unchecked slicing. In debug
+/// builds this is caught by a `debug_assert!`; in release builds a short slice
+/// panics on the out-of-bounds slice/index. Callers must pass buffers of length
+/// at least 42 (the CR3BP variational state dimension).
 pub fn variational_rhs(_t: f64, phi_vec: &[f64], mu: f64, out: &mut [f64]) {
     debug_assert!(
         phi_vec.len() >= 42 && out.len() >= 42,
@@ -460,6 +468,13 @@ impl DynamicsModel for Cr3bp {
     }
 
     fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+        if y.len() < 6 || dy.len() < 6 {
+            return Err(LeibnizError::validation(format!(
+                "cr3bp rhs requires state and derivative buffers of length >= 6, got y={} dy={}",
+                y.len(),
+                dy.len()
+            )));
+        }
         let a = cr3bp_accel(y[0], y[1], y[2], y[3], y[4], y[5], self.mu);
         dy[..6].copy_from_slice(&a);
         Ok(())

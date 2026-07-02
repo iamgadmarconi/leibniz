@@ -5,15 +5,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::environment::atmosphere::nrlmsis21::error::{Nrlmsis21Error, parameter_file_not_found};
+
 pub(crate) struct Nrlmsis21ParameterFileAdapter;
 
 impl Nrlmsis21ParameterFileAdapter {
-    pub fn resolve_parameter_file(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    pub fn resolve_parameter_file(explicit: Option<&Path>) -> Result<PathBuf, Nrlmsis21Error> {
         if let Some(path) = explicit {
             if path.exists() {
                 return Ok(path.to_path_buf());
             }
-            return Err(format!("MSIS parameter set '{}' not found", path.display()));
+            return Err(parameter_file_not_found(path));
         }
 
         for env_name in ["LEIBNIZ_NRLMSIS_PARAM", "LEIBNIZ_NRLMSIS_PARAM_FILE"] {
@@ -44,25 +46,27 @@ impl Nrlmsis21ParameterFileAdapter {
             }
         }
 
-        Err("could not locate msis21.parm; set LEIBNIZ_NRLMSIS_PARAM to the file path".into())
+        Err(Nrlmsis21Error::ParameterFileNotFound(
+            "could not locate msis21.parm; set LEIBNIZ_NRLMSIS_PARAM to the file path".to_string(),
+        ))
     }
 
-    pub fn load_parameter_values(file_path: &Path) -> Result<Vec<f64>, String> {
+    pub fn load_parameter_values(file_path: &Path) -> Result<Vec<f64>, Nrlmsis21Error> {
         let mut file = File::open(file_path).map_err(|e| {
-            format!(
-                "MSIS parameter set '{}' not found: {}",
-                file_path.display(),
-                e
+            Nrlmsis21Error::io(
+                format!("MSIS parameter set '{}' not found", file_path.display()),
+                e,
             )
         })?;
         let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
-            .map_err(|e| format!("failed reading '{}': {}", file_path.display(), e))?;
+        file.read_to_end(&mut buf).map_err(|e| {
+            Nrlmsis21Error::io(format!("failed reading '{}'", file_path.display()), e)
+        })?;
         if buf.len() % 8 != 0 {
-            return Err(format!(
+            return Err(Nrlmsis21Error::ParameterSize(format!(
                 "invalid msis21.parm byte size {}, expected multiple of 8",
                 buf.len()
-            ));
+            )));
         }
 
         let mut values = Vec::with_capacity(buf.len() / 8);

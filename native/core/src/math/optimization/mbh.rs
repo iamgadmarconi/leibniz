@@ -7,11 +7,15 @@
 ///   3. Keep the result only if it improves on the current best
 ///      (using feasibility-first comparison for constrained problems).
 ///   4. Stop after `stop` consecutive non-improvements.
-use super::solver::LocalSolver;
+use super::rng::Rng;
 use super::{
+    solver::NlpSolver,
     sqp::NlpProblem,
     types::{OptimizationResult, TerminationReason},
 };
+
+/// Default xorshift64 seed used when `MbhOptions::seed == 0`.
+const MBH_DEFAULT_SEED: u64 = 0xa076_1d64_78bd_642f;
 
 /// Configuration for Monotonic Basin Hopping.
 #[derive(Debug, Clone)]
@@ -94,40 +98,6 @@ fn is_improvement(
     }
 }
 
-/// Simple xorshift64 PRNG (same as in de.rs, kept local to avoid coupling).
-struct Rng {
-    state: u64,
-}
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: if seed == 0 {
-                0xa076_1d64_78bd_642f
-            } else {
-                seed
-            },
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.state = x;
-        x
-    }
-
-    fn uniform(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    fn uniform_range(&mut self, lo: f64, hi: f64) -> f64 {
-        lo + self.uniform() * (hi - lo)
-    }
-}
-
 /// Run Monotonic Basin Hopping with a pluggable inner optimizer.
 ///
 /// `inner`:   local solver used at each hop (e.g. `SqpSolver`).
@@ -136,24 +106,29 @@ impl Rng {
 /// `x0`:      initial guess for the first hop.
 /// `options`:  MBH configuration.
 pub fn solve_mbh(
-    inner: &dyn LocalSolver,
+    inner: &dyn NlpSolver,
     problem: &mut NlpProblem<'_>,
     x0: &[f64],
     options: &MbhOptions,
 ) -> MbhResult {
     let n = problem.n;
-    assert_eq!(
-        x0.len(),
-        n,
-        "initial guess length must match problem dimension"
-    );
-    assert!(
-        options.perturb > 0.0 && options.perturb <= 1.0,
-        "perturbation must be in (0, 1]"
-    );
+    // Reject inconsistent dimensions or an out-of-range perturbation fraction
+    // gracefully instead of panicking on caller input: return a
+    // `NumericalFailure` result with no hops performed. Valid inputs
+    // (`x0.len() == n` and `perturb` in `(0, 1]`) are unaffected.
+    if x0.len() != n || !(options.perturb > 0.0 && options.perturb <= 1.0) {
+        return MbhResult {
+            x: x0.to_vec(),
+            f: f64::INFINITY,
+            constraint_violation: f64::INFINITY,
+            hops: 0,
+            f_evals: 0,
+            termination: TerminationReason::NumericalFailure,
+        };
+    }
 
     let c_tol = options.constraint_tolerance;
-    let mut rng = Rng::new(options.seed);
+    let mut rng = Rng::new_with_default(options.seed, MBH_DEFAULT_SEED);
 
     // Run the first local solve from x0
     let first = inner.solve_local(problem, x0);

@@ -1,7 +1,19 @@
 // Re-export interpolation helpers so existing call sites in the frames module keep working.
-use crate::math::numerics::math::{cross3, norm3, scale3};
 pub use crate::math::numerics::{interpolation::interp_vector_at, math::mul_mat3_vec3};
+use crate::{
+    math::numerics::math::{cross3, norm3, scale3},
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
+/// Central-difference velocity estimate for each position sample.
+///
+/// # Panics
+///
+/// Panics if `positions` is non-empty but `times.len() < positions.len()`:
+/// each index `i` reads `times[i0]` and `times[i1]` where `i0`/`i1` are clamped
+/// into `0..positions.len()`, so `times` must be at least as long as
+/// `positions`. When `positions` is empty the function returns an empty vector
+/// without indexing `times`.
 pub fn finite_difference_velocity(positions: &[[f64; 3]], times: &[f64]) -> Vec<[f64; 3]> {
     let n = positions.len();
     let mut out = vec![[0.0, 0.0, 0.0]; n];
@@ -69,19 +81,37 @@ pub fn interpolate_ref_positions(ref_positions: &[[f64; 3]], n_traj: usize) -> V
     out
 }
 
+/// Resolve the time grid for `n_traj` trajectory states.
+///
+/// When `trajectory_times` is supplied it is used verbatim (after a length
+/// check). Otherwise the grid is derived from `sample_times`: reused directly
+/// when `n_traj == n_points`, collapsed to a single point when `n_traj <= 1`,
+/// or linearly spanned from the first to the last sample time.
+///
+/// # Errors
+///
+/// Returns [`LeibnizError::ValueError`] when `trajectory_times` is `Some` and
+/// its length does not equal `n_traj`.
+///
+/// # Panics
+///
+/// Panics if `trajectory_times` is `None` and `sample_times` is empty while
+/// `n_traj >= 1`: the derived-grid branches read `sample_times[0]` and
+/// `sample_times[len - 1]`, so a non-empty trajectory requires a non-empty
+/// `sample_times`.
 pub fn resolve_trajectory_times(
     n_points: usize,
     n_traj: usize,
     sample_times: &[f64],
     trajectory_times: Option<&[f64]>,
-) -> Result<Vec<f64>, String> {
+) -> LeibnizResult<Vec<f64>> {
     if let Some(times) = trajectory_times {
         if times.len() != n_traj {
-            return Err(format!(
+            return Err(LeibnizError::ValueError(format!(
                 "trajectory_times length {} does not match trajectory_states length {}",
                 times.len(),
                 n_traj
-            ));
+            )));
         }
         return Ok(times.to_vec());
     }

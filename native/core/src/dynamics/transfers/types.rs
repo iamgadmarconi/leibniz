@@ -1,3 +1,11 @@
+//! Public request and result surface for the transfers subsystem.
+//!
+//! [`TransferSpec`]/[`TransferStrategySpec`] describe a requested transfer, and
+//! [`TransferResult`]/[`TransferOutcome`] carry the strategy-specific payloads
+//! produced by [`super::service::TransferService`]. The `*TransferResult` and
+//! `MgaTransfer*` structs are the serialization-friendly shapes surfaced to the
+//! bindings layer.
+
 use std::collections::BTreeMap;
 
 use super::{
@@ -10,8 +18,10 @@ use super::{
 };
 use crate::{dynamics::trajectory::Trajectory, mission::spacecraft::SpacecraftState};
 
+/// A requested transfer, described by the strategy to run and its inputs.
 #[derive(Debug, Clone)]
 pub struct TransferSpec {
+    /// Strategy variant and its associated parameters.
     pub strategy: TransferStrategySpec,
 }
 
@@ -195,6 +205,7 @@ impl TransferSpec {
     }
 }
 
+/// The transfer strategy to run, together with its strategy-specific inputs.
 #[derive(Debug, Clone)]
 pub enum TransferStrategySpec {
     ManifoldConnections(ManifoldConnectionsSpec),
@@ -294,33 +305,50 @@ pub enum TransferStrategySpec {
     },
 }
 
+/// Whether a transfer candidate is ballistic (no maneuver) or impulsive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferKind {
+    /// Ballistic connection requiring no delta-v.
     Ballistic,
+    /// Impulsive connection with a nonzero delta-v.
     Impulsive,
 }
 
+/// Reference to a state on one of the input trajectories that anchors a
+/// transfer endpoint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransferArcSummary {
+    /// State at the referenced trajectory sample.
     pub state: SpacecraftState,
+    /// Index of the source trajectory within its branch.
     pub trajectory_index: usize,
+    /// Index of the sample within the trajectory, when applicable.
     pub sample_index: Option<usize>,
 }
 
+/// A candidate transfer connecting a source and target arc.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransferCandidate {
+    /// Ballistic vs impulsive classification.
     pub kind: TransferKind,
+    /// Maneuver magnitude (km/s); zero for ballistic candidates.
     pub delta_v: f64,
+    /// Optional 2-D section projection of the connection point.
     pub point2d: Option<[f64; 2]>,
+    /// Source-side arc endpoint.
     pub source: TransferArcSummary,
+    /// Target-side arc endpoint.
     pub target: TransferArcSummary,
 }
 
+/// Free-form counters describing how a transfer search proceeded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransferDiagnostics {
+    /// Named integer counters keyed by diagnostic label.
     pub metadata: BTreeMap<String, usize>,
 }
 
+/// Result of a named-body single-leg Lambert transfer.
 #[derive(Debug, Clone)]
 pub struct LambertBodyLookupTransferResult {
     pub solution: LambertSolution,
@@ -330,6 +358,7 @@ pub struct LambertBodyLookupTransferResult {
     pub arrival_state: SpacecraftState,
 }
 
+/// Result of a trajectory-backed single-leg Lambert transfer.
 #[derive(Debug, Clone)]
 pub struct LambertTrajectoryLookupTransferResult {
     pub solution: LambertSolution,
@@ -338,6 +367,7 @@ pub struct LambertTrajectoryLookupTransferResult {
     pub arrival_state: SpacecraftState,
 }
 
+/// Result of a named-body Lambert porkchop grid scan.
 #[derive(Debug, Clone)]
 pub struct LambertPorkchopBodyLookupTransferResult {
     pub solution: LambertPorkchopSolution,
@@ -345,12 +375,14 @@ pub struct LambertPorkchopBodyLookupTransferResult {
     pub mu: f64,
 }
 
+/// Result of a named-body unpowered flyby evaluation.
 #[derive(Debug, Clone)]
 pub struct FlybyBodyLookupTransferResult {
     pub result: FlybyResult,
     pub body_radius_km: f64,
 }
 
+/// Result of enumerating candidate MGA flyby sequences between two bodies.
 #[derive(Debug, Clone)]
 pub struct MgaSequenceEnumerationTransferResult {
     pub departure_body: String,
@@ -362,6 +394,8 @@ pub struct MgaSequenceEnumerationTransferResult {
     pub count: usize,
 }
 
+/// Decision variables of a solved MGA trajectory. Fields that do not apply to
+/// the trajectory model (e.g. launch/DSM data for plain MGA) are `None`.
 #[derive(Debug, Clone)]
 pub struct MgaTransferDecision {
     pub t0: Option<f64>,
@@ -374,6 +408,7 @@ pub struct MgaTransferDecision {
     pub gamma_rad: Option<Vec<f64>>,
 }
 
+/// A single interplanetary leg of a solved MGA trajectory.
 #[derive(Debug, Clone)]
 pub struct MgaTransferLeg {
     pub departure_body: String,
@@ -397,6 +432,7 @@ pub struct MgaTransferLeg {
     pub feasible: bool,
 }
 
+/// A gravity-assist flyby between two adjacent MGA legs.
 #[derive(Debug, Clone)]
 pub struct MgaTransferFlyby {
     pub body_id: String,
@@ -415,6 +451,8 @@ pub struct MgaTransferFlyby {
     pub feasible: bool,
 }
 
+/// A fully described solved MGA trajectory: delta-v breakdown, per-leg and
+/// per-flyby detail, and materialized boundary states.
 #[derive(Debug, Clone)]
 pub struct MgaTransferSolution {
     pub sequence_body_ids: Vec<String>,
@@ -442,6 +480,8 @@ pub struct MgaTransferSolution {
     pub arrival_state: SpacecraftState,
 }
 
+/// Result of optimizing a named MGA body sequence: ranked solutions plus
+/// optimizer-run metadata.
 #[derive(Debug, Clone)]
 pub struct MgaNamedSequenceTransferResult {
     pub solutions: Vec<MgaTransferSolution>,
@@ -457,12 +497,15 @@ pub struct MgaNamedSequenceTransferResult {
     pub converged: bool,
 }
 
+/// A trajectory tagged with the body identifier it represents.
 #[derive(Debug, Clone)]
 pub struct NamedTrajectory {
     pub body_id: String,
     pub trajectory: Trajectory,
 }
 
+/// Result of propagating a solved MGA solution into a rendered spacecraft
+/// trajectory plus per-body ephemeris over the mission window.
 #[derive(Debug, Clone)]
 pub struct MgaSolutionPropagationTransferResult {
     pub trajectory: Trajectory,
@@ -492,6 +535,7 @@ pub struct LambertPropagationBodyLookupTransferResult {
     pub body_ephemeris: Vec<NamedTrajectory>,
 }
 
+/// Strategy-specific payload produced by a completed transfer request.
 #[derive(Debug, Clone)]
 pub enum TransferOutcome {
     ManifoldConnections,
@@ -506,6 +550,8 @@ pub enum TransferOutcome {
     LambertPropagationBodyLookup(LambertPropagationBodyLookupTransferResult),
 }
 
+/// The full result of a transfer request: strategy tag, section-projected
+/// candidates, diagnostics, and the strategy-specific [`TransferOutcome`].
 #[derive(Debug, Clone)]
 pub struct TransferResult {
     pub strategy: TransferStrategyId,

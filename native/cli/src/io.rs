@@ -5,6 +5,12 @@ use std::io::Read;
 use leibniz_config::CliError;
 
 /// Read input from a path, or from stdin when `path == "-"`.
+///
+/// # Errors
+///
+/// Returns a [`CliError`] (config kind) when reading from stdin fails (for
+/// `path == "-"`), or when the file at `path` cannot be read (missing file,
+/// permission denied, invalid UTF-8, …).
 pub fn read_input(path: &str) -> Result<String, CliError> {
     if path == "-" {
         let mut buf = String::new();

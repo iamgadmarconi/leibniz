@@ -32,6 +32,27 @@ impl SphericalHarmonicFieldModel {
         if coeffs.n_max < 2 {
             return Err("spherical harmonic degree must be >= 2".into());
         }
+        if coeffs.m_max > coeffs.n_max {
+            return Err("spherical harmonic order must be <= degree".into());
+        }
+        // The coefficient tables are indexed by `idx(n, m) = n * (m_max + 1) + m`,
+        // so the largest accessed index is `n_max * (m_max + 1) + m_max`, which
+        // requires exactly `(n_max + 1) * (m_max + 1)` entries. Validate the
+        // lengths here so the hot-path indexing in
+        // `acceleration_correction_fixed` cannot panic on a malformed set.
+        let expected_len = (coeffs.n_max + 1) * (coeffs.m_max + 1);
+        if coeffs.c.len() != expected_len {
+            return Err(format!(
+                "spherical harmonic C coefficients length ({}) != (n_max+1)*(m_max+1) ({expected_len})",
+                coeffs.c.len()
+            ));
+        }
+        if coeffs.s.len() != expected_len {
+            return Err(format!(
+                "spherical harmonic S coefficients length ({}) != (n_max+1)*(m_max+1) ({expected_len})",
+                coeffs.s.len()
+            ));
+        }
         Ok(Self {
             mu,
             body_radius_km,
@@ -60,8 +81,7 @@ pub(crate) fn build_spherical_harmonics(
         &config.coeff_path,
         config.degree,
         config.order.min(config.degree),
-    )
-    .map_err(LeibnizError::provider_config)?;
+    )?;
     let field =
         SphericalHarmonicFieldModel::new(config.body_mu.raw(), config.body_radius.raw(), coeffs)
             .map_err(LeibnizError::provider_config)?;

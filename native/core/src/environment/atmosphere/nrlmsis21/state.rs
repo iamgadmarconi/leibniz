@@ -6,6 +6,7 @@ use crate::environment::atmosphere::nrlmsis21::{
         NDNO, NDO1, NL, NODES_NO, NODES_O1, NODES_TN, NSFX, NSFXMOD, NSPEC, NUT, SPECMASS,
         ZETA_GAMMA, ZETA_REF_NO, ZETA_REF_O1,
     },
+    error::Nrlmsis21Error,
     parameter_adapter::Nrlmsis21ParameterFileAdapter,
     params::MsisParams,
 };
@@ -117,7 +118,7 @@ impl MsisState {
         }
     }
 
-    pub fn ensure_initialized(&mut self) -> Result<(), String> {
+    pub fn ensure_initialized(&mut self) -> Result<(), Nrlmsis21Error> {
         if !self.flags.initflag {
             self.msisinit(MsisInitOptions::default())?;
         }
@@ -144,7 +145,7 @@ impl MsisState {
         self.params.masswgt[ispec]
     }
 
-    pub fn msisinit(&mut self, options: MsisInitOptions) -> Result<(), String> {
+    pub fn msisinit(&mut self, options: MsisInitOptions) -> Result<(), Nrlmsis21Error> {
         if !self.flags.haveparmspace {
             self.initparmspace();
         }
@@ -283,14 +284,14 @@ impl MsisState {
         self.flags.haveparmspace = true;
     }
 
-    fn loadparmset(&mut self, parmin: &[f64]) -> Result<(), String> {
+    fn loadparmset(&mut self, parmin: &[f64]) -> Result<(), Nrlmsis21Error> {
         let expected = MAXNBF * self.init.nvertparm;
         if parmin.len() < expected {
-            return Err(format!(
+            return Err(Nrlmsis21Error::ParameterSize(format!(
                 "msis21.parm too short: got {} doubles, expected at least {}",
                 parmin.len(),
                 expected
-            ));
+            )));
         }
 
         let mut i0 = 0usize;

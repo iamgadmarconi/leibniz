@@ -55,7 +55,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let phobos = bodies
         .get("phobos")
         .expect("phobos should be in the registry");
-    let mars_phobos = Cr3bpDynamicSystem::from_bodies(mars, phobos, 9376.0);
+    let mars_phobos = Cr3bpDynamicSystem::from_bodies(mars, phobos, 9376.0)
+        .expect("Mars-Phobos CR3BP system should be valid");
     println!("\n--- Mars-Phobos (from registry) ---");
     println!("  mu = {:.12e}", mars_phobos.mu);
     println!("  L* = {:.1} km", mars_phobos.distance_scale_km);

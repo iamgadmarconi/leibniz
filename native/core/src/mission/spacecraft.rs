@@ -272,12 +272,13 @@ impl PropulsionSystem {
         Ok(propulsion)
     }
 
-    fn validate_throttle_count(&self, throttles: &[f64]) {
-        assert_eq!(
-            throttles.len(),
-            self.thrusters.len(),
-            "propulsion system throttles length must match thrusters length"
-        );
+    fn validate_throttle_count(&self, throttles: &[f64]) -> LeibnizResult<()> {
+        if throttles.len() != self.thrusters.len() {
+            return Err(LeibnizError::validation(
+                "propulsion system throttles length must match thrusters length",
+            ));
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
@@ -324,33 +325,36 @@ impl PropulsionSystem {
         Ok(())
     }
 
-    pub fn total_force_b(&self, throttles: &[f64]) -> [f64; 3] {
-        self.validate_throttle_count(throttles);
-        self.thrusters
+    pub fn total_force_b(&self, throttles: &[f64]) -> LeibnizResult<[f64; 3]> {
+        self.validate_throttle_count(throttles)?;
+        Ok(self
+            .thrusters
             .iter()
             .zip(throttles.iter().copied())
             .fold([0.0, 0.0, 0.0], |sum, (thruster, throttle)| {
                 add3(sum, thruster.force_b(throttle))
-            })
+            }))
     }
 
-    pub fn total_torque_b(&self, throttles: &[f64]) -> [f64; 3] {
-        self.validate_throttle_count(throttles);
-        self.thrusters
+    pub fn total_torque_b(&self, throttles: &[f64]) -> LeibnizResult<[f64; 3]> {
+        self.validate_throttle_count(throttles)?;
+        Ok(self
+            .thrusters
             .iter()
             .zip(throttles.iter().copied())
             .fold([0.0, 0.0, 0.0], |sum, (thruster, throttle)| {
                 add3(sum, thruster.torque_b(throttle))
-            })
+            }))
     }
 
-    pub fn total_mass_flow(&self, throttles: &[f64]) -> f64 {
-        self.validate_throttle_count(throttles);
-        self.thrusters
+    pub fn total_mass_flow(&self, throttles: &[f64]) -> LeibnizResult<f64> {
+        self.validate_throttle_count(throttles)?;
+        Ok(self
+            .thrusters
             .iter()
             .zip(throttles.iter().copied())
             .map(|(thruster, throttle)| thruster.mass_flow_rate(throttle))
-            .sum()
+            .sum())
     }
 
     pub fn total_fuel_mass(&self) -> f64 {
@@ -1047,7 +1051,7 @@ mod tests {
             thruster_tank_map: vec![0, 0],
         };
 
-        assert_vec3_close(system.total_force_b(&[0.5, 0.25]), [5.0, 2.0, 0.0]);
+        assert_vec3_close(system.total_force_b(&[0.5, 0.25]).unwrap(), [5.0, 2.0, 0.0]);
     }
 
     #[test]
@@ -1061,7 +1065,7 @@ mod tests {
             thruster_tank_map: vec![0, 0],
         };
 
-        assert_vec3_close(system.total_torque_b(&[1.0, 1.0]), [0.0, 0.0, 1.0]);
+        assert_vec3_close(system.total_torque_b(&[1.0, 1.0]).unwrap(), [0.0, 0.0, 1.0]);
     }
 
     #[test]
@@ -1077,7 +1081,8 @@ mod tests {
         let expected_mass_flow = 1.0 / (200.0 * 9.80665) + 2.0 / (100.0 * 9.80665);
 
         assert!(
-            (system.total_mass_flow(&[0.5, 0.5]) - expected_mass_flow).abs() < MASS_FLOW_TOLERANCE
+            (system.total_mass_flow(&[0.5, 0.5]).unwrap() - expected_mass_flow).abs()
+                < MASS_FLOW_TOLERANCE
         );
         assert!((system.total_fuel_mass() - 15.0).abs() < MASS_FLOW_TOLERANCE);
     }

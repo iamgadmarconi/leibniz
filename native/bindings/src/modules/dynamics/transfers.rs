@@ -5,16 +5,9 @@ use native_core::{
         TransferStrategySpec,
         flyby::{arrival_delta_v, departure_delta_v, unpowered_flyby},
         kepler::{OrbitalElements, ic2par_ta, par2ic, true_anomaly_to_eccentric_anomaly},
-        mga::{
-            MgaAlgorithmKind, MgaAlgorithmOptions, MgaFamilySearchOptions, MgaMissionMode,
-            MgaTrajectoryModel,
-        },
         tisserand::{TisserandBodySpec, compute_multi_body_grids},
     },
-    math::{
-        numerics::math::norm3,
-        optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
-    },
+    math::numerics::math::norm3,
 };
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{
@@ -26,18 +19,19 @@ use pyo3::{
 use super::transfer_mga::{build_mga_solution, parse_custom_target_spec};
 use crate::{
     support::{
-        common::to_py_err,
         py_arrays::{
             flat_to_pyarray2, parse_matrix_2d_flat_with_cols, parse_state_samples_6, parse_vec3,
             validate_finite_array,
         },
+        py_errors::to_py_err,
     },
     types::{
         dynamics::{
             trajectory::Trajectory as PyTrajectory,
             transfer::{
                 DeltaVResult, FlybyResult, LambertSolution, LambertTrajectoryTransferSolution,
-                LambertTransferPropagationResult, LambertTransferSolution, MgaOptimizeResult,
+                LambertTransferPropagationResult, LambertTransferSolution, MgaBoundsConfig,
+                MgaMissionConfig, MgaOptimizeResult, MgaOptimizerOptions, MgaSequenceConfig,
                 MgaSequenceEnumResult, MgaSolution, MgaTransferPropagationResult, PorkchopResult,
                 TisserandBodyGrid, TisserandContour,
             },
@@ -657,162 +651,59 @@ fn enumerate_mga_sequences_native(
 #[pyfunction]
 #[pyo3(signature = (
     sequence,
-    t0_bounds,
-    total_tof_upper_seconds,
     *,
-    central_body = None,
-    launch_vinf_bounds = [0.0, 20.0],
-    tof_bounds_days = [30.0, 365.25],
-    launch_dir_u_bounds = [0.0, 1.0],
-    launch_dir_v_bounds = [0.0, 1.0],
-    tof_bounds_per_leg_days = None,
-    alpha_bounds_per_leg = None,
-    rp_bounds_per_flyby = None,
-    gamma_bounds_per_flyby = None,
-    total_tof_bounds_days = None,
-    trajectory_model = "mgadsm",
-    mission_mode = "total_dv_orbit_insertion",
+    bounds = None,
+    mission = None,
+    optimizer = None,
     custom_target = None,
-    departure_altitude_km = 200.0,
-    arrival_altitude_km = 300.0,
-    arrival_eccentricity = 0.0,
-    max_c3 = None,
-    max_arrival_vinf = None,
-    max_revolutions = 0,
-    allow_short_way = true,
-    allow_long_way = false,
-    allow_right_branch = true,
-    allow_left_branch = true,
-    max_family_combinations = 256,
-    algorithm = "jde_sqp",
-    mu_central = None,
-    population_size = 0,
-    generations = 500,
-    enable_sqp_refinement = false,
-    sqp_refinement_count = 5,
-    sqp_max_iterations = 150,
-    sqp_finite_diff_step = 1e-5,
-    mbh_stop = 5,
-    mbh_perturb = 0.01,
-    seed = 42,
-    ephemeris_n_samples = 1000,
     ctx,
 ))]
-#[expect(clippy::too_many_arguments)]
 fn solve_mga_transfer<'py>(
     py: Python<'py>,
-    sequence: Vec<String>,
-    t0_bounds: [f64; 2],
-    total_tof_upper_seconds: f64,
-    central_body: Option<&str>,
-    launch_vinf_bounds: [f64; 2],
-    tof_bounds_days: [f64; 2],
-    launch_dir_u_bounds: [f64; 2],
-    launch_dir_v_bounds: [f64; 2],
-    tof_bounds_per_leg_days: Option<Vec<[f64; 2]>>,
-    alpha_bounds_per_leg: Option<Vec<[f64; 2]>>,
-    rp_bounds_per_flyby: Option<Vec<[f64; 2]>>,
-    gamma_bounds_per_flyby: Option<Vec<[f64; 2]>>,
-    total_tof_bounds_days: Option<[f64; 2]>,
-    trajectory_model: &str,
-    mission_mode: &str,
+    sequence: MgaSequenceConfig,
+    bounds: Option<MgaBoundsConfig>,
+    mission: Option<MgaMissionConfig>,
+    optimizer: Option<MgaOptimizerOptions>,
     custom_target: Option<&Bound<'py, PyDict>>,
-    departure_altitude_km: f64,
-    arrival_altitude_km: f64,
-    arrival_eccentricity: f64,
-    max_c3: Option<f64>,
-    max_arrival_vinf: Option<f64>,
-    max_revolutions: usize,
-    allow_short_way: bool,
-    allow_long_way: bool,
-    allow_right_branch: bool,
-    allow_left_branch: bool,
-    max_family_combinations: usize,
-    algorithm: &str,
-    mu_central: Option<f64>,
-    population_size: usize,
-    generations: usize,
-    enable_sqp_refinement: bool,
-    sqp_refinement_count: usize,
-    sqp_max_iterations: usize,
-    sqp_finite_diff_step: f64,
-    mbh_stop: usize,
-    mbh_perturb: f64,
-    seed: u64,
-    ephemeris_n_samples: usize,
     ctx: &PyContext,
 ) -> PyResult<MgaOptimizeResult> {
-    let trajectory_model = MgaTrajectoryModel::parse(trajectory_model)
-        .ok_or_else(|| PyValueError::new_err("trajectory_model must be one of: mgadsm, mga"))?;
-    let mission_mode = MgaMissionMode::parse(mission_mode).ok_or_else(|| {
-        PyValueError::new_err(
-            "mission_mode must be one of: orbit_insertion, total_dv_orbit_insertion, rendezvous, total_dv_rendezvous, asteroid_target, time2aus",
-        )
-    })?;
-    let algorithm_kind = MgaAlgorithmKind::parse(algorithm)
-        .ok_or_else(|| PyValueError::new_err("algorithm must be one of: jde_sqp, mbh_sqp, sqp"))?;
-    let sqp_options = SqpOptions {
-        max_iterations: sqp_max_iterations,
-        finite_diff_step: sqp_finite_diff_step,
-        ..Default::default()
-    };
-    let algorithm_options = MgaAlgorithmOptions {
-        kind: algorithm_kind,
-        family_search: MgaFamilySearchOptions {
-            max_revolutions,
-            allow_short_way,
-            allow_long_way,
-            allow_right_branch,
-            allow_left_branch,
-            max_family_combinations,
-        },
-        de_options: DeOptions {
-            generations,
-            population_size,
-            seed,
-            self_adaptive: true,
-            ..Default::default()
-        },
-        sqp_options: sqp_options.clone(),
-        enable_sqp_refinement,
-        sqp_refinement_count,
-        mbh_options: MbhOptions {
-            stop: mbh_stop,
-            perturb: mbh_perturb,
-            constraint_tolerance: sqp_options.constraint_tolerance,
-            seed,
-        },
-    };
+    let bounds = bounds.unwrap_or_default();
+    let mission = mission.unwrap_or_default();
+    let optimizer = optimizer.unwrap_or_default();
+    let trajectory_model = mission.parse_trajectory_model()?;
+    let mission_mode = mission.parse_mission_mode()?;
+    let algorithm_options = optimizer.to_algorithm_options()?;
     let request = TransferRequest::from_spec_with_context(
         TransferSpec {
             strategy: TransferStrategySpec::MgaNamedSequence {
                 sequence: sequence
-                    .into_iter()
-                    .map(|body| normalize_body_id(&body))
+                    .sequence
+                    .iter()
+                    .map(|body| normalize_body_id(body))
                     .collect(),
-                t0_bounds,
-                total_tof_upper_seconds,
-                central_body: central_body.map(|body| normalize_body_id(body)),
-                launch_vinf_bounds,
-                tof_bounds_days,
-                launch_dir_u_bounds,
-                launch_dir_v_bounds,
-                tof_bounds_per_leg_days,
-                alpha_bounds_per_leg,
-                rp_bounds_per_flyby,
-                gamma_bounds_per_flyby,
-                total_tof_bounds_days,
+                t0_bounds: sequence.t0_bounds,
+                total_tof_upper_seconds: sequence.total_tof_upper_seconds,
+                central_body: sequence.central_body.as_deref().map(normalize_body_id),
+                launch_vinf_bounds: bounds.launch_vinf_bounds,
+                tof_bounds_days: bounds.tof_bounds_days,
+                launch_dir_u_bounds: bounds.launch_dir_u_bounds,
+                launch_dir_v_bounds: bounds.launch_dir_v_bounds,
+                tof_bounds_per_leg_days: bounds.tof_bounds_per_leg_days,
+                alpha_bounds_per_leg: bounds.alpha_bounds_per_leg,
+                rp_bounds_per_flyby: bounds.rp_bounds_per_flyby,
+                gamma_bounds_per_flyby: bounds.gamma_bounds_per_flyby,
+                total_tof_bounds_days: bounds.total_tof_bounds_days,
                 trajectory_model,
                 mission_mode,
                 custom_target: custom_target.map(parse_custom_target_spec).transpose()?,
-                departure_altitude_km,
-                arrival_altitude_km,
-                arrival_eccentricity,
-                max_c3,
-                max_arrival_vinf,
+                departure_altitude_km: mission.departure_altitude_km,
+                arrival_altitude_km: mission.arrival_altitude_km,
+                arrival_eccentricity: mission.arrival_eccentricity,
+                max_c3: mission.max_c3,
+                max_arrival_vinf: mission.max_arrival_vinf,
                 algorithm: algorithm_options,
-                mu_central,
-                ephemeris_n_samples,
+                mu_central: mission.mu_central,
+                ephemeris_n_samples: mission.ephemeris_n_samples,
             },
         },
         ctx.inner,
@@ -1162,7 +1053,7 @@ mod tests {
     };
     use numpy::{PyArray1, PyArray2, PyArrayMethods};
     use pyo3::{
-        Py, Python,
+        Py, PyResult, Python,
         types::{PyAnyMethods, PyDict, PyList, PyListMethods, PyModule},
     };
 
@@ -1172,7 +1063,14 @@ mod tests {
         solve_mga_transfer,
     };
     use crate::types::{
-        dynamics::trajectory::Trajectory as PyTrajectory, runtime::context::PyContext,
+        dynamics::{
+            trajectory::Trajectory as PyTrajectory,
+            transfer::{
+                MgaBoundsConfig, MgaMissionConfig, MgaOptimizeResult, MgaOptimizerOptions,
+                MgaSequenceConfig,
+            },
+        },
+        runtime::context::PyContext,
     };
 
     struct MockSpice;
@@ -1250,6 +1148,41 @@ mod tests {
         PyContext {
             inner: Context::new(spice, bodies),
         }
+    }
+
+    /// Solve a minimal earth->mars MGA problem through the typed config DTOs.
+    fn solve_quick_mga(py: Python<'_>, ctx: &PyContext) -> PyResult<MgaOptimizeResult> {
+        solve_mga_transfer(
+            py,
+            MgaSequenceConfig {
+                sequence: vec!["earth".into(), "mars".into()],
+                t0_bounds: [0.0, 0.0],
+                total_tof_upper_seconds: 120.0 * 86_400.0,
+                central_body: None,
+            },
+            Some(MgaBoundsConfig {
+                tof_bounds_days: [30.0, 120.0],
+                ..Default::default()
+            }),
+            Some(MgaMissionConfig {
+                trajectory_model: "mga".into(),
+                ephemeris_n_samples: 8,
+                ..Default::default()
+            }),
+            Some(MgaOptimizerOptions {
+                algorithm: "sqp".into(),
+                allow_left_branch: false,
+                max_family_combinations: 1,
+                generations: 1,
+                sqp_refinement_count: 1,
+                sqp_max_iterations: 5,
+                mbh_stop: 1,
+                seed: 0,
+                ..Default::default()
+            }),
+            None,
+            ctx,
+        )
     }
 
     fn inertial_py_trajectory(
@@ -1456,50 +1389,8 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let result = solve_mga_transfer(
-                py,
-                vec!["earth".into(), "mars".into()],
-                [0.0, 0.0],
-                120.0 * 86_400.0,
-                None,
-                [0.0, 20.0],
-                [30.0, 120.0],
-                [0.0, 1.0],
-                [0.0, 1.0],
-                None,
-                None,
-                None,
-                None,
-                None,
-                "mga",
-                "total_dv_orbit_insertion",
-                None,
-                200.0,
-                300.0,
-                0.0,
-                None,
-                None,
-                0,
-                true,
-                false,
-                true,
-                false,
-                1,
-                "sqp",
-                None,
-                0,
-                1,
-                false,
-                1,
-                5,
-                1.0e-5,
-                1,
-                0.01,
-                0,
-                8,
-                &ctx,
-            )
-            .expect("named-body MGA should run through the transfer service without Python fallback state lookup");
+            let result = solve_quick_mga(py, &ctx)
+                .expect("named-body MGA should run through the transfer service without Python fallback state lookup");
 
             assert_eq!(
                 result.sequence,
@@ -1519,50 +1410,8 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let optimize_result = solve_mga_transfer(
-                py,
-                vec!["earth".into(), "mars".into()],
-                [0.0, 0.0],
-                120.0 * 86_400.0,
-                None,
-                [0.0, 20.0],
-                [30.0, 120.0],
-                [0.0, 1.0],
-                [0.0, 1.0],
-                None,
-                None,
-                None,
-                None,
-                None,
-                "mga",
-                "total_dv_orbit_insertion",
-                None,
-                200.0,
-                300.0,
-                0.0,
-                None,
-                None,
-                0,
-                true,
-                false,
-                true,
-                false,
-                1,
-                "sqp",
-                None,
-                0,
-                1,
-                false,
-                1,
-                5,
-                1.0e-5,
-                1,
-                0.01,
-                0,
-                8,
-                &ctx,
-            )
-            .expect("named-body MGA should build a solution for propagation");
+            let optimize_result = solve_quick_mga(py, &ctx)
+                .expect("named-body MGA should build a solution for propagation");
 
             let solution = optimize_result
                 .solutions
@@ -1595,50 +1444,8 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let ctx = test_context();
-            let optimize_result = solve_mga_transfer(
-                py,
-                vec!["earth".into(), "mars".into()],
-                [0.0, 0.0],
-                120.0 * 86_400.0,
-                None,
-                [0.0, 20.0],
-                [30.0, 120.0],
-                [0.0, 1.0],
-                [0.0, 1.0],
-                None,
-                None,
-                None,
-                None,
-                None,
-                "mga",
-                "total_dv_orbit_insertion",
-                None,
-                200.0,
-                300.0,
-                0.0,
-                None,
-                None,
-                0,
-                true,
-                false,
-                true,
-                false,
-                1,
-                "sqp",
-                None,
-                0,
-                1,
-                false,
-                1,
-                5,
-                1.0e-5,
-                1,
-                0.01,
-                0,
-                8,
-                &ctx,
-            )
-            .expect("named-body MGA should build a solution for propagation");
+            let optimize_result = solve_quick_mga(py, &ctx)
+                .expect("named-body MGA should build a solution for propagation");
 
             let solution = optimize_result
                 .solutions

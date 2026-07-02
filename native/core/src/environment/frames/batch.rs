@@ -3,12 +3,10 @@ use std::{fmt, time::Instant};
 use rayon::prelude::*;
 
 use super::{Frame, FrameBundle, FrameContext, FrameResult, service::FrameService};
-use crate::{
-    analysis::observability::run_observed,
-    runtime::{
-        context::Context,
-        errors::{LeibnizError, LeibnizResult},
-    },
+use crate::runtime::{
+    context::Context,
+    errors::{LeibnizError, LeibnizResult},
+    observability::run_observed,
 };
 
 /// Maximum number of trajectories in a single batch frame transform.

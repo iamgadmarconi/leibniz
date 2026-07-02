@@ -61,22 +61,6 @@ impl TrajectoryMetadata {
             StateLayout::Translational6 | StateLayout::TranslationalMass7
         )
     }
-
-    /// Total expected dimension of the state vector for this layout.
-    /// Returns `None` for `Arbitrary` (no defined dimension).
-    ///
-    /// This returns the **full** state vector size, not the translational
-    /// subset. For Variational42 that is 42 (6 base + 36 STM), not 6.
-    /// Callers needing only the translational prefix should use
-    /// `supports_frame_conversion()` to gate frame operations.
-    pub fn state_vector_dim(&self) -> Option<usize> {
-        match self.state_layout {
-            StateLayout::Translational6 | StateLayout::Hamiltonian6 => Some(6),
-            StateLayout::TranslationalMass7 => Some(7),
-            StateLayout::Variational42 => Some(42),
-            StateLayout::Arbitrary => None,
-        }
-    }
 }
 
 /// Time-ordered sequence of states from a propagation, with frame metadata.
@@ -1162,7 +1146,7 @@ impl Trajectory {
 
         // Reject Arbitrary up front with a clear error mentioning the layout name,
         // then validate buffer dimensions.
-        let expected_dim = self.metadata.state_vector_dim().ok_or_else(|| {
+        let expected_dim = self.metadata.state_layout.expected_dim().ok_or_else(|| {
             LeibnizError::validation(
                 "typed trajectory state queries require a concrete supported state layout, got Arbitrary",
             )
@@ -2366,27 +2350,27 @@ mod tests {
         let translational = trajectory_metadata_with_layout(StateLayout::Translational6);
         assert!(!translational.is_variational());
         assert!(translational.supports_frame_conversion());
-        assert_eq!(translational.state_vector_dim(), Some(6));
+        assert_eq!(translational.state_layout.expected_dim(), Some(6));
 
         let translational_mass = trajectory_metadata_with_layout(StateLayout::TranslationalMass7);
         assert!(!translational_mass.is_variational());
         assert!(translational_mass.supports_frame_conversion());
-        assert_eq!(translational_mass.state_vector_dim(), Some(7));
+        assert_eq!(translational_mass.state_layout.expected_dim(), Some(7));
 
         let variational = trajectory_metadata_with_layout(StateLayout::Variational42);
         assert!(variational.is_variational());
         assert!(!variational.supports_frame_conversion());
-        assert_eq!(variational.state_vector_dim(), Some(42));
+        assert_eq!(variational.state_layout.expected_dim(), Some(42));
 
         let hamiltonian = trajectory_metadata_with_layout(StateLayout::Hamiltonian6);
         assert!(!hamiltonian.is_variational());
         assert!(!hamiltonian.supports_frame_conversion());
-        assert_eq!(hamiltonian.state_vector_dim(), Some(6));
+        assert_eq!(hamiltonian.state_layout.expected_dim(), Some(6));
 
         let arbitrary = trajectory_metadata_with_layout(StateLayout::Arbitrary);
         assert!(!arbitrary.is_variational());
         assert!(!arbitrary.supports_frame_conversion());
-        assert_eq!(arbitrary.state_vector_dim(), None);
+        assert_eq!(arbitrary.state_layout.expected_dim(), None);
     }
 
     #[test]

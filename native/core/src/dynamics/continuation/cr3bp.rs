@@ -262,6 +262,7 @@ struct Cr3bpPalcProblem<'a> {
     request: &'a Cr3bpPeriodicOrbitContinuationRequest,
     shared: Cr3bpPeriodicOrbitOperator,
     active_indices: Vec<usize>,
+    palc_options: super::types::PseudoArclengthOptions,
 }
 
 impl<'a> Cr3bpPalcProblem<'a> {
@@ -270,6 +271,10 @@ impl<'a> Cr3bpPalcProblem<'a> {
             request,
             shared: Cr3bpPeriodicOrbitOperator::new(&request.seed_request),
             active_indices: request.palc_active_indices()?,
+            // Validate and cache the pseudo-arclength options once at construction so
+            // the (infallible) `palc_options` trait method and the Jacobian hot path
+            // carry a validated invariant rather than re-deriving a fallible value.
+            palc_options: request.palc_options()?,
         })
     }
 }
@@ -343,7 +348,7 @@ impl PalcProblem for Cr3bpPalcProblem<'_> {
         self.shared.finite_difference_jacobian_for_representation(
             representation,
             &self.active_indices,
-            self.request.palc_options()?.fd_step,
+            self.palc_options.fd_step,
         )
     }
 
@@ -377,9 +382,9 @@ impl PalcProblem for Cr3bpPalcProblem<'_> {
     }
 
     fn palc_options(&self) -> super::types::PseudoArclengthOptions {
-        self.request
-            .palc_options()
-            .expect("BUG: validated CR3BP PALC request must carry pseudo-arclength options")
+        // `palc_options` is validated once in `Cr3bpPalcProblem::new`; the cached value
+        // is a validated invariant carried by the type, so no fallible path remains.
+        self.palc_options
     }
 
     fn max_delta(&self) -> Option<f64> {

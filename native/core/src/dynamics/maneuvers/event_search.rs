@@ -8,7 +8,7 @@ use crate::{
         integrators::{self, EventFn, IntegratorConfig},
         propagation::EventOptions,
     },
-    runtime::errors::LeibnizResult,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 pub(crate) fn find_nth_event(
@@ -44,6 +44,13 @@ pub(crate) fn find_nth_event(
     )?;
 
     let dim = model.dim();
+    if dim < 6 {
+        return Err(LeibnizError::validation(format!(
+            "event search requires a translational state with at least 6 components, \
+             but model '{}' has dimension {dim}",
+            model.name()
+        )));
+    }
     let step_times = result.internal_times.as_ref().unwrap_or(&result.times);
     let step_states = result
         .internal_states_flat
@@ -124,10 +131,7 @@ mod tests {
     use crate::dynamics::{
         dynamics::{DynamicsContext, DynamicsModel},
         integrators::IntegratorMethod,
-        maneuvers::{
-            EventCondition,
-            event_conditions::{PreparedEventConditionData, PreparedFrameResolver},
-        },
+        maneuvers::event_conditions::{PreparedEventConditionData, PreparedFrameResolver},
     };
 
     struct LinearRadiusModel;
@@ -171,17 +175,11 @@ mod tests {
     #[test]
     fn find_nth_event_locates_radius_crossing() {
         let model = LinearRadiusModel;
-        let condition = PreparedEventCondition::new(
-            EventCondition::Radius {
-                radius_km: 5.0,
-                direction: crate::dynamics::maneuvers::CrossingDirection::Ascending,
-            },
-            PreparedEventConditionData::Radius {
-                frame: PreparedFrameResolver::Fixed([0.0; 6]),
-                radius_km: 5.0,
-                direction: 1,
-            },
-        );
+        let condition = PreparedEventCondition::new(PreparedEventConditionData::Radius {
+            frame: PreparedFrameResolver::Fixed([0.0; 6]),
+            radius_km: 5.0,
+            direction: 1,
+        });
 
         let (event_time, event_state) = find_nth_event(
             &model,

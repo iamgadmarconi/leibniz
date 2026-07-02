@@ -447,8 +447,8 @@ mod tests {
         let dynamics = ResolvedDynamicsData::NBody(crate::dynamics::dynamics::NBodyEphemerisData {
             central_mu: 0.0,
             third_body_mus: vec![],
-            third_body_positions_flat: vec![],
-            sample_times_rel: vec![0.0, 60.0],
+            third_body_positions_flat: [].into_iter().collect(),
+            sample_times_rel: [0.0, 60.0].into_iter().collect(),
             n_third_bodies: 0,
             all_positions_flat: vec![],
             all_n_bodies: 1,
@@ -467,8 +467,8 @@ mod tests {
         let dynamics = ResolvedDynamicsData::NBody(crate::dynamics::dynamics::NBodyEphemerisData {
             central_mu: 398600.4418,
             third_body_mus: vec![4902.800066],
-            third_body_positions_flat: vec![0.0; 6],
-            sample_times_rel: vec![0.0, 60.0],
+            third_body_positions_flat: vec![0.0; 6].into_iter().collect(),
+            sample_times_rel: [0.0, 60.0].into_iter().collect(),
             n_third_bodies: 1,
             all_positions_flat: vec![0.0; 12],
             all_n_bodies: 2,

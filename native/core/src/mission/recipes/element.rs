@@ -3,7 +3,7 @@ use std::f64::consts::PI;
 
 use super::{
     registry::RecipeRegistry,
-    types::{Recipe, RecipeStep, StepConstraints, StepKind, define_recipe},
+    types::{Recipe, RecipeStep, StepConstraints, StepKind, define_recipe, recipe_meta_methods},
 };
 use crate::{
     dynamics::transfers::kepler::ic2par_ta,
@@ -97,15 +97,7 @@ define_recipe!(
 );
 
 impl Recipe for SetApoapsisRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetApoapsis { .. })
     }
@@ -145,15 +137,7 @@ define_recipe!(
 );
 
 impl Recipe for SetPeriapsisRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetPeriapsis { .. })
     }
@@ -192,15 +176,7 @@ define_recipe!(
 );
 
 impl Recipe for SetSemiMajorAxisRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetSemiMajorAxis { .. })
     }
@@ -236,15 +212,7 @@ define_recipe!(
 );
 
 impl Recipe for SetEccentricityRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetEccentricity { .. })
     }
@@ -284,15 +252,7 @@ define_recipe!(
 );
 
 impl Recipe for SetInclinationRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetInclination { .. })
     }
@@ -329,15 +289,7 @@ define_recipe!(
 );
 
 impl Recipe for SetRaanRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetRaan { .. })
     }
@@ -397,15 +349,7 @@ define_recipe!(
 );
 
 impl Recipe for SetArgPeriapsisRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetArgPeriapsis { .. })
     }
@@ -469,15 +413,7 @@ define_recipe!(
 );
 
 impl Recipe for SetPeriodRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::SetPeriod { .. })
     }
@@ -516,15 +452,7 @@ define_recipe!(
 );
 
 impl Recipe for CircularizeRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::Circularize { .. })
     }
@@ -565,15 +493,7 @@ define_recipe!(
 );
 
 impl Recipe for TargetOrbitRecipe {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-    fn description(&self) -> &'static str {
-        Self::DESCRIPTION
-    }
-    fn score(&self, _obj: &ManeuverObjective, _ctx: &PlanningContext) -> f64 {
-        Self::BASE_SCORE
-    }
+    recipe_meta_methods!();
     fn matches(&self, obj: &ManeuverObjective, _ctx: &PlanningContext) -> bool {
         matches!(obj, ManeuverObjective::TargetOrbit { .. })
     }

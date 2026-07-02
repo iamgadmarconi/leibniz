@@ -201,18 +201,16 @@ pub(super) fn propagate_coast(
             };
 
             let n = result.times.len();
-            let idx = (n - 1) * 6;
+            let Some(last) = n.checked_sub(1) else {
+                return propagate_kep(r, v, dt, ctx.mu);
+            };
+            let idx = last * 6;
+            let Some(last_state) = result.states_flat.get(idx..idx + 6) else {
+                return propagate_kep(r, v, dt, ctx.mu);
+            };
             (
-                [
-                    result.states_flat[idx],
-                    result.states_flat[idx + 1],
-                    result.states_flat[idx + 2],
-                ],
-                [
-                    result.states_flat[idx + 3],
-                    result.states_flat[idx + 4],
-                    result.states_flat[idx + 5],
-                ],
+                [last_state[0], last_state[1], last_state[2]],
+                [last_state[3], last_state[4], last_state[5]],
             )
         }
         _ => propagate_kep(r, v, dt, ctx.mu),

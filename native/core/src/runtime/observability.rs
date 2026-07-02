@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    fmt,
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -66,10 +65,10 @@ where
     }
 }
 
-pub fn run_observed<T, E>(service: &'static str, run: impl FnOnce() -> Result<T, E>) -> Result<T, E>
-where
-    E: fmt::Display,
-{
+pub fn run_observed<T, E>(
+    service: &'static str,
+    run: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
     let started = Instant::now();
     let result = run();
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -88,28 +87,40 @@ where
     result
 }
 
-pub fn record_cache_hit(cache_id: &str, scope: &str) {
-    counter!(CACHE_HITS_TOTAL, "cache" => cache_id.to_string(), "scope" => scope.to_string())
-        .increment(1);
-}
-
-pub fn record_cache_miss(cache_id: &str, scope: &str) {
-    counter!(CACHE_MISSES_TOTAL, "cache" => cache_id.to_string(), "scope" => scope.to_string())
-        .increment(1);
-}
-
-pub fn record_cache_eviction(cache_id: &str, scope: &str) {
+pub fn record_cache_hit(cache_id: &'static str, scope: &'static str) {
     counter!(
-        CACHE_EVICTIONS_TOTAL,
-        "cache" => cache_id.to_string(),
-        "scope" => scope.to_string()
+        CACHE_HITS_TOTAL,
+        "cache" => SharedString::const_str(cache_id),
+        "scope" => SharedString::const_str(scope)
     )
     .increment(1);
 }
 
-pub fn record_cache_entries(cache_id: &str, scope: &str, entries: usize) {
-    gauge!(CACHE_ENTRIES, "cache" => cache_id.to_string(), "scope" => scope.to_string())
-        .set(entries as f64);
+pub fn record_cache_miss(cache_id: &'static str, scope: &'static str) {
+    counter!(
+        CACHE_MISSES_TOTAL,
+        "cache" => SharedString::const_str(cache_id),
+        "scope" => SharedString::const_str(scope)
+    )
+    .increment(1);
+}
+
+pub fn record_cache_eviction(cache_id: &'static str, scope: &'static str) {
+    counter!(
+        CACHE_EVICTIONS_TOTAL,
+        "cache" => SharedString::const_str(cache_id),
+        "scope" => SharedString::const_str(scope)
+    )
+    .increment(1);
+}
+
+pub fn record_cache_entries(cache_id: &'static str, scope: &'static str, entries: usize) {
+    gauge!(
+        CACHE_ENTRIES,
+        "cache" => SharedString::const_str(cache_id),
+        "scope" => SharedString::const_str(scope)
+    )
+    .set(entries as f64);
 }
 
 fn init_default_metrics_recorder() -> InitOutcome {
