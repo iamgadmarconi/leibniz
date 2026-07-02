@@ -5,7 +5,7 @@ use crate::{
             rigid_body::RigidBodyDynamics,
             torques::{TorqueModelConfig, build_torque_models},
         },
-        dynamics::PropagationDynamics,
+        dynamics::{PropagationDynamics, providers::EnvironmentQuery},
     },
     mission::attitude::MassProperties,
     runtime::{
@@ -67,9 +67,13 @@ impl RigidBodySpec {
 ///
 /// Ordering is frozen: translational perturbations compose INSIDE (on
 /// `base`), the rigid-body decorator wraps OUTSIDE.
+///
+/// `environment` is required only when the spec carries an `Srp` torque
+/// config (sun ephemeris); every other torque model builds with `None`.
 pub(crate) fn compose_rigid_body(
     base: Box<dyn PropagationDynamics>,
     spec: &RigidBodySpec,
+    environment: Option<&dyn EnvironmentQuery>,
 ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
     spec.validate()?;
     if !spec.layout.coupled() {
@@ -78,7 +82,7 @@ pub(crate) fn compose_rigid_body(
              (attitude-only specs use build_attitude_only)",
         ));
     }
-    let torques = build_torque_models(&spec.torques, &spec.mass_properties)?;
+    let torques = build_torque_models(&spec.torques, &spec.mass_properties, environment)?;
     Ok(Box::new(RigidBodyDynamics::coupled(
         base,
         &spec.mass_properties,
@@ -89,8 +93,12 @@ pub(crate) fn compose_rigid_body(
 
 /// Build attitude-only rigid-body dynamics (no translational base; the
 /// reference orbit supplies r, v to torque models).
+///
+/// `environment` is required only when the spec carries an `Srp` torque
+/// config (sun ephemeris); every other torque model builds with `None`.
 pub(crate) fn build_attitude_only(
     spec: &RigidBodySpec,
+    environment: Option<&dyn EnvironmentQuery>,
 ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
     spec.validate()?;
     if spec.layout.coupled() {
@@ -99,7 +107,7 @@ pub(crate) fn build_attitude_only(
              (coupled specs use compose_rigid_body)",
         ));
     }
-    let torques = build_torque_models(&spec.torques, &spec.mass_properties)?;
+    let torques = build_torque_models(&spec.torques, &spec.mass_properties, environment)?;
     // Unreachable by validate() above; kept as a defensive guard.
     let reference_orbit = spec.reference_orbit.clone().ok_or_else(|| {
         LeibnizError::validation(
@@ -198,10 +206,7 @@ mod tests {
             spec(layout(false, 2, 0), Some(kepler())).validate(),
             "wheel_count 2 in M1",
         );
-        assert!(
-            err.to_string().contains("M3"),
-            "unexpected error: {err}",
-        );
+        assert!(err.to_string().contains("M3"), "unexpected error: {err}",);
 
         // Invalid torque configs propagate.
         let mut bad_torque = spec(layout(true, 0, 0), None);
@@ -228,7 +233,7 @@ mod tests {
         .expect("two-body base should build");
 
         // Happy path: coupled composition yields the 13-dim decorator.
-        let composed = compose_rigid_body(base, &spec(layout(true, 0, 0), None))
+        let composed = compose_rigid_body(base, &spec(layout(true, 0, 0), None), None)
             .expect("coupled composition should succeed");
         assert_eq!(composed.dim(), 13);
 
@@ -238,7 +243,7 @@ mod tests {
         })
         .expect("two-body base should build");
         let err = unwrap_err(
-            compose_rigid_body(base, &spec(layout(false, 0, 0), Some(kepler()))),
+            compose_rigid_body(base, &spec(layout(false, 0, 0), Some(kepler())), None),
             "attitude-only spec through compose_rigid_body",
         );
         assert!(
@@ -247,13 +252,13 @@ mod tests {
         );
 
         // Happy path: attitude-only build yields the 7-dim model.
-        let attitude_only = build_attitude_only(&spec(layout(false, 0, 0), Some(kepler())))
+        let attitude_only = build_attitude_only(&spec(layout(false, 0, 0), Some(kepler())), None)
             .expect("attitude-only build should succeed");
         assert_eq!(attitude_only.dim(), 7);
 
         // build_attitude_only demands a non-coupled layout.
         let err = unwrap_err(
-            build_attitude_only(&spec(layout(true, 0, 0), None)),
+            build_attitude_only(&spec(layout(true, 0, 0), None), None),
             "coupled spec through build_attitude_only",
         );
         assert!(

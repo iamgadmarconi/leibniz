@@ -1175,7 +1175,12 @@ impl Trajectory {
     ) -> LeibnizResult<()> {
         let offset = layout.quat_offset();
         for (row_index, row) in states_flat.chunks_exact_mut(dim).enumerate() {
-            let q = [row[offset], row[offset + 1], row[offset + 2], row[offset + 3]];
+            let q = [
+                row[offset],
+                row[offset + 1],
+                row[offset + 2],
+                row[offset + 3],
+            ];
             let unit_q = quat_normalize(q).ok_or_else(|| {
                 LeibnizError::validation(format!(
                     "interpolated rigid-body quaternion {q:?} (sample {row_index}) has \
@@ -1845,8 +1850,17 @@ mod tests {
             .expect("rigid-body resampling should succeed");
 
         let offset = layout.quat_offset();
-        for (row_index, row) in resampled.states_flat().chunks_exact(layout.dim()).enumerate() {
-            let q = [row[offset], row[offset + 1], row[offset + 2], row[offset + 3]];
+        for (row_index, row) in resampled
+            .states_flat()
+            .chunks_exact(layout.dim())
+            .enumerate()
+        {
+            let q = [
+                row[offset],
+                row[offset + 1],
+                row[offset + 2],
+                row[offset + 3],
+            ];
             let norm_err = (quat_norm(q) - 1.0).abs();
             assert!(
                 norm_err <= 1.0e-15,

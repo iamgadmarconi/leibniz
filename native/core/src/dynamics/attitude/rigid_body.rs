@@ -286,10 +286,7 @@ impl DynamicsModel for RigidBodyDynamics {
         //    are self-consistent SI (kg*m^2, N*m, rad/s); no km/m conversion
         //    exists here (mu/r^3-style factors live inside torque models).
         let j_omega = mul_mat3_vec3(self.inertia_b_kg_m2, omega);
-        let omega_dot = mul_mat3_vec3(
-            self.inertia_inv_b,
-            sub3(tau_b_nm, cross3(omega, j_omega)),
-        );
+        let omega_dot = mul_mat3_vec3(self.inertia_inv_b, sub3(tau_b_nm, cross3(omega, j_omega)));
         let omega_offset = self.layout.omega_offset();
         dy[omega_offset..omega_offset + 3].copy_from_slice(&omega_dot);
         Ok(())
@@ -516,8 +513,15 @@ mod tests {
 
         // Self-check the oracle at t = 0 before propagating.
         assert_eq!(q_exact(0.0), QUAT_IDENTITY, "oracle q(0) must be identity");
-        assert_eq!(omega_exact(0.0), omega0, "oracle omega(0) must match omega0");
-        assert!((h_norm - 37.0_f64.sqrt()).abs() <= 1e-15, "|H| must be sqrt(37)");
+        assert_eq!(
+            omega_exact(0.0),
+            omega0,
+            "oracle omega(0) must match omega0"
+        );
+        assert!(
+            (h_norm - 37.0_f64.sqrt()).abs() <= 1e-15,
+            "|H| must be sqrt(37)"
+        );
         assert!((lambda + 0.4).abs() <= 1e-15, "lambda must be -0.4 rad/s");
 
         let model = attitude_only_torque_free(inertia);
@@ -592,7 +596,9 @@ mod tests {
         let y0 = [1.0, 0.0, 0.0, 0.0, omega0[0], omega0[1], omega0[2]];
         let result = propagate(&model, &y0, &t_eval);
 
-        let omega_y: Vec<f64> = (0..=samples).map(|i| attitude_row(&result, i).1[1]).collect();
+        let omega_y: Vec<f64> = (0..=samples)
+            .map(|i| attitude_row(&result, i).1[1])
+            .collect();
         let (flip_index, &min_omega_y) = omega_y
             .iter()
             .enumerate()
@@ -620,17 +626,15 @@ mod tests {
     #[test]
     fn coupled_rigid_body_delegates_translational_rhs_exactly() {
         let mu = 398600.4418;
-        let base =
-            ModelFactory::build(&ModelSpec::TwoBody { mu: GravParam::new(mu) }).expect("two-body");
+        let base = ModelFactory::build(&ModelSpec::TwoBody {
+            mu: GravParam::new(mu),
+        })
+        .expect("two-body");
         let inertia = diag(10.0, 10.0, 6.0);
         let coupled_layout = layout(true, false, 0, 0);
-        let model = RigidBodyDynamics::coupled(
-            base,
-            &mass_properties(inertia),
-            coupled_layout,
-            Vec::new(),
-        )
-        .expect("coupled model should build");
+        let model =
+            RigidBodyDynamics::coupled(base, &mass_properties(inertia), coupled_layout, Vec::new())
+                .expect("coupled model should build");
         assert_eq!(model.dim(), 13);
 
         let q0 = QUAT_IDENTITY;
@@ -644,16 +648,26 @@ mod tests {
         model.rhs(0.0, &y, &mut dy).expect("rhs should succeed");
 
         // Translational prefix: bit-exact against a fresh TwoBody rhs.
-        let fresh =
-            ModelFactory::build(&ModelSpec::TwoBody { mu: GravParam::new(mu) }).expect("two-body");
+        let fresh = ModelFactory::build(&ModelSpec::TwoBody {
+            mu: GravParam::new(mu),
+        })
+        .expect("two-body");
         let mut dy_base = [0.0; 6];
         fresh
             .rhs(0.0, &y[..6], &mut dy_base)
             .expect("base rhs should succeed");
-        assert_eq!(&dy[..6], &dy_base, "translational block must delegate bit-exactly");
+        assert_eq!(
+            &dy[..6],
+            &dy_base,
+            "translational block must delegate bit-exactly"
+        );
 
         // Quaternion block: exactly quat_kinematics on the raw state.
-        assert_eq!(&dy[6..10], &quat_kinematics(q0, omega), "quaternion kinematics block");
+        assert_eq!(
+            &dy[6..10],
+            &quat_kinematics(q0, omega),
+            "quaternion kinematics block"
+        );
 
         // Omega block: exactly -J_inv (omega x J omega) (no torques).
         let expected_omega_dot = mul_mat3_vec3(

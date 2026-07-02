@@ -130,11 +130,7 @@ mod tests {
     #[test]
     fn gg_torque_vanishes_for_principal_axis_alignment() {
         let model = GravityGradientTorque::new(MU_EARTH_KM3_S2, diag(100.0, 80.0, 60.0)).unwrap();
-        let directions = [
-            [R_KM, 0.0, 0.0],
-            [0.0, R_KM, 0.0],
-            [0.0, 0.0, R_KM],
-        ];
+        let directions = [[R_KM, 0.0, 0.0], [0.0, R_KM, 0.0], [0.0, 0.0, R_KM]];
         for (i, r_i) in directions.into_iter().enumerate() {
             let tau = torque(&model, &snapshot(r_i, QUAT_IDENTITY));
             for (k, &component) in tau.iter().enumerate() {

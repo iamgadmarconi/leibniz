@@ -32,11 +32,8 @@ use native_core::{
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
-        context::Context,
-        errors::LeibnizResult,
-        rigid_body_layout::RigidBodyLayout,
-        state_layout::StateLayout,
-        validation::Validated,
+        context::Context, errors::LeibnizResult, rigid_body_layout::RigidBodyLayout,
+        state_layout::StateLayout, validation::Validated,
     },
 };
 
@@ -167,7 +164,10 @@ fn quat_about_z(angle_rad: f64) -> [f64; 4] {
 fn rigid_body_trajectory() -> Trajectory {
     let layout = coupled_layout();
     let dim = layout.dim();
-    assert_eq!(dim, 13, "coupled no-mass rigid-body layout should be 13-dim");
+    assert_eq!(
+        dim, 13,
+        "coupled no-mass rigid-body layout should be 13-dim"
+    );
 
     let q0 = quat_about_z(0.0);
     let q1 = quat_about_z(KNOT_ROTATION_RAD);

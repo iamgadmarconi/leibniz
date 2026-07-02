@@ -64,8 +64,7 @@ impl ReferenceOrbit {
                          (got {mu_km3_s2})",
                     )));
                 }
-                if r0_km.iter().any(|c| !c.is_finite()) || v0_km_s.iter().any(|c| !c.is_finite())
-                {
+                if r0_km.iter().any(|c| !c.is_finite()) || v0_km_s.iter().any(|c| !c.is_finite()) {
                     return Err(LeibnizError::validation(
                         "reference orbit r0_km and v0_km_s components must be finite",
                     ));
@@ -82,8 +81,7 @@ impl ReferenceOrbit {
                 // divides by |h| and returns NaN, which torque fail-soft
                 // guards would silently map to zero torque.
                 let h_km2_s = norm3(cross3(*r0_km, *v0_km_s));
-                if h_km2_s
-                    <= KEPLER_MIN_RELATIVE_ANGULAR_MOMENTUM * norm3(*r0_km) * norm3(*v0_km_s)
+                if h_km2_s <= KEPLER_MIN_RELATIVE_ANGULAR_MOMENTUM * norm3(*r0_km) * norm3(*v0_km_s)
                 {
                     return Err(LeibnizError::validation(format!(
                         "reference orbit specific angular momentum |r0 x v0| = \
@@ -235,7 +233,9 @@ mod tests {
     #[test]
     fn kepler_reference_orbit_matches_closed_form_circular_motion() {
         let orbit = circular_kepler();
-        orbit.validate().expect("circular Kepler orbit should validate");
+        orbit
+            .validate()
+            .expect("circular Kepler orbit should validate");
 
         let v_c = (MU_EARTH_KM3_S2 / R_KM).sqrt();
         let n = (MU_EARTH_KM3_S2 / (R_KM * R_KM * R_KM)).sqrt();
@@ -243,7 +243,10 @@ mod tests {
 
         // Closed form for the circular orbit in the inertial xy-plane:
         // r(t) = R [cos nt, sin nt, 0], v(t) = v_c [-sin nt, cos nt, 0].
-        for (label, t) in [("quarter period", period / 4.0), ("half period", period / 2.0)] {
+        for (label, t) in [
+            ("quarter period", period / 4.0),
+            ("half period", period / 2.0),
+        ] {
             let (r, v) = orbit.state_at(t).expect("state_at should succeed");
             let (sin_nt, cos_nt) = (n * t).sin_cos();
             let r_ref = [R_KM * cos_nt, R_KM * sin_nt, 0.0];
@@ -277,7 +280,9 @@ mod tests {
             trajectory.states_flat()[11],
         ];
         let orbit = ReferenceOrbit::Sampled(Arc::new(trajectory));
-        orbit.validate().expect("Translational6 trajectory should validate");
+        orbit
+            .validate()
+            .expect("Translational6 trajectory should validate");
 
         // At a knot the linear interpolation weight is exactly 0/1, so the
         // knot values are reproduced bit-exactly.
@@ -298,8 +303,9 @@ mod tests {
         }
 
         // Non-translational trajectory layouts are rejected by validate().
-        let hamiltonian =
-            ReferenceOrbit::Sampled(Arc::new(translational_trajectory(StateLayout::Hamiltonian6)));
+        let hamiltonian = ReferenceOrbit::Sampled(Arc::new(translational_trajectory(
+            StateLayout::Hamiltonian6,
+        )));
         let err = hamiltonian
             .validate()
             .expect_err("Hamiltonian6 trajectory layout must be rejected");
@@ -475,10 +481,7 @@ mod tests {
         let err = ecliptic
             .validate()
             .expect_err("ecliptic-axes trajectories must be rejected");
-        assert!(
-            err.to_string().contains("J2000"),
-            "unexpected error: {err}",
-        );
+        assert!(err.to_string().contains("J2000"), "unexpected error: {err}",);
 
         // ICRF is J2000-equivalent (the codebase maps it to the same SPICE
         // frame) and must stay accepted.
