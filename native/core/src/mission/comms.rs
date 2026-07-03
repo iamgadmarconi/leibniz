@@ -1114,6 +1114,10 @@ mod tests {
         expect_rejects(100.0, f64::NAN, &["initial_fill_bits", "finite"]);
 
         // Initial fill above capacity names the field and the bound.
-        expect_rejects(100.0, 100.5, &["initial_fill_bits", "<= capacity_bits", "100"]);
+        expect_rejects(
+            100.0,
+            100.5,
+            &["initial_fill_bits", "<= capacity_bits", "100"],
+        );
     }
 }

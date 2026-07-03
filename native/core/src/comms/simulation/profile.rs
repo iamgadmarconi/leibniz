@@ -86,7 +86,11 @@ impl DataGenerationProfile {
                             "PiecewiseTimeline steps[{index}] t_s must be finite, got {t_s}"
                         )));
                     }
-                    validate_rate("PiecewiseTimeline", &format!("steps[{index}] rate_bps"), rate_bps)?;
+                    validate_rate(
+                        "PiecewiseTimeline",
+                        &format!("steps[{index}] rate_bps"),
+                        rate_bps,
+                    )?;
                     if index > 0 && t_s <= steps[index - 1].0 {
                         return Err(LeibnizError::validation(format!(
                             "PiecewiseTimeline steps[{index}] t_s must be strictly \
@@ -180,28 +184,64 @@ mod tests {
         // DutyCycled: 100 s period, duty 0.25 -> ON boundary at 25 s.
         let cycled = duty(2048.0, 100.0, 0.25);
         assert_eq!(cycled.rate_bps(0.0), 2048.0, "ON at t = 0");
-        assert_eq!(cycled.rate_bps(100.0), 2048.0, "ON at period boundary (rem 0)");
+        assert_eq!(
+            cycled.rate_bps(100.0),
+            2048.0,
+            "ON at period boundary (rem 0)"
+        );
         assert_eq!(cycled.rate_bps(24.999), 2048.0, "ON just inside the window");
-        assert_eq!(cycled.rate_bps(25.0), 0.0, "OFF exactly at duty*period (strict)");
-        assert_eq!(cycled.rate_bps(99.999), 0.0, "OFF just before the period wraps");
-        assert_eq!(cycled.rate_bps(125.0), 0.0, "OFF at duty boundary of the next cycle");
+        assert_eq!(
+            cycled.rate_bps(25.0),
+            0.0,
+            "OFF exactly at duty*period (strict)"
+        );
+        assert_eq!(
+            cycled.rate_bps(99.999),
+            0.0,
+            "OFF just before the period wraps"
+        );
+        assert_eq!(
+            cycled.rate_bps(125.0),
+            0.0,
+            "OFF at duty boundary of the next cycle"
+        );
 
         // duty_fraction 1.0 is always ON (rem_euclid stays below period).
         let always_on = duty(64.0, 30.0, 1.0);
         for t_s in [0.0, 15.0, 29.999, 30.0, 12345.0] {
-            assert_eq!(always_on.rate_bps(t_s), 64.0, "duty 1.0 must be ON at t = {t_s}");
+            assert_eq!(
+                always_on.rate_bps(t_s),
+                64.0,
+                "duty 1.0 must be ON at t = {t_s}"
+            );
         }
 
         // PiecewiseTimeline: ZOH with first knot after 0.
         let timeline = DataGenerationProfile::PiecewiseTimeline {
             steps: vec![(10.0, 100.0), (20.0, 0.0), (30.0, 300.0)],
         };
-        assert_eq!(timeline.rate_bps(0.0), 0.0, "zero strictly before the first knot");
-        assert_eq!(timeline.rate_bps(9.999), 0.0, "zero strictly before the first knot");
-        assert_eq!(timeline.rate_bps(10.0), 100.0, "new rate exactly AT the knot");
+        assert_eq!(
+            timeline.rate_bps(0.0),
+            0.0,
+            "zero strictly before the first knot"
+        );
+        assert_eq!(
+            timeline.rate_bps(9.999),
+            0.0,
+            "zero strictly before the first knot"
+        );
+        assert_eq!(
+            timeline.rate_bps(10.0),
+            100.0,
+            "new rate exactly AT the knot"
+        );
         assert_eq!(timeline.rate_bps(19.999), 100.0, "held until the next knot");
         assert_eq!(timeline.rate_bps(20.0), 0.0, "new rate exactly AT the knot");
-        assert_eq!(timeline.rate_bps(30.0), 300.0, "new rate exactly AT the knot");
+        assert_eq!(
+            timeline.rate_bps(30.0),
+            300.0,
+            "new rate exactly AT the knot"
+        );
         assert_eq!(timeline.rate_bps(1e12), 300.0, "last rate held forever");
 
         // Non-finite t returns 0.0 for all three variants (fail-soft).
@@ -228,8 +268,16 @@ mod tests {
         }
 
         // ConstantRate accept/reject sweep.
-        assert!(DataGenerationProfile::ConstantRate { rate_bps: 0.0 }.validate().is_ok());
-        assert!(DataGenerationProfile::ConstantRate { rate_bps: 1e9 }.validate().is_ok());
+        assert!(
+            DataGenerationProfile::ConstantRate { rate_bps: 0.0 }
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            DataGenerationProfile::ConstantRate { rate_bps: 1e9 }
+                .validate()
+                .is_ok()
+        );
         expect_rejects(
             &DataGenerationProfile::ConstantRate { rate_bps: -1.0 },
             &["ConstantRate", "rate_bps"],
@@ -252,10 +300,19 @@ mod tests {
         expect_rejects(&duty(-2.0, 60.0, 0.5), &["DutyCycled", "rate_bps"]);
         expect_rejects(&duty(100.0, 0.0, 0.5), &["DutyCycled", "period_s"]);
         expect_rejects(&duty(100.0, -1.0, 0.5), &["DutyCycled", "period_s"]);
-        expect_rejects(&duty(100.0, f64::INFINITY, 0.5), &["DutyCycled", "period_s"]);
+        expect_rejects(
+            &duty(100.0, f64::INFINITY, 0.5),
+            &["DutyCycled", "period_s"],
+        );
         expect_rejects(&duty(100.0, 60.0, 0.0), &["DutyCycled", "duty_fraction"]);
-        expect_rejects(&duty(100.0, 60.0, 1.000_000_1), &["DutyCycled", "duty_fraction"]);
-        expect_rejects(&duty(100.0, 60.0, f64::NAN), &["DutyCycled", "duty_fraction"]);
+        expect_rejects(
+            &duty(100.0, 60.0, 1.000_000_1),
+            &["DutyCycled", "duty_fraction"],
+        );
+        expect_rejects(
+            &duty(100.0, 60.0, f64::NAN),
+            &["DutyCycled", "duty_fraction"],
+        );
 
         // PiecewiseTimeline accept/reject sweep.
         let good = DataGenerationProfile::PiecewiseTimeline {
