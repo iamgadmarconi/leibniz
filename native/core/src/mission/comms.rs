@@ -1,0 +1,646 @@
+//! Single home for spacecraft RF hardware specs (frozen convention).
+//!
+//! Pure validated configuration data — no dynamics, no serde/PyO3.
+//! Frozen conventions: antenna frame is `{position_b, boresight_b,
+//! reference_b}` body-frame unit vectors (`reference_b` anchors
+//! polarization); frequencies Hz, power W, losses dB (dB math single
+//! home `comms/link/units.rs`); time is TDB `et` seconds.
+//!
+//! Style follows `mission::attitude`: private fields, `new(...) ->
+//! LeibnizResult<Self>` constructors that call `validate()`, one getter
+//! per field, consuming `with_*` builders that re-validate.
+
+use crate::{
+    comms::link::pattern::GainPattern,
+    math::numerics::math::{dot3, is_finite_vec3},
+    mission::attitude::{
+        validate_finite_non_negative, validate_finite_positive, validate_name, validate_unit_vector,
+    },
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
+
+/// Maximum allowed |boresight_b . reference_b| for the antenna frame.
+const ANTENNA_FRAME_ORTHOGONALITY_TOLERANCE: f64 = 1.0e-6;
+
+/// Antenna polarization sense.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Polarization {
+    /// Right-hand circular polarization.
+    Rhcp,
+    /// Left-hand circular polarization.
+    Lhcp,
+    /// Linear polarization (plane anchored by `reference_b`).
+    Linear,
+}
+
+/// Body-mounted antenna: geometry (antenna frame), gain pattern,
+/// polarization.
+///
+/// Frozen antenna-frame convention: `boresight_b` is the pattern axis and
+/// `reference_b` anchors the polarization plane; both are body-frame unit
+/// vectors and must be mutually orthogonal. `position_b` is the antenna
+/// phase-center position in the body frame, in meters (finite, no
+/// unit-vector requirement).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AntennaSpec {
+    name: String,
+    position_b: [f64; 3],
+    boresight_b: [f64; 3],
+    reference_b: [f64; 3],
+    pattern: GainPattern,
+    polarization: Polarization,
+}
+
+impl AntennaSpec {
+    /// Build a validated antenna spec.
+    pub fn new(
+        name: impl Into<String>,
+        position_b: [f64; 3],
+        boresight_b: [f64; 3],
+        reference_b: [f64; 3],
+        pattern: GainPattern,
+        polarization: Polarization,
+    ) -> LeibnizResult<Self> {
+        let spec = Self {
+            name: name.into(),
+            position_b,
+            boresight_b,
+            reference_b,
+            pattern,
+            polarization,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Validate name, antenna-frame geometry, and gain pattern.
+    pub fn validate(&self) -> LeibnizResult<()> {
+        validate_name(&self.name, "antenna")?;
+        if !is_finite_vec3(self.position_b) {
+            return Err(LeibnizError::validation(
+                "antenna position_b components must be finite",
+            ));
+        }
+        validate_unit_vector(self.boresight_b, "antenna boresight_b")?;
+        validate_unit_vector(self.reference_b, "antenna reference_b")?;
+        if dot3(self.boresight_b, self.reference_b).abs() > ANTENNA_FRAME_ORTHOGONALITY_TOLERANCE {
+            return Err(LeibnizError::validation(
+                "antenna reference_b must be orthogonal to boresight_b",
+            ));
+        }
+        self.pattern.validate()?;
+        Ok(())
+    }
+
+    /// Antenna name (unique within a subsystem/terminal).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Phase-center position in the body frame, meters.
+    pub fn position_b(&self) -> [f64; 3] {
+        self.position_b
+    }
+
+    /// Pattern axis, body-frame unit vector.
+    pub fn boresight_b(&self) -> [f64; 3] {
+        self.boresight_b
+    }
+
+    /// Polarization-plane anchor, body-frame unit vector orthogonal to
+    /// the boresight.
+    pub fn reference_b(&self) -> [f64; 3] {
+        self.reference_b
+    }
+
+    /// Antenna gain pattern.
+    pub fn pattern(&self) -> &GainPattern {
+        &self.pattern
+    }
+
+    /// Polarization sense.
+    pub fn polarization(&self) -> Polarization {
+        self.polarization
+    }
+}
+
+/// RF transmitter chain feeding a named antenna.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransmitterSpec {
+    name: String,
+    frequency_hz: f64,
+    rf_power_w: f64,
+    line_loss_db: f64,
+    antenna: String,
+}
+
+impl TransmitterSpec {
+    /// Build a validated transmitter spec.
+    pub fn new(
+        name: impl Into<String>,
+        frequency_hz: f64,
+        rf_power_w: f64,
+        line_loss_db: f64,
+        antenna: impl Into<String>,
+    ) -> LeibnizResult<Self> {
+        let spec = Self {
+            name: name.into(),
+            frequency_hz,
+            rf_power_w,
+            line_loss_db,
+            antenna: antenna.into(),
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Validate name, antenna reference, and RF parameters.
+    pub fn validate(&self) -> LeibnizResult<()> {
+        validate_name(&self.name, "transmitter")?;
+        validate_name(&self.antenna, "transmitter antenna reference")?;
+        validate_finite_positive(self.frequency_hz, "transmitter frequency_hz")?;
+        validate_finite_positive(self.rf_power_w, "transmitter rf_power_w")?;
+        validate_finite_non_negative(self.line_loss_db, "transmitter line_loss_db")?;
+        Ok(())
+    }
+
+    /// Transmitter name (unique within a subsystem/terminal).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Carrier frequency, Hz.
+    pub fn frequency_hz(&self) -> f64 {
+        self.frequency_hz
+    }
+
+    /// RF output power at the amplifier, W.
+    pub fn rf_power_w(&self) -> f64 {
+        self.rf_power_w
+    }
+
+    /// Line loss between amplifier and antenna, dB (non-negative).
+    pub fn line_loss_db(&self) -> f64 {
+        self.line_loss_db
+    }
+
+    /// Name of the antenna this transmitter feeds.
+    pub fn antenna(&self) -> &str {
+        &self.antenna
+    }
+}
+
+/// Receiver noise characterization: either an explicit system noise
+/// temperature (K) or a composite G/T figure (dB/K).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ReceiverNoise {
+    /// Explicit system noise temperature, kelvin (finite, > 0).
+    SystemNoiseTemperature {
+        /// System noise temperature, K.
+        temp_k: f64,
+    },
+    /// Composite receive figure of merit G/T, dB/K (finite, any sign).
+    GOverT {
+        /// Figure of merit, dB/K.
+        g_over_t_db_k: f64,
+    },
+}
+
+impl ReceiverNoise {
+    /// Validate the noise characterization parameters.
+    pub fn validate(&self) -> LeibnizResult<()> {
+        match *self {
+            Self::SystemNoiseTemperature { temp_k } => {
+                validate_finite_positive(temp_k, "receiver noise temp_k")
+            }
+            Self::GOverT { g_over_t_db_k } => {
+                if !g_over_t_db_k.is_finite() {
+                    return Err(LeibnizError::validation(
+                        "receiver noise g_over_t_db_k must be finite",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// RF receiver chain fed by a named antenna.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceiverSpec {
+    name: String,
+    antenna: String,
+    noise: ReceiverNoise,
+    line_loss_db: f64,
+}
+
+impl ReceiverSpec {
+    /// Build a validated receiver spec.
+    pub fn new(
+        name: impl Into<String>,
+        antenna: impl Into<String>,
+        noise: ReceiverNoise,
+        line_loss_db: f64,
+    ) -> LeibnizResult<Self> {
+        let spec = Self {
+            name: name.into(),
+            antenna: antenna.into(),
+            noise,
+            line_loss_db,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Validate name, antenna reference, noise model, and line loss.
+    pub fn validate(&self) -> LeibnizResult<()> {
+        validate_name(&self.name, "receiver")?;
+        validate_name(&self.antenna, "receiver antenna reference")?;
+        self.noise.validate()?;
+        validate_finite_non_negative(self.line_loss_db, "receiver line_loss_db")?;
+        Ok(())
+    }
+
+    /// Receiver name (unique within a subsystem/terminal).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Name of the antenna feeding this receiver.
+    pub fn antenna(&self) -> &str {
+        &self.antenna
+    }
+
+    /// Noise characterization (temperature or G/T).
+    pub fn noise(&self) -> ReceiverNoise {
+        self.noise
+    }
+
+    /// Line loss between antenna and receiver, dB (non-negative).
+    pub fn line_loss_db(&self) -> f64 {
+        self.line_loss_db
+    }
+}
+
+/// Cross-validate an RF chain: every element valid, names unique within
+/// each list, and every transmitter/receiver antenna reference resolvable.
+///
+/// Shared between [`CommsSubsystem`] and the ground-terminal composition
+/// in `comms/network/terminal.rs` (single home for the rules).
+pub(crate) fn validate_rf_chain(
+    antennas: &[AntennaSpec],
+    transmitters: &[TransmitterSpec],
+    receivers: &[ReceiverSpec],
+) -> LeibnizResult<()> {
+    for antenna in antennas {
+        antenna.validate()?;
+    }
+    for transmitter in transmitters {
+        transmitter.validate()?;
+    }
+    for receiver in receivers {
+        receiver.validate()?;
+    }
+    validate_unique_names(antennas.iter().map(AntennaSpec::name), "antenna")?;
+    validate_unique_names(
+        transmitters.iter().map(TransmitterSpec::name),
+        "transmitter",
+    )?;
+    validate_unique_names(receivers.iter().map(ReceiverSpec::name), "receiver")?;
+    for transmitter in transmitters {
+        validate_antenna_reference(
+            antennas,
+            transmitter.antenna(),
+            "transmitter",
+            transmitter.name(),
+        )?;
+    }
+    for receiver in receivers {
+        validate_antenna_reference(antennas, receiver.antenna(), "receiver", receiver.name())?;
+    }
+    Ok(())
+}
+
+fn validate_unique_names<'a>(
+    names: impl Iterator<Item = &'a str>,
+    what: &str,
+) -> LeibnizResult<()> {
+    let mut seen: Vec<&str> = Vec::new();
+    for name in names {
+        if seen.contains(&name) {
+            return Err(LeibnizError::validation(format!(
+                "duplicate {what} name '{name}'"
+            )));
+        }
+        seen.push(name);
+    }
+    Ok(())
+}
+
+fn validate_antenna_reference(
+    antennas: &[AntennaSpec],
+    antenna_name: &str,
+    what: &str,
+    element_name: &str,
+) -> LeibnizResult<()> {
+    if !antennas.iter().any(|a| a.name() == antenna_name) {
+        return Err(LeibnizError::validation(format!(
+            "{what} '{element_name}' references unknown antenna '{antenna_name}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Spacecraft communications subsystem: antennas plus transmit/receive
+/// chains that reference them by name.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CommsSubsystem {
+    antennas: Vec<AntennaSpec>,
+    transmitters: Vec<TransmitterSpec>,
+    receivers: Vec<ReceiverSpec>,
+}
+
+impl CommsSubsystem {
+    /// Empty subsystem (valid; populate via the `with_*` builders).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the antenna list, re-validating the whole chain.
+    pub fn with_antennas(mut self, antennas: Vec<AntennaSpec>) -> LeibnizResult<Self> {
+        self.antennas = antennas;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Replace the transmitter list, re-validating the whole chain.
+    pub fn with_transmitters(mut self, transmitters: Vec<TransmitterSpec>) -> LeibnizResult<Self> {
+        self.transmitters = transmitters;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Replace the receiver list, re-validating the whole chain.
+    pub fn with_receivers(mut self, receivers: Vec<ReceiverSpec>) -> LeibnizResult<Self> {
+        self.receivers = receivers;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Validate the full RF chain (elements, name uniqueness,
+    /// antenna cross-references). Called by `Spacecraft::validate`.
+    pub fn validate(&self) -> LeibnizResult<()> {
+        validate_rf_chain(&self.antennas, &self.transmitters, &self.receivers)
+    }
+
+    /// All antennas.
+    pub fn antennas(&self) -> &[AntennaSpec] {
+        &self.antennas
+    }
+
+    /// All transmitters.
+    pub fn transmitters(&self) -> &[TransmitterSpec] {
+        &self.transmitters
+    }
+
+    /// All receivers.
+    pub fn receivers(&self) -> &[ReceiverSpec] {
+        &self.receivers
+    }
+
+    /// Look up an antenna by name.
+    pub fn antenna(&self, name: &str) -> Option<&AntennaSpec> {
+        self.antennas.iter().find(|a| a.name() == name)
+    }
+
+    /// Look up a transmitter by name.
+    pub fn transmitter(&self, name: &str) -> Option<&TransmitterSpec> {
+        self.transmitters.iter().find(|t| t.name() == name)
+    }
+
+    /// Look up a receiver by name.
+    pub fn receiver(&self, name: &str) -> Option<&ReceiverSpec> {
+        self.receivers.iter().find(|r| r.name() == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mission::spacecraft::{PhysicalProperties, Spacecraft};
+
+    fn gaussian(peak_gain_dbi: f64, half_power_beamwidth_rad: f64) -> GainPattern {
+        GainPattern::Gaussian {
+            peak_gain_dbi,
+            half_power_beamwidth_rad,
+        }
+    }
+
+    fn hga() -> AntennaSpec {
+        AntennaSpec::new(
+            "hga",
+            [0.1, 0.0, 1.2],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            gaussian(42.0, 0.02),
+            Polarization::Rhcp,
+        )
+        .expect("hga antenna should build")
+    }
+
+    fn tx(name: &str, antenna: &str) -> TransmitterSpec {
+        TransmitterSpec::new(name, 8.4e9, 25.0, 1.5, antenna).expect("transmitter should build")
+    }
+
+    fn rx(name: &str, antenna: &str) -> ReceiverSpec {
+        ReceiverSpec::new(
+            name,
+            antenna,
+            ReceiverNoise::SystemNoiseTemperature { temp_k: 150.0 },
+            0.5,
+        )
+        .expect("receiver should build")
+    }
+
+    #[test]
+    fn antenna_happy_path() {
+        let antenna = hga();
+        assert_eq!(antenna.name(), "hga");
+        assert_eq!(antenna.position_b(), [0.1, 0.0, 1.2]);
+        assert_eq!(antenna.boresight_b(), [0.0, 0.0, 1.0]);
+        assert_eq!(antenna.reference_b(), [1.0, 0.0, 0.0]);
+        assert_eq!(antenna.pattern(), &gaussian(42.0, 0.02));
+        assert_eq!(antenna.polarization(), Polarization::Rhcp);
+    }
+
+    #[test]
+    fn antenna_rejections() {
+        let pattern = gaussian(20.0, 0.05);
+        // Empty name.
+        assert!(AntennaSpec::new(
+            "",
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            pattern.clone(),
+            Polarization::Rhcp,
+        )
+        .is_err());
+        // NaN position component.
+        assert!(AntennaSpec::new(
+            "a",
+            [f64::NAN, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            pattern.clone(),
+            Polarization::Rhcp,
+        )
+        .is_err());
+        // Non-unit boresight.
+        assert!(AntennaSpec::new(
+            "a",
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            pattern.clone(),
+            Polarization::Rhcp,
+        )
+        .is_err());
+        // Reference equal to boresight: orthogonality violation (dot = 1).
+        assert!(AntennaSpec::new(
+            "a",
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            pattern.clone(),
+            Polarization::Rhcp,
+        )
+        .is_err());
+        // Unit reference orthogonal to the boresight passes (10 deg in the
+        // x-y plane against a z boresight).
+        let ten_deg = 10.0_f64.to_radians();
+        assert!(AntennaSpec::new(
+            "a",
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [ten_deg.cos(), ten_deg.sin(), 0.0],
+            pattern.clone(),
+            Polarization::Linear,
+        )
+        .is_ok());
+        // Non-unit reference fails the unit-vector check.
+        assert!(AntennaSpec::new(
+            "a",
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.999],
+            pattern,
+            Polarization::Rhcp,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn transmitter_and_receiver_validation() {
+        // Zero frequency.
+        assert!(TransmitterSpec::new("tx", 0.0, 10.0, 1.0, "hga").is_err());
+        // Negative power.
+        assert!(TransmitterSpec::new("tx", 8.4e9, -1.0, 1.0, "hga").is_err());
+        // Negative line loss.
+        assert!(TransmitterSpec::new("tx", 8.4e9, 10.0, -0.1, "hga").is_err());
+        // Empty antenna reference.
+        assert!(TransmitterSpec::new("tx", 8.4e9, 10.0, 1.0, "").is_err());
+        // Receiver noise: zero temperature rejected, positive accepted.
+        assert!(ReceiverSpec::new(
+            "rx",
+            "hga",
+            ReceiverNoise::SystemNoiseTemperature { temp_k: 0.0 },
+            0.5,
+        )
+        .is_err());
+        assert!(ReceiverSpec::new(
+            "rx",
+            "hga",
+            ReceiverNoise::SystemNoiseTemperature { temp_k: 150.0 },
+            0.5,
+        )
+        .is_ok());
+        // G/T: finite value of any sign accepted, NaN rejected.
+        assert!(ReceiverSpec::new(
+            "rx",
+            "hga",
+            ReceiverNoise::GOverT {
+                g_over_t_db_k: 34.5
+            },
+            0.5,
+        )
+        .is_ok());
+        assert!(ReceiverSpec::new(
+            "rx",
+            "hga",
+            ReceiverNoise::GOverT {
+                g_over_t_db_k: f64::NAN,
+            },
+            0.5,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn subsystem_cross_validation() {
+        let subsystem = CommsSubsystem::new()
+            .with_antennas(vec![hga()])
+            .expect("antennas should validate")
+            .with_transmitters(vec![tx("tx-x", "hga")])
+            .expect("transmitters should validate")
+            .with_receivers(vec![rx("rx-x", "hga")])
+            .expect("receivers should validate");
+        assert!(subsystem.antenna("hga").is_some());
+        assert!(subsystem.transmitter("tx-x").is_some());
+        assert!(subsystem.receiver("rx-x").is_some());
+        assert!(subsystem.antenna("missing").is_none());
+
+        // Transmitter referencing a missing antenna.
+        assert!(CommsSubsystem::new()
+            .with_antennas(vec![hga()])
+            .expect("antennas should validate")
+            .with_transmitters(vec![tx("tx-x", "missing")])
+            .is_err());
+
+        // Duplicate antenna names.
+        assert!(CommsSubsystem::new()
+            .with_antennas(vec![hga(), hga()])
+            .is_err());
+
+        // Duplicate transmitter names.
+        assert!(CommsSubsystem::new()
+            .with_antennas(vec![hga()])
+            .expect("antennas should validate")
+            .with_transmitters(vec![tx("tx-x", "hga"), tx("tx-x", "hga")])
+            .is_err());
+
+        // Empty subsystem validates Ok.
+        assert!(CommsSubsystem::new().validate().is_ok());
+    }
+
+    #[test]
+    fn spacecraft_with_comms_roundtrip() {
+        let physical = PhysicalProperties::new(500.0, 12.0, 2.2, 1.3).expect("physical properties");
+        let subsystem = CommsSubsystem::new()
+            .with_antennas(vec![hga()])
+            .expect("antennas should validate")
+            .with_transmitters(vec![tx("tx-x", "hga")])
+            .expect("transmitters should validate");
+
+        let plain = Spacecraft::new(physical.clone()).expect("spacecraft should build");
+        assert!(plain.comms().is_none());
+
+        let with_comms = Spacecraft::new(physical)
+            .expect("spacecraft should build")
+            .with_comms(subsystem)
+            .expect("comms should attach");
+        let comms = with_comms.comms().expect("comms should be present");
+        assert_eq!(comms.antennas().len(), 1);
+        assert_eq!(comms.antennas()[0].name(), "hga");
+    }
+}

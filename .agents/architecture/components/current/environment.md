@@ -6,6 +6,11 @@
 
 M2 adds two new environment single homes, both native-core domain code (no serde, no PyO3): the `environment/magnetics/` module (planetary magnetic-field models, consumed by the magnetic torque and, from M5 on, FSW-facing environment adapters) and the `environment/eclipse/` module (shared eclipse/shadow geometry, consumed by BOTH the SRP force perturbation and the SRP torque model). See the [Magnetics Module (M2)](#magnetics-module-m2) and [Eclipse Module (M2)](#eclipse-module-m2) sections below.
 
+Comms C0 adds a third single home: `environment/frames/topocentric.rs`
+(public ENU/topocentric math with az/el/range AND rates — the production
+azimuth gap fix). See the
+[Topocentric Frames Module (C0)](#topocentric-frames-module-c0) section below.
+
 ## Native Core
 
 ### Source Files
@@ -190,6 +195,77 @@ penumbra).
   operation order staying identical to the pre-M2 force-path implementation;
   the leading non-finite guards cannot alter any finite-input result
   (`native/core/src/environment/eclipse/mod.rs:9`-`:13`).
+
+## Topocentric Frames Module (C0)
+
+### Overview
+
+`native/core/src/environment/frames/topocentric.rs` is the single home for
+ENU/topocentric frame math (frozen comms-plan convention):
+azimuth/elevation/range AND their time derivatives (Vallado Algorithm 27
+family, spherical geodesy). It was promoted from the previously `pub(crate)`
+helpers in `analysis/coverage/station.rs`, which now DELEGATES here — no
+duplicate ENU math may exist anywhere (`station.rs` keeps thin
+`pub(crate)` wrappers and re-exports `geodetic_to_ecef_spherical` /
+`surface_normal_spherical` so existing import paths keep compiling). This
+fixes the pre-C0 gap where azimuth (and az/el/range rates) were never
+computed in any production path.
+
+Conventions: infrastructure layer — raw floats and arrays only, no analysis
+imports and no SPICE; positions/ranges km, angles rad, rates per second;
+azimuth measured from North toward East (0 = north, π/2 = east) wrapped into
+`[0, 2π)`; range-rate positive = opening (the sign C4 Doppler consumes).
+Types `TopocentricFrame`, `AzElRange`, `AzElRangeRates` are re-exported at
+`environment::frames` (`native/core/src/environment/frames/mod.rs:26`).
+
+### Source Files
+
+- `native/core/src/environment/frames/topocentric.rs` — `TopocentricFrame`,
+  `AzElRange`, `AzElRangeRates`, spherical geodesy helpers
+
+### Public Types
+
+| Type | Location | Description |
+|------|----------|-------------|
+| `AzElRange` | `native/core/src/environment/frames/topocentric.rs:20` | Azimuth/elevation/range of a target seen from the frame origin (rad, rad, km) |
+| `AzElRangeRates` | `native/core/src/environment/frames/topocentric.rs:28` | `AzElRange` plus time derivatives (rad/s, rad/s, km/s; range-rate positive = opening) |
+| `TopocentricFrame` | `native/core/src/environment/frames/topocentric.rs:39` | Body-fixed East-North-Up frame anchored at a surface site (precomputed sin/cos, `Copy`) |
+
+### Public API
+
+| Function / Method | Location | Description |
+|--------------------|----------|-------------|
+| `TopocentricFrame::from_geodetic_spherical` | `native/core/src/environment/frames/topocentric.rs:49` | Build from geodetic lat/lon/alt on a spherical body |
+| `TopocentricFrame::from_ecef_and_geodetic` | `native/core/src/environment/frames/topocentric.rs:67` | Build from a known body-fixed site position plus lat/lon (for oblate models or published worked examples) |
+| `TopocentricFrame::ecef_km` | `native/core/src/environment/frames/topocentric.rs:80` | Body-fixed position of the frame origin (km) |
+| `TopocentricFrame::enu_basis` | `native/core/src/environment/frames/topocentric.rs:85` | ENU basis rows `[east, north, up]` in the body-fixed frame |
+| `TopocentricFrame::ecef_to_enu` | `native/core/src/environment/frames/topocentric.rs:104` | Rotate a body-fixed vector into ENU components (pure rotation; applies to relative position and velocity alike) |
+| `TopocentricFrame::azelrange` | `native/core/src/environment/frames/topocentric.rs:123` | Az/el/range of a body-fixed target position; azimuth wrapped into `[0, 2π)` |
+| `TopocentricFrame::azelrange_with_rates` | `native/core/src/environment/frames/topocentric.rs:153` | Az/el/range and their rates from body-fixed target position and velocity (site fixed in the body frame) |
+| `geodetic_to_ecef_spherical` | `native/core/src/environment/frames/topocentric.rs:214` | Geodetic to body-fixed cartesian on a spherical body — RELOCATED here from `analysis/coverage/station.rs`, which re-exports it (`native/core/src/analysis/coverage/station.rs:14`) |
+| `surface_normal_spherical` | `native/core/src/environment/frames/topocentric.rs:229` | Outward surface normal on a spherical body (also re-exported from `station.rs`) |
+| `elevation_from_enu` | `native/core/src/environment/frames/topocentric.rs:237` | Elevation angle (rad, −π/2 to +π/2) of an ENU relative-position vector |
+
+### Validation Rules and Caveats
+
+- **Degenerate geometry is fail-soft (never panics, never NaN)**: at or
+  below `DEGENERATE_RANGE_KM = 1e-12` km all output fields are exactly 0.0;
+  at zenith/nadir (zero horizontal component) azimuth, azimuth rate, and
+  elevation rate are 0.0
+  (`native/core/src/environment/frames/topocentric.rs:16`, `:120`-`:133`,
+  `:149`-`:184`) — mirroring the `environment/eclipse` fail-soft convention.
+- Spherical geodesy only (`r = body_radius_km + alt_km`, no oblateness);
+  oblate/WGS84 sites can still use `from_ecef_and_geodetic` with an
+  externally computed site ECEF.
+- **Delegation rule (frozen)**: `analysis/coverage/station.rs` must delegate
+  every ENU/elevation computation here (its `StationGeometry` wraps a
+  `TopocentricFrame`; `compute_elevation_series` routes through it) — no
+  duplicate ENU math. Enforced by the delegation-equivalence tests in
+  `station.rs` and `native/core/tests/comms_foundations_c0.rs`
+  (`topocentric_matches_coverage_delegation`, 1e-14).
+- Oracle anchors: Vallado Algorithm 27/28 inverse round-trip on the Ex 4-1
+  worked-example values (1e-12) and analytic-vs-central-finite-difference
+  rate agreement (1e-6) in the module tests.
 
 ## Bindings (PyO3)
 

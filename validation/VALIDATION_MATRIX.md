@@ -440,6 +440,36 @@ is unaffected. External attitude baselines arrive in M12.
 | `four_wheel_pyramid_matches_nalgebra_pinv_oracle` | Representative unit case (`adcs/allocation/mod.rs`): the four-wheel pyramid allocation `u = -A_pinv tau` matches the nalgebra Moore–Penrose `pseudo_inverse` oracle within `1e-12` per wheel; the achieved torque equals the request within `1e-13` per axis; the singularity measure equals `sqrt(2)` within `1e-15`. |
 | `null_space_unload_adds_zero_torque_and_bleeds_momentum` | Representative unit case (`adcs/allocation/mod.rs`): a pure null-space unload command (`tau = 0`, `k = 0.05`) realizes a net body torque residual at most `1e-13` per axis while commanding nonzero wheel torques with `h · u <= 0` (unloading never grows the stored momentum); `k = 0` produces EXACTLY zero commands (no rounding residue from the projector product). |
 
+## Comms Foundations (C0) Native Cases
+
+These cases validate the comms C0 foundations in `native/core/src/comms/`
+(dB units home `comms/link/units.rs`, gain patterns `comms/link/pattern.rs`,
+ground terminal `comms/network/terminal.rs`), the public topocentric
+az/el/range + rates single home
+`native/core/src/environment/frames/topocentric.rs` (with
+`analysis/coverage/station.rs` delegating), and the spacecraft RF hardware
+spec home `native/core/src/mission/comms.rs`. They run as in-module
+`cargo test -p native-core` unit tests (`#[cfg(test)]` modules inside the
+files above) plus the public-API integration file
+`native/core/tests/comms_foundations_c0.rs`
+(`cargo test -p native-core --test comms_foundations_c0`), not part of the
+`cargo test -p native-core --test validation` target above. C0 adds no
+`validation/cases/*.yml` case ids and no baselines, so the
+documentation-guard scan (`python/tests/validation/test_validation_documentation.py`)
+is unaffected. External link-budget baselines arrive in C10.
+
+| Case | What It Validates |
+| --- | --- |
+| `db_undb_round_trip` | MILESTONE KEY TEST: `undb(db(x))` round-trips within `1e-14` relative across a 60-decade sweep (`10^-30` to `10^30` plus off-decade values), and `db(undb(y))` within `1e-12` absolute for `y` in `[-300, 300]` dB. |
+| `boltzmann_constant_is_db_of_k` | The frozen link-chain constant `BOLTZMANN_DBW_PER_K_HZ` equals `db(1.380649e-23)` within `1e-12` (the exact SI Boltzmann constant expressed in dBW/(K·Hz)). |
+| `gaussian_minus_3db_at_half_hpbw_exact` | MILESTONE KEY TEST: the Gaussian pattern is EXACTLY `peak − 3.0` dBi at half the half-power beamwidth (tolerance 0, exact IEEE arithmetic: `12.0 · 0.25 = 3.0` exact), checked at two peak/HPBW combinations. |
+| `parabolic_peak_gain_closed_form` | MILESTONE KEY TEST: the parabolic boresight gain equals the closed form `10·log10(η·(πD/λ)²)` recomputed in-test within `1e-12` for a 70 m X-band and a 1 m S-band case (λ from the frozen `SPEED_OF_LIGHT_M_S`). |
+| `tabulated_endpoints_exact` | MILESTONE KEY TEST: tabulated patterns return the stored gain BIT-EXACTLY at every knot angle (tolerance 0 at knots, no interpolation arithmetic), linear interpolation between knots within `1e-12`, and clamp beyond π to the last knot exactly. |
+| `vallado_razel_worked_example_round_trip` | MILESTONE KEY TEST: anchored on the Vallado Ex 4-1 site and razel values, an independently implemented inverse mapping (Vallado Alg 28: razel → ENU → ECEF) feeds `azelrange_with_rates` (Alg 27 family) forward and recovers all six of range/azimuth/elevation and their rates within `1e-12` — a genuine algebraic inverse round-trip. |
+| `rates_match_central_finite_differences` | MILESTONE KEY TEST: analytic azimuth/elevation/range rates from `azelrange_with_rates` match central finite differences of the `azelrange` series along a synthetic circular ECEF track within `1e-6` absolute at ~8000 interior samples (azimuth unwrapped across 2π jumps). |
+| `topocentric_matches_coverage_delegation` | MILESTONE KEY TEST (integration, `comms_foundations_c0.rs`): for the Ex 4-1 station and 20 satellite ECEF points on a synthetic arc, `compute_elevation_series` from `analysis::coverage` equals the elevation from `environment::frames::topocentric` `azelrange` within `1e-14` — proving `station.rs` delegates to the single home and no duplicate ENU math survives. |
+| `subsystem_cross_validation` | RF-chain composition rules (`mission/comms.rs`): a valid antenna + transmitter + receiver chain builds with working name lookups; a transmitter referencing a missing antenna, duplicate antenna names, and duplicate transmitter names are each rejected as validation errors; an empty subsystem validates Ok (exact accept/reject). |
+
 ## Documentation Guard
 
 | Test Function | Acceptance Criteria |

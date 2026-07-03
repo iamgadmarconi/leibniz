@@ -1,4 +1,5 @@
 pub mod attitude;
+pub mod comms;
 pub mod constellation;
 pub mod objectives;
 pub mod recipes;

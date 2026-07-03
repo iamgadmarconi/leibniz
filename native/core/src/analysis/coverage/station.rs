@@ -1,11 +1,18 @@
 use std::f64::consts::FRAC_PI_2;
 
 use crate::{
+    environment::frames::topocentric::{self, TopocentricFrame},
     math::numerics::math::sub3,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         validation::{Validatable, Validated, require_finite, require_in_open_interval},
     },
+};
+
+// Single home for ENU/topocentric math is `environment/frames/topocentric.rs`;
+// these re-exports keep existing import paths working with zero duplication.
+pub use crate::environment::frames::topocentric::{
+    geodetic_to_ecef_spherical, surface_normal_spherical,
 };
 
 /// Ground station specification for access and visibility analysis.
@@ -84,88 +91,63 @@ impl Validatable for GroundStationSpec {
     }
 }
 
-/// Compute ECEF position from geodetic coordinates on a spherical body.
-///
-/// Returns `[x, y, z]` in the same unit as `body_radius_km` and `alt_km`.
-pub fn geodetic_to_ecef_spherical(
-    lat_rad: f64,
-    lon_rad: f64,
-    alt_km: f64,
-    body_radius_km: f64,
-) -> [f64; 3] {
-    let r = body_radius_km + alt_km;
-    let (slat, clat) = lat_rad.sin_cos();
-    let (slon, clon) = lon_rad.sin_cos();
-    [r * clat * clon, r * clat * slon, r * slat]
-}
-
-/// Unit outward surface normal at a geodetic point on a sphere.
-///
-/// Equivalent to the normalised ECEF position vector (altitude-independent).
-pub fn surface_normal_spherical(lat_rad: f64, lon_rad: f64) -> [f64; 3] {
-    let (slat, clat) = lat_rad.sin_cos();
-    let (slon, clon) = lon_rad.sin_cos();
-    [clat * clon, clat * slon, slat]
-}
-
 // ---------------------------------------------------------------------------
-// ENU geometry (Vallado Algorithm 27, ESA Navipedia)
+// ENU geometry — thin delegation to `environment/frames/topocentric.rs`
+// (Vallado Algorithm 27, ESA Navipedia). No rotation math lives here.
 // ---------------------------------------------------------------------------
 
-/// Precomputed station trig constants to avoid redundant sin/cos in loops.
+/// Precomputed station topocentric frame to avoid redundant sin/cos in loops.
 ///
 /// Shared with [`crate::analysis::access::constraint::ElevationConstraint`] so
-/// the ENU convention lives in exactly one place.
+/// the ENU convention lives in exactly one place: [`TopocentricFrame`].
 pub(crate) struct StationGeometry {
     pub(crate) ecef: [f64; 3],
-    sin_lat: f64,
-    cos_lat: f64,
-    sin_lon: f64,
-    cos_lon: f64,
+    frame: TopocentricFrame,
 }
 
 impl StationGeometry {
     pub(crate) fn from_spec(station: &GroundStationSpec, body_radius_km: f64) -> Self {
-        let (sin_lat, cos_lat) = station.lat_rad.sin_cos();
-        let (sin_lon, cos_lon) = station.lon_rad.sin_cos();
+        let frame = topocentric_from_spec(station, body_radius_km);
         Self {
-            ecef: geodetic_to_ecef_spherical(
-                station.lat_rad,
-                station.lon_rad,
-                station.alt_km,
-                body_radius_km,
-            ),
-            sin_lat,
-            cos_lat,
-            sin_lon,
-            cos_lon,
+            ecef: frame.ecef_km(),
+            frame,
         }
     }
+}
+
+/// Build the public [`TopocentricFrame`] for a ground station spec.
+///
+/// Convenience for consumers (e.g. the comms link chain) that need the full
+/// az/el/range interface rather than elevation alone.
+pub(crate) fn topocentric_from_spec(
+    station: &GroundStationSpec,
+    body_radius_km: f64,
+) -> TopocentricFrame {
+    TopocentricFrame::from_geodetic_spherical(
+        station.lat_rad,
+        station.lon_rad,
+        station.alt_km,
+        body_radius_km,
+    )
 }
 
 /// Rotate an ECEF range vector into the ENU (East-North-Up) frame.
 #[inline]
 pub(crate) fn ecef_to_enu(range_ecef: [f64; 3], sg: &StationGeometry) -> [f64; 3] {
-    let [dx, dy, dz] = range_ecef;
-    let e = -sg.sin_lon * dx + sg.cos_lon * dy;
-    let n = -sg.sin_lat * sg.cos_lon * dx - sg.sin_lat * sg.sin_lon * dy + sg.cos_lat * dz;
-    let u = sg.cos_lat * sg.cos_lon * dx + sg.cos_lat * sg.sin_lon * dy + sg.sin_lat * dz;
-    [e, n, u]
+    sg.frame.ecef_to_enu(range_ecef)
 }
 
 /// Elevation angle from ENU components (radians, −π/2 to +π/2).
 #[inline]
 pub(crate) fn elevation_from_enu(enu: [f64; 3]) -> f64 {
-    let [e, n, u] = enu;
-    u.atan2((e * e + n * n).sqrt())
+    topocentric::elevation_from_enu(enu)
 }
 
 /// Compute elevation for a satellite at `sat_ecef` as seen from a station.
 #[inline]
 pub(crate) fn compute_elevation(sat_ecef: [f64; 3], sg: &StationGeometry) -> f64 {
     let range = sub3(sat_ecef, sg.ecef);
-    let enu = ecef_to_enu(range, sg);
-    elevation_from_enu(enu)
+    elevation_from_enu(ecef_to_enu(range, sg))
 }
 
 /// Compute elevation angle at each trajectory timestep.
@@ -302,6 +284,34 @@ mod tests {
         assert!(n[0].abs() < TOL);
         assert!(n[1].abs() < TOL);
         assert!((n[2] - 1.0).abs() < TOL);
+    }
+
+    /// Proves station.rs delegates to the topocentric single home with no
+    /// duplicate or diverging math.
+    #[test]
+    fn delegation_equivalence() {
+        let station = GroundStationSpec::new("del", 38.4, -76.1).with_altitude(0.42);
+        let frame = topocentric_from_spec(&station, EARTH_R);
+        let sat_points: Vec<[f64; 3]> = (0..10)
+            .map(|k| {
+                let a = 0.37 * k as f64;
+                [
+                    7000.0 * a.cos(),
+                    7000.0 * a.sin(),
+                    1500.0 * (a * 0.5).sin(),
+                ]
+            })
+            .collect();
+        let elevations = compute_elevation_series(&station, &sat_points, EARTH_R);
+        for (pos, el) in sat_points.iter().zip(&elevations) {
+            let aer = frame.azelrange(*pos);
+            assert!(
+                (aer.elevation_rad - el).abs() < 1e-14,
+                "elevation mismatch: {} vs {}",
+                aer.elevation_rad,
+                el
+            );
+        }
     }
 
     #[test]

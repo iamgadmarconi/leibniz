@@ -28,6 +28,9 @@ operate on explicit providers, trajectories, and numeric geometry.
 - `native/core/src/analysis/coverage/scan.rs` - shared grid geometry,
   spatial-cull, and summary helpers
 - `native/core/src/analysis/coverage/sensor.rs` - sensor and FOV model types
+- `native/core/src/analysis/coverage/station.rs` - `GroundStationSpec` plus
+  thin ENU/elevation delegation wrappers (see "Topocentric Delegation (C0)"
+  below)
 - `native/core/src/analysis/coverage/footprint.rs` - footprint geometry
 - `native/core/src/analysis/coverage/groundtrack.rs` - ground-track
   computation
@@ -104,6 +107,30 @@ This path is numeric and does not resolve scenario environments.
 owns row-major cell centers, empty result construction, area-weighted summary
 aggregation, spherical-cap spatial windows, the `CellTrigCache`, and the
 cosine-distance cap test.
+
+## Topocentric Delegation (C0)
+
+Since comms C0, `analysis/coverage/station.rs` no longer owns any ENU
+rotation math: the single home is
+`native/core/src/environment/frames/topocentric.rs` (documented in
+[environment.md](environment.md), section "Topocentric Frames Module (C0)").
+
+- `StationGeometry` (`pub(crate)`) wraps a public `TopocentricFrame`; the
+  `ecef_to_enu` / `elevation_from_enu` / `compute_elevation` helpers are thin
+  `pub(crate)` delegation wrappers shared with
+  `access/constraint.rs::ElevationConstraint`
+  (`native/core/src/analysis/coverage/station.rs:103`-`:151`).
+- `compute_elevation_series` (public) routes through the same frame; the
+  frozen no-duplicate-ENU rule is enforced by delegation-equivalence tests
+  (`station.rs::delegation_equivalence` and
+  `native/core/tests/comms_foundations_c0.rs::topocentric_matches_coverage_delegation`,
+  agreement within 1e-14).
+- `geodetic_to_ecef_spherical` / `surface_normal_spherical` RELOCATED to the
+  topocentric module; `station.rs` re-exports them so existing import paths
+  keep compiling (`native/core/src/analysis/coverage/station.rs:14`).
+- Azimuth and az/el/range RATES are now available in the production path via
+  `TopocentricFrame::azelrange` / `azelrange_with_rates` (the pre-C0 gap:
+  elevation-only, no azimuth, no rates).
 
 ## Frame And Environment Rules
 
