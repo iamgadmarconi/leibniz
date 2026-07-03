@@ -653,10 +653,9 @@ impl Validatable for RpoSimulationRequest {
         // `PortAlignment::reference` fails without it — reject at the
         // request boundary instead of at the phase's first mid-run tick).
         if self.target.port.is_none()
-            && let Some(index) = self
-                .phases
-                .iter()
-                .position(|phase| matches!(phase.attitude, GuidanceModeConfig::PortAlignment { .. }))
+            && let Some(index) = self.phases.iter().position(|phase| {
+                matches!(phase.attitude, GuidanceModeConfig::PortAlignment { .. })
+            })
         {
             return Err(LeibnizError::validation(format!(
                 "rpo simulation request: phase {index} ('{}') declares \

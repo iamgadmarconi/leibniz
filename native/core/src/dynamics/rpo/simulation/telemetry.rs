@@ -325,13 +325,9 @@ impl RpoTelemetryRecorder {
         self.inner.chaser_v_i_km_s.push(chaser_v_i_km_s);
         if let Some(port) = extras.port {
             self.inner.port_axial_offset_m.push(port.axial_offset_m);
-            self.inner
-                .port_lateral_offset_m
-                .push(port.lateral_offset_m);
+            self.inner.port_lateral_offset_m.push(port.lateral_offset_m);
             self.inner.port_closing_rate_m_s.push(port.closing_rate_m_s);
-            self.inner
-                .port_misalignment_rad
-                .push(port.misalignment_rad);
+            self.inner.port_misalignment_rad.push(port.misalignment_rad);
             self.inner.port_roll_error_rad.push(port.roll_error_rad);
         }
         if let Some(margin) = extras.passive_abort_margin {

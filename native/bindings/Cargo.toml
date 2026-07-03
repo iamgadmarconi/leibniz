@@ -12,10 +12,10 @@ native-core = { path = "../core" }
 leibniz-config = { path = "../config" }
 numpy = "0.28.0"
 pyo3 = { version = "0.28.2" }
-
-[dev-dependencies]
-# Tests only: mutate the canonical example spec JSON. Runtime marshaling
-# stays string-based through leibniz-config (the frozen transport seam).
+# The assess-payload binding parses the spec string into a
+# `serde_json::Value` before handing it to the single frozen transport op
+# (`leibniz_config::operations::assess::run`, which takes a Value). serde
+# stays confined to leibniz-config and the bindings (never native-core).
 serde_json = "1"
 
 [features]

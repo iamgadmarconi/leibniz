@@ -283,7 +283,10 @@ fn multiple_hold_box_rules_in_one_phase_are_rejected() {
     );
     assert!(matches!(
         RpoSequencer::new(
-            vec![coast_phase("dual-box", vec![hold_box(-0.25), hold_box(-0.5)])],
+            vec![coast_phase(
+                "dual-box",
+                vec![hold_box(-0.25), hold_box(-0.5)]
+            )],
             RpoAbortPolicy::default(),
         ),
         Err(LeibnizError::Validation(_))

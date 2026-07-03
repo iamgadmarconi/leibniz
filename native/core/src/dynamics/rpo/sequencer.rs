@@ -396,7 +396,11 @@ impl RpoSequencer {
             });
         }
         let in_abort_phase = self.abort.abort_phase_index == Some(self.active);
-        Ok(self.route_abort(t_s, in_abort_phase, ExitReason::SafetyViolation { condition_id }))
+        Ok(self.route_abort(
+            t_s,
+            in_abort_phase,
+            ExitReason::SafetyViolation { condition_id },
+        ))
     }
 
     /// Advance the sequencer one control tick.

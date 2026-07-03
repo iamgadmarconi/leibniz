@@ -14,9 +14,9 @@ use native_core::{
         rpo::{
             ApproachProfile, CwModel, KeepOutZoneShape, PassiveAbortConfig, RelativeMotionModel,
             RelativeState, SafetyConditionSpec, SafetyConfig, SafetyEventKind, SafetyMonitor,
-            ScriptedAttitudeMode, TargetAttitudeSource, TrajectoryTargetEphemeris,
-            ViolationPolicy, bisect_margin_crossing, build_safety_event_fn, closing_rate_margin,
-            corridor_margin, koz_margin, passive_abort_min_margin,
+            ScriptedAttitudeMode, TargetAttitudeSource, TrajectoryTargetEphemeris, ViolationPolicy,
+            bisect_margin_crossing, build_safety_event_fn, closing_rate_margin, corridor_margin,
+            koz_margin, passive_abort_min_margin,
         },
         trajectory::{Trajectory, TrajectoryMetadata},
     },
@@ -375,7 +375,10 @@ fn boundary_step_terminate_fires_at_margin_exactly_zero() {
     assert_eq!(step.margins.len(), 1);
     assert_eq!(step.margins[0], 0.0, "on-surface margin must be exactly 0");
     assert_eq!(step.terminate, Some(0), "terminate fires at margin 0");
-    assert_eq!(step.abort, None, "abort is not evaluated when terminate fires");
+    assert_eq!(
+        step.abort, None,
+        "abort is not evaluated when terminate fires"
+    );
 }
 
 #[test]
@@ -390,12 +393,19 @@ fn boundary_step_abort_fires_once_then_latches() {
     // Safe step first, so the violation step records a boundary crossing.
     let step_safe = monitor.boundary_step(0.0, &rel_radial(2.0, 0.0));
     assert_eq!(step_safe.abort, None);
-    assert!(step_safe.events.is_empty(), "first step has no previous margin");
+    assert!(
+        step_safe.events.is_empty(),
+        "first step has no previous margin"
+    );
 
     let step_violated = monitor.boundary_step(10.0, &rel_radial(0.5, 0.0));
     assert_eq!(step_violated.abort, Some(0), "abort fires on the violation");
     assert_eq!(step_violated.terminate, None);
-    assert_eq!(step_violated.events.len(), 1, "one boundary-crossing record");
+    assert_eq!(
+        step_violated.events.len(),
+        1,
+        "one boundary-crossing record"
+    );
     let event = &step_violated.events[0];
     assert_eq!(event.kind, SafetyEventKind::BoundaryCrossing);
     assert_eq!(event.condition_index, 0);
@@ -408,7 +418,10 @@ fn boundary_step_abort_fires_once_then_latches() {
     // armed set shrinks.
     let step_again = monitor.boundary_step(20.0, &rel_radial(0.5, 0.0));
     assert_eq!(step_again.abort, None, "latched abort never re-fires");
-    assert!(monitor.armed_indices().is_empty(), "latched condition disarms");
+    assert!(
+        monitor.armed_indices().is_empty(),
+        "latched condition disarms"
+    );
     assert!(
         monitor.min_armed_margin(&rel_radial(0.5, 0.0)).is_none(),
         "no armed margin once everything is latched"
@@ -516,15 +529,13 @@ fn passive_abort_screen_matches_independent_cw_sample_minimum() {
     // sample states).
     let rel = rel_lvlh_offset([0.0, 2.0, 0.0], [0.0, -1e-2, 0.0]);
     let screen_config = config.passive_abort.as_ref().unwrap();
-    let result =
-        passive_abort_min_margin(&cw, &rel, &monitor, screen_config).expect("screen runs");
+    let result = passive_abort_min_margin(&cw, &rel, &monitor, screen_config).expect("screen runs");
 
     // Independent check: the same CW closed-form samples' koz margins.
     let state0 = rel.lvlh_state6();
     let mut expected = f64::INFINITY;
     for j in 0..screen_config.sample_count {
-        let t_j =
-            j as f64 * screen_config.horizon_s / (screen_config.sample_count - 1) as f64;
+        let t_j = j as f64 * screen_config.horizon_s / (screen_config.sample_count - 1) as f64;
         let state_j = cw.propagate(&state0, t_j).expect("cw propagates");
         let p_j = [state_j[0], state_j[1], state_j[2]];
         expected = expected.min(norm3(p_j) - radius);

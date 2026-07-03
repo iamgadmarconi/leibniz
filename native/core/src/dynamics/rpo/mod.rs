@@ -42,7 +42,9 @@ pub use cw::{CwModel, CwTwoImpulseSolution, RelativeMotionModel};
 pub use docking::{
     CaptureCriteria, CaptureDetector, CaptureStep, CaptureSummary, RpoDockingConfig, first_violated,
 };
-pub use events::{SafetyEventKind, SafetyEventRecord, bisect_margin_crossing, build_safety_event_fn};
+pub use events::{
+    SafetyEventKind, SafetyEventRecord, bisect_margin_crossing, build_safety_event_fn,
+};
 pub use glideslope::{glideslope_duration, glideslope_range_at};
 pub use guidance::{
     PhaseActivation, TranslationalCommand, TranslationalGuidance, TranslationalGuidanceConfig,

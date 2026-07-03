@@ -43,8 +43,13 @@ fn baseline_port() -> PortRelativeState {
 }
 
 fn unit_z_port() -> DockingPort {
-    DockingPort::new("chaser-port", [0.0, 0.0, 1.2], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])
-        .expect("valid docking port")
+    DockingPort::new(
+        "chaser-port",
+        [0.0, 0.0, 1.2],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+    )
+    .expect("valid docking port")
 }
 
 /// Plan key test: each criterion individually violated means NO capture,
@@ -364,7 +369,12 @@ fn validation_rejects_bad_criteria_and_ports() {
     // re-runs the same validate() that RpoDockingConfig::validate calls),
     // so an invalid boresight is rejected at construction.
     assert!(matches!(
-        DockingPort::new("bad-port", [0.0, 0.0, 1.0], [0.0, 0.0, 2.0], [1.0, 0.0, 0.0]),
+        DockingPort::new(
+            "bad-port",
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 2.0],
+            [1.0, 0.0, 0.0]
+        ),
         Err(LeibnizError::Validation(_))
     ));
 

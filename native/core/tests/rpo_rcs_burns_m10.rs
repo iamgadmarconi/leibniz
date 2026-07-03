@@ -36,8 +36,8 @@ use native_core::{
         attitude::MassProperties,
         scenario::{BodyId, DynamicsSpec, ScenarioSpec},
         spacecraft::{
-            FrameSpec, FuelTank, PhysicalProperties, PropulsionSystem, Spacecraft,
-            SpacecraftState, ThrusterSpec, TimeTag,
+            FrameSpec, FuelTank, PhysicalProperties, PropulsionSystem, Spacecraft, SpacecraftState,
+            ThrusterSpec, TimeTag,
         },
     },
     runtime::{

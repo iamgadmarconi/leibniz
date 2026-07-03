@@ -3,16 +3,18 @@
 ## Overview
 
 The ADCS analysis component computes payload-performance metrics — pointing
-accuracy/stability, slew agility, and wheel momentum/torque/power budgets —
+accuracy/stability, slew agility, wheel momentum/torque/power budgets, and
+(since M11) achieved-vs-geometric access with declared-requirement verdicts —
 as pure, deterministic post-processing over the frozen `AdcsTelemetryView`
-structure-of-arrays contract.
+structure-of-arrays contract. M11 also adds the `PayloadAssessmentService`
+orchestration boundary: one validated request bundling the flown telemetry, a
+`PayloadSpec`, and optional per-metric configs, fanned out to the metric
+packages and aggregated into a single `PayloadAssessmentReport`.
 
 Layering rule: analysis is post-processing over the telemetry view and never
 sees FSW concrete types. Whatever produces the telemetry (M4+ FSW/control
 services) lowers its state into `AdcsTelemetryView`; the metric functions here
-depend only on that view plus plain-number configs. Achieved-access and
-requirements reporting arrive in M11; RCS (thruster) budget metrics arrive in
-M3+ when RCS channels exist in the telemetry contract.
+depend only on that view plus plain-number configs.
 
 Quaternions are scalar-first Hamilton `[qw, qx, qy, qz]`, body->inertial, per
 the frozen convention in `native/core/src/math/numerics/quaternion.rs` (see
@@ -49,6 +51,46 @@ Before M6 the channel only ever carried synthetic test data. This changes
 nothing about the `AdcsTelemetryView` contract itself — the M0 shape,
 validation rules, and `DesatSummary`/budget semantics are unchanged.
 
+## FROZEN M11 Conventions
+
+These decisions are frozen by M11 and violating them is a defect:
+
+- **Three-tier access semantics** (`achieved_access.rs` module header and
+  `compute_achieved_access`):
+  - **geometric** = *ideal pointing*: the payload boresight flies the
+    **commanded** telemetry attitude channel (`q_ref_bi`) exactly, with the
+    declared FOV;
+  - **achieved** = the **true** telemetry attitude channel (`q_true_bi`) with
+    the declared FOV;
+  - **within-budget** = the true attitude channel with the FOV **shrunk by the
+    declared pointing accuracy** (`shrink_fov(fov, pointing.accuracy_rad())`);
+    the tier is present only when the payload declares a
+    `PointingRequirement`.
+- **Access epoch axis is the telemetry epoch axis**: every window epoch is
+  `epoch = epoch0_et + times_s`. The `TelemetryAttitudeSource` constructor is
+  the named conversion point between relative telemetry seconds and ET. The
+  `assess-payload` transport operation **freezes `epoch0_et = 0.0`**
+  (`native/config/src/operations/assess.rs`), so its access epochs are
+  simulation seconds.
+- **`AttitudeSource` fail-safe contract**: `q_bi_at` returning `None` (epoch
+  outside the source span, degenerate data, non-finite intermediates) maps to
+  a switching-function value of `f64::INFINITY` — no access. This preserves
+  the Orekit-style `g` convention of `analysis/access/constraint.rs`
+  (negative = access, positive = no access, zero = boundary; never panic).
+- **FSW-to-analysis seam stays `AdcsTelemetryView`**:
+  `AocsSimulationResponse.telemetry`
+  (`native/core/src/adcs/simulation/service.rs`) already IS the SoA view —
+  the plan's "telemetry adapter" is that field; no conversion layer exists or
+  is needed. Analysis never imports FSW concrete types; the dependency
+  direction (analysis never depends on the `adcs` FSW module) is frozen, and
+  `PayloadAssessmentRequest` carries the view by value.
+- **Requirement verdict order and margin sign** (`evaluate_requirements`):
+  verdict order is `pointing_accuracy` (always), then `stability_rate_rms`,
+  then `stability_drift` (each iff declared); `margin = required − achieved`
+  with **positive = compliant** (zero margin passes); `achieved == None` (no
+  qualifying window) fails the verdict with an undefined margin —
+  compliance must be *demonstrated*.
+
 ## Native Core
 
 ### Source Files
@@ -58,6 +100,12 @@ validation rules, and `DesatSummary`/budget semantics are unchanged.
 - `native/core/src/analysis/adcs/pointing.rs` — pointing accuracy/stability metrics
 - `native/core/src/analysis/adcs/agility.rs` — slew agility metrics
 - `native/core/src/analysis/adcs/budgets.rs` — wheel/desat budget metrics
+- `native/core/src/analysis/adcs/achieved_access.rs` — attitude sources,
+  body-frame FOV constraint, three-tier achieved-access assessment (M11)
+- `native/core/src/analysis/adcs/requirements.rs` — declared-requirement
+  verdicts with margins (M11)
+- `native/core/src/analysis/adcs/service.rs` — payload assessment
+  request/service orchestration boundary (M11)
 
 ### Public Types
 | Type | Location | Description |
@@ -65,7 +113,7 @@ validation rules, and `DesatSummary`/budget semantics are unchanged.
 | `AdcsTelemetryView` | `native/core/src/analysis/adcs/telemetry.rs:103` | SoA view of one ADCS run (frozen M0 contract) |
 | `ModeTransitionRecord` | `native/core/src/analysis/adcs/telemetry.rs:72` | Mode transition: `time_s`, from/to mode names, `q_from_bi`/`q_to_bi` |
 | `DesatEventRecord` | `native/core/src/analysis/adcs/telemetry.rs:87` | Desaturation event: start/end times, momentum removed (N·m·s) |
-| `PointingReference` | `native/core/src/analysis/adcs/pointing.rs:28` | Enum: `CommandedAttitude` (q_ref channel) or `InertialDirection` (fixed unit vector); `ModeTarget`/`TargetBody` arrive in M11 |
+| `PointingReference` | `native/core/src/analysis/adcs/pointing.rs:28` | Enum: `CommandedAttitude` (q_ref channel) or `InertialDirection` (fixed unit vector) |
 | `StabilityConfig` | `native/core/src/analysis/adcs/pointing.rs:38` | Sliding window length + optional rate-RMS (rad/s) and drift (rad) requirements |
 | `PointingConfig` | `native/core/src/analysis/adcs/pointing.rs:49` | Body boresight, reference, optional accuracy requirement (rad), optional stability config |
 | `PointingSample` | `native/core/src/analysis/adcs/pointing.rs:66` | Per-sample error: total/cross-boresight/about-boresight (rad); `total² = cross² + about²` for the commanded reference |
@@ -79,6 +127,19 @@ validation rules, and `DesatSummary`/budget semantics are unchanged.
 | `WheelBudgetReport` | `native/core/src/analysis/adcs/budgets.rs:95` | Per-wheel peaks, momentum fraction, torque RMS/peak, saturation time/events, mean/peak power |
 | `DesatSummary` | `native/core/src/analysis/adcs/budgets.rs:111` | Desat count, mean interval between events, total momentum removed |
 | `BudgetReport` | `native/core/src/analysis/adcs/budgets.rs:121` | Per-wheel reports + desat summary + peak RSS wheel momentum |
+| `AttitudeSource` | `native/core/src/analysis/adcs/achieved_access.rs:79` | Trait: queryable body-to-inertial attitude history; `q_bi_at(epoch_et)` returns `Option<Quat>` (`None` = unavailable, fail-safe) |
+| `AttitudeChannel` | `native/core/src/analysis/adcs/achieved_access.rs:86` | Enum selecting the telemetry channel: `True` (`q_true_bi`) or `Commanded` (`q_ref_bi`) |
+| `TelemetryAttitudeSource` | `native/core/src/analysis/adcs/achieved_access.rs:105` | `AttitudeSource` over a telemetry channel, anchored at `epoch0_et`; geodesic (shortest-arc) interpolation between knots, bitwise passthrough at exact knots |
+| `FixedTargetProvider` | `native/core/src/analysis/adcs/achieved_access.rs:194` | `StateProvider` for a fixed inertial J2000 state (km, km/s); unbounded time span |
+| `ReferenceOrbitProvider` | `native/core/src/analysis/adcs/achieved_access.rs:222` | `StateProvider` adapter over a `ReferenceOrbit` whose internal clock is seconds relative to `epoch0_et` |
+| `BodyFovConstraint` | `native/core/src/analysis/adcs/achieved_access.rs:274` | `AccessConstraint` checking the target against a BODY-frame payload FOV via an `AttitudeSource` (flown/commanded attitude instead of an assumed pointing law); missing attitude → `INFINITY` |
+| `AchievedAccessReport` | `native/core/src/analysis/adcs/achieved_access.rs:539` | Three-tier windows (geometric / achieved / optional within-budget) + lost intervals, lost duration, efficiency ratio |
+| `RequirementVerdict` | `native/core/src/analysis/adcs/requirements.rs:13` | One named requirement verdict: required, achieved (`Option`), margin = required − achieved (`Option`), pass flag |
+| `RequirementsReport` | `native/core/src/analysis/adcs/requirements.rs:28` | Verdicts in the frozen declaration order + `all_pass` aggregate |
+| `AccessAssessmentSpec` | `native/core/src/analysis/adcs/service.rs:45` | Achieved-access inputs: observer/target providers, ET time span, sample step, `AccessConfig` |
+| `PayloadAssessmentRequest` | `native/core/src/analysis/adcs/service.rs:61` | `Validatable` request: telemetry view (by value), `PayloadSpec`, `epoch0_et`, optional per-metric configs (absent = metric skipped) |
+| `PayloadAssessmentReport` | `native/core/src/analysis/adcs/service.rs:132` | Aggregate report: payload name + optional pointing/agility/budgets/access/requirements sections |
+| `PayloadAssessmentService` | `native/core/src/analysis/adcs/service.rs:148` | Orchestration boundary (unit struct) for the M11 payload assessment |
 
 ### Public API
 | Function / Method | Location | Description |
@@ -91,6 +152,12 @@ validation rules, and `DesatSummary`/budget semantics are unchanged.
 | `assess_pointing` | `native/core/src/analysis/adcs/pointing.rs:237` | Aggregate accuracy/compliance/stability report |
 | `assess_agility` | `native/core/src/analysis/adcs/agility.rs:112` | One `SlewRecord` per mode transition + settle aggregates |
 | `assess_budgets` | `native/core/src/analysis/adcs/budgets.rs:157` | Wheel momentum/torque/power budgets + desat summary |
+| `TelemetryAttitudeSource::new` | `native/core/src/analysis/adcs/achieved_access.rs:113` | Build from a telemetry view, channel selection, and `epoch0_et` anchor (validates the view, normalizes each sample) |
+| `BodyFovConstraint::new` / `from_payload` | `native/core/src/analysis/adcs/achieved_access.rs:289` / `:336` | Build from explicit FOV + body axes, or from a `PayloadSpec` (boresight and FOV must be declared) |
+| `shrink_fov` | `native/core/src/analysis/adcs/achieved_access.rs:465` | Shrink a `FovGeometry` by an angular margin (rad); every shrunk half-angle must stay strictly positive |
+| `compute_achieved_access` | `native/core/src/analysis/adcs/achieved_access.rs:567` | Three-tier achieved-access assessment over a telemetry span (frozen tier semantics above) |
+| `evaluate_requirements` | `native/core/src/analysis/adcs/requirements.rs:64` | Declared `PointingRequirement` vs assessed `PointingReport` → per-limit verdicts in the frozen order |
+| `PayloadAssessmentService::assess` | `native/core/src/analysis/adcs/service.rs:158` | Validate the request, fan out to configured metric packages, aggregate the report (`run_observed("adcs.assess_payload")`) |
 
 ### Metric Semantics
 
@@ -155,6 +222,30 @@ Budgets (`budgets.rs`):
   (wheels can cancel geometrically); the true vector momentum arrives with the
   M3 dynamics work.
 
+Achieved access, requirements, and service (M11):
+
+- `TelemetryAttitudeSource` interpolates **geodesically** between knots: the
+  canonical shortest-arc relative rotation between the bracketing samples is
+  scaled by the fractional time and applied on the right of the left knot —
+  exact for constant-rate single-axis motion (e.g. an ideal nadir law over a
+  circular orbit), which the closed-form milestone tests rely on. Exact-knot
+  epochs return the stored (normalized) sample bitwise; span endpoints are
+  inclusive; anything outside is `None`.
+- `BodyFovConstraint::g` rotates the observer→target direction into the body
+  frame with `quat_rotate_inv(q_bi, ·)` and evaluates the shared
+  `fov_boundary_offset` in the canonical scan sensor frame (boresight
+  `[-1, 0, 0]`); the along-track slot is the declared `reference_b` (required
+  for rectangular FOVs) or a deterministic orthonormal completion (circular
+  result is completion-invariant).
+- Lost intervals are the chronological set difference geometric − achieved
+  (`interval_difference`); `efficiency = achieved/geometric` total duration,
+  `None` when the geometric duration is zero.
+- `PayloadAssessmentService::assess` metric selection: pointing runs iff the
+  payload declares a boresight (accuracy/stability limits are lifted from the
+  payload's `PointingRequirement`); agility/budgets/access run iff their
+  configs are supplied; requirements verdicts are emitted iff the payload
+  declares a pointing requirement AND the pointing report was computed.
+
 ### Internal API
 | Function | Location | Description |
 |----------|----------|-------------|
@@ -163,6 +254,10 @@ Budgets (`budgets.rs`):
 | `settle_time` | `native/core/src/analysis/adcs/agility.rs:202` | Settle-with-hold detection for one segment |
 | `assess_wheel` | `native/core/src/analysis/adcs/budgets.rs:201` | Budget metrics for a single wheel column |
 | `summarize_desat` | `native/core/src/analysis/adcs/budgets.rs:300` | Desat cadence summary over the event log |
+| `interval_difference` | `native/core/src/analysis/adcs/achieved_access.rs:502` | Set difference `a \ b` over chronological disjoint interval lists; segments ≤ `1e-12 s` dropped |
+| `validate_unit_axis` / `require_fov_angle` | `native/core/src/analysis/adcs/achieved_access.rs:403` / `:419` | Unit-axis and FOV half-angle bounds (mirror `PayloadSpec::validate` exactly) |
+| `orthonormal_completion` | `native/core/src/analysis/adcs/achieved_access.rs:431` | Deterministic unit vector orthogonal to the boresight (smallest-`|dot|` basis pick + Gram-Schmidt) |
+| `limit_verdict` | `native/core/src/analysis/adcs/requirements.rs:41` | Build one verdict from a limit and an optional achieved value (`None` achieved fails) |
 
 ## Validation Rules
 
@@ -183,6 +278,32 @@ Budgets (`budgets.rs`):
   non-negative (`native/core/src/analysis/adcs/budgets.rs:45`)
 - `assess_budgets` requires the `wheel_momentum_nms` channel when
   `wheel_count > 0` (`native/core/src/analysis/adcs/budgets.rs:164`)
+- `PayloadAssessmentRequest::validate` gates
+  (`native/core/src/analysis/adcs/service.rs:80`): telemetry and payload
+  re-validated; `epoch0_et` finite; a declared pointing requirement without a
+  payload `boresight_b` is rejected as uncheckable (`service.rs:84`); with an
+  access spec — `sample_step_s` finite and strictly positive
+  (`service.rs:93`), `time_span_et` finite and strictly increasing
+  (`service.rs:101`), the span must lie **inside the telemetry epoch span**
+  `[epoch0_et + times_s.first, epoch0_et + times_s.last]` (`service.rs:111`),
+  and the payload must declare both `boresight_b` and `fov`
+  (`service.rs:117`)
+- `compute_achieved_access` re-checks the same preconditions at the function
+  boundary (`native/core/src/analysis/adcs/achieved_access.rs:579`):
+  telemetry/payload validate, finite increasing `time_span`, finite
+  `epoch0_et`, span-inside-telemetry
+- `shrink_fov` requires a finite non-negative margin and every shrunk
+  half-angle to stay **strictly positive** — a pointing budget that consumes
+  the whole FOV is rejected
+  (`native/core/src/analysis/adcs/achieved_access.rs:465`)
+- `BodyFovConstraint::new`: boresight (and optional reference) must be finite
+  unit vectors within `1e-9`, reference orthogonal to boresight within
+  `1e-9`; FOV half-angles in the open interval `(0, π/2)` (exactly the
+  `PayloadSpec::validate` bounds); rectangular FOVs require `reference_b`
+  (`native/core/src/analysis/adcs/achieved_access.rs:289`)
+- `TelemetryAttitudeSource::new` rejects non-finite `epoch0_et` and any
+  degenerate (zero/non-finite norm) attitude sample
+  (`native/core/src/analysis/adcs/achieved_access.rs:113`)
 
 ## Cross-References
 
@@ -190,13 +311,37 @@ Budgets (`budgets.rs`):
   `quat_rotation_vector`, `quat_rotate`):
   `native/core/src/math/numerics/quaternion.rs` — see
   [attitude.md](attitude.md)
-- Hardware specs that the M4+ service layer will map into `WheelBudgetConfig`
+- Hardware specs that the service layers map into `WheelBudgetConfig`
   (`ReactionWheelSpec` etc.): `native/core/src/mission/attitude.rs` — see
   [attitude.md](attitude.md)
+- Payload declaration consumed by M11 (`PayloadSpec` with
+  boresight/reference/FOV/`PointingRequirement`):
+  `native/core/src/mission/spacecraft.rs`; `FovGeometry` single home:
+  `native/core/src/mission/fov.rs`
+- Access machinery reused by the achieved-access tiers (`AccessConstraint`
+  `g` convention, `StateProvider`, `compute_access`, `AccessConfig`,
+  `AccessWindow`, the shared `fov_boundary_offset`):
+  `native/core/src/analysis/access/` and
+  `native/core/src/analysis/coverage/scan.rs` — see
+  [analysis.md](analysis.md)
 - Sibling analysis components (access/coverage): [analysis.md](analysis.md)
 - M6 momentum manager producing the live `desat_events` channel
   (`native/core/src/adcs/control/momentum.rs`): [adcs.md](adcs.md)
-- Validation coverage: `validation/VALIDATION_MATRIX.md`, section
-  "ADCS Foundations (M0) Native Cases"
-- Forward references: M11 achieved-access and requirements reporting, M12
-  external attitude baselines
+- FSW closed loop whose `AocsSimulationResponse.telemetry` field is the
+  frozen seam into this component
+  (`native/core/src/adcs/simulation/service.rs`): [adcs.md](adcs.md)
+- Transport surface for the `assess-payload` operation: DTO schema
+  `native/config/src/dto/assess.rs`, operation wiring
+  `native/config/src/operations/assess.rs` (freezes `epoch0_et = 0.0`),
+  output shaping `native/config/src/output/assess.rs`, registry entry in
+  `native/config/src/registry.rs`, CLI subcommand `leibniz assess`
+  (`native/cli/src/main.rs`)
+- Python facade: `python/src/leibniz/api/analysis/adcs.py`
+  (`PayloadAssessment`, `PayloadAssessmentReport`, `compare_reports` over
+  `leibniz._native.assess_payload`); worked example
+  `examples/python/12_payload_pointing_assessment.py`
+- Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
+  "ADCS Foundations (M0) Native Cases" and
+  "Payload Assessment and Achieved Access (M11) Cases"
+- Forward references: M12 external attitude baselines
+  (Basilisk / NASA-42 / Orekit attitude)

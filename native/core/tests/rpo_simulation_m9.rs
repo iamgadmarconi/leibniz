@@ -634,13 +634,8 @@ fn port_alignment_phase_requires_target_port() {
     // The same request WITH a docking port validates.
     let mut with_port = request(vec![approach_phase(), port_phase], 10);
     with_port.target.port = Some(
-        DockingPort::new(
-            "port-a",
-            [0.0, 0.0, 1.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-        )
-        .expect("docking port builds"),
+        DockingPort::new("port-a", [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("docking port builds"),
     );
     with_port
         .validate()
@@ -670,9 +665,8 @@ fn fsw_cadence_rules_apply_to_the_rpo_request() {
 
     // An integer-multiple gyro rate passes the same gate.
     let mut good_gyro = vbar_request(10);
-    good_gyro.chaser.sensors.gyros = vec![
-        GyroSpec::new("gyro", 10.0, 1.0e-4, 1.0e-6, 1.0e-4, None).expect("gyro spec builds"),
-    ];
+    good_gyro.chaser.sensors.gyros =
+        vec![GyroSpec::new("gyro", 10.0, 1.0e-4, 1.0e-6, 1.0e-4, None).expect("gyro spec builds")];
     good_gyro
         .validate()
         .expect("an integer gyro cadence validates");

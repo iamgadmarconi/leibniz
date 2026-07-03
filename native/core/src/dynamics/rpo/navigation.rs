@@ -288,15 +288,13 @@ impl RelativeNavigation for NoisyRangeBearingNav {
             cross_z
         };
         let e1 = normalize3(e1_raw).ok_or_else(|| {
-            LeibnizError::validation(
-                "noisy range/bearing nav: degenerate transverse bearing basis",
-            )
+            LeibnizError::validation("noisy range/bearing nav: degenerate transverse bearing basis")
         })?;
         let e2 = cross3(u, e1);
 
         // Range plus bias plus noise, floored to stay physical.
-        let range_noisy = (truth.range_km + self.config.bias_range_km + g_range)
-            .max(MIN_NOISY_RANGE_KM);
+        let range_noisy =
+            (truth.range_km + self.config.bias_range_km + g_range).max(MIN_NOISY_RANGE_KM);
 
         // Small-angle bearing corruption of the unit los.
         let u_noisy = normalize3(add3(
@@ -304,9 +302,7 @@ impl RelativeNavigation for NoisyRangeBearingNav {
             add3(scale3(e1, g_bearing_1), scale3(e2, g_bearing_2)),
         ))
         .ok_or_else(|| {
-            LeibnizError::validation(
-                "noisy range/bearing nav: degenerate noisy line of sight",
-            )
+            LeibnizError::validation("noisy range/bearing nav: degenerate noisy line of sight")
         })?;
         let position_noisy = scale3(u_noisy, range_noisy);
 
@@ -319,8 +315,7 @@ impl RelativeNavigation for NoisyRangeBearingNav {
         // an unconfigured error of order sigma_bearing times the
         // transverse speed, typically far above sigma_range_rate — and
         // make the vector disagree with the range_rate_km_s channel.)
-        let rate_noisy =
-            truth.range_rate_km_s + self.config.bias_range_rate_km_s + g_range_rate;
+        let rate_noisy = truth.range_rate_km_s + self.config.bias_range_rate_km_s + g_range_rate;
         let v_transverse = sub3(
             truth.velocity_lvlh_km_s,
             scale3(u_noisy, dot3(truth.velocity_lvlh_km_s, u_noisy)),

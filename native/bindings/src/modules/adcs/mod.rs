@@ -4,6 +4,7 @@
 //! typed-wrapper tree; results and the controller-callback inputs are
 //! typed pyclasses (`crate::types::adcs`).
 
+mod assess;
 mod simulate;
 
 use pyo3::{prelude::*, types::PyModule};
@@ -18,6 +19,7 @@ use crate::types::adcs::{
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(simulate::simulate_adcs, m)?)?;
     m.add_function(wrap_pyfunction!(simulate::simulate_adcs_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(assess::assess_payload, m)?)?;
     m.add_class::<PyAdcsResult>()?;
     m.add_class::<PyAdcsBatchItem>()?;
     m.add_class::<PyControlInputs>()?;
@@ -31,6 +33,7 @@ const EXPECTED_EXPORTS: &[&str] = &[
     "PyAdcsResult",
     "PyAdcsBatchItem",
     "PyControlInputs",
+    "assess_payload",
 ];
 
 #[cfg(test)]
