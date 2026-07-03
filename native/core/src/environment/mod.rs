@@ -5,4 +5,5 @@ pub mod eclipse;
 pub mod frames;
 pub mod gravity;
 pub mod magnetics;
+pub mod rf;
 pub mod spice;

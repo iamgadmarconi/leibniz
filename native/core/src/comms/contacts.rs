@@ -11,13 +11,16 @@
 //! sample: `t_et_s` (absolute `et` s), `azimuth_rad` (rad),
 //! `elevation_rad` (rad), `range_km` (km), `range_rate_km_s` (km/s,
 //! positive = opening), `doppler_hz` (Hz, first-order shift `f_rx -
-//! f_tx`), `margin_db` (dB), `above_min_elevation` (station-mask
+//! f_tx`), `margin_db` (dB), `atmospheric_db` (dB, the per-sample
+//! elevation and frequency dependent loss from the `environment/rf`
+//! model selected by the request — exactly 0.0 under `FreeSpaceOnly`,
+//! preserving C2 bit-identically), `above_min_elevation` (station-mask
 //! visibility flag, mirroring the C1 link series: below-mask samples —
 //! including through-the-planet geometry — carry physically meaningless
-//! free-space margins). Fully deterministic (no RNG): bit-identical
-//! replay is a test invariant. The grid-snap and direction-resolution
-//! logic is reused from `comms/link/service.rs` (single home), never
-//! duplicated here.
+//! margins). Fully deterministic (no RNG): bit-identical replay is a
+//! test invariant. The grid-snap and direction-resolution logic is
+//! reused from `comms/link/service.rs` (single home), never duplicated
+//! here.
 
 use crate::{
     analysis::access::{
@@ -32,7 +35,10 @@ use crate::{
         },
         modem::doppler::doppler_shift_hz,
     },
-    environment::frames::{FrameAxes, TopocentricFrame, orientation::j2000_to_axes_rotation},
+    environment::{
+        frames::{FrameAxes, TopocentricFrame, orientation::j2000_to_axes_rotation},
+        rf::build_rf_propagation,
+    },
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -76,6 +82,9 @@ pub struct ContactSamplePoint {
     pub doppler_hz: f64,
     /// Link margin, dB (FROZEN sign: `margin_db = achieved - required`).
     pub margin_db: f64,
+    /// Atmospheric loss applied at this instant, dB (elevation and
+    /// frequency dependent per sample; exactly 0.0 under `FreeSpaceOnly`).
+    pub atmospheric_db: f64,
     /// Whether the sample sits at or above the station's minimum elevation
     /// mask (C1 self-describing-row invariant: below the mask the
     /// free-space chain still reports large positive margins for
@@ -194,10 +203,14 @@ impl ContactService {
 
             // Constraint stack (AND semantics): elevation first, the RF
             // link-closure gate second, then the caller's extras in order.
+            // The gate carries the request's RF propagation model so the
+            // Brent-refined window edges agree with the series margins
+            // (`FreeSpaceOnly` keeps the C2 gate bit-identically).
             let station = request.link.terminal.station();
             let elevation = ElevationConstraint::new(station);
             let link_gate =
-                LinkClosureConstraint::new(budget.clone(), request.closure_threshold_db)?;
+                LinkClosureConstraint::new(budget.clone(), request.closure_threshold_db)?
+                    .with_rf_propagation(request.link.rf_propagation)?;
             let mut constraints: Vec<&dyn AccessConstraint> =
                 Vec::with_capacity(2 + extra_constraints.len());
             constraints.push(&elevation);
@@ -230,6 +243,10 @@ impl ContactService {
             );
             let body_axes = FrameAxes::BodyFixed(station.body_name.clone());
             let min_elevation_rad = station.min_elevation_rad;
+            // Build the series RF propagation model once (same config as
+            // the link gate; the factory re-validates as its own
+            // single-source contract).
+            let rf_model = build_rf_propagation(&request.link.rf_propagation)?;
             let (start, end) = request.link.time_span;
             let n = sample_count(start, end, request.link.sample_step_s) as usize;
             let mut series = Vec::with_capacity(n);
@@ -247,10 +264,23 @@ impl ContactService {
                     [ecef6[0], ecef6[1], ecef6[2]],
                     [ecef6[3], ecef6[4], ecef6[5]],
                 );
-                // IdealPointing v1 seam (zero off-boresight, atmospheric
-                // 0.0); C3/C9 inject through the same LinkSample struct.
+                // IdealPointing angles remain 0.0 (the C9 seam); the
+                // atmospheric term is supplied per sample by the
+                // `environment/rf` model selected by `rf_propagation`
+                // (elevation and frequency dependent; exactly 0.0 under
+                // `FreeSpaceOnly`, preserving C2 bit-identically).
+                // Below-mask samples get the floor-clamped attenuation on
+                // physically meaningless rows, already flagged by
+                // `above_min_elevation`.
+                let atmospheric_db =
+                    rf_model.attenuation_db(budget.frequency_hz(), aer.elevation_rad);
                 let margin_db = budget
-                    .evaluate(&LinkSample::ideal_free_space(aer.range_km))
+                    .evaluate(&LinkSample {
+                        range_km: aer.range_km,
+                        tx_off_boresight_rad: 0.0,
+                        rx_off_boresight_rad: 0.0,
+                        atmospheric_db,
+                    })
                     .margin_db;
                 // Documented C4 placeholder: first-order shift only.
                 let doppler_hz = doppler_shift_hz(budget.frequency_hz(), aer.range_rate_km_s);
@@ -262,6 +292,7 @@ impl ContactService {
                     range_rate_km_s: aer.range_rate_km_s,
                     doppler_hz,
                     margin_db,
+                    atmospheric_db,
                     // Same mask rule as the C1 link series (single home for
                     // the convention: link/service.rs).
                     above_min_elevation: aer.elevation_rad >= min_elevation_rad,
@@ -310,6 +341,7 @@ mod tests {
         environment::{
             bodies::BodyRegistry,
             frames::{Frame, FrameOrigin, InertialAxes},
+            rf::{RainPolarization, RfPropagationConfig},
             spice::SpiceBackend,
         },
         mission::comms::{
@@ -582,6 +614,7 @@ mod tests {
             required_ebn0_db,
             time_span: (0.0, 1200.0),
             sample_step_s: 60.0,
+            rf_propagation: RfPropagationConfig::FreeSpaceOnly,
         }
     }
 
@@ -627,6 +660,27 @@ mod tests {
         }
     }
 
+    /// The fixed C3 `ItuAnalytic` test configuration (water vapor 7.5
+    /// g/m^3, rain 25.0 mm/h at 0.01 percent exceedance, 4.0 km rain
+    /// height, circular polarization).
+    fn itu_config() -> RfPropagationConfig {
+        RfPropagationConfig::ItuAnalytic {
+            water_vapor_density_g_m3: 7.5,
+            rain_rate_mm_h: 25.0,
+            rain_exceedance_percent: 0.01,
+            rain_height_km: 4.0,
+            rain_polarization: RainPolarization::Circular,
+        }
+    }
+
+    /// Flyby contact request with the tuned binding threshold fixture and
+    /// the `ItuAnalytic` model applied to both the gate and the series.
+    fn itu_flyby_contact_request(closure_threshold_db: f64) -> ContactRequest {
+        let mut request = flyby_contact_request(closure_threshold_db);
+        request.link.rf_propagation = itu_config();
+        request
+    }
+
     fn overhead_contact_request() -> ContactRequest {
         ContactRequest {
             link: LinkBudgetRequest {
@@ -640,6 +694,7 @@ mod tests {
                 required_ebn0_db: REQUIRED_EBN0_DB,
                 time_span: (0.0, 600.0),
                 sample_step_s: 60.0,
+                rf_propagation: RfPropagationConfig::FreeSpaceOnly,
             },
             closure_threshold_db: 0.0,
             access_config: AccessConfig::default(),
@@ -1005,6 +1060,7 @@ mod tests {
                 required_ebn0_db: REQUIRED_EBN0_DB,
                 time_span: (0.0, 600.0),
                 sample_step_s: 60.0,
+                rf_propagation: RfPropagationConfig::FreeSpaceOnly,
             },
             closure_threshold_db: 0.0,
             access_config: AccessConfig::default(),
@@ -1025,8 +1081,7 @@ mod tests {
             let theta = OMEGA_RAD_S * sample.t_et_s;
             let expected_range_km =
                 (R0_KM * R0_KM + RE_KM * RE_KM - 2.0 * R0_KM * RE_KM * theta.cos()).sqrt();
-            let expected_range_rate =
-                R0_KM * RE_KM * OMEGA_RAD_S * theta.sin() / expected_range_km;
+            let expected_range_rate = R0_KM * RE_KM * OMEGA_RAD_S * theta.sin() / expected_range_km;
             assert!(
                 (sample.range_km - expected_range_km).abs() <= 1e-6,
                 "sample {i} range {} km vs closed form {expected_range_km} km",
@@ -1130,7 +1185,7 @@ mod tests {
         );
     }
 
-    fn sample_bits(sample: &ContactSamplePoint) -> [u64; 7] {
+    fn sample_bits(sample: &ContactSamplePoint) -> [u64; 8] {
         [
             sample.t_et_s,
             sample.azimuth_rad,
@@ -1139,6 +1194,7 @@ mod tests {
             sample.range_rate_km_s,
             sample.doppler_hz,
             sample.margin_db,
+            sample.atmospheric_db,
         ]
         .map(f64::to_bits)
     }
@@ -1208,5 +1264,191 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         ContactService::compute(flyby_contact_request(0.0), &[], ctx)
             .expect_err("a failing SPICE backend must propagate an error");
+    }
+
+    /// MILESTONE KEY TEST (C3 property test): atmospheric attenuation can
+    /// only ever SHRINK the free-space contact windows. On the flyby
+    /// fixture with the tuned binding threshold, for every threshold in
+    /// the sweep: each `ItuAnalytic` window is contained in some
+    /// `FreeSpaceOnly` window (1e-6 s slack) and the total atmosphere
+    /// duration never exceeds the total free-space duration (1e-9 s
+    /// slack). Non-vacuous: at least one threshold shows a strict shrink
+    /// greater than 0.5 s AND at least one threshold yields identical
+    /// window counts.
+    #[test]
+    fn atmosphere_contacts_subset_of_free_space() {
+        let spice = IdentitySpice;
+        let bodies = BodyRegistry::new();
+
+        let mut saw_strict_shrink = false;
+        let mut saw_identical_counts = false;
+        for threshold_db in [-1.0e6, -10.0, 0.0, 3.0] {
+            let free = {
+                let ctx = Context::new(&spice, &bodies);
+                ContactService::compute(flyby_contact_request(threshold_db), &[], ctx)
+                    .expect("free-space contact compute should succeed")
+            };
+            let atmo = {
+                let ctx = Context::new(&spice, &bodies);
+                ContactService::compute(itu_flyby_contact_request(threshold_db), &[], ctx)
+                    .expect("atmosphere contact compute should succeed")
+            };
+
+            for window in &atmo.windows {
+                assert!(
+                    free.windows.iter().any(|f| {
+                        window.start_epoch_et >= f.start_epoch_et - 1e-6
+                            && window.end_epoch_et <= f.end_epoch_et + 1e-6
+                    }),
+                    "threshold {threshold_db} dB: atmosphere window [{}, {}] is not \
+                     contained in any free-space window",
+                    window.start_epoch_et,
+                    window.end_epoch_et
+                );
+            }
+
+            let free_total_s: f64 = free.windows.iter().map(|w| w.duration_s).sum();
+            let atmo_total_s: f64 = atmo.windows.iter().map(|w| w.duration_s).sum();
+            assert!(
+                atmo_total_s <= free_total_s + 1e-9,
+                "threshold {threshold_db} dB: atmosphere total {atmo_total_s} s exceeds \
+                 free-space total {free_total_s} s"
+            );
+            if free_total_s - atmo_total_s > 0.5 {
+                saw_strict_shrink = true;
+            }
+            if free.windows.len() == atmo.windows.len() {
+                saw_identical_counts = true;
+            }
+        }
+        assert!(
+            saw_strict_shrink,
+            "no threshold strictly shrank the windows by more than 0.5 s"
+        );
+        assert!(
+            saw_identical_counts,
+            "no threshold yielded identical window counts"
+        );
+    }
+
+    /// Constraint/series agreement through the two elevation derivations
+    /// (the constraint's J2000 radial-up form vs the series' topocentric
+    /// ENU form): the series `atmospheric_db` bit-equals the in-test
+    /// factory recompute at (budget frequency, sample elevation), the
+    /// series `margin_db` bit-equals the in-test `budget.evaluate` with
+    /// that sample, and every series sample strictly inside an atmosphere
+    /// window has `margin_db >= closure_threshold_db - 1e-9`.
+    #[test]
+    fn series_column_and_window_consistency() {
+        let request = itu_flyby_contact_request(-10.0);
+        let threshold_db = request.closure_threshold_db;
+        let budget = budget_of(&request.link);
+        let rf_model = build_rf_propagation(&itu_config()).expect("itu model should build");
+        let result = compute_with_identity_spice(request).expect("compute should succeed");
+        assert!(!result.windows.is_empty());
+        assert_eq!(result.series.len(), 21);
+
+        let mut samples_strictly_inside = 0usize;
+        for (i, sample) in result.series.iter().enumerate() {
+            let expected_atmospheric_db =
+                rf_model.attenuation_db(budget.frequency_hz(), sample.elevation_rad);
+            assert_eq!(
+                sample.atmospheric_db.to_bits(),
+                expected_atmospheric_db.to_bits(),
+                "sample {i}: series atmospheric {} dB vs factory recompute {} dB",
+                sample.atmospheric_db,
+                expected_atmospheric_db
+            );
+
+            let expected_margin_db = budget
+                .evaluate(&LinkSample {
+                    range_km: sample.range_km,
+                    tx_off_boresight_rad: 0.0,
+                    rx_off_boresight_rad: 0.0,
+                    atmospheric_db: expected_atmospheric_db,
+                })
+                .margin_db;
+            assert_eq!(
+                sample.margin_db.to_bits(),
+                expected_margin_db.to_bits(),
+                "sample {i}: series margin {} dB vs in-test chain {} dB",
+                sample.margin_db,
+                expected_margin_db
+            );
+
+            let strictly_inside = result
+                .windows
+                .iter()
+                .any(|w| sample.t_et_s > w.start_epoch_et && sample.t_et_s < w.end_epoch_et);
+            if strictly_inside {
+                samples_strictly_inside += 1;
+                assert!(
+                    sample.margin_db >= threshold_db - 1e-9,
+                    "sample {i} at {} s sits strictly inside a window but its margin \
+                     {} dB is below the {threshold_db} dB threshold",
+                    sample.t_et_s,
+                    sample.margin_db
+                );
+            }
+        }
+        assert!(
+            samples_strictly_inside > 0,
+            "the fixture must place at least one series sample strictly inside a window"
+        );
+    }
+
+    /// MILESTONE KEY TEST (determinism invariant with atmosphere): two
+    /// identical `ItuAnalytic` runs produce to_bits-identical series (all
+    /// 8 f64 columns) and windows.
+    #[test]
+    fn bit_identical_replay_with_atmosphere() {
+        let first = compute_with_identity_spice(itu_flyby_contact_request(0.0))
+            .expect("first run should succeed");
+        let second = compute_with_identity_spice(itu_flyby_contact_request(0.0))
+            .expect("second run should succeed");
+
+        assert_eq!(first.series.len(), second.series.len());
+        assert!(!first.series.is_empty());
+        for (i, (a, b)) in first.series.iter().zip(second.series.iter()).enumerate() {
+            assert_eq!(sample_bits(a), sample_bits(b), "series sample {i} differs");
+            assert_eq!(
+                a.above_min_elevation, b.above_min_elevation,
+                "series sample {i} mask flag differs"
+            );
+        }
+
+        assert_eq!(first.windows.len(), second.windows.len());
+        for (i, (a, b)) in first.windows.iter().zip(second.windows.iter()).enumerate() {
+            assert_eq!(
+                a.start_epoch_et.to_bits(),
+                b.start_epoch_et.to_bits(),
+                "window {i} start"
+            );
+            assert_eq!(
+                a.end_epoch_et.to_bits(),
+                b.end_epoch_et.to_bits(),
+                "window {i} end"
+            );
+            assert_eq!(
+                a.duration_s.to_bits(),
+                b.duration_s.to_bits(),
+                "window {i} duration"
+            );
+            assert_eq!(
+                a.tca_epoch_et.to_bits(),
+                b.tca_epoch_et.to_bits(),
+                "window {i} tca epoch"
+            );
+            assert_eq!(
+                a.tca_range_km.to_bits(),
+                b.tca_range_km.to_bits(),
+                "window {i} tca range"
+            );
+            assert_eq!(
+                a.max_elevation_rad.map(f64::to_bits),
+                b.max_elevation_rad.map(f64::to_bits),
+                "window {i} max elevation"
+            );
+        }
     }
 }

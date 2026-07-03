@@ -1,4 +1,5 @@
-//! `LinkClosureConstraint` (C2): the RF link-closure switching function.
+//! `LinkClosureConstraint` (C2, atmosphere-aware since C3): the RF
+//! link-closure switching function.
 //!
 //! FROZEN conventions: `margin_db = achieved - required` (single numeric
 //! home [`LinkBudget`], all dB math via `comms/link/units.rs`); the link
@@ -6,31 +7,53 @@
 //! is `g = closure_threshold_db - margin_db` (the comms.md-corrected form,
 //! NOT required-minus-achieved) so `g < 0` = link closed = access,
 //! matching the existing access-engine convention. `g` is continuous in
-//! time because the margin is continuous in range under the IdealPointing
-//! assumption, which is exactly what the `compute_access` Brent root
-//! refinement requires; fail-safe `f64::INFINITY` on any degenerate input
-//! mirrors the other constraints (never panic, never NaN).
+//! time: the margin is continuous in range under the IdealPointing
+//! assumption, and the C3 atmospheric term is continuous in elevation (the
+//! `environment/rf` validity-floor clamp keeps the attenuation continuous
+//! there too) with the elevation continuous in the J2000 states — exactly
+//! what the `compute_access` Brent root refinement requires; fail-safe
+//! `f64::INFINITY` on any degenerate input mirrors the other constraints
+//! (never panic, never NaN). Under `FreeSpaceOnly` (the `new` default) the
+//! evaluation path is BIT-IDENTICAL to the C2 free-space constraint: the
+//! atmospheric term is 0.0 with no elevation derivation at all.
+
+use core::fmt;
 
 use crate::{
     analysis::access::AccessConstraint,
     comms::link::budget::{LinkBudget, LinkSample},
-    math::numerics::math::{norm3, sub3},
+    environment::rf::{RfPropagationConfig, RfPropagationModel, build_rf_propagation},
+    math::numerics::math::{dot3, norm3, scale3, sub3},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
     },
 };
 
+/// Below this target-position norm (km) an atmospheric link-closure
+/// constraint cannot derive a local-up direction: an atmospheric
+/// link-closure constraint requires a ground-anchored target (a body-frame
+/// radial J2000 position, e.g. the `GroundStationSpec` `StateProvider`),
+/// so a near-origin target is fail-safe `f64::INFINITY` (no access).
+const TARGET_UP_DEGENERATE_KM: f64 = 1e-6;
+
 /// Access constraint satisfied while a static link budget closes at a
 /// given threshold: `g = closure_threshold_db - margin_db`, `g < 0` =
-/// access.
-#[derive(Debug, Clone, PartialEq)]
+/// access. Since C3 the margin includes the per-instant atmospheric
+/// attenuation of the configured `environment/rf` model (elevation and
+/// frequency dependent; `FreeSpaceOnly` keeps the legacy free-space path
+/// bit-identically).
 pub struct LinkClosureConstraint {
     /// Validated direction-agnostic budget evaluated at each instant.
     budget: LinkBudget,
     /// Closure threshold, dB: the link closes iff
     /// `margin_db >= closure_threshold_db`.
     closure_threshold_db: f64,
+    /// Validated RF propagation configuration (the pure-data identity of
+    /// `rf_model`; also the `Clone`/`PartialEq`/`Debug` surface).
+    rf_propagation: RfPropagationConfig,
+    /// The built model matching `rf_propagation` (rebuilt on clone).
+    rf_model: Box<dyn RfPropagationModel>,
 }
 
 impl LinkClosureConstraint {
@@ -38,7 +61,11 @@ impl LinkClosureConstraint {
     ///
     /// The budget is already validated by [`LinkBudget::new`] /
     /// [`LinkBudget::from_ends`] and is not re-validated here; only the
-    /// threshold is checked (it must be finite).
+    /// threshold is checked (it must be finite). The RF propagation model
+    /// starts as [`RfPropagationConfig::FreeSpaceOnly`] (the factory is
+    /// infallible for it), preserving the C2 semantics bit-identically;
+    /// use [`Self::with_rf_propagation`] to make the constraint
+    /// atmosphere-aware.
     pub fn new(budget: LinkBudget, closure_threshold_db: f64) -> LeibnizResult<Self> {
         if !closure_threshold_db.is_finite() {
             return Err(LeibnizError::validation(format!(
@@ -48,7 +75,24 @@ impl LinkClosureConstraint {
         Ok(Self {
             budget,
             closure_threshold_db,
+            rf_propagation: RfPropagationConfig::FreeSpaceOnly,
+            rf_model: build_rf_propagation(&RfPropagationConfig::FreeSpaceOnly)?,
         })
+    }
+
+    /// Select the RF propagation model applied per instant (C3 builder).
+    ///
+    /// Validates `config` through [`build_rf_propagation`] (which calls
+    /// `config.validate()`), storing both the pure-data config and the
+    /// built model. The budget's carrier is known here, so a config
+    /// whose frequency-validity windows exclude it is rejected loudly
+    /// (`RfPropagationConfig::validate_carrier_frequency_hz`) instead of
+    /// letting eval silently flat-clamp the carrier.
+    pub fn with_rf_propagation(mut self, config: RfPropagationConfig) -> LeibnizResult<Self> {
+        config.validate_carrier_frequency_hz(self.budget.frequency_hz())?;
+        self.rf_model = build_rf_propagation(&config)?;
+        self.rf_propagation = config;
+        Ok(self)
     }
 
     /// The static link budget this constraint evaluates.
@@ -61,18 +105,72 @@ impl LinkClosureConstraint {
     pub fn closure_threshold_db(&self) -> f64 {
         self.closure_threshold_db
     }
+
+    /// The RF propagation configuration applied per instant.
+    pub fn rf_propagation(&self) -> RfPropagationConfig {
+        self.rf_propagation
+    }
+}
+
+impl Clone for LinkClosureConstraint {
+    /// Rebuild the model from the stored (already validated) config: the
+    /// pure-data config is the single identity of the model.
+    fn clone(&self) -> Self {
+        Self {
+            budget: self.budget.clone(),
+            closure_threshold_db: self.closure_threshold_db,
+            rf_propagation: self.rf_propagation,
+            rf_model: build_rf_propagation(&self.rf_propagation)
+                .expect("validated rf propagation config must rebuild"),
+        }
+    }
+}
+
+impl PartialEq for LinkClosureConstraint {
+    /// Pure-data equality: budget, threshold, and RF propagation config
+    /// (the built model is fully determined by the config).
+    fn eq(&self, other: &Self) -> bool {
+        self.budget == other.budget
+            && self.closure_threshold_db == other.closure_threshold_db
+            && self.rf_propagation == other.rf_propagation
+    }
+}
+
+impl fmt::Debug for LinkClosureConstraint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinkClosureConstraint")
+            .field("budget", &self.budget)
+            .field("closure_threshold_db", &self.closure_threshold_db)
+            .field("rf_propagation", &self.rf_propagation)
+            .field("rf_model", &self.rf_model.model_id())
+            .finish()
+    }
 }
 
 impl AccessConstraint for LinkClosureConstraint {
     /// `g = closure_threshold_db - margin_db` evaluated at the instant's
-    /// slant range under the C1 IdealPointing seam
-    /// ([`LinkSample::ideal_free_space`]: zero off-boresight at both
-    /// ends, atmospheric 0.0 — C3/C9 later inject through the same seam).
+    /// slant range with the IdealPointing angles (zero off-boresight at
+    /// both ends — the C9 seam) and the configured per-instant atmospheric
+    /// term.
     ///
-    /// Fail-safe: non-finite position components or a NaN result return
-    /// `f64::INFINITY` (maximally violated, no access). Coincident states
-    /// flow automatically: range 0 gives `fspl_db` +infinity, margin
-    /// -infinity, `g` +infinity.
+    /// Under `FreeSpaceOnly` the atmospheric term is 0.0 WITHOUT any
+    /// elevation derivation — the bit-identical legacy C2 path, valid for
+    /// arbitrary space targets. Otherwise the station-local elevation is
+    /// derived under the FROZEN spherical-geodesy convention: the target's
+    /// J2000 position is radial for a ground-anchored target (the
+    /// `GroundStationSpec` `StateProvider` includes body rotation), so
+    /// `up = unit(target)`; `sin_el = dot(observer - target, up) / range`
+    /// clamped into [-1, 1]; `elevation = asin(sin_el)`; the attenuation
+    /// is the model at (budget frequency, elevation). `g` stays continuous
+    /// (the attenuation is continuous in elevation by the validity-floor
+    /// clamp, and the elevation is continuous in the states), which the
+    /// `compute_access` Brent refinement requires.
+    ///
+    /// Fail-safe: non-finite position components, a target-position norm
+    /// below [`TARGET_UP_DEGENERATE_KM`] on the atmospheric path, or a NaN
+    /// result return `f64::INFINITY` (maximally violated, no access).
+    /// Coincident states flow automatically: range 0 gives `fspl_db`
+    /// +infinity, margin -infinity, `g` +infinity.
     fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], _ctx: &Context<'_>) -> f64 {
         let observer_pos = [observer[0], observer[1], observer[2]];
         let target_pos = [target[0], target[1], target[2]];
@@ -86,9 +184,33 @@ impl AccessConstraint for LinkClosureConstraint {
         // Both states are J2000 km per the StateProvider contract, so the
         // norm of the difference IS the slant range.
         let range_km = norm3(sub3(target_pos, observer_pos));
+        let atmospheric_db = match self.rf_propagation {
+            // Legacy C2 path, bit-identical: no elevation derivation.
+            RfPropagationConfig::FreeSpaceOnly => 0.0,
+            RfPropagationConfig::ItuAnalytic { .. } => {
+                let target_norm_km = norm3(target_pos);
+                if target_norm_km < TARGET_UP_DEGENERATE_KM {
+                    // An atmospheric link-closure constraint requires a
+                    // ground-anchored target: near the frame origin no
+                    // local-up direction exists (fail-safe, no access).
+                    return f64::INFINITY;
+                }
+                // FROZEN spherical geodesy: unit(target) IS the local up.
+                let up = scale3(target_pos, 1.0 / target_norm_km);
+                let sin_el = (dot3(sub3(observer_pos, target_pos), up) / range_km).clamp(-1.0, 1.0);
+                let elevation_rad = sin_el.asin();
+                self.rf_model
+                    .attenuation_db(self.budget.frequency_hz(), elevation_rad)
+            }
+        };
         let margin_db = self
             .budget
-            .evaluate(&LinkSample::ideal_free_space(range_km))
+            .evaluate(&LinkSample {
+                range_km,
+                tx_off_boresight_rad: 0.0,
+                rx_off_boresight_rad: 0.0,
+                atmospheric_db,
+            })
             .margin_db;
         let g = self.closure_threshold_db - margin_db;
         if g.is_nan() { f64::INFINITY } else { g }
@@ -115,7 +237,12 @@ mod tests {
     use crate::{
         analysis::access::{CompositeConstraint, RangeConstraint},
         comms::link::pattern::GainPattern,
-        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        environment::{
+            bodies::BodyRegistry,
+            rf::{ELEVATION_VALIDITY_FLOOR_RAD, RainPolarization},
+            spice::SpiceBackend,
+        },
+        math::numerics::math::add3,
         mission::comms::{Polarization, ReceiverNoise},
     };
 
@@ -389,5 +516,269 @@ mod tests {
         assert_eq!(constraint.closure_threshold_db(), -2.5);
         assert_eq!(constraint.budget(), &fixture_budget());
         assert_eq!(constraint.name(), "link_closure");
+        assert_eq!(
+            constraint.rf_propagation(),
+            RfPropagationConfig::FreeSpaceOnly
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // C3 atmosphere-aware tests
+    // -----------------------------------------------------------------
+
+    /// The fixed C3 `ItuAnalytic` test configuration (water vapor 7.5
+    /// g/m^3, rain 25.0 mm/h at 0.01 percent exceedance, 4.0 km rain
+    /// height, circular polarization).
+    fn itu_config() -> RfPropagationConfig {
+        RfPropagationConfig::ItuAnalytic {
+            water_vapor_density_g_m3: 7.5,
+            rain_rate_mm_h: 25.0,
+            rain_exceedance_percent: 0.01,
+            rain_height_km: 4.0,
+            rain_polarization: RainPolarization::Circular,
+        }
+    }
+
+    fn itu_constraint(closure_threshold_db: f64) -> LinkClosureConstraint {
+        constraint(closure_threshold_db)
+            .with_rf_propagation(itu_config())
+            .expect("itu constraint should build")
+    }
+
+    /// Ground-anchored target at `[6378.137, 0, 0]` km (radial J2000
+    /// position, spherical geodesy).
+    const GROUND_TARGET_KM: [f64; 3] = [6378.137, 0.0, 0.0];
+
+    /// Observer state at the given station-local elevation and slant
+    /// range: `observer = target + range * (cos(el)*tangent + sin(el)*
+    /// radial)` with radial `[1,0,0]` (the local up of the ground target)
+    /// and tangent `[0,1,0]`.
+    fn observer_at_elevation(elevation_rad: f64, range_km: f64) -> [f64; 6] {
+        let radial = [1.0, 0.0, 0.0];
+        let tangent = [0.0, 1.0, 0.0];
+        let direction = add3(
+            scale3(tangent, elevation_rad.cos()),
+            scale3(radial, elevation_rad.sin()),
+        );
+        let position = add3(GROUND_TARGET_KM, scale3(direction, range_km));
+        [position[0], position[1], position[2], 0.0, 0.0, 0.0]
+    }
+
+    fn ground_target_state() -> [f64; 6] {
+        [
+            GROUND_TARGET_KM[0],
+            GROUND_TARGET_KM[1],
+            GROUND_TARGET_KM[2],
+            0.0,
+            0.0,
+            0.0,
+        ]
+    }
+
+    /// `with_rf_propagation(FreeSpaceOnly)` gives `g` bit-equal to the
+    /// legacy `new()` constraint on the existing fixture grid (the
+    /// explicit free-space model IS the legacy path, not merely close).
+    #[test]
+    fn free_space_path_bit_identical() {
+        with_ctx(|ctx| {
+            for threshold_db in [0.0, 3.0, -2.5] {
+                let legacy = constraint(threshold_db);
+                let explicit = constraint(threshold_db)
+                    .with_rf_propagation(RfPropagationConfig::FreeSpaceOnly)
+                    .expect("free-space config should build");
+                assert_eq!(legacy, explicit);
+                for range_km in [500.0, 1500.0, 5000.0] {
+                    let g_legacy = legacy.g(0.0, &ORIGIN, &target_at(range_km), ctx);
+                    let g_explicit = explicit.g(0.0, &ORIGIN, &target_at(range_km), ctx);
+                    assert_eq!(
+                        g_legacy.to_bits(),
+                        g_explicit.to_bits(),
+                        "range {range_km} km, threshold {threshold_db} dB: \
+                         legacy {g_legacy}, explicit {g_explicit}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Atmosphere-aware g algebra: for a ground-anchored target and
+    /// observers constructed at known elevations, `g` equals threshold
+    /// minus the margin recomputed in-test from a `LinkSample` carrying
+    /// the factory-model attenuation at the same derived elevation
+    /// (bit-exact), and the derived elevation matches the construction
+    /// elevation within 1e-12 rad.
+    #[test]
+    fn atmosphere_g_algebra() {
+        with_ctx(|ctx| {
+            let threshold_db = 3.0;
+            let range_km = 1500.0;
+            let constraint = itu_constraint(threshold_db);
+            let budget = fixture_budget();
+            let model = build_rf_propagation(&itu_config()).expect("itu model should build");
+            let target = ground_target_state();
+
+            for el_deg in [5.0_f64, 10.0, 30.0, 90.0] {
+                let el_rad = el_deg.to_radians();
+                let observer = observer_at_elevation(el_rad, range_km);
+                let g = constraint.g(0.0, &observer, &target, ctx);
+
+                // In-test mirror of the FROZEN derivation.
+                let observer_pos = [observer[0], observer[1], observer[2]];
+                let derived_range_km = norm3(sub3(GROUND_TARGET_KM, observer_pos));
+                let up = scale3(GROUND_TARGET_KM, 1.0 / norm3(GROUND_TARGET_KM));
+                let sin_el = (dot3(sub3(observer_pos, GROUND_TARGET_KM), up) / derived_range_km)
+                    .clamp(-1.0, 1.0);
+                let derived_el_rad = sin_el.asin();
+                assert!(
+                    (derived_el_rad - el_rad).abs() <= 1e-12,
+                    "construction el {el_rad} rad vs derived {derived_el_rad} rad"
+                );
+
+                let atmospheric_db = model.attenuation_db(budget.frequency_hz(), derived_el_rad);
+                assert!(
+                    atmospheric_db > 0.0,
+                    "el {el_deg} deg: attenuation must be strictly positive"
+                );
+                let margin_db = budget
+                    .evaluate(&LinkSample {
+                        range_km: derived_range_km,
+                        tx_off_boresight_rad: 0.0,
+                        rx_off_boresight_rad: 0.0,
+                        atmospheric_db,
+                    })
+                    .margin_db;
+                let expected_g = threshold_db - margin_db;
+                assert_eq!(
+                    g.to_bits(),
+                    expected_g.to_bits(),
+                    "el {el_deg} deg: g {g} vs in-test recompute {expected_g}"
+                );
+            }
+        });
+    }
+
+    /// An atmospheric constraint requires a ground-anchored target: a
+    /// target-position norm below `TARGET_UP_DEGENERATE_KM` returns
+    /// exactly `f64::INFINITY` (fail-safe, no access), while the
+    /// FreeSpaceOnly constraint keeps the legacy behavior (no target
+    /// guard; only range 0 flows to `f64::INFINITY` via `fspl_db`).
+    #[test]
+    fn degenerate_target_fail_safe() {
+        with_ctx(|ctx| {
+            let itu = itu_constraint(0.0);
+            let observer = [1000.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            // Target exactly at the origin (norm 0).
+            assert_eq!(itu.g(0.0, &observer, &ORIGIN, ctx), f64::INFINITY);
+            // Target at norm 1e-9 km, still below the 1e-6 km guard.
+            let near_origin = [1e-9, 0.0, 0.0, 0.0, 0.0, 0.0];
+            assert_eq!(itu.g(0.0, &observer, &near_origin, ctx), f64::INFINITY);
+
+            // Legacy FreeSpaceOnly behavior is preserved: an origin target
+            // with a nonzero range is perfectly evaluable (finite g)...
+            let free = constraint(0.0);
+            let g_free = free.g(0.0, &observer, &ORIGIN, ctx);
+            assert!(
+                g_free.is_finite(),
+                "free-space path must not gain a target guard, got {g_free}"
+            );
+            // ...and only coincident states (range 0) flow to +infinity
+            // via fspl.
+            assert_eq!(free.g(0.0, &ORIGIN, &ORIGIN, ctx), f64::INFINITY);
+        });
+    }
+
+    /// `with_rf_propagation` rejects an `ItuAnalytic` config whose
+    /// frequency-validity windows exclude the budget's carrier (the
+    /// carrier is known at the builder boundary): a 94 GHz W-band budget
+    /// violates the gaseous [1, 57] GHz window, and a 45 GHz budget
+    /// violates the rain [1, 40] GHz window while rain is active —
+    /// while `FreeSpaceOnly` (no atmospheric fit) still builds.
+    #[test]
+    fn with_rf_propagation_rejects_out_of_window_carrier() {
+        let budget_at = |frequency_hz: f64| {
+            LinkBudget::new(
+                frequency_hz,
+                17.3,
+                1.7,
+                gaussian(27.0, 0.05),
+                Polarization::Rhcp,
+                gaussian(52.3, 0.01),
+                Polarization::Linear,
+                ReceiverNoise::SystemNoiseTemperature { temp_k: 214.0 },
+                0.35,
+                3.7e6,
+                4.4,
+            )
+            .expect("budget should build")
+        };
+
+        // W-band: outside the gaseous window, rejected loudly.
+        let err = LinkClosureConstraint::new(budget_at(94.0e9), 0.0)
+            .expect("constraint should build")
+            .with_rf_propagation(itu_config())
+            .expect_err("94 GHz carrier must be rejected by the itu config");
+        assert!(
+            err.to_string()
+                .contains("gaseous model validity window [1, 57] GHz"),
+            "message '{err}' should name the gaseous window"
+        );
+
+        // Q/V-band with active rain: outside the rain window only.
+        let err = LinkClosureConstraint::new(budget_at(45.0e9), 0.0)
+            .expect("constraint should build")
+            .with_rf_propagation(itu_config())
+            .expect_err("45 GHz carrier with rain must be rejected");
+        assert!(
+            err.to_string()
+                .contains("rain model validity window [1, 40] GHz"),
+            "message '{err}' should name the rain window"
+        );
+
+        // FreeSpaceOnly imposes no window on the same budgets.
+        for frequency_hz in [45.0e9, 94.0e9] {
+            LinkClosureConstraint::new(budget_at(frequency_hz), 0.0)
+                .expect("constraint should build")
+                .with_rf_propagation(RfPropagationConfig::FreeSpaceOnly)
+                .expect("free space imposes no carrier window");
+        }
+
+        // The 8.425 GHz fixture stays valid (regression guard).
+        itu_constraint(0.0);
+    }
+
+    /// `g` stays continuous across the `environment/rf` 5 degree
+    /// elevation validity floor (the attenuation is clamped flat, not
+    /// stepped): two observers straddling the floor by 1e-7 rad give g
+    /// values differing by less than 1e-6 (what Brent refinement needs).
+    ///
+    /// A gaseous-only `ItuAnalytic` config (rain rate 0) keeps the
+    /// genuine attenuation-vs-elevation slope inside the 1e-6 budget for
+    /// a 1e-7 rad straddle: any clamp DISCONTINUITY would be a finite
+    /// jump, orders of magnitude above the slope term this bound admits.
+    #[test]
+    fn g_continuous_across_floor() {
+        with_ctx(|ctx| {
+            let gaseous_only = RfPropagationConfig::ItuAnalytic {
+                water_vapor_density_g_m3: 7.5,
+                rain_rate_mm_h: 0.0,
+                rain_exceedance_percent: 0.01,
+                rain_height_km: 4.0,
+                rain_polarization: RainPolarization::Circular,
+            };
+            let constraint = constraint(0.0)
+                .with_rf_propagation(gaseous_only)
+                .expect("gaseous-only constraint should build");
+            let target = ground_target_state();
+            let range_km = 1000.0;
+            let below = observer_at_elevation(ELEVATION_VALIDITY_FLOOR_RAD - 1e-7, range_km);
+            let above = observer_at_elevation(ELEVATION_VALIDITY_FLOOR_RAD + 1e-7, range_km);
+            let g_below = constraint.g(0.0, &below, &target, ctx);
+            let g_above = constraint.g(0.0, &above, &target, ctx);
+            assert!(g_below.is_finite() && g_above.is_finite());
+            assert!(
+                (g_below - g_above).abs() < 1e-6,
+                "g across the floor: below {g_below}, above {g_above}"
+            );
+        });
     }
 }

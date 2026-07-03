@@ -6,7 +6,9 @@
 //! the pass trajectory. `comms-link-budget` evaluates a static RF link
 //! budget against one ground terminal; `comms-contacts` searches for
 //! RF-feasible contact windows across one or more terminals through the
-//! access engine.
+//! access engine. Both carry an optional `rf_propagation` block (C3)
+//! selecting the atmospheric RF propagation model; absent means free
+//! space only (the C1/C2 behavior).
 //!
 //! As with every DTO in this crate, these do only string-enum parsing; all
 //! structural validation is delegated to the core validated constructors.
@@ -30,6 +32,10 @@ pub struct CommsLinkBudgetDto {
     pub spacecraft_comms: CommsSubsystemDto,
     /// Link selection (direction, ends, rate, requirement).
     pub link: LinkSelectionDto,
+    /// Atmospheric RF propagation model (C3); absent means free space
+    /// only (the C1/C2 behavior).
+    #[serde(default)]
+    pub rf_propagation: Option<RfPropagationDto>,
     /// Optional `[start_et_s, end_et_s]` window (absolute et; defaults to
     /// the propagated trajectory span).
     #[serde(default)]
@@ -226,6 +232,72 @@ pub enum LinkDirectionDto {
     Downlink,
 }
 
+/// Mirror of `native_core::environment::rf::RainPolarization`: the
+/// rain-attenuation coefficient family (defaults to circular).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum RainPolarizationDto {
+    Horizontal,
+    Vertical,
+    #[default]
+    Circular,
+}
+
+/// Mirror of `native_core::environment::rf::RfPropagationConfig` (C3):
+/// atmospheric RF propagation over the link chain.
+///
+/// `free_space_only` reproduces the C1/C2 free-space behavior
+/// bit-identically (atmospheric loss exactly 0.0 dB). The `itu_analytic`
+/// parameters are validated by core (windows: water vapor 0 to 50 g/m^3,
+/// rain rate 0 to 500 mm/h, exceedance 0.001 to 5 percent — of which
+/// values above 1 percent are a documented extrapolation of the P.618
+/// closed form — rain height 0 to 20 km). `itu_analytic` also has stated
+/// carrier frequency-validity windows: the link's transmitter frequency
+/// must lie within 1 to 57 GHz (the P.676 gaseous fit) and, when
+/// `rain_rate_mm_h` is positive, within 1 to 40 GHz (the P.838 rain
+/// coefficient table); out-of-window carriers are rejected at
+/// validation instead of being silently clamped.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RfPropagationDto {
+    /// No atmosphere: attenuation exactly 0.0 dB for every input.
+    FreeSpaceOnly,
+    /// Analytic gaseous (dry air plus water vapor) plus rain composition.
+    ItuAnalytic {
+        /// Surface water vapor density, g/m^3 (defaults to 7.5, the ITU
+        /// reference atmosphere).
+        #[serde(default = "default_water_vapor_density_g_m3")]
+        water_vapor_density_g_m3: f64,
+        /// Point rain rate, mm/h (defaults to 0.0 = no rain).
+        #[serde(default)]
+        rain_rate_mm_h: f64,
+        /// Exceedance probability of the rain attenuation, percent of an
+        /// average year (defaults to 0.01).
+        #[serde(default = "default_rain_exceedance_percent")]
+        rain_exceedance_percent: f64,
+        /// Effective rain height, km (defaults to 4.0).
+        #[serde(default = "default_rain_height_km")]
+        rain_height_km: f64,
+        /// Rain-attenuation coefficient family (defaults to circular).
+        #[serde(default)]
+        rain_polarization: RainPolarizationDto,
+    },
+}
+
+fn default_water_vapor_density_g_m3() -> f64 {
+    7.5
+}
+
+fn default_rain_exceedance_percent() -> f64 {
+    0.01
+}
+
+fn default_rain_height_km() -> f64 {
+    4.0
+}
+
 /// Top-level mirror DTO for the `comms-contacts` operation (C2):
 /// RF-feasible contact windows (elevation AND link closure AND optional
 /// extra constraints through the access engine) plus a per-sample
@@ -243,6 +315,10 @@ pub struct CommsContactsDto {
     pub spacecraft_comms: CommsSubsystemDto,
     /// Link selection (direction, ends, rate, requirement).
     pub link: LinkSelectionDto,
+    /// Atmospheric RF propagation model (C3); absent means free space
+    /// only (the C1/C2 behavior).
+    #[serde(default)]
+    pub rf_propagation: Option<RfPropagationDto>,
     /// Closure threshold, dB: the link closes iff
     /// `margin_db >= closure_threshold_db` (FROZEN margin sign;
     /// defaults to 0.0).
