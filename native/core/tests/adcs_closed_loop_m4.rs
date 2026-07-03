@@ -13,9 +13,9 @@
 
 use native_core::{
     adcs::{
-        AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService, ControllerConfig,
-        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
-        WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
+        ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
+        PdGains, SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     math::numerics::quaternion::{
@@ -130,6 +130,8 @@ fn request(
         control_dt_s,
         tick_count,
         estimator: EstimatorConfig::PerfectNav,
+        sensors: SensorSuiteSpec::default(),
+        environment: AocsEnvironmentSpec::default(),
         guidance,
         controller: ControllerConfig::QuaternionFeedbackPd { gains: pd_gains() },
         allocator: WheelAllocatorConfig {

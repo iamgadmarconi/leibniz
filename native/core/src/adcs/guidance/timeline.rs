@@ -194,6 +194,8 @@ mod tests {
             t_s: 0.0,
             q_bi: QUAT_IDENTITY,
             omega_b_rad_s: [0.0; 3],
+            gyro_bias_rad_s: None,
+            covariance: None,
         }
     }
 

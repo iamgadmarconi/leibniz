@@ -106,6 +106,8 @@ mod tests {
             t_s: 0.0,
             q_bi: QUAT_IDENTITY,
             omega_b_rad_s: [0.003, -0.001, 0.002],
+            gyro_bias_rad_s: None,
+            covariance: None,
         };
         let reference = AttitudeReference {
             q_ri: quat_from_axis_angle([0.0, 1.0, 0.0], 0.2).unwrap(),

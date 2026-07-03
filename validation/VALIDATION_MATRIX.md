@@ -440,6 +440,65 @@ is unaffected. External attitude baselines arrive in M12.
 | `four_wheel_pyramid_matches_nalgebra_pinv_oracle` | Representative unit case (`adcs/allocation/mod.rs`): the four-wheel pyramid allocation `u = -A_pinv tau` matches the nalgebra Moore–Penrose `pseudo_inverse` oracle within `1e-12` per wheel; the achieved torque equals the request within `1e-13` per axis; the singularity measure equals `sqrt(2)` within `1e-15`. |
 | `null_space_unload_adds_zero_torque_and_bleeds_momentum` | Representative unit case (`adcs/allocation/mod.rs`): a pure null-space unload command (`tau = 0`, `k = 0.05`) realizes a net body torque residual at most `1e-13` per axis while commanding nonzero wheel torques with `h · u <= 0` (unloading never grows the stored momentum); `k = 0` produces EXACTLY zero commands (no rounding residue from the projector product). |
 
+## Sensors + MEKF (M5) Native Cases
+
+These cases are (a) in-module `cargo test -p native-core` unit tests
+(`#[cfg(test)]` modules inside `native/core/src/adcs/estimation/mekf.rs`,
+`native/core/src/adcs/estimation/triad.rs`, and the
+`native/core/src/adcs/sensors/`, `native/core/src/adcs/simulation/`, and
+`native/core/src/adcs/pipeline.rs` modules) and (b) public-API integration
+tests in five files, run via `cargo test -p native-core --test
+adcs_sensors_gyro_m5`, `--test adcs_sensors_vector_m5`, `--test
+adcs_mekf_m5`, `--test adcs_closed_loop_m5`, and `--test
+adcs_closed_loop_m5_montecarlo`. None are part of the
+`cargo test -p native-core --test validation` target above. M5 adds no
+`validation/cases/*.yml` case ids and no baseline entries, so the
+documentation-guard scan
+(`python/tests/validation/test_validation_documentation.py`) is unaffected
+(no new ids). External attitude baselines (Basilisk / NASA-42 / Orekit
+attitude) arrive in M12.
+
+The M5 statistical cases are deterministic: every seeded substream is
+bit-frozen (`math/rng.rs`), so the ensemble/Monte-Carlo bands below are
+frozen regression guards on fixed seed blocks, not fresh hypothesis tests
+per run.
+
+| Test Function | Acceptance Criteria |
+| --- | --- |
+| `arw_ensemble_angle_variance_grows_linearly` | MILESTONE KEY (`--test adcs_sensors_gyro_m5`): over 400 seeded runs of a 10 Hz gyro (`sigma_v = 1e-4`), the ensemble integrated-angle variance at `T = 10 s` is within `[0.7, 1.3]` of `sigma_v^2 * T = 1e-7` per axis, and the `Var(T)/Var(T/2)` growth ratio is within `[1.5, 2.5]` (linear-in-time). |
+| `rrw_ensemble_bias_variance_grows_linearly` | MILESTONE KEY (`--test adcs_sensors_gyro_m5`): 400 runs (`sigma_u = 1e-5`), the ensemble bias variance after `K - 1 = 100` walk increments is within `[0.7, 1.3]` of `sigma_u^2 * dt * 100 = 1e-9`, growth `Var(101)/Var(51)` within `[1.5, 2.5]`; each sample's measured rate equals the walked true bias bit-for-bit (zero ARW, zero truth rate). |
+| `initial_bias_ensemble_variance` | `--test adcs_sensors_gyro_m5`: first-measurement variance over 400 runs (`sigma_b0 = 2e-4`) within `[0.7, 1.3]` of `sigma_b0^2 = 4e-8`. |
+| `draw_order_is_bit_frozen` | PUBLIC REPLAY CONTRACT (`--test adcs_sensors_gyro_m5`): the frozen 6-draw order (first sample 3 initial-bias then 3 ARW; second 3 RRW-walk then 3 ARW) reproduces every measured component and `true_gyro_bias_rad_s` bit-for-bit via `f64::to_bits` (tolerance 0) against a cloned substream. |
+| `star_tracker_noise_free_roundtrips_mounting` | `--test adcs_sensors_vector_m5`: with zero noise, the measured `q_bi` round-trips the sensor-to-body mounting to within `1e-13` per component of truth. |
+| `star_tracker_cross_roll_sigma_mapping` | `--test adcs_sensors_vector_m5`: 400 runs, the per-axis rotation-vector variance of the measurement error is within `[0.7, 1.3]` of `[sigma_cross^2, sigma_cross^2, sigma_roll^2]` (`sigma_cross = 1e-4`, `sigma_roll = 4e-4`). |
+| `star_tracker_dropouts_consume_zero_draws` | `--test adcs_sensors_vector_m5`: sun-exclusion, earth-exclusion, and rate-limit dropouts each return `None` and consume ZERO draws (post-dropout `uniform()` bit-identical to a fresh identically-seeded substream). |
+| `star_tracker_r_matrix_rotates_with_mounting` | `--test adcs_sensors_vector_m5`: the `r_att_rad2` riding on the measurement equals the hand-computed `C_bs diag(sigma_cross^2, sigma_cross^2, sigma_roll^2) C_bs^T` within `1e-15`. |
+| `star_tracker_zero_sigma_sample_still_consumes_three_draws` | `--test adcs_sensors_vector_m5`: a produced sample consumes EXACTLY 3 Gaussian draws even at zero sigma (frozen draw count independent of parameter values; bit-replayed). |
+| `magnetometer_zero_noise_is_exact` | `--test adcs_sensors_vector_m5`: zero-noise body field equals `mount * quat_rotate_inv(q, b_I) + bias` bit-for-bit; the measurement carries `b_ref_i_t == b_I` and the per-axis `sigma_t` (frozen M5 seam). |
+| `magnetometer_without_field_model_drops_out` | `--test adcs_sensors_vector_m5`: an environment without a field model yields a fail-soft dropout consuming ZERO draws. |
+| `sun_sensor_eclipse_and_fov_dropouts` | `--test adcs_sensors_vector_m5`: full umbra (`shadow_factor = 0.0`) and out-of-FOV each drop out with ZERO draws; penumbra above the frozen `0.5` threshold (`shadow_factor = 0.6`) with the sun on the boresight still produces a sample. |
+| `sun_sensor_angular_noise_ensemble` | `--test adcs_sensors_vector_m5`: 400 runs, mean squared measurement angle within `[0.7, 1.3]` of `2 * sigma^2` (two transverse DOF, `sigma = 1e-3`). |
+| `orbit_truth_passthrough_and_gps_noise` | `--test adcs_sensors_vector_m5`: `Truth` passes position/velocity through bit-for-bit with ZERO draws; `GpsNoise` per-component variances (400 runs) within `[0.7, 1.3]` of the sigmas, with the frozen draw order (3 position then 3 velocity, exactly 6 draws) bit-replayed. |
+| `suite_rejects_duplicate_names_and_mixed_gyro_rates` | `--test adcs_sensors_vector_m5`: cross-category duplicate sensor names and non-identical gyro sample rates are rejected, the error naming the offending sensor. |
+| `suite_build_order_is_frozen` | `--test adcs_sensors_vector_m5`: `build_sensor_suite` yields the frozen order `[gyro, star tracker, magnetometer, sun sensor, orbit_knowledge]`; the orbit sensor samples every control tick (`rate = 1 / control_dt_s`, bit-exact). |
+| `static_covariance_recursion_matches_scalar_replay` | `adcs/estimation/mekf.rs`: 1000 zero-rate propagation steps reproduce an independent per-axis scalar `2x2` covariance recursion within `1e-12` relative for the attitude variance, bias variance, and attitude/bias cross-covariance. |
+| `joseph_update_keeps_spd` | `adcs/estimation/mekf.rs`: over 1000 propagate+star-update steps `P` stays symmetric (max asymmetry below `1e-15` times the max diagonal) and Cholesky-factorable (positive definite) at every step. |
+| `star_update_converges_from_5_degrees` | `adcs/estimation/mekf.rs`: 20 star-tracker updates from a ~5-degree initial error drive the attitude error below `1e-3 rad`. |
+| `gating_rejects_outlier_bitwise` | `adcs/estimation/mekf.rs`: a chi-square-gated outlier (NIS above the `16.266` gate) leaves `q_ref`, `b_est`, and `P` bit-identical via `f64::to_bits` (tolerance 0), and is recorded as `accepted = false`. |
+| `dropout_degrades_covariance` | KEY (`adcs/estimation/mekf.rs`): after a 100 s star-tracker outage the attitude-covariance trace is at least `3x` the update-phase trace; resuming 1 Hz star updates drops it back below `1.5x` the update-phase trace. |
+| `triad_init_path` | `adcs/estimation/mekf.rs`: a stale sun observation must NOT pair with a later magnetometer; a same-epoch sun+magnetometer pair initializes within `1e-6 rad` and resets the covariance diagonal to the configured prior bit-exactly; a solitary star-tracker quaternion initializes within `1e-12 rad` (NIS exactly `0.0`). |
+| `vector_updates_reduce_attitude_error` | `adcs/estimation/mekf.rs`: 10 steps of sun + magnetometer updates shrink the attitude error by more than `50x` and reconstruct the sun reference direction within `1e-4` per component. |
+| `update_dispatch_no_ops` | `adcs/estimation/mekf.rs`: `GyroRate` and `OrbitState` measurement updates leave the full filter state (`q_ref`, `b_est`, `P`) bit-identical and produce no update records. |
+| `triad_recovers_exact_attitude_for_100_random_rotations` | `adcs/estimation/triad.rs`: 100 random noise-free two-vector observations recover the true attitude within `1e-9 rad`. |
+| `triad_rejects_degenerate_parallel_pair` | `adcs/estimation/triad.rs`: exactly-parallel and near-parallel observation pairs (cross norm below `1e-9`) are rejected with a validation error. |
+| `mekf_synthetic_consistency_10_seeds` | `--test adcs_mekf_m5`: 10-seed synthetic self-consistency with a matched prior (true initial attitude/bias errors drawn from the assumed initial covariance): (a) the cross-seed mean of the per-seed time-averaged 6-dof NEES is within `[3.0, 10.2]` (`0.5x..1.7x` of dof = 6); (b) the pooled steady-state per-axis 3-sigma attitude containment is at least `0.97`. |
+| `two_identical_m5_runs_are_bit_identical` | `--test adcs_closed_loop_m5`: two independent 100-tick runs (50 Hz gyro + 10 Hz star tracker + MEKF) are bit-identical via `f64::to_bits` (tolerance 0) on every main telemetry channel, every navigation channel (including update records and dropouts field-by-field), and `final_state_flat`; the run exercised full M5 machinery (covariance-family channels full, star-tracker updates fused). |
+| `closed_loop_dropout_degrades_covariance` | KEY (`--test adcs_closed_loop_m5`): 200 ticks with the boresight staring at the sun (0.3 rad exclusion) drops one star-tracker sample per control tick (200 dropouts, all named `star_tracker`); the final attitude covariance is at least `5x` the sun-behind run on every axis and grows monotonically over the last 50 ticks, while the sun-behind run drops nothing and fuses updates. |
+| `perfect_nav_still_draws_nothing` | `--test adcs_closed_loop_m5`: with an empty sensor suite and `PerfectNav`, two runs at DIFFERENT master seeds are bit-identical (no substreams, no draws) and the covariance-family navigation channels stay empty (empty-equals-absent). |
+| `perf_smoke_segment_overhead` | KEY / plan risk item (`--test adcs_closed_loop_m5`): a 600-tick run at 10 Hz with a 50 Hz interior gyro (3000 interior sub-samples) and a 1 Hz star tracker (divisor 10), MEKF, completes in under `30 s` wall time (generous O(n^2) segment-overhead guard); nav rows `= 600`, telemetry length `= 601`. |
+| `three_sigma_containment` | MILESTONE KEY (`--test adcs_closed_loop_m5_montecarlo`): 25-seed Monte Carlo (master seeds `76..=100`) pooled over the 100-tick steady-state window and 3 attitude axes, the fraction of samples with `|attitude_err|` within 3 filter sigmas is at least `0.985`. |
+| `nees_within_chi_square_95_band` | MILESTONE KEY (`--test adcs_closed_loop_m5_montecarlo`): the per-tick cross-seed (25-seed) mean 6-dof NEES lies within `[4.7194, 7.4320]` (the chi-square 150-dof 95 percent band, quantiles `117.985 / 185.800`, divided by 25) for at least 85 of the 100 steady-state ticks, and the window-wide grand mean also lies within that band. |
+
 ## Documentation Guard
 
 | Test Function | Acceptance Criteria |

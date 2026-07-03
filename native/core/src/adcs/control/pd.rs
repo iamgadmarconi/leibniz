@@ -181,6 +181,8 @@ mod tests {
             t_s: 0.0,
             q_bi,
             omega_b_rad_s,
+            gyro_bias_rad_s: None,
+            covariance: None,
         }
     }
 
