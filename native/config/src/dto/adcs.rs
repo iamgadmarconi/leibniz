@@ -170,6 +170,26 @@ pub enum MagneticFieldDto {
         /// Greenwich mean sidereal time at `t = 0`, rad.
         gmst0_rad: f64,
     },
+    /// Full IGRF-14 spherical-harmonic field (embedded official
+    /// coefficients).
+    Igrf {
+        /// Model epoch as a decimal year. Sanctioned window: [1900, 2030]
+        /// (the definitive IGRF-14 span plus the 5-year secular-variation
+        /// extrapolation window) — enforced by the core `validate()`.
+        epoch_decimal_year: f64,
+        /// Greenwich mean sidereal time at `t = 0`, rad.
+        gmst0_rad: f64,
+        /// Truncation degree of the spherical-harmonic expansion, 1..=13;
+        /// defaults to the full degree-13 expansion.
+        #[serde(default = "default_igrf_n_max")]
+        n_max: u8,
+    },
+}
+
+/// Serde default for [`MagneticFieldDto::Igrf::n_max`]: the full
+/// degree-13 IGRF-14 expansion.
+fn default_igrf_n_max() -> u8 {
+    13
 }
 
 /// FSW-side AOCS environment specification.
@@ -981,6 +1001,15 @@ pub(crate) fn magnetic_field_into_core(dto: &MagneticFieldDto) -> MagneticFieldC
             epoch_decimal_year: *epoch_decimal_year,
             gmst0_rad: *gmst0_rad,
         },
+        MagneticFieldDto::Igrf {
+            epoch_decimal_year,
+            gmst0_rad,
+            n_max,
+        } => MagneticFieldConfig::Igrf {
+            epoch_decimal_year: *epoch_decimal_year,
+            gmst0_rad: *gmst0_rad,
+            n_max: *n_max,
+        },
     }
 }
 
@@ -1743,6 +1772,131 @@ mod tests {
             assert!(
                 err.message.contains(needle),
                 "{field}: message must name the field: {}",
+                err.message,
+            );
+        }
+    }
+
+    #[test]
+    fn igrf_field_dto_deserializes_and_lowers_to_the_core_variant() {
+        let dto: MagneticFieldDto = serde_json::from_value(json!({
+            "type": "igrf",
+            "epoch_decimal_year": 2026.0,
+            "gmst0_rad": 0.25,
+            "n_max": 8
+        }))
+        .expect("igrf field dict deserializes");
+        assert_eq!(
+            magnetic_field_into_core(&dto),
+            MagneticFieldConfig::Igrf {
+                epoch_decimal_year: 2026.0,
+                gmst0_rad: 0.25,
+                n_max: 8,
+            },
+        );
+    }
+
+    #[test]
+    fn igrf_field_dto_defaults_n_max_to_the_full_degree_13() {
+        let dto: MagneticFieldDto = serde_json::from_value(json!({
+            "type": "igrf",
+            "epoch_decimal_year": 2026.0,
+            "gmst0_rad": 0.25
+        }))
+        .expect("igrf field dict without n_max deserializes");
+        assert_eq!(
+            magnetic_field_into_core(&dto),
+            MagneticFieldConfig::Igrf {
+                epoch_decimal_year: 2026.0,
+                gmst0_rad: 0.25,
+                n_max: 13,
+            },
+        );
+    }
+
+    #[test]
+    fn igrf_field_dto_rejects_unknown_keys() {
+        assert!(
+            serde_json::from_value::<MagneticFieldDto>(json!({
+                "type": "igrf",
+                "epoch_decimal_year": 2026.0,
+                "gmst0_rad": 0.25,
+                "surprise": 1.0
+            }))
+            .is_err(),
+            "an unknown key inside the igrf object must be rejected",
+        );
+    }
+
+    #[test]
+    fn dipole_field_dto_shape_still_round_trips_unchanged() {
+        let dto: MagneticFieldDto = serde_json::from_value(json!({
+            "type": "dipole",
+            "epoch_decimal_year": 2025.0,
+            "gmst0_rad": 0.5
+        }))
+        .expect("the existing dipole dict shape still deserializes");
+        assert_eq!(
+            magnetic_field_into_core(&dto),
+            MagneticFieldConfig::Dipole {
+                epoch_decimal_year: 2025.0,
+                gmst0_rad: 0.5,
+            },
+        );
+    }
+
+    /// The example spec with a magnetorquer suite added and the dipole
+    /// truth field swapped for igrf (mirrors
+    /// `magnetorquers_without_truth_field_rejected_naming_the_field`).
+    fn example_spec_with_igrf_truth_field(n_max: Option<u8>) -> Value {
+        let mut spec = example_spec();
+        spec["spacecraft"]["attitude"]["magnetorquers"] = json!([
+            { "name": "mtq-x", "axis_b": [1.0, 0.0, 0.0], "max_dipole_a_m2": 20.0 },
+            { "name": "mtq-y", "axis_b": [0.0, 1.0, 0.0], "max_dipole_a_m2": 20.0 },
+            { "name": "mtq-z", "axis_b": [0.0, 0.0, 1.0], "max_dipole_a_m2": 20.0 }
+        ]);
+        let mut field = json!({
+            "type": "igrf",
+            "epoch_decimal_year": 2026.0,
+            "gmst0_rad": 0.25
+        });
+        if let Some(n_max) = n_max {
+            field["n_max"] = json!(n_max);
+        }
+        spec["truth_magnetic_field"] = field;
+        spec
+    }
+
+    #[test]
+    fn igrf_truth_field_spec_passes_registry_validation() {
+        crate::registry::validate("simulate-adcs", example_spec_with_igrf_truth_field(Some(8)))
+            .expect("a full spec with an igrf truth field and a magnetorquer suite validates");
+    }
+
+    #[test]
+    fn igrf_truth_field_with_n_max_zero_fails_naming_n_max() {
+        let err =
+            crate::registry::validate("simulate-adcs", example_spec_with_igrf_truth_field(Some(0)))
+                .expect_err("n_max 0 must be rejected by the core validate arm");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert!(
+            err.message.contains("n_max"),
+            "message must name n_max: {}",
+            err.message,
+        );
+    }
+
+    #[test]
+    fn igrf_truth_field_epoch_outside_the_sanctioned_window_is_rejected() {
+        for epoch in [1899.0, 2031.0] {
+            let mut spec = example_spec_with_igrf_truth_field(None);
+            spec["truth_magnetic_field"]["epoch_decimal_year"] = json!(epoch);
+            let err = crate::registry::validate("simulate-adcs", spec)
+                .expect_err("an epoch outside [1900, 2030] must be rejected by core");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert!(
+                err.message.contains("epoch_decimal_year"),
+                "epoch {epoch}: message must name epoch_decimal_year: {}",
                 err.message,
             );
         }

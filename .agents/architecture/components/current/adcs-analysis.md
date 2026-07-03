@@ -343,5 +343,18 @@ Achieved access, requirements, and service (M11):
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "ADCS Foundations (M0) Native Cases" and
   "Payload Assessment and Achieved Access (M11) Cases"
-- Forward references: M12 external attitude baselines
-  (Basilisk / NASA-42 / Orekit attitude)
+- M12 external-comparison baselines shipped Leibniz-side (the external
+  Basilisk / NASA-42 / Orekit halves are pending an external execution
+  environment): `validation/VALIDATION_MATRIX.md`, section "High-Fidelity
+  Field and External-Comparison Baselines (M12)"; artifacts
+  `validation/baselines/leibniz_adcs/detumble_bdot.csv`,
+  `validation/baselines/leibniz_adcs/gg_capture_libration.csv`
+  (`validation/baselines/leibniz_adcs/README.md`),
+  `validation/baselines/leibniz_rpo/lvlh_relative_state.csv`
+  (`validation/baselines/leibniz_rpo/README.md`) and
+  `validation/baselines/leibniz_fov/fov_access_windows.csv`
+  (`validation/baselines/leibniz_fov/README.md`, the payload FOV
+  access-window half of the plan's Orekit FieldOfViewDetector deliverable,
+  guarded with an independent closed-form cone-crossing oracle by
+  `native/core/tests/validation_baselines_fov_m12.rs`) — see
+  [adcs.md](adcs.md) and [rpo.md](rpo.md), M12 sections

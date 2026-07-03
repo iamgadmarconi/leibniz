@@ -90,6 +90,9 @@ Cargo.lock
 
 # Data (downloaded separately)
 data/
+# ... except vendored IGRF-14 coefficients (sha-pinned repo artifact, M12)
+!native/core/src/environment/magnetics/data/
+!native/core/src/environment/magnetics/data/igrf14coeffs.txt
 
 # Debug / scratch
 _debug/

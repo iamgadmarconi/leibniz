@@ -142,15 +142,38 @@ class AdcsSimulation:
         self,
         epoch_decimal_year: float,
         gmst0_rad: float,
+        *,
+        model: str = "dipole",
+        n_max: int = 13,
     ) -> AdcsSimulation:
-        """Set the TRUTH-side tilted-dipole magnetic field the
-        magnetorquers physically actuate against; required exactly when
-        magnetorquers are declared."""
-        self._truth_magnetic_field = {
-            "type": "dipole",
-            "epoch_decimal_year": float(epoch_decimal_year),
-            "gmst0_rad": float(gmst0_rad),
-        }
+        """Set the TRUTH-side magnetic field the magnetorquers physically
+        actuate against; required exactly when magnetorquers are declared.
+
+        ``model`` selects the field model: ``"dipole"`` (default; the
+        tilted-dipole IGRF-14 epoch-2025 field, sanctioned epoch window
+        [2020, 2035]) or ``"igrf"`` (the full IGRF-14 spherical-harmonic
+        field, sanctioned epoch window [1900, 2030]). ``n_max`` is the
+        IGRF truncation degree, 1..=13 (ignored for ``"dipole"``). Fields
+        are tesla on J2000 inertial axes; ``gmst0_rad`` anchors Greenwich
+        mean sidereal time at ``t = 0``."""
+        if model == "dipole":
+            self._truth_magnetic_field = {
+                "type": "dipole",
+                "epoch_decimal_year": float(epoch_decimal_year),
+                "gmst0_rad": float(gmst0_rad),
+            }
+        elif model == "igrf":
+            self._truth_magnetic_field = {
+                "type": "igrf",
+                "epoch_decimal_year": float(epoch_decimal_year),
+                "gmst0_rad": float(gmst0_rad),
+                "n_max": int(n_max),
+            }
+        else:
+            raise ValueError(
+                "truth_magnetic_field: unknown model "
+                f"{model!r} (supported models: 'dipole', 'igrf')"
+            )
         return self
 
     def environment(
@@ -161,8 +184,13 @@ class AdcsSimulation:
     ) -> AdcsSimulation:
         """Set the FSW-side AOCS environment (what the flight software
         believes): ``sun`` is ``{"direction_i", "distance_km"}``,
-        ``magnetic_field`` a field dict (see
-        :meth:`truth_magnetic_field` for the shape), ``eclipse`` is
+        ``magnetic_field`` a raw field dict passed through untouched —
+        either the tilted-dipole shape
+        ``{"type": "dipole", "epoch_decimal_year", "gmst0_rad"}`` or the
+        full IGRF-14 shape
+        ``{"type": "igrf", "epoch_decimal_year", "gmst0_rad", "n_max"}``
+        (see :meth:`truth_magnetic_field` for the parameter semantics),
+        ``eclipse`` is
         ``{"model", "occulting_body_radius_km", "sun_radius_km"}``."""
         env: dict = {}
         if sun is not None:

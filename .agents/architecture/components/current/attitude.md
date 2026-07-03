@@ -921,6 +921,18 @@ torques are external and change it.
   pre-recorded `ZohCommandSchedule`: [adcs.md](adcs.md)
 - M7 transport plumbing (DTO/bindings/Python surface) shipped: see the
   "M7 — ADCS User Surface" section of [adcs.md](adcs.md)
+- M12 shipped the full IGRF-14 spherical-harmonic field model
+  (`native/core/src/environment/magnetics/igrf.rs`, `MagneticFieldConfig::Igrf`
+  — see [environment.md](environment.md)); the GMST-only Earth-rotation
+  chain remains a permanent documented approximation shared by both field
+  models. External attitude baselines are now stored Leibniz-side as
+  pending-external-comparison artifacts:
+  `validation/baselines/leibniz_adcs/detumble_bdot.csv` and
+  `validation/baselines/leibniz_adcs/gg_capture_libration.csv` (frozen
+  reproduction configs in `validation/baselines/leibniz_adcs/README.md`,
+  guarded by `native/core/tests/validation_baselines_adcs_m12.rs`) — see
+  `validation/VALIDATION_MATRIX.md`, section "High-Fidelity Field and
+  External-Comparison Baselines (M12)" for the pending Basilisk / NASA-42
+  acceptance targets
 - Forward references (still deferred): the RCS allocator `min_duty` DTO
-  (frozen at 0.0 in the service), aero/SRP torque DTOs; M12 external
-  attitude and field/torque baselines (full IGRF with a proper frame chain)
+  (frozen at 0.0 in the service), aero/SRP torque DTOs

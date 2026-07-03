@@ -4,7 +4,7 @@
 
 `ResolvedEnvironment` is the native runtime materialization of a `ScenarioSpec` for prepared execution. It is built in Rust, used internally by native services, and does not cross the Python boundary as a first-class object. Python-visible environment types are result carriers for frame, ground-track, and SPICE queries.
 
-M2 adds two new environment single homes, both native-core domain code (no serde, no PyO3): the `environment/magnetics/` module (planetary magnetic-field models, consumed by the magnetic torque and, from M5 on, FSW-facing environment adapters) and the `environment/eclipse/` module (shared eclipse/shadow geometry, consumed by BOTH the SRP force perturbation and the SRP torque model). See the [Magnetics Module (M2)](#magnetics-module-m2) and [Eclipse Module (M2)](#eclipse-module-m2) sections below.
+M2 adds two new environment single homes, both native-core domain code (no serde, no PyO3): the `environment/magnetics/` module (planetary magnetic-field models, consumed by the magnetic torque and, from M5 on, FSW-facing environment adapters) and the `environment/eclipse/` module (shared eclipse/shadow geometry, consumed by BOTH the SRP force perturbation and the SRP torque model). M12 extends the magnetics home with the full IGRF-14 spherical-harmonic model (`IgrfFieldModel`). See the [Magnetics Module (M2, extended M12)](#magnetics-module-m2-extended-m12) and [Eclipse Module (M2)](#eclipse-module-m2) sections below.
 
 ## Native Core
 
@@ -73,17 +73,21 @@ M2 adds two new environment single homes, both native-core domain code (no serde
 | `EnvironmentResolutionRequirements::with_rotation_body` | `native/core/src/dynamics/dynamics/providers/resolution.rs:338` | Add a rotation body requirement |
 | `EnvironmentResolutionRequirements::merge_from` | `native/core/src/dynamics/dynamics/providers/resolution.rs:344` | Merge requirements from another instance |
 
-## Magnetics Module (M2)
+## Magnetics Module (M2, extended M12)
 
 ### Overview
 
 `native/core/src/environment/magnetics/` is the single home for planetary
 magnetic-field models (frozen plan mandate: one magnetic-field home). Fields
 are tesla on J2000 inertial axes; positions are km. The magnetic torque model
-(`native/core/src/dynamics/attitude/torques/magnetic.rs`) and future
-FSW-facing environment adapters (M5) both consume `MagneticFieldModel` from
-here. The M2 built-in is the IGRF-14 degree-1 tilted dipole; full IGRF via
-the EGM coefficient-file pattern arrives later (M12).
+(`native/core/src/dynamics/attitude/torques/magnetic.rs`) and the FSW-facing
+environment adapters (M5, `native/core/src/adcs/sensors/environment.rs`)
+both consume `MagneticFieldModel` from here. The M2 built-in is the IGRF-14
+degree-1 tilted dipole; the full IGRF-14 spherical-harmonic model shipped in
+M12 (`igrf.rs`, config variant `MagneticFieldConfig::Igrf`, `model_id
+"igrf14"`), loading its coefficients via the EGM coefficient-file pattern
+(embedded official table plus an optional on-disk `from_file` path with a
+process-global FIFO cache).
 
 ### Source Files
 
@@ -92,42 +96,89 @@ the EGM coefficient-file pattern arrives later (M12).
   constants
 - `native/core/src/environment/magnetics/dipole.rs` — `DipoleFieldModel`
   (IGRF-14 degree-1, hardcoded coefficients, no file I/O)
+- `native/core/src/environment/magnetics/igrf.rs` — `IgrfFieldModel`
+  (M12; full IGRF-14 Schmidt semi-normalized spherical-harmonic field,
+  degrees 1..=13, embedded coefficient table + cached file loader)
+- `native/core/src/environment/magnetics/data/igrf14coeffs.txt` — vendored
+  official IGRF-14 coefficient table (provenance below)
+
+### Coefficient Provenance (M12)
+
+The vendored coefficient file is the official NOAA/IAGA IGRF-14 table:
+
+- File: `native/core/src/environment/magnetics/data/igrf14coeffs.txt`
+  (embedded via `include_str!`, parsed once per process)
+- Source URL: <https://www.ngdc.noaa.gov/IAGA/vmod/coeffs/igrf14coeffs.txt>
+- SHA-256: `8f8d88403028fc4ee92c4f38d97b46e0a87e2cfc496045b43c9e26c1d6b0903c`
 
 ### Public Types
 
 | Type | Location | Description |
 |------|----------|-------------|
-| `MagneticFieldModel` (trait) | `native/core/src/environment/magnetics/mod.rs:24` | Strategy: `model_id()` + `b_field_i_t(t_s, r_i_km)` → tesla on J2000 inertial axes (`t_s` seconds since the model epoch); `Send + Sync` |
-| `MagneticFieldConfig` | `native/core/src/environment/magnetics/mod.rs:31` | Pure-data config; variant `Dipole { epoch_decimal_year, gmst0_rad }` |
+| `MagneticFieldModel` (trait) | `native/core/src/environment/magnetics/mod.rs:32` | Strategy: `model_id()` + `b_field_i_t(t_s, r_i_km)` → tesla on J2000 inertial axes (`t_s` seconds since the model epoch); `Send + Sync` |
+| `MagneticFieldConfig` | `native/core/src/environment/magnetics/mod.rs:39` | Pure-data config; variants `Dipole { epoch_decimal_year, gmst0_rad }` and M12 `Igrf { epoch_decimal_year, gmst0_rad, n_max }` (`n_max` = truncation degree, 1..=13) |
 | `DipoleFieldModel` | `native/core/src/environment/magnetics/dipole.rs:56` | IGRF-14 degree-1 tilted dipole (`model_id "dipole_igrf14_deg1"`): hardcoded epoch-2025 `g10/g11/h11` (nT) + linear secular-variation rates, frozen at the construction epoch |
+| `IgrfFieldModel` | `native/core/src/environment/magnetics/igrf.rs:334` | M12 full IGRF-14 spherical-harmonic field (`model_id "igrf14"`): Schmidt semi-normalized Gauss coefficients (nT) interpolated/extrapolated to the construction epoch and frozen |
 
 ### Public API
 
 | Function / Method | Location | Description |
 |--------------------|----------|-------------|
-| `MagneticFieldConfig::validate` | `native/core/src/environment/magnetics/mod.rs:39` | Epoch decimal year finite and within the inclusive window `[2020.0, 2035.0]`; `gmst0_rad` finite |
-| `build_magnetic_field` | `native/core/src/environment/magnetics/mod.rs:68` | Validated config → boxed `MagneticFieldModel` (registry entry point used by `build_torque_models`) |
+| `MagneticFieldConfig::validate` | `native/core/src/environment/magnetics/mod.rs:54` | Epoch decimal year finite and within the inclusive per-variant window — Dipole `[2020.0, 2035.0]`, Igrf `[1900.0, 2030.0]`; `gmst0_rad` finite; Igrf `n_max` within 1..=13 |
+| `build_magnetic_field` | `native/core/src/environment/magnetics/mod.rs:112` | Validated config → boxed `MagneticFieldModel` (registry entry point used by `build_torque_models` and the AOCS environment facade); both variants compile-matched |
 | `DipoleFieldModel::new` | `native/core/src/environment/magnetics/dipole.rs:64` | Propagates the epoch-2025 coefficients linearly to `epoch_decimal_year` and freezes them (coefficients do NOT evolve with `t_s` during a run) |
 | `DipoleFieldModel::b_field_ecef_t` | `native/core/src/environment/magnetics/dipole.rs:88` | Exact cartesian degree-1 form `B = (a/r)³ (3(m̂·r̂)r̂ − m̂)` on Earth-fixed (ECEF) axes, nT scaled to tesla (named unit-conversion point `NT_TO_TESLA`) |
 | `DipoleFieldModel::b_field_i_t` (trait impl) | `native/core/src/environment/magnetics/dipole.rs:113` | J2000 evaluation via the GMST-only rotation (see caveat below) |
+| `IgrfFieldModel::new` | `native/core/src/environment/magnetics/igrf.rs:348` | Build from the embedded official IGRF-14 table at `epoch_decimal_year` (validates the config, freezes the interpolated/extrapolated Gauss coefficients) |
+| `IgrfFieldModel::from_file` | `native/core/src/environment/magnetics/igrf.rs:360` | Build from an on-disk IGRF coefficient file; loads through a process-global FIFO cache (max 4 entries, keyed by canonicalized path — the EGM/gravity coefficient-service loading pattern, incl. Fortran `D`-exponent support) |
+| `IgrfFieldModel::b_field_ecef_t` | `native/core/src/environment/magnetics/igrf.rs:416` | Schmidt semi-normalized spherical-harmonic evaluation (`B = −∇V`, diagonal + three-term Legendre recursion, degrees 1..=`n_max`) on Earth-fixed (ECEF) axes; nT scaled to tesla at the same named `NT_TO_TESLA` conversion point |
+| `IgrfFieldModel::b_field_i_t` (trait impl) | `native/core/src/environment/magnetics/igrf.rs:505` | J2000 evaluation via the same GMST-only rotation as the dipole (see caveat below); guards non-finite `t_s` |
 
 ### Validation Rules and Caveats
 
-- **GMST-only rotation caveat**: the inertial evaluation rotates J2000 into
-  ECEF with a plain z-axis rotation `R3(θ)`,
+- **GMST-only rotation (permanent documented approximation)**: the inertial
+  evaluation rotates J2000 into ECEF with a plain z-axis rotation `R3(θ)`,
   `θ = gmst0_rad + Ω_earth · t_s` — precession, nutation, and polar motion
-  are deliberately ignored (far below degree-1 field accuracy; full IGRF with
-  a proper frame chain arrives in M12). `t_s` is propagation time in seconds
-  and `gmst0_rad` anchors the Earth orientation at `t = 0`
-  (`native/core/src/environment/magnetics/dipole.rs:12`-`:19`).
-- Epoch window `[2020.0, 2035.0]` (inclusive) is the sanctioned
-  secular-variation extrapolation range for the hardcoded IGRF-14 epoch-2025
-  coefficients (`native/core/src/environment/magnetics/mod.rs:16`-`:17`).
+  are deliberately ignored. The full IGRF-14 model shipped in M12 keeps this
+  SAME frame chain: the GMST-only rotation is a permanent documented
+  approximation shared by BOTH field models (dipole and full IGRF), adequate
+  because the fixture validation is frame-free in ECEF. `t_s` is propagation
+  time in seconds and `gmst0_rad` anchors the Earth orientation at `t = 0`
+  (`native/core/src/environment/magnetics/dipole.rs:12`-`:19`,
+  `native/core/src/environment/magnetics/igrf.rs:8`-`:15`).
+- Epoch windows are per variant, validated at config time and **frozen at
+  construction** (coefficients do NOT evolve with `t_s` during a run):
+  Dipole `[2020.0, 2035.0]` (inclusive) is the sanctioned secular-variation
+  extrapolation range for the hardcoded IGRF-14 epoch-2025 coefficients
+  (`native/core/src/environment/magnetics/mod.rs:18`-`:19`); Igrf
+  `[1900.0, 2030.0]` (inclusive) is the definitive IGRF-14 knot span
+  1900–2025 plus the 5-year linear secular-variation extrapolation window
+  (`native/core/src/environment/magnetics/mod.rs:24`-`:25`). Within the knot
+  span the Igrf model interpolates the 26 five-year main-field knot epochs
+  linearly (exact at the knots); in `(2025, 2030]` it extrapolates the 2025
+  column with the linear SV rates
+  (`native/core/src/environment/magnetics/igrf.rs:129`).
+- The Igrf evaluation is Schmidt semi-normalized: associated Legendre values
+  and theta-derivatives are built by the standard diagonal + three-term
+  recursion, and `B = −∇V` is summed in local spherical components before
+  rotation to cartesian ECEF; the `1/sin(theta)` factor in the azimuthal
+  component is clamped at `1e-12` so the exact geographic pole degrades
+  gracefully and stays finite
+  (`native/core/src/environment/magnetics/igrf.rs:416`).
+- File loading follows the EGM/gravity coefficient-service pattern:
+  `IgrfFieldModel::from_file` parses the official text format
+  (`#` comments, header lines, `g|h n m` data rows with 26 main-field
+  values + 1 SV value, Fortran `D` exponents rewritten to `E`), enforces
+  strict completeness (every `g(n,m)` for n 1..=13, `h(n,m)` for m ≥ 1,
+  duplicates rejected), and caches parsed tables in a process-global FIFO
+  cache (max 4 entries, keyed by canonicalized path)
+  (`native/core/src/environment/magnetics/igrf.rs:145`, `:286`).
 - Fail-soft: non-finite positions and radii below 1 km return `[0.0; 3]`
-  (never panic) on both the ECEF and inertial paths
-  (`native/core/src/environment/magnetics/dipole.rs:88`); the inertial path
-  additionally guards non-finite `t_s` (a NaN GMST angle must not turn the
-  zero ECEF field into NaN) (`dipole.rs:113`-`:120`).
+  (never panic) on both the ECEF and inertial paths of BOTH models
+  (`native/core/src/environment/magnetics/dipole.rs:88`,
+  `native/core/src/environment/magnetics/igrf.rs:416`); the inertial paths
+  additionally guard non-finite `t_s` (a NaN GMST angle must not turn the
+  zero ECEF field into NaN) (`dipole.rs:113`-`:120`, `igrf.rs:505`).
 - Frame note: the magnetic torque hands this model positions relative to the
   propagation origin, so the field (and torque) is physical only for
   Earth-centered propagation bases; `build_torque_models` rejects Magnetic
@@ -286,3 +337,8 @@ penumbra).
   section "Environmental Torques (M2)"
 - M2 validation coverage: `validation/VALIDATION_MATRIX.md`, section
   "Environmental Torques (M2) Native Cases"
+- M12 IGRF validation coverage: `validation/VALIDATION_MATRIX.md`, section
+  "High-Fidelity Field and External-Comparison Baselines (M12)"; public-API
+  integration tests `native/core/tests/igrf_field_m12.rs` (IAGA reference
+  fixtures, dipole degree-1 agreement, knot/SV epoch handling, file loader,
+  bit-identical rebuilds)
