@@ -537,10 +537,9 @@ mod tests {
         };
         let bodies = BodyRegistry::new();
         let ctx = Context::new(&spice, &bodies);
-        let constraint =
-            DopplerTrackableConstraint::new(F_HZ, limits(None, Some(RATE_LIMIT_HZ_S)))
-                .expect("constraint should build")
-                .with_station_body("earth");
+        let constraint = DopplerTrackableConstraint::new(F_HZ, limits(None, Some(RATE_LIMIT_HZ_S)))
+            .expect("constraint should build")
+            .with_station_body("earth");
 
         // Observer pinned at [R0, 0, 0] with zero velocity; the target is
         // the rotating station's J2000 state (initially [Re, 0, 0]).

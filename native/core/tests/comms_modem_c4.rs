@@ -459,8 +459,16 @@ fn rate_cap_splits_window_at_tca() {
         elev_lo_s,
         "rate-cap window 0 start (elevation-only edge)",
     );
-    assert_edge(result.windows[0].end_epoch_et, 450.0, "rate-cap window 0 end");
-    assert_edge(result.windows[1].start_epoch_et, 750.0, "rate-cap window 1 start");
+    assert_edge(
+        result.windows[0].end_epoch_et,
+        450.0,
+        "rate-cap window 0 end",
+    );
+    assert_edge(
+        result.windows[1].start_epoch_et,
+        750.0,
+        "rate-cap window 1 start",
+    );
     assert_edge(
         result.windows[1].end_epoch_et,
         elev_hi_s,
@@ -504,7 +512,10 @@ fn huge_limits_equivalent_to_no_constraint() {
     let without = compute_contacts(flyby_contact_request(threshold_db, None), &[]);
     let with_huge = compute_contacts(flyby_contact_request(threshold_db, None), &[&huge]);
 
-    assert!(!without.windows.is_empty(), "the tuned pass must have windows");
+    assert!(
+        !without.windows.is_empty(),
+        "the tuned pass must have windows"
+    );
     assert_eq!(without.windows.len(), with_huge.windows.len());
     for (i, (a, b)) in without
         .windows
@@ -576,8 +587,7 @@ fn circular_orbit_doppler_columns_match_trig_closed_forms() {
     for (i, sample) in series.samples.iter().enumerate() {
         let theta = n_rad_s * (60.0 * i as f64);
         let (s, c) = theta.sin_cos();
-        let rho =
-            (R0_KM * R0_KM + R_FIXED_KM * R_FIXED_KM - 2.0 * R0_KM * R_FIXED_KM * c).sqrt();
+        let rho = (R0_KM * R0_KM + R_FIXED_KM * R_FIXED_KM - 2.0 * R0_KM * R_FIXED_KM * c).sqrt();
         let rho_dot = R0_KM * R_FIXED_KM * n_rad_s * s / rho;
         let rho_ddot = (R0_KM * R_FIXED_KM * n_rad_s * n_rad_s * c - rho_dot * rho_dot) / rho;
         let expected_shift_hz = -(SC_FREQUENCY_HZ * rho_dot * 1000.0 / 299_792_458.0);
@@ -650,7 +660,9 @@ fn acm_ladder_walks_up_and_matches_public_recompute() {
         let ebn0_db = cn0_dbhz - db(symbol_rate_hz * entry.spectral_efficiency_bits_hz);
         let fer = frame_error_rate(ber_for_modcod(entry, ebn0_db), entry.frame_bits);
         let expected_bps = symbol_rate_hz * entry.spectral_efficiency_bits_hz * (1.0 - fer);
-        let achieved_bps = sample.achieved_info_rate_bps.expect("achieved rate present");
+        let achieved_bps = sample
+            .achieved_info_rate_bps
+            .expect("achieved rate present");
         assert_eq!(
             achieved_bps.to_bits(),
             expected_bps.to_bits(),

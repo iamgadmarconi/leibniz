@@ -282,6 +282,105 @@ impl ReceiverSpec {
     }
 }
 
+/// Transparent (bent-pipe) transponder: receives on one named antenna,
+/// translates the carrier, amplifies, and retransmits on another named
+/// antenna — no demodulation (C5 relay convention: end-to-end C/N0
+/// composes per-leg C/N0 in the linear domain via the single-home
+/// `comms::link::units::combined_cn0_dbhz`).
+///
+/// `receive_antenna` and `transmit_antenna` are name-references into the
+/// owning subsystem's antenna list; `transmit_antenna` MAY equal
+/// `receive_antenna` (a single-dish transponder is allowed).
+///
+/// `translation_frequency_hz` is the SIGNED local-oscillator shift:
+/// output carrier = input carrier + `translation_frequency_hz` (negative
+/// = downconvert; zero allowed). `gain_db` is the fixed transparent RF
+/// gain, dB (finite, any sign; dB math single home
+/// `comms/link/units.rs`). v1 stores `gain_db` as the model identity —
+/// it does NOT enter the C5 budget chain, because per-leg budgets stay
+/// independent and the reciprocal per-leg C/N0 combination
+/// (`combined_cn0_dbhz`) IS the transparent-with-fixed-gain model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransponderSpec {
+    name: String,
+    receive_antenna: String,
+    transmit_antenna: String,
+    translation_frequency_hz: f64,
+    gain_db: f64,
+}
+
+impl TransponderSpec {
+    /// Build a validated transponder spec.
+    pub fn new(
+        name: impl Into<String>,
+        receive_antenna: impl Into<String>,
+        transmit_antenna: impl Into<String>,
+        translation_frequency_hz: f64,
+        gain_db: f64,
+    ) -> LeibnizResult<Self> {
+        let spec = Self {
+            name: name.into(),
+            receive_antenna: receive_antenna.into(),
+            transmit_antenna: transmit_antenna.into(),
+            translation_frequency_hz,
+            gain_db,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Validate name, antenna references, and RF parameters.
+    pub fn validate(&self) -> LeibnizResult<()> {
+        validate_name(&self.name, "transponder")?;
+        validate_name(
+            &self.receive_antenna,
+            "transponder receive_antenna reference",
+        )?;
+        validate_name(
+            &self.transmit_antenna,
+            "transponder transmit_antenna reference",
+        )?;
+        if !self.translation_frequency_hz.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "transponder translation_frequency_hz must be finite, got {}",
+                self.translation_frequency_hz
+            )));
+        }
+        if !self.gain_db.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "transponder gain_db must be finite, got {}",
+                self.gain_db
+            )));
+        }
+        Ok(())
+    }
+
+    /// Transponder name (unique within a subsystem).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Name of the antenna this transponder receives on.
+    pub fn receive_antenna(&self) -> &str {
+        &self.receive_antenna
+    }
+
+    /// Name of the antenna this transponder retransmits on.
+    pub fn transmit_antenna(&self) -> &str {
+        &self.transmit_antenna
+    }
+
+    /// Output-minus-input carrier translation, Hz (signed).
+    pub fn translation_frequency_hz(&self) -> f64 {
+        self.translation_frequency_hz
+    }
+
+    /// Transponder RF gain, dB.
+    pub fn gain_db(&self) -> f64 {
+        self.gain_db
+    }
+}
+
 /// Cross-validate an RF chain: every element valid, names unique within
 /// each list, and every transmitter/receiver antenna reference resolvable.
 ///
@@ -321,6 +420,41 @@ pub(crate) fn validate_rf_chain(
     Ok(())
 }
 
+/// Cross-validate the transponder list against a subsystem's antennas:
+/// every transponder valid, names unique, and BOTH antenna references of
+/// every transponder resolvable.
+///
+/// Deliberately separate from [`validate_rf_chain`]: that helper is shared
+/// with `GroundTerminalSpec` (ground terminals have no transponders), so
+/// this one is called only from [`CommsSubsystem::validate`].
+fn validate_transponders(
+    antennas: &[AntennaSpec],
+    transponders: &[TransponderSpec],
+) -> LeibnizResult<()> {
+    for transponder in transponders {
+        transponder.validate()?;
+    }
+    validate_unique_names(
+        transponders.iter().map(TransponderSpec::name),
+        "transponder",
+    )?;
+    for transponder in transponders {
+        validate_antenna_reference(
+            antennas,
+            transponder.receive_antenna(),
+            "transponder",
+            transponder.name(),
+        )?;
+        validate_antenna_reference(
+            antennas,
+            transponder.transmit_antenna(),
+            "transponder",
+            transponder.name(),
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_unique_names<'a>(
     names: impl Iterator<Item = &'a str>,
     what: &str,
@@ -352,12 +486,14 @@ fn validate_antenna_reference(
 }
 
 /// Spacecraft communications subsystem: antennas plus transmit/receive
-/// chains that reference them by name.
+/// chains and transparent (bent-pipe) transponders that reference the
+/// antennas by name.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CommsSubsystem {
     antennas: Vec<AntennaSpec>,
     transmitters: Vec<TransmitterSpec>,
     receivers: Vec<ReceiverSpec>,
+    transponders: Vec<TransponderSpec>,
 }
 
 impl CommsSubsystem {
@@ -387,10 +523,20 @@ impl CommsSubsystem {
         Ok(self)
     }
 
-    /// Validate the full RF chain (elements, name uniqueness,
-    /// antenna cross-references). Called by `Spacecraft::validate`.
+    /// Replace the transponder list, re-validating the whole chain.
+    pub fn with_transponders(mut self, transponders: Vec<TransponderSpec>) -> LeibnizResult<Self> {
+        self.transponders = transponders;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Validate the full RF chain (elements, name uniqueness, antenna
+    /// cross-references) plus the transponder list (element validity,
+    /// name uniqueness, and resolution of both antenna references).
+    /// Called by `Spacecraft::validate`.
     pub fn validate(&self) -> LeibnizResult<()> {
-        validate_rf_chain(&self.antennas, &self.transmitters, &self.receivers)
+        validate_rf_chain(&self.antennas, &self.transmitters, &self.receivers)?;
+        validate_transponders(&self.antennas, &self.transponders)
     }
 
     /// All antennas.
@@ -408,6 +554,11 @@ impl CommsSubsystem {
         &self.receivers
     }
 
+    /// All transponders.
+    pub fn transponders(&self) -> &[TransponderSpec] {
+        &self.transponders
+    }
+
     /// Look up an antenna by name.
     pub fn antenna(&self, name: &str) -> Option<&AntennaSpec> {
         self.antennas.iter().find(|a| a.name() == name)
@@ -421,6 +572,11 @@ impl CommsSubsystem {
     /// Look up a receiver by name.
     pub fn receiver(&self, name: &str) -> Option<&ReceiverSpec> {
         self.receivers.iter().find(|r| r.name() == name)
+    }
+
+    /// Look up a transponder by name.
+    pub fn transponder(&self, name: &str) -> Option<&TransponderSpec> {
+        self.transponders.iter().find(|t| t.name() == name)
     }
 }
 
@@ -477,67 +633,79 @@ mod tests {
     fn antenna_rejections() {
         let pattern = gaussian(20.0, 0.05);
         // Empty name.
-        assert!(AntennaSpec::new(
-            "",
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [1.0, 0.0, 0.0],
-            pattern.clone(),
-            Polarization::Rhcp,
-        )
-        .is_err());
+        assert!(
+            AntennaSpec::new(
+                "",
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                pattern.clone(),
+                Polarization::Rhcp,
+            )
+            .is_err()
+        );
         // NaN position component.
-        assert!(AntennaSpec::new(
-            "a",
-            [f64::NAN, 0.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [1.0, 0.0, 0.0],
-            pattern.clone(),
-            Polarization::Rhcp,
-        )
-        .is_err());
+        assert!(
+            AntennaSpec::new(
+                "a",
+                [f64::NAN, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                pattern.clone(),
+                Polarization::Rhcp,
+            )
+            .is_err()
+        );
         // Non-unit boresight.
-        assert!(AntennaSpec::new(
-            "a",
-            [0.0, 0.0, 0.0],
-            [1.0, 1.0, 0.0],
-            [1.0, 0.0, 0.0],
-            pattern.clone(),
-            Polarization::Rhcp,
-        )
-        .is_err());
+        assert!(
+            AntennaSpec::new(
+                "a",
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                pattern.clone(),
+                Polarization::Rhcp,
+            )
+            .is_err()
+        );
         // Reference equal to boresight: orthogonality violation (dot = 1).
-        assert!(AntennaSpec::new(
-            "a",
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [0.0, 0.0, 1.0],
-            pattern.clone(),
-            Polarization::Rhcp,
-        )
-        .is_err());
+        assert!(
+            AntennaSpec::new(
+                "a",
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                pattern.clone(),
+                Polarization::Rhcp,
+            )
+            .is_err()
+        );
         // Unit reference orthogonal to the boresight passes (10 deg in the
         // x-y plane against a z boresight).
         let ten_deg = 10.0_f64.to_radians();
-        assert!(AntennaSpec::new(
-            "a",
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [ten_deg.cos(), ten_deg.sin(), 0.0],
-            pattern.clone(),
-            Polarization::Linear,
-        )
-        .is_ok());
+        assert!(
+            AntennaSpec::new(
+                "a",
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [ten_deg.cos(), ten_deg.sin(), 0.0],
+                pattern.clone(),
+                Polarization::Linear,
+            )
+            .is_ok()
+        );
         // Non-unit reference fails the unit-vector check.
-        assert!(AntennaSpec::new(
-            "a",
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [0.0, 0.0, 0.999],
-            pattern,
-            Polarization::Rhcp,
-        )
-        .is_err());
+        assert!(
+            AntennaSpec::new(
+                "a",
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 0.999],
+                pattern,
+                Polarization::Rhcp,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -551,39 +719,47 @@ mod tests {
         // Empty antenna reference.
         assert!(TransmitterSpec::new("tx", 8.4e9, 10.0, 1.0, "").is_err());
         // Receiver noise: zero temperature rejected, positive accepted.
-        assert!(ReceiverSpec::new(
-            "rx",
-            "hga",
-            ReceiverNoise::SystemNoiseTemperature { temp_k: 0.0 },
-            0.5,
-        )
-        .is_err());
-        assert!(ReceiverSpec::new(
-            "rx",
-            "hga",
-            ReceiverNoise::SystemNoiseTemperature { temp_k: 150.0 },
-            0.5,
-        )
-        .is_ok());
+        assert!(
+            ReceiverSpec::new(
+                "rx",
+                "hga",
+                ReceiverNoise::SystemNoiseTemperature { temp_k: 0.0 },
+                0.5,
+            )
+            .is_err()
+        );
+        assert!(
+            ReceiverSpec::new(
+                "rx",
+                "hga",
+                ReceiverNoise::SystemNoiseTemperature { temp_k: 150.0 },
+                0.5,
+            )
+            .is_ok()
+        );
         // G/T: finite value of any sign accepted, NaN rejected.
-        assert!(ReceiverSpec::new(
-            "rx",
-            "hga",
-            ReceiverNoise::GOverT {
-                g_over_t_db_k: 34.5
-            },
-            0.5,
-        )
-        .is_ok());
-        assert!(ReceiverSpec::new(
-            "rx",
-            "hga",
-            ReceiverNoise::GOverT {
-                g_over_t_db_k: f64::NAN,
-            },
-            0.5,
-        )
-        .is_err());
+        assert!(
+            ReceiverSpec::new(
+                "rx",
+                "hga",
+                ReceiverNoise::GOverT {
+                    g_over_t_db_k: 34.5
+                },
+                0.5,
+            )
+            .is_ok()
+        );
+        assert!(
+            ReceiverSpec::new(
+                "rx",
+                "hga",
+                ReceiverNoise::GOverT {
+                    g_over_t_db_k: f64::NAN,
+                },
+                0.5,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -601,25 +777,204 @@ mod tests {
         assert!(subsystem.antenna("missing").is_none());
 
         // Transmitter referencing a missing antenna.
-        assert!(CommsSubsystem::new()
-            .with_antennas(vec![hga()])
-            .expect("antennas should validate")
-            .with_transmitters(vec![tx("tx-x", "missing")])
-            .is_err());
+        assert!(
+            CommsSubsystem::new()
+                .with_antennas(vec![hga()])
+                .expect("antennas should validate")
+                .with_transmitters(vec![tx("tx-x", "missing")])
+                .is_err()
+        );
 
         // Duplicate antenna names.
-        assert!(CommsSubsystem::new()
-            .with_antennas(vec![hga(), hga()])
-            .is_err());
+        assert!(
+            CommsSubsystem::new()
+                .with_antennas(vec![hga(), hga()])
+                .is_err()
+        );
 
         // Duplicate transmitter names.
-        assert!(CommsSubsystem::new()
-            .with_antennas(vec![hga()])
-            .expect("antennas should validate")
-            .with_transmitters(vec![tx("tx-x", "hga"), tx("tx-x", "hga")])
-            .is_err());
+        assert!(
+            CommsSubsystem::new()
+                .with_antennas(vec![hga()])
+                .expect("antennas should validate")
+                .with_transmitters(vec![tx("tx-x", "hga"), tx("tx-x", "hga")])
+                .is_err()
+        );
 
         // Empty subsystem validates Ok.
+        assert!(CommsSubsystem::new().validate().is_ok());
+    }
+
+    fn lga() -> AntennaSpec {
+        AntennaSpec::new(
+            "lga",
+            [0.0, 0.0, -0.4],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            GainPattern::Isotropic,
+            Polarization::Lhcp,
+        )
+        .expect("lga antenna should build")
+    }
+
+    fn xpond(name: &str, receive_antenna: &str, transmit_antenna: &str) -> TransponderSpec {
+        TransponderSpec::new(name, receive_antenna, transmit_antenna, -2.3e9, 100.0)
+            .expect("transponder should build")
+    }
+
+    fn assert_rejects_containing(result: LeibnizResult<TransponderSpec>, needle: &str) {
+        let err = result.expect_err("expected validation rejection");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(needle),
+            "error '{msg}' should contain '{needle}'"
+        );
+    }
+
+    #[test]
+    fn transponder_happy_path() {
+        let transponder = TransponderSpec::new("xpndr-ka", "hga", "lga", -2.3e9, 105.5)
+            .expect("transponder should build");
+        assert_eq!(transponder.name(), "xpndr-ka");
+        assert_eq!(transponder.receive_antenna(), "hga");
+        assert_eq!(transponder.transmit_antenna(), "lga");
+        assert_eq!(transponder.translation_frequency_hz(), -2.3e9);
+        assert_eq!(transponder.gain_db(), 105.5);
+    }
+
+    #[test]
+    fn transponder_rejections_name_the_field() {
+        // Empty name.
+        assert_rejects_containing(
+            TransponderSpec::new("", "hga", "lga", 0.0, 100.0),
+            "transponder name",
+        );
+        // Empty receive antenna reference.
+        assert_rejects_containing(
+            TransponderSpec::new("x", "", "lga", 0.0, 100.0),
+            "transponder receive_antenna",
+        );
+        // Empty transmit antenna reference.
+        assert_rejects_containing(
+            TransponderSpec::new("x", "hga", "", 0.0, 100.0),
+            "transponder transmit_antenna",
+        );
+        // NaN and infinite translation frequency.
+        assert_rejects_containing(
+            TransponderSpec::new("x", "hga", "lga", f64::NAN, 100.0),
+            "translation_frequency_hz",
+        );
+        assert_rejects_containing(
+            TransponderSpec::new("x", "hga", "lga", f64::INFINITY, 100.0),
+            "translation_frequency_hz",
+        );
+        // NaN gain.
+        assert_rejects_containing(
+            TransponderSpec::new("x", "hga", "lga", 0.0, f64::NAN),
+            "gain_db",
+        );
+    }
+
+    #[test]
+    fn transponder_accepts_signed_translation_and_single_dish() {
+        // Negative translation (downconvert) accepted.
+        assert!(TransponderSpec::new("x", "hga", "lga", -1.5e9, 90.0).is_ok());
+        // Zero translation accepted.
+        assert!(TransponderSpec::new("x", "hga", "lga", 0.0, 90.0).is_ok());
+        // Same receive and transmit antenna (single-dish) accepted.
+        let single_dish =
+            TransponderSpec::new("x", "hga", "hga", 2.0e9, 90.0).expect("single-dish transponder");
+        assert_eq!(
+            single_dish.receive_antenna(),
+            single_dish.transmit_antenna()
+        );
+    }
+
+    #[test]
+    fn subsystem_transponder_cross_validation() {
+        // Happy path: transponder references resolve, lookup works.
+        let subsystem = CommsSubsystem::new()
+            .with_antennas(vec![hga(), lga()])
+            .expect("antennas should validate")
+            .with_transponders(vec![xpond("xpndr", "hga", "lga")])
+            .expect("transponders should validate");
+        assert_eq!(subsystem.transponders().len(), 1);
+        assert!(subsystem.transponder("xpndr").is_some());
+        assert!(subsystem.transponder("missing").is_none());
+
+        // Duplicate transponder names rejected, naming 'transponder'.
+        let err = CommsSubsystem::new()
+            .with_antennas(vec![hga()])
+            .expect("antennas should validate")
+            .with_transponders(vec![xpond("x", "hga", "hga"), xpond("x", "hga", "hga")])
+            .expect_err("duplicate transponder names should be rejected")
+            .to_string();
+        assert!(
+            err.contains("duplicate transponder name 'x'"),
+            "error '{err}' should name the duplicate transponder"
+        );
+
+        // Unknown receive antenna rejected, naming transponder and antenna.
+        let err = CommsSubsystem::new()
+            .with_antennas(vec![hga()])
+            .expect("antennas should validate")
+            .with_transponders(vec![xpond("x", "missing-rx", "hga")])
+            .expect_err("unknown receive antenna should be rejected")
+            .to_string();
+        assert!(
+            err.contains("transponder 'x'") && err.contains("missing-rx"),
+            "error '{err}' should name the transponder and the missing antenna"
+        );
+
+        // Unknown transmit antenna rejected, naming transponder and antenna.
+        let err = CommsSubsystem::new()
+            .with_antennas(vec![hga()])
+            .expect("antennas should validate")
+            .with_transponders(vec![xpond("x", "hga", "missing-tx")])
+            .expect_err("unknown transmit antenna should be rejected")
+            .to_string();
+        assert!(
+            err.contains("transponder 'x'") && err.contains("missing-tx"),
+            "error '{err}' should name the transponder and the missing antenna"
+        );
+    }
+
+    #[test]
+    fn spacecraft_with_transponder_bearing_comms_validates() {
+        // Cascade regression: Spacecraft::with_comms revalidates the whole
+        // aggregate including the transponder list.
+        let physical = PhysicalProperties::new(500.0, 12.0, 2.2, 1.3).expect("physical properties");
+        let subsystem = CommsSubsystem::new()
+            .with_antennas(vec![hga(), lga()])
+            .expect("antennas should validate")
+            .with_transmitters(vec![tx("tx-x", "hga")])
+            .expect("transmitters should validate")
+            .with_receivers(vec![rx("rx-x", "lga")])
+            .expect("receivers should validate")
+            .with_transponders(vec![xpond("xpndr", "hga", "lga")])
+            .expect("transponders should validate");
+        let spacecraft = Spacecraft::new(physical)
+            .expect("spacecraft should build")
+            .with_comms(subsystem)
+            .expect("transponder-bearing comms should attach");
+        let comms = spacecraft.comms().expect("comms should be present");
+        assert_eq!(comms.transponders().len(), 1);
+        assert_eq!(comms.transponders()[0].name(), "xpndr");
+    }
+
+    #[test]
+    fn chains_without_transponders_still_validate() {
+        // Bit-compatibility with C0-C4 construction: the transponder list
+        // defaults empty and pre-C5 chains keep validating.
+        let subsystem = CommsSubsystem::new()
+            .with_antennas(vec![hga()])
+            .expect("antennas should validate")
+            .with_transmitters(vec![tx("tx-x", "hga")])
+            .expect("transmitters should validate")
+            .with_receivers(vec![rx("rx-x", "hga")])
+            .expect("receivers should validate");
+        assert!(subsystem.transponders().is_empty());
+        assert!(subsystem.validate().is_ok());
         assert!(CommsSubsystem::new().validate().is_ok());
     }
 

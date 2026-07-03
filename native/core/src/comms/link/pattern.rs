@@ -6,8 +6,10 @@
 
 use core::f64::consts::PI;
 
-use crate::comms::link::units::{db, SPEED_OF_LIGHT_M_S};
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    comms::link::units::{SPEED_OF_LIGHT_M_S, db},
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
 
 /// Closed set of antenna gain-pattern models (Strategy; shape frozen at C0).
 #[derive(Debug, Clone, PartialEq)]
@@ -301,7 +303,10 @@ mod tests {
             },
         ];
         for pattern in &gaussians {
-            assert!(pattern.validate().is_err(), "{pattern:?} should be rejected");
+            assert!(
+                pattern.validate().is_err(),
+                "{pattern:?} should be rejected"
+            );
         }
 
         let parabolics = [
@@ -319,7 +324,10 @@ mod tests {
             },
         ];
         for pattern in &parabolics {
-            assert!(pattern.validate().is_err(), "{pattern:?} should be rejected");
+            assert!(
+                pattern.validate().is_err(),
+                "{pattern:?} should be rejected"
+            );
         }
 
         assert!(GainPattern::Isotropic.validate().is_ok());

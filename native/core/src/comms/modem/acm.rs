@@ -276,9 +276,10 @@ pub fn build_acm_policy(
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
     use super::*;
     use crate::comms::modem::modcod::{CodingScheme, ModCodRegistry, Modulation};
-    use std::f64::consts::PI;
 
     /// Test-local two-rung ladder whose adjacent-rung margin delta
     /// `required_cn0_rel_db(1) - required_cn0_rel_db(0)` is

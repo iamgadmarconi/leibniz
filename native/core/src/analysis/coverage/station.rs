@@ -1,5 +1,10 @@
 use std::f64::consts::FRAC_PI_2;
 
+// Single home for ENU/topocentric math is `environment/frames/topocentric.rs`;
+// these re-exports keep existing import paths working with zero duplication.
+pub use crate::environment::frames::topocentric::{
+    geodetic_to_ecef_spherical, surface_normal_spherical,
+};
 use crate::{
     environment::frames::topocentric::{self, TopocentricFrame},
     math::numerics::math::sub3,
@@ -7,12 +12,6 @@ use crate::{
         errors::{LeibnizError, LeibnizResult},
         validation::{Validatable, Validated, require_finite, require_in_open_interval},
     },
-};
-
-// Single home for ENU/topocentric math is `environment/frames/topocentric.rs`;
-// these re-exports keep existing import paths working with zero duplication.
-pub use crate::environment::frames::topocentric::{
-    geodetic_to_ecef_spherical, surface_normal_spherical,
 };
 
 /// Ground station specification for access and visibility analysis.
@@ -318,11 +317,7 @@ mod tests {
         let sat_points: Vec<[f64; 3]> = (0..10)
             .map(|k| {
                 let a = 0.37 * k as f64;
-                [
-                    7000.0 * a.cos(),
-                    7000.0 * a.sin(),
-                    1500.0 * (a * 0.5).sin(),
-                ]
+                [7000.0 * a.cos(), 7000.0 * a.sin(), 1500.0 * (a * 0.5).sin()]
             })
             .collect();
         let elevations = compute_elevation_series(&station, &sat_points, EARTH_R);

@@ -191,6 +191,35 @@ pub struct CommsSubsystemDto {
     /// Spacecraft receivers.
     #[serde(default)]
     pub receivers: Vec<ReceiverDto>,
+    /// Transparent bent-pipe transponders (C5); the relay junction
+    /// transponder names of `RelayDto` resolve against this list.
+    #[serde(default)]
+    pub transponders: Vec<TransponderDto>,
+}
+
+/// Mirror of [`native_core::mission::comms::TransponderSpec`] (C5): a
+/// transparent (bent-pipe) transponder — receives on one named antenna,
+/// translates the carrier, amplifies, and retransmits on another named
+/// antenna (no demodulation).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TransponderDto {
+    pub name: String,
+    /// Name of the antenna this transponder receives on.
+    pub receive_antenna: String,
+    /// Name of the antenna this transponder retransmits on (a single-dish
+    /// transponder may name the receive antenna).
+    pub transmit_antenna: String,
+    /// SIGNED local-oscillator shift, Hz: output carrier = input carrier
+    /// + translation (negative = downconvert; zero allowed, the default).
+    #[serde(default)]
+    pub translation_frequency_hz: f64,
+    /// Fixed transparent RF gain, dB (finite, any sign; v1 stores it as
+    /// the model identity — it does not enter the C5 budget chain, per
+    /// the reciprocal per-leg C/N0 combination convention).
+    #[serde(default)]
+    pub gain_db: f64,
 }
 
 /// Mirror of [`native_core::mission::comms::AntennaSpec`] (frozen antenna
@@ -379,21 +408,45 @@ fn default_rain_height_km() -> f64 {
 /// RF-feasible contact windows (elevation AND link closure AND optional
 /// extra constraints through the access engine) plus a per-sample
 /// az/el/range/range-rate/Doppler/margin series over a propagated pass.
+///
+/// C5 adds a second, mutually exclusive mode: exactly one of `link`
+/// (station mode — the C2 behavior, byte-identical) or `relay` (relay
+/// mode — bent-pipe relay contact windows over a [`RelayDto`] path) must
+/// be present. In relay mode the main `propagation` block IS the relay
+/// spacecraft, `spacecraft_comms` is the relay's RF chain (including its
+/// junction transponders), and `ground_terminals` supplies the stations
+/// the `Ground` leg ends resolve against by station id. `rf_propagation`
+/// applies to GROUND legs only — crosslink legs are frozen
+/// `FreeSpaceOnly` (v1). The relay end-to-end windows are the
+/// INTERSECTION of the per-leg closed windows (v1), so the end-to-end
+/// `margin_db` column of the `path_sample` rows is the authoritative
+/// closure signal (the composed margin can sit below the threshold
+/// inside an intersected window). `modem`, `tracking_limits`, and
+/// `extra_constraints` are rejected in relay mode (v1).
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CommsContactsDto {
-    /// Trajectory-producing propagation inputs.
+    /// Trajectory-producing propagation inputs. In relay mode this block
+    /// IS the relay spacecraft.
     pub propagation: AnalysisPropagationDto,
     /// Ground terminals (station geometry plus RF chain); one contact
-    /// search per terminal.
+    /// search per terminal (station mode), or the resolution set for the
+    /// `Ground` relay leg ends (relay mode).
     pub ground_terminals: Vec<GroundTerminalDto>,
-    /// Spacecraft RF chain.
+    /// Spacecraft RF chain (the relay spacecraft's chain in relay mode).
     pub spacecraft_comms: CommsSubsystemDto,
-    /// Link selection (direction, ends, rate, requirement).
-    pub link: LinkSelectionDto,
+    /// Link selection (direction, ends, rate, requirement) — station
+    /// mode. Exactly one of `link` / `relay` must be present (C5).
+    #[serde(default)]
+    pub link: Option<LinkSelectionDto>,
+    /// Bent-pipe relay path (C5) — relay mode. Exactly one of `link` /
+    /// `relay` must be present.
+    #[serde(default)]
+    pub relay: Option<RelayDto>,
     /// Atmospheric RF propagation model (C3); absent means free space
-    /// only (the C1/C2 behavior).
+    /// only (the C1/C2 behavior). In relay mode it applies to GROUND legs
+    /// only — crosslink legs are frozen `FreeSpaceOnly` (v1).
     #[serde(default)]
     pub rf_propagation: Option<RfPropagationDto>,
     /// Optional C4 modem layer (MODCOD ladder plus ACM policy); absent
@@ -431,4 +484,87 @@ pub struct CommsContactsDto {
     /// Optional root-finder / TCA tuning for the access engine.
     #[serde(default)]
     pub config: Option<AccessConfigDto>,
+}
+
+/// Bent-pipe relay path block (C5, relay mode of `comms-contacts`): an
+/// ordered chain of unidirectional legs joined by named transparent
+/// transponders on the junction spacecraft.
+///
+/// The main `propagation` block of the operation IS the relay
+/// spacecraft; `user_propagation`/`user_comms` describe the optional
+/// second (`user`) spacecraft, required iff any leg end references
+/// `user`. The operation's `rf_propagation` applies to ground legs only
+/// (crosslink legs are frozen `FreeSpaceOnly`, v1). The end-to-end relay
+/// windows are the intersection of the per-leg closed windows (v1), so
+/// the end-to-end margin column is the authoritative closure signal.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RelayDto {
+    /// Legs in signal order (transmit origin first); at least 2.
+    pub legs: Vec<RelayLegDto>,
+    /// Junction transponder names, one per junction
+    /// (`legs.len() - 1` of them), resolved in the relay spacecraft's
+    /// comms subsystem (`spacecraft_comms.transponders`).
+    pub transponders: Vec<String>,
+    /// End-to-end information bit rate, bit/s (FROZEN v1: the single
+    /// end-to-end rate — copied into every leg).
+    pub bit_rate_bps: f64,
+    /// End-to-end required Eb/N0, dB (FROZEN v1: the single end-to-end
+    /// requirement — copied into every leg).
+    pub required_ebn0_db: f64,
+    /// Occluder body keys for the crosslink legs (e.g. `["earth"]` or
+    /// `["earth", "moon"]`); empty (the default) means the crosslink
+    /// geometry is never blocked.
+    #[serde(default)]
+    pub occluders: Vec<String>,
+    /// Grazing altitude added to each occluder radius, km (line-of-sight
+    /// skimming margin; defaults to 0.0).
+    #[serde(default)]
+    pub skimming_altitude_km: f64,
+    /// Propagation inputs of the second (`user`) spacecraft; required iff
+    /// any leg end references `user`.
+    #[serde(default)]
+    pub user_propagation: Option<AnalysisPropagationDto>,
+    /// RF chain of the second (`user`) spacecraft; required iff any leg
+    /// end references `user`.
+    #[serde(default)]
+    pub user_comms: Option<CommsSubsystemDto>,
+}
+
+/// One unidirectional relay leg (C5): the transmit/receive ends plus the
+/// named transmitter/receiver elements resolved on those ends.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RelayLegDto {
+    /// Transmitting end.
+    pub tx: RelayEndDto,
+    /// Receiving end.
+    pub rx: RelayEndDto,
+    /// Transmitter name, resolved on the transmitting end.
+    pub transmitter: String,
+    /// Receiver name, resolved on the receiving end.
+    pub receiver: String,
+}
+
+/// One end of a relay leg (C5): a ground terminal (resolved against
+/// `ground_terminals` by station id), the relay spacecraft (the main
+/// `propagation` block with `spacecraft_comms`), or the user spacecraft
+/// (`user_propagation` with `user_comms`).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RelayEndDto {
+    /// Ground terminal end, matched against `ground_terminals` by station
+    /// id.
+    Ground {
+        /// Station id of the lowered ground terminal at this end.
+        station_id: String,
+    },
+    /// The relay spacecraft (the main `propagation` block IS the relay;
+    /// its RF chain is `spacecraft_comms`).
+    Relay,
+    /// The user spacecraft (`user_propagation` with `user_comms`).
+    User,
 }

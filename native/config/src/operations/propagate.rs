@@ -229,7 +229,8 @@ mod tests {
         let mut spec = example_spec();
         spec["scenario"]["dynamics"] = json!({ "type": "n_body" });
         let scenario = scenario_of(&spec);
-        let reason = scenario_analytic_backend_gap(&scenario).expect("n-body must require full backend");
+        let reason =
+            scenario_analytic_backend_gap(&scenario).expect("n-body must require full backend");
         assert!(reason.contains("n-body"), "reason was: {reason}");
     }
 

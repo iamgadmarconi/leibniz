@@ -42,14 +42,17 @@ pub fn fspl_db(range_km: f64, frequency_hz: f64) -> f64 {
 }
 
 /// Link direction (FROZEN): uplink = ground to space, downlink = space to
-/// ground. Crosslink arrives at C5 as a new variant (compile-break by
-/// design, matching the closed-enum registry idiom).
+/// ground, crosslink = space to space. The C5-promised `Crosslink`
+/// variant is now delivered (closed enum: every match site carries an
+/// explicit arm, never a wildcard, matching the registry idiom).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkDirection {
     /// Ground to space.
     Uplink,
     /// Space to ground.
     Downlink,
+    /// Space to space.
+    Crosslink,
 }
 
 impl LinkDirection {
@@ -58,6 +61,7 @@ impl LinkDirection {
         match self {
             LinkDirection::Uplink => "uplink",
             LinkDirection::Downlink => "downlink",
+            LinkDirection::Crosslink => "crosslink",
         }
     }
 }

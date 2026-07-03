@@ -106,9 +106,8 @@ impl TopocentricFrame {
         let e = -self.sin_lon * dx + self.cos_lon * dy;
         let n = -self.sin_lat * self.cos_lon * dx - self.sin_lat * self.sin_lon * dy
             + self.cos_lat * dz;
-        let u = self.cos_lat * self.cos_lon * dx
-            + self.cos_lat * self.sin_lon * dy
-            + self.sin_lat * dz;
+        let u =
+            self.cos_lat * self.cos_lon * dx + self.cos_lat * self.sin_lon * dy + self.sin_lat * dz;
         [e, n, u]
     }
 
@@ -205,11 +204,7 @@ fn azimuth_from_en(e: f64, n: f64) -> f64 {
     let az = if az < 0.0 { az + two_pi } else { az };
     // For a tiny-negative `az`, `az + two_pi` can round up to exactly `two_pi`
     // in f64; fold that back so the result stays in the half-open `[0, 2π)`.
-    if az >= two_pi {
-        az - two_pi
-    } else {
-        az
-    }
+    if az >= two_pi { az - two_pi } else { az }
 }
 
 /// Geodetic to body-fixed cartesian on a spherical body (km).
@@ -282,7 +277,11 @@ mod tests {
         let frame = TopocentricFrame::from_geodetic_spherical(lat, 0.0, 0.0, EARTH_R);
         let site = frame.ecef_km();
         let out = frame.azelrange([site[0], site[1], site[2] + 100.0]);
-        assert!(out.azimuth_rad.abs() < 1e-12, "azimuth: {}", out.azimuth_rad);
+        assert!(
+            out.azimuth_rad.abs() < 1e-12,
+            "azimuth: {}",
+            out.azimuth_rad
+        );
         assert!(
             (out.elevation_rad - lat).abs() < 1e-12,
             "elevation {} should equal latitude {}",
@@ -356,7 +355,11 @@ mod tests {
         let target_vel = basis_transpose_mul(basis, denu);
 
         let out = frame.azelrange_with_rates(target_ecef, target_vel);
-        assert!((out.range_km - rho).abs() < 1e-12, "range: {}", out.range_km);
+        assert!(
+            (out.range_km - rho).abs() < 1e-12,
+            "range: {}",
+            out.range_km
+        );
         assert!(
             (out.azimuth_rad - az).abs() < 1e-12,
             "azimuth: {}",
@@ -404,7 +407,8 @@ mod tests {
         assert!((west.azimuth_rad - 3.0 * FRAC_PI_2).abs() < 1e-12);
 
         // Radially outward: zenith degenerate path.
-        let zenith = frame.azelrange_with_rates([site[0] + 500.0, site[1], site[2]], [0.1, 0.2, 0.3]);
+        let zenith =
+            frame.azelrange_with_rates([site[0] + 500.0, site[1], site[2]], [0.1, 0.2, 0.3]);
         assert!((zenith.elevation_rad - FRAC_PI_2).abs() < 1e-12);
         assert_eq!(zenith.azimuth_rad, 0.0);
         assert_eq!(zenith.azimuth_rate_rad_s, 0.0);
@@ -445,9 +449,9 @@ mod tests {
             let el_rate_fd = (series[(k + 1) as usize].elevation_rad
                 - series[(k - 1) as usize].elevation_rad)
                 / (2.0 * dt);
-            let range_rate_fd =
-                (series[(k + 1) as usize].range_km - series[(k - 1) as usize].range_km)
-                    / (2.0 * dt);
+            let range_rate_fd = (series[(k + 1) as usize].range_km
+                - series[(k - 1) as usize].range_km)
+                / (2.0 * dt);
 
             assert!(
                 (out.azimuth_rate_rad_s - az_rate_fd).abs() < tol,

@@ -517,10 +517,7 @@ mod tests {
         // The fixture wheels carry max_momentum_nms = 50.
         let mut over = base_request();
         over.wheel_momenta0_nms = vec![0.0, 60.0, 0.0];
-        expect_validation_containing(
-            over,
-            &["wheel_momenta0_nms[1]", "max_momentum_nms", "rw-1"],
-        );
+        expect_validation_containing(over, &["wheel_momenta0_nms[1]", "max_momentum_nms", "rw-1"]);
 
         let mut negative_over = base_request();
         negative_over.wheel_momenta0_nms = vec![-50.001, 0.0, 0.0];
