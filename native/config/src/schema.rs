@@ -6,8 +6,9 @@
 //!
 //! schemars 0.8 has no built-in draft-2020-12 preset, so we start from the
 //! 2019-09 settings (the closest superset) and adjust:
-//!   * the `$schema` meta-schema URI to the 2020-12 dialect, and
-//!   * the definitions path / key to `$defs` (2019-09+ renamed `definitions`),
+//! * the `$schema` meta-schema URI to the 2020-12 dialect, and
+//! * the definitions path / key to `$defs` (2019-09+ renamed `definitions`),
+//!
 //! producing a document that validates against the 2020-12 dialect.
 
 use schemars::{
@@ -91,10 +92,10 @@ fn generator() -> SchemaGenerator {
 fn schema_value<T: JsonSchema>() -> Result<Value, CliError> {
     let root = generator().into_root_schema_for::<T>();
     let mut value = serde_json::to_value(&root).map_err(CliError::from)?;
-    if let Value::Object(map) = &mut value {
-        if let Some(defs) = map.remove("definitions") {
-            map.insert("$defs".to_owned(), defs);
-        }
+    if let Value::Object(map) = &mut value
+        && let Some(defs) = map.remove("definitions")
+    {
+        map.insert("$defs".to_owned(), defs);
     }
     Ok(value)
 }

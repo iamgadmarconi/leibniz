@@ -295,6 +295,9 @@ impl PyCacheStats {
         self.hits == 0 && self.misses == 0
     }
 
+    // `to_dict` mirrors the Python-facing API name; the borrow is required by
+    // the pymethods receiver even though the stats struct is `Copy`.
+    #[expect(clippy::wrong_self_convention)]
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("hits", self.hits)?;

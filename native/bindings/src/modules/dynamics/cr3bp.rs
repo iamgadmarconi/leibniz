@@ -124,6 +124,7 @@ fn generate_cr3bp_libration_points(
 
 #[pyfunction]
 #[pyo3(signature = (system, family, libration_point, amplitude_x=None, amplitude_y=None, amplitude_z=None, zenith="northern", target_jacobi=None, phi=0.0, psi=0.0))]
+#[expect(clippy::too_many_arguments)]
 fn generate_cr3bp_initial_condition(
     py: Python<'_>,
     system: PyCr3bpSystemInput,
@@ -170,6 +171,7 @@ fn generate_cr3bp_initial_condition(
 
 #[pyfunction]
 #[pyo3(signature = (system, seed, ctx, target_axis="auto", target_parameter=None, step_size=0.01, max_members=30, propagation_steps=1000))]
+#[expect(clippy::too_many_arguments)]
 fn generate_cr3bp_orbit_family(
     py: Python<'_>,
     system: PyCr3bpSystemInput,
@@ -322,6 +324,7 @@ fn generate_cr3bp_center_manifold(
 
 #[pyfunction]
 #[pyo3(signature = (system, libration_point, degree=6, energy=0.7, section_coord="q3", seeding_strategy=None, n_seeds=None, iterations=None))]
+#[expect(clippy::too_many_arguments)]
 fn generate_cr3bp_center_manifold_map(
     py: Python<'_>,
     system: PyCr3bpSystemInput,
@@ -412,6 +415,7 @@ fn lift_cr3bp_center_manifold_map_point<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (system, source_seed, target_seed, source_config, target_config, section, ctx))]
+#[expect(clippy::too_many_arguments)]
 fn generate_cr3bp_heteroclinic_connections(
     py: Python<'_>,
     system: PyCr3bpSystemInput,

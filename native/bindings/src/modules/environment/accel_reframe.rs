@@ -60,6 +60,7 @@ fn pack_accel_result(
     frame_params = None,
     reference_index = 0,
 ))]
+#[expect(clippy::too_many_arguments)]
 fn reframe_accel_diagnostics<'py>(
     py: Python<'py>,
     diagnostics_list: &Bound<'py, PyList>,

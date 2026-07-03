@@ -67,7 +67,7 @@ fn require_full_backend(operation: &str, backend: Backend) -> Result<(), CliErro
 
 /// Lower the shared `propagation` block, run it, and return the resulting
 /// trajectory together with the validated scenario.
-fn propagate_trajectory(
+pub(crate) fn propagate_trajectory(
     dto: AnalysisPropagationDto,
     ctx: Context<'_>,
 ) -> Result<(Trajectory, Validated<ScenarioSpec>), CliError> {
@@ -87,7 +87,7 @@ fn propagate_trajectory(
 /// propagation service rejects `t_eval.len() < 2`, so a non-empty grid is the
 /// established invariant; this guard turns any future violation (or an empty
 /// runtime-accepted-steps grid) into a structured error instead of a panic.
-fn absolute_trajectory_span(trajectory: &Trajectory) -> Result<(f64, f64), CliError> {
+pub(crate) fn absolute_trajectory_span(trajectory: &Trajectory) -> Result<(f64, f64), CliError> {
     let times = trajectory.times();
     let (Some(first), Some(last)) = (times.first(), times.last()) else {
         return Err(CliError::runtime(
@@ -611,8 +611,8 @@ pub fn example(operation: &str) -> Option<Value> {
     }
 }
 
-/// A LEO propagation block shared by the analysis examples.
-fn leo_propagation_block() -> Value {
+/// A LEO propagation block shared by the analysis (and comms) examples.
+pub(crate) fn leo_propagation_block() -> Value {
     json!({
         "spacecraft": { "mass_kg": 500.0, "area_m2": 10.0, "cd": 2.2, "cr": 1.2 },
         "initial_state": {

@@ -652,11 +652,11 @@ mod tests {
             None,
         )
         .expect("finite command should build");
-        let plan = ManeuverPlan::new(vec![finite.inner.clone()])
+        let plan = ManeuverPlan::new(vec![finite.inner])
             .expect("plan should validate")
             .into_inner();
         let result = CorePlanningResult {
-            plan: plan.clone(),
+            plan,
             report: CorePlanningReport {
                 converged: true,
                 recipe_used: "finite".into(),

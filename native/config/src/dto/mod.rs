@@ -8,6 +8,7 @@
 //! and the `Validatable`/`Validated<T>` pattern.
 
 pub mod analysis;
+pub mod comms;
 pub mod cr3bp;
 pub mod dynamics;
 pub mod maneuvers;

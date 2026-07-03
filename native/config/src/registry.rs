@@ -111,7 +111,7 @@ fn run_dynamics(
 
 /// The full, authoritative catalog of operations.
 pub fn operations() -> &'static [OperationInfo] {
-    use crate::operations::{analysis, cr3bp, dynamics, planning, transfers};
+    use crate::operations::{analysis, comms, cr3bp, dynamics, planning, transfers};
     #[cfg(feature = "schema")]
     use crate::schema::{
         TransferFlybySchema, TransferLambertSchema, TransferMgaEnumerationSchema,
@@ -399,6 +399,19 @@ pub fn operations() -> &'static [OperationInfo] {
             example: analysis::example,
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::analysis::GroundTrackDto>,
+        },
+        // Comms
+        OperationInfo {
+            operation: "comms-link-budget",
+            domain: "comms",
+            summary: "Evaluate a static RF link-budget time series over a propagated pass",
+            needs_spice: true,
+            implemented: true,
+            run: comms::run,
+            validate: comms::validate,
+            example: comms::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::comms::CommsLinkBudgetDto>,
         },
         // Planning / discovery
         OperationInfo {

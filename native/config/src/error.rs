@@ -236,7 +236,7 @@ mod tests {
     fn external_error_preserves_source_chain() {
         use std::error::Error as _;
 
-        let io = std::io::Error::new(std::io::ErrorKind::Other, "disk gone");
+        let io = std::io::Error::other("disk gone");
         let leibniz = LeibnizError::External(Box::new(io));
         let cli = CliError::from(leibniz);
         assert_eq!(cli.kind, ErrorKind::Runtime);
