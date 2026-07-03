@@ -141,6 +141,13 @@ pub(crate) fn read_wheel_momenta(layout: RigidBodyLayout, y: &[f64]) -> &[f64] {
     &y[layout.wheel_offset()..layout.gimbal_offset()]
 }
 
+/// Zero-copy hot-path reader for the gimbal angle block (rad).
+#[inline]
+pub(crate) fn read_gimbal_angles(layout: RigidBodyLayout, y: &[f64]) -> &[f64] {
+    debug_assert_eq!(y.len(), layout.dim());
+    &y[layout.gimbal_offset()..layout.dim()]
+}
+
 /// Zero-copy view of the leading translational block: `None` for
 /// attitude-only layouts, length 6 (or 7 with mass) when coupled.
 #[inline]

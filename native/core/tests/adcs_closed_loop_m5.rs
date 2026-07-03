@@ -61,6 +61,7 @@ fn wheel_suite() -> ActuatorSuiteSpec {
         magnetorquers: Vec::new(),
         magnetic_field: None,
         rcs: None,
+        cmgs: Vec::new(),
     }
 }
 
@@ -163,6 +164,10 @@ fn m5_request(
             null_space_unload_per_s: 0.0,
         },
         integrator: AocsSimulationRequest::default_integrator(),
+        slew: None,
+        cmg_allocator: None,
+        momentum_manager: None,
+        coupled: None,
         seed,
     }
 }
@@ -276,7 +281,11 @@ fn assert_nav_bit_identical(a: &AocsSimulationResponse, b: &AocsSimulationRespon
         assert_eq!(x.accepted, y.accepted, "update_records[{i}].accepted");
     }
 
-    assert_eq!(na.dropouts.len(), nb.dropouts.len(), "dropouts length mismatch");
+    assert_eq!(
+        na.dropouts.len(),
+        nb.dropouts.len(),
+        "dropouts length mismatch"
+    );
     for (i, (x, y)) in na.dropouts.iter().zip(&nb.dropouts).enumerate() {
         assert_eq!(x.t_s.to_bits(), y.t_s.to_bits(), "dropouts[{i}].t_s");
         assert_eq!(x.sensor, y.sensor, "dropouts[{i}].sensor");
@@ -290,8 +299,18 @@ fn assert_nav_bit_identical(a: &AocsSimulationResponse, b: &AocsSimulationRespon
 #[test]
 fn two_identical_m5_runs_are_bit_identical() {
     let tick_count = 100;
-    let first = simulate(m5_request(42, tick_count, 0.0, AocsEnvironmentSpec::default()));
-    let second = simulate(m5_request(42, tick_count, 0.0, AocsEnvironmentSpec::default()));
+    let first = simulate(m5_request(
+        42,
+        tick_count,
+        0.0,
+        AocsEnvironmentSpec::default(),
+    ));
+    let second = simulate(m5_request(
+        42,
+        tick_count,
+        0.0,
+        AocsEnvironmentSpec::default(),
+    ));
 
     // The run actually exercised the M5 machinery: covariance-family
     // channels are full and star-tracker updates were fused.
@@ -324,9 +343,19 @@ fn closed_loop_dropout_degrades_covariance() {
     // Boresight (+z, identity mounting, inertial hold at identity) stares
     // at the sun: every due star-tracker sample violates the 0.3 rad sun
     // exclusion and drops out.
-    let excluded = simulate(m5_request(42, tick_count, 0.3, sun_environment([0.0, 0.0, 1.0])));
+    let excluded = simulate(m5_request(
+        42,
+        tick_count,
+        0.3,
+        sun_environment([0.0, 0.0, 1.0]),
+    ));
     // Identical run with the sun behind (-z): no exclusion, ST updates run.
-    let visible = simulate(m5_request(42, tick_count, 0.3, sun_environment([0.0, 0.0, -1.0])));
+    let visible = simulate(m5_request(
+        42,
+        tick_count,
+        0.3,
+        sun_environment([0.0, 0.0, -1.0]),
+    ));
 
     // Every due ST sample dropped out: one per control tick.
     assert_eq!(

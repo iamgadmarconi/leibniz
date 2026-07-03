@@ -1,14 +1,19 @@
-//! Crate-private telemetry recorder (M4): accumulates per-tick truth and
+//! Crate-private telemetry recorder (M4/M6): accumulates per-tick truth and
 //! FSW outputs into the frozen `AdcsTelemetryView` SoA contract.
 //!
 //! Wheel channels are sample-major flat (`sample * wheel_count + wheel`,
 //! the frozen M0 layout); the recorded wheel torque is the CLAMPED
-//! allocated per-wheel command. `finish` validates the assembled view —
-//! the recorder must never emit an invalid view.
+//! allocated per-wheel command. Desaturation events (M6) are collected in
+//! tick order — the momentum manager runs one hysteresis window at a time
+//! and emits a record only when a window CLOSES, so records arrive
+//! chronological by `start_time_s` with `start_time_s < end_time_s` by
+//! construction (a window closing at tick `k` has `end_time_s = t_k`,
+//! which `AdcsTelemetryView::validate` accepts). `finish` validates the
+//! assembled view — the recorder must never emit an invalid view.
 
 use crate::{
     adcs::{guidance::AttitudeReference, pipeline::FswTickOutput},
-    analysis::adcs::{AdcsTelemetryView, ModeTransitionRecord},
+    analysis::adcs::{AdcsTelemetryView, DesatEventRecord, ModeTransitionRecord},
     math::numerics::quaternion::Quat,
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -27,6 +32,7 @@ pub(crate) struct AocsTelemetryRecorder {
     wheel_momentum_nms: Vec<f64>,
     wheel_torque_nm: Vec<f64>,
     mode_transitions: Vec<ModeTransitionRecord>,
+    desat_events: Vec<DesatEventRecord>,
 }
 
 impl AocsTelemetryRecorder {
@@ -45,6 +51,7 @@ impl AocsTelemetryRecorder {
             wheel_momentum_nms: Vec::with_capacity(sample_capacity * wheel_count),
             wheel_torque_nm: Vec::with_capacity(sample_capacity * wheel_count),
             mode_transitions: Vec::new(),
+            desat_events: Vec::new(),
         }
     }
 
@@ -94,6 +101,10 @@ impl AocsTelemetryRecorder {
         if let Some(record) = &tick.mode_transition {
             self.mode_transitions.push(record.clone());
         }
+        // Desaturation events completed this tick, in tick order. One
+        // hysteresis window is open at a time, so start times are
+        // chronological across ticks by construction (see the module docs).
+        self.desat_events.extend(tick.desat_events.iter().cloned());
         Ok(())
     }
 
@@ -158,7 +169,7 @@ impl AocsTelemetryRecorder {
             wheel_momentum_nms: self.wheel_momentum_nms,
             wheel_torque_nm: self.wheel_torque_nm,
             mode_transitions: self.mode_transitions,
-            desat_events: Vec::new(),
+            desat_events: self.desat_events,
         };
         // The recorder must never emit an invalid view.
         view.validate()?;
@@ -204,6 +215,7 @@ mod tests {
                         .collect(),
                     mtq_dipoles_a_m2: Vec::new(),
                     rcs_throttles: Vec::new(),
+                    cmg_gimbal_rates_rad_s: Vec::new(),
                 },
                 torque_achieved_b_nm: [-0.1 * base, 0.2 * base, -0.3 * base],
                 saturated: false,
@@ -212,6 +224,8 @@ mod tests {
             mode_transition: None,
             dropouts: Vec::new(),
             update_records: Vec::new(),
+            desat_events: Vec::new(),
+            desat_active: false,
         }
     }
 
@@ -319,6 +333,50 @@ mod tests {
                 momenta(tick_count)[w].to_bits(),
             );
         }
+    }
+
+    #[test]
+    fn desat_events_are_collected_in_tick_order_into_a_valid_view() {
+        let mut recorder = AocsTelemetryRecorder::new(WHEEL_COUNT, 5);
+        for k in 0..4_usize {
+            let mut tick = tick_output(k);
+            // Ticks 1 and 3 each close one desaturation window (one window
+            // open at a time, so start times are chronological).
+            if k == 1 {
+                tick.desat_events.push(DesatEventRecord {
+                    start_time_s: 0.0,
+                    end_time_s: 1.0,
+                    delta_momentum_nms: 2.5,
+                });
+            }
+            if k == 3 {
+                tick.desat_events.push(DesatEventRecord {
+                    start_time_s: 2.0,
+                    end_time_s: 3.0,
+                    delta_momentum_nms: 1.25,
+                });
+            }
+            recorder
+                .record_tick(k as f64, QUAT_IDENTITY, [0.0; 3], &momenta(k), &tick)
+                .expect("tick records");
+        }
+        recorder
+            .record_terminal(
+                4.0,
+                QUAT_IDENTITY,
+                [0.0; 3],
+                &momenta(4),
+                &terminal_reference(4),
+            )
+            .expect("terminal records");
+        let view = recorder.finish().expect("finish validates the view");
+        assert_eq!(view.desat_events.len(), 2, "both closed windows surface");
+        assert_eq!(view.desat_events[0].start_time_s, 0.0);
+        assert_eq!(view.desat_events[0].end_time_s, 1.0);
+        assert_eq!(view.desat_events[0].delta_momentum_nms, 2.5);
+        assert_eq!(view.desat_events[1].start_time_s, 2.0);
+        assert_eq!(view.desat_events[1].end_time_s, 3.0);
+        assert_eq!(view.desat_events[1].delta_momentum_nms, 1.25);
     }
 
     #[test]

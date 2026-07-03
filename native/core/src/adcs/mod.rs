@@ -1,6 +1,7 @@
-//! ADCS closed-loop flight-software stack (milestone M5: sensor models,
-//! AOCS environment facade, MEKF estimation, navigation telemetry on top
-//! of the M4 closed loop).
+//! ADCS closed-loop flight-software stack (milestone M6: full controller
+//! set, guidance modes with eigenaxis slew shaping, CMG/MTQ/RCS allocation,
+//! momentum management with desaturation telemetry, and coupled 6DOF truth
+//! — on top of the M4 closed loop and the M5 sensor/MEKF layer).
 //!
 //! Layering: `adcs` depends on `mission`, `dynamics`, `environment`, and
 //! `math` — never the reverse. No serde or PyO3 anywhere in this module
@@ -14,7 +15,9 @@
 //! - Truth/FSW seam: the single shared `ActuatorCommands` struct
 //!   (`dynamics/attitude/commands.rs`) applied through the right-continuous
 //!   ZOH actuator command source.
-//! - Tick order: sense -> estimate -> guide -> control -> allocate.
+//! - Tick order: sense -> estimate -> guide -> control -> momentum ->
+//!   allocate (the momentum stage is skipped bit-identically when no
+//!   momentum manager is configured).
 //! - Determinism: `SeededRng` substreams from `math/rng.rs` only;
 //!   bit-identical replay is a test invariant.
 
@@ -27,19 +30,23 @@ pub mod sensors;
 pub mod simulation;
 
 pub use allocation::{
-    AllocationResult, TorqueAllocator, WheelAllocatorConfig, WheelPseudoinverseAllocator,
+    AllocationFeedback, AllocationResult, CmgSteeringAllocator, CmgSteeringConfig,
+    CompositeAllocator, MtqAllocator, RcsAllocator, RcsAllocatorConfig, TorqueAllocator,
+    WheelAllocatorConfig, WheelPseudoinverseAllocator,
 };
 pub use control::{
-    AttitudeController, ControlInputs, ControllerConfig, ControllerOutput, ControllerRegistry,
-    PdGains, QuaternionFeedbackPd,
+    AttitudeController, BdotConfig, BdotController, ControlInputs, ControllerConfig,
+    ControllerOutput, ControllerRegistry, LqrConfig, LqrController, MomentumManager,
+    MomentumManagerConfig, PdGains, PidController, PidGains, QuaternionFeedbackPd, RcsDesatConfig,
 };
 pub use estimation::{
     AttitudeEstimator, AttitudeTruth, EstimatorUpdateRecord, InitialAttitude, Mekf, MekfConfig,
     NavigationState, PerfectNav, triad_attitude,
 };
 pub use guidance::{
-    AttitudeGuidance, AttitudeReference, GuidanceContext, GuidanceModeConfig, GuidanceModeRegistry,
-    InertialHold, LvlhHold, ModeManager, ModeTimeline, ModeTimelineEntry,
+    AttitudeGuidance, AttitudeReference, Detumble, GroundTargetTrack, GuidanceContext,
+    GuidanceModeConfig, GuidanceModeRegistry, InertialHold, LvlhHold, ModeManager, ModeTimeline,
+    ModeTimelineEntry, QuaternionProfile, SlewConfig, SunPointing, VelocityAligned,
 };
 pub use pipeline::{FswPipeline, FswTickOutput};
 pub use sensors::{
@@ -49,6 +56,6 @@ pub use sensors::{
     SunSensor, build_aocs_environment, build_sensor_suite,
 };
 pub use simulation::{
-    AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService, EstimatorConfig,
-    NavTelemetry, PreparedAocsSimulation,
+    AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService, CoupledTruthConfig,
+    EstimatorConfig, NavTelemetry, PreparedAocsSimulation,
 };

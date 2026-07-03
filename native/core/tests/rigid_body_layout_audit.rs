@@ -275,12 +275,14 @@ fn public_rigid_body_propagation_with_wheel_schedule_round_trips() {
             magnetorquers: Vec::new(),
             magnetic_field: None,
             rcs: None,
+            cmgs: Vec::new(),
         }),
     };
     let wheel_command = |torque_nm: f64| ActuatorCommands {
         wheel_torques_nm: vec![torque_nm],
         mtq_dipoles_a_m2: Vec::new(),
         rcs_throttles: Vec::new(),
+        cmg_gimbal_rates_rad_s: Vec::new(),
     };
     let schedule = ZohCommandSchedule::new(
         vec![0.0, 60.0],

@@ -36,7 +36,8 @@ impl RigidBodySpec {
     /// - `layout.coupled()` must equal `reference_orbit.is_none()` (coupled
     ///   layouts read r,v from the translational base; attitude-only layouts
     ///   need a reference orbit),
-    /// - gimbal (CMG) dynamic states stay rejected until M6,
+    /// - the layout gimbal count must agree with the actuator suite's CMG
+    ///   count (0 when no suite is declared),
     /// - the layout wheel count must agree with the actuator suite's wheel
     ///   count (0 when no suite is declared),
     /// - a present actuator suite spec validates,
@@ -58,12 +59,18 @@ impl RigidBodySpec {
                  (no translational base supplies r, v to torque models)",
             ));
         }
-        // Message kept aligned with RigidBodyDynamics::validate_actuator_support.
-        if self.layout.gimbal_count() > 0 {
-            return Err(LeibnizError::validation(
-                "rigid-body gimbal dynamic states arrive with CMG support (M6); \
-                 M3 layouts require gimbal_count == 0",
-            ));
+        // Messages kept aligned with RigidBodyDynamics::validate_actuator_support.
+        let suite_cmg_count = self
+            .actuators
+            .as_ref()
+            .map_or(0, ActuatorSuiteSpec::cmg_count);
+        if self.layout.gimbal_count() != suite_cmg_count {
+            return Err(LeibnizError::validation(format!(
+                "rigid-body layout gimbal_count {} does not match the actuator \
+                 suite CMG count {}",
+                self.layout.gimbal_count(),
+                suite_cmg_count,
+            )));
         }
         let suite_wheel_count = self
             .actuators
@@ -124,6 +131,24 @@ pub(crate) fn compose_rigid_body(
     environment: Option<&dyn EnvironmentQuery>,
     commands: Option<Arc<dyn ActuatorCommandSource>>,
 ) -> LeibnizResult<Box<dyn PropagationDynamics>> {
+    Ok(Box::new(build_coupled_rigid_body(
+        spec,
+        base,
+        environment,
+        commands,
+    )?))
+}
+
+/// Concrete-typed coupled constructor consumed by the M6 coupled AOCS
+/// simulation service, which needs `RigidBodyDynamics::set_command_source`;
+/// the boxed [`compose_rigid_body`] wrapper remains the propagation-service
+/// entry (mirrors [`build_attitude_only_rigid_body`]).
+pub(crate) fn build_coupled_rigid_body(
+    spec: &RigidBodySpec,
+    base: Box<dyn PropagationDynamics>,
+    environment: Option<&dyn EnvironmentQuery>,
+    commands: Option<Arc<dyn ActuatorCommandSource>>,
+) -> LeibnizResult<RigidBodyDynamics> {
     spec.validate()?;
     if !spec.layout.coupled() {
         return Err(LeibnizError::validation(
@@ -133,14 +158,14 @@ pub(crate) fn compose_rigid_body(
     }
     let actuators = build_actuator_suite(spec, environment, commands.as_ref())?;
     let torques = build_torque_models(&spec.torques, &spec.mass_properties, environment)?;
-    Ok(Box::new(RigidBodyDynamics::coupled(
+    RigidBodyDynamics::coupled(
         base,
         &spec.mass_properties,
         spec.layout,
         torques,
         actuators,
         commands,
-    )?))
+    )
 }
 
 /// Build attitude-only rigid-body dynamics (no translational base; the
@@ -235,6 +260,34 @@ mod tests {
             magnetorquers: Vec::new(),
             magnetic_field: None,
             rcs: None,
+            cmgs: Vec::new(),
+        }
+    }
+
+    /// CMG-only actuator suite spec with `count` CMGs whose gimbal axes are
+    /// z-tilted and wheel axes tangential (unit + orthogonal by
+    /// construction).
+    fn cmg_suite_spec(count: usize) -> ActuatorSuiteSpec {
+        ActuatorSuiteSpec {
+            reaction_wheels: Vec::new(),
+            magnetorquers: Vec::new(),
+            magnetic_field: None,
+            rcs: None,
+            cmgs: (0..count)
+                .map(|j| {
+                    let psi = std::f64::consts::FRAC_PI_2 * j as f64;
+                    let beta = 54.73_f64.to_radians();
+                    crate::mission::attitude::CmgSpec::new(
+                        format!("cmg-{j}"),
+                        [beta.sin() * psi.cos(), beta.sin() * psi.sin(), beta.cos()],
+                        [-psi.sin(), psi.cos(), 0.0],
+                        5.0,
+                        1.5,
+                        None,
+                    )
+                    .expect("cmg spec should build")
+                })
+                .collect(),
         }
     }
 
@@ -256,6 +309,7 @@ mod tests {
             wheel_torques_nm,
             mtq_dipoles_a_m2: Vec::new(),
             rcs_throttles: Vec::new(),
+            cmg_gimbal_rates_rad_s: Vec::new(),
         }))
     }
 
@@ -343,12 +397,35 @@ mod tests {
             .validate()
             .expect("matching layout/suite wheel counts should validate");
 
-        // Gimbal (CMG) states are an M6 feature.
+        // Gimbal states in the layout demand an actuator suite with the
+        // same CMG count; the mismatch names both counts.
         let err = unwrap_err(
             spec(layout(false, 0, 1), Some(kepler())).validate(),
-            "gimbal_count 1 in M3",
+            "gimbal_count 1 without an actuator suite",
         );
-        assert!(err.to_string().contains("M6"), "unexpected error: {err}",);
+        assert!(
+            err.to_string().contains("gimbal_count 1") && err.to_string().contains("CMG count 0"),
+            "error must name both gimbal/CMG counts: {err}",
+        );
+
+        // Suite/layout CMG-count mismatch is symmetric.
+        let mut cmg_mismatched = spec(layout(false, 0, 2), Some(kepler()));
+        cmg_mismatched.actuators = Some(cmg_suite_spec(1));
+        let err = unwrap_err(
+            cmg_mismatched.validate(),
+            "2-gimbal layout with a 1-CMG suite",
+        );
+        assert!(
+            err.to_string().contains("gimbal_count 2") && err.to_string().contains("CMG count 1"),
+            "error must name both gimbal/CMG counts: {err}",
+        );
+
+        // A matching CMG suite makes gimbal states valid.
+        let mut cmg_matched = spec(layout(false, 0, 2), Some(kepler()));
+        cmg_matched.actuators = Some(cmg_suite_spec(2));
+        cmg_matched
+            .validate()
+            .expect("matching layout/suite CMG counts should validate");
 
         // Invalid actuator suite specs propagate (MTQs without a field).
         let mut bad_suite = spec(layout(false, 0, 0), Some(kepler()));
@@ -360,6 +437,7 @@ mod tests {
             ],
             magnetic_field: None,
             rcs: None,
+            cmgs: Vec::new(),
         });
         assert!(bad_suite.validate().is_err(), "invalid actuator suite");
 

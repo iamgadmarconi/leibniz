@@ -375,7 +375,7 @@ mod tests {
             Arc::new(
                 ZohCommandSchedule::new(
                     vec![0.0],
-                    vec![ActuatorCommands::zeros(wheel_count, 0, 0)],
+                    vec![ActuatorCommands::zeros(wheel_count, 0, 0, 0)],
                 )
                 .expect("schedule should build"),
             )
@@ -457,6 +457,7 @@ mod tests {
                     magnetorquers: Vec::new(),
                     magnetic_field: None,
                     rcs: None,
+                    cmgs: Vec::new(),
                 }),
             })
             .with_attitude_commands(schedule(1)),

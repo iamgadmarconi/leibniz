@@ -3,7 +3,11 @@
 //! FROZEN quaternion convention: scalar-first Hamilton `[qw, qx, qy, qz]`,
 //! body-to-inertial, home `math/numerics/quaternion.rs`.
 
-use super::{AttitudeGuidance, AttitudeReference, GuidanceContext};
+use super::{
+    AttitudeGuidance, AttitudeReference, GuidanceContext,
+    pointing::{GroundTargetTrack, SunPointing, VelocityAligned},
+    profile::{Detumble, QuaternionProfile},
+};
 use crate::{
     environment::frames::rsw_basis_from_rv,
     math::numerics::{
@@ -147,16 +151,76 @@ pub enum GuidanceModeConfig {
     InertialHold { q_ri: [f64; 4] },
     /// Track the LVLH frame of the reference orbit.
     LvlhHold,
+    /// Point `boresight_b` at the sun, `secondary_b` resolving the roll
+    /// degree of freedom.
+    SunPointing {
+        boresight_b: [f64; 3],
+        secondary_b: [f64; 3],
+    },
+    /// Track a fixed ground target on a rotating spherical central body.
+    GroundTargetTrack {
+        boresight_b: [f64; 3],
+        secondary_b: [f64; 3],
+        target_lat_rad: f64,
+        target_lon_rad: f64,
+        body_radius_km: f64,
+        rotation_rate_rad_s: f64,
+        gmst0_rad: f64,
+    },
+    /// Align `boresight_b` with the inertial velocity direction.
+    VelocityAligned {
+        boresight_b: [f64; 3],
+        secondary_b: [f64; 3],
+    },
+    /// Interpolate a time-tagged reference quaternion track.
+    QuaternionProfile {
+        times_s: Vec<f64>,
+        q_ri: Vec<[f64; 4]>,
+    },
+    /// Rate-damping detumble reference for the B-dot controller (the
+    /// reference echoes the attitude estimate; the controller ignores it).
+    Detumble,
 }
 
 impl GuidanceModeConfig {
-    /// Structural validation of the mode configuration.
+    /// Structural validation of the mode configuration; the M6 variants
+    /// delegate to their constructors' validation.
     pub fn validate(&self) -> LeibnizResult<()> {
         match self {
             GuidanceModeConfig::InertialHold { q_ri } => {
                 require_unit_quat(*q_ri, "inertial hold config")
             }
             GuidanceModeConfig::LvlhHold => Ok(()),
+            GuidanceModeConfig::SunPointing {
+                boresight_b,
+                secondary_b,
+            } => SunPointing::new(*boresight_b, *secondary_b).map(|_| ()),
+            GuidanceModeConfig::GroundTargetTrack {
+                boresight_b,
+                secondary_b,
+                target_lat_rad,
+                target_lon_rad,
+                body_radius_km,
+                rotation_rate_rad_s,
+                gmst0_rad,
+            } => GroundTargetTrack::new(
+                *boresight_b,
+                *secondary_b,
+                *target_lat_rad,
+                *target_lon_rad,
+                *body_radius_km,
+                *rotation_rate_rad_s,
+                *gmst0_rad,
+            )
+            .map(|_| ()),
+            GuidanceModeConfig::VelocityAligned {
+                boresight_b,
+                secondary_b,
+            } => VelocityAligned::new(*boresight_b, *secondary_b).map(|_| ()),
+            GuidanceModeConfig::QuaternionProfile { times_s, q_ri } => {
+                QuaternionProfile::new(times_s.clone(), q_ri.clone()).map(|_| ())
+            }
+            GuidanceModeConfig::Detumble => Ok(()),
         }
     }
 }
@@ -174,6 +238,35 @@ impl GuidanceModeRegistry {
         match config {
             GuidanceModeConfig::InertialHold { q_ri } => Ok(Box::new(InertialHold::new(*q_ri)?)),
             GuidanceModeConfig::LvlhHold => Ok(Box::new(LvlhHold::new())),
+            GuidanceModeConfig::SunPointing {
+                boresight_b,
+                secondary_b,
+            } => Ok(Box::new(SunPointing::new(*boresight_b, *secondary_b)?)),
+            GuidanceModeConfig::GroundTargetTrack {
+                boresight_b,
+                secondary_b,
+                target_lat_rad,
+                target_lon_rad,
+                body_radius_km,
+                rotation_rate_rad_s,
+                gmst0_rad,
+            } => Ok(Box::new(GroundTargetTrack::new(
+                *boresight_b,
+                *secondary_b,
+                *target_lat_rad,
+                *target_lon_rad,
+                *body_radius_km,
+                *rotation_rate_rad_s,
+                *gmst0_rad,
+            )?)),
+            GuidanceModeConfig::VelocityAligned {
+                boresight_b,
+                secondary_b,
+            } => Ok(Box::new(VelocityAligned::new(*boresight_b, *secondary_b)?)),
+            GuidanceModeConfig::QuaternionProfile { times_s, q_ri } => Ok(Box::new(
+                QuaternionProfile::new(times_s.clone(), q_ri.clone())?,
+            )),
+            GuidanceModeConfig::Detumble => Ok(Box::new(Detumble::new())),
         }
     }
 }
@@ -209,6 +302,7 @@ mod tests {
             nav,
             orbit_r_i_km: r_km,
             orbit_v_i_km_s: v_km_s,
+            sun_direction_i: None,
         }
     }
 
@@ -367,11 +461,102 @@ mod tests {
             GuidanceModeRegistry::build(&GuidanceModeConfig::LvlhHold).expect("lvlh hold builds");
         assert_eq!(lvlh.mode_id(), "lvlh_hold");
 
+        let sun = GuidanceModeRegistry::build(&GuidanceModeConfig::SunPointing {
+            boresight_b: [1.0, 0.0, 0.0],
+            secondary_b: [0.0, 1.0, 0.0],
+        })
+        .expect("sun pointing builds");
+        assert_eq!(sun.mode_id(), "sun_pointing");
+
+        let ground = GuidanceModeRegistry::build(&GuidanceModeConfig::GroundTargetTrack {
+            boresight_b: [1.0, 0.0, 0.0],
+            secondary_b: [0.0, 1.0, 0.0],
+            target_lat_rad: 0.3,
+            target_lon_rad: -1.2,
+            body_radius_km: 6378.137,
+            rotation_rate_rad_s: 7.2921159e-5,
+            gmst0_rad: 0.5,
+        })
+        .expect("ground target track builds");
+        assert_eq!(ground.mode_id(), "ground_target_track");
+
+        let velocity = GuidanceModeRegistry::build(&GuidanceModeConfig::VelocityAligned {
+            boresight_b: [0.0, 0.0, 1.0],
+            secondary_b: [1.0, 0.0, 0.0],
+        })
+        .expect("velocity aligned builds");
+        assert_eq!(velocity.mode_id(), "velocity_aligned");
+
+        let profile = GuidanceModeRegistry::build(&GuidanceModeConfig::QuaternionProfile {
+            times_s: vec![0.0, 10.0],
+            q_ri: vec![QUAT_IDENTITY, [0.0, 0.0, 1.0, 0.0]],
+        })
+        .expect("quaternion profile builds");
+        assert_eq!(profile.mode_id(), "quaternion_profile");
+
+        let detumble =
+            GuidanceModeRegistry::build(&GuidanceModeConfig::Detumble).expect("detumble builds");
+        assert_eq!(detumble.mode_id(), "detumble");
+
         assert!(matches!(
             GuidanceModeRegistry::build(&GuidanceModeConfig::InertialHold {
                 q_ri: [1.01, 0.0, 0.0, 0.0],
             }),
             Err(LeibnizError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn config_validate_delegates_to_mode_constructors() {
+        GuidanceModeConfig::SunPointing {
+            boresight_b: [1.0, 0.0, 0.0],
+            secondary_b: [0.0, 1.0, 0.0],
+        }
+        .validate()
+        .expect("valid sun pointing config");
+        assert!(matches!(
+            GuidanceModeConfig::SunPointing {
+                boresight_b: [1.0, 0.0, 0.0],
+                secondary_b: [0.7, 0.7, 0.0],
+            }
+            .validate(),
+            Err(LeibnizError::Validation(_))
+        ));
+
+        assert!(matches!(
+            GuidanceModeConfig::GroundTargetTrack {
+                boresight_b: [1.0, 0.0, 0.0],
+                secondary_b: [0.0, 1.0, 0.0],
+                target_lat_rad: 2.0,
+                target_lon_rad: 0.0,
+                body_radius_km: 6378.137,
+                rotation_rate_rad_s: 7.2921159e-5,
+                gmst0_rad: 0.0,
+            }
+            .validate(),
+            Err(LeibnizError::Validation(_))
+        ));
+
+        assert!(matches!(
+            GuidanceModeConfig::VelocityAligned {
+                boresight_b: [1.1, 0.0, 0.0],
+                secondary_b: [0.0, 1.0, 0.0],
+            }
+            .validate(),
+            Err(LeibnizError::Validation(_))
+        ));
+
+        assert!(matches!(
+            GuidanceModeConfig::QuaternionProfile {
+                times_s: vec![0.0],
+                q_ri: vec![QUAT_IDENTITY],
+            }
+            .validate(),
+            Err(LeibnizError::Validation(_))
+        ));
+
+        GuidanceModeConfig::Detumble
+            .validate()
+            .expect("detumble config is structural-free");
     }
 }

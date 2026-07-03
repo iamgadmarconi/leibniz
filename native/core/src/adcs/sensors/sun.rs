@@ -143,6 +143,7 @@ mod tests {
             q_bi: QUAT_IDENTITY,
             omega_b_rad_s: [0.0; 3],
             wheel_momenta_nms: Vec::new(),
+            gimbal_angles_rad: Vec::new(),
             position_i_km: [7000.0, 0.0, 0.0],
             velocity_i_km_s: [0.0, 7.5, 0.0],
         }

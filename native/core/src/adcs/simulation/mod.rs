@@ -1,4 +1,6 @@
-//! Closed-loop AOCS simulation service (M4).
+//! Closed-loop AOCS simulation service (introduced in M4; extended through
+//! M6 with sensors/estimation, guidance/slew, controllers, momentum
+//! management, and CMG/RCS truth actuators).
 //!
 //! Architecture: a validated [`AocsSimulationRequest`] is compiled by
 //! [`AocsSimulationService::prepare`] into a [`PreparedAocsSimulation`]
@@ -17,8 +19,7 @@
 //! Tick times are computed multiplicatively (never accumulated), and the
 //! only RNG streams are the per-sensor substreams
 //! `SeededRng::substream(seed, "adcs.sensors.<name>")` derived by the
-//! `FswPipeline` — none exist in M4 because the sensor list is empty (the
-//! seed plumbing is frozen for M5).
+//! `FswPipeline` (empty sensor lists derive no streams).
 
 pub mod nav_telemetry;
 pub mod request;
@@ -26,5 +27,5 @@ pub mod service;
 pub(crate) mod telemetry;
 
 pub use nav_telemetry::NavTelemetry;
-pub use request::{AocsSimulationRequest, EstimatorConfig};
+pub use request::{AocsSimulationRequest, CoupledTruthConfig, EstimatorConfig};
 pub use service::{AocsSimulationResponse, AocsSimulationService, PreparedAocsSimulation};

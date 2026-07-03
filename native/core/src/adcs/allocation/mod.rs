@@ -1,5 +1,6 @@
-//! Torque allocation layer (M4): map controller outputs onto actuator
-//! commands (sense -> estimate -> guide -> control -> ALLOCATE).
+//! Torque allocation layer (M4 wheels; M6 CMG/MTQ/RCS/composite): map
+//! controller outputs onto actuator commands (sense -> estimate -> guide
+//! -> control -> momentum -> ALLOCATE).
 //!
 //! `ActuatorCommands` (`dynamics/attitude/commands.rs`) is THE single
 //! command struct shared by dynamics and FSW (frozen seam). SI units:
@@ -10,6 +11,16 @@
 //! the wheel set is `-sum_i s_i u_i`, so realizing a desired body torque
 //! `tau` requires motor torques `u = -A_pinv tau`, where `A` is the 3xN
 //! matrix whose column `i` is the unit spin axis `s_i`.
+
+pub mod cmg;
+pub mod composite;
+pub mod mtq;
+pub mod rcs;
+
+pub use cmg::{CmgSteeringAllocator, CmgSteeringConfig};
+pub use composite::CompositeAllocator;
+pub use mtq::MtqAllocator;
+pub use rcs::{RcsAllocator, RcsAllocatorConfig};
 
 use super::control::ControllerOutput;
 use crate::{
@@ -54,9 +65,9 @@ impl WheelAllocatorConfig {
 /// Result of one allocation tick.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AllocationResult {
-    /// Actuator commands (the frozen truth/FSW seam struct):
-    /// `wheel_torques_nm` filled; `mtq_dipoles_a_m2` and `rcs_throttles`
-    /// empty in M4.
+    /// Actuator commands (the frozen truth/FSW seam struct). Each
+    /// allocator fills its own channel(s); the M6 `CompositeAllocator`
+    /// merges wheel/CMG, MTQ, and RCS channels into one suite-shaped set.
     pub commands: ActuatorCommands,
     /// Net platform torque the clamped commands realize, N*m body frame
     /// (`-A u_clamped`, recomputed AFTER clamping — equals the requested
@@ -71,6 +82,24 @@ pub struct AllocationResult {
     pub singularity_measure: f64,
 }
 
+/// Per-tick plant feedback handed to a [`TorqueAllocator`] (scaffold-frozen
+/// M6 shape; lifetime-parameterized like `ControlInputs`).
+#[derive(Debug, Clone)]
+pub struct AllocationFeedback<'a> {
+    /// Current absolute axial wheel momenta, N*m*s, one per wheel.
+    pub wheel_momenta_nms: &'a [f64],
+    /// Current CMG gimbal angles, rad, one per gimbal (empty without CMGs).
+    pub gimbal_angles_rad: &'a [f64],
+    /// FSW-side body-frame magnetic field, tesla (environment field rotated
+    /// with the ESTIMATED attitude); `None` without a field model.
+    pub b_field_b_t: Option<[f64; 3]>,
+    /// Torque request routed to the RCS by the momentum manager, N*m body
+    /// frame; `None` when no desaturation stage is active.
+    pub rcs_torque_request_b_nm: Option<[f64; 3]>,
+    /// Control tick length, seconds.
+    pub dt_s: f64,
+}
+
 /// Torque allocator seam.
 pub trait TorqueAllocator: Send {
     /// Stable allocator identifier.
@@ -80,7 +109,7 @@ pub trait TorqueAllocator: Send {
     fn allocate(
         &mut self,
         output: &ControllerOutput,
-        wheel_momenta_nms: &[f64],
+        feedback: &AllocationFeedback<'_>,
     ) -> LeibnizResult<AllocationResult>;
 }
 
@@ -228,8 +257,12 @@ impl TorqueAllocator for WheelPseudoinverseAllocator {
     fn allocate(
         &mut self,
         output: &ControllerOutput,
-        wheel_momenta_nms: &[f64],
+        feedback: &AllocationFeedback<'_>,
     ) -> LeibnizResult<AllocationResult> {
+        // Only the wheel momenta channel of the feedback is consumed here;
+        // the M6 fields (gimbal angles, field, RCS request, dt) are for the
+        // CMG / MTQ / RCS / composite allocators.
+        let wheel_momenta_nms = feedback.wheel_momenta_nms;
         // (a) Deliberately no wildcard arm: a new ControllerOutput variant
         // must decide its allocation story at compile time.
         let tau = match output {
@@ -361,6 +394,18 @@ mod tests {
         ControllerOutput::BodyTorque { torque_b_nm: tau }
     }
 
+    /// Wheel-only feedback: empty gimbal slice, no field, no RCS request,
+    /// dt 1.0 s.
+    fn feedback(wheel_momenta_nms: &[f64]) -> AllocationFeedback<'_> {
+        AllocationFeedback {
+            wheel_momenta_nms,
+            gimbal_angles_rad: &[],
+            b_field_b_t: None,
+            rcs_torque_request_b_nm: None,
+            dt_s: 1.0,
+        }
+    }
+
     /// Assert `err` is a validation error whose message contains every
     /// needle.
     fn expect_validation_containing(err: LeibnizError, needles: &[&str]) {
@@ -385,7 +430,7 @@ mod tests {
 
         let tau = [0.01, -0.02, 0.015];
         let result = allocator
-            .allocate(&body_torque(tau), &[0.0; 3])
+            .allocate(&body_torque(tau), &feedback(&[0.0; 3]))
             .expect("allocation succeeds");
 
         for (i, &tau_i) in tau.iter().enumerate() {
@@ -418,7 +463,7 @@ mod tests {
             WheelPseudoinverseAllocator::new(&pyramid(), config(0.0)).expect("pyramid builds");
         let tau = [0.01, -0.02, 0.015];
         let result = allocator
-            .allocate(&body_torque(tau), &[0.0; 4])
+            .allocate(&body_torque(tau), &feedback(&[0.0; 4]))
             .expect("allocation succeeds");
 
         // nalgebra Moore-Penrose oracle: u = -pinv(A) tau.
@@ -461,7 +506,7 @@ mod tests {
         let mut allocator =
             WheelPseudoinverseAllocator::new(&wheels, config(0.05)).expect("pyramid builds");
         let result = allocator
-            .allocate(&body_torque([0.0; 3]), &h)
+            .allocate(&body_torque([0.0; 3]), &feedback(&h))
             .expect("allocation succeeds");
 
         // Null-space term adds zero net body torque.
@@ -494,7 +539,7 @@ mod tests {
         let mut disabled =
             WheelPseudoinverseAllocator::new(&wheels, config(0.0)).expect("pyramid builds");
         let zero = disabled
-            .allocate(&body_torque([0.0; 3]), &h)
+            .allocate(&body_torque([0.0; 3]), &feedback(&h))
             .expect("allocation succeeds");
         assert!(
             zero.commands.wheel_torques_nm.iter().all(|&u| u == 0.0),
@@ -509,7 +554,7 @@ mod tests {
             .expect("identity triad builds");
         let tau = [0.5, 0.0, 0.0];
         let result = allocator
-            .allocate(&body_torque(tau), &[0.0; 3])
+            .allocate(&body_torque(tau), &feedback(&[0.0; 3]))
             .expect("allocation succeeds");
 
         // Realizing +x platform torque needs u_x = -0.5 (sign contract),
@@ -564,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn dipole_and_both_outputs_rejected_until_m6() {
+    fn wheel_primary_rejects_dipole_and_both_outputs() {
         let mut allocator = WheelPseudoinverseAllocator::new(&identity_triad(0.2), config(0.0))
             .expect("identity triad builds");
 
@@ -572,8 +617,8 @@ mod tests {
             dipole_a_m2: [1.0, 0.0, 0.0],
         };
         let err = allocator
-            .allocate(&dipole, &[0.0; 3])
-            .expect_err("Dipole must be rejected until M6");
+            .allocate(&dipole, &feedback(&[0.0; 3]))
+            .expect_err("Dipole must be rejected by the wheel-primary allocator");
         expect_validation_containing(err, &["M6"]);
 
         let both = ControllerOutput::Both {
@@ -581,8 +626,8 @@ mod tests {
             dipole_a_m2: [1.0, 0.0, 0.0],
         };
         let err = allocator
-            .allocate(&both, &[0.0; 3])
-            .expect_err("Both must be rejected until M6");
+            .allocate(&both, &feedback(&[0.0; 3]))
+            .expect_err("Both must be rejected by the wheel-primary allocator");
         expect_validation_containing(err, &["M6"]);
     }
 
@@ -591,7 +636,7 @@ mod tests {
         let mut allocator = WheelPseudoinverseAllocator::new(&identity_triad(0.2), config(0.0))
             .expect("identity triad builds");
         let err = allocator
-            .allocate(&body_torque([0.01, 0.0, 0.0]), &[0.0, 0.0])
+            .allocate(&body_torque([0.01, 0.0, 0.0]), &feedback(&[0.0, 0.0]))
             .expect_err("2-entry momentum slice must be rejected");
         expect_validation_containing(err, &["length 2", "wheel count 3"]);
     }
@@ -615,7 +660,7 @@ mod tests {
         let mut allocator = WheelPseudoinverseAllocator::new(&identity_triad(0.2), config(0.0))
             .expect("identity triad builds");
         let err = allocator
-            .allocate(&body_torque([f64::NAN, 0.0, 0.0]), &[0.0; 3])
+            .allocate(&body_torque([f64::NAN, 0.0, 0.0]), &feedback(&[0.0; 3]))
             .expect_err("non-finite torque must be rejected");
         expect_validation_containing(err, &["finite"]);
     }

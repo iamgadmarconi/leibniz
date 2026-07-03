@@ -9,18 +9,24 @@
 //! fresh identical substream's first draw; produced samples are replayed
 //! draw-for-draw from a cloned substream.
 
-use native_core::adcs::{
-    AocsEnvironment, AttitudeSensor, AttitudeTruth, MagnetometerSensor, MeasurementKind,
-    OrbitKnowledgeSensor, SensorSuiteSpec, StarTrackerSensor, SunSensor, build_sensor_suite,
-};
-use native_core::math::numerics::math::{add3, dot3, mul_mat3_vec3, normalize3};
-use native_core::math::numerics::quaternion::{
-    QUAT_IDENTITY, Quat, quat_error, quat_from_axis_angle, quat_rotate_inv, quat_rotation_vector,
-    quat_to_dcm,
-};
-use native_core::math::rng::SeededRng;
-use native_core::mission::attitude::{
-    GyroSpec, MagnetometerSpec, OrbitKnowledgeSpec, StarTrackerSpec, SunSensorSpec,
+use native_core::{
+    adcs::{
+        AocsEnvironment, AttitudeSensor, AttitudeTruth, MagnetometerSensor, MeasurementKind,
+        OrbitKnowledgeSensor, SensorSuiteSpec, StarTrackerSensor, SunSensor, build_sensor_suite,
+    },
+    math::{
+        numerics::{
+            math::{add3, dot3, mul_mat3_vec3, normalize3},
+            quaternion::{
+                QUAT_IDENTITY, Quat, quat_error, quat_from_axis_angle, quat_rotate_inv,
+                quat_rotation_vector, quat_to_dcm,
+            },
+        },
+        rng::SeededRng,
+    },
+    mission::attitude::{
+        GyroSpec, MagnetometerSpec, OrbitKnowledgeSpec, StarTrackerSpec, SunSensorSpec,
+    },
 };
 
 /// Test double for the frozen `AocsEnvironment` trait: settable sun
@@ -61,6 +67,7 @@ fn truth_with(q_bi: Quat, omega_b_rad_s: [f64; 3], position_i_km: [f64; 3]) -> A
         q_bi,
         omega_b_rad_s,
         wheel_momenta_nms: Vec::new(),
+        gimbal_angles_rad: Vec::new(),
         position_i_km,
         velocity_i_km_s: [0.0, 7.5, 0.0],
     }
@@ -213,13 +220,21 @@ fn star_tracker_dropouts_consume_zero_draws() {
     // direction on the +z boresight.
     let truth = truth_with(QUAT_IDENTITY, [0.0; 3], [0.0, 0.0, -7000.0]);
     let mut rng = SeededRng::substream(43, "adcs.sensors.st");
-    assert!(sensor.sample(&truth, &MockEnv::default(), &mut rng).is_none());
+    assert!(
+        sensor
+            .sample(&truth, &MockEnv::default(), &mut rng)
+            .is_none()
+    );
     assert_zero_draws(&mut rng, 43, "adcs.sensors.st");
 
     // (c) Body rate above the tracking limit.
     let truth = truth_with(QUAT_IDENTITY, [1.0, 0.0, 0.0], [7000.0, 0.0, 0.0]);
     let mut rng = SeededRng::substream(47, "adcs.sensors.st");
-    assert!(sensor.sample(&truth, &MockEnv::default(), &mut rng).is_none());
+    assert!(
+        sensor
+            .sample(&truth, &MockEnv::default(), &mut rng)
+            .is_none()
+    );
     assert_zero_draws(&mut rng, 47, "adcs.sensors.st");
 }
 
@@ -232,9 +247,15 @@ fn star_tracker_r_matrix_rotates_with_mounting() {
     let q_bs = quat_from_axis_angle([1.0, 0.0, 0.0], 0.4).expect("q_bs");
     let sigma_cross = 2.0e-4;
     let sigma_roll = 1.0e-3;
-    let mut sensor =
-        StarTrackerSensor::new(&star_tracker_spec(q_bs, sigma_cross, sigma_roll, 0.0, 0.0, 1.0))
-            .expect("sensor");
+    let mut sensor = StarTrackerSensor::new(&star_tracker_spec(
+        q_bs,
+        sigma_cross,
+        sigma_roll,
+        0.0,
+        0.0,
+        1.0,
+    ))
+    .expect("sensor");
 
     let truth = truth_with(QUAT_IDENTITY, [0.0; 3], [7000.0, 0.0, 0.0]);
     let mut rng = SeededRng::substream(53, "adcs.sensors.st");
@@ -600,20 +621,18 @@ fn suite_build_order_is_frozen() {
 
 #[test]
 fn star_tracker_zero_sigma_sample_still_consumes_three_draws() {
-    let mut sensor = StarTrackerSensor::new(&star_tracker_spec(
-        QUAT_IDENTITY,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-    ))
-    .expect("sensor");
+    let mut sensor =
+        StarTrackerSensor::new(&star_tracker_spec(QUAT_IDENTITY, 0.0, 0.0, 0.0, 0.0, 1.0))
+            .expect("sensor");
     let truth = truth_with(QUAT_IDENTITY, [0.0; 3], [7000.0, 0.0, 0.0]);
 
     let mut rng = SeededRng::substream(101, "adcs.sensors.st");
     let mut replay = rng.clone();
-    assert!(sensor.sample(&truth, &MockEnv::default(), &mut rng).is_some());
+    assert!(
+        sensor
+            .sample(&truth, &MockEnv::default(), &mut rng)
+            .is_some()
+    );
 
     replay.gaussian_scaled(0.0);
     replay.gaussian_scaled(0.0);

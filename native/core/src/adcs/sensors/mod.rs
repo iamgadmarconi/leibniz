@@ -187,11 +187,16 @@ mod tests {
             q_bi: [1.0, 0.0, 0.0, 0.0],
             omega_b_rad_s: [0.0; 3],
             wheel_momenta_nms: Vec::new(),
+            gimbal_angles_rad: Vec::new(),
             position_i_km: [7000.0, 0.0, 0.0],
             velocity_i_km_s: [0.0, 7.5, 0.0],
         };
         let mut rng = SeededRng::new(7);
-        assert!(sensor.sample(&truth, &NullAocsEnvironment, &mut rng).is_none());
+        assert!(
+            sensor
+                .sample(&truth, &NullAocsEnvironment, &mut rng)
+                .is_none()
+        );
 
         // A dropout must not disturb the deterministic stream: the next
         // uniform draw matches a fresh generator's first draw bit-for-bit,

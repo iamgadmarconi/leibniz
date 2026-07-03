@@ -1,5 +1,7 @@
-//! FSW pipeline (M4/M5): one control tick in the FROZEN order sense ->
-//! estimate -> guide -> control -> allocate.
+//! FSW pipeline (M4/M5/M6): one control tick in the FROZEN order sense ->
+//! estimate -> guide -> control -> momentum -> allocate (the momentum
+//! stage is skipped — bit-identically — when no momentum manager is
+//! configured).
 //!
 //! FROZEN cadence model (M5): every gyro shares one rate `m x` the control
 //! rate (integer interior multiplicity `m` in `1..=100`); every non-gyro
@@ -26,15 +28,15 @@
 use std::sync::Arc;
 
 use super::{
-    allocation::{AllocationResult, TorqueAllocator},
-    control::{AttitudeController, ControlInputs, ControllerOutput},
+    allocation::{AllocationFeedback, AllocationResult, TorqueAllocator},
+    control::{AttitudeController, ControlInputs, ControllerOutput, MomentumManager},
     estimation::{AttitudeEstimator, AttitudeTruth, EstimatorUpdateRecord, NavigationState},
     guidance::{AttitudeReference, GuidanceContext, ModeManager},
     sensors::{AocsEnvironment, AttitudeSensor, Measurement, SensorDropoutRecord},
 };
 use crate::{
-    analysis::adcs::ModeTransitionRecord,
-    math::rng::SeededRng,
+    analysis::adcs::{DesatEventRecord, ModeTransitionRecord},
+    math::{numerics::quaternion::quat_rotate_inv, rng::SeededRng},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         validation::require_positive_finite,
@@ -61,6 +63,13 @@ pub struct FswTickOutput {
     pub dropouts: Vec<SensorDropoutRecord>,
     /// Estimator per-update diagnostics drained this tick.
     pub update_records: Vec<EstimatorUpdateRecord>,
+    /// Momentum-manager desaturation events completed this tick (REUSED
+    /// `crate::analysis::adcs` record type — single home). Empty when no
+    /// momentum manager is configured or no window closed this tick.
+    pub desat_events: Vec<DesatEventRecord>,
+    /// True while a momentum-manager desaturation window is open this
+    /// tick. Always false when no momentum manager is configured.
+    pub desat_active: bool,
 }
 
 /// Absolute tolerance for the integer cadence checks: the rate ratio
@@ -187,6 +196,10 @@ pub struct FswPipeline {
     controller: Box<dyn AttitudeController>,
     /// Torque allocator mapping controller outputs onto actuator commands.
     allocator: Box<dyn TorqueAllocator>,
+    /// Wheel momentum manager staging MTQ/RCS desaturation between the
+    /// CONTROL and ALLOCATE stages; `None` runs the M5 pipeline
+    /// bit-identically (no momentum stage).
+    momentum: Option<MomentumManager>,
     /// Environmental references handed into every sensor sample.
     environment: Arc<dyn AocsEnvironment>,
     /// Index of the NEXT control tick (cadence state: divisor-`d` channels
@@ -223,6 +236,7 @@ impl FswPipeline {
         mode_manager: ModeManager,
         controller: Box<dyn AttitudeController>,
         allocator: Box<dyn TorqueAllocator>,
+        momentum: Option<MomentumManager>,
         environment: Arc<dyn AocsEnvironment>,
         control_dt_s: f64,
         master_seed: u64,
@@ -265,8 +279,7 @@ impl FswPipeline {
                     Some(_) => {}
                 }
             }
-            let rng =
-                SeededRng::substream(master_seed, &format!("adcs.sensors.{}", sensor.name()));
+            let rng = SeededRng::substream(master_seed, &format!("adcs.sensors.{}", sensor.name()));
             channels.push(SensorChannel {
                 sensor,
                 rng,
@@ -279,6 +292,7 @@ impl FswPipeline {
             mode_manager,
             controller,
             allocator,
+            momentum,
             environment,
             tick_index: 0,
         })
@@ -288,9 +302,10 @@ impl FswPipeline {
     /// manager forgets its active mode (so the next resolve is a first
     /// activation, never a spurious transition), the controller clears any
     /// internal state (integrators, filters), the estimator resets to
-    /// `t_start_s`, and the sensor cadence state (the tick index) rewinds
-    /// to tick 0. A reused pipeline therefore carries no FSW state across
-    /// a restart.
+    /// `t_start_s`, the momentum manager (when configured) clears any open
+    /// desaturation window WITHOUT emitting an event record, and the
+    /// sensor cadence state (the tick index) rewinds to tick 0. A reused
+    /// pipeline therefore carries no FSW state across a restart.
     ///
     /// NOTE: per-sensor INTERNAL state (e.g. the gyro's walked true bias)
     /// does NOT reset here — sensors expose no reset seam by design. A
@@ -298,6 +313,9 @@ impl FswPipeline {
     pub fn initialize(&mut self, t_start_s: f64) -> LeibnizResult<()> {
         self.mode_manager.reset();
         self.controller.reset();
+        if let Some(momentum) = &mut self.momentum {
+            momentum.reset();
+        }
         self.tick_index = 0;
         self.estimator.initialize(t_start_s)
     }
@@ -305,7 +323,7 @@ impl FswPipeline {
     /// Run one tick in the frozen order — the plan's
     /// sense-estimate-guide-control-allocate skeleton:
     ///
-    /// 1. + 2. SENSE + ESTIMATE, interleaved over the truth sub-samples
+    /// 1.-2. SENSE and ESTIMATE, interleaved over the truth sub-samples
     ///    (FROZEN order). `truths` carries the truth samples of one control
     ///    tick — the interior gyro sub-samples plus the tick-boundary
     ///    sample, strictly increasing in time (see the module docs for the
@@ -325,12 +343,17 @@ impl FswPipeline {
     ///    controller state never leaks across mode boundaries).
     /// 4. CONTROL: compute the control command from the estimate and the
     ///    reference.
-    /// 5. ALLOCATE: map the command onto actuator commands.
+    /// 5. MOMENTUM: the momentum manager (when configured) stages MTQ/RCS
+    ///    desaturation from the truth wheel momenta and the same body-frame
+    ///    field handed to CONTROL, merging any desat dipole into the
+    ///    controller output; skipped entirely when no manager is
+    ///    configured (bit-identical M5 behavior).
+    /// 6. ALLOCATE: map the (post-momentum) command onto actuator
+    ///    commands, forwarding any RCS desaturation torque request through
+    ///    the allocation feedback.
     pub fn tick(&mut self, truths: &[AttitudeTruth], dt_s: f64) -> LeibnizResult<FswTickOutput> {
         let truth = truths.last().ok_or_else(|| {
-            LeibnizError::validation(
-                "fsw pipeline: tick requires at least one truth sample",
-            )
+            LeibnizError::validation("fsw pipeline: tick requires at least one truth sample")
         })?;
         for pair in truths.windows(2) {
             if pair[1].t_s <= pair[0].t_s {
@@ -362,7 +385,7 @@ impl FswPipeline {
                     // Due-ness is pure INDEX arithmetic (frozen): a
                     // divisor-d channel is due only at the tick-boundary
                     // sample of every d-th tick (tick 0 due for every d).
-                    SensorCadence::EveryDTicks(d) => is_boundary && tick_index % d == 0,
+                    SensorCadence::EveryDTicks(d) => is_boundary && tick_index.is_multiple_of(d),
                 };
                 if !due {
                     continue;
@@ -400,12 +423,23 @@ impl FswPipeline {
         let update_records = self.estimator.drain_update_records();
         let nav = self.estimator.navigation_state()?;
 
+        // FSW-side environment channels (both computed from the ESTIMATED
+        // attitude / the AOCS environment, never from raw truth attitude):
+        // the sun direction for guidance and the body-frame magnetic field
+        // for control and allocation.
+        let sun_direction_i = self.environment.sun_direction_i(truth.t_s);
+        let b_field_b_t = self
+            .environment
+            .b_field_i_t(truth.t_s, truth.position_i_km)
+            .map(|b_i_t| quat_rotate_inv(nav.q_bi, b_i_t));
+
         // (3) GUIDE.
         let ctx = GuidanceContext {
             t_s: truth.t_s,
             nav: &nav,
             orbit_r_i_km: truth.position_i_km,
             orbit_v_i_km_s: truth.velocity_i_km_s,
+            sun_direction_i,
         };
         let (reference, mode_transition) = self.mode_manager.resolve(&ctx)?;
         if mode_transition.is_some() {
@@ -426,20 +460,54 @@ impl FswPipeline {
             nav: &nav,
             reference: &reference,
             wheel_momenta_nms: &truth.wheel_momenta_nms,
+            b_field_b_t,
         })?;
-        // Deliberately no wildcard arm: a new ControllerOutput variant must
-        // decide its telemetry story at compile time. Dipole and Both are
-        // impossible from the M4 registry (the PD only emits BodyTorque);
-        // the placeholder never reaches telemetry because the M4 wheel
-        // allocator below rejects those variants with a validation error
-        // (allocator errors cover future variants).
-        let torque_cmd_b_nm = match &output {
-            ControllerOutput::BodyTorque { torque_b_nm } => *torque_b_nm,
-            ControllerOutput::Dipole { .. } | ControllerOutput::Both { .. } => [0.0; 3],
+        // (5) MOMENTUM: stage MTQ/RCS desaturation between CONTROL and
+        // ALLOCATE. Skipped — bit-identically — when no manager is
+        // configured. The stage sees the TRUTH wheel momenta and the same
+        // body-frame field handed to ControlInputs.
+        let (output, rcs_torque_request_b_nm, desat_events, desat_active) = match &mut self.momentum
+        {
+            Some(momentum) => {
+                let staged = momentum.stage(
+                    truth.t_s,
+                    dt_s,
+                    &output,
+                    &truth.wheel_momenta_nms,
+                    b_field_b_t,
+                )?;
+                (
+                    staged.output,
+                    staged.rcs_torque_b_nm,
+                    staged.desat_events,
+                    staged.desat_active,
+                )
+            }
+            None => (output, None, Vec::new(), false),
         };
 
-        // (5) ALLOCATE.
-        let allocation = self.allocator.allocate(&output, &truth.wheel_momenta_nms)?;
+        // Commanded-torque telemetry is the body-torque component of the
+        // POST-momentum output. Deliberately no wildcard arm: a new
+        // ControllerOutput variant must decide its telemetry story at
+        // compile time. A pure Dipole command carries no body torque and
+        // records zeros.
+        let torque_cmd_b_nm = match &output {
+            ControllerOutput::BodyTorque { torque_b_nm }
+            | ControllerOutput::Both { torque_b_nm, .. } => *torque_b_nm,
+            ControllerOutput::Dipole { .. } => [0.0; 3],
+        };
+
+        // (6) ALLOCATE.
+        let allocation = self.allocator.allocate(
+            &output,
+            &AllocationFeedback {
+                wheel_momenta_nms: &truth.wheel_momenta_nms,
+                gimbal_angles_rad: &truth.gimbal_angles_rad,
+                b_field_b_t,
+                rcs_torque_request_b_nm,
+                dt_s,
+            },
+        )?;
 
         Ok(FswTickOutput {
             nav,
@@ -450,6 +518,8 @@ impl FswPipeline {
             mode_transition,
             dropouts,
             update_records,
+            desat_events,
+            desat_active,
         })
     }
 
@@ -488,6 +558,7 @@ impl FswPipeline {
             nav: &nav,
             orbit_r_i_km: truth.position_i_km,
             orbit_v_i_km_s: truth.velocity_i_km_s,
+            sun_direction_i: self.environment.sun_direction_i(truth.t_s),
         };
         self.mode_manager.active_reference(&ctx)
     }
@@ -500,14 +571,16 @@ mod tests {
     use super::*;
     use crate::{
         adcs::{
-            allocation::{WheelAllocatorConfig, WheelPseudoinverseAllocator},
-            control::{ControllerConfig, ControllerRegistry, PdGains},
+            allocation::{
+                CompositeAllocator, MtqAllocator, WheelAllocatorConfig, WheelPseudoinverseAllocator,
+            },
+            control::{ControllerConfig, ControllerRegistry, MomentumManagerConfig, PdGains},
             estimation::PerfectNav,
             guidance::{GuidanceModeConfig, ModeTimeline, ModeTimelineEntry},
             sensors::{MeasurementKind, NullAocsEnvironment},
         },
         math::numerics::quaternion::QUAT_IDENTITY,
-        mission::attitude::ReactionWheelSpec,
+        mission::attitude::{MagnetorquerSpec, ReactionWheelSpec},
     };
 
     const MU_EARTH_KM3_S2: f64 = 398600.4418;
@@ -519,6 +592,7 @@ mod tests {
             q_bi: QUAT_IDENTITY,
             omega_b_rad_s: [0.0; 3],
             wheel_momenta_nms: vec![0.0; 3],
+            gimbal_angles_rad: Vec::new(),
             position_i_km: [7000.0, 0.0, 0.0],
             velocity_i_km_s: [0.0, (MU_EARTH_KM3_S2 / 7000.0).sqrt(), 0.0],
         }
@@ -564,7 +638,7 @@ mod tests {
             },
         }])
         .expect("timeline builds");
-        ModeManager::new(&timeline).expect("manager builds")
+        ModeManager::new(&timeline, None).expect("manager builds")
     }
 
     fn two_mode_manager() -> ModeManager {
@@ -581,7 +655,7 @@ mod tests {
             },
         ])
         .expect("timeline builds");
-        ModeManager::new(&timeline).expect("manager builds")
+        ModeManager::new(&timeline, None).expect("manager builds")
     }
 
     /// Test sensor: emits a fixed measurement kind whenever sampled,
@@ -705,10 +779,13 @@ mod tests {
         }
 
         fn propagate_to(&mut self, t_s: f64, gyro: Option<&Measurement>) -> LeibnizResult<()> {
-            self.log.lock().expect("spy log lock").push(SpyEvent::Propagate {
-                t_s,
-                gyro: gyro.cloned(),
-            });
+            self.log
+                .lock()
+                .expect("spy log lock")
+                .push(SpyEvent::Propagate {
+                    t_s,
+                    gyro: gyro.cloned(),
+                });
             Ok(())
         }
 
@@ -766,6 +843,7 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            None,
             Arc::new(NullAocsEnvironment),
             1.0,
             SEED,
@@ -811,6 +889,7 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            None,
             Arc::new(NullAocsEnvironment),
             1.0,
             SEED,
@@ -843,6 +922,7 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            None,
             Arc::new(NullAocsEnvironment),
             1.0,
             SEED,
@@ -867,6 +947,7 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            None,
             Arc::new(NullAocsEnvironment),
             1.0,
             SEED,
@@ -888,6 +969,7 @@ mod tests {
                 resets: Arc::clone(&resets),
             }),
             identity_triad_allocator(),
+            None,
             Arc::new(NullAocsEnvironment),
             1.0,
             SEED,
@@ -913,7 +995,9 @@ mod tests {
         // must be forgotten — no spurious transition record on the first
         // tick after the restart.
         pipeline.initialize(0.0).expect("re-initialize");
-        let restarted = pipeline.tick(&[truth_at(0.0)], 1.0).expect("tick after restart");
+        let restarted = pipeline
+            .tick(&[truth_at(0.0)], 1.0)
+            .expect("tick after restart");
         assert!(
             restarted.mode_transition.is_none(),
             "first tick after re-initialization is a first activation, \
@@ -932,6 +1016,7 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            None,
             Arc::new(NullAocsEnvironment),
             1.0,
             SEED,
@@ -944,25 +1029,41 @@ mod tests {
         // 5x channel and the divisor-2 channel are due (tick 0 is due for
         // every d).
         pipeline.tick(&[truth_at(0.0)], 1.0).expect("tick 0");
-        assert_eq!(count(&fast_draws), 1, "5x sensor sampled at the t_start truth");
+        assert_eq!(
+            count(&fast_draws),
+            1,
+            "5x sensor sampled at the t_start truth"
+        );
         assert_eq!(count(&slow_draws), 1, "divisor-2 sensor due at tick 0");
 
         // Tick 1: five sub-samples (interior grid plus boundary). The 5x
         // channel is sampled at ALL of them; the divisor-2 channel is not
         // due on an odd tick.
-        let truths: Vec<AttitudeTruth> =
-            [1.2, 1.4, 1.6, 1.8, 2.0].iter().map(|&t| truth_at(t)).collect();
+        let truths: Vec<AttitudeTruth> = [1.2, 1.4, 1.6, 1.8, 2.0]
+            .iter()
+            .map(|&t| truth_at(t))
+            .collect();
         pipeline.tick(&truths, 1.0).expect("tick 1");
-        assert_eq!(count(&fast_draws), 6, "5x sensor sampled at all 5 sub-samples");
+        assert_eq!(
+            count(&fast_draws),
+            6,
+            "5x sensor sampled at all 5 sub-samples"
+        );
         assert_eq!(count(&slow_draws), 1, "divisor-2 sensor not due at tick 1");
 
         // Tick 2: the divisor-2 channel is due again, at the boundary
         // sample only.
-        let truths: Vec<AttitudeTruth> =
-            [2.2, 2.4, 2.6, 2.8, 3.0].iter().map(|&t| truth_at(t)).collect();
+        let truths: Vec<AttitudeTruth> = [2.2, 2.4, 2.6, 2.8, 3.0]
+            .iter()
+            .map(|&t| truth_at(t))
+            .collect();
         pipeline.tick(&truths, 1.0).expect("tick 2");
         assert_eq!(count(&fast_draws), 11);
-        assert_eq!(count(&slow_draws), 2, "divisor-2 sensor due only on even ticks");
+        assert_eq!(
+            count(&slow_draws),
+            2,
+            "divisor-2 sensor due only on even ticks"
+        );
     }
 
     #[test]
@@ -976,6 +1077,7 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            None,
             Arc::new(NullAocsEnvironment),
             1.0,
             SEED,
@@ -984,8 +1086,14 @@ mod tests {
         .expect("non-integer multiplicity must be rejected");
         assert!(matches!(err, LeibnizError::Validation(_)));
         let message = err.to_string();
-        assert!(message.contains("bad-fast"), "message names the sensor: {message}");
-        assert!(message.contains("integer"), "message names the rule: {message}");
+        assert!(
+            message.contains("bad-fast"),
+            "message names the sensor: {message}"
+        );
+        assert!(
+            message.contains("integer"),
+            "message names the rule: {message}"
+        );
 
         // 0.3x the control rate: 1/r = 3.33... is not an integer divisor.
         let (bad_slow, _) = logging_sensor_at_rate("bad-slow", star_kind(), 0.3);
@@ -995,6 +1103,7 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            None,
             Arc::new(NullAocsEnvironment),
             1.0,
             SEED,
@@ -1015,6 +1124,7 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            None,
             Arc::new(NullAocsEnvironment),
             1.0,
             SEED,
@@ -1037,6 +1147,7 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            None,
             Arc::new(NullAocsEnvironment),
             1.0,
             SEED,
@@ -1067,6 +1178,7 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            None,
             Arc::new(NullAocsEnvironment),
             1.0,
             SEED,
@@ -1095,6 +1207,7 @@ mod tests {
             two_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            None,
             Arc::new(NullAocsEnvironment),
             1.0,
             SEED,
@@ -1132,5 +1245,320 @@ mod tests {
             "the rotating LVLH reference at t_final must differ from the \
              previous tick's reference",
         );
+    }
+
+    // ------------------------------------------------------------------
+    // M6 momentum stage wiring.
+    // ------------------------------------------------------------------
+
+    /// Test environment: fixed inertial magnetic field, no sun, no eclipse.
+    struct FixedFieldEnvironment {
+        b_i_t: [f64; 3],
+    }
+
+    impl AocsEnvironment for FixedFieldEnvironment {
+        fn sun_direction_i(&self, _t_s: f64) -> Option<[f64; 3]> {
+            None
+        }
+
+        fn shadow_factor(&self, _t_s: f64, _r_i_km: [f64; 3]) -> f64 {
+            1.0
+        }
+
+        fn b_field_i_t(&self, _t_s: f64, _r_i_km: [f64; 3]) -> Option<[f64; 3]> {
+            Some(self.b_i_t)
+        }
+    }
+
+    /// Spy controller emitting a FIXED body torque.
+    struct FixedTorqueController {
+        torque_b_nm: [f64; 3],
+    }
+
+    impl AttitudeController for FixedTorqueController {
+        fn controller_id(&self) -> &'static str {
+            "fixed_torque"
+        }
+
+        fn control(&mut self, _inputs: &ControlInputs<'_>) -> LeibnizResult<ControllerOutput> {
+            Ok(ControllerOutput::BodyTorque {
+                torque_b_nm: self.torque_b_nm,
+            })
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    fn identity_wheels() -> Vec<ReactionWheelSpec> {
+        [
+            ("rw-x", [1.0, 0.0, 0.0]),
+            ("rw-y", [0.0, 1.0, 0.0]),
+            ("rw-z", [0.0, 0.0, 1.0]),
+        ]
+        .iter()
+        .map(|(name, axis)| {
+            ReactionWheelSpec::new(*name, *axis, 0.2, 50.0, 0.05).expect("wheel spec builds")
+        })
+        .collect()
+    }
+
+    fn mtq_triad_allocator() -> MtqAllocator {
+        let mtqs: Vec<MagnetorquerSpec> = [
+            ("mtq-x", [1.0, 0.0, 0.0]),
+            ("mtq-y", [0.0, 1.0, 0.0]),
+            ("mtq-z", [0.0, 0.0, 1.0]),
+        ]
+        .iter()
+        .map(|(name, axis)| MagnetorquerSpec::new(*name, *axis, 1000.0).expect("mtq builds"))
+        .collect();
+        MtqAllocator::new(&mtqs).expect("mtq allocator builds")
+    }
+
+    fn momentum_manager(trigger: f64) -> MomentumManager {
+        MomentumManager::new(
+            &identity_wheels(),
+            MomentumManagerConfig {
+                h_trigger_nms: trigger,
+                h_target_nms: 1.0,
+                k_mtq_per_s: 0.002,
+                rcs: None,
+            },
+        )
+        .expect("momentum manager builds")
+    }
+
+    fn truth_with_momenta(t_s: f64, wheel_momenta_nms: Vec<f64>) -> AttitudeTruth {
+        let mut truth = truth_at(t_s);
+        truth.wheel_momenta_nms = wheel_momenta_nms;
+        truth
+    }
+
+    #[test]
+    fn momentum_stage_runs_between_control_and_allocate_and_surfaces_desat() {
+        let spy_torque = [0.01, 0.02, 0.03];
+        let composite = CompositeAllocator::new(
+            identity_triad_allocator(),
+            3,
+            0,
+            Some(mtq_triad_allocator()),
+            None,
+            0,
+        );
+        let mut pipeline = FswPipeline::new(
+            Vec::new(),
+            Box::new(PerfectNav::new()),
+            inertial_mode_manager(),
+            Box::new(FixedTorqueController {
+                torque_b_nm: spy_torque,
+            }),
+            Box::new(composite),
+            Some(momentum_manager(3.0)),
+            Arc::new(FixedFieldEnvironment {
+                b_i_t: [0.0, 3.0e-5, 0.0],
+            }),
+            1.0,
+            SEED,
+        )
+        .expect("pipeline builds");
+        pipeline.initialize(0.0).expect("initialize");
+
+        // Tick 0: |h| = 4 over the trigger 3 opens a window; the desat
+        // dipole merges into Both, so the body-torque component (the spy
+        // torque) survives into telemetry AND the wheel channel while the
+        // MTQ channel carries the desat dipole.
+        let over = pipeline
+            .tick(&[truth_with_momenta(0.0, vec![4.0, 0.0, 0.0])], 1.0)
+            .expect("tick 0");
+        assert!(over.desat_active, "over-trigger momenta open a window");
+        assert!(over.desat_events.is_empty(), "no window closed yet");
+        for axis in 0..3 {
+            assert_eq!(
+                over.torque_cmd_b_nm[axis].to_bits(),
+                spy_torque[axis].to_bits(),
+                "the body-torque component survives the momentum merge",
+            );
+            assert_eq!(
+                over.allocation.commands.wheel_torques_nm[axis].to_bits(),
+                (-spy_torque[axis]).to_bits(),
+                "identity triad realizes the spy torque (frozen sign contract)",
+            );
+        }
+        // Truth q is identity, so B_b = B_i = [0, 3e-5, 0] and the desat
+        // dipole is 0.002 * cross([4,0,0], B) / |B|^2 ~ [0, 0, 266.67].
+        let dipoles = &over.allocation.commands.mtq_dipoles_a_m2;
+        assert_eq!(dipoles.len(), 3);
+        assert_eq!(dipoles[0], 0.0);
+        assert_eq!(dipoles[1], 0.0);
+        assert!(
+            (dipoles[2] - 266.666_666_666_666_66).abs() <= 1e-9,
+            "desat dipole on +z, got {}",
+            dipoles[2],
+        );
+
+        // Tick 1: |h| = 0.5 under the target 1 closes the window; the
+        // completed event surfaces on THIS tick.
+        let closing = pipeline
+            .tick(&[truth_with_momenta(1.0, vec![0.5, 0.0, 0.0])], 1.0)
+            .expect("tick 1");
+        assert!(!closing.desat_active);
+        assert_eq!(
+            closing.desat_events.len(),
+            1,
+            "the closing tick surfaces the event"
+        );
+        let record = &closing.desat_events[0];
+        assert_eq!(record.start_time_s, 0.0);
+        assert_eq!(record.end_time_s, 1.0);
+        assert!((record.delta_momentum_nms - 3.5).abs() <= 1e-12);
+        assert_eq!(
+            closing.allocation.commands.mtq_dipoles_a_m2,
+            vec![0.0; 3],
+            "a closed window stages no dipole (suite-shaped zeros)",
+        );
+    }
+
+    #[test]
+    fn momentum_none_is_bit_identical_to_a_never_triggering_manager() {
+        // Regression: the momentum stage with no manager must be
+        // bit-identical to the M5 pipeline; a manager that never triggers
+        // must pass everything through bit-identically too.
+        let build = |momentum: Option<MomentumManager>| {
+            let mut pipeline = FswPipeline::new(
+                Vec::new(),
+                Box::new(PerfectNav::new()),
+                inertial_mode_manager(),
+                pd_controller(),
+                identity_triad_allocator(),
+                momentum,
+                Arc::new(FixedFieldEnvironment {
+                    b_i_t: [0.0, 3.0e-5, 0.0],
+                }),
+                1.0,
+                SEED,
+            )
+            .expect("pipeline builds");
+            pipeline.initialize(0.0).expect("initialize");
+            pipeline
+                .tick(&[truth_with_momenta(0.0, vec![0.5, 0.0, 0.0])], 1.0)
+                .expect("tick")
+        };
+
+        let without = build(None);
+        let with_idle = build(Some(momentum_manager(1.0e6)));
+
+        assert!(!without.desat_active && !with_idle.desat_active);
+        assert!(without.desat_events.is_empty() && with_idle.desat_events.is_empty());
+        for axis in 0..4 {
+            assert_eq!(
+                without.nav.q_bi[axis].to_bits(),
+                with_idle.nav.q_bi[axis].to_bits(),
+            );
+            assert_eq!(
+                without.reference.q_ri[axis].to_bits(),
+                with_idle.reference.q_ri[axis].to_bits(),
+            );
+        }
+        for axis in 0..3 {
+            assert_eq!(
+                without.torque_cmd_b_nm[axis].to_bits(),
+                with_idle.torque_cmd_b_nm[axis].to_bits(),
+            );
+            assert_eq!(
+                without.allocation.torque_achieved_b_nm[axis].to_bits(),
+                with_idle.allocation.torque_achieved_b_nm[axis].to_bits(),
+            );
+            assert_eq!(
+                without.allocation.commands.wheel_torques_nm[axis].to_bits(),
+                with_idle.allocation.commands.wheel_torques_nm[axis].to_bits(),
+            );
+        }
+        assert_eq!(without.allocation.saturated, with_idle.allocation.saturated);
+        assert_eq!(
+            without.allocation.singularity_measure.to_bits(),
+            with_idle.allocation.singularity_measure.to_bits(),
+        );
+    }
+
+    /// Spy allocator recording the feedback channels it was handed.
+    struct SpyAllocator {
+        feedback_log: Arc<Mutex<Vec<(Option<[f64; 3]>, Vec<f64>, f64, Option<[f64; 3]>)>>>,
+    }
+
+    impl TorqueAllocator for SpyAllocator {
+        fn allocator_id(&self) -> &'static str {
+            "spy_allocator"
+        }
+
+        fn allocate(
+            &mut self,
+            _output: &ControllerOutput,
+            feedback: &AllocationFeedback<'_>,
+        ) -> LeibnizResult<AllocationResult> {
+            self.feedback_log.lock().expect("spy lock").push((
+                feedback.b_field_b_t,
+                feedback.gimbal_angles_rad.to_vec(),
+                feedback.dt_s,
+                feedback.rcs_torque_request_b_nm,
+            ));
+            Ok(AllocationResult {
+                commands: Default::default(),
+                torque_achieved_b_nm: [0.0; 3],
+                saturated: false,
+                singularity_measure: 1.0,
+            })
+        }
+    }
+
+    #[test]
+    fn allocation_feedback_carries_the_estimated_body_field_and_truth_channels() {
+        let feedback_log = Arc::new(Mutex::new(Vec::new()));
+        let b_i_t = [1.2e-5, -3.4e-5, 2.1e-5];
+        let mut pipeline = FswPipeline::new(
+            Vec::new(),
+            Box::new(PerfectNav::new()),
+            inertial_mode_manager(),
+            pd_controller(),
+            Box::new(SpyAllocator {
+                feedback_log: Arc::clone(&feedback_log),
+            }),
+            None,
+            Arc::new(FixedFieldEnvironment { b_i_t }),
+            1.0,
+            SEED,
+        )
+        .expect("pipeline builds");
+        pipeline.initialize(0.0).expect("initialize");
+
+        let mut truth = truth_at(0.0);
+        truth.q_bi = [0.5, 0.5, 0.5, 0.5]; // Unit, non-identity.
+        truth.gimbal_angles_rad = vec![0.3, -0.2];
+        let dt_s = 0.25;
+        pipeline.tick(&[truth.clone()], dt_s).expect("tick");
+
+        let log = feedback_log.lock().expect("spy lock");
+        assert_eq!(log.len(), 1);
+        let (b_field_b_t, gimbal_angles_rad, fed_dt_s, rcs_request) = &log[0];
+
+        // PerfectNav: nav.q_bi is the truth attitude, so the FSW body
+        // field is quat_rotate_inv(nav.q_bi, B_i), bit-for-bit.
+        let expected_b = quat_rotate_inv(truth.q_bi, b_i_t);
+        let b_field_b_t = b_field_b_t.expect("field model configured");
+        for axis in 0..3 {
+            assert_eq!(
+                b_field_b_t[axis].to_bits(),
+                expected_b[axis].to_bits(),
+                "feedback field must be the estimated-attitude body field",
+            );
+        }
+        assert_eq!(
+            gimbal_angles_rad, &truth.gimbal_angles_rad,
+            "feedback gimbal angles are the truth sample's",
+        );
+        assert_eq!(
+            fed_dt_s.to_bits(),
+            dt_s.to_bits(),
+            "feedback dt is the tick dt"
+        );
+        assert!(rcs_request.is_none(), "no momentum manager: no RCS request");
     }
 }

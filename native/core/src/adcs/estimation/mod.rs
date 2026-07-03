@@ -34,6 +34,12 @@ pub struct AttitudeTruth {
     pub omega_b_rad_s: [f64; 3],
     /// True stored wheel momenta, N*m*s, one per wheel.
     pub wheel_momenta_nms: Vec<f64>,
+    /// True CMG gimbal angles, rad, one per gimbal in suite declaration
+    /// order (M6; empty without CMGs). Decoded from the flat rigid-body
+    /// gimbal block by the simulation service and consumed by the CMG
+    /// steering allocator through `AllocationFeedback::gimbal_angles_rad` —
+    /// estimators never read it.
+    pub gimbal_angles_rad: Vec<f64>,
     /// True inertial position, km.
     pub position_i_km: [f64; 3],
     /// True inertial velocity, km/s.
@@ -221,6 +227,7 @@ mod tests {
             q_bi,
             omega_b_rad_s,
             wheel_momenta_nms: vec![0.05, -0.02],
+            gimbal_angles_rad: Vec::new(),
             position_i_km: [7000.0, 0.0, 0.0],
             velocity_i_km_s: [0.0, 7.5, 0.0],
         }

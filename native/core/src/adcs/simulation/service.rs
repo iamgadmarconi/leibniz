@@ -1,7 +1,21 @@
-//! AOCS closed-loop simulation service (M4/M5): mirrors the propagation
+//! AOCS closed-loop simulation service (M4/M5/M6): mirrors the propagation
 //! service's validated-request + prepare/run split
 //! (`dynamics/propagation/service.rs`), wrapped in
 //! `run_observed("adcs.simulate", ...)`.
+//!
+//! Truth modes (M6): attitude-only truth samples the reference orbit for
+//! position/velocity; coupled truth wraps a two-body translational base
+//! (`ModelFactory` + `align_state_layout` for the mass-carrying layout)
+//! with the rigid-body decorator via `build_coupled_rigid_body`, and reads
+//! position/velocity from the leading translational state block. FROZEN
+//! (M6): initial CMG gimbal angles are ZEROS — the request carries no
+//! initial-gimbal field.
+//!
+//! KNOWLEDGE SEAM (deliberate): the FSW environment's magnetic field
+//! (`AocsEnvironmentSpec.magnetic_field`, what the flight software believes)
+//! and the TRUTH actuator suite's `magnetic_field` (what the magnetorquers
+//! physically actuate against) are configured independently and MAY differ
+//! — that mismatch models magnetic-field knowledge error.
 //!
 //! M5 sensor cadence: each control tick's truth segment is evaluated on
 //! the interior gyro sub-grid. FROZEN grid formula (shared with the
@@ -26,8 +40,12 @@ use super::{
 };
 use crate::{
     adcs::{
-        allocation::WheelPseudoinverseAllocator,
-        control::ControllerRegistry,
+        allocation::{
+            AllocationFeedback, AllocationResult, CmgSteeringAllocator, CompositeAllocator,
+            MtqAllocator, RcsAllocator, RcsAllocatorConfig, TorqueAllocator,
+            WheelPseudoinverseAllocator,
+        },
+        control::{ControllerOutput, ControllerRegistry, MomentumManager},
         estimation::{AttitudeEstimator, AttitudeTruth, Mekf, PerfectNav},
         guidance::ModeManager,
         pipeline::{FswPipeline, FswTickOutput},
@@ -37,11 +55,12 @@ use crate::{
     dynamics::{
         attitude::{
             commands::{ActuatorCommandSource, ActuatorCommands},
-            composition::build_attitude_only_rigid_body,
+            composition::{build_attitude_only_rigid_body, build_coupled_rigid_body},
             reference_orbit::ReferenceOrbit,
             rigid_body::RigidBodyDynamics,
             state,
         },
+        dynamics::{ModelFactory, ModelSpec, service::align_state_layout},
         integrators::IntegratorConfig,
         maneuvers::segment::propagate_segment,
         propagation::EventOptions,
@@ -54,6 +73,8 @@ use crate::{
         errors::{LeibnizError, LeibnizResult},
         observability::run_observed,
         rigid_body_layout::RigidBodyLayout,
+        state_layout::StateLayout,
+        units::GravParam,
         validation::{Validatable, Validated},
     },
 };
@@ -112,11 +133,15 @@ pub struct PreparedAocsSimulation {
     dynamics: RigidBodyDynamics,
     /// Assembled FSW pipeline.
     pipeline: FswPipeline,
-    /// Attitude-only rigid-body layout.
+    /// Rigid-body layout (attitude-only or coupled).
     layout: RigidBodyLayout,
-    /// Reference orbit sampled for guidance context per tick.
-    reference_orbit: ReferenceOrbit,
-    /// Initial flat truth state, canonical order [q(4), omega(3), h_wheels(N)].
+    /// Reference orbit sampled for guidance context per tick; `None` under
+    /// coupled truth (position/velocity decode from the translational state
+    /// block instead).
+    reference_orbit: Option<ReferenceOrbit>,
+    /// Initial flat truth state in the canonical layout order
+    /// `[r(3), v(3)] [m] [q(4), omega(3)] [h_wheels(N)] [delta_gimbals(M)]`
+    /// (attitude-only layouts drop the translational and mass blocks).
     state0: Vec<f64>,
     /// Simulation start time, seconds.
     t_start_s: f64,
@@ -161,9 +186,26 @@ impl AocsSimulationService {
         })?;
 
         // Concrete dynamics (not the boxed wrapper) so the run loop can
-        // swap the held command source between segments. M4 truth is
-        // attitude-only: no environment, and no initial command source.
-        let dynamics = build_attitude_only_rigid_body(&request.rigid_body, None, None)?;
+        // swap the held command source between segments; no environment
+        // (the request rejects Srp torque configs) and no initial command
+        // source. Coupled truth (M6) wraps a two-body translational base —
+        // aligned to the mass-carrying layout via the single
+        // `align_state_layout` promotion seam when has_mass — with the
+        // rigid-body decorator; attitude-only truth builds as in M4/M5.
+        let dynamics = match &request.coupled {
+            Some(coupled) => {
+                let base = ModelFactory::build(&ModelSpec::TwoBody {
+                    mu: GravParam::new(coupled.mu_km3_s2),
+                })?;
+                let base = if layout.has_mass() {
+                    align_state_layout(base, StateLayout::TranslationalMass7)?
+                } else {
+                    base
+                };
+                build_coupled_rigid_body(&request.rigid_body, base, None, None)?
+            }
+            None => build_attitude_only_rigid_body(&request.rigid_body, None, None)?,
+        };
 
         // Compile-checked closed set (no wildcard arm): a new
         // EstimatorConfig variant must not compile until it gets an arm.
@@ -171,21 +213,90 @@ impl AocsSimulationService {
             EstimatorConfig::PerfectNav => Box::new(PerfectNav::new()),
             EstimatorConfig::Mekf(config) => Box::new(Mekf::new(config.clone())?),
         };
-        let mode_manager = ModeManager::new(&request.guidance)?;
+        let mode_manager = ModeManager::new(&request.guidance, request.slew.clone())?;
         let controller = ControllerRegistry::build(&request.controller)?;
         let actuators = request.rigid_body.actuators.as_ref().ok_or_else(|| {
-            // Unreachable: request validation enforces a wheel suite.
+            // Unreachable: request validation enforces an actuator suite.
             LeibnizError::validation(
-                "aocs simulation prepare: rigid_body.actuators must declare a \
-                 reaction-wheel suite",
+                "aocs simulation prepare: rigid_body.actuators must declare an \
+                 actuator suite",
             )
         })?;
-        let allocator =
-            WheelPseudoinverseAllocator::new(&actuators.reaction_wheels, request.allocator)?;
+        // Allocator chain (M6): the primary is the wheel pseudoinverse or —
+        // when a CMG steering config is present — the SR-inverse CMG
+        // steering law; suite magnetorquers add an MTQ stage; an RCS stage
+        // is built only when BOTH an RCS suite and a momentum-manager RCS
+        // desat config exist (RcsAllocatorConfig min_duty is FROZEN at 0.0
+        // for M6 — the DTO surface arrives M7). The composite is shaped by
+        // the LAYOUT wheel/gimbal counts, and the primary is wrapped so its
+        // command channels are always suite-shaped (a CMG primary
+        // zero-fills an optional wheel channel and vice versa).
+        let primary: Box<dyn TorqueAllocator> = match &request.cmg_allocator {
+            Some(config) => Box::new(CmgSteeringAllocator::new(&actuators.cmgs, config.clone())?),
+            None => Box::new(WheelPseudoinverseAllocator::new(
+                &actuators.reaction_wheels,
+                request.allocator,
+            )?),
+        };
+        let primary = SuiteShapedPrimary {
+            inner: primary,
+            wheel_count: layout.wheel_count(),
+            gimbal_count: layout.gimbal_count(),
+        };
+        let mtq = if actuators.magnetorquers.is_empty() {
+            None
+        } else {
+            Some(MtqAllocator::new(&actuators.magnetorquers)?)
+        };
+        let rcs = match (
+            actuators.rcs.as_ref(),
+            request
+                .momentum_manager
+                .as_ref()
+                .and_then(|m| m.rcs.as_ref()),
+        ) {
+            (Some(system), Some(_)) => Some(RcsAllocator::new(
+                system,
+                request.rigid_body.mass_properties.com_offset_b_m(),
+                RcsAllocatorConfig { min_duty: 0.0 },
+            )?),
+            _ => None,
+        };
+        // The composite's throttle channel is shaped by the SUITE thruster
+        // count: a suite can carry an RCS system without an RCS desat
+        // stage (rcs above is None), and the truth-side
+        // `ActuatorSuite::validate_commands` still demands a suite-shaped
+        // throttle vector every tick.
+        let suite_rcs_thruster_count = actuators
+            .rcs
+            .as_ref()
+            .map_or(0, |system| system.thrusters().len());
+        let allocator = CompositeAllocator::new(
+            Box::new(primary),
+            layout.wheel_count(),
+            layout.gimbal_count(),
+            mtq,
+            rcs,
+            suite_rcs_thruster_count,
+        );
+        // Momentum manager (M6): staged between CONTROL and ALLOCATE by the
+        // pipeline; request validation guaranteed a non-empty wheel suite
+        // and at least one desaturation authority.
+        let momentum = match &request.momentum_manager {
+            Some(config) => Some(MomentumManager::new(
+                &actuators.reaction_wheels,
+                config.clone(),
+            )?),
+            None => None,
+        };
         // Frozen per-sensor substream convention: the pipeline derives one
         // stream per sensor, `substream(seed, "adcs.sensors.<name>")`. An
         // empty suite builds no sensors (and thus no streams, no draws) —
         // the M4-equivalent behavior.
+        //
+        // KNOWLEDGE SEAM: this environment is the FSW-side belief
+        // (`request.environment`); the truth suite's `magnetic_field` was
+        // consumed by the dynamics build above and may deliberately differ.
         let sensors = build_sensor_suite(&request.sensors, request.control_dt_s)?;
         let environment = build_aocs_environment(&request.environment)?;
         let pipeline = FswPipeline::new(
@@ -194,30 +305,43 @@ impl AocsSimulationService {
             mode_manager,
             controller,
             Box::new(allocator),
+            momentum,
             environment,
             request.control_dt_s,
             request.seed,
         )?;
 
-        let reference_orbit = request.rigid_body.reference_orbit.clone().ok_or_else(|| {
-            // Unreachable: RigidBodySpec::validate enforces the orbit for
-            // attitude-only layouts.
-            LeibnizError::validation(
-                "aocs simulation prepare: attitude-only rigid_body requires a \
-                 reference orbit",
-            )
-        })?;
+        // Attitude-only truth samples the reference orbit per tick; coupled
+        // truth decodes position/velocity from the translational block.
+        let reference_orbit = match &request.coupled {
+            Some(_) => None,
+            None => Some(request.rigid_body.reference_orbit.clone().ok_or_else(|| {
+                // Unreachable: RigidBodySpec::validate enforces the orbit
+                // for attitude-only layouts.
+                LeibnizError::validation(
+                    "aocs simulation prepare: attitude-only rigid_body requires a \
+                     reference orbit",
+                )
+            })?),
+        };
 
-        // Encode the initial flat state in the canonical attitude-only
-        // order [q(4), omega(3), h_wheels(N)] via the RigidBodyState codec.
+        // Encode the initial flat state in the canonical layout order via
+        // the RigidBodyState codec. Coupled truth seeds the translational
+        // (and mass) blocks from the coupled config. FROZEN (M6): initial
+        // gimbal angles are ZEROS — there is deliberately no request field
+        // for them.
+        let (position_km, velocity_km_s, mass_kg) = match &request.coupled {
+            Some(coupled) => (coupled.r0_km, coupled.v0_km_s, coupled.mass0_kg),
+            None => ([0.0; 3], [0.0; 3], None),
+        };
         let state0 = state::RigidBodyState {
-            position_km: [0.0; 3],
-            velocity_km_s: [0.0; 3],
-            mass_kg: None,
+            position_km,
+            velocity_km_s,
+            mass_kg,
             q_bi: q0,
             omega_b_rad_s: request.omega0_b_rad_s,
             wheel_momenta_nms: request.wheel_momenta0_nms,
-            gimbal_angles_rad: Vec::new(),
+            gimbal_angles_rad: vec![0.0; layout.gimbal_count()],
         }
         .encode(layout)?;
 
@@ -271,8 +395,12 @@ impl AocsSimulationService {
         // exactly the initial state at t_start; tick k > 0 sees the m
         // sub-samples of segment k-1 (interior gyro times plus the
         // boundary truth at t_k).
-        let mut pending_truths =
-            vec![decode_truth(layout, &state, t_start, &prepared.reference_orbit)?];
+        let mut pending_truths = vec![decode_truth(
+            layout,
+            &state,
+            t_start,
+            prepared.reference_orbit.as_ref(),
+        )?];
 
         for k in 0..prepared.tick_count {
             // Multiplicative tick times, never accumulated: the same k
@@ -360,7 +488,7 @@ impl AocsSimulationService {
                     layout,
                     row,
                     segment.times[j],
-                    &prepared.reference_orbit,
+                    prepared.reference_orbit.as_ref(),
                 )?);
             }
 
@@ -381,7 +509,8 @@ impl AocsSimulationService {
         // for rotating references (e.g. LVLH). No navigation row is
         // recorded here: the terminal sample has no FSW tick behind it.
         let t_final_s = t_start + prepared.tick_count as f64 * dt;
-        let terminal_truth = decode_truth(layout, &state, t_final_s, &prepared.reference_orbit)?;
+        let terminal_truth =
+            decode_truth(layout, &state, t_final_s, prepared.reference_orbit.as_ref())?;
         let terminal_reference = prepared.pipeline.terminal_reference(&terminal_truth)?;
         recorder.record_terminal(
             t_final_s,
@@ -403,25 +532,83 @@ impl AocsSimulationService {
     }
 }
 
+/// Suite-shaping primary allocator wrapper: pads the primary's wheel and
+/// CMG gimbal command channels with zeros up to the layout counts, so a
+/// CMG-steering primary alongside an (optional, never-commanded) wheel set
+/// — or a wheel primary alongside idle CMGs — always produces suite-shaped
+/// commands for the truth-side `ActuatorSuite::validate_commands` backstop
+/// and the telemetry recorder. For the M4/M5 wheel-only shape the resize is
+/// a no-op, preserving bit-identical behavior.
+struct SuiteShapedPrimary {
+    inner: Box<dyn TorqueAllocator>,
+    wheel_count: usize,
+    gimbal_count: usize,
+}
+
+impl TorqueAllocator for SuiteShapedPrimary {
+    fn allocator_id(&self) -> &'static str {
+        "suite_shaped_primary"
+    }
+
+    fn allocate(
+        &mut self,
+        output: &ControllerOutput,
+        feedback: &AllocationFeedback<'_>,
+    ) -> LeibnizResult<AllocationResult> {
+        let mut result = self.inner.allocate(output, feedback)?;
+        if result.commands.wheel_torques_nm.len() < self.wheel_count {
+            result
+                .commands
+                .wheel_torques_nm
+                .resize(self.wheel_count, 0.0);
+        }
+        if result.commands.cmg_gimbal_rates_rad_s.len() < self.gimbal_count {
+            result
+                .commands
+                .cmg_gimbal_rates_rad_s
+                .resize(self.gimbal_count, 0.0);
+        }
+        Ok(result)
+    }
+}
+
 /// Decode one truth sample from a flat rigid-body state row via the
 /// `state.rs` readers (RAW-row quaternion projection: `normalized_quat`
-/// normalizes on read without touching the stored row) plus the reference
-/// orbit sampled at `t_s`.
+/// normalizes on read without touching the stored row). Position/velocity
+/// come from the leading translational block for coupled layouts, and from
+/// the reference orbit sampled at `t_s` for attitude-only layouts.
 fn decode_truth(
     layout: RigidBodyLayout,
     y: &[f64],
     t_s: f64,
-    reference_orbit: &ReferenceOrbit,
+    reference_orbit: Option<&ReferenceOrbit>,
 ) -> LeibnizResult<AttitudeTruth> {
     let q_bi = state::normalized_quat(layout, y)?;
     let omega_b_rad_s = state::read_omega(layout, y);
     let wheel_momenta_nms = state::read_wheel_momenta(layout, y).to_vec();
-    let (position_i_km, velocity_i_km_s) = reference_orbit.state_at(t_s)?;
+    let gimbal_angles_rad = state::read_gimbal_angles(layout, y).to_vec();
+    let (position_i_km, velocity_i_km_s) = match state::translational_block(layout, y) {
+        Some(block) => (
+            [block[0], block[1], block[2]],
+            [block[3], block[4], block[5]],
+        ),
+        None => reference_orbit
+            .ok_or_else(|| {
+                // Unreachable: prepare() pairs `None` with coupled layouts,
+                // whose translational block is always present.
+                LeibnizError::validation(
+                    "aocs simulation: attitude-only truth decode requires a \
+                     reference orbit",
+                )
+            })?
+            .state_at(t_s)?,
+    };
     Ok(AttitudeTruth {
         t_s,
         q_bi,
         omega_b_rad_s,
         wheel_momenta_nms,
+        gimbal_angles_rad,
         position_i_km,
         velocity_i_km_s,
     })
@@ -599,6 +786,7 @@ mod tests {
             magnetorquers: Vec::new(),
             magnetic_field: None,
             rcs: None,
+            cmgs: Vec::new(),
         };
         AocsSimulationRequest {
             rigid_body: RigidBodySpec {
@@ -638,6 +826,10 @@ mod tests {
                 null_space_unload_per_s: 0.0,
             },
             integrator: AocsSimulationRequest::default_integrator(),
+            slew: None,
+            cmg_allocator: None,
+            momentum_manager: None,
+            coupled: None,
             seed: 42,
         }
     }
@@ -648,6 +840,7 @@ mod tests {
             wheel_torques_nm: vec![0.1, -0.2, 0.3],
             mtq_dipoles_a_m2: Vec::new(),
             rcs_throttles: Vec::new(),
+            cmg_gimbal_rates_rad_s: Vec::new(),
         };
         let source = HeldCommands(commands.clone());
         for t in [-1.0e9, -1.0, 0.0, 1.0e-9, 42.0, 1.0e9] {
@@ -725,7 +918,10 @@ mod tests {
         );
         assert_eq!(nav.q_est_bi.len(), tick_count);
         assert_eq!(nav.omega_est_b_rad_s.len(), tick_count);
-        assert!(nav.bias_est_rad_s.is_empty(), "PerfectNav has no covariance");
+        assert!(
+            nav.bias_est_rad_s.is_empty(),
+            "PerfectNav has no covariance"
+        );
         assert!(nav.cov_diag.is_empty());
         assert!(nav.attitude_err_rad.is_empty());
         assert!(nav.nees.is_empty());

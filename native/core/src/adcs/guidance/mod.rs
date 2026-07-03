@@ -6,9 +6,15 @@
 //! rad/s^2); translational km, km/s.
 
 pub mod modes;
+pub mod pointing;
+pub mod profile;
+pub mod slew;
 pub mod timeline;
 
 pub use modes::{GuidanceModeConfig, GuidanceModeRegistry, InertialHold, LvlhHold};
+pub use pointing::{GroundTargetTrack, SunPointing, VelocityAligned};
+pub use profile::{Detumble, QuaternionProfile};
+pub use slew::SlewConfig;
 pub use timeline::{ModeManager, ModeTimeline, ModeTimelineEntry};
 
 use super::estimation::NavigationState;
@@ -22,7 +28,8 @@ pub struct AttitudeReference {
     /// Desired body rate expressed in the reference frame, rad/s.
     pub omega_ref_b_rad_s: [f64; 3],
     /// Desired body angular acceleration expressed in the reference frame,
-    /// rad/s^2 (zero for both M4 modes; slot for M6 slew shaping).
+    /// rad/s^2 (zero for all steady modes; populated by M6 eigenaxis slew
+    /// shaping).
     pub alpha_ref_b_rad_s2: [f64; 3],
 }
 
@@ -38,6 +45,10 @@ pub struct GuidanceContext<'a> {
     pub orbit_r_i_km: [f64; 3],
     /// Inertial orbit velocity, km/s.
     pub orbit_v_i_km_s: [f64; 3],
+    /// Unit spacecraft-to-sun direction on J2000 inertial axes, from
+    /// `AocsEnvironment::sun_direction_i`; `None` when no sun model is
+    /// configured.
+    pub sun_direction_i: Option<[f64; 3]>,
 }
 
 /// Attitude guidance mode seam.
