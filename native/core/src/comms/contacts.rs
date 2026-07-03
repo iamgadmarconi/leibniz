@@ -1,0 +1,1212 @@
+//! `ContactService` (C2, plan APPLICATION layer): RF-feasible contact
+//! windows (elevation AND link closure AND optional extra constraints
+//! through the unchanged access engine) plus a per-sample contact series
+//! over a propagated pass.
+//!
+//! FROZEN conventions: time is TDB `et` seconds past J2000;
+//! `margin_db = achieved - required`; the closure switching function is
+//! `g = closure_threshold_db - margin_db` with `g < 0` = access; Doppler
+//! `f_rx = f_tx * (1 - range_rate/c)` with positive range rate = opening;
+//! azimuth from North toward East in `[0, 2*pi)`. Series columns per
+//! sample: `t_et_s` (absolute `et` s), `azimuth_rad` (rad),
+//! `elevation_rad` (rad), `range_km` (km), `range_rate_km_s` (km/s,
+//! positive = opening), `doppler_hz` (Hz, first-order shift `f_rx -
+//! f_tx`), `margin_db` (dB), `above_min_elevation` (station-mask
+//! visibility flag, mirroring the C1 link series: below-mask samples —
+//! including through-the-planet geometry — carry physically meaningless
+//! free-space margins). Fully deterministic (no RNG): bit-identical
+//! replay is a test invariant. The grid-snap and direction-resolution
+//! logic is reused from `comms/link/service.rs` (single home), never
+//! duplicated here.
+
+use crate::{
+    analysis::access::{
+        AccessConfig, AccessConstraint, AccessWindow, ElevationConstraint, StateProvider,
+        compute_access,
+    },
+    comms::{
+        constraints::LinkClosureConstraint,
+        link::{
+            budget::{LinkBudget, LinkSample},
+            service::{LinkBudgetRequest, resolve_link_ends, sample_count},
+        },
+        modem::doppler::doppler_shift_hz,
+    },
+    environment::frames::{FrameAxes, TopocentricFrame, orientation::j2000_to_axes_rotation},
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+        observability::run_observed,
+        validation::{Validatable, Validated},
+    },
+};
+
+/// Validated-input request for one RF-feasible contact search: a link
+/// (trajectory, terminal, RF chains, direction, rate, requirement) plus
+/// the closure threshold and access-engine tuning.
+#[derive(Debug, Clone)]
+pub struct ContactRequest {
+    /// The unidirectional link evaluated over the pass (carries the
+    /// trajectory, ground terminal, spacecraft RF chain, direction, named
+    /// ends, rate, requirement, time span, and sample step).
+    pub link: LinkBudgetRequest,
+    /// Closure threshold, dB: the link closes iff
+    /// `margin_db >= closure_threshold_db` (FROZEN margin sign).
+    pub closure_threshold_db: f64,
+    /// Root-finder / TCA tuning forwarded to the access engine.
+    pub access_config: AccessConfig,
+}
+
+/// One evaluated sample instant of the contact series: topocentric
+/// geometry, first-order Doppler, and the link margin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContactSamplePoint {
+    /// Sample time, absolute `et` seconds (TDB past J2000).
+    pub t_et_s: f64,
+    /// Azimuth from North toward East, rad, in `[0, 2*pi)`.
+    pub azimuth_rad: f64,
+    /// Elevation above the station's local horizon, rad.
+    pub elevation_rad: f64,
+    /// Slant range, km.
+    pub range_km: f64,
+    /// Range rate, km/s (FROZEN sign: positive = opening).
+    pub range_rate_km_s: f64,
+    /// First-order Doppler shift `f_rx - f_tx`, Hz (FROZEN sign:
+    /// `f_rx = f_tx * (1 - range_rate/c)`).
+    pub doppler_hz: f64,
+    /// Link margin, dB (FROZEN sign: `margin_db = achieved - required`).
+    pub margin_db: f64,
+    /// Whether the sample sits at or above the station's minimum elevation
+    /// mask (C1 self-describing-row invariant: below the mask the
+    /// free-space chain still reports large positive margins for
+    /// physically meaningless — e.g. through-the-planet — geometry, so
+    /// consumers must gate margin statistics on this flag).
+    pub above_min_elevation: bool,
+}
+
+/// The contact search result: Brent-refined access windows plus the full
+/// per-sample series (samples in strictly increasing time order).
+#[derive(Debug, Clone)]
+pub struct ContactResult {
+    /// RF-feasible contact windows (elevation AND link closure AND every
+    /// extra constraint, AND semantics through the access engine).
+    pub windows: Vec<AccessWindow>,
+    /// Per-sample geometry/Doppler/margin series over the request span.
+    pub series: Vec<ContactSamplePoint>,
+}
+
+impl Validatable for ContactRequest {
+    /// Validate the request: the embedded [`LinkBudgetRequest`] carries
+    /// the full C1 checks (direction-resolved RF chains, numeric chain
+    /// bounds, finite positive step, span containment in the trajectory
+    /// bounds, station-parent-body frame origin, dimensional-km units,
+    /// sample cap); this adds the closure threshold and access-engine
+    /// tuning checks.
+    fn validate(self) -> LeibnizResult<Validated<Self>> {
+        let Self {
+            link,
+            closure_threshold_db,
+            access_config,
+        } = self;
+
+        // (a) The heavy lifting: full C1 link-request validation.
+        let link = link.validate()?.into_inner();
+
+        // (b) Closure threshold must be finite (the FROZEN switching
+        //     function g = closure_threshold_db - margin_db must stay
+        //     meaningful for Brent).
+        if !closure_threshold_db.is_finite() {
+            return Err(LeibnizError::validation(format!(
+                "contact request closure_threshold_db must be finite, got {closure_threshold_db}"
+            )));
+        }
+
+        // (c) Access-engine tuning: tolerances finite and strictly
+        //     positive, iteration budgets at least 1.
+        for (value, field) in [
+            (access_config.brent_tol_s, "brent_tol_s"),
+            (access_config.tca_tol_s, "tca_tol_s"),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(LeibnizError::validation(format!(
+                    "contact request access_config.{field} must be finite and > 0, got {value}"
+                )));
+            }
+        }
+        for (value, field) in [
+            (access_config.brent_max_iter, "brent_max_iter"),
+            (access_config.tca_max_iter, "tca_max_iter"),
+        ] {
+            if value < 1 {
+                return Err(LeibnizError::validation(format!(
+                    "contact request access_config.{field} must be at least 1, got {value}"
+                )));
+            }
+        }
+
+        Ok(Validated::new(Self {
+            link,
+            closure_threshold_db,
+            access_config,
+        }))
+    }
+}
+
+/// Application service computing RF-feasible contact windows and the
+/// per-sample contact series over a propagated pass.
+pub struct ContactService;
+
+impl ContactService {
+    /// Validate the request, then run the access engine with the
+    /// elevation + link-closure constraints (AND semantics) plus
+    /// `extra_constraints` (in caller order), and evaluate the per-sample
+    /// series on the SAME deterministic grid as the C1 link service.
+    ///
+    /// Observer = spacecraft trajectory, target = ground station (so the
+    /// [`ElevationConstraint`] observer-is-the-spacecraft semantics hold
+    /// and `tca_range_km` is the slant range). Windows are enriched with
+    /// `max_elevation_rad` (max series elevation inside each window, or
+    /// `None` when no sample falls inside — `compute_access` never sets
+    /// it) and `target_id` (the station id); `observer_id` stays `None`
+    /// (the trajectory endpoint has no id).
+    ///
+    /// Errors propagate loudly in the series loop (service convention;
+    /// the fail-safe plus-infinity convention is for constraints only).
+    pub fn compute(
+        request: ContactRequest,
+        extra_constraints: &[&dyn AccessConstraint],
+        ctx: Context<'_>,
+    ) -> LeibnizResult<ContactResult> {
+        run_observed("comms.contacts", || {
+            let request = request.validate()?.into_inner();
+
+            // Resolve ends once (same FROZEN direction logic as
+            // validation) and build the budget once for the whole pass.
+            let (transmitter, tx_antenna, receiver, rx_antenna) = resolve_link_ends(&request.link)?;
+            let budget = LinkBudget::from_ends(
+                transmitter,
+                tx_antenna,
+                receiver,
+                rx_antenna,
+                request.link.bit_rate_bps,
+                request.link.required_ebn0_db,
+            )?;
+
+            // Constraint stack (AND semantics): elevation first, the RF
+            // link-closure gate second, then the caller's extras in order.
+            let station = request.link.terminal.station();
+            let elevation = ElevationConstraint::new(station);
+            let link_gate =
+                LinkClosureConstraint::new(budget.clone(), request.closure_threshold_db)?;
+            let mut constraints: Vec<&dyn AccessConstraint> =
+                Vec::with_capacity(2 + extra_constraints.len());
+            constraints.push(&elevation);
+            constraints.push(&link_gate);
+            constraints.extend_from_slice(extra_constraints);
+
+            // Windows: observer = spacecraft, target = station (the
+            // GroundStationSpec StateProvider impl includes body
+            // rotation in its J2000 state).
+            let mut windows = compute_access(
+                &request.link.trajectory,
+                station,
+                &constraints,
+                request.link.time_span,
+                request.link.sample_step_s,
+                &request.access_config,
+                &ctx,
+            )?;
+
+            // Series over the SAME deterministic grid as C1 (single-home
+            // grid-snap logic; n >= 1 and n <= MAX_LINK_BUDGET_SAMPLES by
+            // validation). Station topocentric frame and body-fixed axes
+            // are hoisted; only the per-epoch rotation varies inside the
+            // loop.
+            let topo = TopocentricFrame::from_geodetic_spherical(
+                station.lat_rad,
+                station.lon_rad,
+                station.alt_km,
+                station.body_radius_km,
+            );
+            let body_axes = FrameAxes::BodyFixed(station.body_name.clone());
+            let min_elevation_rad = station.min_elevation_rad;
+            let (start, end) = request.link.time_span;
+            let n = sample_count(start, end, request.link.sample_step_s) as usize;
+            let mut series = Vec::with_capacity(n);
+            for i in 0..n {
+                let t_et_s = start + (i as f64) * request.link.sample_step_s;
+                // Errors propagate loudly (service convention; fail-safe
+                // +infinity is for constraints only).
+                let state = StateProvider::state_at(&request.link.trajectory, t_et_s, &ctx)?;
+                let xf = j2000_to_axes_rotation(&body_axes, t_et_s, &ctx, None)?;
+                // apply() rotates position AND velocity (rotation_rate),
+                // so the ECEF velocity includes the Earth-rotation
+                // transport term the range-rate/Doppler need.
+                let ecef6 = xf.apply(&state);
+                let aer = topo.azelrange_with_rates(
+                    [ecef6[0], ecef6[1], ecef6[2]],
+                    [ecef6[3], ecef6[4], ecef6[5]],
+                );
+                // IdealPointing v1 seam (zero off-boresight, atmospheric
+                // 0.0); C3/C9 inject through the same LinkSample struct.
+                let margin_db = budget
+                    .evaluate(&LinkSample::ideal_free_space(aer.range_km))
+                    .margin_db;
+                // Documented C4 placeholder: first-order shift only.
+                let doppler_hz = doppler_shift_hz(budget.frequency_hz(), aer.range_rate_km_s);
+                series.push(ContactSamplePoint {
+                    t_et_s,
+                    azimuth_rad: aer.azimuth_rad,
+                    elevation_rad: aer.elevation_rad,
+                    range_km: aer.range_km,
+                    range_rate_km_s: aer.range_rate_km_s,
+                    doppler_hz,
+                    margin_db,
+                    // Same mask rule as the C1 link series (single home for
+                    // the convention: link/service.rs).
+                    above_min_elevation: aer.elevation_rad >= min_elevation_rad,
+                });
+            }
+
+            // Enrich windows: compute_access never sets max_elevation_rad
+            // (documented gotcha), so populate it from the series samples
+            // inside each window (None when no sample falls inside).
+            for window in &mut windows {
+                window.max_elevation_rad = series
+                    .iter()
+                    .filter(|sample| {
+                        sample.t_et_s >= window.start_epoch_et
+                            && sample.t_et_s <= window.end_epoch_et
+                    })
+                    .map(|sample| sample.elevation_rad)
+                    .reduce(f64::max);
+                window.target_id = Some(station.id.clone());
+                window.observer_id = None;
+            }
+
+            Ok(ContactResult { windows, series })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f64::consts::FRAC_PI_2;
+
+    use super::*;
+    use crate::{
+        analysis::coverage::station::GroundStationSpec,
+        comms::{
+            link::{
+                budget::{LinkDirection, fspl_db},
+                pattern::GainPattern,
+            },
+            network::terminal::GroundTerminalSpec,
+        },
+        dynamics::{
+            dynamics::context::{StateLayout, UnitSystem},
+            trajectory::{Trajectory, TrajectoryMetadata},
+        },
+        environment::{
+            bodies::BodyRegistry,
+            frames::{Frame, FrameOrigin, InertialAxes},
+            spice::SpiceBackend,
+        },
+        mission::comms::{
+            AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
+        },
+    };
+
+    // -----------------------------------------------------------------
+    // Per-module SpiceBackend stubs (link/service.rs test idiom)
+    // -----------------------------------------------------------------
+
+    fn identity6() -> [[f64; 6]; 6] {
+        let mut m = [[0.0; 6]; 6];
+        for (i, row) in m.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        m
+    }
+
+    /// SPICE stub whose body-fixed rotation is the identity, so ECEF
+    /// equals J2000, the rotation rate is zero, and the topocentric
+    /// geometry has a closed-form oracle.
+    struct IdentitySpice;
+    impl SpiceBackend for IdentitySpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, _: &str) -> LeibnizResult<String> {
+            Ok("IAU_EARTH".to_string())
+        }
+        fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            unimplemented!()
+        }
+        fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok(identity6())
+        }
+        fn spkezr(&self, _: &str, _: f64, _: &str, _: &str, _: &str) -> LeibnizResult<[f64; 6]> {
+            unimplemented!()
+        }
+    }
+
+    /// SPICE stub for a body-fixed frame rotating uniformly about +Z at
+    /// `omega_rad_s`: `sxform`(body-fixed to J2000) is `[[R, 0], [Rdot, R]]`
+    /// with `R = Rz(omega * et)` (a body-fixed +X unit vector points along
+    /// J2000 `[cos, sin, 0]`), so the inverse transform's rate block feeds
+    /// the Earth-rotation transport term into ECEF velocities. `pxform`
+    /// returns the rotation-only block (what the rate-dropping batch fast
+    /// path would see).
+    struct RotatingSpice {
+        omega_rad_s: f64,
+    }
+    impl SpiceBackend for RotatingSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, _: &str) -> LeibnizResult<String> {
+            Ok("IAU_EARTH".to_string())
+        }
+        fn pxform(&self, _: &str, _: &str, et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            let (s, c) = (self.omega_rad_s * et).sin_cos();
+            Ok([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        }
+        fn sxform(&self, _: &str, _: &str, et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            let (s, c) = (self.omega_rad_s * et).sin_cos();
+            let w = self.omega_rad_s;
+            Ok([
+                [c, -s, 0.0, 0.0, 0.0, 0.0],
+                [s, c, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [-w * s, -w * c, 0.0, c, -s, 0.0],
+                [w * c, -w * s, 0.0, s, c, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
+        }
+        fn spkezr(&self, _: &str, _: f64, _: &str, _: &str, _: &str) -> LeibnizResult<[f64; 6]> {
+            unimplemented!()
+        }
+    }
+
+    /// SPICE stub whose frame queries fail (loud-failure test).
+    struct FailSpice;
+    impl SpiceBackend for FailSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, _: &str) -> LeibnizResult<String> {
+            Err(LeibnizError::runtime("spice frame data unavailable"))
+        }
+        fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            unimplemented!()
+        }
+        fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            Err(LeibnizError::runtime("spice rotation unavailable"))
+        }
+        fn spkezr(&self, _: &str, _: f64, _: &str, _: &str, _: &str) -> LeibnizResult<[f64; 6]> {
+            unimplemented!()
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Fixtures: C1 chain (Gaussian antennas, station at lat 0, lon 0)
+    // plus the analytic straight-line flyby
+    // -----------------------------------------------------------------
+
+    const GROUND_FREQUENCY_HZ: f64 = 7.15e9;
+    const GROUND_POWER_W: f64 = 100.0;
+    const GROUND_PEAK_GAIN_DBI: f64 = 60.0;
+    const GROUND_TEMP_K: f64 = 100.0;
+    const SC_FREQUENCY_HZ: f64 = 8.425e9;
+    const SC_POWER_W: f64 = 20.0;
+    const SC_LINE_LOSS_DB: f64 = 1.5;
+    const SC_PEAK_GAIN_DBI: f64 = 40.0;
+    const BIT_RATE_BPS: f64 = 2.0e6;
+    const REQUIRED_EBN0_DB: f64 = 4.4;
+
+    /// Flyby geometry constants: `y(t) = FLYBY_Y0 + FLYBY_VY * t` km with
+    /// the spacecraft x pinned 1000 km above the station under the
+    /// identity rotation.
+    const FLYBY_Y0_KM: f64 = -3000.0;
+    const FLYBY_VY_KM_S: f64 = 5.0;
+    const FLYBY_ALT_KM: f64 = 1000.0;
+
+    fn gaussian(peak_gain_dbi: f64, half_power_beamwidth_rad: f64) -> GainPattern {
+        GainPattern::Gaussian {
+            peak_gain_dbi,
+            half_power_beamwidth_rad,
+        }
+    }
+
+    fn ground_terminal_with_mask(min_elevation_deg: f64) -> GroundTerminalSpec {
+        let station =
+            GroundStationSpec::new("gs", 0.0, 0.0).with_min_elevation_deg(min_elevation_deg);
+        GroundTerminalSpec::new(station)
+            .with_antennas(vec![
+                AntennaSpec::new(
+                    "dish",
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                    gaussian(GROUND_PEAK_GAIN_DBI, 0.01),
+                    Polarization::Rhcp,
+                )
+                .expect("ground antenna should build"),
+            ])
+            .expect("antennas should validate")
+            .with_transmitters(vec![
+                TransmitterSpec::new("gs-tx", GROUND_FREQUENCY_HZ, GROUND_POWER_W, 0.0, "dish")
+                    .expect("ground transmitter should build"),
+            ])
+            .expect("transmitters should validate")
+            .with_receivers(vec![
+                ReceiverSpec::new(
+                    "gs-rx",
+                    "dish",
+                    ReceiverNoise::SystemNoiseTemperature {
+                        temp_k: GROUND_TEMP_K,
+                    },
+                    0.0,
+                )
+                .expect("ground receiver should build"),
+            ])
+            .expect("receivers should validate")
+    }
+
+    fn ground_terminal() -> GroundTerminalSpec {
+        ground_terminal_with_mask(5.0)
+    }
+
+    fn spacecraft_subsystem() -> CommsSubsystem {
+        CommsSubsystem::new()
+            .with_antennas(vec![
+                AntennaSpec::new(
+                    "hga",
+                    [0.0, 0.0, 1.0],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                    gaussian(SC_PEAK_GAIN_DBI, 0.02),
+                    Polarization::Rhcp,
+                )
+                .expect("spacecraft antenna should build"),
+            ])
+            .expect("antennas should validate")
+            .with_transmitters(vec![
+                TransmitterSpec::new("sc-tx", SC_FREQUENCY_HZ, SC_POWER_W, SC_LINE_LOSS_DB, "hga")
+                    .expect("spacecraft transmitter should build"),
+            ])
+            .expect("transmitters should validate")
+            .with_receivers(vec![
+                ReceiverSpec::new(
+                    "sc-rx",
+                    "hga",
+                    ReceiverNoise::SystemNoiseTemperature { temp_k: 300.0 },
+                    0.5,
+                )
+                .expect("spacecraft receiver should build"),
+            ])
+            .expect("receivers should validate")
+    }
+
+    /// Earth-centered J2000 trajectory with a knot every 60 s of
+    /// `[t_start, t_end]` holding the given per-knot state closure
+    /// (linear resampling reproduces a linear path, so interpolation is
+    /// analytically exact).
+    fn knotted_trajectory(t_end_s: f64, state_at: impl Fn(f64) -> [f64; 6]) -> Trajectory {
+        let n_knots = (t_end_s / 60.0) as usize;
+        let times: Vec<f64> = (0..=n_knots).map(|i| 60.0 * i as f64).collect();
+        let mut states = Vec::with_capacity(times.len() * 6);
+        for &t in &times {
+            states.extend_from_slice(&state_at(t));
+        }
+        let frame = Frame {
+            origin: FrameOrigin::CentralBody("earth".into()),
+            axes: FrameAxes::Inertial(InertialAxes::J2000),
+        };
+        let meta = TrajectoryMetadata {
+            epoch_et: Some(0.0),
+            state_layout: StateLayout::Translational6,
+            accepted_steps: times.len(),
+            rejected_steps: 0,
+        };
+        Trajectory::new(
+            times,
+            states,
+            6,
+            frame,
+            UnitSystem::DimensionalKm,
+            meta,
+            None,
+        )
+        .expect("fixture trajectory should build")
+    }
+
+    /// Spacecraft pinned at [7378.137, 0, 0] km (1000 km above the
+    /// sub-station point under the identity rotation) with the stored
+    /// velocity [0, 0, 7.5] km/s.
+    fn overhead_trajectory() -> Trajectory {
+        knotted_trajectory(600.0, |_| [7378.137, 0.0, 0.0, 0.0, 0.0, 7.5])
+    }
+
+    /// Straight-line flyby over [0, 1200] s: position
+    /// `[7378.137, y0 + vy*t, 0]`, velocity `[0, vy, 0]`. Relative to the
+    /// station ECEF [6378.137, 0, 0] (ENU: east [0,1,0], north [0,0,1],
+    /// up [1,0,0]) the closed forms are `el = asin(1000/range)`,
+    /// `range = sqrt(1000^2 + y^2)`, `range_rate = y*vy/range`.
+    fn flyby_trajectory() -> Trajectory {
+        knotted_trajectory(1200.0, |t| {
+            [
+                7378.137,
+                FLYBY_Y0_KM + FLYBY_VY_KM_S * t,
+                0.0,
+                0.0,
+                FLYBY_VY_KM_S,
+                0.0,
+            ]
+        })
+    }
+
+    /// Flyby downlink with a 30 deg station mask: the elevation-only
+    /// window is `|y| <= 1000/tan(30 deg)`, i.e. approximately
+    /// [253.59, 946.41] s.
+    fn flyby_link_request(required_ebn0_db: f64) -> LinkBudgetRequest {
+        LinkBudgetRequest {
+            trajectory: flyby_trajectory(),
+            terminal: ground_terminal_with_mask(30.0),
+            spacecraft_comms: spacecraft_subsystem(),
+            direction: LinkDirection::Downlink,
+            transmitter: "sc-tx".to_string(),
+            receiver: "gs-rx".to_string(),
+            bit_rate_bps: BIT_RATE_BPS,
+            required_ebn0_db,
+            time_span: (0.0, 1200.0),
+            sample_step_s: 60.0,
+        }
+    }
+
+    /// Rebuild the request's budget exactly the way the service does
+    /// (single-home resolver + from_ends), for in-test oracles.
+    fn budget_of(link: &LinkBudgetRequest) -> LinkBudget {
+        let (transmitter, tx_antenna, receiver, rx_antenna) =
+            resolve_link_ends(link).expect("fixture ends should resolve");
+        LinkBudget::from_ends(
+            transmitter,
+            tx_antenna,
+            receiver,
+            rx_antenna,
+            link.bit_rate_bps,
+            link.required_ebn0_db,
+        )
+        .expect("fixture budget should build")
+    }
+
+    /// `M0 = margin_db + fspl_db` of any evaluated breakdown (constant in
+    /// range under IdealPointing): margin >= T iff range <= r_star with
+    /// `fspl_db(r_star, f) = M0 - T`.
+    fn m0_of(budget: &LinkBudget) -> f64 {
+        let probe = budget.evaluate(&LinkSample::ideal_free_space(1000.0));
+        probe.margin_db + probe.fspl_db
+    }
+
+    /// Required Eb/N0 tuned so `margin(1500 km) = 0`: at closure
+    /// threshold 0 dB the link closes iff range <= 1500 km, making the
+    /// link constraint binding inside the 30 deg elevation window (whose
+    /// edge range is 2000 km).
+    fn tuned_required_ebn0_db() -> f64 {
+        let base = flyby_link_request(REQUIRED_EBN0_DB);
+        let budget = budget_of(&base);
+        REQUIRED_EBN0_DB + (m0_of(&budget) - fspl_db(1500.0, budget.frequency_hz()))
+    }
+
+    fn flyby_contact_request(closure_threshold_db: f64) -> ContactRequest {
+        ContactRequest {
+            link: flyby_link_request(tuned_required_ebn0_db()),
+            closure_threshold_db,
+            access_config: AccessConfig::default(),
+        }
+    }
+
+    fn overhead_contact_request() -> ContactRequest {
+        ContactRequest {
+            link: LinkBudgetRequest {
+                trajectory: overhead_trajectory(),
+                terminal: ground_terminal(),
+                spacecraft_comms: spacecraft_subsystem(),
+                direction: LinkDirection::Downlink,
+                transmitter: "sc-tx".to_string(),
+                receiver: "gs-rx".to_string(),
+                bit_rate_bps: BIT_RATE_BPS,
+                required_ebn0_db: REQUIRED_EBN0_DB,
+                time_span: (0.0, 600.0),
+                sample_step_s: 60.0,
+            },
+            closure_threshold_db: 0.0,
+            access_config: AccessConfig::default(),
+        }
+    }
+
+    fn compute_with_identity_spice(request: ContactRequest) -> LeibnizResult<ContactResult> {
+        let spice = IdentitySpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        ContactService::compute(request, &[], ctx)
+    }
+
+    /// Elevation-only baseline on the identical observer/target/span/
+    /// step/config (the milestone comparison oracle).
+    fn elevation_only_windows(
+        request: &ContactRequest,
+        config: &AccessConfig,
+        ctx: &Context<'_>,
+    ) -> Vec<AccessWindow> {
+        let elevation = ElevationConstraint::new(request.link.terminal.station());
+        let constraints: [&dyn AccessConstraint; 1] = [&elevation];
+        compute_access(
+            &request.link.trajectory,
+            request.link.terminal.station(),
+            &constraints,
+            request.link.time_span,
+            request.link.sample_step_s,
+            config,
+            ctx,
+        )
+        .expect("elevation-only access should compute")
+    }
+
+    fn expect_rejection(request: ContactRequest, needle: &str) {
+        let err = request
+            .validate()
+            .map(|_| ())
+            .expect_err("expected a validation rejection");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(needle),
+            "message '{msg}' should contain '{needle}'"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Tests
+    // -----------------------------------------------------------------
+
+    /// MILESTONE KEY TEST: with a hugely negative closure threshold the
+    /// link gate is never binding, so the contact windows equal the
+    /// elevation-only windows BIT-FOR-BIT (the composite AND g is
+    /// max(g_elev, hugely-negative) = g_elev, so Brent takes the
+    /// identical path).
+    #[test]
+    fn equivalence_when_margin_huge() {
+        let spice = IdentitySpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+
+        let request = flyby_contact_request(-1.0e6);
+        let expected = elevation_only_windows(&request, &request.access_config, &ctx);
+
+        let result =
+            ContactService::compute(request, &[], ctx).expect("contact compute should succeed");
+
+        assert_eq!(result.windows.len(), expected.len());
+        assert!(!result.windows.is_empty());
+        for (i, (got, oracle)) in result.windows.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                got.start_epoch_et.to_bits(),
+                oracle.start_epoch_et.to_bits(),
+                "window {i} start: {} vs {}",
+                got.start_epoch_et,
+                oracle.start_epoch_et
+            );
+            assert_eq!(
+                got.end_epoch_et.to_bits(),
+                oracle.end_epoch_et.to_bits(),
+                "window {i} end: {} vs {}",
+                got.end_epoch_et,
+                oracle.end_epoch_et
+            );
+            assert_eq!(
+                got.duration_s.to_bits(),
+                oracle.duration_s.to_bits(),
+                "window {i} duration"
+            );
+            assert_eq!(
+                got.tca_epoch_et.to_bits(),
+                oracle.tca_epoch_et.to_bits(),
+                "window {i} tca epoch"
+            );
+        }
+    }
+
+    /// MILESTONE KEY TEST (property sweep): the link gate can only ever
+    /// SHRINK the elevation-only windows — containment, non-increasing
+    /// total duration in the threshold, and a window count that never
+    /// exceeds the elevation-only count.
+    #[test]
+    fn link_constraint_only_shrinks() {
+        let spice = IdentitySpice;
+        let bodies = BodyRegistry::new();
+
+        let config = AccessConfig {
+            brent_tol_s: 1e-9,
+            ..AccessConfig::default()
+        };
+
+        let base = flyby_contact_request(0.0);
+        let elevation_only = {
+            let ctx = Context::new(&spice, &bodies);
+            elevation_only_windows(&base, &config, &ctx)
+        };
+        let elevation_total_s: f64 = elevation_only.iter().map(|w| w.duration_s).sum();
+        assert!(elevation_total_s > 0.0);
+
+        let mut previous_total_s = f64::INFINITY;
+        let mut saw_strict_shrink = false;
+        let mut saw_empty = false;
+        for threshold_db in [-1.0e6, -50.0, -10.0, 0.0, 5.0, 10.0] {
+            let mut request = flyby_contact_request(threshold_db);
+            request.access_config = config.clone();
+            let ctx = Context::new(&spice, &bodies);
+            let result =
+                ContactService::compute(request, &[], ctx).expect("contact compute should succeed");
+
+            assert!(
+                result.windows.len() <= elevation_only.len(),
+                "threshold {threshold_db} dB: {} contact windows exceed the {} elevation-only \
+                 windows",
+                result.windows.len(),
+                elevation_only.len()
+            );
+
+            for window in &result.windows {
+                assert!(
+                    elevation_only.iter().any(|e| {
+                        window.start_epoch_et >= e.start_epoch_et - 1e-6
+                            && window.end_epoch_et <= e.end_epoch_et + 1e-6
+                    }),
+                    "threshold {threshold_db} dB: window [{}, {}] is not contained in any \
+                     elevation-only window",
+                    window.start_epoch_et,
+                    window.end_epoch_et
+                );
+            }
+
+            let total_s: f64 = result.windows.iter().map(|w| w.duration_s).sum();
+            assert!(
+                total_s <= previous_total_s + 1e-9,
+                "threshold {threshold_db} dB: total duration {total_s} s grew past \
+                 {previous_total_s} s"
+            );
+            if !result.windows.is_empty() && total_s < elevation_total_s - 1.0 {
+                saw_strict_shrink = true;
+            }
+            if result.windows.is_empty() {
+                saw_empty = true;
+            }
+            previous_total_s = total_s;
+        }
+        // The sweep must be non-vacuous with the tuned fixture: the link
+        // gate strictly binds at threshold 0 (r_star = 1500 km inside the
+        // 2000 km elevation-window edge range) and fully closes the pass
+        // at 5/10 dB (r_star below the 1000 km closest approach).
+        assert!(saw_strict_shrink, "no threshold strictly shrank a window");
+        assert!(saw_empty, "no threshold emptied the pass");
+    }
+
+    /// In-crate milestone crossing oracle: with T chosen so the closure
+    /// range is exactly 1500 km, the Brent-refined window edges must land
+    /// on the closed-form epochs `t = (3000 -+ sqrt(r_star^2 - 1e6))/5`.
+    #[test]
+    fn margin_crossing_epochs_analytic() {
+        let spice = IdentitySpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+
+        let link = flyby_link_request(tuned_required_ebn0_db());
+        let budget = budget_of(&link);
+        // T = M0 - fspl_db(1500, f): margin >= T iff range <= 1500 km.
+        let threshold_db = m0_of(&budget) - fspl_db(1500.0, budget.frequency_hz());
+
+        let request = ContactRequest {
+            link,
+            closure_threshold_db: threshold_db,
+            access_config: AccessConfig {
+                brent_tol_s: 1e-8,
+                ..AccessConfig::default()
+            },
+        };
+        let result =
+            ContactService::compute(request, &[], ctx).expect("contact compute should succeed");
+        assert_eq!(result.windows.len(), 1);
+        let window = &result.windows[0];
+
+        // y at the crossing: sqrt(r_star^2 - 1000^2); epochs from
+        // y(t) = -3000 + 5 t.
+        let half_chord_km = (1500.0_f64 * 1500.0 - 1.0e6).sqrt();
+        let expected_start_s = (3000.0 - half_chord_km) / 5.0;
+        let expected_end_s = (3000.0 + half_chord_km) / 5.0;
+        assert!(
+            (window.start_epoch_et - expected_start_s).abs() <= 1e-6,
+            "window start {} vs closed form {expected_start_s}",
+            window.start_epoch_et
+        );
+        assert!(
+            (window.end_epoch_et - expected_end_s).abs() <= 1e-6,
+            "window end {} vs closed form {expected_end_s}",
+            window.end_epoch_et
+        );
+    }
+
+    /// Pinned overhead spacecraft: zenith geometry with the stored
+    /// velocity [0, 0, 7.5] km/s tangential to the line of sight, so the
+    /// range rate and Doppler are exactly zero.
+    #[test]
+    fn series_oracle_pinned() {
+        let request = overhead_contact_request();
+        let budget = budget_of(&request.link);
+        let result = compute_with_identity_spice(request).expect("compute should succeed");
+        assert_eq!(result.series.len(), 11);
+
+        for (i, sample) in result.series.iter().enumerate() {
+            let t = 60.0 * i as f64;
+            assert_eq!(sample.t_et_s.to_bits(), t.to_bits(), "sample {i} time");
+            // Zenith degenerate convention: azimuth exactly 0.0.
+            assert_eq!(sample.azimuth_rad, 0.0, "sample {i} azimuth");
+            assert!(
+                (sample.elevation_rad - FRAC_PI_2).abs() <= 1e-12,
+                "sample {i} elevation {}",
+                sample.elevation_rad
+            );
+            assert!(
+                (sample.range_km - 1000.0).abs() <= 1e-9,
+                "sample {i} range {}",
+                sample.range_km
+            );
+            // Purely tangential velocity: range rate exactly 0.0, hence
+            // Doppler exactly +0.0 (bit-exact, not -0.0).
+            assert_eq!(sample.range_rate_km_s, 0.0, "sample {i} range rate");
+            assert_eq!(
+                sample.doppler_hz.to_bits(),
+                0.0_f64.to_bits(),
+                "sample {i} doppler"
+            );
+            // Zenith geometry clears the 5 deg mask at every sample.
+            assert!(sample.above_min_elevation, "sample {i} mask flag");
+            let expected_margin_db = budget
+                .evaluate(&LinkSample::ideal_free_space(sample.range_km))
+                .margin_db;
+            assert_eq!(
+                sample.margin_db.to_bits(),
+                expected_margin_db.to_bits(),
+                "sample {i} margin"
+            );
+        }
+    }
+
+    /// Flyby closed forms at the knot times: range rate `y*vy/range`,
+    /// Doppler the raw first-order formula with the FROZEN sign (positive
+    /// while approaching, negative while receding), and the mask flag
+    /// mirroring the C1 rule (`elevation >= min_elevation`, here 30 deg).
+    #[test]
+    fn series_oracle_moving() {
+        let request = flyby_contact_request(0.0);
+        let mask_rad = 30.0_f64.to_radians();
+        let frequency_hz = budget_of(&request.link).frequency_hz();
+        let result = compute_with_identity_spice(request).expect("compute should succeed");
+        assert_eq!(result.series.len(), 21);
+
+        let mut saw_below_mask = false;
+        let mut saw_above_mask = false;
+        for (i, sample) in result.series.iter().enumerate() {
+            let t = 60.0 * i as f64;
+            assert_eq!(sample.t_et_s.to_bits(), t.to_bits(), "sample {i} time");
+            let y_km = FLYBY_Y0_KM + FLYBY_VY_KM_S * t;
+            let range_km = (FLYBY_ALT_KM * FLYBY_ALT_KM + y_km * y_km).sqrt();
+            let expected_range_rate = y_km * FLYBY_VY_KM_S / range_km;
+
+            // Mask flag: closed-form elevation asin(1000/range) against the
+            // 30 deg station mask (C1 self-describing-row invariant — the
+            // below-mask shoulders still carry positive free-space margins).
+            let expected_above = (FLYBY_ALT_KM / range_km).asin() >= mask_rad;
+            assert_eq!(
+                sample.above_min_elevation, expected_above,
+                "sample {i} mask flag (elevation {} rad vs mask {mask_rad} rad)",
+                sample.elevation_rad
+            );
+            if expected_above {
+                saw_above_mask = true;
+            } else {
+                saw_below_mask = true;
+            }
+            assert!(
+                (sample.range_rate_km_s - expected_range_rate).abs() <= 1e-9,
+                "sample {i} range rate {} vs closed form {expected_range_rate}",
+                sample.range_rate_km_s
+            );
+
+            // Raw-f64 recompute of the first-order Doppler formula.
+            let expected_doppler_hz =
+                -(frequency_hz * sample.range_rate_km_s * 1000.0 / 299_792_458.0);
+            if expected_doppler_hz == 0.0 {
+                assert_eq!(sample.doppler_hz, 0.0, "sample {i} doppler at zero rate");
+            } else {
+                let rel = ((sample.doppler_hz - expected_doppler_hz) / expected_doppler_hz).abs();
+                assert!(
+                    rel <= 1e-12,
+                    "sample {i} doppler {} vs raw {expected_doppler_hz}, relative error {rel}",
+                    sample.doppler_hz
+                );
+            }
+
+            // FROZEN sign: positive while approaching (y < 0), negative
+            // while receding (y > 0).
+            if y_km < 0.0 {
+                assert!(sample.doppler_hz > 0.0, "sample {i}: approaching");
+            } else if y_km > 0.0 {
+                assert!(sample.doppler_hz < 0.0, "sample {i}: receding");
+            }
+        }
+        assert!(
+            saw_below_mask && saw_above_mask,
+            "the flyby must exercise both sides of the mask flag"
+        );
+    }
+
+    /// REGRESSION PIN (sxform transport term): under a uniformly rotating
+    /// body-fixed frame an inertially PINNED spacecraft (zero J2000
+    /// velocity) still has a nonzero ECEF velocity — entirely the
+    /// Earth-rotation transport term `Rdot^T r_J` from the sxform rate
+    /// block — so the range rate and Doppler have rotation-only closed
+    /// forms. A change that drops the rate block (e.g. swapping to the
+    /// pxform batch fast path) or transposes it incorrectly zeroes or
+    /// corrupts every range rate here, while all identity-rotation tests
+    /// stay green.
+    ///
+    /// Geometry: spacecraft fixed at `[R0, 0, 0]` km in J2000; station at
+    /// (lat 0, lon 0), ECEF `[Re, 0, 0]`. With `theta = omega * t`:
+    /// `range = sqrt(R0^2 + Re^2 - 2 R0 Re cos(theta))` and
+    /// `range_rate = R0 Re omega sin(theta) / range` (opening for
+    /// `theta` in `(0, pi)`), hence Doppler
+    /// `-(f * range_rate * 1000 / c)`.
+    #[test]
+    fn series_transport_term_under_rotation() {
+        const OMEGA_RAD_S: f64 = 1.0e-4;
+        const R0_KM: f64 = 7378.137;
+        const RE_KM: f64 = 6378.137;
+
+        let request = ContactRequest {
+            link: LinkBudgetRequest {
+                trajectory: knotted_trajectory(600.0, |_| [R0_KM, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                terminal: ground_terminal(),
+                spacecraft_comms: spacecraft_subsystem(),
+                direction: LinkDirection::Downlink,
+                transmitter: "sc-tx".to_string(),
+                receiver: "gs-rx".to_string(),
+                bit_rate_bps: BIT_RATE_BPS,
+                required_ebn0_db: REQUIRED_EBN0_DB,
+                time_span: (0.0, 600.0),
+                sample_step_s: 60.0,
+            },
+            closure_threshold_db: 0.0,
+            access_config: AccessConfig::default(),
+        };
+        let frequency_hz = budget_of(&request.link).frequency_hz();
+
+        let spice = RotatingSpice {
+            omega_rad_s: OMEGA_RAD_S,
+        };
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let result =
+            ContactService::compute(request, &[], ctx).expect("rotating compute should succeed");
+        assert_eq!(result.series.len(), 11);
+
+        let mut max_abs_range_rate = 0.0_f64;
+        for (i, sample) in result.series.iter().enumerate() {
+            let theta = OMEGA_RAD_S * sample.t_et_s;
+            let expected_range_km =
+                (R0_KM * R0_KM + RE_KM * RE_KM - 2.0 * R0_KM * RE_KM * theta.cos()).sqrt();
+            let expected_range_rate =
+                R0_KM * RE_KM * OMEGA_RAD_S * theta.sin() / expected_range_km;
+            assert!(
+                (sample.range_km - expected_range_km).abs() <= 1e-6,
+                "sample {i} range {} km vs closed form {expected_range_km} km",
+                sample.range_km
+            );
+            assert!(
+                (sample.range_rate_km_s - expected_range_rate).abs() <= 1e-9,
+                "sample {i} range rate {} km/s vs closed form {expected_range_rate} km/s \
+                 (the sxform transport term must survive)",
+                sample.range_rate_km_s
+            );
+            let expected_doppler_hz =
+                -(frequency_hz * expected_range_rate * 1000.0 / 299_792_458.0);
+            assert!(
+                (sample.doppler_hz - expected_doppler_hz).abs()
+                    <= 1e-9 * expected_doppler_hz.abs().max(1.0),
+                "sample {i} doppler {} Hz vs closed form {expected_doppler_hz} Hz",
+                sample.doppler_hz
+            );
+            max_abs_range_rate = max_abs_range_rate.max(sample.range_rate_km_s.abs());
+        }
+        // Non-vacuous: the spacecraft's J2000 velocity is zero, so EVERY
+        // bit of this range rate is the transport term. A rate-dropping
+        // mutation would leave the whole series at exactly 0.
+        assert!(
+            max_abs_range_rate > 0.1,
+            "the rotating fixture must produce a substantial transport-term range rate, \
+             got at most {max_abs_range_rate} km/s"
+        );
+    }
+
+    /// Windows come back enriched: max_elevation_rad is the max series
+    /// elevation inside the window, target_id is the station id, and
+    /// observer_id stays None.
+    #[test]
+    fn windows_enriched() {
+        let result = compute_with_identity_spice(flyby_contact_request(-1.0e6))
+            .expect("compute should succeed");
+        assert!(!result.windows.is_empty());
+
+        for window in &result.windows {
+            let expected_max = result
+                .series
+                .iter()
+                .filter(|s| s.t_et_s >= window.start_epoch_et && s.t_et_s <= window.end_epoch_et)
+                .map(|s| s.elevation_rad)
+                .reduce(f64::max)
+                .expect("series samples should fall inside the window");
+            let got = window
+                .max_elevation_rad
+                .expect("max_elevation_rad should be populated");
+            assert_eq!(got.to_bits(), expected_max.to_bits());
+            assert_eq!(window.target_id.as_deref(), Some("gs"));
+            assert!(window.observer_id.is_none());
+        }
+
+        // Sanity anchor: the flyby peaks at zenith (t = 600 s, y = 0).
+        let peak = result.windows[0]
+            .max_elevation_rad
+            .expect("max_elevation_rad should be populated");
+        assert!((peak - FRAC_PI_2).abs() <= 1e-12, "peak elevation {peak}");
+    }
+
+    #[test]
+    fn validation_rejections() {
+        // NaN closure threshold names the field.
+        let mut request = flyby_contact_request(0.0);
+        request.closure_threshold_db = f64::NAN;
+        expect_rejection(request, "closure_threshold_db");
+
+        // Zero (and non-finite) Brent tolerance names the field.
+        let mut request = flyby_contact_request(0.0);
+        request.access_config.brent_tol_s = 0.0;
+        expect_rejection(request, "brent_tol_s");
+
+        // Zero Brent iteration budget names the field.
+        let mut request = flyby_contact_request(0.0);
+        request.access_config.brent_max_iter = 0;
+        expect_rejection(request, "brent_max_iter");
+
+        // TCA tuning is checked the same way.
+        let mut request = flyby_contact_request(0.0);
+        request.access_config.tca_tol_s = f64::NAN;
+        expect_rejection(request, "tca_tol_s");
+
+        let mut request = flyby_contact_request(0.0);
+        request.access_config.tca_max_iter = 0;
+        expect_rejection(request, "tca_max_iter");
+
+        // An inverted time span bubbles the C1 message.
+        let mut request = flyby_contact_request(0.0);
+        request.link.time_span = (1200.0, 0.0);
+        expect_rejection(request, "time_span");
+
+        // A wrong-end transmitter bubbles the C1 not-found message.
+        let mut request = flyby_contact_request(0.0);
+        request.link.transmitter = "gs-tx".to_string();
+        expect_rejection(
+            request,
+            "transmitter 'gs-tx' not found in spacecraft comms subsystem",
+        );
+    }
+
+    fn sample_bits(sample: &ContactSamplePoint) -> [u64; 7] {
+        [
+            sample.t_et_s,
+            sample.azimuth_rad,
+            sample.elevation_rad,
+            sample.range_km,
+            sample.range_rate_km_s,
+            sample.doppler_hz,
+            sample.margin_db,
+        ]
+        .map(f64::to_bits)
+    }
+
+    /// MILESTONE KEY TEST (determinism invariant): two identical runs are
+    /// bit-identical in every f64 field of every series sample and every
+    /// window epoch.
+    #[test]
+    fn two_identical_runs_bit_identical() {
+        let first = compute_with_identity_spice(flyby_contact_request(0.0))
+            .expect("first run should succeed");
+        let second = compute_with_identity_spice(flyby_contact_request(0.0))
+            .expect("second run should succeed");
+
+        assert_eq!(first.series.len(), second.series.len());
+        assert!(!first.series.is_empty());
+        for (i, (a, b)) in first.series.iter().zip(second.series.iter()).enumerate() {
+            assert_eq!(sample_bits(a), sample_bits(b), "series sample {i} differs");
+            assert_eq!(
+                a.above_min_elevation, b.above_min_elevation,
+                "series sample {i} mask flag differs"
+            );
+        }
+
+        assert_eq!(first.windows.len(), second.windows.len());
+        assert!(!first.windows.is_empty());
+        for (i, (a, b)) in first.windows.iter().zip(second.windows.iter()).enumerate() {
+            assert_eq!(
+                a.start_epoch_et.to_bits(),
+                b.start_epoch_et.to_bits(),
+                "window {i} start"
+            );
+            assert_eq!(
+                a.end_epoch_et.to_bits(),
+                b.end_epoch_et.to_bits(),
+                "window {i} end"
+            );
+            assert_eq!(
+                a.duration_s.to_bits(),
+                b.duration_s.to_bits(),
+                "window {i} duration"
+            );
+            assert_eq!(
+                a.tca_epoch_et.to_bits(),
+                b.tca_epoch_et.to_bits(),
+                "window {i} tca epoch"
+            );
+            assert_eq!(
+                a.tca_range_km.to_bits(),
+                b.tca_range_km.to_bits(),
+                "window {i} tca range"
+            );
+            assert_eq!(
+                a.max_elevation_rad.map(f64::to_bits),
+                b.max_elevation_rad.map(f64::to_bits),
+                "window {i} max elevation"
+            );
+        }
+    }
+
+    /// Services fail loudly: a SPICE failure propagates as Err, never as
+    /// silent zeros or infinities.
+    #[test]
+    fn spice_failure_propagates_error() {
+        let spice = FailSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        ContactService::compute(flyby_contact_request(0.0), &[], ctx)
+            .expect_err("a failing SPICE backend must propagate an error");
+    }
+}

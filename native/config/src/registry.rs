@@ -413,6 +413,19 @@ pub fn operations() -> &'static [OperationInfo] {
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::comms::CommsLinkBudgetDto>,
         },
+        OperationInfo {
+            operation: "comms-contacts",
+            domain: "comms",
+            summary: "Compute RF-feasible contact windows and a per-sample \
+                      az/el/range/range-rate/Doppler/margin series over a propagated pass",
+            needs_spice: true,
+            implemented: true,
+            run: comms::run,
+            validate: comms::validate,
+            example: comms::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::comms::CommsContactsDto>,
+        },
         // Planning / discovery
         OperationInfo {
             operation: "plan",
