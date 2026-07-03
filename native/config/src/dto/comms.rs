@@ -1,9 +1,12 @@
-//! Mirror DTOs for the comms domain: the `comms-link-budget` operation.
+//! Mirror DTOs for the comms domain: the `comms-link-budget` and
+//! `comms-contacts` operations.
 //!
-//! The operation is scenario-backed: it reuses the shared
+//! Both operations are scenario-backed: they reuse the shared
 //! [`AnalysisPropagationDto`] (propagate-then-analyze pattern) to produce
-//! the pass trajectory, then evaluates a static RF link budget against a
-//! ground terminal and the spacecraft RF chain.
+//! the pass trajectory. `comms-link-budget` evaluates a static RF link
+//! budget against one ground terminal; `comms-contacts` searches for
+//! RF-feasible contact windows across one or more terminals through the
+//! access engine.
 //!
 //! As with every DTO in this crate, these do only string-enum parsing; all
 //! structural validation is delegated to the core validated constructors.
@@ -12,7 +15,7 @@
 
 use serde::Deserialize;
 
-use crate::dto::analysis::AnalysisPropagationDto;
+use crate::dto::analysis::{AccessConfigDto, AccessConstraintDto, AnalysisPropagationDto};
 
 /// Top-level mirror DTO for the `comms-link-budget` operation.
 #[derive(Debug, Clone, Deserialize)]
@@ -221,4 +224,40 @@ pub struct LinkSelectionDto {
 pub enum LinkDirectionDto {
     Uplink,
     Downlink,
+}
+
+/// Top-level mirror DTO for the `comms-contacts` operation (C2):
+/// RF-feasible contact windows (elevation AND link closure AND optional
+/// extra constraints through the access engine) plus a per-sample
+/// az/el/range/range-rate/Doppler/margin series over a propagated pass.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CommsContactsDto {
+    /// Trajectory-producing propagation inputs.
+    pub propagation: AnalysisPropagationDto,
+    /// Ground terminals (station geometry plus RF chain); one contact
+    /// search per terminal.
+    pub ground_terminals: Vec<GroundTerminalDto>,
+    /// Spacecraft RF chain.
+    pub spacecraft_comms: CommsSubsystemDto,
+    /// Link selection (direction, ends, rate, requirement).
+    pub link: LinkSelectionDto,
+    /// Closure threshold, dB: the link closes iff
+    /// `margin_db >= closure_threshold_db` (FROZEN margin sign;
+    /// defaults to 0.0).
+    #[serde(default)]
+    pub closure_threshold_db: f64,
+    /// Extra access constraints ANDed with elevation and link closure.
+    #[serde(default)]
+    pub extra_constraints: Vec<AccessConstraintDto>,
+    /// Optional `[start_et_s, end_et_s]` window (absolute et; defaults to
+    /// the propagated trajectory span).
+    #[serde(default)]
+    pub time_span_et_s: Option<[f64; 2]>,
+    /// Sample step (seconds).
+    pub sample_step_s: f64,
+    /// Optional root-finder / TCA tuning for the access engine.
+    #[serde(default)]
+    pub config: Option<AccessConfigDto>,
 }

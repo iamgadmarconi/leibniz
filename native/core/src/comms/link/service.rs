@@ -120,7 +120,9 @@ fn missing_antenna_error(
 /// convention: downlink = space to ground (spacecraft transmits), uplink
 /// = ground to space (terminal transmits). Antennas are re-resolved
 /// defensively from the SAME end as their owning element.
-fn resolve_link_ends(
+/// `comms/contacts.rs` reuses this resolver (single home for the
+/// direction-resolution logic).
+pub(crate) fn resolve_link_ends(
     request: &LinkBudgetRequest,
 ) -> LeibnizResult<(
     &TransmitterSpec,
@@ -226,7 +228,9 @@ const SAMPLE_GRID_SNAP_REL_TOL: f64 = 1e-9;
 /// `n = floor((end - start) / step) + 1`, with the ratio snapped to the
 /// nearest integer when within [`SAMPLE_GRID_SNAP_REL_TOL`] (relative):
 /// the end instant itself is included exactly when it lies on the grid.
-fn sample_count(start: f64, end: f64, step: f64) -> f64 {
+/// `comms/contacts.rs` reuses this counter (single home for the
+/// grid-snap logic).
+pub(crate) fn sample_count(start: f64, end: f64, step: f64) -> f64 {
     let ratio = (end - start) / step;
     let nearest = ratio.round();
     let snapped = if (ratio - nearest).abs() <= SAMPLE_GRID_SNAP_REL_TOL * nearest.abs().max(1.0) {

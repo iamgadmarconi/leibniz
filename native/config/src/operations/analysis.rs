@@ -16,7 +16,8 @@ use native_core::{
     analysis::{
         access::{
             AccessConfig, AccessConstraint, AccessEndpointSpec, AccessService, AccessWindow,
-            ElevationConstraint, RangeConstraint, ScenarioAccessRequest,
+            ElevationConstraint, LineOfSightConstraint, OcclusionConstraint, RangeConstraint,
+            ScenarioAccessRequest,
         },
         coverage::{
             CoverageCell, CoverageGridRequest, CoverageGridSpec, CoverageResult, CoverageService,
@@ -25,6 +26,7 @@ use native_core::{
         },
     },
     dynamics::{propagation::PropagationService, trajectory::Trajectory},
+    environment::{bodies::global_body_registry, frames::Frame},
     mission::scenario::{BodyId, ScenarioSpec},
     runtime::{
         context::Context,
@@ -132,7 +134,7 @@ fn endpoint_into_core(
     }
 }
 
-fn access_config_into_core(dto: Option<AccessConfigDto>) -> AccessConfig {
+pub(crate) fn access_config_into_core(dto: Option<AccessConfigDto>) -> AccessConfig {
     match dto {
         None => AccessConfig::default(),
         Some(c) => AccessConfig {
@@ -144,10 +146,47 @@ fn access_config_into_core(dto: Option<AccessConfigDto>) -> AccessConfig {
     }
 }
 
-/// Owned access constraint, boxed behind the trait object the service consumes.
-fn constraint_into_core(dto: AccessConstraintDto) -> Box<dyn AccessConstraint> {
+/// Reject a non-finite or non-positive constraint field, naming it and its
+/// value in the error.
+fn require_finite_positive_field(value: f64, field: &str, path: &str) -> Result<(), CliError> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(CliError::validation(format!(
+            "{field} must be finite and > 0, got {value}"
+        ))
+        .at(path));
+    }
+    Ok(())
+}
+
+/// Reject a non-finite or negative constraint field, naming it and its value
+/// in the error.
+fn require_finite_non_negative_field(value: f64, field: &str, path: &str) -> Result<(), CliError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(CliError::validation(format!(
+            "{field} must be finite and >= 0, got {value}"
+        ))
+        .at(path));
+    }
+    Ok(())
+}
+
+/// Owned access constraint, boxed behind the trait object the service
+/// consumes.
+///
+/// `central_body` is the scenario central body: the `line_of_sight` /
+/// `occlusion` lowerings interpret the observer/target states in its J2000
+/// frame (the core default assumes the occluding body *is* the state origin,
+/// which is wrong as soon as the scenario is centered elsewhere; the bindings
+/// inter-satellite path applies the same central-body-J2000 policy). When the
+/// scenario has no central body the core defaults stand. `path` is the JSON
+/// pointer of the constraint being lowered, attached to lowering errors.
+pub(crate) fn constraint_into_core(
+    dto: AccessConstraintDto,
+    central_body: Option<&str>,
+    path: &str,
+) -> Result<Box<dyn AccessConstraint>, CliError> {
     match dto {
-        AccessConstraintDto::Range { max_km } => Box::new(RangeConstraint::new(max_km)),
+        AccessConstraintDto::Range { max_km } => Ok(Box::new(RangeConstraint::new(max_km))),
         AccessConstraintDto::Elevation {
             station_id,
             lat_deg,
@@ -161,9 +200,188 @@ fn constraint_into_core(dto: AccessConstraintDto) -> Box<dyn AccessConstraint> {
                 .with_altitude(alt_km)
                 .with_min_elevation_deg(min_elevation_deg)
                 .with_body(body, body_radius_km);
-            Box::new(ElevationConstraint::new(&station))
+            Ok(Box::new(ElevationConstraint::new(&station)))
+        }
+        AccessConstraintDto::LineOfSight {
+            body,
+            body_radius_km,
+            skimming_altitude_km,
+        } => {
+            // Resolve the body through the global registry exactly like the
+            // occlusion arm: an unknown key would otherwise make the core
+            // constraint's frame transform fail at every epoch, which the
+            // fail-safe +infinity convention renders as a silently empty
+            // window set instead of an error.
+            let body_path = format!("{path}/body");
+            let id = body_id(body, &body_path)?;
+            let registry_body = global_body_registry().get(id.as_str()).ok_or_else(|| {
+                CliError::validation(format!(
+                    "line_of_sight body '{}' not found in registry",
+                    id.as_str()
+                ))
+                .at(&body_path)
+            })?;
+            let body_radius_km = match body_radius_km {
+                Some(radius) => {
+                    require_finite_positive_field(radius, "body_radius_km", path)?;
+                    radius
+                }
+                None => registry_body.radius_km,
+            };
+            require_finite_non_negative_field(skimming_altitude_km, "skimming_altitude_km", path)?;
+            let mut constraint = LineOfSightConstraint::new(&registry_body.key, body_radius_km)
+                .with_skimming_altitude(skimming_altitude_km);
+            if let Some(name) = central_body {
+                constraint = constraint.with_source_frame(Frame::body_j2000(name));
+            }
+            Ok(Box::new(constraint))
+        }
+        AccessConstraintDto::Occlusion {
+            bodies,
+            skimming_altitude_km,
+        } => {
+            let bodies_path = format!("{path}/bodies");
+            if bodies.is_empty() {
+                // The trivially-true empty form (never blocked) is a deliberate
+                // core/bindings-only behavior; the JSON surface requires an
+                // explicit occluder list.
+                return Err(CliError::validation(
+                    "occlusion requires at least one occluding body",
+                )
+                .at(&bodies_path));
+            }
+            require_finite_non_negative_field(skimming_altitude_km, "skimming_altitude_km", path)?;
+            let ids: Vec<BodyId> = bodies
+                .into_iter()
+                .map(|name| body_id(name, &bodies_path))
+                .collect::<Result<_, _>>()?;
+            let mut constraint = OcclusionConstraint::new(&ids)
+                .map_err(|e| CliError::from(e).at(&bodies_path))?
+                .with_skimming_altitude(skimming_altitude_km);
+            if let Some(name) = central_body {
+                constraint = constraint.with_source_frame(Frame::body_j2000(name));
+            }
+            Ok(Box::new(constraint))
         }
     }
+}
+
+// ── Grazing-degeneracy guard ─────────────────────────────────────────────────
+
+/// A ground-anchored endpoint pinned to a body's surface (a `surface_point`
+/// access endpoint or a comms ground station), described by its parent
+/// body's canonical key and its distance from that body's center.
+///
+/// Used by [`check_grounded_endpoint_grazing`] to reject specs whose
+/// endpoint sits exactly on (or inside) a blocking sphere.
+pub(crate) struct GroundedEndpoint {
+    /// Canonical (BodyId) key of the parent body.
+    pub body_key: String,
+    /// Endpoint distance from the parent body's center, km.
+    pub radius_from_center_km: f64,
+    /// Human-readable endpoint description for error messages (names the
+    /// JSON location and the altitude).
+    pub label: String,
+}
+
+/// Describe a `surface_point` access endpoint for the grazing guard.
+///
+/// Returns `None` for non-surface endpoints and for bodies that do not
+/// resolve in the global registry (the guard is best-effort; endpoint
+/// resolution errors surface through the normal lowering). The radius
+/// mirrors the core `SurfacePoint` resolution: registry body radius plus
+/// the endpoint altitude.
+pub(crate) fn grounded_surface_endpoint(
+    dto: &AccessEndpointDto,
+    path: &str,
+) -> Option<GroundedEndpoint> {
+    let AccessEndpointDto::SurfacePoint { body, alt_km, .. } = dto else {
+        return None;
+    };
+    let id = BodyId::new(body.clone()).ok()?;
+    let registry_body = global_body_registry().get(id.as_str())?;
+    Some(GroundedEndpoint {
+        body_key: registry_body.key.clone(),
+        radius_from_center_km: registry_body.radius_km + alt_km,
+        label: format!(
+            "{path} (surface point on '{}' at alt_km {alt_km})",
+            registry_body.key
+        ),
+    })
+}
+
+/// Reject `occlusion` / `line_of_sight` constraints whose blocking sphere
+/// reaches a ground-anchored endpoint on the same body.
+///
+/// When the endpoint sits exactly ON the blocking sphere (the default: a
+/// zero-altitude ground point against its own parent body's registry
+/// radius), the constraint's switching function is `g = 0` plus or minus
+/// only floating-point rotation noise for the entire visible arc, and
+/// `compute_access` requires strictly `g < 0` — the run silently returns
+/// zero windows (exact rotations) or dozens of noise-fragmented slivers
+/// (real SPICE rotations). An endpoint strictly INSIDE the sphere is
+/// permanently blocked. Both are silently-wrong-output shapes, so they are
+/// rejected here with an actionable message instead.
+pub(crate) fn check_grounded_endpoint_grazing(
+    constraint: &AccessConstraintDto,
+    endpoints: &[GroundedEndpoint],
+    path: &str,
+) -> Result<(), CliError> {
+    // Resolve the constraint's blocking spheres (canonical body key +
+    // effective blocking radius). Unresolvable bodies are skipped here:
+    // the lowering itself rejects them with the proper error.
+    let blockers: Vec<(String, f64)> = match constraint {
+        AccessConstraintDto::Occlusion {
+            bodies,
+            skimming_altitude_km,
+        } => bodies
+            .iter()
+            .filter_map(|name| {
+                let id = BodyId::new(name.clone()).ok()?;
+                let body = global_body_registry().get(id.as_str())?;
+                Some((body.key.clone(), body.radius_km + skimming_altitude_km))
+            })
+            .collect(),
+        AccessConstraintDto::LineOfSight {
+            body,
+            body_radius_km,
+            skimming_altitude_km,
+        } => {
+            let Some(id) = BodyId::new(body.clone()).ok() else {
+                return Ok(());
+            };
+            let radius_km = match body_radius_km {
+                Some(radius) => *radius,
+                None => match global_body_registry().get(id.as_str()) {
+                    Some(body) => body.radius_km,
+                    None => return Ok(()),
+                },
+            };
+            vec![(id.as_str().to_string(), radius_km + skimming_altitude_km)]
+        }
+        AccessConstraintDto::Range { .. } | AccessConstraintDto::Elevation { .. } => {
+            return Ok(());
+        }
+    };
+    for endpoint in endpoints {
+        for (body_key, blocking_radius_km) in &blockers {
+            if *body_key == endpoint.body_key
+                && endpoint.radius_from_center_km <= *blocking_radius_km
+            {
+                return Err(CliError::validation(format!(
+                    "{} sits {} km from the center of '{body_key}', on or inside this \
+                     constraint's blocking sphere ({blocking_radius_km} km): the switching \
+                     function cannot go strictly negative there, so the search would silently \
+                     return empty or noise-fragmented windows. Raise the endpoint altitude \
+                     strictly above the blocking radius (alt_km > skimming_altitude_km for a \
+                     same-body occluder) or remove '{body_key}' from this constraint",
+                    endpoint.label, endpoint.radius_from_center_km
+                ))
+                .at(path));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Mirror of [`AccessWindow`].
@@ -238,6 +456,20 @@ pub fn run_access(
         );
     }
 
+    // Reject grazing-degenerate endpoint/occluder pairings before doing any
+    // (expensive) propagation: a ground endpoint on/inside a blocking sphere
+    // yields silently empty or noise-fragmented windows.
+    let grounded: Vec<GroundedEndpoint> = [
+        grounded_surface_endpoint(&dto.observer, "/spec/observer"),
+        grounded_surface_endpoint(&dto.target, "/spec/target"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for (i, constraint) in dto.constraints.iter().enumerate() {
+        check_grounded_endpoint_grazing(constraint, &grounded, &format!("/spec/constraints/{i}"))?;
+    }
+
     let (trajectory, scenario) = propagate_trajectory(dto.propagation, ctx)?;
 
     let observer = endpoint_into_core(dto.observer, &trajectory, "/spec/observer")?;
@@ -247,11 +479,17 @@ pub fn run_access(
         None => absolute_trajectory_span(&trajectory)?,
     };
 
+    // Extract the central-body name before `scenario` moves into the
+    // request: the constraint lowering needs it for default source frames.
+    let central: Option<String> = scenario
+        .central_body()
+        .map(|body| body.as_str().to_string());
     let owned_constraints: Vec<Box<dyn AccessConstraint>> = dto
         .constraints
         .into_iter()
-        .map(constraint_into_core)
-        .collect();
+        .enumerate()
+        .map(|(i, c)| constraint_into_core(c, central.as_deref(), &format!("/spec/constraints/{i}")))
+        .collect::<Result<_, _>>()?;
     let constraint_refs: Vec<&dyn AccessConstraint> =
         owned_constraints.iter().map(|c| c.as_ref()).collect();
 
@@ -556,11 +794,39 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
                         .at("/spec/constraints"),
                 );
             }
+            // The constraint lowering only needs the central-body *name*, so it
+            // reads the raw DTO field (no Context: `OcclusionConstraint::new`
+            // touches only the global body registry).
+            let central: Option<String> = dto.propagation.scenario.central_body.clone();
             // Lower the scenario / options / spacecraft / state constructors.
             analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
             // Endpoint body ids canonicalize eagerly.
             validate_endpoint(&dto.observer, "/spec/observer")?;
             validate_endpoint(&dto.target, "/spec/target")?;
+            // Reject grazing-degenerate endpoint/occluder pairings (a ground
+            // endpoint on/inside a blocking sphere yields silently empty or
+            // noise-fragmented windows at run time).
+            let grounded: Vec<GroundedEndpoint> = [
+                grounded_surface_endpoint(&dto.observer, "/spec/observer"),
+                grounded_surface_endpoint(&dto.target, "/spec/target"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            for (i, constraint) in dto.constraints.iter().enumerate() {
+                check_grounded_endpoint_grazing(
+                    constraint,
+                    &grounded,
+                    &format!("/spec/constraints/{i}"),
+                )?;
+            }
+            // Cheaply lower every constraint so unknown-registry-body and
+            // empty-occluder-list errors surface at validate time.
+            for (i, constraint) in dto.constraints.into_iter().enumerate() {
+                constraint_into_core(constraint, central.as_deref(), &format!(
+                    "/spec/constraints/{i}"
+                ))?;
+            }
             Ok(())
         }
         "coverage-grid" => {
@@ -643,21 +909,28 @@ pub(crate) fn leo_propagation_block() -> Value {
 }
 
 fn access_example() -> Value {
+    // Observer = the spacecraft trajectory (the ElevationConstraint
+    // documents the observer as the spacecraft); target = a ground point
+    // raised strictly above the Earth occluder's blocking sphere (a
+    // zero-altitude point would sit exactly ON the sphere, which the
+    // grazing guard rejects as silently-degenerate geometry).
     json!({
         "schema_version": "1",
         "operation": "access",
         "spec": {
             "propagation": leo_propagation_block(),
-            "observer": {
+            "observer": { "type": "trajectory" },
+            "target": {
                 "type": "surface_point",
                 "body": "earth",
                 "lat_deg": 0.0,
                 "lon_deg": 0.0,
-                "alt_km": 0.0
+                "alt_km": 0.5
             },
-            "target": { "type": "trajectory" },
             "constraints": [
-                { "type": "elevation", "lat_deg": 0.0, "lon_deg": 0.0, "min_elevation_deg": 5.0 }
+                { "type": "elevation", "lat_deg": 0.0, "lon_deg": 0.0, "alt_km": 0.5,
+                  "min_elevation_deg": 5.0 },
+                { "type": "occlusion", "bodies": ["earth"] }
             ],
             "sample_step_s": 30.0
         }
@@ -759,18 +1032,352 @@ mod tests {
 
     #[test]
     fn access_lowers_range_and_elevation_constraints() {
-        let range = constraint_into_core(AccessConstraintDto::Range { max_km: 1000.0 });
+        let range = constraint_into_core(
+            AccessConstraintDto::Range { max_km: 1000.0 },
+            None,
+            "/spec/constraints/0",
+        )
+        .expect("range constraint should lower");
         assert_eq!(range.name(), "range");
-        let elevation = constraint_into_core(AccessConstraintDto::Elevation {
-            station_id: "s".into(),
-            lat_deg: 10.0,
-            lon_deg: 20.0,
-            alt_km: 0.1,
-            min_elevation_deg: 5.0,
-            body: "earth".into(),
-            body_radius_km: 6378.137,
-        });
+        let elevation = constraint_into_core(
+            AccessConstraintDto::Elevation {
+                station_id: "s".into(),
+                lat_deg: 10.0,
+                lon_deg: 20.0,
+                alt_km: 0.1,
+                min_elevation_deg: 5.0,
+                body: "earth".into(),
+                body_radius_km: 6378.137,
+            },
+            None,
+            "/spec/constraints/1",
+        )
+        .expect("elevation constraint should lower");
         assert_eq!(elevation.name(), "elevation");
+    }
+
+    /// MILESTONE KEY TEST (C2): the occlusion constraint round-trips through
+    /// the JSON surface — it validates, lowers to the core constraint, and its
+    /// error paths (unknown field, unknown registry body, empty occluder list)
+    /// are rejected with the documented kinds and paths.
+    #[test]
+    fn occlusion_dto_roundtrip() {
+        let mut spec = access_spec();
+        spec["constraints"] = json!([{ "type": "occlusion", "bodies": ["earth", "moon"] }]);
+        validate("access", spec.clone()).expect("occlusion access spec should validate");
+
+        let occlusion = constraint_into_core(
+            AccessConstraintDto::Occlusion {
+                bodies: vec!["earth".into(), "moon".into()],
+                skimming_altitude_km: 0.0,
+            },
+            None,
+            "/spec/constraints/0",
+        )
+        .expect("occlusion constraint should lower");
+        assert_eq!(occlusion.name(), "occlusion");
+
+        // deny_unknown_fields: a stray field inside the constraint object fails.
+        let mut stray = spec.clone();
+        stray["constraints"][0]["surprise"] = json!(1.0);
+        let err = validate("access", stray).expect_err("unknown field must be rejected");
+        assert_eq!(err.kind, crate::error::ErrorKind::Parse);
+
+        // Unknown registry body fails with the name in the message.
+        let mut unknown = spec.clone();
+        unknown["constraints"][0]["bodies"] = json!(["krypton"]);
+        let err = validate("access", unknown).expect_err("unknown body must be rejected");
+        assert_eq!(err.kind, crate::error::ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/constraints/0/bodies"));
+        assert!(
+            err.message.contains("krypton"),
+            "message must name the unknown body: {}",
+            err.message
+        );
+
+        // The trivially-true empty occluder list is core/bindings-only.
+        let mut empty = spec;
+        empty["constraints"][0]["bodies"] = json!([]);
+        let err = validate("access", empty).expect_err("empty bodies must be rejected");
+        assert_eq!(err.kind, crate::error::ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/constraints/0/bodies"));
+        assert!(
+            err.message.contains("occluding"),
+            "message must mention the occluding-body requirement: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn line_of_sight_dto_lowers() {
+        // A bare `{ "type": "line_of_sight" }` lowers using the serde defaults
+        // (earth, registry radius, 0 km skim).
+        let dto: AccessConstraintDto = serde_json::from_value(json!({ "type": "line_of_sight" }))
+            .expect("defaults should deserialize");
+        let los = constraint_into_core(dto, None, "/spec/constraints/0")
+            .expect("default line_of_sight should lower");
+        assert_eq!(los.name(), "line_of_sight");
+
+        // Non-positive explicit radius rejected, naming the field.
+        for bad_radius in [0.0, -1.0] {
+            let err = constraint_into_core(
+                AccessConstraintDto::LineOfSight {
+                    body: "earth".into(),
+                    body_radius_km: Some(bad_radius),
+                    skimming_altitude_km: 0.0,
+                },
+                None,
+                "/spec/constraints/0",
+            )
+            .map(|_| ())
+            .expect_err("non-positive body_radius_km must be rejected");
+            assert_eq!(err.kind, crate::error::ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some("/spec/constraints/0"));
+            assert!(
+                err.message.contains("body_radius_km"),
+                "message must name the field: {}",
+                err.message
+            );
+        }
+
+        // Negative skimming altitude rejected, naming the field.
+        let err = constraint_into_core(
+            AccessConstraintDto::LineOfSight {
+                body: "earth".into(),
+                body_radius_km: Some(6378.137),
+                skimming_altitude_km: -0.5,
+            },
+            None,
+            "/spec/constraints/0",
+        )
+        .map(|_| ())
+        .expect_err("negative skimming_altitude_km must be rejected");
+        assert_eq!(err.kind, crate::error::ErrorKind::Validation);
+        assert!(
+            err.message.contains("skimming_altitude_km"),
+            "message must name the field: {}",
+            err.message
+        );
+
+        // The central-body source-frame override is structural: both Some and
+        // None lower successfully (geometric correctness is covered by the
+        // core constraint tests).
+        for central in [Some("moon"), None] {
+            constraint_into_core(
+                AccessConstraintDto::LineOfSight {
+                    body: "earth".into(),
+                    body_radius_km: Some(6378.137),
+                    skimming_altitude_km: 10.0,
+                },
+                central,
+                "/spec/constraints/0",
+            )
+            .expect("line_of_sight should lower with and without a central body");
+        }
+    }
+
+    /// Identity-rotation SPICE stub: body-fixed equals J2000, so the lowered
+    /// line-of-sight switching function has a closed-form oracle.
+    struct IdentitySpice;
+
+    impl native_core::environment::spice::SpiceBackend for IdentitySpice {
+        fn load_kernels(&self) -> native_core::runtime::errors::LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(
+            &self,
+            body_name: &str,
+        ) -> native_core::runtime::errors::LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+        fn pxform(
+            &self,
+            _: &str,
+            _: &str,
+            _: f64,
+        ) -> native_core::runtime::errors::LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+        fn sxform(
+            &self,
+            _: &str,
+            _: &str,
+            _: f64,
+        ) -> native_core::runtime::errors::LeibnizResult<[[f64; 6]; 6]> {
+            let mut m = [[0.0; 6]; 6];
+            for (i, row) in m.iter_mut().enumerate() {
+                row[i] = 1.0;
+            }
+            Ok(m)
+        }
+        fn spkezr(
+            &self,
+            _: &str,
+            _: f64,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> native_core::runtime::errors::LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
+
+    /// An omitted `body_radius_km` must resolve from the registry for the
+    /// NAMED body — not silently fall back to an Earth-sized sphere. The
+    /// oracle: a segment passing 3000 km from the Moon's center is CLEAR
+    /// for the true lunar radius (1737.4 km) but BLOCKED by a phantom
+    /// Earth radius (6378.137 km), so `g < 0` discriminates the fix.
+    #[test]
+    fn line_of_sight_resolves_registry_radius_when_omitted() {
+        let spice = IdentitySpice;
+        let bodies = native_core::environment::bodies::BodyRegistry::new();
+        let ctx = native_core::runtime::context::Context::new(&spice, &bodies);
+
+        // Segment from [3000, -1e5, 0] to [3000, +1e5, 0]: minimum distance
+        // to the body center (origin under the identity rotation) is 3000 km.
+        let observer = [3000.0, -1.0e5, 0.0, 0.0, 0.0, 0.0];
+        let target = [3000.0, 1.0e5, 0.0, 0.0, 0.0, 0.0];
+
+        let moon_dto: AccessConstraintDto =
+            serde_json::from_value(json!({ "type": "line_of_sight", "body": "moon" }))
+                .expect("moon line_of_sight should deserialize");
+        let moon_los = constraint_into_core(moon_dto, None, "/spec/constraints/0")
+            .expect("moon line_of_sight should lower");
+        let g_moon = moon_los.g(0.0, &observer, &target, &ctx);
+        assert!(
+            g_moon < 0.0,
+            "a 3000 km closest-approach segment must be CLEAR of the 1737.4 km \
+             Moon; g = {g_moon} implies the phantom Earth-sized radius"
+        );
+
+        // Control: the same geometry against the earth default is blocked.
+        let earth_dto: AccessConstraintDto =
+            serde_json::from_value(json!({ "type": "line_of_sight" }))
+                .expect("default line_of_sight should deserialize");
+        let earth_los = constraint_into_core(earth_dto, None, "/spec/constraints/0")
+            .expect("default line_of_sight should lower");
+        let g_earth = earth_los.g(0.0, &observer, &target, &ctx);
+        assert!(
+            g_earth > 0.0,
+            "the control segment must be BLOCKED by the 6378.137 km Earth, got g = {g_earth}"
+        );
+    }
+
+    /// An unknown / misspelled `line_of_sight` body must be rejected at
+    /// lowering (and hence validate) time: the core constraint fail-safes
+    /// to +infinity on frame failures, which would render a typo as a
+    /// silently empty window set at run time.
+    #[test]
+    fn line_of_sight_rejects_unknown_body() {
+        // Direct lowering, radius omitted.
+        let err = constraint_into_core(
+            AccessConstraintDto::LineOfSight {
+                body: "krypton".into(),
+                body_radius_km: None,
+                skimming_altitude_km: 0.0,
+            },
+            None,
+            "/spec/constraints/0",
+        )
+        .map(|_| ())
+        .expect_err("unknown line_of_sight body must be rejected");
+        assert_eq!(err.kind, crate::error::ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/constraints/0/body"));
+        assert!(
+            err.message.contains("krypton"),
+            "message must name the unknown body: {}",
+            err.message
+        );
+
+        // A typo with an EXPLICIT radius is still rejected: the frame
+        // transform would fail at every epoch regardless of the radius.
+        let err = constraint_into_core(
+            AccessConstraintDto::LineOfSight {
+                body: "eargh".into(),
+                body_radius_km: Some(6378.137),
+                skimming_altitude_km: 0.0,
+            },
+            None,
+            "/spec/constraints/0",
+        )
+        .map(|_| ())
+        .expect_err("misspelled line_of_sight body must be rejected");
+        assert_eq!(err.kind, crate::error::ErrorKind::Validation);
+        assert!(
+            err.message.contains("eargh"),
+            "message must name the unknown body: {}",
+            err.message
+        );
+
+        // And the same protection holds through the full validate chain,
+        // mirroring validate_surfaces_constraint_errors for occlusion.
+        let mut spec = access_spec();
+        spec["constraints"] = json!([{ "type": "line_of_sight", "body": "krypton" }]);
+        let err = validate("access", spec).expect_err("validate must lower line_of_sight");
+        assert_eq!(err.kind, crate::error::ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/constraints/0/body"));
+    }
+
+    /// `validate()` lowers constraints (not just `run`): an occlusion
+    /// constraint naming an unknown body must fail at validate time.
+    #[test]
+    fn validate_surfaces_constraint_errors() {
+        let mut spec = access_spec();
+        spec["constraints"] = json!([{ "type": "occlusion", "bodies": ["not_a_body"] }]);
+        let err = validate("access", spec).expect_err("validate must lower constraints");
+        assert_eq!(err.kind, crate::error::ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/constraints/0/bodies"));
+    }
+
+    /// GRAZING GUARD: a zero-altitude surface point paired with an
+    /// occlusion of its own parent body sits exactly ON the blocking
+    /// sphere — the switching function is ~0 for the entire visible arc
+    /// and the run silently returns empty or noise-fragmented windows, so
+    /// validate must reject the pairing with an actionable error.
+    #[test]
+    fn grazing_surface_point_occlusion_rejected() {
+        let mut spec = access_spec();
+        spec["target"]["alt_km"] = json!(0.0);
+        let err = validate("access", spec)
+            .expect_err("zero-altitude surface point + same-body occlusion must be rejected");
+        assert_eq!(err.kind, crate::error::ErrorKind::Validation);
+        // The occlusion constraint is index 1 in the canonical example.
+        assert_eq!(err.path.as_deref(), Some("/spec/constraints/1"));
+        assert!(
+            err.message.contains("blocking"),
+            "message must explain the blocking-sphere degeneracy: {}",
+            err.message
+        );
+
+        // A skimming altitude at or above the endpoint altitude is equally
+        // degenerate (endpoint on/inside radius + skim).
+        let mut spec = access_spec();
+        spec["constraints"][1] =
+            json!({ "type": "occlusion", "bodies": ["earth"], "skimming_altitude_km": 0.5 });
+        let err = validate("access", spec)
+            .expect_err("skimming altitude reaching the endpoint must be rejected");
+        assert_eq!(err.kind, crate::error::ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/constraints/1"));
+
+        // The same guard covers line_of_sight blocking spheres.
+        let mut spec = access_spec();
+        spec["constraints"][1] =
+            json!({ "type": "line_of_sight", "skimming_altitude_km": 1.0 });
+        let err = validate("access", spec)
+            .expect_err("line_of_sight blocking sphere reaching the endpoint must be rejected");
+        assert_eq!(err.kind, crate::error::ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/constraints/1"));
+
+        // Control: a strictly-elevated endpoint against the plain occluder
+        // passes (the canonical example, alt_km 0.5 vs skim 0).
+        validate("access", access_spec()).expect("the elevated canonical example must validate");
+
+        // Cross-body pairings are not degenerate: a Moon occluder never
+        // grazes an Earth surface point.
+        let mut spec = access_spec();
+        spec["target"]["alt_km"] = json!(0.0);
+        spec["constraints"][1] = json!({ "type": "occlusion", "bodies": ["moon"] });
+        validate("access", spec).expect("a cross-body occluder must not trip the guard");
     }
 
     #[test]

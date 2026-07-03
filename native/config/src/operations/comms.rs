@@ -1,29 +1,40 @@
-//! The comms operations: `comms-link-budget`.
+//! The comms operations: `comms-link-budget` and `comms-contacts`.
 //!
 //! Recipe (mirrors `operations/analysis.rs`): deserialize the envelope
 //! spec into the mirror DTO, lower the shared `propagation` block and run
 //! it for the pass trajectory, lower the ground terminal / spacecraft RF
 //! chain through the core validated constructors, build the core
-//! [`LinkBudgetRequest`], call [`LinkAnalysisService`], then shape the
-//! result into row-streaming [`OperationOutput`].
+//! [`LinkBudgetRequest`] (per terminal, wrapped in a [`ContactRequest`],
+//! for `comms-contacts`), call [`LinkAnalysisService`] /
+//! [`ContactService`], then shape the result into row-streaming
+//! [`OperationOutput`].
 //!
 //! FROZEN deg-in convention: angles are degrees at the DTO boundary and
 //! radians in core (the lowering here converts). Link direction is frozen:
 //! uplink = ground to space, downlink = space to ground; the link's
 //! transmitter/receiver names resolve on the direction-appropriate ends.
+//! Margin sign is frozen: `margin_db = achieved - required`, and the link
+//! closes iff `margin_db >= closure_threshold_db`.
 //!
-//! The operation resolves real body rotations (station geometry), so it
-//! requires a full SPICE backend; the analytic `NullSpice` backend is
+//! The operations resolve real body rotations (station geometry), so they
+//! require a full SPICE backend; the analytic `NullSpice` backend is
 //! rejected up front with an actionable message.
 
 use native_core::{
-    analysis::coverage::GroundStationSpec,
+    analysis::{
+        access::{AccessConstraint, AccessWindow},
+        coverage::GroundStationSpec,
+    },
     comms::{
-        GainPattern, GroundTerminalSpec, LinkAnalysisService, LinkBudgetRequest, LinkDirection,
+        ContactRequest, ContactResult, ContactSamplePoint, ContactService, GainPattern,
+        GroundTerminalSpec, LinkAnalysisService, LinkBudgetRequest, LinkDirection,
         link::{LinkBudgetSamplePoint, LinkBudgetSeries},
     },
-    mission::comms::{
-        AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
+    mission::{
+        comms::{
+            AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
+        },
+        scenario::BodyId,
     },
     runtime::context::Context,
 };
@@ -32,12 +43,15 @@ use serde_json::{Value, json};
 
 use crate::{
     dto::comms::{
-        AntennaDto, CommsLinkBudgetDto, CommsSubsystemDto, GainPatternDto, GroundTerminalDto,
-        LinkDirectionDto, LinkSelectionDto, PolarizationDto, ReceiverDto, ReceiverNoiseDto,
-        TransmitterDto,
+        AntennaDto, CommsContactsDto, CommsLinkBudgetDto, CommsSubsystemDto, GainPatternDto,
+        GroundTerminalDto, LinkDirectionDto, LinkSelectionDto, PolarizationDto, ReceiverDto,
+        ReceiverNoiseDto, TransmitterDto,
     },
     error::CliError,
-    operations::analysis::{absolute_trajectory_span, propagate_trajectory},
+    operations::analysis::{
+        GroundedEndpoint, absolute_trajectory_span, access_config_into_core,
+        check_grounded_endpoint_grazing, constraint_into_core, propagate_trajectory,
+    },
     registry::{Backend, OperationOutput},
     translate::analysis_propagation_into_core,
 };
@@ -269,6 +283,73 @@ fn validate_link_ends(
     Ok(())
 }
 
+/// Enforce direction-based name resolution for the multi-terminal contact
+/// search: the spacecraft-side element resolves once against
+/// `spacecraft_comms`, while the ground-side element must resolve in EVERY
+/// terminal (per-index error paths naming the element, the terminal's
+/// station id, and the direction).
+///
+/// This deliberately does not reuse [`validate_link_ends`], which assumes
+/// a single terminal and `/spec/ground_terminal`-anchored paths.
+fn validate_contact_link_ends(
+    link: &LinkSelectionDto,
+    direction: LinkDirection,
+    terminals: &[GroundTerminalSpec],
+    spacecraft_comms: &CommsSubsystem,
+) -> Result<(), CliError> {
+    // Spacecraft end, checked once.
+    let spacecraft_end_resolved = match direction {
+        LinkDirection::Downlink => spacecraft_comms.transmitter(&link.transmitter).is_some(),
+        LinkDirection::Uplink => spacecraft_comms.receiver(&link.receiver).is_some(),
+    };
+    if !spacecraft_end_resolved {
+        let (what, name, end, path) = match direction {
+            LinkDirection::Downlink => (
+                "transmitter",
+                &link.transmitter,
+                "transmitting",
+                "/spec/link/transmitter",
+            ),
+            LinkDirection::Uplink => {
+                ("receiver", &link.receiver, "receiving", "/spec/link/receiver")
+            }
+        };
+        return Err(CliError::validation(format!(
+            "link {what} '{name}' does not resolve in spacecraft_comms (the {end} end for \
+             direction '{}')",
+            direction.as_str()
+        ))
+        .at(path));
+    }
+    // Ground end, checked in every terminal.
+    for (i, terminal) in terminals.iter().enumerate() {
+        let (what, name, end, resolved) = match direction {
+            LinkDirection::Downlink => (
+                "receiver",
+                &link.receiver,
+                "receiving",
+                terminal.receiver(&link.receiver).is_some(),
+            ),
+            LinkDirection::Uplink => (
+                "transmitter",
+                &link.transmitter,
+                "transmitting",
+                terminal.transmitter(&link.transmitter).is_some(),
+            ),
+        };
+        if !resolved {
+            return Err(CliError::validation(format!(
+                "link {what} '{name}' does not resolve in ground terminal '{}' (the {end} end \
+                 for direction '{}')",
+                terminal.station().id,
+                direction.as_str()
+            ))
+            .at(&format!("/spec/ground_terminals/{i}")));
+        }
+    }
+    Ok(())
+}
+
 /// Check the link's numeric parameters (finite, direction-agnostic bounds).
 fn validate_link_numbers(link: &LinkSelectionDto) -> Result<(), CliError> {
     if !link.bit_rate_bps.is_finite() || link.bit_rate_bps <= 0.0 {
@@ -304,6 +385,76 @@ fn validate_sampling(sample_step_s: f64, time_span_et_s: Option<[f64; 2]>) -> Re
             "time_span_et_s must be finite with start < end, got [{start}, {end}]"
         ))
         .at("/spec/time_span_et_s"));
+    }
+    Ok(())
+}
+
+/// Check the closure threshold is finite (FROZEN margin rule: the link
+/// closes iff `margin_db >= closure_threshold_db`).
+fn validate_closure_threshold(closure_threshold_db: f64) -> Result<(), CliError> {
+    if !closure_threshold_db.is_finite() {
+        return Err(CliError::validation(format!(
+            "closure_threshold_db must be finite, got {closure_threshold_db}"
+        ))
+        .at("/spec/closure_threshold_db"));
+    }
+    Ok(())
+}
+
+/// Reject duplicate station ids across the lowered ground terminals: every
+/// contact and sample row is attributed solely by `station_id` (as is the
+/// per-station summary in `build_comms_contacts_output`), so two terminals
+/// sharing an id — e.g. both left at the `"station"` default — would make
+/// the streamed rows for two physical sites silently indistinguishable.
+fn validate_unique_station_ids(terminals: &[GroundTerminalSpec]) -> Result<(), CliError> {
+    let mut seen = std::collections::HashSet::new();
+    for terminal in terminals {
+        let id = &terminal.station().id;
+        if !seen.insert(id.clone()) {
+            return Err(CliError::validation(format!(
+                "duplicate ground terminal station id '{id}': contact/sample rows and the \
+                 per-station summary are attributed by station id, so every terminal needs a \
+                 unique one (set station.id explicitly)"
+            ))
+            .at("/spec/ground_terminals"));
+        }
+    }
+    Ok(())
+}
+
+/// Describe the lowered ground terminals as grazing-guard endpoints and
+/// reject `occlusion` / `line_of_sight` extra constraints whose blocking
+/// sphere reaches a station on the same body (a zero-altitude station
+/// against its own parent-body occluder sits exactly ON the sphere, which
+/// silently empties or noise-fragments every contact window).
+fn check_terminal_grazing(
+    terminals: &[GroundTerminalSpec],
+    extra_constraints: &[crate::dto::analysis::AccessConstraintDto],
+) -> Result<(), CliError> {
+    let grounded: Vec<GroundedEndpoint> = terminals
+        .iter()
+        .enumerate()
+        .filter_map(|(i, terminal)| {
+            let station = terminal.station();
+            let id = BodyId::new(station.body_name.clone()).ok()?;
+            Some(GroundedEndpoint {
+                body_key: id.as_str().to_string(),
+                radius_from_center_km: station.body_radius_km + station.alt_km,
+                label: format!(
+                    "/spec/ground_terminals/{i} (station '{}' on '{}' at alt_km {})",
+                    station.id,
+                    id.as_str(),
+                    station.alt_km
+                ),
+            })
+        })
+        .collect();
+    for (i, constraint) in extra_constraints.iter().enumerate() {
+        check_grounded_endpoint_grazing(
+            constraint,
+            &grounded,
+            &format!("/spec/extra_constraints/{i}"),
+        )?;
     }
     Ok(())
 }
@@ -428,6 +579,139 @@ fn build_link_budget_output(
     })
 }
 
+/// One RF-feasible contact window (`kind = "contact"`), tagged with the
+/// terminal's station id. Mirror of the access engine's [`AccessWindow`];
+/// one ndjson row per Brent-refined window.
+#[derive(Debug, Serialize)]
+pub struct ContactRowDto {
+    /// Row discriminator, always `"contact"`.
+    pub kind: String,
+    /// Station id of the terminal this contact belongs to.
+    pub station_id: String,
+    /// Window start epoch (TDB seconds past J2000).
+    pub start_epoch_et_s: f64,
+    /// Window end epoch (TDB seconds past J2000).
+    pub end_epoch_et_s: f64,
+    /// Window duration (seconds).
+    pub duration_s: f64,
+    /// Epoch of closest approach within the window (TDB seconds past J2000).
+    pub tca_epoch_et_s: f64,
+    /// Slant range at closest approach (km).
+    pub tca_range_km: f64,
+    /// Maximum observed elevation over the window (radians), when populated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_elevation_rad: Option<f64>,
+}
+
+/// One evaluated contact instant (`kind = "sample"`), tagged with the
+/// terminal's station id. Mirror of [`ContactSamplePoint`]: topocentric
+/// geometry, first-order Doppler, and the link margin.
+#[derive(Debug, Serialize)]
+pub struct ContactSampleRowDto {
+    /// Row discriminator, always `"sample"`.
+    pub kind: String,
+    /// Station id of the terminal this sample belongs to.
+    pub station_id: String,
+    /// Sample time, absolute TDB seconds past J2000.
+    pub t_et_s: f64,
+    /// Azimuth from North toward East, rad, in `[0, 2*pi)`.
+    pub azimuth_rad: f64,
+    /// Elevation above the station's local horizon, rad.
+    pub elevation_rad: f64,
+    /// Slant range, km.
+    pub range_km: f64,
+    /// Range rate, km/s (FROZEN sign: positive = opening).
+    pub range_rate_km_s: f64,
+    /// First-order Doppler shift `f_rx - f_tx`, Hz (FROZEN sign:
+    /// `f_rx = f_tx * (1 - range_rate/c)`).
+    pub doppler_hz: f64,
+    /// `margin_db = achieved - required` (FROZEN sign).
+    pub margin_db: f64,
+    /// Whether the sample sits at or above the station's minimum
+    /// elevation mask (below it the free-space margin is physically
+    /// meaningless — e.g. through-the-planet geometry — and the link can
+    /// never count as closed), mirroring the C1 link-budget rows.
+    pub above_min_elevation: bool,
+}
+
+fn contact_row(station_id: &str, w: &AccessWindow) -> ContactRowDto {
+    ContactRowDto {
+        kind: "contact".to_string(),
+        station_id: station_id.to_string(),
+        start_epoch_et_s: w.start_epoch_et,
+        end_epoch_et_s: w.end_epoch_et,
+        duration_s: w.duration_s,
+        tca_epoch_et_s: w.tca_epoch_et,
+        tca_range_km: w.tca_range_km,
+        max_elevation_rad: w.max_elevation_rad,
+    }
+}
+
+fn contact_sample_row(station_id: &str, s: &ContactSamplePoint) -> ContactSampleRowDto {
+    ContactSampleRowDto {
+        kind: "sample".to_string(),
+        station_id: station_id.to_string(),
+        t_et_s: s.t_et_s,
+        azimuth_rad: s.azimuth_rad,
+        elevation_rad: s.elevation_rad,
+        range_km: s.range_km,
+        range_rate_km_s: s.range_rate_km_s,
+        doppler_hz: s.doppler_hz,
+        margin_db: s.margin_db,
+        above_min_elevation: s.above_min_elevation,
+    }
+}
+
+/// Build the `comms-contacts` output from the per-terminal results (input
+/// order preserved). Row order: for each terminal, all contact rows
+/// (window order) then all sample rows (time order); the `kind` field
+/// discriminates. The top-level json carries only counts and the
+/// per-station summary (no duplicated row vectors), mirroring
+/// `build_access_output`.
+fn build_comms_contacts_output(
+    direction: LinkDirection,
+    station_results: &[(String, ContactResult)],
+) -> Result<OperationOutput, CliError> {
+    let mut rows: Vec<Value> = Vec::new();
+    let mut stations: Vec<Value> = Vec::with_capacity(station_results.len());
+    let mut contact_count = 0usize;
+    let mut sample_count = 0usize;
+    for (station_id, result) in station_results {
+        for window in &result.windows {
+            rows.push(
+                serde_json::to_value(contact_row(station_id, window)).map_err(CliError::from)?,
+            );
+        }
+        for sample in &result.series {
+            rows.push(
+                serde_json::to_value(contact_sample_row(station_id, sample))
+                    .map_err(CliError::from)?,
+            );
+        }
+        contact_count += result.windows.len();
+        sample_count += result.series.len();
+        let total_contact_duration_s: f64 = result.windows.iter().map(|w| w.duration_s).sum();
+        stations.push(json!({
+            "station_id": station_id,
+            "contact_count": result.windows.len(),
+            "total_contact_duration_s": total_contact_duration_s,
+        }));
+    }
+    let json = json!({
+        "ok": true,
+        "operation": "comms-contacts",
+        "direction": direction.as_str(),
+        "station_count": station_results.len(),
+        "contact_count": contact_count,
+        "sample_count": sample_count,
+        "stations": stations,
+    });
+    Ok(OperationOutput {
+        json,
+        rows: Some(rows),
+    })
+}
+
 // ── Run ──────────────────────────────────────────────────────────────────────
 
 /// Deserialize, lower, run, and shape the `comms-link-budget` operation.
@@ -477,6 +761,95 @@ pub fn run_comms_link_budget(
     build_link_budget_output(direction, &series)
 }
 
+/// Deserialize, lower, run, and shape the `comms-contacts` operation: one
+/// contact search per ground terminal (input order preserved), sharing the
+/// propagated trajectory, link selection, closure threshold, and the
+/// lowered extra constraints.
+pub fn run_comms_contacts(
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    require_full_backend("comms-contacts", backend)?;
+    let dto: CommsContactsDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    if dto.ground_terminals.is_empty() {
+        return Err(
+            CliError::validation("comms-contacts requires at least one ground terminal")
+                .at("/spec/ground_terminals"),
+        );
+    }
+
+    let spacecraft_comms =
+        comms_subsystem_into_core(dto.spacecraft_comms, "/spec/spacecraft_comms")?;
+    let terminals: Vec<GroundTerminalSpec> = dto
+        .ground_terminals
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| ground_terminal_into_core(t, &format!("/spec/ground_terminals/{i}")))
+        .collect::<Result<_, _>>()?;
+    validate_unique_station_ids(&terminals)?;
+    check_terminal_grazing(&terminals, &dto.extra_constraints)?;
+
+    let direction = direction_into_core(&dto.link.direction);
+    validate_link_numbers(&dto.link)?;
+    validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
+    validate_closure_threshold(dto.closure_threshold_db)?;
+    validate_contact_link_ends(&dto.link, direction, &terminals, &spacecraft_comms)?;
+
+    let (trajectory, scenario) = propagate_trajectory(dto.propagation, ctx)?;
+    // Extract the central-body name before dropping the scenario: the
+    // extra-constraint lowering needs it for default source frames.
+    let central: Option<String> = scenario
+        .central_body()
+        .map(|body| body.as_str().to_string());
+    drop(scenario);
+    let time_span = match dto.time_span_et_s {
+        Some([start, end]) => (start, end),
+        None => absolute_trajectory_span(&trajectory)?,
+    };
+
+    // Lower the extra constraints once, shared by every terminal. The owned
+    // boxes must outlive the per-terminal compute loop: `ContactService`
+    // borrows a slice of references, so the owned vector and the reference
+    // vector are kept as two separate live bindings.
+    let owned_constraints: Vec<Box<dyn AccessConstraint>> = dto
+        .extra_constraints
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            constraint_into_core(c, central.as_deref(), &format!("/spec/extra_constraints/{i}"))
+        })
+        .collect::<Result<_, _>>()?;
+    let constraint_refs: Vec<&dyn AccessConstraint> =
+        owned_constraints.iter().map(|c| c.as_ref()).collect();
+
+    let mut station_results: Vec<(String, ContactResult)> = Vec::with_capacity(terminals.len());
+    for terminal in terminals {
+        let station_id = terminal.station().id.clone();
+        let request = ContactRequest {
+            link: LinkBudgetRequest {
+                trajectory: trajectory.clone(),
+                terminal,
+                spacecraft_comms: spacecraft_comms.clone(),
+                direction,
+                transmitter: dto.link.transmitter.clone(),
+                receiver: dto.link.receiver.clone(),
+                bit_rate_bps: dto.link.bit_rate_bps,
+                required_ebn0_db: dto.link.required_ebn0_db,
+                time_span,
+                sample_step_s: dto.sample_step_s,
+            },
+            closure_threshold_db: dto.closure_threshold_db,
+            access_config: access_config_into_core(dto.config.clone()),
+        };
+        let result =
+            ContactService::compute(request, &constraint_refs, ctx).map_err(CliError::from)?;
+        station_results.push((station_id, result));
+    }
+    build_comms_contacts_output(direction, &station_results)
+}
+
 // ── Dispatch entry point ──────────────────────────────────────────────────────
 
 /// Route a comms operation by name.
@@ -488,6 +861,7 @@ pub fn run(
 ) -> Result<OperationOutput, CliError> {
     match operation {
         "comms-link-budget" => run_comms_link_budget(spec, ctx, backend),
+        "comms-contacts" => run_comms_contacts(spec, ctx, backend),
         other => Err(CliError::unsupported(format!(
             "operation '{other}' is not a comms operation"
         ))),
@@ -516,6 +890,46 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
             Ok(())
         }
+        "comms-contacts" => {
+            let dto: CommsContactsDto =
+                serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+            if dto.ground_terminals.is_empty() {
+                return Err(CliError::validation(
+                    "comms-contacts requires at least one ground terminal",
+                )
+                .at("/spec/ground_terminals"));
+            }
+            let spacecraft_comms =
+                comms_subsystem_into_core(dto.spacecraft_comms, "/spec/spacecraft_comms")?;
+            let terminals: Vec<GroundTerminalSpec> = dto
+                .ground_terminals
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| ground_terminal_into_core(t, &format!("/spec/ground_terminals/{i}")))
+                .collect::<Result<_, _>>()?;
+            validate_unique_station_ids(&terminals)?;
+            check_terminal_grazing(&terminals, &dto.extra_constraints)?;
+            let direction = direction_into_core(&dto.link.direction);
+            validate_contact_link_ends(&dto.link, direction, &terminals, &spacecraft_comms)?;
+            validate_link_numbers(&dto.link)?;
+            validate_closure_threshold(dto.closure_threshold_db)?;
+            validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
+            // Cheaply lower every extra constraint so unknown-registry-body
+            // and empty-occluder-list errors surface at validate time; the
+            // central-body *name* comes straight from the raw DTO (no
+            // Context needed).
+            let central: Option<String> = dto.propagation.scenario.central_body.clone();
+            for (i, constraint) in dto.extra_constraints.into_iter().enumerate() {
+                constraint_into_core(
+                    constraint,
+                    central.as_deref(),
+                    &format!("/spec/extra_constraints/{i}"),
+                )?;
+            }
+            // Lower the scenario / options / spacecraft / state constructors.
+            analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
+            Ok(())
+        }
         other => Err(CliError::unsupported(format!(
             "operation '{other}' is not a comms operation"
         ))),
@@ -528,8 +942,81 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
 pub fn example(operation: &str) -> Option<Value> {
     match operation {
         "comms-link-budget" => Some(comms_link_budget_example()),
+        "comms-contacts" => Some(comms_contacts_example()),
         _ => None,
     }
+}
+
+/// Canonical `comms-contacts` example: the C1 X-band LEO downlink searched
+/// for RF-feasible contact windows over one DSS-14-like terminal. The 3 dB
+/// closure threshold illustrates scheduling conservatism (contacts count
+/// only where the margin clears 3 dB), and the explicit Earth-occlusion
+/// extra constraint exercises the C2 constraint-DTO gap closure
+/// end-to-end.
+fn comms_contacts_example() -> Value {
+    json!({
+        "schema_version": "1",
+        "operation": "comms-contacts",
+        "spec": {
+            "propagation": crate::operations::analysis::leo_propagation_block(),
+            "ground_terminals": [{
+                "station": {
+                    "id": "dss-14",
+                    "lat_deg": 35.426,
+                    "lon_deg": -116.89,
+                    "alt_km": 1.002,
+                    "min_elevation_deg": 6.0
+                },
+                "antennas": [{
+                    "name": "dish-34m",
+                    "boresight_b": [0.0, 0.0, 1.0],
+                    "reference_b": [1.0, 0.0, 0.0],
+                    "pattern": {
+                        "type": "parabolic",
+                        "diameter_m": 34.0,
+                        "aperture_efficiency": 0.7
+                    },
+                    "polarization": "rhcp"
+                }],
+                "receivers": [{
+                    "name": "x-down",
+                    "antenna": "dish-34m",
+                    "noise": { "type": "system_noise_temperature", "temp_k": 21.0 },
+                    "line_loss_db": 0.2
+                }]
+            }],
+            "spacecraft_comms": {
+                "antennas": [{
+                    "name": "hga",
+                    "boresight_b": [0.0, 0.0, 1.0],
+                    "reference_b": [1.0, 0.0, 0.0],
+                    "pattern": {
+                        "type": "gaussian",
+                        "peak_gain_dbi": 27.0,
+                        "half_power_beamwidth_deg": 4.0
+                    },
+                    "polarization": "rhcp"
+                }],
+                "transmitters": [{
+                    "name": "x-tx",
+                    "frequency_hz": 8.425e9,
+                    "rf_power_w": 20.0,
+                    "line_loss_db": 1.5,
+                    "antenna": "hga"
+                }]
+            },
+            "link": {
+                "direction": "downlink",
+                "transmitter": "x-tx",
+                "receiver": "x-down",
+                "bit_rate_bps": 1.0e6,
+                "required_ebn0_db": 4.4
+            },
+            "closure_threshold_db": 3.0,
+            "extra_constraints": [{ "type": "occlusion", "bodies": ["earth"] }],
+            "sample_step_s": 60.0
+        }
+    })
 }
 
 /// Canonical `comms-link-budget` example: an X-band LEO downlink to a
@@ -872,12 +1359,19 @@ mod tests {
 
     #[test]
     fn analytic_backend_is_rejected() {
-        let err = require_full_backend("comms-link-budget", Backend::AnalyticOnly)
-            .expect_err("analytic backend must be rejected");
-        assert_eq!(err.kind, ErrorKind::Config);
-        assert_eq!(err.path.as_deref(), Some("/spec"));
-        require_full_backend("comms-link-budget", Backend::Full)
-            .expect("full backend must be accepted");
+        for operation in ["comms-link-budget", "comms-contacts"] {
+            let err = require_full_backend(operation, Backend::AnalyticOnly)
+                .expect_err("analytic backend must be rejected");
+            assert_eq!(err.kind, ErrorKind::Config);
+            assert_eq!(err.path.as_deref(), Some("/spec"));
+            assert!(
+                err.message.contains(operation),
+                "message must name the operation, got: {}",
+                err.message
+            );
+            require_full_backend(operation, Backend::Full)
+                .expect("full backend must be accepted");
+        }
     }
 
     #[test]
@@ -894,5 +1388,342 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Unsupported);
 
         assert!(example("comms-bogus").is_none());
+    }
+
+    // ── comms-contacts (C2) ──────────────────────────────────────────────────
+
+    fn contacts_example_spec() -> Value {
+        comms_contacts_example()["spec"].clone()
+    }
+
+    /// MILESTONE KEY TEST (C2): the canonical `comms-contacts` example —
+    /// including the occlusion extra constraint (the C2 constraint-DTO gap
+    /// closure) — passes the full validate chain.
+    #[test]
+    fn comms_contacts_example_validates() {
+        validate("comms-contacts", contacts_example_spec())
+            .expect("canonical comms-contacts example spec should validate");
+    }
+
+    #[test]
+    fn validate_rejects_empty_terminals() {
+        let mut spec = contacts_example_spec();
+        spec["ground_terminals"] = json!([]);
+        let err = validate("comms-contacts", spec)
+            .expect_err("empty ground_terminals must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/ground_terminals"));
+    }
+
+    /// Per-terminal link-end resolution: with two terminals where only the
+    /// second lacks the named receiver, the error is anchored at the second
+    /// terminal's index and names the element, the terminal's station id,
+    /// and the direction.
+    #[test]
+    fn validate_rejects_wrong_end_per_terminal() {
+        let mut spec = contacts_example_spec();
+        let mut second = spec["ground_terminals"][0].clone();
+        second["station"]["id"] = json!("dss-43");
+        second["receivers"][0]["name"] = json!("other-rx");
+        spec["ground_terminals"]
+            .as_array_mut()
+            .expect("ground_terminals should be an array")
+            .push(second);
+        let err = validate("comms-contacts", spec)
+            .expect_err("second terminal lacking the named receiver must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/ground_terminals/1"));
+        assert!(
+            err.message.contains("x-down"),
+            "message must name the receiver, got: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("dss-43"),
+            "message must name the terminal's station id, got: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("downlink"),
+            "message must name the direction, got: {}",
+            err.message
+        );
+    }
+
+    /// The closure threshold must be finite. JSON cannot encode a NaN
+    /// literal (serde rejects it before any domain check can run), so the
+    /// guard `validate` runs is exercised directly with Rust-side NaN /
+    /// infinities.
+    #[test]
+    fn validate_rejects_bad_threshold() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = validate_closure_threshold(bad)
+                .expect_err("non-finite closure_threshold_db must be rejected");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some("/spec/closure_threshold_db"));
+            assert!(
+                err.message.contains("closure_threshold_db"),
+                "message must name the field, got: {}",
+                err.message
+            );
+        }
+        validate_closure_threshold(3.0).expect("finite threshold must be accepted");
+        validate_closure_threshold(0.0).expect("the serde default threshold must be accepted");
+        validate_closure_threshold(-2.5).expect("negative finite thresholds are allowed");
+    }
+
+    #[test]
+    fn validate_rejects_bad_extra_constraint() {
+        // The trivially-true empty occluder list is core/bindings-only; the
+        // JSON surface requires an explicit list.
+        let mut spec = contacts_example_spec();
+        spec["extra_constraints"] = json!([{ "type": "occlusion", "bodies": [] }]);
+        let err = validate("comms-contacts", spec)
+            .expect_err("empty occluder list must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        let path = err.path.as_deref().expect("error should carry a path");
+        assert!(
+            path.starts_with("/spec/extra_constraints/0"),
+            "unexpected path {path}"
+        );
+
+        // Unknown registry body fails with the name in the message.
+        let mut spec = contacts_example_spec();
+        spec["extra_constraints"] = json!([{ "type": "occlusion", "bodies": ["krypton"] }]);
+        let err = validate("comms-contacts", spec)
+            .expect_err("unknown occluder body must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        let path = err.path.as_deref().expect("error should carry a path");
+        assert!(
+            path.starts_with("/spec/extra_constraints/0"),
+            "unexpected path {path}"
+        );
+        assert!(
+            err.message.contains("krypton"),
+            "message must name the unknown body, got: {}",
+            err.message
+        );
+    }
+
+    /// Duplicate station ids make every row and the per-station summary
+    /// ambiguous (rows are attributed solely by station_id), so validate
+    /// must reject them — including the default-id-twice form, where both
+    /// terminals silently share the `"station"` default.
+    #[test]
+    fn validate_rejects_duplicate_station_ids() {
+        // An unchanged clone: identical RF chain (so link ends resolve) and
+        // the identical station id.
+        let mut spec = contacts_example_spec();
+        let second = spec["ground_terminals"][0].clone();
+        spec["ground_terminals"]
+            .as_array_mut()
+            .expect("ground_terminals should be an array")
+            .push(second);
+        let err = validate("comms-contacts", spec)
+            .expect_err("duplicate station ids must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/ground_terminals"));
+        assert!(
+            err.message.contains("dss-14"),
+            "message must name the duplicated id, got: {}",
+            err.message
+        );
+
+        // Two terminals both omitting the id collide on the "station"
+        // default.
+        let mut spec = contacts_example_spec();
+        let mut first = spec["ground_terminals"][0].clone();
+        first["station"]
+            .as_object_mut()
+            .expect("station should be an object")
+            .remove("id");
+        let mut second = first.clone();
+        second["station"]["lat_deg"] = json!(-35.4);
+        spec["ground_terminals"] = json!([first, second]);
+        let err = validate("comms-contacts", spec)
+            .expect_err("two default-id terminals must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/ground_terminals"));
+        assert!(
+            err.message.contains("station"),
+            "message must name the duplicated default id, got: {}",
+            err.message
+        );
+
+        // Distinct ids on otherwise identical terminals stay accepted.
+        let mut spec = contacts_example_spec();
+        let mut second = spec["ground_terminals"][0].clone();
+        second["station"]["id"] = json!("dss-43");
+        spec["ground_terminals"]
+            .as_array_mut()
+            .expect("ground_terminals should be an array")
+            .push(second);
+        validate("comms-contacts", spec).expect("distinct station ids must validate");
+    }
+
+    /// GRAZING GUARD (comms surface): a zero-altitude station paired with
+    /// an occlusion of its own parent body sits exactly ON the blocking
+    /// sphere; the search would silently return empty or noise-fragmented
+    /// contact windows, so validate must reject the pairing. The canonical
+    /// example only clears the knife edge because dss-14 sits at 1.002 km.
+    #[test]
+    fn validate_rejects_grazing_station_occluder() {
+        let mut spec = contacts_example_spec();
+        spec["ground_terminals"][0]["station"]["alt_km"] = json!(0.0);
+        let err = validate("comms-contacts", spec)
+            .expect_err("zero-altitude station + same-body occluder must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/extra_constraints/0"));
+        assert!(
+            err.message.contains("blocking"),
+            "message must explain the blocking-sphere degeneracy, got: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("dss-14"),
+            "message must name the grazing station, got: {}",
+            err.message
+        );
+
+        // Control: without the same-body occluder the zero-altitude station
+        // is fine.
+        let mut spec = contacts_example_spec();
+        spec["ground_terminals"][0]["station"]["alt_km"] = json!(0.0);
+        spec["extra_constraints"] = json!([]);
+        validate("comms-contacts", spec)
+            .expect("a zero-altitude station without a same-body occluder must validate");
+    }
+
+    fn synthetic_window(start: f64, end: f64, max_elevation_rad: Option<f64>) -> AccessWindow {
+        AccessWindow {
+            start_epoch_et: start,
+            end_epoch_et: end,
+            duration_s: end - start,
+            tca_epoch_et: 0.5 * (start + end),
+            tca_range_km: 1234.5,
+            max_elevation_rad,
+            observer_id: None,
+            target_id: None,
+        }
+    }
+
+    fn synthetic_sample(t_et_s: f64, margin_db: f64) -> ContactSamplePoint {
+        ContactSamplePoint {
+            t_et_s,
+            azimuth_rad: 1.25,
+            elevation_rad: 0.5,
+            range_km: 900.0,
+            range_rate_km_s: -3.2,
+            doppler_hz: 89_900.0,
+            margin_db,
+            above_min_elevation: true,
+        }
+    }
+
+    /// Output shaping from synthetic per-terminal results: row order is
+    /// per-terminal (contacts in window order, then samples in time order),
+    /// rows carry `kind` discriminators and station-id tags, the top json
+    /// carries totals plus the per-station summary, and an absent maximum
+    /// elevation omits the key entirely.
+    #[test]
+    fn contacts_output_orders_and_counts_rows() {
+        let station_results = vec![
+            (
+                "dss-14".to_string(),
+                ContactResult {
+                    windows: vec![
+                        synthetic_window(100.0, 220.0, Some(0.9)),
+                        synthetic_window(300.0, 360.0, None),
+                    ],
+                    series: vec![synthetic_sample(100.0, 3.5), synthetic_sample(160.0, 4.1)],
+                },
+            ),
+            (
+                "dss-43".to_string(),
+                ContactResult {
+                    windows: vec![synthetic_window(400.0, 700.0, None)],
+                    // A below-mask sample: the free-space margin is still a
+                    // finite number, so the row MUST carry the mask flag for
+                    // consumers to discard it.
+                    series: vec![ContactSamplePoint {
+                        elevation_rad: -0.2,
+                        above_min_elevation: false,
+                        ..synthetic_sample(400.0, -1.0)
+                    }],
+                },
+            ),
+        ];
+        let out = build_comms_contacts_output(LinkDirection::Downlink, &station_results)
+            .expect("output should build");
+
+        assert_eq!(out.json["ok"], json!(true));
+        assert_eq!(out.json["operation"], json!("comms-contacts"));
+        assert_eq!(out.json["direction"], json!("downlink"));
+        assert_eq!(out.json["station_count"], json!(2));
+        assert_eq!(out.json["contact_count"], json!(3));
+        assert_eq!(out.json["sample_count"], json!(3));
+
+        let stations = out.json["stations"].as_array().expect("stations array");
+        assert_eq!(stations.len(), 2);
+        assert_eq!(stations[0]["station_id"], json!("dss-14"));
+        assert_eq!(stations[0]["contact_count"], json!(2));
+        // total_contact_duration_s sums the station's window durations.
+        assert_eq!(stations[0]["total_contact_duration_s"], json!(180.0));
+        assert_eq!(stations[1]["station_id"], json!("dss-43"));
+        assert_eq!(stations[1]["contact_count"], json!(1));
+        assert_eq!(stations[1]["total_contact_duration_s"], json!(300.0));
+
+        // Row order: station A contacts, station A samples, station B
+        // contacts, station B samples — discriminated by `kind`.
+        let rows = out.rows.expect("rows should stream");
+        assert_eq!(rows.len(), 6);
+        let kinds: Vec<&str> = rows
+            .iter()
+            .map(|r| r["kind"].as_str().expect("kind should be a string"))
+            .collect();
+        assert_eq!(
+            kinds,
+            ["contact", "contact", "sample", "sample", "contact", "sample"]
+        );
+        let station_ids: Vec<&str> = rows
+            .iter()
+            .map(|r| r["station_id"].as_str().expect("station_id string"))
+            .collect();
+        assert_eq!(
+            station_ids,
+            ["dss-14", "dss-14", "dss-14", "dss-14", "dss-43", "dss-43"]
+        );
+
+        // Contact rows mirror the window fields; a populated max elevation
+        // serializes, an absent one omits the key entirely.
+        assert_eq!(rows[0]["start_epoch_et_s"], json!(100.0));
+        assert_eq!(rows[0]["end_epoch_et_s"], json!(220.0));
+        assert_eq!(rows[0]["duration_s"], json!(120.0));
+        assert_eq!(rows[0]["tca_epoch_et_s"], json!(160.0));
+        assert_eq!(rows[0]["tca_range_km"], json!(1234.5));
+        assert_eq!(rows[0]["max_elevation_rad"], json!(0.9));
+        assert!(
+            rows[1].get("max_elevation_rad").is_none(),
+            "absent max elevation must omit the key"
+        );
+        assert!(
+            rows[4].get("max_elevation_rad").is_none(),
+            "absent max elevation must omit the key"
+        );
+
+        // Sample rows carry the geometry / Doppler / margin series plus the
+        // mask flag (C1 self-describing-row invariant: a below-mask sample
+        // still streams a finite margin, so the flag is the only in-row way
+        // to discard nonphysical through-planet geometry).
+        assert_eq!(rows[2]["t_et_s"], json!(100.0));
+        assert_eq!(rows[2]["azimuth_rad"], json!(1.25));
+        assert_eq!(rows[2]["elevation_rad"], json!(0.5));
+        assert_eq!(rows[2]["range_km"], json!(900.0));
+        assert_eq!(rows[2]["range_rate_km_s"], json!(-3.2));
+        assert_eq!(rows[2]["doppler_hz"], json!(89_900.0));
+        assert_eq!(rows[2]["margin_db"], json!(3.5));
+        assert_eq!(rows[2]["above_min_elevation"], json!(true));
+        assert_eq!(rows[5]["margin_db"], json!(-1.0));
+        assert_eq!(rows[5]["above_min_elevation"], json!(false));
     }
 }
