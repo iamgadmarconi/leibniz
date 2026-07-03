@@ -8,25 +8,52 @@
 //! `metadata().epoch_et` and the `StateProvider` impl handles the
 //! offset); range km; `margin_db = achieved - required`; azimuth from
 //! North toward East in `[0, 2*pi)` (inherited from `TopocentricFrame`);
-//! samples keep the IdealPointing angles (both off-boresight 0.0, the C9
-//! seam) while the atmospheric term is supplied per sample by the
-//! `environment/rf` model selected by `rf_propagation` (C3):
-//! `FreeSpaceOnly` returns exactly 0.0 and reproduces the C1 chain
-//! bit-identically. Fully deterministic (no RNG): bit-identical replay is
-//! a test invariant.
+//! Doppler `f_rx = f_tx * (1 - range_rate/c)` with positive range rate =
+//! opening, the rate its exact time derivative; samples keep the
+//! IdealPointing angles (both off-boresight 0.0, the C9 seam) while the
+//! atmospheric term is supplied per sample by the `environment/rf` model
+//! selected by `rf_propagation` (C3): `FreeSpaceOnly` returns exactly 0.0
+//! and reproduces the C1 chain bit-identically. Fully deterministic (no
+//! RNG): bit-identical replay is a test invariant.
+//!
+//! Series columns per sample: `t_et_s` (absolute `et` s), `azimuth_rad`,
+//! `elevation_rad`, `range_km`, `range_rate_km_s` (km/s, positive =
+//! opening), `doppler_hz` (Hz, first-order shift `f_rx - f_tx`),
+//! `doppler_rate_hz_s` (Hz/s, the exact analytic time derivative of the
+//! shift), `selected_modcod` / `achieved_info_rate_bps` (the C4 modem
+//! columns, `None` when `request.modem` is `None`),
+//! `above_min_elevation` (station-mask flag), and the full per-term
+//! `breakdown`. The modem layer only READS `breakdown.cn0_dbhz`: every
+//! pre-C4 column is bit-identical with the modem present or absent.
 
 use crate::{
     analysis::access::StateProvider,
     comms::{
-        link::budget::{LinkBudget, LinkBudgetBreakdown, LinkDirection, LinkSample},
+        link::{
+            budget::{LinkBudget, LinkBudgetBreakdown, LinkDirection, LinkSample},
+            units::db,
+        },
+        modem::{
+            acm::AcmPolicy,
+            ber::{ber_for_modcod, frame_error_rate},
+            config::ModemConfig,
+            doppler::{
+                doppler_rate_hz_s, doppler_shift_hz, range_acceleration_km_s2,
+                rotation_vector_j2000,
+            },
+            modcod::ModCod,
+        },
         network::terminal::GroundTerminalSpec,
     },
     dynamics::{dynamics::context::UnitSystem, trajectory::Trajectory},
     environment::{
-        frames::{FrameAxes, FrameOrigin, TopocentricFrame, orientation::j2000_to_axes_rotation},
+        frames::{
+            FrameAxes, FrameOrigin, FrameTransform, TopocentricFrame,
+            orientation::j2000_to_axes_rotation,
+        },
         rf::{RfPropagationConfig, build_rf_propagation},
     },
-    math::numerics::math::mul_mat3_vec3,
+    math::numerics::math::{cross3, norm3, scale3, sub3},
     mission::comms::{AntennaSpec, CommsSubsystem, ReceiverSpec, TransmitterSpec},
     runtime::{
         context::Context,
@@ -88,6 +115,15 @@ pub struct LinkBudgetRequest {
     /// [1, 40] GHz for an active rain term): validation rejects requests
     /// whose resolved transmitter carrier falls outside them.
     pub rf_propagation: RfPropagationConfig,
+    /// Two-body gravitational parameter `mu` about the trajectory frame
+    /// center used for the analytic Doppler-rate spacecraft acceleration,
+    /// km^3/s^2; `0.0` means force-free (zero modeled spacecraft
+    /// acceleration).
+    pub central_mu_km3_s2: f64,
+    /// Optional C4 modem layer (MODCOD ladder + ACM policy); `None`
+    /// leaves the modem columns (`selected_modcod`,
+    /// `achieved_info_rate_bps`) absent on every sample.
+    pub modem: Option<ModemConfig>,
 }
 
 /// The end searched for spacecraft-side elements in error messages.
@@ -252,6 +288,141 @@ pub(crate) fn sample_count(start: f64, end: f64, step: f64) -> f64 {
     snapped + 1.0
 }
 
+/// Spacecraft position norm at or below which the two-body acceleration
+/// is fail-soft zero (km), mirroring `comms/modem/doppler.rs` and
+/// `topocentric.rs` (avoids 0/0 at the frame center).
+const DEGENERATE_POSITION_KM: f64 = 1e-12;
+
+/// Analytic range acceleration (km/s^2) of one series sample: spacecraft
+/// J2000 `state` (km, km/s) against the station body-fixed rest position
+/// `station_ecef_km`, under the J2000-to-body-fixed transform `xf` of the
+/// sample epoch. The single home for the series Doppler-rate geometry:
+/// `comms/contacts.rs` imports it (mirroring the [`resolve_link_ends`] /
+/// [`sample_count`] sharing direction).
+///
+/// Model (documented v1, fully analytic, NO finite differences):
+/// - Station: `inv = xf.inverse()` applied to the body-fixed rest state
+///   `(station_ecef_km, 0)` gives the station J2000 position AND velocity
+///   including the rotation transport term (`Rdot^T x_body`); the station
+///   acceleration is `a_st = omega x v_st` with
+///   `omega = rotation_vector_j2000(xf)` — the uniform-rotation model
+///   (`omega_dot = 0`).
+/// - Spacecraft: two-body point mass about the frame center,
+///   `a_obs = -mu * r / |r|^3`; exactly zero when `central_mu_km3_s2` is
+///   `0.0` (force-free) or `|r|` is at most [`DEGENERATE_POSITION_KM`].
+/// - `rho_ddot = range_acceleration_km_s2(r_rel, v_rel, a_rel)` with the
+///   relative vectors spacecraft minus station.
+///
+/// Frame note: `rho` and `rho_dot` are frame-invariant scalars, so the
+/// topocentric `azelrange_with_rates` values and these inertial relative
+/// vectors agree — a `comms/contacts.rs` test asserts it.
+pub(crate) fn sample_range_acceleration(
+    xf: &FrameTransform,
+    state: &[f64; 6],
+    station_ecef_km: [f64; 3],
+    central_mu_km3_s2: f64,
+) -> f64 {
+    // Station J2000 state: body-fixed rest point through the inverse
+    // (body-fixed -> J2000) transform, velocity = the transport term.
+    let inv = xf.inverse();
+    let st6 = inv.apply(&[
+        station_ecef_km[0],
+        station_ecef_km[1],
+        station_ecef_km[2],
+        0.0,
+        0.0,
+        0.0,
+    ]);
+    let omega = rotation_vector_j2000(xf);
+    let a_st = cross3(omega, [st6[3], st6[4], st6[5]]);
+
+    // Spacecraft: analytic two-body point mass about the frame center
+    // (documented v1 model; `mu = 0.0` = force-free).
+    let r_sc = [state[0], state[1], state[2]];
+    let r_norm = norm3(r_sc);
+    let a_obs = if central_mu_km3_s2 == 0.0 || r_norm <= DEGENERATE_POSITION_KM {
+        [0.0; 3]
+    } else {
+        scale3(r_sc, -central_mu_km3_s2 / (r_norm * r_norm * r_norm))
+    };
+
+    let a_rel = sub3(a_obs, a_st);
+    let r_rel = sub3(r_sc, [st6[0], st6[1], st6[2]]);
+    let v_rel = sub3([state[3], state[4], state[5]], [st6[3], st6[4], st6[5]]);
+    range_acceleration_km_s2(r_rel, v_rel, a_rel)
+}
+
+/// Per-series ACM/modem evaluation state threaded through a sample loop:
+/// the resolved ladder, the pure policy, and the caller-owned current
+/// index (the `comms/modem/acm.rs` contract). The single home for the
+/// modem-column math: `comms/contacts.rs` imports it (mirroring the
+/// [`resolve_link_ends`] / [`sample_count`] sharing direction).
+///
+/// FROZEN decision semantics: per sample the margin of the CURRENT rung
+/// is fed to the policy and the returned index applies to THIS sample.
+/// The state evolves over ALL samples including below-mask ones (v1
+/// simplification: collapsing below-mask margins drive the ladder to the
+/// robust end; rows stay self-describing via `above_min_elevation`), and
+/// the achieved-rate column is physically meaningful only where the link
+/// closes (the C6 throughput integral gates on closure; frozen throughput
+/// convention `rate * (1 - FER)`).
+pub(crate) struct ModemSeriesState {
+    /// Channel symbol rate, Hz.
+    symbol_rate_hz: f64,
+    /// Resolved MODCOD ladder, most-robust first.
+    ladder: Vec<&'static ModCod>,
+    /// The pure, stateless switching policy.
+    policy: Box<dyn AcmPolicy>,
+    /// Caller-owned ladder index between samples.
+    current_index: usize,
+}
+
+impl ModemSeriesState {
+    /// Resolve `config` once for the whole series and start at the
+    /// policy's initial rung.
+    pub(crate) fn new(config: &ModemConfig) -> LeibnizResult<Self> {
+        let (ladder, policy) = config.resolve()?;
+        let current_index = policy.initial_index();
+        Ok(Self {
+            symbol_rate_hz: config.symbol_rate_hz,
+            ladder,
+            policy,
+            current_index,
+        })
+    }
+
+    /// Advance the ACM state on this sample's C/N0 (dB-Hz, read from
+    /// `breakdown.cn0_dbhz`) and return the selected MODCOD id and the
+    /// achieved information rate `rate * (1 - FER)` (bit/s) for THIS
+    /// sample.
+    ///
+    /// Chain (all dB math through the `comms/link/units.rs` helpers):
+    /// the current rung's margin is
+    /// `(cn0 - db(symbol_rate * efficiency)) - required_ebn0_db` (FROZEN
+    /// margin sign, achieved minus required); the policy maps it to the
+    /// next index, which selects this sample's rung; the selected rung's
+    /// Eb/N0 feeds `ber_for_modcod` then `frame_error_rate` over its
+    /// `frame_bits`.
+    pub(crate) fn step(&mut self, cn0_dbhz: f64) -> (&'static str, f64) {
+        let current = self.ladder[self.current_index];
+        let margin_current_db = (cn0_dbhz
+            - db(self.symbol_rate_hz * current.spectral_efficiency_bits_hz))
+            - current.required_ebn0_db;
+        self.current_index = self
+            .policy
+            .next_index(self.current_index, margin_current_db);
+        let selected = self.ladder[self.current_index];
+        let ebn0_selected_db =
+            cn0_dbhz - db(self.symbol_rate_hz * selected.spectral_efficiency_bits_hz);
+        let fer = frame_error_rate(
+            ber_for_modcod(selected, ebn0_selected_db),
+            selected.frame_bits,
+        );
+        let achieved_bps = self.symbol_rate_hz * selected.spectral_efficiency_bits_hz * (1.0 - fer);
+        (selected.id, achieved_bps)
+    }
+}
+
 impl Validatable for LinkBudgetRequest {
     fn validate(self) -> LeibnizResult<Validated<Self>> {
         // 1. Both end specs validate themselves (station geometry plus the
@@ -287,6 +458,21 @@ impl Validatable for LinkBudgetRequest {
         self.rf_propagation.validate()?;
         self.rf_propagation
             .validate_carrier_frequency_hz(budget.frequency_hz())?;
+
+        // 4.6. Doppler-rate spacecraft-acceleration model: `mu` must be
+        //      finite and non-negative (`0.0` = force-free).
+        if !self.central_mu_km3_s2.is_finite() || self.central_mu_km3_s2 < 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "link budget central_mu_km3_s2 must be finite and >= 0, got {}",
+                self.central_mu_km3_s2
+            )));
+        }
+
+        // 4.7. Optional C4 modem layer: reject bad ladders/policies at the
+        //      request boundary with the `comms/modem/config.rs` message.
+        if let Some(modem) = &self.modem {
+            modem.validate()?;
+        }
 
         // 5. Time span and step.
         let (start, end) = self.time_span;
@@ -373,6 +559,20 @@ pub struct LinkBudgetSamplePoint {
     pub elevation_rad: f64,
     /// Slant range, km.
     pub range_km: f64,
+    /// Range rate, km/s (FROZEN sign: positive = opening).
+    pub range_rate_km_s: f64,
+    /// First-order Doppler shift `f_rx - f_tx`, Hz (FROZEN sign:
+    /// `f_rx = f_tx * (1 - range_rate/c)`, negative while opening).
+    pub doppler_hz: f64,
+    /// Doppler rate `d(f_rx - f_tx)/dt`, Hz/s (the exact time derivative
+    /// of the shift under the FROZEN sign convention).
+    pub doppler_rate_hz_s: f64,
+    /// MODCOD table id selected at this instant; `None` means the modem
+    /// layer is absent (`request.modem = None`).
+    pub selected_modcod: Option<&'static str>,
+    /// Achieved information rate `rate * (1 - FER)`, bit/s; `None` means
+    /// the modem layer is absent (`request.modem = None`).
+    pub achieved_info_rate_bps: Option<f64>,
     /// Whether `elevation_rad` is at or above the station's minimum
     /// elevation mask (`min_elevation_rad`) — the station's validity
     /// floor. Below it (including below-horizon, through-the-planet
@@ -463,6 +663,16 @@ impl LinkAnalysisService {
             );
             let min_elevation_rad = station.min_elevation_rad;
             let body_axes = FrameAxes::BodyFixed(station.body_name.clone());
+            let station_ecef_km = topo.ecef_km();
+
+            // C4 modem layer: resolve the ladder/policy ONCE for the whole
+            // series when present. The ACM state evolves over ALL samples
+            // including below-mask ones (documented v1 simplification on
+            // `ModemSeriesState`).
+            let mut modem_state = match &request.modem {
+                Some(config) => Some(ModemSeriesState::new(config)?),
+                None => None,
+            };
 
             // Deterministic sample grid: t_i = start + i * step for
             // i in 0..n with n from `sample_count` (guaranteed >= 1 and
@@ -479,8 +689,18 @@ impl LinkAnalysisService {
                 let t_et_s = start + (i as f64) * request.sample_step_s;
                 let state = StateProvider::state_at(&request.trajectory, t_et_s, &ctx)?;
                 let xf = j2000_to_axes_rotation(&body_axes, t_et_s, &ctx, None)?;
-                let sc_ecef = mul_mat3_vec3(xf.rotation, [state[0], state[1], state[2]]);
-                let aer = topo.azelrange(sc_ecef);
+                // apply() rotates position AND velocity (rotation_rate),
+                // so the ECEF velocity includes the body-rotation
+                // transport term the range-rate/Doppler columns need. The
+                // position path is unchanged bit-for-bit (rotation-only
+                // transform), as are the azimuth/elevation/range columns
+                // (`azelrange_with_rates` computes them identically to
+                // `azelrange`).
+                let ecef6 = xf.apply(&state);
+                let aer = topo.azelrange_with_rates(
+                    [ecef6[0], ecef6[1], ecef6[2]],
+                    [ecef6[3], ecef6[4], ecef6[5]],
+                );
                 // IdealPointing angles remain 0.0 (the C9 seam); the
                 // atmospheric term is now supplied per sample by
                 // `environment/rf` (elevation and frequency dependent; the
@@ -495,11 +715,42 @@ impl LinkAnalysisService {
                     atmospheric_db: rf_model
                         .attenuation_db(budget.frequency_hz(), aer.elevation_rad),
                 });
+                // C4 Doppler columns: first-order shift from the projected
+                // range rate (bit-identical formula to the contacts
+                // column) and the exact analytic rate through the shared
+                // single-home helper.
+                let doppler_hz = doppler_shift_hz(budget.frequency_hz(), aer.range_rate_km_s);
+                let doppler_rate_hz_s = doppler_rate_hz_s(
+                    budget.frequency_hz(),
+                    sample_range_acceleration(
+                        &xf,
+                        &state,
+                        station_ecef_km,
+                        request.central_mu_km3_s2,
+                    ),
+                );
+                // C4 modem columns: the modem layer only READS
+                // breakdown.cn0_dbhz — the pre-C4 columns are untouched.
+                // The achieved rate is physically meaningful only where
+                // the link closes (the C6 throughput integral gates on
+                // closure).
+                let (selected_modcod, achieved_info_rate_bps) = match modem_state.as_mut() {
+                    Some(modem) => {
+                        let (id, achieved_bps) = modem.step(breakdown.cn0_dbhz);
+                        (Some(id), Some(achieved_bps))
+                    }
+                    None => (None, None),
+                };
                 samples.push(LinkBudgetSamplePoint {
                     t_et_s,
                     azimuth_rad: aer.azimuth_rad,
                     elevation_rad: aer.elevation_rad,
                     range_km: aer.range_km,
+                    range_rate_km_s: aer.range_rate_km_s,
+                    doppler_hz,
+                    doppler_rate_hz_s,
+                    selected_modcod,
+                    achieved_info_rate_bps,
                     above_min_elevation: aer.elevation_rad >= min_elevation_rad,
                     breakdown,
                 });
@@ -517,10 +768,9 @@ mod tests {
     use super::*;
     use crate::{
         analysis::coverage::station::GroundStationSpec,
-        comms::link::{
-            budget::fspl_db,
-            pattern::GainPattern,
-            units::{BOLTZMANN_DBW_PER_K_HZ, db},
+        comms::{
+            link::{budget::fspl_db, pattern::GainPattern, units::BOLTZMANN_DBW_PER_K_HZ},
+            modem::{acm::AcmConfig, modcod::ModCodRegistry},
         },
         dynamics::{
             dynamics::context::{StateLayout, UnitSystem},
@@ -534,6 +784,10 @@ mod tests {
         },
         mission::comms::{Polarization, ReceiverNoise},
     };
+
+    /// Speed of light for raw-f64 Doppler oracles (matches
+    /// `comms/link/units.rs::SPEED_OF_LIGHT_M_S`).
+    const C_M_S: f64 = 299_792_458.0;
 
     // -----------------------------------------------------------------
     // Per-module SpiceBackend stubs (provider.rs test idiom)
@@ -582,6 +836,42 @@ mod tests {
         }
         fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
             Err(LeibnizError::runtime("spice rotation unavailable"))
+        }
+        fn spkezr(&self, _: &str, _: f64, _: &str, _: &str, _: &str) -> LeibnizResult<[f64; 6]> {
+            unimplemented!()
+        }
+    }
+
+    /// SPICE stub for a body-fixed frame rotating uniformly about +Z at
+    /// `omega_rad_s`: `sxform`(body-fixed to J2000) is `[[R, 0], [Rdot, R]]`
+    /// with `R = Rz(omega * et)` (the `comms/contacts.rs` rotating stub),
+    /// so the inverse transform's rate block feeds the rotation transport
+    /// term into ECEF velocities and the station acceleration.
+    struct RotatingSpice {
+        omega_rad_s: f64,
+    }
+    impl SpiceBackend for RotatingSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, _: &str) -> LeibnizResult<String> {
+            Ok("IAU_EARTH".to_string())
+        }
+        fn pxform(&self, _: &str, _: &str, et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            let (s, c) = (self.omega_rad_s * et).sin_cos();
+            Ok([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        }
+        fn sxform(&self, _: &str, _: &str, et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            let (s, c) = (self.omega_rad_s * et).sin_cos();
+            let w = self.omega_rad_s;
+            Ok([
+                [c, -s, 0.0, 0.0, 0.0, 0.0],
+                [s, c, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                [-w * s, -w * c, 0.0, c, -s, 0.0],
+                [w * c, -w * s, 0.0, s, c, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ])
         }
         fn spkezr(&self, _: &str, _: f64, _: &str, _: &str, _: &str) -> LeibnizResult<[f64; 6]> {
             unimplemented!()
@@ -750,6 +1040,67 @@ mod tests {
         .expect("fixture trajectory should build")
     }
 
+    /// Earth-centered J2000 trajectory with a knot every 60 s of
+    /// `[0, t_end_s]` holding the given per-knot state closure — knots
+    /// exactly on the 60 s sample grid, so grid queries reproduce the
+    /// stored states bit-for-bit (the `comms/contacts.rs` fixture idiom).
+    fn knotted_trajectory(t_end_s: f64, state_at: impl Fn(f64) -> [f64; 6]) -> Trajectory {
+        let n_knots = (t_end_s / 60.0) as usize;
+        let times: Vec<f64> = (0..=n_knots).map(|i| 60.0 * i as f64).collect();
+        let mut states = Vec::with_capacity(times.len() * 6);
+        for &t in &times {
+            states.extend_from_slice(&state_at(t));
+        }
+        let frame = Frame {
+            origin: FrameOrigin::CentralBody("earth".into()),
+            axes: FrameAxes::Inertial(InertialAxes::J2000),
+        };
+        let meta = TrajectoryMetadata {
+            epoch_et: Some(0.0),
+            state_layout: StateLayout::Translational6,
+            accepted_steps: times.len(),
+            rejected_steps: 0,
+        };
+        Trajectory::new(
+            times,
+            states,
+            6,
+            frame,
+            UnitSystem::DimensionalKm,
+            meta,
+            None,
+        )
+        .expect("fixture trajectory should build")
+    }
+
+    /// Modem fixture symbol rate, Hz.
+    const MODEM_SYMBOL_RATE_HZ: f64 = 5.0e6;
+
+    /// The 4-rung DVB-S2 ladder of the C4 plan, most-robust first.
+    const MODEM_LADDER_IDS: [&str; 4] = [
+        "dvbs2-qpsk-1/2",
+        "dvbs2-qpsk-3/4",
+        "dvbs2-8psk-3/4",
+        "dvbs2-16apsk-3/4",
+    ];
+
+    /// C4 modem fixture: the 4-rung DVB-S2 ladder under
+    /// threshold-hysteresis ACM starting at the most robust rung. The
+    /// (3.0, -1.0) hold band (4.0 dB) clears the ladder's largest
+    /// adjacent-rung margin delta (~3.875 dB, qpsk-3/4 to 8psk-3/4), the
+    /// no-chatter build requirement.
+    fn modem_config() -> ModemConfig {
+        ModemConfig {
+            symbol_rate_hz: MODEM_SYMBOL_RATE_HZ,
+            modcod_ids: MODEM_LADDER_IDS.iter().map(|id| id.to_string()).collect(),
+            acm: AcmConfig::ThresholdHysteresis {
+                up_threshold_db: 3.0,
+                down_threshold_db: -1.0,
+                initial_modcod_id: None,
+            },
+        }
+    }
+
     /// The fixed C3 `ItuAnalytic` test configuration (water vapor 7.5
     /// g/m^3, rain 25.0 mm/h at 0.01 percent exceedance, 4.0 km rain
     /// height, circular polarization).
@@ -792,6 +1143,8 @@ mod tests {
             time_span: (0.0, 600.0),
             sample_step_s: 60.0,
             rf_propagation: RfPropagationConfig::FreeSpaceOnly,
+            central_mu_km3_s2: 0.0,
+            modem: None,
         }
     }
 
@@ -1113,6 +1466,9 @@ mod tests {
             sample.azimuth_rad,
             sample.elevation_rad,
             sample.range_km,
+            sample.range_rate_km_s,
+            sample.doppler_hz,
+            sample.doppler_rate_hz_s,
             b.frequency_hz,
             b.bit_rate_bps,
             b.range_km,
@@ -1350,5 +1706,361 @@ mod tests {
         request_with_carrier(SC_FREQUENCY_HZ, itu_config())
             .validate()
             .expect("X-band carrier should stay valid");
+    }
+
+    // -----------------------------------------------------------------
+    // C4: Doppler columns and modem layer
+    // -----------------------------------------------------------------
+
+    /// Flyby closed forms at the knot times (the new C4 range-rate and
+    /// shift columns): `range_rate = y*vy/rho` within 1e-9 and the
+    /// Doppler shift equal to the raw first-order form within 1e-12
+    /// relative with the FROZEN sign (positive while approaching,
+    /// negative while receding).
+    #[test]
+    fn flyby_range_rate_and_doppler_closed_forms() {
+        let mut request = downlink_request();
+        request.trajectory = passing_trajectory();
+        let frequency_hz = budget_of(&request).frequency_hz();
+        let series = compute_with_identity_spice(request).expect("compute should succeed");
+        assert_eq!(series.len(), 11);
+
+        for (i, sample) in series.samples.iter().enumerate() {
+            let t = 60.0 * i as f64;
+            let y_km = -1500.0 + 5.0 * t;
+            let rho_km = (1000.0_f64 * 1000.0 + y_km * y_km).sqrt();
+            let expected_range_rate = y_km * 5.0 / rho_km;
+            assert!(
+                (sample.range_rate_km_s - expected_range_rate).abs() <= 1e-9,
+                "sample {i} range rate {} vs closed form {expected_range_rate}",
+                sample.range_rate_km_s
+            );
+
+            // Raw-f64 recompute of the first-order shift formula.
+            let expected_doppler_hz = -(frequency_hz * expected_range_rate * 1000.0 / C_M_S);
+            if expected_doppler_hz == 0.0 {
+                assert_eq!(
+                    sample.doppler_hz.to_bits(),
+                    0.0_f64.to_bits(),
+                    "sample {i} doppler at zero rate"
+                );
+            } else {
+                let rel = ((sample.doppler_hz - expected_doppler_hz) / expected_doppler_hz).abs();
+                assert!(
+                    rel <= 1e-12,
+                    "sample {i} doppler {} vs raw {expected_doppler_hz}, relative error {rel}",
+                    sample.doppler_hz
+                );
+            }
+
+            // FROZEN sign: positive while approaching (y < 0), negative
+            // while receding (y > 0).
+            if y_km < 0.0 {
+                assert!(sample.doppler_hz > 0.0, "sample {i}: approaching");
+            } else if y_km > 0.0 {
+                assert!(sample.doppler_hz < 0.0, "sample {i}: receding");
+            }
+        }
+    }
+
+    /// Force-free Doppler rate (central_mu 0.0, the fixture default):
+    /// at every flyby sample the rate equals
+    /// `-(f * km_to_m(vy^2 h^2 / rho^3) / c)` within 1e-9 relative.
+    #[test]
+    fn force_free_doppler_rate_closed_form() {
+        let mut request = downlink_request();
+        request.trajectory = passing_trajectory();
+        assert_eq!(request.central_mu_km3_s2, 0.0, "force-free fixture");
+        let frequency_hz = budget_of(&request).frequency_hz();
+        let series = compute_with_identity_spice(request).expect("compute should succeed");
+        assert_eq!(series.len(), 11);
+
+        for (i, sample) in series.samples.iter().enumerate() {
+            let t = 60.0 * i as f64;
+            let y_km = -1500.0 + 5.0 * t;
+            let rho_km = (1000.0_f64 * 1000.0 + y_km * y_km).sqrt();
+            let rho_ddot = 5.0 * 5.0 * 1000.0 * 1000.0 / (rho_km * rho_km * rho_km);
+            let expected_rate_hz_s = -(frequency_hz * rho_ddot * 1000.0 / C_M_S);
+            let rel = ((sample.doppler_rate_hz_s - expected_rate_hz_s) / expected_rate_hz_s).abs();
+            assert!(
+                rel <= 1e-9,
+                "sample {i} doppler rate {} vs closed form {expected_rate_hz_s}, relative \
+                 error {rel}",
+                sample.doppler_rate_hz_s
+            );
+        }
+    }
+
+    /// MILESTONE KEY TEST (the plan Doppler oracle through the SERVICE,
+    /// tolerance 1e-9 relative): circular two-body orbit over the fixed
+    /// inertial station — knots exactly on the 60 s sample grid tracing
+    /// `r = R0 [cos(theta), sin(theta), 0]` with `theta = n*t`,
+    /// `n = sqrt(mu/R0^3)`, mu wired into `central_mu_km3_s2`,
+    /// IdentitySpice, station at (lat 0, lon 0). The shift and rate
+    /// columns must match the INDEPENDENT trig closed forms
+    /// `rho_dot = R0 Rs n sin(theta) / rho` and
+    /// `rho_ddot = (R0 Rs n^2 cos(theta) - rho_dot^2) / rho`, and the
+    /// shift is exactly +0.0 at theta = 0 (purely tangential geometry).
+    #[test]
+    fn milestone_circular_two_body_doppler_matches_trig_closed_forms() {
+        const R0_KM: f64 = 7000.0;
+        const RS_KM: f64 = 6378.137;
+        const MU_KM3_S2: f64 = 398600.4418;
+        let n_rad_s = (MU_KM3_S2 / (R0_KM * R0_KM * R0_KM)).sqrt();
+
+        let mut request = downlink_request();
+        request.trajectory = knotted_trajectory(600.0, |t| {
+            let (s, c) = (n_rad_s * t).sin_cos();
+            [
+                R0_KM * c,
+                R0_KM * s,
+                0.0,
+                -R0_KM * n_rad_s * s,
+                R0_KM * n_rad_s * c,
+                0.0,
+            ]
+        });
+        request.central_mu_km3_s2 = MU_KM3_S2;
+        let frequency_hz = budget_of(&request).frequency_hz();
+        let series = compute_with_identity_spice(request).expect("compute should succeed");
+        assert_eq!(series.len(), 11);
+
+        for (i, sample) in series.samples.iter().enumerate() {
+            let theta = n_rad_s * (60.0 * i as f64);
+            let (s, c) = theta.sin_cos();
+            let rho = (R0_KM * R0_KM + RS_KM * RS_KM - 2.0 * R0_KM * RS_KM * c).sqrt();
+            let rho_dot = R0_KM * RS_KM * n_rad_s * s / rho;
+            let rho_ddot = (R0_KM * RS_KM * n_rad_s * n_rad_s * c - rho_dot * rho_dot) / rho;
+            let expected_shift_hz = -(frequency_hz * rho_dot * 1000.0 / C_M_S);
+            let expected_rate_hz_s = -(frequency_hz * rho_ddot * 1000.0 / C_M_S);
+
+            if i == 0 {
+                // theta = 0: purely tangential relative velocity, shift
+                // exactly +0.0 (bit-exact).
+                assert_eq!(
+                    sample.doppler_hz.to_bits(),
+                    0.0_f64.to_bits(),
+                    "shift at theta 0 must be exactly +0.0"
+                );
+            } else {
+                let rel = ((sample.doppler_hz - expected_shift_hz) / expected_shift_hz).abs();
+                assert!(
+                    rel <= 1e-9,
+                    "sample {i}: shift {} vs trig {expected_shift_hz}, relative error {rel}",
+                    sample.doppler_hz
+                );
+            }
+
+            let rel = ((sample.doppler_rate_hz_s - expected_rate_hz_s) / expected_rate_hz_s).abs();
+            assert!(
+                rel <= 1e-9,
+                "sample {i}: rate {} vs trig {expected_rate_hz_s}, relative error {rel}",
+                sample.doppler_rate_hz_s
+            );
+        }
+    }
+
+    /// Rotating transport term (RotatingSpice, omega 1e-4): an inertially
+    /// PINNED spacecraft (zero J2000 velocity, mu 0) over the rotating
+    /// station gives `rho_ddot = (R0 Re w^2 cos(theta) - rho_dot^2)/rho`
+    /// within 1e-9 relative, and the rate is nonzero at every sample — a
+    /// mutation dropping the station-acceleration term (`omega x v_st`)
+    /// or the omega extraction zeroes it.
+    #[test]
+    fn rotating_transport_term_doppler_rate() {
+        const OMEGA_RAD_S: f64 = 1.0e-4;
+        const R0_KM: f64 = 7378.137;
+        const RE_KM: f64 = 6378.137;
+
+        let mut request = downlink_request();
+        request.trajectory = knotted_trajectory(600.0, |_| [R0_KM, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let frequency_hz = budget_of(&request).frequency_hz();
+
+        let spice = RotatingSpice {
+            omega_rad_s: OMEGA_RAD_S,
+        };
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let series =
+            LinkAnalysisService::compute(request, ctx).expect("rotating compute should succeed");
+        assert_eq!(series.len(), 11);
+
+        for (i, sample) in series.samples.iter().enumerate() {
+            let theta = OMEGA_RAD_S * sample.t_et_s;
+            let (s, c) = theta.sin_cos();
+            let rho = (R0_KM * R0_KM + RE_KM * RE_KM - 2.0 * R0_KM * RE_KM * c).sqrt();
+            let rho_dot = R0_KM * RE_KM * OMEGA_RAD_S * s / rho;
+            let rho_ddot =
+                (R0_KM * RE_KM * OMEGA_RAD_S * OMEGA_RAD_S * c - rho_dot * rho_dot) / rho;
+            let expected_rate_hz_s = -(frequency_hz * rho_ddot * 1000.0 / C_M_S);
+
+            assert!(
+                sample.doppler_rate_hz_s != 0.0,
+                "sample {i}: the transport-term rate must be nonzero"
+            );
+            let rel = ((sample.doppler_rate_hz_s - expected_rate_hz_s) / expected_rate_hz_s).abs();
+            assert!(
+                rel <= 1e-9,
+                "sample {i}: rate {} vs trig {expected_rate_hz_s}, relative error {rel} \
+                 (the station-acceleration term must survive)",
+                sample.doppler_rate_hz_s
+            );
+        }
+    }
+
+    /// MILESTONE KEY TEST (legacy-columns freeze): the SAME request run
+    /// with `modem = None` and `modem = Some` yields to_bits-identical
+    /// t/azimuth/elevation/range/above-mask/breakdown columns (and the
+    /// modem-independent Doppler columns) at every sample — the modem
+    /// layer only READS `breakdown.cn0_dbhz`.
+    #[test]
+    fn legacy_columns_frozen_with_modem_enabled() {
+        let mut request_none = downlink_request();
+        request_none.trajectory = passing_trajectory();
+        let mut request_some = request_none.clone();
+        request_some.modem = Some(modem_config());
+
+        let none_series =
+            compute_with_identity_spice(request_none).expect("modem-None run should succeed");
+        let some_series =
+            compute_with_identity_spice(request_some).expect("modem-Some run should succeed");
+        assert_eq!(none_series.len(), some_series.len());
+        assert!(!none_series.is_empty());
+
+        for (i, (a, b)) in none_series
+            .samples
+            .iter()
+            .zip(some_series.samples.iter())
+            .enumerate()
+        {
+            // sample_bits covers t/az/el/range, the Doppler columns, and
+            // the full breakdown (including cn0_dbhz and margin_db).
+            assert_eq!(sample_bits(a), sample_bits(b), "sample {i} legacy columns");
+            assert_eq!(
+                a.above_min_elevation, b.above_min_elevation,
+                "sample {i} mask flag"
+            );
+            // Only the modem columns differ between the two runs.
+            assert!(a.selected_modcod.is_none() && a.achieved_info_rate_bps.is_none());
+            assert!(b.selected_modcod.is_some() && b.achieved_info_rate_bps.is_some());
+        }
+    }
+
+    /// Modem columns: the achieved rate bit-equals an in-test recompute
+    /// through the PUBLIC `ber_for_modcod` / `frame_error_rate` at each
+    /// sample's selected MODCOD and its Eb/N0 (to_bits, tolerance 0);
+    /// every selected id comes from the configured ladder; and the index
+    /// sequence is deterministic across two runs (bit-identical replay of
+    /// all new columns).
+    #[test]
+    fn modem_columns_match_public_recompute_and_replay() {
+        let mut request = downlink_request();
+        request.trajectory = passing_trajectory();
+        request.modem = Some(modem_config());
+
+        let first = compute_with_identity_spice(request.clone()).expect("first run");
+        let second = compute_with_identity_spice(request).expect("second run");
+        assert_eq!(first.len(), 11);
+
+        for (i, sample) in first.samples.iter().enumerate() {
+            let id = sample.selected_modcod.expect("modem id should be present");
+            assert!(
+                MODEM_LADDER_IDS.contains(&id),
+                "sample {i}: selected id '{id}' must come from the configured ladder"
+            );
+            // In-test recompute through the PUBLIC modem API.
+            let entry = ModCodRegistry::find(id).expect("embedded table entry");
+            let ebn0_db = sample.breakdown.cn0_dbhz
+                - db(MODEM_SYMBOL_RATE_HZ * entry.spectral_efficiency_bits_hz);
+            let fer = frame_error_rate(ber_for_modcod(entry, ebn0_db), entry.frame_bits);
+            let expected_bps =
+                MODEM_SYMBOL_RATE_HZ * entry.spectral_efficiency_bits_hz * (1.0 - fer);
+            let achieved_bps = sample
+                .achieved_info_rate_bps
+                .expect("achieved rate should be present");
+            assert_eq!(
+                achieved_bps.to_bits(),
+                expected_bps.to_bits(),
+                "sample {i}: achieved {achieved_bps} vs recompute {expected_bps} (tolerance 0)"
+            );
+        }
+
+        // Bit-identical replay of all new columns (index sequence
+        // determinism included: the ids replay identically).
+        for (i, (a, b)) in first.samples.iter().zip(second.samples.iter()).enumerate() {
+            assert_eq!(sample_bits(a), sample_bits(b), "sample {i} numeric columns");
+            assert_eq!(a.selected_modcod, b.selected_modcod, "sample {i} id");
+            assert_eq!(
+                a.achieved_info_rate_bps.map(f64::to_bits),
+                b.achieved_info_rate_bps.map(f64::to_bits),
+                "sample {i} achieved rate"
+            );
+        }
+    }
+
+    /// Chatter-regime modem configs are rejected at the request
+    /// boundary: with the 4-rung DVB-S2 ladder the largest adjacent-rung
+    /// margin delta is ~3.875 dB, so both the old 3.0 dB fixture band
+    /// (3.0, 0.0) and the old 2.0 dB canonical band (3.0, 1.0) would
+    /// alternate rungs on every sample at a constant C/N0 — the frozen
+    /// no-chatter guarantee makes them invalid requests.
+    #[test]
+    fn validation_rejects_chatter_regime_modem_band() {
+        for down_threshold_db in [0.0, 1.0] {
+            let mut request = downlink_request();
+            request.modem = Some(ModemConfig {
+                acm: AcmConfig::ThresholdHysteresis {
+                    up_threshold_db: 3.0,
+                    down_threshold_db,
+                    initial_modcod_id: None,
+                },
+                ..modem_config()
+            });
+            expect_rejection(request, "hold band");
+        }
+    }
+
+    /// Closed-loop no-chatter oracle through `ModemSeriesState::step`
+    /// (the exact caller math, including `db(Rs * eff)`): for a fine
+    /// constant-C/N0 sweep across every rung transition of the validated
+    /// fixture, the selected MODCOD settles within `ladder` length steps
+    /// and never changes afterwards.
+    #[test]
+    fn modem_series_state_settles_at_constant_cn0_without_chatter() {
+        let config = modem_config();
+        // Rung-0 Eb/N0 threshold sits near db(5e6 * 0.988861) + 1.05
+        // ~= 68 dB-Hz; sweep [60, 90] dB-Hz in 0.05 dB steps to cover
+        // every up/down transition band of all four rungs.
+        for k in 0..=600 {
+            let cn0_dbhz = 60.0 + 0.05 * k as f64;
+            let mut state = ModemSeriesState::new(&config).expect("fixture modem resolves");
+            let ids: Vec<&'static str> = (0..32).map(|_| state.step(cn0_dbhz).0).collect();
+            let settled = ids[MODEM_LADDER_IDS.len()];
+            assert!(
+                ids[MODEM_LADDER_IDS.len()..].iter().all(|&id| id == settled),
+                "cn0 {cn0_dbhz} dB-Hz: selected MODCOD must settle and hold, got {ids:?}"
+            );
+        }
+    }
+
+    /// Validation rejections: NaN and negative `central_mu_km3_s2` name
+    /// the field, and a bad modem block bubbles the
+    /// `comms/modem/config.rs` message.
+    #[test]
+    fn validation_rejects_bad_central_mu_and_modem() {
+        let mut request = downlink_request();
+        request.central_mu_km3_s2 = f64::NAN;
+        expect_rejection(request, "central_mu_km3_s2");
+
+        let mut request = downlink_request();
+        request.central_mu_km3_s2 = -1.0;
+        expect_rejection(request, "central_mu_km3_s2");
+
+        let mut request = downlink_request();
+        request.modem = Some(ModemConfig {
+            modcod_ids: vec!["no-such-modcod".to_string()],
+            ..modem_config()
+        });
+        expect_rejection(request, "no-such-modcod");
     }
 }

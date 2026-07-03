@@ -447,6 +447,8 @@ fn service_public_surface_smoke() {
         time_span: (0.0, 600.0),
         sample_step_s: 60.0,
         rf_propagation: RfPropagationConfig::FreeSpaceOnly,
+        central_mu_km3_s2: 0.0,
+        modem: None,
     };
 
     let spice = IdentitySpice;

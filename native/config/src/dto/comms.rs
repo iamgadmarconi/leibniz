@@ -36,12 +36,89 @@ pub struct CommsLinkBudgetDto {
     /// only (the C1/C2 behavior).
     #[serde(default)]
     pub rf_propagation: Option<RfPropagationDto>,
+    /// Optional C4 modem layer (MODCOD ladder plus ACM policy); absent
+    /// leaves the `selected_modcod` / `achieved_info_rate_bps` row
+    /// columns null on every sample (the C1-C3 behavior).
+    #[serde(default)]
+    pub modem: Option<ModemDto>,
+    /// Two-body `mu` (km^3/s^2) for the analytic Doppler-rate spacecraft
+    /// acceleration (C4). FROZEN precedence: an explicit value here wins;
+    /// absent means resolve from the scenario central body's registry
+    /// `mu_km3_s2`, else `0.0` (force-free — the `doppler_rate_hz_s`
+    /// column then carries only the station-rotation term).
+    #[serde(default)]
+    pub central_mu_km3_s2: Option<f64>,
     /// Optional `[start_et_s, end_et_s]` window (absolute et; defaults to
     /// the propagated trajectory span).
     #[serde(default)]
     pub time_span_et_s: Option<[f64; 2]>,
     /// Sample step (seconds).
     pub sample_step_s: f64,
+}
+
+/// Mirror of [`native_core::comms::ModemConfig`] (C4): the modem layer
+/// attached to a link/contact request.
+///
+/// `modcods` is the MODCOD ladder ordered MOST-ROBUST FIRST (strictly
+/// increasing spectral efficiency AND required C/N0 at fixed symbol
+/// rate along the ladder, the frozen C4 convention); ids come from the
+/// embedded core `ModCodRegistry` table (e.g. `"dvbs2-qpsk-1/2"`,
+/// `"ccsds-ldpc-1/2-qpsk"`).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ModemDto {
+    /// Channel symbol rate, Hz (symbols per second).
+    pub symbol_rate_hz: f64,
+    /// MODCOD ladder ids from the embedded `ModCodRegistry` table,
+    /// ordered most-robust first.
+    pub modcods: Vec<String>,
+    /// ACM switching policy over the ladder.
+    pub acm: AcmDto,
+}
+
+/// Mirror of `native_core::comms::AcmConfig` (C4): the ACM switching
+/// policy (FROZEN: `margin_db = achieved - required`; threshold
+/// hysteresis uses STRICT inequalities, one rung per decision tick, and
+/// requires `up_threshold_db` strictly greater than `down_threshold_db`
+/// with a hold band at least the ladder's largest adjacent-rung
+/// required-C/N0 delta — the no-chatter guarantee, core validation).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AcmDto {
+    /// Always transmit the named MODCOD (no switching).
+    FixedModCod {
+        /// Ladder id of the fixed MODCOD.
+        modcod: String,
+    },
+    /// Threshold-with-hysteresis ladder switching on the link margin.
+    ThresholdHysteresis {
+        /// Margin strictly above which the policy steps one rung up, dB.
+        up_threshold_db: f64,
+        /// Margin strictly below which the policy steps one rung down,
+        /// dB.
+        down_threshold_db: f64,
+        /// Ladder id of the starting MODCOD; absent selects the most
+        /// robust rung (ladder index 0).
+        #[serde(default)]
+        initial_modcod: Option<String>,
+    },
+}
+
+/// Mirror of [`native_core::comms::TrackingLimits`] (C4): receiver
+/// Doppler tracking-loop limits; each absent bound is disabled, but at
+/// least one must be present (core validation).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TrackingLimitsDto {
+    /// Maximum trackable absolute Doppler shift, Hz.
+    #[serde(default)]
+    pub max_abs_doppler_hz: Option<f64>,
+    /// Maximum trackable absolute Doppler rate, Hz/s.
+    #[serde(default)]
+    pub max_abs_doppler_rate_hz_s: Option<f64>,
 }
 
 /// Mirror of [`native_core::comms::GroundTerminalSpec`].
@@ -319,6 +396,24 @@ pub struct CommsContactsDto {
     /// only (the C1/C2 behavior).
     #[serde(default)]
     pub rf_propagation: Option<RfPropagationDto>,
+    /// Optional C4 modem layer (MODCOD ladder plus ACM policy); absent
+    /// leaves the `selected_modcod` / `achieved_info_rate_bps` row
+    /// columns null on every sample (the C1-C3 behavior).
+    #[serde(default)]
+    pub modem: Option<ModemDto>,
+    /// Two-body `mu` (km^3/s^2) for the analytic Doppler-rate spacecraft
+    /// acceleration (C4). FROZEN precedence: an explicit value here wins;
+    /// absent means resolve from the scenario central body's registry
+    /// `mu_km3_s2`, else `0.0` (force-free — the `doppler_rate_hz_s`
+    /// column then carries only the station-rotation term).
+    #[serde(default)]
+    pub central_mu_km3_s2: Option<f64>,
+    /// Optional C4 receiver tracking limits: when present, ONE
+    /// `doppler_trackable` access constraint per terminal is ANDed into
+    /// that terminal's contact search (after the shared
+    /// `extra_constraints`).
+    #[serde(default)]
+    pub tracking_limits: Option<TrackingLimitsDto>,
     /// Closure threshold, dB: the link closes iff
     /// `margin_db >= closure_threshold_db` (FROZEN margin sign;
     /// defaults to 0.0).

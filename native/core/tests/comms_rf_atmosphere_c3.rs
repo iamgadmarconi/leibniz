@@ -347,6 +347,8 @@ fn link_request(
         time_span,
         sample_step_s: 60.0,
         rf_propagation,
+        central_mu_km3_s2: 0.0,
+        modem: None,
     }
 }
 
