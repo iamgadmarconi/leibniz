@@ -349,6 +349,11 @@ mod tests {
             cumulative_generated_bits: gen_cum,
             cumulative_downlinked_bits: down_cum,
             cumulative_dropped_bits: drop_cum,
+            battery_wh: Vec::new(),
+            solar_input_w: Vec::new(),
+            load_w: Vec::new(),
+            transmit_gated: Vec::new(),
+            transmit_gate_events: Vec::new(),
         }
     }
 

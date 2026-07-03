@@ -46,12 +46,22 @@
 //! C6 adds `simulate-comms` v1: ONE ground DOWNLINK (uplink-driven and
 //! relay-fed simulations are documented deferrals; non-downlink
 //! directions are rejected up front) feeding the onboard recorder, with
-//! ideal pointing and no power gating. The contact search lowers exactly
-//! like station-mode `comms-contacts` (one terminal), then the request is
-//! handed to [`CommsSimulationService`] for the deterministic data-flow
-//! march; rows stream one `pass` row per contact window (with the
-//! per-pass downlinked volume from `analysis::comms::per_pass_volume`)
-//! followed by one `step` row per telemetry sample.
+//! ideal pointing. The contact search lowers exactly like station-mode
+//! `comms-contacts` (one terminal), then the request is handed to
+//! [`CommsSimulationService`] for the deterministic data-flow march;
+//! rows stream one `pass` row per contact window (with the per-pass
+//! downlinked volume from `analysis::comms::per_pass_volume`) followed
+//! by one `step` row per telemetry sample.
+//!
+//! C7 adds the optional `power` block to `simulate-comms`: a
+//! [`PowerSubsystem`] (solar array, battery, loads) gating the transmit
+//! side of the data-flow march. Absent means ungated — the exact C6
+//! behavior, regression-locked by the byte-unchanged canonical example.
+//! When the run carried a power block, `step` rows gain the four power
+//! columns (`battery_wh`, `solar_input_w`, `load_w`, `transmit_gated`;
+//! present together iff the telemetry power group is non-empty), and
+//! the top-level summary always carries `transmit_gate_event_count`
+//! plus the `transmit_gate_events` array.
 //!
 //! The operations resolve real body rotations (station geometry), so they
 //! require a full SPICE backend; the analytic `NullSpice` backend is
@@ -84,6 +94,7 @@ use native_core::{
             AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, RecorderSpec,
             TransmitterSpec, TransponderSpec,
         },
+        power::{BatterySpec, LoadSpec, PowerSubsystem, SolarArrayPointing, SolarArraySpec},
         scenario::{BodyId, ScenarioSpec},
     },
     runtime::{context::Context, validation::Validated},
@@ -97,9 +108,10 @@ use crate::{
         comms::{
             AcmDto, AntennaDto, CommsContactsDto, CommsLinkBudgetDto, CommsSubsystemDto,
             DataGenerationDto, GainPatternDto, GroundTerminalDto, LinkDirectionDto,
-            LinkSelectionDto, ModemDto, PolarizationDto, RainPolarizationDto, ReceiverDto,
-            ReceiverNoiseDto, RecorderDto, RelayDto, RelayEndDto, RelayLegDto, RfPropagationDto,
-            SimulateCommsDto, TrackingLimitsDto, TransmitterDto, TransponderDto,
+            LinkSelectionDto, ModemDto, PolarizationDto, PowerDto, RainPolarizationDto,
+            ReceiverDto, ReceiverNoiseDto, RecorderDto, RelayDto, RelayEndDto, RelayLegDto,
+            RfPropagationDto, SimulateCommsDto, SolarArrayPointingDto, TrackingLimitsDto,
+            TransmitterDto, TransponderDto,
         },
     },
     error::CliError,
@@ -2090,12 +2102,14 @@ fn generation_into_core(
             period_s,
             duty_fraction,
         },
-        DataGenerationDto::PiecewiseTimeline { steps } => DataGenerationProfile::PiecewiseTimeline {
-            steps: steps
-                .into_iter()
-                .map(|step| (step.t_s, step.rate_bps))
-                .collect(),
-        },
+        DataGenerationDto::PiecewiseTimeline { steps } => {
+            DataGenerationProfile::PiecewiseTimeline {
+                steps: steps
+                    .into_iter()
+                    .map(|step| (step.t_s, step.rate_bps))
+                    .collect(),
+            }
+        }
     };
     profile.validate().map_err(|e| CliError::from(e).at(path))?;
     Ok(profile)
@@ -2107,6 +2121,43 @@ fn generation_into_core(
 fn recorder_into_core(dto: RecorderDto, path: &str) -> Result<RecorderSpec, CliError> {
     RecorderSpec::new(dto.capacity_bits, dto.initial_fill_bits)
         .map_err(|e| CliError::from(e).at(path))
+}
+
+/// Lower the optional C7 power block through the core validated
+/// constructors (the Validated-lowering idiom: the DTO only shapes, core
+/// validates). The pointing enum lowers via a wildcard-free match; the
+/// component errors anchor at `{path}/solar_array`, `{path}/battery`, and
+/// `{path}/loads`; the subsystem aggregate anchors at `path`.
+fn power_into_core(dto: PowerDto, path: &str) -> Result<PowerSubsystem, CliError> {
+    let pointing = match dto.solar_array.pointing {
+        SolarArrayPointingDto::SunTracking => SolarArrayPointing::SunTracking,
+        SolarArrayPointingDto::BodyFixedLvlh { normal_lvlh } => {
+            SolarArrayPointing::BodyFixedLvlh { normal_lvlh }
+        }
+    };
+    let solar_array = SolarArraySpec::new(
+        dto.solar_array.area_m2,
+        dto.solar_array.cell_efficiency,
+        pointing,
+    )
+    .map_err(|e| CliError::from(e).at(&format!("{path}/solar_array")))?;
+    let battery = BatterySpec::new(
+        dto.battery.capacity_wh,
+        dto.battery.depth_of_discharge_limit,
+        dto.battery.charge_efficiency,
+        dto.battery.discharge_efficiency,
+    )
+    .map_err(|e| CliError::from(e).at(&format!("{path}/battery")))?;
+    let loads = LoadSpec::new(
+        dto.loads.base_load_w,
+        dto.loads
+            .transmit_loads
+            .into_iter()
+            .map(|load| (load.transmitter, load.transmit_load_w))
+            .collect(),
+    )
+    .map_err(|e| CliError::from(e).at(&format!("{path}/loads")))?;
+    PowerSubsystem::new(solar_array, battery, loads).map_err(|e| CliError::from(e).at(path))
 }
 
 /// Reject non-downlink link directions for `simulate-comms` (FROZEN v1
@@ -2142,8 +2193,7 @@ fn validate_sim_step(sim_step_s: Option<f64>) -> Result<(), CliError> {
 /// throughput convention): finite, strictly positive, and at most 1.0
 /// (defaults to 1.0 = no overhead).
 fn validate_overhead_efficiency(overhead_efficiency: f64) -> Result<(), CliError> {
-    if !overhead_efficiency.is_finite() || overhead_efficiency <= 0.0 || overhead_efficiency > 1.0
-    {
+    if !overhead_efficiency.is_finite() || overhead_efficiency <= 0.0 || overhead_efficiency > 1.0 {
         return Err(CliError::validation(format!(
             "overhead_efficiency must be finite, > 0, and <= 1, got {overhead_efficiency}"
         ))
@@ -2181,9 +2231,13 @@ pub struct SimulateCommsPassRowDto {
 /// One data-flow march sample of a `simulate-comms` run
 /// (`kind = "step"`), in time order after every `pass` row.
 ///
-/// FIXED self-describing column set (the C4 explicit-column precedent):
-/// every `step` row carries exactly these keys — no optional columns
-/// exist in the v1 telemetry contract.
+/// FIXED self-describing column set (the C4 explicit-column precedent)
+/// plus ONE documented optional group: the four C7 power columns
+/// (`battery_wh`, `solar_input_w`, `load_w`, `transmit_gated`) are
+/// present TOGETHER iff the run carried a power block (the telemetry
+/// power group is non-empty) and absent together otherwise (each key
+/// omitted entirely — the C2 max-elevation precedent). No other
+/// optional columns exist in the telemetry contract.
 #[derive(Debug, Serialize)]
 pub struct SimulateCommsStepRowDto {
     /// Row discriminator, always `"step"`.
@@ -2214,14 +2268,34 @@ pub struct SimulateCommsStepRowDto {
     pub cumulative_downlinked_bits: f64,
     /// Running total of dropped (overflow) volume, bits.
     pub cumulative_dropped_bits: f64,
+    /// C7 power group: battery energy, Wh (present iff the run carried
+    /// a power block).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery_wh: Option<f64>,
+    /// C7 power group: solar input, W (present iff the run carried a
+    /// power block).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solar_input_w: Option<f64>,
+    /// C7 power group: total electrical load, W (present iff the run
+    /// carried a power block).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_w: Option<f64>,
+    /// C7 power group: whether the transmit gate BLOCKED the drain at
+    /// this sample (present iff the run carried a power block).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transmit_gated: Option<bool>,
 }
 
 /// Build the `simulate-comms` output. Row order: one `pass` row per
 /// contact window IN ORDER (with the per-pass downlinked volume from
-/// [`per_pass_volume`]), then one `step` row per telemetry sample. The
-/// top-level json carries counts and the scalar summary ONLY (no
-/// duplicated row vectors — the frozen convention, mirroring
-/// `build_access_output`).
+/// [`per_pass_volume`]), then one `step` row per telemetry sample; step
+/// rows carry the four C7 power columns iff the telemetry power group is
+/// non-empty. The top-level json carries counts and the scalar summary
+/// ONLY (no duplicated row vectors — the frozen convention, mirroring
+/// `build_access_output`); the C7 `transmit_gate_event_count` key is
+/// always present, and `transmit_gate_events` is the (possibly empty)
+/// event array — gate events are few and are summary data, not rows, so
+/// the no-duplicated-row-vector convention is respected.
 fn build_simulate_comms_output(
     response: &CommsSimulationResponse,
 ) -> Result<OperationOutput, CliError> {
@@ -2243,6 +2317,9 @@ fn build_simulate_comms_output(
             .map_err(CliError::from)?,
         );
     }
+    // The C7 power group is present together or absent together (the
+    // telemetry empty-Vec-means-absent convention).
+    let has_power = !telemetry.battery_wh.is_empty();
     for i in 0..telemetry.len() {
         rows.push(
             serde_json::to_value(SimulateCommsStepRowDto {
@@ -2256,10 +2333,24 @@ fn build_simulate_comms_output(
                 cumulative_generated_bits: telemetry.cumulative_generated_bits[i],
                 cumulative_downlinked_bits: telemetry.cumulative_downlinked_bits[i],
                 cumulative_dropped_bits: telemetry.cumulative_dropped_bits[i],
+                battery_wh: has_power.then(|| telemetry.battery_wh[i]),
+                solar_input_w: has_power.then(|| telemetry.solar_input_w[i]),
+                load_w: has_power.then(|| telemetry.load_w[i]),
+                transmit_gated: has_power.then(|| telemetry.transmit_gated[i]),
             })
             .map_err(CliError::from)?,
         );
     }
+    let transmit_gate_events: Vec<Value> = telemetry
+        .transmit_gate_events
+        .iter()
+        .map(|event| {
+            json!({
+                "start_et_s": event.start_et_s,
+                "end_et_s": event.end_et_s,
+            })
+        })
+        .collect();
     let summary = &response.summary;
     let json = json!({
         "ok": true,
@@ -2271,6 +2362,8 @@ fn build_simulate_comms_output(
         "total_dropped_bits": summary.total_dropped_bits,
         "peak_fill_bits": summary.peak_fill_bits,
         "final_fill_bits": summary.final_fill_bits,
+        "transmit_gate_event_count": transmit_gate_events.len(),
+        "transmit_gate_events": transmit_gate_events,
     });
     Ok(OperationOutput {
         json,
@@ -2280,7 +2373,9 @@ fn build_simulate_comms_output(
 
 /// Deserialize, lower, run, and shape the `simulate-comms` operation
 /// (C6): one ground DOWNLINK draining the onboard recorder over its
-/// RF-feasible contacts (v1: ideal pointing, no power gating).
+/// RF-feasible contacts (v1: ideal pointing; the optional C7 `power`
+/// block gates the transmit side — absent means ungated, the exact C6
+/// behavior).
 ///
 /// The contact search lowers exactly like `run_comms_link_budget` (one
 /// terminal; the FROZEN C4 central-mu precedence; the trajectory span as
@@ -2354,6 +2449,10 @@ pub fn run_simulate_comms(
         recorder,
         sim_step_s: dto.sim_step_s,
         overhead_efficiency: dto.overhead_efficiency,
+        power: dto
+            .power
+            .map(|power| power_into_core(power, "/spec/power"))
+            .transpose()?,
     };
 
     let response = CommsSimulationService::simulate(request, ctx).map_err(CliError::from)?;
@@ -2365,8 +2464,10 @@ pub fn run_simulate_comms(
 /// shared numeric checks, the optional-block lowerings, the structural
 /// constructor lowering of both RF chains, single-terminal link-end
 /// resolution (reusing [`validate_contact_link_ends`] with a one-element
-/// slice), the generation/recorder lowerings, and the propagation block
-/// last. `run` repeats these checks implicitly through the core request
+/// slice), the generation/recorder lowerings, the optional C7 power
+/// block (its structural lowering plus the Context-free mirror of the
+/// core service's transmitter-key rule), and the propagation block last.
+/// `run` repeats these checks implicitly through the core request
 /// validation.
 fn validate_simulate_comms(spec: Value) -> Result<(), CliError> {
     let dto: SimulateCommsDto =
@@ -2396,6 +2497,20 @@ fn validate_simulate_comms(spec: Value) -> Result<(), CliError> {
     )?;
     generation_into_core(dto.generation, "/spec/generation")?;
     recorder_into_core(dto.recorder, "/spec/recorder")?;
+    // Optional C7 power block: the structural lowering, plus the
+    // Context-free mirror of the core service's transmitter-key rule —
+    // the gated link transmitter must carry a named transmit load.
+    if let Some(power) = dto.power {
+        let power = power_into_core(power, "/spec/power")?;
+        let transmitter = &dto.link.transmitter;
+        if power.loads().transmit_load_w(transmitter).is_none() {
+            return Err(CliError::validation(format!(
+                "power.loads.transmit_loads must name the link transmitter '{transmitter}' \
+                 (the transmit gate needs its load)"
+            ))
+            .at("/spec/power/loads"));
+        }
+    }
     // Lower the scenario / options / spacecraft / state constructors.
     analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
     Ok(())
@@ -4449,7 +4564,10 @@ mod tests {
 
     // ── simulate-comms (C6) ──────────────────────────────────────────────────
 
-    use native_core::{analysis::comms::CommsTelemetry, comms::CommsSimulationSummary};
+    use native_core::{
+        analysis::comms::{CommsTelemetry, TransmitGateEvent},
+        comms::CommsSimulationSummary,
+    };
 
     fn simulate_example_spec() -> Value {
         simulate_comms_example()["spec"].clone()
@@ -4534,8 +4652,7 @@ mod tests {
     fn simulate_comms_rejects_bad_recorder() {
         let mut spec = simulate_example_spec();
         spec["recorder"] = json!({ "capacity_bits": 100.0, "initial_fill_bits": 200.0 });
-        let err =
-            validate("simulate-comms", spec).expect_err("overfull recorder must be rejected");
+        let err = validate("simulate-comms", spec).expect_err("overfull recorder must be rejected");
         assert_eq!(err.kind, ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec/recorder"));
         for needle in ["initial_fill_bits", "capacity_bits"] {
@@ -4657,12 +4774,15 @@ mod tests {
         );
     }
 
-    /// Output shaping from a hand-built response (5-sample telemetry, 1
-    /// window): row order is `pass` rows then `step` rows; pass rows
-    /// carry the exact epochs and the `per_pass_volume` attribution; step
-    /// rows carry the FIXED 10-key column set with `link_closed` as a
-    /// JSON bool; the top-level json carries `ok`, counts, and the five
-    /// summary totals ONLY (no duplicated row vectors).
+    /// Output shaping from a hand-built POWER-FREE response (5-sample
+    /// telemetry, 1 window): row order is `pass` rows then `step` rows;
+    /// pass rows carry the exact epochs and the `per_pass_volume`
+    /// attribution; step rows carry the FIXED 10-key column set with
+    /// `link_closed` as a JSON bool and the four C7 power keys ABSENT
+    /// (serde skip — asserted on the serialized `Value`); the top-level
+    /// json carries `ok`, counts, the five summary totals, a
+    /// `transmit_gate_event_count` of 0 and an empty
+    /// `transmit_gate_events` array ONLY (no duplicated row vectors).
     #[test]
     fn simulate_comms_row_shaping() {
         let telemetry = CommsTelemetry {
@@ -4676,6 +4796,11 @@ mod tests {
             cumulative_generated_bits: vec![0.0, 128.0, 256.0, 256.0, 256.0],
             cumulative_downlinked_bits: vec![0.0, 0.0, 0.0, 128.0, 256.0],
             cumulative_dropped_bits: vec![0.0; 5],
+            battery_wh: Vec::new(),
+            solar_input_w: Vec::new(),
+            load_w: Vec::new(),
+            transmit_gated: Vec::new(),
+            transmit_gate_events: Vec::new(),
         };
         let windows = vec![synthetic_window(2.0, 4.0, Some(0.9))];
         let expected_volumes =
@@ -4695,7 +4820,8 @@ mod tests {
         };
         let out = build_simulate_comms_output(&response).expect("output should build");
 
-        // Top-level json: ok, counts, and the five summary totals ONLY.
+        // Top-level json: ok, counts, the five summary totals, and the
+        // (always present) C7 gate-event summary ONLY.
         assert_eq!(out.json["ok"], json!(true));
         assert_eq!(out.json["operation"], json!("simulate-comms"));
         assert_eq!(out.json["pass_count"], json!(1));
@@ -4705,11 +4831,16 @@ mod tests {
         assert_eq!(out.json["total_dropped_bits"], json!(0.0));
         assert_eq!(out.json["peak_fill_bits"], json!(256.0));
         assert_eq!(out.json["final_fill_bits"], json!(0.0));
+        // A power-free run carries a zero gate-event count and an empty
+        // events array (the keys are ALWAYS present).
+        assert_eq!(out.json["transmit_gate_event_count"], json!(0));
+        assert_eq!(out.json["transmit_gate_events"], json!([]));
         let top = out.json.as_object().expect("json should be an object");
         assert_eq!(
             top.len(),
-            9,
-            "the top-level json must carry counts and summary only, got keys: {:?}",
+            11,
+            "the top-level json must carry counts, summary, and the gate-event \
+             summary only, got keys: {:?}",
             top.keys().collect::<Vec<_>>()
         );
         assert!(
@@ -4758,7 +4889,8 @@ mod tests {
         );
 
         // Step rows: the FIXED 10-key self-describing column set, with
-        // link_closed a JSON bool.
+        // link_closed a JSON bool, and the four C7 power keys ABSENT
+        // (a power-free run omits the optional group entirely).
         const STEP_KEYS: [&str; 10] = [
             "kind",
             "t_et_s",
@@ -4771,6 +4903,7 @@ mod tests {
             "cumulative_downlinked_bits",
             "cumulative_dropped_bits",
         ];
+        const POWER_KEYS: [&str; 4] = ["battery_wh", "solar_input_w", "load_w", "transmit_gated"];
         for row in &rows[1..] {
             let obj = row.as_object().expect("step row should be an object");
             assert_eq!(
@@ -4781,6 +4914,12 @@ mod tests {
             );
             for key in STEP_KEYS {
                 assert!(obj.contains_key(key), "step key '{key}' must be present");
+            }
+            for key in POWER_KEYS {
+                assert!(
+                    !obj.contains_key(key),
+                    "power key '{key}' must be absent from power-free step rows"
+                );
             }
             assert!(
                 row["link_closed"].is_boolean(),
@@ -4800,6 +4939,330 @@ mod tests {
         assert_eq!(rows[1]["t_et_s"], json!(0.0));
         assert_eq!(rows[1]["margin_db"], json!(-2.0));
         assert_eq!(rows[1]["link_closed"], json!(false));
+    }
+
+    // ── simulate-comms power block (C7) ─────────────────────────────────────
+
+    /// A well-formed C7 power block (sun-tracking pointing, naming the
+    /// example's link transmitter `x-tx` in its transmit loads).
+    fn power_block() -> Value {
+        json!({
+            "solar_array": {
+                "area_m2": 4.0,
+                "cell_efficiency": 0.3,
+                "pointing": { "type": "sun_tracking" }
+            },
+            "battery": {
+                "capacity_wh": 100.0,
+                "depth_of_discharge_limit": 0.8,
+                "charge_efficiency": 0.95,
+                "discharge_efficiency": 0.9
+            },
+            "loads": {
+                "base_load_w": 150.0,
+                "transmit_loads": [
+                    { "transmitter": "x-tx", "transmit_load_w": 80.0 }
+                ]
+            }
+        })
+    }
+
+    /// MILESTONE KEY TEST (C7 transport): the canonical `simulate-comms`
+    /// example is byte-locked to the C6 shape — it carries NO `power` key
+    /// (absent means ungated) and still passes the full validate chain
+    /// (also auto-covered by `roundtrip_examples.rs` on both feature
+    /// builds).
+    #[test]
+    fn simulate_comms_example_locks_c6_shape_without_power() {
+        let spec = simulate_example_spec();
+        assert!(
+            spec.as_object()
+                .expect("spec should be an object")
+                .get("power")
+                .is_none(),
+            "the canonical simulate-comms example must NOT carry a power key"
+        );
+        validate("simulate-comms", spec)
+            .expect("the power-free canonical example spec should validate");
+    }
+
+    /// The example spec plus a well-formed power block passes validate
+    /// under BOTH pointing variants (`sun_tracking` and
+    /// `body_fixed_lvlh` with a unit normal).
+    #[test]
+    fn simulate_comms_accepts_well_formed_power_block() {
+        let mut spec = simulate_example_spec();
+        spec["power"] = power_block();
+        validate("simulate-comms", spec)
+            .expect("a sun-tracking power block should validate");
+
+        let mut spec = simulate_example_spec();
+        spec["power"] = power_block();
+        spec["power"]["solar_array"]["pointing"] = json!({
+            "type": "body_fixed_lvlh",
+            "normal_lvlh": [0.0, 0.0, 1.0]
+        });
+        validate("simulate-comms", spec)
+            .expect("a body-fixed-LVLH power block should validate");
+    }
+
+    /// Component-level power rejections anchor at the offending
+    /// sub-block with the core message bubbled: cell efficiency above
+    /// 1.0 and a non-unit LVLH normal at `/spec/power/solar_array`, a
+    /// zero battery capacity at `/spec/power/battery`, a negative base
+    /// load and duplicate transmit-load transmitter names at
+    /// `/spec/power/loads`.
+    #[test]
+    fn simulate_comms_rejects_bad_power_blocks() {
+        fn expect_power_rejection(spec: Value, path: &str, needles: &[&str]) {
+            let err =
+                validate("simulate-comms", spec).expect_err("bad power block must be rejected");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some(path));
+            for needle in needles {
+                assert!(
+                    err.message.contains(needle),
+                    "message must contain '{needle}', got: {}",
+                    err.message
+                );
+            }
+        }
+
+        // Cell efficiency above 1.0: the solar-array sub-path.
+        let mut spec = simulate_example_spec();
+        spec["power"] = power_block();
+        spec["power"]["solar_array"]["cell_efficiency"] = json!(1.5);
+        expect_power_rejection(
+            spec,
+            "/spec/power/solar_array",
+            &["cell_efficiency", "<= 1"],
+        );
+
+        // Non-unit LVLH normal: the core unit-vector message, same
+        // sub-path.
+        let mut spec = simulate_example_spec();
+        spec["power"] = power_block();
+        spec["power"]["solar_array"]["pointing"] = json!({
+            "type": "body_fixed_lvlh",
+            "normal_lvlh": [0.0, 0.0, 2.0]
+        });
+        expect_power_rejection(
+            spec,
+            "/spec/power/solar_array",
+            &["normal_lvlh", "unit vector"],
+        );
+
+        // Zero battery capacity: the battery sub-path.
+        let mut spec = simulate_example_spec();
+        spec["power"] = power_block();
+        spec["power"]["battery"]["capacity_wh"] = json!(0.0);
+        expect_power_rejection(spec, "/spec/power/battery", &["capacity_wh", "positive"]);
+
+        // Negative base load: the loads sub-path.
+        let mut spec = simulate_example_spec();
+        spec["power"] = power_block();
+        spec["power"]["loads"]["base_load_w"] = json!(-1.0);
+        expect_power_rejection(
+            spec,
+            "/spec/power/loads",
+            &["base_load_w", "non-negative"],
+        );
+
+        // Duplicate transmit-load transmitter names: the loads sub-path,
+        // naming the duplicate.
+        let mut spec = simulate_example_spec();
+        spec["power"] = power_block();
+        spec["power"]["loads"]["transmit_loads"] = json!([
+            { "transmitter": "x-tx", "transmit_load_w": 80.0 },
+            { "transmitter": "x-tx", "transmit_load_w": 45.0 }
+        ]);
+        expect_power_rejection(spec, "/spec/power/loads", &["duplicate", "x-tx"]);
+    }
+
+    /// The Context-free mirror of the core service's transmitter-key
+    /// rule: a structurally valid power block whose transmit loads omit
+    /// the link transmitter rejects at `/spec/power/loads` naming the
+    /// transmitter.
+    #[test]
+    fn simulate_comms_rejects_power_block_missing_link_transmitter() {
+        let mut spec = simulate_example_spec();
+        spec["power"] = power_block();
+        spec["power"]["loads"]["transmit_loads"] = json!([
+            { "transmitter": "s-tx", "transmit_load_w": 30.0 }
+        ]);
+        let err = validate("simulate-comms", spec)
+            .expect_err("a power block omitting the link transmitter must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/power/loads"));
+        assert!(
+            err.message.contains("x-tx"),
+            "message must name the link transmitter, got: {}",
+            err.message
+        );
+
+        // An empty transmit-load list omits the transmitter just the
+        // same.
+        let mut spec = simulate_example_spec();
+        spec["power"] = power_block();
+        spec["power"]["loads"]["transmit_loads"] = json!([]);
+        let err = validate("simulate-comms", spec)
+            .expect_err("an empty transmit-load list must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/power/loads"));
+        assert!(
+            err.message.contains("x-tx"),
+            "message must name the link transmitter, got: {}",
+            err.message
+        );
+    }
+
+    /// `deny_unknown_fields` holds inside the power block: a stray key
+    /// fails deserialization at `/spec` naming the unknown field.
+    #[test]
+    fn simulate_comms_rejects_unknown_field_inside_power() {
+        let mut spec = simulate_example_spec();
+        spec["power"] = power_block();
+        spec["power"]["mppt_efficiency"] = json!(0.98);
+        let err = validate("simulate-comms", spec)
+            .expect_err("a stray key inside power must fail deserialization");
+        assert_eq!(err.kind, ErrorKind::Parse);
+        assert_eq!(err.path.as_deref(), Some("/spec"));
+        assert!(
+            err.message.contains("mppt_efficiency"),
+            "message must name the unknown field, got: {}",
+            err.message
+        );
+    }
+
+    /// MILESTONE KEY TEST (C7 transport): output shaping from a
+    /// hand-built POWERED response (5-sample telemetry with the full
+    /// power group, 1 window, 1 gate event): every step row carries the
+    /// four power keys with the exact channel values (14 keys total),
+    /// the pass rows are unchanged (no power keys), and the top-level
+    /// json carries `transmit_gate_event_count` plus the events array
+    /// with the exact epochs.
+    #[test]
+    fn simulate_comms_row_shaping_with_power() {
+        let battery_wh = [80.0, 76.0, 72.0, 70.0, 68.0];
+        let solar_input_w = [0.0, 0.0, 120.0, 120.0, 120.0];
+        let load_w = [150.0, 150.0, 230.0, 150.0, 150.0];
+        let transmit_gated = [false, false, false, true, false];
+        let telemetry = CommsTelemetry {
+            times_s: vec![0.0, 1.0, 2.0, 3.0, 4.0],
+            capacity_bits: 1024.0,
+            recorder_fill_bits: vec![0.0, 128.0, 256.0, 128.0, 128.0],
+            generation_rate_bps: vec![128.0, 128.0, 0.0, 0.0, 0.0],
+            downlink_rate_bps: vec![0.0, 0.0, 128.0, 0.0, 0.0],
+            margin_db: vec![-2.0, 3.0, 5.0, 4.0, -1.0],
+            link_closed: vec![false, false, true, true, false],
+            cumulative_generated_bits: vec![0.0, 128.0, 256.0, 256.0, 256.0],
+            cumulative_downlinked_bits: vec![0.0, 0.0, 0.0, 128.0, 128.0],
+            cumulative_dropped_bits: vec![0.0; 5],
+            battery_wh: battery_wh.to_vec(),
+            solar_input_w: solar_input_w.to_vec(),
+            load_w: load_w.to_vec(),
+            transmit_gated: transmit_gated.to_vec(),
+            transmit_gate_events: vec![TransmitGateEvent {
+                start_et_s: 3.0,
+                end_et_s: 4.0,
+            }],
+        };
+        let windows = vec![synthetic_window(2.0, 4.0, Some(0.9))];
+        let expected_volumes =
+            per_pass_volume(&telemetry, &windows).expect("telemetry must validate");
+        let response = CommsSimulationResponse {
+            telemetry,
+            windows,
+            summary: CommsSimulationSummary {
+                total_generated_bits: 256.0,
+                total_downlinked_bits: 128.0,
+                total_dropped_bits: 0.0,
+                peak_fill_bits: 256.0,
+                final_fill_bits: 128.0,
+                pass_count: 1,
+                sample_count: 5,
+            },
+        };
+        let out = build_simulate_comms_output(&response).expect("output should build");
+
+        // Top-level json: the gate-event summary joins the C6 keys.
+        assert_eq!(out.json["transmit_gate_event_count"], json!(1));
+        assert_eq!(
+            out.json["transmit_gate_events"],
+            json!([{ "start_et_s": 3.0, "end_et_s": 4.0 }])
+        );
+        let top = out.json.as_object().expect("json should be an object");
+        assert_eq!(
+            top.len(),
+            11,
+            "the top-level json must carry counts, summary, and the gate-event \
+             summary only, got keys: {:?}",
+            top.keys().collect::<Vec<_>>()
+        );
+
+        // Row order: the pass row, then the step rows.
+        let rows = out.rows.expect("rows should stream");
+        assert_eq!(rows.len(), 6);
+
+        // The pass row is UNCHANGED by the power block: the C6 key set,
+        // exact epochs, per_pass_volume attribution, and no power keys.
+        let pass = rows[0].as_object().expect("pass row should be an object");
+        assert_eq!(rows[0]["kind"], json!("pass"));
+        assert_eq!(rows[0]["start_epoch_et"], json!(2.0));
+        assert_eq!(rows[0]["end_epoch_et"], json!(4.0));
+        assert_eq!(rows[0]["duration_s"], json!(2.0));
+        assert_eq!(rows[0]["max_elevation_rad"], json!(0.9));
+        assert_eq!(
+            rows[0]["downlinked_bits"],
+            json!(expected_volumes[0].downlinked_bits)
+        );
+        assert_eq!(
+            pass.len(),
+            7,
+            "pass rows must keep the C6 key set, got keys: {:?}",
+            pass.keys().collect::<Vec<_>>()
+        );
+        for key in ["battery_wh", "solar_input_w", "load_w", "transmit_gated"] {
+            assert!(
+                !pass.contains_key(key),
+                "power key '{key}' must be absent from pass rows"
+            );
+        }
+
+        // Step rows: the fixed 10-key set PLUS the four power columns,
+        // present together, carrying the exact channel values.
+        for (i, row) in rows[1..].iter().enumerate() {
+            let obj = row.as_object().expect("step row should be an object");
+            assert_eq!(
+                obj.len(),
+                14,
+                "powered step rows carry the fixed set plus the power group, \
+                 got keys: {:?}",
+                obj.keys().collect::<Vec<_>>()
+            );
+            assert_eq!(row["battery_wh"], json!(battery_wh[i]), "battery_wh[{i}]");
+            assert_eq!(
+                row["solar_input_w"],
+                json!(solar_input_w[i]),
+                "solar_input_w[{i}]"
+            );
+            assert_eq!(row["load_w"], json!(load_w[i]), "load_w[{i}]");
+            assert_eq!(
+                row["transmit_gated"],
+                json!(transmit_gated[i]),
+                "transmit_gated[{i}]"
+            );
+            assert!(
+                row["transmit_gated"].is_boolean(),
+                "transmit_gated must serialize as a JSON bool"
+            );
+        }
+        // Spot-check the gated sample verbatim: the gate blocked the
+        // drain inside the window.
+        assert_eq!(rows[4]["t_et_s"], json!(3.0));
+        assert_eq!(rows[4]["link_closed"], json!(true));
+        assert_eq!(rows[4]["downlink_rate_bps"], json!(0.0));
+        assert_eq!(rows[4]["transmit_gated"], json!(true));
     }
 
     /// The `require_full_backend` idiom holds on the run path: dispatching

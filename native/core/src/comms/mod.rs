@@ -47,5 +47,5 @@ pub use relay::{
 };
 pub use simulation::{
     CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService,
-    CommsSimulationSummary, ContactSource, DataFlowSim, DataGenerationProfile,
+    CommsSimulationSummary, ContactSource, DataFlowSim, DataGenerationProfile, PowerFlowInput,
 };

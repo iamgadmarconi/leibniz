@@ -4,17 +4,17 @@
 //! FROZEN: structure-of-arrays view of one comms data-flow simulation
 //! run. Times are absolute TDB `et` seconds past J2000. Bit volumes are
 //! `f64` (exact for integer counts up to 2^53). Rates are bit/s. The
-//! margin sign is `margin_db = achieved - required`. Unlike
-//! `AdcsTelemetryView` there are NO optional channels in v1: every
-//! channel is required and parallel to `times_s`. The `pub` fields below
-//! are the frozen C6 data contract consumed by the metrics in
+//! margin sign is `margin_db = achieved - required`. Every C6 channel is
+//! required and parallel to `times_s`; the C7 power group is OPTIONAL
+//! (empty means absent — the `AdcsTelemetryView` convention). The `pub`
+//! fields below are the frozen data contract consumed by the metrics in
 //! [`crate::analysis::comms::metrics`] and by the simulate-comms
 //! transport rows.
 
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
-/// Check that a channel has exactly `expected` entries (no optional
-/// channels exist in the v1 contract).
+/// Check that a channel has exactly `expected` entries (every C6 channel
+/// is required; only the C7 power group is optional).
 fn check_channel_len(name: &str, actual: usize, expected: usize) -> LeibnizResult<()> {
     if actual == expected {
         Ok(())
@@ -79,8 +79,59 @@ fn check_cumulative_channel(name: &str, channel: &[f64]) -> LeibnizResult<()> {
     Ok(())
 }
 
-/// Structure-of-arrays comms data-flow telemetry (frozen C6 field set:
-/// other packages compile against these exact fields).
+/// One grid-quantized maximal run of power-gated samples — samples where
+/// the drain was suppressed by the transmit power gate. Times are
+/// absolute TDB `et` seconds past J2000; a single-sample run has
+/// `start_et_s == end_et_s`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransmitGateEvent {
+    /// Event start, absolute TDB `et` seconds past J2000.
+    pub start_et_s: f64,
+    /// Event end, absolute TDB `et` seconds past J2000.
+    pub end_et_s: f64,
+}
+
+impl TransmitGateEvent {
+    /// Collapse per-sample gate flags into grid-quantized maximal runs:
+    /// each run of consecutive `true` flags over samples `i..j`
+    /// (inclusive) yields one event with `start_et_s = times_s[i]` and
+    /// `end_et_s = times_s[j]` (a single-sample run has
+    /// `start_et_s == end_et_s`).
+    ///
+    /// Deterministic and allocation-light (one output `Vec`); never
+    /// panics — when the slice lengths differ the scan truncates to the
+    /// shorter one (producers guarantee equal lengths; the truncation is
+    /// a defensive convention, not a supported input shape).
+    pub fn from_flags(times_s: &[f64], transmit_gated: &[bool]) -> Vec<Self> {
+        let n = usize::min(times_s.len(), transmit_gated.len());
+        let mut events = Vec::new();
+        let mut run_start: Option<usize> = None;
+        for i in 0..n {
+            match (transmit_gated[i], run_start) {
+                (true, None) => run_start = Some(i),
+                (false, Some(start)) => {
+                    events.push(Self {
+                        start_et_s: times_s[start],
+                        end_et_s: times_s[i - 1],
+                    });
+                    run_start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(start) = run_start {
+            events.push(Self {
+                start_et_s: times_s[start],
+                end_et_s: times_s[n - 1],
+            });
+        }
+        events
+    }
+}
+
+/// Structure-of-arrays comms data-flow telemetry (frozen C6 field set
+/// plus the OPTIONAL C7 power group: other packages compile against
+/// these exact fields).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CommsTelemetry {
     /// Sample times, absolute TDB `et` seconds past J2000 (strictly
@@ -113,6 +164,21 @@ pub struct CommsTelemetry {
     pub cumulative_downlinked_bits: Vec<f64>,
     /// Running total of dropped (overflow) volume, bits (non-decreasing).
     pub cumulative_dropped_bits: Vec<f64>,
+    /// OPTIONAL C7 power group: battery energy at each sample, Wh (empty
+    /// means absent — the run had no power subsystem).
+    pub battery_wh: Vec<f64>,
+    /// OPTIONAL C7 power group: solar input at each sample, W (empty
+    /// means absent).
+    pub solar_input_w: Vec<f64>,
+    /// OPTIONAL C7 power group: total electrical load at each sample, W
+    /// (empty means absent).
+    pub load_w: Vec<f64>,
+    /// OPTIONAL C7 power group: whether the transmit gate BLOCKED the
+    /// drain at each sample (empty means absent).
+    pub transmit_gated: Vec<bool>,
+    /// OPTIONAL C7 power group: grid-quantized maximal runs of
+    /// power-gated samples (empty means absent or no gating occurred).
+    pub transmit_gate_events: Vec<TransmitGateEvent>,
 }
 
 impl CommsTelemetry {
@@ -123,8 +189,9 @@ impl CommsTelemetry {
     /// - `times_s` is non-empty with every entry finite, strictly
     ///   increasing;
     /// - `capacity_bits` is finite and strictly positive;
-    /// - every channel (including `link_closed`) has exactly
-    ///   `times_s.len()` entries — there are no optional channels in v1;
+    /// - every C6 channel (including `link_closed`) has exactly
+    ///   `times_s.len()` entries — only the C7 power group is optional
+    ///   (its validation rules land with package c7-sim-service-power);
     /// - `recorder_fill_bits` entries are finite and within
     ///   `[0, capacity_bits]`;
     /// - `generation_rate_bps` and `downlink_rate_bps` entries are finite
@@ -134,6 +201,23 @@ impl CommsTelemetry {
     ///   value, never a `-inf` fail-safe sentinel);
     /// - the three cumulative channels have finite, non-negative,
     ///   non-decreasing entries.
+    ///
+    /// OPTIONAL C7 POWER GROUP (empty-`Vec`-means-absent — the
+    /// `AdcsTelemetryView` convention; this amends the C6 statement that
+    /// every channel is required): the group counts as PRESENT when ANY
+    /// of `battery_wh`, `solar_input_w`, `load_w`, `transmit_gated`, or
+    /// `transmit_gate_events` is non-empty. When absent nothing more is
+    /// checked. When present:
+    /// - `battery_wh`, `solar_input_w`, `load_w`, and `transmit_gated`
+    ///   must EACH have exactly `times_s.len()` entries;
+    /// - `battery_wh`, `solar_input_w`, and `load_w` entries must be
+    ///   finite and at least `0.0`;
+    /// - every `transmit_gate_events` entry must have finite
+    ///   `start_et_s`/`end_et_s` with `start_et_s <= end_et_s`, lie
+    ///   within the sampled span (`start_et_s >= times_s[0]` and
+    ///   `end_et_s <= times_s[n - 1]`), and the events must be disjoint
+    ///   and ordered (`events[k].start_et_s` strictly above
+    ///   `events[k - 1].end_et_s`).
     ///
     /// Deliberately NOT enforced: the conservation identity
     /// `fill = fill0 + generated - downlinked - dropped`. That is a
@@ -206,6 +290,62 @@ impl CommsTelemetry {
         )?;
         check_cumulative_channel("cumulative_dropped_bits", &self.cumulative_dropped_bits)?;
 
+        // OPTIONAL C7 power group (empty-Vec-means-absent): present when
+        // ANY of the five power fields is non-empty.
+        let power_present = !self.battery_wh.is_empty()
+            || !self.solar_input_w.is_empty()
+            || !self.load_w.is_empty()
+            || !self.transmit_gated.is_empty()
+            || !self.transmit_gate_events.is_empty();
+        if power_present {
+            check_channel_len("battery_wh", self.battery_wh.len(), n)?;
+            check_channel_len("solar_input_w", self.solar_input_w.len(), n)?;
+            check_channel_len("load_w", self.load_w.len(), n)?;
+            check_channel_len("transmit_gated", self.transmit_gated.len(), n)?;
+
+            check_bounded_channel("battery_wh", &self.battery_wh, None)?;
+            check_bounded_channel("solar_input_w", &self.solar_input_w, None)?;
+            check_bounded_channel("load_w", &self.load_w, None)?;
+
+            let span_start = self.times_s[0];
+            let span_end = self.times_s[n - 1];
+            for (k, event) in self.transmit_gate_events.iter().enumerate() {
+                if !(event.start_et_s.is_finite() && event.end_et_s.is_finite()) {
+                    return Err(LeibnizError::validation(format!(
+                        "CommsTelemetry: transmit_gate_events[{k}] = [{}, {}] must have \
+                         finite start_et_s and end_et_s",
+                        event.start_et_s, event.end_et_s,
+                    )));
+                }
+                if event.start_et_s > event.end_et_s {
+                    return Err(LeibnizError::validation(format!(
+                        "CommsTelemetry: transmit_gate_events[{k}] start_et_s = {} must be \
+                         <= end_et_s = {}",
+                        event.start_et_s, event.end_et_s,
+                    )));
+                }
+                if event.start_et_s < span_start || event.end_et_s > span_end {
+                    return Err(LeibnizError::validation(format!(
+                        "CommsTelemetry: transmit_gate_events[{k}] = [{}, {}] must lie \
+                         within the sampled span [{span_start}, {span_end}]",
+                        event.start_et_s, event.end_et_s,
+                    )));
+                }
+                if k > 0 {
+                    let previous_end = self.transmit_gate_events[k - 1].end_et_s;
+                    if event.start_et_s <= previous_end {
+                        return Err(LeibnizError::validation(format!(
+                            "CommsTelemetry: transmit_gate_events must be disjoint and \
+                             ordered (transmit_gate_events[{k}].start_et_s = {} <= \
+                             transmit_gate_events[{}].end_et_s = {previous_end})",
+                            event.start_et_s,
+                            k - 1,
+                        )));
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -237,6 +377,11 @@ mod tests {
             cumulative_generated_bits: vec![0.0, 128.0, 256.0, 256.0, 256.0],
             cumulative_downlinked_bits: vec![0.0, 0.0, 0.0, 128.0, 256.0],
             cumulative_dropped_bits: vec![0.0; 5],
+            battery_wh: Vec::new(),
+            solar_input_w: Vec::new(),
+            load_w: Vec::new(),
+            transmit_gated: Vec::new(),
+            transmit_gate_events: Vec::new(),
         }
     }
 
@@ -380,5 +525,227 @@ mod tests {
         // Guards the Default derive against silent misuse: an all-empty
         // default view must not validate.
         expect_rejection(&CommsTelemetry::default(), &["times_s", "non-empty"]);
+    }
+
+    // ------------------------------------------------------------------
+    // C7 power group: TransmitGateEvent::from_flags + validation rules.
+    // ------------------------------------------------------------------
+
+    /// A consistent view with a fully populated power group (dyadic
+    /// values): gated at samples 2 and 4, so `from_flags` yields the two
+    /// single-sample events `[2, 2]` and `[4, 4]`.
+    fn powered_view() -> CommsTelemetry {
+        let mut view = consistent_view();
+        view.battery_wh = vec![100.0, 99.0, 98.0, 97.5, 97.5];
+        view.solar_input_w = vec![0.0, 0.0, 300.0, 300.0, 300.0];
+        view.load_w = vec![50.0, 50.0, 120.0, 120.0, 50.0];
+        view.transmit_gated = vec![false, false, true, false, true];
+        view.transmit_gate_events = TransmitGateEvent::from_flags(&view.times_s, &view.transmit_gated);
+        view
+    }
+
+    /// `from_flags` oracles: no true flags gives empty; runs at the
+    /// start, middle, and end map to exact sample-time intervals; a
+    /// single-sample run has `start_et_s == end_et_s`; adjacent runs
+    /// separated by exactly one false sample stay disjoint; mismatched
+    /// lengths truncate to the shorter slice without panicking.
+    #[test]
+    fn from_flags_oracles() {
+        let times: Vec<f64> = (0..8).map(|i| 10.0 + 2.0 * f64::from(i)).collect();
+
+        // No true flags (and fully empty inputs) give no events.
+        assert!(TransmitGateEvent::from_flags(&times, &[false; 8]).is_empty());
+        assert!(TransmitGateEvent::from_flags(&[], &[]).is_empty());
+
+        // Run at the start: samples 0..=1 -> [10, 12].
+        let start_run = [true, true, false, false, false, false, false, false];
+        assert_eq!(
+            TransmitGateEvent::from_flags(&times, &start_run),
+            vec![TransmitGateEvent {
+                start_et_s: 10.0,
+                end_et_s: 12.0,
+            }],
+        );
+
+        // Run at the end: samples 6..=7 -> [22, 24].
+        let end_run = [false, false, false, false, false, false, true, true];
+        assert_eq!(
+            TransmitGateEvent::from_flags(&times, &end_run),
+            vec![TransmitGateEvent {
+                start_et_s: 22.0,
+                end_et_s: 24.0,
+            }],
+        );
+
+        // Middle run plus two single-sample runs separated by exactly one
+        // false sample: three disjoint events, single-sample runs with
+        // start == end.
+        let mixed = [false, true, true, true, false, true, false, true];
+        let events = TransmitGateEvent::from_flags(&times, &mixed);
+        assert_eq!(
+            events,
+            vec![
+                TransmitGateEvent {
+                    start_et_s: 12.0,
+                    end_et_s: 16.0,
+                },
+                TransmitGateEvent {
+                    start_et_s: 20.0,
+                    end_et_s: 20.0,
+                },
+                TransmitGateEvent {
+                    start_et_s: 24.0,
+                    end_et_s: 24.0,
+                },
+            ],
+        );
+        for pair in events.windows(2) {
+            assert!(
+                pair[1].start_et_s > pair[0].end_et_s,
+                "adjacent runs must stay disjoint"
+            );
+        }
+
+        // All-true flags collapse into one whole-span event.
+        assert_eq!(
+            TransmitGateEvent::from_flags(&times, &[true; 8]),
+            vec![TransmitGateEvent {
+                start_et_s: 10.0,
+                end_et_s: 24.0,
+            }],
+        );
+
+        // Length mismatch truncates to the shorter slice (both ways).
+        assert_eq!(
+            TransmitGateEvent::from_flags(&times[..3], &[true; 8]),
+            vec![TransmitGateEvent {
+                start_et_s: 10.0,
+                end_et_s: 14.0,
+            }],
+        );
+        assert_eq!(
+            TransmitGateEvent::from_flags(&times, &[true, true]),
+            vec![TransmitGateEvent {
+                start_et_s: 10.0,
+                end_et_s: 12.0,
+            }],
+        );
+    }
+
+    /// The optional power group validates when fully populated and
+    /// consistent, and the all-empty group (a pure C6 view) still
+    /// validates — the empty-Vec-means-absent regression.
+    #[test]
+    fn power_group_happy_path_and_absent_group_regression() {
+        powered_view()
+            .validate()
+            .expect("fully populated power group must validate");
+        // Pure C6 view (all five power fields empty): still valid.
+        consistent_view()
+            .validate()
+            .expect("the all-empty power group must keep validating");
+    }
+
+    /// Every power-group validation rule rejects with a message naming
+    /// the channel (and index where applicable).
+    #[test]
+    fn power_group_rejections_name_the_channel() {
+        // (1) Each per-sample power channel truncated by one entry.
+        let channel_truncations: Vec<(&str, fn(&mut CommsTelemetry))> = vec![
+            ("battery_wh", |v| {
+                v.battery_wh.pop();
+            }),
+            ("solar_input_w", |v| {
+                v.solar_input_w.pop();
+            }),
+            ("load_w", |v| {
+                v.load_w.pop();
+            }),
+            ("transmit_gated", |v| {
+                v.transmit_gated.pop();
+            }),
+        ];
+        for (name, truncate) in channel_truncations {
+            let mut v = powered_view();
+            truncate(&mut v);
+            expect_rejection(&v, &[name, "entries", "expected 5"]);
+        }
+
+        // (2) Negative entries reject naming channel and index.
+        let mut v = powered_view();
+        v.battery_wh[1] = -1.0;
+        expect_rejection(&v, &["battery_wh[1]", ">= 0"]);
+
+        let mut v = powered_view();
+        v.solar_input_w[3] = -0.5;
+        expect_rejection(&v, &["solar_input_w[3]", ">= 0"]);
+
+        let mut v = powered_view();
+        v.load_w[0] = -10.0;
+        expect_rejection(&v, &["load_w[0]", ">= 0"]);
+
+        // Non-finite entries reject too.
+        let mut v = powered_view();
+        v.battery_wh[2] = f64::NAN;
+        expect_rejection(&v, &["battery_wh[2]", "finite"]);
+
+        // (3) Event rules. Non-finite start/end.
+        let mut v = powered_view();
+        v.transmit_gate_events[0].start_et_s = f64::NAN;
+        expect_rejection(&v, &["transmit_gate_events[0]", "finite"]);
+
+        let mut v = powered_view();
+        v.transmit_gate_events[1].end_et_s = f64::INFINITY;
+        expect_rejection(&v, &["transmit_gate_events[1]", "finite"]);
+
+        // Inverted event (start above end).
+        let mut v = powered_view();
+        v.transmit_gate_events[0] = TransmitGateEvent {
+            start_et_s: 3.0,
+            end_et_s: 2.0,
+        };
+        expect_rejection(&v, &["transmit_gate_events[0]", "<= end_et_s"]);
+
+        // Outside the sampled span (both sides).
+        let mut v = powered_view();
+        v.transmit_gate_events[0].start_et_s = -1.0;
+        expect_rejection(&v, &["transmit_gate_events[0]", "sampled span"]);
+
+        let mut v = powered_view();
+        v.transmit_gate_events[1] = TransmitGateEvent {
+            start_et_s: 4.0,
+            end_et_s: 5.0,
+        };
+        expect_rejection(&v, &["transmit_gate_events[1]", "sampled span"]);
+
+        // Out of order (swapped events).
+        let mut v = powered_view();
+        v.transmit_gate_events.swap(0, 1);
+        expect_rejection(&v, &["transmit_gate_events", "disjoint and ordered"]);
+
+        // Overlapping / touching events: the second must start STRICTLY
+        // above the first's end.
+        let mut v = powered_view();
+        v.transmit_gate_events = vec![
+            TransmitGateEvent {
+                start_et_s: 1.0,
+                end_et_s: 2.0,
+            },
+            TransmitGateEvent {
+                start_et_s: 2.0,
+                end_et_s: 3.0,
+            },
+        ];
+        expect_rejection(&v, &["transmit_gate_events", "disjoint and ordered"]);
+
+        // (4) Group presence rule: events alone (all per-sample power
+        // channels empty) flip the group to present, so the empty
+        // channels reject naming the first one checked.
+        let mut v = consistent_view();
+        v.transmit_gate_events = vec![TransmitGateEvent {
+            start_et_s: 1.0,
+            end_et_s: 2.0,
+        }];
+        expect_rejection(&v, &["battery_wh", "expected 5"]);
     }
 }

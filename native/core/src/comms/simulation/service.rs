@@ -3,11 +3,21 @@
 //! fill/drain march ([`DataFlowSim`]) and assembles the analysis-layer
 //! [`CommsTelemetry`].
 //!
-//! FROZEN conventions: v1 scope is IDEAL POINTING and NO POWER GATING
-//! (the C9 attitude seam and C7 power seam, respectively);
-//! `margin_db = achieved - required` and the link closes iff
+//! FROZEN conventions: v1 scope is IDEAL POINTING (the C9 attitude
+//! seam); `margin_db = achieved - required` and the link closes iff
 //! `margin_db >= closure_threshold_db`; time is TDB `et` seconds; fully
 //! deterministic — no RNG (bit-identical replay is a test invariant).
+//!
+//! C7 POWER GATE (FROZEN): an optional [`PowerSubsystem`] on the request
+//! gates the transmit (drain) side — v1 supports GROUND DOWNLINK sources
+//! only (relay-fed power gating is a documented deferral, matching the
+//! C5 no-modem-on-relay precedent). The gate is decided at step start
+//! and held across the step (ZOH); the battery starts FULL; the eclipse
+//! model is the CYLINDRICAL binary shadow (`environment/eclipse` —
+//! conical is a documented future extension); gated intervals surface as
+//! grid-quantized [`TransmitGateEvent`] runs on the telemetry. `None`
+//! reproduces the C6 behavior exactly (regression-locked: the five
+//! power telemetry channels stay empty).
 //!
 //! FROZEN service choices (each documented at its step inside
 //! [`CommsSimulationService::simulate`]):
@@ -34,17 +44,25 @@
 //!   protocol stack in v1).
 
 use crate::{
-    analysis::{access::AccessWindow, comms::CommsTelemetry},
+    analysis::{
+        access::{AccessWindow, StateProvider},
+        comms::{CommsTelemetry, TransmitGateEvent},
+    },
     comms::{
         contacts::{ContactRequest, ContactSamplePoint, ContactService},
-        link::service::{SAMPLE_GRID_SNAP_REL_TOL, sample_count},
+        link::{
+            budget::LinkDirection,
+            service::{SAMPLE_GRID_SNAP_REL_TOL, sample_count},
+        },
         relay::{RelayContactRequest, RelayContactService, RelayEndToEndSample},
         simulation::{
             flow::{DataFlowInput, DataFlowSim, MAX_DATA_FLOW_SAMPLES},
+            power::{PowerFlowInput, solar_input_w},
             profile::DataGenerationProfile,
         },
     },
-    mission::comms::RecorderSpec,
+    environment::frames::FrameOrigin,
+    mission::{comms::RecorderSpec, power::PowerSubsystem},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -126,6 +144,10 @@ pub struct CommsSimulationRequest {
     /// overhead. The Eb/N0 chain is NOT affected (the factor scales the
     /// drained volume, never the RF-side bit rate).
     pub overhead_efficiency: f64,
+    /// Optional C7 power subsystem gating the transmit (drain) side; v1
+    /// gates only ground downlink sources. `None` means ungated — the
+    /// exact C6 behavior (regression-locked).
+    pub power: Option<PowerSubsystem>,
 }
 
 /// Scalar summary of one comms data-flow simulation.
@@ -176,7 +198,18 @@ impl Validatable for CommsSimulationRequest {
     ///   span (single-home grid-snap `sample_count`) at most
     ///   [`MAX_DATA_FLOW_SAMPLES`];
     /// - (e) `overhead_efficiency` finite, strictly positive, and at
-    ///   most `1.0`.
+    ///   most `1.0`;
+    /// - (f) `power`, when `Some`: (f1) the [`PowerSubsystem`] validates
+    ///   (defense in depth: an invalid subsystem is unconstructible
+    ///   through its public API); (f2) the source is
+    ///   [`ContactSource::Ground`] — power gating v1 supports ground
+    ///   downlink sources only (relay-fed power gating is a documented
+    ///   deferral, matching the C5 no-modem-on-relay precedent);
+    ///   (f3) the ground link's `direction` is
+    ///   [`LinkDirection::Downlink`] (the spacecraft transmits; an
+    ///   uplink-driven power gate is meaningless in v1); (f4) the loads
+    ///   spec carries a transmit load entry keyed by the ground link's
+    ///   `transmitter` name.
     fn validate(self) -> LeibnizResult<Validated<Self>> {
         let Self {
             source,
@@ -184,6 +217,7 @@ impl Validatable for CommsSimulationRequest {
             recorder,
             sim_step_s,
             overhead_efficiency,
+            power,
         } = self;
 
         // (a) The embedded source request validates at its own boundary.
@@ -234,12 +268,56 @@ impl Validatable for CommsSimulationRequest {
             )));
         }
 
+        // (f) The optional C7 power subsystem: v1 gates ground downlink
+        //     sources only.
+        if let Some(subsystem) = &power {
+            // (f1) The subsystem validates (defense in depth — an
+            //      invalid PowerSubsystem is unconstructible through its
+            //      public API, mirroring the recorder rule (c)).
+            subsystem.validate()?;
+            // (f2) Ground sources only: relay-fed power gating is a
+            //      documented v1 deferral.
+            let contact = match &source {
+                ContactSource::Ground(contact) => contact,
+                ContactSource::Relay(_) => {
+                    return Err(LeibnizError::validation(
+                        "comms simulation power gating v1 supports ground downlink \
+                         sources only, got a Relay source with a power block \
+                         (relay-fed power gating is a documented deferral, matching \
+                         the C5 no-modem-on-relay precedent)",
+                    ));
+                }
+            };
+            // (f3) The spacecraft transmits: downlink only in v1.
+            if contact.link.direction != LinkDirection::Downlink {
+                return Err(LeibnizError::validation(format!(
+                    "comms simulation power gating requires link.direction = downlink \
+                     (the spacecraft transmits; an uplink-driven power gate is \
+                     meaningless in v1), got {}",
+                    contact.link.direction.as_str(),
+                )));
+            }
+            // (f4) The loads spec must key the transmitting transmitter.
+            if subsystem
+                .loads()
+                .transmit_load_w(&contact.link.transmitter)
+                .is_none()
+            {
+                return Err(LeibnizError::validation(format!(
+                    "comms simulation power loads carry no transmit load entry for \
+                     transmitter '{}': the mission/power.rs LoadSpec must key it",
+                    contact.link.transmitter,
+                )));
+            }
+        }
+
         Ok(Validated::new(Self {
             source,
             generation,
             recorder,
             sim_step_s,
             overhead_efficiency,
+            power,
         }))
     }
 }
@@ -324,32 +402,56 @@ impl CommsSimulationService {
     /// Steps (FROZEN choices restated inline):
     /// 1. validate the request and destructure it;
     /// 2. read the source scalars (`time_span`, `sample_step_s`, the
-    ///    modem-absent fallback rate) BEFORE moving the request into the
-    ///    engine;
+    ///    modem-absent fallback rate) and derive the sim grid scalars
+    ///    `dt = sim_step_s.unwrap_or(source_step)` and the single-home
+    ///    grid-snap `sample_count` (never re-derived) BEFORE moving the
+    ///    request into the engine; when `power` is `Some` (a ground
+    ///    downlink source by validation), precompute the per-sample
+    ///    solar-input series on the sim grid `t_i = start + i * dt`
+    ///    (grid time as the PRODUCT — the frozen grid rule): spacecraft
+    ///    states through [`StateProvider::state_at`] on the request's
+    ///    trajectory, the sun state through the SPICE-backed
+    ///    `CelestialBody::state_at` relative to the trajectory frame's
+    ///    central body (both looked up ONCE from `ctx.bodies()`), and
+    ///    [`solar_input_w`] with the central body — at the origin of the
+    ///    trajectory frame — as the occulting body (CYLINDRICAL shadow,
+    ///    the frozen v1 eclipse model); the trajectory frame origin must
+    ///    be `FrameOrigin::CentralBody` and both body lookups must
+    ///    resolve, else a loud validation error;
     /// 3. run the engine: ground sources through
     ///    `ContactService::compute` (no extra constraints), relay
     ///    sources through `RelayContactService::compute` whose
     ///    `end_to_end_windows` become the response windows; engine
     ///    errors propagate loudly (service convention);
-    /// 4. build the sim grid `t_i = start + i * dt` with
-    ///    `dt = sim_step_s.unwrap_or(source_step)` and the single-home
-    ///    grid-snap `sample_count` (never re-derived);
+    /// 4. check the sim grid against the engine series (the shared
+    ///    deterministic sample grid contract);
     /// 5. build the per-sample margin / link-closed / scheduled-drain
     ///    vectors (index-identical lookup on the default grid, ZOH floor
     ///    index — [`zoh_source_index`], relative-offset arithmetic with
     ///    integer snap — on an explicit grid; the closure gate is window
     ///    membership with both endpoints inclusive; the scheduled drain
     ///    is scaled by `overhead_efficiency`);
-    /// 6. march [`DataFlowSim`] (which applies the closure gate);
-    /// 7. assemble [`CommsTelemetry`] and DEFENSIVELY re-validate it
-    ///    (defense in depth — errors propagate);
+    /// 6. march [`DataFlowSim`] (which applies the closure gate, and —
+    ///    when `power` is `Some` — the C7 transmit power gate through a
+    ///    [`PowerFlowInput`] built from the subsystem's battery, base
+    ///    load, the transmitter's transmit load, and the precomputed
+    ///    solar series);
+    /// 7. assemble [`CommsTelemetry`] — the five OPTIONAL C7 power
+    ///    channels are filled from the march (plus
+    ///    [`TransmitGateEvent::from_flags`] over the gate flags) when
+    ///    `power` is `Some` and stay empty otherwise (C6-identical,
+    ///    regression-locked) — and DEFENSIVELY re-validate it (defense
+    ///    in depth — errors propagate);
     /// 8. reduce the summary from the marched channels;
     /// 9. respond.
     ///
     /// # Errors
     ///
-    /// Request validation errors, engine errors, march input errors, and
-    /// telemetry-shape errors all propagate loudly.
+    /// Request validation errors, power-precompute resolution errors
+    /// (non-central-body trajectory frame origin, a central body or sun
+    /// missing from the body registry, provider/SPICE state failures),
+    /// engine errors, march input errors, and telemetry-shape errors all
+    /// propagate loudly.
     pub fn simulate(
         request: CommsSimulationRequest,
         ctx: Context<'_>,
@@ -362,12 +464,97 @@ impl CommsSimulationService {
                 recorder,
                 sim_step_s,
                 overhead_efficiency,
+                power,
             } = request.validate()?.into_inner();
 
-            // (2) Source scalars, read BEFORE the move into the engine.
+            // (2) Source scalars, read BEFORE the move into the engine,
+            //     and the sim grid scalars: the single-home grid-snap
+            //     counter, never re-derived.
             let (start, end) = source.time_span();
             let source_step_s = source.sample_step_s();
             let fallback_rate_bps = source.fallback_rate_bps();
+            let dt = sim_step_s.unwrap_or(source_step_s);
+            let n = sample_count(start, end, dt) as usize;
+
+            // (2c) C7 power precompute — BEFORE the source (and its
+            //      trajectory) moves into the engine. The source is a
+            //      ground downlink request by validation rule (f).
+            struct PowerPrecompute {
+                solar_series: Vec<f64>,
+                transmit_load_w: f64,
+            }
+            let precomputed = match &power {
+                None => None,
+                Some(subsystem) => {
+                    let ContactSource::Ground(contact) = &source else {
+                        return Err(LeibnizError::runtime(
+                            "comms simulation: a relay source with a power block \
+                             escaped request validation",
+                        ));
+                    };
+                    let trajectory = &contact.link.trajectory;
+                    // The occulting body is the central body at the
+                    // origin of the trajectory frame.
+                    let origin = &trajectory.frame().origin;
+                    let FrameOrigin::CentralBody(central_name) = origin else {
+                        return Err(LeibnizError::validation(format!(
+                            "comms simulation power evaluation needs a \
+                             central-body-centered trajectory \
+                             (FrameOrigin::CentralBody), got frame origin {origin:?}"
+                        )));
+                    };
+                    // Both body lookups hoisted out of the sample loop.
+                    let central = ctx.bodies().get(central_name).ok_or_else(|| {
+                        LeibnizError::validation(format!(
+                            "comms simulation power evaluation: central body \
+                             '{central_name}' is not in the body registry"
+                        ))
+                    })?;
+                    let sun = ctx.bodies().get("sun").ok_or_else(|| {
+                        LeibnizError::validation(
+                            "comms simulation power evaluation needs 'sun' in the \
+                             body registry",
+                        )
+                    })?;
+                    let mut solar_series = Vec::with_capacity(n);
+                    for i in 0..n {
+                        // Grid time as the PRODUCT (the frozen grid rule).
+                        let t_i = start + i as f64 * dt;
+                        // Spacecraft state: the Trajectory StateProvider
+                        // (offsets by the metadata epoch, normalizes axes
+                        // to J2000); errors propagate loudly.
+                        let state = StateProvider::state_at(trajectory, t_i, &ctx)?;
+                        // Sun state relative to the central body via the
+                        // SPICE path (spkezr, NAIF ids, abcorr NONE);
+                        // errors propagate loudly.
+                        let sun_state = sun.state_at(t_i, central, "J2000", &ctx)?;
+                        solar_series.push(solar_input_w(
+                            subsystem.solar_array(),
+                            [state[0], state[1], state[2]],
+                            [state[3], state[4], state[5]],
+                            [sun_state[0], sun_state[1], sun_state[2]],
+                            [0.0; 3],
+                            central.radius_km,
+                        ));
+                    }
+                    // Defensive: validation rule (f4) already guaranteed
+                    // the entry exists.
+                    let transmit_load_w = subsystem
+                        .loads()
+                        .transmit_load_w(&contact.link.transmitter)
+                        .ok_or_else(|| {
+                            LeibnizError::runtime(format!(
+                                "comms simulation: transmitter '{}' lost its transmit \
+                                 load entry after request validation",
+                                contact.link.transmitter,
+                            ))
+                        })?;
+                    Some(PowerPrecompute {
+                        solar_series,
+                        transmit_load_w,
+                    })
+                }
+            };
 
             // (3) Run the engine; errors propagate loudly.
             let (windows, series) = match source {
@@ -384,13 +571,12 @@ impl CommsSimulationService {
                 }
             };
 
-            // (4) Sim grid: the single-home grid-snap counter, never
-            //     re-derived. On the default grid the count equals the
-            //     source series length by construction (identical
-            //     formula) — checked defensively, mirroring the relay
-            //     grid-contract convention.
-            let dt = sim_step_s.unwrap_or(source_step_s);
-            let n = sample_count(start, end, dt) as usize;
+            // (4) Sim grid check (dt and n derived at step (2) from the
+            //     single-home grid-snap counter). On the default grid
+            //     the count equals the source series length by
+            //     construction (identical formula) — checked
+            //     defensively, mirroring the relay grid-contract
+            //     convention.
             let series_len = series.len();
             if series_len == 0 {
                 return Err(LeibnizError::runtime(
@@ -450,17 +636,39 @@ impl CommsSimulationService {
                 );
             }
 
-            // (6) The recorder march.
+            // (6) The recorder march, power-gated when the request
+            //     carries a power subsystem (the C7 gate lives inside
+            //     DataFlowSim).
             let flow = DataFlowSim::run(&DataFlowInput {
                 profile: &generation,
                 recorder: &recorder,
                 step_s: dt,
                 drain_rate_bps: &drain_rate_bps,
                 link_closed: &link_closed,
+                power: power.as_ref().zip(precomputed.as_ref()).map(
+                    |(subsystem, pre)| PowerFlowInput {
+                        battery: subsystem.battery(),
+                        base_load_w: subsystem.loads().base_load_w(),
+                        transmit_load_w: pre.transmit_load_w,
+                        solar_input_w: &pre.solar_series,
+                    },
+                ),
             })?;
 
             // (7) Telemetry assembly plus DEFENSIVE shape re-validation
-            //     (defense in depth; errors propagate).
+            //     (defense in depth; errors propagate). The OPTIONAL C7
+            //     power group: the march channels are populated exactly
+            //     when `power` is `Some` (empty otherwise — the
+            //     C6-identical, regression-locked shape), the gate
+            //     events collapse the flags into grid-quantized maximal
+            //     runs (computed BEFORE the flags move into the view),
+            //     and the solar channel is the precomputed series.
+            let transmit_gate_events =
+                TransmitGateEvent::from_flags(&times_s, &flow.transmit_gated);
+            let solar_input_w_channel = match precomputed {
+                Some(pre) => pre.solar_series,
+                None => Vec::new(),
+            };
             let telemetry = CommsTelemetry {
                 times_s,
                 capacity_bits: recorder.capacity_bits(),
@@ -472,6 +680,11 @@ impl CommsSimulationService {
                 cumulative_generated_bits: flow.cumulative_generated_bits,
                 cumulative_downlinked_bits: flow.cumulative_downlinked_bits,
                 cumulative_dropped_bits: flow.cumulative_dropped_bits,
+                battery_wh: flow.battery_wh,
+                solar_input_w: solar_input_w_channel,
+                load_w: flow.load_w,
+                transmit_gated: flow.transmit_gated,
+                transmit_gate_events,
             };
             telemetry.validate()?;
 
@@ -516,6 +729,7 @@ mod tests {
                 relay::RelayPath,
                 terminal::GroundTerminalSpec,
             },
+            simulation::power::solar_irradiance_w_m2,
         },
         dynamics::{
             dynamics::context::{StateLayout, UnitSystem},
@@ -523,13 +737,18 @@ mod tests {
         },
         environment::{
             bodies::BodyRegistry,
+            eclipse::cylindrical_shadow_fraction,
             frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
             rf::RfPropagationConfig,
             spice::SpiceBackend,
         },
-        mission::comms::{
-            AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec,
-            TransmitterSpec, TransponderSpec,
+        math::numerics::math::{norm3, sub3},
+        mission::{
+            comms::{
+                AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec,
+                TransmitterSpec, TransponderSpec,
+            },
+            power::{BatterySpec, LoadSpec, SolarArrayPointing, SolarArraySpec},
         },
     };
 
@@ -784,6 +1003,7 @@ mod tests {
             recorder: big_recorder(),
             sim_step_s,
             overhead_efficiency: 1.0,
+            power: None,
         }
     }
 
@@ -941,7 +1161,95 @@ mod tests {
             recorder: big_recorder(),
             sim_step_s: None,
             overhead_efficiency: 1.0,
+            power: None,
         }
+    }
+
+    // ----- C7 power fixtures -------------------------------------------
+
+    /// Transmit load: `225 W * 64 s / 3600 s/h = 4 Wh` per transmit step
+    /// (dyadic-exact in f64 with discharge efficiency `1.0`).
+    const POWER_TRANSMIT_LOAD_W: f64 = 225.0;
+    const POWER_ARRAY_AREA_M2: f64 = 2.0;
+    const POWER_ARRAY_EFFICIENCY: f64 = 0.25;
+
+    /// Fabricated sun placement (order 1 au on the -x axis): the C6
+    /// flyby pins the spacecraft at x = +7378.137 km with |y| below the
+    /// earth radius throughout the pass, so the whole pass sits inside
+    /// the earth shadow cylinder — total eclipse, solar exactly 0.0.
+    const SUN_ECLIPSE_POS_KM: [f64; 3] = [-1.496e8, 0.0, 0.0];
+
+    /// SPICE stub extending the per-module idiom: identity body-fixed
+    /// rotation PLUS a fabricated sun ephemeris answering the
+    /// `CelestialBody::state_at` sun query (target NAIF `"10"`, observer
+    /// earth `"399"`, frame `"J2000"`) with a fixed position and zero
+    /// velocity.
+    struct SunSpice {
+        sun_pos_km: [f64; 3],
+    }
+    impl SpiceBackend for SunSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+        fn validate_body_fixed_frame(&self, _: &str) -> LeibnizResult<String> {
+            Ok("IAU_EARTH".to_string())
+        }
+        fn pxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+            unimplemented!()
+        }
+        fn sxform(&self, _: &str, _: &str, _: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+            Ok(identity6())
+        }
+        fn spkezr(
+            &self,
+            target: &str,
+            _et: f64,
+            frame: &str,
+            _abcorr: &str,
+            observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            if target == "10" && observer == "399" && frame == "J2000" {
+                Ok([
+                    self.sun_pos_km[0],
+                    self.sun_pos_km[1],
+                    self.sun_pos_km[2],
+                    0.0,
+                    0.0,
+                    0.0,
+                ])
+            } else {
+                unimplemented!("unexpected spkezr query: target {target} observer {observer}")
+            }
+        }
+    }
+
+    /// Sun-tracking power subsystem keyed to the ground fixture's
+    /// spacecraft transmitter, base load 0.0, symmetric unit
+    /// efficiencies (dyadic-exact battery math).
+    fn power_subsystem(capacity_wh: f64, depth_of_discharge_limit: f64) -> PowerSubsystem {
+        PowerSubsystem::new(
+            SolarArraySpec::new(
+                POWER_ARRAY_AREA_M2,
+                POWER_ARRAY_EFFICIENCY,
+                SolarArrayPointing::SunTracking,
+            )
+            .expect("solar array should build"),
+            BatterySpec::new(capacity_wh, depth_of_discharge_limit, 1.0, 1.0)
+                .expect("battery should build"),
+            LoadSpec::new(0.0, vec![("sc-tx".to_string(), POWER_TRANSMIT_LOAD_W)])
+                .expect("loads should build"),
+        )
+        .expect("power subsystem should build")
+    }
+
+    /// The C6 ground fixture with a power block attached.
+    fn powered_ground_request(
+        capacity_wh: f64,
+        depth_of_discharge_limit: f64,
+    ) -> CommsSimulationRequest {
+        let mut request = ground_request(None, None);
+        request.power = Some(power_subsystem(capacity_wh, depth_of_discharge_limit));
+        request
     }
 
     // ----- Shared helpers ----------------------------------------------
@@ -951,6 +1259,19 @@ mod tests {
     ) -> LeibnizResult<CommsSimulationResponse> {
         let spice = IdentitySpice;
         let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        CommsSimulationService::simulate(request, ctx)
+    }
+
+    /// Simulate under the sun-capable stub and the default solar-system
+    /// registry (earth and sun present; the earth radius is read from
+    /// the registry, never hardcoded).
+    fn simulate_with_sun(
+        request: CommsSimulationRequest,
+        sun_pos_km: [f64; 3],
+    ) -> LeibnizResult<CommsSimulationResponse> {
+        let spice = SunSpice { sun_pos_km };
+        let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         CommsSimulationService::simulate(request, ctx)
     }
@@ -1302,6 +1623,7 @@ mod tests {
             recorder: big_recorder(),
             sim_step_s: Some(SIM_STEP_S),
             overhead_efficiency: 1.0,
+            power: None,
         })
         .expect("big-epoch simulate should succeed");
 
@@ -1355,8 +1677,8 @@ mod tests {
             .expect("full-efficiency simulate should succeed");
         let mut request = ground_request(None, None);
         request.overhead_efficiency = 0.5;
-        let half = simulate_with_identity_spice(request)
-            .expect("half-efficiency simulate should succeed");
+        let half =
+            simulate_with_identity_spice(request).expect("half-efficiency simulate should succeed");
 
         let n = half.telemetry.len();
         assert_eq!(full.telemetry.len(), n);
@@ -1573,5 +1895,446 @@ mod tests {
             )
         };
         assert_eq!(summary_bits(&first.summary), summary_bits(&second.summary));
+    }
+
+    // -----------------------------------------------------------------
+    // C7 power tests
+    // -----------------------------------------------------------------
+
+    /// C7 request-validation rules (f2)-(f4) reject with messages naming
+    /// the offending field. Rule (f1) is defense in depth — an invalid
+    /// `PowerSubsystem` is unconstructible through its public API (the
+    /// recorder rule (c) precedent) — so the mission/power.rs message
+    /// that would bubble is asserted at the only reachable boundary
+    /// (spec construction: `cell_efficiency` above 1).
+    #[test]
+    fn power_request_validation_rejections() {
+        // (f2) A relay source with a power block.
+        let mut request = relay_request();
+        request.power = Some(power_subsystem(128.0, 0.25));
+        expect_rejects(
+            request,
+            &[
+                "power gating v1 supports ground downlink sources only",
+                "Relay",
+            ],
+        );
+
+        // (f3) An uplink ground source with a power block. The RF chain
+        // is re-pointed (ground transmitter, spacecraft receiver) so the
+        // embedded contact request itself validates and the rejection is
+        // attributable to rule (f3) alone.
+        let mut request = ground_request(None, None);
+        let ContactSource::Ground(contact) = &mut request.source else {
+            panic!("fixture should be a ground source");
+        };
+        contact.link.direction = LinkDirection::Uplink;
+        contact.link.transmitter = "gs-tx".to_string();
+        contact.link.receiver = "sc-rx".to_string();
+        request.power = Some(power_subsystem(128.0, 0.25));
+        expect_rejects(request, &["link.direction", "downlink", "uplink"]);
+
+        // (f4) The loads spec must key the ground link's transmitter:
+        // the rejection names the transmitter and the LoadSpec home.
+        let mut request = ground_request(None, None);
+        request.power = Some(
+            PowerSubsystem::new(
+                SolarArraySpec::new(
+                    POWER_ARRAY_AREA_M2,
+                    POWER_ARRAY_EFFICIENCY,
+                    SolarArrayPointing::SunTracking,
+                )
+                .expect("solar array should build"),
+                BatterySpec::new(128.0, 0.25, 1.0, 1.0).expect("battery should build"),
+                LoadSpec::new(0.0, vec![("other-tx".to_string(), 10.0)])
+                    .expect("loads should build"),
+            )
+            .expect("power subsystem should build"),
+        );
+        expect_rejects(request, &["transmit load", "'sc-tx'", "LoadSpec"]);
+
+        // (f1) The message an invalid subsystem would bubble, asserted
+        // at the spec boundary (the request-level re-validation has no
+        // reachable public construction path).
+        let err = SolarArraySpec::new(
+            POWER_ARRAY_AREA_M2,
+            1.5,
+            SolarArrayPointing::SunTracking,
+        )
+        .expect_err("cell_efficiency above 1 must be rejected")
+        .to_string();
+        for needle in ["cell_efficiency", "<= 1"] {
+            assert!(
+                err.contains(needle),
+                "error '{err}' should contain '{needle}'"
+            );
+        }
+    }
+
+    /// MILESTONE KEY TEST (eclipse fractions consistent with
+    /// `environment/eclipse`, `to_bits` tolerance 0): the
+    /// crossing-geometry flyby (y0 = -8000 km, vy = 10 km/s, sun on -x)
+    /// enters the earth shadow cylinder at the closed-form epoch
+    /// `t* = (8000 - R) / 10` s where R is the registry earth radius —
+    /// a rectangular lit/dark transition mid-span. Every telemetry solar
+    /// sample bit-equals the test-side recomputation
+    /// `solar_irradiance_w_m2(d) * area * efficiency * incidence *
+    /// cylindrical_shadow_fraction` (the frozen factor order, with the
+    /// inverse-square irradiance at the spacecraft-to-sun range) on the
+    /// same sampled state and fabricated sun (same public code path),
+    /// and the dark-sample count matches the closed-form crossing epoch
+    /// within one grid step.
+    #[test]
+    fn solar_series_matches_eclipse_recomputation_bit_exactly() {
+        let crossing_trajectory = || {
+            knotted_trajectory(1260.0, |t| {
+                [7378.137, -8000.0 + 10.0 * t, 0.0, 0.0, 10.0, 0.0]
+            })
+        };
+        let mut contact = ground_contact_request(None);
+        contact.link.trajectory = crossing_trajectory();
+        let request = CommsSimulationRequest {
+            source: ContactSource::Ground(contact),
+            generation: DataGenerationProfile::ConstantRate { rate_bps: 1000.0 },
+            recorder: big_recorder(),
+            sim_step_s: None,
+            overhead_efficiency: 1.0,
+            // Huge battery: the gate never interferes with the oracle.
+            power: Some(power_subsystem(1.0e6, 0.5)),
+        };
+        let response = simulate_with_sun(request, SUN_ECLIPSE_POS_KM)
+            .expect("crossing simulate should succeed");
+        let telemetry = &response.telemetry;
+        let n = telemetry.len();
+        assert_eq!(telemetry.solar_input_w.len(), n);
+
+        // Test-side recomputation over the SAME public code path: the
+        // Trajectory StateProvider and the frozen eclipse shadow.
+        let spice = SunSpice {
+            sun_pos_km: SUN_ECLIPSE_POS_KM,
+        };
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let earth_radius_km = bodies
+            .get("earth")
+            .expect("earth should be in the default registry")
+            .radius_km;
+        let trajectory = crossing_trajectory();
+        let (mut lit, mut dark) = (0_usize, 0_usize);
+        for i in 0..n {
+            let t_i = GROUND_SPAN.0 + i as f64 * GROUND_STEP_S;
+            let state =
+                StateProvider::state_at(&trajectory, t_i, &ctx).expect("state should sample");
+            let sc_pos = [state[0], state[1], state[2]];
+            let nu = cylindrical_shadow_fraction(
+                sc_pos,
+                SUN_ECLIPSE_POS_KM,
+                [0.0; 3],
+                earth_radius_km,
+            );
+            // The frozen factor order, spacecraft-to-sun range through
+            // the same sub3/norm3 ops the implementation runs.
+            let expected = solar_irradiance_w_m2(norm3(sub3(SUN_ECLIPSE_POS_KM, sc_pos)))
+                * POWER_ARRAY_AREA_M2
+                * POWER_ARRAY_EFFICIENCY
+                * 1.0
+                * nu;
+            assert_eq!(
+                telemetry.solar_input_w[i].to_bits(),
+                expected.to_bits(),
+                "solar_input_w[{i}]: got {}, expected {expected}",
+                telemetry.solar_input_w[i]
+            );
+            if telemetry.solar_input_w[i] == 0.0 {
+                dark += 1;
+            } else {
+                lit += 1;
+            }
+        }
+
+        // Dark-sample count against the closed-form crossing epoch,
+        // within one grid step.
+        let t_star = (8000.0 - earth_radius_km) / 10.0;
+        let expected_dark = (0..n)
+            .filter(|&i| GROUND_SPAN.0 + i as f64 * GROUND_STEP_S > t_star)
+            .count();
+        assert!(
+            dark.abs_diff(expected_dark) <= 1,
+            "dark samples {dark} vs closed form {expected_dark} (t* = {t_star})"
+        );
+        assert!(lit >= 2 && dark >= 2, "non-vacuous: {lit} lit / {dark} dark");
+    }
+
+    /// MILESTONE KEY TEST (gated-vs-ungated downlink volume delta,
+    /// analytic, `to_bits` tolerance 0): total-eclipse sun placement
+    /// (solar exactly 0.0 everywhere), base load 0.0, dyadic battery —
+    /// capacity 128 Wh, DoD 0.25 (floor 96 Wh, headroom 32 Wh), unit
+    /// efficiencies — and transmit load 225 W over 64 s steps (4 Wh per
+    /// transmit step), so exactly `k = 32 / 4 = 8` in-window steps
+    /// transmit before the gate closes. The downlink total against the
+    /// SAME request with `power: None` differs by exactly
+    /// `(m - k) * rate * dt`; the gate events match the closed-form
+    /// gated interval; every gated sample drains exactly 0.0.
+    #[test]
+    fn gated_vs_ungated_downlink_volume_delta_analytic() {
+        let gated = simulate_with_sun(powered_ground_request(128.0, 0.25), SUN_ECLIPSE_POS_KM)
+            .expect("gated simulate should succeed");
+        let ungated = simulate_with_sun(ground_request(None, None), SUN_ECLIPSE_POS_KM)
+            .expect("ungated simulate should succeed");
+
+        // Total eclipse: the solar channel is exactly 0.0 everywhere.
+        assert!(
+            gated.telemetry.solar_input_w.iter().all(|&w| w == 0.0),
+            "total-eclipse placement must zero the whole solar channel"
+        );
+        assert_eq!(gated.windows.len(), 1, "the flyby is a single pass");
+
+        // m: ungated in-window transmit steps (the final sample never
+        // steps; here the pass closes well before the span end).
+        let n = ungated.telemetry.len();
+        let m = (0..n - 1)
+            .filter(|&i| ungated.telemetry.link_closed[i])
+            .count();
+        // k: headroom / per-step drop = 32 Wh / 4 Wh, closed form.
+        let k = 8_usize;
+        assert!(m > k, "the pass must outlast the battery: m = {m}");
+
+        // Exact volume delta.
+        let delta =
+            ungated.summary.total_downlinked_bits - gated.summary.total_downlinked_bits;
+        let expected = (m - k) as f64 * BIT_RATE_BPS * GROUND_STEP_S;
+        assert_eq!(
+            delta.to_bits(),
+            expected.to_bits(),
+            "downlink volume delta: got {delta}, expected {expected}"
+        );
+
+        // Closed-form gated interval: the single pass is contiguous, so
+        // the gated samples are exactly the in-window steps after the
+        // k-th, and the flags collapse into ONE event spanning them.
+        let first_in_window = (0..n)
+            .find(|&i| ungated.telemetry.link_closed[i])
+            .expect("the pass must exist");
+        let gated_start = first_in_window + k;
+        let gated_end = first_in_window + m - 1;
+        for i in 0..n {
+            let expected_gated = i >= gated_start && i <= gated_end;
+            assert_eq!(
+                gated.telemetry.transmit_gated[i], expected_gated,
+                "transmit_gated[{i}]"
+            );
+            if expected_gated {
+                assert_eq!(
+                    gated.telemetry.downlink_rate_bps[i], 0.0,
+                    "gated sample {i} must drain exactly 0.0"
+                );
+            }
+        }
+        assert_eq!(
+            gated.telemetry.transmit_gate_events,
+            vec![TransmitGateEvent {
+                start_et_s: gated.telemetry.times_s[gated_start],
+                end_et_s: gated.telemetry.times_s[gated_end],
+            }],
+        );
+
+        // The RF chain is untouched by the power gate.
+        assert_bits_identical(
+            &gated.telemetry.margin_db,
+            &ungated.telemetry.margin_db,
+            "margin_db",
+        );
+        assert_eq!(gated.telemetry.link_closed, ungated.telemetry.link_closed);
+    }
+
+    /// C6 REGRESSION: `power: None` leaves all five power fields EMPTY
+    /// and the response otherwise bit-identical (shared channels,
+    /// windows, summary) to the same request run through the plain C6
+    /// stub with an EMPTY body registry — the power seam must not touch
+    /// the ungated path (no sun query, no registry dependency).
+    #[test]
+    fn power_none_keeps_c6_response_shape() {
+        let baseline = simulate_with_identity_spice(ground_request(None, None))
+            .expect("baseline C6 simulate should succeed");
+        let unpowered = simulate_with_sun(ground_request(None, None), SUN_ECLIPSE_POS_KM)
+            .expect("power-None simulate should succeed");
+
+        assert!(unpowered.telemetry.battery_wh.is_empty());
+        assert!(unpowered.telemetry.solar_input_w.is_empty());
+        assert!(unpowered.telemetry.load_w.is_empty());
+        assert!(unpowered.telemetry.transmit_gated.is_empty());
+        assert!(unpowered.telemetry.transmit_gate_events.is_empty());
+
+        for (a, b, name) in [
+            (
+                &baseline.telemetry.times_s,
+                &unpowered.telemetry.times_s,
+                "times_s",
+            ),
+            (
+                &baseline.telemetry.recorder_fill_bits,
+                &unpowered.telemetry.recorder_fill_bits,
+                "recorder_fill_bits",
+            ),
+            (
+                &baseline.telemetry.generation_rate_bps,
+                &unpowered.telemetry.generation_rate_bps,
+                "generation_rate_bps",
+            ),
+            (
+                &baseline.telemetry.downlink_rate_bps,
+                &unpowered.telemetry.downlink_rate_bps,
+                "downlink_rate_bps",
+            ),
+            (
+                &baseline.telemetry.margin_db,
+                &unpowered.telemetry.margin_db,
+                "margin_db",
+            ),
+            (
+                &baseline.telemetry.cumulative_generated_bits,
+                &unpowered.telemetry.cumulative_generated_bits,
+                "cumulative_generated_bits",
+            ),
+            (
+                &baseline.telemetry.cumulative_downlinked_bits,
+                &unpowered.telemetry.cumulative_downlinked_bits,
+                "cumulative_downlinked_bits",
+            ),
+            (
+                &baseline.telemetry.cumulative_dropped_bits,
+                &unpowered.telemetry.cumulative_dropped_bits,
+                "cumulative_dropped_bits",
+            ),
+        ] {
+            assert_bits_identical(a, b, name);
+        }
+        assert_eq!(baseline.telemetry.link_closed, unpowered.telemetry.link_closed);
+        assert_eq!(
+            baseline.telemetry.capacity_bits.to_bits(),
+            unpowered.telemetry.capacity_bits.to_bits()
+        );
+
+        assert_eq!(baseline.windows.len(), unpowered.windows.len());
+        for (a, b) in baseline.windows.iter().zip(&unpowered.windows) {
+            assert_eq!(a.start_epoch_et.to_bits(), b.start_epoch_et.to_bits());
+            assert_eq!(a.end_epoch_et.to_bits(), b.end_epoch_et.to_bits());
+            assert_eq!(a.duration_s.to_bits(), b.duration_s.to_bits());
+        }
+
+        assert_eq!(
+            baseline.summary.total_downlinked_bits.to_bits(),
+            unpowered.summary.total_downlinked_bits.to_bits()
+        );
+        assert_eq!(
+            baseline.summary.total_generated_bits.to_bits(),
+            unpowered.summary.total_generated_bits.to_bits()
+        );
+        assert_eq!(baseline.summary.pass_count, unpowered.summary.pass_count);
+        assert_eq!(baseline.summary.sample_count, unpowered.summary.sample_count);
+    }
+
+    /// Determinism (`to_bits` tolerance 0): two identical power runs
+    /// replay bit-identically across every f64 channel INCLUDING the
+    /// power channels, the gate flags, and the gate-event epochs.
+    #[test]
+    fn powered_runs_replay_bit_identically() {
+        let make = || powered_ground_request(128.0, 0.25);
+        let first =
+            simulate_with_sun(make(), SUN_ECLIPSE_POS_KM).expect("first run should succeed");
+        let second =
+            simulate_with_sun(make(), SUN_ECLIPSE_POS_KM).expect("second run should succeed");
+
+        // Non-vacuous: the gate must trip in this scenario.
+        assert!(
+            first.telemetry.transmit_gated.iter().any(|&gated| gated),
+            "case must exercise the transmit gate"
+        );
+
+        for (a, b, name) in [
+            (&first.telemetry.times_s, &second.telemetry.times_s, "times_s"),
+            (
+                &first.telemetry.recorder_fill_bits,
+                &second.telemetry.recorder_fill_bits,
+                "recorder_fill_bits",
+            ),
+            (
+                &first.telemetry.downlink_rate_bps,
+                &second.telemetry.downlink_rate_bps,
+                "downlink_rate_bps",
+            ),
+            (
+                &first.telemetry.margin_db,
+                &second.telemetry.margin_db,
+                "margin_db",
+            ),
+            (
+                &first.telemetry.cumulative_downlinked_bits,
+                &second.telemetry.cumulative_downlinked_bits,
+                "cumulative_downlinked_bits",
+            ),
+            (
+                &first.telemetry.battery_wh,
+                &second.telemetry.battery_wh,
+                "battery_wh",
+            ),
+            (
+                &first.telemetry.solar_input_w,
+                &second.telemetry.solar_input_w,
+                "solar_input_w",
+            ),
+            (&first.telemetry.load_w, &second.telemetry.load_w, "load_w"),
+        ] {
+            assert_bits_identical(a, b, name);
+        }
+        assert_eq!(
+            first.telemetry.transmit_gated,
+            second.telemetry.transmit_gated
+        );
+        assert!(!first.telemetry.transmit_gate_events.is_empty());
+        assert_eq!(
+            first.telemetry.transmit_gate_events.len(),
+            second.telemetry.transmit_gate_events.len()
+        );
+        for (a, b) in first
+            .telemetry
+            .transmit_gate_events
+            .iter()
+            .zip(&second.telemetry.transmit_gate_events)
+        {
+            assert_eq!(a.start_et_s.to_bits(), b.start_et_s.to_bits());
+            assert_eq!(a.end_et_s.to_bits(), b.end_et_s.to_bits());
+        }
+    }
+
+    /// Battery telemetry sanity: `battery_wh[0]` equals the capacity
+    /// bit-exactly (the FROZEN start-full convention) and every sample
+    /// stays within the closed interval `floor..=capacity`; the fixture
+    /// actually discharges down to the floor (non-vacuous).
+    #[test]
+    fn battery_telemetry_starts_full_and_stays_within_bounds() {
+        let capacity_wh = 128.0;
+        let floor_wh = 96.0; // 128 * (1 - 0.25), dyadic-exact
+        let response =
+            simulate_with_sun(powered_ground_request(capacity_wh, 0.25), SUN_ECLIPSE_POS_KM)
+                .expect("powered simulate should succeed");
+        let telemetry = &response.telemetry;
+
+        assert_eq!(telemetry.battery_wh.len(), telemetry.len());
+        assert_eq!(
+            telemetry.battery_wh[0].to_bits(),
+            capacity_wh.to_bits(),
+            "the battery must start full"
+        );
+        for (i, &wh) in telemetry.battery_wh.iter().enumerate() {
+            assert!(
+                (floor_wh..=capacity_wh).contains(&wh),
+                "battery_wh[{i}] = {wh} outside [{floor_wh}, {capacity_wh}]"
+            );
+        }
+        assert!(
+            telemetry.battery_wh.contains(&floor_wh),
+            "non-vacuous: the run must discharge to the floor"
+        );
     }
 }

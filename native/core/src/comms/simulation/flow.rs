@@ -15,9 +15,28 @@
 //! closure gate are evaluated at each step-start sample and held across
 //! the step, so window edges between grid points are quantized to the
 //! grid.
+//!
+//! C7 power extension (FROZEN):
+//! - Power-gate ZOH rule: the transmit gate is decided at step start and
+//!   held across the whole step — a gated step suppresses the WHOLE
+//!   step's drain (its `scheduled_bps` becomes `0.0`).
+//! - The battery starts FULL (at `capacity_wh`) — the frozen v1
+//!   convention.
+//! - The battery state is clamped with the direct min/max ASSIGNMENT
+//!   form ([`battery_step_wh`]), so it lies within the closed interval
+//!   `floor_wh..=capacity_wh` EXACTLY by construction at every sample.
+//! - `transmit_gated[i] == true` means the drain at step `i` was
+//!   suppressed by power: the link was closed and data was scheduled,
+//!   power said no.
+//! - When `power` is `None` the executed float operations are
+//!   BIT-IDENTICAL to the C6 march (regression-locked) and the three
+//!   power output channels stay empty.
 
 use crate::{
-    comms::simulation::profile::DataGenerationProfile,
+    comms::simulation::{
+        power::{PowerFlowInput, battery_delta_wh, battery_step_wh, transmit_gate_allows},
+        profile::DataGenerationProfile,
+    },
     mission::comms::RecorderSpec,
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -44,10 +63,15 @@ pub struct DataFlowInput<'a> {
     /// Per-sample link-closed flag (the recorder drains only while the
     /// link is closed).
     pub link_closed: &'a [bool],
+    /// Optional C7 power model gating the transmit (drain) side. `None`
+    /// means ungated — the exact C6 behavior (regression-locked).
+    pub power: Option<PowerFlowInput<'a>>,
 }
 
 /// Per-sample output series of one recorder fill/drain march (channels
-/// parallel to the input sample grid; all six have exactly `n` entries).
+/// parallel to the input sample grid; all six C6 channels have exactly
+/// `n` entries; the OPTIONAL C7 power group is empty when the run had no
+/// power input).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DataFlowOutput {
     /// Recorder fill at each sample, bits.
@@ -65,6 +89,16 @@ pub struct DataFlowOutput {
     pub cumulative_downlinked_bits: Vec<f64>,
     /// Running total of dropped (overflow) volume at each sample, bits.
     pub cumulative_dropped_bits: Vec<f64>,
+    /// OPTIONAL C7 power group: battery energy at each sample, Wh (empty
+    /// `Vec` means the run had no power input).
+    pub battery_wh: Vec<f64>,
+    /// OPTIONAL C7 power group: total electrical load at each sample, W
+    /// (empty `Vec` means the run had no power input).
+    pub load_w: Vec<f64>,
+    /// OPTIONAL C7 power group: whether the transmit gate BLOCKED the
+    /// drain at each sample (empty `Vec` means the run had no power
+    /// input).
+    pub transmit_gated: Vec<bool>,
 }
 
 /// Deterministic recorder fill/drain simulator (C6 data-volume core).
@@ -101,6 +135,38 @@ impl DataFlowSim {
     ///    running totals; `downlink_rate_bps[i] = drained / step_s` (the
     ///    ACHIEVED rate after the starvation clamp).
     ///
+    /// FROZEN C7 power extension, active only when `power` is `Some(p)`
+    /// (with `power: None` the executed float operations are
+    /// BIT-IDENTICAL to the C6 march above — regression-locked). State:
+    /// the battery `b` starts at `p.battery.capacity_wh()` (FROZEN v1:
+    /// the battery starts FULL). Per sample `i`:
+    /// 1. State-at-sample additionally pushes `battery_wh[i] = b`
+    ///    (before any update, mirroring `fill_bits`).
+    /// 3. Final sample (`i == n - 1`): push the downlink `0.0` as today,
+    ///    plus `load_w[n - 1] = p.base_load_w` and
+    ///    `transmit_gated[n - 1] = false` (FROZEN: no step follows the
+    ///    final sample; the recorded load is the base load only), then
+    ///    stop. Step body, FROZEN order:
+    ///    (a) `scheduled_bps` computed exactly as C6 (zero when
+    ///    `link_closed[i]` is false);
+    ///    (b) `want_transmit = scheduled_bps > 0.0`;
+    ///    (c) `allowed = transmit_gate_allows(p.battery, b,
+    ///    p.solar_input_w[i], p.base_load_w, p.transmit_load_w, step_s)`;
+    ///    (d) `transmitting = want_transmit && allowed`; when
+    ///    `want_transmit && !allowed`, `scheduled_bps` becomes `0.0` —
+    ///    the power gate suppresses the WHOLE step's drain (ZOH: the
+    ///    gate is decided at step start and held across the step);
+    ///    (e) `transmit_gated[i] = want_transmit && !allowed`;
+    ///    (f) the drain proceeds through the unchanged C6 code path
+    ///    (overflow guards, starvation clamp, drop-new);
+    ///    (g) `load_w_step = p.base_load_w` plus `p.transmit_load_w`
+    ///    when transmitting; `load_w[i] = load_w_step`;
+    ///    (h) battery update `b = battery_step_wh(p.battery, b,
+    ///    p.solar_input_w[i] - load_w_step, step_s)`, clamped within
+    ///    `floor_wh..=capacity_wh` exactly by construction; a non-finite
+    ///    unclamped intermediate `b + delta` rejects loudly naming the
+    ///    sample (mirroring the C6 per-step overflow guard).
+    ///
     /// Invariants guaranteed by construction:
     /// - `fill` stays within `0.0..=capacity` at every sample (exact:
     ///   the fill is assigned `min(after, capacity)` directly).
@@ -121,11 +187,15 @@ impl DataFlowSim {
     /// finite or not strictly positive; `n = drain_rate_bps.len()` of
     /// zero, unequal to `link_closed.len()`, or above
     /// [`MAX_DATA_FLOW_SAMPLES`]; any non-finite or negative
-    /// `drain_rate_bps` entry. Additionally, a step whose per-step
-    /// volume overflows f64 (a validated-finite rate times a huge step,
-    /// or the generated volume added to the fill) rejects at the
-    /// offending sample instead of poisoning the output channels with
-    /// NaN/inf.
+    /// `drain_rate_bps` entry. When `power` is `Some(p)`: an invalid
+    /// `p.battery` (re-run defensively); a non-finite or negative
+    /// `p.base_load_w` or `p.transmit_load_w`; a `p.solar_input_w`
+    /// length unequal to `n`; any non-finite or negative solar entry
+    /// (naming the index). Additionally, a step whose per-step volume
+    /// overflows f64 (a validated-finite rate times a huge step, the
+    /// generated volume added to the fill, or the battery update)
+    /// rejects at the offending sample instead of poisoning the output
+    /// channels with NaN/inf.
     pub fn run(input: &DataFlowInput<'_>) -> LeibnizResult<DataFlowOutput> {
         input.profile.validate()?;
         input.recorder.validate()?;
@@ -160,12 +230,49 @@ impl DataFlowSim {
                 )));
             }
         }
+        if let Some(p) = &input.power {
+            p.battery.validate()?;
+            if !p.base_load_w.is_finite() || p.base_load_w < 0.0 {
+                return Err(LeibnizError::validation(format!(
+                    "data-flow power base_load_w must be finite and >= 0, got {}",
+                    p.base_load_w
+                )));
+            }
+            if !p.transmit_load_w.is_finite() || p.transmit_load_w < 0.0 {
+                return Err(LeibnizError::validation(format!(
+                    "data-flow power transmit_load_w must be finite and >= 0, got {}",
+                    p.transmit_load_w
+                )));
+            }
+            if p.solar_input_w.len() != n {
+                return Err(LeibnizError::validation(format!(
+                    "data-flow power solar_input_w length ({}) must equal drain_rate_bps \
+                     length ({n})",
+                    p.solar_input_w.len()
+                )));
+            }
+            for (index, &solar_w) in p.solar_input_w.iter().enumerate() {
+                if !solar_w.is_finite() || solar_w < 0.0 {
+                    return Err(LeibnizError::validation(format!(
+                        "data-flow power solar_input_w[{index}] must be finite and >= 0, \
+                         got {solar_w}"
+                    )));
+                }
+            }
+        }
 
         let capacity = input.recorder.capacity_bits();
         let mut fill = input.recorder.initial_fill_bits();
         let mut gen_cum = 0.0;
         let mut down_cum = 0.0;
         let mut drop_cum = 0.0;
+        // C7 power state: the battery starts FULL (frozen v1). The value
+        // is unused (and the channels stay empty) when `power` is `None`.
+        let mut battery_state_wh = match &input.power {
+            Some(p) => p.battery.capacity_wh(),
+            None => 0.0,
+        };
+        let power_len = if input.power.is_some() { n } else { 0 };
 
         let mut output = DataFlowOutput {
             fill_bits: Vec::with_capacity(n),
@@ -174,6 +281,9 @@ impl DataFlowSim {
             cumulative_generated_bits: Vec::with_capacity(n),
             cumulative_downlinked_bits: Vec::with_capacity(n),
             cumulative_dropped_bits: Vec::with_capacity(n),
+            battery_wh: Vec::with_capacity(power_len),
+            load_w: Vec::with_capacity(power_len),
+            transmit_gated: Vec::with_capacity(power_len),
         };
 
         for i in 0..n {
@@ -182,6 +292,10 @@ impl DataFlowSim {
             output.cumulative_generated_bits.push(gen_cum);
             output.cumulative_downlinked_bits.push(down_cum);
             output.cumulative_dropped_bits.push(drop_cum);
+            if input.power.is_some() {
+                // C7: battery state BEFORE any update (mirrors fill_bits).
+                output.battery_wh.push(battery_state_wh);
+            }
             // (2) Rates on the relative grid (product, never repeated
             // addition — keeps the grid time exact for dyadic steps;
             // the index cast is exact below MAX_DATA_FLOW_SAMPLES).
@@ -190,6 +304,12 @@ impl DataFlowSim {
             // (3) Step to sample i + 1 (none follows the final sample).
             if i == n - 1 {
                 output.downlink_rate_bps.push(0.0);
+                if let Some(p) = &input.power {
+                    // FROZEN: no step follows the final sample; the
+                    // recorded load is the base load only, ungated.
+                    output.load_w.push(p.base_load_w);
+                    output.transmit_gated.push(false);
+                }
                 break;
             }
             // Overflow guards: every rate is validated finite, but a
@@ -205,11 +325,37 @@ impl DataFlowSim {
                     input.step_s
                 )));
             }
-            let scheduled_bps = if input.link_closed[i] {
+            // (a) Scheduled rate exactly as C6 (zero when the link is
+            // open at the step-start sample).
+            let mut scheduled_bps = if input.link_closed[i] {
                 input.drain_rate_bps[i]
             } else {
                 0.0
             };
+            // C7 power gate (ZOH: decided at step start, held across the
+            // step). A gated step suppresses the WHOLE step's drain.
+            let mut transmitting = false;
+            if let Some(p) = &input.power {
+                // (b) The step wants to transmit iff data is scheduled.
+                let want_transmit = scheduled_bps > 0.0;
+                // (c) Frozen gate rule, evaluated on the step-start state.
+                let allowed = transmit_gate_allows(
+                    p.battery,
+                    battery_state_wh,
+                    p.solar_input_w[i],
+                    p.base_load_w,
+                    p.transmit_load_w,
+                    input.step_s,
+                );
+                // (d) Suppress the whole step's drain when power says no.
+                transmitting = want_transmit && allowed;
+                if want_transmit && !allowed {
+                    scheduled_bps = 0.0;
+                }
+                // (e) Gated means: link closed, data scheduled, power no.
+                output.transmit_gated.push(want_transmit && !allowed);
+            }
+            // (f) The drain proceeds through the unchanged C6 code path.
             let scheduled_bits = scheduled_bps * input.step_s;
             if !scheduled_bits.is_finite() {
                 return Err(LeibnizError::validation(format!(
@@ -232,6 +378,29 @@ impl DataFlowSim {
             down_cum += drained;
             drop_cum += dropped;
             output.downlink_rate_bps.push(drained / input.step_s);
+            if let Some(p) = &input.power {
+                // (g) Electrical load over the step: the base load plus
+                // the transmit load while actually transmitting.
+                let load_w_step =
+                    p.base_load_w + if transmitting { p.transmit_load_w } else { 0.0 };
+                output.load_w.push(load_w_step);
+                // (h) Battery update, clamped within floor..=capacity
+                // exactly by construction; a non-finite unclamped
+                // intermediate rejects loudly (mirrors the C6 per-step
+                // overflow guard) instead of poisoning the channels.
+                let net_power_w = p.solar_input_w[i] - load_w_step;
+                let delta_wh = battery_delta_wh(p.battery, net_power_w, input.step_s);
+                if !(battery_state_wh + delta_wh).is_finite() {
+                    return Err(LeibnizError::validation(format!(
+                        "data-flow battery update over the step starting at sample {i} \
+                         overflows f64 (net power {net_power_w} W over step_s = {} s on \
+                         battery {battery_state_wh} Wh)",
+                        input.step_s
+                    )));
+                }
+                battery_state_wh =
+                    battery_step_wh(p.battery, battery_state_wh, net_power_w, input.step_s);
+            }
         }
         Ok(output)
     }
@@ -255,6 +424,7 @@ mod tests {
             step_s,
             drain_rate_bps,
             link_closed,
+            power: None,
         })
         .expect("data-flow march should run")
     }
@@ -592,11 +762,15 @@ mod tests {
             step_s: 1.0e10,
             drain_rate_bps: &[0.0, 0.0],
             link_closed: &[false, false],
+            power: None,
         })
         .expect_err("overflowing generated volume must be rejected")
         .to_string();
         for needle in ["generated volume", "overflows", "sample 0"] {
-            assert!(err.contains(needle), "error '{err}' should contain '{needle}'");
+            assert!(
+                err.contains(needle),
+                "error '{err}' should contain '{needle}'"
+            );
         }
 
         // Drain-side overflow: quiet generation, 1e300 bit/s scheduled
@@ -608,11 +782,15 @@ mod tests {
             step_s: 1.0e10,
             drain_rate_bps: &[1.0e300, 1.0e300],
             link_closed: &[true, true],
+            power: None,
         })
         .expect_err("overflowing scheduled drain volume must be rejected")
         .to_string();
         for needle in ["scheduled drain volume", "overflows", "drain_rate_bps[0]"] {
-            assert!(err.contains(needle), "error '{err}' should contain '{needle}'");
+            assert!(
+                err.contains(needle),
+                "error '{err}' should contain '{needle}'"
+            );
         }
 
         // Fill-plus-generated overflow: both individually finite, the sum
@@ -626,11 +804,15 @@ mod tests {
             step_s: 10.0,
             drain_rate_bps: &[0.0, 0.0],
             link_closed: &[false, false],
+            power: None,
         })
         .expect_err("overflowing fill + generated must be rejected")
         .to_string();
         for needle in ["generated volume", "overflows", "fill"] {
-            assert!(err.contains(needle), "error '{err}' should contain '{needle}'");
+            assert!(
+                err.contains(needle),
+                "error '{err}' should contain '{needle}'"
+            );
         }
     }
 
@@ -674,6 +856,7 @@ mod tests {
             step_s,
             drain_rate_bps: drain,
             link_closed: closed,
+            power: None,
         };
 
         // Zero / negative / NaN step_s.
@@ -710,6 +893,7 @@ mod tests {
                 step_s: 1.0,
                 drain_rate_bps: &oversize_drain,
                 link_closed: &oversize_closed,
+                power: None,
             },
             &["MAX_DATA_FLOW_SAMPLES", "exceeds"],
         );
@@ -726,8 +910,583 @@ mod tests {
                 step_s: 1.0,
                 drain_rate_bps: &[1.0],
                 link_closed: &[true],
+                power: None,
             },
             &["ConstantRate", "rate_bps"],
         );
+    }
+
+    // ------------------------------------------------------------------
+    // C7 power extension tests.
+    // ------------------------------------------------------------------
+
+    use crate::{math::rng::SeededRng, mission::power::BatterySpec};
+
+    fn power_battery(
+        capacity_wh: f64,
+        dod: f64,
+        charge_eff: f64,
+        discharge_eff: f64,
+    ) -> BatterySpec {
+        BatterySpec::new(capacity_wh, dod, charge_eff, discharge_eff)
+            .expect("battery spec should build")
+    }
+
+    fn assert_bools_identical(a: &[bool], b: &[bool], channel: &str) {
+        assert_eq!(a.len(), b.len(), "channel {channel} length");
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x, y, "channel {channel} sample {i}");
+        }
+    }
+
+    /// MILESTONE KEY TEST (plan oracle: energy balance over a synthetic
+    /// orbit with a rectangular eclipse, tolerance 1e-9 RELATIVE per
+    /// sample). Constant solar while lit, a contiguous zeroed block (the
+    /// eclipse), constant base load, link always open: the battery
+    /// trajectory is piecewise linear — slope
+    /// `(S - base) * charge_eff / 3600` Wh/s while lit and charging
+    /// (until the capacity clamp breakpoint) and
+    /// `-base / discharge_eff / 3600` Wh/s in eclipse (until the floor
+    /// clamp breakpoint) — with exact breakpoint sample indices. The
+    /// chosen dyadic parameters make every f64 op exact, so the closed
+    /// form holds far inside the 1e-9 tolerance.
+    #[test]
+    fn energy_balance_matches_rectangular_eclipse_closed_form() {
+        // capacity 128 Wh, DoD 0.75: floor exactly 32 Wh. Charging step:
+        // (240 - 120) W * 60 s / 3600 * 0.5 = +1 Wh; eclipse discharge
+        // step: -120 W * 60 s / 3600 / 0.5 = -4 Wh.
+        let battery = power_battery(128.0, 0.75, 0.5, 0.5);
+        let solar_lit_w = 240.0;
+        let base_load_w = 120.0;
+        let step_s = 60.0;
+        let n = 200;
+        let (e1, e2) = (20_usize, 60_usize); // eclipse steps [e1, e2)
+        let mut solar_input_w = vec![solar_lit_w; n];
+        solar_input_w[e1..e2].fill(0.0);
+
+        let profile = DataGenerationProfile::ConstantRate { rate_bps: 0.0 };
+        let recorder = RecorderSpec::new(1000.0, 0.0).expect("recorder should build");
+        let drain_rate_bps = vec![0.0; n];
+        let link_closed = vec![false; n];
+        let out = DataFlowSim::run(&DataFlowInput {
+            profile: &profile,
+            recorder: &recorder,
+            step_s,
+            drain_rate_bps: &drain_rate_bps,
+            link_closed: &link_closed,
+            power: Some(PowerFlowInput {
+                battery: &battery,
+                base_load_w,
+                transmit_load_w: 50.0,
+                solar_input_w: &solar_input_w,
+            }),
+        })
+        .expect("power march should run");
+
+        assert_eq!(out.battery_wh.len(), n);
+        assert_eq!(out.load_w.len(), n);
+        assert_eq!(out.transmit_gated.len(), n);
+
+        // Closed-form breakpoints: eclipse entry at sample e1 = 20;
+        // floor clamp onset 24 discharge steps later (96 Wh headroom /
+        // 4 Wh per step) at sample 44; eclipse exit at sample e2 = 60;
+        // capacity clamp onset 96 charge steps later at sample 156.
+        let floor_onset = 44_usize;
+        let capacity_onset = 156_usize;
+        for (i, &got) in out.battery_wh.iter().enumerate() {
+            let expected = if i <= e1 {
+                128.0
+            } else if i <= floor_onset {
+                128.0 - 4.0 * (i - e1) as f64
+            } else if i <= e2 {
+                32.0
+            } else if i <= capacity_onset {
+                32.0 + (i - e2) as f64
+            } else {
+                128.0
+            };
+            let tolerance = 1e-9 * expected;
+            assert!(
+                (got - expected).abs() <= tolerance,
+                "battery_wh[{i}] = {got}, closed form {expected}"
+            );
+        }
+        // Exact breakpoint sample indices.
+        assert_eq!(out.battery_wh[e1], 128.0, "eclipse entry state");
+        assert_eq!(out.battery_wh[e1 + 1], 124.0, "first eclipse step");
+        assert_eq!(out.battery_wh[floor_onset - 1], 36.0);
+        assert_eq!(out.battery_wh[floor_onset], 32.0, "floor clamp onset");
+        assert_eq!(out.battery_wh[e2], 32.0, "eclipse exit state");
+        assert_eq!(out.battery_wh[e2 + 1], 33.0, "first recharge step");
+        assert_eq!(out.battery_wh[capacity_onset - 1], 127.0);
+        assert_eq!(
+            out.battery_wh[capacity_onset], 128.0,
+            "capacity clamp onset"
+        );
+
+        // Link always open: never transmitting, the load is the base
+        // load at every sample (including the final one).
+        for i in 0..n {
+            assert_eq!(out.load_w[i], base_load_w, "load_w[{i}]");
+            assert!(!out.transmit_gated[i], "transmit_gated[{i}]");
+        }
+    }
+
+    /// MILESTONE KEY TEST (property, deterministic seeded sweep): over
+    /// 64 generated scenarios of at least 256 samples each, the battery
+    /// never violates its bounds — `floor_wh <= battery_wh[i] <=
+    /// capacity_wh` EXACTLY (the min/max clamp guarantees it by
+    /// construction), the battery starts full, a gated sample implies
+    /// the link was closed and the achieved downlink is exactly zero,
+    /// and the three power channels have exactly `n` entries.
+    #[test]
+    fn battery_bounds_hold_over_seeded_scenario_sweep() {
+        let mut rng = SeededRng::substream(42, "comms.power.test.bounds");
+        let mut gated_samples = 0_usize;
+        for scenario in 0..64 {
+            let capacity_wh = rng.uniform_range(50.0, 500.0);
+            let dod = rng.uniform_range(0.1, 0.9);
+            let charge_eff = rng.uniform_range(0.5, 1.0);
+            let discharge_eff = rng.uniform_range(0.5, 1.0);
+            let battery = power_battery(capacity_wh, dod, charge_eff, discharge_eff);
+            let base_load_w = rng.uniform_range(0.0, 200.0);
+            let transmit_load_w = rng.uniform_range(0.0, 300.0);
+            let step_s = rng.uniform_range(0.5, 120.0);
+            let n = 256 + (rng.next_u64() % 64) as usize;
+
+            // Solar series: constant lit level with a contiguous eclipse
+            // gap zeroed.
+            let lit_w = rng.uniform_range(0.0, 800.0);
+            let mut solar_input_w = vec![lit_w; n];
+            let gap_start = (rng.next_u64() as usize) % n;
+            let gap_len = 1 + (rng.next_u64() as usize) % (n / 2);
+            let gap_end = usize::min(gap_start + gap_len, n);
+            solar_input_w[gap_start..gap_end].fill(0.0);
+
+            let link_closed: Vec<bool> = (0..n).map(|_| rng.uniform() < 0.6).collect();
+            let drain_rate_bps = vec![rng.uniform_range(0.0, 2.0e6); n];
+            let profile = DataGenerationProfile::ConstantRate {
+                rate_bps: rng.uniform_range(0.0, 1.0e5),
+            };
+            let recorder = RecorderSpec::new(1.0e9, rng.uniform_range(0.0, 1.0e9))
+                .expect("recorder should build");
+
+            let out = DataFlowSim::run(&DataFlowInput {
+                profile: &profile,
+                recorder: &recorder,
+                step_s,
+                drain_rate_bps: &drain_rate_bps,
+                link_closed: &link_closed,
+                power: Some(PowerFlowInput {
+                    battery: &battery,
+                    base_load_w,
+                    transmit_load_w,
+                    solar_input_w: &solar_input_w,
+                }),
+            })
+            .expect("power march should run");
+
+            assert_eq!(out.battery_wh.len(), n, "scenario {scenario} battery_wh");
+            assert_eq!(out.load_w.len(), n, "scenario {scenario} load_w");
+            assert_eq!(
+                out.transmit_gated.len(),
+                n,
+                "scenario {scenario} transmit_gated"
+            );
+            // Start-full convention, bit-exact.
+            assert_eq!(
+                out.battery_wh[0].to_bits(),
+                battery.capacity_wh().to_bits(),
+                "scenario {scenario} must start full"
+            );
+            let floor_wh = battery.floor_wh();
+            for (i, (&wh, &gated)) in out.battery_wh.iter().zip(&out.transmit_gated).enumerate() {
+                assert!(
+                    floor_wh <= wh && wh <= capacity_wh,
+                    "scenario {scenario} battery_wh[{i}] = {wh} outside [{floor_wh}, \
+                     {capacity_wh}]"
+                );
+                if gated {
+                    gated_samples += 1;
+                    assert!(
+                        link_closed[i],
+                        "scenario {scenario} sample {i}: gated implies link closed"
+                    );
+                    assert_eq!(
+                        out.downlink_rate_bps[i], 0.0,
+                        "scenario {scenario} sample {i}: gated implies zero drain"
+                    );
+                }
+            }
+        }
+        assert!(
+            gated_samples > 0,
+            "the sweep must exercise the transmit gate"
+        );
+    }
+
+    /// Gate suppression closed form (dyadic, exact): zero solar, zero
+    /// base load, per-step transmit drop 50 Wh against 250 Wh of
+    /// headroom — exactly k = 5 transmit steps fit; the k-th in-window
+    /// step flips the gate, and the battery sits at the floor bit-exactly
+    /// afterwards.
+    #[test]
+    fn gate_suppression_stops_drain_after_exact_headroom_steps() {
+        // capacity 500 Wh, DoD 0.5: floor exactly 250 Wh. Per transmit
+        // step: -25 W * 3600 s / 3600 / 0.5 = -50 Wh.
+        let battery = power_battery(500.0, 0.5, 1.0, 0.5);
+        let k = 5_usize;
+        let n = 10_usize;
+        let solar_input_w = vec![0.0; n];
+        let profile = DataGenerationProfile::ConstantRate { rate_bps: 0.0 };
+        let recorder = RecorderSpec::new(1.0e9, 1.0e8).expect("recorder should build");
+        let drain_rate_bps = vec![1000.0; n];
+        let link_closed = vec![true; n];
+        let out = DataFlowSim::run(&DataFlowInput {
+            profile: &profile,
+            recorder: &recorder,
+            step_s: 3600.0,
+            drain_rate_bps: &drain_rate_bps,
+            link_closed: &link_closed,
+            power: Some(PowerFlowInput {
+                battery: &battery,
+                base_load_w: 0.0,
+                transmit_load_w: 25.0,
+                solar_input_w: &solar_input_w,
+            }),
+        })
+        .expect("power march should run");
+
+        for i in 0..n {
+            // Battery: 500, 450, ..., 250, then held at the floor.
+            let expected_wh = f64::max(500.0 - 50.0 * i as f64, 250.0);
+            assert_eq!(
+                out.battery_wh[i].to_bits(),
+                expected_wh.to_bits(),
+                "battery_wh[{i}]"
+            );
+            // Draining stops at exactly the k-th in-window step.
+            let expected_rate = if i < k { 1000.0 } else { 0.0 };
+            assert_eq!(out.downlink_rate_bps[i], expected_rate, "downlink[{i}]");
+            // The gate flips true there and stays true for every further
+            // step (the final sample is ungated by convention).
+            let expected_gated = i >= k && i < n - 1;
+            assert_eq!(out.transmit_gated[i], expected_gated, "transmit_gated[{i}]");
+            // Load: transmit while transmitting, base (zero) otherwise.
+            let expected_load = if i < k { 25.0 } else { 0.0 };
+            assert_eq!(out.load_w[i], expected_load, "load_w[{i}]");
+        }
+        // Bit-exact floor hold after the k-th step.
+        for &wh in &out.battery_wh[k..] {
+            assert_eq!(wh.to_bits(), 250.0_f64.to_bits());
+        }
+    }
+
+    /// REGRESSION LOCK: `power: None` leaves the three power channels
+    /// EMPTY and the six C6 channels bit-identical between two identical
+    /// ungated constructions; a power input whose gate never trips is
+    /// also bit-identical to the ungated run on every C6 channel.
+    #[test]
+    fn power_none_is_bit_identical_c6_with_empty_power_channels() {
+        let profile = DataGenerationProfile::DutyCycled {
+            rate_bps: 4321.9,
+            period_s: 240.0,
+            duty_fraction: 0.6,
+        };
+        let recorder = RecorderSpec::new(300_000.0, 500.0).expect("recorder should build");
+        let n = 800;
+        let step_s = 1.25;
+        let drain_rate_bps = vec![7777.7; n];
+        let mut link_closed = vec![false; n];
+        link_closed[100..300].fill(true);
+        link_closed[500..700].fill(true);
+
+        let base_input = DataFlowInput {
+            profile: &profile,
+            recorder: &recorder,
+            step_s,
+            drain_rate_bps: &drain_rate_bps,
+            link_closed: &link_closed,
+            power: None,
+        };
+        let ungated = DataFlowSim::run(&base_input).expect("ungated march should run");
+        let ungated_again = DataFlowSim::run(&base_input).expect("ungated march should run");
+
+        assert!(ungated.battery_wh.is_empty());
+        assert!(ungated.load_w.is_empty());
+        assert!(ungated.transmit_gated.is_empty());
+
+        for (a, b, channel) in [
+            (&ungated.fill_bits, &ungated_again.fill_bits, "fill_bits"),
+            (
+                &ungated.generation_rate_bps,
+                &ungated_again.generation_rate_bps,
+                "generation_rate_bps",
+            ),
+            (
+                &ungated.downlink_rate_bps,
+                &ungated_again.downlink_rate_bps,
+                "downlink_rate_bps",
+            ),
+            (
+                &ungated.cumulative_generated_bits,
+                &ungated_again.cumulative_generated_bits,
+                "cumulative_generated_bits",
+            ),
+            (
+                &ungated.cumulative_downlinked_bits,
+                &ungated_again.cumulative_downlinked_bits,
+                "cumulative_downlinked_bits",
+            ),
+            (
+                &ungated.cumulative_dropped_bits,
+                &ungated_again.cumulative_dropped_bits,
+                "cumulative_dropped_bits",
+            ),
+        ] {
+            assert_bits_identical(a, b, channel);
+        }
+
+        // A never-tripping gate (huge battery, abundant solar) leaves
+        // every C6 channel bit-identical to the ungated run.
+        let battery = power_battery(1.0e6, 0.5, 0.9, 0.9);
+        let solar_input_w = vec![1000.0; n];
+        let gated_never = DataFlowSim::run(&DataFlowInput {
+            power: Some(PowerFlowInput {
+                battery: &battery,
+                base_load_w: 10.0,
+                transmit_load_w: 20.0,
+                solar_input_w: &solar_input_w,
+            }),
+            ..base_input
+        })
+        .expect("never-gating power march should run");
+        assert!(gated_never.transmit_gated.iter().all(|&gated| !gated));
+        assert_bits_identical(&ungated.fill_bits, &gated_never.fill_bits, "fill_bits");
+        assert_bits_identical(
+            &ungated.downlink_rate_bps,
+            &gated_never.downlink_rate_bps,
+            "downlink_rate_bps",
+        );
+        assert_bits_identical(
+            &ungated.cumulative_downlinked_bits,
+            &gated_never.cumulative_downlinked_bits,
+            "cumulative_downlinked_bits",
+        );
+        assert_bits_identical(
+            &ungated.cumulative_dropped_bits,
+            &gated_never.cumulative_dropped_bits,
+            "cumulative_dropped_bits",
+        );
+    }
+
+    /// MILESTONE KEY TEST (determinism, to_bits tolerance 0): two
+    /// identical power runs replay bit-identically across ALL channels,
+    /// including the three power channels.
+    #[test]
+    fn two_identical_power_runs_bit_identical() {
+        let battery = power_battery(100.0, 0.6, 0.9, 0.8);
+        let profile = DataGenerationProfile::DutyCycled {
+            rate_bps: 9876.5,
+            period_s: 173.3,
+            duty_fraction: 0.55,
+        };
+        let recorder = RecorderSpec::new(80_000.0, 2500.0).expect("recorder should build");
+        let n = 400;
+        let step_s = 45.5;
+        let drain_rate_bps = vec![5.0e5; n];
+        let mut link_closed = vec![false; n];
+        link_closed[40..160].fill(true);
+        link_closed[250..380].fill(true);
+        let mut solar_input_w = vec![120.0; n];
+        solar_input_w[90..210].fill(0.0);
+
+        let input = DataFlowInput {
+            profile: &profile,
+            recorder: &recorder,
+            step_s,
+            drain_rate_bps: &drain_rate_bps,
+            link_closed: &link_closed,
+            power: Some(PowerFlowInput {
+                battery: &battery,
+                base_load_w: 30.0,
+                transmit_load_w: 70.0,
+                solar_input_w: &solar_input_w,
+            }),
+        };
+        let first = DataFlowSim::run(&input).expect("power march should run");
+        let second = DataFlowSim::run(&input).expect("power march should run");
+
+        // The case must exercise the gate.
+        assert!(
+            first.transmit_gated.iter().any(|&gated| gated),
+            "case must exercise the transmit gate"
+        );
+
+        assert_bits_identical(&first.fill_bits, &second.fill_bits, "fill_bits");
+        assert_bits_identical(
+            &first.generation_rate_bps,
+            &second.generation_rate_bps,
+            "generation_rate_bps",
+        );
+        assert_bits_identical(
+            &first.downlink_rate_bps,
+            &second.downlink_rate_bps,
+            "downlink_rate_bps",
+        );
+        assert_bits_identical(
+            &first.cumulative_generated_bits,
+            &second.cumulative_generated_bits,
+            "cumulative_generated_bits",
+        );
+        assert_bits_identical(
+            &first.cumulative_downlinked_bits,
+            &second.cumulative_downlinked_bits,
+            "cumulative_downlinked_bits",
+        );
+        assert_bits_identical(
+            &first.cumulative_dropped_bits,
+            &second.cumulative_dropped_bits,
+            "cumulative_dropped_bits",
+        );
+        assert_bits_identical(&first.battery_wh, &second.battery_wh, "battery_wh");
+        assert_bits_identical(&first.load_w, &second.load_w, "load_w");
+        assert_bools_identical(
+            &first.transmit_gated,
+            &second.transmit_gated,
+            "transmit_gated",
+        );
+    }
+
+    /// Every power input-validation rule rejects with a message naming
+    /// the offending field (and index/lengths where applicable).
+    #[test]
+    fn power_validation_rejections() {
+        let profile = DataGenerationProfile::ConstantRate { rate_bps: 100.0 };
+        let recorder = RecorderSpec::new(1000.0, 0.0).expect("recorder should build");
+        let battery = power_battery(100.0, 0.5, 0.9, 0.9);
+
+        fn expect_rejects(input: &DataFlowInput<'_>, needles: &[&str]) {
+            let err = DataFlowSim::run(input)
+                .expect_err("input should be rejected")
+                .to_string();
+            for needle in needles {
+                assert!(
+                    err.contains(needle),
+                    "error '{err}' should contain '{needle}'"
+                );
+            }
+        }
+
+        fn powered_input<'a>(
+            profile: &'a DataGenerationProfile,
+            recorder: &'a RecorderSpec,
+            battery: &'a BatterySpec,
+            base_load_w: f64,
+            transmit_load_w: f64,
+            solar: &'a [f64],
+        ) -> DataFlowInput<'a> {
+            DataFlowInput {
+                profile,
+                recorder,
+                step_s: 1.0,
+                drain_rate_bps: &[1.0, 2.0, 3.0],
+                link_closed: &[true, true, true],
+                power: Some(PowerFlowInput {
+                    battery,
+                    base_load_w,
+                    transmit_load_w,
+                    solar_input_w: solar,
+                }),
+            }
+        }
+
+        // Solar length mismatch names both lengths.
+        expect_rejects(
+            &powered_input(&profile, &recorder, &battery, 1.0, 1.0, &[100.0, 100.0]),
+            &["solar_input_w length (2)", "drain_rate_bps length (3)"],
+        );
+        // Negative solar entry names the index.
+        expect_rejects(
+            &powered_input(
+                &profile,
+                &recorder,
+                &battery,
+                1.0,
+                1.0,
+                &[100.0, 100.0, -5.0],
+            ),
+            &["solar_input_w[2]", ">= 0"],
+        );
+        // Non-finite solar entry names the index.
+        expect_rejects(
+            &powered_input(
+                &profile,
+                &recorder,
+                &battery,
+                1.0,
+                1.0,
+                &[100.0, f64::NAN, 100.0],
+            ),
+            &["solar_input_w[1]", "finite"],
+        );
+        // Negative / non-finite loads name the field.
+        let good_solar = [100.0, 100.0, 100.0];
+        expect_rejects(
+            &powered_input(&profile, &recorder, &battery, -1.0, 1.0, &good_solar),
+            &["base_load_w", ">= 0"],
+        );
+        expect_rejects(
+            &powered_input(&profile, &recorder, &battery, 1.0, f64::NAN, &good_solar),
+            &["transmit_load_w", "finite"],
+        );
+        expect_rejects(
+            &powered_input(
+                &profile,
+                &recorder,
+                &battery,
+                f64::INFINITY,
+                1.0,
+                &good_solar,
+            ),
+            &["base_load_w", "finite"],
+        );
+        expect_rejects(
+            &powered_input(&profile, &recorder, &battery, 1.0, -0.5, &good_solar),
+            &["transmit_load_w", ">= 0"],
+        );
+    }
+
+    /// The battery-update overflow guard rejects loudly naming the
+    /// sample instead of poisoning the channels (mirrors the C6 per-step
+    /// overflow guards). A huge-but-valid battery driven by a huge solar
+    /// input over a huge step overflows `b + delta` to +inf.
+    #[test]
+    fn battery_update_overflow_rejected() {
+        let profile = DataGenerationProfile::ConstantRate { rate_bps: 0.0 };
+        let recorder = RecorderSpec::new(1000.0, 0.0).expect("recorder should build");
+        let battery = power_battery(1.7e308, 0.5, 1.0, 1.0);
+        let solar_input_w = [1.0e300, 1.0e300];
+        let err = DataFlowSim::run(&DataFlowInput {
+            profile: &profile,
+            recorder: &recorder,
+            step_s: 1.0e12,
+            drain_rate_bps: &[0.0, 0.0],
+            link_closed: &[false, false],
+            power: Some(PowerFlowInput {
+                battery: &battery,
+                base_load_w: 0.0,
+                transmit_load_w: 0.0,
+                solar_input_w: &solar_input_w,
+            }),
+        })
+        .expect_err("overflowing battery update must be rejected")
+        .to_string();
+        for needle in ["battery update", "overflows", "sample 0"] {
+            assert!(
+                err.contains(needle),
+                "error '{err}' should contain '{needle}'"
+            );
+        }
     }
 }

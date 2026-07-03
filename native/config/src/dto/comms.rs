@@ -577,8 +577,9 @@ pub enum RelayEndDto {
 ///
 /// v1 scope (FROZEN): a SINGLE ground DOWNLINK feeding the onboard
 /// recorder — uplink-driven and relay-fed simulations are documented
-/// deferrals — with IDEAL POINTING and NO POWER GATING (the C9 attitude
-/// seam and the C7 power seam, respectively).
+/// deferrals — with IDEAL POINTING (the C9 attitude seam). The optional
+/// C7 `power` block gates the transmit side; absent means ungated, the
+/// exact C6 behavior (regression-locked).
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -620,6 +621,10 @@ pub struct SimulateCommsDto {
     pub generation: DataGenerationDto,
     /// Onboard recorder capacity / initial fill.
     pub recorder: RecorderDto,
+    /// Optional C7 power block; absent means ungated (C6 behavior,
+    /// regression-locked).
+    #[serde(default)]
+    pub power: Option<PowerDto>,
     /// Optional `[start_et_s, end_et_s]` window (absolute et; defaults to
     /// the propagated trajectory span).
     #[serde(default)]
@@ -703,4 +708,88 @@ pub struct RecorderDto {
     /// `capacity_bits`).
     #[serde(default)]
     pub initial_fill_bits: f64,
+}
+
+/// Mirror of `native_core::mission::power::SolarArrayPointing` (C7): the
+/// solar-array pointing model.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SolarArrayPointingDto {
+    /// Ideal sun tracking: the array normal always points at the sun.
+    SunTracking,
+    /// Array normal fixed in the LVLH frame.
+    BodyFixedLvlh {
+        /// Array normal, LVLH-frame unit vector.
+        normal_lvlh: [f64; 3],
+    },
+}
+
+/// Mirror of `native_core::mission::power::SolarArraySpec` (C7): the
+/// solar array.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SolarArrayDto {
+    /// Collecting area, m^2.
+    pub area_m2: f64,
+    /// Cell efficiency, dimensionless fraction.
+    pub cell_efficiency: f64,
+    /// Pointing model.
+    pub pointing: SolarArrayPointingDto,
+}
+
+/// Mirror of `native_core::mission::power::BatterySpec` (C7): the
+/// battery.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BatteryDto {
+    /// Battery capacity, Wh.
+    pub capacity_wh: f64,
+    /// Depth-of-discharge limit, dimensionless fraction of capacity.
+    pub depth_of_discharge_limit: f64,
+    /// Charge efficiency, dimensionless fraction.
+    pub charge_efficiency: f64,
+    /// Discharge efficiency, dimensionless fraction.
+    pub discharge_efficiency: f64,
+}
+
+/// One named transmit load (C7): the extra electrical load drawn while
+/// the named transmitter is on.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TransmitLoadDto {
+    /// Name of the transmitter drawing this load.
+    pub transmitter: String,
+    /// Transmit load while the transmitter is on, W.
+    pub transmit_load_w: f64,
+}
+
+/// Mirror of `native_core::mission::power::LoadSpec` (C7): the
+/// electrical loads.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LoadsDto {
+    /// Constant base (housekeeping) load, W.
+    pub base_load_w: f64,
+    /// Named per-transmitter transmit loads (defaults to empty).
+    #[serde(default)]
+    pub transmit_loads: Vec<TransmitLoadDto>,
+}
+
+/// Mirror of `native_core::mission::power::PowerSubsystem` (C7): the
+/// optional power block of `simulate-comms`.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PowerDto {
+    /// Solar array (area, efficiency, pointing).
+    pub solar_array: SolarArrayDto,
+    /// Battery (capacity Wh, DoD limit, efficiencies).
+    pub battery: BatteryDto,
+    /// Electrical loads (base plus named transmit loads).
+    pub loads: LoadsDto,
 }
