@@ -918,6 +918,8 @@ torques are external and change it.
   [M4 command seams](#closed-loop-command-seams-m4) (attitude-only) and
   `build_coupled_rigid_body` (M6 coupled truth) instead of a
   pre-recorded `ZohCommandSchedule`: [adcs.md](adcs.md)
-- Forward references: M7 transport plumbing (DTO/bindings surface for the
-  M6 features, incl. the RCS allocator `min_duty` DTO); M12 external
+- M7 transport plumbing (DTO/bindings/Python surface) shipped: see the
+  "M7 — ADCS User Surface" section of [adcs.md](adcs.md)
+- Forward references (still deferred): the RCS allocator `min_duty` DTO
+  (frozen at 0.0 in the service), aero/SRP torque DTOs; M12 external
   attitude and field/torque baselines (full IGRF with a proper frame chain)

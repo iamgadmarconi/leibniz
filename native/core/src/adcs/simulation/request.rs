@@ -7,7 +7,7 @@
 
 use super::super::{
     allocation::{CmgSteeringConfig, WheelAllocatorConfig},
-    control::{ControllerConfig, MomentumManagerConfig},
+    control::{ControllerConfig, MomentumManagerConfig, ScriptedOutputKind},
     estimation::{InitialAttitude, MekfConfig},
     guidance::{GuidanceModeConfig, ModeTimeline, SlewConfig},
     sensors::{AocsEnvironmentSpec, SensorSuiteSpec},
@@ -296,10 +296,10 @@ impl Validatable for AocsSimulationRequest {
             if matches!(torque, TorqueModelConfig::Srp { .. }) {
                 return Err(LeibnizError::validation(
                     "aocs simulation request: rigid_body.torques must not contain \
-                     the Srp variant — SRP torque needs a resolved environment; \
-                     environment plumbing arrives with the M7 transport \
-                     milestone (GravityGradient, Magnetic, Aero all build with \
-                     a None environment)",
+                     the Srp variant — SRP torque needs a resolved environment, \
+                     and that plumbing is deferred to a later \
+                     environment-resolution milestone (GravityGradient, \
+                     Magnetic, Aero all build with a None environment)",
                 ));
             }
         }
@@ -667,6 +667,26 @@ impl Validatable for AocsSimulationRequest {
             }
         }
 
+        // Scripted-controller dipole pairing (M7): a scripted controller
+        // with output Dipole emits a dipole command every tick, and the
+        // composite allocator hard-errors mid-run on a dipole without an
+        // MtqAllocator — which prepare() builds only from suite
+        // magnetorquers. Unlike B-dot, the ENVIRONMENT field is NOT
+        // required: the scripted controller reads its field slots
+        // (y[16..19]) as zeros when environment.magnetic_field is None,
+        // which is legal configuration.
+        if let ControllerConfig::Scripted { config } = &self.controller
+            && config.output == ScriptedOutputKind::Dipole
+            && actuators.magnetorquers.is_empty()
+        {
+            return Err(LeibnizError::validation(
+                "aocs simulation request: a Scripted controller with output \
+                 Dipole requires at least one magnetorquer in the actuator \
+                 suite (its dipole command must be realizable by an MTQ \
+                 allocator)",
+            ));
+        }
+
         // Sun-consuming guidance pairing: SunPointing anywhere in the
         // timeline needs the environment's sun direction.
         if self.environment.sun.is_none()
@@ -705,6 +725,27 @@ impl Validatable for AocsSimulationRequest {
                 self.allocator.null_space_unload_per_s, self.control_dt_s,
             )));
         }
+        // The scripted controller's integral slots obey the SAME discrete
+        // per-tick update, i_new = (1 - leak*dt) i_old + e*dt (scripted.rs
+        // control() step 3), so the identical stability bound applies: at
+        // leak*dt >= 2 the stored integral grows every tick until it pins
+        // at the clamp and chatters. The request has both values in hand,
+        // exactly as for the allocator gain above, so it rejects the
+        // pairing here.
+        if let ControllerConfig::Scripted { config } = &self.controller {
+            let leak_per_tick = config.integral_leak_per_s * self.control_dt_s;
+            if leak_per_tick >= 2.0 {
+                return Err(LeibnizError::validation(format!(
+                    "aocs simulation request: the scripted controller's \
+                     integral_leak_per_s ({} 1/s) times control_dt_s ({} s) \
+                     is {leak_per_tick}, but the discrete integral update \
+                     (1 - leak*dt) i + e*dt bleeds the stored integral only \
+                     for leak*dt < 2 — at or above 2 the integral slots \
+                     grow every tick until they pin at integral_limit_rad_s",
+                    config.integral_leak_per_s, self.control_dt_s,
+                )));
+            }
+        }
         validate_tol(self.integrator.rtol, self.integrator.atol)?;
         validate_steps(
             self.integrator.max_step,
@@ -721,7 +762,7 @@ mod tests {
     use super::*;
     use crate::{
         adcs::{
-            control::{BdotConfig, PdGains, RcsDesatConfig},
+            control::{BdotConfig, PdGains, RcsDesatConfig, ScriptedControllerConfig},
             guidance::ModeTimelineEntry,
         },
         dynamics::attitude::ActuatorSuiteSpec,
@@ -959,7 +1000,10 @@ mod tests {
             sun_radius_km: BodyRadiusKm::new(696_340.0),
             eclipse_model: EclipseModel::Conical,
         }];
-        expect_validation_containing(request, &["Srp", "environment"]);
+        // The message must say the plumbing is deferred to a later
+        // milestone — NOT promise it "arrives with the M7 transport
+        // milestone" (M7 shipped without it).
+        expect_validation_containing(request, &["Srp", "environment", "deferred"]);
     }
 
     /// Wheel suite plus a magnetorquer triad and its truth-side field.
@@ -1043,6 +1087,84 @@ mod tests {
         wired
             .validate()
             .expect("a fully wired B-dot request validates");
+    }
+
+    /// Scripted controller config emitting the given output kind (trivial
+    /// zero expressions; the pairing rule only reads the output kind).
+    fn scripted_controller(output: ScriptedOutputKind) -> ControllerConfig {
+        ControllerConfig::Scripted {
+            config: ScriptedControllerConfig {
+                tau_x: "0".to_string(),
+                tau_y: "0".to_string(),
+                tau_z: "0".to_string(),
+                params: Vec::new(),
+                output,
+                integral_leak_per_s: 0.0,
+                integral_limit_rad_s: 1.0,
+                output_limit: [1.0; 3],
+            },
+        }
+    }
+
+    #[test]
+    fn scripted_dipole_requires_magnetorquers_but_not_the_environment_field() {
+        // Dipole output with no magnetorquers: rejected naming the
+        // magnetorquer requirement.
+        let mut no_mtqs = base_request();
+        no_mtqs.controller = scripted_controller(ScriptedOutputKind::Dipole);
+        expect_validation_containing(no_mtqs, &["Scripted", "Dipole", "magnetorquer"]);
+
+        // A 3-MTQ suite (with its mandatory truth-side field) validates —
+        // even though environment.magnetic_field stays None: the scripted
+        // controller reads its field slots as zeros, which is legal.
+        let mut wired = base_request();
+        wired.rigid_body.actuators = Some(suite_with_mtqs(20.0));
+        wired.controller = scripted_controller(ScriptedOutputKind::Dipole);
+        assert!(wired.environment.magnetic_field.is_none());
+        wired
+            .validate()
+            .expect("a Scripted-Dipole request with suite magnetorquers validates");
+
+        // BodyTorque output needs no magnetorquers at all.
+        let mut torque = base_request();
+        torque.controller = scripted_controller(ScriptedOutputKind::BodyTorque);
+        torque
+            .validate()
+            .expect("a Scripted-BodyTorque request validates without magnetorquers");
+    }
+
+    /// The scripted integral leak obeys the same discrete-stability bound
+    /// as the allocator's null-space unload gain: leak*dt must stay below
+    /// 2 or the per-tick update (1 - leak*dt) i + e*dt grows the stored
+    /// integral instead of bleeding it.
+    #[test]
+    fn scripted_integral_leak_times_control_dt_at_or_above_two_rejected() {
+        let scripted_with_leak = |leak_per_s: f64, control_dt_s: f64| {
+            let mut request = base_request();
+            request.control_dt_s = control_dt_s;
+            let mut controller = scripted_controller(ScriptedOutputKind::BodyTorque);
+            if let ControllerConfig::Scripted { config } = &mut controller {
+                config.integral_leak_per_s = leak_per_s;
+            }
+            request.controller = controller;
+            request
+        };
+
+        // leak 3.0 * dt 1.0 = 3 >= 2: rejected naming both fields.
+        expect_validation_containing(
+            scripted_with_leak(3.0, 1.0),
+            &["integral_leak_per_s", "control_dt_s", "leak*dt"],
+        );
+        // leak 0.5 * dt 5.0 = 2.5 >= 2: the pairing (not either value
+        // alone) is what must be rejected.
+        expect_validation_containing(
+            scripted_with_leak(0.5, 5.0),
+            &["integral_leak_per_s", "control_dt_s"],
+        );
+        // leak 0.5 * dt 1.0 = 0.5 < 2: validates.
+        scripted_with_leak(0.5, 1.0)
+            .validate()
+            .expect("a stable scripted leak/dt pairing validates");
     }
 
     /// Spanning RCS system: the first `count` thrusters of a 4-thruster

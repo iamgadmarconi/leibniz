@@ -1,3 +1,4 @@
+from .adcs import AdcsResult, AdcsSimulation, AdcsSweepError, run_sweep
 from .runtime.context import Context
 from .dynamics.propagator import EventConfig, Propagator
 from .dynamics.transfers import Transfer, lambert_from_trajectories
@@ -36,4 +37,8 @@ __all__ = [
     "EventTrigger",
     "ImpulsiveBurn",
     "KeplerianElements",
+    "AdcsSimulation",
+    "AdcsResult",
+    "AdcsSweepError",
+    "run_sweep",
 ]

@@ -6,6 +6,7 @@ use super::{
     lqr::{LqrConfig, LqrController},
     pd::{PdGains, QuaternionFeedbackPd},
     pid::{PidController, PidGains},
+    scripted::{ScriptedController, ScriptedControllerConfig},
 };
 use crate::runtime::errors::LeibnizResult;
 
@@ -22,6 +23,9 @@ pub enum ControllerConfig {
     /// B-dot magnetic detumble controller (filtered field rate, dipole
     /// output).
     Bdot { config: BdotConfig },
+    /// Expression-scripted controller (M7): three jit-VM expressions
+    /// producing a body torque or a magnetic dipole.
+    Scripted { config: ScriptedControllerConfig },
 }
 
 impl ControllerConfig {
@@ -33,6 +37,7 @@ impl ControllerConfig {
             ControllerConfig::Pid { gains } => gains.validate(),
             ControllerConfig::Lqr { config } => config.validate(),
             ControllerConfig::Bdot { config } => config.validate(),
+            ControllerConfig::Scripted { config } => config.validate(),
         }
     }
 }
@@ -55,6 +60,9 @@ impl ControllerRegistry {
             ControllerConfig::Pid { gains } => Ok(Box::new(PidController::new(gains.clone())?)),
             ControllerConfig::Lqr { config } => Ok(Box::new(LqrController::new(config.clone())?)),
             ControllerConfig::Bdot { config } => Ok(Box::new(BdotController::new(config.clone())?)),
+            ControllerConfig::Scripted { config } => {
+                Ok(Box::new(ScriptedController::new(config.clone())?))
+            }
         }
     }
 }

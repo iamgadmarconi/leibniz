@@ -599,6 +599,53 @@ attitude) arrive in M12.
 | `detumble_run_is_bit_identical_across_independent_requests` | MILESTONE KEY TEST — M6 determinism: two INDEPENDENTLY built detumble requests produce bit-identical responses via `f64::to_bits` (tolerance 0) on every main telemetry channel, every mode-transition and desat-event record field, every navigation channel, and `final_state_flat`. |
 | `m4_shaped_request_still_validates_and_replays_bit_identically` | Regression: an M4-shaped request (wheel-only suite, PD, inertial hold, no sensors, all M6 fields `None`) still validates, produces `tick_count + 1` samples with empty desat/transition logs, and replays bit-identically (`to_bits`, tolerance 0) — the M6 additions do not perturb the M4/M5 surface. |
 
+## ADCS User Surface (M7) Cases
+
+These cases are (a) in-module `cargo test -p native-core` unit tests
+(`#[cfg(test)]` blocks inside `native/core/src/adcs/control/scripted.rs`
+and `native/core/src/adcs/simulation/batch.rs`), (b) public-API
+integration tests in two files, run via
+`cargo test -p native-core --test adcs_scripted_controller_m7` and
+`--test adcs_batch_m7`, (c) `leibniz-config` transport tests
+(`native/config/tests/roundtrip_examples.rs` and
+`native/config/tests/adcs_golden.rs`, run via
+`cargo test -p leibniz-config`), and (d) Python-level tests
+(`python/tests/api/test_adcs.py`, run via `.venv/bin/maturin develop`
+followed by `.venv/bin/python -m pytest python/tests/api/test_adcs.py`).
+None are part of the `cargo test -p native-core --test validation` target
+above. These are Test Function / Acceptance Criteria rows, not manifest
+yml cases: M7 adds no `validation/cases/*.yml` case ids and no baseline
+entries, so the documentation-guard scan
+(`python/tests/validation/test_validation_documentation.py`) is unaffected
+(no new ids). External attitude baselines arrive in M12.
+
+Python-runtime verification for this section ran with the repo `.venv`
+(maturin 1.14.1 build of `leibniz._native`, pytest 9.1.1):
+`python/tests/api/test_adcs.py` — 10 passed.
+
+| Test Function | Acceptance Criteria |
+| --- | --- |
+| `scripted_pd_parity_every_channel_bit_identical` | MILESTONE KEY TEST (`--test adcs_scripted_controller_m7`): a scripted controller expressing the PD law (`-kp_i*y[4+i] - kd_i*y[7+i]` with the plan-frozen gains as params) run through the full closed loop is bit-identical via `f64::to_bits` (tolerance 0) to the native `QuaternionFeedbackPd` on EVERY telemetry channel — `times_s`, `q_true_bi`, `q_ref_bi`, `omega_true_b_rad_s`, `omega_ref_b_rad_s`, `torque_cmd_b_nm`, `torque_achieved_b_nm`, `wheel_momentum_nms`, `wheel_torque_nm` — and on `final_state_flat`. |
+| `input_vector_slots_match_the_frozen_table_bit_exactly` | FROZEN input-vector regression: for each slot `k` in `0..22`, a probe expression `y[k]` reads back the documented slot value EXACTLY (bit-compare via `f64::to_bits` against values recomputed with the same public quaternion helpers, including the first-call integral `e_k*dt`, the wheel-momentum RSS `5.0` from momenta `[3, 4]`, `t_in_mode = 0.0` on the first call, and `dt_s`); the probe `t` reads `inputs.t_s` bit-exactly. |
+| `integral_slot_leaks_clamps_and_resets` | Scripted integral law (update-then-evaluate): the leaky recursion `i_new = (1 - leak*dt)*i_old + e*dt` replays against a hand recursion, the clamp saturates exactly at `±integral_limit_rad_s`, and `reset()` then replay reproduces the first-call value bit-exactly (`to_bits`). |
+| `t_in_mode_starts_at_zero_accumulates_and_resets` | `y[20]` reads exactly `0.0` on the first call after construction AND after `reset()`, and accumulates by exactly `dt_s` per call (bit-compare). |
+| `outputs_clamp_to_the_per_axis_limit_for_both_output_kinds` | Per-axis output clamp: values beyond `±output_limit[axis]` clamp exactly to the limit for BOTH `body_torque` and `dipole` output kinds (exact). |
+| `validation_rejections_name_the_axis_or_field` / `runtime_infinity_rejected_at_control_not_passed_through` | Scripted validation/fail-fast: unparsable expressions, `y[22]` out-of-range references, unknown identifiers, non-finite/duplicate params, negative leak, non-positive integral/output limits each rejected naming the axis/field/index; a runtime `1/0` (inf) is a validation error at `control()` naming the axis — never passed into the ZOH seam (exact reject). |
+| `registry_builds_scripted_and_propagates_invalid_configs` | `ControllerConfig::Scripted` registry arm: `ControllerRegistry::build` yields a controller with id `scripted`; invalid configs propagate the validation rejection (exact accept/reject). |
+| `scripted_dipole_request_requires_magnetorquers` | M7 request pairing: a Scripted controller with output `Dipole` requires at least one suite magnetorquer (rejected naming Scripted/Dipole/magnetorquer); with magnetorquers wired it validates, and a `BodyTorque` scripted request validates without them; the environment magnetic field is NOT required (`y[16..19]` legally read zeros) (exact accept/reject). |
+| `milestone_key_seed_sweep_is_bit_identical_across_runs_and_thread_counts` | MILESTONE KEY TEST (`--test adcs_batch_m7`): a 4-seed sweep run TWICE through `BatchAocsSimulationService::run` is per-item bit-identical via `f64::to_bits` (tolerance 0) on every telemetry channel and `final_state_flat`; sequential (`Some(1)`) vs the global rayon pool (`None`) is per-item bit-identical the same way (thread-count independence). |
+| `sweep_items_are_bit_identical_to_single_simulations` | Each sweep item is bit-identical (`to_bits`, tolerance 0) to the same request run alone through `AocsSimulationService::simulate` (batch composition never perturbs an item). |
+| `bounded_pool_matches_sequential_and_zero_threads_is_rejected` | A bounded `Some(2)` pool matches the sequential `Some(1)` run bit-identically; `max_threads == Some(0)` is a validation error naming `max_threads` (exact). |
+| `results_preserve_input_order` | Per-item results come back in exactly the input request order (seeds echoed per item, exact). |
+| `per_item_failures_are_captured_without_aborting_the_batch` | Failure isolation with exact counts: a 3-item batch whose middle item is invalid (`tick_count = 0`) succeeds as a whole with `results.len() == 3`, items 0 and 2 `Ok`, item 1 a captured `LeibnizError::Validation`, `success_count() == 2`, `failure_count() == 1`. |
+| `empty_batch_returns_empty_results` / `oversize_batch_is_rejected_with_the_limit_in_the_message` | Whole-batch guards: an empty batch returns immediately with zero results; `MAX_ADCS_BATCH_SIZE + 1` items are rejected with a validation error naming the `10000` limit (exact). |
+| `every_implemented_op_example_validates` (roundtrip auto-cover) | `cargo test -p leibniz-config --test roundtrip_examples`: the `simulate-adcs` example (like every implemented op) deserializes into an `OperationEnvelope`, matches its operation name, declares `schema_version` `"1"`, and passes `registry::validate` (exact). |
+| `golden_fixture_matches_and_double_dispatch_is_bit_exact` | `cargo test -p leibniz-config --test adcs_golden`: the fixed-seed `simulate-adcs` dispatch matches the committed golden fixture (`fixtures/simulate_adcs_golden.json`, envelope `schema_version` `"1"`) with every stored float within `1e-9` relative or `1e-12` absolute (platform-safe for libm trig differences), and an in-process double dispatch produces byte-identical serialized JSON bodies AND rows. |
+| `test_seeded_runs_are_bit_exact` | `pytest python/tests/api/test_adcs.py`: two Python-facade runs of the same seeded spec agree via `np.array_equal` (exact) on `times_s`, `q_true`, `omega_true`, `torque_cmd`, and `wheel_momentum`. |
+| `test_scripted_pd_matches_native_pd_bit_for_bit` | Python-level scripted parity: the facade-built scripted PD agrees with the native PD via `np.array_equal` (exact) on `q_true` and `torque_cmd`. |
+| `test_python_callback_controller_matches_native_pd` | Python-callback agreement: a Python PD control law injected via `AdcsSimulation.run(controller=...)` matches the native PD final pointing error within `1e-6` rad and the commanded torque within `rtol 0.0 / atol 1e-9`; `test_python_controller_returning_nan_raises_value_error` proves a NaN-returning law raises `ValueError` instead of leaking into the loop. |
+| `test_run_sweep_is_deterministic_and_matches_single_runs` | Python sweep determinism: two `run_sweep` invocations agree via `np.array_equal` (exact) per item on `times_s`, `q_true`, `omega_true`, `torque_cmd`, `wheel_momentum`; each sweep item equals the corresponding single `run()` and the `max_threads=1` sequential sweep the same way; `test_run_sweep_preserves_order_with_explicit_sims` pins input-order preservation. |
+
 ## Documentation Guard
 
 | Test Function | Acceptance Criteria |

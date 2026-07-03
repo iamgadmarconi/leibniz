@@ -39,14 +39,12 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    dto::{
-        planning::{
-            AltitudeOrRadiusDto, ArrivalTypeDto, BurnTimingHintDto, C3OrVinfDto,
-            CircularizeLocationDto, CrossingDirectionDto, DepartureDirectionDto, ElementReprDto,
-            ElementTargetDto, EpochRefDto, EventBodyRefDto, EventConditionDto,
-            ManeuverObjectiveDto, ObjectiveConstraintsDto, OrbitalElementDto, PlanningDto,
-            SolverStrategyDto, TimeWindowDto, TourLegDto, WaitConditionDto,
-        },
+    dto::planning::{
+        AltitudeOrRadiusDto, ArrivalTypeDto, BurnTimingHintDto, C3OrVinfDto,
+        CircularizeLocationDto, CrossingDirectionDto, DepartureDirectionDto, ElementReprDto,
+        ElementTargetDto, EpochRefDto, EventBodyRefDto, EventConditionDto, ManeuverObjectiveDto,
+        ObjectiveConstraintsDto, OrbitalElementDto, PlanningDto, SolverStrategyDto, TimeWindowDto,
+        TourLegDto, WaitConditionDto,
     },
     error::CliError,
     registry::{Backend, OperationOutput},

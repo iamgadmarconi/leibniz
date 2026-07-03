@@ -21,6 +21,7 @@ pub mod momentum;
 pub mod pd;
 pub mod pid;
 pub mod registry;
+pub mod scripted;
 
 pub use bdot::{BdotConfig, BdotController};
 pub use lqr::{LqrConfig, LqrController};
@@ -28,6 +29,9 @@ pub use momentum::{MomentumManager, MomentumManagerConfig, RcsDesatConfig};
 pub use pd::{PdGains, QuaternionFeedbackPd};
 pub use pid::{PidController, PidGains};
 pub use registry::{ControllerConfig, ControllerRegistry};
+pub use scripted::{
+    SCRIPTED_INPUT_DIM, ScriptedController, ScriptedControllerConfig, ScriptedOutputKind,
+};
 
 use super::{estimation::NavigationState, guidance::AttitudeReference};
 use crate::runtime::errors::LeibnizResult;

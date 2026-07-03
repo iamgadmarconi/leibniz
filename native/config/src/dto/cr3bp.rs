@@ -15,8 +15,8 @@
 use native_core::dynamics::{
     center_manifold::{CenterManifoldSeedingStrategy, CenterSectionCoord},
     cr3bp::{
-        Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection,
-        Cr3bpManifoldIntegrator, Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
+        Cr3bpDynamicSystem, Cr3bpLibrationPointId, Cr3bpManifoldDirection, Cr3bpManifoldIntegrator,
+        Cr3bpPeriodicOrbitFamily, Cr3bpZenith,
         service::{Cr3bpInitialConditionFamily, Cr3bpOrbitFamilyTarget},
     },
 };

@@ -320,6 +320,15 @@ impl FswPipeline {
         self.estimator.initialize(t_start_s)
     }
 
+    /// Replace the assembled control law with `controller` — the
+    /// bindings-injection seam (M7): `PreparedAocsSimulation::
+    /// with_controller_override` swaps in e.g. a Python-callback controller
+    /// AFTER the registry built the declared law. The pipeline still calls
+    /// `reset()` on the replacement at every guidance mode transition.
+    pub(crate) fn replace_controller(&mut self, controller: Box<dyn AttitudeController>) {
+        self.controller = controller;
+    }
+
     /// Run one tick in the frozen order — the plan's
     /// sense-estimate-guide-control-allocate skeleton:
     ///

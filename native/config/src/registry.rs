@@ -14,8 +14,7 @@ use serde_json::Value;
 use crate::{OutputOptions, error::CliError};
 
 /// Run an operation: deserialize its `spec`, lower it, and execute the service.
-pub(crate) type RunFn =
-    fn(&str, Value, Context<'_>, Backend) -> Result<OperationOutput, CliError>;
+pub(crate) type RunFn = fn(&str, Value, Context<'_>, Backend) -> Result<OperationOutput, CliError>;
 /// Validate an operation `spec` without invoking the (expensive) service.
 pub(crate) type ValidateFn = fn(&str, Value) -> Result<(), CliError>;
 /// Produce the canonical example envelope for an operation, when one exists.
@@ -78,6 +77,23 @@ fn example_propagate(_operation: &str) -> Option<Value> {
     Some(crate::operations::propagate::example())
 }
 
+fn run_adcs(
+    _operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    crate::operations::adcs::run(spec, ctx, backend)
+}
+
+fn validate_adcs(_operation: &str, spec: Value) -> Result<(), CliError> {
+    crate::operations::adcs::validate(spec)
+}
+
+fn example_adcs(_operation: &str) -> Option<Value> {
+    Some(crate::operations::adcs::example())
+}
+
 fn run_unimplemented_transfer(
     operation: &str,
     _spec: Value,
@@ -131,6 +147,19 @@ pub fn operations() -> &'static [OperationInfo] {
             example: example_propagate,
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::PropagationDto>,
+        },
+        // ADCS
+        OperationInfo {
+            operation: "simulate-adcs",
+            domain: "adcs",
+            summary: "Closed-loop AOCS attitude simulation (truth dynamics + FSW pipeline) from a JSON spec",
+            needs_spice: false,
+            implemented: true,
+            run: run_adcs,
+            validate: validate_adcs,
+            example: example_adcs,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::adcs::AdcsSimulationDto>,
         },
         // Transfers
         OperationInfo {

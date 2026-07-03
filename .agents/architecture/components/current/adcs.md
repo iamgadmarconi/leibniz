@@ -2,7 +2,7 @@
 
 ## Overview
 
-The ADCS component (`native/core/src/adcs/`, milestones M4–M6) is the
+The ADCS component (`native/core/src/adcs/`, milestones M4–M7) is the
 closed-loop flight-software stack: a tick-driven simulation that closes the
 loop between the rigid-body truth dynamics (M1–M3 + M6,
 [attitude.md](attitude.md)) and an FSW pipeline, recording telemetry into
@@ -13,7 +13,11 @@ debug estimator; M5 added the concrete sensor models, the AOCS environment
 facade, the multiplicative EKF, and navigation telemetry; M6 completes the
 FSW stack — five new guidance modes, eigenaxis slew shaping, PID/LQR/B-dot
 controllers, the momentum manager, the CMG/MTQ/RCS allocation layer, and
-the coupled 6DOF truth path — behind the same seams. Module map:
+the coupled 6DOF truth path — behind the same seams; M7 (documented in
+its own section below) adds the user surface: the expression-scripted
+controller, the batch sweep runner, the controller-override seam, the
+`simulate-adcs` transport, the Python bindings, and the `leibniz.api.adcs`
+facade. Module map:
 
 - `simulation/` — validated request (M6 adds `slew`, `cmg_allocator`,
   `momentum_manager`, and `coupled` fields), `AocsSimulationService`
@@ -583,8 +587,9 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   no-MTQ/no-RCS suite gate is GONE — MTQ and RCS suites are now allowed
   under both truth modes
 - `rigid_body.torques` must not contain the `Srp` variant (needs a resolved
-  environment; environment plumbing arrives with the M7 transport
-  milestone) (`native/core/src/adcs/simulation/request.rs:279`-`:289`)
+  environment; that plumbing is deferred to a later environment-resolution
+  milestone — M7 shipped without it)
+  (`native/core/src/adcs/simulation/request.rs`)
 - `q0_bi` finite and unit-norm within `1e-9` (`UNIT_QUAT_TOL`,
   `native/core/src/adcs/simulation/request.rs:33`, `:291`-`:302`);
   `omega0_b_rad_s` finite (`:303`)
@@ -721,6 +726,399 @@ Component-level rules:
   must validate (incl. chronological desat events)
   (`native/core/src/adcs/simulation/telemetry.rs:58`, `:130`, `:159`)
 
+## M7 — ADCS User Surface
+
+### Overview
+
+M7 opens the M4–M6 closed loop to users across every layer of the stack
+without changing the loop itself: the expression-scripted controller tier
+and the batch sweep runner in `native-core`, the controller-override seam
+for injected (e.g. Python-callback) control laws, the single frozen
+`simulate-adcs` JSON transport schema in `leibniz-config` plus the
+`leibniz adcs` CLI subcommand, the `simulate_adcs` / `simulate_adcs_batch`
+PyO3 bindings with the Python-callback controller adapter, and the
+`leibniz.api.adcs` Python facade with the paired `11_adcs_pointing`
+examples. Layer map:
+
+- `native/core/src/adcs/control/scripted.rs` — `ScriptedController`
+  (controller tier 1): three jit-VM expressions over a FROZEN 22-slot
+  input vector, registered as `ControllerConfig::Scripted`
+- `native/core/src/adcs/simulation/batch.rs` —
+  `BatchAocsSimulationService`: rayon sweep runner mirroring the
+  `BatchPropagationService` / `CoverageBatchService` precedents
+- `native/core/src/adcs/simulation/service.rs:170` —
+  `PreparedAocsSimulation::with_controller_override`: the post-`prepare`
+  controller-injection seam (controller tier 2, consumed by
+  `native-python`)
+- `native/config/src/dto/adcs.rs` — the single FROZEN `simulate-adcs`
+  transport schema (CLI, Python bindings, and golden tests all lower
+  through it); `native/config/src/output/adcs.rs` — response DTO + ndjson
+  rows; `native/config/src/operations/adcs.rs` + the
+  `registry.rs` catalog entry
+- `native/bindings/src/modules/adcs/` + `native/bindings/src/types/adcs/`
+  — pyfunctions, `PyAdcsResult`, `PyControlInputs`, the Python-callback
+  controller adapter
+- `python/src/leibniz/api/adcs/` — user facade emitting exactly the frozen
+  JSON schema; `examples/python/11_adcs_pointing.py` and
+  `examples/rust/examples/11_adcs_pointing.rs`
+
+### FROZEN Conventions added by M7
+
+- **Scripted-controller input vector** (the user-facing expression
+  contract; `SCRIPTED_INPUT_DIM = 22`,
+  `native/core/src/adcs/control/scripted.rs:48`; table reproduced verbatim
+  from the module doc, `scripted.rs:16`-`:26`). In every expression `t` is
+  the absolute tick time `inputs.t_s` in seconds, and `y` has
+  `SCRIPTED_INPUT_DIM` = 22 slots:
+
+  | slot         | value                                                      | units   |
+  |--------------|------------------------------------------------------------|---------|
+  | `y[0]..y[3]` | `dq = quat_error(reference.q_ri, nav.q_bi)` — canonicalized scalar-first Hamilton error quaternion `(qw, qx, qy, qz)`, computed exactly as the native PD (`pd.rs` frozen law steps 1-3) | —       |
+  | `y[4]..y[6]` | `e = quat_rotation_vector(dq)` — eigenaxis attitude-error rotation vector | rad     |
+  | `y[7]..y[9]` | `omega_err = nav.omega_b_rad_s - reference.omega_ref_b_rad_s` (componentwise) | rad/s   |
+  | `y[10]..y[12]` | `omega_est = nav.omega_b_rad_s`                          | rad/s   |
+  | `y[13]..y[15]` | harness-owned leaky integral slots, updated BEFORE evaluation each tick (the current tick's error is included): per axis `k`, `i_new = (1 - integral_leak_per_s * dt) * i_old + e_k * dt`, clamped to `±integral_limit_rad_s` | rad*s   |
+  | `y[16]..y[18]` | FSW body-frame magnetic field `inputs.b_field_b_t`, or zeros when `None` | tesla   |
+  | `y[19]`      | wheel momentum RSS `sqrt(sum h_i^2)` over `inputs.wheel_momenta_nms` (axis-agnostic, mirroring `analysis/adcs` budgets) | N*m*s   |
+  | `y[20]`      | `t_in_mode_s` — seconds since the last `reset()` (the `FswPipeline` resets on every guidance mode transition); `0.0` on the first control call after construction or reset | s       |
+  | `y[21]`      | `dt_s = inputs.dt_s` — control tick length                 | s       |
+
+- **Scripted `control()` order (FROZEN)**
+  (`native/core/src/adcs/control/scripted.rs:287`): (1) reject non-finite
+  nav/reference BEFORE computing (the PD idiom — never NaN into the ZOH
+  seam); (2) `dq`/`e`/`omega_err` exactly as the PD frozen law steps 1–3;
+  (3) **update-then-evaluate integral law** — the integral slots advance
+  FIRST so the current tick's error is included in the value the
+  expressions read this tick:
+  `i_new = (1 − integral_leak_per_s·dt)·i_old + e_k·dt`, then clamp to
+  `±integral_limit_rad_s` (`:315`-`:318`); (4) assemble `y` and evaluate
+  the three compiled programs at `t = inputs.t_s`; (5) fail FAST on any
+  non-finite axis output (division by zero producing inf lands here — a
+  validation error naming the axis, `:358`); (6) clamp each axis to
+  `±output_limit[axis]` (`:367`); (7) emit `BodyTorque` or `Dipole` per
+  the configured `ScriptedOutputKind`; (8) accumulate `t_in_mode` at the
+  END of the call, so the first call in a mode sees `y[20] = 0` (`:372`).
+  The controller is fully deterministic: no RNG, the only state is the
+  integral slots and the `t_in_mode` clock, both zeroed by `reset()`
+  (`:387`).
+- **Batch determinism contract** (test invariant, tolerance 0;
+  `native/core/src/adcs/simulation/batch.rs:10`-`:18`):
+  `AocsSimulationService::simulate` takes no `Context` and shares no
+  mutable state between items; each request carries its own master `seed`
+  and every RNG substream derives from it via `math/rng.rs`. Batch results
+  are therefore bit-identical regardless of thread count, thread
+  scheduling, or batch composition — a sweep item is bit-identical to the
+  same request run alone. Per-item results preserve input order; per-item
+  failures are captured in `AdcsBatchItemResult::Err`, never propagated
+  across items. There is deliberately NO scenario grouping (the
+  propagation batch groups to share a resolved SPICE environment; AOCS
+  requests are fully self-contained, `batch.rs:21`-`:28`).
+- **Controller-override seam**: the declared `ControllerConfig` in the
+  request still governs ALL request-pairing validation
+  (output-kind/actuator compatibility etc.) even when
+  `with_controller_override` swaps the built law afterwards, and the
+  pipeline still calls `reset()` on the replacement at every guidance mode
+  transition (`native/core/src/adcs/simulation/service.rs:164`-`:171`,
+  `native/core/src/adcs/pipeline.rs:323`-`:329`).
+- **One transport schema**: every JSON `simulate-adcs` spec — CLI, Python
+  bindings, and golden tests alike — lowers through
+  `native/config/src/dto/adcs.rs` and nowhere else (module doc, `:1`-`:8`);
+  `native-python` depends on `leibniz-config` and marshals requests as
+  JSON strings through `adcs_request_from_json`, never a parallel
+  typed-wrapper tree (`native/bindings/src/modules/adcs/mod.rs:1`-`:5`).
+  The Python facade emits exactly this schema
+  (`python/src/leibniz/api/adcs/__init__.py:1`-`:10`).
+- **Bindings GIL invariant** (code-review guard, enforced by a source-scan
+  test; `native/bindings/src/modules/adcs/simulate.rs:9`-`:14`): the
+  controller-free `simulate_adcs` path and the batch path are pure Rust
+  and MUST run inside `py.detach` (GIL released); the Python-controller
+  path MUST NOT detach — the callback re-enters Python every control tick
+  and needs the GIL held. Python-callback controllers are BANNED in rayon
+  sweeps (`simulate_adcs_batch` has no `controller` parameter; a Python
+  law would serialize the sweep on the GIL, `simulate.rs:96`-`:99`).
+- **v1 deferrals (DELIBERATE)**: the transport exposes only the
+  `gravity_gradient` and `magnetic` torque configs — the core `Aero` and
+  `Srp` variants are deferred (SRP torque needs a resolved environment;
+  aero needs the atmosphere-provider plumbing;
+  `native/config/src/dto/adcs.rs:12`-`:17`). Python control laws return
+  body torque ONLY — there is deliberately no way to return
+  `Dipole`/`Both` from Python yet
+  (`native/bindings/src/types/adcs/controller.rs:11`-`:15`).
+
+### Native Core
+
+#### Source Files
+
+- `native/core/src/adcs/control/scripted.rs` — `ScriptedController` +
+  `ScriptedControllerConfig` + `ScriptedOutputKind` + `SCRIPTED_INPUT_DIM`
+  (jit-VM expression controller; frozen input-vector table in the module
+  doc)
+- `native/core/src/adcs/control/registry.rs` — `ControllerConfig::Scripted`
+  variant (`:28`), validate arm (`:40`), build arm (`:63`; the
+  compile-checked match keeps NO wildcard arm)
+- `native/core/src/adcs/simulation/batch.rs` — `BatchAocsSimulationService`
+  + `BatchAocsSimulationResponse` + `AdcsBatchItemResult` +
+  `MAX_ADCS_BATCH_SIZE`
+- `native/core/src/adcs/simulation/service.rs:130`-`:175` —
+  `PreparedAocsSimulation` + `with_controller_override`;
+  `native/core/src/adcs/pipeline.rs:328` — `FswPipeline::replace_controller`
+  (crate-private half of the seam)
+- `native/core/tests/adcs_scripted_controller_m7.rs`,
+  `native/core/tests/adcs_batch_m7.rs` — public-API integration tests
+  (milestone key tests)
+
+#### Public Types
+
+| Type | Location | Description |
+|------|----------|-------------|
+| `SCRIPTED_INPUT_DIM` | `native/core/src/adcs/control/scripted.rs:48` | `pub const usize = 22` — dimension of the frozen scripted input vector |
+| `ScriptedOutputKind` | `native/core/src/adcs/control/scripted.rs:56` | Output interpretation: `BodyTorque` (N·m) or `Dipole` (A·m²) |
+| `ScriptedControllerConfig` | `native/core/src/adcs/control/scripted.rs:67` | Declarative config (frozen inter-package contract, lowered from JSON by `leibniz-config`): `tau_x`/`tau_y`/`tau_z` expression sources, `params` (ordered name/value pairs resolved at compile time), `output`, `integral_leak_per_s` (1/s), `integral_limit_rad_s` (rad·s), per-axis `output_limit` |
+| `ScriptedController` | `native/core/src/adcs/control/scripted.rs:243` | Compiled controller (frozen id `scripted`): one jit-VM bytecode program per axis over the frozen 22-slot input vector; state = integral slots + `t_in_mode` clock |
+| `ControllerConfig::Scripted` | `native/core/src/adcs/control/registry.rs:28` | Registry variant `Scripted { config: ScriptedControllerConfig }` — the closed-set match gains a fifth compiled arm (still NO wildcard) |
+| `MAX_ADCS_BATCH_SIZE` | `native/core/src/adcs/simulation/batch.rs:46` | `pub const usize = 10_000` — each item is a full closed-loop simulation, far heavier than one propagation (propagation's limit is 100_000) |
+| `AdcsBatchItemResult` | `native/core/src/adcs/simulation/batch.rs:54` | Per-item `Ok(AocsSimulationResponse)` / `Err(LeibnizError)` enum (`#[expect(clippy::large_enum_variant)]` per the house batch precedent); `is_ok`/`is_err` helpers |
+| `BatchAocsSimulationResponse` | `native/core/src/adcs/simulation/batch.rs:70` | `results` in input order + `wall_time_ms`; `success_count`/`failure_count` (`:88`/`:93`) |
+| `BatchAocsSimulationService` | `native/core/src/adcs/simulation/batch.rs:110` | Rayon sweep service (unit struct, `run_observed("adcs.batch", ...)`) — Monte Carlo seeds, gain/actuator trade studies, initial-condition sweeps |
+
+All are re-exported from `native/core/src/adcs/mod.rs` (control list `:41`,
+simulation list `:60`-`:63`) and
+`native/core/src/adcs/simulation/mod.rs:30`-`:36`.
+
+#### Public API
+
+| Function / Method | Location | Description |
+|--------------------|----------|-------------|
+| `ScriptedControllerConfig::validate` | `native/core/src/adcs/control/scripted.rs:178` | Params unique after trim + finite; each axis expression parses, references only `y[0]..y[21]` (an out-of-range `y[index]` is rejected naming the axis, the index, and the 22-slot limit), and compiles against the params map (unknown identifiers surface as compile errors naming the axis); `integral_leak_per_s` finite ≥ 0; `integral_limit_rad_s` strictly positive finite; every `output_limit` component strictly positive finite |
+| `ScriptedController::new` | `native/core/src/adcs/control/scripted.rs:262` | Re-runs `validate`, compiles the three axis programs once; integral slots and `t_in_mode` start at zero |
+| `ScriptedController::control` / `reset` | `native/core/src/adcs/control/scripted.rs:287` / `:387` | The FROZEN 8-step control law (see FROZEN conventions); `reset` zeroes the integral slots and the `t_in_mode` clock (pipeline calls it on every mode transition) |
+| `ControllerConfig::validate` / `ControllerRegistry::build` (Scripted arms) | `native/core/src/adcs/control/registry.rs:40` / `:63` | Delegate to `ScriptedControllerConfig::validate` / `ScriptedController::new` |
+| `BatchAocsSimulationService::run` | `native/core/src/adcs/simulation/batch.rs:119` | Sweep on the global rayon pool; errs only on whole-batch conditions (size above `MAX_ADCS_BATCH_SIZE`); per-item errors are captured in the response |
+| `BatchAocsSimulationService::run_with_parallelism` | `native/core/src/adcs/simulation/batch.rs:132` | Explicit thread cap: `Some(1)` sequential, `Some(n)` bounded `ThreadPoolBuilder` pool, `None` global pool; `Some(0)` rejected naming `max_threads`; empty input returns immediately; pool-build failure maps to `LeibnizError::Runtime` |
+| `PreparedAocsSimulation::with_controller_override` | `native/core/src/adcs/simulation/service.rs:170` | Replace the registry-built control law AFTER `prepare` — the bindings-injection seam consumed by `native-python` for Python-callback controllers; the declared controller config still governs request-pairing validation, and the pipeline still `reset()`s the replacement on every mode transition |
+| `FswPipeline::replace_controller` | `native/core/src/adcs/pipeline.rs:328` | Crate-private half of the override seam (swaps the boxed `AttitudeController`) |
+
+### Transport (`leibniz-config` + CLI)
+
+- **Catalog entry**: `OperationInfo { operation: "simulate-adcs", domain:
+  "adcs", needs_spice: false, implemented: true }` in the static OPS array
+  (`native/config/src/registry.rs:153`), routing to
+  `native/config/src/operations/adcs.rs` — `run` (`:28`: lower via
+  `adcs_request_from_value`, run `AocsSimulationService::simulate`, shape
+  via `build_adcs_output`), `validate` (`:38`), `example` (`:49`). Schema
+  coverage under `--features leibniz-config/schema`:
+  `schema_of::<AdcsSimulationDto>` (`registry.rs:162`), so
+  `leibniz schema simulate-adcs` works like every other implemented op.
+- **Frozen JSON spec** (`AdcsSimulationDto`,
+  `native/config/src/dto/adcs.rs:55`; every DTO derives `Deserialize` with
+  `deny_unknown_fields` and delegates structural validation to core
+  constructors; lowering failures carry JSON-pointer paths via
+  `CliError::at`). Top-level fields: `spacecraft` (requires the `attitude`
+  block), `initial_state` (`q0_bi`, `omega0_b_rad_s`, optional
+  `wheel_momenta0_nms` defaulting to zeros sized to the wheel count),
+  `truth`, `torques`, optional `truth_magnetic_field` (required exactly
+  when magnetorquers are declared — paired both directions,
+  `:1289`-`:1302`), `environment` (optional `sun` / `magnetic_field` /
+  `eclipse`), `fsw` (`control_dt_s`, `estimator`, `guidance`, optional
+  `slew`, `controller`, optional `allocator` / `cmg_steering` /
+  `momentum_manager`), `run` (`t_start_s` default 0, `tick_count`,
+  optional `integrator` defaulting to
+  `AocsSimulationRequest::default_integrator()`, `seed`). Tagged-enum
+  variant tags (all `tag = "type"`, `snake_case`):
+  - `TruthDto` (`:98`): `attitude_only`, `coupled` (coupled `carry_mass`
+    sets the layout's `has_mass` and seeds `mass0_kg =
+    spacecraft.mass_kg` — the ONLY mass source in this schema, `:1274`)
+  - `ReferenceOrbitDto` (`:126`): `kepler`
+  - `TorqueConfigDto` (`:143`): `gravity_gradient`, `magnetic`
+  - `MagneticFieldDto` (`:163`): `dipole`
+  - `EstimatorDto` (`:249`): `perfect_nav`, `mekf`
+  - `InitialAttitudeDto` (`:274`): `quaternion`, `triad`
+  - `GuidanceModeDto` (`:299`): `inertial_hold`, `lvlh_hold`,
+    `sun_pointing`, `ground_target_track`, `velocity_aligned`,
+    `quaternion_profile`, `detumble`
+  - `ControllerDto` (`:364`): `pd`, `pid`, `lqr`, `bdot`, `scripted`
+    (scripted `output` is the string `"body_torque"` or `"dipole"`;
+    `params` is a `BTreeMap` so the lowering to the core's ordered pair
+    list is deterministic, `:413`; defaults `integral_limit_rad_s = 1.0`,
+    `output_limit = [1e3; 3]`)
+  - `OrbitKnowledgeDto` (`:686`): `truth`, `gps_noise`
+- **`SpacecraftDto.attitude`**: the shared spacecraft DTO gains an
+  OPTIONAL `attitude: Option<AttitudeSubsystemDto>` field
+  (`native/config/src/dto/spacecraft.rs:29`) — additive, so existing
+  propagate specs are untouched; `AttitudeSubsystemDto`
+  (`native/config/src/dto/adcs.rs:510`) mirrors
+  `mission/attitude.rs::AttitudeSubsystem` (mass properties + wheel / CMG
+  / MTQ / gyro / star-tracker / magnetometer / sun-sensor / orbit-knowledge
+  / RCS specs) and lowers through `attitude_subsystem_into_core` (`:919`,
+  also consumed by the propagate lowering for
+  `Spacecraft::with_attitude`). `simulate-adcs` REQUIRES the block
+  (`:1204`-`:1210`).
+- **Lowering entry points** (FROZEN signatures — `native-python` compiles
+  against them): `adcs_request_from_dto`
+  (`native/config/src/dto/adcs.rs:1201`), `adcs_request_from_value`
+  (`:1434`), `adcs_request_from_json` (`:1445`).
+- **Response shaping** (`build_adcs_output`,
+  `native/config/src/output/adcs.rs:122`): the JSON body
+  (`AdcsResponseDto`, `:91`) carries `ok`, `operation`, `seed`,
+  `t_final_s`, `final_state_flat`, `tick_count`, the full telemetry SoA,
+  `mode_transitions`, `desat_events`, and `nav`. The ndjson rows carry one
+  object per telemetry sample: `i`, `t`, `q_true`, `omega_true`, `q_ref`
+  ALWAYS, plus `omega_ref` / `torque_cmd` / `torque_achieved` /
+  `wheel_momentum` / `wheel_torque` ONLY when the channel is present — the
+  frozen empty-equals-absent convention crosses the transport intact (an
+  empty channel serializes as an empty array in the JSON body and is
+  OMITTED from the rows). Per-wheel row values slice `wheel_count` entries
+  from the sample-major flat channels.
+- **CLI**: `leibniz adcs --file spec.json` wraps the file in a
+  `simulate-adcs` envelope exactly like the other dedicated subcommands
+  (`native/cli/src/main.rs:71`, `:238`); `leibniz run` / `validate` /
+  `example` / `schema` pick the operation up by catalog lookup.
+
+### Bindings (`native-python`)
+
+- `native-python` depends on `leibniz-config`
+  (`native/bindings/Cargo.toml:12`) and marshals every request as a JSON
+  string through `adcs_request_from_json` — ONE schema for CLI, Python,
+  and golden tests; serde stays confined to `leibniz-config`
+  (`native/bindings/src/modules/adcs/simulate.rs:16`, `:34`).
+- `simulate_adcs(spec_json, controller=None)`
+  (`native/bindings/src/modules/adcs/simulate.rs`): with no controller
+  the whole run executes inside `py.detach`; with a Python controller
+  (an object with a callable `control` attribute or a bare callable) the
+  binding goes through the observed core seam
+  `AocsSimulationService::simulate_with_controller` — the SAME
+  `adcs.simulate` observability span as the controller-free path — which
+  validates, prepares, injects the `PyAttitudeControllerAdapter` via
+  `PreparedAocsSimulation::with_controller_override`, and runs holding
+  the GIL. The request must still declare a syntactically valid built-in
+  controller config (e.g. PD fallback gains) — its pairing validations
+  apply as usual.
+- `simulate_adcs_batch(specs_json, max_threads=None)` (`simulate.rs`):
+  lowers every spec first (a lowering failure names the offending index
+  and raises), runs `BatchAocsSimulationService::run_with_parallelism`
+  inside `py.detach`, and returns one `PyAdcsBatchItem` per input spec
+  (input order preserved) with exactly one of `result` / `error` set —
+  per-item failures are captured on the item, never raised, mirroring the
+  core batch's failure-isolation contract and the frozen
+  `propagate_batch_typed` precedent (one bad seed never discards the
+  other completed results). NO `controller` parameter — callbacks banned
+  in sweeps.
+- `PyAttitudeControllerAdapter`
+  (`native/bindings/src/types/adcs/controller.rs:114`, `controller_id`
+  `"python"`): per tick re-enters Python (`Python::attach`), builds a
+  `PyControlInputs` snapshot, calls `control(inputs)` (or the object
+  itself), and requires a sequence of exactly 3 finite floats — the
+  commanded body torque, N·m (v1 contract; dipole-emitting Python laws
+  deferred). Any exception, wrong-length/non-numeric return, or
+  non-finite component becomes `LeibnizError::validation` — a broken
+  Python law must never leak NaN into the ZOH seam. `reset()` is
+  best-effort: a raising Python `reset` is printed via `PyErr::print` and
+  the run continues (`:170`-`:180`).
+- `PyControlInputs` (`native/bindings/src/types/adcs/controller.rs:47`,
+  get-all pyclass): `t_s`, `dt_s`, `q_est`, `q_ref`, `omega_est`,
+  `omega_ref`, `alpha_ref`, `wheel_momenta`, `b_field` (Python `None`
+  when no magnetic-field model is configured).
+- `PyAdcsResult` (`native/bindings/src/types/adcs/result.rs:85`): NumPy
+  getters `times_s`, `q_true`, `q_ref`, `omega_true`, `omega_ref`,
+  `torque_cmd`, `torque_achieved`, `wheel_momentum`, `wheel_torque`,
+  `wheel_count`, `final_state`, `t_final_s`, `seed`, `nav_times_s`,
+  `q_est`, `omega_est`, `bias_est`, `cov_diag`, `attitude_err`, `nees`,
+  plus dict-list getters `mode_transitions`, `desat_events`, `dropouts`.
+  Optional channels follow empty-equals-absent: an empty underlying `Vec`
+  surfaces as Python `None`, never a zero-length array; per-wheel
+  channels reshape the sample-major flat vectors into
+  `n x wheel_count` matrices.
+- Module registration (`native/bindings/src/modules/adcs/mod.rs`)
+  exports exactly `simulate_adcs`, `simulate_adcs_batch`, `PyAdcsResult`,
+  `PyAdcsBatchItem`, `PyControlInputs` (guarded by the
+  `EXPECTED_EXPORTS` test).
+
+### Python Facade and Examples
+
+- `python/src/leibniz/api/adcs/` (re-exported from `leibniz.api`,
+  `python/src/leibniz/api/__init__.py:1`): the facade emits EXACTLY the
+  frozen JSON schema owned by `native/config/src/dto/adcs.rs` and wraps
+  the `simulate_adcs` / `simulate_adcs_batch` bindings.
+  - `hardware.py` — spec dataclasses mirroring the attitude-subsystem DTO:
+    `MassProperties` (`:35`), `ReactionWheel` (`:51`), `Cmg` (`:76`),
+    `Magnetorquer` (`:110`), `Gyro` (`:129`), `StarTracker` (`:159`),
+    `Magnetometer` (`:193`), `SunSensor` (`:220`), `OrbitKnowledge`
+    (`:245`), `FuelTank` (`:274`), `RcsThruster` (`:287`), `Rcs` (`:312`),
+    `AttitudeSubsystem` (`:331`)
+  - `fsw.py` — guidance modes (`InertialHold` `:22` … `Detumble` `:124`,
+    `TimelineEntry` `:132`), `Slew` (`:145`), controllers (`Pd` `:164`,
+    `Pid` `:181`, `Lqr` `:204`, `Bdot` `:227`, `Scripted` `:244`),
+    estimators (`PerfectNav` `:317`, `Mekf` `:325`), `Allocator` (`:365`),
+    `CmgSteering` (`:376`), `MomentumManager` (`:393`)
+  - `simulation.py` — the `AdcsSimulation` builder (`:22`: `spacecraft`,
+    `initial_state`, `truth_attitude_only` / `truth_coupled`, `torques`,
+    `truth_magnetic_field`, `environment`, `fsw`, `run_options`),
+    `run(controller=None)` (`:262`, optional Python control law), and
+    `run_sweep(sims, max_threads=None, seeds=None)` (list of
+    sims/spec-dicts or a single template broadcast over `seeds`; input
+    order preserved; callbacks disallowed; a raw spec dict without a
+    `run` block used with `seeds` is a clear `ValueError`; per-item
+    failures raise `AdcsSweepError` — a `ValueError` subclass carrying
+    `.results` with every completed `AdcsResult` (`None` at failed
+    indices) and `.errors` as `(index, error)` pairs)
+  - `results.py` — `AdcsResult` (`:15`) wrapping `PyAdcsResult` and adding
+    derived series such as `pointing_error_rad` (`:160`)
+- Examples (paired, identical numbers): `examples/python/11_adcs_pointing.py`
+  (subsystem build, LVLH-hold PD run, pointing/momentum inspection,
+  scripted-PD bit parity, seeded `run_sweep`) and
+  `examples/rust/examples/11_adcs_pointing.rs` (the same scenario through
+  the native core API + `analysis::adcs` assessment). Both deliberately
+  differ from the canonical `simulate-adcs` config example / golden
+  fixture (identity inertial-hold, `tick_count` 60 there vs LVLH hold,
+  `tick_count` 600 here).
+
+### Validation Rules added by M7
+
+- `ScriptedControllerConfig::validate`
+  (`native/core/src/adcs/control/scripted.rs`): see the Public API
+  row — every rejection names the failing axis, param, index, or field.
+  Params named after the reserved jit identifiers `t`/`y`/`pi`/`e` are
+  rejected (the parser resolves built-ins before params, so such a param
+  would be silently shadowed), and fractional `y` indices (e.g.
+  `y[10.9]`) are jit parse errors — never a silent floor truncation
+  (`native/core/src/math/jit/parser.rs`)
+- **Scripted integral-leak discrete stability** (request boundary,
+  `native/core/src/adcs/simulation/request.rs`):
+  `integral_leak_per_s * control_dt_s` at or above 2 is rejected exactly
+  like the allocator's `null_space_unload_per_s * control_dt_s` — the
+  identical per-tick update `(1 - leak*dt) i + e*dt` stops bleeding there
+- **Spacecraft physical gate** (transport,
+  `native/config/src/dto/adcs.rs::adcs_request_from_dto`):
+  `spacecraft.mass_kg/area_m2/cd/cr` lower through the core
+  `PhysicalProperties::new` constructor at `/spec/spacecraft` — the same
+  gate as the propagate operation's `spacecraft_into_core`
+- **M7 scripted-dipole pairing** (request boundary): a
+  `ControllerConfig::Scripted` with `output == Dipole` requires at least
+  one suite magnetorquer (the composite allocator hard-errors mid-run on
+  a dipole without an MTQ allocator); unlike B-dot, the ENVIRONMENT
+  magnetic field is NOT required — the scripted controller legally reads
+  `y[16..19]` as zeros when `environment.magnetic_field` is `None`
+  (`native/core/src/adcs/simulation/request.rs:670`-`:689`)
+- Batch guards (`native/core/src/adcs/simulation/batch.rs:139`-`:162`):
+  empty input returns immediately; size above `MAX_ADCS_BATCH_SIZE`
+  rejected naming the limit; `max_threads == Some(0)` rejected naming
+  `max_threads`; thread-pool construction failure is
+  `LeibnizError::Runtime`
+- Transport lowering (`native/config/src/dto/adcs.rs`): missing
+  `spacecraft.attitude` rejected at `/spec/spacecraft` naming `attitude`
+  (`:1204`); wheel/CMG counts above `u8::MAX` rejected (`:1225`, `:1233`);
+  magnetorquer/`truth_magnetic_field` pairing enforced both directions at
+  `/spec/truth_magnetic_field` (`:1289`-`:1302`); every nested lowering
+  validates in place and pins JSON-pointer paths (per-entry guidance
+  paths `{path}/N`, `:1088`); unknown scripted `output` strings rejected
+  naming the supported ids (`:1161`-`:1170`); unknown JSON keys rejected
+  at every level by `deny_unknown_fields`
+- Bindings (`native/bindings/src/types/adcs/controller.rs:90`,
+  `native/bindings/src/modules/adcs/simulate.rs:70`-`:73`): a
+  non-callable `controller` is a `PyTypeError` at entry; a Python law
+  returning anything but 3 finite floats is a validation error naming the
+  defect (wrong length, non-numeric, non-finite index)
+
 ## Cross-References
 
 - Rigid-body truth dynamics, actuator suites (M6 CMG runtime, coupled RCS
@@ -748,18 +1146,36 @@ Component-level rules:
   the coupled truth base builds through `ModelFactory` +
   `align_state_layout` (`native/core/src/dynamics/dynamics/service.rs:214`):
   [dynamics.md](dynamics.md), [propagation.md](propagation.md)
+- M7 user surface homes: the single frozen `simulate-adcs` transport
+  schema (`native/config/src/dto/adcs.rs`) + response shaping
+  (`native/config/src/output/adcs.rs`) + operation
+  (`native/config/src/operations/adcs.rs`, catalog entry
+  `native/config/src/registry.rs:153`); the `leibniz adcs` CLI subcommand
+  (`native/cli/src/main.rs:71`); the Python bindings
+  (`native/bindings/src/modules/adcs/`, `native/bindings/src/types/adcs/`)
+  and the `leibniz.api.adcs` facade (`python/src/leibniz/api/adcs/`);
+  examples `examples/python/11_adcs_pointing.py` and
+  `examples/rust/examples/11_adcs_pointing.rs` (see the M7 section above)
 - Plan: ADCS/RPO master plan milestones M4 (closed loop with perfect
-  navigation), M5 (sensor models + MEKF), and M6 (full controller set,
+  navigation), M5 (sensor models + MEKF), M6 (full controller set,
   guidance modes + slew shaping, CMG/MTQ/RCS allocation, momentum
-  management, coupled 6DOF truth). Next: M7 transport plumbing (DTO /
-  bindings surface, incl. the RCS `min_duty` DTO — frozen at 0.0 inside
-  the M6 service)
+  management, coupled 6DOF truth), and M7 (ADCS user surface:
+  `simulate-adcs` op + DTOs + CLI + schema + ndjson, bindings, Python
+  facade, expression-scripted + Python-callback controllers, batch
+  sweeps, examples 11). Next: M8 RPO foundations. Still deferred from the
+  M6/M7 seam: the RCS allocator `min_duty` DTO (frozen at 0.0 inside the
+  service), aero/SRP torque DTOs, dipole-emitting Python controllers
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Closed-Loop ADCS with Perfect Navigation (M4) Native Cases",
-  "Sensors + MEKF (M5) Native Cases", and
-  "Full ADCS + CMG + Coupled 6DOF (M6) Native Cases"; public-API
+  "Sensors + MEKF (M5) Native Cases",
+  "Full ADCS + CMG + Coupled 6DOF (M6) Native Cases", and
+  "ADCS User Surface (M7) Cases"; public-API
   integration tests `native/core/tests/adcs_closed_loop_m4.rs`,
   `adcs_sensors_gyro_m5.rs`, `adcs_sensors_vector_m5.rs`,
   `adcs_mekf_m5.rs`, `adcs_closed_loop_m5.rs`,
   `adcs_closed_loop_m5_montecarlo.rs`, `adcs_closed_loop_m6.rs`,
-  `attitude_cmg_rcs_m6.rs`
+  `attitude_cmg_rcs_m6.rs`, `adcs_scripted_controller_m7.rs`,
+  `adcs_batch_m7.rs`; transport tests
+  `native/config/tests/roundtrip_examples.rs` (auto-covers
+  `simulate-adcs`) and `native/config/tests/adcs_golden.rs`; Python tests
+  `python/tests/api/test_adcs.py`
