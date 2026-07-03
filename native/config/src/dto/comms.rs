@@ -1,0 +1,224 @@
+//! Mirror DTOs for the comms domain: the `comms-link-budget` operation.
+//!
+//! The operation is scenario-backed: it reuses the shared
+//! [`AnalysisPropagationDto`] (propagate-then-analyze pattern) to produce
+//! the pass trajectory, then evaluates a static RF link budget against a
+//! ground terminal and the spacecraft RF chain.
+//!
+//! As with every DTO in this crate, these do only string-enum parsing; all
+//! structural validation is delegated to the core validated constructors.
+//! FROZEN deg-in convention: angles are degrees at the DTO boundary and
+//! radians in core (lowering converts).
+
+use serde::Deserialize;
+
+use crate::dto::analysis::AnalysisPropagationDto;
+
+/// Top-level mirror DTO for the `comms-link-budget` operation.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CommsLinkBudgetDto {
+    /// Trajectory-producing propagation inputs.
+    pub propagation: AnalysisPropagationDto,
+    /// Ground terminal (station geometry plus RF chain).
+    pub ground_terminal: GroundTerminalDto,
+    /// Spacecraft RF chain.
+    pub spacecraft_comms: CommsSubsystemDto,
+    /// Link selection (direction, ends, rate, requirement).
+    pub link: LinkSelectionDto,
+    /// Optional `[start_et_s, end_et_s]` window (absolute et; defaults to
+    /// the propagated trajectory span).
+    #[serde(default)]
+    pub time_span_et_s: Option<[f64; 2]>,
+    /// Sample step (seconds).
+    pub sample_step_s: f64,
+}
+
+/// Mirror of [`native_core::comms::GroundTerminalSpec`].
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct GroundTerminalDto {
+    /// Station geometry (id, lat/lon/alt, elevation mask, body).
+    pub station: GroundStationDto,
+    /// Ground antennas (empty allowed by core).
+    #[serde(default)]
+    pub antennas: Vec<AntennaDto>,
+    /// Ground transmitters.
+    #[serde(default)]
+    pub transmitters: Vec<TransmitterDto>,
+    /// Ground receivers.
+    #[serde(default)]
+    pub receivers: Vec<ReceiverDto>,
+}
+
+/// Mirror of `GroundStationSpec` (same field set as the elevation
+/// constraint DTO in `dto/analysis.rs`; degrees in).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct GroundStationDto {
+    #[serde(default = "default_station_id")]
+    pub id: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    #[serde(default)]
+    pub alt_km: f64,
+    #[serde(default = "default_min_elevation_deg")]
+    pub min_elevation_deg: f64,
+    /// Parent body key (defaults to `"earth"`).
+    #[serde(default = "default_station_body")]
+    pub body: String,
+    /// Parent-body equatorial radius (km); defaults to Earth's mean radius.
+    #[serde(default = "default_earth_radius_km")]
+    pub body_radius_km: f64,
+}
+
+fn default_station_id() -> String {
+    "station".to_string()
+}
+
+fn default_min_elevation_deg() -> f64 {
+    5.0
+}
+
+fn default_station_body() -> String {
+    "earth".to_string()
+}
+
+fn default_earth_radius_km() -> f64 {
+    6378.137
+}
+
+/// Mirror of [`native_core::mission::comms::CommsSubsystem`].
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CommsSubsystemDto {
+    /// Spacecraft antennas.
+    #[serde(default)]
+    pub antennas: Vec<AntennaDto>,
+    /// Spacecraft transmitters.
+    #[serde(default)]
+    pub transmitters: Vec<TransmitterDto>,
+    /// Spacecraft receivers.
+    #[serde(default)]
+    pub receivers: Vec<ReceiverDto>,
+}
+
+/// Mirror of [`native_core::mission::comms::AntennaSpec`] (frozen antenna
+/// frame: `{position_b, boresight_b, reference_b}` body-frame vectors).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AntennaDto {
+    pub name: String,
+    /// Phase-center position in the body frame, meters.
+    #[serde(default)]
+    pub position_b: [f64; 3],
+    /// Pattern axis, body-frame unit vector.
+    pub boresight_b: [f64; 3],
+    /// Polarization-plane anchor, body-frame unit vector orthogonal to
+    /// the boresight.
+    pub reference_b: [f64; 3],
+    pub pattern: GainPatternDto,
+    pub polarization: PolarizationDto,
+}
+
+/// Mirror of [`native_core::comms::GainPattern`] (degrees in; lowering
+/// converts to radians).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GainPatternDto {
+    /// Unit gain (0 dBi) in all directions.
+    Isotropic,
+    /// Gaussian main lobe: -3 dB at half the half-power beamwidth.
+    Gaussian {
+        peak_gain_dbi: f64,
+        half_power_beamwidth_deg: f64,
+    },
+    /// Parabolic reflector from diameter and aperture efficiency.
+    Parabolic {
+        diameter_m: f64,
+        aperture_efficiency: f64,
+    },
+    /// Tabulated `(off_boresight_deg, gain_dbi)` sample points.
+    Tabulated { points: Vec<(f64, f64)> },
+}
+
+/// Mirror of [`native_core::mission::comms::Polarization`].
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PolarizationDto {
+    Rhcp,
+    Lhcp,
+    Linear,
+}
+
+/// Mirror of [`native_core::mission::comms::TransmitterSpec`].
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TransmitterDto {
+    pub name: String,
+    pub frequency_hz: f64,
+    pub rf_power_w: f64,
+    #[serde(default)]
+    pub line_loss_db: f64,
+    /// Name of the antenna this transmitter feeds.
+    pub antenna: String,
+}
+
+/// Mirror of [`native_core::mission::comms::ReceiverNoise`].
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReceiverNoiseDto {
+    /// Explicit system noise temperature, kelvin.
+    SystemNoiseTemperature { temp_k: f64 },
+    /// Composite receive figure of merit G/T, dB/K.
+    #[serde(rename = "g_over_t")]
+    GOverT { g_over_t_db_k: f64 },
+}
+
+/// Mirror of [`native_core::mission::comms::ReceiverSpec`].
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ReceiverDto {
+    pub name: String,
+    /// Name of the antenna feeding this receiver.
+    pub antenna: String,
+    pub noise: ReceiverNoiseDto,
+    #[serde(default)]
+    pub line_loss_db: f64,
+}
+
+/// Link selection: direction, named ends, rate, and requirement.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LinkSelectionDto {
+    pub direction: LinkDirectionDto,
+    /// Transmitter name on the direction-appropriate end (downlink:
+    /// spacecraft; uplink: ground).
+    pub transmitter: String,
+    /// Receiver name on the direction-appropriate end (downlink: ground;
+    /// uplink: spacecraft).
+    pub receiver: String,
+    pub bit_rate_bps: f64,
+    pub required_ebn0_db: f64,
+}
+
+/// Mirror of [`native_core::comms::LinkDirection`] (FROZEN: uplink =
+/// ground to space, downlink = space to ground).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum LinkDirectionDto {
+    Uplink,
+    Downlink,
+}

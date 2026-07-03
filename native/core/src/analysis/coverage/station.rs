@@ -87,6 +87,14 @@ impl Validatable for GroundStationSpec {
             FRAC_PI_2,
             "min_elevation_rad",
         )?;
+        // A zero radius puts the site at the body center, a negative one at
+        // the antipode with an inverted ENU basis, and NaN flows to NaN site
+        // ECEF — all silently wrong geometry, so reject here.
+        if !self.body_radius_km.is_finite() || self.body_radius_km <= 0.0 {
+            return Err(LeibnizError::validation(
+                "body_radius_km must be finite and > 0",
+            ));
+        }
         Ok(Validated::new(self))
     }
 }
@@ -228,6 +236,21 @@ mod tests {
         let mut gs = GroundStationSpec::new("test", 0.0, 0.0);
         gs.lon_rad = f64::NAN;
         assert!(gs.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_degenerate_body_radius() {
+        for bad in [0.0, -6378.137, f64::NAN, f64::INFINITY] {
+            let gs = GroundStationSpec::new("test", 0.0, 0.0).with_body("earth", bad);
+            let err = gs
+                .validate()
+                .map(drop)
+                .expect_err("degenerate body radius must be rejected");
+            assert!(
+                err.to_string().contains("body_radius_km"),
+                "message should name body_radius_km, got: {err}"
+            );
+        }
     }
 
     #[test]

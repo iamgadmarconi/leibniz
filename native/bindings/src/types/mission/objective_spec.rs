@@ -564,6 +564,7 @@ impl PyObjectiveConstraints {
         burn_timing_near_epoch_tolerance_s = None,
         burn_timing_window = None,
     ))]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         max_burns: Option<u32>,
         max_total_dv_km_s: Option<f64>,

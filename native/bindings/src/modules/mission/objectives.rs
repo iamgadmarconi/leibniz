@@ -35,6 +35,7 @@ fn objective_recipe_infos_to_python(
 }
 
 #[pyfunction]
+#[expect(clippy::too_many_arguments)]
 fn plan_objective(
     py: Python<'_>,
     scenario: PyRef<'_, PyScenarioSpec>,

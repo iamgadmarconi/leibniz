@@ -49,6 +49,7 @@ fn bezout_subcycles(revolutions: u32, days: u32) -> PyResult<Vec<SubcycleEntry>>
 
 #[pyfunction]
 #[pyo3(signature = (revolutions, days, inclination_deg, mu, j2, r_eq, omega_body, ecc = 0.0))]
+#[expect(clippy::too_many_arguments)]
 fn rgt_sma_j2(
     revolutions: u32,
     days: u32,
@@ -79,6 +80,7 @@ fn rgt_sma_j2(
     revolutions, days, inclination_deg, swath_width_deg,
     mu, j2, r_eq, omega_body, ecc = 0.0, target_mrt_days = None
 ))]
+#[expect(clippy::too_many_arguments)]
 fn size_cgt_constellation(
     revolutions: u32,
     days: u32,

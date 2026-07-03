@@ -30,6 +30,7 @@ use crate::{
 /// Compute access windows between an observer and a target.
 #[pyfunction]
 #[pyo3(signature = (observer, target, constraints, time_span, ctx, *, sample_step_s=30.0, config=None))]
+#[expect(clippy::too_many_arguments)]
 fn compute_access_windows(
     py: Python<'_>,
     observer: &PyStateProvider,
@@ -88,6 +89,7 @@ fn absolute_time_span(trajectory: &native_core::dynamics::trajectory::Trajectory
 /// a `ValueError`.
 #[pyfunction]
 #[pyo3(signature = (scenario, trajectory, stations, ctx, *, time_span=None, sample_step_s=30.0, config=None))]
+#[expect(clippy::too_many_arguments)]
 fn compute_scenario_access_windows(
     py: Python<'_>,
     scenario: PyRef<'_, PyScenarioSpec>,
@@ -190,7 +192,7 @@ fn compute_inter_satellite_access(
             .into_iter()
             .map(|name| BodyId::new(name).map_err(|err| PyValueError::new_err(err.to_string())))
             .collect::<PyResult<Vec<_>>>()?,
-        None => scenario.body_ids().iter().cloned().collect(),
+        None => scenario.body_ids().to_vec(),
     };
 
     // Time span: default to the observer trajectory's absolute time bounds.
@@ -272,7 +274,7 @@ fn compute_coverage_grid(
         .collect();
 
     let constraint_boxes: Vec<Box<dyn AccessConstraint>> = constraints
-        .unwrap_or_else(|| Vec::new())
+        .unwrap_or_default()
         .iter()
         .map(|c| -> Box<dyn AccessConstraint> { Box::new(ArcConstraint(Arc::clone(&c.inner))) })
         .collect();

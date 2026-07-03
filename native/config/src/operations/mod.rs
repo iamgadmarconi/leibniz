@@ -5,6 +5,7 @@
 //! and shapes the result into an [`crate::registry::OperationOutput`].
 
 pub mod analysis;
+pub mod comms;
 pub mod cr3bp;
 pub mod dynamics;
 pub mod planning;

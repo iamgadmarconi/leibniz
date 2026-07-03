@@ -346,11 +346,11 @@ impl PyBodyRegistry {
             let mut out_names = Vec::new();
             let mut out_angles = Vec::new();
             for name in &names {
-                if let Some(body) = registry.get(name) {
-                    if let Some(angle) = body.spin_angle_at(epoch_et, &ctx) {
-                        out_names.push(name.clone());
-                        out_angles.push(angle);
-                    }
+                if let Some(body) = registry.get(name)
+                    && let Some(angle) = body.spin_angle_at(epoch_et, &ctx)
+                {
+                    out_names.push(name.clone());
+                    out_angles.push(angle);
                 }
             }
             (out_names, out_angles)

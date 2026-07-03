@@ -91,6 +91,13 @@ enum Command {
         /// Spec JSON path, or `-` for stdin.
         file: String,
     },
+    /// Run a comms operation (`comms-<sub>`, e.g. `link-budget`).
+    Comms {
+        /// Sub-operation (e.g. `link-budget`).
+        sub: String,
+        /// Spec JSON path, or `-` for stdin.
+        file: String,
+    },
     /// Build a mission/maneuver plan (operation `plan`), or list the recipes
     /// applicable to an objective with `--list-recipes` (operation
     /// `list-recipes`). Both read the same planning spec.
@@ -260,6 +267,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 format!("coverage-{sub}")
             };
             let env = envelope_from_spec(operation, file)?;
+            run_envelope(cli, env, format)
+        }
+        Command::Comms { sub, file } => {
+            let env = envelope_from_spec(format!("comms-{sub}"), file)?;
             run_envelope(cli, env, format)
         }
         Command::Plan { file, list_recipes } => {

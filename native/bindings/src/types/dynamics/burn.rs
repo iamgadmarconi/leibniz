@@ -11,6 +11,9 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Variant names are part of the public Python API; keep the flight-dynamics
+// acronym spellings (LVLH, VNB) rather than the clippy-preferred casing.
+#[expect(clippy::upper_case_acronyms)]
 pub enum BurnFrame {
     Inertial = 0,
     LVLH = 1,
