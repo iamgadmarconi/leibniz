@@ -11,7 +11,7 @@ use crate::{
         math::{add3, cross3, is_finite_vec3, norm3, normalize3, scale3},
         quaternion::quat_norm,
     },
-    mission::attitude::AttitudeSubsystem,
+    mission::{attitude::AttitudeSubsystem, comms::CommsSubsystem},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         rigid_body_layout::RigidBodyLayout,
@@ -421,6 +421,7 @@ pub struct Spacecraft {
     propulsion: Option<PropulsionSystem>,
     payloads: Vec<PayloadSpec>,
     attitude: Option<AttitudeSubsystem>,
+    comms: Option<CommsSubsystem>,
 }
 
 impl Spacecraft {
@@ -430,6 +431,7 @@ impl Spacecraft {
             propulsion: None,
             payloads: Vec::new(),
             attitude: None,
+            comms: None,
         };
         spacecraft.validate()?;
         Ok(spacecraft)
@@ -453,6 +455,12 @@ impl Spacecraft {
         Ok(self)
     }
 
+    pub fn with_comms(mut self, comms: CommsSubsystem) -> LeibnizResult<Self> {
+        self.comms = Some(comms);
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn validate(&self) -> LeibnizResult<()> {
         self.physical.validate()?;
         if let Some(propulsion) = &self.propulsion {
@@ -463,6 +471,9 @@ impl Spacecraft {
         }
         if let Some(attitude) = &self.attitude {
             attitude.validate()?;
+        }
+        if let Some(comms) = &self.comms {
+            comms.validate()?;
         }
         Ok(())
     }
@@ -481,6 +492,10 @@ impl Spacecraft {
 
     pub fn attitude(&self) -> Option<&AttitudeSubsystem> {
         self.attitude.as_ref()
+    }
+
+    pub fn comms(&self) -> Option<&CommsSubsystem> {
+        self.comms.as_ref()
     }
 }
 

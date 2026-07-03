@@ -2,7 +2,7 @@
 
 ## Overview
 
-The spacecraft component defines configuration types (Spacecraft, PhysicalProperties, propulsion, payloads, optional attitude subsystem), a typed state value object (SpacecraftState) with multiple layout semantics, and the bindings/Python layers that transport these across the FFI boundary.
+The spacecraft component defines configuration types (Spacecraft, PhysicalProperties, propulsion, payloads, optional attitude subsystem, optional comms subsystem), a typed state value object (SpacecraftState) with multiple layout semantics, and the bindings/Python layers that transport these across the FFI boundary.
 
 ## Native Core
 
@@ -19,8 +19,9 @@ The spacecraft component defines configuration types (Spacecraft, PhysicalProper
 | `FuelTank` | `native/core/src/mission/spacecraft.rs:220` | Named fuel tank with mass |
 | `PropulsionSystem` | `native/core/src/mission/spacecraft.rs:258` | Tanks, thrusters, and thruster-to-tank mapping |
 | `PayloadSpec` | `native/core/src/mission/spacecraft.rs:382` | Named payload identifier |
-| `Spacecraft` | `native/core/src/mission/spacecraft.rs:406` | Validated config: physical + optional propulsion + payloads + optional attitude |
+| `Spacecraft` | `native/core/src/mission/spacecraft.rs:419` | Validated config: physical + optional propulsion + payloads + optional attitude + optional comms |
 | `AttitudeSubsystem` | `native/core/src/mission/attitude.rs:779` | Attitude hardware/sensor config carried by `Spacecraft.attitude`; see [attitude.md](attitude.md) |
+| `CommsSubsystem` | `native/core/src/mission/comms.rs:357` | RF hardware config (antennas, transmitters, receivers) carried by `Spacecraft.comms`; see [comms.md](comms.md) |
 | `TimeTag` | `native/core/src/mission/spacecraft.rs:475` | Enum: EphemerisTime, RelativeSeconds, Nondimensional |
 | `FrameSemantics` | `native/core/src/mission/spacecraft.rs:498` | Enum: PhysicalCartesian, RotatingNondimensional, HamiltonianCanonical |
 | `FrameSpec` | `native/core/src/mission/spacecraft.rs:505` | Frame name + semantics pair |
@@ -65,12 +66,14 @@ The spacecraft component defines configuration types (Spacecraft, PhysicalProper
 | `Spacecraft::new` | `native/core/src/mission/spacecraft.rs:414` | Construct from PhysicalProperties (attitude starts `None`) |
 | `Spacecraft::with_propulsion` | `native/core/src/mission/spacecraft.rs:425` | Builder: attach propulsion system |
 | `Spacecraft::with_payloads` | `native/core/src/mission/spacecraft.rs:431` | Builder: attach payload specs |
-| `Spacecraft::with_attitude` | `native/core/src/mission/spacecraft.rs:437` | Builder: attach `AttitudeSubsystem`; revalidates the spacecraft |
-| `Spacecraft::validate` | `native/core/src/mission/spacecraft.rs:443` | Delegate validation to all sub-components (incl. attitude when present) |
+| `Spacecraft::with_attitude` | `native/core/src/mission/spacecraft.rs:452` | Builder: attach `AttitudeSubsystem`; revalidates the spacecraft |
+| `Spacecraft::with_comms` | `native/core/src/mission/spacecraft.rs:458` | Builder: attach `CommsSubsystem`; revalidates the spacecraft |
+| `Spacecraft::validate` | `native/core/src/mission/spacecraft.rs:464` | Delegate validation to all sub-components (incl. attitude and comms when present) |
 | `Spacecraft::physical` | `native/core/src/mission/spacecraft.rs:457` | Getter |
 | `Spacecraft::propulsion` | `native/core/src/mission/spacecraft.rs:461` | Getter |
 | `Spacecraft::payloads` | `native/core/src/mission/spacecraft.rs:465` | Getter |
-| `Spacecraft::attitude` | `native/core/src/mission/spacecraft.rs:469` | Getter: `Option<&AttitudeSubsystem>`; `None` when no attitude subsystem is configured |
+| `Spacecraft::attitude` | `native/core/src/mission/spacecraft.rs:493` | Getter: `Option<&AttitudeSubsystem>`; `None` when no attitude subsystem is configured |
+| `Spacecraft::comms` | `native/core/src/mission/spacecraft.rs:497` | Getter: `Option<&CommsSubsystem>`; `None` when no comms subsystem is configured |
 | `FrameSpec::physical` | `native/core/src/mission/spacecraft.rs:511` | Construct PhysicalCartesian frame |
 | `FrameSpec::rotating_nondimensional` | `native/core/src/mission/spacecraft.rs:518` | Construct RotatingNondimensional frame |
 | `FrameSpec::hamiltonian` | `native/core/src/mission/spacecraft.rs:525` | Construct HamiltonianCanonical frame |
@@ -188,7 +191,8 @@ The spacecraft component defines configuration types (Spacecraft, PhysicalProper
 - PropulsionSystem: at least one thruster and one tank (`native/core/src/mission/spacecraft.rs:289`)
 - `thruster_tank_map`: must match thruster count, indices in bounds (`native/core/src/mission/spacecraft.rs:299`)
 - Payload names: non-empty (`native/core/src/mission/spacecraft.rs:394`)
-- `Spacecraft::validate` delegates to `AttitudeSubsystem::validate` when an attitude subsystem is attached (`native/core/src/mission/spacecraft.rs:451`); see [attitude.md](attitude.md) for its rules
+- `Spacecraft::validate` delegates to `AttitudeSubsystem::validate` when an attitude subsystem is attached (`native/core/src/mission/spacecraft.rs:472`); see [attitude.md](attitude.md) for its rules
+- `Spacecraft::validate` delegates to `CommsSubsystem::validate` when a comms subsystem is attached (`native/core/src/mission/spacecraft.rs:475`); see [comms.md](comms.md) for its rules
 - `SpacecraftState::from_state_vector` rejects `Arbitrary` layout (`native/core/src/mission/spacecraft.rs:669`)
 - Binding `parse_state_layout_name` rejects `"arbitrary"` (`native/bindings/src/types/mission/spacecraft.rs:34`)
 - `Hamiltonian6` requires `HamiltonianCanonical` frame semantics (`native/core/src/mission/spacecraft.rs:607`)
@@ -199,6 +203,7 @@ The spacecraft component defines configuration types (Spacecraft, PhysicalProper
 - StateLayout enum: `native/core/src/runtime/state_layout.rs:2`
 - Unit wrappers (MassKg, AreaM2, etc.): `native/core/src/runtime/units.rs:42`-`:90`
 - `AttitudeSubsystem` and component specs: `native/core/src/mission/attitude.rs` — [attitude.md](attitude.md)
+- `CommsSubsystem` and RF hardware specs: `native/core/src/mission/comms.rs` — [comms.md](comms.md)
 - [propagation.md](propagation.md)
 - [trajectory.md](../trajectory.md)
 - [dynamics.md](../dynamics.md)
