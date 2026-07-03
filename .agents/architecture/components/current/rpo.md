@@ -1,4 +1,4 @@
-# RPO Foundations — Current State
+# RPO — Current State
 
 ## Overview
 
@@ -17,12 +17,30 @@ relocation to its `mission/fov.rs` single home — are documented in
 (shortest-arc spherical linear interpolation), documented in
 [attitude.md](attitude.md).
 
+M9 (documented in its own section below) builds the closed-loop RPO
+guidance and operation layer on those foundations: the
+`TranslationalGuidance` mode set (hold point, CW transfer, Hablani
+glideslope — impulsive and continuous — profiled corridor approach,
+football fly-around, retreat) in `guidance.rs` / `glideslope.rs` /
+`profiles.rs`; the RPO attitude modes (`TargetPointing`, `PortAlignment`)
+implementing the ADCS `AttitudeGuidance` seam (implementations live in
+`adcs/guidance/rpo_modes.rs` — the adcs layer owns them because
+`GuidanceModeConfig` / `GuidanceModeRegistry` carry and construct them,
+keeping the dependency direction rpo → adcs; `attitude_modes.rs`
+re-exports them on the rpo-facing path); the
+declarative phase sequencer with exit rules and abort policy
+(`sequencer.rs`); the relative-navigation seam with the truth-passthrough
+baseline (`navigation.rs`); the impulsive burn executor plus delta-v
+ledger (`burns.rs`); and the closed-loop `RpoSimulationService`
+(`simulation/`) driving target ephemeris, navigation, sequencer,
+translational guidance, burns, and the chaser `FswPipeline` per control
+tick.
+
 Everything here is native-core domain code: no serde, no PyO3. Consumers:
-the plan milestone M9 (RPO guidance, glideslope/profiles/sequencer, the
-`simulate-rpo` operation, impulsive burns) plans transfers with `CwModel`
-and reads `RelativeState` / `TargetEphemeris` every tick; M10 (safety
-events, corridor/KOZ envelopes, capture detection, `RcsFinite` burns)
-consumes `PortRelativeState` and `DockingPort` for capture-box evaluation.
+M10 (safety events, corridor/KOZ envelopes, capture detection, `RcsFinite`
+burns) consumes `PortRelativeState` and `DockingPort` for capture-box
+evaluation, and extends `RelativeNavConfig` with noisy range/bearing
+navigation behind the `RelativeNavigation` seam.
 
 ## FROZEN Conventions
 
@@ -59,6 +77,115 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 - **Target time base**: `TargetEphemeris` times are trajectory-relative
   propagation seconds (the same axis as `Trajectory::times`); epoch
   bookkeeping stays in the trajectory metadata.
+
+### FROZEN Conventions added by M9
+
+- **`TranslationalCommand` contract**
+  (`native/core/src/dynamics/rpo/guidance.rs:39`): every per-tick
+  translational guidance command is `Coast`, `Impulse { dv_lvlh_km_s }`,
+  or `VelocitySetpoint { v_lvlh_km_s }` — all quantities in the target
+  LVLH frame, km and km/s. A `VelocitySetpoint` is realized by the run
+  loop as a per-tick corrective `VelocityMatch` impulse
+  `dv = v_setpoint − v_rel` (skipped below `MIN_SETPOINT_DV_KM_S = 1e-15`
+  km/s — a numerically-zero correction coasts instead of erroring at the
+  executor's null-burn gate,
+  `native/core/src/dynamics/rpo/simulation/service.rs:117`, `:613`).
+- **First-tick-at-or-after impulse timing**: a scheduled impulse fires at
+  the FIRST `command` call whose `phase_elapsed_s` is at or after the
+  scheduled epoch (right-continuous). The impulsive glideslope quantizes
+  each leg's arrival onto the control-tick grid —
+  `quantize_to_tick(epoch, dt) = ceil(epoch/dt)·dt`
+  (`native/core/src/dynamics/rpo/glideslope.rs:178`) — so waypoints are
+  reached exactly at command ticks.
+- **Hablani exponential glideslope profile** (Hablani/Tapper/Dabney, JGCD
+  25(3) 2002; `native/core/src/dynamics/rpo/glideslope.rs:1`-`:35`): with
+  arrival point `pT`, activation position `p0`, line unit
+  `u = (p0 − pT)/|p0 − pT|`, and distance-to-go `rho = (p − pT)·u`, the
+  commanded range rate is affine in range,
+  `rho_dot(rho) = a·rho + rho_dot_T` with
+  `a = (rho_dot_0 − rho_dot_T)/rho0`; closed forms
+  `rho(t) = rho0·e^(a·t) + (rho_dot_T/a)(e^(a·t) − 1)` and total duration
+  `T = ln(rho_dot_T/rho_dot_0)/a`. FROZEN sign convention: rates are
+  NEGATIVE closing, `rho_dot_0 < rho_dot_T < 0` (the approach
+  decelerates), so `a < 0`. The impulsive law schedules `N` glide
+  impulses at `t_k = k·T/N` plus a terminal null impulse at `T`; each leg
+  re-targets from the CURRENT estimated state to the next closed-form
+  waypoint `pT + rho(t_(k+1))·u`.
+- **THE named delta-v conversion point**: `BurnExecutor::execute`
+  (`native/core/src/dynamics/rpo/burns.rs:129`) is the ONLY
+  LVLH-to-inertial delta-v conversion:
+  `c_li = rsw_basis_from_rv(target_r, target_v)` has ROWS R, S, W in
+  inertial axes, so `dv_inertial = transpose(c_li) · dv_lvlh`. The
+  impulse mutates the inertial-velocity block (indices 3..6 of the frozen
+  coupled canonical layout, `COUPLED_VELOCITY_INDICES`,
+  `native/core/src/dynamics/rpo/burns.rs:39`) at the tick boundary,
+  right-continuously — BEFORE the tick's truth segment.
+- **Burns plan from PRE-burn relative-navigation estimates**: the
+  navigation estimate feeding the sequencer and the translational
+  guidance is computed from the boundary truth BEFORE the burn is applied
+  (`native/core/src/dynamics/rpo/simulation/service.rs:19`-`:23`, `:528`).
+- **Sequencer step order** (`RpoSequencer::step`,
+  `native/core/src/dynamics/rpo/sequencer.rs:358`): (1) the
+  delta-v-budget abort check runs FIRST and is ONE-SHOT — once it has
+  routed into the abort phase, the monotone total staying above the
+  budget does not re-trigger (the abort/retreat response may spend
+  delta-v); a breach FIRST detected inside the abort phase still
+  terminates; (2) the active phase's exit rules evaluate with OR
+  semantics — the first satisfied rule BY INDEX wins; (3) the phase
+  timeout. Budget and timeout share one abort routing (`route_abort`):
+  a breach OUTSIDE the declared abort phase transitions into it; a
+  breach inside it — or with no abort phase — terminates the run
+  (latched `aborted` state, trigger named on `SequencerStep
+  .abort_trigger`). The `HoldBox` rule requires CONTINUOUS containment:
+  the single dwell timer starts on the first contained step and RESETS
+  on any non-contained step (position outside the box OR speed above
+  the ceiling); a phase declares AT MOST ONE `HoldBox` rule
+  (`RpoPhaseSpec::validate` rejects more — they would corrupt the
+  single shared dwell timer).
+- **Terminal-record convention**: when the LAST phase's exit rule fires,
+  the sequencer emits a `PhaseTransitionRecord` whose `to_phase` equals
+  `from_phase` (`complete`, phase index unchanged) — the sequence
+  completed, no phase was entered
+  (`native/core/src/dynamics/rpo/sequencer.rs:182`-`:187`, `:427`).
+- **One-tick-late budget enforcement**: budget checking is NOT in the
+  burn executor — the sequencer polls `BurnExecutor::total_dv_km_s` at
+  its NEXT step, so a breaching burn is caught one tick after it
+  executed (`native/core/src/dynamics/rpo/burns.rs:12`-`:14`, `:95`).
+- **`RpoSimulationService` frozen per-tick order**
+  (`native/core/src/dynamics/rpo/simulation/service.rs:14`-`:46`): for
+  tick `k` at the multiplicative `t_k = t_start + k·dt` — (a) PRE-burn
+  boundary truth, (b) target ephemeris sample, (c) PRE-burn relative
+  navigation estimate, (d) sequencer step (completion/abort end the run;
+  a phase change rebuilds the translational guidance anchored at `t_k`
+  and swaps a fresh single-entry `ModeManager` plus a controller reset),
+  (e) translational guidance command then burn execution, (f) the
+  guidance-target slot set from the target sample then one pipeline tick on the
+  PRE-burn pending truths, (g) recorders (adcs row, nav row + events,
+  RPO row), (h) held-command swap, truth segment on the interior gyro
+  sub-grid from the POST-burn state, row-count check, decode, quaternion
+  renormalization — identical to the adcs run loop.
+- **Target-first ephemeris build** (`RpoSimulationService::prepare`,
+  `native/core/src/dynamics/rpo/simulation/service.rs:202`-`:262`): the
+  target two-body truth is propagated ONCE over the whole span on the
+  tick grid `t_start + k·dt` for `k in 0..=tick_count`, then wrapped in a
+  Hermite-interpolating `Trajectory` with analytic two-body derivative
+  rows `[v, −mu·r/|r|³]` backing a `TrajectoryTargetEphemeris`.
+- **Single-mu decision**: the request carries ONE central-body
+  gravitational parameter, `target.mu_km3_s2`; it drives the target
+  truth propagation, the chaser truth two-body base, AND the CW guidance
+  model's mean motion (vis-viva semi-major axis)
+  (`native/core/src/dynamics/rpo/simulation/request.rs:10`-`:14`,
+  `service.rs:187`-`:201`).
+- **v1 posture (documented, frozen)**: cross-phase attitude transitions
+  are NOT slew-wrapped — each phase gets a fresh single-entry
+  `ModeManager`, and a manager's first activation never slews (slew
+  shaping applies only WITHIN one manager's timeline,
+  `native/core/src/dynamics/rpo/simulation/service.rs:26`-`:29`,
+  `:766`-`:780`); burns are impulsive-only (`RcsFinite` through the true
+  attitude is the M10 extension, `burns.rs:10`); CW assumes a
+  near-circular target — closed-loop re-targeting (every burn re-plans
+  from the current navigation estimate) absorbs the model error
+  (`service.rs:48`-`:55`).
 
 ## Native Core
 
@@ -199,6 +326,281 @@ Every constructor rejection in the M8 RPO surface:
   the `PayloadSpec` extension rules (unit/orthogonality/name/FOV-range
   checks) are listed in [spacecraft.md](spacecraft.md)
 
+## M9 — RPO Guidance and Operation
+
+### Overview
+
+M9 closes the RPO loop on the M8 foundations: per-tick translational
+guidance commands in the target LVLH frame behind the
+`TranslationalGuidance` seam, the Hablani glideslope (impulsive and
+continuous), corridor approach profiles, the RPO attitude modes on the
+ADCS `AttitudeGuidance` seam, the declarative phase sequencer, the
+truth-passthrough relative-navigation seam, the impulsive burn executor
+with its delta-v ledger, and the `RpoSimulationService` that drives all of
+it against the chaser `FswPipeline` — one truth segment per control tick,
+exactly like the ADCS run loop. The ADCS-side seams M9 added (the
+`GuidanceContext` target slot, the pipeline's
+`set_guidance_target`/`replace_mode_manager`/`reset_controller`, the
+`GuidanceModeConfig::TargetPointing`/`PortAlignment` variants, and the
+crate-internal visibility raises) are documented in [adcs.md](adcs.md),
+section "M9 — RPO Seams".
+
+### Native Core
+
+#### Source Files
+
+- `native/core/src/dynamics/rpo/guidance.rs` — `TranslationalCommand`,
+  `TranslationalGuidanceContext`, the `TranslationalGuidance` trait,
+  `PhaseActivation`, `TranslationalGuidanceConfig`, the closed-set
+  `TranslationalGuidanceRegistry`, and the coast / hold-point /
+  transfer-to-hold / fly-around / retreat / profiled-approach laws
+- `native/core/src/dynamics/rpo/glideslope.rs` — Hablani closed-form
+  profile (`glideslope_range_at`, `glideslope_duration`) plus the
+  impulsive and continuous glideslope guidance laws
+- `native/core/src/dynamics/rpo/profiles.rs` — `ApproachProfile`
+  (piecewise-linear closing-rate-vs-range corridor profile)
+- `native/core/src/adcs/guidance/rpo_modes.rs` — `TargetPointing` and
+  `PortAlignment` (ADCS `AttitudeGuidance` implementations reading the
+  per-tick RPO guidance-target slot; owned by the adcs guidance layer so
+  adcs never depends on `dynamics/rpo`), re-exported by
+  `native/core/src/dynamics/rpo/attitude_modes.rs`
+- `native/core/src/dynamics/rpo/sequencer.rs` — `RpoExitRule`,
+  `RpoPhaseSpec`, `RpoAbortPolicy`, `ExitReason`,
+  `PhaseTransitionRecord`, `SequencerStep`, `RpoSequencer`
+- `native/core/src/dynamics/rpo/navigation.rs` — `RelativeNavigation`
+  seam, `TruthRelativeNavigation`, `RelativeNavConfig`,
+  `build_relative_navigation`
+- `native/core/src/dynamics/rpo/burns.rs` — `BurnKind`, `BurnRecord`,
+  `BurnExecutor` (THE LVLH-to-inertial delta-v conversion point)
+- `native/core/src/dynamics/rpo/simulation/request.rs` —
+  `RpoTargetAttitudeConfig`, `RpoTargetConfig`, `RpoChaserConfig`,
+  `RpoSimulationRequest` (validated executable input)
+- `native/core/src/dynamics/rpo/simulation/service.rs` —
+  `PreparedRpoSimulation`, `RpoSimulationService` (prepare/run split,
+  `run_observed("rpo.simulate", ...)`)
+- `native/core/src/dynamics/rpo/simulation/telemetry.rs` — `RpoTelemetry`
+  SoA, crate-private `RpoTelemetryRecorder`, `RpoRunOutcome`,
+  `RpoSimulationResponse`
+- `native/core/tests/rpo_guidance_m9.rs`,
+  `native/core/tests/rpo_attitude_modes_m9.rs`,
+  `native/core/tests/rpo_sequencer_m9.rs`,
+  `native/core/tests/rpo_simulation_m9.rs` — public-API integration tests
+  (milestone key tests; see `validation/VALIDATION_MATRIX.md`)
+
+#### Public Types
+
+| Type | Location | Description |
+|------|----------|-------------|
+| `TranslationalCommand` | `native/core/src/dynamics/rpo/guidance.rs:39` | Per-tick translational command: `Coast`, `Impulse { dv_lvlh_km_s }`, `VelocitySetpoint { v_lvlh_km_s }` (target LVLH, km/s — frozen contract) |
+| `TranslationalGuidanceContext` | `native/core/src/dynamics/rpo/guidance.rs:60` | Per-tick evaluation context: `t_s`, `phase_elapsed_s`, `control_dt_s`, and the PRE-burn `RelativeState` estimate |
+| `TranslationalGuidance` (trait) | `native/core/src/dynamics/rpo/guidance.rs:75` | Translational guidance mode seam (Strategy, mirrors the ADCS `AttitudeGuidance`): stable `mode_id` + `command(ctx)`; fails explicitly on degenerate input, never silently coasts |
+| `PhaseActivation` | `native/core/src/dynamics/rpo/guidance.rs:92` | Snapshot captured when a phase activates (`t_activation_s` + LVLH state) — glideslope/transfer laws anchor their plans to it |
+| `TranslationalGuidanceConfig` | `native/core/src/dynamics/rpo/guidance.rs:107` | Declarative mode config: `Coast`, `HoldPoint`, `TransferToHold`, `GlideslopeImpulsive`, `GlideslopeContinuous`, `ProfiledApproach`, `FlyAround`, `Retreat` |
+| `TranslationalGuidanceRegistry` | `native/core/src/dynamics/rpo/guidance.rs:271` | Closed-set registry: config + CW model + activation snapshot in, boxed mode out; compile-checked match with NO wildcard arm |
+| `CoastGuidance` | `native/core/src/dynamics/rpo/guidance.rs:347` | Always `Coast` (frozen id `coast`) |
+| `HoldPointGuidance` | `native/core/src/dynamics/rpo/guidance.rs:369` | Station-keeping (frozen id `hold_point`): every `correction_period_s` (first-tick-at-or-after), solve a CW two-impulse return to the hold point at rest over one period and fire `dv1`; an exactly-zero correction (CW equilibrium, on station) coasts — equilibrium holds spend no delta-v |
+| `TransferToHoldGuidance` | `native/core/src/dynamics/rpo/guidance.rs:464` | CW two-impulse transfer (frozen id `transfer_to_hold`): departure impulse at the first tick, optional mid-course re-target at half TOF, arrival null impulse at TOF; each burn re-plans from the CURRENT pre-burn estimate over the remaining TOF |
+| `GlideslopeImpulsiveGuidance` | `native/core/src/dynamics/rpo/glideslope.rs:184` | Hablani multi-impulse glideslope (frozen id `glideslope_impulsive`): `N` glide impulses at `k·T/N` plus the terminal null; legs re-target to closed-form waypoints quantized onto the tick grid |
+| `GlideslopeContinuousGuidance` | `native/core/src/dynamics/rpo/glideslope.rs:335` | Continuous glideslope (frozen id `glideslope_continuous`): velocity setpoint `a·rho + rho_dot_T` along the line plus lateral damping `−0.01/s · lateral` (internal `LATERAL_GAIN_PER_S`); distance-to-go clamps at zero past the arrival plane |
+| `ProfiledApproachGuidance` | `native/core/src/dynamics/rpo/guidance.rs:732` | Corridor approach (frozen id `profiled_approach`): pure pursuit toward the aim point at the profiled closing rate; zero setpoint below `MIN_PURSUIT_RANGE_KM = 1e-9` km |
+| `FlyAroundGuidance` | `native/core/src/dynamics/rpo/guidance.rs:607` | Football fly-around (frozen id `fly_around`): one injection impulse onto the drift-free 2x1 CW ellipse (`vy+ = −2·n·x0`, `vx+ = n·sqrt(Ax² − x0²)`, positive root), then coast |
+| `RetreatGuidance` | `native/core/src/dynamics/rpo/guidance.rs:686` | Open-loop retreat (frozen id `retreat`): constant velocity setpoint `direction · rate` every tick |
+| `ApproachProfile` | `native/core/src/dynamics/rpo/profiles.rs:17` | Piecewise-linear closing-rate-vs-range profile (ISS/Gates-style): knots `(range_km, closing_rate_km_s)` strictly decreasing in range; linear interpolation between brackets, clamped to end knots outside the span; non-finite/non-positive ranges clamp to the last (slowest) knot rate |
+| `TargetPointing` | `native/core/src/adcs/guidance/rpo_modes.rs:118` | RPO attitude mode (frozen id `target_pointing`): TRIAD-style construction pointing `boresight_b` at the target's center of mass, `secondary_b` resolving roll toward the target orbit normal; `omega_ref` from the LOS rate `(d × dv)/|d|²` (a named NO-conversion point) mapped into reference axes |
+| `PortAlignment` | `native/core/src/adcs/guidance/rpo_modes.rs:217` | RPO attitude mode (frozen id `port_alignment`): chaser docking boresight anti-parallel to the target port boresight, chaser reference resolving roll against the port reference; `q_ri = canonicalize(q_target ⊗ q_align)`, exact rigid-chase rate `omega_ref = Aᵀ·omega_target` |
+| `RpoExitRule` | `native/core/src/dynamics/rpo/sequencer.rs:28` | Phase exit rule: `RangeBelow` / `RangeAbove` (strict compares), `ElapsedInPhase` (fires at or above the dwell), `HoldBox` (continuous containment inside an LVLH box below a speed ceiling for `hold_s`) |
+| `RpoPhaseSpec` | `native/core/src/dynamics/rpo/sequencer.rs:103` | One declarative phase: name + translational config + attitude config + exit rules (OR semantics; empty means never self-exits) + optional `max_duration_s` timeout |
+| `RpoAbortPolicy` | `native/core/src/dynamics/rpo/sequencer.rs:149` | Run-level abort policy: optional delta-v budget (km/s) + optional abort-phase index (`None` means abort triggers terminate the run) |
+| `ExitReason` | `native/core/src/dynamics/rpo/sequencer.rs:169` | Why a phase exited: `RuleSatisfied { rule_index }`, `PhaseTimeout`, `DvBudgetExceeded` |
+| `PhaseTransitionRecord` | `native/core/src/dynamics/rpo/sequencer.rs:188` | One transition: time, `from_phase`, `to_phase` (equal on the terminal completion record — frozen), reason |
+| `SequencerStep` | `native/core/src/dynamics/rpo/sequencer.rs:202` | One step's result: active phase index, `phase_changed`, optional transition record, `complete`, `aborted` (latched) |
+| `RpoSequencer` | `native/core/src/dynamics/rpo/sequencer.rs:222` | Tick-driven phase sequencer — deterministic pure logic, no RNG; the frozen step order lives in `step` (see FROZEN conventions) |
+| `RelativeNavigation` (trait) | `native/core/src/dynamics/rpo/navigation.rs:19` | Relative-navigation seam: `nav_id` + `estimate(chaser truth, target r/v/q/omega)` returning a `RelativeState`; noisy range/bearing and a CW relative EKF are the M10+ extension points |
+| `TruthRelativeNavigation` | `native/core/src/dynamics/rpo/navigation.rs:44` | Truth passthrough (frozen id `truth`): `estimate` is exactly `RelativeState::compute` on the truth inputs — zero noise, zero state |
+| `RelativeNavConfig` | `native/core/src/dynamics/rpo/navigation.rs:75` | Declarative navigation config (closed set; M9 has only `Truth`) |
+| `BurnKind` | `native/core/src/dynamics/rpo/burns.rs:43` | How a burn was computed: `Impulse` (planned delta-v) or `VelocityMatch` (setpoint-correction / arrival null) — applied identically |
+| `BurnRecord` | `native/core/src/dynamics/rpo/burns.rs:54` | One ledger entry: time, phase index/name, kind, `dv_lvlh_km_s`, `dv_inertial_km_s`, `dv_mag_km_s` |
+| `BurnExecutor` | `native/core/src/dynamics/rpo/burns.rs:75` | Applies impulses to the chaser flat truth state and keeps the cumulative delta-v ledger; `execute` is THE LVLH-to-inertial conversion point (see FROZEN conventions) |
+| `RpoTargetAttitudeConfig` | `native/core/src/dynamics/rpo/simulation/request.rs:69` | Target attitude config (M9: `Scripted(ScriptedAttitudeMode)` only; recorded sources wire in at the transport layer in a later milestone) |
+| `RpoTargetConfig` | `native/core/src/dynamics/rpo/simulation/request.rs:149` | Target vehicle: the single-mu `mu_km3_s2`, initial `r0_km`/`v0_km_s` (two-body Kepler truth), attitude source, optional `DockingPort` |
+| `RpoChaserConfig` | `native/core/src/dynamics/rpo/simulation/request.rs:206` | Chaser vehicle: coupled `RigidBodySpec`, initial state RELATIVE to the target in target LVLH (`r0_lvlh_km`, `v0_lvlh_km_s`), initial q/omega/wheel momenta/mass, and the full ADCS FSW surface (estimator, sensors, environment, controller, allocator, slew, CMG allocator, momentum manager) |
+| `RpoSimulationRequest` | `native/core/src/dynamics/rpo/simulation/request.rs:497` | Validated executable input: target + chaser + phases + abort policy + navigation config + tick grid + integrator + master seed |
+| `PreparedRpoSimulation` | `native/core/src/dynamics/rpo/simulation/service.rs:121` | Compiled simulation: target ephemeris, concrete chaser `RigidBodyDynamics`, assembled `FswPipeline`, sequencer, burn executor, navigation, CW model, initial-phase guidance, encoded initial state (fields crate-internal) |
+| `RpoSimulationService` | `native/core/src/dynamics/rpo/simulation/service.rs:164` | Orchestration boundary (unit struct, `run_observed("rpo.simulate", ...)`) |
+| `RpoTelemetry` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:22` | RPO SoA telemetry (one row per executed tick plus the terminal sample): times, LVLH relative position/velocity, range, range rate, active phase index, target/chaser inertial truth |
+| `RpoRunOutcome` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:184` | How the run ended: `SequenceComplete`, `SpanComplete`, `Aborted { reason }` |
+| `RpoSimulationResponse` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:198` | Response: RPO telemetry + chaser `AdcsTelemetryView` + `NavTelemetry` + burn ledger + phase transitions + outcome + `total_dv_km_s` + final flat chaser state + `t_final_s` + seed |
+
+All are re-exported from `native/core/src/dynamics/rpo/mod.rs:35`-`:59`
+(the simulation types via
+`native/core/src/dynamics/rpo/simulation/mod.rs:13`-`:17`).
+
+#### Public API
+
+| Function / Method | Location | Description |
+|--------------------|----------|-------------|
+| `TranslationalGuidanceConfig::validate` | `native/core/src/dynamics/rpo/guidance.rs:199` | Structural validation (finiteness, positivity, rate ordering, knot structure); the registry re-runs it and adds the CW-dependent checks (singular-TOF probes, activation geometry) |
+| `TranslationalGuidanceRegistry::build` | `native/core/src/dynamics/rpo/guidance.rs:280` | Config + `CwModel` + `PhaseActivation` into a boxed `TranslationalGuidance`; NO wildcard arm |
+| `TranslationalGuidance::command` | `native/core/src/dynamics/rpo/guidance.rs:83` | Evaluate the tick's translational command (see the per-law rows above) |
+| `HoldPointGuidance::new` / `TransferToHoldGuidance::new` | `native/core/src/dynamics/rpo/guidance.rs:386` / `:484` | Constructors probe a unit-offset CW two-impulse solve over the correction period / TOF (and half TOF with mid-course) so singular periods are rejected at construction, not on the first tick |
+| `FlyAroundGuidance::new` / `RetreatGuidance::new` / `ProfiledApproachGuidance::new` | `native/core/src/dynamics/rpo/guidance.rs:622` / `:694` / `:741` | Per-law constructors (amplitude/offset feasibility, unit retreat direction within `1e-6`, finite destination) |
+| `glideslope_range_at` | `native/core/src/dynamics/rpo/glideslope.rs:134` | Closed-form Hablani range `rho(t)`; the equal-rates limit `a == 0` degrades to the linear profile; assumes inputs pre-validated (degenerate inputs propagate NaN) |
+| `glideslope_duration` | `native/core/src/dynamics/rpo/glideslope.rs:154` | Closed-form total duration `T = ln(rho_dot_T/rho_dot_0)/a`; rejects non-positive `rho0` and non-closing/degenerate rate pairs |
+| `GlideslopeImpulsiveGuidance::new` / `GlideslopeContinuousGuidance::new` | `native/core/src/dynamics/rpo/glideslope.rs:219` / `:356` | Constructors: geometry from the activation snapshot (rejects activation within `1e-9` km of the arrival point), rate-pair validation, and (impulsive) a leg-time singular-TOF probe |
+| `ApproachProfile::new` / `closing_rate_at` / `knots` | `native/core/src/dynamics/rpo/profiles.rs:29` / `:73` / `:98` | Validated knot list; interpolated/clamped rate lookup; knot accessor |
+| `TargetPointing::new` / `PortAlignment::new` | `native/core/src/adcs/guidance/rpo_modes.rs:134` / `:233` | Axis validation: finite, unit within `1e-9`, not nearly parallel (`abs(cos)` at most `0.999999`) |
+| `TargetPointing::reference` / `PortAlignment::reference` (`AttitudeGuidance`) | `native/core/src/adcs/guidance/rpo_modes.rs:155` / `:254` | Evaluate the RPO attitude reference from the `GuidanceContext` target slot; both fail explicitly when the slot is absent (the `simulate-adcs` path never populates it) |
+| `RpoExitRule::validate` / `RpoPhaseSpec::validate` / `RpoAbortPolicy::validate` | `native/core/src/dynamics/rpo/sequencer.rs:65` / `:124` / `:162` | Structural validation (finite/positive thresholds, non-empty trimmed name, nested config validation, positive-finite budget/timeout) |
+| `RpoSequencer::new` | `native/core/src/dynamics/rpo/sequencer.rs:248` | The single home for the phase-list rules: non-empty phases, per-phase validation, abort policy, abort-phase index strictly below `phases.len()` (the request validation probes it) |
+| `RpoSequencer::initialize` | `native/core/src/dynamics/rpo/sequencer.rs:289` | Reset to phase 0 at the run start time; clears the hold-dwell timer and the latched abort state |
+| `RpoSequencer::step` | `native/core/src/dynamics/rpo/sequencer.rs:358` | One control tick in the FROZEN order (budget abort, exit rules OR by index, timeout — see FROZEN conventions) |
+| `RpoSequencer::phases` / `active_phase` | `native/core/src/dynamics/rpo/sequencer.rs:277` / `:282` | Accessors |
+| `RelativeNavConfig::validate` / `build_relative_navigation` | `native/core/src/dynamics/rpo/navigation.rs:82` / `:91` | Config validation; config into boxed navigation (compile-checked match, no wildcard arm) |
+| `BurnExecutor::new` / `total_dv_km_s` / `records` / `into_records` | `native/core/src/dynamics/rpo/burns.rs:85` / `:95` / `:100` / `:105` | Empty-ledger constructor; cumulative delta-v (polled by the sequencer — one tick late, frozen); chronological ledger accessors |
+| `BurnExecutor::execute` | `native/core/src/dynamics/rpo/burns.rs:129` | THE frozen LVLH-to-inertial conversion + right-continuous velocity-block mutation + ledger append (see FROZEN conventions and Validation Rules) |
+| `RpoTargetAttitudeConfig::validate` / `RpoTargetConfig::validate` / `RpoChaserConfig::validate` | `native/core/src/dynamics/rpo/simulation/request.rs:84` / `:170` / `:252` | Request-boundary validation (see Validation Rules added by M9) |
+| `RpoSimulationRequest::default_integrator` | `native/core/src/dynamics/rpo/simulation/request.rs:523` | Plan-frozen DOP853 defaults (rtol 1e-10, atol 1e-12) mirrored from `AocsSimulationRequest::default_integrator` |
+| `RpoSimulationRequest::validate` (`Validatable`) | `native/core/src/dynamics/rpo/simulation/request.rs:537` | Full request validation (see Validation Rules added by M9) |
+| `RpoSimulationService::simulate` | `native/core/src/dynamics/rpo/simulation/service.rs:168` | Validate + prepare + run in `run_observed("rpo.simulate", ...)` |
+| `RpoSimulationService::prepare` | `native/core/src/dynamics/rpo/simulation/service.rs:180` | Compile a `Validated` request in the frozen target-first order: CW mean motion (vis-viva about the single mu), target ephemeris (tick-grid two-body trajectory with analytic derivative rows), chaser truth (the LVLH offset inverted exactly through `C_LIᵀ` plus the transport-rate term into an inertial state; then exactly the coupled arm of `AocsSimulationService::prepare`), FSW pipeline, sequencer/executor/navigation, initial-phase guidance, encoded initial flat state (CMG gimbal angles ZEROS — frozen as in M6) |
+| `RpoSimulationService::run` | `native/core/src/dynamics/rpo/simulation/service.rs:464` | The FROZEN per-tick run loop (a)-(h) plus the terminal sample (target re-sample, guidance-target refresh, terminal reference, terminal rows) |
+| `RpoTelemetry::validate` / `len` / `is_empty` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:48` / `:111` / `:116` | Parallel channel lengths, finite values, strictly increasing times |
+
+#### Internal API (crate-private or module-private)
+
+| Item | Location | Description |
+|------|----------|-------------|
+| `validate_glideslope_rates` | `native/core/src/dynamics/rpo/glideslope.rs:61` | `pub(crate)` shared rate-pair gate: both rates finite and strictly negative with `rho_dot_0 < rho_dot_T` (reused by `TranslationalGuidanceConfig::validate`) |
+| `glideslope_geometry` | `native/core/src/dynamics/rpo/glideslope.rs:90` | Shared line geometry: unit vector `u`, initial distance-to-go `rho0` (rejected below `MIN_GLIDESLOPE_RANGE_KM = 1e-9` km), profile coefficient `a` |
+| `quantize_to_tick` | `native/core/src/dynamics/rpo/glideslope.rs:178` | `ceil(epoch/dt)·dt` — the frozen first-tick-at-or-after quantization |
+| `MIN_GLIDESLOPE_RANGE_KM` / `LATERAL_GAIN_PER_S` | `native/core/src/dynamics/rpo/glideslope.rs:50` / `:56` | Degenerate-activation floor (`1e-9` km) and the fixed continuous-law lateral damping gain (`0.01` 1/s — documented internal constant; the frozen M9 config carries no lateral-gain field) |
+| `MIN_PURSUIT_RANGE_KM` / `UNIT_DIRECTION_TOL` | `native/core/src/dynamics/rpo/guidance.rs:32` / `:35` | Profiled-approach zero-setpoint floor (`1e-9` km) and the retreat-direction unit tolerance (`1e-6`) |
+| `require_target` / `triad_columns` / `require_unit_vec3` / `require_non_parallel` | `native/core/src/adcs/guidance/rpo_modes.rs:309` / `:99` / `:54` / `:67` | Target-slot gate (errors name the mode and that only the RPO service populates the slot); frozen TRIAD column construction; axis validators (`UNIT_TOL = 1e-9`, `PARALLEL_COS_MAX = 0.999999`, rpo_modes.rs:36/:42) |
+| `RpoSequencer::route_abort` | `native/core/src/dynamics/rpo/sequencer.rs:302` | The shared budget/timeout abort routing (transition into the declared abort phase, or latch `aborted`) |
+| `MIN_BURN_DV_KM_S` / `MIN_TARGET_RADIUS_KM` / `MIN_TARGET_ANGULAR_MOMENTUM` / `COUPLED_VELOCITY_INDICES` | `native/core/src/dynamics/rpo/burns.rs:26` / `:30` / `:33` / `:39` | Null-burn floor (`1e-15` km/s), LVLH degeneracy floors mirroring `rpo/relative.rs` (`1e-6` km, `1e-12` km²/s), and the frozen velocity-block indices `[3, 4, 5]` |
+| `MIN_SETPOINT_DV_KM_S` | `native/core/src/dynamics/rpo/simulation/service.rs:117` | Setpoint-correction skip floor (`1e-15` km/s) — a numerically-zero correction coasts instead of erroring at the executor's null-burn gate |
+| `build_phase_mode_manager` | `native/core/src/dynamics/rpo/simulation/service.rs:770` | Single-entry `ModeTimeline` + `ModeManager` for one phase's attitude mode anchored at its entry time (a fresh manager's first activation never slews — the v1 cross-phase posture) |
+| `guidance_target` | `native/core/src/dynamics/rpo/simulation/service.rs:785` | Assemble the per-tick `RpoGuidanceTarget` from an ephemeris sample plus the docking port mapped onto the FSW-side `TargetPortGeometry` |
+| `RpoTelemetryRecorder` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:125` | Crate-private recorder mirroring `AocsTelemetryRecorder`: one row per tick plus the terminal row; `finish` validates — never emits an invalid view (`new`/`record`/`finish`, `:131`/`:150`/`:175`) |
+
+### Validation Rules added by M9
+
+Guidance and profile constructors:
+
+- `TranslationalGuidanceConfig::validate`
+  (`native/core/src/dynamics/rpo/guidance.rs:199`): finite hold/transfer/
+  arrival points; strictly positive correction periods, TOFs, fly-around
+  amplitudes, retreat rates; retreat direction unit within `1e-6`;
+  glideslope rate pairs via `validate_glideslope_rates` (both strictly
+  negative, `rho_dot_0 < rho_dot_T`); impulsive glideslope
+  `impulse_count` at least 2; profiled-approach knots validate as an
+  `ApproachProfile`
+- `TranslationalGuidanceRegistry::build` re-runs the structural checks
+  and adds the CW-dependent ones: `HoldPointGuidance` /
+  `TransferToHoldGuidance` / `GlideslopeImpulsiveGuidance` probe a
+  unit-offset CW two-impulse solve over the correction period / TOF (and
+  half TOF with mid-course) / leg time `T/N`, surfacing the CW
+  singular-TOF rejection at construction; glideslope laws reject an
+  activation position within `1e-9` km of the arrival point; fly-around
+  rejects `abs(x0)` above `amplitude/2` at activation (no real drift-free
+  injection) (`guidance.rs:280`, `:386`, `:484`, `:622`,
+  `glideslope.rs:219`, `:356`)
+- `ApproachProfile::new`
+  (`native/core/src/dynamics/rpo/profiles.rs:29`): at least 2 knots;
+  ranges finite, positive, strictly decreasing (largest first); closing
+  rates finite and strictly negative
+- `glideslope_duration`
+  (`native/core/src/dynamics/rpo/glideslope.rs:154`): `rho0` finite
+  positive; rate pair valid; profile coefficient strictly negative finite
+
+Attitude modes:
+
+- `TargetPointing::new` / `PortAlignment::new`
+  (`native/core/src/adcs/guidance/rpo_modes.rs:134`, `:233`): axes
+  finite, unit within `1e-9`, not nearly parallel (`abs(cos)` at most
+  `0.999999`)
+- Reference evaluation rejects: a missing target slot (both modes, error
+  names the mode); a missing port on the slot (`PortAlignment`);
+  chaser-to-target range below `1e-9` km; target orbit normal `abs(r × v)`
+  below `1e-12` km²/s (`rpo_modes.rs:155`, `:254`, `:309`)
+
+Sequencer, navigation, burns:
+
+- `RpoExitRule::validate`
+  (`native/core/src/dynamics/rpo/sequencer.rs:65`): positive finite
+  ranges/durations/speeds/dwells; finite hold-box center; positive finite
+  half extents per axis
+- `RpoPhaseSpec::validate` (`sequencer.rs:124`): non-empty trimmed name;
+  translational and attitude configs validate; every exit rule validates
+  (errors name the phase and rule index); positive-finite timeout when
+  present
+- `RpoSequencer::new` (`sequencer.rs:248`): non-empty phase list;
+  `abort_phase_index` strictly below `phases.len()`;
+  `RpoAbortPolicy::validate` requires a positive-finite budget when
+  present
+- `RpoSequencer::step` / `initialize` reject non-finite times and
+  delta-v totals (`sequencer.rs:289`, `:358`)
+- `BurnExecutor::execute`
+  (`native/core/src/dynamics/rpo/burns.rs:129`) rejects — with NOTHING
+  recorded and the state untouched: non-finite `dv_lvlh_km_s`; a
+  non-coupled layout (no translational block); a `state_flat` length
+  differing from `layout.dim()`; a degenerate target state (non-finite,
+  radius at or below `1e-6` km, or parallel r/v — the LVLH frame is
+  undefined; `rsw_basis_from_rv` would silently fall back to identity);
+  a delta-v magnitude below `1e-15` km/s (callers must not emit null
+  burns)
+
+`RpoSimulationRequest::validate`
+(`native/core/src/dynamics/rpo/simulation/request.rs:537`):
+
+- `RpoTargetConfig::validate` (`request.rs:170`): REUSES the
+  `ReferenceOrbit::Kepler` orbit-geometry guards (single home for the
+  rectilinear/parabolic/degenerate rejections), then adds the CW-scale
+  RSW floors — target radius above `1e-3` km, angular momentum above
+  `1e-12` km²/s; the attitude config and any docking port validate
+- `RpoTargetAttitudeConfig::validate` (`request.rs:84`): unit
+  quaternions/axes and finite scalars per scripted variant at the request
+  boundary (defense in depth — `TrajectoryTargetEphemeris::new` re-runs
+  the authoritative full rule set at prepare)
+- `RpoChaserConfig::validate` (`request.rs:252`), mirroring the
+  `AocsSimulationRequest` coupled-arm pairing rules: the chaser layout
+  must be COUPLED (attitude-only rejected — burns need the translational
+  block); `mass0_kg` is `Some` exactly when the layout carries a mass
+  state (positive finite); finite LVLH initial state; unit `q0_bi` within
+  `1e-9`; finite `omega0_b_rad_s`; an actuator suite is required with the
+  primary-actuator minimums (CMG allocator needs at least 3 gimbal
+  states, else at least 3 reaction wheels); magnetorquer suites need at
+  least 3 devices; an RCS suite requires `has_mass`; `Srp` torque
+  rejected (environment plumbing deferred — same rule as adcs);
+  wheel-momenta length equals the layout wheel count, finite, each within
+  its wheel's momentum limit; estimator/sensors/environment/controller/
+  allocator/slew configs validate; MEKF requires a gyro; magnetometers
+  require `environment.magnetic_field`; sun sensors require
+  `environment.sun`; B-dot requires the field AND a magnetorquer; the
+  momentum manager needs wheels plus at least one desaturation authority
+  (MTQ path or RCS path with at least 3 thrusters)
+- Phase + abort validation is a `RpoSequencer::new` probe (single home;
+  the probe is dropped and prepare rebuilds the real one); the
+  navigation config validates; `SunPointing` anywhere in the phase list
+  requires `chaser.environment.sun`
+- `t_start_s` finite; `control_dt_s` positive finite; `tick_count` in
+  `[1, MAX_ZOH_COMMAND_TICKS = 250_000]`; the control tick must stay
+  above the f64 time-grid resolution across the run (4-ulp margin, as in
+  adcs); the null-space unload gain must satisfy `k·dt` below 2 (discrete
+  stability); the target orbit must be elliptical (vis-viva
+  `2/r − v²/mu` positive finite — the CW mean motion must be
+  well-defined); integrator tolerances/steps validate
+- `RpoSimulationService::prepare` re-derives the vis-viva guard and
+  additionally rejects a target-ephemeris propagation that does not
+  return the full tick grid
+  (`native/core/src/dynamics/rpo/simulation/service.rs:193`, `:227`);
+  `run` rejects a truth segment that does not evaluate the full
+  sub-sample grid (`service.rs:682`)
+- `RpoTelemetry::validate`
+  (`native/core/src/dynamics/rpo/simulation/telemetry.rs:48`): every
+  channel matches the `times_s` length; finite values; strictly
+  increasing times
+
 ## Cross-References
 
 - Quaternion home and `quat_slerp`: [attitude.md](attitude.md)
@@ -217,8 +619,33 @@ Every constructor rejection in the M8 RPO surface:
   `TrajectoryTargetEphemeris` mirrors):
   `native/core/src/dynamics/attitude/reference_orbit.rs` —
   [attitude.md](attitude.md)
-- Consumers: plan milestones M9 (RPO guidance + `simulate-rpo` operation)
-  and M10 (safety + docking + 6DOF burns) build directly on `CwModel`,
-  `RelativeState`, `PortRelativeState`, and `TargetEphemeris`
-- Validation coverage: `validation/VALIDATION_MATRIX.md`, section
-  "RPO Foundations (M8) Native Cases"
+- ADCS-side M9 seams consumed here — the `GuidanceContext` target slot
+  (`RpoGuidanceTarget` / `TargetPortGeometry`,
+  `native/core/src/adcs/guidance/mod.rs:59` / `:43`), the pipeline's
+  `set_guidance_target` / `replace_mode_manager` / `reset_controller`,
+  the `GuidanceModeConfig::TargetPointing` / `PortAlignment` variants,
+  and the crate-internal visibility raises the RPO run loop reuses
+  (`decode_truth`, `build_segment_t_eval`, `renormalize_quat_block`,
+  `HeldCommands`, the telemetry recorders): [adcs.md](adcs.md), section
+  "M9 — RPO Seams"
+- The chaser truth/FSW machinery the RPO service reuses wholesale (the
+  coupled rigid-body build, `ActuatorCommands` ZOH, `FswPipeline`,
+  estimators/sensors/controllers/allocators): [adcs.md](adcs.md) and
+  [attitude.md](attitude.md)
+- M9 transport and user surface: the `simulate-rpo` operation
+  (`native/config/src/dto/rpo.rs`, `native/config/src/operations/rpo.rs`,
+  `native/config/src/output/rpo.rs`, catalog entry
+  `native/config/src/registry.rs:183`), the `simulate_rpo` /
+  `PyRpoResult` bindings (`native/bindings/src/modules/rpo/`,
+  `native/bindings/src/types/rpo/`), the `leibniz.api.mission.rpo` facade
+  (`python/src/leibniz/api/mission/rpo.py`), and
+  `examples/python/11_rpo_vbar_approach.py`
+- Consumer: plan milestone M10 (safety + docking + 6DOF burns) builds
+  directly on `CwModel`, `RelativeState`, `PortRelativeState`,
+  `TargetEphemeris`, the `RelativeNavigation` seam, and the sequencer
+- Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
+  "RPO Foundations (M8) Native Cases" and
+  "RPO Guidance and Operation (M9) Native Cases"; public-API integration
+  tests `native/core/tests/rpo_guidance_m9.rs`,
+  `rpo_attitude_modes_m9.rs`, `rpo_sequencer_m9.rs`,
+  `rpo_simulation_m9.rs`; Python tests `python/tests/api/test_rpo.py`

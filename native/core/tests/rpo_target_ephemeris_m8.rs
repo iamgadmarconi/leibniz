@@ -5,8 +5,7 @@
 //! `[qw, qx, qy, qz]` body-to-inertial quaternions; translational km/km/s;
 //! rotational SI (rad, rad/s).
 
-use std::f64::consts::PI;
-use std::sync::Arc;
+use std::{f64::consts::PI, sync::Arc};
 
 use native_core::{
     dynamics::{
@@ -83,7 +82,11 @@ fn circular_trajectory(step_s: f64, duration_s: f64) -> Arc<Trajectory> {
     )
 }
 
-fn scripted_ephemeris(step_s: f64, duration_s: f64, mode: ScriptedAttitudeMode) -> TrajectoryTargetEphemeris {
+fn scripted_ephemeris(
+    step_s: f64,
+    duration_s: f64,
+    mode: ScriptedAttitudeMode,
+) -> TrajectoryTargetEphemeris {
     TrajectoryTargetEphemeris::new(
         circular_trajectory(step_s, duration_s),
         TargetAttitudeSource::Scripted(mode),
@@ -193,7 +196,10 @@ fn trajectory_backed_state_matches_analytic_circular_orbit() {
     }
 
     assert_eq!(eph.time_bounds(), (0.0, 3600.0));
-    assert_eq!(eph.docking_port().map(DockingPort::name), Some("forward-port"));
+    assert_eq!(
+        eph.docking_port().map(DockingPort::name),
+        Some("forward-port")
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -301,7 +307,10 @@ fn lvlh_hold_attitude_columns_are_the_rsw_basis_vectors() {
             1.0e-12,
             &format!("LVLH body rate at t = {t}"),
         );
-        assert!((rate_lvlh - n).abs() <= 1.0e-15, "circular orbit: rate == n");
+        assert!(
+            (rate_lvlh - n).abs() <= 1.0e-15,
+            "circular orbit: rate == n"
+        );
     }
 }
 
@@ -427,7 +436,10 @@ fn sun_point_boresight_tracks_the_sun_direction() {
     // the attitude within 1e-6 rad/s.
     for &t in &[600.0, 1800.0] {
         let omega = eph.angular_rate_at(t).expect("sun-point rate");
-        assert!(omega.iter().all(|w| w.is_finite()), "rate finite at t = {t}");
+        assert!(
+            omega.iter().all(|w| w.is_finite()),
+            "rate finite at t = {t}"
+        );
 
         let delta = 0.05;
         let q_m = eph.attitude_at(t - delta).unwrap();
@@ -827,12 +839,28 @@ fn independently_constructed_ephemerides_are_bit_identical() {
             let wa = a.angular_rate_at(t).unwrap();
             let wb = b.angular_rate_at(t).unwrap();
             for k in 0..3 {
-                assert_eq!(ra[k].to_bits(), rb[k].to_bits(), "{label}: r[{k}] at t = {t}");
-                assert_eq!(va[k].to_bits(), vb[k].to_bits(), "{label}: v[{k}] at t = {t}");
-                assert_eq!(wa[k].to_bits(), wb[k].to_bits(), "{label}: w[{k}] at t = {t}");
+                assert_eq!(
+                    ra[k].to_bits(),
+                    rb[k].to_bits(),
+                    "{label}: r[{k}] at t = {t}"
+                );
+                assert_eq!(
+                    va[k].to_bits(),
+                    vb[k].to_bits(),
+                    "{label}: v[{k}] at t = {t}"
+                );
+                assert_eq!(
+                    wa[k].to_bits(),
+                    wb[k].to_bits(),
+                    "{label}: w[{k}] at t = {t}"
+                );
             }
             for k in 0..4 {
-                assert_eq!(qa[k].to_bits(), qb[k].to_bits(), "{label}: q[{k}] at t = {t}");
+                assert_eq!(
+                    qa[k].to_bits(),
+                    qb[k].to_bits(),
+                    "{label}: q[{k}] at t = {t}"
+                );
             }
         }
     }

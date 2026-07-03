@@ -12,6 +12,7 @@ pub mod analysis;
 pub mod dynamics;
 pub mod environment;
 pub mod mission;
+pub(crate) mod rpo;
 pub mod runtime;
 
 use pyo3::{prelude::*, types::PyModule};

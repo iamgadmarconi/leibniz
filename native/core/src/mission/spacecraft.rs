@@ -597,7 +597,10 @@ impl PointingRequirement {
         Ok(requirement)
     }
 
-    pub fn with_stability(mut self, stability: PointingStabilityRequirement) -> LeibnizResult<Self> {
+    pub fn with_stability(
+        mut self,
+        stability: PointingStabilityRequirement,
+    ) -> LeibnizResult<Self> {
         self.stability = Some(stability);
         self.validate()?;
         Ok(self)
@@ -2401,7 +2404,8 @@ mod tests {
         assert!(matches!(result, Err(LeibnizError::Validation(_))));
         let err = result.expect_err("reference without boresight must be rejected");
         assert!(
-            err.to_string().contains("with_boresight before with_reference"),
+            err.to_string()
+                .contains("with_boresight before with_reference"),
             "got: {err}"
         );
     }

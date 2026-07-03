@@ -7,6 +7,7 @@
 //! for ndjson emission.
 
 pub mod adcs;
+pub mod rpo;
 
 use native_core::{
     dynamics::{

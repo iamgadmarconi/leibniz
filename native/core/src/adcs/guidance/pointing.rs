@@ -417,6 +417,7 @@ mod tests {
             orbit_r_i_km: r_km,
             orbit_v_i_km_s: v_km_s,
             sun_direction_i: sun,
+            target: None,
         }
     }
 

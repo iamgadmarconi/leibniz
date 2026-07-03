@@ -47,7 +47,8 @@ pub use estimation::{
 pub use guidance::{
     AttitudeGuidance, AttitudeReference, Detumble, GroundTargetTrack, GuidanceContext,
     GuidanceModeConfig, GuidanceModeRegistry, InertialHold, LvlhHold, ModeManager, ModeTimeline,
-    ModeTimelineEntry, QuaternionProfile, SlewConfig, SunPointing, VelocityAligned,
+    ModeTimelineEntry, QuaternionProfile, RpoGuidanceTarget, SlewConfig, SunPointing,
+    TargetPortGeometry, VelocityAligned,
 };
 pub use pipeline::{FswPipeline, FswTickOutput};
 pub use sensors::{

@@ -8,10 +8,10 @@
 //! This is a guidance/planning model ONLY; truth is always full nonlinear
 //! propagation.
 
-use crate::math::numerics::math::{
-    add3, is_finite_vec3, mul_mat3_vec3, mul_mat6_vec6_2d, norm3, sub3,
+use crate::{
+    math::numerics::math::{add3, is_finite_vec3, mul_mat3_vec3, mul_mat6_vec6_2d, norm3, sub3},
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 /// Rejection threshold on `|det(Ntilde)|` (nondimensionalized position-from-
 /// velocity STM block) in [`CwModel::solve_two_impulse`]; catches the
@@ -169,10 +169,7 @@ impl CwModel {
         let v_req = mul_mat3_vec3(n_inv, rhs);
 
         let dv1 = sub3(v_req, v0_lvlh_km_s);
-        let v_arr = add3(
-            mul_mat3_vec3(s_vr, r0_lvlh_km),
-            mul_mat3_vec3(t_vv, v_req),
-        );
+        let v_arr = add3(mul_mat3_vec3(s_vr, r0_lvlh_km), mul_mat3_vec3(t_vv, v_req));
         let dv2 = sub3(vf_lvlh_km_s, v_arr);
 
         Ok(CwTwoImpulseSolution {
