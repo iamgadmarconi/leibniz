@@ -20,9 +20,11 @@
 //! `FswPipeline` — none exist in M4 because the sensor list is empty (the
 //! seed plumbing is frozen for M5).
 
+pub mod nav_telemetry;
 pub mod request;
 pub mod service;
 pub(crate) mod telemetry;
 
+pub use nav_telemetry::NavTelemetry;
 pub use request::{AocsSimulationRequest, EstimatorConfig};
 pub use service::{AocsSimulationResponse, AocsSimulationService, PreparedAocsSimulation};

@@ -1,4 +1,6 @@
-//! ADCS closed-loop flight-software stack (milestone M4).
+//! ADCS closed-loop flight-software stack (milestone M5: sensor models,
+//! AOCS environment facade, MEKF estimation, navigation telemetry on top
+//! of the M4 closed loop).
 //!
 //! Layering: `adcs` depends on `mission`, `dynamics`, `environment`, and
 //! `math` — never the reverse. No serde or PyO3 anywhere in this module
@@ -31,14 +33,22 @@ pub use control::{
     AttitudeController, ControlInputs, ControllerConfig, ControllerOutput, ControllerRegistry,
     PdGains, QuaternionFeedbackPd,
 };
-pub use estimation::{AttitudeEstimator, AttitudeTruth, NavigationState, PerfectNav};
+pub use estimation::{
+    AttitudeEstimator, AttitudeTruth, EstimatorUpdateRecord, InitialAttitude, Mekf, MekfConfig,
+    NavigationState, PerfectNav, triad_attitude,
+};
 pub use guidance::{
     AttitudeGuidance, AttitudeReference, GuidanceContext, GuidanceModeConfig, GuidanceModeRegistry,
     InertialHold, LvlhHold, ModeManager, ModeTimeline, ModeTimelineEntry,
 };
 pub use pipeline::{FswPipeline, FswTickOutput};
-pub use sensors::{AttitudeSensor, Measurement, MeasurementKind};
+pub use sensors::{
+    AnalyticAocsEnvironment, AocsEnvironment, AocsEnvironmentSpec, AttitudeSensor, EclipseSpec,
+    GyroSensor, MagnetometerSensor, Measurement, MeasurementKind, NullAocsEnvironment,
+    OrbitKnowledgeSensor, SensorDropoutRecord, SensorSuiteSpec, StarTrackerSensor, SunModelSpec,
+    SunSensor, build_aocs_environment, build_sensor_suite,
+};
 pub use simulation::{
     AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService, EstimatorConfig,
-    PreparedAocsSimulation,
+    NavTelemetry, PreparedAocsSimulation,
 };

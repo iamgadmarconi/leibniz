@@ -187,6 +187,8 @@ mod tests {
                 t_s: k as f64,
                 q_bi: QUAT_IDENTITY,
                 omega_b_rad_s: [0.001 * base, -0.002 * base, 0.003 * base],
+                gyro_bias_rad_s: None,
+                covariance: None,
             },
             reference: AttitudeReference {
                 q_ri: QUAT_IDENTITY,
@@ -208,6 +210,8 @@ mod tests {
                 singularity_measure: 1.0,
             },
             mode_transition: None,
+            dropouts: Vec::new(),
+            update_records: Vec::new(),
         }
     }
 

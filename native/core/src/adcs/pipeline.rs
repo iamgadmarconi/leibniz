@@ -1,5 +1,21 @@
-//! FSW pipeline (M4): one control tick in the FROZEN order sense ->
+//! FSW pipeline (M4/M5): one control tick in the FROZEN order sense ->
 //! estimate -> guide -> control -> allocate.
+//!
+//! FROZEN cadence model (M5): every gyro shares one rate `m x` the control
+//! rate (integer interior multiplicity `m` in `1..=100`); every non-gyro
+//! sensor rate divides the control rate (integer divisor `d` in
+//! `1..=1_000_000`). The truth samples handed to [`FswPipeline::tick`] are
+//! the interior gyro sub-samples of one control tick plus the tick-boundary
+//! sample; the service builds them on the exact grid
+//! `t_kj = t_k + j as f64 * sub_dt` for `j = 1..m-1` with
+//! `sub_dt = control_dt_s / m as f64`, and the boundary EXACTLY
+//! `t_(k+1) = t_start + (k + 1) as f64 * dt` (never accumulated — the
+//! formula is shared with `build_segment_t_eval` in
+//! `simulation/service.rs`). Gyro-cadenced channels are due at EVERY truth
+//! sub-sample; a divisor-`d` channel is due only at the tick-boundary
+//! sample of ticks whose index is a multiple of `d` (tick 0 is due for
+//! every `d`, so TRIAD can initialize at `t_start`). Due-ness is pure
+//! INDEX arithmetic — no floating time comparisons.
 //!
 //! Determinism: all sensor noise comes from `SeededRng` substreams
 //! (`math/rng.rs`); bit-identical replay is a test invariant. Each sensor
@@ -7,17 +23,22 @@
 //! adding, removing, or reordering one sensor — or a dropout that skips
 //! draws — never perturbs any other sensor's noise sequence.
 
+use std::sync::Arc;
+
 use super::{
     allocation::{AllocationResult, TorqueAllocator},
     control::{AttitudeController, ControlInputs, ControllerOutput},
-    estimation::{AttitudeEstimator, AttitudeTruth, NavigationState},
+    estimation::{AttitudeEstimator, AttitudeTruth, EstimatorUpdateRecord, NavigationState},
     guidance::{AttitudeReference, GuidanceContext, ModeManager},
-    sensors::{AttitudeSensor, Measurement},
+    sensors::{AocsEnvironment, AttitudeSensor, Measurement, SensorDropoutRecord},
 };
 use crate::{
     analysis::adcs::ModeTransitionRecord,
     math::rng::SeededRng,
-    runtime::errors::{LeibnizError, LeibnizResult},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::require_positive_finite,
+    },
 };
 
 /// Everything one FSW tick produced (recorded into telemetry).
@@ -35,9 +56,111 @@ pub struct FswTickOutput {
     pub allocation: AllocationResult,
     /// Mode transition that occurred this tick, if any.
     pub mode_transition: Option<ModeTransitionRecord>,
+    /// Sensor dropouts this tick (scheduled samples the sensors did not
+    /// produce), logged for navigation telemetry.
+    pub dropouts: Vec<SensorDropoutRecord>,
+    /// Estimator per-update diagnostics drained this tick.
+    pub update_records: Vec<EstimatorUpdateRecord>,
 }
 
-/// One attitude sensor paired with its private noise substream.
+/// Absolute tolerance for the integer cadence checks: the rate ratio
+/// `sample_rate_hz * control_dt_s` must sit within this tolerance of its
+/// rounded interior multiplicity (gyro-style), or its reciprocal within
+/// this tolerance of the rounded divisor (divisor-style).
+const CADENCE_INTEGRALITY_TOL: f64 = 1.0e-6;
+
+/// Maximum interior gyro multiplicity `m` (FROZEN cadence model: every
+/// gyro shares one rate `m x` the control rate, integer `m` in `1..=100`).
+const MAX_INTERIOR_MULTIPLICITY: f64 = 100.0;
+
+/// Maximum cadence divisor `d` for slower-than-control sensors (FROZEN
+/// cadence model: integer `d` in `1..=1_000_000`).
+const MAX_CADENCE_DIVISOR: f64 = 1_000_000.0;
+
+/// Per-channel sample cadence, derived once at pipeline assembly from
+/// `sample_rate_hz()` (FROZEN cadence model; due-ness at tick time is pure
+/// INDEX arithmetic — no floating time comparisons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SensorCadence {
+    /// Gyro-style: due at EVERY truth sub-sample handed to `tick` (rate is
+    /// `m x` the control rate with interior multiplicity `m >= 2`).
+    EverySubSample,
+    /// Divisor-style: due ONLY at the tick-boundary (last) truth sample of
+    /// ticks whose index is a multiple of `d`. Tick 0 is due for every
+    /// `d`, so TRIAD can initialize at `t_start`.
+    EveryDTicks(u64),
+}
+
+/// Classify one channel's cadence from its declared sample rate.
+///
+/// `r = sample_rate_hz * control_dt_s`. `r` within `1e-6` of an integer
+/// `m >= 2` (at most 100) is gyro-style: due at every truth sub-sample,
+/// and `m` is returned so the caller can enforce ONE interior sub-grid.
+/// `r` within the same tolerance of exactly 1 is stored as divisor 1:
+/// multiplicity 1 and divisor 1 describe the same schedule (due once per
+/// tick), and the divisor form keeps a control-rate sensor (e.g. a 10 Hz
+/// star tracker under 10 Hz ticks) due only at the tick boundary even when
+/// a faster gyro adds interior sub-samples. Otherwise `1/r` must sit
+/// within `1e-6` of an integer divisor `d` (at most 1_000_000).
+fn classify_cadence(
+    name: &str,
+    sample_rate_hz: f64,
+    control_dt_s: f64,
+) -> LeibnizResult<(SensorCadence, Option<u32>)> {
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "fsw pipeline: sensor {name:?} sample_rate_hz must be a finite \
+             positive number, got {sample_rate_hz}",
+        )));
+    }
+    let ratio = sample_rate_hz * control_dt_s;
+    if ratio >= 1.0 - CADENCE_INTEGRALITY_TOL {
+        let multiplicity = ratio.round();
+        if (ratio - multiplicity).abs() > CADENCE_INTEGRALITY_TOL {
+            return Err(LeibnizError::validation(format!(
+                "fsw pipeline: sensor {name:?} sample_rate_hz \
+                 {sample_rate_hz} Hz is not an integer multiple of the \
+                 control rate (rate * control_dt_s = {ratio} must be an \
+                 integer within {CADENCE_INTEGRALITY_TOL:e})",
+            )));
+        }
+        if multiplicity > MAX_INTERIOR_MULTIPLICITY {
+            return Err(LeibnizError::validation(format!(
+                "fsw pipeline: sensor {name:?} interior multiplicity \
+                 {multiplicity} exceeds the supported maximum \
+                 {MAX_INTERIOR_MULTIPLICITY}",
+            )));
+        }
+        if multiplicity <= 1.0 {
+            // Multiplicity 1 == divisor 1: due once per tick, at the
+            // boundary sample only.
+            Ok((SensorCadence::EveryDTicks(1), None))
+        } else {
+            Ok((SensorCadence::EverySubSample, Some(multiplicity as u32)))
+        }
+    } else {
+        let inverse = 1.0 / ratio;
+        let divisor = inverse.round();
+        if (inverse - divisor).abs() > CADENCE_INTEGRALITY_TOL {
+            return Err(LeibnizError::validation(format!(
+                "fsw pipeline: sensor {name:?} sample_rate_hz \
+                 {sample_rate_hz} Hz does not divide the control rate \
+                 (1 / (rate * control_dt_s) = {inverse} must be an integer \
+                 within {CADENCE_INTEGRALITY_TOL:e})",
+            )));
+        }
+        if divisor > MAX_CADENCE_DIVISOR {
+            return Err(LeibnizError::validation(format!(
+                "fsw pipeline: sensor {name:?} cadence divisor {divisor} \
+                 exceeds the supported maximum {MAX_CADENCE_DIVISOR}",
+            )));
+        }
+        Ok((SensorCadence::EveryDTicks(divisor as u64), None))
+    }
+}
+
+/// One attitude sensor paired with its private noise substream and its
+/// derived cadence.
 ///
 /// FROZEN determinism convention (per-sensor stream isolation, matching the
 /// plan and `math/rng.rs`): the stream is
@@ -46,17 +169,17 @@ pub struct FswTickOutput {
 struct SensorChannel {
     sensor: Box<dyn AttitudeSensor>,
     rng: SeededRng,
+    cadence: SensorCadence,
 }
 
 /// Tick-driven FSW pipeline (Template Method: one pipeline; the M4 truth
 /// loop and the future M6 coupled-truth loop are its two drivers). Internal
 /// representation is owned by the adcs-simulation package.
 pub struct FswPipeline {
-    /// Attitude sensors sampled every tick, in declaration order, each with
-    /// its own named noise substream (empty in M4; concrete sensor models
-    /// arrive in M5 behind the frozen seam).
+    /// Attitude sensors sampled on their derived cadence, in declaration
+    /// order, each with its own named noise substream.
     sensors: Vec<SensorChannel>,
-    /// Attitude estimator (M4: the explicit `PerfectNav` debug estimator).
+    /// Attitude estimator (`PerfectNav` debug estimator or the M5 MEKF).
     estimator: Box<dyn AttitudeEstimator>,
     /// Guidance mode manager resolving the reference per tick.
     mode_manager: ModeManager,
@@ -64,6 +187,12 @@ pub struct FswPipeline {
     controller: Box<dyn AttitudeController>,
     /// Torque allocator mapping controller outputs onto actuator commands.
     allocator: Box<dyn TorqueAllocator>,
+    /// Environmental references handed into every sensor sample.
+    environment: Arc<dyn AocsEnvironment>,
+    /// Index of the NEXT control tick (cadence state: divisor-`d` channels
+    /// are due on ticks whose index is a multiple of `d`). Incremented per
+    /// `tick`, reset to 0 by `initialize`.
+    tick_index: u64,
 }
 
 impl FswPipeline {
@@ -79,14 +208,26 @@ impl FswPipeline {
     /// one sensor, or a dropout that skips draws, never perturbs any other
     /// sensor's noise sequence. Sensor names must therefore be unique;
     /// duplicates are rejected with a validation error.
+    ///
+    /// Cadence derivation (FROZEN, see [`classify_cadence`]): each
+    /// channel's cadence comes from `sample_rate_hz() * control_dt_s` —
+    /// gyro-style multiplicity `m` (due at every truth sub-sample) or
+    /// divisor `d` (due at the boundary sample of every `d`-th tick).
+    /// Non-integer ratios are rejected, and at most ONE distinct interior
+    /// multiplicity may appear across gyro-cadenced channels (the service
+    /// derives ONE interior sub-grid from the gyro rate).
+    #[allow(clippy::too_many_arguments)] // House precedent: StarTrackerSpec::new.
     pub fn new(
         sensors: Vec<Box<dyn AttitudeSensor>>,
         estimator: Box<dyn AttitudeEstimator>,
         mode_manager: ModeManager,
         controller: Box<dyn AttitudeController>,
         allocator: Box<dyn TorqueAllocator>,
+        environment: Arc<dyn AocsEnvironment>,
+        control_dt_s: f64,
         master_seed: u64,
     ) -> LeibnizResult<Self> {
+        require_positive_finite(control_dt_s, "fsw pipeline control_dt_s")?;
         for (index, sensor) in sensors.iter().enumerate() {
             if sensors[..index]
                 .iter()
@@ -100,77 +241,163 @@ impl FswPipeline {
                 )));
             }
         }
-        let sensors = sensors
-            .into_iter()
-            .map(|sensor| {
-                let rng =
-                    SeededRng::substream(master_seed, &format!("adcs.sensors.{}", sensor.name()));
-                SensorChannel { sensor, rng }
-            })
-            .collect();
+        let mut interior_multiplicity: Option<(String, u32)> = None;
+        let mut channels = Vec::with_capacity(sensors.len());
+        for sensor in sensors {
+            let (cadence, multiplicity) =
+                classify_cadence(sensor.name(), sensor.sample_rate_hz(), control_dt_s)?;
+            if let Some(m) = multiplicity {
+                match &interior_multiplicity {
+                    Some((first_name, first_m)) if *first_m != m => {
+                        return Err(LeibnizError::validation(format!(
+                            "fsw pipeline: sensor {:?} declares interior \
+                             multiplicity {m} but sensor {first_name:?} \
+                             already fixed it at {first_m}; every \
+                             gyro-cadenced sensor must share one \
+                             multiplicity (the pipeline is fed ONE interior \
+                             sub-grid derived from the gyro rate)",
+                            sensor.name(),
+                        )));
+                    }
+                    None => {
+                        interior_multiplicity = Some((sensor.name().to_string(), m));
+                    }
+                    Some(_) => {}
+                }
+            }
+            let rng =
+                SeededRng::substream(master_seed, &format!("adcs.sensors.{}", sensor.name()));
+            channels.push(SensorChannel {
+                sensor,
+                rng,
+                cadence,
+            });
+        }
         Ok(Self {
-            sensors,
+            sensors: channels,
             estimator,
             mode_manager,
             controller,
             allocator,
+            environment,
+            tick_index: 0,
         })
     }
 
     /// Initialize ALL stateful stages at the simulation start time: the mode
     /// manager forgets its active mode (so the next resolve is a first
     /// activation, never a spurious transition), the controller clears any
-    /// internal state (integrators, filters), and the estimator resets to
-    /// `t_start_s`. A reused pipeline therefore carries no state across a
-    /// restart.
+    /// internal state (integrators, filters), the estimator resets to
+    /// `t_start_s`, and the sensor cadence state (the tick index) rewinds
+    /// to tick 0. A reused pipeline therefore carries no FSW state across
+    /// a restart.
+    ///
+    /// NOTE: per-sensor INTERNAL state (e.g. the gyro's walked true bias)
+    /// does NOT reset here — sensors expose no reset seam by design. A
+    /// fresh run builds a fresh pipeline (the service does exactly that).
     pub fn initialize(&mut self, t_start_s: f64) -> LeibnizResult<()> {
         self.mode_manager.reset();
         self.controller.reset();
+        self.tick_index = 0;
         self.estimator.initialize(t_start_s)
     }
 
     /// Run one tick in the frozen order — the plan's
     /// sense-estimate-guide-control-allocate skeleton:
     ///
-    /// 1. SENSE: sample every sensor against truth, each drawing noise from
-    ///    its own seeded substream (no draws in M4: the sensor list is
-    ///    empty). The FIRST gyro-rate measurement (sensor declaration
-    ///    order) is selected out to drive estimator propagation; any
-    ///    additional measurements — including further gyros — go to the
-    ///    update path.
-    /// 2. ESTIMATE: feed the explicit truth channel, propagate to the tick
-    ///    time DRIVEN BY THE GYRO measurement (frozen plan skeleton:
-    ///    `propagate_to(t, gyro)`, then vector/star-tracker updates), fuse
-    ///    the remaining measurements, read the navigation state.
-    /// 3. GUIDE: resolve the active mode's attitude reference; on a mode
-    ///    transition reset the controller (FROZEN: controller state never
-    ///    leaks across mode boundaries).
+    /// 1. + 2. SENSE + ESTIMATE, interleaved over the truth sub-samples
+    ///    (FROZEN order). `truths` carries the truth samples of one control
+    ///    tick — the interior gyro sub-samples plus the tick-boundary
+    ///    sample, strictly increasing in time (see the module docs for the
+    ///    exact grid formula). First `ingest_truth(last truth)` feeds the
+    ///    explicit perfect-navigation debug channel (MEKF no-op). Then for
+    ///    each truth sample in order: every DUE channel is sampled in
+    ///    declaration order (each drawing from its own substream); a due
+    ///    sample returning `None` is logged as a dropout; the FIRST
+    ///    gyro-rate measurement at the sample drives
+    ///    `propagate_to(t, Some(gyro))`; a sample without a gyro calls
+    ///    `propagate_to(t, None)` ONLY at the last truth (sub-sample epochs
+    ///    advance solely on gyro cadence); every other measurement is
+    ///    queued. After the last truth the queued measurements are fused
+    ///    via `update` in sensed order and the navigation state is read.
+    /// 3. GUIDE: resolve the active mode's attitude reference at the LAST
+    ///    truth; on a mode transition reset the controller (FROZEN:
+    ///    controller state never leaks across mode boundaries).
     /// 4. CONTROL: compute the control command from the estimate and the
     ///    reference.
     /// 5. ALLOCATE: map the command onto actuator commands.
-    pub fn tick(&mut self, truth: &AttitudeTruth, dt_s: f64) -> LeibnizResult<FswTickOutput> {
-        // (1) SENSE. Each sensor draws from ITS OWN substream; the first
-        // gyro-rate measurement is routed to the propagation step below.
-        let mut gyro: Option<Measurement> = None;
-        let mut measurements: Vec<Measurement> = Vec::with_capacity(self.sensors.len());
-        for channel in &mut self.sensors {
-            if let Some(measurement) = channel.sensor.sample(truth, &mut channel.rng) {
-                if gyro.is_none() && measurement.kind.drives_propagation() {
-                    gyro = Some(measurement);
-                } else {
-                    measurements.push(measurement);
-                }
+    pub fn tick(&mut self, truths: &[AttitudeTruth], dt_s: f64) -> LeibnizResult<FswTickOutput> {
+        let truth = truths.last().ok_or_else(|| {
+            LeibnizError::validation(
+                "fsw pipeline: tick requires at least one truth sample",
+            )
+        })?;
+        for pair in truths.windows(2) {
+            if pair[1].t_s <= pair[0].t_s {
+                return Err(LeibnizError::validation(format!(
+                    "fsw pipeline: truth sample times must be strictly \
+                     increasing, got {} s after {} s",
+                    pair[1].t_s, pair[0].t_s,
+                )));
             }
         }
+        let tick_index = self.tick_index;
+        self.tick_index += 1;
 
-        // (2) ESTIMATE. `ingest_truth` is the explicit perfect-navigation
-        // debug channel; honest estimators keep it a no-op. The gyro drives
-        // propagation; the remaining measurements are fused via update.
+        // (1)+(2) SENSE + ESTIMATE interleaved. `ingest_truth` is the
+        // explicit perfect-navigation debug channel; honest estimators
+        // keep it a no-op. Each sensor draws from ITS OWN substream; the
+        // first gyro-rate measurement per truth sample drives estimator
+        // propagation, everything else is queued for the update pass.
         self.estimator.ingest_truth(truth);
-        self.estimator.propagate_to(truth.t_s, gyro.as_ref())?;
-        for measurement in &measurements {
+        let last_sample_index = truths.len() - 1;
+        let mut queued: Vec<Measurement> = Vec::with_capacity(self.sensors.len());
+        let mut dropouts: Vec<SensorDropoutRecord> = Vec::new();
+        for (sample_index, sample_truth) in truths.iter().enumerate() {
+            let is_boundary = sample_index == last_sample_index;
+            let mut gyro: Option<Measurement> = None;
+            for channel in &mut self.sensors {
+                let due = match channel.cadence {
+                    SensorCadence::EverySubSample => true,
+                    // Due-ness is pure INDEX arithmetic (frozen): a
+                    // divisor-d channel is due only at the tick-boundary
+                    // sample of every d-th tick (tick 0 due for every d).
+                    SensorCadence::EveryDTicks(d) => is_boundary && tick_index % d == 0,
+                };
+                if !due {
+                    continue;
+                }
+                match channel.sensor.sample(
+                    sample_truth,
+                    self.environment.as_ref(),
+                    &mut channel.rng,
+                ) {
+                    Some(measurement) => {
+                        if gyro.is_none() && measurement.kind.drives_propagation() {
+                            gyro = Some(measurement);
+                        } else {
+                            queued.push(measurement);
+                        }
+                    }
+                    None => dropouts.push(SensorDropoutRecord {
+                        t_s: sample_truth.t_s,
+                        sensor: channel.sensor.name().to_string(),
+                    }),
+                }
+            }
+            if let Some(gyro) = &gyro {
+                self.estimator.propagate_to(sample_truth.t_s, Some(gyro))?;
+            } else if is_boundary {
+                // No gyro at this sample: only the tick-boundary epoch
+                // advances without one (sub-sample epochs advance solely
+                // on gyro cadence).
+                self.estimator.propagate_to(sample_truth.t_s, None)?;
+            }
+        }
+        for measurement in &queued {
             self.estimator.update(measurement)?;
         }
+        let update_records = self.estimator.drain_update_records();
         let nav = self.estimator.navigation_state()?;
 
         // (3) GUIDE.
@@ -221,7 +448,19 @@ impl FswPipeline {
             torque_cmd_b_nm,
             allocation,
             mode_transition,
+            dropouts,
+            update_records,
         })
+    }
+
+    /// Diagnostic TRUTH channel for 6-dof NEES telemetry: the true
+    /// (simulated) gyro bias of the FIRST channel whose sensor reports
+    /// one ([`AttitudeSensor::true_gyro_bias_rad_s`]), or `None` when no
+    /// sensor does. Never consumed by FSW logic — telemetry only.
+    pub fn first_gyro_true_bias_rad_s(&self) -> Option<[f64; 3]> {
+        self.sensors
+            .iter()
+            .find_map(|channel| channel.sensor.true_gyro_bias_rad_s())
     }
 
     /// Attitude reference of the ACTIVE guidance mode evaluated at the
@@ -265,7 +504,7 @@ mod tests {
             control::{ControllerConfig, ControllerRegistry, PdGains},
             estimation::PerfectNav,
             guidance::{GuidanceModeConfig, ModeTimeline, ModeTimelineEntry},
-            sensors::MeasurementKind,
+            sensors::{MeasurementKind, NullAocsEnvironment},
         },
         math::numerics::quaternion::QUAT_IDENTITY,
         mission::attitude::ReactionWheelSpec,
@@ -345,10 +584,12 @@ mod tests {
         ModeManager::new(&timeline).expect("manager builds")
     }
 
-    /// Test sensor: emits a fixed measurement kind every tick, drawing one
-    /// uniform per sample and logging it (draw-order/isolation probe).
+    /// Test sensor: emits a fixed measurement kind whenever sampled,
+    /// drawing one uniform per sample and logging it (draw-order /
+    /// isolation / cadence call-count probe).
     struct LoggingSensor {
         name: String,
+        rate_hz: f64,
         kind: MeasurementKind,
         draws: Arc<Mutex<Vec<f64>>>,
     }
@@ -359,34 +600,74 @@ mod tests {
         }
 
         fn sample_rate_hz(&self) -> f64 {
-            1.0
+            self.rate_hz
         }
 
-        fn sample(&mut self, truth: &AttitudeTruth, rng: &mut SeededRng) -> Option<Measurement> {
+        fn sample(
+            &mut self,
+            truth: &AttitudeTruth,
+            _env: &dyn AocsEnvironment,
+            rng: &mut SeededRng,
+        ) -> Option<Measurement> {
             self.draws
                 .lock()
                 .expect("draw log lock")
                 .push(rng.uniform());
             Some(Measurement {
                 t_s: truth.t_s,
+                sensor: self.name.clone(),
                 kind: self.kind.clone(),
             })
         }
+    }
+
+    fn logging_sensor_at_rate(
+        name: &str,
+        kind: MeasurementKind,
+        rate_hz: f64,
+    ) -> (Box<dyn AttitudeSensor>, Arc<Mutex<Vec<f64>>>) {
+        let draws = Arc::new(Mutex::new(Vec::new()));
+        (
+            Box::new(LoggingSensor {
+                name: name.to_string(),
+                rate_hz,
+                kind,
+                draws: Arc::clone(&draws),
+            }),
+            draws,
+        )
     }
 
     fn logging_sensor(
         name: &str,
         kind: MeasurementKind,
     ) -> (Box<dyn AttitudeSensor>, Arc<Mutex<Vec<f64>>>) {
-        let draws = Arc::new(Mutex::new(Vec::new()));
-        (
-            Box::new(LoggingSensor {
-                name: name.to_string(),
-                kind,
-                draws: Arc::clone(&draws),
-            }),
-            draws,
-        )
+        logging_sensor_at_rate(name, kind, 1.0)
+    }
+
+    /// Test sensor: always drops out (returns `None`) and never draws.
+    struct AlwaysDropoutSensor {
+        name: String,
+        rate_hz: f64,
+    }
+
+    impl AttitudeSensor for AlwaysDropoutSensor {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn sample_rate_hz(&self) -> f64 {
+            self.rate_hz
+        }
+
+        fn sample(
+            &mut self,
+            _truth: &AttitudeTruth,
+            _env: &dyn AocsEnvironment,
+            _rng: &mut SeededRng,
+        ) -> Option<Measurement> {
+            None
+        }
     }
 
     fn gyro_kind(x: f64) -> MeasurementKind {
@@ -398,6 +679,7 @@ mod tests {
     fn star_kind() -> MeasurementKind {
         MeasurementKind::StarTrackerQuaternion {
             q_bi: QUAT_IDENTITY,
+            r_att_rad2: [[0.0; 3]; 3],
         }
     }
 
@@ -443,6 +725,8 @@ mod tests {
                 t_s: 0.0,
                 q_bi: QUAT_IDENTITY,
                 omega_b_rad_s: [0.0; 3],
+                gyro_bias_rad_s: None,
+                covariance: None,
             })
         }
     }
@@ -482,11 +766,13 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            Arc::new(NullAocsEnvironment),
+            1.0,
             SEED,
         )
         .expect("pipeline builds");
         pipeline.initialize(0.0).expect("initialize");
-        pipeline.tick(&truth_at(0.0), 1.0).expect("tick");
+        pipeline.tick(&[truth_at(0.0)], 1.0).expect("tick");
 
         let log = log.lock().expect("spy log lock");
         // Propagation is driven by the FIRST gyro (declaration order).
@@ -525,11 +811,13 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            Arc::new(NullAocsEnvironment),
+            1.0,
             SEED,
         )
         .expect("pipeline builds");
         pipeline.initialize(0.0).expect("initialize");
-        pipeline.tick(&truth_at(0.0), 1.0).expect("tick");
+        pipeline.tick(&[truth_at(0.0)], 1.0).expect("tick");
 
         let alpha_first = alpha_draws.lock().expect("lock")[0];
         let beta_first = beta_draws.lock().expect("lock")[0];
@@ -555,11 +843,13 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            Arc::new(NullAocsEnvironment),
+            1.0,
             SEED,
         )
         .expect("pipeline builds");
         solo.initialize(0.0).expect("initialize");
-        solo.tick(&truth_at(0.0), 1.0).expect("tick");
+        solo.tick(&[truth_at(0.0)], 1.0).expect("tick");
         assert_eq!(
             beta_only_draws.lock().expect("lock")[0].to_bits(),
             beta_first.to_bits(),
@@ -577,6 +867,8 @@ mod tests {
             inertial_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            Arc::new(NullAocsEnvironment),
+            1.0,
             SEED,
         )
         .err()
@@ -596,6 +888,8 @@ mod tests {
                 resets: Arc::clone(&resets),
             }),
             identity_triad_allocator(),
+            Arc::new(NullAocsEnvironment),
+            1.0,
             SEED,
         )
         .expect("pipeline builds");
@@ -608,10 +902,10 @@ mod tests {
         );
 
         // Run past the mode transition at t = 100 s.
-        let first = pipeline.tick(&truth_at(0.0), 1.0).expect("tick at 0");
+        let first = pipeline.tick(&[truth_at(0.0)], 1.0).expect("tick at 0");
         assert!(first.mode_transition.is_none());
         assert_eq!(first.active_mode, "inertial_hold");
-        let second = pipeline.tick(&truth_at(100.0), 1.0).expect("tick at 100");
+        let second = pipeline.tick(&[truth_at(100.0)], 1.0).expect("tick at 100");
         assert!(second.mode_transition.is_some());
         assert_eq!(second.active_mode, "lvlh_hold");
 
@@ -619,13 +913,178 @@ mod tests {
         // must be forgotten — no spurious transition record on the first
         // tick after the restart.
         pipeline.initialize(0.0).expect("re-initialize");
-        let restarted = pipeline.tick(&truth_at(0.0), 1.0).expect("tick after restart");
+        let restarted = pipeline.tick(&[truth_at(0.0)], 1.0).expect("tick after restart");
         assert!(
             restarted.mode_transition.is_none(),
             "first tick after re-initialization is a first activation, \
              not a transition out of the stale mode",
         );
         assert_eq!(restarted.active_mode, "inertial_hold");
+    }
+
+    #[test]
+    fn cadence_samples_5x_sensor_every_sub_sample_and_divisor_2_on_even_ticks() {
+        let (fast, fast_draws) = logging_sensor_at_rate("fast", star_kind(), 5.0);
+        let (slow, slow_draws) = logging_sensor_at_rate("slow", star_kind(), 0.5);
+        let mut pipeline = FswPipeline::new(
+            vec![fast, slow],
+            Box::new(PerfectNav::new()),
+            inertial_mode_manager(),
+            pd_controller(),
+            identity_triad_allocator(),
+            Arc::new(NullAocsEnvironment),
+            1.0,
+            SEED,
+        )
+        .expect("pipeline builds");
+        pipeline.initialize(0.0).expect("initialize");
+        let count = |draws: &Arc<Mutex<Vec<f64>>>| draws.lock().expect("draw log lock").len();
+
+        // Tick 0: a single boundary truth (the t_start sample). Both the
+        // 5x channel and the divisor-2 channel are due (tick 0 is due for
+        // every d).
+        pipeline.tick(&[truth_at(0.0)], 1.0).expect("tick 0");
+        assert_eq!(count(&fast_draws), 1, "5x sensor sampled at the t_start truth");
+        assert_eq!(count(&slow_draws), 1, "divisor-2 sensor due at tick 0");
+
+        // Tick 1: five sub-samples (interior grid plus boundary). The 5x
+        // channel is sampled at ALL of them; the divisor-2 channel is not
+        // due on an odd tick.
+        let truths: Vec<AttitudeTruth> =
+            [1.2, 1.4, 1.6, 1.8, 2.0].iter().map(|&t| truth_at(t)).collect();
+        pipeline.tick(&truths, 1.0).expect("tick 1");
+        assert_eq!(count(&fast_draws), 6, "5x sensor sampled at all 5 sub-samples");
+        assert_eq!(count(&slow_draws), 1, "divisor-2 sensor not due at tick 1");
+
+        // Tick 2: the divisor-2 channel is due again, at the boundary
+        // sample only.
+        let truths: Vec<AttitudeTruth> =
+            [2.2, 2.4, 2.6, 2.8, 3.0].iter().map(|&t| truth_at(t)).collect();
+        pipeline.tick(&truths, 1.0).expect("tick 2");
+        assert_eq!(count(&fast_draws), 11);
+        assert_eq!(count(&slow_draws), 2, "divisor-2 sensor due only on even ticks");
+    }
+
+    #[test]
+    fn non_integer_rate_ratios_rejected_at_assembly() {
+        // 3.3x the control rate: neither an integer multiplicity nor a
+        // divisor.
+        let (bad_fast, _) = logging_sensor_at_rate("bad-fast", star_kind(), 3.3);
+        let err = FswPipeline::new(
+            vec![bad_fast],
+            Box::new(PerfectNav::new()),
+            inertial_mode_manager(),
+            pd_controller(),
+            identity_triad_allocator(),
+            Arc::new(NullAocsEnvironment),
+            1.0,
+            SEED,
+        )
+        .err()
+        .expect("non-integer multiplicity must be rejected");
+        assert!(matches!(err, LeibnizError::Validation(_)));
+        let message = err.to_string();
+        assert!(message.contains("bad-fast"), "message names the sensor: {message}");
+        assert!(message.contains("integer"), "message names the rule: {message}");
+
+        // 0.3x the control rate: 1/r = 3.33... is not an integer divisor.
+        let (bad_slow, _) = logging_sensor_at_rate("bad-slow", star_kind(), 0.3);
+        let err = FswPipeline::new(
+            vec![bad_slow],
+            Box::new(PerfectNav::new()),
+            inertial_mode_manager(),
+            pd_controller(),
+            identity_triad_allocator(),
+            Arc::new(NullAocsEnvironment),
+            1.0,
+            SEED,
+        )
+        .err()
+        .expect("non-integer divisor must be rejected");
+        assert!(matches!(err, LeibnizError::Validation(_)));
+        assert!(err.to_string().contains("bad-slow"));
+    }
+
+    #[test]
+    fn distinct_interior_multiplicities_rejected_at_assembly() {
+        let (five_x, _) = logging_sensor_at_rate("five-x", gyro_kind(0.1), 5.0);
+        let (three_x, _) = logging_sensor_at_rate("three-x", gyro_kind(0.2), 3.0);
+        let err = FswPipeline::new(
+            vec![five_x, three_x],
+            Box::new(PerfectNav::new()),
+            inertial_mode_manager(),
+            pd_controller(),
+            identity_triad_allocator(),
+            Arc::new(NullAocsEnvironment),
+            1.0,
+            SEED,
+        )
+        .err()
+        .expect("a second distinct interior multiplicity must be rejected");
+        assert!(matches!(err, LeibnizError::Validation(_)));
+        let message = err.to_string();
+        assert!(message.contains("five-x") && message.contains("three-x"));
+    }
+
+    #[test]
+    fn dropout_records_carry_the_due_sample_time() {
+        let mut pipeline = FswPipeline::new(
+            vec![Box::new(AlwaysDropoutSensor {
+                name: "drop".to_string(),
+                rate_hz: 2.0,
+            })],
+            Box::new(PerfectNav::new()),
+            inertial_mode_manager(),
+            pd_controller(),
+            identity_triad_allocator(),
+            Arc::new(NullAocsEnvironment),
+            1.0,
+            SEED,
+        )
+        .expect("pipeline builds");
+        pipeline.initialize(0.0).expect("initialize");
+
+        let output = pipeline
+            .tick(&[truth_at(0.5), truth_at(1.0)], 1.0)
+            .expect("tick with a dropping sensor still runs");
+        assert_eq!(output.dropouts.len(), 2, "one dropout per due sub-sample");
+        assert_eq!(
+            output.dropouts[0],
+            SensorDropoutRecord {
+                t_s: 0.5,
+                sensor: "drop".to_string(),
+            },
+        );
+        assert_eq!(output.dropouts[1].t_s.to_bits(), 1.0f64.to_bits());
+        assert_eq!(output.dropouts[1].sensor, "drop");
+    }
+
+    #[test]
+    fn non_increasing_truth_times_rejected() {
+        let mut pipeline = FswPipeline::new(
+            Vec::new(),
+            Box::new(PerfectNav::new()),
+            inertial_mode_manager(),
+            pd_controller(),
+            identity_triad_allocator(),
+            Arc::new(NullAocsEnvironment),
+            1.0,
+            SEED,
+        )
+        .expect("pipeline builds");
+        pipeline.initialize(0.0).expect("initialize");
+        assert!(matches!(
+            pipeline.tick(&[], 1.0),
+            Err(LeibnizError::Validation(_))
+        ));
+        assert!(matches!(
+            pipeline.tick(&[truth_at(1.0), truth_at(1.0)], 1.0),
+            Err(LeibnizError::Validation(_))
+        ));
+        assert!(matches!(
+            pipeline.tick(&[truth_at(1.0), truth_at(0.5)], 1.0),
+            Err(LeibnizError::Validation(_))
+        ));
     }
 
     #[test]
@@ -636,6 +1095,8 @@ mod tests {
             two_mode_manager(),
             pd_controller(),
             identity_triad_allocator(),
+            Arc::new(NullAocsEnvironment),
+            1.0,
             SEED,
         )
         .expect("pipeline builds");
@@ -650,7 +1111,7 @@ mod tests {
         // Tick into the LVLH mode, then evaluate the terminal reference at
         // a LATER time: it must be the LVLH reference AT that time (the
         // rotating frame has advanced), not a repeat of the tick reference.
-        let tick = pipeline.tick(&truth_at(100.0), 1.0).expect("tick at 100");
+        let tick = pipeline.tick(&[truth_at(100.0)], 1.0).expect("tick at 100");
         assert_eq!(tick.active_mode, "lvlh_hold");
 
         let dt = 5.0;
