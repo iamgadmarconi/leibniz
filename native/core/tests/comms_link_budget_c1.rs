@@ -37,6 +37,7 @@ use native_core::{
     environment::{
         bodies::BodyRegistry,
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
+        rf::RfPropagationConfig,
         spice::SpiceBackend,
     },
     mission::comms::{
@@ -445,6 +446,7 @@ fn service_public_surface_smoke() {
         required_ebn0_db: 4.4,
         time_span: (0.0, 600.0),
         sample_step_s: 60.0,
+        rf_propagation: RfPropagationConfig::FreeSpaceOnly,
     };
 
     let spice = IdentitySpice;

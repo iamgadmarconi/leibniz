@@ -8,9 +8,12 @@
 //! `metadata().epoch_et` and the `StateProvider` impl handles the
 //! offset); range km; `margin_db = achieved - required`; azimuth from
 //! North toward East in `[0, 2*pi)` (inherited from `TopocentricFrame`);
-//! C1 samples use the IdealPointing seam (`LinkSample::ideal_free_space`).
-//! Fully deterministic (no RNG): bit-identical replay is a test
-//! invariant.
+//! samples keep the IdealPointing angles (both off-boresight 0.0, the C9
+//! seam) while the atmospheric term is supplied per sample by the
+//! `environment/rf` model selected by `rf_propagation` (C3):
+//! `FreeSpaceOnly` returns exactly 0.0 and reproduces the C1 chain
+//! bit-identically. Fully deterministic (no RNG): bit-identical replay is
+//! a test invariant.
 
 use crate::{
     analysis::access::StateProvider,
@@ -19,8 +22,9 @@ use crate::{
         network::terminal::GroundTerminalSpec,
     },
     dynamics::{dynamics::context::UnitSystem, trajectory::Trajectory},
-    environment::frames::{
-        FrameAxes, FrameOrigin, TopocentricFrame, orientation::j2000_to_axes_rotation,
+    environment::{
+        frames::{FrameAxes, FrameOrigin, TopocentricFrame, orientation::j2000_to_axes_rotation},
+        rf::{RfPropagationConfig, build_rf_propagation},
     },
     math::numerics::math::mul_mat3_vec3,
     mission::comms::{AntennaSpec, CommsSubsystem, ReceiverSpec, TransmitterSpec},
@@ -78,6 +82,12 @@ pub struct LinkBudgetRequest {
     pub time_span: (f64, f64),
     /// Sample step, seconds (strictly positive).
     pub sample_step_s: f64,
+    /// RF propagation model configuration; `FreeSpaceOnly` reproduces the
+    /// C1 free-space chain bit-identically (C3 seam). `ItuAnalytic` has
+    /// stated carrier frequency-validity windows ([1, 57] GHz gaseous;
+    /// [1, 40] GHz for an active rain term): validation rejects requests
+    /// whose resolved transmitter carrier falls outside them.
+    pub rf_propagation: RfPropagationConfig,
 }
 
 /// The end searched for spacecraft-side elements in error messages.
@@ -124,12 +134,7 @@ fn missing_antenna_error(
 /// direction-resolution logic).
 pub(crate) fn resolve_link_ends(
     request: &LinkBudgetRequest,
-) -> LeibnizResult<(
-    &TransmitterSpec,
-    &AntennaSpec,
-    &ReceiverSpec,
-    &AntennaSpec,
-)> {
+) -> LeibnizResult<(&TransmitterSpec, &AntennaSpec, &ReceiverSpec, &AntennaSpec)> {
     let phrase = direction_phrase(request.direction);
     match request.direction {
         LinkDirection::Downlink => {
@@ -156,18 +161,24 @@ pub(crate) fn resolve_link_ends(
                         phrase,
                     )
                 })?;
-            let receiver = request.terminal.receiver(&request.receiver).ok_or_else(|| {
-                missing_element_error("receiver", &request.receiver, GROUND_END, phrase)
-            })?;
-            let rx_antenna = request.terminal.antenna(receiver.antenna()).ok_or_else(|| {
-                missing_antenna_error(
-                    "receiver",
-                    receiver.name(),
-                    receiver.antenna(),
-                    GROUND_END,
-                    phrase,
-                )
-            })?;
+            let receiver = request
+                .terminal
+                .receiver(&request.receiver)
+                .ok_or_else(|| {
+                    missing_element_error("receiver", &request.receiver, GROUND_END, phrase)
+                })?;
+            let rx_antenna = request
+                .terminal
+                .antenna(receiver.antenna())
+                .ok_or_else(|| {
+                    missing_antenna_error(
+                        "receiver",
+                        receiver.name(),
+                        receiver.antenna(),
+                        GROUND_END,
+                        phrase,
+                    )
+                })?;
             Ok((transmitter, tx_antenna, receiver, rx_antenna))
         }
         LinkDirection::Uplink => {
@@ -253,9 +264,10 @@ impl Validatable for LinkBudgetRequest {
         let (transmitter, tx_antenna, receiver, rx_antenna) = resolve_link_ends(&self)?;
 
         // 4. LinkBudget::from_ends is the single source of numeric truth
-        //    for frequency/power/rate bounds; the built budget is
-        //    discarded (compute rebuilds it after into_inner()).
-        LinkBudget::from_ends(
+        //    for frequency/power/rate bounds; the built budget is only
+        //    used for the carrier check below and then discarded
+        //    (compute rebuilds it after into_inner()).
+        let budget = LinkBudget::from_ends(
             transmitter,
             tx_antenna,
             receiver,
@@ -263,6 +275,18 @@ impl Validatable for LinkBudgetRequest {
             self.bit_rate_bps,
             self.required_ebn0_db,
         )?;
+
+        // 4.5. RF propagation config: bad configs are rejected at the
+        //      request boundary with the core `environment/rf` message
+        //      (single validation source; the factory re-validates).
+        //      The carrier is known here too, so an `ItuAnalytic` model
+        //      whose frequency-validity windows exclude the resolved
+        //      transmitter carrier is rejected loudly instead of letting
+        //      eval silently flat-clamp it (e.g. a 94 GHz carrier
+        //      evaluated at the 57 GHz oxygen shoulder).
+        self.rf_propagation.validate()?;
+        self.rf_propagation
+            .validate_carrier_frequency_hz(budget.frequency_hz())?;
 
         // 5. Time span and step.
         let (start, end) = self.time_span;
@@ -379,7 +403,10 @@ impl LinkBudgetSeries {
 
     /// Number of samples at or above the station's elevation mask.
     pub fn visible_sample_count(&self) -> usize {
-        self.samples.iter().filter(|s| s.above_min_elevation).count()
+        self.samples
+            .iter()
+            .filter(|s| s.above_min_elevation)
+            .count()
     }
 
     /// Number of samples where the link closes at the default threshold:
@@ -420,6 +447,11 @@ impl LinkAnalysisService {
                 request.required_ebn0_db,
             )?;
 
+            // Build the RF propagation model once for the whole pass
+            // (already validated at the request boundary; the factory
+            // re-validates as its own single-source contract).
+            let rf_model = build_rf_propagation(&request.rf_propagation)?;
+
             // Precompute the station topocentric frame and body-fixed axes
             // once; only the per-epoch rotation varies inside the loop.
             let station = request.terminal.station();
@@ -449,10 +481,20 @@ impl LinkAnalysisService {
                 let xf = j2000_to_axes_rotation(&body_axes, t_et_s, &ctx, None)?;
                 let sc_ecef = mul_mat3_vec3(xf.rotation, [state[0], state[1], state[2]]);
                 let aer = topo.azelrange(sc_ecef);
-                // IdealPointing v1 assumption: zero off-boresight at both
-                // ends and the C3 atmospheric placeholder 0.0; C9 injects
-                // attitude-driven angles through this same seam.
-                let breakdown = budget.evaluate(&LinkSample::ideal_free_space(aer.range_km));
+                // IdealPointing angles remain 0.0 (the C9 seam); the
+                // atmospheric term is now supplied per sample by
+                // `environment/rf` (elevation and frequency dependent; the
+                // `FreeSpaceOnly` model returns exactly 0.0, preserving C1
+                // bit-identically). Below-mask samples get the
+                // floor-clamped attenuation on physically meaningless rows,
+                // already flagged by `above_min_elevation`.
+                let breakdown = budget.evaluate(&LinkSample {
+                    range_km: aer.range_km,
+                    tx_off_boresight_rad: 0.0,
+                    rx_off_boresight_rad: 0.0,
+                    atmospheric_db: rf_model
+                        .attenuation_db(budget.frequency_hz(), aer.elevation_rad),
+                });
                 samples.push(LinkBudgetSamplePoint {
                     t_et_s,
                     azimuth_rad: aer.azimuth_rad,
@@ -487,6 +529,7 @@ mod tests {
         environment::{
             bodies::BodyRegistry,
             frames::{Frame, FrameOrigin, InertialAxes},
+            rf::RainPolarization,
             spice::SpiceBackend,
         },
         mission::comms::{Polarization, ReceiverNoise},
@@ -616,14 +659,8 @@ mod tests {
             ])
             .expect("antennas should validate")
             .with_transmitters(vec![
-                TransmitterSpec::new(
-                    "sc-tx",
-                    SC_FREQUENCY_HZ,
-                    SC_POWER_W,
-                    SC_LINE_LOSS_DB,
-                    "hga",
-                )
-                .expect("spacecraft transmitter should build"),
+                TransmitterSpec::new("sc-tx", SC_FREQUENCY_HZ, SC_POWER_W, SC_LINE_LOSS_DB, "hga")
+                    .expect("spacecraft transmitter should build"),
             ])
             .expect("transmitters should validate")
             .with_receivers(vec![
@@ -647,11 +684,7 @@ mod tests {
     /// for every interior fraction `f`, and the geometry oracle asserts
     /// the range (hence FSPL) bit-exactly. Knot queries reproduce the
     /// stored state bit-for-bit.
-    fn pinned_trajectory(
-        position: [f64; 3],
-        origin: FrameOrigin,
-        units: UnitSystem,
-    ) -> Trajectory {
+    fn pinned_trajectory(position: [f64; 3], origin: FrameOrigin, units: UnitSystem) -> Trajectory {
         let times: Vec<f64> = (0..=10).map(|i| 60.0 * i as f64).collect();
         let mut states = Vec::with_capacity(times.len() * 6);
         for _ in 0..times.len() {
@@ -681,6 +714,71 @@ mod tests {
         )
     }
 
+    /// Straight-line pass over [0, 600] s: position
+    /// `[7378.137, -1500 + 5*t, 0]` km earth-centered J2000 with a knot
+    /// every 60 s (every grid sample of the tests hits a knot exactly).
+    /// Under the identity rotation the station-relative geometry has
+    /// closed forms: `range = sqrt(1000^2 + y^2)` and
+    /// `elevation = asin(1000/range)`, so every sample is above the
+    /// horizon and the elevation sweeps from about 33.7 deg (the ends) up
+    /// to 90 deg (t = 300 s).
+    fn passing_trajectory() -> Trajectory {
+        let times: Vec<f64> = (0..=10).map(|i| 60.0 * i as f64).collect();
+        let mut states = Vec::with_capacity(times.len() * 6);
+        for &t in &times {
+            states.extend_from_slice(&[7378.137, -1500.0 + 5.0 * t, 0.0, 0.0, 5.0, 0.0]);
+        }
+        let frame = Frame {
+            origin: FrameOrigin::CentralBody("earth".into()),
+            axes: FrameAxes::Inertial(InertialAxes::J2000),
+        };
+        let meta = TrajectoryMetadata {
+            epoch_et: Some(0.0),
+            state_layout: StateLayout::Translational6,
+            accepted_steps: times.len(),
+            rejected_steps: 0,
+        };
+        Trajectory::new(
+            times,
+            states,
+            6,
+            frame,
+            UnitSystem::DimensionalKm,
+            meta,
+            None,
+        )
+        .expect("fixture trajectory should build")
+    }
+
+    /// The fixed C3 `ItuAnalytic` test configuration (water vapor 7.5
+    /// g/m^3, rain 25.0 mm/h at 0.01 percent exceedance, 4.0 km rain
+    /// height, circular polarization).
+    fn itu_config() -> RfPropagationConfig {
+        RfPropagationConfig::ItuAnalytic {
+            water_vapor_density_g_m3: 7.5,
+            rain_rate_mm_h: 25.0,
+            rain_exceedance_percent: 0.01,
+            rain_height_km: 4.0,
+            rain_polarization: RainPolarization::Circular,
+        }
+    }
+
+    /// Rebuild the request's budget exactly the way the service does
+    /// (single-home resolver + from_ends), for in-test oracles.
+    fn budget_of(request: &LinkBudgetRequest) -> LinkBudget {
+        let (transmitter, tx_antenna, receiver, rx_antenna) =
+            resolve_link_ends(request).expect("fixture ends should resolve");
+        LinkBudget::from_ends(
+            transmitter,
+            tx_antenna,
+            receiver,
+            rx_antenna,
+            request.bit_rate_bps,
+            request.required_ebn0_db,
+        )
+        .expect("fixture budget should build")
+    }
+
     fn downlink_request() -> LinkBudgetRequest {
         LinkBudgetRequest {
             trajectory: overhead_trajectory(),
@@ -693,6 +791,7 @@ mod tests {
             required_ebn0_db: REQUIRED_EBN0_DB,
             time_span: (0.0, 600.0),
             sample_step_s: 60.0,
+            rf_propagation: RfPropagationConfig::FreeSpaceOnly,
         }
     }
 
@@ -1052,5 +1151,204 @@ mod tests {
         for (i, (a, b)) in first.samples.iter().zip(second.samples.iter()).enumerate() {
             assert_eq!(sample_bits(a), sample_bits(b), "sample {i} differs");
         }
+    }
+
+    /// MILESTONE KEY TEST (C3 FreeSpaceOnly regression, tolerance 0):
+    /// a series computed with `rf_propagation = FreeSpaceOnly` has every
+    /// `breakdown.atmospheric_db` bit-equal to 0.0 and every `margin_db`
+    /// bit-equal to the in-test C1 recompute
+    /// `budget.evaluate(LinkSample::ideal_free_space(range)).margin_db` —
+    /// the C1 chain is reproduced BIT-IDENTICALLY.
+    #[test]
+    fn free_space_only_bit_identical_to_c1() {
+        let mut request = downlink_request();
+        request.trajectory = passing_trajectory();
+        let budget = budget_of(&request);
+        let series = compute_with_identity_spice(request).expect("compute should succeed");
+        assert_eq!(series.len(), 11);
+
+        for (i, sample) in series.samples.iter().enumerate() {
+            assert_eq!(
+                sample.breakdown.atmospheric_db.to_bits(),
+                0.0_f64.to_bits(),
+                "sample {i} atmospheric term must be exactly +0.0"
+            );
+            let expected_margin_db = budget
+                .evaluate(&LinkSample::ideal_free_space(sample.range_km))
+                .margin_db;
+            assert_eq!(
+                sample.breakdown.margin_db.to_bits(),
+                expected_margin_db.to_bits(),
+                "sample {i} margin {} vs C1 recompute {expected_margin_db}",
+                sample.breakdown.margin_db
+            );
+        }
+    }
+
+    /// Two identical requests differing ONLY in `rf_propagation`
+    /// (FreeSpaceOnly vs the fixed ItuAnalytic fixture): per sample the
+    /// margin drop equals the reported atmospheric term (1e-12 absolute),
+    /// the reported term bit-equals a direct call of the public factory
+    /// model at (budget frequency, sample elevation), attenuation is
+    /// strictly positive at every above-horizon sample, and the
+    /// lowest-elevation sample sees strictly more loss than the highest
+    /// (elevation dependence non-vacuous).
+    #[test]
+    fn itu_margin_drop_equals_attenuation() {
+        let mut free_request = downlink_request();
+        free_request.trajectory = passing_trajectory();
+        let mut itu_request = free_request.clone();
+        itu_request.rf_propagation = itu_config();
+
+        let budget = budget_of(&itu_request);
+        let model = build_rf_propagation(&itu_config()).expect("itu model should build");
+
+        let free = compute_with_identity_spice(free_request).expect("free-space run");
+        let itu = compute_with_identity_spice(itu_request).expect("itu run");
+        assert_eq!(free.len(), itu.len());
+        assert!(!itu.is_empty());
+
+        let mut lowest: Option<&LinkBudgetSamplePoint> = None;
+        let mut highest: Option<&LinkBudgetSamplePoint> = None;
+        for (i, (f, a)) in free.samples.iter().zip(itu.samples.iter()).enumerate() {
+            // Identical geometry columns (the model only enters the chain).
+            assert_eq!(f.elevation_rad.to_bits(), a.elevation_rad.to_bits());
+            assert_eq!(f.range_km.to_bits(), a.range_km.to_bits());
+
+            // Margin drop = atmospheric term, 1e-12 absolute.
+            let drop_db = f.breakdown.margin_db - a.breakdown.margin_db;
+            assert!(
+                (drop_db - a.breakdown.atmospheric_db).abs() <= 1e-12,
+                "sample {i}: margin drop {drop_db} dB vs atmospheric {} dB",
+                a.breakdown.atmospheric_db
+            );
+
+            // The reported term bit-equals the public factory model.
+            let expected_db = model.attenuation_db(budget.frequency_hz(), a.elevation_rad);
+            assert_eq!(
+                a.breakdown.atmospheric_db.to_bits(),
+                expected_db.to_bits(),
+                "sample {i}: reported {} dB vs factory model {expected_db} dB",
+                a.breakdown.atmospheric_db
+            );
+
+            // Every fixture sample is above the horizon: attenuation must
+            // be strictly positive there.
+            assert!(a.elevation_rad > 0.0, "sample {i} must be above-horizon");
+            assert!(
+                a.breakdown.atmospheric_db > 0.0,
+                "sample {i}: above-horizon attenuation must be strictly positive"
+            );
+
+            if lowest.is_none_or(|s| a.elevation_rad < s.elevation_rad) {
+                lowest = Some(a);
+            }
+            if highest.is_none_or(|s| a.elevation_rad > s.elevation_rad) {
+                highest = Some(a);
+            }
+        }
+
+        // Elevation dependence non-vacuous: strictly more loss at the
+        // lowest-elevation sample than at the highest.
+        let lowest = lowest.expect("series is non-empty");
+        let highest = highest.expect("series is non-empty");
+        assert!(lowest.elevation_rad < highest.elevation_rad);
+        assert!(
+            lowest.breakdown.atmospheric_db > highest.breakdown.atmospheric_db,
+            "attenuation at {} rad ({} dB) must exceed attenuation at {} rad ({} dB)",
+            lowest.elevation_rad,
+            lowest.breakdown.atmospheric_db,
+            highest.elevation_rad,
+            highest.breakdown.atmospheric_db
+        );
+    }
+
+    /// A request carrying an out-of-window ItuAnalytic field is rejected
+    /// at the request boundary with the core message naming the field
+    /// (validation step 4.5).
+    #[test]
+    fn validate_rejects_bad_rf_config() {
+        let mut request = downlink_request();
+        request.rf_propagation = RfPropagationConfig::ItuAnalytic {
+            water_vapor_density_g_m3: -1.0,
+            rain_rate_mm_h: 25.0,
+            rain_exceedance_percent: 0.01,
+            rain_height_km: 4.0,
+            rain_polarization: RainPolarization::Circular,
+        };
+        expect_rejection(request, "water_vapor_density_g_m3");
+    }
+
+    /// Downlink request whose spacecraft transmitter carrier is
+    /// `frequency_hz` and whose RF propagation is `rf_propagation`
+    /// (single-transmitter chain, otherwise the fixture values).
+    fn request_with_carrier(
+        frequency_hz: f64,
+        rf_propagation: RfPropagationConfig,
+    ) -> LinkBudgetRequest {
+        let mut request = downlink_request();
+        request.spacecraft_comms = CommsSubsystem::new()
+            .with_antennas(spacecraft_subsystem().antennas().to_vec())
+            .expect("antennas should validate")
+            .with_transmitters(vec![
+                TransmitterSpec::new("sc-tx", frequency_hz, SC_POWER_W, SC_LINE_LOSS_DB, "hga")
+                    .expect("transmitter should build"),
+            ])
+            .expect("transmitters should validate");
+        request.rf_propagation = rf_propagation;
+        request
+    }
+
+    /// A request selecting an `ItuAnalytic` model whose validity windows
+    /// exclude the resolved transmitter carrier is rejected loudly at
+    /// the request boundary (validation step 4.5) instead of letting
+    /// eval silently flat-clamp the carrier: 94 GHz (W-band) violates
+    /// the gaseous [1, 57] GHz window, and 45 GHz (Q/V-band) violates
+    /// the rain [1, 40] GHz window only while rain is active. The same
+    /// carriers pass with `FreeSpaceOnly` (no atmospheric fit).
+    #[test]
+    fn validate_rejects_out_of_window_itu_carrier() {
+        let itu_rain = itu_config();
+        let itu_no_rain = RfPropagationConfig::ItuAnalytic {
+            water_vapor_density_g_m3: 7.5,
+            rain_rate_mm_h: 0.0,
+            rain_exceedance_percent: 0.01,
+            rain_height_km: 4.0,
+            rain_polarization: RainPolarization::Circular,
+        };
+
+        // W-band carrier: outside the gaseous window with or without rain.
+        expect_rejection(
+            request_with_carrier(94.0e9, itu_rain),
+            "gaseous model validity window [1, 57] GHz",
+        );
+        expect_rejection(
+            request_with_carrier(94.0e9, itu_no_rain),
+            "gaseous model validity window [1, 57] GHz",
+        );
+
+        // Q/V-band carrier: inside the gaseous window, outside the rain
+        // window — rejected only while the rain term is active.
+        expect_rejection(
+            request_with_carrier(45.0e9, itu_rain),
+            "rain model validity window [1, 40] GHz",
+        );
+        request_with_carrier(45.0e9, itu_no_rain)
+            .validate()
+            .expect("gaseous-only 45 GHz carrier should validate");
+
+        // FreeSpaceOnly imposes no window: the 94 GHz request computes.
+        let series = compute_with_identity_spice(request_with_carrier(
+            94.0e9,
+            RfPropagationConfig::FreeSpaceOnly,
+        ))
+        .expect("free-space 94 GHz carrier should compute");
+        assert_eq!(series.len(), 11);
+
+        // The fixture X-band carrier stays valid with the full ItuAnalytic
+        // model (regression guard for the new check).
+        request_with_carrier(SC_FREQUENCY_HZ, itu_config())
+            .validate()
+            .expect("X-band carrier should stay valid");
     }
 }

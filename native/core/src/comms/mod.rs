@@ -3,9 +3,10 @@
 //! Frozen conventions: dB math single home `comms/link/units.rs`;
 //! `margin_db = achieved - required` and a link closes iff
 //! `margin_db >= closure_threshold_db`; C1 evaluates with the documented
-//! IdealPointing assumption (zero off-boresight at both ends, atmospheric
-//! 0.0) through the `LinkSample` seam where C3 atmospheric losses and C9
-//! attitude-driven angles are injected; time is TDB `et` seconds. C2 adds
+//! IdealPointing assumption (zero off-boresight at both ends) through the
+//! `LinkSample` seam; C3 atmospheric losses are injected through the seam
+//! by `environment/rf` (landed at C3), and C9 injects attitude-driven
+//! angles the same way; time is TDB `et` seconds. C2 adds
 //! RF-feasible contact windows (elevation AND link-closure AND optional
 //! extras through the unchanged access engine) and the modem-home
 //! first-order Doppler placeholder.

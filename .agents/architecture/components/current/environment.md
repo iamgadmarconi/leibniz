@@ -11,6 +11,11 @@ Comms C0 adds a third single home: `environment/frames/topocentric.rs`
 azimuth gap fix). See the
 [Topocentric Frames Module (C0)](#topocentric-frames-module-c0) section below.
 
+Comms C3 adds a fourth single home: the `environment/rf/` module
+(atmospheric RF propagation models, consumed by the C1/C2 comms link chain
+through the `LinkSample` seam). See the
+[RF Propagation Module (C3)](#rf-propagation-module-c3) section below.
+
 ## Native Core
 
 ### Source Files
@@ -267,6 +272,124 @@ Types `TopocentricFrame`, `AzElRange`, `AzElRangeRates` are re-exported at
   worked-example values (1e-12) and analytic-vs-central-finite-difference
   rate agreement (1e-6) in the module tests.
 
+## RF Propagation Module (C3)
+
+### Overview
+
+`native/core/src/environment/rf/` is the single home for atmospheric RF
+propagation models (frozen comms-plan mandate: atmospheric attenuation
+lives ONLY here). Inputs are Hz (carrier frequency) and rad (station-local
+elevation); outputs are dB. The module mirrors the `environment/magnetics`
+factory pattern exactly: a `Send + Sync` strategy trait
+(`RfPropagationModel`), a pure-data closed config enum
+(`RfPropagationConfig`), and a `build_rf_propagation` factory whose match
+has no wildcard arm. The eval hot path is fail-soft (never panics, never
+NaN, degenerate input returns exactly 0.0) while `validate` fails loudly at
+build time — the magnetics eval/validate split.
+
+Two models: `FreeSpaceOnly` (the null atmosphere — exactly 0.0 dB for
+EVERY input, reproducing the C1/C2 free-space chain bit-identically; this
+is the final behavior, not a placeholder) and `ItuAnalytic` (analytic
+gaseous dry-air + water-vapor attenuation composed with rain attenuation).
+The analytic slant-path scaling has a documented 5 degree elevation
+validity floor (`ELEVATION_VALIDITY_FLOOR_RAD`): the cosecant scaling is
+clamped FLAT below it (bit-exactly equal to the floor value), keeping the
+attenuation continuous in elevation — which the Brent root refinement in
+the access engine requires.
+
+Sources: ITU-R P.676-3 Annex 2 analytic approximations for the gaseous
+fits (also reproduced in Ippolito, *Satellite Communications Systems
+Engineering*, ch. 8), the ITU-R P.838-3 embedded regression-coefficient
+table (13 spot-frequency rows) for rain, and the classic ITU-R P.618
+effective-path and exceedance-probability closed forms — ALL coefficients
+are embedded in source with citation comments; no file I/O (plan mandate).
+Consumers: `LinkAnalysisService`, `ContactService`, and
+`LinkClosureConstraint` inject the per-instant attenuation through the
+frozen `LinkSample.atmospheric_db` seam (see [comms.md](comms.md)).
+
+### Source Files
+
+- `native/core/src/environment/rf/mod.rs` — `RfPropagationModel` trait,
+  `RfPropagationConfig`, `RainPolarization`, `build_rf_propagation`,
+  `ELEVATION_VALIDITY_FLOOR_RAD`, validation windows
+- `native/core/src/environment/rf/free_space.rs` — `FreeSpaceOnlyModel`
+  (the null atmosphere)
+- `native/core/src/environment/rf/gaseous.rs` — ITU-R P.676-style gaseous
+  (dry air + water vapor) specific/zenith/slant attenuation (pub fns)
+- `native/core/src/environment/rf/rain.rs` — ITU-R P.838-3 coefficients +
+  P.618-style rain specific/path/exceedance/slant attenuation (pub fns)
+- `native/core/src/environment/rf/itu.rs` — `ItuAnalyticModel`
+  (gaseous + rain composite)
+
+### Public Types
+
+| Type | Location | Description |
+|------|----------|-------------|
+| `RfPropagationModel` (trait) | `native/core/src/environment/rf/mod.rs:39` | Strategy: `model_id()` + `attenuation_db(frequency_hz, elevation_rad)` → dB; pure, never panics, never returns NaN/negative/infinite; degenerate input yields exactly 0.0; continuous in elevation (Brent-refinable); `Send + Sync` |
+| `RfPropagationConfig` | `native/core/src/environment/rf/mod.rs:54` | Pure-data closed config enum (`Copy`): `FreeSpaceOnly`, `ItuAnalytic {water_vapor_density_g_m3, rain_rate_mm_h, rain_exceedance_percent, rain_height_km, rain_polarization}` |
+| `RainPolarization` | `native/core/src/environment/rf/mod.rs:46` | Rain coefficient-family selector: `Horizontal` / `Vertical` / `Circular` |
+| `ELEVATION_VALIDITY_FLOOR_RAD` | `native/core/src/environment/rf/mod.rs:29` | 5 degrees in rad — the documented validity floor of the analytic slant-path scaling; cosecant scaling clamps FLAT (bit-exactly) below it |
+| `FreeSpaceOnlyModel` | `native/core/src/environment/rf/free_space.rs:15` | The null atmosphere (`model_id "free_space_only"`): exactly 0.0 dB for EVERY input — the bit-identical C1/C2 free-space reproduction guarantee |
+| `ItuAnalyticModel` | `native/core/src/environment/rf/itu.rs:22` | Analytic composite (`model_id "itu_analytic"`): total attenuation = P.676-style gaseous slant term + P.838/P.618-style rain slant term at the frozen construction parameters |
+
+### Public API
+
+| Function / Method | Location | Description |
+|--------------------|----------|-------------|
+| `RfPropagationConfig::validate` | `native/core/src/environment/rf/mod.rs:82` | Loud build-time validation: every `ItuAnalytic` numeric field finite and inside its inclusive window (see Validation Rules); rejections name the field, both bounds, and the got value |
+| `build_rf_propagation` | `native/core/src/environment/rf/mod.rs:123` | Validated config → boxed `RfPropagationModel` (wildcard-free match; the factory entry point used by `LinkAnalysisService`, `ContactService`, and `LinkClosureConstraint`) |
+| `FreeSpaceOnlyModel::attenuation_db` (trait impl) | `native/core/src/environment/rf/free_space.rs:24` | Exactly 0.0 for every input — including NaN/±inf (bit-identical C1 reproduction; final behavior, not a placeholder) |
+| `ItuAnalyticModel::new` | `native/core/src/environment/rf/itu.rs:36` | Re-validates by constructing the `ItuAnalytic` config variant and calling `validate` (single-validation-source idiom, mirroring `DipoleFieldModel::new`) |
+| `ItuAnalyticModel::attenuation_db` (trait impl) | `native/core/src/environment/rf/itu.rs:75` | Gaseous slant + rain slant sum; non-finite/non-positive frequency or non-finite elevation returns exactly 0.0; a defensive final clamp keeps the total finite and at least 0.0 (never-negative keeps atmosphere contacts a subset of free-space contacts) |
+| `gaseous_specific_attenuation_dry_db_km` | `native/core/src/environment/rf/gaseous.rs:156` | Dry-air specific attenuation γ_o(f), dB/km (ITU-R P.676-3 Annex 2 fit, f below the 60 GHz oxygen complex) |
+| `gaseous_specific_attenuation_water_db_km` | `native/core/src/environment/rf/gaseous.rs:171` | Water-vapor specific attenuation γ_w(f, ρ), dB/km (P.676-3 Annex 2 fit; 22.2 / 183.3 / 325.4 GHz resonance lines) |
+| `gaseous_zenith_attenuation_db` | `native/core/src/environment/rf/gaseous.rs:196` | Zenith total via equivalent heights: `A = γ_o·h_o + γ_w·h_w(f)` with h_o = 6 km |
+| `gaseous_slant_attenuation_db` | `native/core/src/environment/rf/gaseous.rs:216` | Cosecant (flat-slab) slant scaling `A_zenith / sin(max(el, floor))` — flat below the 5 degree floor, continuous across it |
+| `rain_coefficients` | `native/core/src/environment/rf/rain.rs:130` | Power-law `(k, α)` at frequency/polarization: bit-exact at the 13 embedded P.838-3 spot rows, log-log interpolated strictly between them, flat-clamped into [1, 40] GHz; `Circular` = the P.838 τ = 45° combination of the interpolated H/V values |
+| `rain_specific_attenuation_db_km` | `native/core/src/environment/rf/rain.rs:163` | `γ_R = k·R^α` (P.838-3 power law); zero rain returns exactly 0.0 |
+| `rain_exceedance_scale` | `native/core/src/environment/rf/rain.rs:187` | Legacy P.618 closed form `0.12·p^−(0.546 + 0.043·log10 p)`, flat-clamped into [0.001, 5] percent; ≈1 at the 0.01 percent reference |
+| `rain_effective_path_km` | `native/core/src/environment/rf/rain.rs:214` | Slant path `h_R / sin(el_eff)` times the P.618 horizontal reduction factor `r = 1/(1 + L_G/L_0)`, `L_0 = 35·exp(−0.015·min(R, 100))`; same 5 degree floor/flat clamp as the gaseous module |
+| `rain_slant_attenuation_db` | `native/core/src/environment/rf/rain.rs:241` | Total rain attenuation `A = γ_R · L_s · r · scale(p)` |
+
+### Validation Rules and Caveats
+
+- **Parameter windows** (inclusive, enforced by `RfPropagationConfig::validate`
+  and re-checked by `ItuAnalyticModel::new`;
+  `native/core/src/environment/rf/mod.rs:69`-`:76`): water-vapor density
+  `[0, 50]` g/m³, rain rate `[0, 500]` mm/h, exceedance `[0.001, 5]`
+  percent, rain height `[0, 20]` km; every rejection names the field, both
+  bounds, and the offending value.
+- **Frequency clamp windows** (flat clamps — outside values bit-equal the
+  edge): gaseous `[1, 57]` GHz (the P.676-3 Annex 2 fit's stated range
+  below the 60 GHz oxygen complex;
+  `native/core/src/environment/rf/gaseous.rs:38`-`:44`), rain `[1, 40]` GHz
+  (the embedded P.838-3 table span;
+  `native/core/src/environment/rf/rain.rs:27`-`:28`, `:135`-`:140`).
+- **Fail-soft eval / loud validate split** (magnetics convention):
+  attenuation is ALWAYS finite and at least 0.0, never NaN; degenerate
+  input (non-finite/non-positive frequency, non-finite elevation,
+  non-finite/negative density, zero rain) returns exactly 0.0; pathological
+  guard-passing overflow saturates at `f64::MAX`
+  (`native/core/src/environment/rf/gaseous.rs:69`,
+  `native/core/src/environment/rf/rain.rs:66`).
+- **Continuity guarantee**: outputs are continuous in elevation — the
+  validity floor is a FLAT clamp, not a step — so the link-closure
+  switching function `g` stays Brent-refinable in the access engine
+  (`native/core/src/environment/rf/gaseous.rs:207`-`:211`,
+  `native/core/src/environment/rf/rain.rs:200`-`:204`).
+- **v1 simplifications** (documented, deliberate): flat-slab cosecant
+  gaseous scaling (no layered/refracted atmosphere model); the rain
+  polarization combination is elevation-independent (P.838 τ = 45° with the
+  elevation term dropped — exact for circular polarization;
+  `native/core/src/environment/rf/rain.rs:145`-`:152`); `rain_height_km` is
+  the rain-layer height ABOVE the station, so station altitude never enters
+  the model (`native/core/src/environment/rf/rain.rs:214`).
+- Published-anchor coverage (embedded, 0.1 dB class): DSN 810-005 zenith
+  gaseous classes at S/X band, the P.676 22.235 GHz water-line class, and
+  the 12 GHz / 42 mm/h rain worked value — see
+  `validation/VALIDATION_MATRIX.md`, section "Atmospheric RF Propagation
+  (C3) Native Cases"; external ITU baselines arrive with C10.
+
 ## Bindings (PyO3)
 
 ### Source Files
@@ -362,3 +485,10 @@ Types `TopocentricFrame`, `AzElRange`, `AzElRangeRates` are re-exported at
   section "Environmental Torques (M2)"
 - M2 validation coverage: `validation/VALIDATION_MATRIX.md`, section
   "Environmental Torques (M2) Native Cases"
+- C3 comms consumers of the RF propagation single home:
+  `native/core/src/comms/link/service.rs`, `native/core/src/comms/contacts.rs`,
+  `native/core/src/comms/constraints/link_closure.rs` — see
+  [comms.md](comms.md)
+- C3 validation coverage: `validation/VALIDATION_MATRIX.md`, section
+  "Atmospheric RF Propagation (C3) Native Cases";
+  `native/core/tests/comms_rf_atmosphere_c3.rs`

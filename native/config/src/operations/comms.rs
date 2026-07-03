@@ -16,6 +16,17 @@
 //! Margin sign is frozen: `margin_db = achieved - required`, and the link
 //! closes iff `margin_db >= closure_threshold_db`.
 //!
+//! Both operations accept an optional `rf_propagation` block (C3)
+//! selecting the atmospheric RF propagation model; absent means free
+//! space only (the C1/C2 behavior, bit-identically). The numeric windows
+//! are validated by core ([`RfPropagationConfig::validate`]), and the
+//! resolved transmitter carrier is cross-checked against the model's
+//! stated frequency-validity windows
+//! ([`RfPropagationConfig::validate_carrier_frequency_hz`]: 1 to 57 GHz
+//! for the `itu_analytic` gaseous fit; 1 to 40 GHz when its rain term is
+//! active); `validate` runs both checks structurally, without any
+//! `Context`.
+//!
 //! The operations resolve real body rotations (station geometry), so they
 //! require a full SPICE backend; the analytic `NullSpice` backend is
 //! rejected up front with an actionable message.
@@ -30,6 +41,7 @@ use native_core::{
         GroundTerminalSpec, LinkAnalysisService, LinkBudgetRequest, LinkDirection,
         link::{LinkBudgetSamplePoint, LinkBudgetSeries},
     },
+    environment::rf::{RainPolarization, RfPropagationConfig},
     mission::{
         comms::{
             AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
@@ -44,8 +56,8 @@ use serde_json::{Value, json};
 use crate::{
     dto::comms::{
         AntennaDto, CommsContactsDto, CommsLinkBudgetDto, CommsSubsystemDto, GainPatternDto,
-        GroundTerminalDto, LinkDirectionDto, LinkSelectionDto, PolarizationDto, ReceiverDto,
-        ReceiverNoiseDto, TransmitterDto,
+        GroundTerminalDto, LinkDirectionDto, LinkSelectionDto, PolarizationDto,
+        RainPolarizationDto, ReceiverDto, ReceiverNoiseDto, RfPropagationDto, TransmitterDto,
     },
     error::CliError,
     operations::analysis::{
@@ -235,6 +247,67 @@ fn direction_into_core(dto: &LinkDirectionDto) -> LinkDirection {
         LinkDirectionDto::Uplink => LinkDirection::Uplink,
         LinkDirectionDto::Downlink => LinkDirection::Downlink,
     }
+}
+
+/// Lower a rain polarization selector (infallible string-enum mapping).
+fn rain_polarization_into_core(dto: RainPolarizationDto) -> RainPolarization {
+    match dto {
+        RainPolarizationDto::Horizontal => RainPolarization::Horizontal,
+        RainPolarizationDto::Vertical => RainPolarization::Vertical,
+        RainPolarizationDto::Circular => RainPolarization::Circular,
+    }
+}
+
+/// Lower the optional RF propagation block (C3). An absent block and an
+/// explicit `free_space_only` both give
+/// [`RfPropagationConfig::FreeSpaceOnly`] (the C1/C2 free-space behavior,
+/// bit-identically); `itu_analytic` maps its fields one-to-one.
+///
+/// Infallible by design: the numeric validation windows are core's job
+/// (reached through `LinkBudgetRequest::validate` at run time and through
+/// [`validate_rf_propagation`] at validate time), not duplicated here.
+fn rf_propagation_into_core(dto: Option<RfPropagationDto>) -> RfPropagationConfig {
+    match dto {
+        None | Some(RfPropagationDto::FreeSpaceOnly) => RfPropagationConfig::FreeSpaceOnly,
+        Some(RfPropagationDto::ItuAnalytic {
+            water_vapor_density_g_m3,
+            rain_rate_mm_h,
+            rain_exceedance_percent,
+            rain_height_km,
+            rain_polarization,
+        }) => RfPropagationConfig::ItuAnalytic {
+            water_vapor_density_g_m3,
+            rain_rate_mm_h,
+            rain_exceedance_percent,
+            rain_height_km,
+            rain_polarization: rain_polarization_into_core(rain_polarization),
+        },
+    }
+}
+
+/// Structurally check the optional RF propagation block by lowering it and
+/// running the core numeric-window validation
+/// (`RfPropagationConfig::validate`) — cheap and `Context`-free, so
+/// `validate` rejects bad configs up front. Returns the lowered config so
+/// the caller can cross-check it against the resolved transmitter carrier
+/// ([`validate_rf_carrier`]).
+fn validate_rf_propagation(dto: Option<RfPropagationDto>) -> Result<RfPropagationConfig, CliError> {
+    let config = rf_propagation_into_core(dto);
+    config
+        .validate()
+        .map_err(|e| CliError::from(e).at("/spec/rf_propagation"))?;
+    Ok(config)
+}
+
+/// Cross-check the lowered RF propagation config against a resolved
+/// transmitter carrier frequency (core single source:
+/// [`RfPropagationConfig::validate_carrier_frequency_hz`]), so `validate`
+/// rejects e.g. a 94 GHz carrier under `itu_analytic` up front instead of
+/// letting the run silently evaluate a flat-clamped model.
+fn validate_rf_carrier(config: &RfPropagationConfig, carrier_hz: f64) -> Result<(), CliError> {
+    config
+        .validate_carrier_frequency_hz(carrier_hz)
+        .map_err(|e| CliError::from(e).at("/spec/rf_propagation"))
 }
 
 // ── Link-selection structural checks ─────────────────────────────────────────
@@ -627,6 +700,9 @@ pub struct ContactSampleRowDto {
     pub doppler_hz: f64,
     /// `margin_db = achieved - required` (FROZEN sign).
     pub margin_db: f64,
+    /// Atmospheric loss, dB (elevation and frequency dependent; 0.0 under
+    /// `free_space_only`).
+    pub atmospheric_db: f64,
     /// Whether the sample sits at or above the station's minimum
     /// elevation mask (below it the free-space margin is physically
     /// meaningless — e.g. through-the-planet geometry — and the link can
@@ -658,6 +734,7 @@ fn contact_sample_row(station_id: &str, s: &ContactSamplePoint) -> ContactSample
         range_rate_km_s: s.range_rate_km_s,
         doppler_hz: s.doppler_hz,
         margin_db: s.margin_db,
+        atmospheric_db: s.atmospheric_db,
         above_min_elevation: s.above_min_elevation,
     }
 }
@@ -735,6 +812,7 @@ pub fn run_comms_link_budget(
         required_ebn0_db,
     } = dto.link;
     let direction = direction_into_core(&direction);
+    let rf_propagation = rf_propagation_into_core(dto.rf_propagation);
 
     // The link budget needs only the trajectory; the validated scenario is
     // not otherwise used (station geometry comes from the terminal spec).
@@ -755,6 +833,7 @@ pub fn run_comms_link_budget(
         required_ebn0_db,
         time_span,
         sample_step_s: dto.sample_step_s,
+        rf_propagation,
     };
 
     let series = LinkAnalysisService::compute(request, ctx).map_err(CliError::from)?;
@@ -792,6 +871,7 @@ pub fn run_comms_contacts(
     check_terminal_grazing(&terminals, &dto.extra_constraints)?;
 
     let direction = direction_into_core(&dto.link.direction);
+    let rf_propagation = rf_propagation_into_core(dto.rf_propagation);
     validate_link_numbers(&dto.link)?;
     validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
     validate_closure_threshold(dto.closure_threshold_db)?;
@@ -839,6 +919,9 @@ pub fn run_comms_contacts(
                 required_ebn0_db: dto.link.required_ebn0_db,
                 time_span,
                 sample_step_s: dto.sample_step_s,
+                // `RfPropagationConfig` is `Copy`: the one lowered config is
+                // shared by every per-terminal request.
+                rf_propagation,
             },
             closure_threshold_db: dto.closure_threshold_db,
             access_config: access_config_into_core(dto.config.clone()),
@@ -886,6 +969,17 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             validate_link_ends(&dto.link, direction, &terminal, &spacecraft_comms)?;
             validate_link_numbers(&dto.link)?;
             validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
+            let rf_config = validate_rf_propagation(dto.rf_propagation)?;
+            // The transmitter resolved above (validate_link_ends), so the
+            // carrier is known here: cross-check it against the RF model's
+            // frequency-validity windows.
+            let transmitter = match direction {
+                LinkDirection::Downlink => spacecraft_comms.transmitter(&dto.link.transmitter),
+                LinkDirection::Uplink => terminal.transmitter(&dto.link.transmitter),
+            };
+            if let Some(transmitter) = transmitter {
+                validate_rf_carrier(&rf_config, transmitter.frequency_hz())?;
+            }
             // Lower the scenario / options / spacecraft / state constructors.
             analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
             Ok(())
@@ -914,6 +1008,25 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             validate_link_numbers(&dto.link)?;
             validate_closure_threshold(dto.closure_threshold_db)?;
             validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
+            let rf_config = validate_rf_propagation(dto.rf_propagation)?;
+            // The transmitting end resolved above (validate_contact_link_
+            // ends): cross-check every resolved carrier against the RF
+            // model's frequency-validity windows (uplink terminals may
+            // carry different transmitter frequencies).
+            match direction {
+                LinkDirection::Downlink => {
+                    if let Some(tx) = spacecraft_comms.transmitter(&dto.link.transmitter) {
+                        validate_rf_carrier(&rf_config, tx.frequency_hz())?;
+                    }
+                }
+                LinkDirection::Uplink => {
+                    for terminal in &terminals {
+                        if let Some(tx) = terminal.transmitter(&dto.link.transmitter) {
+                            validate_rf_carrier(&rf_config, tx.frequency_hz())?;
+                        }
+                    }
+                }
+            }
             // Cheaply lower every extra constraint so unknown-registry-body
             // and empty-occluder-list errors surface at validate time; the
             // central-body *name* comes straight from the raw DTO (no
@@ -952,7 +1065,8 @@ pub fn example(operation: &str) -> Option<Value> {
 /// closure threshold illustrates scheduling conservatism (contacts count
 /// only where the margin clears 3 dB), and the explicit Earth-occlusion
 /// extra constraint exercises the C2 constraint-DTO gap closure
-/// end-to-end.
+/// end-to-end. The explicit `free_space_only` RF propagation block (C3)
+/// spells out the default zero-atmosphere chain.
 fn comms_contacts_example() -> Value {
     json!({
         "schema_version": "1",
@@ -1012,6 +1126,7 @@ fn comms_contacts_example() -> Value {
                 "bit_rate_bps": 1.0e6,
                 "required_ebn0_db": 4.4
             },
+            "rf_propagation": { "type": "free_space_only" },
             "closure_threshold_db": 3.0,
             "extra_constraints": [{ "type": "occlusion", "bodies": ["earth"] }],
             "sample_step_s": 60.0
@@ -1020,7 +1135,9 @@ fn comms_contacts_example() -> Value {
 }
 
 /// Canonical `comms-link-budget` example: an X-band LEO downlink to a
-/// DSS-14-like 34 m ground terminal.
+/// DSS-14-like 34 m ground terminal, with the C3 `itu_analytic`
+/// atmospheric RF propagation model (ITU reference water vapor plus a
+/// light 5 mm/h rain) in the chain.
 fn comms_link_budget_example() -> Value {
     json!({
         "schema_version": "1",
@@ -1079,6 +1196,14 @@ fn comms_link_budget_example() -> Value {
                 "receiver": "x-down",
                 "bit_rate_bps": 1.0e6,
                 "required_ebn0_db": 4.4
+            },
+            "rf_propagation": {
+                "type": "itu_analytic",
+                "water_vapor_density_g_m3": 7.5,
+                "rain_rate_mm_h": 5.0,
+                "rain_exceedance_percent": 0.01,
+                "rain_height_km": 4.0,
+                "rain_polarization": "circular"
             },
             "sample_step_s": 60.0
         }
@@ -1616,6 +1741,10 @@ mod tests {
             range_rate_km_s: -3.2,
             doppler_hz: 89_900.0,
             margin_db,
+            // Deliberately nonzero so the row-shaping tests prove the C3
+            // passthrough (0.0 would be indistinguishable from a dropped
+            // field defaulting).
+            atmospheric_db: 0.75,
             above_min_elevation: true,
         }
     }
@@ -1725,5 +1854,196 @@ mod tests {
         assert_eq!(rows[2]["above_min_elevation"], json!(true));
         assert_eq!(rows[5]["margin_db"], json!(-1.0));
         assert_eq!(rows[5]["above_min_elevation"], json!(false));
+    }
+
+    // ── rf_propagation (C3) ──────────────────────────────────────────────────
+
+    /// MILESTONE KEY TEST (C3): both canonical examples carry an
+    /// `rf_propagation` block (`itu_analytic` on the link budget,
+    /// `free_space_only` on contacts, so both surfaces are exercised) and
+    /// pass the full validate chain (also auto-covered by
+    /// `roundtrip_examples.rs`).
+    #[test]
+    fn examples_validate_with_rf_propagation() {
+        let spec = example_spec();
+        assert_eq!(spec["rf_propagation"]["type"], json!("itu_analytic"));
+        validate("comms-link-budget", spec)
+            .expect("canonical link-budget example with itu_analytic should validate");
+
+        let spec = contacts_example_spec();
+        assert_eq!(spec["rf_propagation"]["type"], json!("free_space_only"));
+        validate("comms-contacts", spec)
+            .expect("canonical contacts example with free_space_only should validate");
+    }
+
+    /// An `itu_analytic` block that only sets `rain_rate_mm_h` picks up the
+    /// serde defaults for everything else: water 7.5 g/m^3, exceedance
+    /// 0.01 percent, height 4.0 km, circular polarization.
+    #[test]
+    fn rf_propagation_defaults_apply() {
+        let dto: RfPropagationDto = serde_json::from_value(json!({
+            "type": "itu_analytic",
+            "rain_rate_mm_h": 12.0
+        }))
+        .expect("partial itu_analytic block should deserialize with defaults");
+        assert_eq!(
+            rf_propagation_into_core(Some(dto)),
+            RfPropagationConfig::ItuAnalytic {
+                water_vapor_density_g_m3: 7.5,
+                rain_rate_mm_h: 12.0,
+                rain_exceedance_percent: 0.01,
+                rain_height_km: 4.0,
+                rain_polarization: RainPolarization::Circular,
+            }
+        );
+    }
+
+    /// An omitted `rf_propagation` key keeps the C1/C2 behavior: the spec
+    /// still validates and the lowering yields exactly `FreeSpaceOnly`
+    /// (as does an explicit `free_space_only` block).
+    #[test]
+    fn omitted_block_lowers_to_free_space() {
+        let mut spec = example_spec();
+        spec.as_object_mut()
+            .expect("spec should be an object")
+            .remove("rf_propagation");
+        let dto: CommsLinkBudgetDto = serde_json::from_value(spec.clone())
+            .expect("spec without rf_propagation should deserialize");
+        assert!(dto.rf_propagation.is_none());
+        assert_eq!(
+            rf_propagation_into_core(dto.rf_propagation),
+            RfPropagationConfig::FreeSpaceOnly
+        );
+        validate("comms-link-budget", spec)
+            .expect("spec without rf_propagation should validate");
+
+        // Explicit free_space_only lowers identically to the omitted form.
+        assert_eq!(
+            rf_propagation_into_core(Some(RfPropagationDto::FreeSpaceOnly)),
+            RfPropagationConfig::FreeSpaceOnly
+        );
+    }
+
+    /// Out-of-window `itu_analytic` numbers are rejected at validate time
+    /// with the core message (naming the field) anchored at
+    /// `/spec/rf_propagation`.
+    #[test]
+    fn validate_rejects_bad_rf_config() {
+        let cases = [
+            ("water_vapor_density_g_m3", json!(-1.0)),
+            ("rain_exceedance_percent", json!(0.0)),
+        ];
+        for (field, bad) in cases {
+            let mut spec = example_spec();
+            spec["rf_propagation"][field] = bad;
+            let err = validate("comms-link-budget", spec)
+                .expect_err("out-of-window rf_propagation numbers must be rejected");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some("/spec/rf_propagation"));
+            assert!(
+                err.message.contains(field),
+                "message must name {field}, got: {}",
+                err.message
+            );
+        }
+    }
+
+    /// A transmitter carrier outside the `itu_analytic` frequency-validity
+    /// windows is rejected at validate time (the carrier is resolvable
+    /// from the link ends without any `Context`), anchored at
+    /// `/spec/rf_propagation`: 94 GHz violates the gaseous 1-57 GHz
+    /// window; 45 GHz violates the rain 1-40 GHz window while the
+    /// example's rain rate (5 mm/h) is active but passes once the rain
+    /// term is disabled; `free_space_only` imposes no window at all.
+    #[test]
+    fn validate_rejects_out_of_window_carrier() {
+        let carrier_cases = [
+            (94.0e9, "gaseous model validity window"),
+            (45.0e9, "rain model validity window"),
+        ];
+        for (carrier_hz, needle) in carrier_cases {
+            let mut spec = example_spec();
+            spec["spacecraft_comms"]["transmitters"][0]["frequency_hz"] = json!(carrier_hz);
+            let err = validate("comms-link-budget", spec)
+                .expect_err("out-of-window itu_analytic carrier must be rejected");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some("/spec/rf_propagation"));
+            assert!(
+                err.message.contains(needle),
+                "message must contain '{needle}', got: {}",
+                err.message
+            );
+        }
+
+        // Rain disabled: 45 GHz sits inside the gaseous-only window.
+        let mut spec = example_spec();
+        spec["spacecraft_comms"]["transmitters"][0]["frequency_hz"] = json!(45.0e9);
+        spec["rf_propagation"]["rain_rate_mm_h"] = json!(0.0);
+        validate("comms-link-budget", spec).expect("gaseous-only 45 GHz carrier should validate");
+
+        // free_space_only imposes no carrier window (94 GHz W-band ok).
+        let mut spec = example_spec();
+        spec["spacecraft_comms"]["transmitters"][0]["frequency_hz"] = json!(94.0e9);
+        spec["rf_propagation"] = json!({ "type": "free_space_only" });
+        validate("comms-link-budget", spec)
+            .expect("free_space_only imposes no carrier validity window");
+
+        // The contacts surface runs the same check per resolved carrier.
+        let mut spec = contacts_example_spec();
+        spec["spacecraft_comms"]["transmitters"][0]["frequency_hz"] = json!(94.0e9);
+        spec["rf_propagation"] = json!({ "type": "itu_analytic" });
+        let err = validate("comms-contacts", spec)
+            .expect_err("out-of-window contacts carrier must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/rf_propagation"));
+        assert!(
+            err.message.contains("gaseous model validity window"),
+            "message must name the gaseous window, got: {}",
+            err.message
+        );
+    }
+
+    /// `deny_unknown_fields` holds at the new enum: an `rf_propagation`
+    /// block carrying an unknown key fails deserialization, both directly
+    /// and through the full spec surface.
+    #[test]
+    fn unknown_field_rejected() {
+        let err = serde_json::from_value::<RfPropagationDto>(json!({
+            "type": "itu_analytic",
+            "rain_rate_mm_h": 5.0,
+            "bogus_knob": 1.0
+        }))
+        .expect_err("unknown itu_analytic field must be rejected");
+        assert!(
+            err.to_string().contains("bogus_knob"),
+            "message must name the unknown field, got: {err}"
+        );
+
+        let mut spec = example_spec();
+        spec["rf_propagation"]["bogus_knob"] = json!(1.0);
+        let err = validate("comms-link-budget", spec)
+            .expect_err("unknown rf_propagation field must fail deserialization");
+        assert_eq!(err.kind, ErrorKind::Parse);
+        assert_eq!(err.path.as_deref(), Some("/spec"));
+    }
+
+    /// The contact sample rows pass the per-instant atmospheric loss
+    /// through: the fixture's deliberately nonzero 0.75 dB shows up
+    /// verbatim in the streamed row JSON (no service run needed).
+    #[test]
+    fn contacts_row_carries_atmospheric_db() {
+        let station_results = vec![(
+            "dss-14".to_string(),
+            ContactResult {
+                windows: vec![synthetic_window(100.0, 220.0, Some(0.9))],
+                series: vec![synthetic_sample(100.0, 3.5)],
+            },
+        )];
+        let out = build_comms_contacts_output(LinkDirection::Downlink, &station_results)
+            .expect("output should build");
+        let rows = out.rows.expect("rows should stream");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["kind"], json!("sample"));
+        assert_eq!(rows[1]["atmospheric_db"], json!(0.75));
     }
 }

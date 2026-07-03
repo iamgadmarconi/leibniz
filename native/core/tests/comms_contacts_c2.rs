@@ -46,6 +46,7 @@ use native_core::{
     environment::{
         bodies::{BodyRegistry, global_body_registry},
         frames::{Frame, FrameAxes, FrameOrigin, InertialAxes},
+        rf::RfPropagationConfig,
         spice::SpiceBackend,
     },
     mission::{
@@ -720,6 +721,7 @@ fn flyby_contact_request() -> ContactRequest {
             required_ebn0_db: 4.4,
             time_span: (0.0, 1200.0),
             sample_step_s: 60.0,
+            rf_propagation: RfPropagationConfig::FreeSpaceOnly,
         },
         closure_threshold_db: flyby_closure_threshold_db(),
         access_config: AccessConfig::default(),

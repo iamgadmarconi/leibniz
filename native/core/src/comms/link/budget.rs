@@ -4,9 +4,11 @@
 //! Frozen conventions: all dB arithmetic via the single-home helpers in
 //! `comms/link/units.rs`; range stays in km with the ONE named km-to-m
 //! conversion inside [`fspl_db`]; `margin_db = achieved - required`;
-//! [`LinkSample`] is the designed IdealPointing seam — C1 evaluates with
-//! zero off-boresight angles at both ends and a 0.0 dB atmospheric
-//! placeholder, C3 injects real atmospheric loss and C9 injects
+//! [`LinkSample`] is the designed injection seam — C1 evaluates with
+//! zero off-boresight angles at both ends (IdealPointing), C3 supplies
+//! the atmospheric term per sample from the `environment/rf` models
+//! (the `FreeSpaceOnly` value is exactly 0.0; `ItuAnalytic` supplies
+//! elevation and frequency dependent loss), and C9 injects
 //! attitude-driven off-boresight angles through the same struct.
 
 use core::f64::consts::PI;
@@ -71,14 +73,18 @@ pub struct LinkSample {
     pub tx_off_boresight_rad: f64,
     /// Receive-antenna off-boresight angle toward the transmit end, rad.
     pub rx_off_boresight_rad: f64,
-    /// Atmospheric loss, dB (0.0 free-space placeholder until C3).
+    /// Atmospheric loss, dB — supplied per sample by the `environment/rf`
+    /// models (C3): the `FreeSpaceOnly` value is exactly 0.0; `ItuAnalytic`
+    /// supplies elevation and frequency dependent loss.
     pub atmospheric_db: f64,
 }
 
 impl LinkSample {
     /// The documented IdealPointing assumption: each antenna boresight is
     /// aimed exactly at the other end (both off-boresight angles 0.0) and
-    /// the atmospheric term is the C3 free-space placeholder 0.0.
+    /// the atmospheric term is 0.0 — exactly what the `FreeSpaceOnly`
+    /// model returns for every input, so evaluating this sample reproduces
+    /// the C1 free-space chain bit-identically.
     pub fn ideal_free_space(range_km: f64) -> Self {
         Self {
             range_km,
@@ -246,8 +252,9 @@ impl LinkBudget {
             .tx_pattern
             .gain_dbi(sample.tx_off_boresight_rad, self.frequency_hz);
         let eirp_dbw = self.eirp_dbw(tx_power_dbw, tx_gain_dbi);
-        // Steps 4-6: path terms (atmospheric term present in the chain;
-        // 0.0 free-space placeholder until C3 supplies it).
+        // Steps 4-6: path terms (atmospheric term supplied by the sample:
+        // the FreeSpaceOnly value is exactly 0.0; ItuAnalytic supplies
+        // elevation and frequency dependent loss).
         let fspl_db = fspl_db(sample.range_km, self.frequency_hz);
         let atmospheric_db = sample.atmospheric_db;
         let polarization_db = polarization_mismatch_db(self.tx_polarization, self.rx_polarization);
