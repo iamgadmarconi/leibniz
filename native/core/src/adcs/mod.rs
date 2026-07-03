@@ -38,6 +38,7 @@ pub use control::{
     AttitudeController, BdotConfig, BdotController, ControlInputs, ControllerConfig,
     ControllerOutput, ControllerRegistry, LqrConfig, LqrController, MomentumManager,
     MomentumManagerConfig, PdGains, PidController, PidGains, QuaternionFeedbackPd, RcsDesatConfig,
+    SCRIPTED_INPUT_DIM, ScriptedController, ScriptedControllerConfig, ScriptedOutputKind,
 };
 pub use estimation::{
     AttitudeEstimator, AttitudeTruth, EstimatorUpdateRecord, InitialAttitude, Mekf, MekfConfig,
@@ -56,6 +57,7 @@ pub use sensors::{
     SunSensor, build_aocs_environment, build_sensor_suite,
 };
 pub use simulation::{
-    AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService, CoupledTruthConfig,
-    EstimatorConfig, NavTelemetry, PreparedAocsSimulation,
+    AdcsBatchItemResult, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
+    BatchAocsSimulationResponse, BatchAocsSimulationService, CoupledTruthConfig, EstimatorConfig,
+    MAX_ADCS_BATCH_SIZE, NavTelemetry, PreparedAocsSimulation,
 };

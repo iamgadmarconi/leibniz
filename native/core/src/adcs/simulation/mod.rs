@@ -21,11 +21,16 @@
 //! `SeededRng::substream(seed, "adcs.sensors.<name>")` derived by the
 //! `FswPipeline` (empty sensor lists derive no streams).
 
+pub mod batch;
 pub mod nav_telemetry;
 pub mod request;
 pub mod service;
 pub(crate) mod telemetry;
 
+pub use batch::{
+    AdcsBatchItemResult, BatchAocsSimulationResponse, BatchAocsSimulationService,
+    MAX_ADCS_BATCH_SIZE,
+};
 pub use nav_telemetry::NavTelemetry;
 pub use request::{AocsSimulationRequest, CoupledTruthConfig, EstimatorConfig};
 pub use service::{AocsSimulationResponse, AocsSimulationService, PreparedAocsSimulation};

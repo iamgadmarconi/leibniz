@@ -12,6 +12,8 @@
 //! resolved environment, so they require a full SPICE backend; the analytic
 //! `NullSpice` backend is rejected up front with an actionable message.
 
+use std::sync::Arc;
+
 use native_core::{
     analysis::{
         access::{
@@ -31,8 +33,6 @@ use native_core::{
         validation::{Validatable, Validated},
     },
 };
-use std::sync::Arc;
-
 use serde::Serialize;
 use serde_json::{Value, json};
 

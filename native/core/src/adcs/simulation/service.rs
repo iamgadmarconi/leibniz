@@ -45,7 +45,7 @@ use crate::{
             MtqAllocator, RcsAllocator, RcsAllocatorConfig, TorqueAllocator,
             WheelPseudoinverseAllocator,
         },
-        control::{ControllerOutput, ControllerRegistry, MomentumManager},
+        control::{AttitudeController, ControllerOutput, ControllerRegistry, MomentumManager},
         estimation::{AttitudeEstimator, AttitudeTruth, Mekf, PerfectNav},
         guidance::ModeManager,
         pipeline::{FswPipeline, FswTickOutput},
@@ -159,6 +159,20 @@ pub struct PreparedAocsSimulation {
     seed: u64,
 }
 
+impl PreparedAocsSimulation {
+    /// Replace the registry-built control law with `controller` AFTER
+    /// `prepare` — the bindings-injection seam (M7): used by
+    /// `native-python` to swap in Python-callback controllers. The
+    /// request's declared controller config still governs the validation
+    /// pairings (e.g. output-kind/actuator compatibility), and the
+    /// pipeline still calls `reset()` on the replacement at every guidance
+    /// mode transition.
+    pub fn with_controller_override(mut self, controller: Box<dyn AttitudeController>) -> Self {
+        self.pipeline.replace_controller(controller);
+        self
+    }
+}
+
 /// Closed-loop AOCS simulation orchestration boundary.
 pub struct AocsSimulationService;
 
@@ -168,6 +182,26 @@ impl AocsSimulationService {
         run_observed("adcs.simulate", || {
             let validated = request.validate()?;
             let prepared = Self::prepare(validated)?;
+            Self::run(prepared)
+        })
+    }
+
+    /// Validate, prepare, and run a closed-loop simulation with the
+    /// registry-built control law replaced by `controller` at prepare time
+    /// (the bindings-injection seam, M7 — see
+    /// [`PreparedAocsSimulation::with_controller_override`]).
+    ///
+    /// Wrapped in the SAME `adcs.simulate` observability span as
+    /// [`Self::simulate`]: injected-controller runs (e.g. Python-callback
+    /// laws, typically the slowest runs) must show up in the service
+    /// metrics exactly like built-in-controller runs.
+    pub fn simulate_with_controller(
+        request: AocsSimulationRequest,
+        controller: Box<dyn AttitudeController>,
+    ) -> LeibnizResult<AocsSimulationResponse> {
+        run_observed("adcs.simulate", || {
+            let validated = request.validate()?;
+            let prepared = Self::prepare(validated)?.with_controller_override(controller);
             Self::run(prepared)
         })
     }
@@ -932,6 +966,92 @@ mod tests {
                 t.to_bits(),
                 (k as f64).to_bits(),
                 "nav row {k} carries the multiplicative tick time",
+            );
+        }
+    }
+
+    /// The injected-controller entry point (`simulate_with_controller`,
+    /// the bindings seam for e.g. Python-callback laws) must run inside
+    /// the SAME `adcs.simulate` observability span as `simulate` — the
+    /// callback-driven runs are exactly the ones operational metrics must
+    /// not under-count.
+    #[test]
+    fn simulate_with_controller_is_observed_as_adcs_simulate() {
+        use std::sync::{Arc, Mutex};
+
+        use metrics::{
+            Counter, CounterFn, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString,
+            Unit,
+        };
+
+        #[derive(Clone, Default)]
+        struct CapturingRecorder {
+            counter_keys: Arc<Mutex<Vec<Key>>>,
+        }
+
+        struct NoopCounter;
+        impl CounterFn for NoopCounter {
+            fn increment(&self, _value: u64) {}
+            fn absolute(&self, _value: u64) {}
+        }
+
+        impl Recorder for CapturingRecorder {
+            fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+                self.counter_keys
+                    .lock()
+                    .expect("counter key lock")
+                    .push(key.clone());
+                Counter::from_arc(Arc::new(NoopCounter))
+            }
+            fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+                Gauge::noop()
+            }
+            fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+                Histogram::noop()
+            }
+        }
+
+        let recorder = CapturingRecorder::default();
+        let via_injected = metrics::with_local_recorder(&recorder, || {
+            let controller = ControllerRegistry::build(&request(2).controller)
+                .expect("registry controller builds");
+            AocsSimulationService::simulate_with_controller(request(2), controller)
+                .expect("injected-controller run succeeds")
+        });
+
+        let keys = recorder.counter_keys.lock().expect("counter key lock");
+        assert!(
+            keys.iter().any(|key| {
+                key.name() == "native.service.calls_total"
+                    && key
+                        .labels()
+                        .any(|label| label.key() == "service" && label.value() == "adcs.simulate")
+            }),
+            "simulate_with_controller must record the adcs.simulate service \
+             call metric; recorded counter keys: {keys:?}",
+        );
+
+        // Injecting the identical registry-built controller reproduces
+        // simulate() bit-for-bit (the override seam changes observability
+        // and construction, never physics).
+        let via_simulate = AocsSimulationService::simulate(request(2)).expect("simulate succeeds");
+        assert_eq!(
+            via_simulate.final_state_flat.len(),
+            via_injected.final_state_flat.len(),
+        );
+        for (i, (a, b)) in via_simulate
+            .final_state_flat
+            .iter()
+            .zip(&via_injected.final_state_flat)
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "final_state_flat[{i}] must be bit-identical across entry points",
             );
         }
     }

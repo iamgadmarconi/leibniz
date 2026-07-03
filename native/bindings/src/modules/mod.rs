@@ -1,3 +1,4 @@
+pub mod adcs;
 pub mod analysis;
 pub mod dynamics;
 pub mod environment;

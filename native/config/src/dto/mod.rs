@@ -7,6 +7,7 @@
 //! all structural validation is delegated to the core `::new()` constructors
 //! and the `Validatable`/`Validated<T>` pattern.
 
+pub mod adcs;
 pub mod analysis;
 pub mod cr3bp;
 pub mod dynamics;
