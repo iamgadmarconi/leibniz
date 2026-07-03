@@ -837,6 +837,54 @@ attitude baselines arrive in M12). The verification command is
 | `m10_validation_gates` | M10 request gates: an Abort-policy safety condition without `abort.abort_phase_index` is rejected naming `koz[0]`; `docking` without `target.port` is rejected naming the missing port; `RcsFinite` without an RCS suite is rejected naming the suite — each a validation error (exact reject). |
 | `every_implemented_op_example_validates` (roundtrip auto-cover) | `cargo test -p leibniz-config --test roundtrip_examples`: the EXTENDED `simulate-rpo` example (now carrying a `safety` block) stays auto-covered — it deserializes into an `OperationEnvelope`, matches its operation name, declares `schema_version` `"1"`, and passes `registry::validate` (exact); M10 adds no new operation, so no new registry entry is needed. |
 
+## Payload Assessment and Achieved Access (M11) Cases
+
+These cases are (a) in-module `cargo test -p native-core` unit tests
+(`#[cfg(test)]` modules inside
+`native/core/src/analysis/adcs/achieved_access.rs`,
+`native/core/src/analysis/adcs/requirements.rs`, and
+`native/core/src/analysis/adcs/service.rs` — attitude-source span/rejection
+matrices, `shrink_fov` accept/reject cases, `BodyFovConstraint`
+construction and fail-safe `g` cases, requirement verdict matrices, and the
+request validation gates — the two closed-form rows below are tabulated,
+the rest listed for humans), (b) public-API integration tests in two files,
+run via `cargo test -p native-core --test payload_achieved_access_m11
+--test payload_assessment_m11`, (c) `leibniz-config` transport tests
+(`native/config/tests/assess_payload_op.rs`, run via
+`cargo test -p leibniz-config --test assess_payload_op`, plus the
+`native/config/tests/roundtrip_examples.rs` auto-cover of the new
+`assess-payload` registry entry), and (d) Python-level tests
+(`python/tests/api/test_payload_assessment.py`, run via
+`.venv/bin/maturin develop` followed by
+`.venv/bin/python -m pytest python/tests/api/test_payload_assessment.py`).
+None are part of the `cargo test -p native-core --test validation` target
+above. These are Test Function / Acceptance Criteria rows, not manifest yml
+cases: M11 adds no `validation/cases/*.yml` case ids and no baseline files,
+so the documentation-guard scan
+(`python/tests/validation/test_validation_documentation.py`) needs no new
+ids and is unaffected. The verification commands are
+`cargo test -p native-core` and `cargo test -p leibniz-config` for the
+native/transport rows, plus the Python surface command pair
+`.venv/bin/maturin develop` and
+`.venv/bin/python -m pytest python/tests/api/test_payload_assessment.py`.
+External attitude baselines arrive in M12.
+
+| Test Function | Acceptance Criteria |
+| --- | --- |
+| `identical_channels_make_achieved_equal_geometric_and_match_the_oracle` | MILESTONE KEY TEST (`--test payload_achieved_access_m11`): with identical true/commanded nadir attitude channels over a circular 7000 km equatorial orbit and a fixed target, exactly one access window opens in each tier; every window edge agrees between the geometric and achieved tiers within `1e-9` s (root-finder noise only); the geometric edges match the closed-form quadratic window-edge oracle (`p² c² − 2Rp(1−K)c + R²(1−K) − Kp² = 0`, `K = cos² γ`) within `1e-3` s; the lost-interval list is empty with lost duration exactly `0.0`; efficiency is `1.0` within `1e-12`; no pointing requirement declared means no within-budget tier (exact `None`). |
+| `five_degree_off_pointing_shrinks_the_achieved_window_per_the_oracle` | MILESTONE KEY TEST (`--test payload_achieved_access_m11`): a constant 5° out-of-plane boresight tilt `β` leaves the geometric edges on the `γ` oracle within `1e-3` s while the achieved edges match the shrunk-cone closed form with `γ` replaced by `δ = acos(cos γ / cos β)` within `1e-3` s; achieved total duration is strictly below geometric; efficiency equals the achieved/geometric ratio within `1e-12` and matches the closed-form half-width ratio `t*(δ)/t*(γ)` within `1e-4` relative; lost duration matches `2·(t*(γ) − t*(δ))` within `2e-3` s; the declared pointing budget `α` produces a within-budget tier whose edges match the doubly-shrunk closed form `δ_budget = acos(cos(γ − α) / cos β)` within `1e-3` s. |
+| `midpoint_interpolation_between_90_degree_samples_gives_45_degrees` | Geodesic attitude interpolation (in-module `achieved_access.rs`): the temporal midpoint of two knots 90° apart about a fixed axis is the 45° rotation within `1e-12` per canonicalized quaternion component. |
+| `interval_difference_exact_cases` | Interval set-difference closed cases (in-module `achieved_access.rs`): disjoint, fully covered, left-overlap, right-overlap, and nested-split configurations reproduce the hand-computed interval lists exactly (`assert_eq` on the `(start, end)` tuples). |
+| `end_to_end_assessment_off_the_real_closed_loop` | Real-closed-loop report shape (`--test payload_assessment_m11`): feeding `AocsSimulationResponse.telemetry` (the frozen FSW-to-analysis seam — the response field IS the SoA view, no adapter) straight into `PayloadAssessmentService::assess` yields ordered pointing statistics (`0 <= mean <= rms <= max`, finite p95), exactly one slew record with the commanded 0.1 rad retarget angle within `1e-9` rad, one budget report per declared wheel (3) with finite peaks, a `pointing_accuracy` verdict whose achieved value equals the assessed `max_rad` and whose margin equals `required − max_rad` within `1e-15`, and no access section without an access spec (exact `None`). |
+| `repeated_runs_are_deterministic` | Same-seed determinism (`--test payload_assessment_m11`): two independent closed-loop simulations plus assessments agree structurally (derived `PartialEq`) on the pointing/agility/budgets/requirements sections and bit-identically via `f64::to_bits` (tolerance 0) on the headline pointing statistics (`mean_rad`, `rms_rad`, `max_rad`, `p95_rad`). |
+| `access_tier_plumbing_over_exact_nadir_telemetry` | Service access-tier plumbing (`--test payload_assessment_m11`): exact-nadir synthetic telemetry over one orbit drives the access spec through the service — at least one geometric window, equal geometric/achieved window counts, efficiency `1.0` within `1e-12`, lost duration exactly `0.0`; perfect tracking keeps the assessed `max_rad` below `1e-9` rad and the `pointing_accuracy` verdict passes (exact). |
+| `example_dispatches_end_to_end` | `cargo test -p leibniz-config --test assess_payload_op`: the canonical `assess-payload` example dispatches through `registry::dispatch` on the analytic backend — `ok` true, payload name echoed, pointing object with finite `mean_rad <= max_rad`, `per_wheel` array parallel to the 3 declared wheels, access object with geometric/achieved arrays and null-or-number efficiency, and a `pointing_accuracy` verdict present (exact shape). |
+| `double_dispatch_is_bit_exact` | Two in-process dispatches of the identical example spec produce byte-identical serialized JSON bodies AND rows (exact string equality — fixed-seed determinism through the whole operation). |
+| `validate_rejects_bad_specs_with_json_pointers` | JSON-pointer reject matrix: an unknown top-level key is rejected naming the offense (`deny_unknown_fields`); a pointing metric without a payload `boresight_b` and an access metric without a payload `fov` are rejected at `/spec/metrics`; a payload `reference_b` without `boresight_b` and a negative `accuracy_rad` are rejected at `/spec/payload` (exact reject with paths). |
+| `registry_lists_and_covers_the_operation` | Catalog entry: `assess-payload` is listed with domain `adcs`, `needs_spice` false (fully analytic), and `implemented` true (exact). |
+| `budgets_limits_come_from_declared_hardware` | Hardware-derived budget limits: every `per_wheel` entry in the example dispatch reports a numeric `peak_momentum_fraction` — the momentum/torque capacities derive from the declared reaction-wheel specs, not hand-entered limits (exact presence). |
+| `every_implemented_op_example_validates` (roundtrip auto-cover) | `cargo test -p leibniz-config --test roundtrip_examples`: the new `assess-payload` registry entry is exercised like every implemented op — its example deserializes into an `OperationEnvelope`, matches its operation name, declares `schema_version` `"1"`, and passes `registry::validate` (exact). |
+
 ## Documentation Guard
 
 | Test Function | Acceptance Criteria |

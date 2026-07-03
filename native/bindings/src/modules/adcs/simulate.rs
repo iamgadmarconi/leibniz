@@ -75,8 +75,7 @@ pub(crate) fn simulate_adcs(
             // wraps the run in the SAME `adcs.simulate` observability span
             // as the controller-free path — callback-driven runs must not
             // be invisible to the service metrics.
-            AocsSimulationService::simulate_with_controller(request, adapter)
-                .map_err(to_py_err)?
+            AocsSimulationService::simulate_with_controller(request, adapter).map_err(to_py_err)?
         }
     };
     Ok(PyAdcsResult::from_response(response))
@@ -151,13 +150,16 @@ mod tests {
             // Item 0 succeeds; item 1 fails request validation
             // (tick_count 0) AFTER lowering, i.e. inside the sweep.
             let specs = vec![spec_with_tick_count(3), spec_with_tick_count(0)];
-            let items =
-                simulate_adcs_batch(py, specs, Some(1)).expect("the batch itself succeeds");
+            let items = simulate_adcs_batch(py, specs, Some(1)).expect("the batch itself succeeds");
             assert_eq!(items.len(), 2, "one record per input item");
 
             assert!(items[0].error.is_none(), "item 0 completed: {:?}", items[0]);
             let result = items[0].result.as_ref().expect("item 0 carries a result");
-            assert_eq!(result.inner.telemetry.times_s.len(), 4, "3 ticks + terminal");
+            assert_eq!(
+                result.inner.telemetry.times_s.len(),
+                4,
+                "3 ticks + terminal"
+            );
 
             assert!(items[1].result.is_none(), "item 1 failed: {:?}", items[1]);
             let error = items[1].error.as_ref().expect("item 1 carries the error");

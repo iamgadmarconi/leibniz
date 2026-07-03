@@ -152,8 +152,10 @@ use super::{
         navigation::{RelativeNavigation, build_relative_navigation},
         rcs_burns::{ActiveRcsBurn, RcsFiniteBurnPlanner, RpoBurnModelConfig},
         relative::{PortRelativeState, RelativeState},
-        safety::{SafetyConfig, SafetyMonitor, ViolationPolicy, condition_margin,
-            passive_abort_min_margin},
+        safety::{
+            SafetyConfig, SafetyMonitor, ViolationPolicy, condition_margin,
+            passive_abort_min_margin,
+        },
         sequencer::{ExitReason, PhaseTransitionRecord, RpoSequencer},
         target_ephemeris::{TargetAttitudeSource, TargetEphemeris, TrajectoryTargetEphemeris},
     },
@@ -1059,17 +1061,18 @@ impl RpoSimulationService {
                         // The live boundary mass (layout.has_mass is forced
                         // by the rcs-requires-mass request rule; the plan
                         // freezes it at burn start — documented v1 posture).
-                        let mass_kg = layout
-                            .mass_index()
-                            .map(|index| state[index])
-                            .ok_or_else(|| {
-                                // Unreachable: request validation forces
-                                // has_mass with an RCS suite.
-                                LeibnizError::validation(
-                                    "rpo simulation: RcsFinite burns require a \
+                        let mass_kg =
+                            layout
+                                .mass_index()
+                                .map(|index| state[index])
+                                .ok_or_else(|| {
+                                    // Unreachable: request validation forces
+                                    // has_mass with an RCS suite.
+                                    LeibnizError::validation(
+                                        "rpo simulation: RcsFinite burns require a \
                                      live mass state on the chaser layout",
-                                )
-                            })?;
+                                    )
+                                })?;
                         // Plan through the TRUE boundary attitude at the
                         // burn tick (plan-frozen 'through the current true
                         // attitude').
@@ -1233,8 +1236,7 @@ impl RpoSimulationService {
                 };
                 loop {
                     let expected_rows = seg_t_eval.len();
-                    let margin_eval =
-                        build_safety_event_fn(snapshot.clone(), &ephemeris, layout);
+                    let margin_eval = build_safety_event_fn(snapshot.clone(), &ephemeris, layout);
                     // (1) Event-armed probe: the terminal falling-margin
                     // event refines the first in-segment violation. With an
                     // event armed the integrator returns per-step history
@@ -1345,8 +1347,12 @@ impl RpoSimulationService {
                             pending_truths.clear();
                             for j in 1..segment.times.len() {
                                 let row = &segment.states_flat[j * dim..(j + 1) * dim];
-                                pending_truths
-                                    .push(decode_truth(layout, row, segment.times[j], None)?);
+                                pending_truths.push(decode_truth(
+                                    layout,
+                                    row,
+                                    segment.times[j],
+                                    None,
+                                )?);
                             }
                             state = segment.final_state;
                             renormalize_quat_block(&mut state, layout)?;
@@ -1435,8 +1441,7 @@ impl RpoSimulationService {
                                 // tick boundary itself; the tick is already
                                 // complete at the event state.
                                 pending_truths.clear();
-                                pending_truths
-                                    .push(decode_truth(layout, &y_e, t_seg_end, None)?);
+                                pending_truths.push(decode_truth(layout, &y_e, t_seg_end, None)?);
                                 state = y_e;
                                 renormalize_quat_block(&mut state, layout)?;
                                 break;
@@ -1456,11 +1461,8 @@ impl RpoSimulationService {
                             g_start = if snapshot.is_empty() {
                                 f64::INFINITY
                             } else {
-                                let eval = build_safety_event_fn(
-                                    snapshot.clone(),
-                                    &ephemeris,
-                                    layout,
-                                );
+                                let eval =
+                                    build_safety_event_fn(snapshot.clone(), &ephemeris, layout);
                                 eval(seg_start_t, &seg_start_state)?
                             };
                         }

@@ -302,11 +302,7 @@ fn assert_bits_eq(a: f64, b: f64, label: &str) {
 
 /// Truth relative LVLH position from the recorded inertial channels
 /// (rows of the RSW basis: R radial, S along-track, W cross-track).
-fn truth_rel_lvlh(
-    target_r: [f64; 3],
-    target_v: [f64; 3],
-    chaser_r: [f64; 3],
-) -> [f64; 3] {
+fn truth_rel_lvlh(target_r: [f64; 3], target_v: [f64; 3], chaser_r: [f64; 3]) -> [f64; 3] {
     let r_hat = {
         let n = norm3(target_r);
         [target_r[0] / n, target_r[1] / n, target_r[2] / n]
@@ -880,8 +876,7 @@ fn rcs_finite_velocity_setpoint_defers_to_the_active_burn() {
         dv_budget_km_s: Some(6.0e-3),
         abort_phase_index: None,
     };
-    let response =
-        RpoSimulationService::simulate(setpoint_request).expect("setpoint run succeeds");
+    let response = RpoSimulationService::simulate(setpoint_request).expect("setpoint run succeeds");
     validate_response(&response);
 
     // No spurious budget abort: the retreat exits its range rule.
@@ -988,7 +983,10 @@ fn safety_abort_cancels_the_active_finite_burn() {
             )
         });
     assert_eq!(abort_transition.to_phase, "coast-abort");
-    let first_burn = response.burns.first().expect("the approach commands a burn");
+    let first_burn = response
+        .burns
+        .first()
+        .expect("the approach commands a burn");
     assert!(
         abort_transition.t_s < first_burn.t_s + first_burn.duration_s,
         "the abort at {} s must land inside the first burn's [{}, {}] s window \
@@ -1043,8 +1041,7 @@ fn burn_induced_envelope_violation_detects_at_the_next_boundary() {
         knots: vec![(0.01, 2.0e-3), (10.0, 2.0e-3)],
         policy: ViolationPolicy::Terminate,
     }];
-    let response =
-        RpoSimulationService::simulate(envelope_request).expect("envelope run succeeds");
+    let response = RpoSimulationService::simulate(envelope_request).expect("envelope run succeeds");
     validate_response(&response);
 
     match &response.outcome {
@@ -1149,9 +1146,7 @@ fn terminate_screen_crossing_fires_despite_a_same_tick_boundary_abort() {
             assert_eq!(condition_id, "passive_abort");
             assert_bits_eq(*t_violation_s, CONTROL_DT_S, "screen crossing epoch");
         }
-        other => panic!(
-            "expected the Terminate screen to stop the run, got {other:?}"
-        ),
+        other => panic!("expected the Terminate screen to stop the run, got {other:?}"),
     }
     // The prediction event is recorded even though a forced abort was
     // pending on the same tick.

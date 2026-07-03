@@ -71,20 +71,14 @@ fn base_config() -> NoisyRangeBearingConfig {
     }
 }
 
-fn build_noisy(
-    config: NoisyRangeBearingConfig,
-    master_seed: u64,
-) -> Box<dyn RelativeNavigation> {
-    build_relative_navigation(&RelativeNavConfig::NoisyRangeBearing(config), master_seed)
-        .unwrap()
+fn build_noisy(config: NoisyRangeBearingConfig, master_seed: u64) -> Box<dyn RelativeNavigation> {
+    build_relative_navigation(&RelativeNavConfig::NoisyRangeBearing(config), master_seed).unwrap()
 }
 
-fn estimate(
-    nav: &mut dyn RelativeNavigation,
-    chaser: &AttitudeTruth,
-) -> RelativeState {
+fn estimate(nav: &mut dyn RelativeNavigation, chaser: &AttitudeTruth) -> RelativeState {
     let (r_t, v_t) = target_state();
-    nav.estimate(chaser, r_t, v_t, target_q(), TARGET_OMEGA).unwrap()
+    nav.estimate(chaser, r_t, v_t, target_q(), TARGET_OMEGA)
+        .unwrap()
 }
 
 /// Exact relative truth from the same inputs `estimate` sees.
@@ -197,16 +191,14 @@ fn zero_sigma_zero_bias_recovers_truth_and_still_draws() {
     for i in 0..3 {
         let scale = truth_1.position_lvlh_km[i].abs().max(1.0);
         assert!(
-            (est_1.position_lvlh_km[i] - truth_1.position_lvlh_km[i]).abs()
-                <= 1e-15 * scale,
+            (est_1.position_lvlh_km[i] - truth_1.position_lvlh_km[i]).abs() <= 1e-15 * scale,
             "position component {i}: {} vs {}",
             est_1.position_lvlh_km[i],
             truth_1.position_lvlh_km[i]
         );
         let scale_v = truth_1.velocity_lvlh_km_s[i].abs().max(1.0);
         assert!(
-            (est_1.velocity_lvlh_km_s[i] - truth_1.velocity_lvlh_km_s[i]).abs()
-                <= 1e-15 * scale_v,
+            (est_1.velocity_lvlh_km_s[i] - truth_1.velocity_lvlh_km_s[i]).abs() <= 1e-15 * scale_v,
             "velocity component {i}: {} vs {}",
             est_1.velocity_lvlh_km_s[i],
             truth_1.velocity_lvlh_km_s[i]
@@ -263,9 +255,8 @@ fn ensemble_statistics_match_configured_sigmas_and_biases() {
 
     let n = N as f64;
     let mean = |xs: &[f64]| xs.iter().sum::<f64>() / n;
-    let std = |xs: &[f64], m: f64| {
-        (xs.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (n - 1.0)).sqrt()
-    };
+    let std =
+        |xs: &[f64], m: f64| (xs.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (n - 1.0)).sqrt();
 
     // Range: mean recovers the bias within 4 sigma / sqrt(N); std of the
     // debiased error within 5 percent of sigma_range_km.
@@ -292,8 +283,7 @@ fn ensemble_statistics_match_configured_sigmas_and_biases() {
     );
     let rate_std = std(&rate_errors, rate_mean);
     assert!(
-        (rate_std - config.sigma_range_rate_km_s).abs()
-            <= 0.05 * config.sigma_range_rate_km_s,
+        (rate_std - config.sigma_range_rate_km_s).abs() <= 0.05 * config.sigma_range_rate_km_s,
         "range-rate std {rate_std} vs sigma {}",
         config.sigma_range_rate_km_s
     );
@@ -460,8 +450,7 @@ fn validation_rejects_bad_configs() {
 #[test]
 fn builder_produces_noisy_range_bearing_nav_id() {
     let nav =
-        build_relative_navigation(&RelativeNavConfig::NoisyRangeBearing(base_config()), 0)
-            .unwrap();
+        build_relative_navigation(&RelativeNavConfig::NoisyRangeBearing(base_config()), 0).unwrap();
     assert_eq!(nav.nav_id(), "noisy_range_bearing");
 }
 

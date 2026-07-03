@@ -94,6 +94,23 @@ fn example_adcs(_operation: &str) -> Option<Value> {
     Some(crate::operations::adcs::example())
 }
 
+fn run_assess(
+    _operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    crate::operations::assess::run(spec, ctx, backend)
+}
+
+fn validate_assess(_operation: &str, spec: Value) -> Result<(), CliError> {
+    crate::operations::assess::validate(spec)
+}
+
+fn example_assess(_operation: &str) -> Option<Value> {
+    Some(crate::operations::assess::example())
+}
+
 fn run_rpo(
     _operation: &str,
     spec: Value,
@@ -190,6 +207,19 @@ pub fn operations() -> &'static [OperationInfo] {
             example: example_rpo,
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::rpo::RpoSimulationDto>,
+        },
+        // Payload assessment
+        OperationInfo {
+            operation: "assess-payload",
+            domain: "adcs",
+            summary: "Payload pointing/agility/budget/achieved-access assessment over an embedded closed-loop AOCS simulation",
+            needs_spice: false,
+            implemented: true,
+            run: run_assess,
+            validate: validate_assess,
+            example: example_assess,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::assess::AssessPayloadDto>,
         },
         // Transfers
         OperationInfo {

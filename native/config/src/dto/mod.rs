@@ -9,6 +9,7 @@
 
 pub mod adcs;
 pub mod analysis;
+pub mod assess;
 pub mod cr3bp;
 pub mod dynamics;
 pub mod maneuvers;

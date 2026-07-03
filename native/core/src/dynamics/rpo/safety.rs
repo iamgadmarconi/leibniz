@@ -415,11 +415,7 @@ pub fn corridor_margin(
 ///
 /// Positive when the chaser closes slower than the envelope allows (or
 /// opens); zero exactly at the envelope; negative when closing too fast.
-pub fn closing_rate_margin(
-    profile: &ApproachProfile,
-    range_km: f64,
-    range_rate_km_s: f64,
-) -> f64 {
+pub fn closing_rate_margin(profile: &ApproachProfile, range_km: f64, range_rate_km_s: f64) -> f64 {
     range_rate_km_s - profile.closing_rate_at(range_km)
 }
 
@@ -443,9 +439,7 @@ pub fn range_crossing_g(threshold_km: f64, range_km: f64) -> f64 {
 /// idiom.
 pub fn condition_margin(condition: &SafetyConditionSpec, rel: &RelativeState) -> f64 {
     match condition {
-        SafetyConditionSpec::KeepOutZone { shape, .. } => {
-            koz_margin(shape, rel.position_lvlh_km)
-        }
+        SafetyConditionSpec::KeepOutZone { shape, .. } => koz_margin(shape, rel.position_lvlh_km),
         SafetyConditionSpec::ApproachCorridor {
             axis_lvlh,
             half_angle_rad,
@@ -457,8 +451,7 @@ pub fn condition_margin(condition: &SafetyConditionSpec, rel: &RelativeState) ->
             *applies_within_range_km,
             rel.position_lvlh_km,
         ),
-        SafetyConditionSpec::ClosingRateEnvelope { knots, .. } => match envelope_profile(knots)
-        {
+        SafetyConditionSpec::ClosingRateEnvelope { knots, .. } => match envelope_profile(knots) {
             Ok(profile) => closing_rate_margin(&profile, rel.range_km, rel.range_rate_km_s),
             Err(_) => f64::INFINITY,
         },
