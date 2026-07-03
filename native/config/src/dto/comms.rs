@@ -1,16 +1,18 @@
 //! Mirror DTOs for the comms domain: the `comms-link-budget`,
-//! `comms-contacts`, and `simulate-comms` operations.
+//! `comms-contacts`, `simulate-comms`, and `comms-schedule` operations.
 //!
-//! All three operations are scenario-backed: they reuse the shared
+//! All four operations are scenario-backed: they reuse the shared
 //! [`AnalysisPropagationDto`] (propagate-then-analyze pattern) to produce
 //! the pass trajectory. `comms-link-budget` evaluates a static RF link
 //! budget against one ground terminal; `comms-contacts` searches for
 //! RF-feasible contact windows across one or more terminals through the
 //! access engine; `simulate-comms` (C6) marches the onboard recorder
-//! fill/drain over the RF-feasible contacts of ONE ground downlink. All
-//! carry an optional `rf_propagation` block (C3) selecting the
-//! atmospheric RF propagation model; absent means free space only (the
-//! C1/C2 behavior).
+//! fill/drain over the RF-feasible contacts of ONE ground downlink;
+//! `comms-schedule` (C8) computes pairwise contact opportunities for a
+//! constellation and schedules them greedily against per-station antenna
+//! capacity with setup/teardown gaps. All carry an optional
+//! `rf_propagation` block (C3) selecting the atmospheric RF propagation
+//! model; absent means free space only (the C1/C2 behavior).
 //!
 //! As with every DTO in this crate, these do only string-enum parsing; all
 //! structural validation is delegated to the core validated constructors.
@@ -139,6 +141,24 @@ pub struct GroundTerminalDto {
     /// Ground receivers.
     #[serde(default)]
     pub receivers: Vec<ReceiverDto>,
+    /// C8 scheduling capacity: number of independently steerable antennas
+    /// (simultaneous-contact capacity); defaults to 1; core validation
+    /// bounds it to 1..=128 (`MAX_ANTENNA_COUNT`, the scheduler resource
+    /// cap).
+    #[serde(default = "default_antenna_count")]
+    pub antenna_count: usize,
+    /// C8 scheduling capacity: pre-contact setup gap, seconds; defaults
+    /// to 0.0.
+    #[serde(default)]
+    pub setup_s: f64,
+    /// C8 scheduling capacity: post-contact teardown gap, seconds;
+    /// defaults to 0.0.
+    #[serde(default)]
+    pub teardown_s: f64,
+}
+
+fn default_antenna_count() -> usize {
+    1
 }
 
 /// Mirror of `GroundStationSpec` (same field set as the elevation
@@ -643,6 +663,15 @@ pub struct SimulateCommsDto {
     /// the drained volume, never the RF-side bit rate.
     #[serde(default = "default_overhead_efficiency")]
     pub overhead_efficiency: f64,
+    /// Optional C8 schedule intervals, absolute `et` seconds
+    /// `[start, end]` pairs — typically the `start_et_s` / `end_et_s`
+    /// epochs of the `scheduled_contact` rows emitted by the
+    /// `comms-schedule` operation: when present the recorder drains only
+    /// over scheduled INTERSECT link-closed intervals (the frozen
+    /// throughput convention). Absent means ungated by schedule — the
+    /// exact C6/C7 behavior (regression-locked).
+    #[serde(default)]
+    pub schedule: Option<Vec<[f64; 2]>>,
     /// Optional root-finder / TCA tuning for the access engine.
     #[serde(default)]
     pub config: Option<AccessConfigDto>,
@@ -650,6 +679,89 @@ pub struct SimulateCommsDto {
 
 fn default_overhead_efficiency() -> f64 {
     1.0
+}
+
+/// Top-level mirror DTO for the `comms-schedule` operation (C8):
+/// pairwise RF contact opportunities for a constellation over ground
+/// terminals, scheduled greedily against per-station antenna capacity
+/// with setup/teardown gaps.
+///
+/// The shared `link` selection applies to every spacecraft-terminal
+/// pair (the named transmitter/receiver must resolve on EVERY pair);
+/// each terminal's `antenna_count` / `setup_s` / `teardown_s` fields
+/// carry its scheduling capacity. `trim_min_contact_s` enables trimming
+/// with that floor (seconds); absent disables trimming.
+///
+/// Deliberate v1 omissions (documented deferrals, kept to the
+/// `comms-contacts` surface): NO `extra_constraints`, NO
+/// `tracking_limits`, and NO relay sources — a schedule is built from
+/// direct spacecraft-to-ground opportunities only.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CommsScheduleDto {
+    /// Constellation spacecraft (id, priority, propagation, RF chain).
+    pub spacecraft: Vec<ScheduleSpacecraftDto>,
+    /// Ground terminals (station geometry, RF chain, and C8 scheduling
+    /// capacity); one contact search per spacecraft-terminal pair.
+    pub ground_terminals: Vec<GroundTerminalDto>,
+    /// Link selection (direction, ends, rate, requirement), shared by
+    /// every spacecraft-terminal pair.
+    pub link: LinkSelectionDto,
+    /// Atmospheric RF propagation model (C3); absent means free space
+    /// only.
+    #[serde(default)]
+    pub rf_propagation: Option<RfPropagationDto>,
+    /// Optional C4 modem layer (MODCOD ladder plus ACM policy).
+    #[serde(default)]
+    pub modem: Option<ModemDto>,
+    /// Two-body `mu` (km^3/s^2) for the analytic Doppler-rate spacecraft
+    /// acceleration (C4). FROZEN precedence: an explicit value here wins;
+    /// absent means resolve from the scenario central body's registry
+    /// `mu_km3_s2`, else `0.0`.
+    #[serde(default)]
+    pub central_mu_km3_s2: Option<f64>,
+    /// Closure threshold, dB: the link closes iff
+    /// `margin_db >= closure_threshold_db` (FROZEN margin sign;
+    /// defaults to 0.0).
+    #[serde(default)]
+    pub closure_threshold_db: f64,
+    /// Optional `[start_et_s, end_et_s]` window (absolute et; defaults to
+    /// the intersection of the propagated trajectory spans).
+    #[serde(default)]
+    pub time_span_et_s: Option<[f64; 2]>,
+    /// Contact-search sample step (seconds).
+    pub sample_step_s: f64,
+    /// Optional root-finder / TCA tuning for the access engine.
+    #[serde(default)]
+    pub config: Option<AccessConfigDto>,
+    /// Optional trimming floor, seconds: blocked opportunities may be
+    /// trimmed to the free capacity, but never below this floor; absent
+    /// disables trimming (blocked opportunities are rejected whole).
+    #[serde(default)]
+    pub trim_min_contact_s: Option<f64>,
+}
+
+/// One constellation spacecraft of the `comms-schedule` operation (C8):
+/// its id, scheduling priority (higher schedules first), pass-producing
+/// propagation inputs, and RF chain.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleSpacecraftDto {
+    /// Spacecraft id (unique within the request).
+    pub id: String,
+    /// Scheduling priority; higher schedules first (defaults to 0.0).
+    #[serde(default)]
+    pub priority: f64,
+    /// Trajectory-producing propagation inputs. Each spacecraft carries
+    /// its OWN propagation block (the `RelayDto` `user_propagation`
+    /// precedent); the scenario should be shared content-wise across the
+    /// constellation — the run validates central-body consistency and
+    /// rejects mixed central bodies.
+    pub propagation: AnalysisPropagationDto,
+    /// Spacecraft RF chain.
+    pub comms: CommsSubsystemDto,
 }
 
 /// Mirror of `native_core::comms::DataGenerationProfile` (C6): the

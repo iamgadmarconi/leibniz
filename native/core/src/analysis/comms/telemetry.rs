@@ -156,7 +156,11 @@ pub struct CommsTelemetry {
     /// `margin_db >= closure_threshold_db` test: a sample below the
     /// elevation mask can carry a large margin with the flag false, and
     /// inside an intersected relay window the composed margin can sit
-    /// below the threshold with the flag true.
+    /// below the threshold with the flag true. When the producing run
+    /// carries a C8 contact schedule, this channel is the composed
+    /// drain-eligibility gate (scheduled AND RF-closed) rather than raw
+    /// RF closure — see the producer docs in
+    /// `comms/simulation/service.rs`.
     pub link_closed: Vec<bool>,
     /// Running total of generated volume, bits (non-decreasing).
     pub cumulative_generated_bits: Vec<f64>,
@@ -540,7 +544,8 @@ mod tests {
         view.solar_input_w = vec![0.0, 0.0, 300.0, 300.0, 300.0];
         view.load_w = vec![50.0, 50.0, 120.0, 120.0, 50.0];
         view.transmit_gated = vec![false, false, true, false, true];
-        view.transmit_gate_events = TransmitGateEvent::from_flags(&view.times_s, &view.transmit_gated);
+        view.transmit_gate_events =
+            TransmitGateEvent::from_flags(&view.times_s, &view.transmit_gated);
         view
     }
 

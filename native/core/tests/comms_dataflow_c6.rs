@@ -294,6 +294,7 @@ fn simulation_request(
         sim_step_s: None,
         overhead_efficiency: 1.0,
         power: None,
+        schedule: None,
     }
 }
 

@@ -340,8 +340,12 @@ fn big_recorder() -> RecorderSpec {
 /// A sun-tracking power subsystem keyed to `sc-tx`.
 fn power_subsystem(battery: BatterySpec, base_load_w: f64, transmit_load_w: f64) -> PowerSubsystem {
     PowerSubsystem::new(
-        SolarArraySpec::new(ARRAY_AREA_M2, ARRAY_EFFICIENCY, SolarArrayPointing::SunTracking)
-            .expect("solar array should build"),
+        SolarArraySpec::new(
+            ARRAY_AREA_M2,
+            ARRAY_EFFICIENCY,
+            SolarArrayPointing::SunTracking,
+        )
+        .expect("solar array should build"),
         battery,
         LoadSpec::new(base_load_w, vec![("sc-tx".to_string(), transmit_load_w)])
             .expect("loads should build"),
@@ -362,6 +366,7 @@ fn simulation_request(
         sim_step_s: None,
         overhead_efficiency: 1.0,
         power,
+        schedule: None,
     }
 }
 
@@ -517,7 +522,10 @@ fn energy_balance_piecewise_linear_breakpoints() {
     // epochs never land exactly on the dyadic grid).
     let first_dark = (t1 / STEP_S).floor() as usize + 1;
     let last_dark = (t2 / STEP_S).ceil() as usize - 1;
-    assert!(first_dark >= 1 && last_dark < n - 1, "dark segment interior");
+    assert!(
+        first_dark >= 1 && last_dark < n - 1,
+        "dark segment interior"
+    );
     for (i, &solar_w) in telemetry.solar_input_w.iter().enumerate() {
         if (first_dark..=last_dark).contains(&i) {
             assert_eq!(solar_w, 0.0, "sample {i} must be dark (exactly 0.0 W)");
@@ -540,7 +548,8 @@ fn energy_balance_piecewise_linear_breakpoints() {
     // tolerances below).
     let d0 = norm3(sub3(SUN_POS_KM, [7378.137, CROSSING_Y0_KM, 0.0]));
     let s_lit_w = solar_irradiance_w_m2(d0) * ARRAY_AREA_M2 * ARRAY_EFFICIENCY * 1.0 * 1.0;
-    let lit_step_wh = (s_lit_w - BASE_LOAD_W) * STEP_S / SECONDS_PER_HOUR * battery.charge_efficiency();
+    let lit_step_wh =
+        (s_lit_w - BASE_LOAD_W) * STEP_S / SECONDS_PER_HOUR * battery.charge_efficiency();
     let dark_step_wh = -BASE_LOAD_W * STEP_S / SECONDS_PER_HOUR / battery.discharge_efficiency();
     assert_eq!(dark_step_wh, -8.0, "the dark step is dyadic-exact");
     // Nominal scale sanity: the ~1-au inverse-square factor shifts the
@@ -556,8 +565,14 @@ fn energy_balance_piecewise_linear_breakpoints() {
     let floor_onset = first_dark + (headroom_wh / -dark_step_wh).ceil() as usize;
     let recharge_start = last_dark + 1;
     let capacity_onset = recharge_start + (headroom_wh / lit_step_wh).ceil() as usize;
-    assert!(floor_onset < recharge_start, "the eclipse must reach the floor");
-    assert!(capacity_onset < n, "the recharge must reach capacity in-span");
+    assert!(
+        floor_onset < recharge_start,
+        "the eclipse must reach the floor"
+    );
+    assert!(
+        capacity_onset < n,
+        "the recharge must reach capacity in-span"
+    );
 
     // Piecewise-linear closed form at every sample, 1e-6 relative (the
     // representative-lit-level drift bound documented above).
@@ -567,10 +582,16 @@ fn energy_balance_piecewise_linear_breakpoints() {
             capacity_wh
         } else if i <= recharge_start {
             // Dark discharge at the frozen slope, floored at the clamp.
-            f64::max(capacity_wh + dark_step_wh * (i - first_dark) as f64, floor_wh)
+            f64::max(
+                capacity_wh + dark_step_wh * (i - first_dark) as f64,
+                floor_wh,
+            )
         } else {
             // Lit recharge at the frozen slope, capped at capacity.
-            f64::min(floor_wh + lit_step_wh * (i - recharge_start) as f64, capacity_wh)
+            f64::min(
+                floor_wh + lit_step_wh * (i - recharge_start) as f64,
+                capacity_wh,
+            )
         };
         assert_rel(got, expected, 1e-6, &format!("battery_wh[{i}]"));
     }
@@ -666,8 +687,12 @@ fn eclipse_fractions_match_reference() {
     let ctx = Context::new(&spice, &bodies);
     let earth_radius_km = registry_earth_radius_km();
     let trajectory = crossing_trajectory();
-    let array = SolarArraySpec::new(ARRAY_AREA_M2, ARRAY_EFFICIENCY, SolarArrayPointing::SunTracking)
-        .expect("solar array should build");
+    let array = SolarArraySpec::new(
+        ARRAY_AREA_M2,
+        ARRAY_EFFICIENCY,
+        SolarArrayPointing::SunTracking,
+    )
+    .expect("solar array should build");
     assert_eq!(array.pointing(), SolarArrayPointing::SunTracking);
 
     let (mut lit, mut dark) = (0_usize, 0_usize);
@@ -701,13 +726,15 @@ fn eclipse_fractions_match_reference() {
             lit += 1;
         }
     }
-    assert!(lit >= 2 && dark >= 2, "non-vacuous: {lit} lit / {dark} dark");
+    assert!(
+        lit >= 2 && dark >= 2,
+        "non-vacuous: {lit} lit / {dark} dark"
+    );
 
     // Dark-fraction closed form within ONE grid step: the dark dwell is
     // `(t2 − t1) = 2R/vy` seconds, so the dark-sample count matches
     // `2R/(vy·dt)` within one.
-    let expected_dark_steps =
-        2.0 * earth_radius_km / CROSSING_VY_KM_S / STEP_S;
+    let expected_dark_steps = 2.0 * earth_radius_km / CROSSING_VY_KM_S / STEP_S;
     assert!(
         (dark as f64 - expected_dark_steps).abs() <= 1.0,
         "dark samples {dark} vs closed form {expected_dark_steps} (within one grid step)"
@@ -853,8 +880,7 @@ fn gated_vs_ungated_volume_delta_analytic() {
     let delta = ungated.summary.total_downlinked_bits - gated.summary.total_downlinked_bits;
     let expected = (m - k) as f64 * BIT_RATE_BPS * STEP_S;
     assert!(
-        delta.to_bits() == expected.to_bits()
-            || (delta - expected).abs() <= 1e-12 * expected.abs(),
+        delta.to_bits() == expected.to_bits() || (delta - expected).abs() <= 1e-12 * expected.abs(),
         "downlink volume delta: got {delta}, expected {expected}"
     );
 
@@ -947,8 +973,8 @@ fn battery_bounds_property() {
         let profile = DataGenerationProfile::ConstantRate {
             rate_bps: rng.uniform_range(0.0, 1.0e5),
         };
-        let recorder = RecorderSpec::new(1.0e9, rng.uniform_range(0.0, 1.0e9))
-            .expect("recorder should build");
+        let recorder =
+            RecorderSpec::new(1.0e9, rng.uniform_range(0.0, 1.0e9)).expect("recorder should build");
 
         let out = DataFlowSim::run(&DataFlowInput {
             profile: &profile,
@@ -999,7 +1025,10 @@ fn battery_bounds_property() {
             }
         }
     }
-    assert!(gated_samples > 0, "the sweep must exercise the transmit gate");
+    assert!(
+        gated_samples > 0,
+        "the sweep must exercise the transmit gate"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,7 +1064,11 @@ fn power_absent_is_c6_regression() {
 
     // Every C6 channel bit-identical.
     for (a, b, name) in [
-        (&baseline.telemetry.times_s, &unpowered.telemetry.times_s, "times_s"),
+        (
+            &baseline.telemetry.times_s,
+            &unpowered.telemetry.times_s,
+            "times_s",
+        ),
         (
             &baseline.telemetry.recorder_fill_bits,
             &unpowered.telemetry.recorder_fill_bits,
@@ -1074,7 +1107,10 @@ fn power_absent_is_c6_regression() {
     ] {
         assert_bits_identical(a, b, name);
     }
-    assert_eq!(baseline.telemetry.link_closed, unpowered.telemetry.link_closed);
+    assert_eq!(
+        baseline.telemetry.link_closed,
+        unpowered.telemetry.link_closed
+    );
     assert_eq!(
         baseline.telemetry.capacity_bits.to_bits(),
         unpowered.telemetry.capacity_bits.to_bits()
@@ -1101,7 +1137,10 @@ fn power_absent_is_c6_regression() {
         unpowered.summary.total_dropped_bits.to_bits()
     );
     assert_eq!(baseline.summary.pass_count, unpowered.summary.pass_count);
-    assert_eq!(baseline.summary.sample_count, unpowered.summary.sample_count);
+    assert_eq!(
+        baseline.summary.sample_count,
+        unpowered.summary.sample_count
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1125,7 +1164,11 @@ fn determinism_bit_identical_replay() {
     );
 
     for (a, b, name) in [
-        (&first.telemetry.times_s, &second.telemetry.times_s, "times_s"),
+        (
+            &first.telemetry.times_s,
+            &second.telemetry.times_s,
+            "times_s",
+        ),
         (
             &first.telemetry.recorder_fill_bits,
             &second.telemetry.recorder_fill_bits,
@@ -1279,8 +1322,7 @@ fn c7_reexports_reachable() {
     let battery = BatterySpec::new(100.0, 0.8, 0.95, 0.9).expect("battery should build");
     // The DoD floor single home: floor_wh = capacity · (1 − DoD).
     assert!((battery.floor_wh() - 20.0).abs() <= 1e-12 * 20.0);
-    let loads =
-        LoadSpec::new(150.0, vec![("tx".to_string(), 80.0)]).expect("loads should build");
+    let loads = LoadSpec::new(150.0, vec![("tx".to_string(), 80.0)]).expect("loads should build");
     assert_eq!(loads.transmit_load_w("tx"), Some(80.0));
     let subsystem = PowerSubsystem::new(array, battery, loads).expect("subsystem should build");
 
@@ -1322,10 +1364,8 @@ fn c7_reexports_reachable() {
     // TransmitGateEvent at the analysis::comms root and its deep path.
     let _: fn(analysis::comms::TransmitGateEvent) -> analysis::comms::telemetry::TransmitGateEvent =
         |x| x;
-    let events = analysis::comms::TransmitGateEvent::from_flags(
-        &[0.0, 1.0, 2.0],
-        &[false, true, true],
-    );
+    let events =
+        analysis::comms::TransmitGateEvent::from_flags(&[0.0, 1.0, 2.0], &[false, true, true]);
     assert_eq!(
         events,
         vec![TransmitGateEvent {

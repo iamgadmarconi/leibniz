@@ -6,8 +6,9 @@ The comms component provides the C0 communications foundations, the C1
 static link budget, the C2 RF-feasible contact windows, the C3
 atmospheric RF propagation integration, the C4 modem layer, the C5
 inter-satellite links + bent-pipe relay paths, the C6 data-volume /
-recorder / data-flow simulation layer, and the C7 power subsystem +
-transmit gating extension. C0: the frozen
+recorder / data-flow simulation layer, the C7 power subsystem +
+transmit gating extension, and the C8 contact-scheduling layer with
+station contention. C0: the frozen
 dB/unit-convention home (`comms/link/units.rs`), the closed antenna
 gain-pattern enum (`comms/link/pattern.rs`), the ground-terminal composition
 (`comms/network/terminal.rs`), and the spacecraft RF hardware spec home
@@ -173,6 +174,43 @@ optional `power` block, four optional power `step`-row columns, and the
 always-present `transmit_gate_event_count`/`transmit_gate_events`
 summary keys. The full component page is [power.md](power.md); this
 page carries the comms-side integration surface.
+
+C8 adds the contact-scheduling layer on top of C2–C7, with NO changes
+to the frozen chain order, the access engine, or the contact/relay
+services: `comms/scheduling/` is the new single home. Pairwise
+spacecraft–station contact opportunities come from the rayon
+`ContactBatchService` (`comms/scheduling/batch.rs`: one C2/C4 contact
+search per item with per-item failure isolation, results in input
+order, `MAX_CONTACT_BATCH_SIZE = 1_000`), reduced into
+`ContactOpportunity` values by the frozen mean/peak achievable-rate
+derivation (`opportunities_from_windows`: inclusive window membership,
+the C4 `achieved_info_rate_bps` column when the modem layer is present,
+else the raw information bit rate — the C6 fallback convention).
+`comms/scheduling/scheduler.rs` schedules them greedily against
+per-station antenna capacity: `GroundTerminalSpec` gains the C8
+capacity fields (`antenna_count`, `setup_s`, `teardown_s` — never read
+by the C1–C7 link chain, regression-locked), `StationCapacity` reads
+them, and `GreedyPriorityScheduler` (v1 behind the `ContactScheduler`
+strategy seam; a MILP/CP optimizer is the documented v2) processes
+opportunities in the FROZEN total order with setup/teardown busy gaps,
+per-spacecraft exclusivity (one transmit chain per spacecraft: the
+placed contact intervals of one spacecraft never overlap across
+stations or antennas), no preemption, and optional trimming with a
+`min_contact_s` floor.
+`comms/scheduling/metrics.rs` reduces a `Schedule` into
+`ScheduleMetrics` (station utilization over a horizon, per-spacecraft
+volumes, satisfaction/conflict counts). Transport gains the
+`comms-schedule` operation (constellation propagation, row-major batch,
+greedy schedule, `scheduled_contact`/`rejected_opportunity` rows; CLI
+`leibniz comms schedule` via the `comms-{sub}` mapping), and
+`simulate-comms` gains the optional `schedule` block —
+`CommsSimulationRequest.schedule` gates the recorder drain to scheduled
+INTERSECT link-closed intervals through the single-home
+`intersect_windows`, realizing the frozen throughput convention
+end-to-end (`comms-schedule` output feeds `simulate-comms` input);
+`None`/absent reproduces the C6/C7 behavior bit-identically
+(regression-locked). The scheduling layer is fully deterministic — no
+RNG anywhere in C8.
 
 Consumers: C2, C3, C4, and C5 are now landed — `LinkClosureConstraint`
 consumes `margin_db` through the frozen switching function
@@ -423,6 +461,119 @@ are defects.
   with the CYLINDRICAL binary shadow reused VERBATIM from
   `environment/eclipse` (conical is a documented future extension) —
   full conventions in [power.md](power.md).
+- **Total processing order (C8)**: the greedy scheduler processes
+  opportunities in the FROZEN comparator chain of
+  `ContactOpportunity::total_order` — priority DESCENDING via
+  `f64::total_cmp`, then `start_et_s` ascending, then `spacecraft_id`
+  ascending, then `station_id` ascending, then `end_et_s`, then
+  `mean_rate_bps`, then `peak_rate_bps` (each ascending). The chain
+  compares EVERY field, so two opportunities that compare `Equal` are
+  field-identical: any sort (stable or not) yields the same output
+  sequence for any input permutation — the permutation-stability
+  guarantee behind bit-identical replay. NO PREEMPTION: once placed, a
+  contact is never displaced. Both `contacts` and `rejected` are
+  emitted in this processing order.
+- **Strict-overlap busy rule, touching allowed (C8)**: a scheduled
+  contact occupies its antenna over
+  `busy = [start_et_s − setup_s, end_et_s + teardown_s]`; two busy
+  intervals `[s1, e1]` / `[s2, e2]` CONFLICT iff `s1 < e2 && s2 < e1` —
+  TOUCHING endpoints (a teardown end exactly equal to the next setup
+  start) do NOT conflict. Antennas are scanned `0..antenna_count`
+  ascending and the opportunity is assigned to the FIRST conflict-free
+  antenna (deterministic first-free assignment). Per-SPACECRAFT
+  exclusivity (v1: one transmit chain per spacecraft): each spacecraft
+  additionally keeps one occupancy list of its placed CONTACT intervals
+  `[start, end]` (no spacecraft-side setup/teardown gaps — those model
+  ground antenna reconfiguration), checked under the SAME
+  strict-overlap rule, so one spacecraft is never double-booked across
+  stations or antennas (touching allowed).
+- **Trim rule with the `min_contact_s` floor (C8)**: only when built
+  via `GreedyPriorityScheduler::with_trimming(min_contact_s)` (finite,
+  strictly positive) may a blocked opportunity be shortened to free
+  capacity: for each antenna ascending, the free gaps (complement of
+  the busy intervals, ±∞ sentinels) are scanned in increasing time;
+  each gap bounds the contact to `[max(start, gap_start + setup_s),
+  min(end, gap_end − teardown_s)]`, further intersected with the
+  spacecraft's free gaps (complement of its placed contact intervals,
+  same sentinel construction, increasing time) giving the candidate
+  `[cs, ce]`; the FIRST candidate (antenna ascending, then antenna gap
+  time ascending, then spacecraft gap time ascending) with
+  `ce − cs >= min_contact_s` is accepted (`trimmed = true`,
+  rates/priority copied unchanged — mean/peak stay window-level
+  statistics, a documented approximation — and
+  `scheduled_volume_bits = mean_rate_bps · (ce − cs)`). Rejection
+  reasons are FROZEN: `TrimBelowFloor` when trimming found at least one
+  strictly positive candidate but none reached the floor; else
+  `SpacecraftBusy` when the station had free capacity (a conflict-free
+  antenna without trimming, or a strictly positive antenna-only trim
+  candidate with trimming) that the spacecraft's own occupancy erased;
+  else `NoFreeAntenna`.
+- **Opportunity rate derivation (C8)**: `mean_rate_bps`/`peak_rate_bps`
+  of a `ContactOpportunity` reduce the C4 contact series over the
+  window with INCLUSIVE membership at both endpoints (the C6 gate
+  convention): per sample the rate is `achieved_info_rate_bps` when the
+  modem layer is present, else the raw information bit rate (the FROZEN
+  modem-absent fallback); mean = plain arithmetic mean in series order
+  CLAMPED to the peak (the one-ulp FP guard: a repeated-add sum over
+  identical non-dyadic rates — the common high-margin modem case where
+  every sample sits on the same BER-curve plateau — can round the mean
+  one ulp above the true max, which would break the `mean <= peak`
+  opportunity invariant), peak = the `f64::max` fold. A window containing NO series sample (a
+  short Brent-refined window between grid samples) takes both from the
+  single sample nearest the window midpoint, exact-distance ties to the
+  EARLIER sample; an empty series alongside windows (unreachable
+  through `ContactService`) falls back to the fallback rate —
+  documented defensive path, never a panic.
+- **Schedule drain gate = scheduled ∩ link-closed (C8)**: an optional
+  `schedule` on `CommsSimulationRequest` (absolute `et` second
+  `(start, end)` intervals) restricts the drain to scheduled INTERSECT
+  link-closed intervals — the frozen throughput convention
+  `achieved_bits = ∫ rate·(1 − FER)` over scheduled ∩ closed. The gate
+  windows come from the single-home `intersect_windows`
+  (`comms/intervals.rs`, never re-derived) applied to the RAW
+  RF-feasible response windows (a-side) and the schedule intervals
+  (b-side); with a schedule present the telemetry `link_closed` channel
+  carries the composed DRAIN-ELIGIBILITY gate, `DataFlowSim` itself is
+  unchanged, `response.windows` stays the RAW windows, and
+  `summary.pass_count` counts them. Membership keeps BOTH endpoints
+  inclusive at grid samples. `None` reproduces C6/C7 bit-identically
+  (regression-locked); an EMPTY vec is valid and means zero scheduled
+  contact time (the gate never opens); unsorted/overlapping intervals
+  are defensively coalesced by the interval single home. The gate is
+  SOURCE-AGNOSTIC (Ground AND Relay) and independent of the C7
+  ground-only power gate.
+- **Conflict/utilization arithmetic (C8)**: `satisfied_fraction =
+  scheduled_count / (scheduled_count + rejected_count)`, exactly `0.0`
+  (never NaN) at zero opportunities; `conflict_count = rejected.len()`
+  (both v1 rejection reasons are contention outcomes — a future
+  non-contention reason must revisit the line); per-station `busy_s`
+  clips each contact's busy interval to the metrics horizon
+  (`max(0, min(busy_end, h1) − max(busy_start, h0))`) and
+  `utilization = busy_s / (antenna_count · (h1 − h0))`; station rows in
+  INPUT order (zero-contact stations included), spacecraft rows over
+  the UNION of scheduled and rejected ids sorted ascending
+  (rejected-only spacecraft get an all-zero row).
+- **`MAX_CONTACT_BATCH_SIZE` = 1_000 (C8)**: the contact-batch cap,
+  per-item-cost calibrated like `MAX_BATCH_COVERAGE_SIZE` (one full
+  contact search per item); empty batches return immediately with
+  `wall_time_ms = 0` BEFORE `run_observed`, oversize rejects whole with
+  the frozen "exceeds the supported limit" message. Item failures are
+  isolated (`ContactBatchItemResult::Ok`/`Err`), results preserve input
+  order, and results are bit-identical across thread counts (no
+  cross-item float reduction). The `comms-schedule` transport chain
+  mirrors the cap STRUCTURALLY (`spacecraft × ground_terminals` is
+  exactly the batch item count), so both `validate` and `run` reject an
+  oversized product before any propagation, with an anchored path. No
+  RNG anywhere in the C8 scheduling layer — bit-identical replay is a
+  test invariant.
+- **`MAX_ANTENNA_COUNT` = 128 (C8)**: the single-home resource cap on
+  the scheduling `antenna_count` (`comms/network/terminal.rs`),
+  enforced by BOTH `GroundTerminalSpec::validate` and
+  `StationCapacity::validate` — the scheduler allocates one occupancy
+  list per antenna and scans all of them per opportunity, so the
+  user-controlled cardinality is bounded like every other batch/sample
+  cap (an unbounded value would OOM or hang the run instead of failing
+  validation).
 
 ## Native Core
 
@@ -476,7 +627,10 @@ are defects.
   `doppler_rate_hz_s` / `range_acceleration_km_s2` /
   `rotation_vector_j2000` extensions and `TrackingLimits`
 - `native/core/src/comms/network/terminal.rs` — `GroundTerminalSpec`
-  (station geometry + ground RF chain)
+  (station geometry + ground RF chain); C8 adds the scheduling-capacity
+  fields `antenna_count` / `setup_s` / `teardown_s` (defaults 1 / 0.0 /
+  0.0; never read by the C1–C7 link chain, regression-locked) and the
+  single-home `MAX_ANTENNA_COUNT` resource cap (128)
 - `native/core/src/comms/network/link.rs` — C5 end-agnostic link model:
   `LinkEnd` (spacecraft trajectory + RF chain, or ground terminal) and
   `LinkSpec` (ONE unidirectional link, direction derived from the ends,
@@ -498,6 +652,25 @@ are defects.
   `RelayLegContact` / `RelayEndToEndSample` (per-leg engines, window
   intersection gated on the composed end-to-end margin,
   `combined_cn0_dbhz` end-to-end composition)
+- `native/core/src/comms/scheduling/mod.rs` — NEW (C8). Scheduling
+  module wiring: the frozen C8 conventions doc header + curated
+  re-exports (everything below also re-exported at the `comms::` root)
+- `native/core/src/comms/scheduling/opportunity.rs` — NEW (C8).
+  `ContactOpportunity` (one schedulable spacecraft–station candidate)
+  and the FROZEN total processing order (`total_order`)
+- `native/core/src/comms/scheduling/scheduler.rs` — NEW (C8).
+  `StationCapacity`, the `ContactScheduler` strategy seam,
+  `GreedyPriorityScheduler` (the frozen greedy v1 algorithm), and the
+  result types `Schedule` / `ScheduledContact` / `RejectedOpportunity`
+  / `RejectionReason`
+- `native/core/src/comms/scheduling/metrics.rs` — NEW (C8).
+  `ScheduleMetrics` + `StationUtilization` / `SpacecraftVolume`
+  (schedule-quality reduction over a metrics horizon)
+- `native/core/src/comms/scheduling/batch.rs` — NEW (C8). The rayon
+  contact-opportunity batch: `ContactBatchService` +
+  `ContactBatchItem` / `ContactBatchItemResult` / `ContactItemResponse`
+  / `ContactBatchResponse`, `MAX_CONTACT_BATCH_SIZE`, and the frozen
+  mean/peak rate derivation `opportunities_from_windows`
 - `native/core/src/comms/simulation/mod.rs` — C6 data-flow simulation
   module wiring + curated re-exports
 - `native/core/src/comms/simulation/profile.rs` — C6 deterministic
@@ -510,7 +683,9 @@ are defects.
   `CommsSimulationResponse` / `CommsSimulationSummary` / `ContactSource`
   (contact search → data-flow march → `CommsTelemetry` assembly); C7
   adds the optional `power` request field, the (f1)–(f4) power rules,
-  and the solar-series precompute
+  and the solar-series precompute; C8 adds the optional `schedule`
+  request field, validation rule (g), and the scheduled-∩-closed gate
+  windows (step 5-pre)
 - `native/core/src/comms/simulation/power.rs` — NEW (C7). The power
   evaluation home for the data-flow march: `SOLAR_CONSTANT_W_M2`,
   `solar_irradiance_w_m2`, `SECONDS_PER_HOUR`, `PowerFlowInput`,
@@ -608,6 +783,25 @@ are defects.
 | `TransmitGateEvent` | `native/core/src/analysis/comms/telemetry.rs:87` | NEW (C7). One grid-quantized maximal run of power-gated samples: `start_et_s` / `end_et_s` absolute TDB `et` seconds (a single-sample run has `start_et_s == end_et_s`); analysis-layer home, re-exported at `analysis::comms` |
 | `CommsTelemetry` power group | `native/core/src/analysis/comms/telemetry.rs:169`-`:181` | NEW (C7). The OPTIONAL five-field power group (`battery_wh`, `solar_input_w`, `load_w`, `transmit_gated`, `transmit_gate_events`) — empty-Vec-means-absent, the ONE exception to the C6 all-required rule; see [comms-analysis.md](comms-analysis.md) and [power.md](power.md) |
 | `SolarArrayPointing` / `SolarArraySpec` / `BatterySpec` / `LoadSpec` / `PowerSubsystem` | `native/core/src/mission/power.rs:41` / `:56` / `:114` / `:194` / `:253` | NEW (C7). The power hardware spec single home consumed by `CommsSimulationRequest.power` — full rows in [power.md](power.md) |
+| `ContactOpportunity` | `native/core/src/comms/scheduling/opportunity.rs:14` | NEW (C8). One schedulable spacecraft–station contact candidate (pub fields): `spacecraft_id`, `station_id`, `start_et_s`/`end_et_s` (absolute TDB `et` s), `mean_rate_bps`/`peak_rate_bps` (the C4 achievable-rate statistics, bit/s), `priority` (higher schedules first — the first key of the frozen total order) |
+| `StationCapacity` | `native/core/src/comms/scheduling/scheduler.rs:23` | NEW (C8). Per-station scheduling capacity (pub fields): `station_id`, `antenna_count` (simultaneous contacts, 1..=`MAX_ANTENNA_COUNT`), `setup_s`/`teardown_s` busy gaps (s) |
+| `RejectionReason` | `native/core/src/comms/scheduling/scheduler.rs:80` | NEW (C8). Closed rejection-reason enum: `NoFreeAntenna` (every antenna busy and trimming disabled or unable to free capacity) / `SpacecraftBusy` (free station capacity erased by the spacecraft's own commitments — the v1 spacecraft-exclusivity rule) / `TrimBelowFloor` (trimming found only positive-but-below-floor candidates) |
+| `ScheduledContact` | `native/core/src/comms/scheduling/scheduler.rs:102` | NEW (C8). One placed contact (pub fields): ids, `antenna_index` (deterministic first-free), `start_et_s`/`end_et_s` (possibly trimmed), `busy_start_et_s`/`busy_end_et_s` (contact ± setup/teardown), `trimmed`, rates/`priority` copied from the opportunity, `scheduled_volume_bits = mean_rate_bps · (end − start)` |
+| `RejectedOpportunity` | `native/core/src/comms/scheduling/scheduler.rs:132` | NEW (C8). One rejected opportunity with its `RejectionReason` |
+| `Schedule` | `native/core/src/comms/scheduling/scheduler.rs:141` | NEW (C8). The scheduling result: `contacts` (frozen per-antenna AND per-spacecraft no-overlap invariants, touching allowed) + `rejected`, both emitted in the frozen processing order |
+| `ContactScheduler` | `native/core/src/comms/scheduling/scheduler.rs:153` | NEW (C8). Deterministic scheduling strategy trait (Strategy; object safe, `Send + Sync`): `strategy_id()`, `schedule(opportunities, stations)`. `GreedyPriorityScheduler` is v1; a MILP/CP optimizer is the documented v2 behind this same seam |
+| `GreedyPriorityScheduler` | `native/core/src/comms/scheduling/scheduler.rs:170` | NEW (C8). The FROZEN greedy v1 (`strategy_id = "greedy-priority-v1"`): total-order processing, first-free antenna, setup/teardown busy gaps, per-spacecraft exclusivity, no preemption, optional trimming (private `trim_min_contact_s`; construct via `new`/`with_trimming`) |
+| `StationUtilization` | `native/core/src/comms/scheduling/metrics.rs:15` | NEW (C8). Per-station metrics row: `station_id`, `scheduled_contacts`, `busy_s` (horizon-clipped), `utilization` (`busy_s / (antenna_count · horizon)`) |
+| `SpacecraftVolume` | `native/core/src/comms/scheduling/metrics.rs:29` | NEW (C8). Per-spacecraft metrics row: `spacecraft_id`, `scheduled_contacts`, `scheduled_volume_bits` |
+| `ScheduleMetrics` | `native/core/src/comms/scheduling/metrics.rs:40` | NEW (C8). Scalar schedule quality: `scheduled_count`, `rejected_count`, `satisfied_fraction` (exactly 0.0 at zero opportunities, never NaN), `conflict_count`, `station_utilization` (input station order), `spacecraft_volume` (ascending id order) |
+| `MAX_CONTACT_BATCH_SIZE` | `native/core/src/comms/scheduling/batch.rs:29` | NEW (C8). Contact-batch cap (1,000) — per-item cost is one full contact search (the coverage-batch calibration) |
+| `ContactBatchItem` | `native/core/src/comms/scheduling/batch.rs:33` | NEW (C8). One batch item: `spacecraft_id` + `priority` (carried onto the produced opportunities) + the embedded C2 `ContactRequest` |
+| `ContactBatchItemResult` | `native/core/src/comms/scheduling/batch.rs:51` | NEW (C8). Per-item isolation enum `Ok(ContactItemResponse)` / `Err(LeibnizError)` (an item failure never aborts the batch) with `is_ok`/`is_err` |
+| `ContactItemResponse` | `native/core/src/comms/scheduling/batch.rs:72` | NEW (C8). One successful item: `spacecraft_id`, `station_id`, and the derived `opportunities`. Re-exported at the `comms::scheduling` and `comms::` roots (matching the coverage-batch precedent) |
+| `ContactBatchResponse` | `native/core/src/comms/scheduling/batch.rs:82` | NEW (C8). Batch response: `results` in input order + `wall_time_ms`, with `success_count`/`failure_count` |
+| `ContactBatchService` | `native/core/src/comms/scheduling/batch.rs:113` | NEW (C8). Rayon batch service: one contact search per item in parallel (`run_observed("comms.contacts.batch", …)`); bit-identical across thread counts |
+| `GroundTerminalSpec.antenna_count` / `.setup_s` / `.teardown_s` | `native/core/src/comms/network/terminal.rs:39` / `:43` / `:47` | NEW (C8). Private scheduling-capacity fields (defaults 1 / 0.0 / 0.0 — a pre-C8 terminal is unchanged); read ONLY by `StationCapacity::from_terminal`, never by the C1–C7 link chain (regression-locked) |
+| `CommsSimulationRequest.schedule` | `native/core/src/comms/simulation/service.rs:188` | NEW (C8). `Option<Vec<(f64, f64)>>` absolute-`et` schedule intervals: `Some` gates the drain to scheduled ∩ link-closed (the frozen throughput convention; intervals need not be sorted/disjoint — coalesced by the interval single home; EMPTY vec = the gate never opens); `None` = ungated by schedule, the exact C6/C7 behavior (regression-locked) |
 
 ### Public API
 
@@ -700,6 +894,25 @@ are defects.
 | `TransmitGateEvent::from_flags` | `native/core/src/analysis/comms/telemetry.rs:105` | NEW (C7). Collapse per-sample gate flags into grid-quantized maximal runs (deterministic, never panics; mismatched lengths truncate defensively) |
 | `Spacecraft::with_power` | `native/core/src/mission/spacecraft.rs:466` | NEW (C7). Builder: attach a `PowerSubsystem`; revalidates the spacecraft (the `with_comms` pattern) |
 | `Spacecraft::power` | `native/core/src/mission/spacecraft.rs:512` | NEW (C7). Getter: `Option<&PowerSubsystem>`; `None` when no power subsystem is configured |
+| `ContactOpportunity::validate` | `native/core/src/comms/scheduling/opportunity.rs:36` | NEW (C8). Non-empty ids; finite times with `start_et_s` STRICTLY before `end_et_s`; rates finite and ≥ 0 with `peak_rate_bps >= mean_rate_bps`; finite priority (any sign) — every rejection names the field, value, and bound |
+| `ContactOpportunity::duration_s` | `native/core/src/comms/scheduling/opportunity.rs:88` | NEW (C8). `end_et_s − start_et_s`, seconds |
+| `ContactOpportunity::total_order` | `native/core/src/comms/scheduling/opportunity.rs:103` | NEW (C8). The FROZEN total processing order (see FROZEN Conventions): a comparator over EVERY field, so `Equal` implies field-identical — the permutation-stability guarantee |
+| `StationCapacity::validate` | `native/core/src/comms/scheduling/scheduler.rs:40` | NEW (C8). Non-empty `station_id`; `antenna_count >= 1`; `setup_s`/`teardown_s` finite and ≥ 0 — rejections name the station and field |
+| `StationCapacity::from_terminal` | `native/core/src/comms/scheduling/scheduler.rs:68` | NEW (C8). Read the capacity off a `GroundTerminalSpec` (station id + the three C8 capacity fields); infallible — the terminal builders already validated them |
+| `RejectionReason::as_str` | `native/core/src/comms/scheduling/scheduler.rs:91` | NEW (C8). Stable snake_case transport ids: `no_free_antenna` / `spacecraft_busy` / `trim_below_floor` |
+| `GreedyPriorityScheduler::new` / `default` | `native/core/src/comms/scheduling/scheduler.rs:179` / `:205` | NEW (C8). Scheduler WITHOUT trimming (blocked opportunities rejected whole) |
+| `GreedyPriorityScheduler::with_trimming` | `native/core/src/comms/scheduling/scheduler.rs:188` | NEW (C8). Enable trimming with the `min_contact_s` floor — finite and STRICTLY positive (rejection names the field) |
+| `GreedyPriorityScheduler::trim_min_contact_s` | `native/core/src/comms/scheduling/scheduler.rs:200` | NEW (C8). The floor, `None` = trimming disabled |
+| `GreedyPriorityScheduler::schedule` (`ContactScheduler` impl) | `native/core/src/comms/scheduling/scheduler.rs:286` | NEW (C8). The FROZEN greedy algorithm, steps (a)–(f) documented inline: (a) loud validation — every station validates, station ids unique, every opportunity validates and resolves its `station_id` (empty opportunities Ok); (b) total-order sort; (c) per-station per-antenna busy occupancy with the strict-overlap/touching-allowed rule; (d) full fit on the first conflict-free antenna ascending; (e) optional trim to the first at-or-above-floor free-gap candidate (antenna ascending, gap time ascending); (f) reject `NoFreeAntenna`/`TrimBelowFloor`. Plain comparisons everywhere — fully deterministic, no RNG |
+| `ScheduleMetrics::compute` | `native/core/src/comms/scheduling/metrics.rs:83` | NEW (C8). Reduce a `Schedule` over `(start, end)` horizon (finite, start < end): the FROZEN conflict/utilization arithmetic (see FROZEN Conventions); loud validation — stations validate, ids unique, every contact's station resolves |
+| `ContactBatchService::run` / `run_with_parallelism` | `native/core/src/comms/scheduling/batch.rs:117` / `:131` | NEW (C8). One C2/C4 contact search per item over rayon (`Some(1)` sequential, `Some(n)` a sized pool, `None` the global pool); empty batch returns immediately (`wall_time_ms = 0`) BEFORE `run_observed`; oversize (> `MAX_CONTACT_BATCH_SIZE`) rejects whole ("exceeds the supported limit"); per-item failures isolated in input order; bit-identical across thread counts |
+| `ContactBatchItemResult::is_ok` / `is_err` | `native/core/src/comms/scheduling/batch.rs:60` / `:65` | NEW (C8). Per-item outcome predicates |
+| `ContactBatchResponse::success_count` / `failure_count` | `native/core/src/comms/scheduling/batch.rs:100` / `:105` | NEW (C8). Outcome counts over `results` |
+| `opportunities_from_windows` | `native/core/src/comms/scheduling/batch.rs:247` | NEW (C8). The FROZEN mean/peak achievable-rate derivation: one `ContactOpportunity` per window (engine order) reduced from the C4 series with inclusive endpoint membership, arithmetic mean + `f64::max` peak, `achieved_info_rate_bps` else the modem-absent fallback rate, the midpoint-nearest zero-sample rule (ties to the EARLIER sample), and the defensive empty-series fallback |
+| `GroundTerminalSpec::with_antenna_count` / `with_setup_teardown_s` | `native/core/src/comms/network/terminal.rs:92` / `:100` | NEW (C8). Consuming capacity builders; re-validate the whole terminal |
+| `GroundTerminalSpec::antenna_count` / `setup_s` / `teardown_s` | `native/core/src/comms/network/terminal.rs:167` / `:172` / `:177` | NEW (C8). Capacity getters (defaults 1 / 0.0 / 0.0) |
+| `CommsSimulationRequest::validate` schedule rule (g) | `native/core/src/comms/simulation/service.rs:365` | NEW (C8). When `schedule` is `Some`: every interval has finite endpoints and `start` STRICTLY before `end` (rejections name `schedule[i]` and the values); an EMPTY vec is VALID (zero scheduled contact time); sorting/disjointness NOT required (coalesced downstream by the interval single home) |
+| `CommsSimulationService::simulate` schedule-gate step (5-pre) | `native/core/src/comms/simulation/service.rs:676` | NEW (C8). `None` leaves the step (5c) membership list as the RAW response windows (the C6/C7 code path, bit-identical); `Some` lifts the schedule intervals into `AccessWindow` values and intersects them with the raw windows through the single-home `intersect_windows` (response windows a-side, so tca fields inherit from the REAL windows; zero-length overlaps dropped, overlapping inputs coalesced); the gate enters the march ONLY through the `link_closed` flags — source-agnostic (Ground AND Relay) |
 
 ### Internal API (crate-private)
 
@@ -722,6 +935,9 @@ are defects.
 | `ContactSource::time_span` / `sample_step_s` / `fallback_rate_bps` | `native/core/src/comms/simulation/service.rs:97` / `:107` / `:120` | NEW (C6), module-private. Source scalars read before the engine move: the absolute `(start, end)` span; the contact step (the FROZEN default march grid); the modem-absent fallback rate — the link's `bit_rate_bps` for ground sources, `legs()[0].bit_rate_bps` for relay sources (bit-equal across legs by `RelayPath` rule 8, the C5 one-end-to-end-rate freeze) |
 | `SourceSeries` | `native/core/src/comms/simulation/service.rs:328` | NEW (C6), module-private. Engine-produced per-sample series feeding the march's ZOH lookup: `Ground(Vec<ContactSamplePoint>)` / `Relay(Vec<RelayEndToEndSample>)`; both expose the margin column (`margin_db` `:347`), only ground series carry the C4 modem achieved-rate column (`scheduled_drain_rate_bps` `:362` — `achieved_info_rate_bps` else the fallback; relay always the fallback; the closure gate is NOT applied here, `DataFlowSim` gates on `link_closed`) |
 | `PowerPrecompute` | `native/core/src/comms/simulation/service.rs:482` | NEW (C7), function-local (inside `simulate`). The precomputed per-sample solar series plus the resolved transmit load, built at step (2c) before the source moves into the engine and consumed by the march bridge (step 6) and the telemetry assembly (step 7) |
+| `busy_conflict` | `native/core/src/comms/scheduling/scheduler.rs:214` | NEW (C8), module-private. The FROZEN strict-overlap rule: `[s1, e1]` and `[s2, e2]` conflict iff `s1 < e2 && s2 < e1` (touching endpoints do NOT conflict) |
+| `insert_busy_sorted` | `native/core/src/comms/scheduling/scheduler.rs:221` | NEW (C8), module-private. Keep an antenna's occupancy list sorted by busy start (starts are unique on one antenna, so the plain `<` partition is deterministic) |
+| `nearest_to_midpoint` | `native/core/src/comms/scheduling/batch.rs:297` | NEW (C8), module-private. The series sample nearest a window midpoint; exact-distance ties resolve to the EARLIER sample (strict `<` over the time-ordered series); `None` only for an empty series |
 
 ## Validation Rules
 
@@ -994,6 +1210,77 @@ are defects.
   the block (a stray key inside `power` is a parse error at `/spec`
   naming the field); the power-free canonical example is byte-locked to
   the C6 shape (no `power` key)
+- `ContactOpportunity` (C8): non-empty `spacecraft_id`/`station_id`;
+  `start_et_s`/`end_et_s` finite with start STRICTLY before end;
+  `mean_rate_bps`/`peak_rate_bps` finite, ≥ 0, with peak at least mean;
+  `priority` finite (any sign) — every rejection names the field,
+  value, and bound
+  (`native/core/src/comms/scheduling/opportunity.rs:36`)
+- `StationCapacity` (C8): non-empty `station_id`; `antenna_count` at
+  least 1; `setup_s`/`teardown_s` finite and ≥ 0
+  (`native/core/src/comms/scheduling/scheduler.rs:40`);
+  `GreedyPriorityScheduler::with_trimming` requires `min_contact_s`
+  finite and STRICTLY positive (`scheduler.rs:188`)
+- `GreedyPriorityScheduler::schedule` step (a) (C8): every station
+  validates; station ids UNIQUE (the error names the duplicate); every
+  opportunity validates; every `opportunity.station_id` resolves
+  against the station list (the error names the missing id); an empty
+  opportunity slice is Ok — an empty `Schedule`
+  (`native/core/src/comms/scheduling/scheduler.rs:291`)
+- `ScheduleMetrics::compute` (C8): the horizon must be finite with
+  start STRICTLY before end; every station validates; station ids
+  unique; every scheduled contact's `station_id` resolves (rejected
+  opportunities' stations are NOT required to resolve)
+  (`native/core/src/comms/scheduling/metrics.rs:88`)
+- Contact batch guards (C8): an empty batch returns immediately with
+  `wall_time_ms = 0` BEFORE `run_observed`; a batch larger than
+  `MAX_CONTACT_BATCH_SIZE` (1,000) rejects whole with "exceeds the
+  supported limit"; each item's embedded `ContactRequest` runs its own
+  `Validatable` boundary inside the item (failures captured per item,
+  never aborting the batch)
+  (`native/core/src/comms/scheduling/batch.rs:136`-`:147`)
+- `GroundTerminalSpec` C8 capacity rules (after the station geometry
+  and RF chain): `antenna_count` at least 1; `setup_s`/`teardown_s`
+  each finite and ≥ 0 — every rejection names the field, value, and
+  bound (`native/core/src/comms/network/terminal.rs:111`)
+- `CommsSimulationRequest` schedule rule (g) (C8, applied when
+  `schedule` is `Some`): every interval `(start, end)` at index `i`
+  has both endpoints finite and start STRICTLY before end (rejections
+  name `schedule[i]` and the values); an EMPTY vec is VALID (zero
+  scheduled contact time — the drain gate never opens, the C6
+  conservation identity still holds with zero downlinked volume);
+  intervals need NOT be sorted or disjoint (coalesced downstream by
+  `comms/intervals.rs`)
+  (`native/core/src/comms/simulation/service.rs:365`)
+- `comms-schedule` transport rejections (C8,
+  `native/config/src/operations/comms.rs`): non-empty `spacecraft`
+  list with unique, non-blank ids and finite priorities
+  (`validate_schedule_spacecraft_entries` `:2606`, paths
+  `/spec/spacecraft/i/...`); non-empty `ground_terminals` with unique
+  station ids (`/spec/ground_terminals`), each terminal lowering
+  through the core capacity validation (bubbled at
+  `/spec/ground_terminals/i`); the structural contact-batch cap —
+  `spacecraft × ground_terminals` (exactly the batch item count) must
+  not exceed `MAX_CONTACT_BATCH_SIZE`, rejected in the shared chain at
+  `/spec/spacecraft` naming both counts, the product, and the limit
+  (so `validate` catches what `run` would otherwise only hit after
+  propagating the whole constellation); `trim_min_contact_s` finite and
+  strictly positive when present (`validate_trim_floor` `:2647`,
+  `/spec/trim_min_contact_s`); the shared link/threshold/sampling
+  checks; per-spacecraft link-end resolution re-anchored at
+  `/spec/spacecraft/i/comms` naming the spacecraft and element
+  (`validate_schedule_link_ends` `:2666`); at run time every scenario
+  must share ONE central body (`/spec/spacecraft`) and a derived time
+  span (the INTERSECTION of the per-spacecraft trajectory spans) must
+  be non-empty (`/spec/time_span_et_s`); any failed batch item fails
+  the whole operation with the FIRST error in input order (partial
+  schedules are never emitted) (`run_comms_schedule` `:3001`)
+- `simulate-comms` schedule-block rejections (C8): the structural
+  interval mirror `validate_schedule_intervals` (`:2224`) runs on BOTH
+  the validate and run paths — each `[start, end]` pair finite with
+  start strictly before end, rejected at `/spec/schedule/i`; NaN pairs
+  are unreachable from JSON (helper-tested); the canonical example
+  carries NO `schedule` key (byte-locked to the pre-C8 shape)
 
 ## Cross-References
 
@@ -1199,6 +1486,67 @@ are defects.
   no-duplicated-row-vector convention is respected)
 - Power component page (the C7 spec/evaluation homes, FROZEN power
   conventions, and validation windows): [power.md](power.md)
+- Transport surface for `comms-schedule` (C8): input DTOs
+  `CommsScheduleDto` `native/config/src/dto/comms.rs:700`
+  (constellation `spacecraft` + `ground_terminals` + shared `link`
+  selection + optional `rf_propagation`/`modem`/`central_mu_km3_s2`
+  (the FROZEN explicit-then-registry-then-0.0 precedence against the
+  SHARED central body) + `closure_threshold_db` + optional
+  `time_span_et_s` (absent = the INTERSECTION of the per-spacecraft
+  trajectory spans) + `sample_step_s` + optional `config` + optional
+  `trim_min_contact_s`; documented v1 omissions: no
+  `extra_constraints`, no `tracking_limits`, no relay sources) and
+  `ScheduleSpacecraftDto` `:749` (id, priority, its OWN `propagation`
+  block — the `RelayDto` `user_propagation` precedent — and `comms`
+  chain); `GroundTerminalDto` gains the C8 capacity fields
+  `antenna_count`/`setup_s`/`teardown_s` `:147`-`:155` (serde defaults
+  1 / 0.0 / 0.0, so every pre-C8 terminal spec lowers unchanged —
+  regression-locked by `capacity_lowering_roundtrip`); handlers
+  `native/config/src/operations/comms.rs` — the shared lowering chain
+  `lower_comms_schedule` `:2720` with the helper validators
+  (`validate_schedule_spacecraft_entries` `:2606`,
+  `validate_trim_floor` `:2647`, `validate_schedule_link_ends`
+  `:2666`), runner `run_comms_schedule` `:3001` (propagate each
+  spacecraft in input order, batch items in the FROZEN row-major order
+  — spacecraft OUTER, terminals INNER — through `ContactBatchService`,
+  any failed item fails the operation with the FIRST error in input
+  order, then `GreedyPriorityScheduler` + `ScheduleMetrics` over the
+  shared horizon), Context-free validate mirror
+  `validate_comms_schedule` `:3172`, NDJSON row mirrors
+  `ScheduledContactRowDto` `:2818` (kind `scheduled_contact`) /
+  `RejectedOpportunityRowDto` `:2854` (kind `rejected_opportunity`,
+  `reason` via the stable `RejectionReason::as_str` ids), output
+  shaping `build_comms_schedule_output` `:2921` (contacts then
+  rejected, both in schedule order; the top-level json carries ONLY
+  counts, `satisfied_fraction`, `total_scheduled_volume_bits`,
+  `time_span_et_s`, and the `station_utilization`/`spacecraft_volume`
+  summary arrays — no duplicated row vectors), example
+  `comms_schedule_example` `:3599`; catalog `OperationInfo` entry
+  `native/config/src/registry.rs:441` (`needs_spice: true`,
+  `implemented: true`, schema of `CommsScheduleDto`); CLI `leibniz
+  comms schedule` via the generic `comms-{sub}` mapping
+  (`native/cli/src/main.rs:273` — no CLI change needed);
+  `roundtrip_examples.rs` auto-covers the example envelope on both
+  feature builds
+- Transport surface for the C8 `schedule` block of `simulate-comms`
+  (the catalog entry, CLI subcommand, and canonical example are
+  UNCHANGED — the example carries NO `schedule` key, byte-locked to
+  the pre-C8 shape by `simulate_comms_example_locks_no_schedule_key`):
+  optional field `SimulateCommsDto.schedule`
+  `native/config/src/dto/comms.rs:672` (`Vec<[f64; 2]>` absolute-`et`
+  pairs — typically the `scheduled_contact` row epochs emitted by
+  `comms-schedule`, closing the schedule-then-simulate loop);
+  structural mirror `validate_schedule_intervals`
+  `native/config/src/operations/comms.rs:2224` run on BOTH the
+  validate and run paths (rejections at `/spec/schedule/i`); lowering
+  onto the core `Option<Vec<(f64, f64)>>` tuples inside
+  `run_simulate_comms` `:2509`
+- C8 telemetry semantics under a schedule: with `schedule` present the
+  `CommsTelemetry.link_closed` channel carries the composed
+  DRAIN-ELIGIBILITY gate (scheduled AND RF-closed) rather than raw RF
+  closure — the telemetry contract and its consumers are documented in
+  [comms-analysis.md](comms-analysis.md); `response.windows` and
+  `summary.pass_count` stay the RAW RF-feasible windows
 - C5/C6/C9 seams: C4 is LANDED — Doppler rate, receiver tracking limits,
   MODCOD/BER/FER, and ACM all live in the frozen `comms/modem/` home,
   with `DopplerTrackableConstraint` in `comms/constraints/doppler.rs`;
@@ -1227,12 +1575,16 @@ are defects.
   "RF-Feasible Contact Windows (C2) Native Cases",
   "Atmospheric RF Propagation (C3) Native Cases",
   "Modem Layer (C4) Native Cases",
-  "Inter-Satellite Links and Bent-Pipe Relay (C5) Native Cases", and
-  "Data Volume, Recorder, and Data-Flow Simulation (C6) Native Cases";
+  "Inter-Satellite Links and Bent-Pipe Relay (C5) Native Cases",
+  "Data Volume, Recorder, and Data-Flow Simulation (C6) Native Cases",
+  "Power Subsystem and Transmit Gating (C7) Native Cases", and
+  "Contact Scheduling and Station Contention (C8) Native Cases";
   `native/core/tests/comms_foundations_c0.rs`,
   `native/core/tests/comms_link_budget_c1.rs`,
   `native/core/tests/comms_contacts_c2.rs`,
   `native/core/tests/comms_rf_atmosphere_c3.rs`,
   `native/core/tests/comms_modem_c4.rs`,
   `native/core/tests/comms_isl_relay_c5.rs`,
-  `native/core/tests/comms_dataflow_c6.rs`
+  `native/core/tests/comms_dataflow_c6.rs`,
+  `native/core/tests/comms_power_c7.rs`,
+  `native/core/tests/comms_scheduling_c8.rs`

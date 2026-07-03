@@ -7,4 +7,4 @@ pub mod terminal;
 
 pub use link::{LinkEnd, LinkSpec};
 pub use relay::RelayPath;
-pub use terminal::GroundTerminalSpec;
+pub use terminal::{GroundTerminalSpec, MAX_ANTENNA_COUNT};

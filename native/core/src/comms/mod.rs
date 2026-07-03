@@ -17,7 +17,11 @@
 //! relay paths, and access-window interval intersection with the frozen
 //! relay-window-intersection v1 semantics. C6 adds the data-volume
 //! layer: recorder fill/drain simulation over contact windows with
-//! drop-new overflow accounting.
+//! drop-new overflow accounting. C8 adds the contact-scheduling layer:
+//! pairwise contact opportunities over a rayon batch, greedy priority
+//! scheduling against per-station antenna capacity with setup/teardown
+//! gaps, schedule metrics, and the scheduled-intersect-closed drain gate
+//! on the data-flow simulation.
 
 pub mod constraints;
 pub mod contacts;
@@ -27,6 +31,7 @@ pub mod link;
 pub mod modem;
 pub mod network;
 pub mod relay;
+pub mod scheduling;
 pub mod simulation;
 
 pub use constraints::{DopplerTrackableConstraint, LinkClosureConstraint};
@@ -40,10 +45,17 @@ pub use link::{
     LinkDirection,
 };
 pub use modem::{AcmConfig, ModCod, ModCodRegistry, ModemConfig, TrackingLimits};
-pub use network::{GroundTerminalSpec, LinkEnd, LinkSpec, RelayPath};
+pub use network::{GroundTerminalSpec, LinkEnd, LinkSpec, MAX_ANTENNA_COUNT, RelayPath};
 pub use relay::{
     RelayContactRequest, RelayContactResult, RelayContactService, RelayEndToEndSample,
     RelayLegContact,
+};
+pub use scheduling::{
+    ContactBatchItem, ContactBatchItemResult, ContactBatchResponse, ContactBatchService,
+    ContactItemResponse, ContactOpportunity, ContactScheduler, GreedyPriorityScheduler,
+    MAX_CONTACT_BATCH_SIZE, RejectedOpportunity, RejectionReason, Schedule, ScheduleMetrics,
+    ScheduledContact, SpacecraftVolume, StationCapacity, StationUtilization,
+    opportunities_from_windows,
 };
 pub use simulation::{
     CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService,
