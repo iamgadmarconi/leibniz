@@ -200,9 +200,13 @@ fn azimuth_from_en(e: f64, n: f64) -> f64 {
     if e.hypot(n) == 0.0 {
         return 0.0;
     }
+    let two_pi = 2.0 * std::f64::consts::PI;
     let az = e.atan2(n);
-    if az < 0.0 {
-        az + 2.0 * std::f64::consts::PI
+    let az = if az < 0.0 { az + two_pi } else { az };
+    // For a tiny-negative `az`, `az + two_pi` can round up to exactly `two_pi`
+    // in f64; fold that back so the result stays in the half-open `[0, 2π)`.
+    if az >= two_pi {
+        az - two_pi
     } else {
         az
     }
@@ -258,12 +262,61 @@ mod tests {
         ]
     }
 
+    /// Absolute-geographic oracle at NONZERO latitude.
+    ///
+    /// The Vallado round-trip below reconstructs its target through the
+    /// production `enu_basis()` transpose, so any orthonormal basis error
+    /// (e.g. a latitude-sign flip, which is still orthonormal/right-handed)
+    /// cancels exactly and escapes detection. The cardinal-direction test
+    /// only pins the basis at lat 0, where such a flip is invisible. This
+    /// test pins azimuth AND elevation to hand-derived truth at lat 39°, so a
+    /// φ → −φ error in the ENU basis fails it.
+    ///
+    /// Geometry: site at (39°N, 0°). A target displaced purely along ECEF +z
+    /// from the site lies due north on the sky (E = 0 ⇒ az = 0), and its
+    /// up/north split gives elevation = latitude exactly. A sign-flipped basis
+    /// would instead report elevation = −latitude.
+    #[test]
+    fn absolute_azel_at_nonzero_latitude() {
+        let lat = 39.0_f64.to_radians();
+        let frame = TopocentricFrame::from_geodetic_spherical(lat, 0.0, 0.0, EARTH_R);
+        let site = frame.ecef_km();
+        let out = frame.azelrange([site[0], site[1], site[2] + 100.0]);
+        assert!(out.azimuth_rad.abs() < 1e-12, "azimuth: {}", out.azimuth_rad);
+        assert!(
+            (out.elevation_rad - lat).abs() < 1e-12,
+            "elevation {} should equal latitude {}",
+            out.elevation_rad,
+            lat
+        );
+    }
+
+    /// Azimuth must stay in the half-open range `[0, 2π)` even when the raw
+    /// `atan2` is a tiny negative whose `+ 2π` wrap rounds up to exactly `2π`.
+    #[test]
+    fn azimuth_stays_below_two_pi_for_tiny_negative() {
+        let frame = TopocentricFrame::from_geodetic_spherical(0.0, 0.0, 0.0, EARTH_R);
+        let site = frame.ecef_km();
+        // Due north with a hair of west: raw atan2 ≈ -1e-16.
+        let out = frame.azelrange([site[0], site[1] - 1e-14, site[2] + 100.0]);
+        let two_pi = 2.0 * PI;
+        assert!(
+            out.azimuth_rad >= 0.0 && out.azimuth_rad < two_pi,
+            "azimuth {} out of [0, 2π)",
+            out.azimuth_rad
+        );
+    }
+
     /// MILESTONE KEY TEST (Vallado Algorithm 27 family, Ex 4-1 numbers).
     ///
     /// Independently implements the inverse mapping (Vallado Alg 28) from the
     /// published razel worked-example values, then feeds the reconstructed
     /// ECEF state forward through `azelrange_with_rates` and recovers all six
-    /// values — a genuine algebraic inverse round-trip.
+    /// values. NOTE: because the target is reconstructed through the
+    /// production `enu_basis()` transpose, this is a self-consistency inverse
+    /// round-trip — it validates the razel⇄ENU algebra and the rate product
+    /// rule, but NOT the absolute ENU orientation. `absolute_azel_at_nonzero_latitude`
+    /// and `hand_cases_cardinal_directions` pin the basis to geographic truth.
     #[test]
     fn vallado_razel_worked_example_round_trip() {
         let lat = 39.007_f64.to_radians();

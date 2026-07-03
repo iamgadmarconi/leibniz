@@ -33,8 +33,11 @@ are defects.
   link is two specs).
 - **Margin sign**: `margin_db = achieved − required`; a link closes iff
   `margin_db >= closure_threshold_db`. The access switching function is
-  `g = required − achieved` (g below zero = access, matching the existing
-  access convention `g < 0` = access).
+  `g = closure_threshold_db − margin_db` (g below zero = access, matching the
+  existing `g < 0` = access convention). This form — not `required − achieved`
+  — is the one consistent with the closure rule for any nonzero threshold:
+  `g < 0` iff `margin_db > closure_threshold_db`. `LinkClosureConstraint` (C2)
+  implements exactly this `g`.
 - **Doppler sign**: `f_rx = f_tx · (1 − range_rate/c)` with range-rate
   positive = opening (matches the TCA/range conventions in `access` and the
   `range_rate_km_s` sign from `TopocentricFrame::azelrange_with_rates`).
