@@ -290,6 +290,76 @@ pub fn quat_rotation_vector(q: Quat) -> [f64; 3] {
     }
 }
 
+/// Dot-product threshold above which slerp degenerates to normalized linear
+/// interpolation (nlerp) to avoid the `sin(theta)` division near `theta = 0`.
+const SLERP_NLERP_DOT_THRESHOLD: f64 = 1.0 - 1.0e-12;
+
+/// Shortest-arc spherical linear interpolation (slerp) between two unit
+/// quaternions (scalar-first Hamilton `[qw, qx, qy, qz]`).
+///
+/// GUARANTEE: the interpolation always follows the shortest arc — `b` is
+/// negated when `dot(a, b) < 0` (since `q` and `-q` encode the same
+/// rotation), so the result never swings through the antipode.
+///
+/// `u` must be finite and in `[0, 1]` (`u = 0` yields `a`, `u = 1` yields
+/// `b` up to sign); inputs are normalized before interpolation (validation
+/// error on degenerate input), and the output is unit-norm. When the two
+/// quaternions are nearly identical (`dot > 1 - 1e-12`) the normalized
+/// linear interpolation `(1 - u) a + u b` is returned (nlerp limit).
+pub fn quat_slerp(a: Quat, b: Quat, u: f64) -> LeibnizResult<Quat> {
+    if !u.is_finite() || !(0.0..=1.0).contains(&u) {
+        return Err(LeibnizError::validation(format!(
+            "quat_slerp: interpolation parameter u must be finite and in \
+             [0, 1] (got {u})",
+        )));
+    }
+    let a = quat_normalize(a).ok_or_else(|| {
+        LeibnizError::validation(
+            "quat_slerp: first quaternion is degenerate (zero or non-finite norm)",
+        )
+    })?;
+    let mut b = quat_normalize(b).ok_or_else(|| {
+        LeibnizError::validation(
+            "quat_slerp: second quaternion is degenerate (zero or non-finite norm)",
+        )
+    })?;
+
+    // Shortest arc: q and -q encode the same rotation, so flip b when the
+    // 4-dot is negative.
+    let mut d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if d < 0.0 {
+        b = [-b[0], -b[1], -b[2], -b[3]];
+        d = -d;
+    }
+
+    let raw = if d > SLERP_NLERP_DOT_THRESHOLD {
+        // Nearly identical quaternions: nlerp limit avoids dividing by
+        // sin(theta) ~ 0.
+        let w0 = 1.0 - u;
+        [
+            w0 * a[0] + u * b[0],
+            w0 * a[1] + u * b[1],
+            w0 * a[2] + u * b[2],
+            w0 * a[3] + u * b[3],
+        ]
+    } else {
+        let theta = d.clamp(-1.0, 1.0).acos();
+        let sin_theta = theta.sin();
+        let w0 = (((1.0 - u) * theta).sin()) / sin_theta;
+        let w1 = ((u * theta).sin()) / sin_theta;
+        [
+            w0 * a[0] + w1 * b[0],
+            w0 * a[1] + w1 * b[1],
+            w0 * a[2] + w1 * b[2],
+            w0 * a[3] + w1 * b[3],
+        ]
+    };
+
+    quat_normalize(raw).ok_or_else(|| {
+        LeibnizError::validation("quat_slerp: interpolated quaternion is degenerate")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::f64::consts::PI;
@@ -832,5 +902,106 @@ mod tests {
             quat_canonicalize([0.5, -0.5, 0.5, -0.5]),
             [0.5, -0.5, 0.5, -0.5,]
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 10. quat_slerp (M8, additive)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn quat_slerp_endpoints_return_inputs_up_to_sign() {
+        for (i, (a, b)) in fixed_pairs().into_iter().enumerate() {
+            let at_zero = quat_slerp(a, b, 0.0).expect("u = 0 slerp succeeds");
+            assert_quat_close(at_zero, a, 1.0e-15, &format!("pair {i}: u = 0"));
+
+            // u = 1 returns b sign-fixed onto the shortest arc.
+            let b_expected = if dot4(a, b) < 0.0 { scale4(b, -1.0) } else { b };
+            let at_one = quat_slerp(a, b, 1.0).expect("u = 1 slerp succeeds");
+            assert_quat_close(at_one, b_expected, 1.0e-15, &format!("pair {i}: u = 1"));
+        }
+    }
+
+    #[test]
+    fn quat_slerp_midpoint_of_quarter_turn_is_eighth_turn() {
+        let b = quat_from_axis_angle([1.0, 0.0, 0.0], PI / 2.0).unwrap();
+        let expected = quat_from_axis_angle([1.0, 0.0, 0.0], PI / 4.0).unwrap();
+        let mid = quat_slerp(QUAT_IDENTITY, b, 0.5).expect("midpoint slerp succeeds");
+        assert_quat_close(mid, expected, 1.0e-14, "identity-to-90deg midpoint");
+    }
+
+    #[test]
+    fn quat_slerp_matches_nalgebra_oracle_for_fixed_pairs() {
+        // 5 fixed hardcoded (non-random) unit-quaternion pairs, none near
+        // antipodal (nalgebra's slerp also follows the shortest arc).
+        let qs = fixed_quats();
+        let pairs = [
+            (qs[0], qs[7]),
+            (qs[7], qs[12]),
+            (qs[9], qs[13]),
+            (qs[8], qs[14]),
+            (qs[10], qs[15]),
+        ];
+        for (i, &(a, b)) in pairs.iter().enumerate() {
+            for &u in &[0.25, 0.5, 0.75] {
+                let ours = quat_slerp(a, b, u).expect("slerp succeeds");
+                let mut oracle = from_na(to_na(a).slerp(&to_na(b), u));
+                // Compare up to overall sign (q and -q are the same rotation).
+                if dot4(ours, oracle) < 0.0 {
+                    oracle = scale4(oracle, -1.0);
+                }
+                assert_quat_close(ours, oracle, 1.0e-14, &format!("pair {i}, u = {u}"));
+            }
+        }
+    }
+
+    #[test]
+    fn quat_slerp_is_robust_at_the_antipode_and_in_the_nlerp_limit() {
+        // Antipodal inputs: q and -q are the same physical rotation, so the
+        // shortest-arc midpoint must still be that rotation.
+        for (i, q) in fixed_quats().into_iter().enumerate() {
+            let mid = quat_slerp(q, scale4(q, -1.0), 0.5).expect("antipodal slerp succeeds");
+            let angle_err = quat_angle(quat_error(q, mid));
+            assert!(
+                angle_err < 1.0e-9,
+                "fixed quat {i}: antipodal midpoint angle error {angle_err:e} rad >= 1e-9",
+            );
+        }
+
+        // Nearly identical quaternions hit the nlerp branch and stay unit.
+        let a = fixed_quats()[7];
+        let tiny = quat_from_axis_angle([0.0, 0.0, 1.0], 1.0e-8).unwrap();
+        let b = quat_mul(a, tiny);
+        for &u in &[0.25, 0.5, 0.75] {
+            let out = quat_slerp(a, b, u).expect("nlerp-limit slerp succeeds");
+            assert!(
+                (quat_norm(out) - 1.0).abs() <= 1.0e-15,
+                "nlerp-limit output must be unit within 1e-15 (u = {u}, norm err {:e})",
+                (quat_norm(out) - 1.0).abs(),
+            );
+        }
+    }
+
+    #[test]
+    fn quat_slerp_rejects_invalid_parameters_and_degenerate_inputs() {
+        let a = QUAT_IDENTITY;
+        let b = quat_from_axis_angle([1.0, 0.0, 0.0], 0.5).unwrap();
+        for bad_u in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            assert!(
+                matches!(quat_slerp(a, b, bad_u), Err(LeibnizError::Validation(_))),
+                "u = {bad_u} must be rejected",
+            );
+        }
+        assert!(matches!(
+            quat_slerp([0.0, 0.0, 0.0, 0.0], b, 0.5),
+            Err(LeibnizError::Validation(_)),
+        ));
+        assert!(matches!(
+            quat_slerp(a, [0.0, 0.0, 0.0, 0.0], 0.5),
+            Err(LeibnizError::Validation(_)),
+        ));
+        assert!(matches!(
+            quat_slerp(a, [f64::NAN, 0.0, 0.0, 0.0], 0.5),
+            Err(LeibnizError::Validation(_)),
+        ));
     }
 }
