@@ -12,9 +12,24 @@
 //! propagation, the chaser truth two-body base, AND the CW guidance model's
 //! mean motion — target and chaser orbit one body, and CW linearizes about
 //! the target's orbit.
+//!
+//! # FROZEN M10 additions
+//!
+//! Every new field defaults to the M9 behavior: `safety` empty, `docking`
+//! `None`, `burn_model` `Impulsive`, `navigation` `Truth`. Cross-field
+//! pairing rules (rejected at the request boundary): an Abort-policy
+//! safety condition (or an Abort-policy `passive_abort`) requires
+//! `abort.abort_phase_index` — the Abort response IS the declared abort
+//! phase; `docking` requires `target.port` (port-to-port capture needs
+//! both ports); `RcsFinite` requires an RCS suite on the chaser actuators
+//! (the existing rcs-requires-mass rule already forces the live mass
+//! state); `NoisyRangeBearing` navigation needs no extra pairing.
 
 use super::super::{
+    docking::RpoDockingConfig,
     navigation::RelativeNavConfig,
+    rcs_burns::RpoBurnModelConfig,
+    safety::{SafetyConfig, ViolationPolicy},
     sequencer::{RpoAbortPolicy, RpoPhaseSpec},
     target_ephemeris::ScriptedAttitudeMode,
 };
@@ -505,6 +520,16 @@ pub struct RpoSimulationRequest {
     pub abort: RpoAbortPolicy,
     /// Relative navigation configuration.
     pub navigation: RelativeNavConfig,
+    /// M10 safety configuration (keep-out zones, corridor containment,
+    /// closing-rate envelopes, passive-abort screening); the default
+    /// (empty) reproduces the M9 behavior exactly.
+    pub safety: SafetyConfig,
+    /// M10 docking configuration (chaser port plus capture criteria);
+    /// `None` disables capture detection (the M9 behavior).
+    pub docking: Option<RpoDockingConfig>,
+    /// M10 burn realization model; `Impulsive` reproduces the M9 behavior
+    /// exactly.
+    pub burn_model: RpoBurnModelConfig,
     /// Simulation start time, seconds.
     pub t_start_s: f64,
     /// Control tick length, seconds.
@@ -545,6 +570,69 @@ impl Validatable for RpoSimulationRequest {
         super::super::sequencer::RpoSequencer::new(self.phases.clone(), self.abort.clone())
             .map(drop)?;
         self.navigation.validate()?;
+
+        // M10 sub-config validations plus the cross-field pairing rules
+        // (frozen M10 additions; the M9 rules above and below are
+        // byte-identical to M9).
+        self.safety.validate()?;
+        // Abort-policy safety responses REQUIRE the declared abort phase:
+        // the Abort response IS the abort phase, so an Abort-policy
+        // condition without abort.abort_phase_index could never route.
+        if self.abort.abort_phase_index.is_none() {
+            for (index, condition) in self.safety.conditions.iter().enumerate() {
+                if condition.policy() == ViolationPolicy::Abort {
+                    return Err(LeibnizError::validation(format!(
+                        "rpo simulation request: safety condition '{}' declares \
+                         the Abort violation policy but abort.abort_phase_index \
+                         is None — the Abort response IS the declared abort \
+                         phase, so declare one (or use the Terminate/Log \
+                         policy)",
+                        condition.condition_id(index),
+                    )));
+                }
+            }
+            if let Some(passive_abort) = &self.safety.passive_abort
+                && passive_abort.policy == ViolationPolicy::Abort
+            {
+                return Err(LeibnizError::validation(
+                    "rpo simulation request: safety.passive_abort declares the \
+                     Abort violation policy but abort.abort_phase_index is None \
+                     — the Abort response IS the declared abort phase, so \
+                     declare one (or use the Terminate/Log policy)",
+                ));
+            }
+        }
+        // Port-to-port capture pairing: docking needs BOTH ports (mirrors
+        // the PortAlignment pairing rule below).
+        if let Some(docking) = &self.docking {
+            docking.validate()?;
+            if self.target.port.is_none() {
+                return Err(LeibnizError::validation(
+                    "rpo simulation request: docking is configured but \
+                     target.port is None — port-to-port capture detection \
+                     needs both the chaser and the target docking-port \
+                     geometry",
+                ));
+            }
+        }
+        self.burn_model.validate()?;
+        // RcsFinite burns realize through the RCS thruster suite (the
+        // layout's live mass state is already forced by the existing
+        // rcs-requires-mass rule in the chaser validation).
+        if matches!(self.burn_model, RpoBurnModelConfig::RcsFinite { .. })
+            && !self
+                .chaser
+                .rigid_body
+                .actuators
+                .as_ref()
+                .is_some_and(|actuators| actuators.rcs.is_some())
+        {
+            return Err(LeibnizError::validation(
+                "rpo simulation request: burn_model RcsFinite requires \
+                 chaser.rigid_body.actuators.rcs — the finite burn realizes \
+                 the commanded delta-v through the RCS thruster suite",
+            ));
+        }
 
         // Sun-consuming attitude guidance pairing: SunPointing anywhere in
         // the phase list needs the FSW environment's sun direction.

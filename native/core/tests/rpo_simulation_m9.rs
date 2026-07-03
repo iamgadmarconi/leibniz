@@ -13,10 +13,11 @@ use native_core::{
     dynamics::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
         rpo::{
-            RelativeNavConfig, RpoAbortPolicy, RpoChaserConfig, RpoExitRule, RpoPhaseSpec,
-            RpoRunOutcome, RpoSimulationRequest, RpoSimulationResponse, RpoSimulationService,
-            RpoTargetAttitudeConfig, RpoTargetConfig, ScriptedAttitudeMode,
-            TranslationalGuidanceConfig, glideslope_duration, glideslope_range_at,
+            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig, RpoExitRule,
+            RpoPhaseSpec, RpoRunOutcome, RpoSimulationRequest, RpoSimulationResponse,
+            RpoSimulationService, RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConfig,
+            ScriptedAttitudeMode, TranslationalGuidanceConfig, glideslope_duration,
+            glideslope_range_at,
         },
     },
     math::numerics::quaternion::{QUAT_IDENTITY, quat_rotate},
@@ -181,6 +182,11 @@ fn request(phases: Vec<RpoPhaseSpec>, tick_count: usize) -> RpoSimulationRequest
         phases,
         abort: RpoAbortPolicy::default(),
         navigation: RelativeNavConfig::Truth,
+        // M10 defaults: behavior identical to M9 (the only permitted
+        // M9-test edit — default-field addition from the M10 scaffold).
+        safety: SafetyConfig::default(),
+        docking: None,
+        burn_model: RpoBurnModelConfig::Impulsive,
         t_start_s: 0.0,
         control_dt_s: CONTROL_DT_S,
         tick_count,
