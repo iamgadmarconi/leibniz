@@ -2,7 +2,10 @@
 
 use super::{
     AttitudeController,
+    bdot::{BdotConfig, BdotController},
+    lqr::{LqrConfig, LqrController},
     pd::{PdGains, QuaternionFeedbackPd},
+    pid::{PidController, PidGains},
 };
 use crate::runtime::errors::LeibnizResult;
 
@@ -11,6 +14,14 @@ use crate::runtime::errors::LeibnizResult;
 pub enum ControllerConfig {
     /// Quaternion-feedback PD controller with per-axis gains.
     QuaternionFeedbackPd { gains: PdGains },
+    /// Quaternion-feedback PID controller with per-axis gains and clamped
+    /// anti-windup integral state.
+    Pid { gains: PidGains },
+    /// Per-axis analytic-CARE LQR controller (gains solved at build time).
+    Lqr { config: LqrConfig },
+    /// B-dot magnetic detumble controller (filtered field rate, dipole
+    /// output).
+    Bdot { config: BdotConfig },
 }
 
 impl ControllerConfig {
@@ -19,6 +30,9 @@ impl ControllerConfig {
     pub fn validate(&self) -> LeibnizResult<()> {
         match self {
             ControllerConfig::QuaternionFeedbackPd { gains } => gains.validate(),
+            ControllerConfig::Pid { gains } => gains.validate(),
+            ControllerConfig::Lqr { config } => config.validate(),
+            ControllerConfig::Bdot { config } => config.validate(),
         }
     }
 }
@@ -32,13 +46,15 @@ impl ControllerRegistry {
     /// Compile-checked closed set: the match deliberately has NO wildcard
     /// arm (idiom of `build_torque_models` in
     /// `dynamics/attitude/torques/build.rs`), so future `ControllerConfig`
-    /// variants (M5/M6: MEKF-fed PID, LQR, B-dot detumble) do not compile
-    /// until they get an arm here.
+    /// variants do not compile until they get an arm here.
     pub fn build(config: &ControllerConfig) -> LeibnizResult<Box<dyn AttitudeController>> {
         match config {
             ControllerConfig::QuaternionFeedbackPd { gains } => {
                 Ok(Box::new(QuaternionFeedbackPd::new(gains.clone())?))
             }
+            ControllerConfig::Pid { gains } => Ok(Box::new(PidController::new(gains.clone())?)),
+            ControllerConfig::Lqr { config } => Ok(Box::new(LqrController::new(config.clone())?)),
+            ControllerConfig::Bdot { config } => Ok(Box::new(BdotController::new(config.clone())?)),
         }
     }
 }
@@ -120,6 +136,7 @@ mod tests {
             nav: &nav,
             reference: &reference,
             wheel_momenta_nms: &[],
+            b_field_b_t: None,
         };
         let before = body_torque(&controller.control(&inputs).expect("control before reset"));
         controller.reset();
@@ -129,6 +146,92 @@ mod tests {
                 before[axis_idx].to_bits(),
                 after[axis_idx].to_bits(),
                 "axis {axis_idx}: control must be pure across reset()",
+            );
+        }
+    }
+
+    fn valid_pid_gains() -> PidGains {
+        PidGains {
+            kp_nm_per_rad: [0.5, 0.6, 0.7],
+            kd_nms_per_rad: [2.0, 2.2, 2.4],
+            ki_nm_per_rad_s: [0.05, 0.06, 0.07],
+            integral_limit_rad_s: [1.0, 1.0, 1.0],
+        }
+    }
+
+    fn valid_lqr_config() -> LqrConfig {
+        LqrConfig {
+            inertia_b_kg_m2_diag: [10.0, 10.0, 8.0],
+            q_angle_per_rad2: [1.0; 3],
+            q_rate_s2_per_rad2: [10.0; 3],
+            r_per_n2m2: [100.0; 3],
+        }
+    }
+
+    fn valid_bdot_config() -> BdotConfig {
+        BdotConfig {
+            gain_a_m2_s_per_t: 5.0e4,
+            filter_time_constant_s: 1.0,
+        }
+    }
+
+    /// (g) The registry builds every M6 variant with the correct frozen
+    /// controller id, and invalid configurations propagate as `Err`
+    /// through BOTH `validate()` and `build()`.
+    #[test]
+    fn registry_builds_m6_variants_and_propagates_invalid_configs() {
+        let cases: Vec<(ControllerConfig, &'static str)> = vec![
+            (
+                ControllerConfig::Pid {
+                    gains: valid_pid_gains(),
+                },
+                "quaternion_feedback_pid",
+            ),
+            (
+                ControllerConfig::Lqr {
+                    config: valid_lqr_config(),
+                },
+                "lqr",
+            ),
+            (
+                ControllerConfig::Bdot {
+                    config: valid_bdot_config(),
+                },
+                "bdot_detumble",
+            ),
+        ];
+        for (config, expected_id) in &cases {
+            config.validate().expect("valid config validates");
+            let controller = ControllerRegistry::build(config).expect("registry builds");
+            assert_eq!(controller.controller_id(), *expected_id);
+        }
+
+        // Invalid configurations per variant: Err through validate AND
+        // build.
+        let mut bad_pid = valid_pid_gains();
+        bad_pid.ki_nm_per_rad_s[0] = -1.0;
+        let mut bad_lqr = valid_lqr_config();
+        bad_lqr.inertia_b_kg_m2_diag[1] = 0.0;
+        let bad_bdot = BdotConfig {
+            gain_a_m2_s_per_t: f64::NAN,
+            filter_time_constant_s: 1.0,
+        };
+        let bad_configs = [
+            ControllerConfig::Pid { gains: bad_pid },
+            ControllerConfig::Lqr { config: bad_lqr },
+            ControllerConfig::Bdot { config: bad_bdot },
+        ];
+        for bad_config in &bad_configs {
+            assert!(
+                matches!(bad_config.validate(), Err(LeibnizError::Validation(_))),
+                "validate must reject {bad_config:?}",
+            );
+            assert!(
+                matches!(
+                    ControllerRegistry::build(bad_config),
+                    Err(LeibnizError::Validation(_)),
+                ),
+                "build must reject {bad_config:?}",
             );
         }
     }

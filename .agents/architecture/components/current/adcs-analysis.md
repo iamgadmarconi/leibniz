@@ -41,6 +41,14 @@ by all metric packages:
 - `desat_events: Vec<DesatEventRecord>`: finite, `start_time_s < end_time_s`,
   with `delta_momentum_nms` the momentum removed (N·m·s).
 
+Since M6 the `desat_events` channel is populated by the LIVE closed loop:
+the momentum manager (`native/core/src/adcs/control/momentum.rs`, see
+[adcs.md](adcs.md)) emits one `DesatEventRecord` per closed hysteresis
+window and the simulation telemetry recorder folds them in tick order.
+Before M6 the channel only ever carried synthetic test data. This changes
+nothing about the `AdcsTelemetryView` contract itself — the M0 shape,
+validation rules, and `DesatSummary`/budget semantics are unchanged.
+
 ## Native Core
 
 ### Source Files
@@ -186,8 +194,9 @@ Budgets (`budgets.rs`):
   (`ReactionWheelSpec` etc.): `native/core/src/mission/attitude.rs` — see
   [attitude.md](attitude.md)
 - Sibling analysis components (access/coverage): [analysis.md](analysis.md)
+- M6 momentum manager producing the live `desat_events` channel
+  (`native/core/src/adcs/control/momentum.rs`): [adcs.md](adcs.md)
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, section
   "ADCS Foundations (M0) Native Cases"
-- Forward references: M3 wheel/RCS dynamics (vector momentum, RCS budget
-  channels), M4+ FSW services producing the telemetry view, M11
-  achieved-access and requirements reporting, M12 external attitude baselines
+- Forward references: M11 achieved-access and requirements reporting, M12
+  external attitude baselines

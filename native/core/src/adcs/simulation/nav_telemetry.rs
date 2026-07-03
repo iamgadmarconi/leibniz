@@ -325,12 +325,7 @@ mod tests {
     fn mixed_covariance_rows_rejected_in_both_directions() {
         let mut some_then_none = NavTelemetryRecorder::new(2);
         some_then_none
-            .record_tick(
-                0.0,
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0; 3],
-                Some(covariance_row(0)),
-            )
+            .record_tick(0.0, [1.0, 0.0, 0.0, 0.0], [0.0; 3], Some(covariance_row(0)))
             .expect("first row records");
         let err = some_then_none
             .record_tick(1.0, [1.0, 0.0, 0.0, 0.0], [0.0; 3], None)
@@ -342,12 +337,7 @@ mod tests {
             .record_tick(0.0, [1.0, 0.0, 0.0, 0.0], [0.0; 3], None)
             .expect("first row records");
         let err = none_then_some
-            .record_tick(
-                1.0,
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0; 3],
-                Some(covariance_row(1)),
-            )
+            .record_tick(1.0, [1.0, 0.0, 0.0, 0.0], [0.0; 3], Some(covariance_row(1)))
             .expect_err("mixed rows must be rejected");
         assert!(matches!(err, LeibnizError::Validation(_)));
     }

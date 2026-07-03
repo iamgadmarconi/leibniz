@@ -197,6 +197,7 @@ mod tests {
             nav,
             reference,
             wheel_momenta_nms: &[],
+            b_field_b_t: None,
         };
         let output = controller.control(&inputs).expect("control succeeds");
         body_torque(&output)
@@ -360,6 +361,7 @@ mod tests {
             nav: &bad_nav,
             reference: &good_reference,
             wheel_momenta_nms: &[],
+            b_field_b_t: None,
         };
         assert!(matches!(
             controller.control(&inputs),
@@ -375,6 +377,7 @@ mod tests {
             nav: &good_nav,
             reference: &bad_reference,
             wheel_momenta_nms: &[],
+            b_field_b_t: None,
         };
         assert!(matches!(
             controller.control(&inputs),

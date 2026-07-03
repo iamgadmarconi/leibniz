@@ -1,6 +1,7 @@
-//! Actuator suites (ADCS milestone M3): reaction wheels, magnetorquers, RCS.
+//! Actuator suites (ADCS milestones M3/M6): reaction wheels, CMGs,
+//! magnetorquers, RCS.
 //!
-//! FROZEN M3 decisions restated here (shared by all M3 packages):
+//! FROZEN decisions restated here (shared by all packages):
 //! - [`super::commands::ActuatorCommands`] is THE single command struct
 //!   (per-device `Vec`s) shared by dynamics and future FSW.
 //! - `MassProperties` inertia is the TOTAL spacecraft inertia including wheel
@@ -8,16 +9,30 @@
 //!   Junkins absolute axial wheel momenta: wheel state `h_i` in N*m*s,
 //!   `hdot_i` equals the realized motor torque `u_i`, platform reaction
 //!   `-s_i u_i`, internal momentum `sum_i s_i h_i`).
-//! - RCS force and mass flow are computed and REPORTED by
-//!   [`ActuatorSuite::evaluate`] but NOT coupled into translational or mass
-//!   dynamics in M3 (M6 seam); RCS torque is taken about the COM (subtract
-//!   `com x force` — a named conversion point mirroring `torques/build.rs`).
-//! - Gimbal/CMG states stay rejected (`gimbal_count` must be 0) until M6.
+//! - M6 CMGs do NOT change `J_eff`: only the wheel rotor axial inertia is
+//!   decremented; the CMG rotor transverse inertia is neglected (documented
+//!   approximation — rotor momenta dominate the gimbal-frame inertia terms).
+//!   CMG contributions (see `actuators/cmg.rs` for the frozen kinematics and
+//!   sign contract): internal momentum `h_cmg = sum_j h_rj s_j(delta_j)` and
+//!   platform torque `tau_cmg = -sum_j h_rj deltadot_j t_j(delta_j)`.
+//! - M6 closes the M3 "reported only" RCS seam: [`ActuatorSuite::evaluate`]
+//!   still reports `rcs_force_b_n` / `rcs_mass_flow_kg_s`, and the COUPLED
+//!   rigid-body RHS couples them into the translational and mass states
+//!   (attitude-only suites stay torque-only, exactly as M3); RCS torque is
+//!   taken about the COM (subtract `com x force` — a named conversion point
+//!   mirroring `torques/build.rs`).
+//! - FROZEN order of operations inside [`ActuatorSuite::evaluate`]:
+//!   (1) wheels, (2) CMGs, (3) magnetorquers, (4) RCS.
 //!
 //! Units are SI rotational: torques N*m, momenta N*m*s, dipoles A*m^2,
-//! magnetic field tesla, inertia kg*m^2; RCS force N, mass flow kg/s.
-//! Quaternions follow the frozen scalar-first Hamilton [qw, qx, qy, qz]
-//! body-to-inertial convention homed in `math/numerics/quaternion.rs`.
+//! magnetic field tesla, inertia kg*m^2, gimbal angles rad, gimbal rates
+//! rad/s; RCS force N, mass flow kg/s. Quaternions follow the frozen
+//! scalar-first Hamilton [qw, qx, qy, qz] body-to-inertial convention homed
+//! in `math/numerics/quaternion.rs`.
+
+pub(crate) mod cmg;
+
+use cmg::CmgRuntime;
 
 use crate::{
     dynamics::{
@@ -30,7 +45,7 @@ use crate::{
         quaternion::quat_rotate_inv,
     },
     mission::{
-        attitude::{MagnetorquerSpec, MassProperties, ReactionWheelSpec},
+        attitude::{CmgSpec, MagnetorquerSpec, MassProperties, ReactionWheelSpec},
         spacecraft::PropulsionSystem,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -54,6 +69,10 @@ pub struct ActuatorSuiteSpec {
     /// Magnetic-field model the magnetorquers actuate against (single home:
     /// `environment/magnetics/`); required when `magnetorquers` is non-empty.
     pub magnetic_field: Option<MagneticFieldConfig>,
+    /// Control-moment-gyro hardware specs (single home:
+    /// `mission/attitude.rs`); M6 single-gimbal CMG runtime in
+    /// `actuators/cmg.rs`.
+    pub cmgs: Vec<CmgSpec>,
     /// RCS propulsion system (reuses `mission/spacecraft.rs` thruster specs).
     pub rcs: Option<PropulsionSystem>,
 }
@@ -72,6 +91,9 @@ impl ActuatorSuiteSpec {
         }
         for magnetorquer in &self.magnetorquers {
             magnetorquer.validate()?;
+        }
+        for cmg in &self.cmgs {
+            cmg.validate()?;
         }
         if self.magnetic_field.is_none() && !self.magnetorquers.is_empty() {
             return Err(LeibnizError::validation(
@@ -102,6 +124,11 @@ impl ActuatorSuiteSpec {
     /// Number of magnetorquers declared by the spec.
     pub fn mtq_count(&self) -> usize {
         self.magnetorquers.len()
+    }
+
+    /// Number of control moment gyros declared by the spec.
+    pub fn cmg_count(&self) -> usize {
+        self.cmgs.len()
     }
 
     /// Number of RCS thrusters declared by the spec (0 without an RCS).
@@ -139,6 +166,7 @@ struct MtqRuntime {
 /// and reported (uncoupled in M3) RCS force / mass flow.
 pub(crate) struct ActuatorSuite {
     wheels: Vec<WheelRuntime>,
+    cmgs: Vec<CmgRuntime>,
     mtqs: Vec<MtqRuntime>,
     /// Built magnetic-field model; `Some` exactly when `mtqs` is non-empty.
     field: Option<Box<dyn MagneticFieldModel>>,
@@ -154,6 +182,7 @@ impl std::fmt::Debug for ActuatorSuite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ActuatorSuite")
             .field("wheels", &self.wheels)
+            .field("cmgs", &self.cmgs)
             .field("mtqs", &self.mtqs)
             .field("field", &self.field.as_ref().map(|model| model.model_id()))
             .field("rcs_thruster_count", &self.rcs_thruster_count())
@@ -221,8 +250,10 @@ impl ActuatorSuite {
                 }
             }
         }
+        let cmgs = spec.cmgs.iter().map(CmgRuntime::from_spec).collect();
         Ok(Self {
             wheels,
+            cmgs,
             mtqs,
             field,
             rcs: spec.rcs.clone(),
@@ -241,6 +272,17 @@ impl ActuatorSuite {
         self.rcs
             .as_ref()
             .map_or(0, |propulsion| propulsion.thrusters().len())
+    }
+
+    /// Whether the built suite carries an RCS propulsion system (M6: a
+    /// coupled layout with an RCS requires a live mass state).
+    pub(crate) fn has_rcs(&self) -> bool {
+        self.rcs.is_some()
+    }
+
+    /// Number of CMGs in the built suite.
+    pub(crate) fn cmg_count(&self) -> usize {
+        self.cmgs.len()
     }
 
     /// Whether evaluation needs an inertial position (magnetorquers sample
@@ -276,6 +318,14 @@ impl ActuatorSuite {
                 self.mtqs.len(),
             )));
         }
+        if commands.cmg_gimbal_rates_rad_s.len() != self.cmg_count() {
+            return Err(LeibnizError::validation(format!(
+                "actuator commands: cmg_gimbal_rates_rad_s length {} does not \
+                 match the suite CMG count {}",
+                commands.cmg_gimbal_rates_rad_s.len(),
+                self.cmg_count(),
+            )));
+        }
         if commands.rcs_throttles.len() != self.rcs_thruster_count() {
             return Err(LeibnizError::validation(format!(
                 "actuator commands: rcs_throttles length {} does not match \
@@ -291,23 +341,31 @@ impl ActuatorSuite {
     ///
     /// `commands` follows the frozen right-continuous ZOH convention (`None`
     /// means zero actuation); `wheel_momenta_nms` are the current absolute
-    /// axial wheel momenta (N*m*s); `wheel_hdot_out` receives `hdot_i = u_i`
-    /// (the realized, clamp/saturation-aware motor torques, N*m) — in the
-    /// RHS it is the wheel block of `dy`. Allocation-free hot path.
+    /// axial wheel momenta (N*m*s); `gimbal_angles_rad` are the current CMG
+    /// gimbal angles (rad); `wheel_hdot_out` receives `hdot_i = u_i` (the
+    /// realized, clamp/saturation-aware motor torques, N*m) and
+    /// `gimbal_rate_out` receives the realized (clamp/stop-aware) gimbal
+    /// rates `deltadot_j` (rad/s) — in the RHS they are the wheel and gimbal
+    /// blocks of `dy`. Allocation-free hot path.
     ///
     /// FROZEN order of operations: (1) wheels (reaction torque + internal
-    /// momentum; momenta contribute even with `commands == None`), (2)
-    /// magnetorquers (field sampled at `snapshot.position_i_km`, fail-soft
-    /// on a non-finite field), (3) RCS (torque about the COM; force and mass
-    /// flow REPORTED ONLY — the M6 seam couples them into the translational
-    /// and mass states, M3 does not).
+    /// momentum; momenta contribute even with `commands == None`), (2) CMGs
+    /// (gimbal-motion torque `-sum_j h_rj deltadot_j t_j` + internal
+    /// momentum `sum_j h_rj s_j`, which contributes even with `commands ==
+    /// None`), (3) magnetorquers (field sampled at `snapshot.position_i_km`,
+    /// fail-soft on a non-finite field), (4) RCS (torque about the COM;
+    /// force and mass flow reported — the coupled rigid-body RHS integrates
+    /// them into the translational and mass states, attitude-only stays
+    /// torque-only).
     pub(crate) fn evaluate(
         &self,
         t: f64,
         snapshot: &BodyAttitudeSnapshot,
         commands: Option<&ActuatorCommands>,
         wheel_momenta_nms: &[f64],
+        gimbal_angles_rad: &[f64],
         wheel_hdot_out: &mut [f64],
+        gimbal_rate_out: &mut [f64],
     ) -> LeibnizResult<ActuatorEvaluation> {
         if let Some(commands) = commands {
             self.validate_commands(commands)?;
@@ -320,6 +378,15 @@ impl ActuatorSuite {
                 self.wheels.len(),
                 wheel_momenta_nms.len(),
                 wheel_hdot_out.len(),
+            )));
+        }
+        if gimbal_angles_rad.len() != self.cmgs.len() || gimbal_rate_out.len() != self.cmgs.len() {
+            return Err(LeibnizError::validation(format!(
+                "actuator evaluation gimbal buffers must have length {} \
+                 (got angles {}, rates {})",
+                self.cmgs.len(),
+                gimbal_angles_rad.len(),
+                gimbal_rate_out.len(),
             )));
         }
         let mut evaluation = ActuatorEvaluation::default();
@@ -349,7 +416,32 @@ impl ActuatorSuite {
             );
         }
 
-        // (2) Magnetorquers: total clamped dipole crossed with the body-frame
+        // (2) CMGs (frozen kinematics and sign contract in `cmg.rs`): the
+        // realized gimbal rate is the commanded rate (zero without
+        // commands) clamped to the rate limit with rates INTO a stop
+        // zeroed; the internal momentum h_rj * s_j(delta_j) contributes
+        // even when no commands are active, exactly like wheel momenta.
+        for (j, cmg) in self.cmgs.iter().enumerate() {
+            let delta = gimbal_angles_rad[j];
+            let commanded = commands.map_or(0.0, |c| c.cmg_gimbal_rates_rad_s[j]);
+            let rate = cmg.realized_gimbal_rate(commanded, delta);
+            gimbal_rate_out[j] = rate;
+            let h_rj = cmg.rotor_momentum_nms();
+            // tau_cmg contribution: -h_rj * deltadot_j * t_j(delta_j)
+            // (INTERNAL torque — total inertial angular momentum is
+            // conserved through gimbal motion; frozen sign contract
+            // cross-referenced by the SR steering allocator).
+            evaluation.torque_b_nm = sub3(
+                evaluation.torque_b_nm,
+                scale3(cmg.transverse_direction_b(delta), h_rj * rate),
+            );
+            evaluation.internal_momentum_b_nms = add3(
+                evaluation.internal_momentum_b_nms,
+                scale3(cmg.spin_direction_b(delta), h_rj),
+            );
+        }
+
+        // (3) Magnetorquers: total clamped dipole crossed with the body-frame
         // field. Only active with commands (a zero dipole exerts no torque).
         if !self.mtqs.is_empty()
             && let Some(commands) = commands
@@ -375,14 +467,15 @@ impl ActuatorSuite {
             }
         }
 
-        // (3) RCS: thruster positions are meters in body axes about the
+        // (4) RCS: thruster positions are meters in body axes about the
         // body-frame origin, so PropulsionSystem torques are N*m about that
         // origin. NAMED CONVERSION POINT (mirrors the CP-minus-COM lever arm
         // in torques/build.rs): the Euler equations are written about the
         // COM, so the applied torque is tau_origin - com x force.
-        // rcs_force_b_n / rcs_mass_flow_kg_s are REPORTED ONLY: M3 does not
-        // couple RCS force or mass flow into the translational or mass state
-        // (documented M6 seam).
+        // rcs_force_b_n / rcs_mass_flow_kg_s are reported here; the COUPLED
+        // rigid-body RHS integrates them into the translational and mass
+        // states (M6), while attitude-only suites stay torque-only (M3
+        // semantics preserved).
         if let Some(rcs) = &self.rcs
             && let Some(commands) = commands
         {
@@ -404,18 +497,21 @@ impl ActuatorSuite {
 
 /// Result of one actuator-suite evaluation (all body frame, SI units).
 ///
-/// `rcs_force_b_n` / `rcs_mass_flow_kg_s` are REPORTED ONLY in M3: they are
-/// not coupled into translational or mass dynamics until the M6 seam.
+/// `rcs_force_b_n` / `rcs_mass_flow_kg_s` are coupled into the translational
+/// and mass states by the COUPLED rigid-body RHS (M6); attitude-only suites
+/// consume only the torque (M3 semantics preserved).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ActuatorEvaluation {
     /// Net actuator torque on the platform about the COM, N*m body frame
-    /// (wheel reaction `-sum_i s_i u_i` + MTQ `m x B` + RCS torque about COM).
+    /// (wheel reaction `-sum_i s_i u_i` + CMG `-sum_j h_rj deltadot_j t_j`
+    /// + MTQ `m x B` + RCS torque about COM).
     pub torque_b_nm: [f64; 3],
-    /// Internal wheel momentum `sum_i s_i h_i`, N*m*s body frame.
+    /// Internal momentum `sum_i s_i h_i + sum_j h_rj s_j(delta_j)`, N*m*s
+    /// body frame (wheels + CMG rotors).
     pub internal_momentum_b_nms: [f64; 3],
-    /// Net RCS force, N body frame (reported, uncoupled in M3; M6 seam).
+    /// Net RCS force, N body frame (coupled by the M6 coupled RHS).
     pub rcs_force_b_n: [f64; 3],
-    /// Total RCS mass flow, kg/s (reported, uncoupled in M3; M6 seam).
+    /// Total RCS mass flow, kg/s (coupled by the M6 coupled RHS).
     pub rcs_mass_flow_kg_s: f64,
 }
 
@@ -469,6 +565,7 @@ mod tests {
             magnetorquers: Vec::new(),
             magnetic_field: None,
             rcs: None,
+            cmgs: Vec::new(),
         }
     }
 
@@ -506,6 +603,7 @@ mod tests {
             wheel_torques_nm,
             mtq_dipoles_a_m2,
             rcs_throttles,
+            cmg_gimbal_rates_rad_s: Vec::new(),
         }
     }
 
@@ -623,7 +721,7 @@ mod tests {
             let cmd = commands(vec![u_cmd], Vec::new(), Vec::new());
             let mut hdot = [f64::NAN];
             let eval = suite
-                .evaluate(0.0, &snap, Some(&cmd), &[h], &mut hdot)
+                .evaluate(0.0, &snap, Some(&cmd), &[h], &[], &mut hdot, &mut [])
                 .expect("evaluate should succeed");
             (hdot[0], eval)
         };
@@ -655,7 +753,7 @@ mod tests {
         let h = 0.37;
         let mut hdot = [f64::NAN];
         let eval = suite
-            .evaluate(0.0, &snap, None, &[h], &mut hdot)
+            .evaluate(0.0, &snap, None, &[h], &[], &mut hdot, &mut [])
             .expect("command-free evaluate should succeed");
         assert_eq!(hdot[0], 0.0, "no command means zero realized torque");
         assert_eq!(
@@ -687,7 +785,7 @@ mod tests {
         let dipoles = vec![2.0 * max_dipole, 5.0, -7.5];
         let cmd = commands(Vec::new(), dipoles.clone(), Vec::new());
         let eval = suite
-            .evaluate(t, &snap, Some(&cmd), &[], &mut [])
+            .evaluate(t, &snap, Some(&cmd), &[], &[], &mut [], &mut [])
             .expect("evaluate should succeed");
 
         // Hand computation with the same accumulation order as the suite.
@@ -704,7 +802,7 @@ mod tests {
         // limit itself must produce a bit-identical torque.
         let clamped = commands(Vec::new(), vec![max_dipole, 5.0, -7.5], Vec::new());
         let eval_clamped = suite
-            .evaluate(t, &snap, Some(&clamped), &[], &mut [])
+            .evaluate(t, &snap, Some(&clamped), &[], &[], &mut [], &mut [])
             .expect("evaluate should succeed");
         assert_eq!(
             eval.torque_b_nm, eval_clamped.torque_b_nm,
@@ -734,7 +832,7 @@ mod tests {
         let throttles = vec![1.0, 1.0];
         let cmd = commands(Vec::new(), Vec::new(), throttles.clone());
         let eval = suite
-            .evaluate(0.0, &snap, Some(&cmd), &[], &mut [])
+            .evaluate(0.0, &snap, Some(&cmd), &[], &[], &mut [], &mut [])
             .expect("evaluate should succeed");
 
         assert_eq!(eval.rcs_force_b_n, [0.0; 3], "pure couple: zero net force");
@@ -777,7 +875,7 @@ mod tests {
         let throttles = vec![0.7];
         let cmd = commands(Vec::new(), Vec::new(), throttles.clone());
         let eval = suite
-            .evaluate(0.0, &snap, Some(&cmd), &[], &mut [])
+            .evaluate(0.0, &snap, Some(&cmd), &[], &[], &mut [], &mut [])
             .expect("evaluate should succeed");
         let tau_origin = single
             .total_torque_b(&throttles)
@@ -854,5 +952,137 @@ mod tests {
         suite
             .validate_commands(&commands(vec![0.1, 0.1], Vec::new(), vec![0.0, 0.0]))
             .expect("matching command lengths should validate");
+    }
+
+    /// CMG evaluation: torque `-h_r deltadot t(delta)` and internal
+    /// momentum `h_r s(delta)` against a hand computation with the same
+    /// helpers, gimbal-rate clamp/stop realization in `gimbal_rate_out`,
+    /// command-free momentum contribution, and gimbal buffer validation.
+    #[test]
+    fn cmg_evaluation_matches_hand_kinematics_and_realized_rates() {
+        let g = [0.0, 0.0, 1.0];
+        let w = [1.0, 0.0, 0.0];
+        let h_r = 5.0;
+        let max_rate = 1.5;
+        let cmg_spec = CmgSpec::new("cmg-z", g, w, h_r, max_rate, Some((-0.5, 0.5)))
+            .expect("cmg spec should build");
+        let mut spec = empty_suite_spec();
+        spec.cmgs = vec![cmg_spec.clone()];
+        let suite = ActuatorSuite::build(&spec, &mass_properties([0.0; 3]), None)
+            .expect("suite should build");
+        let snap = snapshot([7000.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]);
+        let cmg_commands = |rate: f64| ActuatorCommands {
+            wheel_torques_nm: Vec::new(),
+            mtq_dipoles_a_m2: Vec::new(),
+            rcs_throttles: Vec::new(),
+            cmg_gimbal_rates_rad_s: vec![rate],
+        };
+
+        // In-range command at a non-trivial gimbal angle: exact hand match.
+        let delta = 0.3;
+        let rate = 0.7;
+        let cmd = cmg_commands(rate);
+        let mut gimbal_rate = [f64::NAN];
+        let eval = suite
+            .evaluate(
+                0.0,
+                &snap,
+                Some(&cmd),
+                &[],
+                &[delta],
+                &mut [],
+                &mut gimbal_rate,
+            )
+            .expect("evaluate should succeed");
+        assert_eq!(gimbal_rate[0], rate, "in-range rate passes through");
+        let runtime = cmg::CmgRuntime::from_spec(&cmg_spec);
+        let expected_torque = sub3(
+            [0.0; 3],
+            scale3(runtime.transverse_direction_b(delta), h_r * rate),
+        );
+        let expected_momentum = add3([0.0; 3], scale3(runtime.spin_direction_b(delta), h_r));
+        assert_eq!(eval.torque_b_nm, expected_torque, "CMG torque");
+        assert_eq!(
+            eval.internal_momentum_b_nms, expected_momentum,
+            "CMG internal momentum"
+        );
+
+        // 2x-limit command realizes exactly the limit (bit-compare).
+        let mut gimbal_rate = [f64::NAN];
+        suite
+            .evaluate(
+                0.0,
+                &snap,
+                Some(&cmg_commands(2.0 * max_rate)),
+                &[],
+                &[delta],
+                &mut [],
+                &mut gimbal_rate,
+            )
+            .expect("evaluate should succeed");
+        assert_eq!(gimbal_rate[0], max_rate, "2x command clamps to the limit");
+
+        // At the max stop: a positive command is zeroed (zero torque), a
+        // negative one passes; symmetric at the min stop.
+        let cases = [
+            (0.5, 0.7, 0.0),
+            (0.5, -0.7, -0.7),
+            (-0.5, -0.7, 0.0),
+            (-0.5, 0.7, 0.7),
+        ];
+        for (angle, commanded, expected) in cases {
+            let mut gimbal_rate = [f64::NAN];
+            let eval = suite
+                .evaluate(
+                    0.0,
+                    &snap,
+                    Some(&cmg_commands(commanded)),
+                    &[],
+                    &[angle],
+                    &mut [],
+                    &mut gimbal_rate,
+                )
+                .expect("evaluate should succeed");
+            assert_eq!(
+                gimbal_rate[0], expected,
+                "angle {angle}, command {commanded}: realized rate"
+            );
+            if expected == 0.0 {
+                assert_eq!(
+                    eval.torque_b_nm, [0.0; 3],
+                    "a zeroed gimbal rate exerts no CMG torque"
+                );
+            }
+        }
+
+        // No commands: zero realized rate, zero torque, but the rotor
+        // momentum still contributes (mirrors wheel momenta).
+        let mut gimbal_rate = [f64::NAN];
+        let eval = suite
+            .evaluate(0.0, &snap, None, &[], &[delta], &mut [], &mut gimbal_rate)
+            .expect("command-free evaluate should succeed");
+        assert_eq!(gimbal_rate[0], 0.0);
+        assert_eq!(eval.torque_b_nm, [0.0; 3]);
+        assert_eq!(eval.internal_momentum_b_nms, expected_momentum);
+
+        // Gimbal buffer validation: wrong angle / rate-out lengths error.
+        assert!(matches!(
+            suite.evaluate(0.0, &snap, None, &[], &[], &mut [], &mut [f64::NAN]),
+            Err(LeibnizError::Validation(_)),
+        ));
+        assert!(matches!(
+            suite.evaluate(0.0, &snap, None, &[], &[delta], &mut [], &mut []),
+            Err(LeibnizError::Validation(_)),
+        ));
+        // Wrong CMG command length (2 rates for 1 CMG) names the field.
+        let mut wrong = cmg_commands(0.0);
+        wrong.cmg_gimbal_rates_rad_s = vec![0.0, 0.0];
+        let err = suite
+            .validate_commands(&wrong)
+            .expect_err("2 gimbal rates for 1 CMG must be rejected");
+        assert!(
+            err.to_string().contains("cmg_gimbal_rates_rad_s"),
+            "unexpected error: {err}"
+        );
     }
 }

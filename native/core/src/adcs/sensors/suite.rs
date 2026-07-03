@@ -169,7 +169,10 @@ pub fn build_sensor_suite(
         sensors.push(Box::new(SunSensor::new(sun_sensor)?));
     }
     if let Some(orbit) = &spec.orbit {
-        sensors.push(Box::new(OrbitKnowledgeSensor::new(orbit, 1.0 / control_dt_s)?));
+        sensors.push(Box::new(OrbitKnowledgeSensor::new(
+            orbit,
+            1.0 / control_dt_s,
+        )?));
     }
     Ok(sensors)
 }
@@ -218,7 +221,10 @@ mod tests {
             ..SensorSuiteSpec::default()
         };
         let message = spec.validate().expect_err("duplicate names").to_string();
-        assert!(message.contains("imu"), "message must name the sensor: {message}");
+        assert!(
+            message.contains("imu"),
+            "message must name the sensor: {message}"
+        );
     }
 
     #[test]

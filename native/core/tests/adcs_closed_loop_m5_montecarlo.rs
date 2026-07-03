@@ -89,6 +89,7 @@ fn wheel_suite() -> ActuatorSuiteSpec {
         magnetorquers: Vec::new(),
         magnetic_field: None,
         rcs: None,
+        cmgs: Vec::new(),
     }
 }
 
@@ -166,6 +167,10 @@ fn m5_request(seed: u64) -> AocsSimulationRequest {
             null_space_unload_per_s: 0.0,
         },
         integrator: AocsSimulationRequest::default_integrator(),
+        slew: None,
+        cmg_allocator: None,
+        momentum_manager: None,
+        coupled: None,
         seed,
     }
 }
@@ -244,8 +249,7 @@ fn nees_within_chi_square_95_band() {
     let mut ticks_in_band = 0_usize;
     let mut grand_sum = 0.0_f64;
     for tick in WINDOW_START..TICK_COUNT {
-        let mean_nees =
-            navs.iter().map(|nav| nav.nees[tick]).sum::<f64>() / SEED_COUNT as f64;
+        let mean_nees = navs.iter().map(|nav| nav.nees[tick]).sum::<f64>() / SEED_COUNT as f64;
         assert!(
             mean_nees.is_finite(),
             "tick {tick}: cross-seed mean NEES is not finite",

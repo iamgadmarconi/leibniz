@@ -95,8 +95,7 @@ impl AttitudeSensor for OrbitKnowledgeSensor {
 
 #[cfg(test)]
 mod tests {
-    use super::super::NullAocsEnvironment;
-    use super::*;
+    use super::{super::NullAocsEnvironment, *};
     use crate::math::numerics::quaternion::QUAT_IDENTITY;
 
     fn truth() -> AttitudeTruth {
@@ -105,6 +104,7 @@ mod tests {
             q_bi: QUAT_IDENTITY,
             omega_b_rad_s: [0.0; 3],
             wheel_momenta_nms: Vec::new(),
+            gimbal_angles_rad: Vec::new(),
             position_i_km: [6800.0, -120.0, 45.0],
             velocity_i_km_s: [0.1, 7.4, -0.2],
         }

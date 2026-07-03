@@ -193,6 +193,7 @@ mod tests {
             q_bi: [1.0, 0.0, 0.0, 0.0],
             omega_b_rad_s,
             wheel_momenta_nms: Vec::new(),
+            gimbal_angles_rad: Vec::new(),
             position_i_km: [7000.0, 0.0, 0.0],
             velocity_i_km_s: [0.0, 7.5, 0.0],
         }
@@ -263,11 +264,7 @@ mod tests {
 
     #[test]
     fn misalignment_matrix_applied_exactly() {
-        let mount = [
-            [1.001, 1e-4, 0.0],
-            [0.0, 0.999, -2e-4],
-            [5e-5, 0.0, 1.0],
-        ];
+        let mount = [[1.001, 1e-4, 0.0], [0.0, 0.999, -2e-4], [5e-5, 0.0, 1.0]];
         let spec = GyroSpec::new("gyro-m", 10.0, 0.0, 0.0, 0.0, Some(mount)).unwrap();
         let mut sensor = GyroSensor::new(&spec).unwrap();
         let mut rng = SeededRng::substream(32, "gyro-m");
@@ -281,9 +278,8 @@ mod tests {
         // Hand-computed M * omega, same left-to-right accumulation as
         // mul_mat3_vec3.
         for axis in 0..3 {
-            let expected = mount[axis][0] * omega[0]
-                + mount[axis][1] * omega[1]
-                + mount[axis][2] * omega[2];
+            let expected =
+                mount[axis][0] * omega[0] + mount[axis][1] * omega[1] + mount[axis][2] * omega[2];
             assert_eq!(
                 measured[axis].to_bits(),
                 expected.to_bits(),

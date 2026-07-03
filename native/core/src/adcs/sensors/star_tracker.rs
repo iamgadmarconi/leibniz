@@ -16,7 +16,7 @@ use crate::{
         numerics::{
             math::{dot3, is_finite_vec3, norm3, normalize3, scale3},
             quaternion::{
-                Quat, QUAT_IDENTITY, quat_conj, quat_from_axis_angle, quat_mul, quat_rotate,
+                QUAT_IDENTITY, Quat, quat_conj, quat_from_axis_angle, quat_mul, quat_rotate,
                 quat_to_dcm,
             },
         },
@@ -182,8 +182,7 @@ impl AttitudeSensor for StarTrackerSensor {
 
 #[cfg(test)]
 mod tests {
-    use super::super::NullAocsEnvironment;
-    use super::*;
+    use super::{super::NullAocsEnvironment, *};
 
     fn truth_at(q_bi: Quat, omega_b_rad_s: [f64; 3]) -> AttitudeTruth {
         AttitudeTruth {
@@ -191,6 +190,7 @@ mod tests {
             q_bi,
             omega_b_rad_s,
             wheel_momenta_nms: Vec::new(),
+            gimbal_angles_rad: Vec::new(),
             position_i_km: [7000.0, 0.0, 0.0],
             velocity_i_km_s: [0.0, 7.5, 0.0],
         }
@@ -258,11 +258,19 @@ mod tests {
         let mut sensor = StarTrackerSensor::new(&spec_with_sigmas(1.0e-4, 4.0e-4)).expect("sensor");
         let mut truth = truth_at([f64::NAN, 0.0, 0.0, 0.0], [0.0; 3]);
         let mut rng = SeededRng::substream(7, "adcs.sensors.st");
-        assert!(sensor.sample(&truth, &NullAocsEnvironment, &mut rng).is_none());
+        assert!(
+            sensor
+                .sample(&truth, &NullAocsEnvironment, &mut rng)
+                .is_none()
+        );
 
         truth = truth_at(QUAT_IDENTITY, [0.0; 3]);
         truth.position_i_km = [f64::INFINITY, 0.0, 0.0];
-        assert!(sensor.sample(&truth, &NullAocsEnvironment, &mut rng).is_none());
+        assert!(
+            sensor
+                .sample(&truth, &NullAocsEnvironment, &mut rng)
+                .is_none()
+        );
 
         let mut fresh = SeededRng::substream(7, "adcs.sensors.st");
         assert_eq!(rng.uniform().to_bits(), fresh.uniform().to_bits());

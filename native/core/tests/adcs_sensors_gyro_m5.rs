@@ -8,13 +8,17 @@
 //! `sigma_u^2 * t` (standard Farrenkopf discretization), plus the
 //! bit-frozen draw-order replay contract.
 
-use native_core::adcs::estimation::AttitudeTruth;
-use native_core::adcs::sensors::{
-    AttitudeSensor, GyroSensor, Measurement, MeasurementKind, NullAocsEnvironment,
+use native_core::{
+    adcs::{
+        estimation::AttitudeTruth,
+        sensors::{AttitudeSensor, GyroSensor, Measurement, MeasurementKind, NullAocsEnvironment},
+    },
+    math::{
+        numerics::math::{add3, mul_mat3_vec3},
+        rng::SeededRng,
+    },
+    mission::attitude::GyroSpec,
 };
-use native_core::math::numerics::math::{add3, mul_mat3_vec3};
-use native_core::math::rng::SeededRng;
-use native_core::mission::attitude::GyroSpec;
 
 const RUNS: usize = 400;
 const RATE_HZ: f64 = 10.0;
@@ -26,6 +30,7 @@ fn truth_at(t_s: f64, omega_b_rad_s: [f64; 3]) -> AttitudeTruth {
         q_bi: [1.0, 0.0, 0.0, 0.0],
         omega_b_rad_s,
         wheel_momenta_nms: Vec::new(),
+        gimbal_angles_rad: Vec::new(),
         position_i_km: [7000.0, 0.0, 0.0],
         velocity_i_km_s: [0.0, 7.5, 0.0],
     }
@@ -219,11 +224,7 @@ fn draw_order_is_bit_frozen() {
     let sigma_v = 3e-4;
     let sigma_u = 2e-5;
     let sigma_b0 = 1e-3;
-    let mount = [
-        [1.001, 1e-4, 0.0],
-        [0.0, 0.999, -2e-4],
-        [5e-5, 0.0, 1.0],
-    ];
+    let mount = [[1.001, 1e-4, 0.0], [0.0, 0.999, -2e-4], [5e-5, 0.0, 1.0]];
     let spec = GyroSpec::new("gyro-rx", RATE_HZ, sigma_v, sigma_u, sigma_b0, Some(mount)).unwrap();
     let mut sensor = GyroSensor::new(&spec).unwrap();
     let mut rng = SeededRng::substream(42, "gyro.rx");

@@ -73,6 +73,7 @@ fn wheel_suite() -> ActuatorSuiteSpec {
         magnetorquers: Vec::new(),
         magnetic_field: None,
         rcs: None,
+        cmgs: Vec::new(),
     }
 }
 
@@ -138,6 +139,10 @@ fn request(
             null_space_unload_per_s: 0.0,
         },
         integrator: AocsSimulationRequest::default_integrator(),
+        slew: None,
+        cmg_allocator: None,
+        momentum_manager: None,
+        coupled: None,
         seed: 42,
     }
 }
