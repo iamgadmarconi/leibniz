@@ -5,8 +5,10 @@
 //! `MagneticFieldModel` from here. Fields are tesla on J2000 inertial axes.
 
 pub mod dipole;
+pub mod igrf;
 
 pub use dipole::DipoleFieldModel;
+pub use igrf::IgrfFieldModel;
 
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
@@ -15,6 +17,12 @@ use crate::runtime::errors::{LeibnizError, LeibnizResult};
 /// extrapolation.
 pub(crate) const EPOCH_DECIMAL_YEAR_MIN: f64 = 2020.0;
 pub(crate) const EPOCH_DECIMAL_YEAR_MAX: f64 = 2035.0;
+
+/// Inclusive decimal-year window for the full IGRF-14 model: the definitive
+/// span 1900-2025 plus the 5-year secular-variation extrapolation window
+/// (through 2030).
+pub(crate) const IGRF_EPOCH_DECIMAL_YEAR_MIN: f64 = 1900.0;
+pub(crate) const IGRF_EPOCH_DECIMAL_YEAR_MAX: f64 = 2030.0;
 
 /// Strategy for planetary magnetic-field evaluation.
 ///
@@ -32,6 +40,13 @@ pub enum MagneticFieldConfig {
     Dipole {
         epoch_decimal_year: f64,
         gmst0_rad: f64,
+    },
+    /// Full IGRF-14 spherical-harmonic field (embedded official coefficients).
+    Igrf {
+        epoch_decimal_year: f64,
+        gmst0_rad: f64,
+        /// Truncation degree of the spherical-harmonic expansion, 1..=13.
+        n_max: u8,
     },
 }
 
@@ -60,6 +75,35 @@ impl MagneticFieldConfig {
                 }
                 Ok(())
             }
+            MagneticFieldConfig::Igrf {
+                epoch_decimal_year,
+                gmst0_rad,
+                n_max,
+            } => {
+                if !epoch_decimal_year.is_finite()
+                    || *epoch_decimal_year < IGRF_EPOCH_DECIMAL_YEAR_MIN
+                    || *epoch_decimal_year > IGRF_EPOCH_DECIMAL_YEAR_MAX
+                {
+                    return Err(LeibnizError::validation(format!(
+                        "magnetic field config: epoch_decimal_year must be \
+                         finite and within [{IGRF_EPOCH_DECIMAL_YEAR_MIN}, \
+                         {IGRF_EPOCH_DECIMAL_YEAR_MAX}] (got {epoch_decimal_year})",
+                    )));
+                }
+                if !gmst0_rad.is_finite() {
+                    return Err(LeibnizError::validation(format!(
+                        "magnetic field config: gmst0_rad must be finite \
+                         (got {gmst0_rad})",
+                    )));
+                }
+                if *n_max == 0 || *n_max > 13 {
+                    return Err(LeibnizError::validation(format!(
+                        "magnetic field config: n_max must be within 1..=13 \
+                         (got {n_max})",
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -76,6 +120,15 @@ pub fn build_magnetic_field(
         } => Ok(Box::new(DipoleFieldModel::new(
             *epoch_decimal_year,
             *gmst0_rad,
+        )?)),
+        MagneticFieldConfig::Igrf {
+            epoch_decimal_year,
+            gmst0_rad,
+            n_max,
+        } => Ok(Box::new(IgrfFieldModel::new(
+            *epoch_decimal_year,
+            *gmst0_rad,
+            *n_max,
         )?)),
     }
 }

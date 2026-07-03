@@ -50,11 +50,11 @@ the domain-specific metric listed in the case table.
 
 ## Current Validation Status
 
-As of 2026-05-15, the validation acceptance targets are expected to pass:
+As of 2026-07-03, the validation acceptance targets are expected to pass:
 
 | Target | Expected Result |
 | --- | --- |
-| `python -m pytest python\tests\validation -q` | `30 passed in 0.25s`. |
+| `python -m pytest python\tests\validation -q` | `34 passed`. |
 | `cargo test -p native-core --test validation` | `11 passed`. |
 
 Known non-validation issue observed during recent work: the broader
@@ -885,11 +885,111 @@ External attitude baselines arrive in M12.
 | `budgets_limits_come_from_declared_hardware` | Hardware-derived budget limits: every `per_wheel` entry in the example dispatch reports a numeric `peak_momentum_fraction` — the momentum/torque capacities derive from the declared reaction-wheel specs, not hand-entered limits (exact presence). |
 | `every_implemented_op_example_validates` (roundtrip auto-cover) | `cargo test -p leibniz-config --test roundtrip_examples`: the new `assess-payload` registry entry is exercised like every implemented op — its example deserializes into an `OperationEnvelope`, matches its operation name, declares `schema_version` `"1"`, and passes `registry::validate` (exact). |
 
+## High-Fidelity Field and External-Comparison Baselines (M12)
+
+M12 ships (a) the full IGRF-14 spherical-harmonic magnetic-field model
+(`native/core/src/environment/magnetics/igrf.rs`, vendored official
+NOAA/IAGA coefficient table, sha256
+`8f8d88403028fc4ee92c4f38d97b46e0a87e2cfc496045b43c9e26c1d6b0903c`), plumbed
+through every `MagneticFieldConfig` consumer, and (b) frozen Leibniz-side
+baseline artifacts for the four external-comparison scenarios of the master
+plan (detumble, GG capture, LVLH relative state, and payload FOV access
+windows — the FOV artifact completes the plan's "Orekit two-spacecraft LVLH
++ FieldOfViewDetector baselines" deliverable). The external tools (Basilisk,
+NASA-42, Orekit) were NOT run in this environment; the external half of each
+comparison is pending an external execution environment (see the Pending
+External Comparison table below).
+
+To keep the frozen artifacts from being purely self-referential until the
+external halves run, three of the four are additionally gated by INDEPENDENT
+in-repo oracles that share no code with the production implementation:
+the LVLH artifact against an analytic universal-variable Kepler f-and-g
+reconstruction (`lvlh_baseline_matches_independent_kepler_fg_oracle`), the
+GG-capture pitch column against a from-scratch RK4 integration of the
+nonlinear gravity-gradient pendulum equation
+(`gg_baseline_pitch_matches_independent_pendulum_oracle`), and the FOV
+window edges against the closed-form cone-crossing quadratic
+(`fov_baseline_edges_match_closed_form_oracle`). The closed-loop detumble
+artifact has no closed-form oracle; it carries stored-artifact physics
+gates (energy decay, unit quaternions, end-state bound —
+`detumble_baseline_artifact_satisfies_energy_decay_physics`) and remains
+the scenario most dependent on the pending external comparison.
+
+These are Test Function / Acceptance Criteria rows, not manifest yml cases:
+M12 adds no `validation/cases/*.yml` case ids and no
+trajectory/event-manifest ids (`validation/baselines/trajectory_cases.json`
+/ `event_cases.json` are untouched), so the Python documentation-guard scan
+(`python/tests/validation/test_validation_documentation.py`) needs no new
+ids and is unaffected. The baseline CSV artifacts under
+`validation/baselines/leibniz_adcs/`, `validation/baselines/leibniz_rpo/`
+and `validation/baselines/leibniz_fov/` regenerate in place via
+`LEIBNIZ_WRITE_BASELINES=1 cargo test -p native-core --test
+validation_baselines_adcs_m12 --test validation_baselines_rpo_m12 --test
+validation_baselines_fov_m12` (byte-identically when the physics is
+unchanged: every artifact header carries a FROZEN generation stamp, never
+the system clock); without the environment variable the same tests act as
+regression gates against the stored artifacts. None of these rows are part
+of the `cargo test -p native-core --test validation` target above.
+Verification commands: `cargo test -p native-core --test igrf_field_m12
+--test validation_baselines_adcs_m12 --test validation_baselines_rpo_m12
+--test validation_baselines_fov_m12`, `cargo test -p leibniz-config` for
+the DTO rows, and `.venv/bin/maturin develop` followed by
+`.venv/bin/python -m pytest python/tests/api/test_adcs.py` for the Python
+end-to-end row.
+
+### Native Cases
+
+| Test Function | Acceptance Criteria |
+| --- | --- |
+| `igrf_matches_iaga_reference_values_within_0p1_nt` | MILESTONE KEY TEST (`--test igrf_field_m12`): IGRF-14 field values against IAGA reference fixtures (multiple epochs, altitudes, latitudes/longitudes) agree within `0.1 nT = 1e-10 T` per cartesian ECEF component, plus a `0.001 nT` margin gate per component now that the fixture is evaluated at EXACT decimal-year epochs (the two SV-branch rows at 2027.5 and 2026.0 were regenerated from an independent 60-digit mpmath Schmidt-recursion evaluation of the vendored coefficient file; the original ppigrf generation converted decimal years through a calendar datetime, biasing the 2027.5 row by 0.065 nT — 65 percent of the milestone gate). |
+| `igrf_degree1_matches_dipole_model` | Truncating IGRF-14 at degree 1 (`n_max = 1`) reproduces the hardcoded `DipoleFieldModel` on both the ECEF and inertial paths within relative `1e-12` per component. |
+| `igrf_knot_interpolation_is_exact` | Gauss-coefficient epoch handling: exact table values at the five-year knots (2020) and the linear midpoint average at 2022.5, recovered from degree-1 field evaluations within relative `1e-12`. |
+| `igrf_sv_extrapolation_is_linear` | Beyond the 2025 knot the coefficients extrapolate linearly with the secular-variation rates (2030 column equals `2025 + 5·SV`) within relative `1e-12`. |
+| `igrf_fail_soft_and_validation` | Fail-soft: non-finite positions/times, radii below 1 km, AND finite positions whose squared norm overflows f64 (component magnitudes above ~1.3e154 km — previously a NaN leak through `sqrt(x^2+y^2)/r = inf/inf`) return exactly `[0.0; 3]` on both the ECEF and inertial paths, matching `DipoleFieldModel` on the same inputs; `MagneticFieldConfig::Igrf` validation rejects epochs outside `[1900, 2030]`, non-finite `gmst0_rad`, and `n_max` outside `1..=13` (exact rejects). |
+| `igrf_from_file_matches_embedded` | `IgrfFieldModel::from_file` on the vendored coefficient file reproduces the embedded-table model bit-identically (`f64::to_bits` equality on ECEF and inertial evaluations). |
+| `igrf_loader_rejects_malformed_files` | The file loader rejects missing files, malformed rows (bad kind/degree/order, wrong value counts, unparsable floats, duplicates), and incomplete tables (exact rejects with source/line diagnostics). |
+| `igrf_build_magnetic_field_constructs_igrf` | The `build_magnetic_field` registry entry point constructs the Igrf variant with `model_id "igrf14"` (exact). |
+| `igrf_is_bit_identical_across_rebuilds` | Repeated model construction and evaluation is deterministic to the bit (`f64::to_bits` equality — no hidden state). |
+| `detumble_bdot_baseline_matches_stored_artifact` | MILESTONE KEY TEST (`--test validation_baselines_adcs_m12`): the closed-loop B-dot detumble run (frozen config in `validation/baselines/leibniz_adcs/README.md`, seed 42) matches the stored `detumble_bdot.csv` within `1e-9` absolute per time/quaternion/omega column (regression gate); native sanity gates: min `|omega|` over the final 400 ticks at most `2.0e-3` rad/s, and successive 200-tick window maxima of `|omega|` never exceed `1.05x` the previous window (non-divergence). |
+| `gg_capture_libration_baseline_matches_stored_artifact` | MILESTONE KEY TEST (`--test validation_baselines_adcs_m12`): the open-loop gravity-gradient capture run matches the stored `gg_capture_libration.csv` within `1e-9` absolute per column (regression gate); physics oracle: measured pitch-libration frequency matches the analytic `n·sqrt(3(Ix−Iz)/Iy) = n·sqrt(1.2)` within relative `1e-3`; max `|pitch|` at most 0.040 rad and at least 0.030 rad in every complete libration-period window (undamped); roll/yaw components stay below `1e-3` rad. |
+| `gg_baseline_pitch_matches_independent_pendulum_oracle` | INDEPENDENT ORACLE (`--test validation_baselines_adcs_m12`): the STORED `gg_capture_libration.csv` pitch column matches a from-scratch fixed-step RK4 integration of the nonlinear planar gravity-gradient pendulum equation `theta'' = -3 (mu_t / R^3) ((Ix - Iz) / Iy) sin(theta) cos(theta)` (torque mu 398600.4418; the catalog orbit mu never enters the relative dynamics) within `1e-9` rad at every sample — a systematic attitude-EOM/torque/frame error frozen into the artifact fails here even though the self-regression gate cannot see it. |
+| `detumble_baseline_artifact_satisfies_energy_decay_physics` | STORED-ARTIFACT PHYSICS GATES (`--test validation_baselines_adcs_m12`): the frozen `detumble_bdot.csv` itself (not just the fresh run) satisfies unit quaternion norm within `1e-9` per row, at least 99.9 percent rotational kinetic-energy dissipation from the first to the last row, 20-row window maxima of the energy never exceeding `1.05x` the previous window, and final `omega` magnitude at most `2.0e-3` rad/s. |
+| `baseline_artifacts_are_well_formed` | Both stored ADCS artifacts parse with the documented column counts (8 detumble / 9 libration), at least 300 data rows, strictly increasing times, and all-finite values (exact structural checks). |
+| `lvlh_relative_state_baseline_matches_stored_artifact` | MILESTONE KEY TEST (`--test validation_baselines_rpo_m12`): the two-spacecraft LVLH relative-state run (frozen config in `validation/baselines/leibniz_rpo/README.md`) matches the stored `lvlh_relative_state.csv` per row within `1e-9` s time, `1e-9` km per LVLH position component and range, and `1e-12` km/s per velocity component and range rate (regression gate). |
+| `lvlh_baseline_is_consistent_with_cw_model` | Physics sanity: the t0 LVLH offsets equal the frozen Cartesian offsets within `1e-12` km (axis-aligned RSW basis by construction), and the full-nonlinear relative position at the 600 s grid point agrees with the closed-form Clohessy-Wiltshire prediction within `0.005` km per component (conventions/frame-ordering guard, not a precision check). |
+| `lvlh_baseline_artifact_is_well_formed` | The stored RPO artifact parses with exactly 195 data rows, strictly increasing times, and all-finite values (exact structural checks). |
+| `lvlh_baseline_matches_independent_kepler_fg_oracle` | INDEPENDENT ORACLE (`--test validation_baselines_rpo_m12`): the STORED `lvlh_relative_state.csv` matches an analytic reconstruction of the whole scenario — both spacecraft propagated in closed form via the universal-variable Kepler solution with Lagrange f-and-g coefficients (Newton on the universal anomaly, Stumpff functions, `f gdot - fdot g = 1` self-check) and the relative state rebuilt with an independent RSW basis and exact transport rate `h/r^2` — within `1e-7` km per LVLH position component and range and `1e-10` km/s per velocity component and range rate at every grid point (observed agreement is about `5e-10` km); shares NO code with `PropagationService` or `RelativeState`. |
+| `lvlh_baseline_run_is_deterministic` | Two independent in-process baseline runs produce `f64::to_bits`-identical relative-state series (tolerance 0 — no RNG in the path). |
+| `artifact_header_is_frozen_and_byte_stable` | Frozen generation stamp (`--test validation_baselines_rpo_m12`): the artifact header is a pure function of the frozen scenario constants — the `generated:` line equals the frozen `GENERATED` constant (never the system clock, matching the sibling ADCS suite) and the stored artifact's header block is byte-identical to a fresh regeneration's header block, so a no-op `LEIBNIZ_WRITE_BASELINES=1` rerun on unchanged physics rewrites the CSV byte-identically. |
+| `fov_access_baseline_matches_stored_artifact` | MILESTONE KEY TEST (`--test validation_baselines_fov_m12`): the payload FOV access-window run (frozen config in `validation/baselines/leibniz_fov/README.md`: circular equatorial 7000 km orbit, fixed inertial target, body-x boresight with 0.35 rad circular FOV, exact-nadir commanded channel, 5 deg out-of-plane-tilted true channel, span two orbital periods) matches the stored `fov_access_windows.csv` per window within `1e-6` s per edge (the Brent tolerance) with exact tier/index alignment (4 windows per tier: two overhead passes, two antipodal no-occultation cone crossings). |
+| `fov_baseline_edges_match_closed_form_oracle` | INDEPENDENT ORACLE (`--test validation_baselines_fov_m12`): every STORED window edge matches the closed-form cone-crossing quadratic `p^2 c^2 - 2 R p (1-K) c + R^2 (1-K) - K p^2 = 0`, `K = cos^2 gamma_eff` — root near `+1` for the overhead windows, root near `-1` for the antipodal windows — within `1e-3` s, with the geometric tier on the declared `gamma` and the achieved tier on the tilt-shrunk `delta = acos(cos gamma / cos beta)`. |
+| `fov_baseline_artifact_is_well_formed` | The stored FOV artifact parses with exactly 8 data rows (2 tiers x 4 windows), finite values, positive window lengths, `duration = end - start` within `1e-9` s, ordered disjoint windows per tier, and every achieved window strictly inside its geometric counterpart (exact structural checks). |
+| `fov_baseline_run_is_deterministic` | Two independent in-process FOV baseline runs produce `f64::to_bits`-identical window edges (tolerance 0 — no RNG in the path). |
+| `igrf_field_dto_deserializes_and_lowers_to_the_core_variant`, `igrf_field_dto_defaults_n_max_to_the_full_degree_13`, `igrf_field_dto_rejects_unknown_keys`, `igrf_truth_field_spec_passes_registry_validation`, `igrf_truth_field_with_n_max_zero_fails_naming_n_max`, `igrf_truth_field_epoch_outside_the_sanctioned_window_is_rejected` | `cargo test -p leibniz-config` (in-module tests in `native/config/src/dto/adcs.rs`): the tagged `igrf` DTO variant deserializes and lowers to `MagneticFieldConfig::Igrf`; `n_max` defaults to 13; unknown keys are rejected (`deny_unknown_fields`); a full `simulate-adcs` spec with an igrf truth field passes `registry::validate`; `n_max = 0` and out-of-window epochs are rejected naming the offending field (exact rejects). |
+| `test_igrf_bdot_detumble_runs_end_to_end` (plus the `truth_magnetic_field` keyword tests in `python/tests/api/test_adcs.py`) | Python end-to-end: an igrf-field B-dot detumble simulation runs through `leibniz.api.adcs.AdcsSimulation` (`truth_magnetic_field(..., model="igrf")`), returns full-span telemetry, and the achieved MTQ torque is consistent with `m_cmd x B_igrf`; the facade emits the exact `{"type": "igrf", ...}` dict with `n_max` forwarded, and core rejects out-of-window epochs and bad `n_max` through the binding (exact). |
+
+### Pending External Comparison
+
+External tools were NOT run in this environment; these rows are awaiting an
+external execution environment. Each Leibniz-side artifact is frozen with
+its exact reproduction config so the external half can be executed
+independently and compared against the stored CSV.
+
+| Case | What It Validates | Reproduction Config | Baseline Artifact | Pending Acceptance Target |
+| --- | --- | --- | --- | --- |
+| `basilisk_nasa42_detumble_bdot` | Closed-loop B-dot magnetic detumble (MTQ actuation against the tilted-dipole field) with a gravity-gradient truth environment, against Basilisk / NASA-42. | `validation/baselines/leibniz_adcs/README.md` (Scenario A) + `native/core/tests/validation_baselines_adcs_m12.rs` | `validation/baselines/leibniz_adcs/detumble_bdot.csv` | Attitude divergence below 0.5 deg per orbit between Leibniz and the external tool under the identical frozen config. |
+| `basilisk_nasa42_gg_capture_libration` | Open-loop gravity-gradient capture/libration of a GG-stable spacecraft, against Basilisk / NASA-42. | `validation/baselines/leibniz_adcs/README.md` (Scenario B) + `native/core/tests/validation_baselines_adcs_m12.rs` | `validation/baselines/leibniz_adcs/gg_capture_libration.csv` | Attitude divergence below 0.5 deg per orbit between Leibniz and the external tool under the identical frozen config. |
+| `orekit_two_spacecraft_lvlh_relative_state` | Two-spacecraft LVLH/RSW relative state (independent nonlinear two-body propagations, exact transport-theorem frame rate), against Orekit. | `validation/baselines/leibniz_rpo/README.md` + `native/core/tests/validation_baselines_rpo_m12.rs` | `validation/baselines/leibniz_rpo/lvlh_relative_state.csv` | Relative position RSS below `1e-5` km and relative velocity RSS below `1e-8` km/s at every grid point. |
+| `orekit_fov_detector_access_windows` | Payload FOV access windows through the M11 geometric-plus-achieved access chain (`compute_achieved_access`: nadir and tilted attitude channels, circular body-frame FOV, fixed inertial target, no occultation), against Orekit `FieldOfViewDetector` with a nadir-pointing (plus constant body tilt) attitude provider and a static inertial target. | `validation/baselines/leibniz_fov/README.md` + `native/core/tests/validation_baselines_fov_m12.rs` | `validation/baselines/leibniz_fov/fov_access_windows.csv` | Every window entry/exit epoch agrees within `0.01` s under the identical frozen config. |
+
 ## Documentation Guard
 
 | Test Function | Acceptance Criteria |
 | --- | --- |
 | `validation_documentation_lists_every_registered_case` | Every registered validation case id appears in this document. |
+| `test_every_implemented_operation_is_documented` | Every `implemented: true` operation in the `native/config/src/registry.rs` catalog is mentioned in a component page under `.agents/architecture/components/current/` (`python/tests/validation/test_component_docs.py`). |
+| `test_m12_component_pages_have_required_sections` | `environment.md`, `attitude.md`, `adcs.md`, `rpo.md`, and `adcs-analysis.md` exist and carry the Overview / Native Core / Validation Rules / Cross-References section skeleton. |
+| `test_new_modules_are_documented` | Every new ADCS/RPO program module (magnetics/eclipse, attitude dynamics, adcs FSW, rpo, adcs analysis, quaternion/rng homes, M12 baseline directories) is mentioned in the component pages. |
 
 ## Current Gaps
 

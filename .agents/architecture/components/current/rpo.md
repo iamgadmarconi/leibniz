@@ -1008,6 +1008,41 @@ Sequencer:
   (`service.rs:25`-`:27`); `run` also propagates armed-event closure
   errors (ephemeris span) and bisection bracket violations
 
+## M12 — LVLH Relative-State Baseline (Pending Orekit Comparison)
+
+M12 freezes a Leibniz-side baseline for the two-spacecraft LVLH
+relative-state scenario as a pending-external-comparison artifact:
+
+- **Artifact**: `validation/baselines/leibniz_rpo/lvlh_relative_state.csv`
+  — per-grid-sample LVLH (RSW) relative state of the chaser with respect to
+  the target (`t_s`, position km, velocity km/s, range, range rate; 195
+  samples over just under two orbital periods), computed via
+  `RelativeState::compute_translational`
+  (`native/core/src/dynamics/rpo/relative.rs`) off two INDEPENDENT
+  full-nonlinear two-body propagations through the public
+  `PropagationService`.
+- **Reproduction config**: `validation/baselines/leibniz_rpo/README.md` —
+  the frozen mu (398600.4418 km³/s², custom Earth registration), initial
+  states, DOP853 tolerances, output grid, and the frozen RSW/LVLH frame
+  definition (exact transport-theorem frame rate, not finite-differenced).
+  Regeneration: `LEIBNIZ_WRITE_BASELINES=1 cargo test -p native-core --test
+  validation_baselines_rpo_m12`.
+- **Guard tests** (`native/core/tests/validation_baselines_rpo_m12.rs`):
+  `lvlh_relative_state_baseline_matches_stored_artifact` (regression gates
+  1e-9 km / 1e-12 km/s per component against the stored artifact),
+  `lvlh_baseline_is_consistent_with_cw_model` (exact t0 offsets plus CW
+  closed-form sanity within 0.005 km per component at the 600 s grid
+  point),
+  `lvlh_baseline_artifact_is_well_formed` (header/shape/finiteness), and
+  `lvlh_baseline_run_is_deterministic` (`f64::to_bits`-identical reruns).
+- **Pending Orekit acceptance targets**: the external cross-check (Orekit
+  Keplerian propagation, identical scenario, same LVLH definition) must
+  match within relative position RSS below 1e-5 km and relative velocity
+  RSS below 1e-8 km/s at every grid point. Orekit was not run in this
+  environment; the comparison awaits an external execution environment and
+  is registered in `validation/VALIDATION_MATRIX.md`, section
+  "High-Fidelity Field and External-Comparison Baselines (M12)".
+
 ## Cross-References
 
 - Quaternion home and `quat_slerp`: [attitude.md](attitude.md)
@@ -1084,3 +1119,8 @@ Sequencer:
   `rpo_simulation_m9.rs`, `rpo_safety_m10.rs`, `rpo_docking_m10.rs`,
   `rpo_rcs_burns_m10.rs`, `rpo_noisy_nav_m10.rs`,
   `rpo_simulation_m10.rs`; Python tests `python/tests/api/test_rpo.py`
+- M12 baseline artifact and pending Orekit comparison (see the M12 section
+  above): `validation/baselines/leibniz_rpo/lvlh_relative_state.csv` +
+  `validation/baselines/leibniz_rpo/README.md`;
+  `validation/VALIDATION_MATRIX.md`, section "High-Fidelity Field and
+  External-Comparison Baselines (M12)"

@@ -1208,6 +1208,54 @@ None of these raises changes behavior: they are visibility-only, and the
 RPO run loop calls them in exactly the ADCS loop's order (step (h) of the
 frozen RPO per-tick order, [rpo.md](rpo.md)).
 
+## M12 — High-Fidelity Field and Baseline Artifacts
+
+### IGRF availability across the ADCS surface
+
+M12 makes the full IGRF-14 spherical-harmonic field
+(`MagneticFieldConfig::Igrf`, home
+`native/core/src/environment/magnetics/igrf.rs` — see
+[environment.md](environment.md)) available everywhere a
+`MagneticFieldConfig` is consumed, with no new seams:
+
+| Consumer | Location | Notes |
+|----------|----------|-------|
+| `ActuatorSuiteSpec.magnetic_field` | `native/core/src/dynamics/attitude/actuators/mod.rs:71` | Truth-side field the magnetorquers physically actuate against; `Option<MagneticFieldConfig>` — both `Dipole` and `Igrf` variants build through the single `build_magnetic_field` registry entry point |
+| `AocsEnvironmentSpec.magnetic_field` | `native/core/src/adcs/sensors/environment.rs:146` | FSW-side field model (what the flight software believes); same `Option<MagneticFieldConfig>`, same builder |
+| `truth_magnetic_field` DTO field | `native/config/src/dto/adcs.rs:71` | `Option<MagneticFieldDto>` on the `simulate-adcs` spec; `MagneticFieldDto` (`native/config/src/dto/adcs.rs:165`) is internally tagged (`type`) with the M12 `igrf` variant (`:175`) carrying `epoch_decimal_year`, `gmst0_rad`, and `n_max` defaulting to the full degree 13 (`default_igrf_n_max`, `:191`); the same DTO also feeds `environment.magnetic_field` (`:205`) and the residual-dipole torque config (`:156`) |
+| Python `truth_magnetic_field` | `python/src/leibniz/api/adcs/simulation.py:141` | Facade keyword `model` selects `"dipole"` (default) or `"igrf"` (with `n_max`, default 13); `environment(magnetic_field=...)` (`:179`) passes the same raw field dicts through untouched |
+
+Epoch windows differ per variant and are enforced by the single core
+`MagneticFieldConfig::validate` (Dipole `[2020, 2035]`, Igrf `[1900, 2030]`);
+the DTO layer does no numeric validation of its own beyond the serde shape
+(the `deny_unknown_fields` + tagged-enum contract). Covered by the
+`leibniz-config` DTO tests (`igrf_field_dto_deserializes_and_lowers_to_the_core_variant`,
+`igrf_field_dto_defaults_n_max_to_the_full_degree_13`,
+`igrf_field_dto_rejects_unknown_keys`,
+`igrf_truth_field_spec_passes_registry_validation`,
+`igrf_truth_field_with_n_max_zero_fails_naming_n_max`,
+`igrf_truth_field_epoch_outside_the_sanctioned_window_is_rejected` in
+`native/config/src/dto/adcs.rs`) and the Python end-to-end run
+(`test_igrf_bdot_detumble_runs_end_to_end` plus the
+`truth_magnetic_field` keyword tests in `python/tests/api/test_adcs.py`).
+
+### Detumble baseline artifact (pending external comparison)
+
+`validation/baselines/leibniz_adcs/detumble_bdot.csv` freezes the
+closed-loop B-dot magnetic detumble baseline (the M6 milestone scenario
+plus a gravity-gradient truth torque), driven through the public
+`AocsSimulationService::simulate` API with master seed 42; its sibling
+`validation/baselines/leibniz_adcs/gg_capture_libration.csv` freezes the
+open-loop gravity-gradient capture/libration scenario. The exact frozen
+reproduction configuration (inertia, wheels, magnetorquers, dipole field,
+controller gains, integrator, sampling) lives in
+`validation/baselines/leibniz_adcs/README.md`; regeneration is
+`LEIBNIZ_WRITE_BASELINES=1 cargo test -p native-core --test
+validation_baselines_adcs_m12`. The external Basilisk / NASA-42 halves of
+the comparison are pending an external execution environment — acceptance
+targets and test registration live in `validation/VALIDATION_MATRIX.md`,
+section "High-Fidelity Field and External-Comparison Baselines (M12)".
+
 ## Cross-References
 
 - Rigid-body truth dynamics, actuator suites (M6 CMG runtime, coupled RCS
@@ -1272,3 +1320,21 @@ frozen RPO per-tick order, [rpo.md](rpo.md)).
   `native/config/tests/roundtrip_examples.rs` (auto-covers
   `simulate-adcs`) and `native/config/tests/adcs_golden.rs`; Python tests
   `python/tests/api/test_adcs.py`
+- M12 validation coverage: `validation/VALIDATION_MATRIX.md`, section
+  "High-Fidelity Field and External-Comparison Baselines (M12)"; baseline
+  artifacts `validation/baselines/leibniz_adcs/` (see the M12 section above)
+- Implemented-operation catalog index (`native/config/src/registry.rs` OPS
+  array; guarded by
+  `python/tests/validation/test_component_docs.py::test_every_implemented_operation_is_documented`).
+  This component owns `simulate-adcs` and `assess-payload`; the sibling
+  implemented operations and their owning component pages are: `propagate`
+  ([propagation.md](propagation.md)); `simulate-rpo` ([rpo.md](rpo.md));
+  `transfer-lambert`, `transfer-porkchop`, `transfer-mga-enumeration`,
+  `transfer-flyby`, `transfer-tisserand` ([transfers.md](transfers.md));
+  `cr3bp-libration-points`, `cr3bp-initial-condition`, `cr3bp-orbit-family`,
+  `cr3bp-manifold`, `cr3bp-center-manifold`, `cr3bp-center-manifold-map`,
+  `cr3bp-center-manifold-lift`, `cr3bp-state-geometry`,
+  `cr3bp-heteroclinic` ([cr3bp.md](cr3bp.md)); `continuation` and `correct`
+  ([cr3bp.md](cr3bp.md), [hamiltonian.md](hamiltonian.md)); `access`,
+  `coverage-grid`, `ground-track` ([analysis.md](analysis.md)); `plan` and
+  `list-recipes` ([maneuver.md](maneuver.md), recipes registry)
