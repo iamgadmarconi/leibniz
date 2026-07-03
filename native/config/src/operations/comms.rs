@@ -37,11 +37,15 @@ use native_core::{
         coverage::GroundStationSpec,
     },
     comms::{
-        ContactRequest, ContactResult, ContactSamplePoint, ContactService, GainPattern,
-        GroundTerminalSpec, LinkAnalysisService, LinkBudgetRequest, LinkDirection,
+        AcmConfig, ContactRequest, ContactResult, ContactSamplePoint, ContactService,
+        DopplerTrackableConstraint, GainPattern, GroundTerminalSpec, LinkAnalysisService,
+        LinkBudgetRequest, LinkDirection, ModemConfig, TrackingLimits,
         link::{LinkBudgetSamplePoint, LinkBudgetSeries},
     },
-    environment::rf::{RainPolarization, RfPropagationConfig},
+    environment::{
+        bodies::global_body_registry,
+        rf::{RainPolarization, RfPropagationConfig},
+    },
     mission::{
         comms::{
             AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
@@ -55,9 +59,10 @@ use serde_json::{Value, json};
 
 use crate::{
     dto::comms::{
-        AntennaDto, CommsContactsDto, CommsLinkBudgetDto, CommsSubsystemDto, GainPatternDto,
-        GroundTerminalDto, LinkDirectionDto, LinkSelectionDto, PolarizationDto,
-        RainPolarizationDto, ReceiverDto, ReceiverNoiseDto, RfPropagationDto, TransmitterDto,
+        AcmDto, AntennaDto, CommsContactsDto, CommsLinkBudgetDto, CommsSubsystemDto,
+        GainPatternDto, GroundTerminalDto, LinkDirectionDto, LinkSelectionDto, ModemDto,
+        PolarizationDto, RainPolarizationDto, ReceiverDto, ReceiverNoiseDto, RfPropagationDto,
+        TrackingLimitsDto, TransmitterDto,
     },
     error::CliError,
     operations::analysis::{
@@ -310,6 +315,84 @@ fn validate_rf_carrier(config: &RfPropagationConfig, carrier_hz: f64) -> Result<
         .map_err(|e| CliError::from(e).at("/spec/rf_propagation"))
 }
 
+// ── Modem / Doppler lowering (C4) ────────────────────────────────────────────
+
+/// Lower the modem block one-to-one onto the core [`ModemConfig`] /
+/// [`AcmConfig`] and run the CORE `ModemConfig::validate` as the single
+/// numeric source (symbol rate, ladder resolution against the embedded
+/// `ModCodRegistry`, ladder order, ACM thresholds, policy dry run);
+/// errors anchor at `/spec/modem`.
+fn modem_into_core(dto: ModemDto) -> Result<ModemConfig, CliError> {
+    let acm = match dto.acm {
+        AcmDto::FixedModCod { modcod } => AcmConfig::FixedModCod { modcod_id: modcod },
+        AcmDto::ThresholdHysteresis {
+            up_threshold_db,
+            down_threshold_db,
+            initial_modcod,
+        } => AcmConfig::ThresholdHysteresis {
+            up_threshold_db,
+            down_threshold_db,
+            initial_modcod_id: initial_modcod,
+        },
+    };
+    let config = ModemConfig {
+        symbol_rate_hz: dto.symbol_rate_hz,
+        modcod_ids: dto.modcods,
+        acm,
+    };
+    config
+        .validate()
+        .map_err(|e| CliError::from(e).at("/spec/modem"))?;
+    Ok(config)
+}
+
+/// Lower the tracking-limits block onto the core modem
+/// [`TrackingLimits`] and run its core `validate` (each present bound
+/// finite and strictly positive, at least one present); errors anchor at
+/// `/spec/tracking_limits`.
+fn tracking_limits_into_core(dto: TrackingLimitsDto) -> Result<TrackingLimits, CliError> {
+    let limits = TrackingLimits {
+        max_abs_doppler_hz: dto.max_abs_doppler_hz,
+        max_abs_doppler_rate_hz_s: dto.max_abs_doppler_rate_hz_s,
+    };
+    limits
+        .validate()
+        .map_err(|e| CliError::from(e).at("/spec/tracking_limits"))?;
+    Ok(limits)
+}
+
+/// Check an explicit `central_mu_km3_s2` DTO value: it must be finite and
+/// at least 0.0 (`0.0` = force-free); errors anchor at
+/// `/spec/central_mu_km3_s2`.
+fn validate_explicit_central_mu(mu_km3_s2: f64) -> Result<(), CliError> {
+    if !mu_km3_s2.is_finite() || mu_km3_s2 < 0.0 {
+        return Err(CliError::validation(format!(
+            "central_mu_km3_s2 must be finite and >= 0 (0.0 = force-free), got {mu_km3_s2}"
+        ))
+        .at("/spec/central_mu_km3_s2"));
+    }
+    Ok(())
+}
+
+/// Resolve the two-body `mu` (km^3/s^2) for the analytic Doppler-rate
+/// spacecraft acceleration. FROZEN precedence: (1) an explicit DTO value
+/// (validated finite and at least 0.0); else (2) the scenario central
+/// body looked up in the core `global_body_registry()`, taking its
+/// `mu_km3_s2`; else (3) `0.0` — force-free, so the `doppler_rate_hz_s`
+/// column carries only the station-rotation term.
+fn resolve_central_mu(
+    explicit_mu_km3_s2: Option<f64>,
+    central_body: Option<&str>,
+) -> Result<f64, CliError> {
+    if let Some(mu_km3_s2) = explicit_mu_km3_s2 {
+        validate_explicit_central_mu(mu_km3_s2)?;
+        return Ok(mu_km3_s2);
+    }
+    Ok(central_body
+        .and_then(|name| global_body_registry().get(name))
+        .map_or(0.0, |body| body.mu_km3_s2))
+}
+
 // ── Link-selection structural checks ─────────────────────────────────────────
 
 /// Enforce direction-based name resolution against the lowered specs:
@@ -534,8 +617,14 @@ fn check_terminal_grazing(
 
 // ── Output shaping ───────────────────────────────────────────────────────────
 
-/// Flat per-sample mirror of [`LinkBudgetSamplePoint`]: topocentric geometry
-/// plus the full dB chain. One ndjson row per evaluated instant.
+/// Flat per-sample mirror of [`LinkBudgetSamplePoint`]: topocentric geometry,
+/// the C4 Doppler/modem columns, plus the full dB chain. One ndjson row per
+/// evaluated instant.
+///
+/// The two modem columns serialize as EXPLICIT nulls when the modem block
+/// is absent (no `skip_serializing_if`): rows stay self-describing with a
+/// fixed column set — a deliberate contrast with the `max_elevation_rad`
+/// contact-window field, which omits its key when absent.
 #[derive(Debug, Serialize)]
 pub struct LinkBudgetRowDto {
     /// Sample time, absolute TDB seconds past J2000.
@@ -546,6 +635,20 @@ pub struct LinkBudgetRowDto {
     pub elevation_rad: f64,
     /// Slant range, km.
     pub range_km: f64,
+    /// Range rate, km/s (FROZEN sign: positive = opening).
+    pub range_rate_km_s: f64,
+    /// First-order Doppler shift `f_rx - f_tx`, Hz (FROZEN sign:
+    /// `f_rx = f_tx * (1 - range_rate/c)`).
+    pub doppler_hz: f64,
+    /// Doppler rate `d(f_rx - f_tx)/dt`, Hz/s (the exact analytic time
+    /// derivative of the shift).
+    pub doppler_rate_hz_s: f64,
+    /// MODCOD table id selected at this instant; null when the modem
+    /// block is absent.
+    pub selected_modcod: Option<String>,
+    /// Achieved information rate `rate * (1 - FER)`, bit/s; null when the
+    /// modem block is absent.
+    pub achieved_info_rate_bps: Option<f64>,
     /// Whether the sample sits at or above the station's minimum
     /// elevation mask (below it the link can never count as closed).
     pub above_min_elevation: bool,
@@ -586,6 +689,11 @@ fn link_budget_row(sample: &LinkBudgetSamplePoint) -> LinkBudgetRowDto {
         azimuth_rad: sample.azimuth_rad,
         elevation_rad: sample.elevation_rad,
         range_km: sample.range_km,
+        range_rate_km_s: sample.range_rate_km_s,
+        doppler_hz: sample.doppler_hz,
+        doppler_rate_hz_s: sample.doppler_rate_hz_s,
+        selected_modcod: sample.selected_modcod.map(str::to_string),
+        achieved_info_rate_bps: sample.achieved_info_rate_bps,
         above_min_elevation: sample.above_min_elevation,
         tx_power_dbw: b.tx_power_dbw,
         tx_line_loss_db: b.tx_line_loss_db,
@@ -614,6 +722,7 @@ fn link_budget_row(sample: &LinkBudgetSamplePoint) -> LinkBudgetRowDto {
 /// when the pass never rises above the mask both margin fields are null.
 fn build_link_budget_output(
     direction: LinkDirection,
+    modem_enabled: bool,
     series: &LinkBudgetSeries,
 ) -> Result<OperationOutput, CliError> {
     let rows: Vec<Value> = series
@@ -640,6 +749,7 @@ fn build_link_budget_output(
         "ok": true,
         "operation": "comms-link-budget",
         "direction": direction.as_str(),
+        "modem_enabled": modem_enabled,
         "sample_count": series.len(),
         "visible_sample_count": visible_sample_count,
         "closed_sample_count": series.closed_sample_count(),
@@ -678,7 +788,12 @@ pub struct ContactRowDto {
 
 /// One evaluated contact instant (`kind = "sample"`), tagged with the
 /// terminal's station id. Mirror of [`ContactSamplePoint`]: topocentric
-/// geometry, first-order Doppler, and the link margin.
+/// geometry, the C4 Doppler/modem columns, and the link margin.
+///
+/// The two modem columns serialize as EXPLICIT nulls when the modem block
+/// is absent (no `skip_serializing_if`): rows stay self-describing with a
+/// fixed column set — a deliberate contrast with the `max_elevation_rad`
+/// contact-window field, which omits its key when absent.
 #[derive(Debug, Serialize)]
 pub struct ContactSampleRowDto {
     /// Row discriminator, always `"sample"`.
@@ -698,6 +813,15 @@ pub struct ContactSampleRowDto {
     /// First-order Doppler shift `f_rx - f_tx`, Hz (FROZEN sign:
     /// `f_rx = f_tx * (1 - range_rate/c)`).
     pub doppler_hz: f64,
+    /// Doppler rate `d(f_rx - f_tx)/dt`, Hz/s (the exact analytic time
+    /// derivative of the shift).
+    pub doppler_rate_hz_s: f64,
+    /// MODCOD table id selected at this instant; null when the modem
+    /// block is absent.
+    pub selected_modcod: Option<String>,
+    /// Achieved information rate `rate * (1 - FER)`, bit/s; null when the
+    /// modem block is absent.
+    pub achieved_info_rate_bps: Option<f64>,
     /// `margin_db = achieved - required` (FROZEN sign).
     pub margin_db: f64,
     /// Atmospheric loss, dB (elevation and frequency dependent; 0.0 under
@@ -733,6 +857,9 @@ fn contact_sample_row(station_id: &str, s: &ContactSamplePoint) -> ContactSample
         range_km: s.range_km,
         range_rate_km_s: s.range_rate_km_s,
         doppler_hz: s.doppler_hz,
+        doppler_rate_hz_s: s.doppler_rate_hz_s,
+        selected_modcod: s.selected_modcod.map(str::to_string),
+        achieved_info_rate_bps: s.achieved_info_rate_bps,
         margin_db: s.margin_db,
         atmospheric_db: s.atmospheric_db,
         above_min_elevation: s.above_min_elevation,
@@ -747,6 +874,8 @@ fn contact_sample_row(station_id: &str, s: &ContactSamplePoint) -> ContactSample
 /// `build_access_output`.
 fn build_comms_contacts_output(
     direction: LinkDirection,
+    modem_enabled: bool,
+    tracking_limits_enabled: bool,
     station_results: &[(String, ContactResult)],
 ) -> Result<OperationOutput, CliError> {
     let mut rows: Vec<Value> = Vec::new();
@@ -778,6 +907,8 @@ fn build_comms_contacts_output(
         "ok": true,
         "operation": "comms-contacts",
         "direction": direction.as_str(),
+        "modem_enabled": modem_enabled,
+        "tracking_limits_enabled": tracking_limits_enabled,
         "station_count": station_results.len(),
         "contact_count": contact_count,
         "sample_count": sample_count,
@@ -792,6 +923,16 @@ fn build_comms_contacts_output(
 // ── Run ──────────────────────────────────────────────────────────────────────
 
 /// Deserialize, lower, run, and shape the `comms-link-budget` operation.
+///
+/// C4: the optional `modem` block lowers through the core
+/// `ModemConfig::validate` and the Doppler-rate spacecraft acceleration
+/// uses the two-body `mu` resolved with the FROZEN precedence — (1) the
+/// explicit `central_mu_km3_s2` DTO value (must be finite and at least
+/// 0.0, error at `/spec/central_mu_km3_s2`); else (2) the scenario
+/// central body looked up in the core `global_body_registry()`, taking
+/// its `mu_km3_s2`; else (3) `0.0` (force-free fallback — the
+/// `doppler_rate_hz_s` column then carries only the station-rotation
+/// term).
 pub fn run_comms_link_budget(
     spec: Value,
     ctx: Context<'_>,
@@ -813,10 +954,17 @@ pub fn run_comms_link_budget(
     } = dto.link;
     let direction = direction_into_core(&direction);
     let rf_propagation = rf_propagation_into_core(dto.rf_propagation);
+    let modem = dto.modem.map(modem_into_core).transpose()?;
+    let modem_enabled = modem.is_some();
 
-    // The link budget needs only the trajectory; the validated scenario is
-    // not otherwise used (station geometry comes from the terminal spec).
-    let (trajectory, _scenario) = propagate_trajectory(dto.propagation, ctx)?;
+    // The link budget needs the trajectory and — for the C4 central-mu
+    // resolution — the scenario's central body name.
+    let (trajectory, scenario) = propagate_trajectory(dto.propagation, ctx)?;
+    let central: Option<String> = scenario
+        .central_body()
+        .map(|body| body.as_str().to_string());
+    drop(scenario);
+    let central_mu_km3_s2 = resolve_central_mu(dto.central_mu_km3_s2, central.as_deref())?;
     let time_span = match dto.time_span_et_s {
         Some([start, end]) => (start, end),
         None => absolute_trajectory_span(&trajectory)?,
@@ -834,16 +982,34 @@ pub fn run_comms_link_budget(
         time_span,
         sample_step_s: dto.sample_step_s,
         rf_propagation,
+        central_mu_km3_s2,
+        modem,
     };
 
     let series = LinkAnalysisService::compute(request, ctx).map_err(CliError::from)?;
-    build_link_budget_output(direction, &series)
+    build_link_budget_output(direction, modem_enabled, &series)
 }
 
 /// Deserialize, lower, run, and shape the `comms-contacts` operation: one
 /// contact search per ground terminal (input order preserved), sharing the
 /// propagated trajectory, link selection, closure threshold, and the
 /// lowered extra constraints.
+///
+/// C4: the optional `modem` block lowers through the core
+/// `ModemConfig::validate`, and the Doppler-rate spacecraft acceleration
+/// uses the two-body `mu` resolved with the FROZEN precedence — (1) the
+/// explicit `central_mu_km3_s2` DTO value (must be finite and at least
+/// 0.0, error at `/spec/central_mu_km3_s2`); else (2) the scenario
+/// central body looked up in the core `global_body_registry()`, taking
+/// its `mu_km3_s2`; else (3) `0.0` (force-free fallback — the
+/// `doppler_rate_hz_s` column then carries only the station-rotation
+/// term). When `tracking_limits` is present, ONE
+/// [`DopplerTrackableConstraint`] per terminal — at that terminal's
+/// resolved transmitting carrier (downlink: the spacecraft transmitter,
+/// the same for every terminal; uplink: that terminal's own transmitter),
+/// with the resolved `mu` and the terminal station's parent body — is
+/// appended AFTER the shared lowered extra constraints for that
+/// terminal's compute call.
 pub fn run_comms_contacts(
     spec: Value,
     ctx: Context<'_>,
@@ -876,14 +1042,22 @@ pub fn run_comms_contacts(
     validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
     validate_closure_threshold(dto.closure_threshold_db)?;
     validate_contact_link_ends(&dto.link, direction, &terminals, &spacecraft_comms)?;
+    let modem = dto.modem.map(modem_into_core).transpose()?;
+    let modem_enabled = modem.is_some();
+    // `TrackingLimits` is `Copy`: the one lowered block is reused by every
+    // per-terminal constraint below.
+    let tracking_limits = dto.tracking_limits.map(tracking_limits_into_core).transpose()?;
+    let tracking_limits_enabled = tracking_limits.is_some();
 
     let (trajectory, scenario) = propagate_trajectory(dto.propagation, ctx)?;
     // Extract the central-body name before dropping the scenario: the
-    // extra-constraint lowering needs it for default source frames.
+    // extra-constraint lowering needs it for default source frames, and
+    // the C4 central-mu resolution needs it for the registry fallback.
     let central: Option<String> = scenario
         .central_body()
         .map(|body| body.as_str().to_string());
     drop(scenario);
+    let central_mu_km3_s2 = resolve_central_mu(dto.central_mu_km3_s2, central.as_deref())?;
     let time_span = match dto.time_span_et_s {
         Some([start, end]) => (start, end),
         None => absolute_trajectory_span(&trajectory)?,
@@ -907,6 +1081,44 @@ pub fn run_comms_contacts(
     let mut station_results: Vec<(String, ContactResult)> = Vec::with_capacity(terminals.len());
     for terminal in terminals {
         let station_id = terminal.station().id.clone();
+        // C4 tracking-limits gate: ONE per-terminal constraint at that
+        // terminal's resolved transmitting carrier (downlink: the
+        // spacecraft transmitter, same for all terminals; uplink: that
+        // terminal's own transmitter — already resolved by
+        // `validate_contact_link_ends`), with the resolved central mu and
+        // the terminal station's parent body. The owned constraint must
+        // stay alive across the compute call (the owned-then-refs
+        // lifetime dance, per terminal).
+        let doppler_constraint: Option<DopplerTrackableConstraint> = match tracking_limits {
+            Some(limits) => {
+                let carrier = match direction {
+                    LinkDirection::Downlink => spacecraft_comms.transmitter(&dto.link.transmitter),
+                    LinkDirection::Uplink => terminal.transmitter(&dto.link.transmitter),
+                };
+                let frequency_hz = carrier
+                    .map(|tx| tx.frequency_hz())
+                    .ok_or_else(|| {
+                        CliError::validation(format!(
+                            "link transmitter '{}' does not resolve on the transmitting end for \
+                             station '{station_id}' (unreachable: checked by link-end validation)",
+                            dto.link.transmitter
+                        ))
+                        .at("/spec/link/transmitter")
+                    })?;
+                Some(
+                    DopplerTrackableConstraint::new(frequency_hz, limits)
+                        .map_err(|e| CliError::from(e).at("/spec/tracking_limits"))?
+                        .with_central_mu(central_mu_km3_s2)
+                        .map_err(|e| CliError::from(e).at("/spec/central_mu_km3_s2"))?
+                        .with_station_body(terminal.station().body_name.clone()),
+                )
+            }
+            None => None,
+        };
+        let mut per_terminal_refs: Vec<&dyn AccessConstraint> = constraint_refs.clone();
+        if let Some(constraint) = &doppler_constraint {
+            per_terminal_refs.push(constraint);
+        }
         let request = ContactRequest {
             link: LinkBudgetRequest {
                 trajectory: trajectory.clone(),
@@ -922,15 +1134,22 @@ pub fn run_comms_contacts(
                 // `RfPropagationConfig` is `Copy`: the one lowered config is
                 // shared by every per-terminal request.
                 rf_propagation,
+                central_mu_km3_s2,
+                modem: modem.clone(),
             },
             closure_threshold_db: dto.closure_threshold_db,
             access_config: access_config_into_core(dto.config.clone()),
         };
         let result =
-            ContactService::compute(request, &constraint_refs, ctx).map_err(CliError::from)?;
+            ContactService::compute(request, &per_terminal_refs, ctx).map_err(CliError::from)?;
         station_results.push((station_id, result));
     }
-    build_comms_contacts_output(direction, &station_results)
+    build_comms_contacts_output(
+        direction,
+        modem_enabled,
+        tracking_limits_enabled,
+        &station_results,
+    )
 }
 
 // ── Dispatch entry point ──────────────────────────────────────────────────────
@@ -980,6 +1199,15 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             if let Some(transmitter) = transmitter {
                 validate_rf_carrier(&rf_config, transmitter.frequency_hz())?;
             }
+            // C4 blocks (Context-free): the explicit central mu when
+            // present (the registry fallback needs no check — resolution
+            // happens at run time) and the lowered modem block.
+            if let Some(mu_km3_s2) = dto.central_mu_km3_s2 {
+                validate_explicit_central_mu(mu_km3_s2)?;
+            }
+            if let Some(modem) = dto.modem {
+                modem_into_core(modem)?;
+            }
             // Lower the scenario / options / spacecraft / state constructors.
             analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
             Ok(())
@@ -1027,6 +1255,19 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
                     }
                 }
             }
+            // C4 blocks (Context-free): the explicit central mu when
+            // present (the registry fallback needs no check — resolution
+            // happens at run time), the lowered modem block, and the
+            // lowered tracking limits.
+            if let Some(mu_km3_s2) = dto.central_mu_km3_s2 {
+                validate_explicit_central_mu(mu_km3_s2)?;
+            }
+            if let Some(modem) = dto.modem {
+                modem_into_core(modem)?;
+            }
+            if let Some(limits) = dto.tracking_limits {
+                tracking_limits_into_core(limits)?;
+            }
             // Cheaply lower every extra constraint so unknown-registry-body
             // and empty-occluder-list errors surface at validate time; the
             // central-body *name* comes straight from the raw DTO (no
@@ -1066,7 +1307,9 @@ pub fn example(operation: &str) -> Option<Value> {
 /// only where the margin clears 3 dB), and the explicit Earth-occlusion
 /// extra constraint exercises the C2 constraint-DTO gap closure
 /// end-to-end. The explicit `free_space_only` RF propagation block (C3)
-/// spells out the default zero-atmosphere chain.
+/// spells out the default zero-atmosphere chain, and the C4
+/// `tracking_limits` block gates each terminal's contact search on a
+/// 250 kHz receiver Doppler tracking bound.
 fn comms_contacts_example() -> Value {
     json!({
         "schema_version": "1",
@@ -1127,6 +1370,7 @@ fn comms_contacts_example() -> Value {
                 "required_ebn0_db": 4.4
             },
             "rf_propagation": { "type": "free_space_only" },
+            "tracking_limits": { "max_abs_doppler_hz": 250000.0 },
             "closure_threshold_db": 3.0,
             "extra_constraints": [{ "type": "occlusion", "bodies": ["earth"] }],
             "sample_step_s": 60.0
@@ -1137,7 +1381,9 @@ fn comms_contacts_example() -> Value {
 /// Canonical `comms-link-budget` example: an X-band LEO downlink to a
 /// DSS-14-like 34 m ground terminal, with the C3 `itu_analytic`
 /// atmospheric RF propagation model (ITU reference water vapor plus a
-/// light 5 mm/h rain) in the chain.
+/// light 5 mm/h rain) in the chain, and the C4 modem block — a 2 Msym/s
+/// channel over the 4-rung DVB-S2 ladder (most-robust first) under
+/// threshold-hysteresis ACM (up 3.0 dB, down 1.0 dB).
 fn comms_link_budget_example() -> Value {
     json!({
         "schema_version": "1",
@@ -1204,6 +1450,20 @@ fn comms_link_budget_example() -> Value {
                 "rain_exceedance_percent": 0.01,
                 "rain_height_km": 4.0,
                 "rain_polarization": "circular"
+            },
+            "modem": {
+                "symbol_rate_hz": 2.0e6,
+                "modcods": [
+                    "dvbs2-qpsk-1/2",
+                    "dvbs2-qpsk-3/4",
+                    "dvbs2-8psk-3/4",
+                    "dvbs2-16apsk-3/4"
+                ],
+                "acm": {
+                    "type": "threshold_hysteresis",
+                    "up_threshold_db": 3.0,
+                    "down_threshold_db": -1.0
+                }
             },
             "sample_step_s": 60.0
         }
@@ -1418,6 +1678,11 @@ mod tests {
             azimuth_rad: 0.0,
             elevation_rad,
             range_km: 1000.0,
+            range_rate_km_s: 0.0,
+            doppler_hz: 0.0,
+            doppler_rate_hz_s: 0.0,
+            selected_modcod: None,
+            achieved_info_rate_bps: None,
             above_min_elevation,
             breakdown: native_core::comms::LinkBudgetBreakdown {
                 frequency_hz: 8.425e9,
@@ -1454,8 +1719,9 @@ mod tests {
                 summary_sample(60.0, -0.5, false, 80.0),
             ],
         };
-        let out = build_link_budget_output(LinkDirection::Downlink, &series)
+        let out = build_link_budget_output(LinkDirection::Downlink, false, &series)
             .expect("output should build");
+        assert_eq!(out.json["modem_enabled"], json!(false));
         assert_eq!(out.json["sample_count"], json!(2));
         assert_eq!(out.json["visible_sample_count"], json!(1));
         assert_eq!(out.json["closed_sample_count"], json!(1));
@@ -1474,7 +1740,7 @@ mod tests {
         let none_visible = LinkBudgetSeries {
             samples: vec![summary_sample(0.0, -0.5, false, 80.0)],
         };
-        let out = build_link_budget_output(LinkDirection::Downlink, &none_visible)
+        let out = build_link_budget_output(LinkDirection::Downlink, false, &none_visible)
             .expect("output should build");
         assert_eq!(out.json["visible_sample_count"], json!(0));
         assert_eq!(out.json["closed_sample_count"], json!(0));
@@ -1740,6 +2006,9 @@ mod tests {
             range_km: 900.0,
             range_rate_km_s: -3.2,
             doppler_hz: 89_900.0,
+            doppler_rate_hz_s: 0.0,
+            selected_modcod: None,
+            achieved_info_rate_bps: None,
             margin_db,
             // Deliberately nonzero so the row-shaping tests prove the C3
             // passthrough (0.0 would be indistinguishable from a dropped
@@ -1782,12 +2051,14 @@ mod tests {
                 },
             ),
         ];
-        let out = build_comms_contacts_output(LinkDirection::Downlink, &station_results)
+        let out = build_comms_contacts_output(LinkDirection::Downlink, false, false, &station_results)
             .expect("output should build");
 
         assert_eq!(out.json["ok"], json!(true));
         assert_eq!(out.json["operation"], json!("comms-contacts"));
         assert_eq!(out.json["direction"], json!("downlink"));
+        assert_eq!(out.json["modem_enabled"], json!(false));
+        assert_eq!(out.json["tracking_limits_enabled"], json!(false));
         assert_eq!(out.json["station_count"], json!(2));
         assert_eq!(out.json["contact_count"], json!(3));
         assert_eq!(out.json["sample_count"], json!(3));
@@ -2039,11 +2310,289 @@ mod tests {
                 series: vec![synthetic_sample(100.0, 3.5)],
             },
         )];
-        let out = build_comms_contacts_output(LinkDirection::Downlink, &station_results)
+        let out = build_comms_contacts_output(LinkDirection::Downlink, false, false, &station_results)
             .expect("output should build");
         let rows = out.rows.expect("rows should stream");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1]["kind"], json!("sample"));
         assert_eq!(rows[1]["atmospheric_db"], json!(0.75));
+    }
+
+    // ── modem / tracking limits / central mu (C4) ────────────────────────────
+
+    /// MILESTONE KEY TEST (C4 transport): both extended canonical examples
+    /// carry their C4 blocks — the 4-rung DVB-S2 modem ladder under
+    /// threshold-hysteresis ACM on `comms-link-budget`, the 250 kHz
+    /// tracking limit on `comms-contacts` — and pass the full `validate`
+    /// chain (also auto-covered by `roundtrip_examples.rs`).
+    #[test]
+    fn examples_validate_with_modem_and_tracking() {
+        let spec = example_spec();
+        assert_eq!(spec["modem"]["symbol_rate_hz"], json!(2.0e6));
+        assert_eq!(
+            spec["modem"]["modcods"],
+            json!([
+                "dvbs2-qpsk-1/2",
+                "dvbs2-qpsk-3/4",
+                "dvbs2-8psk-3/4",
+                "dvbs2-16apsk-3/4"
+            ])
+        );
+        assert_eq!(spec["modem"]["acm"]["type"], json!("threshold_hysteresis"));
+        assert_eq!(spec["modem"]["acm"]["up_threshold_db"], json!(3.0));
+        // The 4.0 dB hold band clears the 4-rung ladder's largest
+        // adjacent-rung margin delta (~3.875 dB): the frozen no-chatter
+        // requirement enforced by core validation.
+        assert_eq!(spec["modem"]["acm"]["down_threshold_db"], json!(-1.0));
+        validate("comms-link-budget", spec)
+            .expect("canonical link-budget example with the modem block should validate");
+
+        let spec = contacts_example_spec();
+        assert_eq!(
+            spec["tracking_limits"]["max_abs_doppler_hz"],
+            json!(250000.0)
+        );
+        validate("comms-contacts", spec)
+            .expect("canonical contacts example with tracking_limits should validate");
+    }
+
+    /// A modem ladder naming an unknown MODCOD id is rejected at
+    /// `/spec/modem` with the core message naming the id.
+    #[test]
+    fn validate_rejects_unknown_modcod_id() {
+        let mut spec = example_spec();
+        spec["modem"]["modcods"][1] = json!("no-such-modcod");
+        let err = validate("comms-link-budget", spec)
+            .expect_err("unknown modcod id must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/modem"));
+        assert!(
+            err.message.contains("no-such-modcod"),
+            "message must name the unknown id, got: {}",
+            err.message
+        );
+
+        // The contacts surface runs the same lowering.
+        let mut spec = contacts_example_spec();
+        spec["modem"] = example_spec()["modem"].clone();
+        spec["modem"]["modcods"][1] = json!("no-such-modcod");
+        let err =
+            validate("comms-contacts", spec).expect_err("unknown modcod id must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/modem"));
+        assert!(
+            err.message.contains("no-such-modcod"),
+            "message must name the unknown id, got: {}",
+            err.message
+        );
+    }
+
+    /// `threshold_hysteresis` with `up_threshold_db` equal to
+    /// `down_threshold_db` violates the frozen strict-inequality band and
+    /// is rejected at `/spec/modem` naming both fields.
+    #[test]
+    fn validate_rejects_equal_acm_thresholds() {
+        let mut spec = example_spec();
+        spec["modem"]["acm"] = json!({
+            "type": "threshold_hysteresis",
+            "up_threshold_db": 2.0,
+            "down_threshold_db": 2.0
+        });
+        let err = validate("comms-link-budget", spec)
+            .expect_err("equal ACM thresholds must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/modem"));
+        assert!(
+            err.message.contains("up_threshold_db")
+                && err.message.contains("down_threshold_db"),
+            "message must name both threshold fields, got: {}",
+            err.message
+        );
+    }
+
+    /// A `tracking_limits` block with no bound set gates nothing and is
+    /// rejected at `/spec/tracking_limits` (the core message names both
+    /// bound fields).
+    #[test]
+    fn validate_rejects_empty_tracking_limits() {
+        let mut spec = contacts_example_spec();
+        spec["tracking_limits"] = json!({});
+        let err = validate("comms-contacts", spec)
+            .expect_err("an empty tracking_limits block must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/tracking_limits"));
+        assert!(
+            err.message.contains("max_abs_doppler_hz")
+                && err.message.contains("max_abs_doppler_rate_hz_s"),
+            "message must name both bound fields, got: {}",
+            err.message
+        );
+    }
+
+    /// An explicit `central_mu_km3_s2` must be finite and at least 0.0:
+    /// negative values are rejected through the JSON surface on BOTH
+    /// operations, and NaN/infinities through the guard directly (JSON
+    /// cannot encode non-finite literals), all anchored at
+    /// `/spec/central_mu_km3_s2`.
+    #[test]
+    fn validate_rejects_bad_central_mu() {
+        for (operation, mut spec) in [
+            ("comms-link-budget", example_spec()),
+            ("comms-contacts", contacts_example_spec()),
+        ] {
+            spec["central_mu_km3_s2"] = json!(-398600.4418);
+            let err =
+                validate(operation, spec).expect_err("negative central mu must be rejected");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some("/spec/central_mu_km3_s2"));
+            assert!(
+                err.message.contains("central_mu_km3_s2"),
+                "message must name the field, got: {}",
+                err.message
+            );
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = validate_explicit_central_mu(bad)
+                .expect_err("non-finite central mu must be rejected");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some("/spec/central_mu_km3_s2"));
+        }
+        // 0.0 (force-free) and positive finite values are accepted.
+        validate_explicit_central_mu(0.0).expect("0.0 = force-free must be accepted");
+        validate_explicit_central_mu(398600.4418).expect("finite positive mu must be accepted");
+    }
+
+    /// FROZEN central-mu precedence at the resolution helper: an explicit
+    /// value wins over the registry body; an absent value resolves the
+    /// scenario central body from `global_body_registry()`; no central
+    /// body (or an unknown one) falls back to 0.0 (force-free).
+    #[test]
+    fn central_mu_resolution_precedence() {
+        let earth_mu = global_body_registry()
+            .get("earth")
+            .expect("registry has earth")
+            .mu_km3_s2;
+        // (1) Explicit wins, even over a resolvable central body.
+        assert_eq!(
+            resolve_central_mu(Some(1.0), Some("earth")).expect("explicit mu resolves"),
+            1.0
+        );
+        // (2) Registry fallback takes the central body's mu.
+        assert_eq!(
+            resolve_central_mu(None, Some("earth")).expect("registry mu resolves"),
+            earth_mu
+        );
+        // (3) Force-free fallback: no central body or an unknown one.
+        assert_eq!(
+            resolve_central_mu(None, None).expect("no-body fallback resolves"),
+            0.0
+        );
+        assert_eq!(
+            resolve_central_mu(None, Some("no-such-body")).expect("unknown-body fallback"),
+            0.0
+        );
+    }
+
+    /// Omitted C4 blocks keep the C3 behavior: the specs still validate,
+    /// `modem`/`central_mu_km3_s2`/`tracking_limits` all deserialize to
+    /// `None`, and the lowered request values are the C3 neutrals
+    /// (`modem = None`; mu resolution handles the absent value at run
+    /// time).
+    #[test]
+    fn omitted_c4_blocks_validate_and_lower_to_none() {
+        let mut spec = example_spec();
+        let obj = spec.as_object_mut().expect("spec should be an object");
+        obj.remove("modem");
+        obj.remove("central_mu_km3_s2");
+        let dto: CommsLinkBudgetDto = serde_json::from_value(spec.clone())
+            .expect("spec without the C4 blocks should deserialize");
+        assert!(dto.modem.is_none());
+        assert!(dto.central_mu_km3_s2.is_none());
+        assert!(dto.modem.map(modem_into_core).transpose().expect("lowers").is_none());
+        validate("comms-link-budget", spec)
+            .expect("spec without the C4 blocks should validate (C3-compatible)");
+
+        let mut spec = contacts_example_spec();
+        let obj = spec.as_object_mut().expect("spec should be an object");
+        obj.remove("modem");
+        obj.remove("central_mu_km3_s2");
+        obj.remove("tracking_limits");
+        let dto: CommsContactsDto = serde_json::from_value(spec.clone())
+            .expect("contacts spec without the C4 blocks should deserialize");
+        assert!(dto.modem.is_none());
+        assert!(dto.central_mu_km3_s2.is_none());
+        assert!(dto.tracking_limits.is_none());
+        assert!(
+            dto.tracking_limits
+                .map(tracking_limits_into_core)
+                .transpose()
+                .expect("lowers")
+                .is_none()
+        );
+        validate("comms-contacts", spec)
+            .expect("contacts spec without the C4 blocks should validate (C3-compatible)");
+    }
+
+    /// Row shaping (C4): with the modem absent the two modem columns
+    /// serialize as EXPLICIT nulls (keys present — the deliberate contrast
+    /// with `max_elevation_rad`, which omits its key), and with the modem
+    /// present the values round-trip verbatim, on BOTH row surfaces.
+    #[test]
+    fn rows_serialize_modem_columns_as_explicit_nulls_or_values() {
+        // Contact sample rows: modem-None...
+        let none_sample = synthetic_sample(100.0, 3.5);
+        let row = serde_json::to_value(contact_sample_row("dss-14", &none_sample))
+            .expect("row should serialize");
+        let obj = row.as_object().expect("row should be an object");
+        assert!(obj.contains_key("selected_modcod"), "key must be present");
+        assert!(
+            obj.contains_key("achieved_info_rate_bps"),
+            "key must be present"
+        );
+        assert!(row["selected_modcod"].is_null(), "explicit null expected");
+        assert!(
+            row["achieved_info_rate_bps"].is_null(),
+            "explicit null expected"
+        );
+        assert_eq!(row["doppler_rate_hz_s"], json!(0.0));
+
+        // ...and modem-Some round-trips the values (plus the rate column).
+        let some_sample = ContactSamplePoint {
+            doppler_rate_hz_s: -42.5,
+            selected_modcod: Some("dvbs2-8psk-3/4"),
+            achieved_info_rate_bps: Some(4.456e6),
+            ..synthetic_sample(160.0, 4.1)
+        };
+        let row = serde_json::to_value(contact_sample_row("dss-14", &some_sample))
+            .expect("row should serialize");
+        assert_eq!(row["selected_modcod"], json!("dvbs2-8psk-3/4"));
+        assert_eq!(row["achieved_info_rate_bps"], json!(4.456e6));
+        assert_eq!(row["doppler_rate_hz_s"], json!(-42.5));
+
+        // Link-budget rows: same explicit-null convention.
+        let none_sample = summary_sample(0.0, 1.0, true, 3.5);
+        let row =
+            serde_json::to_value(link_budget_row(&none_sample)).expect("row should serialize");
+        let obj = row.as_object().expect("row should be an object");
+        assert!(obj.contains_key("selected_modcod"), "key must be present");
+        assert!(row["selected_modcod"].is_null(), "explicit null expected");
+        assert!(
+            row["achieved_info_rate_bps"].is_null(),
+            "explicit null expected"
+        );
+
+        let mut some_sample = summary_sample(60.0, 1.0, true, 3.5);
+        some_sample.range_rate_km_s = -3.2;
+        some_sample.doppler_hz = 89_900.0;
+        some_sample.doppler_rate_hz_s = -42.5;
+        some_sample.selected_modcod = Some("dvbs2-qpsk-1/2");
+        some_sample.achieved_info_rate_bps = Some(1.977e6);
+        let row =
+            serde_json::to_value(link_budget_row(&some_sample)).expect("row should serialize");
+        assert_eq!(row["range_rate_km_s"], json!(-3.2));
+        assert_eq!(row["doppler_hz"], json!(89_900.0));
+        assert_eq!(row["doppler_rate_hz_s"], json!(-42.5));
+        assert_eq!(row["selected_modcod"], json!("dvbs2-qpsk-1/2"));
+        assert_eq!(row["achieved_info_rate_bps"], json!(1.977e6));
     }
 }

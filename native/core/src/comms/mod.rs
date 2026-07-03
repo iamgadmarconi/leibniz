@@ -9,7 +9,9 @@
 //! angles the same way; time is TDB `et` seconds. C2 adds
 //! RF-feasible contact windows (elevation AND link-closure AND optional
 //! extras through the unchanged access engine) and the modem-home
-//! first-order Doppler placeholder.
+//! first-order Doppler placeholder. C4 adds the modem layer: embedded
+//! MODCOD tables, BER/FER curves, ACM policies, the Doppler rate with
+//! receiver tracking limits, and the `doppler_trackable` constraint.
 
 pub mod constraints;
 pub mod contacts;
@@ -17,10 +19,11 @@ pub mod link;
 pub mod modem;
 pub mod network;
 
-pub use constraints::LinkClosureConstraint;
+pub use constraints::{DopplerTrackableConstraint, LinkClosureConstraint};
 pub use contacts::{ContactRequest, ContactResult, ContactSamplePoint, ContactService};
 pub use link::{
     GainPattern, LinkAnalysisService, LinkBudget, LinkBudgetBreakdown, LinkBudgetRequest,
     LinkDirection,
 };
+pub use modem::{AcmConfig, ModCod, ModCodRegistry, ModemConfig, TrackingLimits};
 pub use network::GroundTerminalSpec;

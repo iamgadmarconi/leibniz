@@ -6,21 +6,27 @@
 //! FROZEN conventions: time is TDB `et` seconds past J2000;
 //! `margin_db = achieved - required`; the closure switching function is
 //! `g = closure_threshold_db - margin_db` with `g < 0` = access; Doppler
-//! `f_rx = f_tx * (1 - range_rate/c)` with positive range rate = opening;
-//! azimuth from North toward East in `[0, 2*pi)`. Series columns per
-//! sample: `t_et_s` (absolute `et` s), `azimuth_rad` (rad),
-//! `elevation_rad` (rad), `range_km` (km), `range_rate_km_s` (km/s,
-//! positive = opening), `doppler_hz` (Hz, first-order shift `f_rx -
-//! f_tx`), `margin_db` (dB), `atmospheric_db` (dB, the per-sample
+//! `f_rx = f_tx * (1 - range_rate/c)` with positive range rate = opening,
+//! the rate its exact time derivative; azimuth from North toward East in
+//! `[0, 2*pi)`. Series columns per sample: `t_et_s` (absolute `et` s),
+//! `azimuth_rad` (rad), `elevation_rad` (rad), `range_km` (km),
+//! `range_rate_km_s` (km/s, positive = opening), `doppler_hz` (Hz,
+//! first-order shift `f_rx - f_tx`), `doppler_rate_hz_s` (Hz/s, the exact
+//! analytic time derivative of the shift through the shared
+//! `sample_range_acceleration` helper), `selected_modcod` /
+//! `achieved_info_rate_bps` (the C4 modem columns, `None` when
+//! `request.link.modem` is `None`; the modem layer only READS the
+//! evaluated C/N0, so every pre-C4 column and the windows stay
+//! bit-identical), `margin_db` (dB), `atmospheric_db` (dB, the per-sample
 //! elevation and frequency dependent loss from the `environment/rf`
 //! model selected by the request — exactly 0.0 under `FreeSpaceOnly`,
 //! preserving C2 bit-identically), `above_min_elevation` (station-mask
 //! visibility flag, mirroring the C1 link series: below-mask samples —
 //! including through-the-planet geometry — carry physically meaningless
 //! margins). Fully deterministic (no RNG): bit-identical replay is a
-//! test invariant. The grid-snap and direction-resolution logic is
-//! reused from `comms/link/service.rs` (single home), never duplicated
-//! here.
+//! test invariant. The grid-snap, direction-resolution, range-
+//! acceleration, and modem-column logic is reused from
+//! `comms/link/service.rs` (single home), never duplicated here.
 
 use crate::{
     analysis::access::{
@@ -31,9 +37,12 @@ use crate::{
         constraints::LinkClosureConstraint,
         link::{
             budget::{LinkBudget, LinkSample},
-            service::{LinkBudgetRequest, resolve_link_ends, sample_count},
+            service::{
+                LinkBudgetRequest, ModemSeriesState, resolve_link_ends, sample_count,
+                sample_range_acceleration,
+            },
         },
-        modem::doppler::doppler_shift_hz,
+        modem::doppler::{doppler_rate_hz_s, doppler_shift_hz},
     },
     environment::{
         frames::{FrameAxes, TopocentricFrame, orientation::j2000_to_axes_rotation},
@@ -80,6 +89,15 @@ pub struct ContactSamplePoint {
     /// First-order Doppler shift `f_rx - f_tx`, Hz (FROZEN sign:
     /// `f_rx = f_tx * (1 - range_rate/c)`).
     pub doppler_hz: f64,
+    /// Doppler rate `d(f_rx - f_tx)/dt`, Hz/s (the exact time derivative
+    /// of the shift under the FROZEN sign convention).
+    pub doppler_rate_hz_s: f64,
+    /// MODCOD table id selected at this instant; `None` means the modem
+    /// layer is absent (`request.link.modem = None`).
+    pub selected_modcod: Option<&'static str>,
+    /// Achieved information rate `rate * (1 - FER)`, bit/s; `None` means
+    /// the modem layer is absent (`request.link.modem = None`).
+    pub achieved_info_rate_bps: Option<f64>,
     /// Link margin, dB (FROZEN sign: `margin_db = achieved - required`).
     pub margin_db: f64,
     /// Atmospheric loss applied at this instant, dB (elevation and
@@ -247,6 +265,15 @@ impl ContactService {
             // the link gate; the factory re-validates as its own
             // single-source contract).
             let rf_model = build_rf_propagation(&request.link.rf_propagation)?;
+            let station_ecef_km = topo.ecef_km();
+            // C4 modem layer: resolve the ladder/policy ONCE for the whole
+            // series when present; its ACM state evolves over ALL samples
+            // including below-mask ones (documented v1 simplification on
+            // `ModemSeriesState` — the single home in link/service.rs).
+            let mut modem_state = match &request.link.modem {
+                Some(config) => Some(ModemSeriesState::new(config)?),
+                None => None,
+            };
             let (start, end) = request.link.time_span;
             let n = sample_count(start, end, request.link.sample_step_s) as usize;
             let mut series = Vec::with_capacity(n);
@@ -274,16 +301,42 @@ impl ContactService {
                 // `above_min_elevation`.
                 let atmospheric_db =
                     rf_model.attenuation_db(budget.frequency_hz(), aer.elevation_rad);
-                let margin_db = budget
-                    .evaluate(&LinkSample {
-                        range_km: aer.range_km,
-                        tx_off_boresight_rad: 0.0,
-                        rx_off_boresight_rad: 0.0,
-                        atmospheric_db,
-                    })
-                    .margin_db;
-                // Documented C4 placeholder: first-order shift only.
+                let breakdown = budget.evaluate(&LinkSample {
+                    range_km: aer.range_km,
+                    tx_off_boresight_rad: 0.0,
+                    rx_off_boresight_rad: 0.0,
+                    atmospheric_db,
+                });
+                let margin_db = breakdown.margin_db;
+                // C4 Doppler columns: first-order shift from the projected
+                // range rate plus the exact analytic rate through the
+                // shared single-home helper (rho and rho_dot are
+                // frame-invariant scalars, so the topocentric aer values
+                // and the helper's inertial relative vectors agree — a
+                // test asserts it).
                 let doppler_hz = doppler_shift_hz(budget.frequency_hz(), aer.range_rate_km_s);
+                let doppler_rate_hz_s = doppler_rate_hz_s(
+                    budget.frequency_hz(),
+                    sample_range_acceleration(
+                        &xf,
+                        &state,
+                        station_ecef_km,
+                        request.link.central_mu_km3_s2,
+                    ),
+                );
+                // C4 modem columns: the modem layer only READS
+                // breakdown.cn0_dbhz, so the pre-C4 columns and the link
+                // gate are untouched. The achieved rate is physically
+                // meaningful only where the link closes (the C6 throughput
+                // integral gates on closure; frozen convention
+                // rate * (1 - FER)).
+                let (selected_modcod, achieved_info_rate_bps) = match modem_state.as_mut() {
+                    Some(modem) => {
+                        let (id, achieved_bps) = modem.step(breakdown.cn0_dbhz);
+                        (Some(id), Some(achieved_bps))
+                    }
+                    None => (None, None),
+                };
                 series.push(ContactSamplePoint {
                     t_et_s,
                     azimuth_rad: aer.azimuth_rad,
@@ -291,6 +344,9 @@ impl ContactService {
                     range_km: aer.range_km,
                     range_rate_km_s: aer.range_rate_km_s,
                     doppler_hz,
+                    doppler_rate_hz_s,
+                    selected_modcod,
+                    achieved_info_rate_bps,
                     margin_db,
                     atmospheric_db,
                     // Same mask rule as the C1 link series (single home for
@@ -332,6 +388,7 @@ mod tests {
                 budget::{LinkDirection, fspl_db},
                 pattern::GainPattern,
             },
+            modem::{ModemConfig, acm::AcmConfig},
             network::terminal::GroundTerminalSpec,
         },
         dynamics::{
@@ -344,6 +401,7 @@ mod tests {
             rf::{RainPolarization, RfPropagationConfig},
             spice::SpiceBackend,
         },
+        math::numerics::math::{dot3, norm3, sub3},
         mission::comms::{
             AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
         },
@@ -615,6 +673,8 @@ mod tests {
             time_span: (0.0, 1200.0),
             sample_step_s: 60.0,
             rf_propagation: RfPropagationConfig::FreeSpaceOnly,
+            central_mu_km3_s2: 0.0,
+            modem: None,
         }
     }
 
@@ -681,6 +741,31 @@ mod tests {
         request
     }
 
+    /// C4 modem fixture: the 4-rung DVB-S2 ladder of the plan under
+    /// threshold-hysteresis ACM starting at the most robust rung
+    /// (mirrors the `comms/link/service.rs` test fixture). The
+    /// (3.0, -1.0) hold band clears the ladder's largest adjacent-rung
+    /// margin delta (~3.875 dB), the no-chatter build requirement.
+    fn modem_config() -> ModemConfig {
+        ModemConfig {
+            symbol_rate_hz: 5.0e6,
+            modcod_ids: [
+                "dvbs2-qpsk-1/2",
+                "dvbs2-qpsk-3/4",
+                "dvbs2-8psk-3/4",
+                "dvbs2-16apsk-3/4",
+            ]
+            .iter()
+            .map(|id| id.to_string())
+            .collect(),
+            acm: AcmConfig::ThresholdHysteresis {
+                up_threshold_db: 3.0,
+                down_threshold_db: -1.0,
+                initial_modcod_id: None,
+            },
+        }
+    }
+
     fn overhead_contact_request() -> ContactRequest {
         ContactRequest {
             link: LinkBudgetRequest {
@@ -695,6 +780,8 @@ mod tests {
                 time_span: (0.0, 600.0),
                 sample_step_s: 60.0,
                 rf_propagation: RfPropagationConfig::FreeSpaceOnly,
+                central_mu_km3_s2: 0.0,
+                modem: None,
             },
             closure_threshold_db: 0.0,
             access_config: AccessConfig::default(),
@@ -1061,6 +1148,8 @@ mod tests {
                 time_span: (0.0, 600.0),
                 sample_step_s: 60.0,
                 rf_propagation: RfPropagationConfig::FreeSpaceOnly,
+                central_mu_km3_s2: 0.0,
+                modem: None,
             },
             closure_threshold_db: 0.0,
             access_config: AccessConfig::default(),
@@ -1185,18 +1274,26 @@ mod tests {
         );
     }
 
-    fn sample_bits(sample: &ContactSamplePoint) -> [u64; 8] {
-        [
-            sample.t_et_s,
-            sample.azimuth_rad,
-            sample.elevation_rad,
-            sample.range_km,
-            sample.range_rate_km_s,
-            sample.doppler_hz,
-            sample.margin_db,
-            sample.atmospheric_db,
-        ]
-        .map(f64::to_bits)
+    /// All nine numeric series columns plus the C4 modem columns
+    /// (achieved rate as bits, selected id verbatim) for bit-identical
+    /// replay assertions.
+    fn sample_bits(sample: &ContactSamplePoint) -> ([u64; 9], Option<u64>, Option<&'static str>) {
+        (
+            [
+                sample.t_et_s,
+                sample.azimuth_rad,
+                sample.elevation_rad,
+                sample.range_km,
+                sample.range_rate_km_s,
+                sample.doppler_hz,
+                sample.doppler_rate_hz_s,
+                sample.margin_db,
+                sample.atmospheric_db,
+            ]
+            .map(f64::to_bits),
+            sample.achieved_info_rate_bps.map(f64::to_bits),
+            sample.selected_modcod,
+        )
     }
 
     /// MILESTONE KEY TEST (determinism invariant): two identical runs are
@@ -1449,6 +1546,197 @@ mod tests {
                 b.max_elevation_rad.map(f64::to_bits),
                 "window {i} max elevation"
             );
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // C4: Doppler-rate column and modem layer
+    // -----------------------------------------------------------------
+
+    /// Force-free flyby Doppler rate (central_mu 0.0, the fixture
+    /// default): at every knot sample the new column equals
+    /// `-(f * km_to_m(vy^2 h^2 / rho^3) / c)` within 1e-9 relative.
+    #[test]
+    fn force_free_doppler_rate_closed_form() {
+        let request = flyby_contact_request(0.0);
+        assert_eq!(request.link.central_mu_km3_s2, 0.0, "force-free fixture");
+        let frequency_hz = budget_of(&request.link).frequency_hz();
+        let result = compute_with_identity_spice(request).expect("compute should succeed");
+        assert_eq!(result.series.len(), 21);
+
+        for (i, sample) in result.series.iter().enumerate() {
+            let y_km = FLYBY_Y0_KM + FLYBY_VY_KM_S * sample.t_et_s;
+            let rho_km = (FLYBY_ALT_KM * FLYBY_ALT_KM + y_km * y_km).sqrt();
+            let rho_ddot = FLYBY_VY_KM_S * FLYBY_VY_KM_S * FLYBY_ALT_KM * FLYBY_ALT_KM
+                / (rho_km * rho_km * rho_km);
+            let expected_rate_hz_s = -(frequency_hz * rho_ddot * 1000.0 / 299_792_458.0);
+            let rel = ((sample.doppler_rate_hz_s - expected_rate_hz_s) / expected_rate_hz_s).abs();
+            assert!(
+                rel <= 1e-9,
+                "sample {i} doppler rate {} vs closed form {expected_rate_hz_s}, relative \
+                 error {rel}",
+                sample.doppler_rate_hz_s
+            );
+        }
+    }
+
+    /// Frame-invariance guard: rho and rho_dot are frame-invariant
+    /// scalars, so the topocentric (ENU) `range_rate_km_s` column must
+    /// agree with a range rate recomputed in-test from the SHARED
+    /// helper's inertial relative vectors (station body-fixed rest state
+    /// through the inverse transform, including the rotation transport
+    /// term) — exercised under the rotating frame where the two
+    /// derivations differ maximally.
+    #[test]
+    fn range_rate_frame_invariance_under_rotation() {
+        const OMEGA_RAD_S: f64 = 1.0e-4;
+        const R0_KM: f64 = 7378.137;
+        const RE_KM: f64 = 6378.137;
+
+        let request = ContactRequest {
+            link: LinkBudgetRequest {
+                trajectory: knotted_trajectory(600.0, |_| [R0_KM, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                terminal: ground_terminal(),
+                spacecraft_comms: spacecraft_subsystem(),
+                direction: LinkDirection::Downlink,
+                transmitter: "sc-tx".to_string(),
+                receiver: "gs-rx".to_string(),
+                bit_rate_bps: BIT_RATE_BPS,
+                required_ebn0_db: REQUIRED_EBN0_DB,
+                time_span: (0.0, 600.0),
+                sample_step_s: 60.0,
+                rf_propagation: RfPropagationConfig::FreeSpaceOnly,
+                central_mu_km3_s2: 0.0,
+                modem: None,
+            },
+            closure_threshold_db: 0.0,
+            access_config: AccessConfig::default(),
+        };
+
+        let spice = RotatingSpice {
+            omega_rad_s: OMEGA_RAD_S,
+        };
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let result = ContactService::compute(request, &[], Context::new(&spice, &bodies))
+            .expect("rotating compute should succeed");
+        assert_eq!(result.series.len(), 11);
+
+        let body_axes = FrameAxes::BodyFixed("earth".to_string());
+        let station_ecef_km = [RE_KM, 0.0, 0.0];
+        let sc_state = [R0_KM, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut max_abs_range_rate = 0.0_f64;
+        for (i, sample) in result.series.iter().enumerate() {
+            // In-test recompute from the helper's inertial relative
+            // vectors: the station J2000 state through the inverse
+            // transform (velocity = the transport term).
+            let xf = j2000_to_axes_rotation(&body_axes, sample.t_et_s, &ctx, None)
+                .expect("rotation should compute");
+            let st6 = xf.inverse().apply(&[
+                station_ecef_km[0],
+                station_ecef_km[1],
+                station_ecef_km[2],
+                0.0,
+                0.0,
+                0.0,
+            ]);
+            let r_rel = sub3(
+                [sc_state[0], sc_state[1], sc_state[2]],
+                [st6[0], st6[1], st6[2]],
+            );
+            let v_rel = sub3(
+                [sc_state[3], sc_state[4], sc_state[5]],
+                [st6[3], st6[4], st6[5]],
+            );
+            let rho_dot_inertial = dot3(r_rel, v_rel) / norm3(r_rel);
+
+            assert!(
+                (sample.range_rate_km_s - rho_dot_inertial).abs() <= 1e-9,
+                "sample {i}: topocentric range rate {} vs inertial recompute \
+                 {rho_dot_inertial} (frame-invariant scalar)",
+                sample.range_rate_km_s
+            );
+            max_abs_range_rate = max_abs_range_rate.max(sample.range_rate_km_s.abs());
+        }
+        // Non-vacuous: the rotating fixture produces a substantial
+        // transport-term range rate.
+        assert!(
+            max_abs_range_rate > 0.1,
+            "vacuous fixture: at most {max_abs_range_rate} km/s"
+        );
+    }
+
+    /// Modem-enabled contact run: the windows are bit-identical to the
+    /// modem-None run (the link gate and compute_access path are
+    /// untouched — the modem layer only reads the evaluated C/N0), the
+    /// modem columns are populated, and two modem-enabled runs replay all
+    /// new columns bit-identically.
+    #[test]
+    fn modem_enabled_windows_bit_identical_and_replay() {
+        let request_none = flyby_contact_request(0.0);
+        let mut request_modem = flyby_contact_request(0.0);
+        request_modem.link.modem = Some(modem_config());
+
+        let plain = compute_with_identity_spice(request_none).expect("modem-None run");
+        let first = compute_with_identity_spice(request_modem.clone()).expect("first modem run");
+        let second = compute_with_identity_spice(request_modem).expect("second modem run");
+
+        // Windows: bit-identical to the modem-None run.
+        assert_eq!(plain.windows.len(), first.windows.len());
+        assert!(!plain.windows.is_empty());
+        for (i, (a, b)) in plain.windows.iter().zip(first.windows.iter()).enumerate() {
+            assert_eq!(
+                a.start_epoch_et.to_bits(),
+                b.start_epoch_et.to_bits(),
+                "window {i} start"
+            );
+            assert_eq!(
+                a.end_epoch_et.to_bits(),
+                b.end_epoch_et.to_bits(),
+                "window {i} end"
+            );
+            assert_eq!(
+                a.duration_s.to_bits(),
+                b.duration_s.to_bits(),
+                "window {i} duration"
+            );
+            assert_eq!(
+                a.tca_epoch_et.to_bits(),
+                b.tca_epoch_et.to_bits(),
+                "window {i} tca epoch"
+            );
+            assert_eq!(
+                a.tca_range_km.to_bits(),
+                b.tca_range_km.to_bits(),
+                "window {i} tca range"
+            );
+            assert_eq!(
+                a.max_elevation_rad.map(f64::to_bits),
+                b.max_elevation_rad.map(f64::to_bits),
+                "window {i} max elevation"
+            );
+        }
+
+        // Legacy series columns: bit-identical to the modem-None run
+        // (the first 9 numeric columns); the modem columns fill in.
+        assert_eq!(plain.series.len(), first.series.len());
+        for (i, (a, b)) in plain.series.iter().zip(first.series.iter()).enumerate() {
+            assert_eq!(
+                sample_bits(a).0,
+                sample_bits(b).0,
+                "sample {i} numeric columns"
+            );
+            assert!(a.selected_modcod.is_none() && a.achieved_info_rate_bps.is_none());
+            assert!(
+                b.selected_modcod.is_some() && b.achieved_info_rate_bps.is_some(),
+                "sample {i}: modem columns must be populated"
+            );
+        }
+
+        // Bit-identical replay of ALL columns including the modem pair.
+        assert_eq!(first.series.len(), second.series.len());
+        for (i, (a, b)) in first.series.iter().zip(second.series.iter()).enumerate() {
+            assert_eq!(sample_bits(a), sample_bits(b), "sample {i} replay");
         }
     }
 }
