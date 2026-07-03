@@ -87,6 +87,7 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `quat_error` | `native/core/src/math/numerics/quaternion.rs:262` | Attitude error `dq = q_ref⁻¹ ⊗ q`, canonicalized (used by pointing metrics and later the MEKF) |
 | `quat_angle` | `native/core/src/math/numerics/quaternion.rs:272` | Rotation angle in [0, π] via `2 atan2(‖vec‖, abs(qw))` (robust near identity) |
 | `quat_rotation_vector` | `native/core/src/math/numerics/quaternion.rs:282` | Rotation vector `φ = θ·axis` (rad); small-angle branch below `sin(θ/2) < 1e-12` |
+| `quat_slerp` | `native/core/src/math/numerics/quaternion.rs:309` | Shortest-arc spherical linear interpolation (M8 addition): `b` negated when `dot(a, b) < 0` so the arc never crosses the antipode; `u` finite in [0, 1]; inputs normalized (validation error on degenerate input), output unit-norm; nlerp limit when `dot > 1 − 1e-12` |
 | `splitmix64` | `native/core/src/math/rng.rs:18` | One splitmix64 mixing step (seed whitening) |
 | `fnv1a64` | `native/core/src/math/rng.rs:29` | FNV-1a 64-bit hash over UTF-8 bytes (stable substream naming) |
 | `SeededRng::new` | `native/core/src/math/rng.rs:51` | Construct from explicit seed (splitmix64-whitened; zero state remapped) |
@@ -289,10 +290,10 @@ M3 `PropagationService` accepts COUPLED rigid-body requests carrying a
 | `ReferenceOrbit::validate` | `native/core/src/dynamics/attitude/reference_orbit.rs:54` | Kepler: finite positive mu, finite r0/v0, nonzero `abs(r0)`; Sampled: translational trajectory layout |
 | `ReferenceOrbit::state_at` | `native/core/src/dynamics/attitude/reference_orbit.rs:159` | Inertial (r km, v km/s) at propagation time `t` (shared relative-seconds time base) |
 | `TorqueModelConfig::validate` | `native/core/src/dynamics/attitude/torques/config.rs:50` | GravityGradient: mu finite and positive (M2 arms documented in the M2 section) |
-| `SpacecraftState::rigid_body` | `native/core/src/mission/spacecraft.rs:642` | Public constructor: layout + optional (r, v) km + optional mass + unit `q_bi` + ω + wheel/gimbal vectors; populates the formerly dead `attitude`/`angular_rate` fields |
-| `SpacecraftState::from_state_vector` (RigidBody arm) | `native/core/src/mission/spacecraft.rs:716` | Decodes rigid-body flat vectors through the state codec, then full construction validation |
-| `SpacecraftState::to_state_vector` (RigidBody arm) | `native/core/src/mission/spacecraft.rs:780` | Encodes the canonical block order bit-exactly (roundtrip invariant) |
-| `SpacecraftState::translational_components` (RigidBody arm) | `native/core/src/mission/spacecraft.rs:899` | (r, v) for coupled layouts; clear error for attitude-only states |
+| `SpacecraftState::rigid_body` | `native/core/src/mission/spacecraft.rs:987` | Public constructor: layout + optional (r, v) km + optional mass + unit `q_bi` + ω + wheel/gimbal vectors; populates the formerly dead `attitude`/`angular_rate` fields |
+| `SpacecraftState::from_state_vector` (RigidBody arm) | `native/core/src/mission/spacecraft.rs:1102` | Decodes rigid-body flat vectors through the state codec, then full construction validation |
+| `SpacecraftState::to_state_vector` (RigidBody arm) | `native/core/src/mission/spacecraft.rs:1155` | Encodes the canonical block order bit-exactly (roundtrip invariant) |
+| `SpacecraftState::translational_components` (RigidBody arm) | `native/core/src/mission/spacecraft.rs:1249` | (r, v) for coupled layouts; clear error for attitude-only states |
 | `Trajectory::state_at` / `typed_state_at_index` (RigidBody arm) | `native/core/src/dynamics/trajectory/mod.rs:251` / `:235` | Materializes rigid-body `SpacecraftState`s by delegating to `from_state_vector`; since M3, point queries and `sample_at` renormalize interpolated rigid-body quaternion blocks (`native/core/src/dynamics/trajectory/mod.rs:1020`, `:1149`, `:1171`) |
 
 ### Internal API (crate-private)
@@ -321,10 +322,10 @@ M3 `PropagationService` accepts COUPLED rigid-body requests carrying a
 - `SpacecraftState` rigid-body construction: coupled layouts require (and
   attitude-only layouts forbid) `translational_km`; mass presence must match
   the layout mass block; wheel/gimbal vector lengths must match layout counts
-  (`native/core/src/mission/spacecraft.rs:642`); attitude quaternion must be
+  (`native/core/src/mission/spacecraft.rs:987`); attitude quaternion must be
   finite and unit-norm within `1e-9`
-  (`RIGID_BODY_QUAT_NORM_TOL`, `native/core/src/mission/spacecraft.rs:28`,
-  `:1002`); angular rate finite; `FrameSemantics::PhysicalCartesian` required;
+  (`RIGID_BODY_QUAT_NORM_TOL`, `native/core/src/mission/spacecraft.rs:36`,
+  `:1347`); angular rate finite; `FrameSemantics::PhysicalCartesian` required;
   attitude-only states store zero position/velocity
 - `RigidBodyState::decode`: vector length must equal `layout.dim()`; unit norm
   NOT required (structural codec)
@@ -886,7 +887,7 @@ torques are external and change it.
 ## Cross-References
 
 - `Spacecraft::with_attitude` / `Spacecraft::attitude` attach this subsystem to
-  the spacecraft config: `native/core/src/mission/spacecraft.rs:450`, `:482` —
+  the spacecraft config: `native/core/src/mission/spacecraft.rs:775`, `:823` —
   see [spacecraft.md](spacecraft.md)
 - ADCS analysis metrics consume the frozen quaternion convention:
   [adcs-analysis.md](adcs-analysis.md)
