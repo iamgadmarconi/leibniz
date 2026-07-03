@@ -47,6 +47,9 @@ pub enum BurnKind {
     /// velocity-match arrival impulse); applied identically to
     /// [`BurnKind::Impulse`], the kind labels how guidance computed it.
     VelocityMatch,
+    /// Finite burn through the RCS thruster set and the TRUE attitude
+    /// (M10; the ledger counts the COMMANDED delta-v — frozen).
+    RcsFinite,
 }
 
 /// One executed burn (delta-v ledger entry).
@@ -67,6 +70,10 @@ pub struct BurnRecord {
     pub dv_inertial_km_s: [f64; 3],
     /// Delta-v magnitude, km/s.
     pub dv_mag_km_s: f64,
+    /// Burn duration, seconds: `0.0` for the instantaneous kinds
+    /// ([`BurnKind::Impulse`] / [`BurnKind::VelocityMatch`]); the planned
+    /// whole-tick duration for [`BurnKind::RcsFinite`] entries (M10).
+    pub duration_s: f64,
 }
 
 /// Burn executor: applies impulses to the chaser truth state and keeps the
@@ -186,13 +193,7 @@ impl BurnExecutor {
 
         // FROZEN conversion point: rows of c_li are R, S, W in inertial
         // axes, so dv_inertial = transpose(c_li) * dv_lvlh.
-        let c_li = rsw_basis_from_rv(target_r_km, target_v_km_s);
-        let mut dv_inertial_km_s = [0.0; 3];
-        for (j, dv_j) in dv_inertial_km_s.iter_mut().enumerate() {
-            for (i, dv_lvlh_i) in dv_lvlh_km_s.iter().enumerate() {
-                *dv_j += dv_lvlh_i * c_li[i][j];
-            }
-        }
+        let dv_inertial_km_s = lvlh_to_inertial_dv(target_r_km, target_v_km_s, dv_lvlh_km_s);
 
         // Apply right-continuously to the inertial-velocity block of the
         // frozen coupled canonical layout [r(3), v(3), ...].
@@ -209,10 +210,95 @@ impl BurnExecutor {
             dv_lvlh_km_s,
             dv_inertial_km_s,
             dv_mag_km_s,
+            duration_s: 0.0,
         });
         Ok(self
             .records
             .last()
             .expect("record pushed on the line above"))
     }
+
+    /// Record one executed finite burn (M10 [`BurnKind::RcsFinite`]): the
+    /// state mutation happens through the truth dynamics (RCS forces), so
+    /// this appends the COMMANDED-delta-v ledger entry only (frozen: the
+    /// delta-v budget ledger counts commanded, not realized, delta-v —
+    /// same as impulses).
+    ///
+    /// Rejections (all validation errors, nothing recorded): non-finite
+    /// `dv_lvlh_km_s` or `dv_inertial_km_s`; a commanded magnitude
+    /// `norm3(dv_lvlh_km_s)` below the `1e-15` null-burn floor; and a
+    /// `duration_s` that is not positive finite.
+    #[allow(clippy::too_many_arguments)] // Frozen scaffold signature: the ledger seam takes the full burn context.
+    pub fn record_finite(
+        &mut self,
+        t_s: f64,
+        phase_index: usize,
+        phase_name: &str,
+        dv_lvlh_km_s: [f64; 3],
+        dv_inertial_km_s: [f64; 3],
+        duration_s: f64,
+    ) -> LeibnizResult<&BurnRecord> {
+        if !is_finite_vec3(dv_lvlh_km_s) || !is_finite_vec3(dv_inertial_km_s) {
+            return Err(LeibnizError::validation(format!(
+                "finite burn record: delta-v must be finite, got LVLH \
+                 {dv_lvlh_km_s:?}, inertial {dv_inertial_km_s:?}"
+            )));
+        }
+        let dv_mag_km_s = norm3(dv_lvlh_km_s);
+        if dv_mag_km_s < MIN_BURN_DV_KM_S {
+            return Err(LeibnizError::validation(format!(
+                "finite burn record: commanded delta-v magnitude {dv_mag_km_s} km/s \
+                 is below {MIN_BURN_DV_KM_S}; callers must not emit null burns"
+            )));
+        }
+        if !duration_s.is_finite() || duration_s <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "finite burn record: duration_s must be positive finite \
+                 (got {duration_s})"
+            )));
+        }
+
+        self.total_dv_km_s += dv_mag_km_s;
+        self.records.push(BurnRecord {
+            t_s,
+            phase_index,
+            phase_name: phase_name.to_string(),
+            kind: BurnKind::RcsFinite,
+            dv_lvlh_km_s,
+            dv_inertial_km_s,
+            dv_mag_km_s,
+            duration_s,
+        });
+        Ok(self
+            .records
+            .last()
+            .expect("record pushed on the line above"))
+    }
+}
+
+/// Rotate a commanded LVLH delta-v onto inertial axes — the frozen
+/// transpose conversion (the ONLY LVLH-to-inertial delta-v conversion in
+/// the crate): the rows of `c_li = rsw_basis_from_rv(target_r, target_v)`
+/// are R, S, W in inertial axes, so
+/// `dv_inertial = transpose(c_li) * dv_lvlh`, implemented as
+/// `dv_i[j] = sum_i dv_lvlh[i] * c_li[i][j]`. Used by
+/// [`BurnExecutor::execute`] (after its degeneracy guards) and by the
+/// RcsFinite burn path in `rpo/simulation/service.rs`, whose ledger entry
+/// goes through [`BurnExecutor::record_finite`] (the state is not mutated
+/// — the truth dynamics realize the RCS forces). Callers must pre-exclude
+/// target-state degeneracy (`rsw_basis_from_rv` falls back silently to an
+/// identity basis).
+pub(crate) fn lvlh_to_inertial_dv(
+    target_r_km: [f64; 3],
+    target_v_km_s: [f64; 3],
+    dv_lvlh_km_s: [f64; 3],
+) -> [f64; 3] {
+    let c_li = rsw_basis_from_rv(target_r_km, target_v_km_s);
+    let mut dv_inertial_km_s = [0.0; 3];
+    for (j, dv_j) in dv_inertial_km_s.iter_mut().enumerate() {
+        for (i, dv_lvlh_i) in dv_lvlh_km_s.iter().enumerate() {
+            *dv_j += dv_lvlh_i * c_li[i][j];
+        }
+    }
+    dv_inertial_km_s
 }

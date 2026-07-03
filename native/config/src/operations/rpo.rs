@@ -3,6 +3,13 @@
 //! schema in `dto/rpo.rs`, run the core closed-loop RPO simulation
 //! service, and shape the response via `output/rpo.rs`.
 //!
+//! M10 extends the spec with OPTIONAL `safety` (keep-out zones, approach
+//! corridors, closing-rate envelopes, range crossings, passive-abort
+//! screening), `docking` (chaser port plus capture criteria), and
+//! `burn_model` (`impulsive` / `rcs_finite`) blocks, plus the
+//! `noisy_range_bearing` navigation variant; every M9 spec still lowers
+//! identically (empty safety, no docking, impulsive burns, truth nav).
+//!
 //! NO backend-capability gap check is needed: `simulate-rpo` uses no
 //! SPICE and no ephemeris — the target orbit is analytic Kepler, chaser
 //! truth is the coupled two-body 6DOF base, and the sun/magnetic-field
@@ -46,7 +53,10 @@ pub fn validate(spec: Value) -> Result<(), CliError> {
 /// Canonical example envelope for `simulate-rpo`: a SMALL deterministic
 /// hold-point case — a three-wheel chaser station-keeps 0.5 km behind the
 /// target on the v-bar under LVLH-hold attitude with perfect navigation
-/// and a PD loop (30 ticks at 2 s; runs well under a second).
+/// and a PD loop (30 ticks at 2 s; runs well under a second). The M10
+/// safety block declares one log-only 0.2 km spherical keep-out zone
+/// (never violated from the 0.5 km hold point, so the run stays fully
+/// analytic and the outcome is unchanged from M9).
 pub fn example() -> Value {
     json!({
         "schema_version": "1",
@@ -133,6 +143,15 @@ pub fn example() -> Value {
                 }
             ],
             "navigation": { "type": "truth" },
+            "safety": {
+                "conditions": [
+                    {
+                        "type": "keep_out_zone",
+                        "shape": { "type": "sphere", "radius_km": 0.2 },
+                        "policy": "log"
+                    }
+                ]
+            },
             "run": {
                 "t_start_s": 0.0,
                 "tick_count": 30,

@@ -28,6 +28,9 @@ fn outcome_str(outcome: &RpoRunOutcome) -> &'static str {
         RpoRunOutcome::SequenceComplete => "sequence_complete",
         RpoRunOutcome::SpanComplete => "span_complete",
         RpoRunOutcome::Aborted { .. } => "aborted",
+        // M10 scaffold mappings (final Python surface is package work).
+        RpoRunOutcome::Captured { .. } => "captured",
+        RpoRunOutcome::KozViolation { .. } => "koz_violation",
     }
 }
 
@@ -36,6 +39,7 @@ fn kind_str(kind: &BurnKind) -> &'static str {
     match kind {
         BurnKind::Impulse => "impulse",
         BurnKind::VelocityMatch => "velocity_match",
+        BurnKind::RcsFinite => "rcs_finite",
     }
 }
 
@@ -46,6 +50,9 @@ fn reason_str(reason: &ExitReason) -> String {
         ExitReason::RuleSatisfied { rule_index } => format!("rule_satisfied:{rule_index}"),
         ExitReason::PhaseTimeout => "phase_timeout".to_string(),
         ExitReason::DvBudgetExceeded => "dv_budget_exceeded".to_string(),
+        ExitReason::SafetyViolation { condition_id } => {
+            format!("safety_violation:{condition_id}")
+        }
     }
 }
 

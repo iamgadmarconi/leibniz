@@ -494,7 +494,8 @@ fn truth_navigation_is_exact_passthrough() {
         velocity_i_km_s: [v_t[0] + 1e-4, v_t[1] - 2e-4, v_t[2] + 5e-5],
     };
 
-    let mut nav = build_relative_navigation(&RelativeNavConfig::Truth).unwrap();
+    // M10 scaffold: the builder takes the master seed; Truth ignores it.
+    let mut nav = build_relative_navigation(&RelativeNavConfig::Truth, 0).unwrap();
     assert_eq!(nav.nav_id(), "truth");
     // The concrete type behaves identically.
     assert_eq!(TruthRelativeNavigation.nav_id(), "truth");

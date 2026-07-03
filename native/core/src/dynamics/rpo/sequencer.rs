@@ -195,6 +195,13 @@ pub enum ExitReason {
     PhaseTimeout,
     /// The cumulative commanded delta-v exceeded the abort-policy budget.
     DvBudgetExceeded,
+    /// An Abort-policy safety condition violation forced the abort routing
+    /// (M10, via [`RpoSequencer::force_abort`]).
+    SafetyViolation {
+        /// Frozen safety condition id (`koz[i]` / `corridor[i]` /
+        /// `closing_rate[i]` / `passive_abort`).
+        condition_id: String,
+    },
 }
 
 /// One phase transition recorded by the sequencer.
@@ -360,6 +367,36 @@ impl RpoSequencer {
             aborted: true,
             abort_trigger: Some(reason),
         }
+    }
+
+    /// Force the abort routing from an Abort-policy safety violation
+    /// (M10). This is the SERVICE-SIDE ENTRY for safety Abort policies:
+    /// the run loop calls it INSTEAD of [`RpoSequencer::step`] on the tick
+    /// that consumes a forced abort (a boundary/in-segment condition
+    /// violation or a passive-abort prediction), recording the transition
+    /// with [`ExitReason::SafetyViolation`].
+    ///
+    /// Routing (frozen, shared with budget/timeout): a violation OUTSIDE
+    /// the declared abort phase transitions into it; a violation INSIDE
+    /// the abort phase — a safety breach detected while ALREADY in the
+    /// abort phase — or with no abort phase declared terminates the run
+    /// (`aborted`). After an abort has latched, further calls report the
+    /// latched idempotent step without re-routing (mirrors
+    /// [`RpoSequencer::step`]).
+    pub fn force_abort(&mut self, t_s: f64, condition_id: String) -> LeibnizResult<SequencerStep> {
+        require_finite(t_s, "sequencer force_abort time t_s")?;
+        if self.aborted {
+            return Ok(SequencerStep {
+                phase_index: self.active,
+                phase_changed: false,
+                transition: None,
+                complete: false,
+                aborted: true,
+                abort_trigger: None,
+            });
+        }
+        let in_abort_phase = self.abort.abort_phase_index == Some(self.active);
+        Ok(self.route_abort(t_s, in_abort_phase, ExitReason::SafetyViolation { condition_id }))
     }
 
     /// Advance the sequencer one control tick.

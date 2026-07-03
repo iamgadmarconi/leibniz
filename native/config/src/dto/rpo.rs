@@ -30,9 +30,11 @@ use native_core::{
     dynamics::{
         attitude::{ActuatorSuiteSpec, RigidBodySpec},
         rpo::{
-            RelativeNavConfig, RpoAbortPolicy, RpoChaserConfig, RpoExitRule, RpoPhaseSpec,
-            RpoSimulationRequest, RpoTargetAttitudeConfig, RpoTargetConfig, ScriptedAttitudeMode,
-            TranslationalGuidanceConfig,
+            CaptureCriteria, KeepOutZoneShape, NoisyRangeBearingConfig, PassiveAbortConfig,
+            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
+            RpoDockingConfig, RpoExitRule, RpoPhaseSpec, RpoSimulationRequest,
+            RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConditionSpec, SafetyConfig,
+            ScriptedAttitudeMode, TranslationalGuidanceConfig, ViolationPolicy,
         },
     },
     mission::spacecraft::{DockingPort, PhysicalProperties},
@@ -75,6 +77,19 @@ pub struct RpoSimulationDto {
     /// Relative navigation configuration; defaults to truth passthrough.
     #[serde(default)]
     pub navigation: Option<RpoNavigationDto>,
+    /// M10 safety block (keep-out zones, corridors, closing-rate
+    /// envelopes, range crossings, passive-abort screening); absent means
+    /// no conditions and no screen (the M9 behavior exactly).
+    #[serde(default)]
+    pub safety: Option<SafetyDto>,
+    /// M10 docking capture block (chaser port plus capture criteria);
+    /// absent disables capture detection (the M9 behavior).
+    #[serde(default)]
+    pub docking: Option<DockingDto>,
+    /// M10 burn realization model; absent means impulsive (the M9
+    /// behavior exactly).
+    #[serde(default)]
+    pub burn_model: Option<BurnModelDto>,
     /// Run controls (span, integrator, seed) — REUSED `simulate-adcs`
     /// shape (`dto/adcs.rs::RunDto`).
     pub run: RunDto,
@@ -385,9 +400,259 @@ pub struct RpoAbortDto {
 pub enum RpoNavigationDto {
     /// Truth passthrough.
     Truth,
+    /// Noisy range/bearing measurement model (M10; mirrors
+    /// `rpo/navigation.rs::NoisyRangeBearingConfig`).
+    NoisyRangeBearing {
+        /// Range noise 1-sigma, km.
+        sigma_range_km: f64,
+        /// Range-rate noise 1-sigma, km/s.
+        sigma_range_rate_km_s: f64,
+        /// Bearing noise 1-sigma per transverse angle, rad (small-angle
+        /// model; must stay below 0.5 rad).
+        sigma_bearing_rad: f64,
+        /// Constant range bias, km; defaults to 0.
+        #[serde(default)]
+        bias_range_km: f64,
+        /// Constant range-rate bias, km/s; defaults to 0.
+        #[serde(default)]
+        bias_range_rate_km_s: f64,
+        /// Maximum sensing range, km: above it the estimate degrades to
+        /// the truth passthrough.
+        max_range_km: f64,
+    },
+}
+
+// ── Safety / docking / burn model (M10) ──────────────────────────────────────
+
+/// What the safety monitor does when a condition's margin crosses zero
+/// (mirrors `rpo/safety.rs::ViolationPolicy`).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ViolationPolicyDto {
+    /// Record a safety event and keep running.
+    Log,
+    /// Force the sequencer into the declared abort routing.
+    Abort,
+    /// Terminate the run with the `koz_violation` outcome.
+    Terminate,
+}
+
+/// Serde default for informational range crossings ([`ViolationPolicyDto::Log`]).
+fn default_log_policy() -> ViolationPolicyDto {
+    ViolationPolicyDto::Log
+}
+
+/// Keep-out zone geometry, target-centered in target LVLH axes (mirrors
+/// `rpo/safety.rs::KeepOutZoneShape`).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum KozShapeDto {
+    /// Sphere around the target.
+    Sphere {
+        /// Keep-out radius, km (positive finite).
+        radius_km: f64,
+    },
+    /// Axis-aligned ellipsoid in target LVLH axes.
+    Ellipsoid {
+        /// Semi-axes along LVLH `[x, y, z]`, km (each positive finite).
+        semi_axes_km: [f64; 3],
+    },
+}
+
+/// One declarative safety condition (mirrors
+/// `rpo/safety.rs::SafetyConditionSpec`).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SafetyConditionDto {
+    /// Keep-out zone the chaser must stay OUTSIDE (id `koz[i]`).
+    KeepOutZone {
+        /// Zone geometry.
+        shape: KozShapeDto,
+        /// What a violation does.
+        policy: ViolationPolicyDto,
+    },
+    /// Approach-corridor cone containment inside an activation range
+    /// (id `corridor[i]`).
+    ApproachCorridor {
+        /// Corridor axis in target LVLH (unit, away from the target).
+        axis_lvlh: [f64; 3],
+        /// Cone half angle, rad (open interval (0, pi/2)).
+        half_angle_rad: f64,
+        /// The corridor constrains only inside this range, km.
+        applies_within_range_km: f64,
+        /// What a violation does.
+        policy: ViolationPolicyDto,
+    },
+    /// Closing-rate envelope: max closing rate vs range, piecewise linear
+    /// (id `closing_rate[i]`).
+    ClosingRateEnvelope {
+        /// Envelope knots `[range_km, max_closing_rate_km_s]`, strictly
+        /// increasing in range, rates positive finite.
+        knots: Vec<[f64; 2]>,
+        /// What a violation does.
+        policy: ViolationPolicyDto,
+    },
+    /// Informational range crossing (id `range_crossing[i]`); the policy
+    /// must be `log` (core validation rejects anything else) and defaults
+    /// to it.
+    RangeCrossing {
+        /// Crossing threshold range, km (positive finite).
+        range_km: f64,
+        /// Crossing direction: `-1` inbound, `1` outbound, `0` either.
+        direction: i32,
+        /// Must be `log`; defaults to `log`.
+        #[serde(default = "default_log_policy")]
+        policy: ViolationPolicyDto,
+    },
+}
+
+/// Passive-abort CW screening (mirrors `rpo/safety.rs::PassiveAbortConfig`).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PassiveAbortDto {
+    /// Screening horizon, seconds (positive finite).
+    pub horizon_s: f64,
+    /// Number of CW coast samples over the horizon (2 to 10 000).
+    pub sample_count: usize,
+    /// What a predicted violation does.
+    pub policy: ViolationPolicyDto,
+}
+
+/// Run-level safety block (mirrors `rpo/safety.rs::SafetyConfig`); the
+/// empty default reproduces the M9 behavior exactly.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SafetyDto {
+    /// Declarative safety conditions, in declaration order.
+    #[serde(default)]
+    pub conditions: Vec<SafetyConditionDto>,
+    /// Optional passive-abort CW screening (requires at least one
+    /// keep-out zone condition).
+    #[serde(default)]
+    pub passive_abort: Option<PassiveAbortDto>,
+}
+
+/// Capture box and hold-time criteria (mirrors
+/// `rpo/docking.rs::CaptureCriteria`; all limits INCLUSIVE, SI meters /
+/// m/s / rad).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CaptureCriteriaDto {
+    /// Maximum port-to-port axial offset along the target port boresight,
+    /// meters.
+    pub max_axial_offset_m: f64,
+    /// Maximum lateral offset perpendicular to the target port boresight,
+    /// meters.
+    pub max_lateral_offset_m: f64,
+    /// Minimum closing rate, m/s (may be zero or negative).
+    pub min_closing_rate_m_s: f64,
+    /// Maximum closing rate, m/s.
+    pub max_closing_rate_m_s: f64,
+    /// Maximum boresight misalignment, rad.
+    pub max_misalignment_rad: f64,
+    /// Maximum roll error magnitude about the target port boresight, rad.
+    pub max_roll_error_rad: f64,
+    /// Maximum relative angular rate magnitude, rad/s.
+    pub max_relative_rate_rad_s: f64,
+    /// Required continuous hold inside the capture box, seconds.
+    pub hold_time_s: f64,
+}
+
+/// Docking capture block (mirrors `rpo/docking.rs::RpoDockingConfig`): the
+/// CHASER port (the target port lives on `target.port`, REUSING the same
+/// [`DockingPortDto`] shape) plus the capture criteria.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DockingDto {
+    /// Chaser docking port (body frame, SI meters lever arm).
+    pub chaser_port: DockingPortDto,
+    /// Capture box and hold-time criteria.
+    pub criteria: CaptureCriteriaDto,
+}
+
+/// Burn realization model (mirrors `rpo/rcs_burns.rs::RpoBurnModelConfig`).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BurnModelDto {
+    /// Ideal instantaneous delta-v at a tick boundary (M9 behavior).
+    Impulsive,
+    /// Finite burn through the RCS thruster set and the TRUE attitude.
+    RcsFinite {
+        /// Maximum burn length, control ticks (1 to 100 000).
+        max_burn_ticks: usize,
+        /// Maximum angle between the commanded and the realizable thrust
+        /// direction, rad (open interval (0, pi/2)).
+        direction_tolerance_rad: f64,
+    },
 }
 
 // ── RPO-specific lowering ────────────────────────────────────────────────────
+
+/// Lower a [`ViolationPolicyDto`] (pure data).
+fn policy_into_core(dto: ViolationPolicyDto) -> ViolationPolicy {
+    match dto {
+        ViolationPolicyDto::Log => ViolationPolicy::Log,
+        ViolationPolicyDto::Abort => ViolationPolicy::Abort,
+        ViolationPolicyDto::Terminate => ViolationPolicy::Terminate,
+    }
+}
+
+/// Lower a [`KozShapeDto`] (pure data; validated by the caller).
+fn koz_shape_into_core(dto: &KozShapeDto) -> KeepOutZoneShape {
+    match dto {
+        KozShapeDto::Sphere { radius_km } => KeepOutZoneShape::Sphere {
+            radius_km: *radius_km,
+        },
+        KozShapeDto::Ellipsoid { semi_axes_km } => KeepOutZoneShape::Ellipsoid {
+            semi_axes_km: *semi_axes_km,
+        },
+    }
+}
+
+/// Lower a [`SafetyConditionDto`] (pure data; validated at the condition
+/// path by the caller).
+fn safety_condition_into_core(dto: &SafetyConditionDto) -> SafetyConditionSpec {
+    match dto {
+        SafetyConditionDto::KeepOutZone { shape, policy } => SafetyConditionSpec::KeepOutZone {
+            shape: koz_shape_into_core(shape),
+            policy: policy_into_core(*policy),
+        },
+        SafetyConditionDto::ApproachCorridor {
+            axis_lvlh,
+            half_angle_rad,
+            applies_within_range_km,
+            policy,
+        } => SafetyConditionSpec::ApproachCorridor {
+            axis_lvlh: *axis_lvlh,
+            half_angle_rad: *half_angle_rad,
+            applies_within_range_km: *applies_within_range_km,
+            policy: policy_into_core(*policy),
+        },
+        SafetyConditionDto::ClosingRateEnvelope { knots, policy } => {
+            SafetyConditionSpec::ClosingRateEnvelope {
+                knots: knots.iter().map(|knot| (knot[0], knot[1])).collect(),
+                policy: policy_into_core(*policy),
+            }
+        }
+        SafetyConditionDto::RangeCrossing {
+            range_km,
+            direction,
+            policy,
+        } => SafetyConditionSpec::RangeCrossing {
+            range_km: *range_km,
+            direction: *direction,
+            policy: policy_into_core(*policy),
+        },
+    }
+}
 
 /// Lower a [`TargetAttitudeDto`] (pure data; validated by the caller).
 fn target_attitude_into_core(dto: &TargetAttitudeDto) -> ScriptedAttitudeMode {
@@ -780,9 +1045,113 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
             abort_phase_index: abort.abort_phase_index,
         })
         .unwrap_or_default();
-    let navigation = match dto.navigation {
+    let navigation = match &dto.navigation {
         None | Some(RpoNavigationDto::Truth) => RelativeNavConfig::Truth,
+        Some(RpoNavigationDto::NoisyRangeBearing {
+            sigma_range_km,
+            sigma_range_rate_km_s,
+            sigma_bearing_rad,
+            bias_range_km,
+            bias_range_rate_km_s,
+            max_range_km,
+        }) => {
+            let config = RelativeNavConfig::NoisyRangeBearing(NoisyRangeBearingConfig {
+                sigma_range_km: *sigma_range_km,
+                sigma_range_rate_km_s: *sigma_range_rate_km_s,
+                sigma_bearing_rad: *sigma_bearing_rad,
+                bias_range_km: *bias_range_km,
+                bias_range_rate_km_s: *bias_range_rate_km_s,
+                max_range_km: *max_range_km,
+            });
+            config
+                .validate()
+                .map_err(|e| CliError::from(e).at("/spec/navigation"))?;
+            config
+        }
     };
+
+    // ── Safety / docking / burn model (M10) ──
+    let safety = match &dto.safety {
+        None => SafetyConfig::default(),
+        Some(safety) => {
+            let mut conditions = Vec::with_capacity(safety.conditions.len());
+            for (index, condition) in safety.conditions.iter().enumerate() {
+                let spec = safety_condition_into_core(condition);
+                spec.validate().map_err(|e| {
+                    CliError::from(e).at(&format!("/spec/safety/conditions/{index}"))
+                })?;
+                conditions.push(spec);
+            }
+            let passive_abort = match &safety.passive_abort {
+                None => None,
+                Some(passive_abort) => {
+                    let config = PassiveAbortConfig {
+                        horizon_s: passive_abort.horizon_s,
+                        sample_count: passive_abort.sample_count,
+                        policy: policy_into_core(passive_abort.policy),
+                    };
+                    config
+                        .validate()
+                        .map_err(|e| CliError::from(e).at("/spec/safety/passive_abort"))?;
+                    Some(config)
+                }
+            };
+            let config = SafetyConfig {
+                conditions,
+                passive_abort,
+            };
+            config
+                .validate()
+                .map_err(|e| CliError::from(e).at("/spec/safety"))?;
+            config
+        }
+    };
+    let docking = match &dto.docking {
+        None => None,
+        Some(docking) => {
+            let chaser_port = DockingPort::new(
+                docking.chaser_port.name.clone(),
+                docking.chaser_port.position_b_m,
+                docking.chaser_port.boresight_b,
+                docking.chaser_port.reference_b,
+            )
+            .map_err(|e| CliError::from(e).at("/spec/docking"))?;
+            let criteria = CaptureCriteria {
+                max_axial_offset_m: docking.criteria.max_axial_offset_m,
+                max_lateral_offset_m: docking.criteria.max_lateral_offset_m,
+                min_closing_rate_m_s: docking.criteria.min_closing_rate_m_s,
+                max_closing_rate_m_s: docking.criteria.max_closing_rate_m_s,
+                max_misalignment_rad: docking.criteria.max_misalignment_rad,
+                max_roll_error_rad: docking.criteria.max_roll_error_rad,
+                max_relative_rate_rad_s: docking.criteria.max_relative_rate_rad_s,
+                hold_time_s: docking.criteria.hold_time_s,
+            };
+            criteria
+                .validate()
+                .map_err(|e| CliError::from(e).at("/spec/docking/criteria"))?;
+            Some(RpoDockingConfig {
+                chaser_port,
+                criteria,
+            })
+        }
+    };
+    let burn_model = match &dto.burn_model {
+        None | Some(BurnModelDto::Impulsive) => RpoBurnModelConfig::Impulsive,
+        Some(BurnModelDto::RcsFinite {
+            max_burn_ticks,
+            direction_tolerance_rad,
+        }) => {
+            let config = RpoBurnModelConfig::RcsFinite {
+                max_burn_ticks: *max_burn_ticks,
+                direction_tolerance_rad: *direction_tolerance_rad,
+            };
+            config
+                .validate()
+                .map_err(|e| CliError::from(e).at("/spec/burn_model"))?;
+            config
+        }
+    };
+
     let integrator = match dto.run.integrator {
         Some(integrator) => {
             crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
@@ -796,6 +1165,9 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
         phases,
         abort,
         navigation,
+        safety,
+        docking,
+        burn_model,
         t_start_s: dto.run.t_start_s,
         control_dt_s: dto.chaser.fsw.control_dt_s,
         tick_count: dto.run.tick_count,
@@ -804,12 +1176,44 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
     })
 }
 
+/// Best-effort localization of a whole-spec parse failure onto one of the
+/// M10 optional blocks: re-probe each block's DTO against its sub-value
+/// and name the block's JSON pointer when it is the one that fails;
+/// otherwise fall back to the whole-spec error at `/spec`.
+fn localize_spec_parse_error(spec: &Value, err: serde_json::Error) -> CliError {
+    if let Some(value) = spec.get("safety")
+        && !value.is_null()
+        && let Err(e) = SafetyDto::deserialize(value)
+    {
+        return CliError::from(e).at("/spec/safety");
+    }
+    if let Some(value) = spec.get("docking")
+        && !value.is_null()
+        && let Err(e) = DockingDto::deserialize(value)
+    {
+        return CliError::from(e).at("/spec/docking");
+    }
+    if let Some(value) = spec.get("burn_model")
+        && !value.is_null()
+        && let Err(e) = BurnModelDto::deserialize(value)
+    {
+        return CliError::from(e).at("/spec/burn_model");
+    }
+    if let Some(value) = spec.get("navigation")
+        && !value.is_null()
+        && let Err(e) = RpoNavigationDto::deserialize(value)
+    {
+        return CliError::from(e).at("/spec/navigation");
+    }
+    CliError::from(err).at("/spec")
+}
+
 /// Deserialize a JSON `spec` value and lower it into a core request.
 ///
 /// FROZEN signature — `native-python` compiles against it.
 pub fn rpo_request_from_value(spec: Value) -> Result<RpoSimulationRequest, CliError> {
-    let dto: RpoSimulationDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    let dto =
+        RpoSimulationDto::deserialize(&spec).map_err(|e| localize_spec_parse_error(&spec, e))?;
     rpo_request_from_dto(dto)
 }
 
@@ -817,9 +1221,8 @@ pub fn rpo_request_from_value(spec: Value) -> Result<RpoSimulationRequest, CliEr
 ///
 /// FROZEN signature — `native-python` compiles against it.
 pub fn rpo_request_from_json(spec_json: &str) -> Result<RpoSimulationRequest, CliError> {
-    let dto: RpoSimulationDto =
-        serde_json::from_str(spec_json).map_err(|e| CliError::from(e).at("/spec"))?;
-    rpo_request_from_dto(dto)
+    let spec: Value = serde_json::from_str(spec_json).map_err(|e| CliError::from(e).at("/spec"))?;
+    rpo_request_from_value(spec)
 }
 
 #[cfg(test)]
@@ -1057,6 +1460,256 @@ mod tests {
         assert!(
             err.message.contains("attitude"),
             "message must name the attitude field: {}",
+            err.message,
+        );
+    }
+
+    /// M9 compatibility: the PREVIOUS example spec shape (no safety /
+    /// docking / burn_model keys) still deserializes and lowers with the
+    /// exact M9-equivalent defaults.
+    #[test]
+    fn m9_spec_without_new_keys_lowers_with_m9_equivalent_defaults() {
+        let mut spec = example_spec();
+        spec.as_object_mut().expect("spec object").remove("safety");
+        assert!(spec.get("docking").is_none() && spec.get("burn_model").is_none());
+        let dto: RpoSimulationDto =
+            serde_json::from_value(spec).expect("M9-shaped spec still deserializes");
+        let request = rpo_request_from_dto(dto).expect("M9-shaped spec still lowers");
+        assert_eq!(request.safety.conditions, Vec::new());
+        assert!(request.safety.passive_abort.is_none());
+        assert!(request.docking.is_none());
+        assert_eq!(request.burn_model, RpoBurnModelConfig::Impulsive);
+        assert!(matches!(request.navigation, RelativeNavConfig::Truth));
+        request.validate().expect("M9-shaped request validates");
+    }
+
+    /// The extended canonical example (log-only spherical KOZ) lowers into
+    /// the exact core safety values.
+    #[test]
+    fn example_safety_block_lowers_into_the_log_koz_condition() {
+        let dto: RpoSimulationDto =
+            serde_json::from_value(example_spec()).expect("example spec deserializes");
+        let request = rpo_request_from_dto(dto).expect("example spec lowers");
+        assert_eq!(
+            request.safety.conditions,
+            vec![SafetyConditionSpec::KeepOutZone {
+                shape: KeepOutZoneShape::Sphere { radius_km: 0.2 },
+                policy: ViolationPolicy::Log,
+            }],
+        );
+        assert!(request.safety.passive_abort.is_none());
+    }
+
+    /// Every M10 tag round trips: all four safety-condition variants,
+    /// passive abort, the docking block, the rcs_finite burn model, and
+    /// noisy range/bearing navigation lower into the exact core values.
+    #[test]
+    fn m10_tags_round_trip_into_the_exact_core_values() {
+        let mut spec = example_spec();
+        spec["safety"] = json!({
+            "conditions": [
+                {
+                    "type": "keep_out_zone",
+                    "shape": { "type": "ellipsoid", "semi_axes_km": [0.3, 0.2, 0.1] },
+                    "policy": "terminate"
+                },
+                {
+                    "type": "approach_corridor",
+                    "axis_lvlh": [0.0, -1.0, 0.0],
+                    "half_angle_rad": 0.3,
+                    "applies_within_range_km": 1.0,
+                    "policy": "terminate"
+                },
+                {
+                    "type": "closing_rate_envelope",
+                    "knots": [[0.1, 0.0005], [1.0, 0.005]],
+                    "policy": "log"
+                },
+                { "type": "range_crossing", "range_km": 0.4, "direction": -1 }
+            ],
+            "passive_abort": { "horizon_s": 300.0, "sample_count": 30, "policy": "log" }
+        });
+        spec["docking"] = json!({
+            "chaser_port": {
+                "name": "chaser-port",
+                "position_b_m": [1.0, 0.0, 0.0],
+                "boresight_b": [1.0, 0.0, 0.0],
+                "reference_b": [0.0, 1.0, 0.0]
+            },
+            "criteria": {
+                "max_axial_offset_m": 0.1,
+                "max_lateral_offset_m": 0.05,
+                "min_closing_rate_m_s": 0.001,
+                "max_closing_rate_m_s": 0.05,
+                "max_misalignment_rad": 0.05,
+                "max_roll_error_rad": 0.04,
+                "max_relative_rate_rad_s": 0.01,
+                "hold_time_s": 5.0
+            }
+        });
+        spec["burn_model"] = json!({
+            "type": "rcs_finite",
+            "max_burn_ticks": 3,
+            "direction_tolerance_rad": 0.2
+        });
+        spec["navigation"] = json!({
+            "type": "noisy_range_bearing",
+            "sigma_range_km": 0.001,
+            "sigma_range_rate_km_s": 1.0e-5,
+            "sigma_bearing_rad": 0.002,
+            "max_range_km": 50.0
+        });
+
+        let request = rpo_request_from_value(spec).expect("M10 spec lowers");
+
+        assert_eq!(
+            request.safety.conditions,
+            vec![
+                SafetyConditionSpec::KeepOutZone {
+                    shape: KeepOutZoneShape::Ellipsoid {
+                        semi_axes_km: [0.3, 0.2, 0.1],
+                    },
+                    policy: ViolationPolicy::Terminate,
+                },
+                SafetyConditionSpec::ApproachCorridor {
+                    axis_lvlh: [0.0, -1.0, 0.0],
+                    half_angle_rad: 0.3,
+                    applies_within_range_km: 1.0,
+                    policy: ViolationPolicy::Terminate,
+                },
+                SafetyConditionSpec::ClosingRateEnvelope {
+                    knots: vec![(0.1, 0.0005), (1.0, 0.005)],
+                    policy: ViolationPolicy::Log,
+                },
+                // The range-crossing policy defaults to Log via serde.
+                SafetyConditionSpec::RangeCrossing {
+                    range_km: 0.4,
+                    direction: -1,
+                    policy: ViolationPolicy::Log,
+                },
+            ],
+        );
+        assert_eq!(
+            request.safety.passive_abort,
+            Some(PassiveAbortConfig {
+                horizon_s: 300.0,
+                sample_count: 30,
+                policy: ViolationPolicy::Log,
+            }),
+        );
+
+        let docking = request.docking.as_ref().expect("docking block lowered");
+        assert_eq!(docking.chaser_port.name(), "chaser-port");
+        assert_eq!(docking.chaser_port.position_b_m(), [1.0, 0.0, 0.0]);
+        assert_eq!(docking.chaser_port.boresight_b(), [1.0, 0.0, 0.0]);
+        assert_eq!(docking.chaser_port.reference_b(), [0.0, 1.0, 0.0]);
+        assert_eq!(
+            docking.criteria,
+            CaptureCriteria {
+                max_axial_offset_m: 0.1,
+                max_lateral_offset_m: 0.05,
+                min_closing_rate_m_s: 0.001,
+                max_closing_rate_m_s: 0.05,
+                max_misalignment_rad: 0.05,
+                max_roll_error_rad: 0.04,
+                max_relative_rate_rad_s: 0.01,
+                hold_time_s: 5.0,
+            },
+        );
+
+        assert_eq!(
+            request.burn_model,
+            RpoBurnModelConfig::RcsFinite {
+                max_burn_ticks: 3,
+                direction_tolerance_rad: 0.2,
+            },
+        );
+
+        // The omitted biases default to 0 via serde.
+        assert_eq!(
+            request.navigation,
+            RelativeNavConfig::NoisyRangeBearing(NoisyRangeBearingConfig {
+                sigma_range_km: 0.001,
+                sigma_range_rate_km_s: 1.0e-5,
+                sigma_bearing_rad: 0.002,
+                bias_range_km: 0.0,
+                bias_range_rate_km_s: 0.0,
+                max_range_km: 50.0,
+            }),
+        );
+    }
+
+    /// Bad M10 tags are parse errors whose paths name the offending block.
+    #[test]
+    fn bad_m10_tags_are_parse_errors_at_the_offending_block_path() {
+        // Unknown violation-policy string names /spec/safety.
+        let mut spec = example_spec();
+        spec["safety"] = json!({
+            "conditions": [{
+                "type": "keep_out_zone",
+                "shape": { "type": "sphere", "radius_km": 0.2 },
+                "policy": "explode"
+            }]
+        });
+        let err = rpo_request_from_value(spec).expect_err("unknown policy rejected");
+        assert_eq!(err.kind, ErrorKind::Parse);
+        let path = err.path.as_deref().expect("error carries a path");
+        assert!(
+            path.contains("/spec/safety"),
+            "path must name the safety block, got {path}",
+        );
+        assert!(
+            err.message.contains("explode") || err.message.contains("unknown variant"),
+            "message must name the offending tag: {}",
+            err.message,
+        );
+
+        // Unknown navigation tag names /spec/navigation.
+        let mut spec = example_spec();
+        spec["navigation"] = json!({ "type": "psychic" });
+        let err = rpo_request_from_value(spec).expect_err("unknown navigation tag rejected");
+        assert_eq!(err.kind, ErrorKind::Parse);
+        let path = err.path.as_deref().expect("error carries a path");
+        assert!(
+            path.contains("/spec/navigation"),
+            "path must name the navigation block, got {path}",
+        );
+
+        // Unknown burn_model tag names /spec/burn_model.
+        let mut spec = example_spec();
+        spec["burn_model"] = json!({ "type": "warp" });
+        let err = rpo_request_from_value(spec).expect_err("unknown burn_model tag rejected");
+        assert_eq!(err.kind, ErrorKind::Parse);
+        let path = err.path.as_deref().expect("error carries a path");
+        assert!(
+            path.contains("/spec/burn_model"),
+            "path must name the burn_model block, got {path}",
+        );
+    }
+
+    /// Validate/run parity: an Abort-policy safety condition without a
+    /// declared abort phase fails the registry validate path (the core
+    /// cross-field rule surfaces through the operation's validate).
+    #[test]
+    fn abort_policy_condition_without_abort_phase_fails_registry_validate() {
+        let mut spec = example_spec();
+        spec["safety"] = json!({
+            "conditions": [{
+                "type": "keep_out_zone",
+                "shape": { "type": "sphere", "radius_km": 0.2 },
+                "policy": "abort"
+            }]
+        });
+        assert!(
+            spec.get("abort").is_none(),
+            "the example must not declare an abort block for this test",
+        );
+        let err = crate::registry::validate("simulate-rpo", spec)
+            .expect_err("Abort-policy condition without abort_phase_index rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert!(
+            err.message.contains("abort_phase_index"),
+            "message must name the missing abort phase index: {}",
             err.message,
         );
     }

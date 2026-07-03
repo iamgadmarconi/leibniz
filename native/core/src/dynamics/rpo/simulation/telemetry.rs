@@ -1,5 +1,6 @@
-//! RPO simulation telemetry and response types (M9), owned by the
-//! rpo-simulation-service package; shapes frozen by the M9 scaffold.
+//! RPO simulation telemetry and response types (M9, extended M10), owned
+//! by the rpo-simulation-service package; shapes frozen by the M9/M10
+//! scaffolds.
 //!
 //! SoA telemetry contract mirroring `analysis/adcs/telemetry.rs`: parallel
 //! per-sample channels, one row per control tick plus the terminal sample.
@@ -7,8 +8,31 @@
 //! FROZEN conventions: target LVLH frame from `rsw_basis_from_rv`,
 //! relative order `[x, y, z, vx, vy, vz]` in km and km/s; scalar-first
 //! Hamilton quaternions.
+//!
+//! # FROZEN M10 additions
+//!
+//! - Optional channels use the empty-Vec-equals-absent convention (the
+//!   `analysis/adcs` telemetry idiom): each is empty OR exactly `times_s`
+//!   long. The five port channels are present iff docking is configured;
+//!   `passive_abort_margin` iff the passive-abort screen is configured;
+//!   `safety_condition_ids` / `safety_margins_flat` iff safety conditions
+//!   are declared.
+//! - `safety_margins_flat` is sample-major
+//!   (`[sample * condition_count + condition]`), mirroring the
+//!   torque-diagnostics flat layout; safety margins are POSITIVE-SAFE and
+//!   may legitimately be `+inf` (a fail-soft always-safe evaluation), so
+//!   validation rejects NaN but not infinities.
+//! - Budget exhaustion KEEPS the M9-frozen `Aborted`-with-reason mapping;
+//!   `KozViolation` is emitted for ANY Terminate-policy safety stop (see
+//!   [`RpoRunOutcome`]).
 
-use super::super::{burns::BurnRecord, relative::RelativeState, sequencer::PhaseTransitionRecord};
+use super::super::{
+    burns::BurnRecord,
+    docking::CaptureSummary,
+    events::SafetyEventRecord,
+    relative::{PortRelativeState, RelativeState},
+    sequencer::PhaseTransitionRecord,
+};
 use crate::{
     adcs::NavTelemetry,
     analysis::adcs::AdcsTelemetryView,
@@ -40,6 +64,30 @@ pub struct RpoTelemetry {
     pub chaser_r_i_km: Vec<[f64; 3]>,
     /// Chaser inertial velocity per sample, km/s.
     pub chaser_v_i_km_s: Vec<[f64; 3]>,
+    /// Port-to-port axial offset per sample, meters SI (M10; empty =
+    /// absent — recorded only when a docking config is present).
+    pub port_axial_offset_m: Vec<f64>,
+    /// Port-to-port lateral offset per sample, meters SI (M10; empty =
+    /// absent).
+    pub port_lateral_offset_m: Vec<f64>,
+    /// Port-to-port closing rate per sample, m/s SI, positive closing
+    /// (M10; empty = absent).
+    pub port_closing_rate_m_s: Vec<f64>,
+    /// Port boresight misalignment per sample, rad (M10; empty = absent).
+    pub port_misalignment_rad: Vec<f64>,
+    /// Roll error about the target port boresight per sample, rad (M10;
+    /// empty = absent).
+    pub port_roll_error_rad: Vec<f64>,
+    /// Passive-abort minimum CW-coast margin per sample, km,
+    /// POSITIVE-SAFE (M10; empty = absent — recorded only when the
+    /// passive-abort screen is configured).
+    pub passive_abort_margin: Vec<f64>,
+    /// Frozen safety condition ids in margin-column order (M10; empty =
+    /// absent — recorded only when safety conditions are declared).
+    pub safety_condition_ids: Vec<String>,
+    /// POSITIVE-SAFE safety margins, sample-major flat
+    /// (`[sample * condition_count + condition]`, M10; empty = absent).
+    pub safety_margins_flat: Vec<f64>,
 }
 
 impl RpoTelemetry {
@@ -104,6 +152,78 @@ impl RpoTelemetry {
                 )));
             }
         }
+
+        // M10 optional channels: each empty OR exactly the times_s length
+        // (empty-Vec-equals-absent, frozen). The five port channels share
+        // one presence (they are recorded together from one
+        // PortRelativeState).
+        let port_channels = [
+            ("port_axial_offset_m", &self.port_axial_offset_m),
+            ("port_lateral_offset_m", &self.port_lateral_offset_m),
+            ("port_closing_rate_m_s", &self.port_closing_rate_m_s),
+            ("port_misalignment_rad", &self.port_misalignment_rad),
+            ("port_roll_error_rad", &self.port_roll_error_rad),
+        ];
+        let port_present = !self.port_axial_offset_m.is_empty();
+        for (name, channel) in port_channels {
+            let expected = if port_present { samples } else { 0 };
+            if channel.len() != expected {
+                return Err(LeibnizError::validation(format!(
+                    "rpo telemetry: {name} has {} rows, expected {expected} \
+                     (the five port channels are recorded together: all empty \
+                     or all times_s-length)",
+                    channel.len(),
+                )));
+            }
+            for (index, value) in channel.iter().enumerate() {
+                if !value.is_finite() {
+                    return Err(LeibnizError::validation(format!(
+                        "rpo telemetry: {name}[{index}] is not finite ({value})",
+                    )));
+                }
+            }
+        }
+        if !self.passive_abort_margin.is_empty() && self.passive_abort_margin.len() != samples {
+            return Err(LeibnizError::validation(format!(
+                "rpo telemetry: passive_abort_margin has {} rows, expected \
+                 either 0 (absent) or the times_s length {samples}",
+                self.passive_abort_margin.len(),
+            )));
+        }
+        // POSITIVE-SAFE margins may legitimately be +inf (fail-soft
+        // always-safe evaluation); reject only NaN.
+        for (index, value) in self.passive_abort_margin.iter().enumerate() {
+            if value.is_nan() {
+                return Err(LeibnizError::validation(format!(
+                    "rpo telemetry: passive_abort_margin[{index}] is NaN",
+                )));
+            }
+        }
+        let condition_count = self.safety_condition_ids.len();
+        for (index, id) in self.safety_condition_ids.iter().enumerate() {
+            if id.trim().is_empty() {
+                return Err(LeibnizError::validation(format!(
+                    "rpo telemetry: safety_condition_ids[{index}] must be \
+                     non-empty after trimming",
+                )));
+            }
+        }
+        let expected_margins = samples * condition_count;
+        if self.safety_margins_flat.len() != expected_margins {
+            return Err(LeibnizError::validation(format!(
+                "rpo telemetry: safety_margins_flat has {} entries, expected \
+                 {expected_margins} (samples {samples} times condition count \
+                 {condition_count}, sample-major)",
+                self.safety_margins_flat.len(),
+            )));
+        }
+        for (index, value) in self.safety_margins_flat.iter().enumerate() {
+            if value.is_nan() {
+                return Err(LeibnizError::validation(format!(
+                    "rpo telemetry: safety_margins_flat[{index}] is NaN",
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -118,6 +238,24 @@ impl RpoTelemetry {
     }
 }
 
+/// Per-sample M10 optional inputs handed to
+/// [`RpoTelemetryRecorder::record`] alongside the frozen M9 row: the
+/// port relative state (docking configured), the passive-abort screen
+/// margin (screen configured), and the index-aligned per-condition safety
+/// margins (safety conditions declared). The service must pass each
+/// consistently — `Some` on every sample or `None` on every sample —
+/// which `finish` enforces through [`RpoTelemetry::validate`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RpoSampleExtras<'a> {
+    /// TRUTH port-to-port relative state at the sample (SI meters / rad).
+    pub(crate) port: Option<&'a PortRelativeState>,
+    /// Passive-abort minimum CW-coast margin, km, positive-safe.
+    pub(crate) passive_abort_margin: Option<f64>,
+    /// Positive-safe per-condition margins, index-aligned with the frozen
+    /// condition-id order.
+    pub(crate) safety_margins: Option<&'a [f64]>,
+}
+
 /// Crate-private RPO telemetry recorder mirroring `AocsTelemetryRecorder`
 /// (`adcs/simulation/telemetry.rs`): the service pushes one row per
 /// control tick plus the terminal row, and `finish` validates — the
@@ -127,8 +265,10 @@ pub(crate) struct RpoTelemetryRecorder {
 }
 
 impl RpoTelemetryRecorder {
-    /// New recorder sized for roughly `sample_capacity` samples.
-    pub(crate) fn new(sample_capacity: usize) -> Self {
+    /// New recorder sized for roughly `sample_capacity` samples;
+    /// `safety_condition_ids` is the frozen margin-column order (empty
+    /// when no safety conditions are declared).
+    pub(crate) fn new(sample_capacity: usize, safety_condition_ids: Vec<String>) -> Self {
         Self {
             inner: RpoTelemetry {
                 times_s: Vec::with_capacity(sample_capacity),
@@ -141,12 +281,25 @@ impl RpoTelemetryRecorder {
                 target_v_i_km_s: Vec::with_capacity(sample_capacity),
                 chaser_r_i_km: Vec::with_capacity(sample_capacity),
                 chaser_v_i_km_s: Vec::with_capacity(sample_capacity),
+                // M10 optional channels (empty = absent): filled per
+                // sample from RpoSampleExtras when the matching config is
+                // present.
+                port_axial_offset_m: Vec::new(),
+                port_lateral_offset_m: Vec::new(),
+                port_closing_rate_m_s: Vec::new(),
+                port_misalignment_rad: Vec::new(),
+                port_roll_error_rad: Vec::new(),
+                passive_abort_margin: Vec::new(),
+                safety_condition_ids,
+                safety_margins_flat: Vec::new(),
             },
         }
     }
 
     /// Record one sample: the PRE-burn relative estimate, the active phase
-    /// index, and the target/chaser inertial truth at the sample time.
+    /// index, the target/chaser inertial truth at the sample time, and the
+    /// M10 optional extras (port state, passive-abort margin, safety
+    /// margins).
     pub(crate) fn record(
         &mut self,
         t_s: f64,
@@ -156,6 +309,7 @@ impl RpoTelemetryRecorder {
         target_v_i_km_s: [f64; 3],
         chaser_r_i_km: [f64; 3],
         chaser_v_i_km_s: [f64; 3],
+        extras: RpoSampleExtras<'_>,
     ) {
         self.inner.times_s.push(t_s);
         self.inner.rel_position_lvlh_km.push(rel.position_lvlh_km);
@@ -169,9 +323,29 @@ impl RpoTelemetryRecorder {
         self.inner.target_v_i_km_s.push(target_v_i_km_s);
         self.inner.chaser_r_i_km.push(chaser_r_i_km);
         self.inner.chaser_v_i_km_s.push(chaser_v_i_km_s);
+        if let Some(port) = extras.port {
+            self.inner.port_axial_offset_m.push(port.axial_offset_m);
+            self.inner
+                .port_lateral_offset_m
+                .push(port.lateral_offset_m);
+            self.inner.port_closing_rate_m_s.push(port.closing_rate_m_s);
+            self.inner
+                .port_misalignment_rad
+                .push(port.misalignment_rad);
+            self.inner.port_roll_error_rad.push(port.roll_error_rad);
+        }
+        if let Some(margin) = extras.passive_abort_margin {
+            self.inner.passive_abort_margin.push(margin);
+        }
+        if let Some(margins) = extras.safety_margins {
+            self.inner.safety_margins_flat.extend_from_slice(margins);
+        }
     }
 
-    /// Finish recording and produce the validated telemetry.
+    /// Finish recording and produce the validated telemetry (finish-time
+    /// validation: parallel lengths including the M10 optional channels,
+    /// finite values, strictly increasing times, the sample-major
+    /// safety-margin flat layout).
     pub(crate) fn finish(self) -> LeibnizResult<RpoTelemetry> {
         // The recorder must never emit an invalid view.
         self.inner.validate()?;
@@ -186,10 +360,28 @@ pub enum RpoRunOutcome {
     SequenceComplete,
     /// The tick span ended with phases still active.
     SpanComplete,
-    /// The abort policy fired.
+    /// The abort policy fired (also the M9-frozen budget-exhaustion
+    /// outcome — the plan-sketch name `BudgetExhausted` is deliberately
+    /// NOT a variant; M9 shipped and its tests froze this mapping).
     Aborted {
         /// Human-readable abort reason.
         reason: String,
+    },
+    /// The docking capture criteria held for the required hold time (M10;
+    /// capture beats a same-tick sequencer exit — frozen).
+    Captured {
+        /// Capture time (hold completion), seconds.
+        t_capture_s: f64,
+    },
+    /// A Terminate-policy safety condition stopped the run (M10; frozen:
+    /// `KozViolation` is the outcome for ANY Terminate-policy safety stop,
+    /// whatever the condition kind).
+    KozViolation {
+        /// Frozen safety condition id (`koz[i]` / `corridor[i]` /
+        /// `closing_rate[i]` / `passive_abort`).
+        condition_id: String,
+        /// Violation time, seconds.
+        t_violation_s: f64,
     },
 }
 
@@ -206,6 +398,11 @@ pub struct RpoSimulationResponse {
     pub burns: Vec<BurnRecord>,
     /// Phase transitions, chronological.
     pub transitions: Vec<PhaseTransitionRecord>,
+    /// Safety event records, chronological (M10; empty when no safety
+    /// conditions fired).
+    pub safety_events: Vec<SafetyEventRecord>,
+    /// Capture summary when the run ended in capture (M10).
+    pub capture: Option<CaptureSummary>,
     /// How the run ended.
     pub outcome: RpoRunOutcome,
     /// Total commanded delta-v magnitude, km/s.
