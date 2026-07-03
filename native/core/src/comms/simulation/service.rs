@@ -19,6 +19,25 @@
 //! reproduces the C6 behavior exactly (regression-locked: the five
 //! power telemetry channels stay empty).
 //!
+//! C8 SCHEDULE GATE (FROZEN): an optional `schedule` on the request
+//! (absolute `et` second intervals) restricts the drain to scheduled
+//! INTERSECT link-closed intervals — the frozen throughput convention
+//! `achieved_bits` = integral of `rate * (1 - FER)` over scheduled
+//! INTERSECT link-closed intervals — so `simulate-comms` can consume
+//! `comms-schedule` output. With a schedule present the telemetry
+//! `link_closed` channel carries the DRAIN-ELIGIBILITY gate (scheduled
+//! AND RF-closed): the schedule enters ONLY through those flags —
+//! [`DataFlowSim`] itself is unchanged and keeps gating on them. The
+//! gate windows come from the single-home [`intersect_windows`]
+//! (`comms/intervals.rs`, never re-derived) applied to the RAW
+//! RF-feasible response windows and the schedule intervals; zero-length
+//! (touching) overlaps are dropped there, and unsorted/overlapping
+//! schedule inputs are defensively coalesced there. `response.windows`
+//! stays the RAW RF-feasible windows and `summary.pass_count` counts
+//! them. The gate is SOURCE-AGNOSTIC (Ground AND Relay; the rule (f)
+//! power-gating ground-only restriction is unchanged and independent).
+//! `None` reproduces the C6/C7 behavior exactly (regression-locked).
+//!
 //! FROZEN service choices (each documented at its step inside
 //! [`CommsSimulationService::simulate`]):
 //! - `sim_step_s = None` selects the FROZEN default march grid: the
@@ -41,7 +60,14 @@
 //!   C5 freeze); the scheduled rate is then scaled by the request's
 //!   `overhead_efficiency` (the FROZEN throughput convention's
 //!   framing/protocol overhead as a single efficiency factor — no
-//!   protocol stack in v1).
+//!   protocol stack in v1);
+//! - the C8 schedule gate: when `schedule` is `Some`, the step (5c)
+//!   membership list becomes `intersect_windows(&windows,
+//!   &schedule_windows)` — the RAW response windows on the a-side (tca
+//!   inheritance from the real windows), the schedule intervals lifted
+//!   into `AccessWindow` values on the b-side; when `None` the
+//!   membership list stays the raw response windows (the C6/C7 code
+//!   path, bit-identical).
 
 use crate::{
     analysis::{
@@ -50,6 +76,7 @@ use crate::{
     },
     comms::{
         contacts::{ContactRequest, ContactSamplePoint, ContactService},
+        intervals::intersect_windows,
         link::{
             budget::LinkDirection,
             service::{SAMPLE_GRID_SNAP_REL_TOL, sample_count},
@@ -148,6 +175,17 @@ pub struct CommsSimulationRequest {
     /// gates only ground downlink sources. `None` means ungated — the
     /// exact C6 behavior (regression-locked).
     pub power: Option<PowerSubsystem>,
+    /// Optional C8 schedule intervals, absolute `et` seconds
+    /// `(start, end)`: when present the recorder drains only over
+    /// scheduled INTERSECT link-closed intervals (the frozen throughput
+    /// convention), and the telemetry `link_closed` channel carries that
+    /// composed DRAIN-ELIGIBILITY gate. Intervals need NOT be sorted or
+    /// disjoint — they are defensively coalesced downstream through the
+    /// single-home interval math (`comms/intervals.rs`); an EMPTY vec is
+    /// valid and means zero scheduled contact time (the drain gate is
+    /// never open). `None` means ungated by schedule — the exact C6/C7
+    /// behavior (regression-locked).
+    pub schedule: Option<Vec<(f64, f64)>>,
 }
 
 /// Scalar summary of one comms data-flow simulation.
@@ -176,7 +214,10 @@ pub struct CommsSimulationResponse {
     /// Per-sample telemetry SoA (analysis-layer frozen C6 contract).
     pub telemetry: CommsTelemetry,
     /// RF-feasible contact windows from the underlying search (the C5
-    /// end-to-end windows for a relay source).
+    /// end-to-end windows for a relay source). Always the RAW windows,
+    /// even when a C8 `schedule` is present — the schedule gate surfaces
+    /// only through the telemetry `link_closed` channel (which then
+    /// carries the scheduled INTERSECT closed drain-eligibility gate).
     pub windows: Vec<AccessWindow>,
     /// Scalar summary of the run.
     pub summary: CommsSimulationSummary,
@@ -209,7 +250,16 @@ impl Validatable for CommsSimulationRequest {
     ///   [`LinkDirection::Downlink`] (the spacecraft transmits; an
     ///   uplink-driven power gate is meaningless in v1); (f4) the loads
     ///   spec carries a transmit load entry keyed by the ground link's
-    ///   `transmitter` name.
+    ///   `transmitter` name;
+    /// - (g) `schedule`, when `Some`: every interval `(start, end)` at
+    ///   index `i` has both endpoints finite and `start` strictly before
+    ///   `end` (rejections name `schedule[i]` and the values). An EMPTY
+    ///   vec is VALID and means zero scheduled contact time — the drain
+    ///   gate is never open; the C6 conservation identity (generated =
+    ///   downlinked + stored + dropped) still holds with zero downlinked
+    ///   volume. Intervals need NOT be sorted or disjoint: they are
+    ///   defensively coalesced downstream through the single-home
+    ///   interval math (`comms/intervals.rs`).
     fn validate(self) -> LeibnizResult<Validated<Self>> {
         let Self {
             source,
@@ -218,6 +268,7 @@ impl Validatable for CommsSimulationRequest {
             sim_step_s,
             overhead_efficiency,
             power,
+            schedule,
         } = self;
 
         // (a) The embedded source request validates at its own boundary.
@@ -311,6 +362,28 @@ impl Validatable for CommsSimulationRequest {
             }
         }
 
+        // (g) The optional C8 schedule: every interval well-formed; an
+        //     empty vec is valid (zero scheduled contact time — the
+        //     drain gate is never open). Sorting/disjointness is NOT
+        //     required here: the single-home interval math coalesces
+        //     defensively downstream.
+        if let Some(intervals) = &schedule {
+            for (index, &(start_et, end_et)) in intervals.iter().enumerate() {
+                if !start_et.is_finite() || !end_et.is_finite() {
+                    return Err(LeibnizError::validation(format!(
+                        "comms simulation schedule[{index}] endpoints must be finite, \
+                         got ({start_et}, {end_et})"
+                    )));
+                }
+                if start_et >= end_et {
+                    return Err(LeibnizError::validation(format!(
+                        "comms simulation schedule[{index}] start must be strictly \
+                         before end, got ({start_et}, {end_et})"
+                    )));
+                }
+            }
+        }
+
         Ok(Validated::new(Self {
             source,
             generation,
@@ -318,6 +391,7 @@ impl Validatable for CommsSimulationRequest {
             sim_step_s,
             overhead_efficiency,
             power,
+            schedule,
         }))
     }
 }
@@ -429,8 +503,14 @@ impl CommsSimulationService {
     ///    vectors (index-identical lookup on the default grid, ZOH floor
     ///    index — [`zoh_source_index`], relative-offset arithmetic with
     ///    integer snap — on an explicit grid; the closure gate is window
-    ///    membership with both endpoints inclusive; the scheduled drain
-    ///    is scaled by `overhead_efficiency`);
+    ///    membership with both endpoints inclusive over the C8 GATE
+    ///    windows: the raw response windows when `schedule` is `None`
+    ///    — the C6/C7 path, bit-identical — else their single-home
+    ///    `intersect_windows` intersection with the schedule intervals,
+    ///    response windows as the a-side, so the `link_closed` channel
+    ///    carries the scheduled-AND-closed drain-eligibility gate for
+    ///    BOTH source variants; the scheduled drain is scaled by
+    ///    `overhead_efficiency`);
     /// 6. march [`DataFlowSim`] (which applies the closure gate, and —
     ///    when `power` is `Some` — the C7 transmit power gate through a
     ///    [`PowerFlowInput`] built from the subsystem's battery, base
@@ -465,6 +545,7 @@ impl CommsSimulationService {
                 sim_step_s,
                 overhead_efficiency,
                 power,
+                schedule,
             } = request.validate()?.into_inner();
 
             // (2) Source scalars, read BEFORE the move into the engine,
@@ -592,6 +673,38 @@ impl CommsSimulationService {
                 )));
             }
 
+            // (5-pre) FROZEN C8 schedule gate windows. `None` leaves the
+            // step (5c) membership list as the RAW response windows —
+            // the C6/C7 code path, bit-identical (regression-locked).
+            // `Some` lifts the (validated, possibly unsorted/overlapping)
+            // schedule intervals into `AccessWindow` values and
+            // intersects them with the raw response windows through the
+            // single-home `intersect_windows` (`comms/intervals.rs`,
+            // never re-derived): the response windows are the a-side, so
+            // tca fields are inherited from the REAL windows; zero-length
+            // (touching) overlaps are dropped there and overlapping
+            // inputs are coalesced there. An empty schedule yields no
+            // gate windows — the drain gate is never open. The gate is
+            // source-agnostic (Ground AND Relay): the schedule enters
+            // the march ONLY through the `link_closed` flags.
+            let schedule_gate = schedule.as_ref().map(|intervals| {
+                let schedule_windows: Vec<AccessWindow> = intervals
+                    .iter()
+                    .map(|&(start_et, end_et)| AccessWindow {
+                        start_epoch_et: start_et,
+                        end_epoch_et: end_et,
+                        duration_s: end_et - start_et,
+                        tca_epoch_et: start_et,
+                        tca_range_km: 0.0,
+                        max_elevation_rad: None,
+                        observer_id: None,
+                        target_id: None,
+                    })
+                    .collect();
+                intersect_windows(&windows, &schedule_windows)
+            });
+            let gate_windows: &[AccessWindow] = schedule_gate.as_deref().unwrap_or(&windows);
+
             // (5) Per-sample parallel vectors.
             let mut times_s = Vec::with_capacity(n);
             let mut margin_db = Vec::with_capacity(n);
@@ -617,13 +730,18 @@ impl CommsSimulationService {
                 times_s.push(t_i);
                 // (5b) Margin column (both variants expose it).
                 margin_db.push(series.margin_db(j));
-                // (5c) FROZEN closure gate: t_i inside ANY response
-                // window, BOTH endpoints inclusive — the plan's drain
-                // during contact intervals from the C2/C5 windows.
-                // Window edges between grid samples quantize to the
-                // grid (documented v1 ZOH approximation).
+                // (5c) FROZEN closure gate: t_i inside ANY gate window,
+                // BOTH endpoints inclusive — the plan's drain during
+                // contact intervals from the C2/C5 windows. Without a
+                // schedule the gate windows ARE the response windows
+                // (C6/C7-identical); with one they are the scheduled
+                // INTERSECT RF-feasible intervals, so this channel
+                // carries the drain-eligibility gate (scheduled AND
+                // closed — the frozen throughput convention). Window
+                // edges between grid samples quantize to the grid
+                // (documented v1 ZOH approximation).
                 link_closed.push(
-                    windows
+                    gate_windows
                         .iter()
                         .any(|w| t_i >= w.start_epoch_et && t_i <= w.end_epoch_et),
                 );
@@ -645,14 +763,15 @@ impl CommsSimulationService {
                 step_s: dt,
                 drain_rate_bps: &drain_rate_bps,
                 link_closed: &link_closed,
-                power: power.as_ref().zip(precomputed.as_ref()).map(
-                    |(subsystem, pre)| PowerFlowInput {
+                power: power
+                    .as_ref()
+                    .zip(precomputed.as_ref())
+                    .map(|(subsystem, pre)| PowerFlowInput {
                         battery: subsystem.battery(),
                         base_load_w: subsystem.loads().base_load_w(),
                         transmit_load_w: pre.transmit_load_w,
                         solar_input_w: &pre.solar_series,
-                    },
-                ),
+                    }),
             })?;
 
             // (7) Telemetry assembly plus DEFENSIVE shape re-validation
@@ -1004,6 +1123,7 @@ mod tests {
             sim_step_s,
             overhead_efficiency: 1.0,
             power: None,
+            schedule: None,
         }
     }
 
@@ -1162,6 +1282,7 @@ mod tests {
             sim_step_s: None,
             overhead_efficiency: 1.0,
             power: None,
+            schedule: None,
         }
     }
 
@@ -1624,6 +1745,7 @@ mod tests {
             sim_step_s: Some(SIM_STEP_S),
             overhead_efficiency: 1.0,
             power: None,
+            schedule: None,
         })
         .expect("big-epoch simulate should succeed");
 
@@ -1956,13 +2078,9 @@ mod tests {
         // (f1) The message an invalid subsystem would bubble, asserted
         // at the spec boundary (the request-level re-validation has no
         // reachable public construction path).
-        let err = SolarArraySpec::new(
-            POWER_ARRAY_AREA_M2,
-            1.5,
-            SolarArrayPointing::SunTracking,
-        )
-        .expect_err("cell_efficiency above 1 must be rejected")
-        .to_string();
+        let err = SolarArraySpec::new(POWER_ARRAY_AREA_M2, 1.5, SolarArrayPointing::SunTracking)
+            .expect_err("cell_efficiency above 1 must be rejected")
+            .to_string();
         for needle in ["cell_efficiency", "<= 1"] {
             assert!(
                 err.contains(needle),
@@ -2001,6 +2119,7 @@ mod tests {
             overhead_efficiency: 1.0,
             // Huge battery: the gate never interferes with the oracle.
             power: Some(power_subsystem(1.0e6, 0.5)),
+            schedule: None,
         };
         let response = simulate_with_sun(request, SUN_ECLIPSE_POS_KM)
             .expect("crossing simulate should succeed");
@@ -2026,12 +2145,8 @@ mod tests {
             let state =
                 StateProvider::state_at(&trajectory, t_i, &ctx).expect("state should sample");
             let sc_pos = [state[0], state[1], state[2]];
-            let nu = cylindrical_shadow_fraction(
-                sc_pos,
-                SUN_ECLIPSE_POS_KM,
-                [0.0; 3],
-                earth_radius_km,
-            );
+            let nu =
+                cylindrical_shadow_fraction(sc_pos, SUN_ECLIPSE_POS_KM, [0.0; 3], earth_radius_km);
             // The frozen factor order, spacecraft-to-sun range through
             // the same sub3/norm3 ops the implementation runs.
             let expected = solar_irradiance_w_m2(norm3(sub3(SUN_ECLIPSE_POS_KM, sc_pos)))
@@ -2062,7 +2177,10 @@ mod tests {
             dark.abs_diff(expected_dark) <= 1,
             "dark samples {dark} vs closed form {expected_dark} (t* = {t_star})"
         );
-        assert!(lit >= 2 && dark >= 2, "non-vacuous: {lit} lit / {dark} dark");
+        assert!(
+            lit >= 2 && dark >= 2,
+            "non-vacuous: {lit} lit / {dark} dark"
+        );
     }
 
     /// MILESTONE KEY TEST (gated-vs-ungated downlink volume delta,
@@ -2100,8 +2218,7 @@ mod tests {
         assert!(m > k, "the pass must outlast the battery: m = {m}");
 
         // Exact volume delta.
-        let delta =
-            ungated.summary.total_downlinked_bits - gated.summary.total_downlinked_bits;
+        let delta = ungated.summary.total_downlinked_bits - gated.summary.total_downlinked_bits;
         let expected = (m - k) as f64 * BIT_RATE_BPS * GROUND_STEP_S;
         assert_eq!(
             delta.to_bits(),
@@ -2209,7 +2326,10 @@ mod tests {
         ] {
             assert_bits_identical(a, b, name);
         }
-        assert_eq!(baseline.telemetry.link_closed, unpowered.telemetry.link_closed);
+        assert_eq!(
+            baseline.telemetry.link_closed,
+            unpowered.telemetry.link_closed
+        );
         assert_eq!(
             baseline.telemetry.capacity_bits.to_bits(),
             unpowered.telemetry.capacity_bits.to_bits()
@@ -2231,7 +2351,10 @@ mod tests {
             unpowered.summary.total_generated_bits.to_bits()
         );
         assert_eq!(baseline.summary.pass_count, unpowered.summary.pass_count);
-        assert_eq!(baseline.summary.sample_count, unpowered.summary.sample_count);
+        assert_eq!(
+            baseline.summary.sample_count,
+            unpowered.summary.sample_count
+        );
     }
 
     /// Determinism (`to_bits` tolerance 0): two identical power runs
@@ -2252,7 +2375,11 @@ mod tests {
         );
 
         for (a, b, name) in [
-            (&first.telemetry.times_s, &second.telemetry.times_s, "times_s"),
+            (
+                &first.telemetry.times_s,
+                &second.telemetry.times_s,
+                "times_s",
+            ),
             (
                 &first.telemetry.recorder_fill_bits,
                 &second.telemetry.recorder_fill_bits,
@@ -2315,9 +2442,11 @@ mod tests {
     fn battery_telemetry_starts_full_and_stays_within_bounds() {
         let capacity_wh = 128.0;
         let floor_wh = 96.0; // 128 * (1 - 0.25), dyadic-exact
-        let response =
-            simulate_with_sun(powered_ground_request(capacity_wh, 0.25), SUN_ECLIPSE_POS_KM)
-                .expect("powered simulate should succeed");
+        let response = simulate_with_sun(
+            powered_ground_request(capacity_wh, 0.25),
+            SUN_ECLIPSE_POS_KM,
+        )
+        .expect("powered simulate should succeed");
         let telemetry = &response.telemetry;
 
         assert_eq!(telemetry.battery_wh.len(), telemetry.len());
@@ -2335,6 +2464,374 @@ mod tests {
         assert!(
             telemetry.battery_wh.contains(&floor_wh),
             "non-vacuous: the run must discharge to the floor"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // C8 schedule-gate tests
+    // -----------------------------------------------------------------
+
+    /// The C6 ground fixture with a schedule attached.
+    fn scheduled_ground_request(schedule: Option<Vec<(f64, f64)>>) -> CommsSimulationRequest {
+        let mut request = ground_request(None, None);
+        request.schedule = schedule;
+        request
+    }
+
+    /// Assert two responses are fully bit-identical: every f64 telemetry
+    /// channel (`to_bits` tolerance 0), every bool channel, the gate
+    /// events, the windows, and the summary.
+    fn assert_responses_bit_identical(a: &CommsSimulationResponse, b: &CommsSimulationResponse) {
+        let channels = |t: &CommsTelemetry| {
+            [
+                ("times_s", t.times_s.clone()),
+                ("recorder_fill_bits", t.recorder_fill_bits.clone()),
+                ("generation_rate_bps", t.generation_rate_bps.clone()),
+                ("downlink_rate_bps", t.downlink_rate_bps.clone()),
+                ("margin_db", t.margin_db.clone()),
+                (
+                    "cumulative_generated_bits",
+                    t.cumulative_generated_bits.clone(),
+                ),
+                (
+                    "cumulative_downlinked_bits",
+                    t.cumulative_downlinked_bits.clone(),
+                ),
+                ("cumulative_dropped_bits", t.cumulative_dropped_bits.clone()),
+                ("battery_wh", t.battery_wh.clone()),
+                ("solar_input_w", t.solar_input_w.clone()),
+                ("load_w", t.load_w.clone()),
+            ]
+        };
+        for ((name, x), (_, y)) in channels(&a.telemetry).iter().zip(channels(&b.telemetry)) {
+            assert_bits_identical(x, &y, name);
+        }
+        assert_eq!(
+            a.telemetry.capacity_bits.to_bits(),
+            b.telemetry.capacity_bits.to_bits()
+        );
+        assert_eq!(a.telemetry.link_closed, b.telemetry.link_closed);
+        assert_eq!(a.telemetry.transmit_gated, b.telemetry.transmit_gated);
+        assert_eq!(
+            a.telemetry.transmit_gate_events,
+            b.telemetry.transmit_gate_events
+        );
+
+        assert_eq!(a.windows.len(), b.windows.len());
+        for (i, (wa, wb)) in a.windows.iter().zip(&b.windows).enumerate() {
+            assert_eq!(
+                wa.start_epoch_et.to_bits(),
+                wb.start_epoch_et.to_bits(),
+                "window {i} start"
+            );
+            assert_eq!(
+                wa.end_epoch_et.to_bits(),
+                wb.end_epoch_et.to_bits(),
+                "window {i} end"
+            );
+            assert_eq!(
+                wa.duration_s.to_bits(),
+                wb.duration_s.to_bits(),
+                "window {i} duration"
+            );
+            assert_eq!(
+                wa.tca_epoch_et.to_bits(),
+                wb.tca_epoch_et.to_bits(),
+                "window {i} tca epoch"
+            );
+            assert_eq!(
+                wa.tca_range_km.to_bits(),
+                wb.tca_range_km.to_bits(),
+                "window {i} tca range"
+            );
+        }
+
+        let summary_bits = |s: &CommsSimulationSummary| {
+            (
+                [
+                    s.total_generated_bits,
+                    s.total_downlinked_bits,
+                    s.total_dropped_bits,
+                    s.peak_fill_bits,
+                    s.final_fill_bits,
+                ]
+                .map(f64::to_bits),
+                s.pass_count,
+                s.sample_count,
+            )
+        };
+        assert_eq!(summary_bits(&a.summary), summary_bits(&b.summary));
+    }
+
+    /// MILESTONE KEY TEST (C8 gate-seam regression lock, `to_bits`
+    /// tolerance 0): the same request run with `schedule: None` and with
+    /// a schedule covering the whole source span produces bit-identical
+    /// telemetry channels (every f64, every bool), identical windows,
+    /// and an identical summary — the gate seam is exact when the
+    /// schedule excludes nothing.
+    #[test]
+    fn schedule_full_span_bit_identical_to_none() {
+        let baseline = simulate_with_identity_spice(scheduled_ground_request(None))
+            .expect("unscheduled simulate should succeed");
+        let scheduled =
+            simulate_with_identity_spice(scheduled_ground_request(Some(vec![GROUND_SPAN])))
+                .expect("full-span scheduled simulate should succeed");
+
+        // Non-vacuous: the run drains data through the gate.
+        assert!(scheduled.summary.total_downlinked_bits > 0.0);
+        assert_responses_bit_identical(&baseline, &scheduled);
+    }
+
+    /// MILESTONE KEY TEST (scheduled INTERSECT closed, analytic dyadic,
+    /// exact): constant generation, the single RF flyby window, and a
+    /// dyadic-grid schedule `[c, d]` strictly inside it. `link_closed`
+    /// is true exactly at grid samples inside `[c, d]` (both endpoints
+    /// inclusive), the downlinked total equals `drain_rate * dt *
+    /// draining_steps` exactly (the DataFlowSim step convention: a
+    /// sample drains iff gated true and not the final sample), and the
+    /// margin channel is bit-identical to the unscheduled run — the
+    /// schedule never touches the RF chain.
+    #[test]
+    fn scheduled_intersect_closed_analytic() {
+        // Dyadic grid points: 384 = 6 * 64, 640 = 10 * 64.
+        const SCHED: (f64, f64) = (384.0, 640.0);
+
+        let unscheduled = simulate_with_identity_spice(scheduled_ground_request(None))
+            .expect("unscheduled simulate should succeed");
+        assert_eq!(unscheduled.windows.len(), 1, "the flyby is a single pass");
+        let window = &unscheduled.windows[0];
+        assert!(
+            window.start_epoch_et < SCHED.0 && SCHED.1 < window.end_epoch_et,
+            "the schedule must sit strictly inside the RF window \
+             [{}, {}]",
+            window.start_epoch_et,
+            window.end_epoch_et
+        );
+
+        let response = simulate_with_identity_spice(scheduled_ground_request(Some(vec![SCHED])))
+            .expect("scheduled simulate should succeed");
+
+        // The response windows stay the RAW RF-feasible windows.
+        assert_eq!(response.windows.len(), 1);
+        assert_eq!(
+            response.windows[0].start_epoch_et.to_bits(),
+            window.start_epoch_et.to_bits()
+        );
+        assert_eq!(
+            response.windows[0].end_epoch_et.to_bits(),
+            window.end_epoch_et.to_bits()
+        );
+        assert_eq!(response.summary.pass_count, 1);
+
+        // Gate membership: true exactly at grid samples inside [c, d],
+        // both endpoints inclusive (the schedule is strictly inside the
+        // RF window, so the intersection is exactly [c, d]).
+        let telemetry = &response.telemetry;
+        let n = telemetry.len();
+        let mut draining_steps = 0usize;
+        let mut rf_only = 0usize;
+        for i in 0..n {
+            let t_i = GROUND_SPAN.0 + i as f64 * GROUND_STEP_S;
+            let scheduled = t_i >= SCHED.0 && t_i <= SCHED.1;
+            assert_eq!(
+                telemetry.link_closed[i], scheduled,
+                "link_closed[{i}] at t = {t_i}"
+            );
+            if scheduled && i < n - 1 {
+                draining_steps += 1;
+            }
+            if in_any_window(&response.windows, t_i) && !scheduled {
+                rf_only += 1;
+                assert_eq!(
+                    telemetry.downlink_rate_bps[i], 0.0,
+                    "RF-closed but unscheduled sample {i} must not drain"
+                );
+            }
+        }
+        // 384, 448, 512, 576, 640 — five draining step-start samples.
+        assert_eq!(draining_steps, 5, "dyadic schedule step count");
+        assert!(
+            rf_only >= 2,
+            "non-vacuous: {rf_only} RF-closed-but-unscheduled samples"
+        );
+
+        // Exact downlinked total per the DataFlowSim step convention
+        // (the big recorder never starves; overhead efficiency 1.0).
+        assert_eq!(
+            response.summary.total_downlinked_bits.to_bits(),
+            (draining_steps as f64 * BIT_RATE_BPS * GROUND_STEP_S).to_bits(),
+            "downlinked total must equal drain_rate * dt * draining steps exactly"
+        );
+
+        // The schedule never touches the RF chain.
+        assert_bits_identical(
+            &response.telemetry.margin_db,
+            &unscheduled.telemetry.margin_db,
+            "margin_db",
+        );
+    }
+
+    /// An EMPTY schedule is valid and means zero scheduled contact time:
+    /// all-false `link_closed`, a downlinked total of exactly `0.0`, and
+    /// the C6 conservation identity (generated = downlinked + stored +
+    /// dropped) holding exactly at the final sample.
+    #[test]
+    fn empty_schedule_drains_nothing() {
+        let response = simulate_with_identity_spice(scheduled_ground_request(Some(vec![])))
+            .expect("empty-schedule simulate should succeed");
+        let telemetry = &response.telemetry;
+
+        assert!(
+            telemetry.link_closed.iter().all(|&closed| !closed),
+            "the drain gate must never open under an empty schedule"
+        );
+        assert_eq!(
+            response.summary.total_downlinked_bits.to_bits(),
+            0.0_f64.to_bits()
+        );
+
+        // C6 conservation identity, exact at the final sample.
+        let last = telemetry.len() - 1;
+        let stored = telemetry.recorder_fill_bits[last] - telemetry.recorder_fill_bits[0];
+        assert_eq!(
+            telemetry.cumulative_generated_bits[last].to_bits(),
+            (telemetry.cumulative_downlinked_bits[last]
+                + telemetry.cumulative_dropped_bits[last]
+                + stored)
+                .to_bits(),
+            "generated must equal downlinked + dropped + stored exactly"
+        );
+        assert!(
+            response.summary.total_generated_bits > 0.0,
+            "non-vacuous: data must be generated"
+        );
+
+        // The RAW RF-feasible windows still surface.
+        assert_eq!(response.summary.pass_count, 1);
+        assert_eq!(response.windows.len(), 1);
+    }
+
+    /// Unsorted, overlapping schedule intervals are coalesced through
+    /// the single-home interval math: the run is bit-identical to the
+    /// equivalent sorted disjoint single-interval schedule.
+    #[test]
+    fn unsorted_overlapping_schedule_coalesced() {
+        // (448, 704) and (384, 512) overlap and arrive out of order;
+        // their union is (384, 704).
+        let messy = simulate_with_identity_spice(scheduled_ground_request(Some(vec![
+            (448.0, 704.0),
+            (384.0, 512.0),
+        ])))
+        .expect("messy-schedule simulate should succeed");
+        let clean =
+            simulate_with_identity_spice(scheduled_ground_request(Some(vec![(384.0, 704.0)])))
+                .expect("clean-schedule simulate should succeed");
+
+        // Non-vacuous: the gate opens and data flows.
+        assert!(messy.telemetry.link_closed.iter().any(|&closed| closed));
+        assert!(messy.summary.total_downlinked_bits > 0.0);
+        assert_responses_bit_identical(&messy, &clean);
+    }
+
+    /// Rule (g) rejections name `schedule[i]` and the values, and they
+    /// arrive from `request.validate()` alone — before any engine work
+    /// (`expect_rejects` never builds a `Context`).
+    #[test]
+    fn schedule_validation_rejections() {
+        // NaN endpoint names the index and the finiteness rule.
+        let mut request = ground_request(None, None);
+        request.schedule = Some(vec![(0.0, 100.0), (f64::NAN, 200.0)]);
+        expect_rejects(request, &["schedule[1]", "finite", "NaN"]);
+
+        let mut request = ground_request(None, None);
+        request.schedule = Some(vec![(0.0, f64::INFINITY)]);
+        expect_rejects(request, &["schedule[0]", "finite", "inf"]);
+
+        // start not strictly before end: degenerate and inverted.
+        let mut request = ground_request(None, None);
+        request.schedule = Some(vec![(300.0, 300.0)]);
+        expect_rejects(request, &["schedule[0]", "strictly", "(300, 300)"]);
+
+        let mut request = ground_request(None, None);
+        request.schedule = Some(vec![(0.0, 100.0), (500.0, 400.0)]);
+        expect_rejects(request, &["schedule[1]", "strictly", "(500, 400)"]);
+    }
+
+    /// C7 interaction: a powered downlink run with a sub-interval
+    /// schedule respects the power gate and the schedule gate
+    /// simultaneously — downlink happens only at samples that are
+    /// scheduled AND RF-closed AND power-ungated, gated samples drain
+    /// exactly `0.0`, and the analytic step counts hold (dyadic battery:
+    /// 32 Wh headroom / 4 Wh per transmit step = 8 transmit steps).
+    #[test]
+    fn schedule_gate_composes_with_power() {
+        // 384 is a dyadic grid point inside the RF pass; 946 lands just
+        // inside the RF window end (~946.41 s), so the schedule excludes
+        // the pass's first in-window sample (t = 320) and keeps nine
+        // (t = 384..896) — one more than the battery headroom allows.
+        const SCHED: (f64, f64) = (384.0, 946.0);
+        let mut request = powered_ground_request(128.0, 0.25);
+        request.schedule = Some(vec![SCHED]);
+        let response = simulate_with_sun(request, SUN_ECLIPSE_POS_KM)
+            .expect("powered scheduled simulate should succeed");
+        let telemetry = &response.telemetry;
+        let n = telemetry.len();
+        assert_eq!(response.windows.len(), 1, "the flyby is a single pass");
+
+        let mut draining = 0usize;
+        let mut power_gated = 0usize;
+        let mut rf_only = 0usize;
+        for i in 0..n {
+            let t_i = GROUND_SPAN.0 + i as f64 * GROUND_STEP_S;
+            let scheduled = t_i >= SCHED.0 && t_i <= SCHED.1;
+            let rf_closed = in_any_window(&response.windows, t_i);
+            // The composed drain-eligibility gate: scheduled AND closed.
+            assert_eq!(
+                telemetry.link_closed[i],
+                scheduled && rf_closed,
+                "link_closed[{i}] at t = {t_i}"
+            );
+            if rf_closed && !scheduled {
+                rf_only += 1;
+                assert_eq!(
+                    telemetry.downlink_rate_bps[i], 0.0,
+                    "unscheduled sample {i} must not drain"
+                );
+                assert!(
+                    !telemetry.transmit_gated[i],
+                    "unscheduled sample {i} never wants to transmit"
+                );
+            }
+            if telemetry.transmit_gated[i] {
+                power_gated += 1;
+                assert!(
+                    telemetry.link_closed[i],
+                    "power-gated sample {i} implies scheduled AND closed"
+                );
+                assert_eq!(
+                    telemetry.downlink_rate_bps[i], 0.0,
+                    "power-gated sample {i} must drain exactly 0.0"
+                );
+            }
+            if telemetry.downlink_rate_bps[i] > 0.0 {
+                draining += 1;
+                assert!(
+                    scheduled && rf_closed && !telemetry.transmit_gated[i],
+                    "draining sample {i} must be scheduled AND closed AND power-ungated"
+                );
+            }
+        }
+
+        // Analytic counts: t = 320 is RF-closed but unscheduled; the
+        // nine scheduled in-window steps split 8 transmitting (headroom
+        // 32 Wh / 4 Wh per step) + 1 power-gated.
+        assert!(rf_only >= 1, "non-vacuous: {rf_only} unscheduled samples");
+        assert_eq!(draining, 8, "exactly k = 8 scheduled steps transmit");
+        assert_eq!(power_gated, 1, "the ninth scheduled step is power-gated");
+        assert_eq!(
+            response.summary.total_downlinked_bits.to_bits(),
+            (8.0 * BIT_RATE_BPS * GROUND_STEP_S).to_bits(),
+            "the downlinked total must match the composed gate exactly"
         );
     }
 }

@@ -1,5 +1,5 @@
-//! The comms operations: `comms-link-budget`, `comms-contacts`, and
-//! `simulate-comms`.
+//! The comms operations: `comms-link-budget`, `comms-contacts`,
+//! `simulate-comms`, and `comms-schedule`.
 //!
 //! Recipe (mirrors `operations/analysis.rs`): deserialize the envelope
 //! spec into the mirror DTO, lower the shared `propagation` block and run
@@ -63,6 +63,24 @@
 //! the top-level summary always carries `transmit_gate_event_count`
 //! plus the `transmit_gate_events` array.
 //!
+//! C8 adds `comms-schedule`: each constellation spacecraft carries its
+//! own propagation block (the scenarios must share ONE central body) and
+//! contends for the ground terminals' scheduling capacity
+//! (`antenna_count` simultaneous contacts with `setup_s` / `teardown_s`
+//! busy gaps). One C2/C4 contact search per spacecraft-terminal pair
+//! runs through [`ContactBatchService`] in the FROZEN row-major item
+//! order (spacecraft outer, terminals inner, both in input order; any
+//! failed item fails the whole operation with the first error — partial
+//! schedules are never emitted), the flattened opportunities feed the
+//! deterministic [`GreedyPriorityScheduler`] (optional trimming with the
+//! `trim_min_contact_s` floor), and the rows stream every
+//! `scheduled_contact` then every `rejected_opportunity` in schedule
+//! order. C8 also grows `simulate-comms` an optional `schedule` block —
+//! absolute `[start, end]` `et` pairs (typically the `scheduled_contact`
+//! row epochs) gating the recorder drain to scheduled INTERSECT
+//! link-closed intervals; absent means ungated (the exact C6/C7
+//! behavior, regression-locked).
+//!
 //! The operations resolve real body rotations (station geometry), so they
 //! require a full SPICE backend; the analytic `NullSpice` backend is
 //! rejected up front with an actionable message.
@@ -77,11 +95,14 @@ use native_core::{
     },
     comms::{
         AcmConfig, CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService,
-        ContactRequest, ContactResult, ContactSamplePoint, ContactService, ContactSource,
+        ContactBatchItem, ContactBatchItemResult, ContactBatchService, ContactRequest,
+        ContactResult, ContactSamplePoint, ContactScheduler, ContactService, ContactSource,
         CrosslinkSamplePoint, DataGenerationProfile, DopplerTrackableConstraint, GainPattern,
-        GroundTerminalSpec, LinkAnalysisService, LinkBudgetRequest, LinkDirection, LinkEnd,
-        LinkSpec, ModemConfig, RelayContactRequest, RelayContactResult, RelayContactService,
-        RelayEndToEndSample, RelayLegContact, RelayPath, TrackingLimits,
+        GreedyPriorityScheduler, GroundTerminalSpec, LinkAnalysisService, LinkBudgetRequest,
+        LinkDirection, LinkEnd, LinkSpec, MAX_CONTACT_BATCH_SIZE, ModemConfig, RejectedOpportunity,
+        RelayContactRequest, RelayContactResult, RelayContactService, RelayEndToEndSample,
+        RelayLegContact, RelayPath, Schedule, ScheduleMetrics, ScheduledContact, StationCapacity,
+        TrackingLimits,
         link::{LinkBudgetSamplePoint, LinkBudgetSeries},
     },
     dynamics::{propagation::PropagationService, trajectory::Trajectory},
@@ -104,14 +125,14 @@ use serde_json::{Value, json};
 
 use crate::{
     dto::{
-        analysis::AnalysisPropagationDto,
+        analysis::{AccessConfigDto, AnalysisPropagationDto},
         comms::{
-            AcmDto, AntennaDto, CommsContactsDto, CommsLinkBudgetDto, CommsSubsystemDto,
-            DataGenerationDto, GainPatternDto, GroundTerminalDto, LinkDirectionDto,
-            LinkSelectionDto, ModemDto, PolarizationDto, PowerDto, RainPolarizationDto,
-            ReceiverDto, ReceiverNoiseDto, RecorderDto, RelayDto, RelayEndDto, RelayLegDto,
-            RfPropagationDto, SimulateCommsDto, SolarArrayPointingDto, TrackingLimitsDto,
-            TransmitterDto, TransponderDto,
+            AcmDto, AntennaDto, CommsContactsDto, CommsLinkBudgetDto, CommsScheduleDto,
+            CommsSubsystemDto, DataGenerationDto, GainPatternDto, GroundTerminalDto,
+            LinkDirectionDto, LinkSelectionDto, ModemDto, PolarizationDto, PowerDto,
+            RainPolarizationDto, ReceiverDto, ReceiverNoiseDto, RecorderDto, RelayDto, RelayEndDto,
+            RelayLegDto, RfPropagationDto, ScheduleSpacecraftDto, SimulateCommsDto,
+            SolarArrayPointingDto, TrackingLimitsDto, TransmitterDto, TransponderDto,
         },
     },
     error::CliError,
@@ -282,7 +303,12 @@ fn transponders_into_core(
 }
 
 /// Lower a ground terminal: station geometry (degrees in, per the frozen
-/// convention) plus the ground RF chain through the re-validating builders.
+/// convention) plus the ground RF chain through the re-validating
+/// builders, plus the C8 scheduling-capacity fields (`antenna_count` via
+/// `with_antenna_count`, `setup_s` / `teardown_s` via
+/// `with_setup_teardown_s`; the DTO defaults `1` / `0.0` / `0.0`
+/// preserve the pre-C8 behavior, and core validation bubbles for bad
+/// values).
 fn ground_terminal_into_core(
     dto: GroundTerminalDto,
     path: &str,
@@ -300,6 +326,8 @@ fn ground_terminal_into_core(
         .with_antennas(antennas)
         .and_then(|t| t.with_transmitters(transmitters))
         .and_then(|t| t.with_receivers(receivers))
+        .and_then(|t| t.with_antenna_count(dto.antenna_count))
+        .and_then(|t| t.with_setup_teardown_s(dto.setup_s, dto.teardown_s))
         .map_err(|e| CliError::from(e).at(path))
 }
 
@@ -2189,6 +2217,26 @@ fn validate_sim_step(sim_step_s: Option<f64>) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Check the optional C8 `simulate-comms` schedule intervals — the
+/// Context-free structural mirror of the core schedule rule: each
+/// absolute-`et` `[start, end]` pair must be finite with `start`
+/// strictly before `end`; errors anchor at the offending pair. `None`
+/// means ungated by schedule (the exact C6/C7 behavior).
+fn validate_schedule_intervals(schedule: Option<&[[f64; 2]]>) -> Result<(), CliError> {
+    let Some(intervals) = schedule else {
+        return Ok(());
+    };
+    for (i, [start, end]) in intervals.iter().enumerate() {
+        if !start.is_finite() || !end.is_finite() || start >= end {
+            return Err(CliError::validation(format!(
+                "schedule interval must be finite with start < end, got [{start}, {end}]"
+            ))
+            .at(&format!("/spec/schedule/{i}")));
+        }
+    }
+    Ok(())
+}
+
 /// Check the framing/protocol overhead efficiency factor (FROZEN
 /// throughput convention): finite, strictly positive, and at most 1.0
 /// (defaults to 1.0 = no overhead).
@@ -2393,6 +2441,9 @@ pub fn run_simulate_comms(
         serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
     // FROZEN v1 scope gate FIRST, before any lowering: downlink only.
     validate_simulate_comms_direction(&dto.link.direction)?;
+    // C8 schedule gate: the structural interval check runs on the run
+    // path too (run must reject everything validate rejects).
+    validate_schedule_intervals(dto.schedule.as_deref())?;
 
     let terminal = ground_terminal_into_core(dto.ground_terminal, "/spec/ground_terminal")?;
     let spacecraft_comms =
@@ -2453,6 +2504,15 @@ pub fn run_simulate_comms(
             .power
             .map(|power| power_into_core(power, "/spec/power"))
             .transpose()?,
+        // C8 schedule gate: the absolute-`et` `[start, end]` pairs lower
+        // onto core tuples; `None` means ungated by schedule (the exact
+        // C6/C7 behavior, regression-locked).
+        schedule: dto.schedule.map(|intervals| {
+            intervals
+                .into_iter()
+                .map(|[start, end]| (start, end))
+                .collect()
+        }),
     };
 
     let response = CommsSimulationService::simulate(request, ctx).map_err(CliError::from)?;
@@ -2461,12 +2521,13 @@ pub fn run_simulate_comms(
 
 /// Cheap structural validate-time mirror of [`run_simulate_comms`] (no
 /// `Context`, no propagation): the FROZEN downlink-only scope gate, the
-/// shared numeric checks, the optional-block lowerings, the structural
-/// constructor lowering of both RF chains, single-terminal link-end
-/// resolution (reusing [`validate_contact_link_ends`] with a one-element
-/// slice), the generation/recorder lowerings, the optional C7 power
-/// block (its structural lowering plus the Context-free mirror of the
-/// core service's transmitter-key rule), and the propagation block last.
+/// shared numeric checks (including the C8 schedule-interval pairs), the
+/// optional-block lowerings, the structural constructor lowering of both
+/// RF chains, single-terminal link-end resolution (reusing
+/// [`validate_contact_link_ends`] with a one-element slice), the
+/// generation/recorder lowerings, the optional C7 power block (its
+/// structural lowering plus the Context-free mirror of the core
+/// service's transmitter-key rule), and the propagation block last.
 /// `run` repeats these checks implicitly through the core request
 /// validation.
 fn validate_simulate_comms(spec: Value) -> Result<(), CliError> {
@@ -2478,6 +2539,7 @@ fn validate_simulate_comms(spec: Value) -> Result<(), CliError> {
     validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
     validate_sim_step(dto.sim_step_s)?;
     validate_overhead_efficiency(dto.overhead_efficiency)?;
+    validate_schedule_intervals(dto.schedule.as_deref())?;
     validate_rf_propagation(dto.rf_propagation)?;
     if let Some(modem) = dto.modem {
         modem_into_core(modem)?;
@@ -2529,10 +2591,623 @@ pub fn run(
         "comms-link-budget" => run_comms_link_budget(spec, ctx, backend),
         "comms-contacts" => run_comms_contacts(spec, ctx, backend),
         "simulate-comms" => run_simulate_comms(spec, ctx, backend),
+        "comms-schedule" => run_comms_schedule(spec, ctx, backend),
         other => Err(CliError::unsupported(format!(
             "operation '{other}' is not a comms operation"
         ))),
     }
+}
+
+// ── comms-schedule (C8) ──────────────────────────────────────────────────────
+
+/// Check the C8 spacecraft list: at least one entry, unique non-empty
+/// ids (scheduled-contact rows and the per-spacecraft volumes are
+/// attributed by spacecraft id), and finite priorities; per-entry error
+/// paths.
+fn validate_schedule_spacecraft_entries(
+    spacecraft: &[ScheduleSpacecraftDto],
+) -> Result<(), CliError> {
+    if spacecraft.is_empty() {
+        return Err(
+            CliError::validation("comms-schedule requires at least one spacecraft")
+                .at("/spec/spacecraft"),
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (i, sc) in spacecraft.iter().enumerate() {
+        if sc.id.trim().is_empty() {
+            return Err(CliError::validation(
+                "spacecraft id must be non-empty (scheduled-contact rows are attributed by \
+                 spacecraft id)",
+            )
+            .at(&format!("/spec/spacecraft/{i}/id")));
+        }
+        if !seen.insert(sc.id.clone()) {
+            return Err(CliError::validation(format!(
+                "duplicate spacecraft id '{}': scheduled-contact rows and the per-spacecraft \
+                 volume summary are attributed by spacecraft id, so every spacecraft needs a \
+                 unique one",
+                sc.id
+            ))
+            .at(&format!("/spec/spacecraft/{i}/id")));
+        }
+        if !sc.priority.is_finite() {
+            return Err(CliError::validation(format!(
+                "spacecraft priority must be finite, got {}",
+                sc.priority
+            ))
+            .at(&format!("/spec/spacecraft/{i}/priority")));
+        }
+    }
+    Ok(())
+}
+
+/// Check the optional C8 trimming floor: when present it must be finite
+/// and strictly positive (`None` disables trimming — blocked
+/// opportunities are rejected whole).
+fn validate_trim_floor(trim_min_contact_s: Option<f64>) -> Result<(), CliError> {
+    if let Some(floor) = trim_min_contact_s
+        && (!floor.is_finite() || floor <= 0.0)
+    {
+        return Err(CliError::validation(format!(
+            "trim_min_contact_s must be finite and strictly positive, got {floor}"
+        ))
+        .at("/spec/trim_min_contact_s"));
+    }
+    Ok(())
+}
+
+/// Enforce the shared link selection on EVERY spacecraft-terminal pair
+/// (C8): per spacecraft, [`validate_contact_link_ends`] checks the
+/// spacecraft-side element against that spacecraft's RF chain and the
+/// ground-side element against every terminal. A spacecraft-end failure
+/// (anchored under `/spec/link` by the shared helper) is re-anchored at
+/// the offending spacecraft's comms block, naming the spacecraft id;
+/// per-terminal failures keep their `/spec/ground_terminals/i` paths.
+fn validate_schedule_link_ends(
+    link: &LinkSelectionDto,
+    direction: LinkDirection,
+    terminals: &[GroundTerminalSpec],
+    spacecraft: &[LoweredScheduleSpacecraft],
+) -> Result<(), CliError> {
+    for (i, sc) in spacecraft.iter().enumerate() {
+        validate_contact_link_ends(link, direction, terminals, &sc.comms).map_err(|e| {
+            if e.path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("/spec/link"))
+            {
+                let message = format!("spacecraft '{}': {}", sc.id, e.message);
+                CliError::new(e.kind, message).at(&format!("/spec/spacecraft/{i}/comms"))
+            } else {
+                e
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// One structurally lowered constellation spacecraft: its id, scheduling
+/// priority, still-raw propagation DTO (propagated only on the run
+/// path), and lowered RF chain.
+struct LoweredScheduleSpacecraft {
+    id: String,
+    priority: f64,
+    propagation: AnalysisPropagationDto,
+    comms: CommsSubsystem,
+}
+
+/// The structurally lowered `comms-schedule` inputs: everything the
+/// Context-free chain shared by `validate` and `run` produces (no
+/// propagation, no contact batch, no scheduling).
+struct LoweredCommsSchedule {
+    spacecraft: Vec<LoweredScheduleSpacecraft>,
+    terminals: Vec<GroundTerminalSpec>,
+    link: LinkSelectionDto,
+    direction: LinkDirection,
+    rf_propagation: RfPropagationConfig,
+    modem: Option<ModemConfig>,
+    central_mu_km3_s2: Option<f64>,
+    closure_threshold_db: f64,
+    time_span_et_s: Option<[f64; 2]>,
+    sample_step_s: f64,
+    config: Option<AccessConfigDto>,
+    trim_min_contact_s: Option<f64>,
+}
+
+/// The shared Context-free structural chain of `comms-schedule` (both
+/// the `validate` surface and the front of `run`): spacecraft-list
+/// checks, the structural contact-batch cap (spacecraft count times
+/// terminal count is exactly the batch item count, so the core
+/// `MAX_CONTACT_BATCH_SIZE` is mirrored here — `validate` and `run`
+/// both reject an oversized product BEFORE any propagation), terminal
+/// lowering (including the C8 capacity fields) with unique station ids,
+/// the shared numeric checks, the trimming floor, per-spacecraft
+/// RF-chain lowering, per-pair link-end resolution, and the modem/RF
+/// lowering with the carrier cross-check exactly as `validate` does for
+/// `comms-contacts`.
+fn lower_comms_schedule(dto: CommsScheduleDto) -> Result<LoweredCommsSchedule, CliError> {
+    validate_schedule_spacecraft_entries(&dto.spacecraft)?;
+    if dto.ground_terminals.is_empty() {
+        return Err(
+            CliError::validation("comms-schedule requires at least one ground terminal")
+                .at("/spec/ground_terminals"),
+        );
+    }
+    // Structural mirror of the core contact-batch cap: the batch item
+    // count is exactly spacecraft x terminals, computable here without
+    // any Context, so an oversized request fails loudly at validate
+    // time (and on the run path BEFORE the expensive constellation
+    // propagation) with an anchored path.
+    let batch_item_count = dto
+        .spacecraft
+        .len()
+        .saturating_mul(dto.ground_terminals.len());
+    if batch_item_count > MAX_CONTACT_BATCH_SIZE {
+        return Err(CliError::validation(format!(
+            "comms-schedule contact batch size ({} spacecraft x {} ground terminals = \
+             {batch_item_count} contact searches) exceeds the supported limit of \
+             {MAX_CONTACT_BATCH_SIZE}",
+            dto.spacecraft.len(),
+            dto.ground_terminals.len()
+        ))
+        .at("/spec/spacecraft"));
+    }
+    let terminals: Vec<GroundTerminalSpec> = dto
+        .ground_terminals
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| ground_terminal_into_core(t, &format!("/spec/ground_terminals/{i}")))
+        .collect::<Result<_, _>>()?;
+    validate_unique_station_ids(&terminals)?;
+    validate_link_numbers(&dto.link)?;
+    validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
+    validate_closure_threshold(dto.closure_threshold_db)?;
+    validate_trim_floor(dto.trim_min_contact_s)?;
+    let spacecraft: Vec<LoweredScheduleSpacecraft> = dto
+        .spacecraft
+        .into_iter()
+        .enumerate()
+        .map(|(i, sc)| {
+            let comms =
+                comms_subsystem_into_core(sc.comms, &format!("/spec/spacecraft/{i}/comms"))?;
+            Ok(LoweredScheduleSpacecraft {
+                id: sc.id,
+                priority: sc.priority,
+                propagation: sc.propagation,
+                comms,
+            })
+        })
+        .collect::<Result<_, CliError>>()?;
+    let direction = direction_into_core(&dto.link.direction);
+    validate_schedule_link_ends(&dto.link, direction, &terminals, &spacecraft)?;
+    // Modem / RF lowering with the carrier cross-check, exactly as
+    // `validate_comms_contacts` does — every resolved transmitting
+    // carrier is checked against the RF model's frequency-validity
+    // windows (downlink: each spacecraft's transmitter; uplink: each
+    // terminal's own transmitter).
+    let rf_propagation = validate_rf_propagation(dto.rf_propagation)?;
+    match direction {
+        LinkDirection::Downlink => {
+            for sc in &spacecraft {
+                if let Some(tx) = sc.comms.transmitter(&dto.link.transmitter) {
+                    validate_rf_carrier(&rf_propagation, tx.frequency_hz())?;
+                }
+            }
+        }
+        LinkDirection::Uplink => {
+            for terminal in &terminals {
+                if let Some(tx) = terminal.transmitter(&dto.link.transmitter) {
+                    validate_rf_carrier(&rf_propagation, tx.frequency_hz())?;
+                }
+            }
+        }
+        // Defensive: unreachable from JSON (LinkDirectionDto has only
+        // uplink/downlink).
+        LinkDirection::Crosslink => {
+            return Err(CliError::validation(
+                "comms-schedule link.direction must be 'uplink' or 'downlink'",
+            )
+            .at("/spec/link/direction"));
+        }
+    }
+    if let Some(mu_km3_s2) = dto.central_mu_km3_s2 {
+        validate_explicit_central_mu(mu_km3_s2)?;
+    }
+    let modem = dto.modem.map(modem_into_core).transpose()?;
+    Ok(LoweredCommsSchedule {
+        spacecraft,
+        terminals,
+        link: dto.link,
+        direction,
+        rf_propagation,
+        modem,
+        central_mu_km3_s2: dto.central_mu_km3_s2,
+        closure_threshold_db: dto.closure_threshold_db,
+        time_span_et_s: dto.time_span_et_s,
+        sample_step_s: dto.sample_step_s,
+        config: dto.config,
+        trim_min_contact_s: dto.trim_min_contact_s,
+    })
+}
+
+/// One propagated constellation spacecraft on the `run` path.
+struct PropagatedScheduleSpacecraft {
+    id: String,
+    priority: f64,
+    comms: CommsSubsystem,
+    trajectory: Trajectory,
+}
+
+/// One scheduled contact of a `comms-schedule` run
+/// (`kind = "scheduled_contact"`), in schedule order before every
+/// `rejected_opportunity` row. Mirror of the core [`ScheduledContact`].
+#[derive(Debug, Serialize)]
+pub struct ScheduledContactRowDto {
+    /// Row discriminator, always `"scheduled_contact"`.
+    pub kind: String,
+    /// Spacecraft id of the placed opportunity.
+    pub spacecraft_id: String,
+    /// Ground station id of the placed opportunity.
+    pub station_id: String,
+    /// Zero-based antenna index at the station (deterministic first-free
+    /// assignment).
+    pub antenna_index: usize,
+    /// Scheduled contact start, absolute `et` seconds (possibly trimmed).
+    pub start_et_s: f64,
+    /// Scheduled contact end, absolute `et` seconds (possibly trimmed).
+    pub end_et_s: f64,
+    /// Scheduled contact duration, seconds (`end_et_s - start_et_s`).
+    pub duration_s: f64,
+    /// Antenna busy start, `start_et_s - setup_s`.
+    pub busy_start_et_s: f64,
+    /// Antenna busy end, `end_et_s + teardown_s`.
+    pub busy_end_et_s: f64,
+    /// Whether the contact was trimmed from its opportunity window.
+    pub trimmed: bool,
+    /// Scheduling priority of the placed opportunity.
+    pub priority: f64,
+    /// Mean achievable information rate over the opportunity, bit/s.
+    pub mean_rate_bps: f64,
+    /// Peak achievable information rate over the opportunity, bit/s.
+    pub peak_rate_bps: f64,
+    /// Scheduled volume, bits (`mean_rate_bps * (end - start)`).
+    pub scheduled_volume_bits: f64,
+}
+
+/// One rejected opportunity of a `comms-schedule` run
+/// (`kind = "rejected_opportunity"`), in schedule order after every
+/// `scheduled_contact` row. Mirror of the core [`RejectedOpportunity`].
+#[derive(Debug, Serialize)]
+pub struct RejectedOpportunityRowDto {
+    /// Row discriminator, always `"rejected_opportunity"`.
+    pub kind: String,
+    /// Spacecraft id of the rejected opportunity.
+    pub spacecraft_id: String,
+    /// Ground station id of the rejected opportunity.
+    pub station_id: String,
+    /// Opportunity window start, absolute `et` seconds.
+    pub start_et_s: f64,
+    /// Opportunity window end, absolute `et` seconds.
+    pub end_et_s: f64,
+    /// Opportunity window duration, seconds.
+    pub duration_s: f64,
+    /// Scheduling priority of the rejected opportunity.
+    pub priority: f64,
+    /// Mean achievable information rate over the window, bit/s.
+    pub mean_rate_bps: f64,
+    /// Peak achievable information rate over the window, bit/s.
+    pub peak_rate_bps: f64,
+    /// Stable snake_case rejection reason (the core
+    /// `RejectionReason::as_str` value): `"no_free_antenna"`,
+    /// `"spacecraft_busy"`, or `"trim_below_floor"`.
+    pub reason: String,
+}
+
+fn scheduled_contact_row(contact: &ScheduledContact) -> ScheduledContactRowDto {
+    ScheduledContactRowDto {
+        kind: "scheduled_contact".to_string(),
+        spacecraft_id: contact.spacecraft_id.clone(),
+        station_id: contact.station_id.clone(),
+        antenna_index: contact.antenna_index,
+        start_et_s: contact.start_et_s,
+        end_et_s: contact.end_et_s,
+        duration_s: contact.end_et_s - contact.start_et_s,
+        busy_start_et_s: contact.busy_start_et_s,
+        busy_end_et_s: contact.busy_end_et_s,
+        trimmed: contact.trimmed,
+        priority: contact.priority,
+        mean_rate_bps: contact.mean_rate_bps,
+        peak_rate_bps: contact.peak_rate_bps,
+        scheduled_volume_bits: contact.scheduled_volume_bits,
+    }
+}
+
+fn rejected_opportunity_row(rejected: &RejectedOpportunity) -> RejectedOpportunityRowDto {
+    let opportunity = &rejected.opportunity;
+    RejectedOpportunityRowDto {
+        kind: "rejected_opportunity".to_string(),
+        spacecraft_id: opportunity.spacecraft_id.clone(),
+        station_id: opportunity.station_id.clone(),
+        start_et_s: opportunity.start_et_s,
+        end_et_s: opportunity.end_et_s,
+        duration_s: opportunity.duration_s(),
+        priority: opportunity.priority,
+        mean_rate_bps: opportunity.mean_rate_bps,
+        peak_rate_bps: opportunity.peak_rate_bps,
+        reason: rejected.reason.as_str().to_string(),
+    }
+}
+
+/// Build the `comms-schedule` output. Row order: every
+/// `scheduled_contact` row in schedule order, then every
+/// `rejected_opportunity` row in schedule order; the `kind` field
+/// discriminates. The top-level json carries counts, the scalar metrics,
+/// the metrics horizon, and the per-station / per-spacecraft summary
+/// arrays ONLY (no duplicated row vectors — the frozen convention,
+/// mirroring `build_access_output`).
+fn build_comms_schedule_output(
+    spacecraft_count: usize,
+    station_count: usize,
+    schedule: &Schedule,
+    metrics: &ScheduleMetrics,
+    time_span: (f64, f64),
+) -> Result<OperationOutput, CliError> {
+    let mut rows: Vec<Value> =
+        Vec::with_capacity(schedule.contacts.len() + schedule.rejected.len());
+    for contact in &schedule.contacts {
+        rows.push(serde_json::to_value(scheduled_contact_row(contact)).map_err(CliError::from)?);
+    }
+    for rejected in &schedule.rejected {
+        rows.push(
+            serde_json::to_value(rejected_opportunity_row(rejected)).map_err(CliError::from)?,
+        );
+    }
+    let total_scheduled_volume_bits: f64 = schedule
+        .contacts
+        .iter()
+        .map(|c| c.scheduled_volume_bits)
+        .sum();
+    let station_utilization: Vec<Value> = metrics
+        .station_utilization
+        .iter()
+        .map(|s| {
+            json!({
+                "station_id": s.station_id,
+                "scheduled_contacts": s.scheduled_contacts,
+                "busy_s": s.busy_s,
+                "utilization": s.utilization,
+            })
+        })
+        .collect();
+    let spacecraft_volume: Vec<Value> = metrics
+        .spacecraft_volume
+        .iter()
+        .map(|s| {
+            json!({
+                "spacecraft_id": s.spacecraft_id,
+                "scheduled_contacts": s.scheduled_contacts,
+                "scheduled_volume_bits": s.scheduled_volume_bits,
+            })
+        })
+        .collect();
+    let json = json!({
+        "ok": true,
+        "operation": "comms-schedule",
+        "spacecraft_count": spacecraft_count,
+        "station_count": station_count,
+        "opportunity_count": schedule.contacts.len() + schedule.rejected.len(),
+        "scheduled_count": metrics.scheduled_count,
+        "rejected_count": metrics.rejected_count,
+        "conflict_count": metrics.conflict_count,
+        "satisfied_fraction": metrics.satisfied_fraction,
+        "total_scheduled_volume_bits": total_scheduled_volume_bits,
+        "time_span_et_s": [time_span.0, time_span.1],
+        "station_utilization": station_utilization,
+        "spacecraft_volume": spacecraft_volume,
+    });
+    Ok(OperationOutput {
+        json,
+        rows: Some(rows),
+    })
+}
+
+/// Deserialize, lower, run, and shape the `comms-schedule` operation
+/// (C8): one C2/C4 contact search per spacecraft-terminal pair through
+/// the rayon [`ContactBatchService`], then the deterministic
+/// [`GreedyPriorityScheduler`] against per-terminal capacity, then
+/// [`ScheduleMetrics`] over the shared time span.
+///
+/// FROZEN rules: batch items in row-major order — spacecraft OUTER
+/// (input order), terminals INNER (input order); ANY failed batch item
+/// fails the whole operation with the FIRST error in input order
+/// (partial schedules from failed engines are never emitted); every
+/// spacecraft scenario must share ONE central body (the C4 central-mu
+/// precedence then resolves once from the shared body); the default
+/// time span is the INTERSECTION of the per-spacecraft absolute
+/// trajectory spans.
+fn run_comms_schedule(
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    require_full_backend("comms-schedule", backend)?;
+    let dto: CommsScheduleDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    let lowered = lower_comms_schedule(dto)?;
+
+    // Propagate each spacecraft in input order; every scenario must
+    // share ONE central body (the pairwise contact grid shares a single
+    // resolved Doppler-rate mu).
+    let describe = |central: &Option<String>| {
+        central.clone().map_or_else(
+            || "no central body".to_string(),
+            |b| format!("central body '{b}'"),
+        )
+    };
+    let mut propagated: Vec<PropagatedScheduleSpacecraft> =
+        Vec::with_capacity(lowered.spacecraft.len());
+    let mut shared_central: Option<(String, Option<String>)> = None;
+    for sc in lowered.spacecraft {
+        let (trajectory, scenario) = propagate_trajectory(sc.propagation, ctx)?;
+        let central: Option<String> = scenario
+            .central_body()
+            .map(|body| body.as_str().to_string());
+        drop(scenario);
+        match &shared_central {
+            None => shared_central = Some((sc.id.clone(), central)),
+            Some((first_id, first_central)) => {
+                if &central != first_central {
+                    return Err(CliError::validation(format!(
+                        "comms-schedule requires every spacecraft scenario to share one central \
+                         body: spacecraft '{first_id}' has {}, but spacecraft '{}' has {}",
+                        describe(first_central),
+                        sc.id,
+                        describe(&central)
+                    ))
+                    .at("/spec/spacecraft"));
+                }
+            }
+        }
+        propagated.push(PropagatedScheduleSpacecraft {
+            id: sc.id,
+            priority: sc.priority,
+            comms: sc.comms,
+            trajectory,
+        });
+    }
+    // Defensive: the structural chain rejected an empty spacecraft list.
+    let Some((_, central)) = shared_central else {
+        return Err(
+            CliError::validation("comms-schedule requires at least one spacecraft")
+                .at("/spec/spacecraft"),
+        );
+    };
+    let central_mu_km3_s2 = resolve_central_mu(lowered.central_mu_km3_s2, central.as_deref())?;
+
+    // Time span: an explicit window wins; otherwise the INTERSECTION of
+    // the per-spacecraft absolute trajectory spans (max of starts, min
+    // of ends).
+    let time_span = match lowered.time_span_et_s {
+        Some([start, end]) => (start, end),
+        None => {
+            let mut span: Option<(f64, f64)> = None;
+            for sc in &propagated {
+                let candidate = absolute_trajectory_span(&sc.trajectory)?;
+                span = Some(match span {
+                    None => candidate,
+                    Some((start, end)) => (start.max(candidate.0), end.min(candidate.1)),
+                });
+            }
+            // Defensive: the structural chain rejected an empty list.
+            let Some((start, end)) = span else {
+                return Err(CliError::validation(
+                    "comms-schedule requires at least one spacecraft",
+                )
+                .at("/spec/spacecraft"));
+            };
+            if start >= end {
+                return Err(CliError::validation(format!(
+                    "derived schedule time span [{start}, {end}] is empty: the spacecraft \
+                     trajectory spans do not intersect; set time_span_et_s explicitly"
+                ))
+                .at("/spec/time_span_et_s"));
+            }
+            (start, end)
+        }
+    };
+
+    // Batch items in the FROZEN row-major order: spacecraft OUTER (input
+    // order), terminals INNER (input order); each item wraps one C2/C4
+    // contact request exactly as `run_comms_contacts` builds per
+    // terminal.
+    let mut items: Vec<ContactBatchItem> =
+        Vec::with_capacity(propagated.len() * lowered.terminals.len());
+    for sc in &propagated {
+        for terminal in &lowered.terminals {
+            items.push(ContactBatchItem {
+                spacecraft_id: sc.id.clone(),
+                priority: sc.priority,
+                request: ContactRequest {
+                    link: LinkBudgetRequest {
+                        trajectory: sc.trajectory.clone(),
+                        terminal: terminal.clone(),
+                        spacecraft_comms: sc.comms.clone(),
+                        direction: lowered.direction,
+                        transmitter: lowered.link.transmitter.clone(),
+                        receiver: lowered.link.receiver.clone(),
+                        bit_rate_bps: lowered.link.bit_rate_bps,
+                        required_ebn0_db: lowered.link.required_ebn0_db,
+                        time_span,
+                        sample_step_s: lowered.sample_step_s,
+                        // `RfPropagationConfig` is `Copy`: the one lowered
+                        // config is shared by every pair.
+                        rf_propagation: lowered.rf_propagation,
+                        central_mu_km3_s2,
+                        modem: lowered.modem.clone(),
+                    },
+                    closure_threshold_db: lowered.closure_threshold_db,
+                    access_config: access_config_into_core(lowered.config.clone()),
+                },
+            });
+        }
+    }
+
+    // Run the batch; FROZEN: any failed item fails the whole operation
+    // with the FIRST error in input order (partial schedules from failed
+    // engines are not emitted). Opportunities flatten in item order.
+    let response = ContactBatchService::run(items, ctx).map_err(CliError::from)?;
+    let mut opportunities = Vec::new();
+    for result in response.results {
+        match result {
+            ContactBatchItemResult::Ok(item) => opportunities.extend(item.opportunities),
+            ContactBatchItemResult::Err(e) => return Err(CliError::from(e)),
+        }
+    }
+
+    // Deterministic greedy scheduling against per-terminal capacity
+    // (input order), then the metrics over the shared horizon.
+    let scheduler = match lowered.trim_min_contact_s {
+        Some(floor) => GreedyPriorityScheduler::with_trimming(floor)
+            .map_err(|e| CliError::from(e).at("/spec/trim_min_contact_s"))?,
+        None => GreedyPriorityScheduler::new(),
+    };
+    let capacities: Vec<StationCapacity> = lowered
+        .terminals
+        .iter()
+        .map(StationCapacity::from_terminal)
+        .collect();
+    let schedule = scheduler
+        .schedule(&opportunities, &capacities)
+        .map_err(CliError::from)?;
+    let metrics =
+        ScheduleMetrics::compute(&schedule, &capacities, time_span).map_err(CliError::from)?;
+
+    build_comms_schedule_output(
+        propagated.len(),
+        lowered.terminals.len(),
+        &schedule,
+        &metrics,
+        time_span,
+    )
+}
+
+/// Cheap structural validate-time mirror of [`run_comms_schedule`] (no
+/// `Context`, no propagation, no batch, no scheduling): the full
+/// [`lower_comms_schedule`] chain, then the structural constructor
+/// lowering of every spacecraft's propagation block. `run` repeats these
+/// checks implicitly through the shared chain and the core request
+/// validation.
+fn validate_comms_schedule(spec: Value) -> Result<(), CliError> {
+    let dto: CommsScheduleDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    let lowered = lower_comms_schedule(dto)?;
+    for (i, sc) in lowered.spacecraft.into_iter().enumerate() {
+        analysis_propagation_into_core(
+            sc.propagation,
+            &format!("/spec/spacecraft/{i}/propagation"),
+        )?;
+    }
+    Ok(())
 }
 
 // ── Validation ────────────────────────────────────────────────────────────────
@@ -2679,6 +3354,7 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             Ok(())
         }
         "simulate-comms" => validate_simulate_comms(spec),
+        "comms-schedule" => validate_comms_schedule(spec),
         other => Err(CliError::unsupported(format!(
             "operation '{other}' is not a comms operation"
         ))),
@@ -2693,6 +3369,7 @@ pub fn example(operation: &str) -> Option<Value> {
         "comms-link-budget" => Some(comms_link_budget_example()),
         "comms-contacts" => Some(comms_contacts_example()),
         "simulate-comms" => Some(simulate_comms_example()),
+        "comms-schedule" => Some(comms_schedule_example()),
         _ => None,
     }
 }
@@ -2935,6 +3612,101 @@ fn simulate_comms_example() -> Value {
             "closure_threshold_db": 3.0,
             "sample_step_s": 60.0,
             "overhead_efficiency": 0.96
+        }
+    })
+}
+
+/// Canonical `comms-schedule` example (C8): a two-spacecraft
+/// constellation contending for one DSS-14-like terminal with a single
+/// antenna, 120 s / 60 s setup/teardown gaps, and a 120 s trimming
+/// floor; sat-a (priority 2.0) wins contested opportunities over sat-b
+/// (priority 1.0) under the deterministic greedy priority scheduler.
+/// The two spacecraft share the scenario content (the required shared
+/// central body) and differ only in initial state — sat-b flies the
+/// same circular LEO a quarter orbit ahead.
+fn comms_schedule_example() -> Value {
+    let spacecraft_comms = json!({
+        "antennas": [{
+            "name": "hga",
+            "boresight_b": [0.0, 0.0, 1.0],
+            "reference_b": [1.0, 0.0, 0.0],
+            "pattern": {
+                "type": "gaussian",
+                "peak_gain_dbi": 27.0,
+                "half_power_beamwidth_deg": 4.0
+            },
+            "polarization": "rhcp"
+        }],
+        "transmitters": [{
+            "name": "x-tx",
+            "frequency_hz": 8.425e9,
+            "rf_power_w": 20.0,
+            "line_loss_db": 1.5,
+            "antenna": "hga"
+        }]
+    });
+    // sat-b: identical scenario/options blocks, phase-shifted initial
+    // state (same circular orbit, a quarter orbit ahead).
+    let mut propagation_b = crate::operations::analysis::leo_propagation_block();
+    propagation_b["initial_state"]["layout"]["position_km"] = json!([0.0, 6678.0, 0.0]);
+    propagation_b["initial_state"]["layout"]["velocity_kms"] = json!([-7.72585, 0.0, 0.0]);
+    json!({
+        "schema_version": "1",
+        "operation": "comms-schedule",
+        "spec": {
+            "spacecraft": [
+                {
+                    "id": "sat-a",
+                    "priority": 2.0,
+                    "propagation": crate::operations::analysis::leo_propagation_block(),
+                    "comms": spacecraft_comms
+                },
+                {
+                    "id": "sat-b",
+                    "priority": 1.0,
+                    "propagation": propagation_b,
+                    "comms": spacecraft_comms
+                }
+            ],
+            "ground_terminals": [{
+                "station": {
+                    "id": "dss-14",
+                    "lat_deg": 35.426,
+                    "lon_deg": -116.89,
+                    "alt_km": 1.002,
+                    "min_elevation_deg": 6.0
+                },
+                "antennas": [{
+                    "name": "dish-34m",
+                    "boresight_b": [0.0, 0.0, 1.0],
+                    "reference_b": [1.0, 0.0, 0.0],
+                    "pattern": {
+                        "type": "parabolic",
+                        "diameter_m": 34.0,
+                        "aperture_efficiency": 0.7
+                    },
+                    "polarization": "rhcp"
+                }],
+                "receivers": [{
+                    "name": "x-down",
+                    "antenna": "dish-34m",
+                    "noise": { "type": "system_noise_temperature", "temp_k": 21.0 },
+                    "line_loss_db": 0.2
+                }],
+                "antenna_count": 1,
+                "setup_s": 120.0,
+                "teardown_s": 60.0
+            }],
+            "link": {
+                "direction": "downlink",
+                "transmitter": "x-tx",
+                "receiver": "x-down",
+                "bit_rate_bps": 1.0e6,
+                "required_ebn0_db": 4.4
+            },
+            "closure_threshold_db": 3.0,
+            "sample_step_s": 60.0,
+            "trim_min_contact_s": 120.0
         }
     })
 }
@@ -4993,8 +5765,7 @@ mod tests {
     fn simulate_comms_accepts_well_formed_power_block() {
         let mut spec = simulate_example_spec();
         spec["power"] = power_block();
-        validate("simulate-comms", spec)
-            .expect("a sun-tracking power block should validate");
+        validate("simulate-comms", spec).expect("a sun-tracking power block should validate");
 
         let mut spec = simulate_example_spec();
         spec["power"] = power_block();
@@ -5002,8 +5773,7 @@ mod tests {
             "type": "body_fixed_lvlh",
             "normal_lvlh": [0.0, 0.0, 1.0]
         });
-        validate("simulate-comms", spec)
-            .expect("a body-fixed-LVLH power block should validate");
+        validate("simulate-comms", spec).expect("a body-fixed-LVLH power block should validate");
     }
 
     /// Component-level power rejections anchor at the offending
@@ -5062,11 +5832,7 @@ mod tests {
         let mut spec = simulate_example_spec();
         spec["power"] = power_block();
         spec["power"]["loads"]["base_load_w"] = json!(-1.0);
-        expect_power_rejection(
-            spec,
-            "/spec/power/loads",
-            &["base_load_w", "non-negative"],
-        );
+        expect_power_rejection(spec, "/spec/power/loads", &["base_load_w", "non-negative"]);
 
         // Duplicate transmit-load transmitter names: the loads sub-path,
         // naming the duplicate.
@@ -5290,6 +6056,588 @@ mod tests {
         );
         assert!(
             err.message.contains("simulate-comms"),
+            "message must name the operation, got: {}",
+            err.message
+        );
+    }
+
+    // ── comms-schedule (C8) ──────────────────────────────────────────────────
+
+    use native_core::comms::{
+        ContactOpportunity, RejectionReason, SpacecraftVolume, StationUtilization,
+    };
+
+    fn schedule_example_spec() -> Value {
+        comms_schedule_example()["spec"].clone()
+    }
+
+    /// MILESTONE KEY TEST (C8 transport): the canonical `comms-schedule`
+    /// example — two spacecraft with distinct priorities and initial
+    /// states contending for one capacity-limited terminal, with the
+    /// trimming floor set — passes the full Context-free validate chain
+    /// (also auto-covered by `roundtrip_examples.rs` on both feature
+    /// builds).
+    #[test]
+    fn comms_schedule_example_validates() {
+        validate("comms-schedule", schedule_example_spec())
+            .expect("canonical comms-schedule example spec should validate");
+    }
+
+    /// MILESTONE KEY TEST (C8 transport): the canonical `simulate-comms`
+    /// example is byte-locked to the pre-C8 shape — it carries NO
+    /// `schedule` key (absent means ungated by schedule, the exact C6/C7
+    /// behavior) and still passes the full validate chain (the C7
+    /// no-power-key precedent).
+    #[test]
+    fn simulate_comms_example_locks_no_schedule_key() {
+        let spec = simulate_example_spec();
+        assert!(
+            spec.as_object()
+                .expect("spec should be an object")
+                .get("schedule")
+                .is_none(),
+            "the canonical simulate-comms example must NOT carry a schedule key"
+        );
+        validate("simulate-comms", spec)
+            .expect("the schedule-free canonical example spec should validate");
+    }
+
+    /// Spacecraft-list rejections: empty list, duplicate ids, NaN
+    /// priority (unreachable from JSON, so checked through the helper),
+    /// and a stray key inside an entry (`deny_unknown_fields`).
+    #[test]
+    fn comms_schedule_rejects_bad_spacecraft_entries() {
+        // Empty spacecraft list.
+        let mut spec = schedule_example_spec();
+        spec["spacecraft"] = json!([]);
+        let err =
+            validate("comms-schedule", spec).expect_err("empty spacecraft list must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/spacecraft"));
+
+        // Duplicate spacecraft ids anchor at the second occurrence.
+        let mut spec = schedule_example_spec();
+        spec["spacecraft"][1]["id"] = json!("sat-a");
+        let err =
+            validate("comms-schedule", spec).expect_err("duplicate spacecraft id must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/spacecraft/1/id"));
+        assert!(
+            err.message.contains("duplicate") && err.message.contains("sat-a"),
+            "message must name the duplicate id, got: {}",
+            err.message
+        );
+
+        // Empty id.
+        let mut spec = schedule_example_spec();
+        spec["spacecraft"][0]["id"] = json!("  ");
+        let err =
+            validate("comms-schedule", spec).expect_err("blank spacecraft id must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/spacecraft/0/id"));
+
+        // NaN priority is unreachable from JSON (json! rejects NaN), so
+        // the list checker is exercised directly on hand-built entries.
+        let sat_a: ScheduleSpacecraftDto =
+            serde_json::from_value(schedule_example_spec()["spacecraft"][0].clone())
+                .expect("example entry should deserialize");
+        let mut sat_b: ScheduleSpacecraftDto =
+            serde_json::from_value(schedule_example_spec()["spacecraft"][1].clone())
+                .expect("example entry should deserialize");
+        sat_b.priority = f64::NAN;
+        let err = validate_schedule_spacecraft_entries(&[sat_a, sat_b])
+            .expect_err("NaN priority must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/spacecraft/1/priority"));
+        assert!(
+            err.message.contains("priority"),
+            "message must name the field, got: {}",
+            err.message
+        );
+
+        // `deny_unknown_fields` holds inside a spacecraft entry.
+        let mut spec = schedule_example_spec();
+        spec["spacecraft"][0]["thruster"] = json!("main");
+        let err = validate("comms-schedule", spec)
+            .expect_err("a stray key inside a spacecraft entry must fail deserialization");
+        assert_eq!(err.kind, ErrorKind::Parse);
+        assert_eq!(err.path.as_deref(), Some("/spec"));
+        assert!(
+            err.message.contains("thruster"),
+            "message must name the unknown field, got: {}",
+            err.message
+        );
+    }
+
+    /// Terminal rejections: empty list, duplicate station ids, and bad
+    /// C8 capacity fields (`antenna_count` 0, negative `setup_s`) with
+    /// the core message bubbled at the terminal's index.
+    #[test]
+    fn comms_schedule_rejects_bad_terminals() {
+        // Empty terminal list.
+        let mut spec = schedule_example_spec();
+        spec["ground_terminals"] = json!([]);
+        let err =
+            validate("comms-schedule", spec).expect_err("empty terminal list must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/ground_terminals"));
+
+        // Duplicate station ids.
+        let mut spec = schedule_example_spec();
+        let terminal = spec["ground_terminals"][0].clone();
+        spec["ground_terminals"] = json!([terminal.clone(), terminal]);
+        let err =
+            validate("comms-schedule", spec).expect_err("duplicate station ids must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/ground_terminals"));
+        assert!(
+            err.message.contains("dss-14"),
+            "message must name the duplicate station id, got: {}",
+            err.message
+        );
+
+        // `antenna_count` 0: the core capacity validation bubbles at the
+        // terminal's index.
+        let mut spec = schedule_example_spec();
+        spec["ground_terminals"][0]["antenna_count"] = json!(0);
+        let err = validate("comms-schedule", spec).expect_err("antenna_count 0 must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/ground_terminals/0"));
+        assert!(
+            err.message.contains("antenna_count"),
+            "the core message must name antenna_count, got: {}",
+            err.message
+        );
+
+        // A huge `antenna_count` (raw usize from JSON): the core
+        // MAX_ANTENNA_COUNT resource cap rejects it structurally at the
+        // terminal's index — never a multi-terabyte scheduler occupancy
+        // allocation (or an all-antenna scan hang) at run time.
+        let mut spec = schedule_example_spec();
+        spec["ground_terminals"][0]["antenna_count"] = json!(100_000_000_000_000_u64);
+        let err =
+            validate("comms-schedule", spec).expect_err("a huge antenna_count must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/ground_terminals/0"));
+        assert!(
+            err.message.contains("antenna_count") && err.message.contains("at most"),
+            "the core message must name antenna_count and the cap, got: {}",
+            err.message
+        );
+
+        // Negative `setup_s`: same bubbling.
+        let mut spec = schedule_example_spec();
+        spec["ground_terminals"][0]["setup_s"] = json!(-5.0);
+        let err = validate("comms-schedule", spec).expect_err("negative setup_s must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/ground_terminals/0"));
+        assert!(
+            err.message.contains("setup_s"),
+            "the core message must name setup_s, got: {}",
+            err.message
+        );
+    }
+
+    /// The optional trimming floor must be finite and strictly positive:
+    /// 0.0 and negative values reject through the spec surface; NaN is
+    /// unreachable from JSON and is checked through the helper.
+    #[test]
+    fn comms_schedule_rejects_bad_trim_floor() {
+        for bad in [0.0, -120.0] {
+            let mut spec = schedule_example_spec();
+            spec["trim_min_contact_s"] = json!(bad);
+            let err = validate("comms-schedule", spec)
+                .expect_err("non-positive trim floor must be rejected");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some("/spec/trim_min_contact_s"));
+            assert!(
+                err.message.contains("trim_min_contact_s"),
+                "message must name the field, got: {}",
+                err.message
+            );
+        }
+        let err = validate_trim_floor(Some(f64::NAN)).expect_err("NaN trim floor must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/trim_min_contact_s"));
+
+        // `None` disables trimming and passes (the example carries the
+        // floor; dropping it must still validate).
+        let mut spec = schedule_example_spec();
+        spec.as_object_mut()
+            .expect("spec should be an object")
+            .remove("trim_min_contact_s");
+        validate("comms-schedule", spec).expect("a floor-free spec should validate");
+    }
+
+    /// The structural contact-batch cap mirror: spacecraft count times
+    /// terminal count above `MAX_CONTACT_BATCH_SIZE` rejects in the
+    /// shared Context-free chain (so `validate` catches at spec time
+    /// what `run` would otherwise only hit AFTER propagating the whole
+    /// constellation), with an anchored path and a message naming both
+    /// counts and the limit; the product AT the limit still validates.
+    #[test]
+    fn comms_schedule_rejects_oversized_batch_structurally() {
+        // Build n spacecraft / m terminals by cloning the canonical
+        // entries with unique ids.
+        let expand = |spec: &mut Value, n_spacecraft: usize, n_terminals: usize| {
+            let sc_template = spec["spacecraft"][0].clone();
+            let spacecraft: Vec<Value> = (0..n_spacecraft)
+                .map(|i| {
+                    let mut sc = sc_template.clone();
+                    sc["id"] = json!(format!("sat-{i}"));
+                    sc
+                })
+                .collect();
+            spec["spacecraft"] = Value::Array(spacecraft);
+            let terminal_template = spec["ground_terminals"][0].clone();
+            let terminals: Vec<Value> = (0..n_terminals)
+                .map(|i| {
+                    let mut terminal = terminal_template.clone();
+                    terminal["station"]["id"] = json!(format!("gs-{i}"));
+                    terminal
+                })
+                .collect();
+            spec["ground_terminals"] = Value::Array(terminals);
+        };
+
+        // 40 x 26 = 1040 > 1000: rejected structurally.
+        let mut spec = schedule_example_spec();
+        expand(&mut spec, 40, 26);
+        let err = validate("comms-schedule", spec)
+            .expect_err("an oversized spacecraft-terminal product must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/spacecraft"));
+        assert!(
+            err.message.contains("40")
+                && err.message.contains("26")
+                && err.message.contains("1040")
+                && err.message.contains("exceeds the supported limit")
+                && err.message.contains("1000"),
+            "message must name both counts, the product, and the limit, got: {}",
+            err.message
+        );
+
+        // 40 x 25 = 1000 = the limit exactly: still valid (the cap is
+        // exclusive above, mirroring the core batch guard).
+        let mut spec = schedule_example_spec();
+        expand(&mut spec, 40, 25);
+        validate("comms-schedule", spec).expect("a product at the limit should validate");
+    }
+
+    /// Per-spacecraft link-end resolution: the shared link's transmitter
+    /// resolves for sat-a but NOT for sat-b, so the error is re-anchored
+    /// at sat-b's comms block (the path names the spacecraft index) and
+    /// the message names the spacecraft id and the element.
+    #[test]
+    fn comms_schedule_rejects_unresolved_link_end_per_spacecraft() {
+        let mut spec = schedule_example_spec();
+        spec["spacecraft"][1]["comms"]["transmitters"][0]["name"] = json!("s-tx");
+        let err = validate("comms-schedule", spec)
+            .expect_err("a transmitter unresolved on one spacecraft must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/spacecraft/1/comms"));
+        assert!(
+            err.message.contains("sat-b") && err.message.contains("x-tx"),
+            "message must name the spacecraft and the element, got: {}",
+            err.message
+        );
+
+        // The ground end keeps its per-terminal path (the shared
+        // validate_contact_link_ends behavior).
+        let mut spec = schedule_example_spec();
+        spec["link"]["receiver"] = json!("ka-down");
+        let err = validate("comms-schedule", spec)
+            .expect_err("a receiver unresolved on the terminal must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/ground_terminals/0"));
+        assert!(
+            err.message.contains("ka-down") && err.message.contains("dss-14"),
+            "message must name the element and the station, got: {}",
+            err.message
+        );
+    }
+
+    /// MILESTONE KEY TEST (C8 transport): output shaping from a
+    /// hand-built schedule (2 placed contacts, 1 opportunity rejected
+    /// below the trimming floor) and hand-built metrics — every row
+    /// key/value exactly, contacts before rejected, and the top-level
+    /// json carries counts/metrics/summary arrays with NO duplicated row
+    /// vectors.
+    #[test]
+    fn schedule_row_shaping_exact() {
+        let schedule = Schedule {
+            contacts: vec![
+                ScheduledContact {
+                    spacecraft_id: "sat-a".to_string(),
+                    station_id: "dss-14".to_string(),
+                    antenna_index: 0,
+                    start_et_s: 1000.0,
+                    end_et_s: 1600.0,
+                    busy_start_et_s: 880.0,
+                    busy_end_et_s: 1660.0,
+                    trimmed: false,
+                    mean_rate_bps: 1.0e6,
+                    peak_rate_bps: 1.5e6,
+                    priority: 2.0,
+                    scheduled_volume_bits: 6.0e8,
+                },
+                ScheduledContact {
+                    spacecraft_id: "sat-b".to_string(),
+                    station_id: "dss-14".to_string(),
+                    antenna_index: 0,
+                    start_et_s: 1780.0,
+                    end_et_s: 2080.0,
+                    busy_start_et_s: 1660.0,
+                    busy_end_et_s: 2140.0,
+                    trimmed: true,
+                    mean_rate_bps: 8.0e5,
+                    peak_rate_bps: 1.2e6,
+                    priority: 1.0,
+                    scheduled_volume_bits: 2.4e8,
+                },
+            ],
+            rejected: vec![RejectedOpportunity {
+                opportunity: ContactOpportunity {
+                    spacecraft_id: "sat-b".to_string(),
+                    station_id: "dss-14".to_string(),
+                    start_et_s: 1500.0,
+                    end_et_s: 1650.0,
+                    mean_rate_bps: 5.0e5,
+                    peak_rate_bps: 9.0e5,
+                    priority: 1.0,
+                },
+                reason: RejectionReason::TrimBelowFloor,
+            }],
+        };
+        let metrics = ScheduleMetrics {
+            scheduled_count: 2,
+            rejected_count: 1,
+            satisfied_fraction: 2.0 / 3.0,
+            conflict_count: 1,
+            station_utilization: vec![StationUtilization {
+                station_id: "dss-14".to_string(),
+                scheduled_contacts: 2,
+                busy_s: 1260.0,
+                utilization: 0.35,
+            }],
+            spacecraft_volume: vec![
+                SpacecraftVolume {
+                    spacecraft_id: "sat-a".to_string(),
+                    scheduled_contacts: 1,
+                    scheduled_volume_bits: 6.0e8,
+                },
+                SpacecraftVolume {
+                    spacecraft_id: "sat-b".to_string(),
+                    scheduled_contacts: 1,
+                    scheduled_volume_bits: 2.4e8,
+                },
+            ],
+        };
+        let out = build_comms_schedule_output(2, 1, &schedule, &metrics, (0.0, 3600.0))
+            .expect("output should build");
+
+        // Row order and exact shape: contacts (schedule order) before
+        // rejected opportunities (schedule order); whole-object equality
+        // pins every key and value.
+        let rows = out.rows.expect("rows should stream");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0],
+            json!({
+                "kind": "scheduled_contact",
+                "spacecraft_id": "sat-a",
+                "station_id": "dss-14",
+                "antenna_index": 0,
+                "start_et_s": 1000.0,
+                "end_et_s": 1600.0,
+                "duration_s": 600.0,
+                "busy_start_et_s": 880.0,
+                "busy_end_et_s": 1660.0,
+                "trimmed": false,
+                "priority": 2.0,
+                "mean_rate_bps": 1.0e6,
+                "peak_rate_bps": 1.5e6,
+                "scheduled_volume_bits": 6.0e8
+            })
+        );
+        assert_eq!(
+            rows[1],
+            json!({
+                "kind": "scheduled_contact",
+                "spacecraft_id": "sat-b",
+                "station_id": "dss-14",
+                "antenna_index": 0,
+                "start_et_s": 1780.0,
+                "end_et_s": 2080.0,
+                "duration_s": 300.0,
+                "busy_start_et_s": 1660.0,
+                "busy_end_et_s": 2140.0,
+                "trimmed": true,
+                "priority": 1.0,
+                "mean_rate_bps": 8.0e5,
+                "peak_rate_bps": 1.2e6,
+                "scheduled_volume_bits": 2.4e8
+            })
+        );
+        assert_eq!(
+            rows[2],
+            json!({
+                "kind": "rejected_opportunity",
+                "spacecraft_id": "sat-b",
+                "station_id": "dss-14",
+                "start_et_s": 1500.0,
+                "end_et_s": 1650.0,
+                "duration_s": 150.0,
+                "priority": 1.0,
+                "mean_rate_bps": 5.0e5,
+                "peak_rate_bps": 9.0e5,
+                "reason": "trim_below_floor"
+            })
+        );
+
+        // Top-level json: counts, metrics, horizon, and summary arrays —
+        // no duplicated row vectors (13 keys exactly).
+        assert_eq!(out.json["ok"], json!(true));
+        assert_eq!(out.json["operation"], json!("comms-schedule"));
+        assert_eq!(out.json["spacecraft_count"], json!(2));
+        assert_eq!(out.json["station_count"], json!(1));
+        assert_eq!(out.json["opportunity_count"], json!(3));
+        assert_eq!(out.json["scheduled_count"], json!(2));
+        assert_eq!(out.json["rejected_count"], json!(1));
+        assert_eq!(out.json["conflict_count"], json!(1));
+        assert_eq!(out.json["satisfied_fraction"], json!(2.0 / 3.0));
+        assert_eq!(out.json["total_scheduled_volume_bits"], json!(8.4e8));
+        assert_eq!(out.json["time_span_et_s"], json!([0.0, 3600.0]));
+        assert_eq!(
+            out.json["station_utilization"],
+            json!([{
+                "station_id": "dss-14",
+                "scheduled_contacts": 2,
+                "busy_s": 1260.0,
+                "utilization": 0.35
+            }])
+        );
+        assert_eq!(
+            out.json["spacecraft_volume"],
+            json!([
+                {
+                    "spacecraft_id": "sat-a",
+                    "scheduled_contacts": 1,
+                    "scheduled_volume_bits": 6.0e8
+                },
+                {
+                    "spacecraft_id": "sat-b",
+                    "scheduled_contacts": 1,
+                    "scheduled_volume_bits": 2.4e8
+                }
+            ])
+        );
+        let top = out.json.as_object().expect("json should be an object");
+        assert_eq!(
+            top.len(),
+            13,
+            "the top-level json must not duplicate the row vectors, got keys: {:?}",
+            top.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// The C8 capacity fields round-trip through the lowering: explicit
+    /// values echo through the core getters, and the serde defaults
+    /// lower to `1` / `0.0` / `0.0` — so the pre-C8 canonical examples
+    /// (whose terminals carry no capacity keys) lower unchanged
+    /// (regression).
+    #[test]
+    fn capacity_lowering_roundtrip() {
+        let mut terminal = schedule_example_spec()["ground_terminals"][0].clone();
+        terminal["antenna_count"] = json!(3);
+        terminal["setup_s"] = json!(120.0);
+        terminal["teardown_s"] = json!(60.0);
+        let dto: GroundTerminalDto =
+            serde_json::from_value(terminal).expect("terminal DTO should deserialize");
+        let spec = ground_terminal_into_core(dto, "/spec/ground_terminals/0")
+            .expect("terminal should lower");
+        assert_eq!(spec.antenna_count(), 3);
+        assert_eq!(spec.setup_s(), 120.0);
+        assert_eq!(spec.teardown_s(), 60.0);
+
+        // Defaults: the comms-link-budget and comms-contacts canonical
+        // terminals carry no capacity keys and lower to the documented
+        // pre-C8 values.
+        for (terminal_value, path) in [
+            (
+                example_spec()["ground_terminal"].clone(),
+                "/spec/ground_terminal",
+            ),
+            (
+                contacts_example_spec()["ground_terminals"][0].clone(),
+                "/spec/ground_terminals/0",
+            ),
+        ] {
+            let dto: GroundTerminalDto = serde_json::from_value(terminal_value)
+                .expect("pre-C8 terminal DTO should deserialize");
+            let spec = ground_terminal_into_core(dto, path).expect("terminal should lower");
+            assert_eq!(spec.antenna_count(), 1);
+            assert_eq!(spec.setup_s(), 0.0);
+            assert_eq!(spec.teardown_s(), 0.0);
+        }
+    }
+
+    /// The `simulate-comms` C8 schedule block: a well-formed pair list
+    /// passes the Context-free validate; inverted/degenerate pairs
+    /// reject structurally at the offending index before any `Context`
+    /// is needed; NaN pairs (unreachable from JSON) reject through the
+    /// helper.
+    #[test]
+    fn simulate_comms_schedule_lowering() {
+        let mut spec = simulate_example_spec();
+        spec["schedule"] = json!([[0.0, 900.0], [1800.0, 2700.0]]);
+        validate("simulate-comms", spec).expect("a well-formed schedule block should validate");
+
+        // Inverted and degenerate pairs anchor at index 0.
+        for bad in [json!([[200.0, 100.0]]), json!([[100.0, 100.0]])] {
+            let mut spec = simulate_example_spec();
+            spec["schedule"] = bad;
+            let err =
+                validate("simulate-comms", spec).expect_err("a bad schedule pair must be rejected");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some("/spec/schedule/0"));
+        }
+
+        // A later bad pair anchors at its own index.
+        let mut spec = simulate_example_spec();
+        spec["schedule"] = json!([[0.0, 900.0], [3000.0, 2700.0]]);
+        let err =
+            validate("simulate-comms", spec).expect_err("an inverted second pair must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/schedule/1"));
+
+        // NaN pairs are unreachable from JSON; the helper rejects them.
+        let err = validate_schedule_intervals(Some(&[[f64::NAN, 1.0]]))
+            .expect_err("a NaN schedule pair must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/schedule/0"));
+    }
+
+    /// The `require_full_backend` idiom holds on the `comms-schedule`
+    /// run path: the analytic backend is rejected with
+    /// `ErrorKind::Config` at `/spec` before any deserialization or
+    /// lowering.
+    #[test]
+    fn comms_schedule_run_requires_full_backend() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let err = run(
+            "comms-schedule",
+            schedule_example_spec(),
+            ctx,
+            Backend::AnalyticOnly,
+        )
+        .expect_err("the analytic backend must be rejected");
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert_eq!(err.path.as_deref(), Some("/spec"));
+        assert!(
+            err.message.contains("comms-schedule"),
             "message must name the operation, got: {}",
             err.message
         );

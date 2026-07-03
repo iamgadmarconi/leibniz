@@ -438,6 +438,20 @@ pub fn operations() -> &'static [OperationInfo] {
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::comms::SimulateCommsDto>,
         },
+        OperationInfo {
+            operation: "comms-schedule",
+            domain: "comms",
+            summary: "Compute pairwise RF contact opportunities for a constellation over \
+                      ground terminals and schedule them greedily against per-station antenna \
+                      capacity with setup/teardown gaps.",
+            needs_spice: true,
+            implemented: true,
+            run: comms::run,
+            validate: comms::validate,
+            example: comms::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::comms::CommsScheduleDto>,
+        },
         // Planning / discovery
         OperationInfo {
             operation: "plan",

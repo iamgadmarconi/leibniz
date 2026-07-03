@@ -485,8 +485,7 @@ mod tests {
         let sun_45 = [8192.0 + 67_108_864.0, 67_108_864.0, 0.0];
         let d_45 = norm3(sub3(sun_45, sc_pos));
         let got = solar_input_w(&radial, sc_pos, sc_vel, sun_45, body, radius);
-        let expected =
-            solar_irradiance_w_m2(d_45) * area * eff * std::f64::consts::FRAC_1_SQRT_2;
+        let expected = solar_irradiance_w_m2(d_45) * area * eff * std::f64::consts::FRAC_1_SQRT_2;
         assert!(
             (got - expected).abs() <= 1e-15 * expected,
             "45-degree incidence: got {got}, expected {expected}"

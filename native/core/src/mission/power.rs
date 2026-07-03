@@ -17,10 +17,12 @@
 //! `new(...) -> LeibnizResult<Self>` constructors that call `validate()`,
 //! one getter per field.
 
-use crate::mission::attitude::{
-    validate_finite_non_negative, validate_finite_positive, validate_name, validate_unit_vector,
+use crate::{
+    mission::attitude::{
+        validate_finite_non_negative, validate_finite_positive, validate_name, validate_unit_vector,
+    },
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 /// Validate a dimensionless fraction in the half-open interval (0, 1]:
 /// finite, strictly above `0.0`, at most `1.0` (boundary `1.0` accepted).
@@ -447,11 +449,7 @@ mod tests {
         // Pointing normal: non-unit / zero / NaN reject naming normal_lvlh.
         fn reject_normal(normal_lvlh: [f64; 3], needles: &[&str]) {
             expect_rejects(
-                SolarArraySpec::new(
-                    4.0,
-                    0.3,
-                    SolarArrayPointing::BodyFixedLvlh { normal_lvlh },
-                ),
+                SolarArraySpec::new(4.0, 0.3, SolarArrayPointing::BodyFixedLvlh { normal_lvlh }),
                 needles,
             );
         }
