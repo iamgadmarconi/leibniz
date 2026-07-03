@@ -8,12 +8,14 @@
 pub mod modes;
 pub mod pointing;
 pub mod profile;
+pub mod rpo_modes;
 pub mod slew;
 pub mod timeline;
 
 pub use modes::{GuidanceModeConfig, GuidanceModeRegistry, InertialHold, LvlhHold};
 pub use pointing::{GroundTargetTrack, SunPointing, VelocityAligned};
 pub use profile::{Detumble, QuaternionProfile};
+pub use rpo_modes::{PortAlignment, TargetPointing};
 pub use slew::SlewConfig;
 pub use timeline::{ModeManager, ModeTimeline, ModeTimelineEntry};
 
@@ -33,6 +35,42 @@ pub struct AttitudeReference {
     pub alpha_ref_b_rad_s2: [f64; 3],
 }
 
+/// Target docking-port geometry in the TARGET body frame, carried on the
+/// per-tick RPO target slot for port-alignment guidance.
+///
+/// FROZEN conventions: `position_b_m` is the port lever arm in SI meters;
+/// `boresight_b` (outward approach axis) and `reference_b` (roll
+/// reference) are unit directions in the target body frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TargetPortGeometry {
+    /// Port position in the target body frame, meters.
+    pub position_b_m: [f64; 3],
+    /// Outward approach axis in the target body frame (unit).
+    pub boresight_b: [f64; 3],
+    /// Roll-reference direction in the target body frame (unit).
+    pub reference_b: [f64; 3],
+}
+
+/// Per-tick RPO target slot: the target vehicle state the RPO attitude
+/// modes (M9 `TargetPointing` / `PortAlignment`) point at. ALWAYS `None`
+/// under `simulate-adcs` — only the RPO simulation service populates it.
+///
+/// FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
+/// body-to-inertial; translational km, km/s; rotational SI (rad/s).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RpoGuidanceTarget {
+    /// Target inertial position, km.
+    pub position_i_km: [f64; 3],
+    /// Target inertial velocity, km/s.
+    pub velocity_i_km_s: [f64; 3],
+    /// Target body-to-inertial quaternion, scalar-first Hamilton.
+    pub q_bi: Quat,
+    /// Target body angular rate, rad/s.
+    pub omega_b_rad_s: [f64; 3],
+    /// Target docking-port geometry (required by port-alignment guidance).
+    pub port: Option<TargetPortGeometry>,
+}
+
 /// Per-tick guidance evaluation context (sense -> estimate -> GUIDE ->
 /// control -> allocate).
 #[derive(Debug, Clone)]
@@ -49,6 +87,9 @@ pub struct GuidanceContext<'a> {
     /// `AocsEnvironment::sun_direction_i`; `None` when no sun model is
     /// configured.
     pub sun_direction_i: Option<[f64; 3]>,
+    /// Per-tick RPO target slot (M9): populated ONLY by the RPO
+    /// simulation service; always `None` under `simulate-adcs`.
+    pub target: Option<&'a RpoGuidanceTarget>,
 }
 
 /// Attitude guidance mode seam.

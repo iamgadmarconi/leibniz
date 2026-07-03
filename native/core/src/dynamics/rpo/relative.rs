@@ -9,16 +9,20 @@
 //! Quaternions are scalar-first Hamilton `[qw, qx, qy, qz]`, body-to-inertial
 //! (single home `math/numerics/quaternion.rs`).
 
-use crate::environment::frames::rsw_basis_from_rv;
-use crate::math::numerics::math::{
-    add3, cross3, dot3, is_finite_vec3, mul_mat3_vec3, norm3, normalize3, scale3, sub3,
+use crate::{
+    environment::frames::rsw_basis_from_rv,
+    math::numerics::{
+        math::{
+            add3, cross3, dot3, is_finite_vec3, mul_mat3_vec3, norm3, normalize3, scale3, sub3,
+        },
+        quaternion::{
+            QUAT_IDENTITY, Quat, quat_canonicalize, quat_conj, quat_mul, quat_normalize,
+            quat_rotate, quat_rotate_inv,
+        },
+    },
+    mission::spacecraft::DockingPort,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
-use crate::math::numerics::quaternion::{
-    QUAT_IDENTITY, Quat, quat_canonicalize, quat_conj, quat_mul, quat_normalize, quat_rotate,
-    quat_rotate_inv,
-};
-use crate::mission::spacecraft::DockingPort;
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 /// Minimum target position norm (km) for a well-defined RSW/LVLH frame.
 const MIN_TARGET_RADIUS_KM: f64 = 1e-6;
@@ -399,11 +403,12 @@ impl PortRelativeState {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
     use super::*;
     use crate::math::numerics::quaternion::{
         quat_angle, quat_error, quat_from_axis_angle, quat_kinematics,
     };
-    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
     const MU_KM3_S2: f64 = 398600.4418;
 
@@ -423,10 +428,7 @@ mod tests {
     fn circular_state(radius_km: f64, phase: f64) -> ([f64; 3], [f64; 3]) {
         let v = (MU_KM3_S2 / radius_km).sqrt();
         let (s, c) = phase.sin_cos();
-        (
-            [radius_km * c, radius_km * s, 0.0],
-            [-v * s, v * c, 0.0],
-        )
+        ([radius_km * c, radius_km * s, 0.0], [-v * s, v * c, 0.0])
     }
 
     fn sample_orbit() -> ([f64; 3], [f64; 3]) {
@@ -560,8 +562,8 @@ mod tests {
         let (r, v) = sample_orbit();
         let q = quat_from_axis_angle([0.1, -0.7, 0.7], 2.0).unwrap();
         let omega = [0.02, -0.01, 0.005];
-        let rel = RelativeState::compute(r, v, [r[0] + 1.0, r[1], r[2]], v, q, omega, q, omega)
-            .unwrap();
+        let rel =
+            RelativeState::compute(r, v, [r[0] + 1.0, r[1], r[2]], v, q, omega, q, omega).unwrap();
         assert_vec3_close(rel.omega_rel_b_rad_s, [0.0; 3], 1e-15, "omega_rel");
     }
 
@@ -595,29 +597,11 @@ mod tests {
 
         // Zero-norm quaternion.
         assert!(matches!(
-            RelativeState::compute(
-                r,
-                v,
-                r,
-                v,
-                [0.0; 4],
-                [0.0; 3],
-                QUAT_IDENTITY,
-                [0.0; 3],
-            ),
+            RelativeState::compute(r, v, r, v, [0.0; 4], [0.0; 3], QUAT_IDENTITY, [0.0; 3],),
             Err(LeibnizError::Validation(_))
         ));
         assert!(matches!(
-            RelativeState::compute(
-                r,
-                v,
-                r,
-                v,
-                QUAT_IDENTITY,
-                [0.0; 3],
-                [0.0; 4],
-                [0.0; 3],
-            ),
+            RelativeState::compute(r, v, r, v, QUAT_IDENTITY, [0.0; 3], [0.0; 4], [0.0; 3],),
             Err(LeibnizError::Validation(_))
         ));
     }
@@ -806,8 +790,7 @@ mod tests {
 
         // Port separation norm is basis-independent: |dp| = hypot(axial,
         // lateral). Closing rate is minus its central finite difference.
-        let separation_m =
-            |s: &PortRelativeState| s.axial_offset_m.hypot(s.lateral_offset_m);
+        let separation_m = |s: &PortRelativeState| s.axial_offset_m.hypot(s.lateral_offset_m);
         let fd_closing = -(separation_m(&plus) - separation_m(&minus)) / (2.0 * h);
         assert!(
             (now.closing_rate_m_s - fd_closing).abs() < 1e-6,

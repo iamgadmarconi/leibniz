@@ -72,6 +72,11 @@ enum Command {
         /// Spec JSON path, or `-` for stdin.
         file: String,
     },
+    /// Run a simulate-rpo operation from a JSON spec file
+    Rpo {
+        /// Spec JSON path, or `-` for stdin.
+        file: String,
+    },
     /// Run a transfer operation. The spec must select the transfer kind.
     Transfer {
         /// Spec JSON path, or `-` for stdin.
@@ -237,6 +242,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
         Command::Adcs { file } => {
             let env = envelope_from_spec("simulate-adcs".to_string(), file)?;
+            run_envelope(cli, env, format)
+        }
+        Command::Rpo { file } => {
+            let env = envelope_from_spec("simulate-rpo".to_string(), file)?;
             run_envelope(cli, env, format)
         }
         Command::Transfer { file } => {

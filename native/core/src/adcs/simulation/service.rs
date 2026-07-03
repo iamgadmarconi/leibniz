@@ -113,7 +113,7 @@ pub struct AocsSimulationResponse {
 /// closed right endpoint) cannot occur here, because the source never
 /// changes inside a segment — the service swaps it only BETWEEN segments
 /// via `RigidBodyDynamics::set_command_source`.
-struct HeldCommands(ActuatorCommands);
+pub(crate) struct HeldCommands(pub(crate) ActuatorCommands);
 
 impl ActuatorCommandSource for HeldCommands {
     fn commands_at(&self, _t: f64) -> Option<&ActuatorCommands> {
@@ -573,10 +573,10 @@ impl AocsSimulationService {
 /// commands for the truth-side `ActuatorSuite::validate_commands` backstop
 /// and the telemetry recorder. For the M4/M5 wheel-only shape the resize is
 /// a no-op, preserving bit-identical behavior.
-struct SuiteShapedPrimary {
-    inner: Box<dyn TorqueAllocator>,
-    wheel_count: usize,
-    gimbal_count: usize,
+pub(crate) struct SuiteShapedPrimary {
+    pub(crate) inner: Box<dyn TorqueAllocator>,
+    pub(crate) wheel_count: usize,
+    pub(crate) gimbal_count: usize,
 }
 
 impl TorqueAllocator for SuiteShapedPrimary {
@@ -611,7 +611,7 @@ impl TorqueAllocator for SuiteShapedPrimary {
 /// normalizes on read without touching the stored row). Position/velocity
 /// come from the leading translational block for coupled layouts, and from
 /// the reference orbit sampled at `t_s` for attitude-only layouts.
-fn decode_truth(
+pub(crate) fn decode_truth(
     layout: RigidBodyLayout,
     y: &[f64],
     t_s: f64,
@@ -657,7 +657,7 @@ fn decode_truth(
 /// `t_(k+1) = t_start + (k + 1) as f64 * dt` — multiplicative from the
 /// tick anchors, never accumulated, so the boundary is bit-identical to
 /// the next tick's `t_k`. For `m = 1` this is the M4 two-point `t_eval`.
-fn build_segment_t_eval(
+pub(crate) fn build_segment_t_eval(
     t_start_s: f64,
     control_dt_s: f64,
     tick_index: usize,
@@ -686,7 +686,7 @@ fn build_segment_t_eval(
 /// `e6^T P^-1 e6` with `e6 = [attitude_err, b_true - b_est]`, solved via a
 /// nalgebra Cholesky factorization of the covariance (a factorization
 /// failure is a validation error naming the tick time).
-fn record_nav_tick(
+pub(crate) fn record_nav_tick(
     recorder: &mut NavTelemetryRecorder,
     t_k: f64,
     tick_output: &FswTickOutput,
@@ -758,7 +758,10 @@ fn record_nav_tick(
 /// (frozen scalar-first Hamilton convention, homed in
 /// `math/numerics/quaternion.rs`; mirrors `renormalize_rigid_body_handoff`
 /// in `dynamics/propagation/service.rs`).
-fn renormalize_quat_block(state: &mut [f64], layout: RigidBodyLayout) -> LeibnizResult<()> {
+pub(crate) fn renormalize_quat_block(
+    state: &mut [f64],
+    layout: RigidBodyLayout,
+) -> LeibnizResult<()> {
     let offset = layout.quat_offset();
     if state.len() < offset + 4 {
         return Err(LeibnizError::validation(format!(

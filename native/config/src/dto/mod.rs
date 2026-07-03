@@ -14,6 +14,7 @@ pub mod dynamics;
 pub mod maneuvers;
 pub mod options;
 pub mod planning;
+pub mod rpo;
 pub mod scenario;
 pub mod spacecraft;
 pub mod state;

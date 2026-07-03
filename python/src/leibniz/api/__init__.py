@@ -10,6 +10,7 @@ from .mission.scenario import Scenario
 from .mission.spacecraft import FuelTank, PropulsionSpec, Spacecraft, SpacecraftState, ThrusterSpec
 from .mission.objectives import circularize, constraints, set_apoapsis, set_periapsis
 from .mission.planner import BurnTrigger, EventTrigger, ImpulsiveBurn, ManeuverCommand, ManeuverPlan, Planner
+from .mission.rpo import RpoResult, RpoSimulation
 
 __all__ = [
     "Propagator",
@@ -41,4 +42,6 @@ __all__ = [
     "AdcsResult",
     "AdcsSweepError",
     "run_sweep",
+    "RpoSimulation",
+    "RpoResult",
 ]

@@ -1,5 +1,6 @@
 use std::f64::consts::FRAC_PI_2;
 
+pub use crate::mission::fov::FovGeometry;
 use crate::runtime::{
     errors::LeibnizResult,
     validation::{
@@ -7,8 +8,6 @@ use crate::runtime::{
         require_optional_positive_finite,
     },
 };
-
-pub use crate::mission::fov::FovGeometry;
 
 /// Sensor boresight orientation relative to the spacecraft's LVLH frame.
 #[derive(Debug, Clone, Copy, PartialEq)]

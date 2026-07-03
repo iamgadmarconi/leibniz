@@ -1,0 +1,218 @@
+//! Burn execution and the delta-v ledger (M9): impulsive burns applied to
+//! the chaser truth state at tick boundaries (owned by the
+//! rpo-sequencer-nav-burns package; shapes frozen by the M9 scaffold).
+//!
+//! FROZEN conventions: impulses are applied at tick boundaries,
+//! right-continuously; the commanded LVLH delta-v rotates to inertial via
+//! the TRANSPOSE of the `rsw_basis_from_rv` rows (rows R, S, W) evaluated
+//! at the TARGET state; km, km/s. [`BurnExecutor::execute`] is the ONLY
+//! LVLH-to-inertial delta-v conversion point. `RcsFinite` burns through
+//! the true attitude are the M10 extension.
+//!
+//! Budget checking is NOT here: the sequencer polls
+//! [`BurnExecutor::total_dv_km_s`], so budget enforcement is evaluated at
+//! the NEXT sequencer step — one tick late (frozen).
+
+use crate::{
+    environment::frames::rsw_basis_from_rv,
+    math::numerics::math::{cross3, is_finite_vec3, norm3},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        rigid_body_layout::RigidBodyLayout,
+    },
+};
+
+/// Minimum delta-v magnitude, km/s: callers must not emit null burns.
+const MIN_BURN_DV_KM_S: f64 = 1e-15;
+/// Minimum target position norm (km) for a well-defined RSW/LVLH frame
+/// (mirrors `rpo/relative.rs`; `rsw_basis_from_rv` would otherwise fall
+/// back silently to an identity basis).
+const MIN_TARGET_RADIUS_KM: f64 = 1e-6;
+/// Minimum target specific angular momentum norm (km^2/s) for a
+/// well-defined RSW/LVLH frame (mirrors `rpo/relative.rs`).
+const MIN_TARGET_ANGULAR_MOMENTUM: f64 = 1e-12;
+
+/// Inertial-velocity block indices in the coupled canonical rigid-body
+/// flat state: the frozen layout is `[r(3), v(3)] [m] [q(4), omega(3)]
+/// ...` (see `runtime/rigid_body_layout.rs`), so the velocity block of a
+/// COUPLED layout is always indices 3, 4, 5.
+const COUPLED_VELOCITY_INDICES: [usize; 3] = [3, 4, 5];
+
+/// How a burn is realized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BurnKind {
+    /// Ideal instantaneous delta-v at a tick boundary (M9).
+    Impulse,
+    /// Instantaneous delta-v that nulls the relative velocity (a
+    /// velocity-match arrival impulse); applied identically to
+    /// [`BurnKind::Impulse`], the kind labels how guidance computed it.
+    VelocityMatch,
+}
+
+/// One executed burn (delta-v ledger entry).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BurnRecord {
+    /// Burn time (tick boundary), seconds.
+    pub t_s: f64,
+    /// Index of the RPO phase that commanded the burn.
+    pub phase_index: usize,
+    /// Name of the RPO phase that commanded the burn.
+    pub phase_name: String,
+    /// How the burn was realized.
+    pub kind: BurnKind,
+    /// Commanded delta-v in target LVLH axes, km/s.
+    pub dv_lvlh_km_s: [f64; 3],
+    /// Applied delta-v on inertial axes, km/s (LVLH-to-inertial via the
+    /// transpose of the `rsw_basis_from_rv` rows at the target state).
+    pub dv_inertial_km_s: [f64; 3],
+    /// Delta-v magnitude, km/s.
+    pub dv_mag_km_s: f64,
+}
+
+/// Burn executor: applies impulses to the chaser truth state and keeps the
+/// cumulative delta-v ledger. Internal representation is owned by the
+/// rpo-sequencer-nav-burns package.
+pub struct BurnExecutor {
+    /// Executed-burn ledger, chronological.
+    records: Vec<BurnRecord>,
+    /// Cumulative commanded delta-v magnitude, km/s.
+    total_dv_km_s: f64,
+}
+
+impl BurnExecutor {
+    /// New executor with an empty ledger.
+    #[allow(clippy::new_without_default)] // Package-owned internals; construction stays explicit.
+    pub fn new() -> Self {
+        Self {
+            records: Vec::new(),
+            total_dv_km_s: 0.0,
+        }
+    }
+
+    /// Cumulative commanded delta-v magnitude, km/s. Polled by the
+    /// sequencer for budget enforcement at the NEXT step (one tick late,
+    /// frozen).
+    pub fn total_dv_km_s(&self) -> f64 {
+        self.total_dv_km_s
+    }
+
+    /// The executed-burn ledger, chronological.
+    pub fn records(&self) -> &[BurnRecord] {
+        &self.records
+    }
+
+    /// Consume the executor, returning the ledger.
+    pub fn into_records(self) -> Vec<BurnRecord> {
+        self.records
+    }
+
+    /// Execute one impulsive burn at a tick boundary, mutating the chaser
+    /// flat truth state right-continuously and appending the ledger entry.
+    ///
+    /// FROZEN frame conversion — the ONLY LVLH-to-inertial delta-v
+    /// conversion point: `c_li = rsw_basis_from_rv(target_r_km,
+    /// target_v_km_s)` has rows R, S, W expressed in inertial axes, so
+    /// `dv_inertial = transpose(c_li) * dv_lvlh`, implemented as
+    /// `dv_i[j] = sum_i dv_lvlh[i] * c_li[i][j]`.
+    ///
+    /// The delta-v is added to the inertial-velocity block of the coupled
+    /// canonical flat state (indices 3..6; see
+    /// [`COUPLED_VELOCITY_INDICES`]).
+    ///
+    /// Rejections (all validation errors, nothing recorded): non-finite
+    /// `dv_lvlh_km_s`; a non-coupled layout (impulsive burns need a
+    /// translational block); a `state_flat` length differing from
+    /// `layout.dim()`; a degenerate target state (undefined LVLH frame);
+    /// and a zero-magnitude delta-v (norm below `1e-15`) — callers must
+    /// not emit null burns.
+    #[allow(clippy::too_many_arguments)] // Frozen scaffold signature: truth-state seam takes the full burn context.
+    pub fn execute(
+        &mut self,
+        t_s: f64,
+        phase_index: usize,
+        phase_name: &str,
+        kind: BurnKind,
+        dv_lvlh_km_s: [f64; 3],
+        target_r_km: [f64; 3],
+        target_v_km_s: [f64; 3],
+        layout: RigidBodyLayout,
+        state_flat: &mut [f64],
+    ) -> LeibnizResult<&BurnRecord> {
+        if !is_finite_vec3(dv_lvlh_km_s) {
+            return Err(LeibnizError::validation(format!(
+                "burn delta-v must be finite, got {dv_lvlh_km_s:?}"
+            )));
+        }
+        if !layout.coupled() {
+            return Err(LeibnizError::validation(
+                "impulsive burns require a coupled rigid-body layout: the attitude-only \
+                 layout has no translational block to apply the delta-v to",
+            ));
+        }
+        if state_flat.len() != layout.dim() {
+            return Err(LeibnizError::validation(format!(
+                "burn state length {} does not match the rigid-body layout dimension {}",
+                state_flat.len(),
+                layout.dim()
+            )));
+        }
+        // DEGENERACY: `rsw_basis_from_rv` silently falls back to an
+        // identity basis on degenerate input; burns must error instead
+        // (mirrors the `rpo/relative.rs` guards).
+        if !is_finite_vec3(target_r_km) || !is_finite_vec3(target_v_km_s) {
+            return Err(LeibnizError::validation(format!(
+                "burn target state must be finite, got r {target_r_km:?}, v {target_v_km_s:?}"
+            )));
+        }
+        if norm3(target_r_km) <= MIN_TARGET_RADIUS_KM {
+            return Err(LeibnizError::validation(format!(
+                "burn target position norm {} km is below {} km; the RSW/LVLH frame is undefined",
+                norm3(target_r_km),
+                MIN_TARGET_RADIUS_KM,
+            )));
+        }
+        if norm3(cross3(target_r_km, target_v_km_s)) <= MIN_TARGET_ANGULAR_MOMENTUM {
+            return Err(LeibnizError::validation(
+                "burn target position and velocity are parallel; the RSW/LVLH frame is undefined",
+            ));
+        }
+        let dv_mag_km_s = norm3(dv_lvlh_km_s);
+        if dv_mag_km_s < MIN_BURN_DV_KM_S {
+            return Err(LeibnizError::validation(format!(
+                "burn delta-v magnitude {dv_mag_km_s} km/s is below {MIN_BURN_DV_KM_S}; \
+                 callers must not emit null burns"
+            )));
+        }
+
+        // FROZEN conversion point: rows of c_li are R, S, W in inertial
+        // axes, so dv_inertial = transpose(c_li) * dv_lvlh.
+        let c_li = rsw_basis_from_rv(target_r_km, target_v_km_s);
+        let mut dv_inertial_km_s = [0.0; 3];
+        for (j, dv_j) in dv_inertial_km_s.iter_mut().enumerate() {
+            for (i, dv_lvlh_i) in dv_lvlh_km_s.iter().enumerate() {
+                *dv_j += dv_lvlh_i * c_li[i][j];
+            }
+        }
+
+        // Apply right-continuously to the inertial-velocity block of the
+        // frozen coupled canonical layout [r(3), v(3), ...].
+        for (axis, index) in COUPLED_VELOCITY_INDICES.into_iter().enumerate() {
+            state_flat[index] += dv_inertial_km_s[axis];
+        }
+
+        self.total_dv_km_s += dv_mag_km_s;
+        self.records.push(BurnRecord {
+            t_s,
+            phase_index,
+            phase_name: phase_name.to_string(),
+            kind,
+            dv_lvlh_km_s,
+            dv_inertial_km_s,
+            dv_mag_km_s,
+        });
+        Ok(self
+            .records
+            .last()
+            .expect("record pushed on the line above"))
+    }
+}

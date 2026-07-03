@@ -346,6 +346,26 @@ pub enum GuidanceModeDto {
     },
     /// Rate-damping detumble reference (for the B-dot controller).
     Detumble,
+    /// RPO mode (M9): point `boresight_b` at the target's center of mass.
+    /// Meaningful only under `simulate-rpo` — a `simulate-adcs` run
+    /// configuring it fails at guidance resolve because no target slot
+    /// exists.
+    TargetPointing {
+        /// Body-frame boresight direction.
+        boresight_b: [f64; 3],
+        /// Body-frame secondary (roll-resolving) direction.
+        secondary_b: [f64; 3],
+    },
+    /// RPO mode (M9): align the chaser docking axis with the target
+    /// docking port. Meaningful only under `simulate-rpo` — a
+    /// `simulate-adcs` run configuring it fails at guidance resolve
+    /// because no target slot exists.
+    PortAlignment {
+        /// Chaser body docking-axis boresight (unit).
+        chaser_boresight_b: [f64; 3],
+        /// Chaser body roll-reference direction (unit).
+        chaser_reference_b: [f64; 3],
+    },
 }
 
 /// Eigenaxis slew shaping configuration.
@@ -891,7 +911,7 @@ fn orbit_knowledge_into_core(dto: &OrbitKnowledgeDto) -> OrbitKnowledgeSpec {
 
 /// Lower an [`RcsSystemDto`] through the core `mission/spacecraft.rs`
 /// constructors.
-fn rcs_into_core(dto: &RcsSystemDto, path: &str) -> Result<PropulsionSystem, CliError> {
+pub(crate) fn rcs_into_core(dto: &RcsSystemDto, path: &str) -> Result<PropulsionSystem, CliError> {
     let tanks = dto
         .tanks
         .iter()
@@ -952,7 +972,7 @@ pub(crate) fn attitude_subsystem_into_core(
 // ── Simulation-request lowering ──────────────────────────────────────────────
 
 /// Lower a [`MagneticFieldDto`] (pure data).
-fn magnetic_field_into_core(dto: &MagneticFieldDto) -> MagneticFieldConfig {
+pub(crate) fn magnetic_field_into_core(dto: &MagneticFieldDto) -> MagneticFieldConfig {
     match dto {
         MagneticFieldDto::Dipole {
             epoch_decimal_year,
@@ -965,7 +985,10 @@ fn magnetic_field_into_core(dto: &MagneticFieldDto) -> MagneticFieldConfig {
 }
 
 /// Lower a [`TorqueConfigDto`] and validate it in place.
-fn torque_into_core(dto: &TorqueConfigDto, path: &str) -> Result<TorqueModelConfig, CliError> {
+pub(crate) fn torque_into_core(
+    dto: &TorqueConfigDto,
+    path: &str,
+) -> Result<TorqueModelConfig, CliError> {
     let config = match dto {
         TorqueConfigDto::GravityGradient { mu_km3_s2 } => TorqueModelConfig::GravityGradient {
             mu_km3_s2: *mu_km3_s2,
@@ -983,7 +1006,7 @@ fn torque_into_core(dto: &TorqueConfigDto, path: &str) -> Result<TorqueModelConf
 }
 
 /// Lower an [`EnvironmentDto`] into a validated [`AocsEnvironmentSpec`].
-fn environment_into_core(
+pub(crate) fn environment_into_core(
     dto: &EnvironmentDto,
     path: &str,
 ) -> Result<AocsEnvironmentSpec, CliError> {
@@ -1018,7 +1041,10 @@ fn environment_into_core(
 }
 
 /// Lower an [`EstimatorDto`] and validate it in place.
-fn estimator_into_core(dto: &EstimatorDto, path: &str) -> Result<EstimatorConfig, CliError> {
+pub(crate) fn estimator_into_core(
+    dto: &EstimatorDto,
+    path: &str,
+) -> Result<EstimatorConfig, CliError> {
     let config = match dto {
         EstimatorDto::PerfectNav => EstimatorConfig::PerfectNav,
         EstimatorDto::Mekf {
@@ -1046,7 +1072,7 @@ fn estimator_into_core(dto: &EstimatorDto, path: &str) -> Result<EstimatorConfig
 
 /// Lower a [`GuidanceModeDto`] (pure data; per-mode validation runs inside
 /// `ModeTimeline::new`, re-checked per entry for a precise path).
-fn guidance_mode_into_core(dto: &GuidanceModeDto) -> GuidanceModeConfig {
+pub(crate) fn guidance_mode_into_core(dto: &GuidanceModeDto) -> GuidanceModeConfig {
     match dto {
         GuidanceModeDto::InertialHold { q_ri } => GuidanceModeConfig::InertialHold { q_ri: *q_ri },
         GuidanceModeDto::LvlhHold => GuidanceModeConfig::LvlhHold,
@@ -1088,6 +1114,20 @@ fn guidance_mode_into_core(dto: &GuidanceModeDto) -> GuidanceModeConfig {
             }
         }
         GuidanceModeDto::Detumble => GuidanceModeConfig::Detumble,
+        GuidanceModeDto::TargetPointing {
+            boresight_b,
+            secondary_b,
+        } => GuidanceModeConfig::TargetPointing {
+            boresight_b: *boresight_b,
+            secondary_b: *secondary_b,
+        },
+        GuidanceModeDto::PortAlignment {
+            chaser_boresight_b,
+            chaser_reference_b,
+        } => GuidanceModeConfig::PortAlignment {
+            chaser_boresight_b: *chaser_boresight_b,
+            chaser_reference_b: *chaser_reference_b,
+        },
     }
 }
 
@@ -1110,7 +1150,10 @@ fn guidance_into_core(dtos: &[GuidanceEntryDto], path: &str) -> Result<ModeTimel
 /// Lower a [`ControllerDto`] and validate it in place (scripted
 /// expressions parse and compile here, so a bad expression surfaces at
 /// the controller path).
-fn controller_into_core(dto: &ControllerDto, path: &str) -> Result<ControllerConfig, CliError> {
+pub(crate) fn controller_into_core(
+    dto: &ControllerDto,
+    path: &str,
+) -> Result<ControllerConfig, CliError> {
     let config = match dto {
         ControllerDto::Pd {
             kp_nm_per_rad,

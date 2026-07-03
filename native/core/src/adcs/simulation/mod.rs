@@ -32,5 +32,14 @@ pub use batch::{
     MAX_ADCS_BATCH_SIZE,
 };
 pub use nav_telemetry::NavTelemetry;
+// Crate-internal seams raised for the RPO simulation service (M9): the
+// RPO run loop reuses the adcs truth-decode / segment-grid / telemetry
+// internals instead of re-implementing them.
+pub(crate) use nav_telemetry::NavTelemetryRecorder;
 pub use request::{AocsSimulationRequest, CoupledTruthConfig, EstimatorConfig};
 pub use service::{AocsSimulationResponse, AocsSimulationService, PreparedAocsSimulation};
+pub(crate) use service::{
+    HeldCommands, SuiteShapedPrimary, build_segment_t_eval, decode_truth, record_nav_tick,
+    renormalize_quat_block,
+};
+pub(crate) use telemetry::AocsTelemetryRecorder;

@@ -94,6 +94,23 @@ fn example_adcs(_operation: &str) -> Option<Value> {
     Some(crate::operations::adcs::example())
 }
 
+fn run_rpo(
+    _operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    crate::operations::rpo::run(spec, ctx, backend)
+}
+
+fn validate_rpo(_operation: &str, spec: Value) -> Result<(), CliError> {
+    crate::operations::rpo::validate(spec)
+}
+
+fn example_rpo(_operation: &str) -> Option<Value> {
+    Some(crate::operations::rpo::example())
+}
+
 fn run_unimplemented_transfer(
     operation: &str,
     _spec: Value,
@@ -160,6 +177,19 @@ pub fn operations() -> &'static [OperationInfo] {
             example: example_adcs,
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::adcs::AdcsSimulationDto>,
+        },
+        // RPO
+        OperationInfo {
+            operation: "simulate-rpo",
+            domain: "rpo",
+            summary: "Closed-loop RPO simulation (target ephemeris + chaser 6DOF FSW + translational guidance) from a JSON spec",
+            needs_spice: false,
+            implemented: true,
+            run: run_rpo,
+            validate: validate_rpo,
+            example: example_rpo,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::rpo::RpoSimulationDto>,
         },
         // Transfers
         OperationInfo {

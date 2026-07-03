@@ -232,6 +232,7 @@ mod tests {
             orbit_r_i_km: [7000.0, 0.0, 0.0],
             orbit_v_i_km_s: [0.0, 7.546, 0.0],
             sun_direction_i: None,
+            target: None,
         }
     }
 

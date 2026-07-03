@@ -31,7 +31,7 @@ use super::{
     allocation::{AllocationFeedback, AllocationResult, TorqueAllocator},
     control::{AttitudeController, ControlInputs, ControllerOutput, MomentumManager},
     estimation::{AttitudeEstimator, AttitudeTruth, EstimatorUpdateRecord, NavigationState},
-    guidance::{AttitudeReference, GuidanceContext, ModeManager},
+    guidance::{AttitudeReference, GuidanceContext, ModeManager, RpoGuidanceTarget},
     sensors::{AocsEnvironment, AttitudeSensor, Measurement, SensorDropoutRecord},
 };
 use crate::{
@@ -206,6 +206,12 @@ pub struct FswPipeline {
     /// are due on ticks whose index is a multiple of `d`). Incremented per
     /// `tick`, reset to 0 by `initialize`.
     tick_index: u64,
+    /// Per-tick RPO target slot (M9): threaded into the guidance context
+    /// as `target: self.guidance_target.as_ref()`. Set ONLY by the RPO
+    /// simulation service via [`FswPipeline::set_guidance_target`];
+    /// always `None` under `simulate-adcs` (behavior with the slot unused
+    /// is bit-identical — pure field threading).
+    guidance_target: Option<RpoGuidanceTarget>,
 }
 
 impl FswPipeline {
@@ -295,6 +301,7 @@ impl FswPipeline {
             momentum,
             environment,
             tick_index: 0,
+            guidance_target: None,
         })
     }
 
@@ -327,6 +334,28 @@ impl FswPipeline {
     /// `reset()` on the replacement at every guidance mode transition.
     pub(crate) fn replace_controller(&mut self, controller: Box<dyn AttitudeController>) {
         self.controller = controller;
+    }
+
+    /// Set (or clear) the per-tick RPO target slot threaded into the
+    /// guidance context (M9). Called ONLY by the RPO simulation service
+    /// before each tick; `simulate-adcs` never calls it, so the slot stays
+    /// `None` there.
+    pub(crate) fn set_guidance_target(&mut self, target: Option<RpoGuidanceTarget>) {
+        self.guidance_target = target;
+    }
+
+    /// Replace the assembled guidance mode manager — the RPO phase-switch
+    /// seam (M9): the RPO sequencer swaps the attitude mode manager on
+    /// phase transitions. `adcs` never calls it.
+    pub(crate) fn replace_mode_manager(&mut self, mode_manager: ModeManager) {
+        self.mode_manager = mode_manager;
+    }
+
+    /// Reset the attitude controller's internal state (RPO phase-switch
+    /// seam, M9: controller state never leaks across phase boundaries,
+    /// mirroring the guidance-mode-transition reset).
+    pub(crate) fn reset_controller(&mut self) {
+        self.controller.reset();
     }
 
     /// Run one tick in the frozen order — the plan's
@@ -449,6 +478,7 @@ impl FswPipeline {
             orbit_r_i_km: truth.position_i_km,
             orbit_v_i_km_s: truth.velocity_i_km_s,
             sun_direction_i,
+            target: self.guidance_target.as_ref(),
         };
         let (reference, mode_transition) = self.mode_manager.resolve(&ctx)?;
         if mode_transition.is_some() {
@@ -568,6 +598,7 @@ impl FswPipeline {
             orbit_r_i_km: truth.position_i_km,
             orbit_v_i_km_s: truth.velocity_i_km_s,
             sun_direction_i: self.environment.sun_direction_i(truth.t_s),
+            target: self.guidance_target.as_ref(),
         };
         self.mode_manager.active_reference(&ctx)
     }

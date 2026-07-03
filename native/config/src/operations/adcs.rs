@@ -259,7 +259,12 @@ mod tests {
         // ...so every ndjson row must carry the channel too.
         let rows = output.rows.as_ref().expect("run emits ndjson rows");
         for (index, row) in rows.iter().enumerate() {
-            for channel in ["torque_cmd", "torque_achieved", "wheel_momentum", "wheel_torque"] {
+            for channel in [
+                "torque_cmd",
+                "torque_achieved",
+                "wheel_momentum",
+                "wheel_torque",
+            ] {
                 assert!(
                     row.get(channel).is_some(),
                     "row {index} is missing the present channel '{channel}'",

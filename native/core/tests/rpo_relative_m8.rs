@@ -100,10 +100,7 @@ fn chaser_state(t: f64) -> ([f64; 3], [f64; 3]) {
     )
 }
 
-fn build_trajectory(
-    times: &[f64],
-    state_fn: fn(f64) -> ([f64; 3], [f64; 3]),
-) -> Trajectory {
+fn build_trajectory(times: &[f64], state_fn: fn(f64) -> ([f64; 3], [f64; 3])) -> Trajectory {
     let mut states_flat = Vec::with_capacity(times.len() * 6);
     for &t in times {
         let (r, v) = state_fn(t);

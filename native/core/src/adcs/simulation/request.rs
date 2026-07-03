@@ -189,6 +189,145 @@ impl EstimatorConfig {
     }
 }
 
+/// FROZEN M5 sensor-cadence and MEKF pairing rules shared by the
+/// `simulate-adcs` AND `simulate-rpo` request boundaries (mirrored by the
+/// FSW pipeline's `classify_cadence`, which both run paths assemble):
+///
+/// - every gyro samples at an integer multiple `m` in `1..=100` of the
+///   control rate (the truth segment's interior sub-grid multiplicity);
+/// - every non-gyro sensor rate divides the control rate with an integer
+///   divisor `d` in `1..=1_000_000` (due only at control-tick boundaries);
+/// - `EstimatorConfig::Mekf` requires at least one gyro, and
+///   `InitialAttitude::Triad` requires a divisor-one initializing sensor
+///   set (a star tracker at the control rate, or a same-tick sun sensor +
+///   magnetometer pair with the paired environment fields).
+///
+/// `label` names the owning request in the error messages ("aocs
+/// simulation request" / "rpo simulation request"). Enforcing these at
+/// BOTH request boundaries keeps validate/run parity: everything the FSW
+/// pipeline assembly rejects at prepare is rejected at validate.
+pub(crate) fn validate_fsw_cadence_rules(
+    sensors: &SensorSuiteSpec,
+    estimator: &EstimatorConfig,
+    environment: &AocsEnvironmentSpec,
+    control_dt_s: f64,
+    label: &str,
+) -> LeibnizResult<()> {
+    let control_rate_hz = 1.0 / control_dt_s;
+    for gyro in &sensors.gyros {
+        let rate = gyro.sample_rate_hz();
+        let ratio = rate * control_dt_s;
+        let multiplicity = ratio.round();
+        if multiplicity < 1.0 || (ratio - multiplicity).abs() > CADENCE_INTEGRALITY_TOL {
+            return Err(LeibnizError::validation(format!(
+                "{label}: gyro '{}' sample_rate_hz {rate} \
+                 Hz is not an integer multiple of the control rate \
+                 {control_rate_hz} Hz (rate * control_dt_s = {ratio} must \
+                 be an integer within {CADENCE_INTEGRALITY_TOL:e}) — the \
+                 truth segment's interior sub-grid derives from the gyro \
+                 rate",
+                gyro.name(),
+            )));
+        }
+        if multiplicity > MAX_INTERIOR_MULTIPLICITY {
+            return Err(LeibnizError::validation(format!(
+                "{label}: gyro '{}' sample_rate_hz {rate} \
+                 Hz gives interior multiplicity {multiplicity}, above the \
+                 supported maximum {MAX_INTERIOR_MULTIPLICITY} sub-samples \
+                 per control tick",
+                gyro.name(),
+            )));
+        }
+    }
+    let mut non_gyro_sensors: Vec<(&str, &str, f64)> = Vec::new();
+    for star_tracker in &sensors.star_trackers {
+        non_gyro_sensors.push((
+            "star tracker",
+            star_tracker.name(),
+            star_tracker.sample_rate_hz(),
+        ));
+    }
+    for magnetometer in &sensors.magnetometers {
+        non_gyro_sensors.push((
+            "magnetometer",
+            magnetometer.name(),
+            magnetometer.sample_rate_hz(),
+        ));
+    }
+    for sun_sensor in &sensors.sun_sensors {
+        non_gyro_sensors.push(("sun sensor", sun_sensor.name(), sun_sensor.sample_rate_hz()));
+    }
+    for (category, name, rate) in non_gyro_sensors {
+        let ratio = rate * control_dt_s;
+        let inverse = 1.0 / ratio;
+        let divisor = inverse.round();
+        if divisor < 1.0 || (inverse - divisor).abs() > CADENCE_INTEGRALITY_TOL {
+            return Err(LeibnizError::validation(format!(
+                "{label}: {category} '{name}' \
+                 sample_rate_hz {rate} Hz does not divide the control \
+                 rate {control_rate_hz} Hz (1 / (rate * control_dt_s) = \
+                 {inverse} must be an integer within \
+                 {CADENCE_INTEGRALITY_TOL:e}) — non-gyro sensors are due \
+                 only at control-tick boundaries",
+            )));
+        }
+        if divisor > MAX_SENSOR_DIVISOR {
+            return Err(LeibnizError::validation(format!(
+                "{label}: {category} '{name}' \
+                 sample_rate_hz {rate} Hz gives cadence divisor \
+                 {divisor}, above the supported maximum \
+                 {MAX_SENSOR_DIVISOR}",
+            )));
+        }
+    }
+
+    // MEKF wiring rules.
+    if let EstimatorConfig::Mekf(config) = estimator {
+        if sensors.gyros.is_empty() {
+            return Err(LeibnizError::validation(format!(
+                "{label}: EstimatorConfig::Mekf requires \
+                 at least one gyro in the sensor suite (the MEKF \
+                 propagates by gyro measurements)",
+            )));
+        }
+        if matches!(config.initial_attitude, InitialAttitude::Triad) {
+            // TRIAD initializes from a same-epoch vector pair (or a
+            // star-tracker quaternion) at the tick-0 boundary sample,
+            // so the initializing sensors must be due at EVERY tick
+            // boundary: divisor 1, i.e. sample rate equal to the
+            // control rate.
+            let divisor_one =
+                |rate_hz: f64| (rate_hz * control_dt_s - 1.0).abs() <= CADENCE_INTEGRALITY_TOL;
+            let star_tracker_each_tick = sensors
+                .star_trackers
+                .iter()
+                .any(|star_tracker| divisor_one(star_tracker.sample_rate_hz()));
+            let sun_each_tick = environment.sun.is_some()
+                && sensors
+                    .sun_sensors
+                    .iter()
+                    .any(|sun_sensor| divisor_one(sun_sensor.sample_rate_hz()));
+            let magnetometer_each_tick = environment.magnetic_field.is_some()
+                && sensors
+                    .magnetometers
+                    .iter()
+                    .any(|magnetometer| divisor_one(magnetometer.sample_rate_hz()));
+            if !(star_tracker_each_tick || (sun_each_tick && magnetometer_each_tick)) {
+                return Err(LeibnizError::validation(format!(
+                    "{label}: InitialAttitude::Triad \
+                     needs same-tick vector pairs at tick 0 — declare \
+                     either a star tracker with divisor 1 (sample rate \
+                     equal to the control rate) or BOTH a sun sensor \
+                     and a magnetometer with divisor 1 (plus \
+                     environment.sun and environment.magnetic_field) so \
+                     TRIAD can initialize at t_start",
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Validatable for AocsSimulationRequest {
     fn validate(self) -> LeibnizResult<Validated<Self>> {
         // Structural spec validation first: layout/suite wheel- and
@@ -422,79 +561,16 @@ impl Validatable for AocsSimulationRequest {
         self.sensors.validate()?;
         self.environment.validate()?;
 
-        // M5 sensor cadence (FROZEN cadence model, mirrored by the FSW
-        // pipeline's classify_cadence): every gyro samples at an integer
-        // multiple m in 1..=100 of the control rate — the truth segment's
-        // interior sub-grid multiplicity — and every non-gyro sensor rate
-        // divides the control rate with an integer divisor d in
-        // 1..=1_000_000 (due only at control-tick boundaries).
-        let control_rate_hz = 1.0 / self.control_dt_s;
-        for gyro in &self.sensors.gyros {
-            let rate = gyro.sample_rate_hz();
-            let ratio = rate * self.control_dt_s;
-            let multiplicity = ratio.round();
-            if multiplicity < 1.0 || (ratio - multiplicity).abs() > CADENCE_INTEGRALITY_TOL {
-                return Err(LeibnizError::validation(format!(
-                    "aocs simulation request: gyro '{}' sample_rate_hz {rate} \
-                     Hz is not an integer multiple of the control rate \
-                     {control_rate_hz} Hz (rate * control_dt_s = {ratio} must \
-                     be an integer within {CADENCE_INTEGRALITY_TOL:e}) — the \
-                     truth segment's interior sub-grid derives from the gyro \
-                     rate",
-                    gyro.name(),
-                )));
-            }
-            if multiplicity > MAX_INTERIOR_MULTIPLICITY {
-                return Err(LeibnizError::validation(format!(
-                    "aocs simulation request: gyro '{}' sample_rate_hz {rate} \
-                     Hz gives interior multiplicity {multiplicity}, above the \
-                     supported maximum {MAX_INTERIOR_MULTIPLICITY} sub-samples \
-                     per control tick",
-                    gyro.name(),
-                )));
-            }
-        }
-        let mut non_gyro_sensors: Vec<(&str, &str, f64)> = Vec::new();
-        for star_tracker in &self.sensors.star_trackers {
-            non_gyro_sensors.push((
-                "star tracker",
-                star_tracker.name(),
-                star_tracker.sample_rate_hz(),
-            ));
-        }
-        for magnetometer in &self.sensors.magnetometers {
-            non_gyro_sensors.push((
-                "magnetometer",
-                magnetometer.name(),
-                magnetometer.sample_rate_hz(),
-            ));
-        }
-        for sun_sensor in &self.sensors.sun_sensors {
-            non_gyro_sensors.push(("sun sensor", sun_sensor.name(), sun_sensor.sample_rate_hz()));
-        }
-        for (category, name, rate) in non_gyro_sensors {
-            let ratio = rate * self.control_dt_s;
-            let inverse = 1.0 / ratio;
-            let divisor = inverse.round();
-            if divisor < 1.0 || (inverse - divisor).abs() > CADENCE_INTEGRALITY_TOL {
-                return Err(LeibnizError::validation(format!(
-                    "aocs simulation request: {category} '{name}' \
-                     sample_rate_hz {rate} Hz does not divide the control \
-                     rate {control_rate_hz} Hz (1 / (rate * control_dt_s) = \
-                     {inverse} must be an integer within \
-                     {CADENCE_INTEGRALITY_TOL:e}) — non-gyro sensors are due \
-                     only at control-tick boundaries",
-                )));
-            }
-            if divisor > MAX_SENSOR_DIVISOR {
-                return Err(LeibnizError::validation(format!(
-                    "aocs simulation request: {category} '{name}' \
-                     sample_rate_hz {rate} Hz gives cadence divisor \
-                     {divisor}, above the supported maximum \
-                     {MAX_SENSOR_DIVISOR}",
-                )));
-            }
-        }
+        // M5 sensor cadence + MEKF TRIAD pairing (FROZEN cadence model,
+        // mirrored by the FSW pipeline's classify_cadence); shared with the
+        // simulate-rpo request boundary.
+        validate_fsw_cadence_rules(
+            &self.sensors,
+            &self.estimator,
+            &self.environment,
+            self.control_dt_s,
+            "aocs simulation request",
+        )?;
 
         // Sensor/environment pairings: the FSW sensor models read their
         // reference vectors from the environment facade.
@@ -512,55 +588,6 @@ impl Validatable for AocsSimulationRequest {
                  sensor(s) but environment.sun is None — the sun sensor \
                  model needs the environment's sun direction",
             ));
-        }
-
-        // MEKF wiring rules.
-        if let EstimatorConfig::Mekf(config) = &self.estimator {
-            if self.sensors.gyros.is_empty() {
-                return Err(LeibnizError::validation(
-                    "aocs simulation request: EstimatorConfig::Mekf requires \
-                     at least one gyro in the sensor suite (the MEKF \
-                     propagates by gyro measurements)",
-                ));
-            }
-            if matches!(config.initial_attitude, InitialAttitude::Triad) {
-                // TRIAD initializes from a same-epoch vector pair (or a
-                // star-tracker quaternion) at the tick-0 boundary sample,
-                // so the initializing sensors must be due at EVERY tick
-                // boundary: divisor 1, i.e. sample rate equal to the
-                // control rate.
-                let divisor_one = |rate_hz: f64| {
-                    (rate_hz * self.control_dt_s - 1.0).abs() <= CADENCE_INTEGRALITY_TOL
-                };
-                let star_tracker_each_tick = self
-                    .sensors
-                    .star_trackers
-                    .iter()
-                    .any(|star_tracker| divisor_one(star_tracker.sample_rate_hz()));
-                let sun_each_tick = self.environment.sun.is_some()
-                    && self
-                        .sensors
-                        .sun_sensors
-                        .iter()
-                        .any(|sun_sensor| divisor_one(sun_sensor.sample_rate_hz()));
-                let magnetometer_each_tick = self.environment.magnetic_field.is_some()
-                    && self
-                        .sensors
-                        .magnetometers
-                        .iter()
-                        .any(|magnetometer| divisor_one(magnetometer.sample_rate_hz()));
-                if !(star_tracker_each_tick || (sun_each_tick && magnetometer_each_tick)) {
-                    return Err(LeibnizError::validation(
-                        "aocs simulation request: InitialAttitude::Triad \
-                         needs same-tick vector pairs at tick 0 — declare \
-                         either a star tracker with divisor 1 (sample rate \
-                         equal to the control rate) or BOTH a sun sensor \
-                         and a magnetometer with divisor 1 (plus \
-                         environment.sun and environment.magnetic_field) so \
-                         TRIAD can initialize at t_start",
-                    ));
-                }
-            }
         }
 
         // M6 slew shaping: structural validation only (the ModeManager

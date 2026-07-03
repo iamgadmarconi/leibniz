@@ -180,6 +180,22 @@ pub enum GuidanceModeConfig {
     /// Rate-damping detumble reference for the B-dot controller (the
     /// reference echoes the attitude estimate; the controller ignores it).
     Detumble,
+    /// RPO mode (M9): point `boresight_b` at the target's center of mass,
+    /// `secondary_b` resolving roll. Requires the [`GuidanceContext`]
+    /// target slot; `simulate-adcs` never populates it, so resolving this
+    /// mode there fails at guidance resolve.
+    TargetPointing {
+        boresight_b: [f64; 3],
+        secondary_b: [f64; 3],
+    },
+    /// RPO mode (M9): align the chaser docking axis with the target
+    /// docking port. Requires the [`GuidanceContext`] target slot;
+    /// `simulate-adcs` never populates it, so resolving this mode there
+    /// fails at guidance resolve.
+    PortAlignment {
+        chaser_boresight_b: [f64; 3],
+        chaser_reference_b: [f64; 3],
+    },
 }
 
 impl GuidanceModeConfig {
@@ -221,6 +237,15 @@ impl GuidanceModeConfig {
                 QuaternionProfile::new(times_s.clone(), q_ri.clone()).map(|_| ())
             }
             GuidanceModeConfig::Detumble => Ok(()),
+            GuidanceModeConfig::TargetPointing {
+                boresight_b,
+                secondary_b,
+            } => super::rpo_modes::TargetPointing::new(*boresight_b, *secondary_b).map(drop),
+            GuidanceModeConfig::PortAlignment {
+                chaser_boresight_b,
+                chaser_reference_b,
+            } => super::rpo_modes::PortAlignment::new(*chaser_boresight_b, *chaser_reference_b)
+                .map(drop),
         }
     }
 }
@@ -267,6 +292,20 @@ impl GuidanceModeRegistry {
                 QuaternionProfile::new(times_s.clone(), q_ri.clone())?,
             )),
             GuidanceModeConfig::Detumble => Ok(Box::new(Detumble::new())),
+            GuidanceModeConfig::TargetPointing {
+                boresight_b,
+                secondary_b,
+            } => Ok(Box::new(super::rpo_modes::TargetPointing::new(
+                *boresight_b,
+                *secondary_b,
+            )?)),
+            GuidanceModeConfig::PortAlignment {
+                chaser_boresight_b,
+                chaser_reference_b,
+            } => Ok(Box::new(super::rpo_modes::PortAlignment::new(
+                *chaser_boresight_b,
+                *chaser_reference_b,
+            )?)),
         }
     }
 }
@@ -303,6 +342,7 @@ mod tests {
             orbit_r_i_km: r_km,
             orbit_v_i_km_s: v_km_s,
             sun_direction_i: None,
+            target: None,
         }
     }
 

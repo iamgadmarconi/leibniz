@@ -4,22 +4,27 @@
 //! Hamilton `[qw, qx, qy, qz]`, body-to-inertial) and body angular rate
 //! (rad/s) as functions of time, plus an optional docking port.
 
-use std::fmt;
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
-use crate::dynamics::dynamics::context::{StateLayout, UnitSystem};
-use crate::dynamics::trajectory::Trajectory;
-use crate::environment::frames::{FrameAxes, InertialAxes, rsw_basis_from_rv};
-use crate::math::numerics::math::{
-    cross3, dot3, is_finite_vec3, mul_mat3, mul_mat3_vec3, norm3, normalize3, scale3, sub3,
-    transpose3,
+use crate::{
+    dynamics::{
+        dynamics::context::{StateLayout, UnitSystem},
+        trajectory::Trajectory,
+    },
+    environment::frames::{FrameAxes, InertialAxes, rsw_basis_from_rv},
+    math::numerics::{
+        math::{
+            cross3, dot3, is_finite_vec3, mul_mat3, mul_mat3_vec3, norm3, normalize3, scale3, sub3,
+            transpose3,
+        },
+        quaternion::{
+            Quat, quat_error, quat_from_axis_angle, quat_from_dcm, quat_mul, quat_norm,
+            quat_rotation_vector, quat_slerp,
+        },
+    },
+    mission::spacecraft::DockingPort,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
-use crate::math::numerics::quaternion::{
-    Quat, quat_error, quat_from_axis_angle, quat_from_dcm, quat_mul, quat_norm,
-    quat_rotation_vector, quat_slerp,
-};
-use crate::mission::spacecraft::DockingPort;
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
 /// Sun position provider: maps time (s) to an inertial sun position (km).
 pub type SunPositionFn = Arc<dyn Fn(f64) -> LeibnizResult<[f64; 3]> + Send + Sync>;
@@ -493,14 +498,13 @@ impl TrajectoryTargetEphemeris {
         let b1 = normalize3(boresight_b).ok_or_else(|| {
             LeibnizError::validation("sun-point boresight_b is zero or non-finite")
         })?;
-        let b2 = normalize3(sub3(reference_b, scale3(b1, dot3(reference_b, b1)))).ok_or_else(
-            || {
+        let b2 =
+            normalize3(sub3(reference_b, scale3(b1, dot3(reference_b, b1)))).ok_or_else(|| {
                 LeibnizError::validation(
                     "sun-point reference_b is parallel to boresight_b (degenerate roll \
                      reference)",
                 )
-            },
-        )?;
+            })?;
         // TRIAD: A_I columns (t1, t2, t1 x t2); A_B columns (b1, b2, b1 x b2);
         // C_BI = A_I * A_B^T maps b1 -> t1 (boresight onto the sun line) and
         // b2 -> t2 (roll reference).
@@ -709,9 +713,10 @@ fn require_unit_quat(q: Quat, label: &str) -> LeibnizResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dynamics::trajectory::TrajectoryMetadata;
-    use crate::environment::frames::Frame;
-    use crate::math::numerics::quaternion::QUAT_IDENTITY;
+    use crate::{
+        dynamics::trajectory::TrajectoryMetadata, environment::frames::Frame,
+        math::numerics::quaternion::QUAT_IDENTITY,
+    };
 
     const MU_EARTH_KM3_S2: f64 = 398600.4418;
     const R_KM: f64 = 7000.0;
