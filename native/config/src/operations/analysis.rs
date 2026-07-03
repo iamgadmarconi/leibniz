@@ -12,6 +12,8 @@
 //! resolved environment, so they require a full SPICE backend; the analytic
 //! `NullSpice` backend is rejected up front with an actionable message.
 
+use std::sync::Arc;
+
 use native_core::{
     analysis::{
         access::{
@@ -33,8 +35,6 @@ use native_core::{
         validation::{Validatable, Validated},
     },
 };
-use std::sync::Arc;
-
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -150,10 +150,9 @@ pub(crate) fn access_config_into_core(dto: Option<AccessConfigDto>) -> AccessCon
 /// value in the error.
 fn require_finite_positive_field(value: f64, field: &str, path: &str) -> Result<(), CliError> {
     if !value.is_finite() || value <= 0.0 {
-        return Err(CliError::validation(format!(
-            "{field} must be finite and > 0, got {value}"
-        ))
-        .at(path));
+        return Err(
+            CliError::validation(format!("{field} must be finite and > 0, got {value}")).at(path),
+        );
     }
     Ok(())
 }
@@ -162,10 +161,9 @@ fn require_finite_positive_field(value: f64, field: &str, path: &str) -> Result<
 /// in the error.
 fn require_finite_non_negative_field(value: f64, field: &str, path: &str) -> Result<(), CliError> {
     if !value.is_finite() || value < 0.0 {
-        return Err(CliError::validation(format!(
-            "{field} must be finite and >= 0, got {value}"
-        ))
-        .at(path));
+        return Err(
+            CliError::validation(format!("{field} must be finite and >= 0, got {value}")).at(path),
+        );
     }
     Ok(())
 }
@@ -245,10 +243,10 @@ pub(crate) fn constraint_into_core(
                 // The trivially-true empty form (never blocked) is a deliberate
                 // core/bindings-only behavior; the JSON surface requires an
                 // explicit occluder list.
-                return Err(CliError::validation(
-                    "occlusion requires at least one occluding body",
-                )
-                .at(&bodies_path));
+                return Err(
+                    CliError::validation("occlusion requires at least one occluding body")
+                        .at(&bodies_path),
+                );
             }
             require_finite_non_negative_field(skimming_altitude_km, "skimming_altitude_km", path)?;
             let ids: Vec<BodyId> = bodies
@@ -488,7 +486,9 @@ pub fn run_access(
         .constraints
         .into_iter()
         .enumerate()
-        .map(|(i, c)| constraint_into_core(c, central.as_deref(), &format!("/spec/constraints/{i}")))
+        .map(|(i, c)| {
+            constraint_into_core(c, central.as_deref(), &format!("/spec/constraints/{i}"))
+        })
         .collect::<Result<_, _>>()?;
     let constraint_refs: Vec<&dyn AccessConstraint> =
         owned_constraints.iter().map(|c| c.as_ref()).collect();
@@ -823,9 +823,11 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             // Cheaply lower every constraint so unknown-registry-body and
             // empty-occluder-list errors surface at validate time.
             for (i, constraint) in dto.constraints.into_iter().enumerate() {
-                constraint_into_core(constraint, central.as_deref(), &format!(
-                    "/spec/constraints/{i}"
-                ))?;
+                constraint_into_core(
+                    constraint,
+                    central.as_deref(),
+                    &format!("/spec/constraints/{i}"),
+                )?;
             }
             Ok(())
         }
@@ -1361,8 +1363,7 @@ mod tests {
 
         // The same guard covers line_of_sight blocking spheres.
         let mut spec = access_spec();
-        spec["constraints"][1] =
-            json!({ "type": "line_of_sight", "skimming_altitude_km": 1.0 });
+        spec["constraints"][1] = json!({ "type": "line_of_sight", "skimming_altitude_km": 1.0 });
         let err = validate("access", spec)
             .expect_err("line_of_sight blocking sphere reaching the endpoint must be rejected");
         assert_eq!(err.kind, crate::error::ErrorKind::Validation);

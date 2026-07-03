@@ -423,10 +423,13 @@ mod tests {
         }
 
         fn propagate_to(&mut self, t_s: f64, gyro: Option<&Measurement>) -> LeibnizResult<()> {
-            self.log.lock().expect("spy log lock").push(SpyEvent::Propagate {
-                t_s,
-                gyro: gyro.cloned(),
-            });
+            self.log
+                .lock()
+                .expect("spy log lock")
+                .push(SpyEvent::Propagate {
+                    t_s,
+                    gyro: gyro.cloned(),
+                });
             Ok(())
         }
 
@@ -619,7 +622,9 @@ mod tests {
         // must be forgotten — no spurious transition record on the first
         // tick after the restart.
         pipeline.initialize(0.0).expect("re-initialize");
-        let restarted = pipeline.tick(&truth_at(0.0), 1.0).expect("tick after restart");
+        let restarted = pipeline
+            .tick(&truth_at(0.0), 1.0)
+            .expect("tick after restart");
         assert!(
             restarted.mode_transition.is_none(),
             "first tick after re-initialization is a first activation, \

@@ -32,8 +32,10 @@ use crate::{
 /// Range below which the relative geometry is considered coincident (km),
 /// mirroring `environment/frames/topocentric.rs`: at or below this range
 /// the range-direction derivatives are undefined, and the fail-soft
-/// convention returns a neutral 0.0 rather than NaN.
-const DEGENERATE_RANGE_KM: f64 = 1e-12;
+/// convention returns a neutral 0.0 rather than NaN. `pub(crate)`: the
+/// single home for the DEGENERATE-range threshold — `comms/crosslink.rs`
+/// imports it for its range-rate fail-soft rather than re-declaring it.
+pub(crate) const DEGENERATE_RANGE_KM: f64 = 1e-12;
 
 /// First-order Doppler shift `f_rx - f_tx`, Hz:
 /// `-(frequency_hz * km_to_m(range_rate_km_s) / c)`.
@@ -209,10 +211,7 @@ mod tests {
         // Negative range rate (closing) gives a strictly positive shift.
         assert!(doppler_shift_hz(8.425e9, -7.5) > 0.0);
         // Zero range rate gives exactly 0.0 (bit-exact, not -0.0).
-        assert_eq!(
-            doppler_shift_hz(8.425e9, 0.0).to_bits(),
-            0.0_f64.to_bits()
-        );
+        assert_eq!(doppler_shift_hz(8.425e9, 0.0).to_bits(), 0.0_f64.to_bits());
     }
 
     #[test]
@@ -280,8 +279,7 @@ mod tests {
 
             // Production path.
             let shift_hz = doppler_shift_hz(F_HZ, dot3(r_rel, v_sc) / rho);
-            let rate_hz_s =
-                doppler_rate_hz_s(F_HZ, range_acceleration_km_s2(r_rel, v_sc, a_sc));
+            let rate_hz_s = doppler_rate_hz_s(F_HZ, range_acceleration_km_s2(r_rel, v_sc, a_sc));
 
             // INDEPENDENT trig closed forms.
             let rho_trig = (R0_KM * R0_KM + RS_KM * RS_KM - 2.0 * R0_KM * RS_KM * c).sqrt();
@@ -351,8 +349,7 @@ mod tests {
         const H_KM: f64 = 1000.0;
         const VY_KM_S: f64 = 5.0;
         for y_km in [-3000.0, -1000.0, -250.0, 0.0, 250.0, 1000.0, 3000.0] {
-            let got =
-                range_acceleration_km_s2([H_KM, y_km, 0.0], [0.0, VY_KM_S, 0.0], [0.0; 3]);
+            let got = range_acceleration_km_s2([H_KM, y_km, 0.0], [0.0, VY_KM_S, 0.0], [0.0; 3]);
             let rho = (H_KM * H_KM + y_km * y_km).sqrt();
             let expected = VY_KM_S * VY_KM_S * H_KM * H_KM / (rho * rho * rho);
             assert_rel(got, expected, 1e-12, &format!("rho_ddot at y {y_km} km"));

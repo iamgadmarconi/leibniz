@@ -4,7 +4,8 @@
 
 The comms component provides the C0 communications foundations, the C1
 static link budget, the C2 RF-feasible contact windows, the C3
-atmospheric RF propagation integration, and the C4 modem layer. C0: the frozen
+atmospheric RF propagation integration, the C4 modem layer, and the C5
+inter-satellite links + bent-pipe relay paths. C0: the frozen
 dB/unit-convention home (`comms/link/units.rs`), the closed antenna
 gain-pattern enum (`comms/link/pattern.rs`), the ground-terminal composition
 (`comms/network/terminal.rs`), and the spacecraft RF hardware spec home
@@ -80,18 +81,54 @@ body-fixed frame transform. Transport gains the optional `modem` /
 on `comms-contacts` (one `doppler_trackable` constraint per terminal, at
 that terminal's resolved transmitting carrier).
 
-Consumers: C2, C3, and C4 are now landed — `LinkClosureConstraint` consumes
-`margin_db` through the frozen switching function (atmosphere-aware since
-C3), the contact series consumes the topocentric az/el/range (+ rates)
-single home in `environment/frames/topocentric.rs` (documented in
+C5 delivers the promised space-to-space topology on top of C1-C4, with
+NO changes to the frozen chain order or the access engine. The closed
+`LinkDirection` enum grows its promised `Crosslink` variant
+(compile-break by design: every match site carries an explicit arm).
+`comms/network/link.rs` contributes the end-agnostic link model —
+`LinkEnd` (a trajectory-backed spacecraft RF chain or a ground terminal)
+and `LinkSpec`, ONE unidirectional link between two ends whose direction
+is DERIVED from the end kinds (ground-to-space = uplink, space-to-ground
+= downlink, space-to-space = crosslink, ground-to-ground rejected), with
+`to_link_budget_request` bridging ground-ended specs onto the C1 request
+bit-identically. `mission/comms.rs` gains `TransponderSpec` (transparent
+bent-pipe: named receive/transmit antennas, SIGNED carrier translation,
+identity-only `gain_db`) carried by `CommsSubsystem.with_transponders`;
+`comms/network/relay.rs` chains legs through named junction transponders
+into `RelayPath` (equal junction subsystems, antenna wiring, carrier
+translation consistency, one end-to-end rate/requirement pair — FROZEN
+v1). `comms/link/units.rs` gains the transparent-transponder single home
+`combined_cn0_dbhz` (`1/(c/n0)_total = sum of 1/(c/n0)_leg`, linear
+domain — two equal legs cost exactly `10*log10(2)` dB).
+`comms/crosslink.rs` computes RF-feasible ISL windows
+(`OcclusionConstraint` AND `LinkClosureConstraint` through the unchanged
+`compute_access`) plus a per-sample series with the C4 Doppler/modem
+columns and an `occluded` flag; `comms/intervals.rs` is the
+interval-intersection single home (`intersect_windows`/`intersect_all`);
+`comms/relay.rs` runs every leg through its own engine (C2
+`ContactService` for ground legs, C5 `CrosslinkContactService` for
+crosslink legs), derives the end-to-end windows as the per-leg window
+intersection gated on the Brent-refined closed intervals of the COMPOSED
+end-to-end margin (the frozen closure rule applied end to end), and
+composes the end-to-end series through `combined_cn0_dbhz`. Transport:
+`comms-contacts` grows a mutually exclusive RELAY mode (see
+Cross-References) — the station-mode surface is byte-identical.
+
+Consumers: C2, C3, C4, and C5 are now landed — `LinkClosureConstraint`
+consumes `margin_db` through the frozen switching function
+(atmosphere-aware since C3), the contact series consumes the topocentric
+az/el/range (+ rates) single home in
+`environment/frames/topocentric.rs` (documented in
 [environment.md](environment.md)) and the constants in
-`comms/link/units.rs`, and the modem layer consumes `breakdown.cn0_dbhz`
-(read-only). Next: C5 crosslinks arrive as a new `LinkDirection` variant
-(compile-break by design); C6 integrates the `achieved_info_rate_bps`
-column into the frozen throughput integral (rate × (1 − FER) over
-scheduled ∩ closed intervals); C9 attitude-driven off-boresight angles
+`comms/link/units.rs`, the modem layer consumes `breakdown.cn0_dbhz`
+(read-only), and the C5 crosslink/relay services consume the C1 budget,
+the C2 contact engine, and the C4 Doppler home unchanged. Next: C6
+integrates the `achieved_info_rate_bps` column into the frozen
+throughput integral (rate × (1 − FER) over scheduled ∩ closed
+intervals); C9 attitude-driven off-boresight angles
 inject through the same `LinkSample` seam (the IdealPointing zero angles
-are the remaining C9 placeholder — UNCHANGED by C4) without touching the
+are the remaining C9 placeholder — UNCHANGED by C4 and C5, including the
+crosslink series) without touching the
 frozen chain order. `analysis/coverage/station.rs` delegates all
 ENU/elevation math to the topocentric home (see [analysis.md](analysis.md)).
 
@@ -179,13 +216,64 @@ are defects.
   spectral_efficiency · (1 − FER)` — the info rate times `(1 − FER)`,
   i.e. the per-sample integrand of the frozen throughput convention
   (C6 integrates it over scheduled ∩ link-closed intervals).
+- **Crosslink direction (C5)**: crosslink = space to space. The closed
+  `LinkDirection` enum delivered its promised `Crosslink` variant —
+  every match site carries an explicit arm, never a wildcard, so the
+  variant broke compilation at every site until each gained one (the
+  registry idiom). A `LinkSpec`'s direction is DERIVED from its end
+  kinds; ground-to-ground is a validation error.
+- **Transparent-transponder composition (C5)**: the end-to-end C/N0 of a
+  bent-pipe relay composes per-leg C/N0 in the LINEAR domain,
+  `1/(c/n0)_total = sum over legs of 1/(c/n0)_leg`, through the single
+  home `comms/link/units.rs::combined_cn0_dbhz` (two equal legs cost
+  exactly `10·log10(2) = 3.010299956639812` dB). The reciprocal
+  combination IS the transparent-with-fixed-gain model: per-leg budgets
+  stay independent and `TransponderSpec.gain_db` is stored as model
+  identity only (v1) — it never enters the chain.
+- **Relay windows = per-leg intersection gated on the composed margin
+  (C5)**: the end-to-end relay windows are the INTERSECTION of the
+  per-leg closed windows (`comms/intervals.rs`, AND semantics — the
+  geometry-and-per-leg-closure envelope) further intersected with the
+  Brent-refined closed intervals of the COMPOSED transparent-transponder
+  margin, so the frozen closure rule
+  (`margin_db >= closure_threshold_db`) holds at every instant inside a
+  relay window. The gate is necessary: two equal closing legs compose
+  exactly `10·log10(2)` dB lower, so the per-leg intersection alone
+  would report windows whose composed margin sits below the threshold at
+  every sample. It is also sufficient: composed closure implies per-leg
+  closure (the composed C/N0 is strictly below every leg's), so no
+  genuinely closed instant is lost. The per-sample end-to-end
+  `margin_db`/`closed` columns gate on the SAME composed margin and
+  agree with the windows.
+- **Crosslink legs are FreeSpaceOnly (v1, C5)**: a crosslink (space to
+  space) `LinkSpec` MUST use `RfPropagationConfig::FreeSpaceOnly` —
+  atmospheric models require a ground-anchored end to derive a
+  station-local elevation (no local-up direction exists between two
+  space ends). In the relay transport surface, `rf_propagation` is
+  applied to ground-ended legs only and crosslink legs are forced to
+  `FreeSpaceOnly`.
+- **Crosslink frame-origin rules (C5)**: a crosslink request's two end
+  trajectories must share ONE frame origin UNCONDITIONALLY
+  (case-insensitive body comparison; validation rejection) — the series
+  and constraints difference the two ends' raw states, and
+  `StateProvider` normalizes AXES to J2000 while preserving each
+  trajectory's own origin, so a mixed-origin pair (e.g. earth-centered
+  vs moon-centered) would silently omit the body-to-body offset from
+  every range/FSPL/Doppler/window value. Additionally (v1), ISL
+  occlusion reuses `OcclusionConstraint`, whose default source frame is
+  earth-centered J2000 — so a crosslink request with non-empty occluders
+  requires BOTH end trajectories to be earth-centered (validation
+  rejection); non-earth-centered ISL occlusion arrives with a later
+  `with_source_frame` extension. An empty occluder list means the
+  geometry is never blocked.
 
 ## Native Core
 
 ### Source Files
 
 - `native/core/src/comms/link/units.rs` — dB math and link-budget unit
-  constants (single home)
+  constants (single home); C5 adds the transparent-transponder
+  `combined_cn0_dbhz` combination helper here
 - `native/core/src/comms/link/pattern.rs` — `GainPattern` closed enum with
   the C0 gain formulas
 - `native/core/src/comms/link/budget.rs` — C1 static link-budget chain:
@@ -232,8 +320,30 @@ are defects.
   `rotation_vector_j2000` extensions and `TrackingLimits`
 - `native/core/src/comms/network/terminal.rs` — `GroundTerminalSpec`
   (station geometry + ground RF chain)
+- `native/core/src/comms/network/link.rs` — C5 end-agnostic link model:
+  `LinkEnd` (spacecraft trajectory + RF chain, or ground terminal) and
+  `LinkSpec` (ONE unidirectional link, direction derived from the ends,
+  with the `to_link_budget_request` bridge onto the C1 request)
+- `native/core/src/comms/network/relay.rs` — C5 bent-pipe `RelayPath`:
+  legs chained through named junction transponders (equal junction
+  subsystems, antenna wiring, carrier-translation consistency, one
+  end-to-end rate/requirement pair — FROZEN v1)
+- `native/core/src/comms/crosslink.rs` — C5 ISL contact search:
+  `CrosslinkContactRequest` / `CrosslinkContactService` /
+  `CrosslinkContactResult` / `CrosslinkSamplePoint` (occlusion AND link
+  closure through the unchanged access engine; per-sample series with
+  the C4 Doppler/modem columns and the `occluded` flag)
+- `native/core/src/comms/intervals.rs` — C5 access-window interval
+  intersection single home (`intersect_windows` / `intersect_all`; the
+  relay geometry-and-per-leg-closure envelope)
+- `native/core/src/comms/relay.rs` — C5 relay contact search:
+  `RelayContactRequest` / `RelayContactService` / `RelayContactResult` /
+  `RelayLegContact` / `RelayEndToEndSample` (per-leg engines, window
+  intersection gated on the composed end-to-end margin,
+  `combined_cn0_dbhz` end-to-end composition)
 - `native/core/src/mission/comms.rs` — spacecraft RF hardware spec home
-  (`AntennaSpec`, `TransmitterSpec`, `ReceiverSpec`, `CommsSubsystem`) and
+  (`AntennaSpec`, `TransmitterSpec`, `ReceiverSpec`, the C5
+  `TransponderSpec`, `CommsSubsystem` with its C5 transponder list) and
   the shared RF-chain cross-validation
 - `native/core/src/mission/spacecraft.rs` — `Spacecraft.comms` field +
   `with_comms` builder (documented in [spacecraft.md](spacecraft.md))
@@ -280,7 +390,20 @@ are defects.
 | `TransmitterSpec` | `native/core/src/mission/comms.rs:129` | RF transmit chain: carrier frequency (Hz), RF power (W), line loss (dB, non-negative), named antenna reference |
 | `ReceiverNoise` | `native/core/src/mission/comms.rs:196` | Receiver noise characterization: `SystemNoiseTemperature {temp_k}` (K, > 0) or `GOverT {g_over_t_db_k}` (dB/K, finite any sign) |
 | `ReceiverSpec` | `native/core/src/mission/comms.rs:230` | RF receive chain: named antenna reference, `ReceiverNoise`, line loss (dB, non-negative) |
-| `CommsSubsystem` | `native/core/src/mission/comms.rs:357` | Spacecraft communications subsystem: antennas + transmit/receive chains referencing them by name; carried by `Spacecraft.comms` |
+| `CommsSubsystem` | `native/core/src/mission/comms.rs:492` | Spacecraft communications subsystem: antennas + transmit/receive chains referencing them by name, plus the C5 transponder list; carried by `Spacecraft.comms` |
+| `TransponderSpec` | `native/core/src/mission/comms.rs:304` | NEW (C5). Transparent (bent-pipe) transponder: name, `receive_antenna`/`transmit_antenna` name-refs into the owning subsystem (a single-dish transponder may name one antenna twice), SIGNED `translation_frequency_hz` (output = input + translation; zero allowed), `gain_db` (finite, any sign — stored as model identity, never enters the C5 chain: the reciprocal per-leg C/N0 combination IS the transparent-with-fixed-gain model) |
+| `LinkEnd` | `native/core/src/comms/network/link.rs:44` | NEW (C5). One end of a unidirectional link: `SpacecraftAntenna {trajectory, comms}` (J2000 km/km·s trajectory + RF chain) or `GroundTerminal {terminal}`; `is_spacecraft` (`:63`) |
+| `LinkSpec` | `native/core/src/comms/network/link.rs:108` | NEW (C5). ONE unidirectional link between two `LinkEnd`s (FROZEN: duplex = two specs): tx/rx ends, transmitter/receiver name-refs resolved on their own ends, `bit_rate_bps`, `required_ebn0_db`, `rf_propagation`, optional `modem` — the end-agnostic generalization of the C1 request shape |
+| `RelayPath` | `native/core/src/comms/network/relay.rs:32` | NEW (C5). Ordered bent-pipe relay path: `legs[i]` feeds `legs[i+1]` through `transponders[i]` (named `TransponderSpec` on the shared junction spacecraft, so `transponders.len() == legs.len() - 1`); private fields, construct via `new` (validates) |
+| `CrosslinkContactRequest` | `native/core/src/comms/crosslink.rs:122` | NEW (C5). Validated-input request (`Validatable` → `Validated<CrosslinkContactRequest>`): a space-to-space `LinkSpec`, occluder `BodyId` list (empty = never blocked), `skimming_altitude_km`, `closure_threshold_db`, absolute `et` `time_span`, `sample_step_s`, `central_mu_km3_s2` (two-body Doppler-rate acceleration at BOTH ends, `0.0` = force-free), `AccessConfig` |
+| `CrosslinkSamplePoint` | `native/core/src/comms/crosslink.rs:315` | NEW (C5). One ISL series instant: `t_et_s`, `range_km`, `range_rate_km_s` (positive = opening), `doppler_hz`, `doppler_rate_hz_s`, the C4 modem columns `selected_modcod`/`achieved_info_rate_bps` (`None` when `link.modem` is `None`), `margin_db` (IdealPointing free space — the C9 seam), `occluded` (self-describing-row flag: occluded rows carry physically meaningless margins) |
+| `CrosslinkContactResult` | `native/core/src/comms/crosslink.rs:346` | NEW (C5). Brent-refined ISL windows (occlusion AND link closure) plus the full per-sample series in strictly increasing time order |
+| `CrosslinkContactService` | `native/core/src/comms/crosslink.rs:356` | NEW (C5). Application service: RF-feasible crosslink windows + series for one space-to-space `LinkSpec` |
+| `RelayContactRequest` | `native/core/src/comms/relay.rs:65` | NEW (C5). Validated-input request (`Validatable` → `Validated<RelayContactRequest>`): a `RelayPath`, occluders (applied to EVERY crosslink leg), `skimming_altitude_km`, `closure_threshold_db`, `time_span`, `sample_step_s`, `central_mu_km3_s2`, `AccessConfig`; leg-level span containment / sample caps / occluder resolution are DELEGATED to the per-leg sub-request validations inside `compute` (all validated BEFORE any leg runs) |
+| `RelayLegContact` | `native/core/src/comms/relay.rs:195` | NEW (C5). One leg's contact result by engine: `Ground(ContactResult)` (C2 engine) or `Crosslink(CrosslinkContactResult)` (C5 ISL engine) |
+| `RelayEndToEndSample` | `native/core/src/comms/relay.rs:205` | NEW (C5). One composed end-to-end instant: `t_et_s`, `cn0_dbhz` (via `combined_cn0_dbhz`; per-leg C/N0 recovered by the EXACT algebraic inversion of the frozen chain tail `cn0 = margin + required + db(rate)`), `ebn0_db`, `margin_db`, `closed` (`margin_db >= closure_threshold_db` — gating on the SAME composed margin as the end-to-end windows), `all_legs_feasible` (above-mask ground legs AND unoccluded crosslink legs) |
+| `RelayContactResult` | `native/core/src/comms/relay.rs:238` | NEW (C5). Per-leg contact results in signal order, the end-to-end windows (per-leg intersection gated on the composed margin — every instant inside a window closes end to end), and the composed end-to-end series |
+| `RelayContactService` | `native/core/src/comms/relay.rs:454` | NEW (C5). Application service: end-to-end bent-pipe relay contacts (per-leg windows/series, composed-margin-gated intersection, composed chain) |
 
 ### Public API
 
@@ -298,8 +421,8 @@ are defects.
 | `LinkBudget::from_ends` | `native/core/src/comms/link/budget.rs:197` | Build from resolved link ends (`TransmitterSpec` + tx `AntennaSpec`, `ReceiverSpec` + rx `AntennaSpec`, rate, requirement); the caller resolves antenna name references |
 | `LinkBudget::evaluate` | `native/core/src/comms/link/budget.rs:248` | Evaluate the FROZEN chain order at one `LinkSample` (Template Method — C3/C9 evolve via inputs, never by reordering): (1) `tx_power_dbw = db(P_tx)`; (2) `tx_gain_dbi` at the sample angle; (3) `eirp_dbw = tx_power − tx_line_loss + tx_gain`; (4) `fspl_db`; (5) `atmospheric_db` (echoed from the sample — supplied by the `environment/rf` model since C3); (6) `polarization_db`; (7) `rx_gain_dbi` at the sample angle (always computed, informational under composite G/T); (8) `g_over_t_db_k` (GOverT used DIRECTLY; SystemNoiseTemperature composes `rx_gain − rx_line_loss − db(T)`); (9) `cn0_dbhz = eirp − fspl − atmospheric − polarization + g_over_t − k_dB`; (10) `ebn0_db = cn0 − db(bit_rate)`; (11) `margin_db = ebn0 − required` (FROZEN sign). Pure, never panics; degenerate range flows to margin −inf via the `fspl_db` fail-safe |
 | `LinkBudget` getters | `native/core/src/comms/link/budget.rs:333`-`:343` | `frequency_hz`, `bit_rate_bps`, `required_ebn0_db` |
-| `LinkAnalysisService::compute` | `native/core/src/comms/link/service.rs:631` | Validate the request, resolve the direction-appropriate ends, build the budget AND the `rf_propagation` model once (C3: `build_rf_propagation`), resolve the modem ladder/policy once (C4: `ModemSeriesState`, when `request.modem` is present), then evaluate at every instant of the deterministic grid `t_i = start + i·step` (end included only when exactly on the grid) with the per-sample atmospheric term `rf_model.attenuation_db(budget frequency, sample elevation)`, the C4 Doppler columns (shift from the projected range rate; rate through the shared `sample_range_acceleration` single home), and the C4 modem columns (the modem layer only READS `breakdown.cn0_dbhz`); station topocentric frame precomputed, per-epoch body-fixed rotation via the SPICE backend; wrapped in `run_observed("comms.link_budget", …)`; errors propagate loudly (the +inf fail-safe is for constraints only); fully deterministic — bit-identical replay is a test invariant |
-| `LinkBudgetSeries::closed_sample_count` | `native/core/src/comms/link/service.rs:616` | Samples with `margin_db >= 0.0` AND at/above the station mask (link closed at the default zero threshold) |
+| `LinkAnalysisService::compute` | `native/core/src/comms/link/service.rs:663` | Validate the request, resolve the direction-appropriate ends, build the budget AND the `rf_propagation` model once (C3: `build_rf_propagation`), resolve the modem ladder/policy once (C4: `ModemSeriesState`, when `request.modem` is present), then evaluate at every instant of the deterministic grid `t_i = start + i·step` (end included only when exactly on the grid) with the per-sample atmospheric term `rf_model.attenuation_db(budget frequency, sample elevation)`, the C4 Doppler columns (shift from the projected range rate; rate through the shared `sample_range_acceleration` single home), and the C4 modem columns (the modem layer only READS `breakdown.cn0_dbhz`); station topocentric frame precomputed, per-epoch body-fixed rotation via the SPICE backend; wrapped in `run_observed("comms.link_budget", …)`; errors propagate loudly (the +inf fail-safe is for constraints only); fully deterministic — bit-identical replay is a test invariant |
+| `LinkBudgetSeries::closed_sample_count` | `native/core/src/comms/link/service.rs:648` | Samples with `margin_db >= 0.0` AND at/above the station mask (link closed at the default zero threshold) |
 | `Modulation::as_str` / `bits_per_symbol` | `native/core/src/comms/modem/modcod.rs:31` / `:41` | Stable lowercase id (`bpsk`/`qpsk`/`8psk`/`16apsk`); bits per channel symbol (1/2/3/4) |
 | `CodingScheme::as_str` | `native/core/src/comms/modem/modcod.rs:72` | Stable lowercase FEC id (e.g. `ccsds-ldpc-r1/2`, `dvbs2-ldpc`) |
 | `ModCodRegistry::all` / `find` | `native/core/src/comms/modem/modcod.rs:384` / `:390` | Every embedded entry in table order; by-id lookup returning `Option<&'static ModCod>` (linear scan over the 19 embedded entries) |
@@ -335,23 +458,45 @@ are defects.
 | `ReceiverNoise::validate` | `native/core/src/mission/comms.rs:211` | Positive finite temperature or finite G/T |
 | `ReceiverSpec::new` / `validate` | `native/core/src/mission/comms.rs:239` / `:256` | Construct/validate receiver (names, noise model, non-negative line loss) |
 | `ReceiverSpec` getters | `native/core/src/mission/comms.rs:265`-`:282` | `name`, `antenna`, `noise`, `line_loss_db` |
-| `CommsSubsystem::new` | `native/core/src/mission/comms.rs:365` | Empty subsystem (valid; populate via builders) |
-| `CommsSubsystem::with_antennas` / `with_transmitters` / `with_receivers` | `native/core/src/mission/comms.rs:370` / `:377` / `:384` | Consuming builders replacing each list; re-validate the whole chain |
-| `CommsSubsystem::validate` | `native/core/src/mission/comms.rs:392` | Full RF-chain validation (elements, unique names, antenna cross-references); called by `Spacecraft::validate` |
-| `CommsSubsystem` getters | `native/core/src/mission/comms.rs:397`-`:424` | `antennas`, `transmitters`, `receivers` + `antenna`/`transmitter`/`receiver` name lookups |
+| `CommsSubsystem::new` | `native/core/src/mission/comms.rs:501` | Empty subsystem (valid; populate via builders) |
+| `CommsSubsystem::with_antennas` / `with_transmitters` / `with_receivers` / `with_transponders` | `native/core/src/mission/comms.rs:506` / `:513` / `:520` / `:527` | Consuming builders replacing each list (`with_transponders` NEW in C5); re-validate the whole chain |
+| `CommsSubsystem::validate` | `native/core/src/mission/comms.rs:537` | Full RF-chain validation (elements, unique names, antenna cross-references — C5: transponder list included); called by `Spacecraft::validate` |
+| `CommsSubsystem` getters | `native/core/src/mission/comms.rs:543`-`:582` | `antennas`, `transmitters`, `receivers`, `transponders` (C5) + `antenna`/`transmitter`/`receiver`/`transponder` (C5) name lookups |
 | `Spacecraft::with_comms` | `native/core/src/mission/spacecraft.rs:458` | Builder: attach `CommsSubsystem`; revalidates the spacecraft |
 | `Spacecraft::comms` | `native/core/src/mission/spacecraft.rs:497` | Getter: `Option<&CommsSubsystem>`; `None` when no comms subsystem is configured |
+| `combined_cn0_dbhz` | `native/core/src/comms/link/units.rs:60` | NEW (C5). Transparent-transponder end-to-end C/N0: reciprocal per-leg combination in the LINEAR domain (`1/(c/n0)_total = Σ 1/(c/n0)_leg`, all dB math via the `db`/`undb` single homes). Two equal legs cost exactly `10·log10(2)` dB; edge semantics — empty slice or any `NEG_INFINITY` leg gives `NEG_INFINITY` (a dead leg kills the chain), an `INFINITY` leg is transparent, NaN propagates |
+| `TransponderSpec::new` / `validate` | `native/core/src/mission/comms.rs:314` / `:333` | Construct/validate transponder (non-empty name and antenna refs, finite translation and gain) |
+| `TransponderSpec` getters | `native/core/src/mission/comms.rs:359`-`:380` | `name`, `receive_antenna`, `transmit_antenna`, `translation_frequency_hz`, `gain_db` |
+| `LinkSpec::direction` | `native/core/src/comms/network/link.rs:133` | FROZEN direction derivation from the end kinds: ground→space = `Uplink`, space→ground = `Downlink`, space→space = `Crosslink`, ground→ground rejected |
+| `LinkSpec::validate` | `native/core/src/comms/network/link.rs:162` | Both ends valid, direction supported, named elements resolvable (through `budget`), `rf_propagation` config + carrier-window checks, the FROZEN v1 crosslink-FreeSpaceOnly rule, optional modem validation |
+| `LinkSpec::resolve` | `native/core/src/comms/network/link.rs:202` | End-agnostic element resolution: `(transmitter, tx_antenna, receiver, rx_antenna)`, each antenna resolved from the SAME end as its owning element — the generalization of the C1 `resolve_link_ends` |
+| `LinkSpec::budget` | `native/core/src/comms/network/link.rs:237` | Build the direction-agnostic static `LinkBudget` from the resolved ends (FROZEN chain order; the single numeric source of truth for the spec's bounds) |
+| `LinkSpec::to_link_budget_request` | `native/core/src/comms/network/link.rs:254` | Bridge a ground-ended spec onto the C1 `LinkBudgetRequest` (uplink/downlink only; crosslinks rejected — they use `CrosslinkContactRequest`); copies every field so the C1 chain reproduces bit-identically |
+| `RelayPath::new` / `validate` | `native/core/src/comms/network/relay.rs:40` / `:75` | Build/validate the path: ≥ 2 legs; one junction transponder per relay node; every leg passes `LinkSpec::validate`; junction ends are spacecraft antennas with EQUAL `CommsSubsystem` values; the named transponder resolves in the junction subsystem with its receive/transmit antennas matching the resolved leg antennas; carrier translation consistent within rel 1e-9; `bit_rate_bps`/`required_ebn0_db` bit-equal across legs (FROZEN v1) |
+| `RelayPath::legs` / `transponders` | `native/core/src/comms/network/relay.rs:219` / `:225` | The legs and junction transponder names, in signal order |
+| `CrosslinkContactRequest::validate` (`Validatable` impl) | `native/core/src/comms/crosslink.rs:149` | Full `LinkSpec::validate` + the crosslink direction gate; finite threshold; `AccessConfig` tuning; skimming ≥ 0; `mu` ≥ 0; occluders resolve; BOTH end trajectories share ONE frame origin UNCONDITIONALLY (case-insensitive — a mixed-origin pair would silently omit the body-to-body offset) plus the FROZEN v1 earth-centered frame rule when occluders are non-empty; span/step/containment in BOTH trajectories; dimensional-km units; sample cap (`MAX_LINK_BUDGET_SAMPLES`) |
+| `CrosslinkContactService::compute` | `native/core/src/comms/crosslink.rs:369` | Validate; resolve ends and build the budget ONCE; run `compute_access` with observer = the TRANSMIT end (FROZEN: `tca_range_km` = inter-satellite slant range; `max_elevation_rad`/ids stay `None`) over [occlusion, link closure] (AND); evaluate the series on the C1 deterministic grid (relative geometry, C4 Doppler columns via the shared doppler home with the documented v1 two-body model at BOTH ends, modem columns via `ModemSeriesState`, `occluded` from the SAME constraint instance); wrapped in `run_observed("comms.crosslink", …)`; errors loud, fully deterministic |
+| `RelayContactRequest::validate` (`Validatable` impl) | `native/core/src/comms/relay.rs:92` | Path re-validation, finite threshold, `AccessConfig` tuning, skimming ≥ 0, `mu` ≥ 0, occluders resolve against the global body registry REGARDLESS of leg mix (ground-only paths never forward them, so delegation would silently discard an unknown body), span/step numeric bounds; leg-level containment/caps delegated to the per-leg sub-requests inside `compute` |
+| `RelayContactService::compute` | `native/core/src/comms/relay.rs:467` | Validate; build + validate EVERY per-leg sub-request first (C2 `ContactRequest` for ground legs via `to_link_budget_request`, C5 `CrosslinkContactRequest` for crosslink legs — errors name the leg and surface before any window is computed); run each leg through its own engine in signal order; derive the end-to-end windows — the per-leg intersection (`intersect_all`) gated via `intersect_windows` on the Brent-refined closed intervals of the COMPOSED margin (module-private `LegMarginEvaluator` per leg, the SAME budget/`LinkClosureConstraint` machinery the per-leg engines refine against; `closed_windows_of` mirrors the `compute_access` phase-1/2 pattern through the shared `refine_crossing`); compose the end-to-end series through `combined_cn0_dbhz` on the shared deterministic grid (defensive bit-equal grid assertions); wrapped in `run_observed("comms.relay", …)`; fully deterministic |
+| `intersect_windows` | `native/core/src/comms/intervals.rs:54` | Intersect two window lists (AND): every strictly-positive-duration pairwise overlap `[max(starts), min(ends)]`; touching endpoints DROPPED; overlapping windows WITHIN one input list are coalesced to their union first (each instant counted once), so the output is sorted/disjoint even for hand-built inputs; tca fields inherited from the a-side parent (documented as NOT meaningful), `max_elevation_rad`/ids cleared |
+| `intersect_all` | `native/core/src/comms/intervals.rs:98` | Left fold of `intersect_windows` over per-leg window lists (empty outer slice = no path; single leg = cloned + sorted + coalesced) |
 
 ### Internal API (crate-private)
 
 | Item | Location | Description |
 |------|----------|-------------|
-| `validate_rf_chain` | `native/core/src/mission/comms.rs:290` | Shared RF-chain rules (single home): every element valid, names unique within each list, every transmitter/receiver antenna reference resolvable; used by both `CommsSubsystem` and `GroundTerminalSpec` |
-| `resolve_link_ends` | `native/core/src/comms/link/service.rs:171` | `pub(crate)` since C2. Direction-based end resolution (FROZEN convention): downlink resolves the transmitter in the spacecraft subsystem and the receiver in the terminal, uplink the reverse; antennas re-resolved defensively from the SAME end as their owning element; shared by request validation, `LinkAnalysisService::compute`, and — the C2 single-home reuse — `comms/contacts.rs` (never duplicated) |
-| `sample_count` | `native/core/src/comms/link/service.rs:280` | `pub(crate)` since C2. Grid size `floor((end − start)/step) + 1` computed in f64 so pathological span/step pairs cannot overflow `usize`; reused by `comms/contacts.rs` so the contact series shares the C1 deterministic grid-snap logic (single home) |
-| `TRAJECTORY_CONTAINMENT_TOL_S` | `native/core/src/comms/link/service.rs:80` | 1e-6 s slack on the time-span containment check (absorbs f64 epoch-offset rounding without admitting genuinely out-of-range spans) |
-| `sample_range_acceleration` | `native/core/src/comms/link/service.rs:319` | `pub(crate)`, C4. The single home for the series Doppler-rate geometry: analytic range acceleration of one sample — station J2000 state through the inverse body-fixed transform (velocity = the transport term), station acceleration `omega × v_st` via `rotation_vector_j2000` (uniform rotation), spacecraft two-body `−mu·r/‖r‖³` (`mu = 0.0` = force-free) — fed to `range_acceleration_km_s2`; imported by `comms/contacts.rs` (never duplicated) |
-| `ModemSeriesState` | `native/core/src/comms/link/service.rs:369` | `pub(crate)`, C4. The single home for the modem-column math threaded through a sample loop: the resolved ladder, the pure policy, and the caller-owned `current_index` (`new` `:383` resolves the config once per series; `step` `:406` feeds the CURRENT rung's margin `(cn0 − db(Rs·eff)) − required` to the policy, applies the returned index to THIS sample, and computes `achieved = Rs·eff·(1 − FER)` from `ber_for_modcod` + `frame_error_rate`); the ACM state evolves over ALL samples including below-mask ones (documented v1 simplification); imported by `comms/contacts.rs` |
+| `validate_rf_chain` | `native/core/src/mission/comms.rs:389` | Shared RF-chain rules (single home): every element valid, names unique within each list, every transmitter/receiver antenna reference resolvable; used by both `CommsSubsystem` and `GroundTerminalSpec` |
+| `validate_transponders` | `native/core/src/mission/comms.rs:430` | NEW (C5), module-private. Transponder-list rules: every transponder valid, names unique, BOTH antenna references resolvable — deliberately separate from `validate_rf_chain` (ground terminals have no transponders); called only from `CommsSubsystem::validate` |
+| `TRANSLATION_REL_TOL` | `native/core/src/comms/network/relay.rs:24` | NEW (C5), module-private. Relative tolerance (1e-9 of the outgoing carrier) of the junction carrier-translation consistency rule |
+| `resolve_link_ends` | `native/core/src/comms/link/service.rs:183` | `pub(crate)` since C2. Direction-based end resolution (FROZEN convention): downlink resolves the transmitter in the spacecraft subsystem and the receiver in the terminal, uplink the reverse; antennas re-resolved defensively from the SAME end as their owning element; shared by request validation, `LinkAnalysisService::compute`, and — the C2 single-home reuse — `comms/contacts.rs` (never duplicated) |
+| `sample_count` | `native/core/src/comms/link/service.rs:296` | `pub(crate)` since C2. Grid size `floor((end − start)/step) + 1` computed in f64 so pathological span/step pairs cannot overflow `usize`; reused by `comms/contacts.rs` so the contact series shares the C1 deterministic grid-snap logic (single home) |
+| `TRAJECTORY_CONTAINMENT_TOL_S` | `native/core/src/comms/link/service.rs:81` | 1e-6 s slack on the time-span containment check (absorbs f64 epoch-offset rounding without admitting genuinely out-of-range spans) |
+| `sample_range_acceleration` | `native/core/src/comms/link/service.rs:355` | `pub(crate)`, C4. The single home for the series Doppler-rate geometry: analytic range acceleration of one sample — station J2000 state through the inverse body-fixed transform (velocity = the transport term), station acceleration `omega × v_st` via `rotation_vector_j2000` (uniform rotation), spacecraft two-body point mass via `two_body_acceleration_km_s2` — fed to `range_acceleration_km_s2`; imported by `comms/contacts.rs` (never duplicated) |
+| `two_body_acceleration_km_s2` | `native/core/src/comms/link/service.rs:323` | `pub(crate)`. The SINGLE textual home of the documented v1 two-body point-mass acceleration `−mu·r/‖r‖³` (`mu = 0.0` = force-free; degenerate norm fail-soft zero) shared by the C4 ground series (`sample_range_acceleration`) and the C5 crosslink series (`comms/crosslink.rs` imports it) — a model change lands in both `doppler_rate_hz_s` columns at once |
+| `same_frame_origin` | `native/core/src/comms/crosslink.rs:72` | Module-private. Case-insensitive frame-origin equality (`CentralBody` names, `Sun`/`CentralBody("sun")` equivalence, barycenters, opaque labels; mixed kinds differ) backing the unconditional crosslink origin-equality rule |
+| `LegMarginEvaluator` | `native/core/src/comms/relay.rs:298` | Module-private. One relay leg's CONTINUOUS margin evaluator: the leg budget + `LinkClosureConstraint` (leg `rf_propagation` on ground legs, free space on crosslink legs) over the per-leg engine's observer/target provider pairing; `margin_db_at` inverts the FROZEN switching function (`threshold − g`), provider failures fail-safe to `−INFINITY` margin |
+| `closed_windows_of` | `native/core/src/comms/relay.rs:413` | Module-private. Closed intervals (`g < 0`) of a continuous switching function over the span: the `compute_access` phase-1/2 coarse-grid + Brent pattern (shared `refine_crossing`) without TCA characterization; feeds the composed-margin gate of the end-to-end windows |
+| `ModemSeriesState` | `native/core/src/comms/link/service.rs:401` | `pub(crate)`, C4. The single home for the modem-column math threaded through a sample loop: the resolved ladder, the pure policy, and the caller-owned `current_index` (`new` `:415` resolves the config once per series; `step` `:438` feeds the CURRENT rung's margin `(cn0 − db(Rs·eff)) − required` to the policy, applies the returned index to THIS sample, and computes `achieved = Rs·eff·(1 − FER)` from `ber_for_modcod` + `frame_error_rate`); the ACM state evolves over ALL samples including below-mask ones (documented v1 simplification); imported by `comms/contacts.rs` |
 | `ModemConfig::resolve` | `native/core/src/comms/modem/config.rs:101` | `pub(crate)`, C4. Resolve the ladder against the embedded table and build the ACM policy — the pair both series loops thread per sample; re-validates defensively (single validation source) |
 
 ## Validation Rules
@@ -372,7 +517,12 @@ are defects.
   (`native/core/src/mission/comms.rs:211`)
 - RF chain: names non-empty and unique per list; antenna references must
   resolve within the same subsystem/terminal
-  (`native/core/src/mission/comms.rs:290`)
+  (`native/core/src/mission/comms.rs:389`)
+- `TransponderSpec` (C5): non-empty name and antenna references; finite
+  `translation_frequency_hz` (signed, zero allowed) and `gain_db`
+  (`native/core/src/mission/comms.rs:333`); subsystem cross-validation —
+  unique transponder names, both antenna references resolvable in the
+  owning subsystem (`native/core/src/mission/comms.rs:430`)
 - `GroundTerminalSpec` re-runs `GroundStationSpec` validation (latitude in
   `[-π/2, π/2]`, finite longitude, non-negative altitude, elevation mask in
   the open `(-π/2, π/2)`) before the RF chain
@@ -428,11 +578,11 @@ are defects.
   `time_span` finite with start strictly less than end, `sample_step_s`
   finite positive (`service.rs:477`); (6) time-span containment in the
   trajectory bounds within `TRAJECTORY_CONTAINMENT_TOL_S` — out-of-range
-  epochs would otherwise be silently clamped (`service.rs:492`); (7)
+  epochs would otherwise be silently clamped (`service.rs:524`); (7)
   geometry guard — the trajectory frame origin must be the station's
   parent body and the units dimensional km, or the topocentric differencing
-  would produce silently wrong rows (`service.rs:507`); (8) sample count at
-  most `MAX_LINK_BUDGET_SAMPLES` (`service.rs:537`)
+  would produce silently wrong rows (`service.rs:539`); (8) sample count at
+  most `MAX_LINK_BUDGET_SAMPLES` (`service.rs:569`)
 - `LinkClosureConstraint::new`: `closure_threshold_db` must be finite —
   the FROZEN switching function `g = closure_threshold_db − margin_db`
   must stay meaningful for Brent refinement
@@ -451,6 +601,78 @@ are defects.
   `brent_tol_s`/`tca_tol_s` finite and strictly positive,
   `brent_max_iter`/`tca_max_iter` at least 1; every rejection names the
   offending field
+- `LinkSpec` (C5, in `validate` order,
+  `native/core/src/comms/network/link.rs:162`): (1) both ends
+  self-validate (station geometry + full RF chains); (2) the end pair
+  implies a supported direction (ground-to-ground rejected); (3-4) the
+  named transmitter/receiver resolve on their OWN ends with their
+  antenna references resolving on the SAME end, and the resolved chain
+  builds a `LinkBudget` (the single numeric source of truth); (5)
+  `rf_propagation` config + carrier frequency-validity windows; (6) the
+  FROZEN v1 crosslink rule — a crosslink MUST use `FreeSpaceOnly`
+  (closed-enum match, no wildcard); (7) optional modem block
+- `RelayPath` (C5, in `validate` order,
+  `native/core/src/comms/network/relay.rs:75`): (1) at least 2 legs; (2)
+  `transponders.len() == legs.len() - 1`; (3) every leg passes
+  `LinkSpec::validate` (message names the leg index); (8, checked before
+  the junction loop) `bit_rate_bps` and `required_ebn0_db` BIT-EQUAL
+  across legs (FROZEN v1: one end-to-end rate/requirement pair); (4)
+  each junction's incoming-rx / outgoing-tx ends are spacecraft antennas
+  carrying EQUAL `CommsSubsystem` values (derived `PartialEq`;
+  `Trajectory` identity is NOT checkable — callers hand the same relay
+  ephemeris to both ends); (5) the named transponder resolves in the
+  junction subsystem; (6) its `receive_antenna`/`transmit_antenna` equal
+  the resolved leg antennas; (7) carrier translation consistent within
+  `TRANSLATION_REL_TOL` (rel 1e-9 of the outgoing carrier)
+- `CrosslinkContactRequest` (C5, in `Validatable::validate` order,
+  `native/core/src/comms/crosslink.rs:149`): (a) full `LinkSpec`
+  validation + the crosslink direction gate (naming the actual
+  direction); (b) `closure_threshold_db` finite; (c) `AccessConfig`
+  tuning; (d) `skimming_altitude_km` finite ≥ 0; (e)
+  `central_mu_km3_s2` finite ≥ 0; (f) occluders resolve against the
+  global body registry; (g) frame-origin rules — BOTH end trajectories
+  share ONE frame origin UNCONDITIONALLY (case-insensitive; a
+  mixed-origin pair would silently omit the body-to-body offset from
+  every range/FSPL/Doppler/window value), then the FROZEN v1 rule that
+  non-empty occluders require BOTH end trajectories earth-centered;
+  (h) finite span with start < end, positive step, containment in BOTH
+  trajectories (`TRAJECTORY_CONTAINMENT_TOL_S`), dimensional-km units;
+  (i) sample count at most `MAX_LINK_BUDGET_SAMPLES`
+- `RelayContactRequest` (C5, in `Validatable::validate` order,
+  `native/core/src/comms/relay.rs:92`): (a) path re-validation; (b)
+  `closure_threshold_db` finite; (c) `AccessConfig` tuning; (d)
+  `skimming_altitude_km` finite ≥ 0; (e) `central_mu_km3_s2` finite
+  ≥ 0; (f) occluders resolve against the global body registry
+  REGARDLESS of leg mix (only crosslink legs forward them, so a
+  ground-only bent pipe would otherwise silently discard an unknown
+  body); (g) finite span with start < end, positive step. Leg-level
+  span containment and sample caps are DELEGATED to the per-leg
+  sub-request validations inside `RelayContactService::compute`, which
+  builds and validates EVERY leg sub-request (errors naming the leg)
+  before running any of them
+- Relay-mode transport rejections (C5, `comms-contacts`,
+  `native/config/src/operations/comms.rs`): exactly one of
+  `link`/`relay` must be present (`/spec/link` when both, `/spec` when
+  neither); in relay mode `modem` (`/spec/modem`), `tracking_limits`
+  (`/spec/tracking_limits`), and non-empty `extra_constraints`
+  (`/spec/extra_constraints`) are rejected as "not supported in relay
+  mode (v1)"; at least 2 legs (`/spec/relay/legs`) and
+  `legs - 1` transponders (`/spec/relay/transponders`); every `Ground`
+  end's `station_id` must match a lowered terminal
+  (`/spec/relay/legs/i/tx` or `/rx`, naming the id); any `user` end
+  requires BOTH `user_propagation` and `user_comms`
+  (`/spec/relay/user_propagation` / `/spec/relay/user_comms`); occluders
+  lower via `BodyId::new` (`/spec/relay/occluders/i`) AND resolve
+  against the global body registry (`/spec/relay/occluders`, the core
+  `OcclusionConstraint` builder — Context-free, shared by run and
+  validate); the structural end-kind junction sanity (no
+  ground-to-ground leg; junction ends the same non-ground kind) runs in
+  BOTH `validate` and `run` step (1) — run must reject everything
+  validate rejects, and the core `RelayPath` junction rule compares only
+  `CommsSubsystem` equality, which cannot catch a mis-join between
+  JSON-identical chains; `validate` cannot build `LinkSpec`/`RelayPath`
+  (no trajectory without propagation), so transponder wiring and carrier
+  translation are core checks reached only at run time
 
 ## Cross-References
 
@@ -463,7 +685,7 @@ are defects.
   `ELEVATION_VALIDITY_FLOOR_RAD`, the pub `gaseous`/`rain` math modules) —
   [environment.md](environment.md), section "RF Propagation Module (C3)";
   consumed here by `LinkAnalysisService`
-  (`native/core/src/comms/link/service.rs:442`), `ContactService`
+  (`native/core/src/comms/link/service.rs:685`), `ContactService`
   (`native/core/src/comms/contacts.rs:249`), and `LinkClosureConstraint`
   (`native/core/src/comms/constraints/link_closure.rs:88`)
 - Coverage station delegation (no duplicate ENU math):
@@ -555,28 +777,65 @@ are defects.
   `:1013` (one constraint per terminal at that terminal's resolved
   transmitting carrier, appended after the shared extra constraints);
   both extended examples auto-covered by `roundtrip_examples.rs`
+- Transport surface for the C5 relay mode of `comms-contacts` (the
+  catalog `OperationInfo` entry is UNCHANGED — same operation name, same
+  CLI subcommand; `schema_of::<CommsContactsDto>` picks up the new
+  fields automatically): `CommsContactsDto.link` becomes
+  `Option<LinkSelectionDto>` (serde default; station-mode specs
+  deserialize unchanged) plus `relay: Option<RelayDto>`
+  `native/config/src/dto/comms.rs` — `RelayDto` (legs, junction
+  transponder names, the single end-to-end
+  `bit_rate_bps`/`required_ebn0_db` pair FROZEN v1, occluders,
+  `skimming_altitude_km`, `user_propagation`/`user_comms`),
+  `RelayLegDto` (tx/rx ends + transmitter/receiver names),
+  `RelayEndDto` (internally tagged `ground {station_id}` / `relay` /
+  `user`), and `TransponderDto` on `CommsSubsystemDto.transponders`;
+  handlers `native/config/src/operations/comms.rs` — mode selection
+  `validate_mode_exclusivity`, relay runner `run_comms_contacts_relay`
+  (the main propagation block IS the relay spacecraft; user propagation
+  errors anchor at `/spec/relay/user_propagation`; time span = explicit
+  window else the INTERSECTION of the distinct leg trajectory spans;
+  central-mu FROZEN precedence against the RELAY scenario), validate
+  mirror `validate_comms_contacts_relay`, NDJSON row mirrors
+  `RelayLegContactRowDto` / `RelayLegSampleRowDto` (fixed
+  self-describing column set: ground columns explicit-null on crosslink
+  legs, `occluded` explicit-null on ground legs; no modem columns) /
+  `RelayPathContactRowDto` (NO tca fields — intersection tca is
+  meaningless) / `RelayPathSampleRowDto`, output shaping
+  `build_relay_contacts_output` (row order: per leg `leg_contact` then
+  `leg_sample`, then `path_contact`, then `path_sample`; top-level json
+  gains `mode: "relay"`, per-leg direction/kind summary, and path
+  counts). The station-mode output is BYTE-IDENTICAL (no new top-level
+  fields; `contact`/`sample` kinds untouched), and the canonical example
+  stays the station-mode envelope (auto-covered by
+  `roundtrip_examples.rs`)
 - C5/C6/C9 seams: C4 is LANDED — Doppler rate, receiver tracking limits,
   MODCOD/BER/FER, and ACM all live in the frozen `comms/modem/` home,
   with `DopplerTrackableConstraint` in `comms/constraints/doppler.rs`;
-  C5 crosslinks arrive as a new `LinkDirection` variant (compile-break by
-  design); C6 will integrate the `achieved_info_rate_bps` column into the
+  C5 is LANDED — the promised `LinkDirection::Crosslink` variant is
+  delivered, crosslink/relay contact services compose the C1 budget, the
+  C2 contact engine, and the C4 Doppler home unchanged; C6 will
+  integrate the `achieved_info_rate_bps` column into the
   frozen throughput integral (rate × (1 − FER) over scheduled ∩ closed
   intervals); C3 atmospheric losses are LANDED — the `environment/rf`
   model supplies `atmospheric_db` per instant in
   `LinkClosureConstraint::g`, the C1 series, and the contact series — and
   C9 attitude-driven off-boresight angles inject through the same
   `LinkSample` seam (the IdealPointing zero angles are the remaining C9
-  evaluation placeholder — the C9 attitude seam is UNCHANGED by C4); C9
+  evaluation placeholder — the C9 attitude seam is UNCHANGED by C4 and
+  C5, including the crosslink series and the relay legs); C9
   closed-loop station tracking additionally waits on the ADCS
   `GuidanceContext` environment extension — [adcs.md](adcs.md)
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Comms Foundations (C0) Native Cases",
   "Static Link Budget (C1) Native Cases",
   "RF-Feasible Contact Windows (C2) Native Cases",
-  "Atmospheric RF Propagation (C3) Native Cases", and
-  "Modem Layer (C4) Native Cases";
+  "Atmospheric RF Propagation (C3) Native Cases",
+  "Modem Layer (C4) Native Cases", and
+  "Inter-Satellite Links and Bent-Pipe Relay (C5) Native Cases";
   `native/core/tests/comms_foundations_c0.rs`,
   `native/core/tests/comms_link_budget_c1.rs`,
   `native/core/tests/comms_contacts_c2.rs`,
   `native/core/tests/comms_rf_atmosphere_c3.rs`,
-  `native/core/tests/comms_modem_c4.rs`
+  `native/core/tests/comms_modem_c4.rs`,
+  `native/core/tests/comms_isl_relay_c5.rs`

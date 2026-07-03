@@ -76,8 +76,9 @@ pub const MAX_LINK_BUDGET_SAMPLES: usize = 1_000_000;
 /// Absorbs f64 rounding in epoch offsets without admitting genuinely
 /// out-of-range spans (the documented gotcha: `Trajectory` clamps
 /// out-of-range epochs silently, so clamped garbage rows must be made
-/// impossible at validation time).
-const TRAJECTORY_CONTAINMENT_TOL_S: f64 = 1e-6;
+/// impossible at validation time). Single home for the containment
+/// slack: the C5 crosslink request reuses it.
+pub(crate) const TRAJECTORY_CONTAINMENT_TOL_S: f64 = 1e-6;
 
 /// Validated-input request for one unidirectional link evaluated over a
 /// propagated pass.
@@ -132,24 +133,35 @@ const SPACECRAFT_END: &str = "spacecraft comms subsystem";
 /// The end searched for ground-side elements in error messages.
 const GROUND_END: &str = "ground terminal";
 
-/// Direction phrase for error messages ("a downlink" / "an uplink").
-fn direction_phrase(direction: LinkDirection) -> &'static str {
+/// Direction phrase for error messages ("a downlink" / "an uplink" /
+/// "a crosslink"). Shared with the C5 end-agnostic resolver in
+/// `comms/network/link.rs` (single home for the wording).
+pub(crate) fn direction_phrase(direction: LinkDirection) -> &'static str {
     match direction {
         LinkDirection::Uplink => "an uplink",
         LinkDirection::Downlink => "a downlink",
+        LinkDirection::Crosslink => "a crosslink",
     }
 }
 
 /// Validation error: a named transmitter/receiver is absent from the
-/// direction-appropriate end.
-fn missing_element_error(what: &str, name: &str, end: &str, phrase: &str) -> LeibnizError {
+/// direction-appropriate end. Shared with the C5 end-agnostic resolver
+/// in `comms/network/link.rs` (single home for the wording).
+pub(crate) fn missing_element_error(
+    what: &str,
+    name: &str,
+    end: &str,
+    phrase: &str,
+) -> LeibnizError {
     LeibnizError::validation(format!("{what} '{name}' not found in {end} for {phrase}"))
 }
 
 /// Validation error: a resolved element references an antenna absent from
 /// its own end (defensive: C0 chain validation should make this
 /// unreachable, but the service re-resolves rather than trusting it).
-fn missing_antenna_error(
+/// Shared with the C5 end-agnostic resolver in `comms/network/link.rs`
+/// (single home for the wording).
+pub(crate) fn missing_antenna_error(
     owner: &str,
     owner_name: &str,
     antenna_name: &str,
@@ -217,6 +229,10 @@ pub(crate) fn resolve_link_ends(
                 })?;
             Ok((transmitter, tx_antenna, receiver, rx_antenna))
         }
+        LinkDirection::Crosslink => Err(LeibnizError::validation(
+            "LinkBudgetRequest does not support the crosslink direction; crosslinks use \
+             comms::network::LinkSpec with trajectory-backed ends (C5)",
+        )),
         LinkDirection::Uplink => {
             let transmitter = request
                 .terminal
@@ -293,6 +309,26 @@ pub(crate) fn sample_count(start: f64, end: f64, step: f64) -> f64 {
 /// `topocentric.rs` (avoids 0/0 at the frame center).
 const DEGENERATE_POSITION_KM: f64 = 1e-12;
 
+/// Analytic two-body point-mass acceleration about the frame center
+/// (km/s^2): `a = -mu * r / |r|^3`, exactly `[0, 0, 0]` when
+/// `central_mu_km3_s2` is `0.0` (force-free) or the position norm is at
+/// most [`DEGENERATE_POSITION_KM`].
+///
+/// The SINGLE textual home for the documented v1 Doppler-rate
+/// acceleration model shared by the C4 ground series (through
+/// [`sample_range_acceleration`]) and the C5 crosslink series
+/// (`comms/crosslink.rs` imports it) — a model change (e.g. J2, or a
+/// different degenerate threshold) lands in both series at once, never
+/// desynchronizing the `doppler_rate_hz_s` columns of one relay run.
+pub(crate) fn two_body_acceleration_km_s2(r_km: [f64; 3], central_mu_km3_s2: f64) -> [f64; 3] {
+    let r_norm = norm3(r_km);
+    if central_mu_km3_s2 == 0.0 || r_norm <= DEGENERATE_POSITION_KM {
+        [0.0; 3]
+    } else {
+        scale3(r_km, -central_mu_km3_s2 / (r_norm * r_norm * r_norm))
+    }
+}
+
 /// Analytic range acceleration (km/s^2) of one series sample: spacecraft
 /// J2000 `state` (km, km/s) against the station body-fixed rest position
 /// `station_ecef_km`, under the J2000-to-body-fixed transform `xf` of the
@@ -337,14 +373,10 @@ pub(crate) fn sample_range_acceleration(
     let a_st = cross3(omega, [st6[3], st6[4], st6[5]]);
 
     // Spacecraft: analytic two-body point mass about the frame center
-    // (documented v1 model; `mu = 0.0` = force-free).
+    // (documented v1 model; `mu = 0.0` = force-free) through the shared
+    // single-home helper.
     let r_sc = [state[0], state[1], state[2]];
-    let r_norm = norm3(r_sc);
-    let a_obs = if central_mu_km3_s2 == 0.0 || r_norm <= DEGENERATE_POSITION_KM {
-        [0.0; 3]
-    } else {
-        scale3(r_sc, -central_mu_km3_s2 / (r_norm * r_norm * r_norm))
-    };
+    let a_obs = two_body_acceleration_km_s2(r_sc, central_mu_km3_s2);
 
     let a_rel = sub3(a_obs, a_st);
     let r_rel = sub3(r_sc, [st6[0], st6[1], st6[2]]);
@@ -2037,7 +2069,9 @@ mod tests {
             let ids: Vec<&'static str> = (0..32).map(|_| state.step(cn0_dbhz).0).collect();
             let settled = ids[MODEM_LADDER_IDS.len()];
             assert!(
-                ids[MODEM_LADDER_IDS.len()..].iter().all(|&id| id == settled),
+                ids[MODEM_LADDER_IDS.len()..]
+                    .iter()
+                    .all(|&id| id == settled),
                 "cn0 {cn0_dbhz} dB-Hz: selected MODCOD must settle and hold, got {ids:?}"
             );
         }

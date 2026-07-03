@@ -12,18 +12,33 @@
 //! first-order Doppler placeholder. C4 adds the modem layer: embedded
 //! MODCOD tables, BER/FER curves, ACM policies, the Doppler rate with
 //! receiver tracking limits, and the `doppler_trackable` constraint.
+//! C5 delivers the promised crosslink direction (space to space),
+//! end-agnostic link ends/specs, transparent-transponder (bent-pipe)
+//! relay paths, and access-window interval intersection with the frozen
+//! relay-window-intersection v1 semantics.
 
 pub mod constraints;
 pub mod contacts;
+pub mod crosslink;
+pub mod intervals;
 pub mod link;
 pub mod modem;
 pub mod network;
+pub mod relay;
 
 pub use constraints::{DopplerTrackableConstraint, LinkClosureConstraint};
 pub use contacts::{ContactRequest, ContactResult, ContactSamplePoint, ContactService};
+pub use crosslink::{
+    CrosslinkContactRequest, CrosslinkContactResult, CrosslinkContactService, CrosslinkSamplePoint,
+};
+pub use intervals::{intersect_all, intersect_windows};
 pub use link::{
     GainPattern, LinkAnalysisService, LinkBudget, LinkBudgetBreakdown, LinkBudgetRequest,
     LinkDirection,
 };
 pub use modem::{AcmConfig, ModCod, ModCodRegistry, ModemConfig, TrackingLimits};
-pub use network::GroundTerminalSpec;
+pub use network::{GroundTerminalSpec, LinkEnd, LinkSpec, RelayPath};
+pub use relay::{
+    RelayContactRequest, RelayContactResult, RelayContactService, RelayEndToEndSample,
+    RelayLegContact,
+};

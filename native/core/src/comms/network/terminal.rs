@@ -6,7 +6,7 @@
 
 use crate::{
     analysis::coverage::station::GroundStationSpec,
-    mission::comms::{validate_rf_chain, AntennaSpec, ReceiverSpec, TransmitterSpec},
+    mission::comms::{AntennaSpec, ReceiverSpec, TransmitterSpec, validate_rf_chain},
     runtime::{errors::LeibnizResult, validation::Validatable},
 };
 
@@ -164,16 +164,20 @@ mod tests {
     #[test]
     fn terminal_rejects_bad_chain() {
         // Receiver referencing an absent antenna.
-        assert!(GroundTerminalSpec::new(station())
-            .with_antennas(vec![dish()])
-            .expect("antennas should validate")
-            .with_receivers(vec![downlink_rx("x-down", "absent")])
-            .is_err());
+        assert!(
+            GroundTerminalSpec::new(station())
+                .with_antennas(vec![dish()])
+                .expect("antennas should validate")
+                .with_receivers(vec![downlink_rx("x-down", "absent")])
+                .is_err()
+        );
 
         // Duplicate antenna names.
-        assert!(GroundTerminalSpec::new(station())
-            .with_antennas(vec![dish(), dish()])
-            .is_err());
+        assert!(
+            GroundTerminalSpec::new(station())
+                .with_antennas(vec![dish(), dish()])
+                .is_err()
+        );
     }
 
     #[test]

@@ -14,8 +14,7 @@ use serde_json::Value;
 use crate::{OutputOptions, error::CliError};
 
 /// Run an operation: deserialize its `spec`, lower it, and execute the service.
-pub(crate) type RunFn =
-    fn(&str, Value, Context<'_>, Backend) -> Result<OperationOutput, CliError>;
+pub(crate) type RunFn = fn(&str, Value, Context<'_>, Backend) -> Result<OperationOutput, CliError>;
 /// Validate an operation `spec` without invoking the (expensive) service.
 pub(crate) type ValidateFn = fn(&str, Value) -> Result<(), CliError>;
 /// Produce the canonical example envelope for an operation, when one exists.

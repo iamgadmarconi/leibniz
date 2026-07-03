@@ -27,8 +27,7 @@ use native_core::{
     environment::frames::topocentric::TopocentricFrame,
     mission::{
         comms::{
-            AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec,
-            TransmitterSpec,
+            AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec,
         },
         spacecraft::{PhysicalProperties, Spacecraft},
     },
@@ -74,11 +73,7 @@ fn synthetic_arc() -> Vec<[f64; 3]> {
     (0..20)
         .map(|k| {
             let a = 0.31 * k as f64;
-            [
-                7000.0 * a.cos(),
-                7000.0 * a.sin(),
-                1500.0 * (0.5 * a).sin(),
-            ]
+            [7000.0 * a.cos(), 7000.0 * a.sin(), 1500.0 * (0.5 * a).sin()]
         })
         .collect()
 }
@@ -254,7 +249,10 @@ fn azimuth_now_computed_in_production_path() {
     );
     let arc = synthetic_arc();
 
-    let azimuths: Vec<f64> = arc.iter().map(|p| frame.azelrange(*p).azimuth_rad).collect();
+    let azimuths: Vec<f64> = arc
+        .iter()
+        .map(|p| frame.azelrange(*p).azimuth_rad)
+        .collect();
     for (k, az) in azimuths.iter().enumerate() {
         assert!(az.is_finite(), "azimuth at sample {k} is not finite");
         assert!(

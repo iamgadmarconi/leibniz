@@ -365,9 +365,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use leibniz_config::ErrorKind;
     use serde_json::json;
+
+    use super::*;
 
     #[test]
     fn transfer_operation_maps_every_known_kind() {
