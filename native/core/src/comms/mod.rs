@@ -15,7 +15,9 @@
 //! C5 delivers the promised crosslink direction (space to space),
 //! end-agnostic link ends/specs, transparent-transponder (bent-pipe)
 //! relay paths, and access-window interval intersection with the frozen
-//! relay-window-intersection v1 semantics.
+//! relay-window-intersection v1 semantics. C6 adds the data-volume
+//! layer: recorder fill/drain simulation over contact windows with
+//! drop-new overflow accounting.
 
 pub mod constraints;
 pub mod contacts;
@@ -25,6 +27,7 @@ pub mod link;
 pub mod modem;
 pub mod network;
 pub mod relay;
+pub mod simulation;
 
 pub use constraints::{DopplerTrackableConstraint, LinkClosureConstraint};
 pub use contacts::{ContactRequest, ContactResult, ContactSamplePoint, ContactService};
@@ -41,4 +44,8 @@ pub use network::{GroundTerminalSpec, LinkEnd, LinkSpec, RelayPath};
 pub use relay::{
     RelayContactRequest, RelayContactResult, RelayContactService, RelayEndToEndSample,
     RelayLegContact,
+};
+pub use simulation::{
+    CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService,
+    CommsSimulationSummary, ContactSource, DataFlowSim, DataGenerationProfile,
 };

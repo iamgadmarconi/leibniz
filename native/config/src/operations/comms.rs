@@ -1,4 +1,5 @@
-//! The comms operations: `comms-link-budget` and `comms-contacts`.
+//! The comms operations: `comms-link-budget`, `comms-contacts`, and
+//! `simulate-comms`.
 //!
 //! Recipe (mirrors `operations/analysis.rs`): deserialize the envelope
 //! spec into the mirror DTO, lower the shared `propagation` block and run
@@ -42,6 +43,16 @@
 //! `extra_constraints` are rejected in relay mode (v1). The station-mode
 //! output shape is UNCHANGED (byte-identical).
 //!
+//! C6 adds `simulate-comms` v1: ONE ground DOWNLINK (uplink-driven and
+//! relay-fed simulations are documented deferrals; non-downlink
+//! directions are rejected up front) feeding the onboard recorder, with
+//! ideal pointing and no power gating. The contact search lowers exactly
+//! like station-mode `comms-contacts` (one terminal), then the request is
+//! handed to [`CommsSimulationService`] for the deterministic data-flow
+//! march; rows stream one `pass` row per contact window (with the
+//! per-pass downlinked volume from `analysis::comms::per_pass_volume`)
+//! followed by one `step` row per telemetry sample.
+//!
 //! The operations resolve real body rotations (station geometry), so they
 //! require a full SPICE backend; the analytic `NullSpice` backend is
 //! rejected up front with an actionable message.
@@ -51,14 +62,16 @@ use std::sync::Arc;
 use native_core::{
     analysis::{
         access::{AccessConstraint, AccessWindow, OcclusionConstraint},
+        comms::per_pass_volume,
         coverage::GroundStationSpec,
     },
     comms::{
-        AcmConfig, ContactRequest, ContactResult, ContactSamplePoint, ContactService,
-        CrosslinkSamplePoint, DopplerTrackableConstraint, GainPattern, GroundTerminalSpec,
-        LinkAnalysisService, LinkBudgetRequest, LinkDirection, LinkEnd, LinkSpec, ModemConfig,
-        RelayContactRequest, RelayContactResult, RelayContactService, RelayEndToEndSample,
-        RelayLegContact, RelayPath, TrackingLimits,
+        AcmConfig, CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService,
+        ContactRequest, ContactResult, ContactSamplePoint, ContactService, ContactSource,
+        CrosslinkSamplePoint, DataGenerationProfile, DopplerTrackableConstraint, GainPattern,
+        GroundTerminalSpec, LinkAnalysisService, LinkBudgetRequest, LinkDirection, LinkEnd,
+        LinkSpec, ModemConfig, RelayContactRequest, RelayContactResult, RelayContactService,
+        RelayEndToEndSample, RelayLegContact, RelayPath, TrackingLimits,
         link::{LinkBudgetSamplePoint, LinkBudgetSeries},
     },
     dynamics::{propagation::PropagationService, trajectory::Trajectory},
@@ -68,7 +81,7 @@ use native_core::{
     },
     mission::{
         comms::{
-            AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec,
+            AntennaSpec, CommsSubsystem, Polarization, ReceiverNoise, ReceiverSpec, RecorderSpec,
             TransmitterSpec, TransponderSpec,
         },
         scenario::{BodyId, ScenarioSpec},
@@ -83,10 +96,10 @@ use crate::{
         analysis::AnalysisPropagationDto,
         comms::{
             AcmDto, AntennaDto, CommsContactsDto, CommsLinkBudgetDto, CommsSubsystemDto,
-            GainPatternDto, GroundTerminalDto, LinkDirectionDto, LinkSelectionDto, ModemDto,
-            PolarizationDto, RainPolarizationDto, ReceiverDto, ReceiverNoiseDto, RelayDto,
-            RelayEndDto, RelayLegDto, RfPropagationDto, TrackingLimitsDto, TransmitterDto,
-            TransponderDto,
+            DataGenerationDto, GainPatternDto, GroundTerminalDto, LinkDirectionDto,
+            LinkSelectionDto, ModemDto, PolarizationDto, RainPolarizationDto, ReceiverDto,
+            ReceiverNoiseDto, RecorderDto, RelayDto, RelayEndDto, RelayLegDto, RfPropagationDto,
+            SimulateCommsDto, TrackingLimitsDto, TransmitterDto, TransponderDto,
         },
     },
     error::CliError,
@@ -2054,6 +2067,340 @@ pub fn run_comms_contacts(
     )
 }
 
+// ── simulate-comms (C6) ──────────────────────────────────────────────────────
+
+/// Lower the data-generation profile onto the core
+/// [`DataGenerationProfile`] (wildcard-free match — a new DTO variant
+/// fails to compile until it gets an arm here) and run the CORE profile
+/// validation as the single numeric source; errors anchor at `path`.
+fn generation_into_core(
+    dto: DataGenerationDto,
+    path: &str,
+) -> Result<DataGenerationProfile, CliError> {
+    let profile = match dto {
+        DataGenerationDto::ConstantRate { rate_bps } => {
+            DataGenerationProfile::ConstantRate { rate_bps }
+        }
+        DataGenerationDto::DutyCycled {
+            rate_bps,
+            period_s,
+            duty_fraction,
+        } => DataGenerationProfile::DutyCycled {
+            rate_bps,
+            period_s,
+            duty_fraction,
+        },
+        DataGenerationDto::PiecewiseTimeline { steps } => DataGenerationProfile::PiecewiseTimeline {
+            steps: steps
+                .into_iter()
+                .map(|step| (step.t_s, step.rate_bps))
+                .collect(),
+        },
+    };
+    profile.validate().map_err(|e| CliError::from(e).at(path))?;
+    Ok(profile)
+}
+
+/// Lower the recorder block through the core validated constructor
+/// (capacity finite and strictly positive; initial fill within
+/// `[0, capacity_bits]`); errors anchor at `path`.
+fn recorder_into_core(dto: RecorderDto, path: &str) -> Result<RecorderSpec, CliError> {
+    RecorderSpec::new(dto.capacity_bits, dto.initial_fill_bits)
+        .map_err(|e| CliError::from(e).at(path))
+}
+
+/// Reject non-downlink link directions for `simulate-comms` (FROZEN v1
+/// scope: the onboard recorder is drained by a space-to-ground link;
+/// uplink-driven simulations are a documented deferral).
+fn validate_simulate_comms_direction(direction: &LinkDirectionDto) -> Result<(), CliError> {
+    match direction {
+        LinkDirectionDto::Downlink => Ok(()),
+        LinkDirectionDto::Uplink => Err(CliError::validation(
+            "simulate-comms v1 models the onboard recorder drained by a downlink; \
+             link.direction must be 'downlink'",
+        )
+        .at("/spec/link/direction")),
+    }
+}
+
+/// Check the optional data-flow march step: when present it must be
+/// finite and strictly positive (`None` selects the contact-search
+/// `sample_step_s`).
+fn validate_sim_step(sim_step_s: Option<f64>) -> Result<(), CliError> {
+    if let Some(sim_step_s) = sim_step_s
+        && (!sim_step_s.is_finite() || sim_step_s <= 0.0)
+    {
+        return Err(CliError::validation(format!(
+            "sim_step_s must be finite and strictly positive, got {sim_step_s}"
+        ))
+        .at("/spec/sim_step_s"));
+    }
+    Ok(())
+}
+
+/// Check the framing/protocol overhead efficiency factor (FROZEN
+/// throughput convention): finite, strictly positive, and at most 1.0
+/// (defaults to 1.0 = no overhead).
+fn validate_overhead_efficiency(overhead_efficiency: f64) -> Result<(), CliError> {
+    if !overhead_efficiency.is_finite() || overhead_efficiency <= 0.0 || overhead_efficiency > 1.0
+    {
+        return Err(CliError::validation(format!(
+            "overhead_efficiency must be finite, > 0, and <= 1, got {overhead_efficiency}"
+        ))
+        .at("/spec/overhead_efficiency"));
+    }
+    Ok(())
+}
+
+/// One RF-feasible contact pass of a `simulate-comms` run
+/// (`kind = "pass"`), in window order, enriched with the downlinked
+/// volume attributed to the window
+/// ([`per_pass_volume`], piecewise-linear on the cumulative channel).
+/// `max_elevation_rad` omits its key when absent (the C2 contact-window
+/// precedent).
+#[derive(Debug, Serialize)]
+pub struct SimulateCommsPassRowDto {
+    /// Row discriminator, always `"pass"`.
+    pub kind: String,
+    /// Index of the pass in window order.
+    pub index: usize,
+    /// Window start epoch (TDB seconds past J2000).
+    pub start_epoch_et: f64,
+    /// Window end epoch (TDB seconds past J2000).
+    pub end_epoch_et: f64,
+    /// Window duration (seconds).
+    pub duration_s: f64,
+    /// Maximum observed elevation over the window (radians), when
+    /// populated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_elevation_rad: Option<f64>,
+    /// Volume downlinked inside the window, bits.
+    pub downlinked_bits: f64,
+}
+
+/// One data-flow march sample of a `simulate-comms` run
+/// (`kind = "step"`), in time order after every `pass` row.
+///
+/// FIXED self-describing column set (the C4 explicit-column precedent):
+/// every `step` row carries exactly these keys — no optional columns
+/// exist in the v1 telemetry contract.
+#[derive(Debug, Serialize)]
+pub struct SimulateCommsStepRowDto {
+    /// Row discriminator, always `"step"`.
+    pub kind: String,
+    /// Sample time, absolute TDB seconds past J2000.
+    pub t_et_s: f64,
+    /// Recorder fill, bits (within `[0, capacity_bits]`).
+    pub recorder_fill_bits: f64,
+    /// Generation rate, bit/s.
+    pub generation_rate_bps: f64,
+    /// Downlink (drain) rate, bit/s.
+    pub downlink_rate_bps: f64,
+    /// Link margin, dB (FROZEN sign: `margin_db = achieved - required`).
+    pub margin_db: f64,
+    /// Whether this sample lies inside an RF-feasible contact window,
+    /// grid-quantized (window membership: elevation mask AND link
+    /// closure AND any extra constraints, with the Brent-refined window
+    /// edges quantized to the march grid). NOT the bare pointwise
+    /// `margin_db >= closure_threshold_db` test: a sample below the
+    /// elevation mask can carry a large margin with `link_closed`
+    /// false, and a sample just inside a window can carry a ZOH margin
+    /// below the threshold with `link_closed` true. The recorder drains
+    /// exactly where this flag is true.
+    pub link_closed: bool,
+    /// Running total of generated volume, bits.
+    pub cumulative_generated_bits: f64,
+    /// Running total of downlinked volume, bits.
+    pub cumulative_downlinked_bits: f64,
+    /// Running total of dropped (overflow) volume, bits.
+    pub cumulative_dropped_bits: f64,
+}
+
+/// Build the `simulate-comms` output. Row order: one `pass` row per
+/// contact window IN ORDER (with the per-pass downlinked volume from
+/// [`per_pass_volume`]), then one `step` row per telemetry sample. The
+/// top-level json carries counts and the scalar summary ONLY (no
+/// duplicated row vectors — the frozen convention, mirroring
+/// `build_access_output`).
+fn build_simulate_comms_output(
+    response: &CommsSimulationResponse,
+) -> Result<OperationOutput, CliError> {
+    let volumes =
+        per_pass_volume(&response.telemetry, &response.windows).map_err(CliError::from)?;
+    let telemetry = &response.telemetry;
+    let mut rows: Vec<Value> = Vec::with_capacity(response.windows.len() + telemetry.len());
+    for (index, (window, volume)) in response.windows.iter().zip(&volumes).enumerate() {
+        rows.push(
+            serde_json::to_value(SimulateCommsPassRowDto {
+                kind: "pass".to_string(),
+                index,
+                start_epoch_et: window.start_epoch_et,
+                end_epoch_et: window.end_epoch_et,
+                duration_s: window.duration_s,
+                max_elevation_rad: window.max_elevation_rad,
+                downlinked_bits: volume.downlinked_bits,
+            })
+            .map_err(CliError::from)?,
+        );
+    }
+    for i in 0..telemetry.len() {
+        rows.push(
+            serde_json::to_value(SimulateCommsStepRowDto {
+                kind: "step".to_string(),
+                t_et_s: telemetry.times_s[i],
+                recorder_fill_bits: telemetry.recorder_fill_bits[i],
+                generation_rate_bps: telemetry.generation_rate_bps[i],
+                downlink_rate_bps: telemetry.downlink_rate_bps[i],
+                margin_db: telemetry.margin_db[i],
+                link_closed: telemetry.link_closed[i],
+                cumulative_generated_bits: telemetry.cumulative_generated_bits[i],
+                cumulative_downlinked_bits: telemetry.cumulative_downlinked_bits[i],
+                cumulative_dropped_bits: telemetry.cumulative_dropped_bits[i],
+            })
+            .map_err(CliError::from)?,
+        );
+    }
+    let summary = &response.summary;
+    let json = json!({
+        "ok": true,
+        "operation": "simulate-comms",
+        "pass_count": summary.pass_count,
+        "sample_count": summary.sample_count,
+        "total_generated_bits": summary.total_generated_bits,
+        "total_downlinked_bits": summary.total_downlinked_bits,
+        "total_dropped_bits": summary.total_dropped_bits,
+        "peak_fill_bits": summary.peak_fill_bits,
+        "final_fill_bits": summary.final_fill_bits,
+    });
+    Ok(OperationOutput {
+        json,
+        rows: Some(rows),
+    })
+}
+
+/// Deserialize, lower, run, and shape the `simulate-comms` operation
+/// (C6): one ground DOWNLINK draining the onboard recorder over its
+/// RF-feasible contacts (v1: ideal pointing, no power gating).
+///
+/// The contact search lowers exactly like `run_comms_link_budget` (one
+/// terminal; the FROZEN C4 central-mu precedence; the trajectory span as
+/// the default time window), wraps the [`LinkBudgetRequest`] in a
+/// [`ContactRequest`], and hands [`ContactSource::Ground`] plus the
+/// lowered generation profile / recorder spec to
+/// [`CommsSimulationService`] for the deterministic data-flow march.
+pub fn run_simulate_comms(
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    require_full_backend("simulate-comms", backend)?;
+    let dto: SimulateCommsDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    // FROZEN v1 scope gate FIRST, before any lowering: downlink only.
+    validate_simulate_comms_direction(&dto.link.direction)?;
+
+    let terminal = ground_terminal_into_core(dto.ground_terminal, "/spec/ground_terminal")?;
+    let spacecraft_comms =
+        comms_subsystem_into_core(dto.spacecraft_comms, "/spec/spacecraft_comms")?;
+    let LinkSelectionDto {
+        direction,
+        transmitter,
+        receiver,
+        bit_rate_bps,
+        required_ebn0_db,
+    } = dto.link;
+    let direction = direction_into_core(&direction);
+    let rf_propagation = rf_propagation_into_core(dto.rf_propagation);
+    let modem = dto.modem.map(modem_into_core).transpose()?;
+
+    // The contact search needs the trajectory and — for the C4 central-mu
+    // resolution — the scenario's central body name.
+    let (trajectory, scenario) = propagate_trajectory(dto.propagation, ctx)?;
+    let central: Option<String> = scenario
+        .central_body()
+        .map(|body| body.as_str().to_string());
+    drop(scenario);
+    let central_mu_km3_s2 = resolve_central_mu(dto.central_mu_km3_s2, central.as_deref())?;
+    let time_span = match dto.time_span_et_s {
+        Some([start, end]) => (start, end),
+        None => absolute_trajectory_span(&trajectory)?,
+    };
+
+    let link = LinkBudgetRequest {
+        trajectory,
+        terminal,
+        spacecraft_comms,
+        direction,
+        transmitter,
+        receiver,
+        bit_rate_bps,
+        required_ebn0_db,
+        time_span,
+        sample_step_s: dto.sample_step_s,
+        rf_propagation,
+        central_mu_km3_s2,
+        modem,
+    };
+    let contact_request = ContactRequest {
+        link,
+        closure_threshold_db: dto.closure_threshold_db,
+        access_config: access_config_into_core(dto.config),
+    };
+    let generation = generation_into_core(dto.generation, "/spec/generation")?;
+    let recorder = recorder_into_core(dto.recorder, "/spec/recorder")?;
+    let request = CommsSimulationRequest {
+        source: ContactSource::Ground(contact_request),
+        generation,
+        recorder,
+        sim_step_s: dto.sim_step_s,
+        overhead_efficiency: dto.overhead_efficiency,
+    };
+
+    let response = CommsSimulationService::simulate(request, ctx).map_err(CliError::from)?;
+    build_simulate_comms_output(&response)
+}
+
+/// Cheap structural validate-time mirror of [`run_simulate_comms`] (no
+/// `Context`, no propagation): the FROZEN downlink-only scope gate, the
+/// shared numeric checks, the optional-block lowerings, the structural
+/// constructor lowering of both RF chains, single-terminal link-end
+/// resolution (reusing [`validate_contact_link_ends`] with a one-element
+/// slice), the generation/recorder lowerings, and the propagation block
+/// last. `run` repeats these checks implicitly through the core request
+/// validation.
+fn validate_simulate_comms(spec: Value) -> Result<(), CliError> {
+    let dto: SimulateCommsDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    validate_simulate_comms_direction(&dto.link.direction)?;
+    validate_link_numbers(&dto.link)?;
+    validate_closure_threshold(dto.closure_threshold_db)?;
+    validate_sampling(dto.sample_step_s, dto.time_span_et_s)?;
+    validate_sim_step(dto.sim_step_s)?;
+    validate_overhead_efficiency(dto.overhead_efficiency)?;
+    validate_rf_propagation(dto.rf_propagation)?;
+    if let Some(modem) = dto.modem {
+        modem_into_core(modem)?;
+    }
+    if let Some(mu_km3_s2) = dto.central_mu_km3_s2 {
+        validate_explicit_central_mu(mu_km3_s2)?;
+    }
+    let terminal = ground_terminal_into_core(dto.ground_terminal, "/spec/ground_terminal")?;
+    let spacecraft_comms =
+        comms_subsystem_into_core(dto.spacecraft_comms, "/spec/spacecraft_comms")?;
+    let direction = direction_into_core(&dto.link.direction);
+    validate_contact_link_ends(
+        &dto.link,
+        direction,
+        std::slice::from_ref(&terminal),
+        &spacecraft_comms,
+    )?;
+    generation_into_core(dto.generation, "/spec/generation")?;
+    recorder_into_core(dto.recorder, "/spec/recorder")?;
+    // Lower the scenario / options / spacecraft / state constructors.
+    analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
+    Ok(())
+}
+
 // ── Dispatch entry point ──────────────────────────────────────────────────────
 
 /// Route a comms operation by name.
@@ -2066,6 +2413,7 @@ pub fn run(
     match operation {
         "comms-link-budget" => run_comms_link_budget(spec, ctx, backend),
         "comms-contacts" => run_comms_contacts(spec, ctx, backend),
+        "simulate-comms" => run_simulate_comms(spec, ctx, backend),
         other => Err(CliError::unsupported(format!(
             "operation '{other}' is not a comms operation"
         ))),
@@ -2215,6 +2563,7 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             analysis_propagation_into_core(dto.propagation, "/spec/propagation")?;
             Ok(())
         }
+        "simulate-comms" => validate_simulate_comms(spec),
         other => Err(CliError::unsupported(format!(
             "operation '{other}' is not a comms operation"
         ))),
@@ -2228,6 +2577,7 @@ pub fn example(operation: &str) -> Option<Value> {
     match operation {
         "comms-link-budget" => Some(comms_link_budget_example()),
         "comms-contacts" => Some(comms_contacts_example()),
+        "simulate-comms" => Some(simulate_comms_example()),
         _ => None,
     }
 }
@@ -2397,6 +2747,79 @@ fn comms_link_budget_example() -> Value {
                 }
             },
             "sample_step_s": 60.0
+        }
+    })
+}
+
+/// Canonical `simulate-comms` example (C6): the C2 X-band LEO downlink to
+/// a DSS-14-like 34 m terminal, draining an 8 Gbit onboard recorder that
+/// fills at a constant 2 Mbit/s, with the 3 dB closure threshold
+/// illustrating scheduling conservatism (the recorder drains only where
+/// the margin clears 3 dB).
+fn simulate_comms_example() -> Value {
+    json!({
+        "schema_version": "1",
+        "operation": "simulate-comms",
+        "spec": {
+            "propagation": crate::operations::analysis::leo_propagation_block(),
+            "ground_terminal": {
+                "station": {
+                    "id": "dss-14",
+                    "lat_deg": 35.426,
+                    "lon_deg": -116.89,
+                    "alt_km": 1.002,
+                    "min_elevation_deg": 6.0
+                },
+                "antennas": [{
+                    "name": "dish-34m",
+                    "boresight_b": [0.0, 0.0, 1.0],
+                    "reference_b": [1.0, 0.0, 0.0],
+                    "pattern": {
+                        "type": "parabolic",
+                        "diameter_m": 34.0,
+                        "aperture_efficiency": 0.7
+                    },
+                    "polarization": "rhcp"
+                }],
+                "receivers": [{
+                    "name": "x-down",
+                    "antenna": "dish-34m",
+                    "noise": { "type": "system_noise_temperature", "temp_k": 21.0 },
+                    "line_loss_db": 0.2
+                }]
+            },
+            "spacecraft_comms": {
+                "antennas": [{
+                    "name": "hga",
+                    "boresight_b": [0.0, 0.0, 1.0],
+                    "reference_b": [1.0, 0.0, 0.0],
+                    "pattern": {
+                        "type": "gaussian",
+                        "peak_gain_dbi": 27.0,
+                        "half_power_beamwidth_deg": 4.0
+                    },
+                    "polarization": "rhcp"
+                }],
+                "transmitters": [{
+                    "name": "x-tx",
+                    "frequency_hz": 8.425e9,
+                    "rf_power_w": 20.0,
+                    "line_loss_db": 1.5,
+                    "antenna": "hga"
+                }]
+            },
+            "link": {
+                "direction": "downlink",
+                "transmitter": "x-tx",
+                "receiver": "x-down",
+                "bit_rate_bps": 1.0e6,
+                "required_ebn0_db": 4.4
+            },
+            "generation": { "type": "constant_rate", "rate_bps": 2.0e6 },
+            "recorder": { "capacity_bits": 8.0e9, "initial_fill_bits": 0.0 },
+            "closure_threshold_db": 3.0,
+            "sample_step_s": 60.0,
+            "overhead_efficiency": 0.96
         }
     })
 }
@@ -2681,7 +3104,7 @@ mod tests {
 
     #[test]
     fn analytic_backend_is_rejected() {
-        for operation in ["comms-link-budget", "comms-contacts"] {
+        for operation in ["comms-link-budget", "comms-contacts", "simulate-comms"] {
             let err = require_full_backend(operation, Backend::AnalyticOnly)
                 .expect_err("analytic backend must be rejected");
             assert_eq!(err.kind, ErrorKind::Config);
@@ -4022,5 +4445,390 @@ mod tests {
         assert_eq!(rows[5]["margin_db"], json!(5.85));
         assert_eq!(rows[5]["closed"], json!(true));
         assert_eq!(rows[5]["all_legs_feasible"], json!(false));
+    }
+
+    // ── simulate-comms (C6) ──────────────────────────────────────────────────
+
+    use native_core::{analysis::comms::CommsTelemetry, comms::CommsSimulationSummary};
+
+    fn simulate_example_spec() -> Value {
+        simulate_comms_example()["spec"].clone()
+    }
+
+    /// MILESTONE KEY TEST (C6 transport): the canonical `simulate-comms`
+    /// example — constant-rate generation into an 8 Gbit recorder drained
+    /// by the X-band downlink — passes the full validate chain (also
+    /// auto-covered by `roundtrip_examples.rs` on both feature builds).
+    #[test]
+    fn simulate_comms_example_validates() {
+        validate("simulate-comms", simulate_example_spec())
+            .expect("canonical simulate-comms example spec should validate");
+    }
+
+    /// FROZEN v1 scope gate: direction `uplink` is rejected at
+    /// `/spec/link/direction` with the downlink-only message, BEFORE any
+    /// lowering.
+    #[test]
+    fn simulate_comms_rejects_uplink() {
+        let mut spec = simulate_example_spec();
+        spec["link"]["direction"] = json!("uplink");
+        let err = validate("simulate-comms", spec).expect_err("uplink must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/link/direction"));
+        assert!(
+            err.message
+                .contains("simulate-comms v1 models the onboard recorder drained by a downlink"),
+            "message must state the downlink-only rule, got: {}",
+            err.message
+        );
+    }
+
+    /// Bad generation profiles fail at `/spec/generation` with the core
+    /// profile message bubbled: a zero duty fraction and non-increasing
+    /// piecewise knots.
+    #[test]
+    fn simulate_comms_rejects_bad_generation() {
+        let mut spec = simulate_example_spec();
+        spec["generation"] = json!({
+            "type": "duty_cycled",
+            "rate_bps": 1.0e6,
+            "period_s": 100.0,
+            "duty_fraction": 0.0
+        });
+        let err = validate("simulate-comms", spec).expect_err("zero duty must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/generation"));
+        for needle in ["DutyCycled", "duty_fraction"] {
+            assert!(
+                err.message.contains(needle),
+                "message must contain '{needle}', got: {}",
+                err.message
+            );
+        }
+
+        let mut spec = simulate_example_spec();
+        spec["generation"] = json!({
+            "type": "piecewise_timeline",
+            "steps": [
+                { "t_s": 10.0, "rate_bps": 1.0e6 },
+                { "t_s": 10.0, "rate_bps": 2.0e6 }
+            ]
+        });
+        let err =
+            validate("simulate-comms", spec).expect_err("non-increasing knots must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/generation"));
+        for needle in ["PiecewiseTimeline", "strictly", "t_s"] {
+            assert!(
+                err.message.contains(needle),
+                "message must contain '{needle}', got: {}",
+                err.message
+            );
+        }
+    }
+
+    /// Bad recorder blocks fail at `/spec/recorder` with the core message
+    /// naming the violated bound: initial fill above capacity, and a zero
+    /// capacity.
+    #[test]
+    fn simulate_comms_rejects_bad_recorder() {
+        let mut spec = simulate_example_spec();
+        spec["recorder"] = json!({ "capacity_bits": 100.0, "initial_fill_bits": 200.0 });
+        let err =
+            validate("simulate-comms", spec).expect_err("overfull recorder must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/recorder"));
+        for needle in ["initial_fill_bits", "capacity_bits"] {
+            assert!(
+                err.message.contains(needle),
+                "message must name the bound via '{needle}', got: {}",
+                err.message
+            );
+        }
+
+        let mut spec = simulate_example_spec();
+        spec["recorder"] = json!({ "capacity_bits": 0.0 });
+        let err =
+            validate("simulate-comms", spec).expect_err("zero-capacity recorder must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/recorder"));
+        assert!(
+            err.message.contains("capacity_bits"),
+            "message must name capacity_bits, got: {}",
+            err.message
+        );
+    }
+
+    /// Sampling and march-step guards: a zero `sample_step_s` rejects
+    /// through the shared `validate_sampling` path; a zero `sim_step_s`
+    /// rejects through the JSON surface and a NaN through the guard
+    /// directly (JSON cannot encode non-finite literals), both anchored
+    /// at `/spec/sim_step_s`.
+    #[test]
+    fn simulate_comms_rejects_bad_sampling_and_sim_step() {
+        let mut spec = simulate_example_spec();
+        spec["sample_step_s"] = json!(0.0);
+        let err = validate("simulate-comms", spec).expect_err("zero sample step must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/sample_step_s"));
+
+        let mut spec = simulate_example_spec();
+        spec["sim_step_s"] = json!(0.0);
+        let err = validate("simulate-comms", spec).expect_err("zero sim step must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/sim_step_s"));
+        assert!(
+            err.message.contains("sim_step_s"),
+            "message must name sim_step_s, got: {}",
+            err.message
+        );
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err =
+                validate_sim_step(Some(bad)).expect_err("non-finite sim step must be rejected");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some("/spec/sim_step_s"));
+        }
+        validate_sim_step(None).expect("absent sim step selects the sample step");
+        validate_sim_step(Some(10.0)).expect("positive finite sim step must be accepted");
+    }
+
+    /// The FROZEN throughput convention's overhead efficiency factor:
+    /// out-of-range values reject at `/spec/overhead_efficiency` through
+    /// the JSON surface and the guard directly (JSON cannot encode
+    /// non-finite literals); an absent key defaults to 1.0 (no overhead)
+    /// and validates.
+    #[test]
+    fn simulate_comms_rejects_bad_overhead_efficiency_and_defaults_to_one() {
+        for bad in [0.0, -0.5, 1.5] {
+            let mut spec = simulate_example_spec();
+            spec["overhead_efficiency"] = json!(bad);
+            let err = validate("simulate-comms", spec)
+                .expect_err("out-of-range overhead efficiency must be rejected");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some("/spec/overhead_efficiency"));
+            assert!(
+                err.message.contains("overhead_efficiency"),
+                "message must name overhead_efficiency, got: {}",
+                err.message
+            );
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = validate_overhead_efficiency(bad)
+                .expect_err("non-finite overhead efficiency must be rejected");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some("/spec/overhead_efficiency"));
+        }
+
+        // Absent key: serde default 1.0, accepted.
+        let mut spec = simulate_example_spec();
+        let removed = spec
+            .as_object_mut()
+            .expect("spec should be an object")
+            .remove("overhead_efficiency");
+        assert!(
+            removed.is_some(),
+            "the canonical example must carry overhead_efficiency"
+        );
+        let dto: SimulateCommsDto =
+            serde_json::from_value(spec.clone()).expect("spec without the key must deserialize");
+        assert_eq!(
+            dto.overhead_efficiency, 1.0,
+            "absent overhead_efficiency must default to 1.0"
+        );
+        validate("simulate-comms", spec).expect("spec without the key must validate");
+    }
+
+    /// `deny_unknown_fields` holds on the new surface: a stray `relay`
+    /// key (a plausible confusion with the C5 contacts surface) fails
+    /// deserialization at `/spec`.
+    #[test]
+    fn simulate_comms_rejects_unknown_fields_and_wrong_types() {
+        let mut spec = simulate_example_spec();
+        spec["relay"] = json!({ "legs": [] });
+        let err = validate("simulate-comms", spec)
+            .expect_err("a stray relay key must fail deserialization");
+        assert_eq!(err.kind, ErrorKind::Parse);
+        assert_eq!(err.path.as_deref(), Some("/spec"));
+        assert!(
+            err.message.contains("relay"),
+            "message must name the unknown field, got: {}",
+            err.message
+        );
+    }
+
+    /// Output shaping from a hand-built response (5-sample telemetry, 1
+    /// window): row order is `pass` rows then `step` rows; pass rows
+    /// carry the exact epochs and the `per_pass_volume` attribution; step
+    /// rows carry the FIXED 10-key column set with `link_closed` as a
+    /// JSON bool; the top-level json carries `ok`, counts, and the five
+    /// summary totals ONLY (no duplicated row vectors).
+    #[test]
+    fn simulate_comms_row_shaping() {
+        let telemetry = CommsTelemetry {
+            times_s: vec![0.0, 1.0, 2.0, 3.0, 4.0],
+            capacity_bits: 1024.0,
+            recorder_fill_bits: vec![0.0, 128.0, 256.0, 128.0, 0.0],
+            generation_rate_bps: vec![128.0, 128.0, 0.0, 0.0, 0.0],
+            downlink_rate_bps: vec![0.0, 0.0, 128.0, 128.0, 0.0],
+            margin_db: vec![-2.0, 3.0, 5.0, 4.0, -1.0],
+            link_closed: vec![false, false, true, true, false],
+            cumulative_generated_bits: vec![0.0, 128.0, 256.0, 256.0, 256.0],
+            cumulative_downlinked_bits: vec![0.0, 0.0, 0.0, 128.0, 256.0],
+            cumulative_dropped_bits: vec![0.0; 5],
+        };
+        let windows = vec![synthetic_window(2.0, 4.0, Some(0.9))];
+        let expected_volumes =
+            per_pass_volume(&telemetry, &windows).expect("telemetry must validate");
+        let response = CommsSimulationResponse {
+            telemetry,
+            windows,
+            summary: CommsSimulationSummary {
+                total_generated_bits: 256.0,
+                total_downlinked_bits: 256.0,
+                total_dropped_bits: 0.0,
+                peak_fill_bits: 256.0,
+                final_fill_bits: 0.0,
+                pass_count: 1,
+                sample_count: 5,
+            },
+        };
+        let out = build_simulate_comms_output(&response).expect("output should build");
+
+        // Top-level json: ok, counts, and the five summary totals ONLY.
+        assert_eq!(out.json["ok"], json!(true));
+        assert_eq!(out.json["operation"], json!("simulate-comms"));
+        assert_eq!(out.json["pass_count"], json!(1));
+        assert_eq!(out.json["sample_count"], json!(5));
+        assert_eq!(out.json["total_generated_bits"], json!(256.0));
+        assert_eq!(out.json["total_downlinked_bits"], json!(256.0));
+        assert_eq!(out.json["total_dropped_bits"], json!(0.0));
+        assert_eq!(out.json["peak_fill_bits"], json!(256.0));
+        assert_eq!(out.json["final_fill_bits"], json!(0.0));
+        let top = out.json.as_object().expect("json should be an object");
+        assert_eq!(
+            top.len(),
+            9,
+            "the top-level json must carry counts and summary only, got keys: {:?}",
+            top.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !top.contains_key("rows"),
+            "the top-level json must not duplicate the row vector"
+        );
+
+        // Row order: every pass row first (window order), then every step
+        // row (time order).
+        let rows = out.rows.expect("rows should stream");
+        assert_eq!(rows.len(), 6);
+        let kinds: Vec<&str> = rows
+            .iter()
+            .map(|r| r["kind"].as_str().expect("kind should be a string"))
+            .collect();
+        assert_eq!(kinds, ["pass", "step", "step", "step", "step", "step"]);
+
+        // The pass row: exact epochs, the C2 max-elevation enrichment, and
+        // the per_pass_volume attribution (D(4) - D(2) = 256 exactly).
+        assert_eq!(rows[0]["index"], json!(0));
+        assert_eq!(rows[0]["start_epoch_et"], json!(2.0));
+        assert_eq!(rows[0]["end_epoch_et"], json!(4.0));
+        assert_eq!(rows[0]["duration_s"], json!(2.0));
+        assert_eq!(rows[0]["max_elevation_rad"], json!(0.9));
+        assert_eq!(rows[0]["downlinked_bits"], json!(256.0));
+        assert_eq!(
+            rows[0]["downlinked_bits"],
+            json!(expected_volumes[0].downlinked_bits),
+            "the pass row must carry exactly the per_pass_volume attribution"
+        );
+        // An absent maximum elevation omits the key entirely (the C2
+        // contact-window precedent), asserted on a directly serialized row.
+        let row = serde_json::to_value(SimulateCommsPassRowDto {
+            kind: "pass".to_string(),
+            index: 1,
+            start_epoch_et: 5.0,
+            end_epoch_et: 6.0,
+            duration_s: 1.0,
+            max_elevation_rad: None,
+            downlinked_bits: 0.0,
+        })
+        .expect("pass row should serialize");
+        assert!(
+            row.get("max_elevation_rad").is_none(),
+            "absent max elevation must omit the key"
+        );
+
+        // Step rows: the FIXED 10-key self-describing column set, with
+        // link_closed a JSON bool.
+        const STEP_KEYS: [&str; 10] = [
+            "kind",
+            "t_et_s",
+            "recorder_fill_bits",
+            "generation_rate_bps",
+            "downlink_rate_bps",
+            "margin_db",
+            "link_closed",
+            "cumulative_generated_bits",
+            "cumulative_downlinked_bits",
+            "cumulative_dropped_bits",
+        ];
+        for row in &rows[1..] {
+            let obj = row.as_object().expect("step row should be an object");
+            assert_eq!(
+                obj.len(),
+                STEP_KEYS.len(),
+                "step rows carry exactly the fixed column set, got keys: {:?}",
+                obj.keys().collect::<Vec<_>>()
+            );
+            for key in STEP_KEYS {
+                assert!(obj.contains_key(key), "step key '{key}' must be present");
+            }
+            assert!(
+                row["link_closed"].is_boolean(),
+                "link_closed must serialize as a JSON bool"
+            );
+        }
+        // Spot-check one closed and one open sample verbatim.
+        assert_eq!(rows[3]["t_et_s"], json!(2.0));
+        assert_eq!(rows[3]["recorder_fill_bits"], json!(256.0));
+        assert_eq!(rows[3]["generation_rate_bps"], json!(0.0));
+        assert_eq!(rows[3]["downlink_rate_bps"], json!(128.0));
+        assert_eq!(rows[3]["margin_db"], json!(5.0));
+        assert_eq!(rows[3]["link_closed"], json!(true));
+        assert_eq!(rows[3]["cumulative_generated_bits"], json!(256.0));
+        assert_eq!(rows[3]["cumulative_downlinked_bits"], json!(0.0));
+        assert_eq!(rows[3]["cumulative_dropped_bits"], json!(0.0));
+        assert_eq!(rows[1]["t_et_s"], json!(0.0));
+        assert_eq!(rows[1]["margin_db"], json!(-2.0));
+        assert_eq!(rows[1]["link_closed"], json!(false));
+    }
+
+    /// The `require_full_backend` idiom holds on the run path: dispatching
+    /// `simulate-comms` on the analytic backend fails with
+    /// `ErrorKind::Config` at `/spec` mentioning `--cspice`, before any
+    /// deserialization or lowering.
+    #[test]
+    fn simulate_comms_run_requires_full_backend() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let err = run(
+            "simulate-comms",
+            simulate_example_spec(),
+            ctx,
+            Backend::AnalyticOnly,
+        )
+        .expect_err("the analytic backend must be rejected");
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert_eq!(err.path.as_deref(), Some("/spec"));
+        assert!(
+            err.message.contains("--cspice"),
+            "message must mention --cspice, got: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("simulate-comms"),
+            "message must name the operation, got: {}",
+            err.message
+        );
     }
 }

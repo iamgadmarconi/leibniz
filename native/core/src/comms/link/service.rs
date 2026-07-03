@@ -282,8 +282,10 @@ pub(crate) fn resolve_link_ends(
 /// (e.g. `0.7 / 0.1 = 6.999999999999999`) must still include the
 /// documented on-grid end sample; the at-most-one-ulp overshoot of the
 /// last sample time past `end` is absorbed by the existing
-/// [`TRAJECTORY_CONTAINMENT_TOL_S`] slack.
-const SAMPLE_GRID_SNAP_REL_TOL: f64 = 1e-9;
+/// [`TRAJECTORY_CONTAINMENT_TOL_S`] slack. The C6 simulation service
+/// reuses this tolerance for its ZOH source-index snap (single home for
+/// the grid-snap tolerance).
+pub(crate) const SAMPLE_GRID_SNAP_REL_TOL: f64 = 1e-9;
 
 /// Number of samples on the deterministic grid, computed in f64 so that
 /// pathological span/step pairs cannot overflow `usize`.

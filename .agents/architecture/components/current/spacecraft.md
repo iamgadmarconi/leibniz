@@ -21,7 +21,7 @@ The spacecraft component defines configuration types (Spacecraft, PhysicalProper
 | `PayloadSpec` | `native/core/src/mission/spacecraft.rs:382` | Named payload identifier |
 | `Spacecraft` | `native/core/src/mission/spacecraft.rs:419` | Validated config: physical + optional propulsion + payloads + optional attitude + optional comms |
 | `AttitudeSubsystem` | `native/core/src/mission/attitude.rs:779` | Attitude hardware/sensor config carried by `Spacecraft.attitude`; see [attitude.md](attitude.md) |
-| `CommsSubsystem` | `native/core/src/mission/comms.rs:357` | RF hardware config (antennas, transmitters, receivers) carried by `Spacecraft.comms`; see [comms.md](comms.md) |
+| `CommsSubsystem` | `native/core/src/mission/comms.rs:557` | RF hardware config (antennas, transmitters, receivers) carried by `Spacecraft.comms`; see [comms.md](comms.md) |
 | `TimeTag` | `native/core/src/mission/spacecraft.rs:475` | Enum: EphemerisTime, RelativeSeconds, Nondimensional |
 | `FrameSemantics` | `native/core/src/mission/spacecraft.rs:498` | Enum: PhysicalCartesian, RotatingNondimensional, HamiltonianCanonical |
 | `FrameSpec` | `native/core/src/mission/spacecraft.rs:505` | Frame name + semantics pair |

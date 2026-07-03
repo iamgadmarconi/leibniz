@@ -425,6 +425,19 @@ pub fn operations() -> &'static [OperationInfo] {
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::comms::CommsContactsDto>,
         },
+        OperationInfo {
+            operation: "simulate-comms",
+            domain: "comms",
+            summary: "Simulate onboard data generation, recorder fill/drain, and downlinked \
+                      volume over RF-feasible contacts (v1: ideal pointing, no power gating)",
+            needs_spice: true,
+            implemented: true,
+            run: comms::run,
+            validate: comms::validate,
+            example: comms::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::comms::SimulateCommsDto>,
+        },
         // Planning / discovery
         OperationInfo {
             operation: "plan",
