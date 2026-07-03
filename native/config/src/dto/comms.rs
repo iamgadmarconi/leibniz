@@ -1,14 +1,16 @@
-//! Mirror DTOs for the comms domain: the `comms-link-budget` and
-//! `comms-contacts` operations.
+//! Mirror DTOs for the comms domain: the `comms-link-budget`,
+//! `comms-contacts`, and `simulate-comms` operations.
 //!
-//! Both operations are scenario-backed: they reuse the shared
+//! All three operations are scenario-backed: they reuse the shared
 //! [`AnalysisPropagationDto`] (propagate-then-analyze pattern) to produce
 //! the pass trajectory. `comms-link-budget` evaluates a static RF link
 //! budget against one ground terminal; `comms-contacts` searches for
 //! RF-feasible contact windows across one or more terminals through the
-//! access engine. Both carry an optional `rf_propagation` block (C3)
-//! selecting the atmospheric RF propagation model; absent means free
-//! space only (the C1/C2 behavior).
+//! access engine; `simulate-comms` (C6) marches the onboard recorder
+//! fill/drain over the RF-feasible contacts of ONE ground downlink. All
+//! carry an optional `rf_propagation` block (C3) selecting the
+//! atmospheric RF propagation model; absent means free space only (the
+//! C1/C2 behavior).
 //!
 //! As with every DTO in this crate, these do only string-enum parsing; all
 //! structural validation is delegated to the core validated constructors.
@@ -567,4 +569,138 @@ pub enum RelayEndDto {
     Relay,
     /// The user spacecraft (`user_propagation` with `user_comms`).
     User,
+}
+
+/// Top-level mirror DTO for the `simulate-comms` operation (C6): onboard
+/// data generation, recorder fill/drain, and downlinked volume over the
+/// RF-feasible contacts of a propagated pass.
+///
+/// v1 scope (FROZEN): a SINGLE ground DOWNLINK feeding the onboard
+/// recorder — uplink-driven and relay-fed simulations are documented
+/// deferrals — with IDEAL POINTING and NO POWER GATING (the C9 attitude
+/// seam and the C7 power seam, respectively).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SimulateCommsDto {
+    /// Trajectory-producing propagation inputs.
+    pub propagation: AnalysisPropagationDto,
+    /// Ground terminal (station geometry plus RF chain) draining the
+    /// recorder.
+    pub ground_terminal: GroundTerminalDto,
+    /// Spacecraft RF chain.
+    pub spacecraft_comms: CommsSubsystemDto,
+    /// Link selection (direction, ends, rate, requirement). v1 accepts
+    /// ONLY direction `downlink`: simulate-comms models the onboard
+    /// recorder drained by a space-to-ground link.
+    pub link: LinkSelectionDto,
+    /// Atmospheric RF propagation model (C3); absent means free space
+    /// only (the C1/C2 behavior).
+    #[serde(default)]
+    pub rf_propagation: Option<RfPropagationDto>,
+    /// Optional C4 modem layer (MODCOD ladder plus ACM policy); absent
+    /// drains at the requested `link.bit_rate_bps` whenever the link
+    /// closes.
+    #[serde(default)]
+    pub modem: Option<ModemDto>,
+    /// Two-body `mu` (km^3/s^2) for the analytic Doppler-rate spacecraft
+    /// acceleration (C4). FROZEN precedence: an explicit value here wins;
+    /// absent means resolve from the scenario central body's registry
+    /// `mu_km3_s2`, else `0.0` (force-free — the Doppler rate then
+    /// carries only the station-rotation term).
+    #[serde(default)]
+    pub central_mu_km3_s2: Option<f64>,
+    /// Closure threshold, dB: the link closes iff
+    /// `margin_db >= closure_threshold_db` (FROZEN margin sign;
+    /// defaults to 0.0).
+    #[serde(default)]
+    pub closure_threshold_db: f64,
+    /// Onboard data-generation profile (times relative to the simulation
+    /// start).
+    pub generation: DataGenerationDto,
+    /// Onboard recorder capacity / initial fill.
+    pub recorder: RecorderDto,
+    /// Optional `[start_et_s, end_et_s]` window (absolute et; defaults to
+    /// the propagated trajectory span).
+    #[serde(default)]
+    pub time_span_et_s: Option<[f64; 2]>,
+    /// Contact-search sample step (seconds).
+    pub sample_step_s: f64,
+    /// Optional data-flow march step (seconds); absent selects the
+    /// contact-search `sample_step_s`.
+    #[serde(default)]
+    pub sim_step_s: Option<f64>,
+    /// Framing/protocol overhead as a single efficiency factor in
+    /// `(0.0, 1.0]` (the FROZEN throughput convention — no protocol
+    /// stack in v1): the scheduled drain rate is
+    /// `rate * (1 - FER) * overhead_efficiency`. Defaults to `1.0` (no
+    /// overhead). The Eb/N0 chain is NOT affected: the factor scales
+    /// the drained volume, never the RF-side bit rate.
+    #[serde(default = "default_overhead_efficiency")]
+    pub overhead_efficiency: f64,
+    /// Optional root-finder / TCA tuning for the access engine.
+    #[serde(default)]
+    pub config: Option<AccessConfigDto>,
+}
+
+fn default_overhead_efficiency() -> f64 {
+    1.0
+}
+
+/// Mirror of `native_core::comms::DataGenerationProfile` (C6): the
+/// deterministic onboard data-generation profile. Rates are bit/s;
+/// profile times are seconds RELATIVE to the simulation start (the
+/// frozen core convention), never absolute `et`.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DataGenerationDto {
+    /// Constant generation rate for the whole run.
+    ConstantRate {
+        /// Generation rate, bit/s.
+        rate_bps: f64,
+    },
+    /// Periodic on/off duty cycle anchored at the simulation start:
+    /// `rate_bps` during the on fraction of each period, zero otherwise.
+    DutyCycled {
+        /// On-phase generation rate, bit/s.
+        rate_bps: f64,
+        /// Cycle period, seconds.
+        period_s: f64,
+        /// Fraction of each period spent generating.
+        duty_fraction: f64,
+    },
+    /// Piecewise-constant rate timeline (zero-order hold over the knots;
+    /// zero rate strictly before the first knot).
+    PiecewiseTimeline {
+        /// Rate step points, strictly increasing in time.
+        steps: Vec<PiecewiseRateStepDto>,
+    },
+}
+
+/// One knot of a piecewise-constant generation timeline (C6).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PiecewiseRateStepDto {
+    /// Knot time, seconds since SIMULATION START (relative, the frozen
+    /// core convention) — NOT absolute `et`.
+    pub t_s: f64,
+    /// Generation rate held from this knot on, bit/s.
+    pub rate_bps: f64,
+}
+
+/// Mirror of `native_core::mission::comms::RecorderSpec` (C6): the
+/// onboard data recorder. Bits are `f64` (exact for integer counts up to
+/// 2^53, the frozen C6 convention).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RecorderDto {
+    /// Recorder capacity, bits.
+    pub capacity_bits: f64,
+    /// Initial recorder fill, bits (defaults to 0.0 = empty; at most
+    /// `capacity_bits`).
+    #[serde(default)]
+    pub initial_fill_bits: f64,
 }

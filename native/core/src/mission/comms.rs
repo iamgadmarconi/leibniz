@@ -381,6 +381,71 @@ impl TransponderSpec {
     }
 }
 
+/// Onboard data recorder (C6): capacity and initial fill in bits.
+///
+/// Bits are carried as `f64` — exact for integer counts up to 2^53; the
+/// C6 telemetry and conservation contract is `f64` throughout, so no
+/// integer bit type appears anywhere in the data-flow layer.
+///
+/// Documented v1 deferral: the recorder is NOT attached to
+/// [`CommsSubsystem`] — it rides the simulation request directly.
+/// Attaching it to the spacecraft aggregate is future work; do not add a
+/// `with_recorder` builder in v1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecorderSpec {
+    capacity_bits: f64,
+    initial_fill_bits: f64,
+}
+
+impl RecorderSpec {
+    /// Build a validated recorder spec.
+    pub fn new(capacity_bits: f64, initial_fill_bits: f64) -> LeibnizResult<Self> {
+        let spec = Self {
+            capacity_bits,
+            initial_fill_bits,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Validate the capacity and initial-fill bounds.
+    ///
+    /// `capacity_bits` must be finite and strictly positive;
+    /// `initial_fill_bits` must be finite, at least `0.0`, and at most
+    /// `capacity_bits` (equality allowed: a full recorder is valid).
+    pub fn validate(&self) -> LeibnizResult<()> {
+        if !self.capacity_bits.is_finite() || self.capacity_bits <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "recorder capacity_bits must be finite and > 0, got {}",
+                self.capacity_bits
+            )));
+        }
+        if !self.initial_fill_bits.is_finite() || self.initial_fill_bits < 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "recorder initial_fill_bits must be finite and >= 0, got {}",
+                self.initial_fill_bits
+            )));
+        }
+        if self.initial_fill_bits > self.capacity_bits {
+            return Err(LeibnizError::validation(format!(
+                "recorder initial_fill_bits must be <= capacity_bits ({}), got {}",
+                self.capacity_bits, self.initial_fill_bits
+            )));
+        }
+        Ok(())
+    }
+
+    /// Recorder capacity, bits.
+    pub fn capacity_bits(&self) -> f64 {
+        self.capacity_bits
+    }
+
+    /// Initial recorder fill, bits.
+    pub fn initial_fill_bits(&self) -> f64 {
+        self.initial_fill_bits
+    }
+}
+
 /// Cross-validate an RF chain: every element valid, names unique within
 /// each list, and every transmitter/receiver antenna reference resolvable.
 ///
@@ -997,5 +1062,58 @@ mod tests {
         let comms = with_comms.comms().expect("comms should be present");
         assert_eq!(comms.antennas().len(), 1);
         assert_eq!(comms.antennas()[0].name(), "hga");
+    }
+
+    // ----- C6: RecorderSpec -------------------------------------------------
+
+    #[test]
+    fn recorder_spec_happy_path_and_getters() {
+        // Getters echo construction.
+        let recorder = RecorderSpec::new(1_048_576.0, 4096.0).expect("recorder should build");
+        assert_eq!(recorder.capacity_bits(), 1_048_576.0);
+        assert_eq!(recorder.initial_fill_bits(), 4096.0);
+
+        // Empty recorder valid.
+        let empty = RecorderSpec::new(100.0, 0.0).expect("empty recorder should build");
+        assert_eq!(empty.initial_fill_bits(), 0.0);
+
+        // Full recorder (initial fill == capacity) valid: equality allowed.
+        let full = RecorderSpec::new(100.0, 100.0).expect("full recorder should build");
+        assert_eq!(full.initial_fill_bits(), full.capacity_bits());
+
+        // Copy semantics usable: pass by value twice.
+        fn takes_by_value(spec: RecorderSpec) -> f64 {
+            spec.capacity_bits()
+        }
+        let copied = recorder;
+        assert_eq!(takes_by_value(copied), takes_by_value(recorder));
+    }
+
+    #[test]
+    fn recorder_spec_rejections_name_the_field() {
+        fn expect_rejects(capacity_bits: f64, initial_fill_bits: f64, needles: &[&str]) {
+            let err = RecorderSpec::new(capacity_bits, initial_fill_bits)
+                .expect_err("recorder spec should be rejected")
+                .to_string();
+            for needle in needles {
+                assert!(
+                    err.contains(needle),
+                    "error '{err}' should contain '{needle}'"
+                );
+            }
+        }
+
+        // Zero / negative / NaN / infinite capacity.
+        expect_rejects(0.0, 0.0, &["capacity_bits", "> 0"]);
+        expect_rejects(-1.0, 0.0, &["capacity_bits", "> 0"]);
+        expect_rejects(f64::NAN, 0.0, &["capacity_bits", "finite"]);
+        expect_rejects(f64::INFINITY, 0.0, &["capacity_bits", "finite"]);
+
+        // Negative / NaN initial fill.
+        expect_rejects(100.0, -0.5, &["initial_fill_bits", ">= 0"]);
+        expect_rejects(100.0, f64::NAN, &["initial_fill_bits", "finite"]);
+
+        // Initial fill above capacity names the field and the bound.
+        expect_rejects(100.0, 100.5, &["initial_fill_bits", "<= capacity_bits", "100"]);
     }
 }

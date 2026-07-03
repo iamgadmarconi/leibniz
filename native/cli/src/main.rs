@@ -91,9 +91,10 @@ enum Command {
         /// Spec JSON path, or `-` for stdin.
         file: String,
     },
-    /// Run a comms operation (`comms-<sub>`, e.g. `link-budget`).
+    /// Run a comms operation (`comms-<sub>`, e.g. `link-budget`;
+    /// `simulate` maps to `simulate-comms`).
     Comms {
-        /// Sub-operation (e.g. `link-budget`).
+        /// Sub-operation (e.g. `link-budget`, `contacts`, `simulate`).
         sub: String,
         /// Spec JSON path, or `-` for stdin.
         file: String,
@@ -270,7 +271,15 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             run_envelope(cli, env, format)
         }
         Command::Comms { sub, file } => {
-            let env = envelope_from_spec(format!("comms-{sub}"), file)?;
+            // `simulate` -> simulate-comms (the catalog name is not
+            // comms-prefixed, mirroring the coverage `ground-track` case);
+            // everything else maps to comms-<sub>.
+            let operation = if sub == "simulate" {
+                "simulate-comms".to_string()
+            } else {
+                format!("comms-{sub}")
+            };
+            let env = envelope_from_spec(operation, file)?;
             run_envelope(cli, env, format)
         }
         Command::Plan { file, list_recipes } => {

@@ -4,8 +4,9 @@
 
 The comms component provides the C0 communications foundations, the C1
 static link budget, the C2 RF-feasible contact windows, the C3
-atmospheric RF propagation integration, the C4 modem layer, and the C5
-inter-satellite links + bent-pipe relay paths. C0: the frozen
+atmospheric RF propagation integration, the C4 modem layer, the C5
+inter-satellite links + bent-pipe relay paths, and the C6 data-volume /
+recorder / data-flow simulation layer. C0: the frozen
 dB/unit-convention home (`comms/link/units.rs`), the closed antenna
 gain-pattern enum (`comms/link/pattern.rs`), the ground-terminal composition
 (`comms/network/terminal.rs`), and the spacecraft RF hardware spec home
@@ -114,6 +115,41 @@ composes the end-to-end series through `combined_cn0_dbhz`. Transport:
 `comms-contacts` grows a mutually exclusive RELAY mode (see
 Cross-References) — the station-mode surface is byte-identical.
 
+C6 adds the data-volume layer on top of C2–C5, with NO changes to the
+frozen chain order, the access engine, or the contact/relay services.
+`mission/comms.rs` gains `RecorderSpec` — onboard recorder capacity /
+initial fill, bits carried as `f64` (exact for integer counts up to
+2^53; no integer bit type anywhere in the data-flow layer); documented
+v1 deferral: the recorder is NOT attached to `CommsSubsystem`, it rides
+the simulation request directly (no `with_recorder` builder in v1).
+`comms/simulation/profile.rs` contributes the closed, fully
+deterministic `DataGenerationProfile` enum (`ConstantRate` /
+`DutyCycled` / `PiecewiseTimeline`; rates bit/s, times RELATIVE to the
+simulation start with frozen boundary semantics — see FROZEN
+Conventions). `comms/simulation/flow.rs` contributes the recorder
+fill/drain march core `DataFlowSim` (borrowed `DataFlowInput`,
+six-channel parallel `DataFlowOutput`, the `MAX_DATA_FLOW_SAMPLES` cap;
+per step: min-clamp drain — never-negative fill, with pass-through
+allowed within a step — then drop-new overflow applied AFTER the drain;
+the conservation identity holds by construction).
+`comms/simulation/service.rs` contributes the application layer
+`CommsSimulationService` (`run_observed("comms.simulate", …)`) bridging
+the C2 `ContactService` or the C5 `RelayContactService` (the two-variant
+`ContactSource::Ground`/`Relay` source) into the march: the scheduled
+drain rate is the C4 modem achieved information rate when the modem
+layer is present, else the raw information bit rate (FER 0.0, ideal
+coding; relay paths always use the path bit rate — no modem on relay
+paths in v1), gated on response-window membership with BOTH endpoints
+inclusive, and the marched channels are assembled into the
+analysis-layer `CommsTelemetry` SoA (the new
+[comms-analysis.md](comms-analysis.md) page documents the frozen
+telemetry contract and the backlog/latency/pass-volume/overflow
+metrics). v1 scope is IDEAL POINTING and NO POWER GATING (the C9
+attitude seam and the C7 power seam, respectively). Transport gains the
+`simulate-comms` operation (downlink-only v1; `pass` + `step` row kinds;
+CLI `leibniz comms simulate` — a special case, the catalog name is not
+comms-prefixed; see Cross-References).
+
 Consumers: C2, C3, C4, and C5 are now landed — `LinkClosureConstraint`
 consumes `margin_db` through the frozen switching function
 (atmosphere-aware since C3), the contact series consumes the topocentric
@@ -122,13 +158,15 @@ az/el/range (+ rates) single home in
 [environment.md](environment.md)) and the constants in
 `comms/link/units.rs`, the modem layer consumes `breakdown.cn0_dbhz`
 (read-only), and the C5 crosslink/relay services consume the C1 budget,
-the C2 contact engine, and the C4 Doppler home unchanged. Next: C6
-integrates the `achieved_info_rate_bps` column into the frozen
-throughput integral (rate × (1 − FER) over scheduled ∩ closed
-intervals); C9 attitude-driven off-boresight angles
+the C2 contact engine, and the C4 Doppler home unchanged. C6 is landed —
+the `achieved_info_rate_bps` column now feeds the frozen throughput
+integral as the scheduled drain rate of the recorder march
+(`comms/simulation/`), and `analysis/comms` consumes the resulting
+`CommsTelemetry` ([comms-analysis.md](comms-analysis.md)). Next: C9
+attitude-driven off-boresight angles
 inject through the same `LinkSample` seam (the IdealPointing zero angles
-are the remaining C9 placeholder — UNCHANGED by C4 and C5, including the
-crosslink series) without touching the
+are the remaining C9 placeholder — UNCHANGED by C4, C5, and C6,
+including the crosslink series) without touching the
 frozen chain order. `analysis/coverage/station.rs` delegates all
 ENU/elevation math to the topocentric home (see [analysis.md](analysis.md)).
 
@@ -266,6 +304,66 @@ are defects.
   rejection); non-earth-centered ISL occlusion arrives with a later
   `with_source_frame` extension. An empty occluder list means the
   geometry is never blocked.
+- **Conservation identity (C6)**: at every sample,
+  `generated = downlinked + Δstored + dropped` — i.e.
+  `cumulative_generated − cumulative_downlinked − cumulative_dropped −
+  (fill − fill₀)` is zero up to f64 rounding. The per-step identity
+  holds exactly in real arithmetic by construction of the march; the
+  sampled identity is a 1e-12 RELATIVE test invariant
+  (`1e-12 · max(1, cumulative_generated)`) at the flow, service, and
+  integration levels.
+- **Drop-new overflow (C6)**: overflow discards the NEWEST bits, applied
+  AFTER the step's drain: `dropped = max(fill + generated − drained −
+  capacity, 0)`. Dropped volume accrues in a dedicated running counter
+  (`cumulative_dropped_bits`); a step's drop never exceeds that step's
+  generated bits, so the ACCEPTED stream (`generated − dropped`) is
+  non-decreasing (the latency metric relies on this).
+- **Never-negative fill (C6)**: the drain is min-clamped,
+  `drained = min(scheduled_rate · dt, fill + generated)`, so fill stays
+  within `[0, capacity]` at every sample. Pass-through is ALLOWED within
+  a step (documented v1 choice): bits generated within the step may be
+  downlinked within the same step.
+- **ZOH per sample with window-edge grid quantization (C6)**: rates and
+  the closure gate are evaluated at each step-start sample and held
+  across the step, so window edges falling between grid points quantize
+  to the grid (documented v1 approximation, stated in both
+  `comms/simulation/flow.rs` and the service).
+- **Drain gate (C6)**: the recorder drains only while the link is
+  closed, defined as membership in the C2/C5 response windows with BOTH
+  endpoints inclusive (`t >= start_epoch_et && t <= end_epoch_et`).
+- **Modem-absent fallback drain (C6)**: with no modem block the
+  scheduled drain rate is the raw information bit rate (FER 0.0 — ideal
+  coding); with a modem it is the C4 achieved information rate
+  (`rate · (1 − FER)`), realizing the frozen throughput integrand.
+  Relay sources ALWAYS use the path bit rate (no modem on relay paths in
+  v1 — the C5 freeze).
+- **Sim grid default = contact grid (C6)**: `sim_step_s = None` selects
+  the source's own contact sample grid with INDEX-identical series
+  lookup (`j = i`, no float math — the grids share the single-home
+  `sample_count` grid-snap construction, never re-derived); an explicit
+  `sim_step_s` marches its own grid with ZOH floor-index lookup into the
+  source series, clamped to the series end. Grid times are always the
+  PRODUCT `start + i·dt`, never repeated addition.
+- **Profile time base + boundary semantics (C6)**: profile times are
+  seconds RELATIVE to the simulation start (never absolute `et`; the
+  service anchors the run). `DutyCycled` is anchored at `t = 0` and is
+  ON iff `t.rem_euclid(period)` is STRICTLY less than
+  `duty_fraction · period` — the exact ON-to-OFF edge is OFF (strict
+  comparison), a period boundary is ON (remainder 0), and
+  `duty_fraction = 1.0` is always ON. `PiecewiseTimeline` is a
+  zero-order hold: rate 0.0 STRICTLY before the first knot, the new rate
+  exactly AT a knot, the last rate held forever. Non-finite `t` is
+  fail-soft 0.0 for every variant.
+- **Telemetry channels all required (C6)**: `CommsTelemetry` has NO
+  optional channels in v1 — every channel is required and parallel to
+  `times_s` (a deliberate contrast with `AdcsTelemetryView`'s
+  empty-Vec-means-absent convention); times are absolute TDB `et`
+  seconds; `capacity_bits` is a scalar run-context field. See
+  [comms-analysis.md](comms-analysis.md).
+- **Determinism (C6)**: the data-flow layer is fully deterministic — NO
+  RNG anywhere in C6; bit-identical replay of every f64 channel, gate
+  flag, window epoch, and summary field is a test invariant at the flow,
+  service, and integration levels (`to_bits` tolerance 0).
 
 ## Native Core
 
@@ -341,10 +439,25 @@ are defects.
   `RelayLegContact` / `RelayEndToEndSample` (per-leg engines, window
   intersection gated on the composed end-to-end margin,
   `combined_cn0_dbhz` end-to-end composition)
+- `native/core/src/comms/simulation/mod.rs` — C6 data-flow simulation
+  module wiring + curated re-exports
+- `native/core/src/comms/simulation/profile.rs` — C6 deterministic
+  onboard data-generation profiles (`DataGenerationProfile` closed enum)
+- `native/core/src/comms/simulation/flow.rs` — C6 recorder fill/drain
+  march core (`DataFlowSim` / `DataFlowInput` / `DataFlowOutput`,
+  `MAX_DATA_FLOW_SAMPLES`)
+- `native/core/src/comms/simulation/service.rs` — C6 application
+  service: `CommsSimulationService` + `CommsSimulationRequest` /
+  `CommsSimulationResponse` / `CommsSimulationSummary` / `ContactSource`
+  (contact search → data-flow march → `CommsTelemetry` assembly)
+- `native/core/src/analysis/comms/` — the C6 analysis layer
+  (`CommsTelemetry` frozen SoA contract + backlog/latency/pass-volume/
+  overflow metrics), documented in
+  [comms-analysis.md](comms-analysis.md)
 - `native/core/src/mission/comms.rs` — spacecraft RF hardware spec home
   (`AntennaSpec`, `TransmitterSpec`, `ReceiverSpec`, the C5
-  `TransponderSpec`, `CommsSubsystem` with its C5 transponder list) and
-  the shared RF-chain cross-validation
+  `TransponderSpec`, `CommsSubsystem` with its C5 transponder list, the
+  C6 `RecorderSpec`) and the shared RF-chain cross-validation
 - `native/core/src/mission/spacecraft.rs` — `Spacecraft.comms` field +
   `with_comms` builder (documented in [spacecraft.md](spacecraft.md))
 
@@ -390,7 +503,7 @@ are defects.
 | `TransmitterSpec` | `native/core/src/mission/comms.rs:129` | RF transmit chain: carrier frequency (Hz), RF power (W), line loss (dB, non-negative), named antenna reference |
 | `ReceiverNoise` | `native/core/src/mission/comms.rs:196` | Receiver noise characterization: `SystemNoiseTemperature {temp_k}` (K, > 0) or `GOverT {g_over_t_db_k}` (dB/K, finite any sign) |
 | `ReceiverSpec` | `native/core/src/mission/comms.rs:230` | RF receive chain: named antenna reference, `ReceiverNoise`, line loss (dB, non-negative) |
-| `CommsSubsystem` | `native/core/src/mission/comms.rs:492` | Spacecraft communications subsystem: antennas + transmit/receive chains referencing them by name, plus the C5 transponder list; carried by `Spacecraft.comms` |
+| `CommsSubsystem` | `native/core/src/mission/comms.rs:557` | Spacecraft communications subsystem: antennas + transmit/receive chains referencing them by name, plus the C5 transponder list; carried by `Spacecraft.comms` |
 | `TransponderSpec` | `native/core/src/mission/comms.rs:304` | NEW (C5). Transparent (bent-pipe) transponder: name, `receive_antenna`/`transmit_antenna` name-refs into the owning subsystem (a single-dish transponder may name one antenna twice), SIGNED `translation_frequency_hz` (output = input + translation; zero allowed), `gain_db` (finite, any sign — stored as model identity, never enters the C5 chain: the reciprocal per-leg C/N0 combination IS the transparent-with-fixed-gain model) |
 | `LinkEnd` | `native/core/src/comms/network/link.rs:44` | NEW (C5). One end of a unidirectional link: `SpacecraftAntenna {trajectory, comms}` (J2000 km/km·s trajectory + RF chain) or `GroundTerminal {terminal}`; `is_spacecraft` (`:63`) |
 | `LinkSpec` | `native/core/src/comms/network/link.rs:108` | NEW (C5). ONE unidirectional link between two `LinkEnd`s (FROZEN: duplex = two specs): tx/rx ends, transmitter/receiver name-refs resolved on their own ends, `bit_rate_bps`, `required_ebn0_db`, `rf_propagation`, optional `modem` — the end-agnostic generalization of the C1 request shape |
@@ -404,6 +517,17 @@ are defects.
 | `RelayEndToEndSample` | `native/core/src/comms/relay.rs:205` | NEW (C5). One composed end-to-end instant: `t_et_s`, `cn0_dbhz` (via `combined_cn0_dbhz`; per-leg C/N0 recovered by the EXACT algebraic inversion of the frozen chain tail `cn0 = margin + required + db(rate)`), `ebn0_db`, `margin_db`, `closed` (`margin_db >= closure_threshold_db` — gating on the SAME composed margin as the end-to-end windows), `all_legs_feasible` (above-mask ground legs AND unoccluded crosslink legs) |
 | `RelayContactResult` | `native/core/src/comms/relay.rs:238` | NEW (C5). Per-leg contact results in signal order, the end-to-end windows (per-leg intersection gated on the composed margin — every instant inside a window closes end to end), and the composed end-to-end series |
 | `RelayContactService` | `native/core/src/comms/relay.rs:454` | NEW (C5). Application service: end-to-end bent-pipe relay contacts (per-leg windows/series, composed-margin-gated intersection, composed chain) |
+| `RecorderSpec` | `native/core/src/mission/comms.rs:395` | NEW (C6). Onboard data recorder: `capacity_bits` / `initial_fill_bits`, bits as `f64` (exact for integer counts up to 2^53); private fields, validating constructor (`Copy`); documented v1 deferral — NOT attached to `CommsSubsystem`, it rides the simulation request (no `with_recorder` builder in v1) |
+| `DataGenerationProfile` | `native/core/src/comms/simulation/profile.rs:17` | NEW (C6). Closed, fully deterministic data-generation profile enum (registry idiom, wildcard-free matches): `ConstantRate {rate_bps}`, `DutyCycled {rate_bps, period_s, duty_fraction}`, `PiecewiseTimeline {steps: (t_s, rate_bps)}` — rates bit/s, times RELATIVE to the simulation start with the frozen boundary semantics (see FROZEN Conventions) |
+| `MAX_DATA_FLOW_SAMPLES` | `native/core/src/comms/simulation/flow.rs:30` | NEW (C6). Per-march sample cap (1,000,000) — per-row-cost calibrated like `MAX_LINK_BUDGET_SAMPLES` (same value); guards both `DataFlowSim::run` and the request-boundary derived-count check |
+| `DataFlowInput` | `native/core/src/comms/simulation/flow.rs:34` | NEW (C6). Borrowed input to one recorder fill/drain march: `profile`, `recorder`, `step_s`, per-sample `drain_rate_bps` (already carrying the modem achieved-rate semantics `rate · (1 − FER)`), per-sample `link_closed` gate flags |
+| `DataFlowOutput` | `native/core/src/comms/simulation/flow.rs:52` | NEW (C6). Six-channel per-sample output series, all channels parallel to the input grid (exactly `n` entries): `fill_bits`, `generation_rate_bps`, `downlink_rate_bps` (ACHIEVED, post-starvation-clamp; final sample 0.0 — no step follows it), `cumulative_generated_bits` / `cumulative_downlinked_bits` / `cumulative_dropped_bits` |
+| `DataFlowSim` | `native/core/src/comms/simulation/flow.rs:71` | NEW (C6). Deterministic recorder fill/drain simulator — the C6 data-volume march core (no RNG; bit-identical replay is a frozen test invariant) |
+| `ContactSource` | `native/core/src/comms/simulation/service.rs:63` | NEW (C6). Which contact machinery supplies windows + per-sample drain rates: `Ground(ContactRequest)` (C2) or `Relay(RelayContactRequest)` (C5). Deliberately direction-agnostic (the drain schedule abstracts which end owns the buffer); the transport layer restricts the v1 operation to downlink |
+| `CommsSimulationRequest` | `native/core/src/comms/simulation/service.rs:106` | NEW (C6). Validated-input request (`Validatable` → `Validated<CommsSimulationRequest>`): `source`, `generation` profile, `recorder` spec, `sim_step_s: Option<f64>` (`None` = the FROZEN default: the march runs on the source's own contact sample grid), `overhead_efficiency` (the frozen throughput convention's framing/protocol overhead as a single efficiency factor in `(0, 1]`, scaling the scheduled drain rate; `1.0` = no overhead; the Eb/N0 chain is untouched) |
+| `CommsSimulationSummary` | `native/core/src/comms/simulation/service.rs:120` | NEW (C6). Scalar run summary: `total_generated_bits` / `total_downlinked_bits` / `total_dropped_bits` (the LAST cumulative entries), `peak_fill_bits` (max fold over fill), `final_fill_bits`, `pass_count` (window count), `sample_count` |
+| `CommsSimulationResponse` | `native/core/src/comms/simulation/service.rs:140` | NEW (C6). Full response: the `CommsTelemetry` SoA ([comms-analysis.md](comms-analysis.md)), the RF-feasible contact `windows` (the C5 end-to-end windows for a relay source), and the scalar `summary` |
+| `CommsSimulationService` | `native/core/src/comms/simulation/service.rs:266` | NEW (C6). Application service: contact search → data-flow march → telemetry assembly (v1: ideal pointing, no power gating) |
 
 ### Public API
 
@@ -458,15 +582,15 @@ are defects.
 | `ReceiverNoise::validate` | `native/core/src/mission/comms.rs:211` | Positive finite temperature or finite G/T |
 | `ReceiverSpec::new` / `validate` | `native/core/src/mission/comms.rs:239` / `:256` | Construct/validate receiver (names, noise model, non-negative line loss) |
 | `ReceiverSpec` getters | `native/core/src/mission/comms.rs:265`-`:282` | `name`, `antenna`, `noise`, `line_loss_db` |
-| `CommsSubsystem::new` | `native/core/src/mission/comms.rs:501` | Empty subsystem (valid; populate via builders) |
-| `CommsSubsystem::with_antennas` / `with_transmitters` / `with_receivers` / `with_transponders` | `native/core/src/mission/comms.rs:506` / `:513` / `:520` / `:527` | Consuming builders replacing each list (`with_transponders` NEW in C5); re-validate the whole chain |
-| `CommsSubsystem::validate` | `native/core/src/mission/comms.rs:537` | Full RF-chain validation (elements, unique names, antenna cross-references — C5: transponder list included); called by `Spacecraft::validate` |
-| `CommsSubsystem` getters | `native/core/src/mission/comms.rs:543`-`:582` | `antennas`, `transmitters`, `receivers`, `transponders` (C5) + `antenna`/`transmitter`/`receiver`/`transponder` (C5) name lookups |
+| `CommsSubsystem::new` | `native/core/src/mission/comms.rs:566` | Empty subsystem (valid; populate via builders) |
+| `CommsSubsystem::with_antennas` / `with_transmitters` / `with_receivers` / `with_transponders` | `native/core/src/mission/comms.rs:571` / `:578` / `:585` / `:592` | Consuming builders replacing each list (`with_transponders` NEW in C5); re-validate the whole chain |
+| `CommsSubsystem::validate` | `native/core/src/mission/comms.rs:602` | Full RF-chain validation (elements, unique names, antenna cross-references — C5: transponder list included); called by `Spacecraft::validate` |
+| `CommsSubsystem` getters | `native/core/src/mission/comms.rs:608`-`:648` | `antennas`, `transmitters`, `receivers`, `transponders` (C5) + `antenna`/`transmitter`/`receiver`/`transponder` (C5) name lookups |
 | `Spacecraft::with_comms` | `native/core/src/mission/spacecraft.rs:458` | Builder: attach `CommsSubsystem`; revalidates the spacecraft |
 | `Spacecraft::comms` | `native/core/src/mission/spacecraft.rs:497` | Getter: `Option<&CommsSubsystem>`; `None` when no comms subsystem is configured |
 | `combined_cn0_dbhz` | `native/core/src/comms/link/units.rs:60` | NEW (C5). Transparent-transponder end-to-end C/N0: reciprocal per-leg combination in the LINEAR domain (`1/(c/n0)_total = Σ 1/(c/n0)_leg`, all dB math via the `db`/`undb` single homes). Two equal legs cost exactly `10·log10(2)` dB; edge semantics — empty slice or any `NEG_INFINITY` leg gives `NEG_INFINITY` (a dead leg kills the chain), an `INFINITY` leg is transparent, NaN propagates |
 | `TransponderSpec::new` / `validate` | `native/core/src/mission/comms.rs:314` / `:333` | Construct/validate transponder (non-empty name and antenna refs, finite translation and gain) |
-| `TransponderSpec` getters | `native/core/src/mission/comms.rs:359`-`:380` | `name`, `receive_antenna`, `transmit_antenna`, `translation_frequency_hz`, `gain_db` |
+| `TransponderSpec` getters | `native/core/src/mission/comms.rs:359`-`:379` | `name`, `receive_antenna`, `transmit_antenna`, `translation_frequency_hz`, `gain_db` |
 | `LinkSpec::direction` | `native/core/src/comms/network/link.rs:133` | FROZEN direction derivation from the end kinds: ground→space = `Uplink`, space→ground = `Downlink`, space→space = `Crosslink`, ground→ground rejected |
 | `LinkSpec::validate` | `native/core/src/comms/network/link.rs:162` | Both ends valid, direction supported, named elements resolvable (through `budget`), `rf_propagation` config + carrier-window checks, the FROZEN v1 crosslink-FreeSpaceOnly rule, optional modem validation |
 | `LinkSpec::resolve` | `native/core/src/comms/network/link.rs:202` | End-agnostic element resolution: `(transmitter, tx_antenna, receiver, rx_antenna)`, each antenna resolved from the SAME end as its owning element — the generalization of the C1 `resolve_link_ends` |
@@ -480,13 +604,20 @@ are defects.
 | `RelayContactService::compute` | `native/core/src/comms/relay.rs:467` | Validate; build + validate EVERY per-leg sub-request first (C2 `ContactRequest` for ground legs via `to_link_budget_request`, C5 `CrosslinkContactRequest` for crosslink legs — errors name the leg and surface before any window is computed); run each leg through its own engine in signal order; derive the end-to-end windows — the per-leg intersection (`intersect_all`) gated via `intersect_windows` on the Brent-refined closed intervals of the COMPOSED margin (module-private `LegMarginEvaluator` per leg, the SAME budget/`LinkClosureConstraint` machinery the per-leg engines refine against; `closed_windows_of` mirrors the `compute_access` phase-1/2 pattern through the shared `refine_crossing`); compose the end-to-end series through `combined_cn0_dbhz` on the shared deterministic grid (defensive bit-equal grid assertions); wrapped in `run_observed("comms.relay", …)`; fully deterministic |
 | `intersect_windows` | `native/core/src/comms/intervals.rs:54` | Intersect two window lists (AND): every strictly-positive-duration pairwise overlap `[max(starts), min(ends)]`; touching endpoints DROPPED; overlapping windows WITHIN one input list are coalesced to their union first (each instant counted once), so the output is sorted/disjoint even for hand-built inputs; tca fields inherited from the a-side parent (documented as NOT meaningful), `max_elevation_rad`/ids cleared |
 | `intersect_all` | `native/core/src/comms/intervals.rs:98` | Left fold of `intersect_windows` over per-leg window lists (empty outer slice = no path; single leg = cloned + sorted + coalesced) |
+| `RecorderSpec::new` / `validate` | `native/core/src/mission/comms.rs:402` / `:416` | NEW (C6). Construct/validate the recorder: `capacity_bits` finite and strictly positive; `initial_fill_bits` finite, at least 0.0, and at most `capacity_bits` (equality allowed — a full recorder is valid); every rejection names the field and bound |
+| `RecorderSpec::capacity_bits` / `initial_fill_bits` | `native/core/src/mission/comms.rs:439` / `:444` | NEW (C6). Per-field getters (bits) |
+| `DataGenerationProfile::validate` | `native/core/src/comms/simulation/profile.rs:52` | NEW (C6). Per-variant rules (every rejection names the variant, field, value, and bound): `ConstantRate` rate finite ≥ 0; `DutyCycled` rate finite ≥ 0, period finite > 0, duty fraction finite in `(0, 1]`; `PiecewiseTimeline` non-empty, finite strictly increasing knot times (the first knot MAY be > 0), rates finite ≥ 0 |
+| `DataGenerationProfile::rate_bps` | `native/core/src/comms/simulation/profile.rs:120` | NEW (C6). Generation rate at `t_s` seconds since the simulation start — pure, never panics, fail-soft 0.0 on non-finite `t_s`; FROZEN boundary semantics: `DutyCycled` ON iff `t.rem_euclid(period)` STRICTLY below `duty · period` (ON-to-OFF edge OFF, period boundary ON, duty 1.0 always ON); `PiecewiseTimeline` zero-order hold (0.0 strictly before the first knot, new rate exactly AT a knot, last rate held forever) |
+| `DataFlowSim::run` | `native/core/src/comms/simulation/flow.rs:120` | NEW (C6). The FROZEN march (tests replay it bit-identically), per sample `i`: (1) record state-at-sample (fill + three cumulatives); (2) `gen_rate = profile.rate_bps(i · step_s)` — grid time as the PRODUCT, never repeated addition; (3) final sample records `downlink_rate_bps = 0.0` and stops, otherwise `generated = gen_rate · dt`; `scheduled = link_closed[i] ? drain_rate_bps[i] : 0`; `drained = min(scheduled · dt, fill + generated)` (never-negative fill; pass-through allowed); `dropped = max(fill + generated − drained − capacity, 0)` (drop-new AFTER the drain); achieved `downlink_rate_bps[i] = drained / dt`. Rejects loudly: invalid profile/recorder (defensive re-run), non-positive/non-finite `step_s`, zero samples, `link_closed` length mismatch, over `MAX_DATA_FLOW_SAMPLES`, non-finite or negative drain entries |
+| `CommsSimulationRequest::validate` (`Validatable` impl) | `native/core/src/comms/simulation/service.rs:165` | NEW (C6), in check order: (a) the embedded `ContactRequest` / `RelayContactRequest` passes its OWN `Validatable` boundary (the validated inner is re-wrapped); (b) the `DataGenerationProfile` validates; (c) the `RecorderSpec` validates (defense in depth — unconstructible invalid through its public API); (d) `sim_step_s` when `Some(dt)`: finite, strictly positive, and the derived count over the source span (single-home `sample_count`) at most `MAX_DATA_FLOW_SAMPLES` |
+| `CommsSimulationService::simulate` | `native/core/src/comms/simulation/service.rs:298` | NEW (C6). Wrapped in `run_observed("comms.simulate", …)`. Steps (FROZEN choices inline): validate + destructure; read source scalars BEFORE the move; run the engine (`ContactService::compute` with no extra constraints, or `RelayContactService::compute` whose `end_to_end_windows` become the response windows) — engine errors propagate loudly; build the sim grid `t_i = start + i·dt` with `dt = sim_step_s.unwrap_or(source_step)` via the single-home `sample_count` (defensive grid-contract checks: non-empty series; default-grid length equality); build per-sample margin / link-closed (window membership, BOTH endpoints inclusive) / scheduled-drain vectors (index-identical on the default grid, ZOH floor index on an explicit grid; modem achieved column else the raw-bit-rate fallback; relay always the path rate); march `DataFlowSim`; assemble `CommsTelemetry` and DEFENSIVELY re-validate it; reduce the summary; respond. Fully deterministic — bit-identical replay is a test invariant |
 
 ### Internal API (crate-private)
 
 | Item | Location | Description |
 |------|----------|-------------|
-| `validate_rf_chain` | `native/core/src/mission/comms.rs:389` | Shared RF-chain rules (single home): every element valid, names unique within each list, every transmitter/receiver antenna reference resolvable; used by both `CommsSubsystem` and `GroundTerminalSpec` |
-| `validate_transponders` | `native/core/src/mission/comms.rs:430` | NEW (C5), module-private. Transponder-list rules: every transponder valid, names unique, BOTH antenna references resolvable — deliberately separate from `validate_rf_chain` (ground terminals have no transponders); called only from `CommsSubsystem::validate` |
+| `validate_rf_chain` | `native/core/src/mission/comms.rs:454` | Shared RF-chain rules (single home): every element valid, names unique within each list, every transmitter/receiver antenna reference resolvable; used by both `CommsSubsystem` and `GroundTerminalSpec` |
+| `validate_transponders` | `native/core/src/mission/comms.rs:495` | NEW (C5), module-private. Transponder-list rules: every transponder valid, names unique, BOTH antenna references resolvable — deliberately separate from `validate_rf_chain` (ground terminals have no transponders); called only from `CommsSubsystem::validate` |
 | `TRANSLATION_REL_TOL` | `native/core/src/comms/network/relay.rs:24` | NEW (C5), module-private. Relative tolerance (1e-9 of the outgoing carrier) of the junction carrier-translation consistency rule |
 | `resolve_link_ends` | `native/core/src/comms/link/service.rs:183` | `pub(crate)` since C2. Direction-based end resolution (FROZEN convention): downlink resolves the transmitter in the spacecraft subsystem and the receiver in the terminal, uplink the reverse; antennas re-resolved defensively from the SAME end as their owning element; shared by request validation, `LinkAnalysisService::compute`, and — the C2 single-home reuse — `comms/contacts.rs` (never duplicated) |
 | `sample_count` | `native/core/src/comms/link/service.rs:296` | `pub(crate)` since C2. Grid size `floor((end − start)/step) + 1` computed in f64 so pathological span/step pairs cannot overflow `usize`; reused by `comms/contacts.rs` so the contact series shares the C1 deterministic grid-snap logic (single home) |
@@ -498,6 +629,9 @@ are defects.
 | `closed_windows_of` | `native/core/src/comms/relay.rs:413` | Module-private. Closed intervals (`g < 0`) of a continuous switching function over the span: the `compute_access` phase-1/2 coarse-grid + Brent pattern (shared `refine_crossing`) without TCA characterization; feeds the composed-margin gate of the end-to-end windows |
 | `ModemSeriesState` | `native/core/src/comms/link/service.rs:401` | `pub(crate)`, C4. The single home for the modem-column math threaded through a sample loop: the resolved ladder, the pure policy, and the caller-owned `current_index` (`new` `:415` resolves the config once per series; `step` `:438` feeds the CURRENT rung's margin `(cn0 − db(Rs·eff)) − required` to the policy, applies the returned index to THIS sample, and computes `achieved = Rs·eff·(1 − FER)` from `ber_for_modcod` + `frame_error_rate`); the ACM state evolves over ALL samples including below-mask ones (documented v1 simplification); imported by `comms/contacts.rs` |
 | `ModemConfig::resolve` | `native/core/src/comms/modem/config.rs:101` | `pub(crate)`, C4. Resolve the ladder against the embedded table and build the ACM policy — the pair both series loops thread per sample; re-validates defensively (single validation source) |
+| `validate_rate` | `native/core/src/comms/simulation/profile.rs:155` | NEW (C6), module-private. Shared profile rate rule: finite and at least 0.0, error naming the variant and field |
+| `ContactSource::time_span` / `sample_step_s` / `fallback_rate_bps` | `native/core/src/comms/simulation/service.rs:73` / `:83` / `:96` | NEW (C6), module-private. Source scalars read before the engine move: the absolute `(start, end)` span; the contact step (the FROZEN default march grid); the modem-absent fallback rate — the link's `bit_rate_bps` for ground sources, `legs()[0].bit_rate_bps` for relay sources (bit-equal across legs by `RelayPath` rule 8, the C5 one-end-to-end-rate freeze) |
+| `SourceSeries` | `native/core/src/comms/simulation/service.rs:221` | NEW (C6), module-private. Engine-produced per-sample series feeding the march's ZOH lookup: `Ground(Vec<ContactSamplePoint>)` / `Relay(Vec<RelayEndToEndSample>)`; both expose the margin column (`margin_db` `:240`), only ground series carry the C4 modem achieved-rate column (`scheduled_drain_rate_bps` `:254` — `achieved_info_rate_bps` else the fallback; relay always the fallback; the closure gate is NOT applied here, `DataFlowSim` gates on `link_closed`) |
 
 ## Validation Rules
 
@@ -517,12 +651,12 @@ are defects.
   (`native/core/src/mission/comms.rs:211`)
 - RF chain: names non-empty and unique per list; antenna references must
   resolve within the same subsystem/terminal
-  (`native/core/src/mission/comms.rs:389`)
+  (`native/core/src/mission/comms.rs:454`)
 - `TransponderSpec` (C5): non-empty name and antenna references; finite
   `translation_frequency_hz` (signed, zero allowed) and `gain_db`
   (`native/core/src/mission/comms.rs:333`); subsystem cross-validation —
   unique transponder names, both antenna references resolvable in the
-  owning subsystem (`native/core/src/mission/comms.rs:430`)
+  owning subsystem (`native/core/src/mission/comms.rs:495`)
 - `GroundTerminalSpec` re-runs `GroundStationSpec` validation (latitude in
   `[-π/2, π/2]`, finite longitude, non-negative altitude, elevation mask in
   the open `(-π/2, π/2)`) before the RF chain
@@ -559,7 +693,7 @@ are defects.
   `central_mu_km3_s2` DTO value must be finite and at least 0.0
   (`/spec/central_mu_km3_s2`); absent resolves the scenario central body
   from `global_body_registry()` (`mu_km3_s2`), else 0.0 force-free
-  (`native/config/src/operations/comms.rs:367` / `:383`)
+  (`native/config/src/operations/comms.rs:432` / `:448`)
 - `LinkBudgetRequest` (in `Validatable::validate` order,
   `native/core/src/comms/link/service.rs:426`): (1) both end specs
   self-validate (station geometry + full RF chains); (2–3) direction-based
@@ -673,6 +807,58 @@ are defects.
   JSON-identical chains; `validate` cannot build `LinkSpec`/`RelayPath`
   (no trajectory without propagation), so transponder wiring and carrier
   translation are core checks reached only at run time
+- `RecorderSpec` (C6): `capacity_bits` finite and strictly positive;
+  `initial_fill_bits` finite, at least 0.0, and at most `capacity_bits`
+  (equality allowed — a full recorder is valid); every rejection names
+  the field and bound (`native/core/src/mission/comms.rs:416`)
+- `DataGenerationProfile` (C6, per variant,
+  `native/core/src/comms/simulation/profile.rs:52`): `ConstantRate` —
+  `rate_bps` finite and at least 0.0; `DutyCycled` — `rate_bps` finite
+  ≥ 0, `period_s` finite > 0, `duty_fraction` finite, > 0, and ≤ 1;
+  `PiecewiseTimeline` — non-empty, knot times finite and strictly
+  increasing (the first knot MAY be > 0), rates finite ≥ 0; every
+  rejection names the variant, field, value, and bound
+- `DataFlowSim::run` input (C6,
+  `native/core/src/comms/simulation/flow.rs:120`): profile and recorder
+  re-validated defensively; `step_s` finite and strictly positive;
+  `drain_rate_bps` non-empty and at most `MAX_DATA_FLOW_SAMPLES`
+  entries; `link_closed` length equal to `drain_rate_bps` length; every
+  drain entry finite and at least 0.0 (rejections name the sample
+  index); per-step volume products that overflow f64 (validated-finite
+  rate times a huge step, or the generated volume added to the fill)
+  reject at the offending sample instead of poisoning the channels with
+  NaN/inf
+- `CommsSimulationRequest` (C6, in `Validatable::validate` order,
+  `native/core/src/comms/simulation/service.rs:165`): (a) the embedded
+  `ContactRequest` / `RelayContactRequest` passes its OWN `Validatable`
+  boundary (validated inner re-wrapped); (b) the profile validates; (c)
+  the recorder validates (defense in depth — an invalid spec is
+  unconstructible through its public API); (d) `sim_step_s` when
+  present: finite, strictly positive, and the derived sim sample count
+  over the source span (single-home `sample_count`) at most
+  `MAX_DATA_FLOW_SAMPLES`; (e) `overhead_efficiency` finite, strictly
+  positive, at most 1.0
+- `CommsTelemetry` shape validation (C6): the service DEFENSIVELY
+  re-validates the assembled telemetry
+  (`native/core/src/comms/simulation/service.rs:413`); the rules
+  themselves live on the analysis page —
+  [comms-analysis.md](comms-analysis.md), Validation Rules
+- `simulate-comms` transport rejections (C6,
+  `native/config/src/operations/comms.rs`): the FROZEN downlink-only v1
+  scope gate FIRST — `link.direction` must be `downlink`
+  (`/spec/link/direction`, `validate_simulate_comms_direction` `:2115`);
+  generation profiles bubble the core message at `/spec/generation`
+  (`generation_into_core` `:2076`); recorder bounds bubble the core
+  message at `/spec/recorder` (`recorder_into_core` `:2107`);
+  `sim_step_s` finite and strictly positive at `/spec/sim_step_s`
+  (`validate_sim_step` `:2129`); `overhead_efficiency` finite, strictly
+  positive, at most 1.0 at `/spec/overhead_efficiency`
+  (`validate_overhead_efficiency`; serde default 1.0 = no overhead); the
+  shared link-number / closure-threshold / sampling checks and
+  single-terminal link-end resolution (reusing
+  `validate_contact_link_ends` with a one-element slice) apply
+  unchanged; `deny_unknown_fields` holds on the new surface (a stray
+  `relay` key is a parse error at `/spec`)
 
 ## Cross-References
 
@@ -703,27 +889,27 @@ are defects.
 - Quaternion single home: `native/core/src/math/numerics/quaternion.rs` —
   [attitude.md](attitude.md)
 - Transport surface for `comms-link-budget` (serde/DTOs live ONLY here, per
-  the layering rules): input DTOs `native/config/src/dto/comms.rs:26`
+  the layering rules): input DTOs `native/config/src/dto/comms.rs:28`
   (`CommsLinkBudgetDto` + nested terminal/subsystem/link DTOs, degrees at
   the JSON boundary); handlers `native/config/src/operations/comms.rs`
-  (`run_comms_link_budget` `:936`, module `run`/`validate`/`example`
-  `:1158`/`:1179`/`:1296`, NDJSON row mirror `LinkBudgetRowDto` `:629`,
-  module-local `require_full_backend` `:80`); catalog entry
-  `native/config/src/registry.rs:405` (`needs_spice: true`,
+  (`run_comms_link_budget` `:1827`, module `run`/`validate`/`example`
+  `:2384`/`:2406`/`:2553`, NDJSON row mirror `LinkBudgetRowDto` `:1224`,
+  module-local `require_full_backend` `:118`); catalog entry
+  `native/config/src/registry.rs:404` (`needs_spice: true`,
   `implemented: true`, schema of `CommsLinkBudgetDto`); CLI subcommand
-  `leibniz comms link-budget` `native/cli/src/main.rs:95` (dispatch
-  `:272`, `comms-{sub}` mapping); `roundtrip_examples.rs` auto-covers the
+  `leibniz comms link-budget` `native/cli/src/main.rs:96` (dispatch
+  `:273`, `comms-{sub}` mapping); `roundtrip_examples.rs` auto-covers the
   example envelope
 - Transport surface for `comms-contacts` (C2): input DTO `CommsContactsDto`
-  `native/config/src/dto/comms.rs:382` (multi-terminal: shared propagation,
+  `native/config/src/dto/comms.rs:431` (multi-terminal: shared propagation,
   spacecraft chain, link selection, closure threshold defaulting to 0.0,
   and `extra_constraints` reusing `AccessConstraintDto`); handlers
-  `native/config/src/operations/comms.rs` (`run_comms_contacts` `:1013`,
-  per-terminal end resolution `validate_contact_link_ends` `:450`, NDJSON
-  row mirrors `ContactRowDto` `:769` / `ContactSampleRowDto` `:798` with a
+  `native/config/src/operations/comms.rs` (`run_comms_contacts` `:1904`,
+  per-terminal end resolution `validate_contact_link_ends` `:524`, NDJSON
+  row mirrors `ContactRowDto` `:1364` / `ContactSampleRowDto` `:1393` with a
   `kind` discriminator, output shaping `build_comms_contacts_output`
-  `:875`, example `:1313`); catalog `OperationInfo` entry
-  `native/config/src/registry.rs:417` (`needs_spice: true`,
+  `:1470`, example `:2571`); catalog `OperationInfo` entry
+  `native/config/src/registry.rs:416` (`needs_spice: true`,
   `implemented: true`, schema of `CommsContactsDto`); CLI `leibniz comms
   contacts` via the same `comms-{sub}` mapping; `roundtrip_examples.rs`
   auto-covers the example envelope
@@ -740,41 +926,41 @@ are defects.
   `extra_constraints`
 - Transport surface for the C3 `rf_propagation` block (both comms
   operations): DTO enum `RfPropagationDto`
-  `native/config/src/dto/comms.rs:338` (`free_space_only` /
+  `native/config/src/dto/comms.rs:372` (`free_space_only` /
   `itu_analytic` with serde defaults water 7.5 g/m³, rain 0.0 mm/h,
   exceedance 0.01 %, height 4.0 km, circular; `RainPolarizationDto`
-  `:314`); optional field on `CommsLinkBudgetDto` `:38` and
-  `CommsContactsDto` `:395` (absent = `FreeSpaceOnly`, the C1/C2
+  `:348`); optional field on `CommsLinkBudgetDto` `:40` and
+  `CommsContactsDto` `:453` (absent = `FreeSpaceOnly`, the C1/C2
   behavior); lowering `rf_propagation_into_core`
-  `native/config/src/operations/comms.rs:274` and
-  `rain_polarization_into_core` `:258`; validate-time check
-  `validate_rf_propagation` `:299` anchoring core messages at
+  `native/config/src/operations/comms.rs:339` and
+  `rain_polarization_into_core` `:323`; validate-time check
+  `validate_rf_propagation` `:364` anchoring core messages at
   `/spec/rf_propagation`; both canonical examples carry a block
   (`itu_analytic` on `comms-link-budget`, `free_space_only` on
   `comms-contacts`), auto-covered by `roundtrip_examples.rs`
 - Transport surface for the C4 modem/Doppler blocks: DTOs `ModemDto`
-  `native/config/src/dto/comms.rs:69`, `AcmDto` `:86` (internally tagged
-  `fixed_mod_cod` / `threshold_hysteresis`), `TrackingLimitsDto` `:112`;
+  `native/config/src/dto/comms.rs:72`, `AcmDto` `:91` (internally tagged
+  `fixed_mod_cod` / `threshold_hysteresis`), `TrackingLimitsDto` `:117`;
   optional fields `modem`/`central_mu_km3_s2` on `CommsLinkBudgetDto`
-  `:43`/`:50` and on `CommsContactsDto` `:400`/`:407` plus
-  `tracking_limits` `:413` (contacts only); lowering `modem_into_core`
-  `native/config/src/operations/comms.rs:325` and
-  `tracking_limits_into_core` `:353` (the CORE `ModemConfig::validate` /
+  `:45`/`:52` and on `CommsContactsDto` `:458`/`:465` plus
+  `tracking_limits` `:471` (contacts only); lowering `modem_into_core`
+  `native/config/src/operations/comms.rs:390` and
+  `tracking_limits_into_core` `:418` (the CORE `ModemConfig::validate` /
   `TrackingLimits::validate` are the single numeric sources; errors at
   `/spec/modem` and `/spec/tracking_limits`); central-mu resolution
-  `validate_explicit_central_mu` `:367` / `resolve_central_mu` `:383`
+  `validate_explicit_central_mu` `:432` / `resolve_central_mu` `:448`
   with the FROZEN precedence explicit-then-registry-then-0.0; row columns
   `range_rate_km_s`/`doppler_hz`/`doppler_rate_hz_s`/`selected_modcod`/
-  `achieved_info_rate_bps` on `LinkBudgetRowDto` `:639`-`:651` and
+  `achieved_info_rate_bps` on `LinkBudgetRowDto` `:1234`-`:1246` and
   `doppler_rate_hz_s`/`selected_modcod`/`achieved_info_rate_bps` on
-  `ContactSampleRowDto` `:818`-`:824` (the two modem columns serialize as
+  `ContactSampleRowDto` `:1413`-`:1419` (the two modem columns serialize as
   EXPLICIT nulls when the modem block is absent — no
   `skip_serializing_if`; self-describing rows, a deliberate contrast with
   `max_elevation_rad`); top-level flags `modem_enabled`
   (`comms-link-budget` and `comms-contacts`) and
   `tracking_limits_enabled` (`comms-contacts`); per-terminal
   `DopplerTrackableConstraint` wiring inside `run_comms_contacts`
-  `:1013` (one constraint per terminal at that terminal's resolved
+  `:1904` (one constraint per terminal at that terminal's resolved
   transmitting carrier, appended after the shared extra constraints);
   both extended examples auto-covered by `roundtrip_examples.rs`
 - Transport surface for the C5 relay mode of `comms-contacts` (the
@@ -809,33 +995,84 @@ are defects.
   fields; `contact`/`sample` kinds untouched), and the canonical example
   stays the station-mode envelope (auto-covered by
   `roundtrip_examples.rs`)
+- C6 analysis layer (`CommsTelemetry` frozen SoA contract + the
+  backlog / oldest-data-latency / per-pass-volume / overflow-event
+  metrics, `native/core/src/analysis/comms/`):
+  [comms-analysis.md](comms-analysis.md) — the comms domain FILLS the
+  telemetry (`CommsSimulationService`), analysis consumes it; analysis
+  never imports from the comms domain (layering: comms depends on
+  analysis, never the reverse)
+- Transport surface for `simulate-comms` (C6): input DTOs
+  `SimulateCommsDto` `native/config/src/dto/comms.rs:585` (one ground
+  terminal + spacecraft chain + link selection + optional
+  `rf_propagation`/`modem`/`central_mu_km3_s2` + `closure_threshold_db`
+  + `generation` + `recorder` + `sample_step_s` + optional `sim_step_s`,
+  absent = the contact-search step), `DataGenerationDto` `:645`
+  (internally tagged `constant_rate` / `duty_cycled` /
+  `piecewise_timeline`; knot times RELATIVE to the simulation start),
+  `PiecewiseRateStepDto` `:673`, `RecorderDto` `:687`
+  (`initial_fill_bits` defaults to 0.0); handlers
+  `native/config/src/operations/comms.rs` — the FROZEN downlink-only v1
+  rule `validate_simulate_comms_direction` `:2115` (uplink-driven and
+  relay-fed simulations are documented deferrals), runner
+  `run_simulate_comms` `:2270` (lowers exactly like a one-terminal
+  station-mode contact search, wraps the `LinkBudgetRequest` in a
+  `ContactRequest`, and hands `ContactSource::Ground` + the lowered
+  profile/recorder to `CommsSimulationService`), validate mirror
+  `validate_simulate_comms` `:2349`, lowerings `generation_into_core`
+  `:2076` / `recorder_into_core` `:2107`, sim-step guard
+  `validate_sim_step` `:2129`, NDJSON row mirrors
+  `SimulateCommsPassRowDto` `:2148` (kind `pass`, one per window IN
+  ORDER, enriched with the `per_pass_volume` downlinked-bits
+  attribution; `max_elevation_rad` omits its key when absent — the C2
+  precedent) and `SimulateCommsStepRowDto` `:2174` (kind `step`, one per
+  telemetry sample AFTER every pass row; FIXED self-describing 10-key
+  column set — no optional columns exist in the v1 telemetry contract),
+  output shaping `build_simulate_comms_output` `:2204` (top-level json
+  carries ONLY `ok`, `operation`, `pass_count`, `sample_count`, and the
+  five summary keys `total_generated_bits` / `total_downlinked_bits` /
+  `total_dropped_bits` / `peak_fill_bits` / `final_fill_bits` — no
+  duplicated row vectors), example `:2736`; catalog `OperationInfo`
+  entry `native/config/src/registry.rs:429` (`needs_spice: true`,
+  `implemented: true`, schema of `SimulateCommsDto`); CLI `leibniz comms
+  simulate` — a SPECIAL CASE mapping `simulate` to the catalog name
+  `simulate-comms` (not `comms-simulate`; the coverage `ground-track`
+  precedent) `native/cli/src/main.rs:96` (dispatch `:273`);
+  `roundtrip_examples.rs` auto-covers the example envelope on both
+  feature builds
 - C5/C6/C9 seams: C4 is LANDED — Doppler rate, receiver tracking limits,
   MODCOD/BER/FER, and ACM all live in the frozen `comms/modem/` home,
   with `DopplerTrackableConstraint` in `comms/constraints/doppler.rs`;
   C5 is LANDED — the promised `LinkDirection::Crosslink` variant is
   delivered, crosslink/relay contact services compose the C1 budget, the
-  C2 contact engine, and the C4 Doppler home unchanged; C6 will
-  integrate the `achieved_info_rate_bps` column into the
+  C2 contact engine, and the C4 Doppler home unchanged; C6 is LANDED —
+  the `achieved_info_rate_bps` column feeds the
   frozen throughput integral (rate × (1 − FER) over scheduled ∩ closed
-  intervals); C3 atmospheric losses are LANDED — the `environment/rf`
+  intervals) as the scheduled drain rate of the recorder march in
+  `comms/simulation/`, with the modem-absent fallback = the raw bit rate
+  (FER 0.0); C3 atmospheric losses are LANDED — the `environment/rf`
   model supplies `atmospheric_db` per instant in
   `LinkClosureConstraint::g`, the C1 series, and the contact series — and
   C9 attitude-driven off-boresight angles inject through the same
   `LinkSample` seam (the IdealPointing zero angles are the remaining C9
-  evaluation placeholder — the C9 attitude seam is UNCHANGED by C4 and
-  C5, including the crosslink series and the relay legs); C9
+  evaluation placeholder — the C9 attitude seam is UNCHANGED by C4, C5,
+  and C6, including the crosslink series and the relay legs); C9
   closed-loop station tracking additionally waits on the ADCS
-  `GuidanceContext` environment extension — [adcs.md](adcs.md)
+  `GuidanceContext` environment extension — [adcs.md](adcs.md); C7 power
+  gating is the other documented C6 v1 deferral (the sim models no power
+  state)
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Comms Foundations (C0) Native Cases",
   "Static Link Budget (C1) Native Cases",
   "RF-Feasible Contact Windows (C2) Native Cases",
   "Atmospheric RF Propagation (C3) Native Cases",
-  "Modem Layer (C4) Native Cases", and
-  "Inter-Satellite Links and Bent-Pipe Relay (C5) Native Cases";
+  "Modem Layer (C4) Native Cases",
+  "Inter-Satellite Links and Bent-Pipe Relay (C5) Native Cases", and
+  "Data Volume, Recorder, and Data-Flow Simulation (C6) Native Cases";
   `native/core/tests/comms_foundations_c0.rs`,
   `native/core/tests/comms_link_budget_c1.rs`,
   `native/core/tests/comms_contacts_c2.rs`,
   `native/core/tests/comms_rf_atmosphere_c3.rs`,
   `native/core/tests/comms_modem_c4.rs`,
-  `native/core/tests/comms_isl_relay_c5.rs`
+  `native/core/tests/comms_isl_relay_c5.rs`,
+  `native/core/tests/comms_dataflow_c6.rs`
