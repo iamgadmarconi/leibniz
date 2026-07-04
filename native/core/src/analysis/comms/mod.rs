@@ -12,4 +12,4 @@ pub use metrics::{
     BacklogStats, DataLatencySample, OverflowEvent, PassVolume, backlog_stats, data_latency_series,
     overflow_events, per_pass_volume,
 };
-pub use telemetry::{CommsTelemetry, TransmitGateEvent};
+pub use telemetry::{CommsTelemetry, FlowDirection, TransmitGateEvent};

@@ -5684,7 +5684,7 @@ mod tests {
     // ── simulate-comms (C6) ──────────────────────────────────────────────────
 
     use native_core::{
-        analysis::comms::{CommsTelemetry, TransmitGateEvent},
+        analysis::comms::{CommsTelemetry, FlowDirection, TransmitGateEvent},
         comms::CommsSimulationSummary,
     };
 
@@ -5907,6 +5907,7 @@ mod tests {
         let telemetry = CommsTelemetry {
             times_s: vec![0.0, 1.0, 2.0, 3.0, 4.0],
             capacity_bits: 1024.0,
+            direction: FlowDirection::Downlink,
             recorder_fill_bits: vec![0.0, 128.0, 256.0, 128.0, 0.0],
             generation_rate_bps: vec![128.0, 128.0, 0.0, 0.0, 0.0],
             downlink_rate_bps: vec![0.0, 0.0, 128.0, 128.0, 0.0],
@@ -6265,6 +6266,7 @@ mod tests {
         let telemetry = CommsTelemetry {
             times_s: vec![0.0, 1.0, 2.0, 3.0, 4.0],
             capacity_bits: 1024.0,
+            direction: FlowDirection::Downlink,
             recorder_fill_bits: vec![0.0, 128.0, 256.0, 128.0, 128.0],
             generation_rate_bps: vec![128.0, 128.0, 0.0, 0.0, 0.0],
             downlink_rate_bps: vec![0.0, 0.0, 128.0, 0.0, 0.0],
@@ -7365,6 +7367,7 @@ mod tests {
                 telemetry: CommsTelemetry {
                     times_s: vec![0.0, 1.0],
                     capacity_bits: 1024.0,
+                    direction: FlowDirection::Downlink,
                     recorder_fill_bits: vec![0.0, 128.0],
                     generation_rate_bps: vec![128.0, 128.0],
                     downlink_rate_bps: vec![0.0, 0.0],
