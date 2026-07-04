@@ -18,19 +18,19 @@ use crate::{
             transpose3,
         },
         quaternion::{
-            Quat, quat_error, quat_from_axis_angle, quat_from_dcm, quat_mul, quat_norm,
-            quat_rotation_vector, quat_slerp,
+            Quat, quat_error, quat_from_axis_angle, quat_from_dcm, quat_mul, quat_rotation_vector,
+            quat_slerp,
         },
     },
     mission::spacecraft::DockingPort,
-    runtime::errors::{LeibnizError, LeibnizResult},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{require_unit_quat, require_unit_vec3},
+    },
 };
 
 /// Sun position provider: maps time (s) to an inertial sun position (km).
 pub type SunPositionFn = Arc<dyn Fn(f64) -> LeibnizResult<[f64; 3]> + Send + Sync>;
-
-/// Unit-norm tolerance for validated quaternions and axes.
-const UNIT_TOL: f64 = 1.0e-9;
 
 /// Maximum |cos| between the sun-point boresight and roll reference (and
 /// between the TRIAD primary and the chosen inertial roll reference).
@@ -686,28 +686,6 @@ fn columns_matrix(c0: [f64; 3], c1: [f64; 3], c2: [f64; 3]) -> [[f64; 3]; 3] {
         [c0[1], c1[1], c2[1]],
         [c0[2], c1[2], c2[2]],
     ]
-}
-
-/// Validation helper: `v` must be finite and unit within [`UNIT_TOL`].
-fn require_unit_vec3(v: [f64; 3], label: &str) -> LeibnizResult<()> {
-    if !is_finite_vec3(v) || (norm3(v) - 1.0).abs() > UNIT_TOL {
-        return Err(LeibnizError::validation(format!(
-            "{label} must be a unit vector within {UNIT_TOL:e} (got {v:?}, norm {})",
-            norm3(v),
-        )));
-    }
-    Ok(())
-}
-
-/// Validation helper: `q` must be finite and unit within [`UNIT_TOL`].
-fn require_unit_quat(q: Quat, label: &str) -> LeibnizResult<()> {
-    let norm = quat_norm(q);
-    if !norm.is_finite() || (norm - 1.0).abs() > UNIT_TOL {
-        return Err(LeibnizError::validation(format!(
-            "{label} must be a unit quaternion within {UNIT_TOL:e} (got {q:?}, norm {norm})",
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

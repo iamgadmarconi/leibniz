@@ -1,6 +1,8 @@
-//! Post-hoc attitude sampling seam (C9): the [`AttitudeSource`] trait plus
-//! the telemetry-backed [`TelemetryAttitudeSource`] over the frozen
-//! [`AdcsTelemetryView`] SoA contract.
+//! Attitude sampling seam: the [`AttitudeSource`] trait plus the
+//! telemetry-backed [`TelemetryAttitudeSource`] over the frozen
+//! [`AdcsTelemetryView`] SoA contract. Single home shared by the comms C9
+//! link pointing-loss engine and the ADCS M11 payload achieved-access
+//! machinery (see the convergence note below).
 //!
 //! FROZEN conventions: quaternions are scalar-first Hamilton
 //! `[qw, qx, qy, qz]`, body-to-inertial (`v_I = C_BI(q) v_B`), single home
@@ -216,7 +218,12 @@ impl AttitudeSource for TelemetryAttitudeSource {
         }
         // t now lies strictly between samples i and i+1 (an exact hit on
         // the last node — the only case where i+1 could overflow — was
-        // returned above), so u is strictly inside (0, 1).
+        // returned above), so u is strictly inside (0, 1). The single-home
+        // `quat_slerp` normalizes its endpoints, so as u -> 0+ the reference
+        // tends to `normalize(q_bi[i])` rather than the raw node-hit sample;
+        // since samples are stored unit within 1e-9 this leaves at most a
+        // ~1e-9 removable discontinuity at nodes — far below the pointing-loss
+        // margin resolution the access engine Brent-refines against.
         let u = (t - self.times_et_s[i]) / (self.times_et_s[i + 1] - self.times_et_s[i]);
         quat_slerp(self.q_bi[i], self.q_bi[i + 1], u).map_err(|e| {
             LeibnizError::validation(format!(

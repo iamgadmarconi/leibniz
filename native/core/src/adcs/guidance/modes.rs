@@ -12,63 +12,21 @@ use super::{
 use crate::{
     environment::frames::rsw_basis_from_rv,
     math::numerics::{
-        math::{
-            cross3, dot3, is_finite_vec3, mul_mat3_vec3, norm3, normalize3, scale3, transpose3,
-        },
+        math::{cross3, dot3, is_finite_vec3, mul_mat3_vec3, norm3, scale3, transpose3},
         quaternion::{
-            QUAT_IDENTITY, Quat, quat_canonicalize, quat_from_axis_angle, quat_from_dcm, quat_norm,
+            QUAT_IDENTITY, Quat, quat_canonicalize, quat_from_axis_angle, quat_from_dcm,
             quat_normalize,
         },
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{require_unit_quat, require_unit_vec3},
+    },
 };
-
-/// Maximum allowed deviation of a configured quaternion norm from unity.
-const UNIT_QUAT_TOL: f64 = 1e-9;
-
-/// Maximum allowed deviation of a configured direction-vector norm from
-/// unity.
-const UNIT_VEC_TOL: f64 = 1e-9;
 
 /// Below this cross-product norm a boresight/target pair is treated as
 /// exactly (anti)parallel by the shortest-rotation construction.
 const PARALLEL_SIN_TOL: f64 = 1e-12;
-
-/// Reject a configured quaternion that is non-finite or deviates from unit
-/// norm by more than [`UNIT_QUAT_TOL`].
-fn require_unit_quat(q: [f64; 4], label: &str) -> LeibnizResult<()> {
-    if !q.iter().all(|component| component.is_finite()) {
-        return Err(LeibnizError::validation(format!(
-            "{label} quaternion components must be finite"
-        )));
-    }
-    if (quat_norm(q) - 1.0).abs() > UNIT_QUAT_TOL {
-        return Err(LeibnizError::validation(format!(
-            "{label} quaternion must have unit norm within {UNIT_QUAT_TOL:e}"
-        )));
-    }
-    Ok(())
-}
-
-/// Reject a configured direction vector that is non-finite or deviates from
-/// unit norm by more than [`UNIT_VEC_TOL`]; returns the exactly normalized
-/// vector (quat-home style: normalize AFTER the tolerance check so
-/// downstream math is exactly unit).
-fn require_unit_vec3(v: [f64; 3], label: &str) -> LeibnizResult<[f64; 3]> {
-    if !is_finite_vec3(v) {
-        return Err(LeibnizError::validation(format!(
-            "{label} components must be finite, got {v:?}"
-        )));
-    }
-    let norm = norm3(v);
-    if (norm - 1.0).abs() > UNIT_VEC_TOL {
-        return Err(LeibnizError::validation(format!(
-            "{label} must be a unit vector within {UNIT_VEC_TOL:e}, got norm {norm}"
-        )));
-    }
-    normalize3(v)
-        .ok_or_else(|| LeibnizError::validation(format!("{label} norm {norm} is degenerate")))
-}
 
 /// FROZEN deterministic shortest rotation taking the unit vector `from`
 /// onto the unit vector `to`, canonicalized by the caller. With
@@ -239,11 +197,11 @@ impl AntennaAlign {
     /// New antenna-align mode pointing `boresight_b` (body frame) along
     /// `target_dir_i` (inertial axes).
     ///
-    /// Both vectors must be finite and unit within [`UNIT_VEC_TOL`]; both
-    /// are stored normalized (quat-home style: normalize after the
-    /// tolerance check so downstream math is exactly unit). Degenerate
-    /// input is rejected explicitly here — guidance never silently holds
-    /// identity attitude.
+    /// Both vectors must be finite and unit (validated by the single-home
+    /// [`crate::runtime::validation::require_unit_vec3`]); both are stored
+    /// exactly normalized so downstream math is unit. Degenerate input is
+    /// rejected explicitly here — guidance never silently holds identity
+    /// attitude.
     pub fn new(boresight_b: [f64; 3], target_dir_i: [f64; 3]) -> LeibnizResult<Self> {
         Ok(Self {
             boresight_b: require_unit_vec3(boresight_b, "antenna align boresight_b")?,
@@ -463,7 +421,7 @@ mod tests {
     use super::*;
     use crate::{
         adcs::estimation::NavigationState,
-        math::numerics::quaternion::{QUAT_IDENTITY, quat_to_dcm},
+        math::numerics::quaternion::{QUAT_IDENTITY, quat_norm, quat_to_dcm},
     };
 
     const MU_EARTH_KM3_S2: f64 = 398600.4418;
