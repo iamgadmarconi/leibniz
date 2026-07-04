@@ -198,6 +198,14 @@ pub(crate) fn constraint_into_core(
                 .with_altitude(alt_km)
                 .with_min_elevation_deg(min_elevation_deg)
                 .with_body(body, body_radius_km);
+            // Validate the station geometry here so invalid JSON (e.g.
+            // lat_deg 100 or a non-positive body_radius_km) is rejected at
+            // this constraint's pointer instead of silently reaching
+            // `ElevationConstraint` with degenerate ENU geometry.
+            let station = station
+                .validate()
+                .map_err(|e| CliError::from(e).at(path))?
+                .into_inner();
             Ok(Box::new(ElevationConstraint::new(&station)))
         }
         AccessConstraintDto::LineOfSight {
@@ -1056,6 +1064,43 @@ mod tests {
         )
         .expect("elevation constraint should lower");
         assert_eq!(elevation.name(), "elevation");
+    }
+
+    #[test]
+    fn elevation_constraint_rejects_invalid_station_geometry() {
+        // The station validator now runs during lowering, so invalid JSON
+        // geometry fails at THIS constraint's pointer instead of silently
+        // reaching `ElevationConstraint` with degenerate ENU geometry.
+        // (`Box<dyn AccessConstraint>` is not `Debug`, so match on the Ok arm
+        // rather than `expect_err`.)
+        let lower = |lat_deg: f64, body_radius_km: f64, path: &str| {
+            constraint_into_core(
+                AccessConstraintDto::Elevation {
+                    station_id: "s".into(),
+                    lat_deg,
+                    lon_deg: 20.0,
+                    alt_km: 0.1,
+                    min_elevation_deg: 5.0,
+                    body: "earth".into(),
+                    body_radius_km,
+                },
+                None,
+                path,
+            )
+            .err()
+            .map(|e| e.path)
+        };
+
+        // Out-of-range latitude, rejected at this constraint's pointer.
+        assert_eq!(
+            lower(100.0, 6378.137, "/spec/constraints/0"),
+            Some(Some("/spec/constraints/0".to_string()))
+        );
+        // A non-positive body radius (site at the body center) is rejected too.
+        assert_eq!(
+            lower(10.0, 0.0, "/spec/constraints/2"),
+            Some(Some("/spec/constraints/2".to_string()))
+        );
     }
 
     /// MILESTONE KEY TEST (C2): the occlusion constraint round-trips through

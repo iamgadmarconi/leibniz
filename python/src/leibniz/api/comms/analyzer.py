@@ -62,7 +62,7 @@ class CommsAnalyzer:
         ctx: Context,
         rf_propagation: RfPropagation | None = None,
         modem: Modem | None = None,
-        central_mu_km3_s2: float = 0.0,
+        central_mu_km3_s2: float | None = None,
         time_span: tuple[float, float] | None = None,
         sample_step_s: float = 10.0,
     ):
@@ -83,7 +83,9 @@ class CommsAnalyzer:
             modem: Optional C4 modem layer (MODCOD ladder plus ACM); when
                 absent the modem channels are ``None`` on the result.
             central_mu_km3_s2: Two-body mu for the analytic Doppler-rate
-                spacecraft acceleration; 0.0 = force-free.
+                spacecraft acceleration. ``None`` (default) resolves the
+                trajectory central body's mu, matching the CLI; ``0.0`` =
+                force-free.
             time_span: Absolute ``(start_et_s, end_et_s)`` window;
                 defaults to the trajectory span.
             sample_step_s: Sample step, seconds.
@@ -118,7 +120,7 @@ class CommsAnalyzer:
         rf_propagation: RfPropagation | None = None,
         modem: Modem | None = None,
         tracking_limits: TrackingLimits | None = None,
-        central_mu_km3_s2: float = 0.0,
+        central_mu_km3_s2: float | None = None,
         attitude: AttitudeTelemetry | None = None,
         time_span: tuple[float, float] | None = None,
         sample_step_s: float = 10.0,
@@ -142,6 +144,8 @@ class CommsAnalyzer:
             modem: Optional C4 modem layer.
             tracking_limits: Optional Doppler trackability gate.
             central_mu_km3_s2: Two-body mu for the Doppler-rate term.
+                ``None`` (default) resolves the trajectory central body's mu,
+                matching the CLI; ``0.0`` = force-free.
             attitude: Optional C9 attitude telemetry driving spacecraft
                 antenna pointing; ``None`` = ideal pointing.
             time_span: Absolute ``(start_et_s, end_et_s)`` window;
@@ -184,7 +188,7 @@ class CommsAnalyzer:
         closure_threshold_db: float = 0.0,
         rf_propagation: RfPropagation | None = None,
         modem: Modem | None = None,
-        central_mu_km3_s2: float = 0.0,
+        central_mu_km3_s2: float | None = None,
         sim_step_s: float | None = None,
         overhead_efficiency: float = 1.0,
         power: PowerSubsystem | None = None,
@@ -215,6 +219,8 @@ class CommsAnalyzer:
             rf_propagation: Atmospheric model; ``None`` = free space only.
             modem: Optional C4 modem layer.
             central_mu_km3_s2: Two-body mu for the Doppler-rate term.
+                ``None`` (default) resolves the trajectory central body's mu,
+                matching the CLI; ``0.0`` = force-free.
             sim_step_s: Simulation march step, seconds; ``None`` marches
                 on the contact sample grid.
             overhead_efficiency: Protocol overhead as a single efficiency
@@ -268,7 +274,7 @@ class CommsAnalyzer:
         closure_threshold_db: float = 0.0,
         rf_propagation: RfPropagation | None = None,
         modem: Modem | None = None,
-        central_mu_km3_s2: float = 0.0,
+        central_mu_km3_s2: float | None = None,
         trim_min_contact_s: float | None = None,
         time_span: tuple[float, float] | None = None,
         sample_step_s: float = 10.0,
@@ -293,6 +299,8 @@ class CommsAnalyzer:
             rf_propagation: Atmospheric model; ``None`` = free space only.
             modem: Optional C4 modem layer.
             central_mu_km3_s2: Two-body mu for the Doppler-rate term.
+                ``None`` (default) resolves the trajectory central body's mu,
+                matching the CLI; ``0.0`` = force-free.
             trim_min_contact_s: When set, opportunities may be trimmed to
                 fit free capacity, down to this floor (seconds).
             time_span: Absolute ``(start_et_s, end_et_s)`` horizon;

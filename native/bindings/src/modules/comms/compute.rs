@@ -31,10 +31,34 @@ use native_core::{
         ScheduleMetrics, StationCapacity,
         simulation::{CommsSimulationRequest, CommsSimulationService, ContactSource},
     },
-    environment::rf::RfPropagationConfig,
+    environment::{bodies::global_body_registry, rf::RfPropagationConfig},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule, wrap_pyfunction};
+
+/// Resolve the two-body `mu` for the analytic Doppler-rate acceleration,
+/// matching the JSON transport's `resolve_central_mu` precedence so the
+/// Python and CLI paths agree on an OMITTED value: an explicit
+/// `central_mu_km3_s2` wins (finite and >= 0.0; 0.0 = force-free); else the
+/// trajectory central body's registry `mu`; else 0.0 (force-free — the
+/// Doppler-rate column then carries only the station-rotation term).
+///
+/// Defaulting the facade to `0.0` instead would make an omitted value an
+/// implicit force-free request, diverging from the CLI/config path (which
+/// resolves the central body's mu) for the same Earth-centered pass.
+fn resolve_central_mu(explicit: Option<f64>, central_body: Option<&str>) -> PyResult<f64> {
+    if let Some(mu) = explicit {
+        if !mu.is_finite() || mu < 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "central_mu_km3_s2 must be finite and >= 0.0 (0.0 = force-free), got {mu}"
+            )));
+        }
+        return Ok(mu);
+    }
+    Ok(central_body
+        .and_then(|name| global_body_registry().get(name))
+        .map_or(0.0, |body| body.mu_km3_s2))
+}
 
 use crate::{
     support::{py_errors::to_py_err, time_span::absolute_time_span},
@@ -107,7 +131,7 @@ fn doppler_constraint_for_terminal(
 /// free-space-only model (atmospheric term exactly 0.0); degrees at the
 /// python boundary, radians in core.
 #[pyfunction]
-#[pyo3(signature = (trajectory, ground_terminal, spacecraft_comms, link, ctx, *, rf_propagation = None, modem = None, central_mu_km3_s2 = 0.0, time_span = None, sample_step_s = 10.0))]
+#[pyo3(signature = (trajectory, ground_terminal, spacecraft_comms, link, ctx, *, rf_propagation = None, modem = None, central_mu_km3_s2 = None, time_span = None, sample_step_s = 10.0))]
 #[expect(
     clippy::too_many_arguments,
     reason = "frozen python signature: one keyword-only argument per optional model block"
@@ -121,10 +145,14 @@ fn compute_comms_link_budget(
     ctx: &PyContext,
     rf_propagation: Option<RfPropagation>,
     modem: Option<Modem>,
-    central_mu_km3_s2: f64,
+    central_mu_km3_s2: Option<f64>,
     time_span: Option<(f64, f64)>,
     sample_step_s: f64,
 ) -> PyResult<CommsLinkBudgetResult> {
+    let central_mu_km3_s2 = resolve_central_mu(
+        central_mu_km3_s2,
+        trajectory.inner.frame().origin.body_name(),
+    )?;
     let trajectory = trajectory.inner.clone();
     let terminal = ground_terminal.spec.clone();
     let spacecraft_comms = spacecraft_comms.spec.clone();
@@ -176,7 +204,7 @@ fn compute_comms_link_budget(
 /// trajectory span. `attitude` drives the spacecraft antenna on the
 /// direction-resolved pointed end (C9); `None` means ideal pointing.
 #[pyfunction]
-#[pyo3(signature = (trajectory, ground_terminals, spacecraft_comms, link, ctx, *, closure_threshold_db = 0.0, rf_propagation = None, modem = None, tracking_limits = None, central_mu_km3_s2 = 0.0, attitude = None, time_span = None, sample_step_s = 10.0, config = None))]
+#[pyo3(signature = (trajectory, ground_terminals, spacecraft_comms, link, ctx, *, closure_threshold_db = 0.0, rf_propagation = None, modem = None, tracking_limits = None, central_mu_km3_s2 = None, attitude = None, time_span = None, sample_step_s = 10.0, config = None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "frozen python signature: one keyword-only argument per optional model block"
@@ -192,12 +220,16 @@ fn compute_comms_contacts(
     rf_propagation: Option<RfPropagation>,
     modem: Option<Modem>,
     tracking_limits: Option<TrackingLimits>,
-    central_mu_km3_s2: f64,
+    central_mu_km3_s2: Option<f64>,
     attitude: Option<AttitudeTelemetry>,
     time_span: Option<(f64, f64)>,
     sample_step_s: f64,
     config: Option<PyAccessConfig>,
 ) -> PyResult<Vec<CommsContactsResult>> {
+    let central_mu_km3_s2 = resolve_central_mu(
+        central_mu_km3_s2,
+        trajectory.inner.frame().origin.body_name(),
+    )?;
     let trajectory = trajectory.inner.clone();
     let terminals: Vec<native_core::comms::GroundTerminalSpec> =
         ground_terminals.into_iter().map(|t| t.spec).collect();
@@ -290,7 +322,7 @@ fn compute_comms_contacts(
 /// the python surface (the JSON operation carries them). Fully
 /// deterministic: bit-identical replay is a test invariant.
 #[pyfunction]
-#[pyo3(signature = (trajectory, ground_terminal, spacecraft_comms, link, recorder, generation, ctx, *, closure_threshold_db = 0.0, rf_propagation = None, modem = None, central_mu_km3_s2 = 0.0, sim_step_s = None, overhead_efficiency = 1.0, power = None, schedule = None, attitude = None, time_span = None, sample_step_s = 10.0, config = None))]
+#[pyo3(signature = (trajectory, ground_terminal, spacecraft_comms, link, recorder, generation, ctx, *, closure_threshold_db = 0.0, rf_propagation = None, modem = None, central_mu_km3_s2 = None, sim_step_s = None, overhead_efficiency = 1.0, power = None, schedule = None, attitude = None, time_span = None, sample_step_s = 10.0, config = None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "frozen python signature: one keyword-only argument per optional model block"
@@ -307,7 +339,7 @@ fn simulate_comms(
     closure_threshold_db: f64,
     rf_propagation: Option<RfPropagation>,
     modem: Option<Modem>,
-    central_mu_km3_s2: f64,
+    central_mu_km3_s2: Option<f64>,
     sim_step_s: Option<f64>,
     overhead_efficiency: f64,
     power: Option<PowerSubsystem>,
@@ -317,6 +349,10 @@ fn simulate_comms(
     sample_step_s: f64,
     config: Option<PyAccessConfig>,
 ) -> PyResult<CommsSimulationResult> {
+    let central_mu_km3_s2 = resolve_central_mu(
+        central_mu_km3_s2,
+        trajectory.inner.frame().origin.body_name(),
+    )?;
     let trajectory = trajectory.inner.clone();
     let terminal = ground_terminal.spec.clone();
     let spacecraft_comms = spacecraft_comms.spec.clone();
@@ -392,7 +428,7 @@ fn simulate_comms(
 /// trajectory spans; the scheduler is fully deterministic (bit-identical
 /// replay is a test invariant).
 #[pyfunction]
-#[pyo3(signature = (spacecraft, ground_terminals, link, ctx, *, closure_threshold_db = 0.0, rf_propagation = None, modem = None, central_mu_km3_s2 = 0.0, trim_min_contact_s = None, time_span = None, sample_step_s = 10.0, config = None, max_threads = None))]
+#[pyo3(signature = (spacecraft, ground_terminals, link, ctx, *, closure_threshold_db = 0.0, rf_propagation = None, modem = None, central_mu_km3_s2 = None, trim_min_contact_s = None, time_span = None, sample_step_s = 10.0, config = None, max_threads = None))]
 #[expect(
     clippy::too_many_arguments,
     reason = "frozen python signature: one keyword-only argument per optional model block"
@@ -406,7 +442,7 @@ fn compute_comms_schedule(
     closure_threshold_db: f64,
     rf_propagation: Option<RfPropagation>,
     modem: Option<Modem>,
-    central_mu_km3_s2: f64,
+    central_mu_km3_s2: Option<f64>,
     trim_min_contact_s: Option<f64>,
     time_span: Option<(f64, f64)>,
     sample_step_s: f64,
@@ -423,6 +459,43 @@ fn compute_comms_schedule(
             "compute_comms_schedule requires at least one ground terminal",
         ));
     }
+    // Mirror the JSON `comms-schedule` per-spacecraft validation: the
+    // scheduler keys occupancy and the per-spacecraft volume summary by
+    // spacecraft id, so a blank or duplicate id silently blocks or merges
+    // contacts, and a non-finite priority corrupts the greedy ordering.
+    // (The JSON transport rejects the same cases before lowering.)
+    let mut seen_ids = std::collections::HashSet::new();
+    for (i, sc) in spacecraft.iter().enumerate() {
+        if sc.id.trim().is_empty() {
+            return Err(PyValueError::new_err(format!(
+                "spacecraft[{i}].id must be non-empty (scheduled contacts are attributed by \
+                 spacecraft id)"
+            )));
+        }
+        if !seen_ids.insert(sc.id.clone()) {
+            return Err(PyValueError::new_err(format!(
+                "duplicate spacecraft id '{}' at spacecraft[{i}]: contacts and the per-spacecraft \
+                 volume summary are keyed by spacecraft id, so each must be unique",
+                sc.id
+            )));
+        }
+        if !sc.priority.is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "spacecraft[{i}].priority must be finite, got {}",
+                sc.priority
+            )));
+        }
+    }
+    // Resolve the shared two-body mu (matching the CLI comms-schedule
+    // precedence) from the first spacecraft's central body: a constellation
+    // shares one scheduling scenario, so a single central body governs the
+    // batch's Doppler-rate term.
+    let central_mu_km3_s2 = resolve_central_mu(
+        central_mu_km3_s2,
+        spacecraft
+            .first()
+            .and_then(|sc| sc.trajectory.frame().origin.body_name()),
+    )?;
     let terminals: Vec<native_core::comms::GroundTerminalSpec> =
         ground_terminals.into_iter().map(|t| t.spec).collect();
     let link = link.clone();
