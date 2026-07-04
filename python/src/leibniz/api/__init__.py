@@ -1,4 +1,5 @@
 from .runtime.context import Context
+from .comms.analyzer import CommsAnalyzer
 from .dynamics.propagator import EventConfig, Propagator
 from .dynamics.transfers import Transfer, lambert_from_trajectories
 from .dynamics.cr3bp import CR3BP
@@ -36,4 +37,5 @@ __all__ = [
     "EventTrigger",
     "ImpulsiveBurn",
     "KeplerianElements",
+    "CommsAnalyzer",
 ]

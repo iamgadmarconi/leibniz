@@ -11,7 +11,7 @@ use native_core::{
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 
 use crate::{
-    support::py_errors::to_py_err,
+    support::{py_errors::to_py_err, time_span::absolute_time_span},
     types::{
         analysis::{
             access::{
@@ -73,14 +73,6 @@ fn compute_access_windows(
     Ok(windows.into_iter().map(PyAccessWindow::from_core).collect())
 }
 
-fn absolute_time_span(trajectory: &native_core::dynamics::trajectory::Trajectory) -> (f64, f64) {
-    let times = trajectory.times();
-    match trajectory.metadata().epoch_et {
-        Some(epoch_et) => (epoch_et + times[0], epoch_et + times[times.len() - 1]),
-        None => (times[0], times[times.len() - 1]),
-    }
-}
-
 /// Compute access windows between a trajectory and ground stations using the
 /// canonical scenario-backed native service boundary.
 ///
@@ -122,7 +114,10 @@ fn compute_scenario_access_windows(
 
     let scenario = scenario.clone_ref().to_core()?;
     let trajectory = trajectory.inner.clone();
-    let request_time_span = time_span.unwrap_or_else(|| absolute_time_span(&trajectory));
+    let request_time_span = match time_span {
+        Some(span) => span,
+        None => absolute_time_span(&trajectory)?,
+    };
     let config = config.map(|value| value.inner).unwrap_or_default();
     let ctx = ctx.inner;
 
@@ -196,7 +191,10 @@ fn compute_inter_satellite_access(
     };
 
     // Time span: default to the observer trajectory's absolute time bounds.
-    let request_time_span = time_span.unwrap_or_else(|| absolute_time_span(&trajectory_a_core));
+    let request_time_span = match time_span {
+        Some(span) => span,
+        None => absolute_time_span(&trajectory_a_core)?,
+    };
 
     // Build OcclusionConstraint. An empty list yields a trivially-satisfied
     // constraint (g = -INFINITY) — this still satisfies the "at least one

@@ -8,7 +8,8 @@ atmospheric RF propagation integration, the C4 modem layer, the C5
 inter-satellite links + bent-pipe relay paths, the C6 data-volume /
 recorder / data-flow simulation layer, the C7 power subsystem +
 transmit gating extension, the C8 contact-scheduling layer with
-station contention, and the C9 ADCS attitude coupling. C0: the frozen
+station contention, the C9 ADCS attitude coupling, and the C10 user
+surface plus external validation. C0: the frozen
 dB/unit-convention home (`comms/link/units.rs`), the closed antenna
 gain-pattern enum (`comms/link/pattern.rs`), the ground-terminal composition
 (`comms/network/terminal.rs`), and the spacecraft RF hardware spec home
@@ -258,6 +259,29 @@ efficiency summary; `simulate-comms` reports the top-level
 `attitude_enabled` flag; relay mode and `comms-schedule` are explicitly
 attitude-free in v1 (the crosslink series and relay legs stay
 IdealPointing).
+
+C10 adds the user surface and the external-validation baselines on top
+of C0–C9, with NO changes to any core comms domain code: the surface
+consumes the landed pub API as-is. The bindings crate gains the comms
+DTO family (`native/bindings/src/types/comms/`: argument specs, modem,
+power, and frozen result classes with numpy channels) and the four
+compute entry points (`native/bindings/src/modules/comms/compute.rs`:
+`compute_comms_link_budget`, `compute_comms_contacts`,
+`simulate_comms`, `compute_comms_schedule` — each releasing the GIL via
+`py.detach` and mapping `LeibnizError` through `to_py_err`); the python
+package gains `leibniz/api/comms/` (declarative spec dataclasses in
+`specs.py` lowering through `to_native()`, the `terminal_from_catalog`
+DSN/ESTRACK catalog bridge, and the thin `CommsAnalyzer` orchestrator
+in `analyzer.py`, exported from `leibniz.api`); examples 13/14 land in
+both languages (examples 11/12 stay reserved for the in-flight ADCS
+surface); and two committed golden baselines
+(`validation/baselines/comms_c10_golden.json`,
+`comms_c10_python_golden.json`, regenerated only via
+`LEIBNIZ_REGEN_GOLDEN=1`) plus the DSN 810-005 external-validation
+fixture (`native/core/tests/comms_dsn_link_budget_c10.rs`) pin the
+Leibniz-side numbers pending external STK/GMAT comparison. Degrees at
+the python boundary, radians in core; the full surface is documented in
+the "Transport And User Surface (C10)" section below.
 
 Consumers: C2, C3, C4, and C5 are now landed — `LinkClosureConstraint`
 consumes `margin_db` through the frozen switching function
@@ -904,7 +928,7 @@ are defects.
 | `LinkBudget::from_ends` | `native/core/src/comms/link/budget.rs:197` | Build from resolved link ends (`TransmitterSpec` + tx `AntennaSpec`, `ReceiverSpec` + rx `AntennaSpec`, rate, requirement); the caller resolves antenna name references |
 | `LinkBudget::evaluate` | `native/core/src/comms/link/budget.rs:248` | Evaluate the FROZEN chain order at one `LinkSample` (Template Method — C3/C9 evolve via inputs, never by reordering): (1) `tx_power_dbw = db(P_tx)`; (2) `tx_gain_dbi` at the sample angle; (3) `eirp_dbw = tx_power − tx_line_loss + tx_gain`; (4) `fspl_db`; (5) `atmospheric_db` (echoed from the sample — supplied by the `environment/rf` model since C3); (6) `polarization_db`; (7) `rx_gain_dbi` at the sample angle (always computed, informational under composite G/T); (8) `g_over_t_db_k` (GOverT used DIRECTLY; SystemNoiseTemperature composes `rx_gain − rx_line_loss − db(T)`); (9) `cn0_dbhz = eirp − fspl − atmospheric − polarization + g_over_t − k_dB`; (10) `ebn0_db = cn0 − db(bit_rate)`; (11) `margin_db = ebn0 − required` (FROZEN sign). Pure, never panics; degenerate range flows to margin −inf via the `fspl_db` fail-safe |
 | `LinkBudget` getters | `native/core/src/comms/link/budget.rs:333`-`:343` | `frequency_hz`, `bit_rate_bps`, `required_ebn0_db` |
-| `LinkAnalysisService::compute` | `native/core/src/comms/link/service.rs:663` | Validate the request, resolve the direction-appropriate ends, build the budget AND the `rf_propagation` model once (C3: `build_rf_propagation`), resolve the modem ladder/policy once (C4: `ModemSeriesState`, when `request.modem` is present), then evaluate at every instant of the deterministic grid `t_i = start + i·step` (end included only when exactly on the grid) with the per-sample atmospheric term `rf_model.attenuation_db(budget frequency, sample elevation)`, the C4 Doppler columns (shift from the projected range rate; rate through the shared `sample_range_acceleration` single home), and the C4 modem columns (the modem layer only READS `breakdown.cn0_dbhz`); station topocentric frame precomputed, per-epoch body-fixed rotation via the SPICE backend; wrapped in `run_observed("comms.link_budget", …)`; errors propagate loudly (the +inf fail-safe is for constraints only); fully deterministic — bit-identical replay is a test invariant |
+| `LinkAnalysisService::compute` | `native/core/src/comms/link/service.rs:687` | Validate the request, resolve the direction-appropriate ends, build the budget AND the `rf_propagation` model once (C3: `build_rf_propagation`), resolve the modem ladder/policy once (C4: `ModemSeriesState`, when `request.modem` is present), then evaluate at every instant of the deterministic grid `t_i = start + i·step` (end included only when exactly on the grid) with the per-sample atmospheric term `rf_model.attenuation_db(budget frequency, sample elevation)`, the C4 Doppler columns (shift from the projected range rate; rate through the shared `sample_range_acceleration` single home), and the C4 modem columns (the modem layer only READS `breakdown.cn0_dbhz`); station topocentric frame precomputed, per-epoch body-fixed rotation via the SPICE backend; wrapped in `run_observed("comms.link_budget", …)`; errors propagate loudly (the +inf fail-safe is for constraints only); fully deterministic — bit-identical replay is a test invariant |
 | `LinkBudgetSeries::closed_sample_count` | `native/core/src/comms/link/service.rs:648` | Samples with `margin_db >= 0.0` AND at/above the station mask (link closed at the default zero threshold) |
 | `Modulation::as_str` / `bits_per_symbol` | `native/core/src/comms/modem/modcod.rs:31` / `:41` | Stable lowercase id (`bpsk`/`qpsk`/`8psk`/`16apsk`); bits per channel symbol (1/2/3/4) |
 | `CodingScheme::as_str` | `native/core/src/comms/modem/modcod.rs:72` | Stable lowercase FEC id (e.g. `ccsds-ldpc-r1/2`, `dvbs2-ldpc`) |
@@ -1400,6 +1424,169 @@ are defects.
   example stays attitude-free (the field is optional — absent means
   ideal pointing)
 
+## Transport And User Surface (C10)
+
+The C10 surface exposes the landed C0–C9 comms capability to python and
+to runnable examples, and registers the external-validation baselines.
+NO core comms domain code changed: every binding wraps a pub core type
+and delegates validation to the core validated constructor (never
+duplicated bindings-side); `LeibnizError` maps through `to_py_err`;
+string enums parse lowercase with a `PyValueError` listing every
+accepted value. The surface inherits the FROZEN conventions above
+unchanged and restates them at every module head: `margin_db =
+achieved − required` (a link closes iff
+`margin_db >= closure_threshold_db`; the access switching function is
+`g = closure_threshold_db − margin_db`), Doppler
+`f_rx = f_tx · (1 − range_rate/c)` with positive range rate = opening,
+uplink = ground to space / downlink = space to ground (unidirectional
+selections), all dB math single-homed in `comms/link/units.rs`, time in
+absolute TDB `et` seconds past J2000, and full determinism —
+bit-identical replay is a test invariant on every surface. Angle units:
+DEGREES at the python boundary, radians in core (constructors convert;
+result channels stay in core units — angles rad, epochs `et` seconds).
+
+### Bindings: Argument DTOs (`native/bindings/src/types/comms/`)
+
+Argument DTOs are `#[pyclass(from_py_object)]` wrappers holding a
+`pub(crate)` core spec; result DTOs (next table) are
+`#[pyclass(frozen)]`. All 27 classes register in
+`types::register` (`native/bindings/src/types/mod.rs:144`–`:170`,
+export-locked by the `register_exports_comms_dtos` test `:218`); the
+compute functions register through `modules::comms::compute::register`
+(one line in `native/bindings/src/lib.rs:26`).
+
+| Python class | Location | Frozen constructor / units |
+|--------------|----------|----------------------------|
+| `GainPattern` | `native/bindings/src/types/comms/specs.rs:77` | Staticmethod-only: `isotropic()`, `gaussian(peak_gain_dbi, half_power_beamwidth_deg)`, `parabolic(diameter_m, aperture_efficiency)`, `tabulated(points)` — `(off_boresight_deg, gain_dbi)` pairs; degrees lowered to radians, gains untouched (bit-exact) |
+| `Antenna` | `native/bindings/src/types/comms/specs.rs:141` | `(name, boresight_b, reference_b, pattern, polarization, position_b=[0,0,0])`; body-frame unit vectors (the FROZEN antenna frame), `position_b` meters; polarization one of `"rhcp"`/`"lhcp"`/`"linear"` |
+| `Transmitter` | `native/bindings/src/types/comms/specs.rs:180` | `(name, frequency_hz, rf_power_w, antenna, line_loss_db=0.0)` — Hz, W, dB per the frozen unit discipline; `antenna` is a name reference |
+| `Receiver` | `native/bindings/src/types/comms/specs.rs:215` | `(name, antenna, *, system_noise_temperature_k=None, g_over_t_db_k=None, line_loss_db=0.0)` — EXACTLY one of the two keyword-only noise figures (K or dB/K) must be given |
+| `Transponder` | `native/bindings/src/types/comms/specs.rs:254` | `(name, receive_antenna, transmit_antenna, translation_frequency_hz=0.0, gain_db=0.0)` — the C5 bent-pipe spec |
+| `CommsSubsystem` | `native/bindings/src/types/comms/specs.rs:290` | `(antennas=[], transmitters=[], receivers=[], transponders=[])` — builds through the core consuming `with_*` chain (duplicate-name and cross-reference rules bubble from core) |
+| `GroundTerminal` | `native/bindings/src/types/comms/specs.rs:329` | `(station, antennas=[], transmitters=[], receivers=[], antenna_count=1, setup_s=0.0, teardown_s=0.0)` — `station` is the existing `GroundStation` class; the last three are the C8 scheduling capacity |
+| `LinkSelection` | `native/bindings/src/types/comms/specs.rs:366` | `(direction, transmitter, receiver, bit_rate_bps, required_ebn0_db)` — direction `"uplink"` or `"downlink"` (FROZEN unidirectional set; crosslink is not on the python surface), bit/s, dB |
+| `RfPropagation` | `native/bindings/src/types/comms/specs.rs:411` | Staticmethod-only: `free_space_only()` (attenuation exactly 0.0) and `itu_analytic(water_vapor_density_g_m3=7.5, rain_rate_mm_h=0.0, rain_exceedance_percent=0.01, rain_height_km=4.0, rain_polarization="circular")` |
+| `AttitudeTelemetry` | `native/bindings/src/types/comms/specs.rs:466` | `(times_s, q_bi, epoch_et_s=0.0)` — numpy 1-D float64 times (seconds relative to the epoch) plus numpy `(n, 4)` scalar-first Hamilton body-to-inertial quaternions; wraps the core `TelemetryAttitudeSource` (C9) |
+| `Recorder` | `native/bindings/src/types/comms/specs.rs:509` | `(capacity_bits, initial_fill_bits=0.0)` — bits as f64 (the C6 convention) |
+| `DataGeneration` | `native/bindings/src/types/comms/specs.rs:537` | Staticmethod-only: `constant_rate(rate_bps)`, `duty_cycled(rate_bps, period_s, duty_fraction)`, `piecewise(steps)` — `(t_s, rate_bps)` pairs, times seconds since sim start |
+| `ScheduleSpacecraft` | `native/bindings/src/types/comms/specs.rs:586` | `(id, trajectory, comms, priority=0.0)` — one constellation entry for the C8 scheduler |
+| `TrackingLimits` | `native/bindings/src/types/comms/modem.rs:25` | `(max_abs_doppler_hz=None, max_abs_doppler_rate_hz_s=None)` — `None` disables a bound; core requires at least one |
+| `Acm` | `native/bindings/src/types/comms/modem.rs:55` | Staticmethod-only: `fixed(modcod)` and `threshold_hysteresis(up_threshold_db, down_threshold_db, initial_modcod=None)` — FROZEN strict-inequality hysteresis on the margin |
+| `Modem` | `native/bindings/src/types/comms/modem.rs:98` | `(symbol_rate_hz, modcods, acm)` — MODCOD ladder ids MOST ROBUST FIRST (the core ladder rule rejects out-of-order ids) |
+| `SolarArray` / `Battery` / `Loads` / `PowerSubsystem` | `native/bindings/src/types/comms/power.rs:22` / `:64` / `:97` / `:125` | The C7 power specs (W, Wh, m², fractions in `(0, 1]`) — documented in [power.md](power.md), section "Python Surface (C10)" |
+
+### Bindings: Result Classes And Compute Functions
+
+Result classes export per-sample channels as numpy float64 1-D arrays
+(bool channels as numpy bool arrays), parallel to the time channel;
+OPTIONAL channels follow the core empty-means-absent convention — an
+absent channel getter returns `None`, never an empty array (the modem
+columns without a `modem` block, the pointing columns without an
+`attitude` block, the power group without a `power` block).
+
+| Python name | Location | Surface |
+|-------------|----------|---------|
+| `CommsLinkBudgetResult` | `native/bindings/src/types/comms/results.rs:53` | Wraps `LinkBudgetSeries`: `times_et_s`, `azimuth_rad`, `elevation_rad`, `range_km`, `range_rate_km_s`, `doppler_hz`, `doppler_rate_hz_s`, the full per-term dB breakdown (`tx_power_dbw` … `margin_db`), `above_min_elevation`; optional `selected_modcod` / `achieved_info_rate_bps`; counts plus `min_margin_db` / `max_margin_db` over above-mask samples (`None` when the pass never rises above the mask; both delegate to the single core home `LinkBudgetSeries::margin_summary_db`, shared with the `comms-link-budget` transport summary) |
+| `CommsContactsResult` | `native/bindings/src/types/comms/results.rs:307` | Wraps one terminal's `ContactResult`: `station_id`, Brent-refined `windows` (the existing `AccessWindow` class), and the per-sample contact series (az/el/range/rate/Doppler/margin/atmospheric plus the optional modem and C9 pointing columns) |
+| `ScheduledContact` | `native/bindings/src/types/comms/results.rs:495` | One placed C8 contact: ids, `antenna_index`, contact and busy epochs (`et` s), `trimmed`, `priority`, mean/peak rates, `scheduled_volume_bits` |
+| `RejectedOpportunity` | `native/bindings/src/types/comms/results.rs:604` | One rejected opportunity with the stable lowercase `reason` (`"no_free_antenna"` / `"spacecraft_busy"` / `"trim_below_floor"`) |
+| `StationUtilization` | `native/bindings/src/types/comms/results.rs:684` | Per-station `scheduled_contacts`, `busy_s`, `utilization` over the horizon |
+| `CommsScheduleResult` | `native/bindings/src/types/comms/results.rs:735` | Wraps `Schedule` + `ScheduleMetrics`: `scheduled` / `rejected` / `utilization` lists plus the count and `satisfied_fraction` / `conflict_count` getters |
+| `CommsSimulationResult` | `native/bindings/src/types/comms/results.rs:837` | Wraps `CommsSimulationResponse`: the full `CommsTelemetry` channel set as numpy arrays (the absolute-TDB time channel is exposed as `times_et_s`, matching the sibling result classes; the core telemetry field keeps its internal `times_s` name), raw RF `windows`, the five summary scalars, `pass_count` / `sample_count`; the C7 power channels (`battery_wh`, `solar_input_w`, `load_w`, `transmit_gated`, `transmit_gate_events`) are `None`/empty when the run carried no power subsystem — see [power.md](power.md) and [comms-analysis.md](comms-analysis.md) |
+| `compute_comms_link_budget` | `native/bindings/src/modules/comms/compute.rs:115` | `(trajectory, ground_terminal, spacecraft_comms, link, ctx, *, rf_propagation=None, modem=None, central_mu_km3_s2=0.0, time_span=None, sample_step_s=10.0)` — the C1/C3/C4 chain over one pass; `time_span` defaults to the trajectory span; returns `CommsLinkBudgetResult` |
+| `compute_comms_contacts` | `native/bindings/src/modules/comms/compute.rs:184` | `(trajectory, ground_terminals, spacecraft_comms, link, ctx, *, closure_threshold_db=0.0, rf_propagation=None, modem=None, tracking_limits=None, central_mu_km3_s2=0.0, attitude=None, time_span=None, sample_step_s=10.0, config=None)` — one `CommsContactsResult` per terminal in input order; `tracking_limits` adds one direction-resolved `DopplerTrackableConstraint` per terminal (the transport lowering mirror) |
+| `simulate_comms` | `native/bindings/src/modules/comms/compute.rs:298` | `(trajectory, ground_terminal, spacecraft_comms, link, recorder, generation, ctx, *, closure_threshold_db=0.0, rf_propagation=None, modem=None, central_mu_km3_s2=0.0, sim_step_s=None, overhead_efficiency=1.0, power=None, schedule=None, attitude=None, time_span=None, sample_step_s=10.0, config=None)` — the C6/C7/C8 data-flow simulation against ONE ground terminal; relay-fed sources stay a documented v1 deferral on the python surface (the JSON operation carries them); returns `CommsSimulationResult` |
+| `compute_comms_schedule` | `native/bindings/src/modules/comms/compute.rs:400` | `(spacecraft, ground_terminals, link, ctx, *, closure_threshold_db=0.0, rf_propagation=None, modem=None, central_mu_km3_s2=0.0, trim_min_contact_s=None, time_span=None, sample_step_s=10.0, config=None, max_threads=None)` — the C8 batch search (FROZEN row-major order, first-error-fails-all) plus greedy scheduling; default `time_span` = the INTERSECTION of the spacecraft trajectory spans; returns `CommsScheduleResult` |
+
+### Python Facade (`python/src/leibniz/api/comms/`)
+
+`specs.py` mirrors every argument DTO as a declarative dataclass with a
+`to_native()` lowering (the `api/mission` `GroundStation`/`Instrument`
+idiom; validation stays delegated to core through the bindings):
+`GainPattern` `python/src/leibniz/api/comms/specs.py:59`, `Antenna`
+`:136`, `Transmitter` `:172`, `Receiver` `:201`, `Transponder` `:234`,
+`CommsSubsystem` `:264`, `GroundTerminal` `:290`, `LinkSelection`
+`:330`, `Acm` `:368`, `Modem` `:428`, `TrackingLimits` `:448`,
+`RfPropagation` `:478`, `Recorder` `:550`, `DataGeneration` `:567`,
+`ScheduleSpacecraft` `:624`, `SolarArray` `:653`, `Battery` `:703`,
+`Loads` `:730`, `PowerSubsystem` `:751`, `AttitudeTelemetry` `:779`.
+The catalog bridge `terminal_from_catalog`
+(`python/src/leibniz/api/comms/specs.py:843`) builds a receive
+`GroundTerminal` from a `GROUND_STATION_CATALOG` station: a parabolic
+`GainPattern` from `antenna_diameter_m` plus a composite-G/T `Receiver`
+from `g_over_t_db_k` — the catalog RF figures are DSN 810-005
+(modules 101/104) REPRESENTATIVE values (band- and
+configuration-dependent; e.g. `gs_dss14` carries 70 m / G/T 61.0 dB/K /
+EIRP 116 dBW), user-overridable per the plan's provenance note
+(`python/src/leibniz/api/mission/ground_stations.py:29`); stations
+without the RF metadata reject naming the catalog key and the missing
+field. `frequency_hz` is band bookkeeping with TEETH: the carrier is
+mapped to a band letter (`band_for_frequency_hz`, space-comms usage —
+the 7.1x GHz deep-space uplink classifies as X) and rejected when it
+falls outside the station's declared `bands` or outside the
+`g_over_t_band` the catalog G/T figure applies to (all DSN catalog
+G/T values are X-band figures; override `g_over_t_db_k` AND
+`g_over_t_band` for other configurations) — a band-mismatched
+composite G/T is never applied silently.
+
+`analyzer.py` contributes `CommsAnalyzer`
+(`python/src/leibniz/api/comms/analyzer.py:39`, exported from
+`leibniz.api` — `python/src/leibniz/api/__init__.py:2`): four thin
+stateless methods delegating to the compute functions with every spec
+lowered via `to_native()` and the context via `ctx.native` (the
+`CoverageAnalyzer` shape) — `link_budget` `:55`, `contacts` `:109`,
+`simulate` `:174`, `schedule` `:261`. The `leibniz/api/comms/__init__`
+stays export-free on purpose — the `api/analysis` / `api/mission`
+subpackage convention; curated exports live only in
+`leibniz/api/__init__.py`, and spec builders import from the full
+module path `leibniz.api.comms.specs`.
+
+### Examples
+
+- `examples/python/13_link_budget.py` — X-band LEO downlink to DSS-14
+  through `terminal_from_catalog`, the full per-term dB chain, contact
+  windows with edge Doppler, and the DVB-S2 modem ladder under
+  threshold-hysteresis ACM (the EXACT configuration frozen as the
+  python golden case).
+- `examples/python/14_constellation_downlink.py` — a 4-spacecraft
+  constellation through `CommsAnalyzer.schedule` (visible contention)
+  and `CommsAnalyzer.simulate` with schedule and power gating.
+- `examples/rust/examples/13_link_budget.rs` /
+  `14_constellation_downlink.rs` — SPICE-free core-API mirrors (`cargo
+  run -p leibniz-examples --example 13_link_budget`); example 13 prints
+  the ~91.97 dB margin manual check at 2000 km.
+- NUMBERING: examples 11 and 12 are RESERVED for the in-flight ADCS
+  milestone surface in both languages — the comms examples start at 13;
+  do not renumber.
+
+### Golden And Baseline Artifacts (pending external comparison)
+
+- `validation/baselines/comms_c10_golden.json` — the transport-surface
+  golden baseline (top-level json, row counts, pinned rows for
+  `comms-contacts` / `simulate-comms` / `comms-schedule`), asserted by
+  `native/config/tests/comms_golden_c10.rs` within the documented
+  tolerances (epochs 1e-6 s, dB 1e-9, bits 1e-6, counts/ids exact);
+  regenerated ONLY via `LEIBNIZ_REGEN_GOLDEN=1 cargo test -p
+  leibniz-config --test comms_golden_c10` after an intended behavior
+  change. The rust-side twin constants live in the embedded `mod
+  golden` of `native/core/tests/comms_golden_c10.rs` (regenerated by
+  its `--ignored regen_print_golden_constants` helper).
+- `validation/baselines/comms_c10_python_golden.json` — the python-side
+  golden baseline (the exact example-13 configuration through
+  `CommsAnalyzer`, stride-10 series subsample), asserted by
+  `python/tests/api/comms/test_golden.py`; regenerated ONLY via
+  `LEIBNIZ_REGEN_GOLDEN=1 .venv/bin/pytest
+  python/tests/api/comms/test_golden.py -q`.
+- Both artifacts carry `status: pending-external-comparison` — STK/GMAT
+  cross-checks could not run in this environment; the Leibniz-side
+  numbers are regression-locked with exact reproduction configs stored
+  in the artifacts (the ADCS M12 policy analog). The DSN 810-005
+  external anchors (the per-term budget fixture and the 116 dBW EIRP
+  cross-check) live in
+  `native/core/tests/comms_dsn_link_budget_c10.rs`. See
+  `validation/VALIDATION_MATRIX.md`, section "Comms User Surface and
+  External Validation (C10) Native Cases".
+
 ## Cross-References
 
 - Topocentric az/el/range (+ rates) single home:
@@ -1411,7 +1598,7 @@ are defects.
   `ELEVATION_VALIDITY_FLOOR_RAD`, the pub `gaseous`/`rain` math modules) —
   [environment.md](environment.md), section "RF Propagation Module (C3)";
   consumed here by `LinkAnalysisService`
-  (`native/core/src/comms/link/service.rs:685`), `ContactService`
+  (`native/core/src/comms/link/service.rs:681`), `ContactService`
   (`native/core/src/comms/contacts.rs:284`), and `LinkClosureConstraint`
   (`native/core/src/comms/constraints/link_closure.rs:114`)
 - Coverage station delegation (no duplicate ENU math):
@@ -1591,7 +1778,7 @@ are defects.
   `:941`, `TransmitLoadDto` `:929`, optional `power` field on
   `SimulateCommsDto` `:691` (serde default — absent means ungated);
   lowering `power_into_core`
-  `native/config/src/operations/comms.rs:2399` (errors anchored at the
+  `native/config/src/operations/comms.rs:2391` (errors anchored at the
   offending sub-block), run wiring `:2759`, validate mirror of core
   rule (f4) `:2827`; `step` rows gain the four optional power columns
   `battery_wh` / `solar_input_w` / `load_w` / `transmit_gated`
@@ -1655,7 +1842,7 @@ are defects.
   pairs — typically the `scheduled_contact` row epochs emitted by
   `comms-schedule`, closing the schedule-then-simulate loop);
   structural mirror `validate_schedule_intervals`
-  `native/config/src/operations/comms.rs:2465` run on BOTH the
+  `native/config/src/operations/comms.rs:2457` run on BOTH the
   validate and run paths (rejections at `/spec/schedule/i`); lowering
   onto the core `Option<Vec<(f64, f64)>>` tuples inside
   `run_simulate_comms` `:2766`
@@ -1739,6 +1926,34 @@ are defects.
   power gating is LANDED — the transmit power gate rides the C6 march
   (documented in [power.md](power.md); relay-fed power gating stays a
   documented deferral)
+- C10 python bindings surface (PyO3 lives ONLY in `native/bindings`,
+  per the layering rules): DTO family
+  `native/bindings/src/types/comms/` (`specs.rs`, `modem.rs`,
+  `power.rs`, `results.rs`; module doc `mod.rs`), compute entry points
+  `native/bindings/src/modules/comms/compute.rs`, registration in
+  `native/bindings/src/types/mod.rs:144`–`:170`
+  (export-locked by `register_exports_comms_dtos` `:218`) and
+  `native/bindings/src/lib.rs:26`; bindings unit tests run via
+  `cargo test -p native-python` — see "Transport And User Surface
+  (C10)" above
+- C10 python facade: `python/src/leibniz/api/comms/specs.py`
+  (dataclasses + `terminal_from_catalog` over the 810-005 catalog RF
+  metadata in `python/src/leibniz/api/mission/ground_stations.py`),
+  `python/src/leibniz/api/comms/analyzer.py` (`CommsAnalyzer`,
+  exported from `leibniz.api`); python tests
+  `python/tests/api/comms/` run via `.venv/bin/pytest python/tests`
+  after `.venv/bin/maturin develop --release`
+- C10 examples: `examples/python/13_link_budget.py`,
+  `examples/python/14_constellation_downlink.py`,
+  `examples/rust/examples/13_link_budget.rs`,
+  `examples/rust/examples/14_constellation_downlink.rs` (examples
+  11/12 reserved for the ADCS surface)
+- C10 power user surface (bindings power classes, python power
+  dataclasses, and the `CommsSimulationResult` power channels):
+  [power.md](power.md), section "Python Surface (C10)"
+- C10 telemetry-to-numpy mapping (the C6 `CommsTelemetry` channels on
+  `CommsSimulationResult`, empty-means-absent mapped to `None`):
+  [comms-analysis.md](comms-analysis.md)
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Comms Foundations (C0) Native Cases",
   "Static Link Budget (C1) Native Cases",
@@ -1748,8 +1963,9 @@ are defects.
   "Inter-Satellite Links and Bent-Pipe Relay (C5) Native Cases",
   "Data Volume, Recorder, and Data-Flow Simulation (C6) Native Cases",
   "Power Subsystem and Transmit Gating (C7) Native Cases",
-  "Contact Scheduling and Station Contention (C8) Native Cases", and
-  "ADCS Attitude Coupling (C9) Native Cases";
+  "Contact Scheduling and Station Contention (C8) Native Cases",
+  "ADCS Attitude Coupling (C9) Native Cases", and
+  "Comms User Surface and External Validation (C10) Native Cases";
   `native/core/tests/comms_foundations_c0.rs`,
   `native/core/tests/comms_link_budget_c1.rs`,
   `native/core/tests/comms_contacts_c2.rs`,
@@ -1760,4 +1976,7 @@ are defects.
   `native/core/tests/comms_power_c7.rs`,
   `native/core/tests/comms_scheduling_c8.rs`,
   `native/core/tests/comms_adcs_coupling_c9.rs`,
-  `native/core/tests/adcs_antenna_align_c9.rs`
+  `native/core/tests/adcs_antenna_align_c9.rs`,
+  `native/core/tests/comms_golden_c10.rs`,
+  `native/core/tests/comms_dsn_link_budget_c10.rs`,
+  `native/config/tests/comms_golden_c10.rs`

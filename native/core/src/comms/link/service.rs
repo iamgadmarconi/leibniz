@@ -653,6 +653,28 @@ impl LinkBudgetSeries {
             .filter(|s| s.above_min_elevation && s.breakdown.margin_db >= 0.0)
             .count()
     }
+
+    /// `(min, max)` margin over the above-mask samples, dB (FROZEN sign:
+    /// `margin_db = achieved - required`); `None` when no sample rises
+    /// above the station's elevation mask (below-mask geometry —
+    /// including through-the-planet lines of sight — is physically
+    /// meaningless for the free-space chain and is excluded).
+    ///
+    /// SINGLE HOME for the series margin summary: every transport
+    /// (`comms-link-budget` JSON output, python result getters) delegates
+    /// here so the mask filter and fold semantics cannot diverge.
+    pub fn margin_summary_db(&self) -> Option<(f64, f64)> {
+        self.samples
+            .iter()
+            .filter(|s| s.above_min_elevation)
+            .map(|s| s.breakdown.margin_db)
+            .fold(None, |acc, m| {
+                Some(match acc {
+                    None => (m, m),
+                    Some((lo, hi)) => (lo.min(m), hi.max(m)),
+                })
+            })
+    }
 }
 
 /// Application service evaluating a static link budget over a pass.
@@ -1480,6 +1502,37 @@ mod tests {
             assert!(!sample.above_min_elevation);
         }
         assert_eq!(series.closed_sample_count(), 0);
+    }
+
+    /// `margin_summary_db` — the SINGLE HOME of the above-mask margin
+    /// fold shared by the `comms-link-budget` transport output and the
+    /// python result getters: `None` when no sample rises above the
+    /// mask; `(min, max)` over ONLY the visible samples otherwise
+    /// (below-mask extremes must never leak in).
+    #[test]
+    fn margin_summary_is_the_above_mask_min_max_and_none_when_never_visible() {
+        let mut series =
+            compute_with_identity_spice(downlink_request()).expect("compute should succeed");
+        assert!(series.len() >= 4, "fixture yields enough samples");
+        for sample in &mut series.samples {
+            sample.above_min_elevation = false;
+        }
+        // Never visible: no summary (the transport null semantics).
+        assert_eq!(series.margin_summary_db(), None);
+
+        // Below-mask extremes on both sides must NOT leak in.
+        series.samples[0].breakdown.margin_db = -1.0e6;
+        series.samples[1].breakdown.margin_db = 1.0e6;
+
+        series.samples[2].above_min_elevation = true;
+        series.samples[2].breakdown.margin_db = 2.25;
+        series.samples[3].above_min_elevation = true;
+        series.samples[3].breakdown.margin_db = -3.5;
+        assert_eq!(series.margin_summary_db(), Some((-3.5, 2.25)));
+
+        // A single visible sample collapses min = max.
+        series.samples[3].above_min_elevation = false;
+        assert_eq!(series.margin_summary_db(), Some((2.25, 2.25)));
     }
 
     /// Services fail loudly: a SPICE failure propagates as Err, never as

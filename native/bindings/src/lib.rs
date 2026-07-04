@@ -23,5 +23,6 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     modules::mission::objectives::register(m)?;
     modules::environment::accel_reframe::register(m)?;
     modules::analysis::access::register(m)?;
+    modules::comms::compute::register(m)?;
     Ok(())
 }

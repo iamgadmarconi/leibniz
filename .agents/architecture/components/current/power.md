@@ -40,8 +40,10 @@ standalone power operation exists).
 Consumers: the C6 data-flow march consumes `PowerFlowInput` (battery,
 scalar loads, per-sample solar series) to gate the transmit side;
 `analysis/comms` consumes the resulting telemetry power group
-([comms-analysis.md](comms-analysis.md)); the C10 python surface and
-external validation arrive later per the plan.
+([comms-analysis.md](comms-analysis.md)); the C10 python surface is
+LANDED — bindings power classes, python dataclasses, the power channels
+on `CommsSimulationResult`, and the golden simulate baseline (see
+"Python Surface (C10)" below).
 
 ## FROZEN Conventions
 
@@ -289,6 +291,38 @@ These conventions are frozen at C7; violations are defects.
   naming the transmitter (`:2504`); `deny_unknown_fields` holds inside
   the block (a stray key is a parse error at `/spec`)
 
+## Python Surface (C10)
+
+The C10 user surface exposes the power specs and the power telemetry to
+python with NO changes to any core power code (every constructor
+delegates validation to the core spec constructors; `LeibnizError` maps
+through `to_py_err`). Full surface documentation lives in
+[comms.md](comms.md), section "Transport And User Surface (C10)"; the
+power-specific rows are:
+
+| Surface item | Location | Description |
+|--------------|----------|-------------|
+| `SolarArray` (bindings) | `native/bindings/src/types/comms/power.rs:22` | Staticmethod-only: `sun_tracking(area_m2, cell_efficiency)` and `body_fixed_lvlh(area_m2, cell_efficiency, normal_lvlh)` (the frozen M4 RSW LVLH triad) — wraps `SolarArraySpec` |
+| `Battery` (bindings) | `native/bindings/src/types/comms/power.rs:64` | `(capacity_wh, depth_of_discharge_limit, charge_efficiency, discharge_efficiency)` — Wh plus fractions in `(0, 1]`; wraps `BatterySpec` (the `floor_wh` DoD-floor home stays core-side) |
+| `Loads` (bindings) | `native/bindings/src/types/comms/power.rs:97` | `(base_load_w, transmit_loads=[])` — `(transmitter_name, watts)` pairs; wraps `LoadSpec` |
+| `PowerSubsystem` (bindings) | `native/bindings/src/types/comms/power.rs:125` | `(solar_array, battery, loads)` — wraps the core `PowerSubsystem`; passed as the optional `power` keyword of `simulate_comms` (`native/bindings/src/modules/comms/compute.rs:298`) |
+| Python dataclasses | `python/src/leibniz/api/comms/specs.py:653` / `:703` / `:730` / `:751` | `SolarArray`, `Battery`, `Loads`, `PowerSubsystem` — declarative mirrors with `to_native()` lowering, consumed by `CommsAnalyzer.simulate(power=...)` (`python/src/leibniz/api/comms/analyzer.py:174`) |
+| `CommsSimulationResult` power channels | `native/bindings/src/types/comms/results.rs:837` | `battery_wh` (Wh), `solar_input_w` (W), `load_w` (W) as numpy float64 arrays, `transmit_gated` as a numpy bool array — each `None` when the run carried no power block, mirroring the frozen empty-Vec-means-absent telemetry convention; `transmit_gate_events` as `(start_et_s, end_et_s)` tuples (empty when absent or never gated) |
+
+Locked by: the bindings empty-means-absent key test
+`simulation_result_power_channels_none_when_absent`
+(`cargo test -p native-python`), the python facade test
+`test_power_channels_present_iff_power_passed`
+(`python/tests/api/comms/test_simulation.py`), and the golden
+simulate-comms case with a sun-tracking power subsystem — pinned
+battery-channel values in `native/core/tests/comms_golden_c10.rs`
+(1e-9 Wh at the pinned indices, both battery clamps exercised) and the
+committed transport baseline
+`validation/baselines/comms_c10_golden.json`
+(`native/config/tests/comms_golden_c10.rs`). Example 14
+(`examples/python/14_constellation_downlink.py`) demonstrates the
+power-gated simulation end to end.
+
 ## Cross-References
 
 - Comms data-flow layer (the C6 march, service, telemetry, and the
@@ -315,7 +349,7 @@ These conventions are frozen at C7; violations are defects.
   `:775`, `TransmitLoadDto` `:763`, optional `power` field on
   `SimulateCommsDto` `:627` (serde default — absent means ungated);
   lowering `power_into_core`
-  `native/config/src/operations/comms.rs:2131`; run wiring `:2454`;
+  `native/config/src/operations/comms.rs:2123`; run wiring `:2446`;
   validate mirror `:2504`; `step` rows gain the four optional power
   columns (`SimulateCommsStepRowDto` `:2274`-`:2286`, present TOGETHER
   iff the telemetry power group is non-empty, each key omitted entirely
@@ -326,16 +360,21 @@ These conventions are frozen at C7; violations are defects.
   UNCHANGED (the example carries NO `power` key — byte-locked C6 shape,
   auto-covered by `roundtrip_examples.rs`)
 - C9 seam: attitude-driven array incidence (the true-attitude
-  refinement of `SolarArrayPointing`) arrives with the comms C9
-  closed-loop coupling; C10 adds the python `api/comms/` surface,
-  examples, and external validation baselines — power's python/binding
-  surface arrives there per the plan
+  refinement of `SolarArrayPointing`) remains a documented seam; C10 is
+  LANDED — the python `api/comms/` surface, example 14, and the golden
+  baselines carry power's python/binding surface (see "Python Surface
+  (C10)" above and [comms.md](comms.md), "Transport And User Surface
+  (C10)")
 - Plan deferrals (power-related): relay-fed power gating (C5
   no-modem-on-relay precedent); the conical eclipse model; battery
   start-state configuration (starts FULL v1); a standalone power
   operation (none exists — power rides `simulate-comms`);
   `Spacecraft.power` consumption by the sim service (the request
   carries the subsystem directly in v1)
-- Validation coverage: `validation/VALIDATION_MATRIX.md`, section
-  "Power Subsystem and Transmit Gating (C7) Native Cases";
-  `native/core/tests/comms_power_c7.rs`
+- Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
+  "Power Subsystem and Transmit Gating (C7) Native Cases" and
+  "Comms User Surface and External Validation (C10) Native Cases";
+  `native/core/tests/comms_power_c7.rs`,
+  `native/core/tests/comms_golden_c10.rs` (the power-gated golden
+  simulate case), `native/config/tests/comms_golden_c10.rs`,
+  `python/tests/api/comms/test_simulation.py`
