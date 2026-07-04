@@ -14,6 +14,16 @@
 //! (`sim::SPACECRAFT_NODE_ID` / `sim::GROUND_NODE_ID`); N2/N3
 //! generalize to caller-named nodes.
 //!
+//! The N2 layer (ISL point-to-point) adds: crosslink channel lowering
+//! (`channel::channel_from_crosslink` / `channel::crosslink_columns` —
+//! the C5 `CrosslinkContactResult`, whose windows already encode
+//! Earth-limb occlusion AND link closure, lowered onto the shared sim
+//! grid), the caller-labeled pair flow march (`flow::PairFlowSim` —
+//! the N1 march semantics with labeled slots; `flow::TwoNodeFlowSim`
+//! becomes a thin bit-identical wrapper), and the 2-spacecraft ISL
+//! application service (`isl::IslSimulationService`, caller-named
+//! nodes, slot labels `"a_to_b"` / `"b_to_a"`).
+//!
 //! FROZEN N1 conventions (restated in each submodule): INTEGER-BIT
 //! accounting with EXACT `==` per-direction conservation
 //! (`initial_source_fill + generated == delivered + source_fill_end +
@@ -27,15 +37,24 @@
 
 pub mod channel;
 pub mod flow;
+pub mod isl;
 pub mod link;
 pub mod node;
 pub mod relay;
 pub mod sim;
 pub mod terminal;
 
-pub use channel::{ChannelGrid, DirectedChannel, Duplex, bits_per_step, channel_from_contact};
+pub use channel::{
+    ChannelGrid, DirectedChannel, Duplex, bits_per_step, channel_from_contact,
+    channel_from_crosslink, crosslink_columns,
+};
 pub use flow::{
-    DirectedFlowSeries, DirectedFlowSpec, TwoNodeFlowInput, TwoNodeFlowOutput, TwoNodeFlowSim,
+    DirectedFlowSeries, DirectedFlowSpec, LabeledFlowSpec, PairFlowInput, PairFlowOutput,
+    PairFlowSim, TwoNodeFlowInput, TwoNodeFlowOutput, TwoNodeFlowSim,
+};
+pub use isl::{
+    IslChannelRequest, IslDirectionReport, IslSimulationRequest, IslSimulationResponse,
+    IslSimulationService, IslSimulationSummary,
 };
 pub use link::{LinkEnd, LinkSpec};
 pub use node::{

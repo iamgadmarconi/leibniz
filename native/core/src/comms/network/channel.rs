@@ -1,7 +1,8 @@
-//! Directed channels (N1, plan DOMAIN layer): one contact window family
-//! lowered into a per-sample capacity/closure series on the shared sim
-//! grid, plus the [`Duplex`] flag and the single integer-bit rounding
-//! helper [`bits_per_step`].
+//! Directed channels (N1 + N2, plan DOMAIN layer): one contact (C2) or
+//! crosslink (C5) window family lowered into a per-sample
+//! capacity/closure series on the shared sim grid through ONE private
+//! series-lowering core, plus the [`Duplex`] flag and the single
+//! integer-bit rounding helper [`bits_per_step`].
 //!
 //! FROZEN N1 conventions restated:
 //! - Capacity single home: `rate_bps` comes ONLY from the existing
@@ -34,6 +35,7 @@ use crate::{
     analysis::access::AccessWindow,
     comms::{
         contacts::ContactResult,
+        crosslink::CrosslinkContactResult,
         link::{budget::LinkDirection, service::zoh_source_index},
         network::node::NodeId,
     },
@@ -205,6 +207,156 @@ pub struct ChannelGrid {
     pub source_step_s: f64,
 }
 
+/// Defensive grid-scalar re-checks shared by every series lowering (the
+/// sim services validate their requests at their own boundaries first;
+/// this seam still rejects loudly, never trusts — the C6
+/// defense-in-depth precedent). `LeibnizError::validation` naming the
+/// field.
+fn validate_grid(grid: ChannelGrid) -> LeibnizResult<()> {
+    if !grid.start_et_s.is_finite() {
+        return Err(LeibnizError::validation(format!(
+            "network channel grid start_et_s must be finite, got {}",
+            grid.start_et_s
+        )));
+    }
+    if !grid.step_s.is_finite() || grid.step_s <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "network channel grid step_s must be finite and > 0, got {}",
+            grid.step_s
+        )));
+    }
+    if !grid.source_step_s.is_finite() || grid.source_step_s <= 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "network channel grid source_step_s must be finite and > 0, got {}",
+            grid.source_step_s
+        )));
+    }
+    if grid.sample_count == 0 {
+        return Err(LeibnizError::validation(
+            "network channel grid sample_count must be >= 1, got 0",
+        ));
+    }
+    Ok(())
+}
+
+/// FROZEN grid-selection rule shared by every series lowering: exact
+/// step equality (`grid.step_s == grid.source_step_s`) selects the
+/// default grid — index-identical lookup, series length checked equal
+/// to `grid.sample_count`; any other step selects the single-home ZOH
+/// floor-index lookup (which clamps to the series end, so no length
+/// constraint beyond non-emptiness — the C6 explicit-grid behavior).
+/// `series_label` names the source series family (`contact` /
+/// `crosslink`) in the rejections.
+fn checked_default_grid(
+    series_len: usize,
+    grid: ChannelGrid,
+    series_label: &str,
+) -> LeibnizResult<bool> {
+    if series_len == 0 {
+        return Err(LeibnizError::validation(format!(
+            "network channel {series_label} series must be non-empty"
+        )));
+    }
+    let default_grid = grid.step_s == grid.source_step_s;
+    if default_grid && series_len != grid.sample_count {
+        return Err(LeibnizError::validation(format!(
+            "network channel {series_label} series length {series_len} must equal the \
+             default-grid sample_count {} (step_s == source_step_s selects the \
+             index-identical lookup)",
+            grid.sample_count
+        )));
+    }
+    Ok(default_grid)
+}
+
+/// (C6 step 5a) FROZEN source-series index shared by every lowering:
+/// the default grid uses `j = i` DIRECTLY (no float math; lengths agree
+/// by construction, checked by [`checked_default_grid`]); an explicit
+/// grid does the ZOH floor-index lookup on the RELATIVE offset `i * dt`
+/// through the single-home `zoh_source_index` (`comms/link/service.rs`
+/// — never re-derived), clamped to the series end.
+fn source_index(i: usize, default_grid: bool, grid: ChannelGrid, series_len: usize) -> usize {
+    if default_grid {
+        i
+    } else {
+        zoh_source_index(i, grid.step_s, grid.source_step_s, series_len)
+    }
+}
+
+/// The ONE private series-lowering core shared by the contact (N1) and
+/// crosslink (N2) channel paths: validate the grid and throughput
+/// scalars, then march the shared sim grid deriving the parallel
+/// `(rate_bps, closed)` columns from one source series
+/// (`achieved_info_rate_bps` reads the C4 column of a source sample;
+/// `None` means the modem layer is absent and the FROZEN fallback
+/// applies).
+///
+/// FROZEN rules (the C6 steps 5a/5c/5d, restated on the public
+/// wrappers):
+/// - (5a) source index via [`source_index`] — `j = i` on the default
+///   grid, else the single-home ZOH floor index;
+/// - (5c) `closed[i]` = `t_i` inside ANY `gate_windows` entry with BOTH
+///   endpoints inclusive, `t_i = grid.start_et_s + i * grid.step_s`
+///   computed as the PRODUCT (never repeated addition) — the exact
+///   formula the contact engines march, so the default grid reproduces
+///   the source times bit-for-bit; window edges between grid samples
+///   quantize to the grid (the documented v1 ZOH approximation);
+/// - (5d) `rate_bps[i]` =
+///   `achieved_info_rate_bps(series[j]).unwrap_or(fallback_rate_bps) *
+///   overhead_efficiency` — capacity from the EXISTING C1–C4 chain (the
+///   C4 modem achieved rate when present, the raw information rate with
+///   FER `0.0` otherwise — the FROZEN fallback), never reimplemented;
+///   the closure gate itself is applied downstream by the flow march
+///   via `closed`.
+fn lower_series<S>(
+    series: &[S],
+    achieved_info_rate_bps: impl Fn(&S) -> Option<f64>,
+    series_label: &str,
+    gate_windows: &[AccessWindow],
+    grid: ChannelGrid,
+    overhead_efficiency: f64,
+    fallback_rate_bps: f64,
+) -> LeibnizResult<(Vec<f64>, Vec<bool>)> {
+    // Defensive re-checks (the sim service validates the request at its
+    // own boundary first; this seam still rejects loudly, never trusts
+    // — the C6 defense-in-depth precedent).
+    validate_grid(grid)?;
+    if !overhead_efficiency.is_finite() || overhead_efficiency <= 0.0 || overhead_efficiency > 1.0 {
+        return Err(LeibnizError::validation(format!(
+            "network channel overhead_efficiency must be finite, > 0, and <= 1, \
+             got {overhead_efficiency}"
+        )));
+    }
+    if !fallback_rate_bps.is_finite() || fallback_rate_bps < 0.0 {
+        return Err(LeibnizError::validation(format!(
+            "network channel fallback_rate_bps must be finite and >= 0, got {fallback_rate_bps}"
+        )));
+    }
+    let default_grid = checked_default_grid(series.len(), grid, series_label)?;
+
+    let mut rate_bps = Vec::with_capacity(grid.sample_count);
+    let mut closed = Vec::with_capacity(grid.sample_count);
+    for i in 0..grid.sample_count {
+        // (5c) Grid time as the PRODUCT; (5a) the shared source-index
+        // rule.
+        let t_i = grid.start_et_s + i as f64 * grid.step_s;
+        let j = source_index(i, default_grid, grid, series.len());
+        // (5c) FROZEN closure gate: t_i inside ANY gate window, BOTH
+        // endpoints inclusive.
+        closed.push(
+            gate_windows
+                .iter()
+                .any(|w| t_i >= w.start_epoch_et && t_i <= w.end_epoch_et),
+        );
+        // (5d) FROZEN capacity rule: the modem achieved rate or the
+        // fallback, scaled by the overhead efficiency.
+        rate_bps.push(
+            achieved_info_rate_bps(&series[j]).unwrap_or(fallback_rate_bps) * overhead_efficiency,
+        );
+    }
+    Ok((rate_bps, closed))
+}
+
 /// Lower one C2 [`ContactResult`] into a [`DirectedChannel`] on the
 /// shared sim grid (the N1 capacity derivation — REUSES the C1–C4
 /// chain's series, never reimplements it).
@@ -248,104 +400,15 @@ pub fn channel_from_contact(
     to: NodeId,
     direction: LinkDirection,
 ) -> LeibnizResult<DirectedChannel> {
-    // Defensive re-checks (the sim service validates the request at its
-    // own boundary first; this seam still rejects loudly, never trusts
-    // — the C6 defense-in-depth precedent).
-    if !grid.start_et_s.is_finite() {
-        return Err(LeibnizError::validation(format!(
-            "network channel grid start_et_s must be finite, got {}",
-            grid.start_et_s
-        )));
-    }
-    if !grid.step_s.is_finite() || grid.step_s <= 0.0 {
-        return Err(LeibnizError::validation(format!(
-            "network channel grid step_s must be finite and > 0, got {}",
-            grid.step_s
-        )));
-    }
-    if !grid.source_step_s.is_finite() || grid.source_step_s <= 0.0 {
-        return Err(LeibnizError::validation(format!(
-            "network channel grid source_step_s must be finite and > 0, got {}",
-            grid.source_step_s
-        )));
-    }
-    if grid.sample_count == 0 {
-        return Err(LeibnizError::validation(
-            "network channel grid sample_count must be >= 1, got 0",
-        ));
-    }
-    if !overhead_efficiency.is_finite() || overhead_efficiency <= 0.0 || overhead_efficiency > 1.0 {
-        return Err(LeibnizError::validation(format!(
-            "network channel overhead_efficiency must be finite, > 0, and <= 1, \
-             got {overhead_efficiency}"
-        )));
-    }
-    if !fallback_rate_bps.is_finite() || fallback_rate_bps < 0.0 {
-        return Err(LeibnizError::validation(format!(
-            "network channel fallback_rate_bps must be finite and >= 0, got {fallback_rate_bps}"
-        )));
-    }
-    let series_len = result.series.len();
-    if series_len == 0 {
-        return Err(LeibnizError::validation(
-            "network channel contact series must be non-empty",
-        ));
-    }
-    // FROZEN grid-selection rule (scaffold seam): exact step equality
-    // selects the default grid — index-identical lookup, lengths checked
-    // equal; any other step selects the single-home ZOH floor-index
-    // lookup (which clamps to the series end, so no length constraint
-    // beyond non-emptiness — the C6 explicit-grid behavior).
-    let default_grid = grid.step_s == grid.source_step_s;
-    if default_grid && series_len != grid.sample_count {
-        return Err(LeibnizError::validation(format!(
-            "network channel contact series length {series_len} must equal the \
-             default-grid sample_count {} (step_s == source_step_s selects the \
-             index-identical lookup)",
-            grid.sample_count
-        )));
-    }
-
-    let mut rate_bps = Vec::with_capacity(grid.sample_count);
-    let mut closed = Vec::with_capacity(grid.sample_count);
-    for i in 0..grid.sample_count {
-        // Grid time as the PRODUCT (never repeated addition) — the exact
-        // formula the contact engines march, so the default grid
-        // reproduces the source times bit-for-bit (C6 step 5c).
-        let t_i = grid.start_et_s + i as f64 * grid.step_s;
-        // (5a-identical) Source-series index: the default grid uses
-        // j = i DIRECTLY (no float math; lengths agree by construction,
-        // checked above); an explicit grid does the ZOH floor-index
-        // lookup on the RELATIVE offset i * dt through the single-home
-        // `zoh_source_index` (comms/link/service.rs — never re-derived),
-        // clamped to the series end.
-        let j = if default_grid {
-            i
-        } else {
-            zoh_source_index(i, grid.step_s, grid.source_step_s, series_len)
-        };
-        // (5c-identical) FROZEN closure gate: t_i inside ANY gate window,
-        // BOTH endpoints inclusive. Window edges between grid samples
-        // quantize to the grid (the documented v1 ZOH approximation).
-        closed.push(
-            gate_windows
-                .iter()
-                .any(|w| t_i >= w.start_epoch_et && t_i <= w.end_epoch_et),
-        );
-        // (5d-identical) Capacity from the EXISTING C1-C4 chain: the C4
-        // modem achieved rate (`rate * (1 - FER)`) when present, the raw
-        // information rate (FER 0.0 — ideal coding) otherwise (the
-        // FROZEN fallback), scaled by the FROZEN framing/protocol
-        // overhead efficiency factor. The closure gate itself is applied
-        // downstream by the flow march via `closed`.
-        rate_bps.push(
-            result.series[j]
-                .achieved_info_rate_bps
-                .unwrap_or(fallback_rate_bps)
-                * overhead_efficiency,
-        );
-    }
-
+    let (rate_bps, closed) = lower_series(
+        &result.series,
+        |sample| sample.achieved_info_rate_bps,
+        "contact",
+        gate_windows,
+        grid,
+        overhead_efficiency,
+        fallback_rate_bps,
+    )?;
     let channel = DirectedChannel {
         from,
         to,
@@ -360,10 +423,114 @@ pub fn channel_from_contact(
     Ok(channel)
 }
 
+/// Lower one C5 [`CrosslinkContactResult`] into a [`DirectedChannel`]
+/// on the shared sim grid (the N2 crosslink capacity derivation —
+/// REUSES the C5/C4 chain's series, never reimplements it).
+///
+/// The lowering rules are IDENTICAL to [`channel_from_contact`] —
+/// both paths run the ONE private series-lowering core — with the
+/// direction hard-set to [`LinkDirection::Crosslink`]:
+/// - source index: `j = i` on the default grid (`grid.step_s ==
+///   grid.source_step_s`; series length checked equal to
+///   `grid.sample_count`), else the ZOH floor index via the single-home
+///   `zoh_source_index` (`comms/link/service.rs` — never re-derived);
+/// - `closed[i]` = `t_i` inside ANY `gate_windows` entry with BOTH
+///   endpoints inclusive, `t_i = grid.start_et_s + i * grid.step_s`
+///   computed as the PRODUCT (the C5 windows already encode Earth-limb
+///   occlusion AND link closure; the caller intersects a C8 schedule
+///   upstream when present — capacity, closure, and occlusion are NEVER
+///   recomputed here);
+/// - `rate_bps[i]` =
+///   `series[j].achieved_info_rate_bps.unwrap_or(fallback_rate_bps) *
+///   overhead_efficiency` — the C4 modem achieved rate when present,
+///   the raw information rate (FER `0.0`) otherwise (the FROZEN
+///   fallback).
+///
+/// # Errors
+///
+/// `LeibnizError::validation` naming the field — the IDENTICAL
+/// defensive rejections to [`channel_from_contact`]: non-finite grid
+/// scalars, out-of-range throughput scalars, an empty source series, a
+/// default-grid series length differing from `grid.sample_count`, and a
+/// non-finite series rate (via [`DirectedChannel::validate_shape`]).
+pub fn channel_from_crosslink(
+    result: &CrosslinkContactResult,
+    gate_windows: &[AccessWindow],
+    grid: ChannelGrid,
+    overhead_efficiency: f64,
+    fallback_rate_bps: f64,
+    from: NodeId,
+    to: NodeId,
+) -> LeibnizResult<DirectedChannel> {
+    let (rate_bps, closed) = lower_series(
+        &result.series,
+        |sample| sample.achieved_info_rate_bps,
+        "crosslink",
+        gate_windows,
+        grid,
+        overhead_efficiency,
+        fallback_rate_bps,
+    )?;
+    let channel = DirectedChannel {
+        from,
+        to,
+        // FROZEN N2 rule: an ISL edge is always a crosslink (space to
+        // space) — the direction is hard-set, never caller-chosen.
+        direction: LinkDirection::Crosslink,
+        rate_bps,
+        closed,
+    };
+    // Defensive shape re-validation before handing the edge to the flow
+    // march (identical to the contact path): a non-finite achieved rate
+    // in a (hand-built or corrupted) source series rejects loudly here,
+    // never propagates silently.
+    channel.validate_shape()?;
+    Ok(channel)
+}
+
+/// Per-sim-sample `(margin_db, occluded)` report columns of one C5
+/// [`CrosslinkContactResult`] on the shared sim grid — consumed by the
+/// N2 `IslSimulationService` for its per-direction report.
+///
+/// Uses the SAME source-index mapping as the channel lowerings (the C6
+/// steps 5a/5b rule): `j = i` on the default grid (`grid.step_s ==
+/// grid.source_step_s`; series length checked equal to
+/// `grid.sample_count`), else the single-home ZOH floor index via
+/// `zoh_source_index` (`comms/link/service.rs` — never re-derived) —
+/// so the report columns stay sample-aligned with the capacity series.
+/// The columns are pass-through: occluded rows carry physically
+/// meaningless margins (the C5 self-describing-row convention), so no
+/// finiteness check applies here.
+///
+/// # Errors
+///
+/// `LeibnizError::validation` naming the field: the same grid-scalar
+/// and source-series rejections as [`channel_from_crosslink`] (no
+/// throughput scalars here — these are report columns, not capacity).
+pub fn crosslink_columns(
+    result: &CrosslinkContactResult,
+    grid: ChannelGrid,
+) -> LeibnizResult<(Vec<f64>, Vec<bool>)> {
+    validate_grid(grid)?;
+    let series_len = result.series.len();
+    let default_grid = checked_default_grid(series_len, grid, "crosslink")?;
+
+    let mut margin_db = Vec::with_capacity(grid.sample_count);
+    let mut occluded = Vec::with_capacity(grid.sample_count);
+    for i in 0..grid.sample_count {
+        // The SAME source-index mapping as the channel lowerings (C6
+        // step 5a) — report and capacity columns never drift apart.
+        let j = source_index(i, default_grid, grid, series_len);
+        margin_db.push(result.series[j].margin_db);
+        occluded.push(result.series[j].occluded);
+    }
+    Ok((margin_db, occluded))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::comms::contacts::ContactSamplePoint;
+    use crate::comms::{contacts::ContactSamplePoint, crosslink::CrosslinkSamplePoint};
 
     /// A realistic TDB epoch (of order 8e8 s past J2000) so grid-time
     /// arithmetic is exercised at flight-like float magnitudes.
@@ -858,5 +1025,496 @@ mod tests {
             .expect("lowering should succeed")
         };
         assert_eq!(build(), build(), "replay must be bit-identical");
+    }
+
+    // -----------------------------------------------------------------
+    // channel_from_crosslink / crosslink_columns (N2)
+    // -----------------------------------------------------------------
+
+    /// Hand-built crosslink sample: only `t_et_s`,
+    /// `achieved_info_rate_bps`, `margin_db`, and `occluded` matter to
+    /// the N2 lowering / report columns (the geometry/Doppler columns
+    /// are inert here).
+    fn crosslink_sample(
+        t_et_s: f64,
+        achieved_info_rate_bps: Option<f64>,
+        margin_db: f64,
+        occluded: bool,
+    ) -> CrosslinkSamplePoint {
+        CrosslinkSamplePoint {
+            t_et_s,
+            range_km: 2000.0,
+            range_rate_km_s: 0.0,
+            doppler_hz: 0.0,
+            doppler_rate_hz_s: 0.0,
+            selected_modcod: None,
+            achieved_info_rate_bps,
+            margin_db,
+            occluded,
+        }
+    }
+
+    /// Crosslink result on the default grid: one row per
+    /// `(achieved_info_rate_bps, margin_db, occluded)` tuple at `step_s`
+    /// starting at [`EPOCH_ET_S`].
+    fn crosslink(step_s: f64, rows: &[(Option<f64>, f64, bool)]) -> CrosslinkContactResult {
+        CrosslinkContactResult {
+            windows: Vec::new(),
+            series: rows
+                .iter()
+                .enumerate()
+                .map(|(i, &(rate, margin_db, occluded))| {
+                    crosslink_sample(EPOCH_ET_S + i as f64 * step_s, rate, margin_db, occluded)
+                })
+                .collect(),
+        }
+    }
+
+    /// Default grid: closed flags match gate window membership with
+    /// BOTH endpoints inclusive (including a degenerate single-instant
+    /// window), the identity fields carry through, and the direction is
+    /// HARD-SET to crosslink (never caller-chosen).
+    #[test]
+    fn crosslink_default_grid_gate_membership_and_hard_set_direction() {
+        let step_s = 10.0;
+        let n = 13;
+        let rows: Vec<(Option<f64>, f64, bool)> =
+            (0..n).map(|_| (Some(2.0e6), 3.0, false)).collect();
+        let result = crosslink(step_s, &rows);
+        // Window endpoints ON grid samples (as the PRODUCT — the same
+        // formula the lowering marches) plus a degenerate one-sample
+        // window: i = 2..=5 and i = 10 must be closed.
+        let gate_windows = [
+            window(EPOCH_ET_S + 2.0 * step_s, EPOCH_ET_S + 5.0 * step_s),
+            window(EPOCH_ET_S + 10.0 * step_s, EPOCH_ET_S + 10.0 * step_s),
+        ];
+        let grid = ChannelGrid {
+            start_et_s: EPOCH_ET_S,
+            step_s,
+            sample_count: n,
+            source_step_s: step_s,
+        };
+        let channel = channel_from_crosslink(
+            &result,
+            &gate_windows,
+            grid,
+            1.0,
+            1.0e6,
+            node("sc-a"),
+            node("sc-b"),
+        )
+        .expect("default-grid crosslink lowering should succeed");
+
+        assert_eq!(channel.from, node("sc-a"));
+        assert_eq!(channel.to, node("sc-b"));
+        assert_eq!(channel.direction, LinkDirection::Crosslink);
+        assert_eq!(channel.rate_bps.len(), n);
+        assert_eq!(channel.closed.len(), n);
+        for (i, &closed) in channel.closed.iter().enumerate() {
+            assert_eq!(closed, (2..=5).contains(&i) || i == 10, "closed[{i}]");
+        }
+    }
+
+    /// The crosslink rate column: the C4 modem achieved rate when
+    /// present, the raw information-rate fallback otherwise, BOTH scaled
+    /// by the overhead efficiency — asserted with exact `==` (products
+    /// of exactly representable factors).
+    #[test]
+    fn crosslink_rate_column_modem_present_vs_fallback_with_overhead_scaling() {
+        let step_s = 10.0;
+        let overhead_efficiency = 0.75;
+        let fallback_rate_bps = 1.0e6;
+        // Modem present on the first half of the pass, absent after.
+        let rows: Vec<(Option<f64>, f64, bool)> = (0..8)
+            .map(|i| ((i < 4).then_some(2.0e6), 3.0, false))
+            .collect();
+        let result = crosslink(step_s, &rows);
+        let grid = ChannelGrid {
+            start_et_s: EPOCH_ET_S,
+            step_s,
+            sample_count: 8,
+            source_step_s: step_s,
+        };
+        let channel = channel_from_crosslink(
+            &result,
+            &[window(EPOCH_ET_S, EPOCH_ET_S + 7.0 * step_s)],
+            grid,
+            overhead_efficiency,
+            fallback_rate_bps,
+            node("sc-a"),
+            node("sc-b"),
+        )
+        .expect("crosslink lowering should succeed");
+
+        for (i, &rate) in channel.rate_bps.iter().enumerate() {
+            let expected = if i < 4 {
+                2.0e6 * overhead_efficiency
+            } else {
+                fallback_rate_bps * overhead_efficiency
+            };
+            assert_eq!(rate, expected, "rate_bps[{i}]");
+        }
+    }
+
+    /// The contact and crosslink lowerings share ONE core: identical
+    /// source rate columns on the identical grid produce a bit-identical
+    /// channel (full struct `==`) once the contact path is given the
+    /// same edge identity and direction.
+    #[test]
+    fn crosslink_and_contact_lowerings_share_one_core() {
+        let step_s = 5.0;
+        let rates: Vec<Option<f64>> = (0..9).map(|j| (j % 3 != 0).then_some(1.7e6)).collect();
+        let contact_result = contact(step_s, &rates);
+        let crosslink_rows: Vec<(Option<f64>, f64, bool)> =
+            rates.iter().map(|&rate| (rate, -2.0, false)).collect();
+        let crosslink_result = crosslink(step_s, &crosslink_rows);
+        let gate_windows = [window(EPOCH_ET_S + 10.0, EPOCH_ET_S + 30.0)];
+        let grid = ChannelGrid {
+            start_et_s: EPOCH_ET_S,
+            step_s,
+            sample_count: 9,
+            source_step_s: step_s,
+        };
+        let via_contact = channel_from_contact(
+            &contact_result,
+            &gate_windows,
+            grid,
+            0.9,
+            1.1e6,
+            node("sc-a"),
+            node("sc-b"),
+            LinkDirection::Crosslink,
+        )
+        .expect("contact lowering should succeed");
+        let via_crosslink = channel_from_crosslink(
+            &crosslink_result,
+            &gate_windows,
+            grid,
+            0.9,
+            1.1e6,
+            node("sc-a"),
+            node("sc-b"),
+        )
+        .expect("crosslink lowering should succeed");
+        assert_eq!(via_contact, via_crosslink, "one shared lowering core");
+    }
+
+    /// Explicit finer grid: the crosslink source index is the
+    /// single-home ZOH floor index — each source sample's rate is held
+    /// across its sub-steps and the lookup clamps at the series end.
+    /// Cross-checked BOTH against the hand-computed hold pattern and
+    /// against `zoh_source_index` itself (the never-re-derived
+    /// contract).
+    #[test]
+    fn crosslink_explicit_grid_zoh_holds_source_samples_and_clamps() {
+        let source_step_s = 8.0;
+        let step_s = 2.0;
+        // 4 source samples (offsets 0, 8, 16, 24 s) with distinct rates;
+        // 17 sim samples (offsets 0..=32 s) run one source step PAST the
+        // series end to exercise the clamp.
+        let rows = [
+            (Some(1.0e6), 1.0, false),
+            (Some(2.0e6), 2.0, false),
+            (Some(3.0e6), 3.0, true),
+            (Some(4.0e6), 4.0, false),
+        ];
+        let result = crosslink(source_step_s, &rows);
+        let n = 17;
+        let grid = ChannelGrid {
+            start_et_s: EPOCH_ET_S,
+            step_s,
+            sample_count: n,
+            source_step_s,
+        };
+        let channel = channel_from_crosslink(
+            &result,
+            &[window(EPOCH_ET_S, EPOCH_ET_S + 32.0)],
+            grid,
+            1.0,
+            0.5e6,
+            node("sc-a"),
+            node("sc-b"),
+        )
+        .expect("explicit-grid crosslink lowering should succeed");
+
+        assert_eq!(channel.rate_bps.len(), n);
+        for i in 0..n {
+            // Hand-computed hold pattern: j = floor(i / 4), clamped to 3.
+            let j_expected = (i / 4).min(3);
+            assert_eq!(
+                channel.rate_bps[i],
+                rows[j_expected].0.expect("fixture rates are all Some"),
+                "rate_bps[{i}] should hold source sample {j_expected}"
+            );
+            // And the single-home helper agrees (never re-derived).
+            let j_home = zoh_source_index(i, step_s, source_step_s, rows.len());
+            assert_eq!(j_expected, j_home, "zoh index at sim sample {i}");
+        }
+    }
+
+    /// `crosslink_columns` on the default grid: the report columns are
+    /// the source columns row-for-row (index-identical lookup), margins
+    /// compared with exact `==`.
+    #[test]
+    fn crosslink_columns_default_grid_maps_rows_index_identically() {
+        let step_s = 10.0;
+        let rows = [
+            (Some(2.0e6), 3.5, false),
+            (None, -1.25, true),
+            (Some(1.0e6), 0.0, false),
+            (None, 7.0, true),
+        ];
+        let result = crosslink(step_s, &rows);
+        let grid = ChannelGrid {
+            start_et_s: EPOCH_ET_S,
+            step_s,
+            sample_count: rows.len(),
+            source_step_s: step_s,
+        };
+        let (margin_db, occluded) =
+            crosslink_columns(&result, grid).expect("default-grid columns should succeed");
+
+        assert_eq!(margin_db.len(), rows.len());
+        assert_eq!(occluded.len(), rows.len());
+        for (i, &(_, expected_margin, expected_occluded)) in rows.iter().enumerate() {
+            assert_eq!(margin_db[i], expected_margin, "margin_db[{i}]");
+            assert_eq!(occluded[i], expected_occluded, "occluded[{i}]");
+        }
+    }
+
+    /// `crosslink_columns` on an explicit finer grid: both columns
+    /// follow the single-home ZOH floor index sample-for-sample
+    /// (including the end clamp) — the SAME mapping as the capacity
+    /// lowering, so report and capacity never drift apart.
+    #[test]
+    fn crosslink_columns_explicit_grid_follows_single_home_index() {
+        let source_step_s = 8.0;
+        let step_s = 2.0;
+        let rows = [
+            (Some(1.0e6), 1.0, false),
+            (Some(2.0e6), 2.0, true),
+            (Some(3.0e6), 3.0, false),
+            (Some(4.0e6), 4.0, true),
+        ];
+        let result = crosslink(source_step_s, &rows);
+        let n = 17;
+        let grid = ChannelGrid {
+            start_et_s: EPOCH_ET_S,
+            step_s,
+            sample_count: n,
+            source_step_s,
+        };
+        let (margin_db, occluded) =
+            crosslink_columns(&result, grid).expect("explicit-grid columns should succeed");
+
+        assert_eq!(margin_db.len(), n);
+        assert_eq!(occluded.len(), n);
+        for i in 0..n {
+            let j = zoh_source_index(i, step_s, source_step_s, rows.len());
+            assert_eq!(
+                margin_db[i], rows[j].1,
+                "margin_db[{i}] should follow index {j}"
+            );
+            assert_eq!(
+                occluded[i], rows[j].2,
+                "occluded[{i}] should follow index {j}"
+            );
+        }
+    }
+
+    /// Every crosslink-lowering rejection names the offending field:
+    /// grid scalars, throughput scalars, empty series, default-grid
+    /// length mismatch (naming the CROSSLINK series family), and a
+    /// non-finite series rate (caught by the defensive shape
+    /// re-validation, naming the index).
+    #[test]
+    fn channel_from_crosslink_rejections() {
+        let step_s = 10.0;
+        let rows = [(Some(1.0e6), 3.0, false), (Some(1.0e6), 3.0, false)];
+        let result = crosslink(step_s, &rows);
+        let grid = ChannelGrid {
+            start_et_s: EPOCH_ET_S,
+            step_s,
+            sample_count: 2,
+            source_step_s: step_s,
+        };
+        let lower =
+            |result: &CrosslinkContactResult, grid: ChannelGrid, overhead: f64, fallback: f64| {
+                channel_from_crosslink(
+                    result,
+                    &[],
+                    grid,
+                    overhead,
+                    fallback,
+                    node("sc-a"),
+                    node("sc-b"),
+                )
+            };
+
+        // Grid scalar rules (shared with the contact path).
+        for bad_start in [f64::NAN, f64::INFINITY] {
+            let mut bad = grid;
+            bad.start_et_s = bad_start;
+            expect_validation_error(lower(&result, bad, 1.0, 0.0), &["start_et_s", "finite"]);
+        }
+        for bad_step in [f64::NAN, 0.0, -1.0] {
+            let mut bad = grid;
+            bad.step_s = bad_step;
+            expect_validation_error(lower(&result, bad, 1.0, 0.0), &["step_s", "> 0"]);
+        }
+        for bad_step in [f64::NAN, 0.0, -1.0] {
+            let mut bad = grid;
+            bad.source_step_s = bad_step;
+            expect_validation_error(lower(&result, bad, 1.0, 0.0), &["source_step_s", "> 0"]);
+        }
+        let mut bad = grid;
+        bad.sample_count = 0;
+        expect_validation_error(lower(&result, bad, 1.0, 0.0), &["sample_count", ">= 1"]);
+
+        // Throughput scalar rules (the C6 rule-e bounds).
+        for bad_overhead in [0.0, -0.25, 1.5, f64::NAN, f64::INFINITY] {
+            expect_validation_error(
+                lower(&result, grid, bad_overhead, 0.0),
+                &["overhead_efficiency", "<= 1"],
+            );
+        }
+        for bad_fallback in [-1.0, f64::NAN, f64::INFINITY] {
+            expect_validation_error(
+                lower(&result, grid, 1.0, bad_fallback),
+                &["fallback_rate_bps", ">= 0"],
+            );
+        }
+
+        // Empty source series (naming the crosslink family).
+        let empty = CrosslinkContactResult {
+            windows: Vec::new(),
+            series: Vec::new(),
+        };
+        expect_validation_error(
+            lower(&empty, grid, 1.0, 0.0),
+            &["crosslink series", "non-empty"],
+        );
+
+        // Default-grid length mismatch (step_s == source_step_s but the
+        // series is shorter than the grid).
+        let mut mismatched_grid = grid;
+        mismatched_grid.sample_count = 3;
+        expect_validation_error(
+            lower(&result, mismatched_grid, 1.0, 0.0),
+            &["crosslink series length 2", "sample_count 3"],
+        );
+
+        // A non-finite achieved rate in the series is caught by the
+        // defensive shape re-validation, naming the index.
+        let corrupted = crosslink(
+            step_s,
+            &[(Some(1.0e6), 3.0, false), (Some(f64::NAN), 3.0, false)],
+        );
+        expect_validation_error(lower(&corrupted, grid, 1.0, 0.0), &["rate_bps[1]"]);
+    }
+
+    /// Every `crosslink_columns` rejection names the offending field:
+    /// the same grid-scalar and source-series rules as the channel
+    /// lowering (no throughput scalars — report columns only).
+    #[test]
+    fn crosslink_columns_rejections() {
+        let step_s = 10.0;
+        let rows = [(Some(1.0e6), 3.0, false), (Some(1.0e6), 3.0, false)];
+        let result = crosslink(step_s, &rows);
+        let grid = ChannelGrid {
+            start_et_s: EPOCH_ET_S,
+            step_s,
+            sample_count: 2,
+            source_step_s: step_s,
+        };
+
+        // Grid scalar rules.
+        for bad_start in [f64::NAN, f64::INFINITY] {
+            let mut bad = grid;
+            bad.start_et_s = bad_start;
+            expect_validation_error(crosslink_columns(&result, bad), &["start_et_s", "finite"]);
+        }
+        for bad_step in [f64::NAN, 0.0, -1.0] {
+            let mut bad = grid;
+            bad.step_s = bad_step;
+            expect_validation_error(crosslink_columns(&result, bad), &["step_s", "> 0"]);
+        }
+        for bad_step in [f64::NAN, 0.0, -1.0] {
+            let mut bad = grid;
+            bad.source_step_s = bad_step;
+            expect_validation_error(crosslink_columns(&result, bad), &["source_step_s", "> 0"]);
+        }
+        let mut bad = grid;
+        bad.sample_count = 0;
+        expect_validation_error(crosslink_columns(&result, bad), &["sample_count", ">= 1"]);
+
+        // Empty source series.
+        let empty = CrosslinkContactResult {
+            windows: Vec::new(),
+            series: Vec::new(),
+        };
+        expect_validation_error(
+            crosslink_columns(&empty, grid),
+            &["crosslink series", "non-empty"],
+        );
+
+        // Default-grid length mismatch.
+        let mut mismatched_grid = grid;
+        mismatched_grid.sample_count = 3;
+        expect_validation_error(
+            crosslink_columns(&result, mismatched_grid),
+            &["crosslink series length 2", "sample_count 3"],
+        );
+    }
+
+    /// Bit-identical replay (the REQUIRED N2 determinism invariant):
+    /// two independent crosslink lowerings — channel AND report columns
+    /// — of the same inputs compare equal with `==`.
+    #[test]
+    fn crosslink_lowering_deterministic_replay() {
+        let step_s = 5.0;
+        let build_result = || {
+            let rows: Vec<(Option<f64>, f64, bool)> = (0..9)
+                .map(|j| {
+                    (
+                        (j % 3 != 0).then_some(1.7e6),
+                        0.5 * j as f64 - 2.0,
+                        j % 4 == 0,
+                    )
+                })
+                .collect();
+            crosslink(step_s, &rows)
+        };
+        let grid = ChannelGrid {
+            start_et_s: EPOCH_ET_S,
+            step_s,
+            sample_count: 9,
+            source_step_s: step_s,
+        };
+        let build_channel = || {
+            channel_from_crosslink(
+                &build_result(),
+                &[window(EPOCH_ET_S + 10.0, EPOCH_ET_S + 30.0)],
+                grid,
+                0.9,
+                1.1e6,
+                node("sc-a"),
+                node("sc-b"),
+            )
+            .expect("crosslink lowering should succeed")
+        };
+        assert_eq!(
+            build_channel(),
+            build_channel(),
+            "channel replay must be bit-identical"
+        );
+
+        let build_columns =
+            || crosslink_columns(&build_result(), grid).expect("columns should succeed");
+        assert_eq!(
+            build_columns(),
+            build_columns(),
+            "column replay must be bit-identical"
+        );
     }
 }
