@@ -74,6 +74,21 @@ invariant tested at the data-flow simulation level
 (`comms/simulation/flow.rs`, 1e-12 relative), not a shape invariant of
 the telemetry contract.
 
+Python surface (C10): the frozen `CommsTelemetry` SoA surfaces to
+python one-to-one as numpy channels on the frozen result class
+`CommsSimulationResult`
+(`native/bindings/src/types/comms/results.rs:837` — f64 channels as
+numpy float64 arrays; the core `times_s` channel is exposed under the
+FROZEN python name `times_et_s`, the absolute-TDB suffix shared by the
+sibling result classes, `link_closed`/`transmit_gated` as numpy bool
+arrays, `capacity_bits` as the scalar getter, the summary as scalar
+getters). The C7 empty-Vec-means-absent power group maps to `None` at
+the python boundary: an absent channel getter returns `None`, never an
+empty array (`battery_wh`, `solar_input_w`, `load_w`,
+`transmit_gated`; `transmit_gate_events` returns an empty list when
+absent or never gated). The contract itself is UNCHANGED — the bindings
+read the pub fields as-is.
+
 ## Native Core
 
 ### Source Files
@@ -248,7 +263,7 @@ NEW in C9) — pure interval algebra with these frozen semantics:
 - Transport consumer: the `simulate-comms` `pass` rows carry the
   `per_pass_volume` attribution and the `step` rows mirror the telemetry
   channels one-to-one
-  (`native/config/src/operations/comms.rs:2500` / `:2530` / `:2588`) —
+  (`native/config/src/operations/comms.rs:2492` / `:2522` / `:2580`) —
   [comms.md](comms.md), Cross-References
 - Sibling SoA telemetry contract and the conventions this page
   deliberately contrasts with (relative times, optional channels,
@@ -262,12 +277,30 @@ NEW in C9) — pure interval algebra with these frozen semantics:
   double run emits the `geometric_contact` and `lost_interval` row
   kinds and the per-station efficiency summary from this report —
   [comms.md](comms.md), Cross-References
+- C10 python surface: the telemetry-to-numpy mapping lives on
+  `CommsSimulationResult`
+  (`native/bindings/src/types/comms/results.rs:837`), consumed through
+  `CommsAnalyzer.simulate`
+  (`python/src/leibniz/api/comms/analyzer.py:174`) — see
+  [comms.md](comms.md), section "Transport And User Surface (C10)";
+  the empty-means-absent-to-`None` mapping is locked by
+  `simulation_result_power_channels_none_when_absent`
+  (`cargo test -p native-python`) and
+  `test_power_channels_present_iff_power_passed`
+  (`python/tests/api/comms/test_simulation.py`); the conservation
+  identity is re-asserted through the python facade at 1e-6 bits
+  (`test_conservation_identity`)
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
-  "Data Volume, Recorder, and Data-Flow Simulation (C6) Native Cases"
-  and "ADCS Attitude Coupling (C9) Native Cases";
+  "Data Volume, Recorder, and Data-Flow Simulation (C6) Native Cases",
+  "ADCS Attitude Coupling (C9) Native Cases", and
+  "Comms User Surface and External Validation (C10) Native Cases";
   `native/core/tests/comms_dataflow_c6.rs`,
-  `native/core/tests/comms_adcs_coupling_c9.rs`
+  `native/core/tests/comms_adcs_coupling_c9.rs`,
+  `native/core/tests/comms_golden_c10.rs`
 - Forward references: C7 power gating landed in the PRODUCER (the
   simulation service), not this contract; C9 attitude-driven pointing
   likewise enters the producer while its report lands here
-  (`achieved.rs`); external cross-validation baselines arrive with C10
+  (`achieved.rs`); C10 external cross-validation baselines are LANDED
+  as pending-external-comparison artifacts
+  (`validation/baselines/comms_c10_golden.json`,
+  `comms_c10_python_golden.json` — see the matrix C10 section)

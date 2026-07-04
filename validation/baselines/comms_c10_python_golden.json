@@ -1,0 +1,215 @@
+{
+  "description": "C10 python-side golden baseline: the exact example-13 configuration (X-band LEO downlink to DSS-14) run through CommsAnalyzer.link_budget/contacts over et 0..5400 s at 30 s. Regenerate ONLY after an intended behavior change via LEIBNIZ_REGEN_GOLDEN=1 (see python/tests/api/comms/test_golden.py).",
+  "determinism": "The case uses no stochastic model - the comms pipeline is deterministic by construction; back-to-back in-process runs are asserted bitwise-identical in test_golden.py.",
+  "status": "pending-external-comparison",
+  "status_note": "STK/GMAT cross-checks could not run in this environment; the Leibniz-side numbers are stored for later external comparison (the ADCS M12 policy analog).",
+  "case": {
+    "epoch_et_s": 0.0,
+    "orbit": {
+      "altitude_km": 550.0,
+      "inclination_deg": 51.6,
+      "earth_radius_km": 6378.137,
+      "earth_mu_km3_s2": 398600.435507,
+      "orbit_radius_km": 6928.137,
+      "circular_speed_km_s": 7.585088475283062,
+      "period_s": 5738.99286031766
+    },
+    "propagation": {
+      "time_span_et_s": [
+        0.0,
+        11477.98572063532
+      ],
+      "num_points": 401,
+      "integrator": {
+        "method": "dop853",
+        "rtol": 1e-10,
+        "atol": 1e-12,
+        "max_step": 1e+300,
+        "min_step": 1e-15,
+        "max_steps": 10000000,
+        "order": 4
+      }
+    },
+    "ground_terminal": {
+      "catalog_key": "gs_dss14",
+      "station_id": "DSS-14",
+      "lat_deg": 35.426,
+      "lon_deg": -116.8899,
+      "alt_km": 0.0,
+      "min_elevation_deg": 5.0,
+      "body_name": "earth",
+      "body_radius_km": 6378.137,
+      "antenna_diameter_m": 70.0,
+      "aperture_efficiency": 0.55,
+      "g_over_t_db_k": 61.0,
+      "polarization": "rhcp",
+      "antenna_name": "dish",
+      "receiver_name": "rx"
+    },
+    "spacecraft_comms": {
+      "antenna_name": "hga",
+      "dish_diameter_m": 1.5,
+      "aperture_efficiency": 0.55,
+      "polarization": "rhcp",
+      "transmitter_name": "x-tx",
+      "frequency_hz": 8425000000.0,
+      "rf_power_w": 20.0,
+      "tx_line_loss_db": 1.0
+    },
+    "link": {
+      "direction": "downlink",
+      "transmitter": "x-tx",
+      "receiver": "rx",
+      "bit_rate_bps": 10000000.0,
+      "required_ebn0_db": 2.5
+    },
+    "rf_propagation": {
+      "kind": "itu_analytic",
+      "water_vapor_density_g_m3": 7.5,
+      "rain_rate_mm_h": 0.0,
+      "rain_exceedance_percent": 0.01,
+      "rain_height_km": 4.0,
+      "rain_polarization": "circular"
+    },
+    "modem": {
+      "symbol_rate_hz": 5000000.0,
+      "modcods": [
+        "dvbs2-qpsk-1/2",
+        "dvbs2-qpsk-3/4",
+        "dvbs2-8psk-3/4",
+        "dvbs2-16apsk-3/4"
+      ],
+      "acm": {
+        "kind": "threshold_hysteresis",
+        "up_threshold_db": 5.0,
+        "down_threshold_db": 1.0,
+        "initial_modcod": null
+      }
+    },
+    "central_mu_km3_s2": 398600.435507,
+    "evaluation": {
+      "time_span_et_s": [
+        0.0,
+        5400.0
+      ],
+      "sample_step_s": 30.0,
+      "closure_threshold_db": 0.0
+    },
+    "kernels": [
+      "naif0012.tls",
+      "gm_de440.tpc",
+      "pck00011.tpc",
+      "de440s.bsp",
+      "earth_2025_250826_2125_predict.bpc",
+      "earth_latest_high_prec.bpc"
+    ]
+  },
+  "windows": [
+    {
+      "start_et_s": 2197.163333409822,
+      "end_et_s": 2480.637783815595
+    }
+  ],
+  "series_subsample": {
+    "stride": 10,
+    "times_et_s": [
+      0.0,
+      300.0,
+      600.0,
+      900.0,
+      1200.0,
+      1500.0,
+      1800.0,
+      2100.0,
+      2400.0,
+      2700.0,
+      3000.0,
+      3300.0,
+      3600.0,
+      3900.0,
+      4200.0,
+      4500.0,
+      4800.0,
+      5100.0,
+      5400.0
+    ],
+    "margin_db": [
+      75.47029297837523,
+      76.0619131053459,
+      76.9268850486952,
+      78.12126560303707,
+      79.7399870968238,
+      81.94865639346071,
+      85.03593528793024,
+      89.23976546309802,
+      91.49675409989777,
+      87.43441993611603,
+      83.6859290509633,
+      81.02452666824988,
+      79.1051945630698,
+      77.69574089559015,
+      76.6646013990626,
+      75.9350166689326,
+      75.46104239376538,
+      75.2156249324305,
+      75.1845816999633
+    ],
+    "doppler_hz": [
+      63286.426223850205,
+      91231.6460691304,
+      116543.05435807741,
+      138341.182318084,
+      155529.72196668934,
+      166167.97010854687,
+      164547.68793732068,
+      123276.79262087063,
+      -40434.48160001235,
+      -148229.4733763778,
+      -165460.11003246842,
+      -160035.96766997525,
+      -145781.6592564314,
+      -126186.63840309456,
+      -102752.01403658734,
+      -76495.53257791913,
+      -48310.930696583884,
+      -19069.138083008387,
+      10352.562837632013
+    ],
+    "elevation_rad": [
+      -1.218468605418115,
+      -1.0563033289053834,
+      -0.8919044646912163,
+      -0.7253198676812083,
+      -0.5554661021207133,
+      -0.3795846861832077,
+      -0.19092178130240028,
+      0.021347010193705187,
+      0.1255176621083621,
+      -0.06714882814510757,
+      -0.2677600355397707,
+      -0.4474505834306058,
+      -0.6165835574800297,
+      -0.7792702909145531,
+      -0.9363371910449043,
+      -1.086028475025677,
+      -1.2216627424115405,
+      -1.321871792578723,
+      -1.3377402902888096
+    ]
+  },
+  "summary": {
+    "sample_count": 181,
+    "visible_sample_count": 9,
+    "closed_sample_count": 9,
+    "min_margin_db": 90.8763361222469,
+    "max_margin_db": 91.71793091159958
+  },
+  "tolerances": {
+    "window_epochs_abs_s": 0.001,
+    "margin_abs_db": 1e-06,
+    "doppler_abs_hz": 1e-06,
+    "elevation_abs_rad": 1e-09,
+    "summary_counts": "exact",
+    "margin_summary_abs_db": 1e-06
+  }
+}

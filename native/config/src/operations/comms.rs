@@ -1421,19 +1421,11 @@ fn build_link_budget_output(
         .map(|s| serde_json::to_value(link_budget_row(s)).map_err(CliError::from))
         .collect::<Result<_, _>>()?;
     let visible_sample_count = series.visible_sample_count();
-    let (min_margin_db, max_margin_db) = series
-        .samples
-        .iter()
-        .filter(|s| s.above_min_elevation)
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| {
-            (lo.min(s.breakdown.margin_db), hi.max(s.breakdown.margin_db))
-        });
-    // Guard the fold identities: with zero visible samples there is no
-    // margin to summarize.
-    let (min_margin_db, max_margin_db) = if visible_sample_count > 0 {
-        (json!(min_margin_db), json!(max_margin_db))
-    } else {
-        (Value::Null, Value::Null)
+    // Single home for the above-mask margin fold: the core
+    // `LinkBudgetSeries::margin_summary_db` (None = no visible sample).
+    let (min_margin_db, max_margin_db) = match series.margin_summary_db() {
+        Some((lo, hi)) => (json!(lo), json!(hi)),
+        None => (Value::Null, Value::Null),
     };
     let json = json!({
         "ok": true,

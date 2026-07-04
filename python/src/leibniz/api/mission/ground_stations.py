@@ -22,7 +22,8 @@ class GroundStation:
     body_name: str = "earth"  # parent body catalog key (lowercase)
     body_radius_km: float = 6378.137  # equatorial radius of the parent body (km)
 
-    # -- Optional RF metadata (additive; not lowered to native until C1) -----
+    # -- Optional RF metadata (feeds terminal_from_catalog in
+    # api/comms/specs.py; to_native() below stays geometry-only) -----------
     # Representative values only: RF performance is strongly band- and
     # configuration-dependent. DSN G/T and EIRP figures are taken from DSN
     # Telecommunications Link Design Handbook 810-005 (modules 101/104):
@@ -32,6 +33,12 @@ class GroundStation:
     antenna_diameter_m: float | None = None  # main reflector diameter (m)
     bands: tuple[str, ...] = ()  # supported bands, e.g. ("S", "X", "Ka")
     g_over_t_db_k: float | None = None  # representative receive G/T (dB/K)
+    # Band letter the g_over_t_db_k figure applies to (all DSN catalog
+    # G/T figures are 810-005 X-band values); terminal_from_catalog
+    # rejects a frequency outside this band so an X-band-only composite
+    # G/T is never silently applied to, say, an S-band link. None means
+    # unconstrained (set it when overriding g_over_t_db_k per band).
+    g_over_t_band: str | None = None
     eirp_dbw: float | None = None  # representative transmit EIRP (dBW)
 
     def to_native(self):
@@ -53,22 +60,22 @@ class GroundStation:
 # ---------------------------------------------------------------------------
 _RAW_DSN: dict[str, dict[str, Any]] = {
     "gs_dss13": {"name": "DSS-13 (34m)", "code": "DSS-13", "spice_id": 399013, "station_complex": "Goldstone", "network": "DSN", "lat_deg": 35.2478, "lon_deg": -116.7945, "antenna_diameter_m": 34.0, "bands": ("X", "Ka")},
-    "gs_dss14": {"name": "DSS-14 (70m)", "code": "DSS-14", "spice_id": 399014, "station_complex": "Goldstone", "network": "DSN", "lat_deg": 35.4260, "lon_deg": -116.8899, "antenna_diameter_m": 70.0, "bands": ("S", "X"), "g_over_t_db_k": 61.0, "eirp_dbw": 116.0},
+    "gs_dss14": {"name": "DSS-14 (70m)", "code": "DSS-14", "spice_id": 399014, "station_complex": "Goldstone", "network": "DSN", "lat_deg": 35.4260, "lon_deg": -116.8899, "antenna_diameter_m": 70.0, "bands": ("S", "X"), "g_over_t_db_k": 61.0, "g_over_t_band": "X", "eirp_dbw": 116.0},
     "gs_dss15": {"name": "DSS-15 (34m)", "code": "DSS-15", "spice_id": 399015, "station_complex": "Goldstone", "network": "DSN", "lat_deg": 35.4219, "lon_deg": -116.8873, "antenna_diameter_m": 34.0, "bands": ("S", "X")},
-    "gs_dss24": {"name": "DSS-24 (34m)", "code": "DSS-24", "spice_id": 399024, "station_complex": "Goldstone", "network": "DSN", "lat_deg": 35.3399, "lon_deg": -116.8747, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "eirp_dbw": 109.0},
-    "gs_dss25": {"name": "DSS-25 (34m)", "code": "DSS-25", "spice_id": 399025, "station_complex": "Goldstone", "network": "DSN", "lat_deg": 35.3381, "lon_deg": -116.8780, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "eirp_dbw": 109.0},
-    "gs_dss26": {"name": "DSS-26 (34m)", "code": "DSS-26", "spice_id": 399026, "station_complex": "Goldstone", "network": "DSN", "lat_deg": 35.3375, "lon_deg": -116.8735, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "eirp_dbw": 109.0},
-    "gs_dss34": {"name": "DSS-34 (34m)", "code": "DSS-34", "spice_id": 399034, "station_complex": "Canberra", "network": "DSN", "lat_deg": -35.3984, "lon_deg": 148.9819, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "eirp_dbw": 109.0},
-    "gs_dss35": {"name": "DSS-35 (34m)", "code": "DSS-35", "spice_id": 399035, "station_complex": "Canberra", "network": "DSN", "lat_deg": -35.3953, "lon_deg": 148.9788, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "eirp_dbw": 109.0},
+    "gs_dss24": {"name": "DSS-24 (34m)", "code": "DSS-24", "spice_id": 399024, "station_complex": "Goldstone", "network": "DSN", "lat_deg": 35.3399, "lon_deg": -116.8747, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "g_over_t_band": "X", "eirp_dbw": 109.0},
+    "gs_dss25": {"name": "DSS-25 (34m)", "code": "DSS-25", "spice_id": 399025, "station_complex": "Goldstone", "network": "DSN", "lat_deg": 35.3381, "lon_deg": -116.8780, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "g_over_t_band": "X", "eirp_dbw": 109.0},
+    "gs_dss26": {"name": "DSS-26 (34m)", "code": "DSS-26", "spice_id": 399026, "station_complex": "Goldstone", "network": "DSN", "lat_deg": 35.3375, "lon_deg": -116.8735, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "g_over_t_band": "X", "eirp_dbw": 109.0},
+    "gs_dss34": {"name": "DSS-34 (34m)", "code": "DSS-34", "spice_id": 399034, "station_complex": "Canberra", "network": "DSN", "lat_deg": -35.3984, "lon_deg": 148.9819, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "g_over_t_band": "X", "eirp_dbw": 109.0},
+    "gs_dss35": {"name": "DSS-35 (34m)", "code": "DSS-35", "spice_id": 399035, "station_complex": "Canberra", "network": "DSN", "lat_deg": -35.3953, "lon_deg": 148.9788, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "g_over_t_band": "X", "eirp_dbw": 109.0},
     # DSS-36 is a physically distinct BWG antenna ~NW of DSS-35 at CDSCC; coordinates are approximate/representative (spherical-body catalog).
-    "gs_dss36": {"name": "DSS-36 (34m)", "code": "DSS-36", "spice_id": 399036, "station_complex": "Canberra", "network": "DSN", "lat_deg": -35.3949, "lon_deg": 148.9780, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "eirp_dbw": 109.0},
-    "gs_dss43": {"name": "DSS-43 (70m)", "code": "DSS-43", "spice_id": 399043, "station_complex": "Canberra", "network": "DSN", "lat_deg": -35.4022, "lon_deg": 148.9813, "antenna_diameter_m": 70.0, "bands": ("S", "X"), "g_over_t_db_k": 61.0, "eirp_dbw": 116.0},
+    "gs_dss36": {"name": "DSS-36 (34m)", "code": "DSS-36", "spice_id": 399036, "station_complex": "Canberra", "network": "DSN", "lat_deg": -35.3949, "lon_deg": 148.9780, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "g_over_t_band": "X", "eirp_dbw": 109.0},
+    "gs_dss43": {"name": "DSS-43 (70m)", "code": "DSS-43", "spice_id": 399043, "station_complex": "Canberra", "network": "DSN", "lat_deg": -35.4022, "lon_deg": 148.9813, "antenna_diameter_m": 70.0, "bands": ("S", "X"), "g_over_t_db_k": 61.0, "g_over_t_band": "X", "eirp_dbw": 116.0},
     "gs_dss45": {"name": "DSS-45 (34m)", "code": "DSS-45", "spice_id": 399045, "station_complex": "Canberra", "network": "DSN", "lat_deg": -35.3997, "lon_deg": 148.9777, "antenna_diameter_m": 34.0, "bands": ("S", "X")},
-    "gs_dss53": {"name": "DSS-53 (34m)", "code": "DSS-53", "spice_id": 399053, "station_complex": "Madrid", "network": "DSN", "lat_deg": 40.4273, "lon_deg": -4.2490, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "eirp_dbw": 109.0},
-    "gs_dss54": {"name": "DSS-54 (34m)", "code": "DSS-54", "spice_id": 399054, "station_complex": "Madrid", "network": "DSN", "lat_deg": 40.4271, "lon_deg": -4.2509, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "eirp_dbw": 109.0},
-    "gs_dss55": {"name": "DSS-55 (34m)", "code": "DSS-55", "spice_id": 399055, "station_complex": "Madrid", "network": "DSN", "lat_deg": 40.4266, "lon_deg": -4.2521, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "eirp_dbw": 109.0},
-    "gs_dss56": {"name": "DSS-56 (34m)", "code": "DSS-56", "spice_id": 399056, "station_complex": "Madrid", "network": "DSN", "lat_deg": 40.4253, "lon_deg": -4.2465, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "eirp_dbw": 109.0},
-    "gs_dss63": {"name": "DSS-63 (70m)", "code": "DSS-63", "spice_id": 399063, "station_complex": "Madrid", "network": "DSN", "lat_deg": 40.4314, "lon_deg": -4.2480, "antenna_diameter_m": 70.0, "bands": ("S", "X"), "g_over_t_db_k": 61.0, "eirp_dbw": 116.0},
+    "gs_dss53": {"name": "DSS-53 (34m)", "code": "DSS-53", "spice_id": 399053, "station_complex": "Madrid", "network": "DSN", "lat_deg": 40.4273, "lon_deg": -4.2490, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "g_over_t_band": "X", "eirp_dbw": 109.0},
+    "gs_dss54": {"name": "DSS-54 (34m)", "code": "DSS-54", "spice_id": 399054, "station_complex": "Madrid", "network": "DSN", "lat_deg": 40.4271, "lon_deg": -4.2509, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "g_over_t_band": "X", "eirp_dbw": 109.0},
+    "gs_dss55": {"name": "DSS-55 (34m)", "code": "DSS-55", "spice_id": 399055, "station_complex": "Madrid", "network": "DSN", "lat_deg": 40.4266, "lon_deg": -4.2521, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "g_over_t_band": "X", "eirp_dbw": 109.0},
+    "gs_dss56": {"name": "DSS-56 (34m)", "code": "DSS-56", "spice_id": 399056, "station_complex": "Madrid", "network": "DSN", "lat_deg": 40.4253, "lon_deg": -4.2465, "antenna_diameter_m": 34.0, "bands": ("S", "X", "Ka"), "g_over_t_db_k": 54.0, "g_over_t_band": "X", "eirp_dbw": 109.0},
+    "gs_dss63": {"name": "DSS-63 (70m)", "code": "DSS-63", "spice_id": 399063, "station_complex": "Madrid", "network": "DSN", "lat_deg": 40.4314, "lon_deg": -4.2480, "antenna_diameter_m": 70.0, "bands": ("S", "X"), "g_over_t_db_k": 61.0, "g_over_t_band": "X", "eirp_dbw": 116.0},
     "gs_dss65": {"name": "DSS-65 (34m)", "code": "DSS-65", "spice_id": 399065, "station_complex": "Madrid", "network": "DSN", "lat_deg": 40.4275, "lon_deg": -4.2548, "antenna_diameter_m": 34.0, "bands": ("S", "X")},
 }
 

@@ -8,6 +8,7 @@
 //! [`crate::modules`].
 
 pub mod analysis;
+pub mod comms;
 pub mod dynamics;
 pub mod environment;
 pub mod mission;
@@ -140,6 +141,33 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<dynamics::trajectory::Trajectory>()?;
     m.add_class::<dynamics::trajectory::PyFrame>()?;
     m.add_class::<environment::spice_result::SpiceBodyStates>()?;
+    m.add_class::<comms::specs::GainPattern>()?;
+    m.add_class::<comms::specs::Antenna>()?;
+    m.add_class::<comms::specs::Transmitter>()?;
+    m.add_class::<comms::specs::Receiver>()?;
+    m.add_class::<comms::specs::Transponder>()?;
+    m.add_class::<comms::specs::CommsSubsystem>()?;
+    m.add_class::<comms::specs::GroundTerminal>()?;
+    m.add_class::<comms::specs::LinkSelection>()?;
+    m.add_class::<comms::specs::RfPropagation>()?;
+    m.add_class::<comms::specs::AttitudeTelemetry>()?;
+    m.add_class::<comms::specs::Recorder>()?;
+    m.add_class::<comms::specs::DataGeneration>()?;
+    m.add_class::<comms::specs::ScheduleSpacecraft>()?;
+    m.add_class::<comms::modem::TrackingLimits>()?;
+    m.add_class::<comms::modem::Acm>()?;
+    m.add_class::<comms::modem::Modem>()?;
+    m.add_class::<comms::power::SolarArray>()?;
+    m.add_class::<comms::power::Battery>()?;
+    m.add_class::<comms::power::Loads>()?;
+    m.add_class::<comms::power::PowerSubsystem>()?;
+    m.add_class::<comms::results::CommsLinkBudgetResult>()?;
+    m.add_class::<comms::results::CommsContactsResult>()?;
+    m.add_class::<comms::results::ScheduledContact>()?;
+    m.add_class::<comms::results::RejectedOpportunity>()?;
+    m.add_class::<comms::results::StationUtilization>()?;
+    m.add_class::<comms::results::CommsScheduleResult>()?;
+    m.add_class::<comms::results::CommsSimulationResult>()?;
     Ok(())
 }
 
@@ -183,6 +211,58 @@ mod tests {
                 module.getattr("PyImpulsiveBurn").is_ok(),
                 "types::register should export the canonical impulsive-burn DTO"
             );
+        });
+    }
+
+    #[test]
+    fn register_exports_comms_dtos() {
+        // FROZEN C10 python names: every comms DTO class must be
+        // registered on the extension module.
+        const EXPECTED_COMMS_NAMES: &[&str] = &[
+            // specs
+            "GainPattern",
+            "Antenna",
+            "Transmitter",
+            "Receiver",
+            "Transponder",
+            "CommsSubsystem",
+            "GroundTerminal",
+            "LinkSelection",
+            "RfPropagation",
+            "AttitudeTelemetry",
+            "Recorder",
+            "DataGeneration",
+            "ScheduleSpacecraft",
+            // modem
+            "TrackingLimits",
+            "Acm",
+            "Modem",
+            // power
+            "SolarArray",
+            "Battery",
+            "Loads",
+            "PowerSubsystem",
+            // results
+            "CommsLinkBudgetResult",
+            "CommsContactsResult",
+            "ScheduledContact",
+            "RejectedOpportunity",
+            "StationUtilization",
+            "CommsScheduleResult",
+            "CommsSimulationResult",
+        ];
+
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "_test_comms_types").expect("module should build");
+            register(&module).expect("type registration should succeed");
+
+            for name in EXPECTED_COMMS_NAMES {
+                assert!(
+                    module.getattr(name).is_ok(),
+                    "types::register should export the comms DTO '{name}'"
+                );
+            }
         });
     }
 }
