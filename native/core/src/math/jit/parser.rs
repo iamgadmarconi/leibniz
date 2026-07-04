@@ -384,6 +384,14 @@ impl Parser {
                     }
                     self.advance();
                     if let Token::Number(idx) = self.peek().clone() {
+                        // Reject non-integer (and unrepresentable) indices
+                        // instead of silently truncating: `y[10.9]` must be
+                        // a parse error, never a read of slot 10.
+                        if idx.fract() != 0.0 || !(0.0..=(usize::MAX as f64)).contains(&idx) {
+                            return Err(JitParseError::ExpectedToken {
+                                expected: format!("integer index inside y[...], found {idx}"),
+                            });
+                        }
                         let i = idx as usize;
                         self.advance();
                         self.expect_rbracket()?;
@@ -470,4 +478,31 @@ pub fn parse(input: &str) -> Result<Ast, JitParseError> {
         });
     }
     Ok(ast)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ast, parse};
+
+    #[test]
+    fn integer_y_index_parses_to_the_exact_slot() {
+        match parse("y[10]").expect("y[10] parses") {
+            Ast::VarY(index) => assert_eq!(index, 10),
+            other => panic!("expected VarY, got {other:?}"),
+        }
+    }
+
+    /// A fractional index must be a parse error, never a silent floor
+    /// truncation (`y[10.9]` reading slot 10).
+    #[test]
+    fn fractional_y_index_is_a_parse_error() {
+        for source in ["y[10.9]", "y[4.5]", "y[0.1]"] {
+            let err = parse(source).expect_err("fractional index must not parse");
+            let message = err.to_string();
+            assert!(
+                message.contains("integer index"),
+                "{source}: message must demand an integer index: {message}",
+            );
+        }
+    }
 }

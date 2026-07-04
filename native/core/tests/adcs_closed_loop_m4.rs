@@ -13,9 +13,9 @@
 
 use native_core::{
     adcs::{
-        AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService, ControllerConfig,
-        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
-        WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
+        ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
+        PdGains, SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     math::numerics::quaternion::{
@@ -73,6 +73,7 @@ fn wheel_suite() -> ActuatorSuiteSpec {
         magnetorquers: Vec::new(),
         magnetic_field: None,
         rcs: None,
+        cmgs: Vec::new(),
     }
 }
 
@@ -130,13 +131,18 @@ fn request(
         control_dt_s,
         tick_count,
         estimator: EstimatorConfig::PerfectNav,
+        sensors: SensorSuiteSpec::default(),
+        environment: AocsEnvironmentSpec::default(),
         guidance,
-        guidance_targets: None,
         controller: ControllerConfig::QuaternionFeedbackPd { gains: pd_gains() },
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
         integrator: AocsSimulationRequest::default_integrator(),
+        slew: None,
+        cmg_allocator: None,
+        momentum_manager: None,
+        coupled: None,
         seed: 42,
     }
 }

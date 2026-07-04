@@ -341,7 +341,8 @@ fn dsn_810_005_style_xband_downlink_budget_terms() {
         (
             "cn0 = eirp - fspl - atm - pol + G/T - k",
             b.cn0_dbhz,
-            b.eirp_dbw - b.fspl_db - b.atmospheric_db - b.polarization_db + b.g_over_t_db_k
+            b.eirp_dbw - b.fspl_db - b.atmospheric_db - b.polarization_db
+                + b.g_over_t_db_k
                 + MINUS_BOLTZMANN_DBW_PER_K_HZ,
         ),
         (

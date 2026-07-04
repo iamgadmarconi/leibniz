@@ -14,16 +14,17 @@
 //! `boresight_b` onto `target_dir_i` (roll about the boresight pinned by
 //! that choice), constant across ticks.
 //!
-//! AntennaAlign is the fixed-inertial-direction sibling of the C9
-//! closed-loop tracking modes; the moving-station oracle lives in
-//! `adcs_ground_station_track_c9.rs` (GroundStationTrack through the
-//! GuidanceTargetQuery env extension of GuidanceContext).
+//! AntennaAlign is the fixed-inertial-direction sibling of the folded
+//! ground-tracking coupling; the moving-station oracle lives in
+//! `adcs_ground_station_track_c9.rs`, which drives the M6
+//! `GroundTargetTrack` mode (the C9 `GroundStationTrack` was folded into
+//! it) through the same closed loop.
 
 use native_core::{
     adcs::{
-        AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService, ControllerConfig,
-        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
-        WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
+        ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
+        PdGains, SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     math::numerics::{
@@ -86,6 +87,7 @@ fn wheel_suite() -> ActuatorSuiteSpec {
             .collect(),
         magnetorquers: Vec::new(),
         magnetic_field: None,
+        cmgs: Vec::new(),
         rcs: None,
     }
 }
@@ -144,13 +146,18 @@ fn request(
         control_dt_s,
         tick_count,
         estimator: EstimatorConfig::PerfectNav,
+        sensors: SensorSuiteSpec::default(),
+        environment: AocsEnvironmentSpec::default(),
         guidance,
-        guidance_targets: None,
         controller: ControllerConfig::QuaternionFeedbackPd { gains: pd_gains() },
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
         integrator: AocsSimulationRequest::default_integrator(),
+        slew: None,
+        cmg_allocator: None,
+        momentum_manager: None,
+        coupled: None,
         seed: 42,
     }
 }

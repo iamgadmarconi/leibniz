@@ -9,13 +9,13 @@
 # activated venv).
 PYO3_PYTHON = { value = ".venv/bin/python", relative = true }
 
-# `PYO3_PYTHON` only covers build time. When `cargo test -p native-python`
-# runs, the test binaries embed the venv's *base* interpreter, and CPython's
-# embedded path computation does not activate the venv, so its site-packages
-# (numpy, ...) are invisible unless the venv is on PATH. Point PYTHONPATH at
-# the venv's site-packages so the embedded interpreter can import numpy
-# without requiring an activated venv. Keep the version segment in sync with
-# the interpreter recorded in `.venv/pyvenv.cfg`.
+# The `native-python` unit tests embed the interpreter via `Python::initialize`.
+# An embedded interpreter derives sys.path from the *base* Python installation
+# (e.g. the Homebrew framework backing the venv), not from the venv, so imports
+# of venv-installed packages such as numpy fail unless the venv site-packages
+# directory is on PYTHONPATH. `relative = true` resolves against the workspace
+# root; keep this in sync with the venv's Python minor version. This env var is
+# not force-set, so an externally configured PYTHONPATH still wins.
 PYTHONPATH = { value = ".venv/lib/python3.14/site-packages", relative = true }
 
 # The bindings crate (`native-python`) builds PyO3 with the `extension-module`

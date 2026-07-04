@@ -97,10 +97,7 @@ fn conftest_kernel_paths(kernel_dir: &Path) -> Vec<PathBuf> {
                 entries
                     .flatten()
                     .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .is_some_and(|n| matcher(&n.to_string_lossy()))
-                    })
+                    .filter(|p| p.file_name().is_some_and(|n| matcher(&n.to_string_lossy())))
                     .collect()
             })
             .unwrap_or_default();
@@ -326,8 +323,12 @@ fn config_op_reproduces_python_golden_on_shared_fixture() {
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
     let spec = spec_from_case(&baseline["case"]);
-    let out = comms::run_comms_link_budget(spec, ctx, Backend::Full)
-        .unwrap_or_else(|e| panic!("comms-link-budget should run: {} at {:?}", e.message, e.path));
+    let out = comms::run_comms_link_budget(spec, ctx, Backend::Full).unwrap_or_else(|e| {
+        panic!(
+            "comms-link-budget should run: {} at {:?}",
+            e.message, e.path
+        )
+    });
     let rows = out.rows.as_deref().expect("link budget rows");
 
     // Summary counts EXACT against the python golden summary.

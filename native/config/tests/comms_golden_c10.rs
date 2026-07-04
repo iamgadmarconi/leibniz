@@ -400,8 +400,8 @@ fn canonical_string(out: &OperationOutput) -> String {
 fn tolerance_for_key(key: &str) -> f64 {
     let is_bits = key.contains("bits");
     let is_rate = key.ends_with("_km_s") || key.ends_with("_hz_s");
-    let is_epoch_or_duration = !is_rate
-        && (key.ends_with("_et_s") || key.ends_with("_epoch_et") || key.ends_with("_s"));
+    let is_epoch_or_duration =
+        !is_rate && (key.ends_with("_et_s") || key.ends_with("_epoch_et") || key.ends_with("_s"));
     if is_bits || is_epoch_or_duration {
         1e-6
     } else {

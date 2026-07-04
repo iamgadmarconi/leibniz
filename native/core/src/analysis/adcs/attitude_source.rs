@@ -8,11 +8,14 @@
 //! everywhere (`epoch_et_s` anchors the relative telemetry `times_s` onto
 //! the absolute `et` axis; UTC only at the SPICE boundary).
 //!
-//! ADCS-M11 convergence note: this seam is shared with the ADCS branch's
-//! M11 `achieved_access` machinery — comms C9 lands it first and
-//! generalizes the boolean FOV cone to a gain-pattern margin. Keep this
-//! trait surface identical when the branches merge; coordinate rather
-//! than fork a second attitude-sampling trait.
+//! Single home for attitude sampling, shared by the comms C9 link
+//! pointing-loss engine AND the ADCS M11 `achieved_access` payload
+//! machinery (unified on merge): `achieved_access` imports the
+//! [`AttitudeSource`] trait, [`TelemetryAttitudeSource`], and
+//! [`AttitudeChannel`] from here rather than defining its own. The payload
+//! tier maps `attitude_at`'s `Err` (out-of-span) onto its fail-safe "no
+//! access" (`f64::INFINITY`) switching value. Do not fork a second
+//! attitude-sampling trait.
 
 use crate::{
     analysis::adcs::AdcsTelemetryView,
@@ -59,7 +62,18 @@ pub trait AttitudeSource: Send + Sync + core::fmt::Debug {
     fn time_bounds(&self) -> (f64, f64);
 }
 
-/// Telemetry-backed attitude source: slerps the true-attitude channel of
+/// Which telemetry attitude channel a [`TelemetryAttitudeSource`] samples
+/// (ADCS M11 payload achieved-access selects between the flown and the
+/// commanded attitude; the comms C9 default is the flown/true channel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttitudeChannel {
+    /// The truth attitude channel (`q_true_bi`).
+    True,
+    /// The commanded/reference attitude channel (`q_ref_bi`).
+    Commanded,
+}
+
+/// Telemetry-backed attitude source: slerps the selected attitude channel of
 /// an [`AdcsTelemetryView`] (anchored at an absolute epoch) between
 /// samples.
 ///
@@ -144,14 +158,32 @@ impl TelemetryAttitudeSource {
     }
 
     /// Build from the true-attitude channel (`times_s`, `q_true_bi`) of a
-    /// telemetry view anchored at `epoch_et_s`.
+    /// telemetry view anchored at `epoch_et_s` (the comms C9 default).
+    ///
+    /// Convenience wrapper over [`Self::from_view_channel`] with
+    /// [`AttitudeChannel::True`].
+    pub fn new(view: &AdcsTelemetryView, epoch_et_s: f64) -> LeibnizResult<Self> {
+        Self::from_view_channel(view, AttitudeChannel::True, epoch_et_s)
+    }
+
+    /// Build from a chosen attitude `channel` of a telemetry view anchored
+    /// at `epoch_et_s` (the ADCS M11 payload tier samples both the flown
+    /// `True` and the `Commanded` channels).
     ///
     /// Calls [`AdcsTelemetryView::validate`] first, then delegates to
     /// [`Self::from_samples`]. The view is read-only here — the frozen M0
     /// telemetry contract is consumed, never extended.
-    pub fn new(view: &AdcsTelemetryView, epoch_et_s: f64) -> LeibnizResult<Self> {
+    pub fn from_view_channel(
+        view: &AdcsTelemetryView,
+        channel: AttitudeChannel,
+        epoch_et_s: f64,
+    ) -> LeibnizResult<Self> {
         view.validate()?;
-        Self::from_samples(view.times_s.clone(), view.q_true_bi.clone(), epoch_et_s)
+        let quats = match channel {
+            AttitudeChannel::True => &view.q_true_bi,
+            AttitudeChannel::Commanded => &view.q_ref_bi,
+        };
+        Self::from_samples(view.times_s.clone(), quats.clone(), epoch_et_s)
     }
 }
 
@@ -186,10 +218,10 @@ impl AttitudeSource for TelemetryAttitudeSource {
         // the last node — the only case where i+1 could overflow — was
         // returned above), so u is strictly inside (0, 1).
         let u = (t - self.times_et_s[i]) / (self.times_et_s[i + 1] - self.times_et_s[i]);
-        quat_slerp(self.q_bi[i], self.q_bi[i + 1], u).ok_or_else(|| {
+        quat_slerp(self.q_bi[i], self.q_bi[i + 1], u).map_err(|e| {
             LeibnizError::validation(format!(
                 "TelemetryAttitudeSource::attitude_at: slerp between samples {i} and {} failed \
-                 for epoch_et_s = {epoch_et_s} (u = {u})",
+                 for epoch_et_s = {epoch_et_s} (u = {u}): {e}",
                 i + 1,
             ))
         })
@@ -206,7 +238,9 @@ impl AttitudeSource for TelemetryAttitudeSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::numerics::quaternion::{quat_angle, quat_error, quat_from_axis_angle};
+    use crate::math::numerics::quaternion::{
+        quat_angle, quat_error, quat_from_axis_angle, quat_mul,
+    };
 
     /// Unit rotation axis for the constant-rate fixture (exactly unit in
     /// reals: 0.36² + 0.48² + 0.8² = 1).
@@ -404,6 +438,46 @@ mod tests {
         assert_validation_containing(
             TelemetryAttitudeSource::new(&invalid, 500.0),
             &["AdcsTelemetryView", "q_true_bi"],
+        );
+    }
+
+    #[test]
+    fn from_view_channel_selects_true_vs_commanded() {
+        // The ADCS M11 payload tier samples BOTH channels: True must pick
+        // q_true_bi, Commanded must pick q_ref_bi. Offset the commanded
+        // channel by a fixed rotation so the two genuinely differ.
+        let mut view = constant_rate_view();
+        let offset = quat_from_axis_angle([0.0, 0.0, 1.0], 0.5).unwrap();
+        view.q_ref_bi = view
+            .q_true_bi
+            .iter()
+            .map(|&q| quat_mul(offset, q))
+            .collect();
+        view.validate().expect("fixture view is valid");
+        assert!(
+            quat_angle(quat_error(view.q_true_bi[0], view.q_ref_bi[0])) > 0.4,
+            "fixture channels must differ so the selection is non-vacuous",
+        );
+
+        let epoch = 100.0;
+        let true_src =
+            TelemetryAttitudeSource::from_view_channel(&view, AttitudeChannel::True, epoch)
+                .expect("true channel builds");
+        let cmd_src =
+            TelemetryAttitudeSource::from_view_channel(&view, AttitudeChannel::Commanded, epoch)
+                .expect("commanded channel builds");
+
+        // A node-hit at the first sample returns the SELECTED channel bitwise.
+        let t0 = epoch + view.times_s[0];
+        assert_quat_bits_equal(
+            true_src.attitude_at(t0).unwrap(),
+            view.q_true_bi[0],
+            "true channel node 0",
+        );
+        assert_quat_bits_equal(
+            cmd_src.attitude_at(t0).unwrap(),
+            view.q_ref_bi[0],
+            "commanded channel node 0",
         );
     }
 }

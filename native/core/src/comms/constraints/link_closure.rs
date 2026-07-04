@@ -313,8 +313,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        analysis::access::{CompositeConstraint, RangeConstraint},
-        analysis::adcs::AttitudeSource,
+        analysis::{
+            access::{CompositeConstraint, RangeConstraint},
+            adcs::AttitudeSource,
+        },
         comms::link::pattern::GainPattern,
         environment::{
             bodies::BodyRegistry,
@@ -907,12 +909,8 @@ mod tests {
     fn off_x_pointing(angle_rad: f64, end: PointedEnd) -> AttitudePointing {
         let q_bi =
             quat_from_axis_angle([0.0, 0.0, 1.0], angle_rad).expect("axis-angle quat builds");
-        AttitudePointing::new(
-            Arc::new(MockAttitudeSource { q_bi }),
-            [1.0, 0.0, 0.0],
-            end,
-        )
-        .expect("pointing should build")
+        AttitudePointing::new(Arc::new(MockAttitudeSource { q_bi }), [1.0, 0.0, 0.0], end)
+            .expect("pointing should build")
     }
 
     /// MILESTONE KEY TEST (constraint form): tilting the transmit
@@ -1087,8 +1085,8 @@ mod tests {
                 let observer = observer_at_elevation(el_rad, range_km);
                 let observer_pos = [observer[0], observer[1], observer[2]];
 
-                let combined = itu_constraint(threshold_db)
-                    .with_attitude_pointing(pointing.clone());
+                let combined =
+                    itu_constraint(threshold_db).with_attitude_pointing(pointing.clone());
                 let g_both = combined.g(0.0, &observer, &target, ctx);
 
                 // In-test mirror of BOTH terms on one LinkSample.
@@ -1096,8 +1094,7 @@ mod tests {
                 let up = scale3(GROUND_TARGET_KM, 1.0 / norm3(GROUND_TARGET_KM));
                 let sin_el = (dot3(sub3(observer_pos, GROUND_TARGET_KM), up) / derived_range_km)
                     .clamp(-1.0, 1.0);
-                let atmospheric_db =
-                    model.attenuation_db(budget.frequency_hz(), sin_el.asin());
+                let atmospheric_db = model.attenuation_db(budget.frequency_hz(), sin_el.asin());
                 let los_i = sub3(GROUND_TARGET_KM, observer_pos);
                 let theta = off_boresight_rad(QUAT_IDENTITY, [1.0, 0.0, 0.0], los_i);
                 let expected_margin_db = budget

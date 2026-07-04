@@ -77,6 +77,57 @@ fn example_propagate(_operation: &str) -> Option<Value> {
     Some(crate::operations::propagate::example())
 }
 
+fn run_adcs(
+    _operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    crate::operations::adcs::run(spec, ctx, backend)
+}
+
+fn validate_adcs(_operation: &str, spec: Value) -> Result<(), CliError> {
+    crate::operations::adcs::validate(spec)
+}
+
+fn example_adcs(_operation: &str) -> Option<Value> {
+    Some(crate::operations::adcs::example())
+}
+
+fn run_assess(
+    _operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    crate::operations::assess::run(spec, ctx, backend)
+}
+
+fn validate_assess(_operation: &str, spec: Value) -> Result<(), CliError> {
+    crate::operations::assess::validate(spec)
+}
+
+fn example_assess(_operation: &str) -> Option<Value> {
+    Some(crate::operations::assess::example())
+}
+
+fn run_rpo(
+    _operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    crate::operations::rpo::run(spec, ctx, backend)
+}
+
+fn validate_rpo(_operation: &str, spec: Value) -> Result<(), CliError> {
+    crate::operations::rpo::validate(spec)
+}
+
+fn example_rpo(_operation: &str) -> Option<Value> {
+    Some(crate::operations::rpo::example())
+}
+
 fn run_unimplemented_transfer(
     operation: &str,
     _spec: Value,
@@ -130,6 +181,45 @@ pub fn operations() -> &'static [OperationInfo] {
             example: example_propagate,
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::PropagationDto>,
+        },
+        // ADCS
+        OperationInfo {
+            operation: "simulate-adcs",
+            domain: "adcs",
+            summary: "Closed-loop AOCS attitude simulation (truth dynamics + FSW pipeline) from a JSON spec",
+            needs_spice: false,
+            implemented: true,
+            run: run_adcs,
+            validate: validate_adcs,
+            example: example_adcs,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::adcs::AdcsSimulationDto>,
+        },
+        // RPO
+        OperationInfo {
+            operation: "simulate-rpo",
+            domain: "rpo",
+            summary: "Closed-loop RPO simulation (target ephemeris + chaser 6DOF FSW + translational guidance) from a JSON spec",
+            needs_spice: false,
+            implemented: true,
+            run: run_rpo,
+            validate: validate_rpo,
+            example: example_rpo,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::rpo::RpoSimulationDto>,
+        },
+        // Payload assessment
+        OperationInfo {
+            operation: "assess-payload",
+            domain: "adcs",
+            summary: "Payload pointing/agility/budget/achieved-access assessment over an embedded closed-loop AOCS simulation",
+            needs_spice: false,
+            implemented: true,
+            run: run_assess,
+            validate: validate_assess,
+            example: example_assess,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::assess::AssessPayloadDto>,
         },
         // Transfers
         OperationInfo {

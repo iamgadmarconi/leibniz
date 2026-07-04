@@ -48,7 +48,8 @@ pub const MAX_ZOH_COMMAND_TICKS: usize = 250_000;
 ///
 /// One entry per device, in the device order declared by the actuator suite:
 /// `wheel_torques_nm` are commanded reaction-wheel motor torques (N*m),
-/// `mtq_dipoles_a_m2` are commanded magnetorquer dipoles (A*m^2), and
+/// `mtq_dipoles_a_m2` are commanded magnetorquer dipoles (A*m^2),
+/// `cmg_gimbal_rates_rad_s` are commanded CMG gimbal rates (rad/s), and
 /// `rcs_throttles` are dimensionless thruster throttles in [0, 1].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActuatorCommands {
@@ -56,16 +57,20 @@ pub struct ActuatorCommands {
     pub wheel_torques_nm: Vec<f64>,
     /// Commanded magnetorquer dipoles, A*m^2, one per magnetorquer.
     pub mtq_dipoles_a_m2: Vec<f64>,
+    /// Commanded CMG gimbal rates, rad/s, one per CMG (ZOH-held like the
+    /// other channels).
+    pub cmg_gimbal_rates_rad_s: Vec<f64>,
     /// Commanded RCS thruster throttles, dimensionless in [0, 1].
     pub rcs_throttles: Vec<f64>,
 }
 
 impl ActuatorCommands {
     /// All-zero commands sized for the given device counts.
-    pub fn zeros(wheel_count: usize, mtq_count: usize, rcs_count: usize) -> Self {
+    pub fn zeros(wheel_count: usize, mtq_count: usize, cmg_count: usize, rcs_count: usize) -> Self {
         Self {
             wheel_torques_nm: vec![0.0; wheel_count],
             mtq_dipoles_a_m2: vec![0.0; mtq_count],
+            cmg_gimbal_rates_rad_s: vec![0.0; cmg_count],
             rcs_throttles: vec![0.0; rcs_count],
         }
     }
@@ -84,6 +89,14 @@ impl ActuatorCommands {
             if !value.is_finite() {
                 return Err(LeibnizError::validation(format!(
                     "actuator commands: mtq_dipoles_a_m2[{index}] must be finite (got {value})"
+                )));
+            }
+        }
+        for (index, value) in self.cmg_gimbal_rates_rad_s.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(LeibnizError::validation(format!(
+                    "actuator commands: cmg_gimbal_rates_rad_s[{index}] must be \
+                     finite (got {value})"
                 )));
             }
         }
@@ -181,6 +194,7 @@ impl ZohCommandSchedule {
 
         let wheel_count = commands[0].wheel_torques_nm.len();
         let mtq_count = commands[0].mtq_dipoles_a_m2.len();
+        let cmg_count = commands[0].cmg_gimbal_rates_rad_s.len();
         let rcs_count = commands[0].rcs_throttles.len();
         for (tick_index, command) in commands.iter().enumerate() {
             command.validate().map_err(|err| match err {
@@ -200,6 +214,12 @@ impl ZohCommandSchedule {
                 "mtq_dipoles_a_m2",
                 command.mtq_dipoles_a_m2.len(),
                 mtq_count,
+            )?;
+            require_uniform_count(
+                tick_index,
+                "cmg_gimbal_rates_rad_s",
+                command.cmg_gimbal_rates_rad_s.len(),
+                cmg_count,
             )?;
             require_uniform_count(
                 tick_index,
@@ -266,6 +286,13 @@ impl ZohCommandSchedule {
             .map_or(0, |command| command.mtq_dipoles_a_m2.len())
     }
 
+    /// CMG count shared by every command in the schedule.
+    pub fn cmg_count(&self) -> usize {
+        self.commands
+            .first()
+            .map_or(0, |command| command.cmg_gimbal_rates_rad_s.len())
+    }
+
     /// RCS thruster count shared by every command in the schedule.
     pub fn rcs_count(&self) -> usize {
         self.commands
@@ -326,6 +353,7 @@ mod tests {
             wheel_torques_nm: vec![wheel_nm],
             mtq_dipoles_a_m2: vec![mtq_a_m2],
             rcs_throttles: vec![rcs_throttle],
+            cmg_gimbal_rates_rad_s: Vec::new(),
         }
     }
 
@@ -557,6 +585,7 @@ mod tests {
             wheel_torques_nm: vec![0.1, 0.2],
             mtq_dipoles_a_m2: vec![0.0],
             rcs_throttles: vec![0.0],
+            cmg_gimbal_rates_rad_s: Vec::new(),
         };
         expect_validation_containing(
             ZohCommandSchedule::new(vec![0.0, 1.0], vec![two_wheels, cmd(0.3, 0.0, 0.0)]),
@@ -566,9 +595,10 @@ mod tests {
 
     #[test]
     fn actuator_commands_zeros_and_validate_cover_ranges() {
-        let zeros = ActuatorCommands::zeros(2, 3, 1);
+        let zeros = ActuatorCommands::zeros(2, 3, 4, 1);
         assert_eq!(zeros.wheel_torques_nm.len(), 2);
         assert_eq!(zeros.mtq_dipoles_a_m2.len(), 3);
+        assert_eq!(zeros.cmg_gimbal_rates_rad_s.len(), 4);
         assert_eq!(zeros.rcs_throttles.len(), 1);
         zeros.validate().expect("all-zero commands are valid");
 
@@ -577,6 +607,7 @@ mod tests {
             wheel_torques_nm: vec![-5.25, 0.0],
             mtq_dipoles_a_m2: vec![-120.0],
             rcs_throttles: vec![0.0, 1.0],
+            cmg_gimbal_rates_rad_s: Vec::new(),
         };
         edge.validate()
             .expect("inclusive throttle bounds and signed commands are valid");
@@ -588,10 +619,12 @@ mod tests {
             wheel_torques_nm: vec![0.1, -0.2],
             mtq_dipoles_a_m2: vec![1.0, 2.0, -3.0],
             rcs_throttles: vec![0.75],
+            cmg_gimbal_rates_rad_s: Vec::new(),
         };
         let schedule = ZohCommandSchedule::new(vec![0.0], vec![command]).expect("valid schedule");
         assert_eq!(schedule.wheel_count(), 2);
         assert_eq!(schedule.mtq_count(), 3);
+        assert_eq!(schedule.cmg_count(), 0);
         assert_eq!(schedule.rcs_count(), 1);
     }
 }

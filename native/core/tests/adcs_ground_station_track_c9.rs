@@ -1,13 +1,17 @@
-//! C9 GroundStationTrack closed-loop public-API integration tests: the
-//! milestone key oracle "closed-loop pass tracks station within controller
-//! settle bounds".
+//! C9 ground-station tracking closed-loop public-API integration test: the
+//! milestone key oracle "closed-loop pass tracks the station within
+//! controller settle bounds".
 //!
 //! OWNER: c9-guidance-track. This file compiles as a separate crate: only
-//! `pub` items of native-core are reachable, so it guards the re-export
-//! wiring of the C9 closed-loop coupling (`GroundStationTrack` /
-//! `TargetTrack` registry arms, the `GuidanceTargetQuery` env extension of
-//! `GuidanceContext`, and the `AocsSimulationRequest.guidance_targets`
-//! seam).
+//! `pub` items of native-core are reachable, so it guards the closed-loop
+//! wiring of the folded ground-tracking coupling. The C9 comms milestone
+//! originally shipped a dedicated `GroundStationTrack` mode resolving the
+//! station through a `GuidanceTargetQuery` env facet; that mode was folded
+//! into the M6 [`GroundTargetTrack`] pointing mode (self-contained rotating
+//! spherical-body station model), so this test now drives `GroundTargetTrack`
+//! through the full FSW pipeline — the only closed-loop integration coverage
+//! of a ground-tracking pointing mode (the unit tests live in
+//! `adcs::guidance::pointing`).
 //!
 //! FROZEN conventions under test: scalar-first Hamilton quaternion
 //! [qw, qx, qy, qz], body-to-inertial (v_I = C_BI(q) v_B), single home
@@ -20,19 +24,19 @@
 //! r0 = 26560 km (mean motion n ~ 1.4586e-4 rad/s) over an equatorial
 //! ground station at Re = 6378.137 km rotating with the Earth
 //! (we = 7.2921159e-5 rad/s), both starting on the +x axis at t = 0. The
-//! spacecraft-to-station line of sight therefore rotates by ~5.8 degrees
-//! over the 600 s pass — a frozen-direction regression (an AntennaAlign-
-//! style mode that latches the t = 0 direction) accumulates that full
-//! error and fails the settle bound by more than an order of magnitude.
-
-use std::sync::Arc;
+//! `GroundTargetTrack` analytic station model (lat 0, lon 0, gmst0 0) is
+//! exactly this closed form, so the in-test oracle and the mode agree. The
+//! spacecraft-to-station line of sight rotates by ~5.8 degrees over the
+//! 600 s pass — a frozen-direction regression (an `AntennaAlign`-style mode
+//! latching the t = 0 direction) accumulates that full error and fails the
+//! settle bound by more than an order of magnitude.
 
 use native_core::{
     adcs::{
-        AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService, AttitudeGuidance,
-        ControllerConfig, EstimatorConfig, GroundStationTrack, GuidanceContext,
-        GuidanceModeConfig, GuidanceTargetQuery, ModeTimeline, ModeTimelineEntry, NavigationState,
-        PdGains, WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
+        AttitudeGuidance, ControllerConfig, EstimatorConfig, GroundTargetTrack, GuidanceContext,
+        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, NavigationState, PdGains,
+        SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     math::numerics::{
@@ -40,10 +44,7 @@ use native_core::{
         quaternion::{QUAT_IDENTITY, Quat, quat_from_axis_angle, quat_mul, quat_rotate},
     },
     mission::attitude::{MassProperties, ReactionWheelSpec},
-    runtime::{
-        errors::{LeibnizError, LeibnizResult},
-        rigid_body_layout::RigidBodyLayout,
-    },
+    runtime::rigid_body_layout::RigidBodyLayout,
 };
 
 // ---------------------------------------------------------------------------
@@ -57,8 +58,6 @@ const ORBIT_RADIUS_KM: f64 = 26560.0;
 const STATION_RADIUS_KM: f64 = 6378.137;
 /// Earth rotation rate, rad/s.
 const EARTH_OMEGA_RAD_S: f64 = 7.2921159e-5;
-/// Tracked station id resolved through the guidance target facet.
-const STATION_ID: &str = "dss-sim";
 
 /// TOTAL spacecraft inertia diagonal (kg*m^2), wheel rotors included.
 const J_TOTAL_DIAG: [f64; 3] = [10.0, 10.0, 8.0];
@@ -71,42 +70,25 @@ const WHEEL_MAX_TORQUE_NM: f64 = 0.2;
 /// envelope whose analytic settle boundary is 120 s.
 const THETA0_RAD: f64 = 0.17453292519943295;
 /// Pointing bound 0.01 degrees, in radians (the M4 analytic PD settle
-/// bound; the quasi-steady tracking lag |alpha_los| / omega_n^2 of this
-/// geometry is ~2.5e-6 rad, two orders below it).
+/// bound; the quasi-steady tracking lag of this geometry is orders below
+/// it even with the finite-difference reference rate).
 const ERR_BOUND_RAD: f64 = 1.7453292519943295e-4;
 
 /// Antenna boresight in the body frame.
 const BORESIGHT_B: [f64; 3] = [0.0, 0.0, 1.0];
+/// Roll-resolving secondary body axis (orthogonal to the boresight): the
+/// `GroundTargetTrack` TRIAD maps it toward the velocity direction. The
+/// boresight-error oracles below are roll-independent, so any valid
+/// secondary works.
+const SECONDARY_B: [f64; 3] = [1.0, 0.0, 0.0];
 
-/// Rotating-Earth equatorial station facet: the C9 `GuidanceTargetQuery`
-/// env extension. Inertial state has the closed form
-/// `r = Re [cos(we t), sin(we t), 0]`, `v = Re we [-sin, cos, 0]`.
-#[derive(Debug)]
-struct RotatingEarthStation;
-
-impl GuidanceTargetQuery for RotatingEarthStation {
-    fn target_state_i(&self, target_id: &str, t_s: f64) -> LeibnizResult<([f64; 3], [f64; 3])> {
-        if target_id != STATION_ID {
-            return Err(LeibnizError::validation(format!(
-                "rotating earth station facet: unknown target '{target_id}'"
-            )));
-        }
-        Ok(station_state_i(t_s))
-    }
-}
-
-/// Closed-form station inertial state at `t_s` (the in-test oracle AND
-/// the facet implementation — one formula, no drift between them).
-fn station_state_i(t_s: f64) -> ([f64; 3], [f64; 3]) {
+/// Closed-form station inertial position at `t_s`: the equatorial station
+/// on a rotating spherical Earth. This is exactly `GroundTargetTrack`'s
+/// analytic model for lat 0, lon 0, gmst0 0 — one formula, no drift
+/// between the in-test oracle and the mode under test.
+fn station_position_i(t_s: f64) -> [f64; 3] {
     let (s, c) = (EARTH_OMEGA_RAD_S * t_s).sin_cos();
-    (
-        [STATION_RADIUS_KM * c, STATION_RADIUS_KM * s, 0.0],
-        [
-            -STATION_RADIUS_KM * EARTH_OMEGA_RAD_S * s,
-            STATION_RADIUS_KM * EARTH_OMEGA_RAD_S * c,
-            0.0,
-        ],
-    )
+    [STATION_RADIUS_KM * c, STATION_RADIUS_KM * s, 0.0]
 }
 
 /// Closed-form spacecraft inertial position at `t_s` (equatorial circular
@@ -119,8 +101,8 @@ fn spacecraft_position_i(t_s: f64) -> [f64; 3] {
 
 /// Closed-form unit line of sight spacecraft -> station at `t_s`.
 fn los_direction_i(t_s: f64) -> [f64; 3] {
-    let (station_r, _) = station_state_i(t_s);
-    normalize3(sub3(station_r, spacecraft_position_i(t_s))).expect("non-degenerate los")
+    normalize3(sub3(station_position_i(t_s), spacecraft_position_i(t_s)))
+        .expect("non-degenerate los")
 }
 
 fn mass_properties() -> MassProperties {
@@ -147,6 +129,7 @@ fn wheel_suite() -> ActuatorSuiteSpec {
             .collect(),
         magnetorquers: Vec::new(),
         magnetic_field: None,
+        cmgs: Vec::new(),
         rcs: None,
     }
 }
@@ -186,48 +169,70 @@ fn pd_gains() -> PdGains {
     }
 }
 
-fn station_track_timeline() -> ModeTimeline {
+/// `GroundTargetTrack` at the fixture geometry: equatorial station (lat 0,
+/// lon 0) on the rotating spherical Earth, matching the closed-form oracle.
+fn ground_target_mode() -> GuidanceModeConfig {
+    GuidanceModeConfig::GroundTargetTrack {
+        boresight_b: BORESIGHT_B,
+        secondary_b: SECONDARY_B,
+        target_lat_rad: 0.0,
+        target_lon_rad: 0.0,
+        body_radius_km: STATION_RADIUS_KM,
+        rotation_rate_rad_s: EARTH_OMEGA_RAD_S,
+        gmst0_rad: 0.0,
+    }
+}
+
+fn ground_target_timeline() -> ModeTimeline {
     ModeTimeline::new(vec![ModeTimelineEntry {
         start_s: 0.0,
-        mode: GuidanceModeConfig::GroundStationTrack {
-            station_id: STATION_ID.to_string(),
-            boresight_b: BORESIGHT_B,
-        },
+        mode: ground_target_mode(),
     }])
     .expect("timeline builds")
 }
 
 /// The exact tracking reference quaternion at t = 0, computed through the
 /// PUBLIC mode itself (same frozen construction the closed loop runs).
-fn reference_q_at_t0(facet: &dyn GuidanceTargetQuery) -> Quat {
+fn reference_q_at_t0() -> Quat {
     let nav = NavigationState {
         t_s: 0.0,
         q_bi: QUAT_IDENTITY,
         omega_b_rad_s: [0.0; 3],
+        gyro_bias_rad_s: None,
+        covariance: None,
     };
     let ctx = GuidanceContext {
         t_s: 0.0,
         nav: &nav,
         orbit_r_i_km: spacecraft_position_i(0.0),
         orbit_v_i_km_s: [0.0, (MU_EARTH_KM3_S2 / ORBIT_RADIUS_KM).sqrt(), 0.0],
-        targets: Some(facet),
+        sun_direction_i: None,
+        target: None,
     };
-    GroundStationTrack::new(STATION_ID, BORESIGHT_B)
-        .expect("mode builds")
-        .reference(&ctx)
-        .expect("t = 0 reference")
-        .q_ri
+    GroundTargetTrack::new(
+        BORESIGHT_B,
+        SECONDARY_B,
+        0.0,
+        0.0,
+        STATION_RADIUS_KM,
+        EARTH_OMEGA_RAD_S,
+        0.0,
+    )
+    .expect("mode builds")
+    .reference(&ctx)
+    .expect("t = 0 reference")
+    .q_ri
 }
 
 /// Key-test request: perfectly pointed reference at t = 0 composed with a
 /// 10-degree body-frame offset (the M4 envelope), at rest, dt 1 s,
-/// 600 ticks, seed 42, single GroundStationTrack mode from t = 0.
-fn station_track_request() -> AocsSimulationRequest {
-    let facet = RotatingEarthStation;
+/// 600 ticks, seed 42, single GroundTargetTrack mode from t = 0.
+fn ground_target_request() -> AocsSimulationRequest {
     // 10-degree offset about body x (perpendicular to the +z boresight,
-    // so the initial boresight error is exactly 10 degrees).
+    // so the initial boresight error is exactly 10 degrees regardless of
+    // the reference roll).
     let q_offset = quat_from_axis_angle([1.0, 0.0, 0.0], THETA0_RAD).expect("offset quat");
-    let q0_bi = quat_mul(reference_q_at_t0(&facet), q_offset);
+    let q0_bi = quat_mul(reference_q_at_t0(), q_offset);
     AocsSimulationRequest {
         rigid_body: rigid_body(),
         q0_bi,
@@ -237,13 +242,18 @@ fn station_track_request() -> AocsSimulationRequest {
         control_dt_s: 1.0,
         tick_count: 600,
         estimator: EstimatorConfig::PerfectNav,
-        guidance: station_track_timeline(),
-        guidance_targets: Some(Arc::new(RotatingEarthStation)),
+        sensors: SensorSuiteSpec::default(),
+        environment: AocsEnvironmentSpec::default(),
+        guidance: ground_target_timeline(),
         controller: ControllerConfig::QuaternionFeedbackPd { gains: pd_gains() },
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
         integrator: AocsSimulationRequest::default_integrator(),
+        slew: None,
+        cmg_allocator: None,
+        momentum_manager: None,
+        coupled: None,
         seed: 42,
     }
 }
@@ -264,8 +274,8 @@ fn boresight_error_rad(q_true_bi: Quat, target_dir_i: [f64; 3]) -> f64 {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn ground_station_track_closed_loop_tracks_station_within_settle_bounds() {
-    let response = simulate(station_track_request());
+fn ground_target_track_closed_loop_tracks_station_within_settle_bounds() {
+    let response = simulate(ground_target_request());
     let view = &response.telemetry;
     view.validate().expect("telemetry validates");
     assert_eq!(view.len(), 601, "600 ticks plus the terminal sample");
@@ -312,8 +322,8 @@ fn ground_station_track_closed_loop_tracks_station_within_settle_bounds() {
     );
 
     // The recorded REFERENCE channel points the boresight at the station
-    // exactly (guidance-through-pipeline wiring: the facet is consulted
-    // per tick at the tick time with the tick truth position).
+    // exactly (guidance-through-pipeline wiring: the mode is resolved per
+    // tick at the tick time with the tick truth position).
     for (sample, &t) in view.times_s.iter().enumerate() {
         let reference_error = boresight_error_rad(view.q_ref_bi[sample], los_direction_i(t));
         assert!(
@@ -374,11 +384,11 @@ fn assert_bits_eq_arrays<const N: usize>(name: &str, a: &[[f64; N]], b: &[[f64; 
 }
 
 #[test]
-fn ground_station_track_closed_loop_replay_bit_identical() {
-    // Two requests built independently (two facet Arcs): the tracking
-    // facet is a pure function of (id, t), so replay stays bit-identical.
-    let first = simulate(station_track_request());
-    let second = simulate(station_track_request());
+fn ground_target_track_closed_loop_replay_bit_identical() {
+    // Two requests built independently: the analytic station model is a
+    // pure function of t, so replay stays bit-identical.
+    let first = simulate(ground_target_request());
+    let second = simulate(ground_target_request());
 
     let a = &first.telemetry;
     let b = &second.telemetry;
@@ -391,24 +401,4 @@ fn ground_station_track_closed_loop_replay_bit_identical() {
         &b.wheel_momentum_nms,
     );
     assert_bits_eq_scalar("wheel_torque_nm", &a.wheel_torque_nm, &b.wheel_torque_nm);
-}
-
-// ---------------------------------------------------------------------------
-// 3. Request-boundary guard: a tracking timeline requires the facet
-// ---------------------------------------------------------------------------
-
-#[test]
-fn ground_station_track_without_facet_rejected_at_request_boundary() {
-    let mut request = station_track_request();
-    request.guidance_targets = None;
-    let err = AocsSimulationService::simulate(request)
-        .expect_err("a tracking timeline without guidance_targets must be rejected");
-    assert!(matches!(err, LeibnizError::Validation(_)));
-    let msg = err.to_string();
-    for needle in ["guidance_targets", "target-tracking"] {
-        assert!(
-            msg.contains(needle),
-            "message '{msg}' should contain '{needle}'",
-        );
-    }
 }

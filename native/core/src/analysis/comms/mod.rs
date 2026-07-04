@@ -7,9 +7,7 @@ pub mod achieved;
 pub mod metrics;
 pub mod telemetry;
 
-pub use achieved::{
-    AchievedContactReport, ContactWindowPair, PairStatus, achieved_vs_geometric,
-};
+pub use achieved::{AchievedContactReport, ContactWindowPair, PairStatus, achieved_vs_geometric};
 pub use metrics::{
     BacklogStats, DataLatencySample, OverflowEvent, PassVolume, backlog_stats, data_latency_series,
     overflow_events, per_pass_volume,

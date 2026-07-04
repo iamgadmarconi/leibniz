@@ -2035,6 +2035,7 @@ mod rigid_body_m3_tests {
             magnetorquers: Vec::new(),
             magnetic_field: None,
             rcs: None,
+            cmgs: Vec::new(),
         }
     }
 
@@ -2053,6 +2054,7 @@ mod rigid_body_m3_tests {
             wheel_torques_nm: vec![torque_nm],
             mtq_dipoles_a_m2: Vec::new(),
             rcs_throttles: Vec::new(),
+            cmg_gimbal_rates_rad_s: Vec::new(),
         }
     }
 
@@ -2726,7 +2728,7 @@ mod rigid_body_m3_tests {
         .expect("rigid-body construction defers request validation to the service boundary")
         .with_rigid_body(bare_spec)
         .with_attitude_commands(
-            ZohCommandSchedule::new(vec![0.0], vec![ActuatorCommands::zeros(0, 0, 0)])
+            ZohCommandSchedule::new(vec![0.0], vec![ActuatorCommands::zeros(0, 0, 0, 0)])
                 .expect("schedule should build"),
         );
         expect_validation(
@@ -2742,6 +2744,7 @@ mod rigid_body_m3_tests {
                 wheel_torques_nm: vec![0.05, -0.05],
                 mtq_dipoles_a_m2: Vec::new(),
                 rcs_throttles: Vec::new(),
+                cmg_gimbal_rates_rad_s: Vec::new(),
             }],
         )
         .expect("schedule should build");
