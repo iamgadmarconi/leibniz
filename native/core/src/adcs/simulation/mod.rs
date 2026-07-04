@@ -39,7 +39,7 @@ pub(crate) use nav_telemetry::NavTelemetryRecorder;
 pub use request::{AocsSimulationRequest, CoupledTruthConfig, EstimatorConfig};
 pub use service::{AocsSimulationResponse, AocsSimulationService, PreparedAocsSimulation};
 pub(crate) use service::{
-    HeldCommands, SuiteShapedPrimary, build_segment_t_eval, decode_truth, record_nav_tick,
-    renormalize_quat_block,
+    HeldCommands, build_allocator_chain, build_fsw_pipeline, build_segment_t_eval, decode_truth,
+    record_nav_tick, renormalize_quat_block, step_event_free_segment,
 };
 pub(crate) use telemetry::AocsTelemetryRecorder;

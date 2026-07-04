@@ -18,6 +18,36 @@ use crate::{
     },
 };
 
+/// Single home for the actuator-count gating rule: the layout gimbal count
+/// must equal the CMG count and the layout wheel count must equal the wheel
+/// count (both 0 when no actuator suite is declared). Called from both
+/// [`RigidBodySpec::validate`] (spec-level counts) and
+/// [`RigidBodyDynamics::validate_actuator_support`] (runtime-suite counts) so
+/// the rule and its error messages live in exactly one place.
+pub(crate) fn check_actuator_counts(
+    layout: RigidBodyLayout,
+    wheel_count: usize,
+    cmg_count: usize,
+) -> LeibnizResult<()> {
+    if layout.gimbal_count() != cmg_count {
+        return Err(LeibnizError::validation(format!(
+            "rigid-body layout gimbal_count {} does not match the actuator \
+             suite CMG count {}",
+            layout.gimbal_count(),
+            cmg_count,
+        )));
+    }
+    if layout.wheel_count() != wheel_count {
+        return Err(LeibnizError::validation(format!(
+            "rigid-body layout wheel_count {} does not match the actuator \
+             suite wheel count {}",
+            layout.wheel_count(),
+            wheel_count,
+        )));
+    }
+    Ok(())
+}
+
 /// Validated rigid-body composition input (`*Spec` naming per rules.md).
 #[derive(Debug, Clone)]
 pub struct RigidBodySpec {
@@ -59,31 +89,15 @@ impl RigidBodySpec {
                  (no translational base supplies r, v to torque models)",
             ));
         }
-        // Messages kept aligned with RigidBodyDynamics::validate_actuator_support.
-        let suite_cmg_count = self
-            .actuators
-            .as_ref()
-            .map_or(0, ActuatorSuiteSpec::cmg_count);
-        if self.layout.gimbal_count() != suite_cmg_count {
-            return Err(LeibnizError::validation(format!(
-                "rigid-body layout gimbal_count {} does not match the actuator \
-                 suite CMG count {}",
-                self.layout.gimbal_count(),
-                suite_cmg_count,
-            )));
-        }
         let suite_wheel_count = self
             .actuators
             .as_ref()
             .map_or(0, ActuatorSuiteSpec::wheel_count);
-        if self.layout.wheel_count() != suite_wheel_count {
-            return Err(LeibnizError::validation(format!(
-                "rigid-body layout wheel_count {} does not match the actuator \
-                 suite wheel count {}",
-                self.layout.wheel_count(),
-                suite_wheel_count,
-            )));
-        }
+        let suite_cmg_count = self
+            .actuators
+            .as_ref()
+            .map_or(0, ActuatorSuiteSpec::cmg_count);
+        check_actuator_counts(self.layout, suite_wheel_count, suite_cmg_count)?;
         if let Some(actuators) = &self.actuators {
             actuators.validate()?;
         }

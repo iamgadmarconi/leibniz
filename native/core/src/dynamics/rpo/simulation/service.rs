@@ -153,8 +153,8 @@ use super::{
         rcs_burns::{ActiveRcsBurn, RcsFiniteBurnPlanner, RpoBurnModelConfig},
         relative::{PortRelativeState, RelativeState},
         safety::{
-            SafetyConfig, SafetyMonitor, ViolationPolicy, condition_margin,
-            passive_abort_min_margin,
+            PreparedSafetyCondition, SafetyConfig, SafetyMonitor, ViolationPolicy,
+            condition_margin, passive_abort_min_margin,
         },
         sequencer::{ExitReason, PhaseTransitionRecord, RpoSequencer},
         target_ephemeris::{TargetAttitudeSource, TargetEphemeris, TrajectoryTargetEphemeris},
@@ -164,18 +164,13 @@ use super::{
 };
 use crate::{
     adcs::{
-        EstimatorConfig, FswPipeline, GuidanceModeConfig, ModeManager, ModeTimeline,
-        ModeTimelineEntry, RpoGuidanceTarget, SlewConfig, TargetPortGeometry,
-        allocation::{
-            CmgSteeringAllocator, CompositeAllocator, MtqAllocator, RcsAllocator,
-            RcsAllocatorConfig, TorqueAllocator, WheelPseudoinverseAllocator,
-        },
-        control::{ControllerRegistry, MomentumManager},
-        estimation::{AttitudeEstimator, Mekf, PerfectNav},
-        sensors::{build_aocs_environment, build_sensor_suite},
+        FswPipeline, GuidanceModeConfig, ModeManager, ModeTimeline, ModeTimelineEntry,
+        RpoGuidanceTarget, SlewConfig, TargetPortGeometry,
+        estimation::AttitudeTruth,
         simulation::{
-            AocsTelemetryRecorder, HeldCommands, NavTelemetryRecorder, SuiteShapedPrimary,
-            build_segment_t_eval, decode_truth, record_nav_tick, renormalize_quat_block,
+            AocsTelemetryRecorder, HeldCommands, NavTelemetryRecorder, build_allocator_chain,
+            build_fsw_pipeline, build_segment_t_eval, decode_truth, record_nav_tick,
+            renormalize_quat_block, step_event_free_segment,
         },
     },
     dynamics::{
@@ -411,22 +406,19 @@ impl RpoSimulationService {
         let dynamics = build_coupled_rigid_body(&request.chaser.rigid_body, base, None, None)?;
 
         // (4) FSW pipeline: identical assembly to
-        // AocsSimulationService::prepare (compile-checked estimator set,
-        // suite-shaped allocator chain, per-sensor substreams derived by
-        // the pipeline from the master seed — the determinism contract).
-        let estimator: Box<dyn AttitudeEstimator> = match &request.chaser.estimator {
-            EstimatorConfig::PerfectNav => Box::new(PerfectNav::new()),
-            EstimatorConfig::Mekf(config) => Box::new(Mekf::new(config.clone())?),
-        };
-        // The attitude mode manager holds a SINGLE-entry timeline — the
-        // FIRST phase's attitude mode anchored at t_start; the run loop
-        // swaps in a fresh single-entry manager on every phase transition.
+        // AocsSimulationService::prepare via the shared adcs helpers
+        // (Finding 1) — the compile-checked estimator set, the suite-shaped
+        // allocator chain, the momentum manager, the sensor suite, the
+        // environment, and `FswPipeline::new` all live in
+        // `build_fsw_pipeline`/`build_allocator_chain`; only the mode
+        // manager differs (a single-entry phase manager here — the FIRST
+        // phase's attitude mode anchored at t_start — swapped for a fresh
+        // one on every phase transition by the run loop).
         let mode_manager = build_phase_mode_manager(
             request.t_start_s,
             &request.phases[0].attitude,
             request.chaser.slew.clone(),
         )?;
-        let controller = ControllerRegistry::build(&request.chaser.controller)?;
         let actuators = request
             .chaser
             .rigid_body
@@ -439,67 +431,28 @@ impl RpoSimulationService {
                  declare an actuator suite",
                 )
             })?;
-        let primary: Box<dyn TorqueAllocator> = match &request.chaser.cmg_allocator {
-            Some(config) => Box::new(CmgSteeringAllocator::new(&actuators.cmgs, config.clone())?),
-            None => Box::new(WheelPseudoinverseAllocator::new(
-                &actuators.reaction_wheels,
-                request.chaser.allocator,
-            )?),
-        };
-        let primary = SuiteShapedPrimary {
-            inner: primary,
-            wheel_count: layout.wheel_count(),
-            gimbal_count: layout.gimbal_count(),
-        };
-        let mtq = if actuators.magnetorquers.is_empty() {
-            None
-        } else {
-            Some(MtqAllocator::new(&actuators.magnetorquers)?)
-        };
-        let rcs = match (
-            actuators.rcs.as_ref(),
+        let allocator = build_allocator_chain(
+            actuators,
+            layout,
+            request.chaser.cmg_allocator.as_ref(),
+            request.chaser.allocator,
             request
                 .chaser
                 .momentum_manager
                 .as_ref()
-                .and_then(|m| m.rcs.as_ref()),
-        ) {
-            (Some(system), Some(_)) => Some(RcsAllocator::new(
-                system,
-                request.chaser.rigid_body.mass_properties.com_offset_b_m(),
-                RcsAllocatorConfig { min_duty: 0.0 },
-            )?),
-            _ => None,
-        };
-        let suite_rcs_thruster_count = actuators
-            .rcs
-            .as_ref()
-            .map_or(0, |system| system.thrusters().len());
-        let allocator = CompositeAllocator::new(
-            Box::new(primary),
-            layout.wheel_count(),
-            layout.gimbal_count(),
-            mtq,
-            rcs,
-            suite_rcs_thruster_count,
-        );
-        let momentum = match &request.chaser.momentum_manager {
-            Some(config) => Some(MomentumManager::new(
-                &actuators.reaction_wheels,
-                config.clone(),
-            )?),
-            None => None,
-        };
-        let sensors = build_sensor_suite(&request.chaser.sensors, request.control_dt_s)?;
-        let environment = build_aocs_environment(&request.chaser.environment)?;
-        let pipeline = FswPipeline::new(
-            sensors,
-            estimator,
+                .and_then(|m| m.rcs.as_ref())
+                .is_some(),
+            request.chaser.rigid_body.mass_properties.com_offset_b_m(),
+        )?;
+        let pipeline = build_fsw_pipeline(
+            &request.chaser.estimator,
+            &request.chaser.sensors,
+            &request.chaser.environment,
+            &request.chaser.controller,
+            request.chaser.momentum_manager.as_ref(),
+            actuators,
             mode_manager,
-            controller,
-            Box::new(allocator),
-            momentum,
-            environment,
+            allocator,
             request.control_dt_s,
             request.seed,
         )?;
@@ -661,7 +614,6 @@ impl RpoSimulationService {
         } = prepared;
 
         let interior_multiplicity = interior_multiplicity.max(1);
-        let dim = layout.dim();
         let wheel_count = layout.wheel_count();
         let event_options = EventOptions::default();
         // FROZEN M10 in-segment safety-event arming: falling positive-safe
@@ -973,136 +925,23 @@ impl RpoSimulationService {
                 control_dt_s: dt,
                 relative: &rel,
             })?;
-            match &burn_model {
-                RpoBurnModelConfig::Impulsive => match command {
-                    TranslationalCommand::Coast => {}
-                    TranslationalCommand::Impulse { dv_lvlh_km_s } => {
-                        // Numerically-null impulses coast instead of executing:
-                        // guidance laws legitimately emit sub-threshold impulses
-                        // (an arrival null impulse when the relative velocity
-                        // underflows, a transfer activated exactly on its
-                        // destination at rest), and the burn executor rejects
-                        // null burns.
-                        if norm3(dv_lvlh_km_s) >= MIN_COMMAND_DV_KM_S {
-                            executor.execute(
-                                t_k,
-                                active_phase,
-                                &active_phase_name,
-                                BurnKind::Impulse,
-                                dv_lvlh_km_s,
-                                target_r,
-                                target_v,
-                                layout,
-                                &mut state,
-                            )?;
-                        }
-                    }
-                    TranslationalCommand::VelocitySetpoint { v_lvlh_km_s } => {
-                        let dv = sub3(v_lvlh_km_s, rel.velocity_lvlh_km_s);
-                        if norm3(dv) >= MIN_COMMAND_DV_KM_S {
-                            executor.execute(
-                                t_k,
-                                active_phase,
-                                &active_phase_name,
-                                BurnKind::VelocityMatch,
-                                dv,
-                                target_r,
-                                target_v,
-                                layout,
-                                &mut state,
-                            )?;
-                        }
-                    }
-                },
-                RpoBurnModelConfig::RcsFinite {
-                    max_burn_ticks,
-                    direction_tolerance_rad,
-                } => {
-                    // The commanded delta-v is EXACTLY the M9 computation
-                    // (Impulse delta-v or VelocitySetpoint correction, same
-                    // 1e-15 coast floor).
-                    let dv_lvlh = match command {
-                        TranslationalCommand::Coast => None,
-                        TranslationalCommand::Impulse { dv_lvlh_km_s } => {
-                            (norm3(dv_lvlh_km_s) >= MIN_COMMAND_DV_KM_S).then_some(dv_lvlh_km_s)
-                        }
-                        TranslationalCommand::VelocitySetpoint { v_lvlh_km_s } => {
-                            // A velocity-setpoint law re-emits (essentially)
-                            // the SAME correction every tick while the
-                            // active finite burn is still realizing it:
-                            // re-planning here would append a full-residual
-                            // ledger entry per tick (counting one physical
-                            // maneuver many times over, corrupting budget
-                            // aborts and total_dv) and preempt the burn
-                            // into a fresh plan each tick. The correction
-                            // therefore DEFERS to an active burn and
-                            // re-plans from the post-burn residual once the
-                            // burn completes. Impulse commands keep the
-                            // frozen preemption (re-targeted impulse
-                            // plans).
-                            if active_burn.is_some() {
-                                None
-                            } else {
-                                let dv = sub3(v_lvlh_km_s, rel.velocity_lvlh_km_s);
-                                (norm3(dv) >= MIN_COMMAND_DV_KM_S).then_some(dv)
-                            }
-                        }
-                    };
-                    if let Some(dv_lvlh) = dv_lvlh {
-                        let dv_inertial = lvlh_to_inertial_dv(target_r, target_v, dv_lvlh);
-                        let planner = planner.as_ref().ok_or_else(|| {
-                            // Unreachable: prepare pairs RcsFinite with a
-                            // planner.
-                            LeibnizError::validation(
-                                "rpo simulation: RcsFinite burn commanded \
-                                 without a prepared burn planner",
-                            )
-                        })?;
-                        // The live boundary mass (layout.has_mass is forced
-                        // by the rcs-requires-mass request rule; the plan
-                        // freezes it at burn start — documented v1 posture).
-                        let mass_kg =
-                            layout
-                                .mass_index()
-                                .map(|index| state[index])
-                                .ok_or_else(|| {
-                                    // Unreachable: request validation forces
-                                    // has_mass with an RCS suite.
-                                    LeibnizError::validation(
-                                        "rpo simulation: RcsFinite burns require a \
-                                     live mass state on the chaser layout",
-                                    )
-                                })?;
-                        // Plan through the TRUE boundary attitude at the
-                        // burn tick (plan-frozen 'through the current true
-                        // attitude').
-                        let plan = planner.plan(
-                            dv_inertial,
-                            boundary.q_bi,
-                            mass_kg,
-                            dt,
-                            *max_burn_ticks,
-                            *direction_tolerance_rad,
-                        )?;
-                        executor.record_finite(
-                            t_k,
-                            active_phase,
-                            &active_phase_name,
-                            dv_lvlh,
-                            dv_inertial,
-                            plan.duration_s,
-                        )?;
-                        // PREEMPTION (frozen for re-targeted impulse
-                        // plans): a new nonnull Impulse command REPLACES an
-                        // active burn (closed-loop re-target; each plan
-                        // gets its own ledger entry; no retro-annotation of
-                        // the curtailed burn). VelocitySetpoint corrections
-                        // never reach this line while a burn is active
-                        // (deferral above).
-                        active_burn = Some(ActiveRcsBurn::new(plan));
-                    }
-                }
-            }
+            execute_translational_command(
+                command,
+                &burn_model,
+                planner.as_ref(),
+                &mut executor,
+                &mut active_burn,
+                &mut state,
+                &rel,
+                &boundary,
+                target_r,
+                target_v,
+                layout,
+                t_k,
+                dt,
+                active_phase,
+                &active_phase_name,
+            )?;
 
             // (f) Guidance-target slot + one FSW tick on the PRE-burn
             // pending truths (the attitude FSW never sees the instantaneous
@@ -1177,295 +1016,60 @@ impl RpoSimulationService {
                 .map(SafetyMonitor::armed_snapshot)
                 .unwrap_or_default();
             if armed.is_empty() {
-                // M9 event-free path, byte-identical.
-                let segment = propagate_segment(
+                // M9 event-free path via the shared event-free segment step
+                // (Finding 3, byte-identical to the adcs run loop).
+                let (next_truths, next_state) = step_event_free_segment(
                     &dynamics,
                     &state,
                     &t_eval,
                     integrator,
-                    None,
                     &event_options,
+                    layout,
+                    None,
                 )?;
-                if segment.times.len() != interior_multiplicity + 1
-                    || segment.states_flat.len() != (interior_multiplicity + 1) * dim
-                {
-                    return Err(LeibnizError::validation(format!(
-                        "rpo simulation: truth segment for tick {k} returned {} \
-                         sample rows, expected {} (an event-free segment must \
-                         evaluate the full sub-sample grid)",
-                        segment.times.len(),
-                        interior_multiplicity + 1,
-                    )));
-                }
-                pending_truths.clear();
-                for j in 1..=interior_multiplicity {
-                    let row = &segment.states_flat[j * dim..(j + 1) * dim];
-                    pending_truths.push(decode_truth(layout, row, segment.times[j], None)?);
-                }
-                state = segment.final_state;
-                renormalize_quat_block(&mut state, layout)?;
+                pending_truths = next_truths;
+                state = next_state;
             } else {
-                // FROZEN M10 armed-event path: minimum armed positive-safe
-                // margin as a falling terminal event, with the
-                // tick-boundary bisection fallback and the frozen stitching
-                // rule on an Abort-policy hit.
-                let t_seg_end = *t_eval
-                    .last()
-                    .expect("build_segment_t_eval returns at least two rows");
-                let mut snapshot = armed;
-                let mut seg_start_t = t_k;
-                let mut seg_start_state = state.clone();
-                let mut seg_t_eval = t_eval.clone();
-                // Min armed margin at the segment start, evaluated on the
-                // POST-burn state at t_k with the SAME margin evaluator the
-                // event probe and the bisection fallback use: a
-                // tick-boundary impulse changes rate-dependent margins
-                // (closing-rate envelopes) discontinuously, and the
-                // fallback bracket must be consistent with the state the
-                // segment actually integrates (the pre-burn B4 margins
-                // would make the bracket's lower endpoint claim 'safe'
-                // while the propagated state starts violated, degenerating
-                // the bisection to t_k + xtol without a verified
-                // crossing). When a burn drives an armed margin nonpositive
-                // AT t_k the bracket starts violated: there is no
-                // in-segment crossing to refine, and the violation is
-                // detected at the NEXT boundary step (B4).
-                let mut g_start = {
-                    let eval = build_safety_event_fn(snapshot.clone(), &ephemeris, layout);
-                    eval(seg_start_t, &seg_start_state)?
-                };
-                loop {
-                    let expected_rows = seg_t_eval.len();
-                    let margin_eval = build_safety_event_fn(snapshot.clone(), &ephemeris, layout);
-                    // (1) Event-armed probe: the terminal falling-margin
-                    // event refines the first in-segment violation. With an
-                    // event armed the integrator returns per-step history
-                    // (not the t_eval grid), so on a no-hit outcome the
-                    // rows come from the M9-shaped streaming pass below.
-                    let mut hit: Option<(f64, Vec<f64>)> = None;
-                    if !snapshot.is_empty() {
-                        let mut event_closure =
-                            build_safety_event_fn(snapshot.clone(), &ephemeris, layout);
-                        let mut event = EventFn::Custom(&mut event_closure);
-                        let probe = propagate_segment(
-                            &dynamics,
-                            &seg_start_state,
-                            &seg_t_eval,
-                            integrator,
-                            Some(&mut event),
-                            &safety_event_options,
-                        )?;
-                        if probe.event_hit {
-                            let t_e = probe.event_time.ok_or_else(|| {
-                                LeibnizError::validation(
-                                    "rpo simulation: safety event hit without \
-                                     a refined event time",
-                                )
-                            })?;
-                            let y_e = probe.event_state.ok_or_else(|| {
-                                LeibnizError::validation(
-                                    "rpo simulation: safety event hit without \
-                                     a refined event state",
-                                )
-                            })?;
-                            hit = Some((t_e, y_e));
-                        }
-                    }
-                    if hit.is_none() {
-                        // (2) No event hit: the M9-shaped streaming segment
-                        // supplies the sub-grid rows, the boundary state for
-                        // the bisection fallback, and (absent a fallback
-                        // crossing) the finished tick.
-                        let segment = propagate_segment(
-                            &dynamics,
-                            &seg_start_state,
-                            &seg_t_eval,
-                            integrator,
-                            None,
-                            &event_options,
-                        )?;
-                        if segment.times.len() != expected_rows
-                            || segment.states_flat.len() != expected_rows * dim
-                        {
-                            return Err(LeibnizError::validation(format!(
-                                "rpo simulation: truth segment for tick {k} \
-                                 returned {} sample rows, expected \
-                                 {expected_rows} (an event-free segment must \
-                                 evaluate the full sub-sample grid)",
-                                segment.times.len(),
-                            )));
-                        }
-                        let fallback_crossed = if snapshot.is_empty() {
-                            false
-                        } else {
-                            let g_end = margin_eval(t_seg_end, &segment.final_state)?;
-                            g_start > 0.0 && g_end <= 0.0
-                        };
-                        if fallback_crossed {
-                            // BISECTION FALLBACK (frozen): the min armed
-                            // margin flipped from above 0 at the segment
-                            // start to at or below 0 at the new boundary
-                            // with no event hit; g(t) re-propagates from the
-                            // segment-start state over [seg_start_t, t] and
-                            // evaluates the min armed margin on the final
-                            // state (xtol 1e-9 s, max_iter 80).
-                            let g_end = margin_eval(t_seg_end, &segment.final_state)?;
-                            let mut g = |t: f64| -> LeibnizResult<f64> {
-                                let coast = propagate_segment(
-                                    &dynamics,
-                                    &seg_start_state,
-                                    &[seg_start_t, t],
-                                    integrator,
-                                    None,
-                                    &event_options,
-                                )?;
-                                margin_eval(t, &coast.final_state)
-                            };
-                            let t_e = bisect_margin_crossing(
-                                &mut g,
-                                seg_start_t,
-                                t_seg_end,
-                                g_start,
-                                g_end,
-                                SAFETY_EVENT_XTOL_S,
-                                SAFETY_BISECTION_MAX_ITER,
-                            )?;
-                            let y_e = propagate_segment(
-                                &dynamics,
-                                &seg_start_state,
-                                &[seg_start_t, t_e],
-                                integrator,
-                                None,
-                                &event_options,
-                            )?
-                            .final_state;
-                            hit = Some((t_e, y_e));
-                        } else {
-                            // No violation: finish the tick exactly as M9
-                            // (pending truths from the rows after the first,
-                            // renormalization — the frozen stitching rule).
-                            pending_truths.clear();
-                            for j in 1..segment.times.len() {
-                                let row = &segment.states_flat[j * dim..(j + 1) * dim];
-                                pending_truths.push(decode_truth(
-                                    layout,
-                                    row,
-                                    segment.times[j],
-                                    None,
-                                )?);
-                            }
-                            state = segment.final_state;
-                            renormalize_quat_block(&mut state, layout)?;
-                            break;
-                        }
-                    }
-                    let Some((t_e, y_e)) = hit else {
-                        // Unreachable: every no-hit branch above either set
-                        // `hit` or broke out of the loop.
-                        return Err(LeibnizError::validation(
-                            "rpo simulation: armed-segment loop lost its hit",
+                // FROZEN M10 armed-event path (Finding 2, extracted to
+                // step_truth_segment_armed): minimum armed positive-safe
+                // margin as a falling terminal event, with the tick-boundary
+                // bisection fallback and the frozen stitching rule on an
+                // Abort-policy hit. A nonempty armed snapshot implies a
+                // monitor (armed derives from monitor.armed_snapshot()).
+                let monitor_ref = monitor.as_mut().ok_or_else(|| {
+                    LeibnizError::validation(
+                        "rpo simulation: armed safety conditions without a monitor",
+                    )
+                })?;
+                match step_truth_segment_armed(
+                    armed,
+                    &dynamics,
+                    &ephemeris,
+                    monitor_ref,
+                    &mut state,
+                    &mut pending_truths,
+                    &mut forced_abort,
+                    &mut safety_events,
+                    &t_eval,
+                    t_k,
+                    integrator,
+                    &event_options,
+                    &safety_event_options,
+                    layout,
+                )? {
+                    ArmedSegmentOutcome::Continue => {}
+                    ArmedSegmentOutcome::Terminate {
+                        t_violation_s,
+                        condition_id,
+                    } => {
+                        early = Some((
+                            t_violation_s,
+                            RpoRunOutcome::KozViolation {
+                                condition_id,
+                                t_violation_s,
+                            },
                         ));
-                    };
-                    // Identify the fired condition: argmin margin over the
-                    // armed snapshot at (t_e, event_state).
-                    let (target_r_e, target_v_e) = ephemeris.state_at(t_e)?;
-                    let rel_e = RelativeState::compute_translational(
-                        target_r_e,
-                        target_v_e,
-                        [y_e[0], y_e[1], y_e[2]],
-                        [y_e[3], y_e[4], y_e[5]],
-                    )?;
-                    let (fired_index, fired_margin) = snapshot
-                        .iter()
-                        .map(|(index, prepared)| (*index, prepared.margin(&rel_e)))
-                        .min_by(|a, b| a.1.total_cmp(&b.1))
-                        .ok_or_else(|| {
-                            // Unreachable: a hit implies a nonempty snapshot.
-                            LeibnizError::validation(
-                                "rpo simulation: safety event hit with an \
-                                 empty armed snapshot",
-                            )
-                        })?;
-                    let monitor = monitor.as_mut().ok_or_else(|| {
-                        // Unreachable: armed conditions imply a monitor.
-                        LeibnizError::validation(
-                            "rpo simulation: armed safety conditions without \
-                             a monitor",
-                        )
-                    })?;
-                    let condition_id = monitor.condition_id(fired_index);
-                    let policy = monitor.policy(fired_index);
-                    safety_events.push(SafetyEventRecord {
-                        t_s: t_e,
-                        condition_index: fired_index,
-                        condition_id: condition_id.clone(),
-                        margin: fired_margin,
-                        policy,
-                        kind: SafetyEventKind::ArmedEventHit,
-                    });
-                    match policy {
-                        ViolationPolicy::Terminate => {
-                            // Terminal rows at t_e through the existing
-                            // terminal block.
-                            state = y_e;
-                            renormalize_quat_block(&mut state, layout)?;
-                            early = Some((
-                                t_e,
-                                RpoRunOutcome::KozViolation {
-                                    condition_id,
-                                    t_violation_s: t_e,
-                                },
-                            ));
-                            break 'ticks;
-                        }
-                        ViolationPolicy::Log => {
-                            // Unreachable: is_armed() admits only
-                            // Abort/Terminate conditions into the snapshot.
-                            return Err(LeibnizError::validation(
-                                "rpo simulation: a Log-policy safety \
-                                 condition can never arm an in-segment event",
-                            ));
-                        }
-                        ViolationPolicy::Abort => {
-                            // Latch the condition, force the abort for tick
-                            // k + 1, and COMPLETE the tick by re-propagating
-                            // from (t_e, event_state) with the event rebuilt
-                            // over the remaining armed snapshot (frozen
-                            // stitching rule).
-                            monitor.latch(fired_index);
-                            if forced_abort.is_none() {
-                                forced_abort = Some(condition_id);
-                            }
-                            if t_seg_end - t_e <= 1.0e-12 {
-                                // Degenerate: the violation refined to the
-                                // tick boundary itself; the tick is already
-                                // complete at the event state.
-                                pending_truths.clear();
-                                pending_truths.push(decode_truth(layout, &y_e, t_seg_end, None)?);
-                                state = y_e;
-                                renormalize_quat_block(&mut state, layout)?;
-                                break;
-                            }
-                            snapshot = monitor.armed_snapshot();
-                            let mut remaining = Vec::with_capacity(t_eval.len());
-                            remaining.push(t_e);
-                            for &t in &t_eval[1..t_eval.len() - 1] {
-                                if t > t_e + 1.0e-12 {
-                                    remaining.push(t);
-                                }
-                            }
-                            remaining.push(t_seg_end);
-                            seg_start_t = t_e;
-                            seg_start_state = y_e;
-                            seg_t_eval = remaining;
-                            g_start = if snapshot.is_empty() {
-                                f64::INFINITY
-                            } else {
-                                let eval =
-                                    build_safety_event_fn(snapshot.clone(), &ephemeris, layout);
-                                eval(seg_start_t, &seg_start_state)?
-                            };
-                        }
+                        break 'ticks;
                     }
                 }
             }
@@ -1594,6 +1198,418 @@ impl RpoSimulationService {
             t_final_s,
             seed,
         })
+    }
+}
+
+/// Execute the per-tick translational guidance command under the active
+/// burn model (Finding 2, lifted verbatim from the RPO run loop step (e) —
+/// exact M9/M10 semantics; see the module header). `Impulsive` burns mutate
+/// the chaser flat-state velocity in place BEFORE the truth segment
+/// (tick-boundary, right-continuous); `RcsFinite` burns plan the SAME
+/// commanded delta-v through the TRUE boundary attitude and the LIVE
+/// boundary mass, ledger the commanded delta-v, and set the active burn.
+/// A nonnull `Impulse` PREEMPTS an active burn; a `VelocitySetpoint`
+/// correction DEFERS to one. Commands below `MIN_COMMAND_DV_KM_S` coast.
+#[allow(clippy::too_many_arguments)]
+fn execute_translational_command(
+    command: TranslationalCommand,
+    burn_model: &RpoBurnModelConfig,
+    planner: Option<&RcsFiniteBurnPlanner>,
+    executor: &mut BurnExecutor,
+    active_burn: &mut Option<ActiveRcsBurn>,
+    state: &mut [f64],
+    rel: &RelativeState,
+    boundary: &AttitudeTruth,
+    target_r: [f64; 3],
+    target_v: [f64; 3],
+    layout: RigidBodyLayout,
+    t_k: f64,
+    dt: f64,
+    active_phase: usize,
+    active_phase_name: &str,
+) -> LeibnizResult<()> {
+    match burn_model {
+        RpoBurnModelConfig::Impulsive => match command {
+            TranslationalCommand::Coast => {}
+            TranslationalCommand::Impulse { dv_lvlh_km_s } => {
+                // Numerically-null impulses coast instead of executing:
+                // guidance laws legitimately emit sub-threshold impulses
+                // (an arrival null impulse when the relative velocity
+                // underflows, a transfer activated exactly on its
+                // destination at rest), and the burn executor rejects
+                // null burns.
+                if norm3(dv_lvlh_km_s) >= MIN_COMMAND_DV_KM_S {
+                    executor.execute(
+                        t_k,
+                        active_phase,
+                        active_phase_name,
+                        BurnKind::Impulse,
+                        dv_lvlh_km_s,
+                        target_r,
+                        target_v,
+                        layout,
+                        state,
+                    )?;
+                }
+            }
+            TranslationalCommand::VelocitySetpoint { v_lvlh_km_s } => {
+                let dv = sub3(v_lvlh_km_s, rel.velocity_lvlh_km_s);
+                if norm3(dv) >= MIN_COMMAND_DV_KM_S {
+                    executor.execute(
+                        t_k,
+                        active_phase,
+                        active_phase_name,
+                        BurnKind::VelocityMatch,
+                        dv,
+                        target_r,
+                        target_v,
+                        layout,
+                        state,
+                    )?;
+                }
+            }
+        },
+        RpoBurnModelConfig::RcsFinite {
+            max_burn_ticks,
+            direction_tolerance_rad,
+        } => {
+            // The commanded delta-v is EXACTLY the M9 computation
+            // (Impulse delta-v or VelocitySetpoint correction, same
+            // 1e-15 coast floor).
+            let dv_lvlh = match command {
+                TranslationalCommand::Coast => None,
+                TranslationalCommand::Impulse { dv_lvlh_km_s } => {
+                    (norm3(dv_lvlh_km_s) >= MIN_COMMAND_DV_KM_S).then_some(dv_lvlh_km_s)
+                }
+                TranslationalCommand::VelocitySetpoint { v_lvlh_km_s } => {
+                    // A velocity-setpoint law re-emits (essentially)
+                    // the SAME correction every tick while the
+                    // active finite burn is still realizing it:
+                    // re-planning here would append a full-residual
+                    // ledger entry per tick (counting one physical
+                    // maneuver many times over, corrupting budget
+                    // aborts and total_dv) and preempt the burn
+                    // into a fresh plan each tick. The correction
+                    // therefore DEFERS to an active burn and
+                    // re-plans from the post-burn residual once the
+                    // burn completes. Impulse commands keep the
+                    // frozen preemption (re-targeted impulse
+                    // plans).
+                    if active_burn.is_some() {
+                        None
+                    } else {
+                        let dv = sub3(v_lvlh_km_s, rel.velocity_lvlh_km_s);
+                        (norm3(dv) >= MIN_COMMAND_DV_KM_S).then_some(dv)
+                    }
+                }
+            };
+            if let Some(dv_lvlh) = dv_lvlh {
+                let dv_inertial = lvlh_to_inertial_dv(target_r, target_v, dv_lvlh);
+                let planner = planner.ok_or_else(|| {
+                    // Unreachable: prepare pairs RcsFinite with a
+                    // planner.
+                    LeibnizError::validation(
+                        "rpo simulation: RcsFinite burn commanded \
+                         without a prepared burn planner",
+                    )
+                })?;
+                // The live boundary mass (layout.has_mass is forced
+                // by the rcs-requires-mass request rule; the plan
+                // freezes it at burn start — documented v1 posture).
+                let mass_kg = layout
+                    .mass_index()
+                    .map(|index| state[index])
+                    .ok_or_else(|| {
+                        // Unreachable: request validation forces
+                        // has_mass with an RCS suite.
+                        LeibnizError::validation(
+                            "rpo simulation: RcsFinite burns require a \
+                             live mass state on the chaser layout",
+                        )
+                    })?;
+                // Plan through the TRUE boundary attitude at the
+                // burn tick (plan-frozen 'through the current true
+                // attitude').
+                let plan = planner.plan(
+                    dv_inertial,
+                    boundary.q_bi,
+                    mass_kg,
+                    dt,
+                    *max_burn_ticks,
+                    *direction_tolerance_rad,
+                )?;
+                executor.record_finite(
+                    t_k,
+                    active_phase,
+                    active_phase_name,
+                    dv_lvlh,
+                    dv_inertial,
+                    plan.duration_s,
+                )?;
+                // PREEMPTION (frozen for re-targeted impulse
+                // plans): a new nonnull Impulse command REPLACES an
+                // active burn (closed-loop re-target; each plan
+                // gets its own ledger entry; no retro-annotation of
+                // the curtailed burn). VelocitySetpoint corrections
+                // never reach this line while a burn is active
+                // (deferral above).
+                *active_burn = Some(ActiveRcsBurn::new(plan));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Outcome of one armed truth-segment step.
+enum ArmedSegmentOutcome {
+    /// The tick finished: the pending truths and handoff `state` were
+    /// updated in place (and any Abort-policy latching / forced-abort
+    /// routing applied to the monitor and `forced_abort`).
+    Continue,
+    /// A Terminate-policy safety condition fired at `t_violation_s`; the
+    /// refined event state was left in `state` and the caller records the
+    /// terminal rows and stops the run with a `KozViolation`.
+    Terminate {
+        t_violation_s: f64,
+        condition_id: String,
+    },
+}
+
+/// One truth-segment step under a NONEMPTY armed safety snapshot (Finding 2,
+/// lifted verbatim from the RPO run loop step (h) armed branch — exact M10
+/// semantics; see the module header). Runs the frozen in-segment
+/// falling-margin event with the tick-boundary BISECTION FALLBACK (when no
+/// event hit but the min armed margin flipped from above 0 at the segment
+/// start — evaluated on the POST-burn state — to at or below 0 at the new
+/// boundary), then dispatches the fired condition's policy: Terminate
+/// returns [`ArmedSegmentOutcome::Terminate`] with the refined event state
+/// left in `state`; Abort latches the condition, sets `forced_abort` for
+/// tick k+1, and COMPLETES the tick by re-propagating from `(t_e, y_e)` with
+/// the event rebuilt over the remaining armed snapshot (frozen stitching
+/// rule). On completion the pending truths and handoff `state` are updated
+/// in place. The segment-start margin uses the SAME evaluator the event
+/// probe and the fallback use, so the fallback bracket is consistent with
+/// the state the segment integrates.
+#[allow(clippy::too_many_arguments)]
+fn step_truth_segment_armed(
+    armed: Vec<(usize, PreparedSafetyCondition)>,
+    dynamics: &RigidBodyDynamics,
+    ephemeris: &TrajectoryTargetEphemeris,
+    monitor: &mut SafetyMonitor,
+    state: &mut Vec<f64>,
+    pending_truths: &mut Vec<AttitudeTruth>,
+    forced_abort: &mut Option<String>,
+    safety_events: &mut Vec<SafetyEventRecord>,
+    t_eval: &[f64],
+    t_k: f64,
+    integrator: IntegratorConfig,
+    event_options: &EventOptions,
+    safety_event_options: &EventOptions,
+    layout: RigidBodyLayout,
+) -> LeibnizResult<ArmedSegmentOutcome> {
+    let t_seg_end = *t_eval
+        .last()
+        .expect("build_segment_t_eval returns at least two rows");
+    let mut snapshot = armed;
+    let mut seg_start_t = t_k;
+    let mut seg_start_state = state.clone();
+    let mut seg_t_eval = t_eval.to_vec();
+    let mut g_start = {
+        let eval = build_safety_event_fn(snapshot.clone(), ephemeris, layout);
+        eval(seg_start_t, &seg_start_state)?
+    };
+    loop {
+        let margin_eval = build_safety_event_fn(snapshot.clone(), ephemeris, layout);
+        // (1) Event-armed probe: the terminal falling-margin event refines
+        // the first in-segment violation. With an event armed the integrator
+        // returns per-step history (not the t_eval grid), so on a no-hit
+        // outcome the rows come from the shared event-free pass below.
+        let mut hit: Option<(f64, Vec<f64>)> = None;
+        if !snapshot.is_empty() {
+            let mut event_closure = build_safety_event_fn(snapshot.clone(), ephemeris, layout);
+            let mut event = EventFn::Custom(&mut event_closure);
+            let probe = propagate_segment(
+                dynamics,
+                &seg_start_state,
+                &seg_t_eval,
+                integrator,
+                Some(&mut event),
+                safety_event_options,
+            )?;
+            if probe.event_hit {
+                let t_e = probe.event_time.ok_or_else(|| {
+                    LeibnizError::validation(
+                        "rpo simulation: safety event hit without a refined event time",
+                    )
+                })?;
+                let y_e = probe.event_state.ok_or_else(|| {
+                    LeibnizError::validation(
+                        "rpo simulation: safety event hit without a refined event state",
+                    )
+                })?;
+                hit = Some((t_e, y_e));
+            }
+        }
+        if hit.is_none() {
+            // (2) No event hit: the shared event-free step (Finding 3)
+            // supplies the sub-grid rows AND the renormalized boundary state.
+            // That boundary state feeds the bisection-fallback margin check
+            // (the renormalization touches only the quaternion block, so the
+            // translational-margin evaluator reads the same value) and,
+            // absent a fallback crossing, the finished tick.
+            let (next_truths, next_state) = step_event_free_segment(
+                dynamics,
+                &seg_start_state,
+                &seg_t_eval,
+                integrator,
+                event_options,
+                layout,
+                None,
+            )?;
+            let g_end = if snapshot.is_empty() {
+                None
+            } else {
+                Some(margin_eval(t_seg_end, &next_state)?)
+            };
+            // BISECTION FALLBACK trigger (frozen): the min armed margin
+            // flipped from above 0 at the segment start to at or below 0 at
+            // the new boundary with no event hit.
+            if let Some(g_end) = g_end.filter(|g_end| g_start > 0.0 && *g_end <= 0.0) {
+                // g(t) re-propagates from the segment-start state over
+                // [seg_start_t, t] and evaluates the min armed margin on the
+                // final state (xtol 1e-9 s, max_iter 80).
+                let mut g = |t: f64| -> LeibnizResult<f64> {
+                    let coast = propagate_segment(
+                        dynamics,
+                        &seg_start_state,
+                        &[seg_start_t, t],
+                        integrator,
+                        None,
+                        event_options,
+                    )?;
+                    margin_eval(t, &coast.final_state)
+                };
+                let t_e = bisect_margin_crossing(
+                    &mut g,
+                    seg_start_t,
+                    t_seg_end,
+                    g_start,
+                    g_end,
+                    SAFETY_EVENT_XTOL_S,
+                    SAFETY_BISECTION_MAX_ITER,
+                )?;
+                let y_e = propagate_segment(
+                    dynamics,
+                    &seg_start_state,
+                    &[seg_start_t, t_e],
+                    integrator,
+                    None,
+                    event_options,
+                )?
+                .final_state;
+                hit = Some((t_e, y_e));
+            } else {
+                // No violation: finish the tick with the shared step's
+                // results (the frozen stitching rule — pending truths from
+                // the rows after the first, renormalized handoff state).
+                *pending_truths = next_truths;
+                *state = next_state;
+                return Ok(ArmedSegmentOutcome::Continue);
+            }
+        }
+        let Some((t_e, y_e)) = hit else {
+            // Unreachable: every no-hit branch above either set `hit` or
+            // returned.
+            return Err(LeibnizError::validation(
+                "rpo simulation: armed-segment loop lost its hit",
+            ));
+        };
+        // Identify the fired condition: argmin margin over the armed
+        // snapshot at (t_e, event_state).
+        let (target_r_e, target_v_e) = ephemeris.state_at(t_e)?;
+        let rel_e = RelativeState::compute_translational(
+            target_r_e,
+            target_v_e,
+            [y_e[0], y_e[1], y_e[2]],
+            [y_e[3], y_e[4], y_e[5]],
+        )?;
+        let (fired_index, fired_margin) = snapshot
+            .iter()
+            .map(|(index, prepared)| (*index, prepared.margin(&rel_e)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .ok_or_else(|| {
+                // Unreachable: a hit implies a nonempty snapshot.
+                LeibnizError::validation(
+                    "rpo simulation: safety event hit with an empty armed snapshot",
+                )
+            })?;
+        let condition_id = monitor.condition_id(fired_index);
+        let policy = monitor.policy(fired_index);
+        safety_events.push(SafetyEventRecord {
+            t_s: t_e,
+            condition_index: fired_index,
+            condition_id: condition_id.clone(),
+            margin: fired_margin,
+            policy,
+            kind: SafetyEventKind::ArmedEventHit,
+        });
+        match policy {
+            ViolationPolicy::Terminate => {
+                // Terminal rows at t_e through the caller's terminal block.
+                *state = y_e;
+                renormalize_quat_block(state, layout)?;
+                return Ok(ArmedSegmentOutcome::Terminate {
+                    t_violation_s: t_e,
+                    condition_id,
+                });
+            }
+            ViolationPolicy::Log => {
+                // Unreachable: is_armed() admits only Abort/Terminate
+                // conditions into the snapshot.
+                return Err(LeibnizError::validation(
+                    "rpo simulation: a Log-policy safety condition can never \
+                     arm an in-segment event",
+                ));
+            }
+            ViolationPolicy::Abort => {
+                // Latch the condition, force the abort for tick k + 1, and
+                // COMPLETE the tick by re-propagating from (t_e, event_state)
+                // with the event rebuilt over the remaining armed snapshot
+                // (frozen stitching rule).
+                monitor.latch(fired_index);
+                if forced_abort.is_none() {
+                    *forced_abort = Some(condition_id);
+                }
+                if t_seg_end - t_e <= 1.0e-12 {
+                    // Degenerate: the violation refined to the tick boundary
+                    // itself; the tick is already complete at the event
+                    // state.
+                    pending_truths.clear();
+                    pending_truths.push(decode_truth(layout, &y_e, t_seg_end, None)?);
+                    *state = y_e;
+                    renormalize_quat_block(state, layout)?;
+                    return Ok(ArmedSegmentOutcome::Continue);
+                }
+                snapshot = monitor.armed_snapshot();
+                let mut remaining = Vec::with_capacity(t_eval.len());
+                remaining.push(t_e);
+                for &t in &t_eval[1..t_eval.len() - 1] {
+                    if t > t_e + 1.0e-12 {
+                        remaining.push(t);
+                    }
+                }
+                remaining.push(t_seg_end);
+                seg_start_t = t_e;
+                seg_start_state = y_e;
+                seg_t_eval = remaining;
+                g_start = if snapshot.is_empty() {
+                    f64::INFINITY
+                } else {
+                    let eval = build_safety_event_fn(snapshot.clone(), ephemeris, layout);
+                    eval(seg_start_t, &seg_start_state)?
+                };
+            }
+        }
     }
 }
 

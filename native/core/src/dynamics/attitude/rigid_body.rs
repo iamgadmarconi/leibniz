@@ -5,6 +5,7 @@ use crate::{
         attitude::{
             actuators::ActuatorSuite,
             commands::ActuatorCommandSource,
+            composition::check_actuator_counts,
             reference_orbit::ReferenceOrbit,
             state,
             torques::{
@@ -124,24 +125,9 @@ impl RigidBodyDynamics {
         actuators: Option<&ActuatorSuite>,
         commands: Option<&Arc<dyn ActuatorCommandSource>>,
     ) -> LeibnizResult<()> {
-        let suite_cmg_count = actuators.map_or(0, ActuatorSuite::cmg_count);
-        if layout.gimbal_count() != suite_cmg_count {
-            return Err(LeibnizError::validation(format!(
-                "rigid-body layout gimbal_count {} does not match the actuator \
-                 suite CMG count {}",
-                layout.gimbal_count(),
-                suite_cmg_count,
-            )));
-        }
         let suite_wheel_count = actuators.map_or(0, ActuatorSuite::wheel_count);
-        if layout.wheel_count() != suite_wheel_count {
-            return Err(LeibnizError::validation(format!(
-                "rigid-body layout wheel_count {} does not match the actuator \
-                 suite wheel count {}",
-                layout.wheel_count(),
-                suite_wheel_count,
-            )));
-        }
+        let suite_cmg_count = actuators.map_or(0, ActuatorSuite::cmg_count);
+        check_actuator_counts(layout, suite_wheel_count, suite_cmg_count)?;
         if commands.is_some() && actuators.is_none() {
             return Err(LeibnizError::validation(
                 "actuator commands require an actuator suite",

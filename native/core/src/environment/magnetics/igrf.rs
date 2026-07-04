@@ -3,7 +3,7 @@
 //! Units: tesla. `b_field_ecef_t` evaluates on Earth-fixed (ECEF) axes;
 //! `b_field_i_t` (trait) evaluates on J2000 inertial axes with `t_s` seconds
 //! since the model epoch. Positions are km. Coefficients are nT internally
-//! with the single named conversion point [`NT_TO_TESLA`].
+//! with the single named conversion point [`super::NT_TO_TESLA`].
 //!
 //! # Frame note — GMST-only Earth rotation
 //!
@@ -35,22 +35,12 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use super::{MagneticFieldConfig, MagneticFieldModel};
+use super::{A_KM, GmstFrame, MIN_RADIUS_KM, MagneticFieldConfig, MagneticFieldModel, NT_TO_TESLA};
 use crate::{
     math::numerics::math::{is_finite_vec3, norm3, scale3},
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
-/// IGRF reference (magnetic) Earth radius, km.
-const A_KM: f64 = 6371.2;
-/// Earth rotation rate, rad/s (GMST rate).
-const OMEGA_EARTH_RAD_S: f64 = 7.2921150e-5;
-/// UNITS NOTE — named unit-conversion point: coefficients are nT, fields are
-/// returned in tesla.
-const NT_TO_TESLA: f64 = 1.0e-9;
-/// Fail-soft radius floor (km): positions closer to the geocenter than this
-/// return a zero field instead of blowing up the 1/r^(n+2) kernel.
-const MIN_RADIUS_KM: f64 = 1.0;
 /// Maximum spherical-harmonic degree carried by the IGRF-14 table.
 const N_MAX_TABLE: usize = 13;
 /// Flat (n, m) stride: index = n * COEFF_STRIDE + m.
@@ -517,16 +507,11 @@ impl MagneticFieldModel for IgrfFieldModel {
             return [0.0; 3];
         }
         // GMST-only J2000 -> ECEF frame rotation R3(theta); see module docs.
-        let theta = self.gmst0_rad + OMEGA_EARTH_RAD_S * t_s;
-        let (sin_t, cos_t) = theta.sin_cos();
-        let [x_i, y_i, z_i] = r_i_km;
-        let r_ecef_km = [x_i * cos_t + y_i * sin_t, -x_i * sin_t + y_i * cos_t, z_i];
-        let [bx_e, by_e, bz_e] = self.b_field_ecef_t(t_s, r_ecef_km);
-        // Rotate the field back with R3(theta)^T (ECEF -> J2000).
-        [
-            bx_e * cos_t - by_e * sin_t,
-            bx_e * sin_t + by_e * cos_t,
-            bz_e,
-        ]
+        // The transform is shared with every field strategy; this model
+        // contributes only its ECEF spherical-harmonic kernel.
+        let frame = GmstFrame::at(self.gmst0_rad, t_s);
+        let r_ecef_km = frame.j2000_to_ecef_pos(r_i_km);
+        let b_ecef = self.b_field_ecef_t(t_s, r_ecef_km);
+        frame.ecef_field_to_j2000(b_ecef)
     }
 }

@@ -24,6 +24,58 @@ pub(crate) const EPOCH_DECIMAL_YEAR_MAX: f64 = 2035.0;
 pub(crate) const IGRF_EPOCH_DECIMAL_YEAR_MIN: f64 = 1900.0;
 pub(crate) const IGRF_EPOCH_DECIMAL_YEAR_MAX: f64 = 2030.0;
 
+/// IGRF reference (magnetic) Earth radius, km. Shared by every field kernel.
+pub(crate) const A_KM: f64 = 6371.2;
+/// Earth rotation rate, rad/s (GMST rate).
+pub(crate) const OMEGA_EARTH_RAD_S: f64 = 7.2921150e-5;
+/// UNITS NOTE — named unit-conversion point: coefficients are nT, fields are
+/// returned in tesla.
+pub(crate) const NT_TO_TESLA: f64 = 1.0e-9;
+/// Fail-soft radius floor (km): positions closer to the geocenter than this
+/// return a zero field instead of blowing up the 1/r^(n+2) kernel.
+pub(crate) const MIN_RADIUS_KM: f64 = 1.0;
+
+/// GMST-only J2000 <-> ECEF frame rotation shared by every field strategy.
+///
+/// The rotation is a plain z-axis rotation `R3(theta)` with
+/// `theta = gmst0_rad + OMEGA_EARTH_RAD_S * t_s`; it deliberately ignores
+/// precession, nutation and polar motion (see the strategy module docs). The
+/// `sin`/`cos` of `theta` are computed once at [`GmstFrame::at`] so the
+/// position rotation and the field back-rotation stay bit-consistent.
+pub(crate) struct GmstFrame {
+    sin_t: f64,
+    cos_t: f64,
+}
+
+impl GmstFrame {
+    /// Anchor the Earth orientation at `t_s` seconds since the model epoch.
+    pub(crate) fn at(gmst0_rad: f64, t_s: f64) -> Self {
+        let theta = gmst0_rad + OMEGA_EARTH_RAD_S * t_s;
+        let (sin_t, cos_t) = theta.sin_cos();
+        Self { sin_t, cos_t }
+    }
+
+    /// Rotate a J2000 inertial position (km) into ECEF axes via `R3(theta)`.
+    pub(crate) fn j2000_to_ecef_pos(&self, r_i_km: [f64; 3]) -> [f64; 3] {
+        let [x_i, y_i, z_i] = r_i_km;
+        [
+            x_i * self.cos_t + y_i * self.sin_t,
+            -x_i * self.sin_t + y_i * self.cos_t,
+            z_i,
+        ]
+    }
+
+    /// Rotate an ECEF field vector back onto J2000 axes via `R3(theta)^T`.
+    pub(crate) fn ecef_field_to_j2000(&self, b_ecef: [f64; 3]) -> [f64; 3] {
+        let [bx_e, by_e, bz_e] = b_ecef;
+        [
+            bx_e * self.cos_t - by_e * self.sin_t,
+            bx_e * self.sin_t + by_e * self.cos_t,
+            bz_e,
+        ]
+    }
+}
+
 /// Strategy for planetary magnetic-field evaluation.
 ///
 /// `b_field_i_t` returns the magnetic-field vector in tesla on J2000 inertial
