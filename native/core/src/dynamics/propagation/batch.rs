@@ -258,14 +258,12 @@ impl BatchPropagationResponse {
 pub struct BatchPropagationService;
 
 impl BatchPropagationService {
-    /// Run a batch of propagation requests in parallel.
+    /// Run a batch of propagation requests in parallel, with an explicit cap
+    /// on the number of rayon threads.
     ///
     /// Each request is independent and may use a different model, integrator,
     /// initial condition, etc. Results are returned in the same order as the
-    /// input. Individual failures do not abort the batch — they are captured
-    /// as `BatchItemResult::Err`.
-
-    /// Run a batch with an explicit cap on the number of rayon threads.
+    /// input.
     ///
     /// `max_threads` of `None` uses the rayon default (typically = CPU cores).
     /// A value of `Some(1)` forces sequential execution. Individual item
@@ -832,7 +830,8 @@ mod tests {
     fn batch_captures_individual_failures() {
         let good = two_body_request(6778.0);
         let bad = two_body_request(6778.0);
-        let (spacecraft, initial_state, scenario, maneuver_plan, mut options) = bad.into_parts();
+        let (spacecraft, initial_state, scenario, maneuver_plan, mut options, _, _) =
+            bad.into_parts();
         options.t_eval = vec![0.0]; // invalid t_eval → validation error
         let bad = PropagationRequest::from_parts_for_test(
             spacecraft,

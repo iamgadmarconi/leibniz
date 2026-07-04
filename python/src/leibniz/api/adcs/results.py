@@ -1,0 +1,186 @@
+"""ADCS simulation result wrapper (owned by the adcs-python-facade
+package). Thin numpy passthrough over the ``PyAdcsResult`` binding getters;
+optional channels follow the frozen empty-equals-absent convention and
+surface as ``None``.
+
+FROZEN conventions: scalar-first Hamilton quaternion ``[qw, qx, qy, qz]``,
+body-to-inertial; rotational SI units (rad, rad/s, N*m, N*m*s, tesla).
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+
+class AdcsResult:
+    """Closed-loop AOCS simulation result (wraps the native
+    ``PyAdcsResult`` returned by ``simulate_adcs``, and carried on each
+    successful ``simulate_adcs_batch`` item's ``result``).
+
+    Array properties allocate NumPy arrays on access via the binding
+    getters. Per-wheel channels are ``n x wheel_count`` matrices; optional
+    channels are ``None`` when absent.
+    """
+
+    def __init__(self, native) -> None:
+        self._native = native
+
+    @property
+    def native(self):
+        """The underlying native ``PyAdcsResult``."""
+        return self._native
+
+    # ── Truth telemetry (one row per control tick plus the terminal row) ──
+
+    @property
+    def times_s(self) -> np.ndarray:
+        """Telemetry sample times, seconds."""
+        return np.asarray(self._native.times_s)
+
+    @property
+    def q_true(self) -> np.ndarray:
+        """True body-to-inertial attitude, ``n x 4`` scalar-first Hamilton."""
+        return np.asarray(self._native.q_true)
+
+    @property
+    def q_ref(self) -> np.ndarray:
+        """Reference (commanded) attitude, ``n x 4`` scalar-first Hamilton."""
+        return np.asarray(self._native.q_ref)
+
+    @property
+    def omega_true(self) -> np.ndarray:
+        """True body angular rate, ``n x 3`` rad/s."""
+        return np.asarray(self._native.omega_true)
+
+    @property
+    def omega_ref(self) -> np.ndarray | None:
+        """Reference body angular rate, ``n x 3`` rad/s; ``None`` when absent."""
+        return self._optional(self._native.omega_ref)
+
+    @property
+    def torque_cmd(self) -> np.ndarray | None:
+        """Commanded body control torque, ``n x 3`` N*m; ``None`` when absent."""
+        return self._optional(self._native.torque_cmd)
+
+    @property
+    def torque_achieved(self) -> np.ndarray | None:
+        """Achieved body control torque, ``n x 3`` N*m; ``None`` when absent."""
+        return self._optional(self._native.torque_achieved)
+
+    @property
+    def wheel_momentum(self) -> np.ndarray | None:
+        """Per-wheel momentum, ``n x wheel_count`` N*m*s; ``None`` when absent."""
+        return self._optional(self._native.wheel_momentum)
+
+    @property
+    def wheel_torque(self) -> np.ndarray | None:
+        """Per-wheel torque, ``n x wheel_count`` N*m; ``None`` when absent."""
+        return self._optional(self._native.wheel_torque)
+
+    @property
+    def final_state(self) -> np.ndarray:
+        """Final truth state in the canonical flat layout order
+        ``[r(3), v(3)] [m] [q(4), omega(3)] [h_wheels(N)] [gimbals(M)]``
+        (attitude-only layouts drop the translational and mass blocks)."""
+        return np.asarray(self._native.final_state)
+
+    @property
+    def t_final_s(self) -> float:
+        """Final simulation time, seconds."""
+        return self._native.t_final_s
+
+    @property
+    def seed(self) -> int:
+        """Master determinism seed the run used."""
+        return self._native.seed
+
+    # ── Navigation telemetry (one row per control tick, no terminal row) ──
+
+    @property
+    def nav_times_s(self) -> np.ndarray:
+        """Navigation telemetry tick times, seconds."""
+        return np.asarray(self._native.nav_times_s)
+
+    @property
+    def q_est(self) -> np.ndarray:
+        """Estimated body-to-inertial attitude, ``m x 4`` scalar-first."""
+        return np.asarray(self._native.q_est)
+
+    @property
+    def omega_est(self) -> np.ndarray:
+        """Estimated body angular rate, ``m x 3`` rad/s."""
+        return np.asarray(self._native.omega_est)
+
+    @property
+    def bias_est(self) -> np.ndarray | None:
+        """Estimated gyro bias, ``m x 3`` rad/s; ``None`` for estimators
+        without a covariance (PerfectNav)."""
+        return self._optional(self._native.bias_est)
+
+    @property
+    def cov_diag(self) -> np.ndarray | None:
+        """Error-state covariance diagonal, ``m x 6``; ``None`` for
+        estimators without a covariance."""
+        return self._optional(self._native.cov_diag)
+
+    @property
+    def attitude_err(self) -> np.ndarray | None:
+        """True attitude error (rotation vector, estimate vs truth),
+        ``m x 3`` rad; ``None`` for estimators without a covariance."""
+        return self._optional(self._native.attitude_err)
+
+    @property
+    def nees(self) -> np.ndarray | None:
+        """Normalized estimation error squared per tick; ``None`` for
+        estimators without a covariance."""
+        return self._optional(self._native.nees)
+
+    # ── Event records ─────────────────────────────────────────────────────
+
+    @property
+    def mode_transitions(self) -> list:
+        """Attitude-mode transitions as dicts with keys ``time_s``,
+        ``from_mode``, ``to_mode``."""
+        return list(self._native.mode_transitions)
+
+    @property
+    def desat_events(self) -> list:
+        """Momentum desaturation events as dicts with keys
+        ``start_time_s``, ``end_time_s``, ``delta_momentum_nms``."""
+        return list(self._native.desat_events)
+
+    @property
+    def dropouts(self) -> list:
+        """Sensor dropouts as dicts with keys ``t_s``, ``sensor``."""
+        return list(self._native.dropouts)
+
+    # ── Derived metrics ───────────────────────────────────────────────────
+
+    @property
+    def pointing_error_rad(self) -> np.ndarray:
+        """Per-sample total pointing error, rad.
+
+        Frozen formula (scalar-first Hamilton, body-to-inertial): with the
+        error quaternion ``dq = conj(q_ref) ⊗ q_true`` (Hamilton product),
+        the error angle is ``2 * arccos(clip(|dq_w|, -1, 1))`` — the
+        absolute scalar part makes the angle independent of the q/-q
+        double cover, and the clamp guards round-off outside ``[-1, 1]``.
+        """
+        q_ref = self.q_ref
+        q_true = self.q_true
+        # conj(q_ref): negate the vector part (scalar-first Hamilton).
+        pw = q_ref[:, 0]
+        px, py, pz = -q_ref[:, 1], -q_ref[:, 2], -q_ref[:, 3]
+        qw, qx, qy, qz = q_true[:, 0], q_true[:, 1], q_true[:, 2], q_true[:, 3]
+        # Scalar part of the Hamilton product conj(q_ref) ⊗ q_true.
+        dq_w = pw * qw - px * qx - py * qy - pz * qz
+        return 2.0 * np.arccos(np.clip(np.abs(dq_w), -1.0, 1.0))
+
+    # ── Helpers ───────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _optional(value) -> np.ndarray | None:
+        """Pass an optional binding channel through as a NumPy array
+        (``None`` stays ``None`` — the frozen empty-equals-absent
+        convention)."""
+        return None if value is None else np.asarray(value)

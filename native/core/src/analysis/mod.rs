@@ -1,4 +1,5 @@
 pub mod access;
+pub mod adcs;
 pub mod coverage;
 
 /// Deprecated location: the crate-wide telemetry facility lives in

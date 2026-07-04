@@ -10,19 +10,21 @@ use native_core::{
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyModule};
 
-use crate::support::py_errors::to_py_err;
-use crate::types::{
-    analysis::{
-        access::{
-            ArcConstraint, ArcProvider, PyAccessConfig, PyAccessConstraint, PyAccessWindow,
-            PyStateProvider,
+use crate::{
+    support::py_errors::to_py_err,
+    types::{
+        analysis::{
+            access::{
+                ArcConstraint, ArcProvider, PyAccessConfig, PyAccessConstraint, PyAccessWindow,
+                PyStateProvider,
+            },
+            coverage::{CoverageGrid, GroundStation, Sensor},
+            coverage_result::CoverageGridResult,
         },
-        coverage::{CoverageGrid, GroundStation, Sensor},
-        coverage_result::CoverageGridResult,
+        dynamics::trajectory::Trajectory as PyTrajectory,
+        mission::scenario_spec::PyScenarioSpec,
+        runtime::context::PyContext,
     },
-    dynamics::trajectory::Trajectory as PyTrajectory,
-    mission::scenario_spec::PyScenarioSpec,
-    runtime::context::PyContext,
 };
 
 /// Compute access windows between an observer and a target.

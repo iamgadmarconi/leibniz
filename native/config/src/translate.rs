@@ -66,10 +66,27 @@ fn body_id(name: String, path: &str) -> Result<BodyId, CliError> {
 // ── Spacecraft ────────────────────────────────────────────────────────────────
 
 /// Lower a [`SpacecraftDto`] into a validated [`Spacecraft`].
+///
+/// A present `attitude` block lowers into the mission
+/// [`native_core::mission::attitude::AttitudeSubsystem`] and attaches via
+/// `Spacecraft::with_attitude` — additive: the propagate operation accepts
+/// (and dynamically ignores) the subsystem, with no behavior change when
+/// the block is absent.
 pub fn spacecraft_into_core(dto: SpacecraftDto, path: &str) -> Result<Spacecraft, CliError> {
     let physical = PhysicalProperties::new(dto.mass_kg, dto.area_m2, dto.cd, dto.cr)
         .map_err(|e| CliError::from(e).at(path))?;
-    Spacecraft::new(physical).map_err(|e| CliError::from(e).at(path))
+    let spacecraft = Spacecraft::new(physical).map_err(|e| CliError::from(e).at(path))?;
+    match dto.attitude {
+        None => Ok(spacecraft),
+        Some(attitude_dto) => {
+            let attitude_path = format!("{path}/attitude");
+            let attitude =
+                crate::dto::adcs::attitude_subsystem_into_core(&attitude_dto, &attitude_path)?;
+            spacecraft
+                .with_attitude(attitude)
+                .map_err(|e| CliError::from(e).at(&attitude_path))
+        }
+    }
 }
 
 // ── SpacecraftState ─────────────────────────────────────────────────────────
@@ -348,7 +365,9 @@ fn t_eval_into_vec(dto: TEvalDto, path: &str) -> Result<Vec<f64>, CliError> {
     }
 }
 
-fn integrator_into_core(
+/// Lower an [`IntegratorConfigDto`] into a validated [`IntegratorConfig`]
+/// (shared by the propagate options and the `simulate-adcs` run block).
+pub(crate) fn integrator_into_core(
     dto: IntegratorConfigDto,
     path: &str,
 ) -> Result<IntegratorConfig, CliError> {

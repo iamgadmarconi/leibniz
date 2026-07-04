@@ -22,11 +22,13 @@ use crate::{
     math::numerics::{
         interpolation::{hermite_resample_matrix, resample_matrix},
         math::{add3, mul_mat3_vec3},
+        quaternion::quat_normalize,
     },
     mission::spacecraft::{FrameSpec, SpacecraftState, TimeTag},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
+        rigid_body_layout::RigidBodyLayout,
     },
 };
 
@@ -55,6 +57,7 @@ impl TrajectoryMetadata {
 
     /// Whether this layout supports frame conversion.
     /// Only Translational6 and TranslationalMass7 support frame transforms.
+    /// Intentionally false for RigidBody: attitude blocks are not frame-convertible here (M1).
     pub fn supports_frame_conversion(&self) -> bool {
         matches!(
             self.state_layout,
@@ -977,6 +980,11 @@ impl Trajectory {
     /// - [`StateLayout::Variational42`]: interpolate all 42 components.
     ///   This is valid for resampling, but the STM block is interpolated
     ///   element-wise and may not preserve symplectic structure.
+    /// - [`StateLayout::RigidBody`]: interpolate all components element-wise,
+    ///   then project the quaternion block back onto the unit sphere
+    ///   (element-wise interpolation is a chord of the unit 4-sphere, so any
+    ///   attitude change between knots would otherwise shrink the norm below
+    ///   the strict `SpacecraftState` unit-norm gate).
     /// - [`StateLayout::Arbitrary`]: interpolate all components without
     ///   semantic guarantees beyond numeric continuity.
     ///
@@ -996,7 +1004,7 @@ impl Trajectory {
             return Err(LeibnizError::validation("target_times must be non-empty"));
         }
 
-        let new_flat = if let Some(ref derivs) = self.derivatives_flat {
+        let mut new_flat = if let Some(ref derivs) = self.derivatives_flat {
             hermite_resample_matrix(
                 &self.times,
                 &self.states_flat,
@@ -1007,6 +1015,10 @@ impl Trajectory {
         } else {
             resample_matrix(&self.times, &self.states_flat, self.dim, target_times)
         };
+
+        if let StateLayout::RigidBody(layout) = self.metadata.state_layout {
+            Self::renormalize_rigid_body_quaternion_blocks(&mut new_flat, self.dim, layout)?;
+        }
 
         Trajectory::new_internal(
             target_times.to_vec(),
@@ -1113,7 +1125,7 @@ impl Trajectory {
         }
 
         let target = [t];
-        let flat_state = if let Some(derivatives) = self.derivatives_flat() {
+        let mut flat_state = if let Some(derivatives) = self.derivatives_flat() {
             hermite_resample_matrix(
                 &self.times,
                 &self.states_flat,
@@ -1133,7 +1145,53 @@ impl Trajectory {
             )));
         }
 
+        if let StateLayout::RigidBody(layout) = self.metadata.state_layout {
+            Self::renormalize_rigid_body_quaternion_blocks(&mut flat_state, self.dim, layout)?;
+        }
+
         Ok(flat_state)
+    }
+
+    /// Project interpolated rigid-body quaternion blocks back onto the unit
+    /// sphere (project-on-read, matching the propagation RHS policy).
+    ///
+    /// Element-wise (linear/Hermite) interpolation between two unit
+    /// quaternions cuts a chord through the unit 4-sphere, so any attitude
+    /// change between knots produces a sub-unit norm that the strict
+    /// `SpacecraftState` unit-norm gate (1e-9) would reject. Renormalizing
+    /// here keeps interpolated rigid-body states materializable and keeps
+    /// resampled rigid-body trajectories valid attitude data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError`] if a quaternion block has near-zero or
+    /// non-finite norm and cannot be projected (e.g. adjacent knots storing
+    /// antipodal `q`/`-q` representations of the same rotation interpolate
+    /// through zero).
+    fn renormalize_rigid_body_quaternion_blocks(
+        states_flat: &mut [f64],
+        dim: usize,
+        layout: RigidBodyLayout,
+    ) -> LeibnizResult<()> {
+        let offset = layout.quat_offset();
+        for (row_index, row) in states_flat.chunks_exact_mut(dim).enumerate() {
+            let q = [
+                row[offset],
+                row[offset + 1],
+                row[offset + 2],
+                row[offset + 3],
+            ];
+            let unit_q = quat_normalize(q).ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "interpolated rigid-body quaternion {q:?} (sample {row_index}) has \
+                     near-zero or non-finite norm and cannot be renormalized; adjacent \
+                     knots may store antipodal quaternion representations of the same \
+                     rotation",
+                ))
+            })?;
+            row[offset..offset + 4].copy_from_slice(&unit_q);
+        }
+        Ok(())
     }
 
     fn decode_spacecraft_state(
@@ -1179,6 +1237,12 @@ impl Trajectory {
                 frame,
                 [flat_state[0], flat_state[1], flat_state[2]],
                 [flat_state[3], flat_state[4], flat_state[5]],
+            ),
+            StateLayout::RigidBody(_) => SpacecraftState::from_state_vector(
+                time,
+                frame,
+                self.metadata.state_layout,
+                flat_state.to_vec(),
             ),
             // Arbitrary is rejected by the metadata state-layout guard above; this arm
             // is required for exhaustive matching.
@@ -1696,6 +1760,137 @@ mod tests {
         assert_eq!(q, [4.0, 5.0, 6.0]);
         assert_eq!(p, [7.0, 8.0, 9.0]);
         assert_eq!(state.to_state_vector(), vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+    }
+
+    /// Two-knot coupled rigid-body trajectory (dim 13) with the given unit
+    /// quaternions at t = 0 and t = 60 s.
+    fn rigid_body_two_knot_trajectory(q0: [f64; 4], q1: [f64; 4]) -> Trajectory {
+        let layout = RigidBodyLayout::new(true, false, 0, 0).expect("layout should build");
+        #[rustfmt::skip]
+        let states_flat = vec![
+            // t = 0: r, v, q, omega
+            7000.0, 0.0, 0.0, 0.0, 7.5, 0.0,
+            q0[0], q0[1], q0[2], q0[3],
+            0.0, 0.0, 1.0e-3,
+            // t = 60: r, v, q, omega
+            6990.0, 450.0, 0.0, -0.5, 7.48, 0.0,
+            q1[0], q1[1], q1[2], q1[3],
+            0.0, 0.0, 1.0e-3,
+        ];
+        Trajectory::new(
+            vec![0.0, 60.0],
+            states_flat,
+            layout.dim(),
+            sample_frame(),
+            sample_units(),
+            trajectory_metadata_with_layout(StateLayout::RigidBody(layout)),
+            None,
+        )
+        .expect("rigid-body trajectory should build")
+    }
+
+    /// Rotation about +z by `angle_rad` as a scalar-first quaternion.
+    fn quat_about_z(angle_rad: f64) -> [f64; 4] {
+        [(angle_rad / 2.0).cos(), 0.0, 0.0, (angle_rad / 2.0).sin()]
+    }
+
+    #[test]
+    fn state_at_renormalizes_interpolated_rigid_body_quaternions() {
+        use crate::math::numerics::quaternion::quat_norm;
+
+        // 0.06 rad of attitude change between knots: the element-wise linear
+        // interpolant has norm cos(theta/4) ~ 1 - 1.1e-4, far outside the
+        // strict 1e-9 unit-norm gate at the SpacecraftState boundary. The
+        // materialization path must project it back onto the unit sphere.
+        let theta = 0.06;
+        let traj = rigid_body_two_knot_trajectory(quat_about_z(0.0), quat_about_z(theta));
+
+        let mid = traj
+            .state_at(30.0)
+            .expect("mid-span rigid-body query with rotating attitude should succeed");
+        let attitude = mid
+            .attitude()
+            .expect("materialized rigid-body state must carry an attitude quaternion");
+        let norm_err = (quat_norm(attitude) - 1.0).abs();
+        assert!(
+            norm_err <= 1.0e-15,
+            "interpolated quaternion must be renormalized (norm error {norm_err:e} > 1e-15)",
+        );
+
+        // At the exact midpoint the renormalized linear interpolant (nlerp)
+        // coincides with the slerp midpoint: a rotation by theta/2 about +z.
+        let expected = quat_about_z(theta / 2.0);
+        for k in 0..4 {
+            let err = (attitude[k] - expected[k]).abs();
+            assert!(
+                err <= 1.0e-12,
+                "attitude[{k}] = {} differs from slerp midpoint {} by {err:e}",
+                attitude[k],
+                expected[k],
+            );
+        }
+
+        // Knot queries keep reproducing the stored quaternions exactly.
+        let knot = traj
+            .typed_state_at_index(1)
+            .expect("knot query should succeed");
+        assert_eq!(knot.attitude(), Some(quat_about_z(theta)));
+    }
+
+    #[test]
+    fn sample_at_emits_unit_norm_rigid_body_quaternion_knots() {
+        use crate::math::numerics::quaternion::quat_norm;
+
+        let theta = 0.06;
+        let traj = rigid_body_two_knot_trajectory(quat_about_z(0.0), quat_about_z(theta));
+        let layout = RigidBodyLayout::new(true, false, 0, 0).expect("layout should build");
+
+        let resampled = traj
+            .sample_at(&[0.0, 15.0, 30.0, 45.0, 60.0])
+            .expect("rigid-body resampling should succeed");
+
+        let offset = layout.quat_offset();
+        for (row_index, row) in resampled
+            .states_flat()
+            .chunks_exact(layout.dim())
+            .enumerate()
+        {
+            let q = [
+                row[offset],
+                row[offset + 1],
+                row[offset + 2],
+                row[offset + 3],
+            ];
+            let norm_err = (quat_norm(q) - 1.0).abs();
+            assert!(
+                norm_err <= 1.0e-15,
+                "resampled knot {row_index} quaternion norm error {norm_err:e} > 1e-15",
+            );
+        }
+
+        // Typed queries on the resampled trajectory must succeed (this is the
+        // access StateProvider path: sample_at + typed_state_at_index).
+        for index in 0..5 {
+            resampled
+                .typed_state_at_index(index)
+                .unwrap_or_else(|err| panic!("resampled knot {index} must materialize: {err}"));
+        }
+    }
+
+    #[test]
+    fn rigid_body_interpolation_rejects_antipodal_quaternion_knots() {
+        // q and -q encode the same rotation, but their element-wise midpoint
+        // is the zero quaternion, which cannot be projected onto the unit
+        // sphere. This must fail with a clear error, not a norm-gate panic.
+        let traj = rigid_body_two_knot_trajectory([1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0]);
+
+        let err = traj
+            .state_at(30.0)
+            .expect_err("antipodal quaternion knots must be rejected at interpolation");
+        assert!(
+            err.to_string().contains("antipodal"),
+            "error should explain the antipodal-representation hazard, got: {err}",
+        );
     }
 
     #[test]
@@ -2746,7 +2941,9 @@ mod tests {
     #[test]
     fn to_target_frame_should_chain_dimensionalize_and_heliocentric() {
         let mock = MockSpice;
-        let bodies = crate::environment::bodies::BodyRegistry::new();
+        // The barycenter translation needs positive mu for earth/moon from the
+        // registry, so use the hardcoded default catalog (no file I/O).
+        let bodies = crate::environment::bodies::BodyRegistry::default_solar_system();
         let ctx = crate::runtime::context::Context::new(&mock, &bodies);
         let scaling = earth_moon_scaling();
 

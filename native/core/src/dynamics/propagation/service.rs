@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     dynamics::{
+        attitude::{ActuatorCommandSource, RigidBodySpec, ZohCommandSchedule},
         dynamics::{
             DynamicsRequest, ManeuverForceSpec, ModelSpec, PreparedDynamics, PropagationDynamics,
             cache::CacheStats,
@@ -38,6 +39,7 @@ use crate::{
         context::Context,
         errors::LeibnizResult,
         observability::run_observed,
+        rigid_body_layout::RigidBodyLayout,
         validation::{Validatable, Validated, require_all_finite},
     },
 };
@@ -339,6 +341,8 @@ impl PropagationService {
                 epoch_et,
                 origin,
                 output_sampling,
+                attitude_commands,
+                rigid_body_layout,
             } = prepared;
             let t_start = t_eval[0];
             let t_end = t_eval[t_eval.len() - 1];
@@ -354,18 +358,44 @@ impl PropagationService {
                 EventDispatcher::new(locators, event_options).with_refined_events(true);
             let mut builder = ResponseBuilder::new();
 
-            // Execute the command queue (coast/burn orchestration)
-            let command_outcomes = execute_command_queue(
-                &execution_plan,
-                coast_dynamics,
-                y0,
-                &t_eval,
-                [t_start, t_end],
-                integrator,
-                steps,
-                &dispatcher,
-                &mut builder,
-            )?;
+            // Execute the command queue (coast/burn orchestration). M3: a
+            // rigid-body propagation with a ZOH command schedule replaces the
+            // queue with segmented coasts split at command discontinuities
+            // (validation guarantees an empty maneuver plan on that path); a
+            // rigid body WITHOUT a schedule coasts through the normal path.
+            let command_outcomes = match (rigid_body_layout, attitude_commands.as_deref()) {
+                (Some(layout), Some(schedule)) => {
+                    if !execution_plan.is_empty() {
+                        return Err(crate::runtime::errors::LeibnizError::validation(
+                            "rigid-body ZOH propagation cannot carry maneuver commands",
+                        ));
+                    }
+                    coast_rigid_body_segments(
+                        coast_dynamics,
+                        y0,
+                        &t_eval,
+                        [t_start, t_end],
+                        integrator,
+                        steps,
+                        &dispatcher,
+                        &mut builder,
+                        layout,
+                        schedule,
+                    )?;
+                    Vec::new()
+                }
+                _ => execute_command_queue(
+                    &execution_plan,
+                    coast_dynamics,
+                    y0,
+                    &t_eval,
+                    [t_start, t_end],
+                    integrator,
+                    steps,
+                    &dispatcher,
+                    &mut builder,
+                )?,
+            };
 
             // Build maneuver report
             if !execution_plan.is_empty() {
@@ -880,6 +910,137 @@ fn coast_to(
     Ok((final_state, arrived_time, terminal_hit))
 }
 
+// ── Rigid-body ZOH coast segmentation ───────────────────────────────────────
+
+/// Coast a rigid-body propagation across the full span, splitting the
+/// integration at every ZOH command discontinuity strictly inside the open
+/// interval `(t_start, t_end)` so adaptive integrators never step across a
+/// command discontinuity, and renormalizing the flat handoff state's
+/// quaternion block between segments (the plan-frozen
+/// renormalize-between-segments hook).
+///
+/// Exact ZOH semantics: the schedule's per-segment hold is set to each
+/// segment's start time before the coast and cleared after it, so every
+/// integrator stage evaluation inside a segment — including the final
+/// stages evaluated exactly at the segment's closed right endpoint — sees
+/// the segment's own command (a raw right-continuous lookup would hand
+/// those endpoint stages the NEXT command; see `ZohCommandSchedule`).
+///
+/// Dense-output scaling: each segment's densification floor is
+/// proportional to its share of the requested grid (`steps` caps it). A
+/// flat per-segment floor of `t_eval.len()` would multiply total
+/// dense-output rows by the segment count — `O(tick_count * t_eval.len())`
+/// for a ZOH schedule — whereas the proportional floor keeps total rows at
+/// `O(t_eval.len() + 2 * segment_count)`.
+///
+/// Recorded trajectory rows are deliberately NOT renormalized here:
+/// `stitch_integration_segments` replaces each overlapping boundary row with
+/// the NEXT segment's first row (which starts from the renormalized handoff),
+/// and output-grid rows are renormalized by `Trajectory::sample_at` when the
+/// response is resampled onto the requested grid.
+///
+/// Stops early when a terminal event fires inside a segment.
+#[allow(clippy::too_many_arguments)]
+fn coast_rigid_body_segments(
+    coast_dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
+    y0: Vec<f64>,
+    requested_t_eval: &[f64],
+    t_span: [f64; 2],
+    integrator: IntegratorConfig,
+    steps: usize,
+    dispatcher: &EventDispatcher,
+    builder: &mut ResponseBuilder,
+    layout: RigidBodyLayout,
+    schedule: &ZohCommandSchedule,
+) -> LeibnizResult<()> {
+    let [t_start, t_end] = t_span;
+    // Consecutive sub-interval targets: every command discontinuity strictly
+    // inside (t_start, t_end), then t_end, covering [t_start, t_end].
+    let mut targets: Vec<f64> = schedule
+        .discontinuity_times()
+        .iter()
+        .copied()
+        .filter(|&tick| tick > t_start && tick < t_end)
+        .collect();
+    targets.push(t_end);
+
+    let span = t_end - t_start;
+    let grid_len = requested_t_eval.len();
+    let steps_cap = steps.max(2);
+
+    let mut current_state = y0;
+    let mut current_time = t_start;
+    let mut next_segment_index = 0usize;
+    let segment_count = targets.len();
+    for (segment, target) in targets.into_iter().enumerate() {
+        // Densification floor proportional to this segment's share of the
+        // requested grid (at least the 2 segment endpoints, capped at the
+        // full-grid floor the maneuver path uses).
+        let segment_steps = if span > 0.0 {
+            (((target - current_time) / span) * grid_len as f64).ceil() as usize
+        } else {
+            steps_cap
+        }
+        .clamp(2, steps_cap);
+        // Per-segment ZOH hold: resolve the command ONCE at the segment
+        // start and hold it for every stage evaluation over the CLOSED
+        // segment (exact ZOH; cleared before the error propagates or the
+        // next segment begins).
+        schedule.begin_segment_hold(current_time);
+        let coast_result = coast_to(
+            coast_dynamics,
+            &current_state,
+            current_time,
+            target,
+            requested_t_eval,
+            integrator,
+            segment_steps,
+            dispatcher,
+            builder,
+            &mut next_segment_index,
+        );
+        schedule.end_segment_hold();
+        let (state, time, terminal_hit) = coast_result?;
+        current_state = state;
+        current_time = time;
+        if terminal_hit {
+            break;
+        }
+        if segment + 1 < segment_count {
+            renormalize_rigid_body_handoff(&mut current_state, layout)?;
+        }
+    }
+    Ok(())
+}
+
+/// Renormalize the quaternion block of a rigid-body handoff state in place
+/// (frozen scalar-first Hamilton convention, homed in
+/// `math/numerics/quaternion.rs`).
+fn renormalize_rigid_body_handoff(state: &mut [f64], layout: RigidBodyLayout) -> LeibnizResult<()> {
+    let offset = layout.quat_offset();
+    if state.len() < offset + 4 {
+        return Err(crate::runtime::errors::LeibnizError::validation(format!(
+            "rigid-body handoff state length {} is shorter than the layout \
+             quaternion block end {}",
+            state.len(),
+            offset + 4
+        )));
+    }
+    let q = [
+        state[offset],
+        state[offset + 1],
+        state[offset + 2],
+        state[offset + 3],
+    ];
+    let normalized = crate::math::numerics::quaternion::quat_normalize(q).ok_or_else(|| {
+        crate::runtime::errors::LeibnizError::validation(
+            "rigid-body quaternion norm degenerated at a command segment boundary",
+        )
+    })?;
+    state[offset..offset + 4].copy_from_slice(&normalized);
+    Ok(())
+}
+
 // ── Queue entry for command processing ──────────────────────────────────────
 
 enum QueueEntry<'a> {
@@ -924,6 +1085,10 @@ struct PreparedRequestParts {
     reference_mass_kg: Option<f64>,
     epoch_et: Option<f64>,
     origin: PreparedFrameOrigin,
+    /// M3: rigid-body composition spec (coupled layouts only).
+    rigid_body: Option<RigidBodySpec>,
+    /// M3: right-continuous ZOH actuator command schedule.
+    attitude_commands: Option<Arc<ZohCommandSchedule>>,
 }
 
 struct PropagationContext {
@@ -994,6 +1159,8 @@ impl PropagationContext {
                 reference_mass_kg: None,
                 epoch_et: None,
                 origin: PreparedFrameOrigin::for_registered_model_analysis(&model_spec),
+                rigid_body: None,
+                attitude_commands: None,
             },
             model_spec,
             environment: shared_context.environment_arc(),
@@ -1057,6 +1224,11 @@ impl PropagationContext {
             perturbations.clone(),
             Vec::new(),
             parts.state_layout,
+            parts.rigid_body.clone(),
+            parts
+                .attitude_commands
+                .clone()
+                .map(|schedule| schedule as Arc<dyn ActuatorCommandSource>),
         )?;
         let execution_plan = PreparedPropagation::compile_runtime_commands(
             &parts.maneuver_plan,
@@ -1087,6 +1259,11 @@ pub struct PreparedPropagation<'a> {
     execution_plan: PreparedExecutionPlan,
     epoch_et: Option<f64>,
     origin: PreparedFrameOrigin,
+    /// M3: ZOH command schedule for tick segmentation in `run_prepared`.
+    attitude_commands: Option<Arc<ZohCommandSchedule>>,
+    /// M3: rigid-body layout for quaternion renormalization between
+    /// segments in `run_prepared`.
+    rigid_body_layout: Option<RigidBodyLayout>,
 }
 
 impl<'a> PreparedPropagation<'a> {
@@ -1131,7 +1308,15 @@ impl<'a> PreparedPropagation<'a> {
         let inputs = request.execution_inputs()?;
         let event = inputs.event.clone();
         let epoch_et = request.scenario_epoch_et();
-        let (spacecraft, initial_state, _scenario, maneuver_plan, options) = request.into_parts();
+        let (
+            spacecraft,
+            initial_state,
+            _scenario,
+            maneuver_plan,
+            options,
+            rigid_body,
+            attitude_commands,
+        ) = request.into_parts();
         let reference_mass_kg = initial_state
             .mass_kg()
             .or(Some(spacecraft.physical().mass_kg()));
@@ -1150,6 +1335,8 @@ impl<'a> PreparedPropagation<'a> {
             reference_mass_kg,
             epoch_et,
             origin,
+            rigid_body,
+            attitude_commands,
         })
     }
 
@@ -1205,6 +1392,28 @@ impl<'a> PreparedPropagation<'a> {
                     )));
                 }
             }
+            // M3: mass-sensitive rigid-body propagation (drag/SRP; finite
+            // burns are rejected for rigid-body requests at validation)
+            // carries its mass in-state — no promotion, only structural
+            // checks. Non-mass-sensitive rigid-body requests never reach
+            // this match (early return above).
+            StateLayout::RigidBody(layout) => {
+                if !layout.has_mass() {
+                    return Err(crate::runtime::errors::LeibnizError::validation(
+                        "mass-sensitive propagation (drag or SRP) over a rigid-body \
+                         layout requires a has_mass rigid-body layout so the mass \
+                         state lives in the flat state; rebuild the RigidBodyLayout \
+                         with has_mass = true",
+                    ));
+                }
+                if parts.y0.len() != layout.dim() {
+                    return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                        "RigidBody runtime propagation expected a {}-element state vector, got {}",
+                        layout.dim(),
+                        parts.y0.len()
+                    )));
+                }
+            }
             other => {
                 return Err(crate::runtime::errors::LeibnizError::validation(format!(
                     "mass-sensitive propagation requires a translational initial_state layout, got {:?}",
@@ -1222,14 +1431,23 @@ impl<'a> PreparedPropagation<'a> {
         perturbations: Vec<PerturbationConfig>,
         maneuver_forces: Vec<ManeuverForceSpec>,
         state_layout: StateLayout,
+        rigid_body: Option<RigidBodySpec>,
+        attitude_commands: Option<Arc<dyn ActuatorCommandSource>>,
     ) -> LeibnizResult<PreparedDynamics<'static>> {
-        let validated_dynamics = Validatable::validate(DynamicsRequest::new(
+        let mut request = DynamicsRequest::new(
             model_spec,
             environment,
             perturbations,
             maneuver_forces,
             state_layout,
-        ))?;
+        );
+        if let Some(spec) = rigid_body {
+            request = request.with_rigid_body(spec);
+        }
+        if let Some(source) = attitude_commands {
+            request = request.with_attitude_commands(source);
+        }
+        let validated_dynamics = Validatable::validate(request)?;
         prepare_dynamics(validated_dynamics)
     }
 
@@ -1395,6 +1613,8 @@ impl<'a> PreparedPropagation<'a> {
                         perturbations.to_vec(),
                         vec![force],
                         state_layout,
+                        None,
+                        None,
                     )?;
                     commands.push(PreparedRuntimeCommand::Finite(PreparedFiniteRuntime {
                         command_index,
@@ -1435,6 +1655,8 @@ impl<'a> PreparedPropagation<'a> {
             reference_mass_kg: _,
             epoch_et,
             origin,
+            rigid_body,
+            attitude_commands,
         } = parts;
         Self {
             y0,
@@ -1448,6 +1670,8 @@ impl<'a> PreparedPropagation<'a> {
             execution_plan,
             epoch_et,
             origin,
+            attitude_commands,
+            rigid_body_layout: rigid_body.map(|spec| spec.layout),
         }
     }
 }
@@ -1659,5 +1883,1057 @@ mod tests {
             }
             other => panic!("expected refined-event ResetState from wiring, got {other:?}"),
         }
+    }
+}
+
+/// M3 rigid-body ZOH propagation tests (plan key tests for the
+/// m3-propagation-zoh package): service-vs-manual-reference agreement,
+/// conservation invariants, requested-grid resampling, request validation
+/// combinations, and the mass-state promotion arm.
+#[cfg(test)]
+mod rigid_body_m3_tests {
+    use std::sync::Arc;
+
+    use super::{PreparedFrameOrigin, PreparedPropagation, PreparedRequestParts};
+    use crate::{
+        dynamics::{
+            attitude::{
+                ActuatorCommandSource, ActuatorCommands, ActuatorSuiteSpec, ReferenceOrbit,
+                RigidBodySpec, ZohCommandSchedule,
+            },
+            cr3bp::Cr3bpDynamicSystem,
+            dynamics::{
+                DynamicsRequest, ModelSpec,
+                perturbations::{DragConfig, PerturbationConfig},
+                prepare_dynamics,
+            },
+            integrators::{self, IntegratorConfig, IntegratorMethod},
+            maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+            propagation::{
+                DiagnosticsOptions, EventOptions, NativeEventConfig, OutputSampling,
+                PropagationOptions, PropagationRequest, PropagationService,
+            },
+        },
+        environment::{atmosphere::AtmosphereConfig, bodies::BodyRegistry, frames::FrameOrigin},
+        math::numerics::quaternion::{Quat, quat_from_axis_angle, quat_normalize, quat_rotate},
+        mission::{
+            attitude::{MassProperties, ReactionWheelSpec},
+            scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+            spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+        },
+        runtime::{
+            context::Context,
+            errors::{LeibnizError, LeibnizResult},
+            rigid_body_layout::RigidBodyLayout,
+            state_layout::StateLayout,
+            units::{AreaM2, BodyRadiusKm, GravParam},
+            validation::{Validatable, Validated},
+        },
+    };
+
+    // ── Fixtures ────────────────────────────────────────────────────────────
+
+    const LEO_RADIUS_KM: f64 = 6_778.0;
+    const INERTIA_DIAG: [f64; 3] = [120.0, 100.0, 80.0];
+    const WHEEL_AXIS: [f64; 3] = [0.0, 0.0, 1.0];
+    const WHEEL_ROTOR_INERTIA_KG_M2: f64 = 0.05;
+    const WHEEL_MAX_TORQUE_NM: f64 = 0.2;
+    const OMEGA0_RAD_S: [f64; 3] = [0.01, -0.02, 0.03];
+
+    struct StubSpice;
+
+    impl crate::environment::spice::SpiceBackend for StubSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            let mut identity = [[0.0; 6]; 6];
+            for (index, row) in identity.iter_mut().enumerate() {
+                row[index] = 1.0;
+            }
+            Ok(identity)
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
+
+    fn context() -> Context<'static> {
+        let spice: &'static StubSpice = Box::leak(Box::new(StubSpice));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        Context::new(spice, bodies)
+    }
+
+    /// Registry gravitational parameter for Earth (km^3/s^2). The scenario
+    /// resolution builds the two-body base from the body catalog, so the
+    /// manual reference model must use the same value bit-for-bit (this
+    /// catalog value plays the plan's nominal mu = 398600.4418 role).
+    fn earth_mu_km3_s2() -> f64 {
+        BodyRegistry::default_solar_system()
+            .get("earth")
+            .expect("earth should exist in the default catalog")
+            .mu_km3_s2
+    }
+
+    fn diag(a: f64, b: f64, c: f64) -> [[f64; 3]; 3] {
+        [[a, 0.0, 0.0], [0.0, b, 0.0], [0.0, 0.0, c]]
+    }
+
+    fn mass_properties() -> MassProperties {
+        MassProperties::new(
+            diag(INERTIA_DIAG[0], INERTIA_DIAG[1], INERTIA_DIAG[2]),
+            [0.0; 3],
+        )
+        .expect("SPD inertia should build")
+    }
+
+    /// The plan fixture layout: coupled, no mass block, 1 wheel => dim 14.
+    fn coupled_wheel_layout() -> RigidBodyLayout {
+        RigidBodyLayout::new(true, false, 1, 0).expect("layout should build")
+    }
+
+    fn wheel_suite(max_momentum_nms: f64) -> ActuatorSuiteSpec {
+        ActuatorSuiteSpec {
+            reaction_wheels: vec![
+                ReactionWheelSpec::new(
+                    "rw-z",
+                    WHEEL_AXIS,
+                    WHEEL_MAX_TORQUE_NM,
+                    max_momentum_nms,
+                    WHEEL_ROTOR_INERTIA_KG_M2,
+                )
+                .expect("wheel spec should build"),
+            ],
+            magnetorquers: Vec::new(),
+            magnetic_field: None,
+            rcs: None,
+            cmgs: Vec::new(),
+        }
+    }
+
+    fn wheel_spec(max_momentum_nms: f64) -> RigidBodySpec {
+        RigidBodySpec {
+            mass_properties: mass_properties(),
+            layout: coupled_wheel_layout(),
+            torques: Vec::new(),
+            reference_orbit: None,
+            actuators: Some(wheel_suite(max_momentum_nms)),
+        }
+    }
+
+    fn wheel_command(torque_nm: f64) -> ActuatorCommands {
+        ActuatorCommands {
+            wheel_torques_nm: vec![torque_nm],
+            mtq_dipoles_a_m2: Vec::new(),
+            rcs_throttles: Vec::new(),
+            cmg_gimbal_rates_rad_s: Vec::new(),
+        }
+    }
+
+    fn wheel_schedule(ticks: Vec<f64>, torques: Vec<f64>) -> ZohCommandSchedule {
+        ZohCommandSchedule::new(ticks, torques.into_iter().map(wheel_command).collect())
+            .expect("schedule should build")
+    }
+
+    fn spacecraft() -> Spacecraft {
+        Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build")
+    }
+
+    fn earth_scenario() -> Validated<ScenarioSpec> {
+        ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("scenario should build")
+    }
+
+    /// Exactly-unit initial attitude (axis [1, 2, 2] / 3 has unit norm).
+    fn initial_quaternion() -> Quat {
+        quat_from_axis_angle([1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0], 0.7)
+            .expect("unit axis-angle quaternion should build")
+    }
+
+    fn rigid_body_state(layout: RigidBodyLayout) -> SpacecraftState {
+        let circular_speed = (earth_mu_km3_s2() / LEO_RADIUS_KM).sqrt();
+        SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            layout,
+            Some(([LEO_RADIUS_KM, 0.0, 0.0], [0.0, circular_speed, 0.0])),
+            None,
+            initial_quaternion(),
+            OMEGA0_RAD_S,
+            vec![0.0; layout.wheel_count()],
+            Vec::new(),
+        )
+        .expect("rigid-body state should build")
+    }
+
+    fn dop853() -> IntegratorConfig {
+        IntegratorConfig {
+            method: IntegratorMethod::Dop853,
+            order: 4,
+            rtol: 1.0e-12,
+            atol: 1.0e-13,
+            max_step: 1.0e6,
+            min_step: 1.0e-12,
+            max_steps: 1_000_000,
+        }
+    }
+
+    fn grid(t_end: f64, step: f64) -> Vec<f64> {
+        let count = (t_end / step).round() as usize;
+        (0..=count).map(|index| step * index as f64).collect()
+    }
+
+    fn options(t_eval: Vec<f64>) -> PropagationOptions {
+        PropagationOptions::new(
+            t_eval,
+            dop853(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("options should build")
+    }
+
+    fn rigid_body_request(
+        spec: RigidBodySpec,
+        schedule: Option<ZohCommandSchedule>,
+        t_eval: Vec<f64>,
+    ) -> PropagationRequest {
+        let mut request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            earth_scenario(),
+            spacecraft(),
+            rigid_body_state(spec.layout),
+            options(t_eval),
+            ManeuverPlan::default(),
+        )
+        .expect("rigid-body construction defers request validation to the service boundary")
+        .with_rigid_body(spec);
+        if let Some(schedule) = schedule {
+            request = request.with_attitude_commands(schedule);
+        }
+        request
+    }
+
+    /// Inertial angular momentum `H_I = C_BI(q) (J_eff omega + s h)` for the
+    /// diagonal-inertia, single z-wheel fixture
+    /// (`J_eff = J_total - I_ws s s^T`).
+    fn h_inertial(row: &[f64], layout: RigidBodyLayout) -> [f64; 3] {
+        let qo = layout.quat_offset();
+        let oo = layout.omega_offset();
+        let wo = layout.wheel_offset();
+        let q = [row[qo], row[qo + 1], row[qo + 2], row[qo + 3]];
+        let omega = [row[oo], row[oo + 1], row[oo + 2]];
+        let h_wheel = row[wo];
+        let j_eff = [
+            INERTIA_DIAG[0],
+            INERTIA_DIAG[1],
+            INERTIA_DIAG[2] - WHEEL_ROTOR_INERTIA_KG_M2,
+        ];
+        let h_body = [
+            j_eff[0] * omega[0] + WHEEL_AXIS[0] * h_wheel,
+            j_eff[1] * omega[1] + WHEEL_AXIS[1] * h_wheel,
+            j_eff[2] * omega[2] + WHEEL_AXIS[2] * h_wheel,
+        ];
+        quat_rotate(q, h_body)
+    }
+
+    fn quat_row_norm(row: &[f64], layout: RigidBodyLayout) -> f64 {
+        let qo = layout.quat_offset();
+        (row[qo].powi(2) + row[qo + 1].powi(2) + row[qo + 2].powi(2) + row[qo + 3].powi(2)).sqrt()
+    }
+
+    /// Fixed reference implementation (plan-frozen): prepare the SAME
+    /// `DynamicsRequest` through `prepare_dynamics`, drive
+    /// `integrators::dispatch` per ZOH segment with the SAME per-segment
+    /// command hold the service applies (exact ZOH: the segment's command
+    /// is resolved once at the segment start and held over the closed
+    /// segment), and renormalize the quaternion block at each interior
+    /// command boundary exactly like the service. Returns one state row per
+    /// requested time; a later segment's first row overwrites the shared
+    /// boundary row, mirroring `stitch_integration_segments`.
+    fn manual_zoh_reference(
+        spec: &RigidBodySpec,
+        schedule: &ZohCommandSchedule,
+        y0: Vec<f64>,
+        t_eval: &[f64],
+        integrator: IntegratorConfig,
+    ) -> Vec<Vec<f64>> {
+        let schedule_arc = Arc::new(schedule.clone());
+        let request = DynamicsRequest::new(
+            ModelSpec::TwoBody {
+                mu: GravParam::new(earth_mu_km3_s2()),
+            },
+            None,
+            Vec::new(),
+            Vec::new(),
+            StateLayout::RigidBody(spec.layout),
+        )
+        .with_rigid_body(spec.clone())
+        .with_attitude_commands(Arc::clone(&schedule_arc) as Arc<dyn ActuatorCommandSource>);
+        let prepared = prepare_dynamics(
+            Validatable::validate(request).expect("reference dynamics request should validate"),
+        )
+        .expect("reference dynamics should prepare");
+        let model = prepared.model.as_ref();
+        let dim = model.dim();
+
+        let t_start = t_eval[0];
+        let t_end = *t_eval.last().expect("t_eval must be non-empty");
+        let mut edges = vec![t_start];
+        edges.extend(
+            schedule
+                .tick_times_s()
+                .iter()
+                .copied()
+                .filter(|&tick| tick > t_start && tick < t_end),
+        );
+        edges.push(t_end);
+
+        let mut rows: Vec<Option<Vec<f64>>> = vec![None; t_eval.len()];
+        let mut current = y0;
+        for (segment, window) in edges.windows(2).enumerate() {
+            let (start, end) = (window[0], window[1]);
+            let mut segment_grid: Vec<f64> = vec![start];
+            segment_grid.extend(t_eval.iter().copied().filter(|&t| t > start && t < end));
+            segment_grid.push(end);
+            let mut rhs = |t: f64, y: &[f64], dy: &mut [f64]| model.rhs(t, y, dy);
+            schedule_arc.begin_segment_hold(start);
+            let result = integrators::dispatch(
+                integrator,
+                &mut rhs,
+                &current,
+                &segment_grid,
+                false,
+                None,
+                &EventOptions::default(),
+            )
+            .expect("reference segment integration should succeed");
+            schedule_arc.end_segment_hold();
+            for (row_index, &row_time) in result.times.iter().enumerate() {
+                if let Some(index) = t_eval.iter().position(|&t| (t - row_time).abs() <= 1.0e-9) {
+                    rows[index] =
+                        Some(result.states_flat[row_index * dim..(row_index + 1) * dim].to_vec());
+                }
+            }
+            let last = result.times.len() - 1;
+            current = result.states_flat[last * dim..(last + 1) * dim].to_vec();
+            if segment + 2 < edges.len() {
+                let offset = spec.layout.quat_offset();
+                let normalized = quat_normalize([
+                    current[offset],
+                    current[offset + 1],
+                    current[offset + 2],
+                    current[offset + 3],
+                ])
+                .expect("reference handoff quaternion should be non-degenerate");
+                current[offset..offset + 4].copy_from_slice(&normalized);
+            }
+        }
+        rows.into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                row.unwrap_or_else(|| panic!("reference row {index} was never produced"))
+            })
+            .collect()
+    }
+
+    // ── Plan key test: ZOH service vs manual segment reference ─────────────
+
+    #[test]
+    fn rigid_body_service_zoh_matches_manual_segment_reference() {
+        let layout = coupled_wheel_layout();
+        let spec = wheel_spec(5.0);
+        let schedule = wheel_schedule(vec![0.0, 50.0], vec![0.05, -0.05]);
+        let t_eval = grid(100.0, 10.0);
+        let y0 = rigid_body_state(layout).to_state_vector();
+
+        let response = PropagationService::propagate(
+            rigid_body_request(spec.clone(), Some(schedule.clone()), t_eval.clone()),
+            context(),
+        )
+        .expect("rigid-body ZOH propagation should succeed");
+        let trajectory = &response.trajectory;
+        assert_eq!(
+            trajectory.times(),
+            t_eval.as_slice(),
+            "the response must land on the requested grid"
+        );
+        assert_eq!(trajectory.dim(), layout.dim());
+
+        let reference = manual_zoh_reference(&spec, &schedule, y0, &t_eval, dop853());
+        let dim = layout.dim();
+        for (sample, &t) in t_eval.iter().enumerate() {
+            let row = &trajectory.states_flat()[sample * dim..(sample + 1) * dim];
+            for (component, (&got, &want)) in row.iter().zip(&reference[sample]).enumerate() {
+                assert!(
+                    (got - want).abs() <= 1.0e-9,
+                    "state component {component} at t = {t}: service {got} vs manual \
+                     reference {want} differ by {:.3e} (tolerance 1e-9)",
+                    (got - want).abs()
+                );
+            }
+        }
+    }
+
+    // ── Conservation invariants through a wheel spin-up ─────────────────────
+
+    #[test]
+    fn rigid_body_service_conserves_h_and_wheel_momentum() {
+        // Same fixture with the wheel momentum limit raised to 50 N*m*s so
+        // the 0.05 N*m x 600 s = 30 N*m*s ramp stays clear of the momentum
+        // saturation rule (the closed-form hdot = u bookkeeping under test
+        // would otherwise clamp at the plan suite's 5 N*m*s limit).
+        let layout = coupled_wheel_layout();
+        let spec = wheel_spec(50.0);
+        let schedule = wheel_schedule(vec![0.0], vec![0.05]);
+        let t_eval = grid(600.0, 60.0);
+
+        let response = PropagationService::propagate(
+            rigid_body_request(spec, Some(schedule), t_eval.clone()),
+            context(),
+        )
+        .expect("constant-torque rigid-body propagation should succeed");
+        let trajectory = &response.trajectory;
+        assert_eq!(trajectory.times(), t_eval.as_slice());
+
+        let dim = layout.dim();
+        let rows: Vec<&[f64]> = (0..t_eval.len())
+            .map(|sample| &trajectory.states_flat()[sample * dim..(sample + 1) * dim])
+            .collect();
+
+        // Wheel momentum bookkeeping: h(600) = h0 + u * t = 0 + 0.05 * 600.
+        let final_momentum = rows[rows.len() - 1][layout.wheel_offset()];
+        assert!(
+            (final_momentum - 30.0).abs() <= 1.0e-9,
+            "final wheel momentum {final_momentum} must equal 0.05 * 600 = 30 within 1e-9"
+        );
+
+        // Total inertial angular momentum is conserved through the spin-up
+        // (wheel torque is internal; the fixture carries no torque models).
+        let h0 = h_inertial(rows[0], layout);
+        let h0_norm = (h0[0].powi(2) + h0[1].powi(2) + h0[2].powi(2)).sqrt();
+        assert!(h0_norm > 0.0, "the fixture must start with nonzero H_I");
+        for (sample, row) in rows.iter().enumerate() {
+            let h = h_inertial(row, layout);
+            let drift = ((h[0] - h0[0]).powi(2) + (h[1] - h0[1]).powi(2) + (h[2] - h0[2]).powi(2))
+                .sqrt()
+                / h0_norm;
+            assert!(
+                drift <= 1.0e-10,
+                "H_I relative drift {drift:.3e} at sample {sample} exceeds 1e-10"
+            );
+        }
+
+        // The final quaternion stays unit to well within 1e-9.
+        let final_norm = quat_row_norm(rows[rows.len() - 1], layout);
+        assert!(
+            (final_norm - 1.0).abs() <= 1.0e-9,
+            "final quaternion norm {final_norm} must be unit within 1e-9"
+        );
+    }
+
+    // ── Exact ZOH bookkeeping across interior command boundaries ────────────
+
+    /// Plan M3 oracle (ZOH vs fixed-step reference, 1e-9): the propagated
+    /// wheel momentum must reproduce the exact ZOH bookkeeping
+    /// `h(t) = sum_j u_j * dt_j` through INTERIOR command boundaries.
+    ///
+    /// Mutation check: without the per-segment command hold, the DOP853
+    /// final stages evaluated exactly at each segment's right endpoint
+    /// (c = 1) integrate a boundary sliver of the NEXT command, leaving a
+    /// wheel-momentum artifact of about 1e-7 N*m*s per interior boundary
+    /// that no rtol/atol/max_step tightening removes; the 1e-10 tolerance
+    /// here fails in that regime and passes only with the hold.
+    #[test]
+    fn rigid_body_service_zoh_holds_exact_wheel_momentum_bookkeeping() {
+        let layout = coupled_wheel_layout();
+        let spec = wheel_spec(50.0);
+        let ticks = [0.0, 50.0, 100.0, 150.0];
+        let torques = [0.05, -0.03, 0.02, -0.05];
+        let schedule = wheel_schedule(ticks.to_vec(), torques.to_vec());
+        // Grid step 20 s: the interior boundaries at 50 and 150 s fall off
+        // the output grid, the one at 100 s falls on it.
+        let t_eval = grid(200.0, 20.0);
+
+        let response = PropagationService::propagate(
+            rigid_body_request(spec, Some(schedule), t_eval.clone()),
+            context(),
+        )
+        .expect("multi-boundary rigid-body ZOH propagation should succeed");
+        let trajectory = &response.trajectory;
+        assert_eq!(trajectory.times(), t_eval.as_slice());
+
+        // Exact ZOH integral of the piecewise-constant torque profile
+        // (command k held on [tick_k, tick_{k+1}), last held indefinitely).
+        let exact_momentum = |t: f64| -> f64 {
+            let mut h = 0.0;
+            for (k, &tick) in ticks.iter().enumerate() {
+                let end = ticks.get(k + 1).copied().unwrap_or(f64::INFINITY);
+                if t > tick {
+                    h += torques[k] * (t.min(end) - tick);
+                }
+            }
+            h
+        };
+
+        let dim = layout.dim();
+        for (sample, &t) in t_eval.iter().enumerate() {
+            let h = trajectory.states_flat()[sample * dim + layout.wheel_offset()];
+            let want = exact_momentum(t);
+            assert!(
+                (h - want).abs() <= 1.0e-10,
+                "wheel momentum at t = {t}: {h} vs exact ZOH bookkeeping {want} \
+                 (error {:.3e} > 1e-10; boundary stages leaked the next command)",
+                (h - want).abs()
+            );
+        }
+    }
+
+    // ── Dense-output row scaling across many ZOH segments ───────────────────
+
+    /// Per-segment output densification must scale with each segment's own
+    /// share of the requested grid, not with the full grid length: a flat
+    /// per-segment floor of `t_eval.len()` makes total dense-output rows
+    /// grow as tick_count x t_eval.len() (tens of terabytes at the plan's
+    /// 10 Hz-for-a-day regime). 50 ticks x 501 grid points must stay near
+    /// 501 + 2 * 50 rows, not 50 * 501.
+    #[test]
+    fn rigid_body_zoh_dense_rows_scale_with_grid_share_not_tick_count() {
+        use super::super::event_dispatch::EventDispatcher;
+
+        let spec = wheel_spec(50.0);
+        let layout = spec.layout;
+        let tick_count = 50usize;
+        let ticks: Vec<f64> = (0..tick_count).map(|k| 2.0 * k as f64).collect();
+        let torques: Vec<f64> = (0..tick_count)
+            .map(|k| if k % 2 == 0 { 0.05 } else { -0.05 })
+            .collect();
+        let schedule_arc = Arc::new(wheel_schedule(ticks, torques));
+        let t_eval = grid(100.0, 0.2); // 501 requested points
+        let y0 = rigid_body_state(layout).to_state_vector();
+
+        // The same prepared dynamics stack the service builds.
+        let request = DynamicsRequest::new(
+            ModelSpec::TwoBody {
+                mu: GravParam::new(earth_mu_km3_s2()),
+            },
+            None,
+            Vec::new(),
+            Vec::new(),
+            StateLayout::RigidBody(layout),
+        )
+        .with_rigid_body(spec)
+        .with_attitude_commands(Arc::clone(&schedule_arc) as Arc<dyn ActuatorCommandSource>);
+        let prepared = prepare_dynamics(
+            Validatable::validate(request).expect("dynamics request should validate"),
+        )
+        .expect("rigid-body dynamics should prepare");
+
+        let dispatcher = EventDispatcher::new(Vec::new(), EventOptions::default());
+        let mut builder = super::ResponseBuilder::new();
+        super::coast_rigid_body_segments(
+            prepared.model.as_ref(),
+            y0,
+            &t_eval,
+            [0.0, 100.0],
+            dop853(),
+            t_eval.len().max(2),
+            &dispatcher,
+            &mut builder,
+            layout,
+            schedule_arc.as_ref(),
+        )
+        .expect("segmented rigid-body coast should succeed");
+
+        assert_eq!(
+            builder.segments().len(),
+            tick_count,
+            "one integration segment per ZOH interval"
+        );
+        let total_rows: usize = builder
+            .segments()
+            .iter()
+            .map(|segment| segment.result.times.len())
+            .sum();
+        // Natural rows: 450 interior grid points + 2 endpoints per segment
+        // = 550; allow slack for densification floors. The pre-fix flat
+        // floor produced >= 50 * 501 = 25_050 rows.
+        let bound = t_eval.len() + 3 * tick_count;
+        assert!(
+            total_rows <= bound,
+            "dense-output rows ({total_rows}) exceed the grid-share bound \
+             ({bound}); a flat per-segment floor multiplies rows by the \
+             tick count"
+        );
+    }
+
+    // ── Schedule/span overlap validation (time-base mismatch guard) ─────────
+
+    /// A schedule whose tick times never intersect the closed requested
+    /// span silently applies the wrong command history (all ticks before
+    /// t_start: only the LAST command is held over the whole span; all
+    /// ticks after t_end: the schedule is ignored entirely). Request
+    /// validation must reject all three disjoint layouts and keep accepting
+    /// ticks on the closed span boundary.
+    #[test]
+    fn rigid_body_request_rejects_schedule_disjoint_from_span() {
+        fn expect_span_rejection(schedule: ZohCommandSchedule, what: &str) {
+            let request = rigid_body_request(wheel_spec(5.0), Some(schedule), grid(100.0, 10.0));
+            let err = match PropagationRequest::validate(&request) {
+                Ok(()) => panic!("{what} must be rejected"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, LeibnizError::Validation(_)),
+                "{what}: expected LeibnizError::Validation, got {err:?}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("intersect the propagation span") && message.contains("time base"),
+                "{what}: unexpected error message: {message}"
+            );
+        }
+
+        // Mission-relative ticks against an epoch-anchored span (all ticks
+        // before t_start).
+        expect_span_rejection(
+            wheel_schedule(vec![-200.0, -100.0], vec![0.05, -0.05]),
+            "a schedule entirely before the span",
+        );
+        // The opposite offset (all ticks after t_end).
+        expect_span_rejection(
+            wheel_schedule(vec![7.0e8, 7.0e8 + 10.0], vec![0.05, -0.05]),
+            "a schedule entirely after the span",
+        );
+        // Straddling ticks with none inside the span.
+        expect_span_rejection(
+            wheel_schedule(vec![-100.0, 7.0e8], vec![0.05, -0.05]),
+            "a straddling schedule with no tick inside the span",
+        );
+
+        // Ticks exactly on the closed span boundary stay valid.
+        PropagationRequest::validate(&rigid_body_request(
+            wheel_spec(5.0),
+            Some(wheel_schedule(vec![0.0], vec![0.05])),
+            grid(100.0, 10.0),
+        ))
+        .expect("a tick exactly at t_start intersects the closed span");
+        PropagationRequest::validate(&rigid_body_request(
+            wheel_spec(5.0),
+            Some(wheel_schedule(vec![100.0], vec![0.05])),
+            grid(100.0, 10.0),
+        ))
+        .expect("a tick exactly at t_end intersects the closed span");
+    }
+
+    // ── Requested-grid resampling across many command segments ──────────────
+
+    #[test]
+    fn rigid_body_response_resamples_to_requested_grid() {
+        let layout = coupled_wheel_layout();
+        let spec = wheel_spec(5.0);
+        let schedule = wheel_schedule(
+            vec![0.0, 20.0, 40.0, 60.0, 80.0],
+            vec![0.05, -0.05, 0.05, -0.05, 0.05],
+        );
+        let t_eval = grid(100.0, 10.0);
+
+        let response = PropagationService::propagate(
+            rigid_body_request(spec, Some(schedule), t_eval.clone()),
+            context(),
+        )
+        .expect("multi-tick rigid-body propagation should succeed");
+        let trajectory = &response.trajectory;
+
+        // Segment boundaries at 20/40/60/80 s densify the stitched output;
+        // the response must land back on the requested grid exactly.
+        assert_eq!(trajectory.times(), t_eval.as_slice());
+
+        // Every output quaternion row is unit: `Trajectory::sample_at`
+        // renormalizes rigid-body quaternion blocks during resampling.
+        let dim = layout.dim();
+        for sample in 0..t_eval.len() {
+            let row = &trajectory.states_flat()[sample * dim..(sample + 1) * dim];
+            let norm = quat_row_norm(row, layout);
+            assert!(
+                (norm - 1.0).abs() <= 1.0e-9,
+                "quaternion row {sample} norm {norm} must be unit within 1e-9"
+            );
+        }
+    }
+
+    // ── Request validation combinations ─────────────────────────────────────
+
+    #[test]
+    fn rigid_body_request_validation_covers_m3_combinations() {
+        fn expect_validation(request: &PropagationRequest, needle: &str, what: &str) {
+            let err = match PropagationRequest::validate(request) {
+                Ok(()) => panic!("{what} must be rejected"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, LeibnizError::Validation(_)),
+                "{what}: expected LeibnizError::Validation, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(needle),
+                "{what}: error {err:?} must contain {needle:?}"
+            );
+        }
+
+        let bare_layout = RigidBodyLayout::new(true, false, 0, 0).expect("layout should build");
+        let bare_spec = RigidBodySpec {
+            mass_properties: mass_properties(),
+            layout: bare_layout,
+            torques: Vec::new(),
+            reference_orbit: None,
+            actuators: None,
+        };
+
+        // (1) Rigid-body initial state without a composition spec.
+        let no_spec = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            earth_scenario(),
+            spacecraft(),
+            rigid_body_state(coupled_wheel_layout()),
+            options(grid(100.0, 10.0)),
+            ManeuverPlan::default(),
+        )
+        .expect("rigid-body construction defers request validation to the service boundary");
+        expect_validation(
+            &no_spec,
+            "with_rigid_body",
+            "a rigid-body state without a spec",
+        );
+
+        // (2) Spec/state layout mismatch (the state carries a wheel block the
+        // spec layout lacks).
+        let mismatched = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            earth_scenario(),
+            spacecraft(),
+            rigid_body_state(coupled_wheel_layout()),
+            options(grid(100.0, 10.0)),
+            ManeuverPlan::default(),
+        )
+        .expect("rigid-body construction defers request validation to the service boundary")
+        .with_rigid_body(bare_spec.clone());
+        expect_validation(
+            &mismatched,
+            "matching the rigid-body spec layout",
+            "a spec/state layout mismatch",
+        );
+
+        // (3) Attitude-only specs propagate at the dynamics layer.
+        let attitude_only_layout =
+            RigidBodyLayout::new(false, false, 0, 0).expect("layout should build");
+        let mu = earth_mu_km3_s2();
+        let attitude_only_state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            attitude_only_layout,
+            None,
+            None,
+            initial_quaternion(),
+            OMEGA0_RAD_S,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("attitude-only state should build");
+        let attitude_only = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            earth_scenario(),
+            spacecraft(),
+            attitude_only_state,
+            options(grid(100.0, 10.0)),
+            ManeuverPlan::default(),
+        )
+        .expect("rigid-body construction defers request validation to the service boundary")
+        .with_rigid_body(RigidBodySpec {
+            mass_properties: mass_properties(),
+            layout: attitude_only_layout,
+            torques: Vec::new(),
+            reference_orbit: Some(ReferenceOrbit::Kepler {
+                mu_km3_s2: mu,
+                r0_km: [7000.0, 0.0, 0.0],
+                v0_km_s: [0.0, (mu / 7000.0).sqrt(), 0.0],
+            }),
+            actuators: None,
+        });
+        expect_validation(
+            &attitude_only,
+            "dynamics layer",
+            "an attitude-only rigid-body spec",
+        );
+
+        // (4) Non-empty maneuver plans stay translational-only; the message
+        // names the offending layout.
+        let with_plan = rigid_body_request(wheel_spec(5.0), None, grid(100.0, 10.0)).with_plan(
+            ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+                10.0,
+                [0.0, 0.01, 0.0],
+            ))])
+            .expect("plan should validate")
+            .into_inner(),
+        );
+        expect_validation(
+            &with_plan,
+            "maneuver propagation requires a translational initial_state layout",
+            "a rigid-body request with a maneuver plan",
+        );
+
+        // (5a) Attitude commands without an actuator suite.
+        let commands_without_suite = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            earth_scenario(),
+            spacecraft(),
+            rigid_body_state(bare_layout),
+            options(grid(100.0, 10.0)),
+            ManeuverPlan::default(),
+        )
+        .expect("rigid-body construction defers request validation to the service boundary")
+        .with_rigid_body(bare_spec)
+        .with_attitude_commands(
+            ZohCommandSchedule::new(vec![0.0], vec![ActuatorCommands::zeros(0, 0, 0, 0)])
+                .expect("schedule should build"),
+        );
+        expect_validation(
+            &commands_without_suite,
+            "actuator suite",
+            "attitude commands without an actuator suite",
+        );
+
+        // (5b) Schedule/suite wheel-count mismatch names field + both counts.
+        let two_wheel_schedule = ZohCommandSchedule::new(
+            vec![0.0],
+            vec![ActuatorCommands {
+                wheel_torques_nm: vec![0.05, -0.05],
+                mtq_dipoles_a_m2: Vec::new(),
+                rcs_throttles: Vec::new(),
+                cmg_gimbal_rates_rad_s: Vec::new(),
+            }],
+        )
+        .expect("schedule should build");
+        let mismatched_counts =
+            rigid_body_request(wheel_spec(5.0), Some(two_wheel_schedule), grid(100.0, 10.0));
+        let err = match PropagationRequest::validate(&mismatched_counts) {
+            Ok(()) => panic!("a schedule/suite wheel-count mismatch must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, LeibnizError::Validation(_)));
+        let message = err.to_string();
+        assert!(
+            message.contains("wheel_torques_nm")
+                && message.contains("count 2")
+                && message.contains("count 1"),
+            "the mismatch must name the field and both counts: {message}"
+        );
+
+        // (6) CR3BP scenarios cannot host rigid bodies.
+        let cr3bp_scenario = ScenarioSpec::new(
+            DynamicsSpec::Cr3bp {
+                system: Cr3bpDynamicSystem::named("earth_moon").expect("earth_moon should resolve"),
+            },
+            "EM_ROT",
+            None,
+            None,
+            vec![
+                BodyId::new("earth").expect("body id should build"),
+                BodyId::new("moon").expect("body id should build"),
+            ],
+            Vec::new(),
+        )
+        .expect("cr3bp scenario should build");
+        let cr3bp_layout = coupled_wheel_layout();
+        let cr3bp_state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("EM_ROT"),
+            cr3bp_layout,
+            Some(([0.8, 0.0, 0.05], [0.0, 0.2, 0.0])),
+            None,
+            initial_quaternion(),
+            OMEGA0_RAD_S,
+            vec![0.0],
+            Vec::new(),
+        )
+        .expect("cr3bp rigid-body state should build");
+        let cr3bp = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            cr3bp_scenario,
+            spacecraft(),
+            cr3bp_state,
+            options(grid(100.0, 10.0)),
+            ManeuverPlan::default(),
+        )
+        .expect("rigid-body construction defers request validation to the service boundary")
+        .with_rigid_body(wheel_spec(5.0));
+        expect_validation(&cr3bp, "two_body or n_body", "a cr3bp rigid-body request");
+
+        // (7) The happy path validates.
+        PropagationRequest::validate(&rigid_body_request(
+            wheel_spec(5.0),
+            Some(wheel_schedule(vec![0.0, 50.0], vec![0.05, -0.05])),
+            grid(100.0, 10.0),
+        ))
+        .expect("the coupled 1-wheel ZOH fixture must validate");
+    }
+
+    // ── Segment-boundary quaternion renormalization hook ────────────────────
+
+    #[test]
+    fn renormalize_rigid_body_handoff_projects_and_rejects_degenerate() {
+        let layout = coupled_wheel_layout();
+        let mut state = vec![0.0; layout.dim()];
+        let offset = layout.quat_offset();
+        // A visibly non-unit quaternion block (norm 2).
+        state[offset..offset + 4].copy_from_slice(&[2.0, 0.0, 0.0, 0.0]);
+        super::renormalize_rigid_body_handoff(&mut state, layout)
+            .expect("a non-degenerate quaternion renormalizes");
+        assert_eq!(
+            &state[offset..offset + 4],
+            &[1.0, 0.0, 0.0, 0.0],
+            "the quaternion block must be projected back onto the unit sphere"
+        );
+
+        // A degenerate (zero-norm) quaternion block errors with the frozen
+        // boundary message.
+        state[offset..offset + 4].copy_from_slice(&[0.0; 4]);
+        let err = super::renormalize_rigid_body_handoff(&mut state, layout)
+            .expect_err("a zero-norm quaternion must be rejected");
+        assert!(
+            matches!(err, LeibnizError::Validation(_)),
+            "expected LeibnizError::Validation, got {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("degenerated at a command segment boundary"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // ── Mass-state promotion over rigid-body layouts ─────────────────────────
+
+    #[test]
+    fn promote_runtime_mass_state_handles_rigid_body_layouts() {
+        fn parts(layout: RigidBodyLayout, y0: Vec<f64>) -> PreparedRequestParts {
+            PreparedRequestParts {
+                y0,
+                state_layout: StateLayout::RigidBody(layout),
+                t_eval: vec![0.0, 1.0],
+                integrator: dop853(),
+                event: None,
+                event_options: EventOptions::default(),
+                diagnostics: DiagnosticsOptions::default(),
+                output_sampling: OutputSampling::RequestedGrid,
+                maneuver_plan: ManeuverPlan::default(),
+                spacecraft: None,
+                reference_mass_kg: Some(500.0),
+                epoch_et: None,
+                origin: PreparedFrameOrigin::Fixed(FrameOrigin::Opaque("TEST".into())),
+                rigid_body: None,
+                attitude_commands: None,
+            }
+        }
+
+        fn drag() -> Vec<PerturbationConfig> {
+            vec![PerturbationConfig::Drag {
+                body: BodyId::new("earth").expect("body id should build"),
+                drag: DragConfig {
+                    cd: 2.2,
+                    area_m2: AreaM2::new(10.0),
+                    body_radius_km: BodyRadiusKm::new(6378.137),
+                    omega: [0.0, 0.0, 7.292_115_9e-5],
+                },
+                atmosphere: AtmosphereConfig::exponential(1.225, 0.0, 8.5),
+            }]
+        }
+
+        // A mass-sensitive rigid-body request needs the mass block in-state.
+        let no_mass_layout = coupled_wheel_layout();
+        let err = match PreparedPropagation::promote_runtime_mass_state(
+            parts(no_mass_layout, vec![0.0; no_mass_layout.dim()]),
+            &drag(),
+        ) {
+            Ok(_) => panic!("a has_mass = false rigid-body layout with drag must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, LeibnizError::Validation(_)),
+            "expected LeibnizError::Validation, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("has_mass"),
+            "the rejection must name has_mass: {err}"
+        );
+
+        // has_mass = true with the correct y0 length passes without mutation
+        // (the mass already lives in the flat state; no promotion happens).
+        let mass_layout = RigidBodyLayout::new(true, true, 1, 0).expect("layout should build");
+        let y0: Vec<f64> = (0..mass_layout.dim())
+            .map(|index| index as f64 + 1.0)
+            .collect();
+        let promoted = PreparedPropagation::promote_runtime_mass_state(
+            parts(mass_layout, y0.clone()),
+            &drag(),
+        )
+        .expect("a has_mass rigid-body layout with drag must pass");
+        assert_eq!(promoted.y0, y0, "the in-state mass must not be re-promoted");
+        assert_eq!(promoted.state_layout, StateLayout::RigidBody(mass_layout));
+
+        // A wrong-length state vector is rejected structurally.
+        let err = match PreparedPropagation::promote_runtime_mass_state(
+            parts(mass_layout, vec![0.0; mass_layout.dim() - 1]),
+            &drag(),
+        ) {
+            Ok(_) => panic!("a wrong-length rigid-body state vector must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, LeibnizError::Validation(_)));
+
+        // Without mass-sensitive perturbations rigid-body parts pass through
+        // untouched.
+        let untouched = PreparedPropagation::promote_runtime_mass_state(
+            parts(no_mass_layout, vec![0.0; no_mass_layout.dim()]),
+            &[],
+        )
+        .expect("non-mass-sensitive rigid-body requests pass through");
+        assert_eq!(untouched.y0, vec![0.0; no_mass_layout.dim()]);
+        assert_eq!(
+            untouched.state_layout,
+            StateLayout::RigidBody(no_mass_layout)
+        );
     }
 }

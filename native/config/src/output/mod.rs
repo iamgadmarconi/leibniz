@@ -6,6 +6,10 @@
 //! mirrors. The same per-sample rows are surfaced through `OperationOutput.rows`
 //! for ndjson emission.
 
+pub mod adcs;
+pub mod assess;
+pub mod rpo;
+
 use native_core::{
     dynamics::{
         dynamics::perturbations::AccelDiagnostics,

@@ -1,3 +1,4 @@
+from .adcs import AdcsResult, AdcsSimulation, AdcsSweepError, run_sweep
 from .runtime.context import Context
 from .dynamics.propagator import EventConfig, Propagator
 from .dynamics.transfers import Transfer, lambert_from_trajectories
@@ -9,6 +10,7 @@ from .mission.scenario import Scenario
 from .mission.spacecraft import FuelTank, PropulsionSpec, Spacecraft, SpacecraftState, ThrusterSpec
 from .mission.objectives import circularize, constraints, set_apoapsis, set_periapsis
 from .mission.planner import BurnTrigger, EventTrigger, ImpulsiveBurn, ManeuverCommand, ManeuverPlan, Planner
+from .mission.rpo import RpoResult, RpoSimulation
 
 __all__ = [
     "Propagator",
@@ -36,4 +38,10 @@ __all__ = [
     "EventTrigger",
     "ImpulsiveBurn",
     "KeplerianElements",
+    "AdcsSimulation",
+    "AdcsResult",
+    "AdcsSweepError",
+    "run_sweep",
+    "RpoSimulation",
+    "RpoResult",
 ]
