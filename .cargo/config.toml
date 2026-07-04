@@ -9,6 +9,15 @@
 # activated venv).
 PYO3_PYTHON = { value = ".venv/bin/python", relative = true }
 
+# The `native-python` unit tests embed the interpreter via `Python::initialize`.
+# An embedded interpreter derives sys.path from the *base* Python installation
+# (e.g. the Homebrew framework backing the venv), not from the venv, so imports
+# of venv-installed packages such as numpy fail unless the venv site-packages
+# directory is on PYTHONPATH. `relative = true` resolves against the workspace
+# root; keep this in sync with the venv's Python minor version. This env var is
+# not force-set, so an externally configured PYTHONPATH still wins.
+PYTHONPATH = { value = ".venv/lib/python3.14/site-packages", relative = true }
+
 # The bindings crate (`native-python`) builds PyO3 with the `extension-module`
 # feature, which deliberately does NOT link against libpython. On macOS the
 # linker then fails on unresolved `_Py*` symbols when producing the cdylib and

@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     dynamics::{
+        attitude::{RigidBodySpec, ZohCommandSchedule},
         dynamics::providers::EnvironmentResolutionRequirements,
         integrators::{EventFn, IntegratorConfig, IntegratorMethod},
         maneuvers::types::ManeuverPlan,
@@ -90,6 +91,11 @@ pub struct PropagationRequest {
     scenario: Arc<Validated<ScenarioSpec>>,
     maneuver_plan: ManeuverPlan,
     options: super::PropagationOptions,
+    /// M3: rigid-body composition spec for coupled rigid-body propagation.
+    rigid_body: Option<RigidBodySpec>,
+    /// M3: right-continuous ZOH actuator command schedule (shared with the
+    /// prepared dynamics via `Arc`).
+    attitude_commands: Option<Arc<ZohCommandSchedule>>,
 }
 
 impl PropagationRequest {
@@ -136,6 +142,28 @@ impl PropagationRequest {
         self
     }
 
+    /// M3: attach a rigid-body composition spec (coupled layouts only; the
+    /// propagation service does not support attitude-only rigid bodies).
+    ///
+    /// Rigid-body requests are cross-validated at the service boundary
+    /// (`PropagationService::prepare_with_context`), after the builders have
+    /// attached the spec; the aggregate constructors defer their early
+    /// validation for rigid-body initial states for exactly this reason.
+    pub fn with_rigid_body(mut self, spec: RigidBodySpec) -> Self {
+        self.rigid_body = Some(spec);
+        self
+    }
+
+    /// M3: attach a right-continuous ZOH actuator command schedule.
+    ///
+    /// Requires a rigid-body spec whose actuator suite matches the
+    /// schedule's per-device command counts (validated at the service
+    /// boundary).
+    pub fn with_attitude_commands(mut self, schedule: ZohCommandSchedule) -> Self {
+        self.attitude_commands = Some(Arc::new(schedule));
+        self
+    }
+
     pub fn spacecraft(&self) -> &Spacecraft {
         &self.spacecraft
     }
@@ -156,6 +184,17 @@ impl PropagationRequest {
         &self.options
     }
 
+    /// M3: the rigid-body composition spec, if any.
+    pub fn rigid_body(&self) -> Option<&RigidBodySpec> {
+        self.rigid_body.as_ref()
+    }
+
+    /// M3: the ZOH actuator command schedule, if any.
+    pub fn attitude_commands(&self) -> Option<&Arc<ZohCommandSchedule>> {
+        self.attitude_commands.as_ref()
+    }
+
+    #[allow(clippy::type_complexity)]
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -164,6 +203,8 @@ impl PropagationRequest {
         Arc<Validated<ScenarioSpec>>,
         ManeuverPlan,
         super::PropagationOptions,
+        Option<RigidBodySpec>,
+        Option<Arc<ZohCommandSchedule>>,
     ) {
         (
             self.spacecraft,
@@ -171,6 +212,8 @@ impl PropagationRequest {
             self.scenario,
             self.maneuver_plan,
             self.options,
+            self.rigid_body,
+            self.attitude_commands,
         )
     }
 
@@ -237,6 +280,19 @@ impl PropagationRequest {
     fn model_dim(&self) -> LeibnizResult<usize> {
         let declared_dim = self.scenario_spec().expected_dim();
 
+        // M3: a rigid-body request wraps a 6-dimensional translational
+        // scenario (the coupled base); the runtime state dimension is the
+        // layout's full flat dimension.
+        if let Some(spec) = self.rigid_body.as_ref() {
+            if declared_dim != 6 {
+                return Err(LeibnizError::validation(format!(
+                    "rigid-body propagation requires a 6-dimensional translational \
+                     scenario base (scenario-declared dimension is {declared_dim})"
+                )));
+            }
+            return Ok(spec.layout.dim());
+        }
+
         if self.initial_state.state_layout()
             == crate::runtime::state_layout::StateLayout::TranslationalMass7
             && declared_dim == 6
@@ -294,6 +350,8 @@ impl PropagationRequest {
             scenario,
             maneuver_plan,
             options,
+            rigid_body: None,
+            attitude_commands: None,
         }
     }
 
@@ -329,8 +387,22 @@ impl PropagationRequest {
             initial_state,
             options,
             maneuver_plan,
+            rigid_body: None,
+            attitude_commands: None,
         };
-        Self::validate(&request)?;
+        // M3: rigid-body requests attach their composition spec via the
+        // `with_rigid_body` / `with_attitude_commands` builders AFTER
+        // aggregate construction, so constructor-time cross-validation would
+        // always reject the not-yet-attached spec. Defer it: the service
+        // boundary (`Validatable::validate` inside
+        // `PropagationService::prepare_with_context`) re-runs the full
+        // validation on every request, so nothing escapes unvalidated.
+        if !matches!(
+            request.initial_state.state_layout(),
+            crate::runtime::state_layout::StateLayout::RigidBody(_)
+        ) {
+            Self::validate(&request)?;
+        }
         Ok(request)
     }
 
@@ -353,6 +425,10 @@ impl PropagationRequest {
             return Err(LeibnizError::validation("y0 must be non-empty"));
         }
         require_all_finite(&y0, "y0")?;
+        // M3: rigid-body cross-field validation runs before the dimension
+        // checks so spec/state mismatches produce specific errors instead of
+        // generic length complaints.
+        self.validate_rigid_body()?;
         if y0.len() != model_dim {
             return Err(LeibnizError::validation(format!(
                 "y0 length ({}) does not match model dimension ({})",
@@ -463,6 +539,138 @@ impl PropagationRequest {
         validate_history_budget(diagnostics, integrator.max_steps, model_dim)?;
         if let Some(event) = &event {
             event.validate_for_dim(model_dim)?;
+        }
+        Ok(())
+    }
+
+    /// M3 cross-field validation for rigid-body propagation requests.
+    ///
+    /// Enforced rules:
+    /// 1. a rigid-body initial-state layout requires a rigid-body spec
+    ///    (attached via [`with_rigid_body`](Self::with_rigid_body)),
+    /// 2. the spec re-validates at the request boundary,
+    /// 3. the initial-state layout must equal the spec layout exactly,
+    /// 4. only coupled layouts are supported (attitude-only rigid bodies
+    ///    propagate at the dynamics layer),
+    /// 5. the scenario dynamics family must be two-body or n-body (the
+    ///    coupled base must be inertial and dimensional),
+    /// 6. attitude commands require an actuator suite whose per-device
+    ///    counts match the schedule's uniform command shape,
+    /// 7. the schedule's tick times must intersect the closed `t_eval`
+    ///    span (the time-base mismatch guard: a fully disjoint schedule
+    ///    would silently apply the wrong command history under the
+    ///    held-indefinitely / zero-before-first-tick ZOH rules).
+    ///
+    /// A non-empty maneuver plan is rejected by the shared translational-only
+    /// maneuver guard in [`validate`](Self::validate), whose message names
+    /// the offending layout.
+    fn validate_rigid_body(&self) -> LeibnizResult<()> {
+        let state_layout = self.initial_state.state_layout();
+        let Some(spec) = self.rigid_body.as_ref() else {
+            if matches!(
+                state_layout,
+                crate::runtime::state_layout::StateLayout::RigidBody(_)
+            ) {
+                return Err(LeibnizError::validation(
+                    "rigid-body initial states require a rigid-body composition spec; \
+                     attach one with PropagationRequest::with_rigid_body",
+                ));
+            }
+            if self.attitude_commands.is_some() {
+                return Err(LeibnizError::validation(
+                    "attitude commands require a rigid-body spec with an actuator suite; \
+                     attach one with PropagationRequest::with_rigid_body",
+                ));
+            }
+            return Ok(());
+        };
+        spec.validate()?;
+        if state_layout != crate::runtime::state_layout::StateLayout::RigidBody(spec.layout) {
+            return Err(LeibnizError::validation(format!(
+                "rigid-body requests require an initial_state layout \
+                 StateLayout::RigidBody matching the rigid-body spec layout \
+                 {:?} (initial_state layout is {state_layout:?})",
+                spec.layout,
+            )));
+        }
+        if !spec.layout.coupled() {
+            return Err(LeibnizError::validation(
+                "attitude-only rigid-body layouts are not supported by \
+                 PropagationService; propagate them at the dynamics layer",
+            ));
+        }
+        match self.scenario_spec().dynamics() {
+            crate::mission::scenario::DynamicsSpec::TwoBody
+            | crate::mission::scenario::DynamicsSpec::NBody => {}
+            crate::mission::scenario::DynamicsSpec::Cr3bp { .. } => {
+                return Err(LeibnizError::validation(
+                    "rigid-body propagation requires a two_body or n_body scenario; \
+                     the cr3bp family is rotating/nondimensional and is not supported",
+                ));
+            }
+            crate::mission::scenario::DynamicsSpec::Hamiltonian { .. } => {
+                return Err(LeibnizError::validation(
+                    "rigid-body propagation requires a two_body or n_body scenario; \
+                     the hamiltonian family carries no translational base to couple",
+                ));
+            }
+        }
+        if let Some(schedule) = self.attitude_commands.as_ref() {
+            let Some(suite) = spec.actuators.as_ref() else {
+                return Err(LeibnizError::validation(
+                    "attitude commands require a rigid-body spec with an actuator suite",
+                ));
+            };
+            let count_pairs = [
+                (
+                    "wheel_torques_nm",
+                    schedule.wheel_count(),
+                    suite.wheel_count(),
+                ),
+                ("mtq_dipoles_a_m2", schedule.mtq_count(), suite.mtq_count()),
+                (
+                    "rcs_throttles",
+                    schedule.rcs_count(),
+                    suite.rcs_thruster_count(),
+                ),
+            ];
+            for (field, schedule_count, suite_count) in count_pairs {
+                if schedule_count != suite_count {
+                    return Err(LeibnizError::validation(format!(
+                        "attitude command schedule {field} device count \
+                         {schedule_count} does not match the actuator suite \
+                         count {suite_count}",
+                    )));
+                }
+            }
+            // Time-base mismatch guard: with every tick before t_start the
+            // held-indefinitely rule would silently apply only the LAST
+            // command over the whole span, and with every tick after t_end
+            // the schedule would be silently ignored (zero actuation before
+            // the first tick) — both classic mission-relative-vs-epoch
+            // offsets that yield plausible but wrong trajectories with no
+            // diagnostic. Require at least one tick inside the closed span.
+            // (A malformed t_eval is skipped here and rejected by the
+            // dedicated t_eval validation later in `validate`.)
+            let t_eval = self.t_eval();
+            if let (Some(&span_start), Some(&span_end)) = (t_eval.first(), t_eval.last()) {
+                let ticks = schedule.tick_times_s();
+                let first_inside = ticks.partition_point(|&tick| tick < span_start);
+                let intersects = ticks
+                    .get(first_inside)
+                    .is_some_and(|&tick| tick <= span_end);
+                if span_start <= span_end && !intersects {
+                    return Err(LeibnizError::validation(format!(
+                        "attitude command schedule tick times [{}, {}] do not \
+                         intersect the propagation span [{span_start}, {span_end}]; \
+                         the ZOH held-command rules would silently apply the wrong \
+                         command history — check that schedule tick times and \
+                         t_eval share the same time base",
+                        ticks[0],
+                        ticks[ticks.len() - 1],
+                    )));
+                }
+            }
         }
         Ok(())
     }

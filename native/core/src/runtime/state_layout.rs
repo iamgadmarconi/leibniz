@@ -1,9 +1,12 @@
+use crate::runtime::rigid_body_layout::RigidBodyLayout;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateLayout {
     Translational6,
     TranslationalMass7,
     Variational42,
     Hamiltonian6,
+    RigidBody(RigidBodyLayout),
     Arbitrary,
 }
 
@@ -14,6 +17,7 @@ impl StateLayout {
             Self::TranslationalMass7 => Some(7),
             Self::Variational42 => Some(42),
             Self::Hamiltonian6 => Some(6),
+            Self::RigidBody(layout) => Some(layout.dim()),
             Self::Arbitrary => None,
         }
     }

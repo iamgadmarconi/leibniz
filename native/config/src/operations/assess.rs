@@ -1,0 +1,258 @@
+//! The `assess-payload` operation (owned by the assess-config-transport
+//! package): deserialize the envelope `spec` through the single frozen schema
+//! in `dto/assess.rs`, run the embedded closed-loop AOCS simulation, fan out
+//! to the core payload-assessment service, and shape the response via
+//! `output/assess.rs`.
+//!
+//! Like `simulate-adcs`, NO backend-capability gap check is needed: the truth
+//! orbit and target ephemeris are analytic, so the registry entry declares
+//! `needs_spice: false`.
+//!
+//! # FROZEN op convention: the access epoch axis IS simulation time
+//!
+//! The embedded simulation is SPICE-free — telemetry `times_s` are absolute
+//! simulation seconds (`t_start_s + k * control_dt_s`), and the truth orbit
+//! is sampled at absolute simulation time. The assessment request therefore
+//! sets `epoch0_et = 0.0` (the observer offset is zero), and every access
+//! window epoch in the output is a simulation-relative second.
+
+use native_core::{
+    adcs::AocsSimulationService,
+    analysis::{
+        access::{AccessConfig, StateProvider},
+        adcs::{
+            AccessAssessmentSpec, FixedTargetProvider, PayloadAssessmentRequest,
+            PayloadAssessmentService, ReferenceOrbitProvider,
+        },
+    },
+    dynamics::attitude::ReferenceOrbit,
+    runtime::{context::Context, validation::Validatable},
+};
+use serde_json::{Value, json};
+
+use crate::{
+    dto::assess::{AccessTargetDto, AssessLowered, assess_dto_from_value, assess_lowered_from_dto},
+    error::CliError,
+    output::assess::build_assess_output,
+    registry::{Backend, OperationOutput},
+};
+
+/// Truth orbit the observer provider samples — `(orbit, epoch0_s)` where
+/// `epoch0_s` anchors the orbit's internal clock on the simulation-seconds
+/// axis — reconstructed from the lowered simulation request BEFORE the
+/// request moves into the service.
+///
+/// - Attitude-only truth: the declared `rigid_body.reference_orbit` clone,
+///   anchored at 0 — exact by construction (the truth samples that same
+///   orbit at absolute simulation time).
+/// - Coupled truth: `ReferenceOrbit::Kepler` from the coupled config's
+///   `mu/r0/v0`, anchored at `t_start_s` — the coupled simulation seeds its
+///   translational state with `r0/v0` AT `t_start`, so the flown truth at
+///   simulation time `t` is `kepler(r0, v0, t - t_start)`. The Kepler
+///   reconstruction is exact: RCS desaturation under coupled truth (the one
+///   configuration that would perturb the orbit away from this arc) is
+///   rejected with the access metric at the lowering gate (`dto/assess.rs`).
+fn observer_orbit(lowered: &AssessLowered) -> Option<(ReferenceOrbit, f64)> {
+    if let Some(orbit) = &lowered.simulate.rigid_body.reference_orbit {
+        return Some((orbit.clone(), 0.0));
+    }
+    lowered.simulate.coupled.as_ref().map(|coupled| {
+        (
+            ReferenceOrbit::Kepler {
+                mu_km3_s2: coupled.mu_km3_s2,
+                r0_km: coupled.r0_km,
+                v0_km_s: coupled.v0_km_s,
+            },
+            lowered.simulate.t_start_s,
+        )
+    })
+}
+
+/// Run an `assess-payload` operation: lower the spec through the frozen
+/// schema, run the embedded simulation (which re-validates the request
+/// internally), and assess the payload metrics.
+pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<OperationOutput, CliError> {
+    let dto = assess_dto_from_value(spec)?;
+    let lowered = assess_lowered_from_dto(dto)?;
+
+    // Capture the pieces of the simulate request the assessment needs before
+    // the request moves into the service.
+    let t_start_s = lowered.simulate.t_start_s;
+    let control_dt_s = lowered.simulate.control_dt_s;
+    let tick_count = lowered.simulate.tick_count;
+    let truth_orbit = observer_orbit(&lowered);
+
+    let AssessLowered {
+        simulate,
+        payload,
+        pointing,
+        agility,
+        budgets,
+        access,
+    } = lowered;
+
+    let response = AocsSimulationService::simulate(simulate)
+        .map_err(|e| CliError::from(e).at("/spec/simulate"))?;
+
+    let access = match access {
+        Some(access) => {
+            let access_path = "/spec/metrics/access";
+            let (orbit, orbit_epoch0_s) = truth_orbit.ok_or_else(|| {
+                // Unreachable after the simulate request validated (coupled
+                // xor reference-orbit is enforced there); kept as a guard.
+                CliError::validation(
+                    "the access metric needs a truth orbit, but the simulate \
+                     spec declares neither a reference orbit nor a coupled \
+                     truth config",
+                )
+                .at(access_path)
+            })?;
+            // FROZEN op convention: the access epoch axis is simulation time
+            // in seconds (see the module docs) — `orbit_epoch0_s` anchors
+            // the reconstructed orbit's internal clock on that axis (0 for
+            // a declared reference orbit, t_start_s for a coupled truth).
+            let observer = ReferenceOrbitProvider::new(orbit, orbit_epoch0_s)
+                .map_err(|e| CliError::from(e).at("/spec/simulate"))?;
+            let target: Box<dyn StateProvider> = match access.target {
+                AccessTargetDto::Kepler {
+                    mu_km3_s2,
+                    r0_km,
+                    v0_km_s,
+                } => Box::new(
+                    ReferenceOrbitProvider::new(
+                        ReferenceOrbit::Kepler {
+                            mu_km3_s2,
+                            r0_km,
+                            v0_km_s,
+                        },
+                        0.0,
+                    )
+                    .map_err(|e| CliError::from(e).at(access_path))?,
+                ),
+                AccessTargetDto::Fixed { state } => Box::new(
+                    FixedTargetProvider::new(state)
+                        .map_err(|e| CliError::from(e).at(access_path))?,
+                ),
+            };
+            let time_span_et = match access.time_span_s {
+                Some([start_s, end_s]) => (start_s, end_s),
+                None => (t_start_s, t_start_s + tick_count as f64 * control_dt_s),
+            };
+            let mut config = AccessConfig::default();
+            if let Some(brent_tol_s) = access.brent_tol_s {
+                config.brent_tol_s = brent_tol_s;
+            }
+            Some(AccessAssessmentSpec {
+                observer: Box::new(observer),
+                target,
+                time_span_et,
+                sample_step_s: access.sample_step_s,
+                config,
+            })
+        }
+        None => None,
+    };
+
+    let request = PayloadAssessmentRequest {
+        telemetry: response.telemetry,
+        payload,
+        epoch0_et: 0.0,
+        pointing,
+        agility,
+        budgets,
+        access,
+    };
+    let report = PayloadAssessmentService::assess(request, &ctx)
+        .map_err(|e| CliError::from(e).at("/spec/metrics"))?;
+    build_assess_output(report)
+}
+
+/// Validate an `assess-payload` spec without running the service: the
+/// identical deserialize+lower chain (which enforces the metric
+/// prerequisites — pointing requires a boresight; access requires boresight
+/// plus FOV, the statically checkable access preconditions, and no
+/// coupled-truth RCS desaturation), plus the core `AocsSimulationRequest`
+/// validation gate, result discarded.
+pub fn validate(spec: Value) -> Result<(), CliError> {
+    let dto = assess_dto_from_value(spec)?;
+    let lowered = assess_lowered_from_dto(dto)?;
+    lowered
+        .simulate
+        .validate()
+        .map(|_| ())
+        .map_err(|e| CliError::from(e).at("/spec/simulate"))
+}
+
+/// Canonical example envelope for `assess-payload`: the canonical
+/// `simulate-adcs` spec embedded under `simulate` (single source), a
+/// circular-FOV camera payload with an accuracy+stability pointing
+/// requirement, and the pointing/budgets/achieved-access metrics selected.
+pub fn example() -> Value {
+    json!({
+        "schema_version": "1",
+        "operation": "assess-payload",
+        "spec": {
+            "simulate": crate::operations::adcs::example()["spec"].clone(),
+            "payload": {
+                "name": "camera",
+                "boresight_b": [1.0, 0.0, 0.0],
+                "fov": { "type": "circular", "half_angle_rad": 0.35 },
+                "pointing": {
+                    "accuracy_rad": 0.05,
+                    "stability": {
+                        "window_s": 20.0,
+                        "max_rate_rms_rad_s": 0.05
+                    }
+                }
+            },
+            "metrics": {
+                "pointing": {},
+                "budgets": {},
+                "access": {
+                    "target": {
+                        "type": "kepler",
+                        "mu_km3_s2": 398600.4418,
+                        "r0_km": [6800.0, 0.0, 0.0],
+                        "v0_km_s": [0.0, 7.656220477, 0.0]
+                    },
+                    "sample_step_s": 30.0
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example_spec() -> Value {
+        example()["spec"].clone()
+    }
+
+    #[test]
+    fn validate_accepts_the_example_spec() {
+        validate(example_spec()).expect("the canonical example spec validates");
+    }
+
+    #[test]
+    fn validate_rejects_unknown_fields() {
+        let mut spec = example_spec();
+        spec["not_a_field"] = json!(1);
+        validate(spec).expect_err("deny_unknown_fields must reject unknown keys");
+    }
+
+    #[test]
+    fn simulate_subtree_errors_are_rebased_under_spec_simulate() {
+        let mut spec = example_spec();
+        // Break the embedded simulate spec structurally but past serde: an
+        // empty guidance timeline fails the core lowering.
+        spec["simulate"]["run"]["tick_count"] = json!(0);
+        let err = validate(spec).expect_err("tick_count 0 must be rejected");
+        let path = err.path.as_deref().unwrap_or_default();
+        assert!(
+            path.starts_with("/spec/simulate"),
+            "embedded simulate errors must be rebased under /spec/simulate, got {path:?}",
+        );
+    }
+}

@@ -67,6 +67,21 @@ enum Command {
         /// Spec JSON path, or `-` for stdin.
         file: String,
     },
+    /// Run a simulate-adcs operation from a JSON spec file
+    Adcs {
+        /// Spec JSON path, or `-` for stdin.
+        file: String,
+    },
+    /// Run a simulate-rpo operation from a JSON spec file
+    Rpo {
+        /// Spec JSON path, or `-` for stdin.
+        file: String,
+    },
+    /// Run an assess-payload operation from a JSON spec file
+    Assess {
+        /// Spec JSON path, or `-` for stdin.
+        file: String,
+    },
     /// Run a transfer operation. The spec must select the transfer kind.
     Transfer {
         /// Spec JSON path, or `-` for stdin.
@@ -230,6 +245,18 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let env = envelope_from_spec("propagate".to_string(), file)?;
             run_envelope(cli, env, format)
         }
+        Command::Adcs { file } => {
+            let env = envelope_from_spec("simulate-adcs".to_string(), file)?;
+            run_envelope(cli, env, format)
+        }
+        Command::Rpo { file } => {
+            let env = envelope_from_spec("simulate-rpo".to_string(), file)?;
+            run_envelope(cli, env, format)
+        }
+        Command::Assess { file } => {
+            let env = envelope_from_spec("assess-payload".to_string(), file)?;
+            run_envelope(cli, env, format)
+        }
         Command::Transfer { file } => {
             // The concrete transfer strategy is selected by the spec's `type`
             // tag; map it onto the corresponding `transfer-*` catalog operation.
@@ -354,9 +381,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use leibniz_config::ErrorKind;
     use serde_json::json;
+
+    use super::*;
 
     #[test]
     fn transfer_operation_maps_every_known_kind() {

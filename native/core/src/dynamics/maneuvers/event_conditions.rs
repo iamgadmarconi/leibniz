@@ -552,7 +552,7 @@ impl PreparedEventConditionData {
                 let sun = sun.clone();
                 BuiltEventFn {
                     func: Box::new(move |t, y| {
-                        conical_shadow_factor(y, &occulting_body, occulting_radius_km, &sun, t)
+                        eclipse_visible_sun_fraction(y, &occulting_body, occulting_radius_km, &sun, t)
                             - 0.5
                     }),
                     direction: -1,
@@ -568,7 +568,7 @@ impl PreparedEventConditionData {
                 let sun = sun.clone();
                 BuiltEventFn {
                     func: Box::new(move |t, y| {
-                        conical_shadow_factor(y, &occulting_body, occulting_radius_km, &sun, t)
+                        eclipse_visible_sun_fraction(y, &occulting_body, occulting_radius_km, &sun, t)
                             - 0.5
                     }),
                     direction: 1,
@@ -810,7 +810,16 @@ pub(crate) fn true_anomaly_from_rv(r: [f64; 3], v: [f64; 3], mu: f64) -> f64 {
     sin_nu.atan2(cos_nu).rem_euclid(std::f64::consts::TAU)
 }
 
-fn conical_shadow_factor(
+/// Shared solar radius (km) used by the single eclipse home
+/// (`environment::eclipse`); matches the SRP force/torque models.
+const SHARED_SUN_RADIUS_KM: f64 = 696_340.0;
+
+/// Thin adapter routing the eclipse-crossing event through the shared eclipse
+/// home (`environment::eclipse::conical_shadow_fraction`). Returns the
+/// visible-Sun fraction `nu` in [0, 1] (1.0 fully lit, 0.0 full umbra) at the
+/// spacecraft position `y[0..3]`, using the shared conical umbra/penumbra
+/// geometry and solar radius so the event boundary agrees with the SRP models.
+fn eclipse_visible_sun_fraction(
     y: &[f64],
     occulting_body: &PreparedBodyStateSource,
     occulting_radius_km: f64,
@@ -820,49 +829,13 @@ fn conical_shadow_factor(
     let sc = [y[0], y[1], y[2]];
     let sun_pos = sun.position_at(t);
     let occ_pos = occulting_body.position_at(t);
-    let r_sun = 695_700.0;
-
-    let d_sc = [sc[0] - occ_pos[0], sc[1] - occ_pos[1], sc[2] - occ_pos[2]];
-    let d_sun = [
-        sun_pos[0] - occ_pos[0],
-        sun_pos[1] - occ_pos[1],
-        sun_pos[2] - occ_pos[2],
-    ];
-
-    let dist_sc = norm3(d_sc);
-    let dist_sun = norm3(d_sun);
-    if dist_sc < 1.0e-10 || dist_sun < 1.0e-10 {
-        return 1.0;
-    }
-
-    let alpha_sun = (r_sun / dist_sun).clamp(-1.0, 1.0).asin();
-    let alpha_occ = (occulting_radius_km / dist_sc).clamp(-1.0, 1.0).asin();
-    let sun_from_sc = [sun_pos[0] - sc[0], sun_pos[1] - sc[1], sun_pos[2] - sc[2]];
-    let occ_from_sc = [occ_pos[0] - sc[0], occ_pos[1] - sc[1], occ_pos[2] - sc[2]];
-    let sun_dist = norm3(sun_from_sc);
-    let occ_dist = norm3(occ_from_sc);
-    if sun_dist < 1.0e-10 || occ_dist < 1.0e-10 {
-        return 1.0;
-    }
-    let cos_theta = dot3(sun_from_sc, occ_from_sc) / (sun_dist * occ_dist);
-    let theta = cos_theta.clamp(-1.0, 1.0).acos();
-
-    if dot3(sun_from_sc, occ_from_sc) < 0.0 {
-        return 1.0;
-    }
-
-    if theta >= alpha_sun + alpha_occ {
-        1.0
-    } else if alpha_occ >= alpha_sun + theta {
-        0.0
-    } else {
-        let overlap = alpha_sun + alpha_occ - theta;
-        let total_span = 2.0 * alpha_sun;
-        if total_span < 1.0e-30 {
-            return 1.0;
-        }
-        (1.0 - overlap / total_span).clamp(0.0, 1.0)
-    }
+    crate::environment::eclipse::conical_shadow_fraction(
+        sc,
+        sun_pos,
+        occ_pos,
+        SHARED_SUN_RADIUS_KM,
+        occulting_radius_km,
+    )
 }
 
 #[cfg(test)]

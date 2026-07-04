@@ -1,19 +1,44 @@
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    f64::consts::{FRAC_PI_2, PI},
+};
 
 use crate::{
-    dynamics::dynamics::{
-        DynamicsState, TranslationalMassState7, TranslationalState6, VariationalState42,
+    dynamics::{
+        attitude::RigidBodyState,
+        dynamics::{
+            DynamicsState, TranslationalMassState7, TranslationalState6, VariationalState42,
+        },
     },
-    math::numerics::math::{add3, cross3, is_finite_vec3, norm3, normalize3, scale3},
-    runtime::errors::{LeibnizError, LeibnizResult},
+    math::numerics::{
+        math::{add3, cross3, dot3, is_finite_vec3, norm3, normalize3, scale3},
+        quaternion::quat_norm,
+    },
+    mission::{attitude::AttitudeSubsystem, fov::FovGeometry},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        rigid_body_layout::RigidBodyLayout,
+        validation::require_in_open_interval,
+    },
 };
 #[rustfmt::skip]
 use crate::runtime::state_layout::StateLayout;
 
 const STANDARD_GRAVITY_MPS2: f64 = 9.80665;
 const UNIT_VECTOR_TOLERANCE: f64 = 1.0e-9;
+/// Maximum allowed magnitude of the dot product between two body axes that are
+/// required to be orthogonal (mirrors `AXIS_ORTHOGONALITY_TOLERANCE` in
+/// `mission/attitude.rs`, e.g. the CMG gimbal/wheel axis check).
+const AXIS_ORTHOGONALITY_TOLERANCE: f64 = 1.0e-9;
+/// Maximum allowed deviation of a stored rigid-body attitude quaternion from
+/// unit norm (inputs are validated tightly; RHS-internal drift is handled by
+/// project-on-read instead).
+const RIGID_BODY_QUAT_NORM_TOL: f64 = 1.0e-9;
 
-fn has_duplicate_names<'a, T>(items: &'a [T], name_for: impl Fn(&'a T) -> &'a str) -> bool {
+pub(crate) fn has_duplicate_names<'a, T>(
+    items: &'a [T],
+    name_for: impl Fn(&'a T) -> &'a str,
+) -> bool {
     let mut seen = HashSet::with_capacity(items.len());
     for item in items {
         if !seen.insert(name_for(item).trim()) {
@@ -21,6 +46,42 @@ fn has_duplicate_names<'a, T>(items: &'a [T], name_for: impl Fn(&'a T) -> &'a st
         }
     }
     false
+}
+
+/// First trimmed name that appears more than once in `items`, if any.
+fn first_duplicate_name<'a, T>(
+    items: &'a [T],
+    name_for: impl Fn(&'a T) -> &'a str,
+) -> Option<&'a str> {
+    let mut seen = HashSet::with_capacity(items.len());
+    items
+        .iter()
+        .map(name_for)
+        .map(str::trim)
+        .find(|name| !seen.insert(*name))
+}
+
+/// Validate that `vector` is a finite unit vector within
+/// [`UNIT_VECTOR_TOLERANCE`], naming the offending field and value in the
+/// error (mirrors the `ThrusterSpec::direction_b` validation below).
+fn validate_unit_direction(vector: [f64; 3], what: &str) -> LeibnizResult<()> {
+    if !is_finite_vec3(vector) {
+        return Err(LeibnizError::validation(format!(
+            "{what} components must be finite, got {vector:?}"
+        )));
+    }
+    if normalize3(vector).is_none() {
+        return Err(LeibnizError::validation(format!(
+            "{what} must be a non-zero finite vector, got {vector:?}"
+        )));
+    }
+    let norm = norm3(vector);
+    if (norm - 1.0).abs() > UNIT_VECTOR_TOLERANCE {
+        return Err(LeibnizError::validation(format!(
+            "{what} must be a unit vector, got norm {norm}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -374,27 +435,309 @@ impl PropulsionSystem {
     }
 }
 
+/// Docking port fixed to the spacecraft body frame.
+///
+/// `position_b_m` is the body-frame lever arm in SI meters; `boresight_b` is
+/// the outward approach axis and `reference_b` the roll-reference direction,
+/// both in the body frame.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PayloadSpec {
+pub struct DockingPort {
     name: String,
+    position_b_m: [f64; 3],
+    boresight_b: [f64; 3],
+    reference_b: [f64; 3],
 }
 
-impl PayloadSpec {
-    pub fn new(name: impl Into<String>) -> LeibnizResult<Self> {
-        let payload = Self { name: name.into() };
-        payload.validate()?;
-        Ok(payload)
+impl DockingPort {
+    pub fn new(
+        name: impl Into<String>,
+        position_b_m: [f64; 3],
+        boresight_b: [f64; 3],
+        reference_b: [f64; 3],
+    ) -> LeibnizResult<Self> {
+        let port = Self {
+            name: name.into(),
+            position_b_m,
+            boresight_b,
+            reference_b,
+        };
+        port.validate()?;
+        Ok(port)
     }
 
     pub fn validate(&self) -> LeibnizResult<()> {
         if self.name.trim().is_empty() {
-            return Err(LeibnizError::validation("payload name must be non-empty"));
+            return Err(LeibnizError::validation(
+                "docking port name must be non-empty",
+            ));
+        }
+        if !is_finite_vec3(self.position_b_m) {
+            return Err(LeibnizError::validation(format!(
+                "docking port position_b_m components must be finite, got {:?}",
+                self.position_b_m
+            )));
+        }
+        validate_unit_direction(self.boresight_b, "docking port boresight_b")?;
+        validate_unit_direction(self.reference_b, "docking port reference_b")?;
+        let axis_dot = dot3(self.boresight_b, self.reference_b);
+        if axis_dot.abs() > AXIS_ORTHOGONALITY_TOLERANCE {
+            return Err(LeibnizError::validation(format!(
+                "docking port boresight_b must be orthogonal to reference_b, got dot product \
+                 {axis_dot}"
+            )));
         }
         Ok(())
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn position_b_m(&self) -> [f64; 3] {
+        self.position_b_m
+    }
+
+    pub fn boresight_b(&self) -> [f64; 3] {
+        self.boresight_b
+    }
+
+    pub fn reference_b(&self) -> [f64; 3] {
+        self.reference_b
+    }
+}
+
+/// Pointing stability requirement over a sliding window (SI: s, rad/s, rad).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointingStabilityRequirement {
+    window_s: f64,
+    max_rate_rms_rad_s: Option<f64>,
+    max_drift_rad: Option<f64>,
+}
+
+impl PointingStabilityRequirement {
+    pub fn new(
+        window_s: f64,
+        max_rate_rms_rad_s: Option<f64>,
+        max_drift_rad: Option<f64>,
+    ) -> LeibnizResult<Self> {
+        let requirement = Self {
+            window_s,
+            max_rate_rms_rad_s,
+            max_drift_rad,
+        };
+        requirement.validate()?;
+        Ok(requirement)
+    }
+
+    pub fn validate(&self) -> LeibnizResult<()> {
+        if !self.window_s.is_finite() || self.window_s <= 0.0 {
+            return Err(LeibnizError::validation(format!(
+                "pointing stability window_s must be a finite positive number, got {}",
+                self.window_s
+            )));
+        }
+        if let Some(max_rate_rms_rad_s) = self.max_rate_rms_rad_s
+            && (!max_rate_rms_rad_s.is_finite() || max_rate_rms_rad_s <= 0.0)
+        {
+            return Err(LeibnizError::validation(format!(
+                "pointing stability max_rate_rms_rad_s must be a finite positive number, got \
+                 {max_rate_rms_rad_s}"
+            )));
+        }
+        if let Some(max_drift_rad) = self.max_drift_rad
+            && (!max_drift_rad.is_finite() || max_drift_rad <= 0.0)
+        {
+            return Err(LeibnizError::validation(format!(
+                "pointing stability max_drift_rad must be a finite positive number, got \
+                 {max_drift_rad}"
+            )));
+        }
+        if self.max_rate_rms_rad_s.is_none() && self.max_drift_rad.is_none() {
+            return Err(LeibnizError::validation(
+                "pointing stability requirement must set at least one of max_rate_rms_rad_s or \
+                 max_drift_rad",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn window_s(&self) -> f64 {
+        self.window_s
+    }
+
+    pub fn max_rate_rms_rad_s(&self) -> Option<f64> {
+        self.max_rate_rms_rad_s
+    }
+
+    pub fn max_drift_rad(&self) -> Option<f64> {
+        self.max_drift_rad
+    }
+}
+
+/// Payload pointing requirement (accuracy in rad, optional stability).
+///
+/// This mission-layer declaration mirrors (but is deliberately independent
+/// of) the analysis-side `StabilityConfig` in
+/// `native/core/src/analysis/adcs/pointing.rs`: mission declares the
+/// requirement, analysis assesses compliance against telemetry (M11 wires
+/// the two together).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointingRequirement {
+    accuracy_rad: f64,
+    stability: Option<PointingStabilityRequirement>,
+}
+
+impl PointingRequirement {
+    pub fn new(accuracy_rad: f64) -> LeibnizResult<Self> {
+        let requirement = Self {
+            accuracy_rad,
+            stability: None,
+        };
+        requirement.validate()?;
+        Ok(requirement)
+    }
+
+    pub fn with_stability(
+        mut self,
+        stability: PointingStabilityRequirement,
+    ) -> LeibnizResult<Self> {
+        self.stability = Some(stability);
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn validate(&self) -> LeibnizResult<()> {
+        if !self.accuracy_rad.is_finite() || self.accuracy_rad <= 0.0 || self.accuracy_rad >= PI {
+            return Err(LeibnizError::validation(format!(
+                "pointing requirement accuracy_rad must be a finite positive number strictly \
+                 below pi, got {}",
+                self.accuracy_rad
+            )));
+        }
+        if let Some(stability) = &self.stability {
+            stability.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn accuracy_rad(&self) -> f64 {
+        self.accuracy_rad
+    }
+
+    pub fn stability(&self) -> Option<&PointingStabilityRequirement> {
+        self.stability.as_ref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PayloadSpec {
+    name: String,
+    boresight_b: Option<[f64; 3]>,
+    reference_b: Option<[f64; 3]>,
+    fov: Option<FovGeometry>,
+    pointing: Option<PointingRequirement>,
+}
+
+impl PayloadSpec {
+    pub fn new(name: impl Into<String>) -> LeibnizResult<Self> {
+        let payload = Self {
+            name: name.into(),
+            boresight_b: None,
+            reference_b: None,
+            fov: None,
+            pointing: None,
+        };
+        payload.validate()?;
+        Ok(payload)
+    }
+
+    pub fn with_boresight(mut self, boresight_b: [f64; 3]) -> LeibnizResult<Self> {
+        self.boresight_b = Some(boresight_b);
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn with_reference(mut self, reference_b: [f64; 3]) -> LeibnizResult<Self> {
+        self.reference_b = Some(reference_b);
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn with_fov(mut self, fov: FovGeometry) -> LeibnizResult<Self> {
+        self.fov = Some(fov);
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn with_pointing(mut self, pointing: PointingRequirement) -> LeibnizResult<Self> {
+        self.pointing = Some(pointing);
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn validate(&self) -> LeibnizResult<()> {
+        if self.name.trim().is_empty() {
+            return Err(LeibnizError::validation("payload name must be non-empty"));
+        }
+        if let Some(boresight_b) = self.boresight_b {
+            validate_unit_direction(boresight_b, "payload boresight_b")?;
+        }
+        if let Some(reference_b) = self.reference_b {
+            let Some(boresight_b) = self.boresight_b else {
+                return Err(LeibnizError::validation(
+                    "payload reference_b requires boresight_b to be set first (call \
+                     with_boresight before with_reference)",
+                ));
+            };
+            validate_unit_direction(reference_b, "payload reference_b")?;
+            let axis_dot = dot3(boresight_b, reference_b);
+            if axis_dot.abs() > AXIS_ORTHOGONALITY_TOLERANCE {
+                return Err(LeibnizError::validation(format!(
+                    "payload reference_b must be orthogonal to boresight_b, got dot product \
+                     {axis_dot}"
+                )));
+            }
+        }
+        if let Some(fov) = &self.fov {
+            // Mirror the angle bounds in `SensorSpec::validate`
+            // (native/core/src/analysis/coverage/sensor.rs) exactly.
+            match fov {
+                FovGeometry::Circular { half_angle_rad } => {
+                    require_in_open_interval(*half_angle_rad, 0.0, FRAC_PI_2, "half_angle_rad")?;
+                }
+                FovGeometry::Rectangular {
+                    cross_track_rad,
+                    along_track_rad,
+                } => {
+                    require_in_open_interval(*cross_track_rad, 0.0, FRAC_PI_2, "cross_track_rad")?;
+                    require_in_open_interval(*along_track_rad, 0.0, FRAC_PI_2, "along_track_rad")?;
+                }
+            }
+        }
+        if let Some(pointing) = &self.pointing {
+            pointing.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn boresight_b(&self) -> Option<[f64; 3]> {
+        self.boresight_b
+    }
+
+    pub fn reference_b(&self) -> Option<[f64; 3]> {
+        self.reference_b
+    }
+
+    pub fn fov(&self) -> Option<FovGeometry> {
+        self.fov
+    }
+
+    pub fn pointing(&self) -> Option<&PointingRequirement> {
+        self.pointing.as_ref()
     }
 }
 
@@ -403,6 +746,8 @@ pub struct Spacecraft {
     physical: PhysicalProperties,
     propulsion: Option<PropulsionSystem>,
     payloads: Vec<PayloadSpec>,
+    attitude: Option<AttitudeSubsystem>,
+    docking_ports: Vec<DockingPort>,
 }
 
 impl Spacecraft {
@@ -411,6 +756,8 @@ impl Spacecraft {
             physical,
             propulsion: None,
             payloads: Vec::new(),
+            attitude: None,
+            docking_ports: Vec::new(),
         };
         spacecraft.validate()?;
         Ok(spacecraft)
@@ -428,6 +775,18 @@ impl Spacecraft {
         Ok(self)
     }
 
+    pub fn with_attitude(mut self, attitude: AttitudeSubsystem) -> LeibnizResult<Self> {
+        self.attitude = Some(attitude);
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn with_docking_ports(mut self, docking_ports: Vec<DockingPort>) -> LeibnizResult<Self> {
+        self.docking_ports = docking_ports;
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn validate(&self) -> LeibnizResult<()> {
         self.physical.validate()?;
         if let Some(propulsion) = &self.propulsion {
@@ -435,6 +794,19 @@ impl Spacecraft {
         }
         for payload in &self.payloads {
             payload.validate()?;
+        }
+        if let Some(attitude) = &self.attitude {
+            attitude.validate()?;
+        }
+        for port in &self.docking_ports {
+            port.validate()?;
+        }
+        if has_duplicate_names(&self.docking_ports, |port| port.name.as_str()) {
+            let duplicate = first_duplicate_name(&self.docking_ports, |port| port.name.as_str())
+                .unwrap_or_default();
+            return Err(LeibnizError::validation(format!(
+                "spacecraft docking port names must be unique, got duplicate '{duplicate}'"
+            )));
         }
         Ok(())
     }
@@ -449,6 +821,14 @@ impl Spacecraft {
 
     pub fn payloads(&self) -> &[PayloadSpec] {
         &self.payloads
+    }
+
+    pub fn attitude(&self) -> Option<&AttitudeSubsystem> {
+        self.attitude.as_ref()
+    }
+
+    pub fn docking_ports(&self) -> &[DockingPort] {
+        &self.docking_ports
     }
 }
 
@@ -606,6 +986,81 @@ impl SpacecraftState {
         Ok(state)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn rigid_body(
+        time: TimeTag,
+        frame: FrameSpec,
+        layout: RigidBodyLayout,
+        translational_km: Option<([f64; 3], [f64; 3])>,
+        mass_kg: Option<f64>,
+        attitude_q_bi: [f64; 4],
+        angular_rate_rad_s: [f64; 3],
+        wheel_momenta_nms: Vec<f64>,
+        gimbal_angles_rad: Vec<f64>,
+    ) -> LeibnizResult<Self> {
+        let (position, velocity) = match (layout.coupled(), translational_km) {
+            (true, Some((position, velocity))) => (position, velocity),
+            (true, None) => {
+                return Err(LeibnizError::validation(
+                    "coupled RigidBody layouts require translational_km position and velocity",
+                ));
+            }
+            (false, None) => ([0.0; 3], [0.0; 3]),
+            (false, Some(_)) => {
+                return Err(LeibnizError::validation(
+                    "attitude-only RigidBody layouts must not supply translational_km",
+                ));
+            }
+        };
+        match (layout.has_mass(), mass_kg) {
+            (true, None) => {
+                return Err(LeibnizError::validation(
+                    "RigidBody layouts with a mass block require mass_kg",
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(LeibnizError::validation(
+                    "RigidBody layouts without a mass block must not supply mass_kg",
+                ));
+            }
+            _ => {}
+        }
+
+        if wheel_momenta_nms.len() != layout.wheel_count() {
+            return Err(LeibnizError::validation(format!(
+                "RigidBody wheel_momenta_nms length {} does not match layout wheel count {}",
+                wheel_momenta_nms.len(),
+                layout.wheel_count()
+            )));
+        }
+        if gimbal_angles_rad.len() != layout.gimbal_count() {
+            return Err(LeibnizError::validation(format!(
+                "RigidBody gimbal_angles_rad length {} does not match layout gimbal count {}",
+                gimbal_angles_rad.len(),
+                layout.gimbal_count()
+            )));
+        }
+
+        let mut additional_state =
+            Vec::with_capacity(wheel_momenta_nms.len() + gimbal_angles_rad.len());
+        additional_state.extend_from_slice(&wheel_momenta_nms);
+        additional_state.extend_from_slice(&gimbal_angles_rad);
+
+        let state = Self {
+            time,
+            frame,
+            state_layout: StateLayout::RigidBody(layout),
+            position,
+            velocity,
+            mass_kg,
+            attitude: Some(attitude_q_bi),
+            angular_rate: Some(angular_rate_rad_s),
+            additional_state,
+        };
+        state.validate()?;
+        Ok(state)
+    }
+
     pub fn from_state_vector(
         time: TimeTag,
         frame: FrameSpec,
@@ -647,6 +1102,23 @@ impl SpacecraftState {
                 let state = HamiltonianState6::decode(&state_vector)?;
                 Self::hamiltonian(time, frame, state.q, state.p)
             }
+            StateLayout::RigidBody(layout) => {
+                let state = RigidBodyState::decode(layout, &state_vector)?;
+                let translational_km = layout
+                    .coupled()
+                    .then_some((state.position_km, state.velocity_km_s));
+                Self::rigid_body(
+                    time,
+                    frame,
+                    layout,
+                    translational_km,
+                    state.mass_kg,
+                    state.q_bi,
+                    state.omega_b_rad_s,
+                    state.wheel_momenta_nms,
+                    state.gimbal_angles_rad,
+                )
+            }
             StateLayout::Arbitrary => Err(LeibnizError::validation(
                 "Arbitrary state layout is internal-only and cannot be constructed via the public spacecraft state API",
             )),
@@ -681,6 +1153,28 @@ impl SpacecraftState {
                 let mut state = Vec::with_capacity(6);
                 state.extend_from_slice(&self.position);
                 state.extend_from_slice(&self.velocity);
+                state
+            }
+            StateLayout::RigidBody(layout) => {
+                // Canonical flat order: [r, v] [m] [q, omega] [h_wheels]
+                // [delta_gimbals]; attitude-only drops the leading blocks.
+                // Emits exactly the fields that are present; validate()
+                // rejects any layout/field mismatch via the dim check.
+                let mut state = Vec::with_capacity(layout.dim());
+                if layout.coupled() {
+                    state.extend_from_slice(&self.position);
+                    state.extend_from_slice(&self.velocity);
+                    if let Some(mass_kg) = self.mass_kg {
+                        state.push(mass_kg);
+                    }
+                }
+                if let Some(attitude) = self.attitude {
+                    state.extend_from_slice(&attitude);
+                }
+                if let Some(angular_rate) = self.angular_rate {
+                    state.extend_from_slice(&angular_rate);
+                }
+                state.extend_from_slice(&self.additional_state);
                 state
             }
             StateLayout::Arbitrary => {
@@ -755,6 +1249,15 @@ impl SpacecraftState {
             StateLayout::Translational6
             | StateLayout::TranslationalMass7
             | StateLayout::Variational42 => Ok((self.position, self.velocity)),
+            StateLayout::RigidBody(layout) => {
+                if layout.coupled() {
+                    Ok((self.position, self.velocity))
+                } else {
+                    Err(LeibnizError::validation(
+                        "attitude-only rigid-body states do not carry translational components",
+                    ))
+                }
+            }
             StateLayout::Hamiltonian6 => Err(LeibnizError::validation(
                 "Hamiltonian6 states do not expose translational position/velocity semantics",
             )),
@@ -830,6 +1333,72 @@ impl SpacecraftState {
                 {
                     return Err(LeibnizError::validation(
                         "Hamiltonian6 only supports q1,q2,q3,p1,p2,p3 coordinates",
+                    ));
+                }
+            }
+            StateLayout::RigidBody(layout) => {
+                let attitude = self.attitude.ok_or_else(|| {
+                    LeibnizError::validation(
+                        "RigidBody states require an attitude quaternion [qw, qx, qy, qz]",
+                    )
+                })?;
+                if attitude.iter().any(|component| !component.is_finite()) {
+                    return Err(LeibnizError::validation(
+                        "RigidBody attitude quaternion components must be finite",
+                    ));
+                }
+                if (quat_norm(attitude) - 1.0).abs() > RIGID_BODY_QUAT_NORM_TOL {
+                    return Err(LeibnizError::validation(format!(
+                        "RigidBody attitude quaternion must be unit-norm within \
+                         {RIGID_BODY_QUAT_NORM_TOL:e} (norm = {})",
+                        quat_norm(attitude)
+                    )));
+                }
+                let angular_rate = self.angular_rate.ok_or_else(|| {
+                    LeibnizError::validation("RigidBody states require an angular rate (rad/s)")
+                })?;
+                if !is_finite_vec3(angular_rate) {
+                    return Err(LeibnizError::validation(
+                        "RigidBody angular rate components must be finite",
+                    ));
+                }
+                match (layout.has_mass(), self.mass_kg) {
+                    (true, Some(mass_kg)) => {
+                        if !mass_kg.is_finite() || mass_kg <= 0.0 {
+                            return Err(LeibnizError::validation(
+                                "RigidBody mass_kg must be a finite positive number",
+                            ));
+                        }
+                    }
+                    (true, None) => {
+                        return Err(LeibnizError::validation(
+                            "RigidBody layouts with a mass block require mass_kg",
+                        ));
+                    }
+                    (false, Some(_)) => {
+                        return Err(LeibnizError::validation(
+                            "RigidBody layouts without a mass block must not carry mass_kg",
+                        ));
+                    }
+                    (false, None) => {}
+                }
+                let expected_additional = layout.wheel_count() + layout.gimbal_count();
+                if self.additional_state.len() != expected_additional {
+                    return Err(LeibnizError::validation(format!(
+                        "RigidBody requires {} additional_state values (wheel momenta \
+                         followed by gimbal angles), got {}",
+                        expected_additional,
+                        self.additional_state.len()
+                    )));
+                }
+                if !layout.coupled() && (self.position != [0.0; 3] || self.velocity != [0.0; 3]) {
+                    return Err(LeibnizError::validation(
+                        "attitude-only RigidBody states must store zero position and velocity",
+                    ));
+                }
+                if self.frame.semantics() != FrameSemantics::PhysicalCartesian {
+                    return Err(LeibnizError::validation(
+                        "RigidBody states require FrameSemantics::PhysicalCartesian",
                     ));
                 }
             }
@@ -958,6 +1527,10 @@ mod tests {
     fn payload_spec_validate_rejects_empty_name() {
         let spec = PayloadSpec {
             name: "   ".to_string(),
+            boresight_b: None,
+            reference_b: None,
+            fov: None,
+            pointing: None,
         };
 
         assert!(spec.validate().is_err());
@@ -1124,6 +1697,10 @@ mod tests {
             .expect("spacecraft should build")
             .with_payloads(vec![PayloadSpec {
                 name: String::new(),
+                boresight_b: None,
+                reference_b: None,
+                fov: None,
+                pointing: None,
             }])
             .expect_err("invalid payload should fail during closed construction");
 
@@ -1353,5 +1930,557 @@ mod tests {
         .validate()
         .expect_err("wrong STM length should fail validation");
         assert!(err.to_string().contains("36"));
+    }
+
+    /// Exactly unit-norm quaternion: 4 * 0.5^2 == 1.0 bit-exactly in f64.
+    const UNIT_QUAT: [f64; 4] = [0.5, 0.5, 0.5, 0.5];
+
+    #[test]
+    fn rigid_body_state_roundtrips_through_state_vector() {
+        let layout = RigidBodyLayout::new(true, true, 2, 0).expect("layout should build");
+        let state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(120.0),
+            FrameSpec::physical("J2000"),
+            layout,
+            Some(([7000.0, 1.0, -2.0], [0.1, 7.4, -0.3])),
+            Some(512.5),
+            UNIT_QUAT,
+            [0.01, -0.02, 0.003],
+            vec![0.15, -0.25],
+            Vec::new(),
+        )
+        .expect("coupled rigid-body state should build");
+
+        assert_eq!(state.state_layout(), StateLayout::RigidBody(layout));
+        assert_eq!(state.expected_dim(), Some(16));
+        assert_eq!(state.attitude(), Some(UNIT_QUAT));
+        assert_eq!(state.angular_rate(), Some([0.01, -0.02, 0.003]));
+        assert_eq!(state.mass_kg(), Some(512.5));
+        assert_eq!(
+            state
+                .translational_components()
+                .expect("coupled state has r/v"),
+            ([7000.0, 1.0, -2.0], [0.1, 7.4, -0.3])
+        );
+
+        let state_vector = state.to_state_vector();
+        assert_eq!(
+            state_vector,
+            vec![
+                7000.0, 1.0, -2.0, // r (km)
+                0.1, 7.4, -0.3,  // v (km/s)
+                512.5, // m (kg)
+                0.5, 0.5, 0.5, 0.5, // q_bi
+                0.01, -0.02, 0.003, // omega (rad/s)
+                0.15, -0.25, // wheel momenta (N*m*s)
+            ]
+        );
+
+        let round_tripped = SpacecraftState::from_state_vector(
+            TimeTag::EphemerisTime(120.0),
+            FrameSpec::physical("J2000"),
+            StateLayout::RigidBody(layout),
+            state_vector,
+        )
+        .expect("rigid-body state should round-trip");
+        assert_eq!(round_tripped, state);
+    }
+
+    #[test]
+    fn attitude_only_rigid_body_state_roundtrips_without_translational_block() {
+        let layout = RigidBodyLayout::new(false, false, 0, 0).expect("layout should build");
+        let state = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            layout,
+            None,
+            None,
+            UNIT_QUAT,
+            [0.05, 0.0, -0.01],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("attitude-only rigid-body state should build");
+
+        let err = state
+            .translational_components()
+            .expect_err("attitude-only states must not expose translational components");
+        assert!(err.to_string().contains("attitude-only"));
+
+        let state_vector = state.to_state_vector();
+        assert_eq!(state_vector.len(), 7);
+        assert_eq!(state_vector, vec![0.5, 0.5, 0.5, 0.5, 0.05, 0.0, -0.01]);
+
+        let round_tripped = SpacecraftState::from_state_vector(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            StateLayout::RigidBody(layout),
+            state_vector,
+        )
+        .expect("attitude-only rigid-body state should round-trip");
+        assert_eq!(round_tripped, state);
+    }
+
+    #[test]
+    fn rigid_body_state_rejects_invalid_inputs() {
+        let coupled_mass = RigidBodyLayout::new(true, true, 2, 0).expect("layout should build");
+        let attitude_only = RigidBodyLayout::new(false, false, 0, 0).expect("layout should build");
+        let translational = Some(([7000.0, 1.0, -2.0], [0.1, 7.4, -0.3]));
+
+        // Non-unit quaternion (unit scaled by 1.001 -> norm error 1e-3,
+        // far above the 1e-9 tolerance).
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_mass,
+            translational,
+            Some(512.5),
+            [0.5005, 0.5005, 0.5005, 0.5005],
+            [0.0; 3],
+            vec![0.0, 0.0],
+            Vec::new(),
+        )
+        .expect_err("non-unit quaternion must be rejected");
+        assert!(err.to_string().contains("unit-norm"), "got: {err}");
+
+        // Missing translational block for a coupled layout.
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_mass,
+            None,
+            Some(512.5),
+            UNIT_QUAT,
+            [0.0; 3],
+            vec![0.0, 0.0],
+            Vec::new(),
+        )
+        .expect_err("coupled layout requires translational_km");
+        assert!(err.to_string().contains("translational_km"), "got: {err}");
+
+        // Supplied translational block for an attitude-only layout.
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            attitude_only,
+            translational,
+            None,
+            UNIT_QUAT,
+            [0.0; 3],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect_err("attitude-only layout must not accept translational_km");
+        assert!(err.to_string().contains("attitude-only"), "got: {err}");
+
+        // Missing mass for a mass-carrying layout.
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_mass,
+            translational,
+            None,
+            UNIT_QUAT,
+            [0.0; 3],
+            vec![0.0, 0.0],
+            Vec::new(),
+        )
+        .expect_err("mass block requires mass_kg");
+        assert!(err.to_string().contains("mass_kg"), "got: {err}");
+
+        // Negative mass.
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_mass,
+            translational,
+            Some(-3.0),
+            UNIT_QUAT,
+            [0.0; 3],
+            vec![0.0, 0.0],
+            Vec::new(),
+        )
+        .expect_err("negative mass must be rejected");
+        assert!(err.to_string().contains("positive"), "got: {err}");
+
+        // Wheel momenta length mismatch (layout expects 2).
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_mass,
+            translational,
+            Some(512.5),
+            UNIT_QUAT,
+            [0.0; 3],
+            vec![0.0],
+            Vec::new(),
+        )
+        .expect_err("wheel momenta length mismatch must be rejected");
+        assert!(err.to_string().contains("wheel"), "got: {err}");
+
+        // Rotating-nondimensional frame semantics.
+        let err = SpacecraftState::rigid_body(
+            TimeTag::Nondimensional(0.0),
+            FrameSpec::rotating_nondimensional("EM_ROTATING"),
+            coupled_mass,
+            translational,
+            Some(512.5),
+            UNIT_QUAT,
+            [0.0; 3],
+            vec![0.0, 0.0],
+            Vec::new(),
+        )
+        .expect_err("non-physical frame semantics must be rejected");
+        assert!(err.to_string().contains("RigidBody"), "got: {err}");
+        assert!(err.to_string().contains("PhysicalCartesian"), "got: {err}");
+
+        // NaN angular rate.
+        let err = SpacecraftState::rigid_body(
+            TimeTag::RelativeSeconds(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_mass,
+            translational,
+            Some(512.5),
+            UNIT_QUAT,
+            [f64::NAN, 0.0, 0.0],
+            vec![0.0, 0.0],
+            Vec::new(),
+        )
+        .expect_err("NaN angular rate must be rejected");
+        assert!(err.to_string().contains("angular rate"), "got: {err}");
+    }
+
+    #[test]
+    fn legacy_layouts_still_reject_attitude_fields() {
+        let translational = translational_state();
+        assert_eq!(translational.attitude(), None);
+        assert_eq!(translational.angular_rate(), None);
+        assert!(translational.validate().is_ok());
+
+        let translational_mass = SpacecraftState::translational_mass(
+            TimeTag::RelativeSeconds(15.0),
+            FrameSpec::physical("J2000"),
+            [7000.0, 1.0, -2.0],
+            [0.1, 7.4, -0.3],
+            512.5,
+        )
+        .expect("translational mass state should build");
+        assert_eq!(translational_mass.attitude(), None);
+        assert_eq!(translational_mass.angular_rate(), None);
+        assert!(translational_mass.validate().is_ok());
+
+        // Regression guard: legacy layouts still reject populated attitude
+        // fields on the closed validation path.
+        let err = SpacecraftState {
+            attitude: Some(UNIT_QUAT),
+            ..translational
+        }
+        .validate()
+        .expect_err("Translational6 must reject attitude");
+        assert!(err.to_string().contains("Translational6"));
+
+        let err = SpacecraftState {
+            angular_rate: Some([0.1, 0.0, 0.0]),
+            ..translational_mass
+        }
+        .validate()
+        .expect_err("TranslationalMass7 must reject angular_rate");
+        assert!(err.to_string().contains("TranslationalMass7"));
+    }
+
+    // ---------------------------------------------------------------------
+    // M8: DockingPort
+    // ---------------------------------------------------------------------
+
+    fn docking_port(name: &str) -> DockingPort {
+        DockingPort::new(name, [1.0, 0.5, -0.25], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .expect("valid docking port should build")
+    }
+
+    #[test]
+    fn docking_port_accepts_valid_port_and_getters_round_trip() {
+        let position_b_m = [1.25, -0.5, 0.75];
+        let boresight_b = [0.0, 0.0, 1.0];
+        let reference_b = [1.0, 0.0, 0.0];
+        let port = DockingPort::new("forward", position_b_m, boresight_b, reference_b)
+            .expect("valid docking port should build");
+
+        assert_eq!(port.name(), "forward");
+        assert_eq!(port.position_b_m(), position_b_m);
+        assert_eq!(port.boresight_b(), boresight_b);
+        assert_eq!(port.reference_b(), reference_b);
+    }
+
+    #[test]
+    fn docking_port_rejects_empty_or_whitespace_name() {
+        assert!(matches!(
+            DockingPort::new("", [0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            Err(LeibnizError::Validation(_))
+        ));
+        assert!(matches!(
+            DockingPort::new("   ", [0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            Err(LeibnizError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn docking_port_rejects_non_unit_boresight_naming_boresight() {
+        let result = DockingPort::new("aft", [0.0; 3], [0.9, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert!(matches!(result, Err(LeibnizError::Validation(_))));
+        let err = result.expect_err("non-unit boresight must be rejected");
+        assert!(err.to_string().contains("boresight_b"), "got: {err}");
+    }
+
+    #[test]
+    fn docking_port_rejects_non_unit_reference() {
+        let result = DockingPort::new("aft", [0.0; 3], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]);
+        assert!(matches!(result, Err(LeibnizError::Validation(_))));
+        let err = result.expect_err("non-unit reference must be rejected");
+        assert!(err.to_string().contains("reference_b"), "got: {err}");
+    }
+
+    #[test]
+    fn docking_port_rejects_non_orthogonal_boresight_reference_pair() {
+        // Unit reference with dot(boresight, reference) = 0.1.
+        let reference_b = [0.1, (1.0f64 - 0.01).sqrt(), 0.0];
+        let result = DockingPort::new("aft", [0.0; 3], [1.0, 0.0, 0.0], reference_b);
+        assert!(matches!(result, Err(LeibnizError::Validation(_))));
+        let err = result.expect_err("non-orthogonal pair must be rejected");
+        assert!(err.to_string().contains("orthogonal"), "got: {err}");
+    }
+
+    #[test]
+    fn docking_port_rejects_nan_lever_arm() {
+        let result = DockingPort::new(
+            "aft",
+            [f64::NAN, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        assert!(matches!(result, Err(LeibnizError::Validation(_))));
+        let err = result.expect_err("NaN lever arm must be rejected");
+        assert!(err.to_string().contains("position_b_m"), "got: {err}");
+    }
+
+    // ---------------------------------------------------------------------
+    // M8: Spacecraft::with_docking_ports
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn spacecraft_with_docking_ports_accepts_distinct_ports_in_order() {
+        let spacecraft = Spacecraft::new(physical_properties())
+            .expect("spacecraft should build")
+            .with_docking_ports(vec![docking_port("port-a"), docking_port("port-b")])
+            .expect("distinct docking ports should be accepted");
+
+        let ports = spacecraft.docking_ports();
+        assert_eq!(ports.len(), 2);
+        assert_eq!(ports[0].name(), "port-a");
+        assert_eq!(ports[1].name(), "port-b");
+    }
+
+    #[test]
+    fn spacecraft_with_docking_ports_rejects_duplicate_trimmed_names() {
+        let result = Spacecraft::new(physical_properties())
+            .expect("spacecraft should build")
+            .with_docking_ports(vec![docking_port("port-a"), docking_port(" port-a ")]);
+        assert!(matches!(result, Err(LeibnizError::Validation(_))));
+        let err = result.expect_err("duplicate trimmed names must be rejected");
+        assert!(err.to_string().contains("port-a"), "got: {err}");
+    }
+
+    #[test]
+    fn spacecraft_with_empty_docking_ports_accepted_and_clone_equal() {
+        let spacecraft = Spacecraft::new(physical_properties())
+            .expect("spacecraft should build")
+            .with_docking_ports(Vec::new())
+            .expect("empty docking port list must stay accepted");
+        assert!(spacecraft.docking_ports().is_empty());
+
+        let with_ports = spacecraft
+            .with_docking_ports(vec![docking_port("port-a")])
+            .expect("single docking port should be accepted");
+        assert_eq!(with_ports, with_ports.clone());
+    }
+
+    // ---------------------------------------------------------------------
+    // M8: PointingStabilityRequirement / PointingRequirement
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn pointing_stability_rejects_vacuous_requirement_with_both_bounds_absent() {
+        assert!(matches!(
+            PointingStabilityRequirement::new(10.0, None, None),
+            Err(LeibnizError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn pointing_stability_rejects_invalid_window() {
+        for window_s in [0.0, -5.0, f64::NAN] {
+            assert!(matches!(
+                PointingStabilityRequirement::new(window_s, Some(1.0e-4), None),
+                Err(LeibnizError::Validation(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn pointing_stability_rejects_negative_bound() {
+        assert!(matches!(
+            PointingStabilityRequirement::new(10.0, Some(-1.0e-4), None),
+            Err(LeibnizError::Validation(_))
+        ));
+        assert!(matches!(
+            PointingStabilityRequirement::new(10.0, None, Some(-1.0e-3)),
+            Err(LeibnizError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn pointing_stability_accepts_valid_single_bound() {
+        let requirement = PointingStabilityRequirement::new(10.0, Some(1.0e-4), None)
+            .expect("single rate bound should be accepted");
+        assert_eq!(requirement.window_s(), 10.0);
+        assert_eq!(requirement.max_rate_rms_rad_s(), Some(1.0e-4));
+        assert_eq!(requirement.max_drift_rad(), None);
+
+        let requirement = PointingStabilityRequirement::new(30.0, None, Some(1.0e-3))
+            .expect("single drift bound should be accepted");
+        assert_eq!(requirement.max_rate_rms_rad_s(), None);
+        assert_eq!(requirement.max_drift_rad(), Some(1.0e-3));
+    }
+
+    #[test]
+    fn pointing_requirement_rejects_invalid_accuracy() {
+        for accuracy_rad in [0.0, -1.0e-3, f64::NAN, PI] {
+            assert!(matches!(
+                PointingRequirement::new(accuracy_rad),
+                Err(LeibnizError::Validation(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn pointing_requirement_accepts_valid_accuracy_and_chains_stability() {
+        let requirement =
+            PointingRequirement::new(1.0e-3).expect("valid accuracy should be accepted");
+        assert_eq!(requirement.accuracy_rad(), 1.0e-3);
+        assert!(requirement.stability().is_none());
+
+        let stability = PointingStabilityRequirement::new(10.0, Some(1.0e-4), Some(2.0e-4))
+            .expect("stability requirement should build");
+        let requirement = requirement
+            .with_stability(stability.clone())
+            .expect("with_stability should chain");
+        assert_eq!(requirement.stability(), Some(&stability));
+    }
+
+    // ---------------------------------------------------------------------
+    // M8: PayloadSpec extension
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn payload_spec_new_stays_backward_compatible_with_all_extensions_none() {
+        let payload = PayloadSpec::new("camera").expect("name-only payload should build");
+        assert_eq!(payload.name(), "camera");
+        assert_eq!(payload.boresight_b(), None);
+        assert_eq!(payload.reference_b(), None);
+        assert_eq!(payload.fov(), None);
+        assert!(payload.pointing().is_none());
+        assert_eq!(payload, payload.clone());
+
+        assert!(matches!(
+            PayloadSpec::new("   "),
+            Err(LeibnizError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn payload_spec_rejects_reference_before_boresight_naming_ordering() {
+        let result = PayloadSpec::new("camera")
+            .expect("payload should build")
+            .with_reference([0.0, 1.0, 0.0]);
+        assert!(matches!(result, Err(LeibnizError::Validation(_))));
+        let err = result.expect_err("reference without boresight must be rejected");
+        assert!(
+            err.to_string()
+                .contains("with_boresight before with_reference"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn payload_spec_rejects_non_unit_boresight() {
+        let result = PayloadSpec::new("camera")
+            .expect("payload should build")
+            .with_boresight([0.9, 0.0, 0.0]);
+        assert!(matches!(result, Err(LeibnizError::Validation(_))));
+        let err = result.expect_err("non-unit boresight must be rejected");
+        assert!(err.to_string().contains("boresight_b"), "got: {err}");
+    }
+
+    #[test]
+    fn payload_spec_rejects_non_orthogonal_reference() {
+        let result = PayloadSpec::new("camera")
+            .expect("payload should build")
+            .with_boresight([1.0, 0.0, 0.0])
+            .expect("unit boresight should be accepted")
+            .with_reference([0.1, (1.0f64 - 0.01).sqrt(), 0.0]);
+        assert!(matches!(result, Err(LeibnizError::Validation(_))));
+        let err = result.expect_err("non-orthogonal reference must be rejected");
+        assert!(err.to_string().contains("orthogonal"), "got: {err}");
+    }
+
+    #[test]
+    fn payload_spec_rejects_out_of_range_fov_with_sensor_spec_bound() {
+        // Same open-interval bound as SensorSpec::validate: (0, pi/2).
+        let result = PayloadSpec::new("camera")
+            .expect("payload should build")
+            .with_fov(FovGeometry::Circular {
+                half_angle_rad: FRAC_PI_2,
+            });
+        assert!(matches!(result, Err(LeibnizError::Validation(_))));
+        let err = result.expect_err("half angle at pi/2 must be rejected");
+        assert!(err.to_string().contains("half_angle_rad"), "got: {err}");
+
+        assert!(matches!(
+            PayloadSpec::new("camera")
+                .expect("payload should build")
+                .with_fov(FovGeometry::Rectangular {
+                    cross_track_rad: FRAC_PI_2,
+                    along_track_rad: 0.1,
+                }),
+            Err(LeibnizError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn payload_spec_full_builder_chain_round_trips_through_getters() {
+        let fov = FovGeometry::Circular {
+            half_angle_rad: 0.1,
+        };
+        let stability = PointingStabilityRequirement::new(10.0, Some(1.0e-4), None)
+            .expect("stability requirement should build");
+        let pointing = PointingRequirement::new(1.0e-3)
+            .expect("pointing requirement should build")
+            .with_stability(stability)
+            .expect("with_stability should chain");
+
+        let payload = PayloadSpec::new("camera")
+            .expect("payload should build")
+            .with_boresight([1.0, 0.0, 0.0])
+            .expect("boresight should be accepted")
+            .with_reference([0.0, 1.0, 0.0])
+            .expect("reference should be accepted")
+            .with_fov(fov)
+            .expect("fov should be accepted")
+            .with_pointing(pointing.clone())
+            .expect("pointing should be accepted");
+
+        assert_eq!(payload.boresight_b(), Some([1.0, 0.0, 0.0]));
+        assert_eq!(payload.reference_b(), Some([0.0, 1.0, 0.0]));
+        assert_eq!(payload.fov(), Some(fov));
+        assert_eq!(payload.pointing(), Some(&pointing));
     }
 }

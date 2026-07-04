@@ -1,15 +1,15 @@
-/// Hamiltonian normal-form computations for CR3BP libration points.
-///
-/// # Module structure
-///
-/// - `point`        - libration point data types (collinear, triangular)
-/// - `recurrences`  - reusable T/R/A recurrence facades for assembly consumers
-/// - `assembly`     - kinetic, potential, rotation, and full Hamiltonian assembly
-/// - `shared`       - shared term-selection logic for Lie normalization
-/// - `transforms`   - coordinate system changes (complexification, local/modal/synodic)
-/// - `lie`          - core Lie series operations (homological equation, exp(L_G))
-/// - `center`       - center-manifold normalization
-/// - `normal`       - full normal-form reduction
+//! Hamiltonian normal-form computations for CR3BP libration points.
+//!
+//! # Module structure
+//!
+//! - `point` - libration point data types (collinear, triangular)
+//! - `recurrences` - reusable T/R/A recurrence facades for assembly consumers
+//! - `assembly` - kinetic, potential, rotation, and full Hamiltonian assembly
+//! - `shared` - shared term-selection logic for Lie normalization
+//! - `transforms` - coordinate system changes (complexification, local/modal/synodic)
+//! - `lie` - core Lie series operations (homological equation, exp(L_G))
+//! - `center` - center-manifold normalization
+//! - `normal` - full normal-form reduction
 
 /// Coefficient magnitude below which a polynomial term is treated as zero.
 pub(crate) const COEFF_ZERO_TOL: f64 = 1e-14;

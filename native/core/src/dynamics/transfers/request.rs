@@ -246,6 +246,14 @@ fn validate_lambert_trajectory_input(trajectory: &Trajectory, label: &str) -> Le
             "{label} requires a typed trajectory layout"
         )));
     }
+    if matches!(
+        trajectory.metadata().state_layout,
+        StateLayout::RigidBody(_)
+    ) {
+        return Err(LeibnizError::validation(format!(
+            "{label} does not support rigid-body trajectory layouts"
+        )));
+    }
     Ok(())
 }
 

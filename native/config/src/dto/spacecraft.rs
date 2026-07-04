@@ -2,6 +2,8 @@
 
 use serde::Deserialize;
 
+use crate::dto::adcs::AttitudeSubsystemDto;
+
 /// Mirror of [`native_core::mission::spacecraft::PhysicalProperties`] wrapped in
 /// a [`native_core::mission::spacecraft::Spacecraft`].
 ///
@@ -20,4 +22,9 @@ pub struct SpacecraftDto {
     pub cd: f64,
     /// Radiation-pressure coefficient (non-negative).
     pub cr: f64,
+    /// Optional attitude subsystem (mass properties plus actuator/sensor
+    /// hardware). Additive: propagate accepts (and dynamically ignores) it;
+    /// `simulate-adcs` REQUIRES it.
+    #[serde(default)]
+    pub attitude: Option<AttitudeSubsystemDto>,
 }
