@@ -19,8 +19,9 @@ contract ([adcs-analysis.md](adcs-analysis.md)). Module map:
   debug estimator (M5 adds the MEKF)
 - `sensors/` — `AttitudeSensor` seam + measurement types (contract only;
   concrete sensor models arrive in M5)
-- `guidance/` — `AttitudeGuidance` seam, `InertialHold` / `LvlhHold` modes,
-  `ModeTimeline` / `ModeManager` mode sequencing
+- `guidance/` — `AttitudeGuidance` seam, `InertialHold` / `LvlhHold` /
+  `AntennaAlign` (C9) modes, `ModeTimeline` / `ModeManager` mode
+  sequencing
 - `control/` — `AttitudeController` seam + the quaternion-feedback PD
 - `allocation/` — `TorqueAllocator` seam + the wheel pseudoinverse allocator
   with null-space momentum unloading
@@ -31,6 +32,24 @@ holding the tick's allocated `ActuatorCommands` constant over the segment
 (exact ZOH) and renormalizing the quaternion block at every segment handoff.
 M4 truth is ATTITUDE-ONLY (a `ReferenceOrbit` supplies r, v to guidance and
 torque models); coupled 6DOF truth arrives in M6 behind the same pipeline.
+
+The comms C9 milestone adds the `AntennaAlign` guidance mode — hold the
+attitude that points a body-frame antenna boresight along a fixed
+inertial direction — plus the CLOSED-LOOP tracking modes
+`GroundStationTrack` / `TargetTrack` (point the boresight at a MOVING
+inertial target), all registered through the same closed
+`GuidanceModeConfig` / `GuidanceModeRegistry` seam (wildcard-free arms
+in both `build` and `validate`, so each new variant broke compilation at
+every match site until it gained one). The tracking modes resolve their
+target through the `GuidanceTargetQuery` facet — the C9 env extension of
+`GuidanceContext` (`targets: Option<&dyn GuidanceTargetQuery>`, a narrow
+facet trait per the target-state rules; implementations own the target
+motion model, e.g. a rotating-Earth station). The facet is plumbed
+`AocsSimulationRequest.guidance_targets` →
+`FswPipeline::with_guidance_targets` → per-tick `GuidanceContext`, and a
+tracking timeline without a facet is rejected at the request boundary.
+The ADCS M5/M6 `AocsEnvironment` subsumes this facet when it lands —
+coordinate rather than fork a second target query.
 
 Everything here is native-core domain code: no serde, no PyO3, no bindings.
 
@@ -46,7 +65,7 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   kg·m², A·m², T); translational km, km/s. Conversions only at named,
   documented points (the LVLH rate `ω = (r × v)/(r · r)` with r in km and
   v in km/s is rad/s exactly — a named NO-conversion point,
-  `native/core/src/adcs/guidance/modes.rs:127`).
+  `native/core/src/adcs/guidance/modes.rs:164`).
 - **Tick order**: sense → estimate → guide → control → allocate
   (`FswPipeline::tick`, `native/core/src/adcs/pipeline.rs:97`). On a mode
   transition the controller is reset — controller state never leaks across
@@ -79,7 +98,7 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   optimization RNG is never touched.
 - **LVLH attitude convention**: desired body axes coincide with the RSW
   triad — body x along R̂ (radial out), body y along Ŝ (along-track), body z
-  along Ŵ (orbit normal) (`native/core/src/adcs/guidance/modes.rs:80`).
+  along Ŵ (orbit normal) (`native/core/src/adcs/guidance/modes.rs:118`).
 - **Layering**: `adcs` depends on `mission`, `dynamics`, `environment`, and
   `math` — never the reverse (per `.agents/architecture/rules.md`).
 - **No serde / no PyO3**: transport stays in `native/config` and
@@ -130,12 +149,15 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `Measurement` | `native/core/src/adcs/sensors/mod.rs:34` | Time-tagged sensor measurement |
 | `AttitudeSensor` (trait) | `native/core/src/adcs/sensors/mod.rs:47` | Sensor seam: `sample(truth, rng)` returns `Option` (`None` = dropout); noise ONLY from the supplied `SeededRng` |
 | `AttitudeReference` | `native/core/src/adcs/guidance/mod.rs:19` | Commanded reference: q_ri, reference rate (rad/s), reference angular acceleration slot (rad/s², zero in both M4 modes) |
-| `GuidanceContext` | `native/core/src/adcs/guidance/mod.rs:32` | Per-tick guidance inputs: time, nav estimate, inertial orbit r (km) / v (km/s) |
+| `GuidanceContext` | `native/core/src/adcs/guidance/mod.rs:61` | Per-tick guidance inputs: time, nav estimate, inertial orbit r (km) / v (km/s), and the optional C9 `targets` facet (`Option<&dyn GuidanceTargetQuery>`) |
+| `GuidanceTargetQuery` (trait) | `native/core/src/adcs/guidance/mod.rs:52` | NEW (C9). Narrow guidance env facet: `target_state_i(target_id, t_s)` → inertial (r km, v km/s) of a named tracking target; fails explicitly for unknown ids, deterministic; subsumed by the M5/M6 `AocsEnvironment` when it lands |
 | `AttitudeGuidance` (trait) | `native/core/src/adcs/guidance/mod.rs:44` | Guidance mode seam: stable `mode_id` + `reference(ctx)`; fails explicitly on degenerate input, never silently holds identity |
-| `InertialHold` | `native/core/src/adcs/guidance/modes.rs:37` | Fixed reference-to-inertial quaternion hold (canonicalized, normalized at construction) |
-| `LvlhHold` | `native/core/src/adcs/guidance/modes.rs:80` | LVLH tracking via `rsw_basis_from_rv` (frozen body-axes-equal-RSW-triad convention) |
-| `GuidanceModeConfig` | `native/core/src/adcs/guidance/modes.rs:145` | Declarative mode config (`InertialHold { q_ri }`, `LvlhHold`) |
-| `GuidanceModeRegistry` | `native/core/src/adcs/guidance/modes.rs:165` | Closed-set registry, compile-checked match with NO wildcard arm (idiom of `build_torque_models`) |
+| `InertialHold` | `native/core/src/adcs/guidance/modes.rs:75` | Fixed reference-to-inertial quaternion hold (canonicalized, normalized at construction) |
+| `LvlhHold` | `native/core/src/adcs/guidance/modes.rs:118` | LVLH tracking via `rsw_basis_from_rv` (frozen body-axes-equal-RSW-triad convention) |
+| `AntennaAlign` | `native/core/src/adcs/guidance/modes.rs:189` | NEW (C9). Antenna-align guidance: the FROZEN deterministic shortest rotation taking the body `boresight_b` onto the inertial `target_dir_i` (the roll about the boresight is pinned by the shortest-rotation choice — deterministic, not physically constrained); both vectors validated and stored EXACTLY unit; `mode_id` = `"antenna_align"` |
+| `GroundStationTrack` / `TargetTrack` | `native/core/src/adcs/guidance/modes.rs:406` / `:439` | NEW (C9 closed-loop). Track a MOVING inertial target (rotating-Earth station / generic target) through the context `targets` facet: `q_ri` is the shared FROZEN shortest rotation (`shortest_rotation_quat`, single home with `AntennaAlign`) taking `boresight_b` onto the line of sight; `omega_ref_b_rad_s` is the EXACT line-of-sight angular velocity `u × u̇` in reference axes (roll rate and los angular acceleration absorbed by feedback until M6); `mode_id` = `"ground_station_track"` / `"target_track"` |
+| `GuidanceModeConfig` | `native/core/src/adcs/guidance/modes.rs:469` | Declarative mode config (`InertialHold { q_ri }`, `LvlhHold`, and — C9 — `AntennaAlign { boresight_b, target_dir_i }`, `GroundStationTrack { station_id, boresight_b }`, `TargetTrack { target_id, boresight_b }`); `requires_target_facet()` (`:542`) flags the tracking variants for the request-boundary facet check |
+| `GuidanceModeRegistry` | `native/core/src/adcs/guidance/modes.rs:554` | Closed-set registry, compile-checked match with NO wildcard arm (idiom of `build_torque_models`); each C9 variant (`AntennaAlign`, `GroundStationTrack`, `TargetTrack`) gained its arm in BOTH `build` and `validate` |
 | `ModeTimelineEntry` | `native/core/src/adcs/guidance/timeline.rs:20` | One timeline entry: activation time + mode config |
 | `ModeTimeline` | `native/core/src/adcs/guidance/timeline.rs:29` | Validated chronological timeline; frozen right-continuous lookup matching the ZOH convention |
 | `ModeManager` | `native/core/src/adcs/guidance/timeline.rs:79` | Stateful per-tick mode resolution; emits one `ModeTransitionRecord` per mode change (reused from `analysis/adcs` — single home) |
@@ -167,9 +189,11 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `PerfectNav::new` | `native/core/src/adcs/estimation/mod.rs:104` | Infallible constructor (house precedent) |
 | `AttitudeSensor::sample` | `native/core/src/adcs/sensors/mod.rs:55` | Sample against truth drawing noise from the seeded substream; `None` = dropout (must draw nothing) |
 | `AttitudeGuidance::reference` | `native/core/src/adcs/guidance/mod.rs:52` | Evaluate the mode's attitude reference for a tick context |
-| `InertialHold::new` / `LvlhHold::new` | `native/core/src/adcs/guidance/modes.rs:48` / `:85` | Mode constructors (`InertialHold` validates + canonicalizes the quaternion) |
-| `GuidanceModeConfig::validate` | `native/core/src/adcs/guidance/modes.rs:154` | Per-variant structural validation |
-| `GuidanceModeRegistry::build` | `native/core/src/adcs/guidance/modes.rs:173` | Config → boxed mode; NO wildcard arm |
+| `InertialHold::new` / `LvlhHold::new` | `native/core/src/adcs/guidance/modes.rs:86` / `:123` | Mode constructors (`InertialHold` validates + canonicalizes the quaternion) |
+| `AntennaAlign::new` | `native/core/src/adcs/guidance/modes.rs:205` | NEW (C9). Validating constructor: `boresight_b` and `target_dir_i` each finite, non-zero, unit within `1e-9` (`UNIT_VEC_TOL`), stored NORMALIZED (exactly unit downstream — the quaternion-home style); degenerate input is rejected explicitly with the field named — guidance never silently holds identity |
+| `AntennaAlign::reference` (`AttitudeGuidance` impl) | `native/core/src/adcs/guidance/modes.rs:235` | NEW (C9). The FROZEN deterministic shortest-rotation construction: with `b = boresight_b`, `t = target_dir_i`, `c = b·t`, `axis = b×t` — `‖axis‖ > 1e-12` rotates about the unit axis by `atan2(‖axis‖, c)`; parallel (`c > 0`) is the identity; ANTIPARALLEL rotates by π about the deterministic perpendicular `unit(b × e)`, `e` the standard basis vector along the smallest-magnitude component of `b` (ties broken by lowest index). The result is canonicalized (`quat_canonicalize`); `omega_ref_b_rad_s` and `alpha_ref_b_rad_s2` are exactly zero (the target is inertially fixed — the orbit state is ignored); the reference is constant and bit-stable across ticks and calls (a test asserts `to_bits` equality) |
+| `GuidanceModeConfig::validate` | `native/core/src/adcs/guidance/modes.rs:290` | Per-variant structural validation; the C9 `AntennaAlign` arm validates by construct-and-discard through `AntennaAlign::new` (single validation source); NO wildcard arm |
+| `GuidanceModeRegistry::build` | `native/core/src/adcs/guidance/modes.rs:318` | Config → boxed mode; NO wildcard arm (the C9 `AntennaAlign` arm boxes `AntennaAlign::new`) |
 | `ModeTimeline::new` | `native/core/src/adcs/guidance/timeline.rs:38` | Non-empty, finite strictly increasing starts, every mode config validates |
 | `ModeTimeline::entries` / `first_start_s` / `active_index_at` | `native/core/src/adcs/guidance/timeline.rs:54` / `:59` / `:71` | Accessors + frozen right-continuous active-entry lookup (`None` strictly before the first start; last entry active indefinitely) |
 | `ModeManager::new` / `resolve` / `active_mode_id` | `native/core/src/adcs/guidance/timeline.rs:91` / `:114` / `:146` | Prebuild one mode per entry; per-tick resolution emitting a transition record with both reference quaternions (first activation emits none) |
@@ -234,11 +258,22 @@ Component-level rules:
   every mode config validates
   (`native/core/src/adcs/guidance/timeline.rs:38`)
 - `InertialHold` / `GuidanceModeConfig::InertialHold`: finite unit
-  quaternion within `1e-9` (`native/core/src/adcs/guidance/modes.rs:21`)
+  quaternion within `1e-9` (`native/core/src/adcs/guidance/modes.rs:27`)
 - LVLH guidance rejects degenerate geometry BEFORE evaluating the basis
   (non-finite r/v, `|r| <= 1e-6 km`, `|r × v| <= 1e-12 km²/s`) — guidance
   never silently holds identity attitude
-  (`native/core/src/adcs/guidance/modes.rs:103`-`:117`)
+  (`native/core/src/adcs/guidance/modes.rs:141`-`:156`)
+- `AntennaAlign` / `GuidanceModeConfig::AntennaAlign` (C9):
+  `boresight_b` and `target_dir_i` each finite, non-zero, unit within
+  `1e-9` (`UNIT_VEC_TOL`), normalized on construction; the config arm
+  validates by construct-and-discard through `AntennaAlign::new`
+  (single validation source, mirroring the registry arm)
+- `GroundStationTrack` / `TargetTrack` (C9 closed-loop): non-empty id,
+  unit `boresight_b` (normalized on construction); the reference fails
+  loudly — never silently holds identity — on a missing context `targets`
+  facet, a facet error, non-finite target/orbit kinematics, or a
+  separation `<= 1e-6 km`; `AocsSimulationRequest::validate` rejects a
+  tracking timeline without `guidance_targets` at the request boundary
 - `ModeManager::resolve` errors when the tick time precedes the first
   timeline start (`native/core/src/adcs/guidance/timeline.rs:118`)
 - `PdGains`: every gain finite and strictly positive
@@ -281,6 +316,17 @@ Component-level rules:
   navigation). Next: M5 adds sensor models + MEKF behind the frozen
   `AttitudeSensor` / `AttitudeEstimator` seams; M6 adds coupled 6DOF truth,
   CMG/MTQ/RCS allocation, and the momentum manager behind the same pipeline
-- Validation coverage: `validation/VALIDATION_MATRIX.md`, section
-  "Closed-Loop ADCS with Perfect Navigation (M4) Native Cases"; public-API
-  integration tests `native/core/tests/adcs_closed_loop_m4.rs`
+- Comms C9 coupling: the closed-loop deliverable is `GroundStationTrack`
+  / `TargetTrack` (moving-target tracking through the
+  `GuidanceTargetQuery` env extension of `GuidanceContext`; key oracle:
+  the closed-loop pass tracks a rotating-Earth station within the
+  controller settle bounds — `adcs_ground_station_track_c9.rs`), with
+  `AntennaAlign` as the fixed-direction sibling ([comms.md](comms.md));
+  the post-hoc side (the `AttitudeSource` seam over
+  `AdcsTelemetryView.q_true_bi`) is documented in
+  [adcs-analysis.md](adcs-analysis.md)
+- Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
+  "Closed-Loop ADCS with Perfect Navigation (M4) Native Cases" and
+  "ADCS Attitude Coupling (C9) Native Cases"; public-API
+  integration tests `native/core/tests/adcs_closed_loop_m4.rs` and
+  `native/core/tests/adcs_antenna_align_c9.rs`

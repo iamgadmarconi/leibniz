@@ -309,6 +309,7 @@ fn contact_request(y0_km: f64, with_modem: bool) -> ContactRequest {
         },
         closure_threshold_db: -1.0e6,
         access_config: AccessConfig::default(),
+        attitude: None,
     }
 }
 

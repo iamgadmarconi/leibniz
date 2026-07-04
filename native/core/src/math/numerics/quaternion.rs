@@ -290,6 +290,80 @@ pub fn quat_rotation_vector(q: Quat) -> [f64; 3] {
     }
 }
 
+/// Dot-product threshold above which [`quat_slerp`] switches to the
+/// normalized-linear (nlerp) branch: `sin(θ)` is ill-conditioned for
+/// near-identical endpoints.
+const SLERP_NLERP_DOT_THRESHOLD: f64 = 1.0 - 1.0e-12;
+
+/// Spherical linear interpolation between two unit quaternions along the
+/// shortest great-circle arc, `u ∈ [0, 1]`.
+///
+/// Inputs are assumed unit within the callers' tolerance (`1e-9`) and are
+/// NOT re-normalized. Returns `None` when any component of `q0`/`q1` or `u`
+/// is non-finite, or when `u` lies outside the closed interval `[0, 1]`.
+///
+/// Shortest path: when `dot4(q0, q1) < 0` every component of `q1` is
+/// negated before interpolating (`q` and `-q` encode the same rotation).
+/// SIGN NON-CONTRACT: in that case the endpoint at `u = 1` is returned
+/// with flipped sign relative to the `q1` argument — callers must not
+/// rely on the sign of the result, only on the rotation it encodes.
+///
+/// BIT-EXACT ENDPOINT PROPERTY (frozen): on the slerp branch the
+/// interpolation weights are `sin((1-u)θ)/sin(θ)` and `sin(uθ)/sin(θ)`,
+/// and the result is returned WITHOUT re-normalization, so `u = 0`
+/// returns `q0` bit-exactly and `u = 1` returns the (sign-adjusted) `q1`
+/// bit-exactly (IEEE: `sin(θ)/sin(θ)` is exactly `1.0` and
+/// `sin(0)/sin(θ)` is exactly `0.0`). The telemetry attitude-source
+/// node-hit contract builds on this property.
+///
+/// Near-identical endpoints (`dot > 1 - 1e-12` after the sign flip and a
+/// clamp of the dot into `[-1, 1]`) fall back to componentwise
+/// `(1-u)·q0 + u·q1` followed by [`quat_normalize`] (`None` if the
+/// normalization fails).
+pub fn quat_slerp(q0: Quat, q1: Quat, u: f64) -> Option<Quat> {
+    if !u.is_finite()
+        || !(0.0..=1.0).contains(&u)
+        || q0.iter().any(|c| !c.is_finite())
+        || q1.iter().any(|c| !c.is_finite())
+    {
+        return None;
+    }
+
+    // Shortest path: flip the sign of q1 (same rotation) when the 4-dot is
+    // negative, so the interpolated arc never exceeds 90° in quaternion
+    // space (180° in rotation space).
+    let mut d = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3];
+    let mut q1 = q1;
+    if d < 0.0 {
+        q1 = [-q1[0], -q1[1], -q1[2], -q1[3]];
+        d = -d;
+    }
+    let d = d.clamp(-1.0, 1.0);
+
+    if d > SLERP_NLERP_DOT_THRESHOLD {
+        // Near-identical endpoints: nlerp is exact to within the arc's own
+        // curvature (< 1e-12 here) and avoids the 0/0 of the slerp weights.
+        let w0 = 1.0 - u;
+        return quat_normalize([
+            w0 * q0[0] + u * q1[0],
+            w0 * q0[1] + u * q1[1],
+            w0 * q0[2] + u * q1[2],
+            w0 * q0[3] + u * q1[3],
+        ]);
+    }
+
+    let theta = d.acos();
+    let sin_theta = theta.sin();
+    let w0 = ((1.0 - u) * theta).sin() / sin_theta;
+    let w1 = (u * theta).sin() / sin_theta;
+    Some([
+        w0 * q0[0] + w1 * q1[0],
+        w0 * q0[1] + w1 * q1[1],
+        w0 * q0[2] + w1 * q1[2],
+        w0 * q0[3] + w1 * q1[3],
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use std::f64::consts::PI;
@@ -832,5 +906,141 @@ mod tests {
             quat_canonicalize([0.5, -0.5, 0.5, -0.5]),
             [0.5, -0.5, 0.5, -0.5,]
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 10. quat_slerp (C9)
+    // -----------------------------------------------------------------------
+
+    fn assert_quat_bits_equal(actual: Quat, expected: Quat, label: &str) {
+        for k in 0..4 {
+            assert_eq!(
+                actual[k].to_bits(),
+                expected[k].to_bits(),
+                "{label}: component {k} not bit-exact: actual {actual:?}, \
+                 expected {expected:?}",
+            );
+        }
+    }
+
+    /// FROZEN CONTRACT: slerp endpoints are reproduced bit-exactly — `u = 0`
+    /// returns `q0`, `u = 1` returns `q1` (sign-adjusted to `-q1` when the
+    /// 4-dot is negative). The telemetry attitude-source node-hit contract
+    /// builds on this.
+    #[test]
+    fn slerp_endpoints_bit_exact() {
+        // Positive-dot pair with all components non-zero (dot ≈ 0.53).
+        let q0 = quat_normalize([0.5, 0.5, 0.5, 0.5]).unwrap();
+        let q1 = quat_normalize([0.8, -0.1, 0.55, -0.2]).unwrap();
+        assert!(dot4(q0, q1) > 0.0, "fixture must have positive dot");
+        assert_quat_bits_equal(quat_slerp(q0, q1, 0.0).unwrap(), q0, "u = 0, dot > 0");
+        assert_quat_bits_equal(quat_slerp(q0, q1, 1.0).unwrap(), q1, "u = 1, dot > 0");
+
+        // Negative-dot pair with all components non-zero (dot ≈ -0.25): the
+        // u = 1 endpoint comes back with flipped sign (same rotation).
+        let q1n = quat_normalize([-0.7, 0.3, -0.5, 0.4]).unwrap();
+        assert!(dot4(q0, q1n) < 0.0, "fixture must have negative dot");
+        assert_quat_bits_equal(quat_slerp(q0, q1n, 0.0).unwrap(), q0, "u = 0, dot < 0");
+        assert_quat_bits_equal(
+            quat_slerp(q0, q1n, 1.0).unwrap(),
+            [-q1n[0], -q1n[1], -q1n[2], -q1n[3]],
+            "u = 1, dot < 0 (sign-adjusted endpoint)",
+        );
+    }
+
+    #[test]
+    fn slerp_same_axis_matches_axis_angle() {
+        // Same-axis slerp is exact interpolation of the rotation angle.
+        let z = [0.0, 0.0, 1.0];
+        let q0 = quat_from_axis_angle(z, 0.2).unwrap();
+        let q1 = quat_from_axis_angle(z, 0.8).unwrap();
+        for &u in &[0.25, 0.5, 0.75] {
+            let got = quat_slerp(q0, q1, u).unwrap();
+            let expected = quat_from_axis_angle(z, 0.2 + u * 0.6).unwrap();
+            let angle_err = quat_angle(quat_error(expected, got));
+            assert!(
+                angle_err <= 1.0e-12,
+                "u = {u}: same-axis slerp error angle {angle_err:e} rad > 1e-12",
+            );
+        }
+
+        // Off-axis pair: the geodesic stays on the unit sphere without
+        // re-normalization.
+        let qa = quat_from_axis_angle([1.0, 0.0, 0.0], 0.4).unwrap();
+        let qb = quat_from_axis_angle([0.0, 1.0, 0.0], 1.1).unwrap();
+        for &u in &[0.25, 0.5, 0.75] {
+            let got = quat_slerp(qa, qb, u).unwrap();
+            let norm_err = (quat_norm(got) - 1.0).abs();
+            assert!(
+                norm_err <= 1.0e-12,
+                "u = {u}: off-axis slerp |norm - 1| = {norm_err:e} > 1e-12",
+            );
+        }
+    }
+
+    /// FROZEN CONTRACT: replacing `q1` by `-q1` (the same rotation) leaves
+    /// the interpolated ROTATION unchanged — the shortest-path sign flip.
+    #[test]
+    fn slerp_shortest_path_sign_flip() {
+        let q0 = quat_normalize([0.5, 0.5, 0.5, 0.5]).unwrap();
+        let q1 = quat_normalize([0.8, -0.1, 0.55, -0.2]).unwrap();
+        let q1_neg = [-q1[0], -q1[1], -q1[2], -q1[3]];
+        for &u in &[0.25, 0.5, 0.75] {
+            let a = quat_slerp(q0, q1, u).unwrap();
+            let b = quat_slerp(q0, q1_neg, u).unwrap();
+            let separation = quat_angle(quat_error(a, b));
+            assert!(
+                separation <= 1.0e-15,
+                "u = {u}: sign-flipped q1 changed the rotation by \
+                 {separation:e} rad > 1e-15",
+            );
+        }
+    }
+
+    #[test]
+    fn slerp_near_identical_nlerp_branch() {
+        // Two quaternions 1e-9 rad apart: dot = cos(5e-10) > 1 - 1e-12, so
+        // the nlerp branch runs.
+        let z = [0.0, 0.0, 1.0];
+        let q0 = quat_from_axis_angle(z, 0.3).unwrap();
+        let q1 = quat_from_axis_angle(z, 0.3 + 1.0e-9).unwrap();
+        assert!(
+            dot4(q0, q1) > SLERP_NLERP_DOT_THRESHOLD,
+            "fixture must exercise the nlerp branch",
+        );
+
+        let got = quat_slerp(q0, q1, 0.5).unwrap();
+        let norm_err = (quat_norm(got) - 1.0).abs();
+        assert!(
+            norm_err <= 1.0e-12,
+            "nlerp result |norm - 1| = {norm_err:e} > 1e-12",
+        );
+
+        // The result is a rotation lying between the endpoints: no farther
+        // from either endpoint than the endpoints are from each other.
+        let separation = quat_angle(quat_error(q0, q1));
+        let from_q0 = quat_angle(quat_error(q0, got));
+        let from_q1 = quat_angle(quat_error(q1, got));
+        assert!(
+            from_q0 <= separation && from_q1 <= separation,
+            "nlerp result must lie between the endpoints: from_q0 = \
+             {from_q0:e}, from_q1 = {from_q1:e}, separation = {separation:e}",
+        );
+    }
+
+    #[test]
+    fn slerp_rejects_degenerate_inputs() {
+        let q0 = quat_normalize([0.5, 0.5, 0.5, 0.5]).unwrap();
+        let q1 = quat_normalize([0.8, -0.1, 0.55, -0.2]).unwrap();
+
+        // Non-finite quaternion components.
+        assert_eq!(quat_slerp([f64::NAN, 0.0, 0.0, 0.0], q1, 0.5), None);
+        assert_eq!(quat_slerp(q0, [1.0, f64::NAN, 0.0, 0.0], 0.5), None);
+        assert_eq!(quat_slerp(q0, [1.0, 0.0, f64::INFINITY, 0.0], 0.5), None);
+
+        // Interpolation parameter outside [0, 1] or non-finite.
+        assert_eq!(quat_slerp(q0, q1, -0.1), None);
+        assert_eq!(quat_slerp(q0, q1, 1.1), None);
+        assert_eq!(quat_slerp(q0, q1, f64::NAN), None);
     }
 }

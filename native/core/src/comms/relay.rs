@@ -487,6 +487,8 @@ impl RelayContactService {
                             )?,
                             closure_threshold_db: request.closure_threshold_db,
                             access_config: request.access_config.clone(),
+                            // Relay ground legs stay ideal pointing (frozen v1).
+                            attitude: None,
                         };
                         LegRequest::Ground(
                             contact_request
@@ -1447,6 +1449,7 @@ mod tests {
                 .expect("bridge should build"),
             closure_threshold_db,
             access_config,
+            attitude: None,
         };
         let spice = IdentitySpice;
         let bodies = BodyRegistry::new();

@@ -6,7 +6,22 @@ The comms analysis component computes data-flow performance metrics —
 recorder backlog statistics, oldest-onboard-data latency, per-pass
 downlinked volume, and overflow events — as pure, deterministic
 post-processing over the frozen `CommsTelemetry` structure-of-arrays
-contract (C6).
+contract (C6), plus (C9) the achieved-vs-geometric contact report over
+`AccessWindow` lists.
+
+C9 adds `analysis/comms/achieved.rs`: pure interval algebra pairing the
+attitude-driven (achieved) contact windows against the ideal-pointing
+(geometric) windows and quantifying the pointing-induced loss —
+per-window classification (`Achieved`/`Degraded`/`Lost`), lost
+intervals, and a total-duration efficiency. Like the C6 metrics it is
+pure and deterministic and depends only on `AccessWindow` lists and
+plain numbers. Because analysis never imports from the comms domain,
+the module deliberately RE-IMPLEMENTS sort-and-coalesce interval
+normalization privately instead of importing the comms-domain
+`comms/intervals.rs` single home: the layering rule outranks the
+single-home rule across layer boundaries (both implementations are
+pinned by their own tests; the duplication is documented here and at
+the module head).
 
 Layering rule: analysis is post-processing over the telemetry view and
 never imports from the comms domain (comms depends on analysis, never the
@@ -70,6 +85,9 @@ the telemetry contract.
   contract
 - `native/core/src/analysis/comms/metrics.rs` — backlog / latency /
   per-pass volume / overflow metrics
+- `native/core/src/analysis/comms/achieved.rs` — NEW (C9).
+  Achieved-vs-geometric contact report (window pairing, lost intervals,
+  efficiency)
 
 ### Public Types
 | Type | Location | Description |
@@ -79,6 +97,9 @@ the telemetry contract.
 | `DataLatencySample` | `native/core/src/analysis/comms/metrics.rs:38` | One sample of the oldest-onboard-data age series: `time_s`, `age_s` |
 | `PassVolume` | `native/core/src/analysis/comms/metrics.rs:47` | Downlinked volume attributed to one contact window: `start_epoch_et` / `end_epoch_et` (echoed UNCLAMPED from the input window), `downlinked_bits` |
 | `OverflowEvent` | `native/core/src/analysis/comms/metrics.rs:60` | One contiguous recorder-overflow (drop-new) interval: `start_time_s`, `end_time_s`, `dropped_bits` |
+| `PairStatus` | `native/core/src/analysis/comms/achieved.rs:24` | NEW (C9). Closed per-window classification: `Achieved` (the full geometric window is achieved within the edge tolerance) / `Degraded` (part achieved, part lost) / `Lost` (no achieved window overlaps the geometric window) |
+| `ContactWindowPair` | `native/core/src/analysis/comms/achieved.rs:36` | NEW (C9). One geometric window paired with the achieved windows overlapping it (time order), the `achieved_duration_s` / `lost_duration_s` split inside it, and its `PairStatus` |
+| `AchievedContactReport` | `native/core/src/analysis/comms/achieved.rs:55` | NEW (C9). The full report: `pairs` (one per geometric window, time order), `unmatched_achieved` (achieved windows overlapping NO geometric window, time order), `lost_intervals` (`(start_et_s, end_et_s)` pairs, time order), `geometric_total_s`, `achieved_total_s`, `efficiency` |
 
 ### Public API
 | Function / Method | Location | Description |
@@ -89,6 +110,7 @@ the telemetry contract.
 | `data_latency_series` | `native/core/src/analysis/comms/metrics.rs:171` | Oldest-onboard-data age series — the FIFO sample-resolution approximation (see semantics below); one output sample per telemetry sample, in order |
 | `per_pass_volume` | `native/core/src/analysis/comms/metrics.rs:224` | Downlinked volume attributed to each `AccessWindow`, in INPUT order (see semantics below) |
 | `overflow_events` | `native/core/src/analysis/comms/metrics.rs:264` | Maximal runs of consecutive dropping steps as chronological `OverflowEvent`s (see semantics below) |
+| `achieved_vs_geometric` | `native/core/src/analysis/comms/achieved.rs:146` | NEW (C9). Pair achieved windows against geometric windows with an `edge_tol_s` tolerance (seconds) absorbing Brent-refinement jitter at window boundaries (see semantics below) |
 
 ### Metric Semantics
 
@@ -142,6 +164,44 @@ Overflow events (`overflow_events`, `metrics.rs:264`):
   `dropped_bits` = the cumulative difference across the run. Events are
   chronologically sorted by construction; no drops gives an empty `Vec`.
 
+Achieved-vs-geometric report (`achieved_vs_geometric`, `achieved.rs:146`,
+NEW in C9) — pure interval algebra with these frozen semantics:
+
+- Inputs are two `AccessWindow` lists (absolute `et` epochs): the
+  GEOMETRIC (ideal-pointing) windows and the ACHIEVED (attitude-gated)
+  windows of the SAME pass — typically two `ContactService` runs
+  differing only in `ContactRequest.attitude` ([comms.md](comms.md)).
+  Each list is privately sorted and coalesced first (overlapping windows
+  within one list count each instant once) — the deliberate
+  layering-driven re-implementation noted in the Overview.
+- Pairing: an achieved window belongs to the geometric window it
+  overlaps; achieved windows overlapping NO geometric window collect in
+  `unmatched_achieved` (physically unreachable when the achieved run is
+  a genuine restriction of the geometric run — pointing loss only ever
+  SHRINKS windows — but the algebra stays total for arbitrary inputs).
+- **`edge_tol_s` rule** (`PairStatus`): a pair is `Achieved` when the
+  full geometric window is covered up to edge jitter of at most
+  `edge_tol_s` at the window boundaries (the tolerance absorbs
+  Brent-refinement jitter between the two independently refined runs);
+  `Degraded` when part of the geometric window is achieved and part
+  lost beyond the tolerance; `Lost` when no achieved window overlaps.
+- **Lost-interval subtraction**: `lost_intervals` is the set difference
+  geometric MINUS achieved — the maximal sub-intervals of geometric
+  windows covered by no achieved window, in time order;
+  `lost_duration_s` of a pair sums the subtraction inside that pair's
+  geometric window.
+- **Clipped achieved totals**: `achieved_duration_s` / `achieved_total_s`
+  count ONLY achieved time inside geometric windows (each achieved
+  window is clipped to its geometric window before summing); achieved
+  time outside every geometric window never enters the totals (it
+  surfaces in `unmatched_achieved` only).
+- **FROZEN degenerate efficiency rule**:
+  `efficiency = achieved_total_s / geometric_total_s`, in `[0, 1]` for
+  well-formed (shrink-only) inputs; the `0/0` case (nothing geometric
+  to lose) gives exactly `1.0`, and a positive achieved total over a
+  zero geometric total gives `+inf` (IEEE division — only reachable for
+  non-shrinking inputs, deliberately NOT masked).
+
 ### Internal API
 | Function | Location | Description |
 |----------|----------|-------------|
@@ -169,6 +229,11 @@ Overflow events (`overflow_events`, `metrics.rs:264`):
 - The conservation identity is deliberately NOT a shape rule here — it is
   the producer invariant of `comms/simulation/flow.rs` (1e-12 relative
   test invariant; see [comms.md](comms.md), FROZEN Conventions).
+- `achieved_vs_geometric` (C9) is a pure TOTAL function (no
+  `LeibnizResult`): arbitrary window lists are normalized (sorted,
+  coalesced) rather than rejected, and degenerate totals follow the
+  frozen degenerate-efficiency rule instead of erroring — the report is
+  a diagnostic reduction, not a validation boundary.
 
 ## Cross-References
 
@@ -183,14 +248,26 @@ Overflow events (`overflow_events`, `metrics.rs:264`):
 - Transport consumer: the `simulate-comms` `pass` rows carry the
   `per_pass_volume` attribution and the `step` rows mirror the telemetry
   channels one-to-one
-  (`native/config/src/operations/comms.rs:2148` / `:2174` / `:2204`) —
+  (`native/config/src/operations/comms.rs:2500` / `:2530` / `:2588`) —
   [comms.md](comms.md), Cross-References
 - Sibling SoA telemetry contract and the conventions this page
   deliberately contrasts with (relative times, optional channels,
   wheel-major flat channels): [adcs-analysis.md](adcs-analysis.md)
-- Validation coverage: `validation/VALIDATION_MATRIX.md`, section
-  "Data Volume, Recorder, and Data-Flow Simulation (C6) Native Cases";
-  `native/core/tests/comms_dataflow_c6.rs`
-- Forward references: C7 power gating and C9 attitude-driven pointing
-  enter the PRODUCER (the simulation service), not this contract;
-  external cross-validation baselines arrive with C10
+- C9 producer pair for `achieved_vs_geometric`: the geometric run is
+  the ideal-pointing `ContactService` result and the achieved run the
+  attitude-gated result (`ContactRequest.attitude` over the
+  `AttitudeSource` seam) — [comms.md](comms.md), C9; the attitude seam
+  itself is documented in [adcs-analysis.md](adcs-analysis.md)
+- C9 transport consumer: the `comms-contacts` achieved-vs-geometric
+  double run emits the `geometric_contact` and `lost_interval` row
+  kinds and the per-station efficiency summary from this report —
+  [comms.md](comms.md), Cross-References
+- Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
+  "Data Volume, Recorder, and Data-Flow Simulation (C6) Native Cases"
+  and "ADCS Attitude Coupling (C9) Native Cases";
+  `native/core/tests/comms_dataflow_c6.rs`,
+  `native/core/tests/comms_adcs_coupling_c9.rs`
+- Forward references: C7 power gating landed in the PRODUCER (the
+  simulation service), not this contract; C9 attitude-driven pointing
+  likewise enters the producer while its report lands here
+  (`achieved.rs`); external cross-validation baselines arrive with C10

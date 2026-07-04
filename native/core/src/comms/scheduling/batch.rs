@@ -361,6 +361,8 @@ mod tests {
             achieved_info_rate_bps,
             margin_db: 3.0,
             atmospheric_db: 0.0,
+            off_boresight_rad: None,
+            pointing_loss_db: None,
             above_min_elevation: true,
         }
     }
@@ -724,6 +726,7 @@ mod tests {
             },
             closure_threshold_db: -1.0e6,
             access_config: AccessConfig::default(),
+            attitude: None,
         }
     }
 

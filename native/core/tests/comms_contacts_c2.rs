@@ -727,6 +727,7 @@ fn flyby_contact_request() -> ContactRequest {
         },
         closure_threshold_db: flyby_closure_threshold_db(),
         access_config: AccessConfig::default(),
+        attitude: None,
     }
 }
 

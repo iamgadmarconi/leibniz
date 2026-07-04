@@ -371,6 +371,7 @@ fn flyby_contact_request(
         link: flyby_link_request(rf_propagation),
         closure_threshold_db,
         access_config: AccessConfig::default(),
+        attitude: None,
     }
 }
 

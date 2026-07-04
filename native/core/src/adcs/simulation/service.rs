@@ -154,7 +154,7 @@ impl AocsSimulationService {
         // sensors (and thus no streams, no draws) exist in M4; the seed
         // plumbing is frozen for M5.
         let sensors: Vec<Box<dyn AttitudeSensor>> = Vec::new();
-        let pipeline = FswPipeline::new(
+        let mut pipeline = FswPipeline::new(
             sensors,
             estimator,
             mode_manager,
@@ -162,6 +162,13 @@ impl AocsSimulationService {
             Box::new(allocator),
             request.seed,
         )?;
+        // C9: hand the guidance environment facet to the pipeline so the
+        // closed-loop tracking modes can resolve their targets per tick
+        // (request validation has already required it for tracking
+        // timelines).
+        if let Some(targets) = &request.guidance_targets {
+            pipeline = pipeline.with_guidance_targets(Arc::clone(targets));
+        }
 
         let reference_orbit = request.rigid_body.reference_orbit.clone().ok_or_else(|| {
             // Unreachable: RigidBodySpec::validate enforces the orbit for
@@ -403,6 +410,7 @@ mod tests {
                 },
             }])
             .expect("timeline builds"),
+            guidance_targets: None,
             controller: ControllerConfig::QuaternionFeedbackPd {
                 gains: PdGains {
                     kp_nm_per_rad: [0.0995, 0.0995, 0.0795],

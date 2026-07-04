@@ -328,6 +328,7 @@ fn contact_request(trajectory: Trajectory, time_span: (f64, f64)) -> ContactRequ
         },
         closure_threshold_db: -1.0e6,
         access_config: AccessConfig::default(),
+        attitude: None,
     }
 }
 

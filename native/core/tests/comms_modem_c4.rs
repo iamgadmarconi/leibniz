@@ -300,6 +300,7 @@ fn flyby_contact_request(closure_threshold_db: f64, modem: Option<ModemConfig>) 
         },
         closure_threshold_db,
         access_config: tight_config(),
+        attitude: None,
     }
 }
 
