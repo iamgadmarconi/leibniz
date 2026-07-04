@@ -190,6 +190,71 @@ def test_contention_priority_and_no_overlap(ctx, contention_case):
             )
 
 
+@pytest.fixture(scope="module")
+def schedule_entry(ctx):
+    """Factory for ScheduleSpacecraft entries sharing one valid LEO
+    trajectory and RF chain — used to exercise the per-spacecraft entry
+    validation, which runs BEFORE any propagation."""
+    earth = ctx.bodies().get("earth")
+    r = earth.radius_km + 550.0
+    v = math.sqrt(earth.mu / r)
+    period = 2.0 * math.pi * math.sqrt(r**3 / earth.mu)
+    scenario = Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
+    sc = Spacecraft("factory-sat", mass_kg=250, area_m2=4)
+    state = SpacecraftState.translational([r, 0.0, 0.0, 0.0, v, 0.0], epoch=0.0)
+    trajectory = (
+        Propagator(config=IntegratorConfig(rtol=1e-10))
+        .propagate(scenario, sc, state, time_span=(0.0, period), num_points=61, ctx=ctx)
+        .trajectory
+    )
+    comms = CommsSubsystem(
+        antennas=(
+            Antenna(
+                name="hga",
+                boresight_b=(0.0, 0.0, 1.0),
+                reference_b=(1.0, 0.0, 0.0),
+                pattern=GainPattern.parabolic(0.5, 0.55),
+            ),
+        ),
+        transmitters=(
+            Transmitter(
+                name="x-tx", frequency_hz=8.425e9, rf_power_w=20.0, antenna="hga", line_loss_db=1.0
+            ),
+        ),
+    )
+
+    def make(entry_id, priority=1.0):
+        return ScheduleSpacecraft(id=entry_id, trajectory=trajectory, comms=comms, priority=priority)
+
+    return make
+
+
+def test_schedule_rejects_bad_spacecraft_entries(ctx, contention_case, schedule_entry):
+    """The scheduler keys occupancy and the per-spacecraft volume summary by
+    spacecraft id, so blank/duplicate ids and non-finite priorities are
+    rejected up front — parity with the JSON comms-schedule transport (the
+    PyO3 path formerly only checked for an empty list, so a duplicate id
+    could silently block or merge another spacecraft's contacts)."""
+    _, terminals, link = contention_case
+
+    with pytest.raises(ValueError, match="duplicate spacecraft id"):
+        CommsAnalyzer().schedule(
+            [schedule_entry("dup"), schedule_entry("dup")],
+            terminals,
+            link,
+            ctx=ctx,
+            sample_step_s=30.0,
+        )
+    with pytest.raises(ValueError, match="non-empty"):
+        CommsAnalyzer().schedule(
+            [schedule_entry("   ")], terminals, link, ctx=ctx, sample_step_s=30.0
+        )
+    with pytest.raises(ValueError, match="priority must be finite"):
+        CommsAnalyzer().schedule(
+            [schedule_entry("sat", float("nan"))], terminals, link, ctx=ctx, sample_step_s=30.0
+        )
+
+
 def test_deterministic_replay(ctx, contention_case):
     """Two schedule() calls give identical scheduled/rejected lists
     (bit-identical floats — the frozen determinism invariant)."""

@@ -279,6 +279,24 @@ impl Validatable for CommsSimulationRequest {
             ContactSource::Relay(request) => ContactSource::Relay(request.validate()?.into_inner()),
         };
 
+        // (a2) FROZEN v1 data-flow scope gate: the recorder-drain model is a
+        // downlink (the spacecraft transmits and the onboard recorder
+        // drains). Reject an uplink ground link here — at the shared core
+        // boundary — so EVERY transport fails identically. The JSON
+        // `simulate-comms` op gates this before lowering too; enforcing it
+        // here also closes the PyO3 path, which otherwise (with `power` =
+        // None) would silently drain the recorder over ground-to-space
+        // windows and report an inverted `total_downlinked_bits`.
+        if let ContactSource::Ground(request) = &source
+            && request.link.direction != LinkDirection::Downlink
+        {
+            return Err(LeibnizError::validation(
+                "simulate-comms is downlink-only in v1: the recorder-drain \
+                 model requires the spacecraft to transmit, but the ground \
+                 link direction is uplink",
+            ));
+        }
+
         // (b) Generation profile.
         generation.validate()?;
 
@@ -2044,10 +2062,12 @@ mod tests {
             ],
         );
 
-        // (f3) An uplink ground source with a power block. The RF chain
-        // is re-pointed (ground transmitter, spacecraft receiver) so the
-        // embedded contact request itself validates and the rejection is
-        // attributable to rule (f3) alone.
+        // (a2) An uplink ground source is rejected by the UNCONDITIONAL v1
+        // downlink-only scope gate, which fires before the power branch —
+        // the recorder-drain model requires the spacecraft to transmit. The
+        // RF chain is re-pointed (ground transmitter, spacecraft receiver)
+        // so the embedded contact request itself validates and the rejection
+        // is attributable to the scope gate alone.
         let mut request = ground_request(None, None);
         let ContactSource::Ground(contact) = &mut request.source else {
             panic!("fixture should be a ground source");
@@ -2056,7 +2076,21 @@ mod tests {
         contact.link.transmitter = "gs-tx".to_string();
         contact.link.receiver = "sc-rx".to_string();
         request.power = Some(power_subsystem(128.0, 0.25));
-        expect_rejects(request, &["link.direction", "downlink", "uplink"]);
+        expect_rejects(request, &["downlink-only", "uplink"]);
+
+        // (a2) Regression: the gate is unconditional, so an uplink ground
+        // source with NO power block is rejected too. This closes the PyO3
+        // path, which formerly reached the recorder-drain sim with `power =
+        // None` and reported an inverted `total_downlinked_bits` over a
+        // ground-to-space contact.
+        let mut request = ground_request(None, None);
+        let ContactSource::Ground(contact) = &mut request.source else {
+            panic!("fixture should be a ground source");
+        };
+        contact.link.direction = LinkDirection::Uplink;
+        contact.link.transmitter = "gs-tx".to_string();
+        contact.link.receiver = "sc-rx".to_string();
+        expect_rejects(request, &["downlink-only", "uplink"]);
 
         // (f4) The loads spec must key the ground link's transmitter:
         // the rejection names the transmitter and the LoadSpec home.

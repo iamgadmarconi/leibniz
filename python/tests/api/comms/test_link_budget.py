@@ -120,6 +120,62 @@ def closed_form_budget(ctx, leo_trajectory):
     )
 
 
+def test_central_mu_defaults_to_none_and_rejects_negative(ctx, leo_trajectory):
+    """`central_mu_km3_s2` defaults to ``None`` (resolve the trajectory
+    central body's mu, matching the CLI) instead of ``0.0``; an explicit
+    negative value is rejected by the resolver, and explicit ``0.0`` stays
+    force-free. The resolution precedence mirrors the JSON transport's
+    ``resolve_central_mu`` so an omitted value agrees across CLI and Python.
+    """
+    terminal = GroundTerminal(
+        station=GroundStation(
+            name="mu-station", lat_deg=35.0, lon_deg=-116.0, min_elevation_deg=MIN_ELEVATION_DEG
+        ),
+        antennas=(_isotropic_antenna("dish"),),
+        receivers=(
+            Receiver(name="rx", antenna="dish", g_over_t_db_k=G_OVER_T_DB_K, line_loss_db=0.0),
+        ),
+    )
+    comms = CommsSubsystem(
+        antennas=(_isotropic_antenna("omni"),),
+        transmitters=(
+            Transmitter(
+                name="x-tx",
+                frequency_hz=FREQUENCY_HZ,
+                rf_power_w=20.0,
+                antenna="omni",
+                line_loss_db=0.0,
+            ),
+        ),
+    )
+    link = LinkSelection(
+        direction="downlink",
+        transmitter="x-tx",
+        receiver="rx",
+        bit_rate_bps=BIT_RATE_BPS,
+        required_ebn0_db=REQUIRED_EBN0_DB,
+    )
+
+    # Omitted (None default): the earth-centered trajectory resolves earth's
+    # mu — the call succeeds rather than being forced force-free.
+    CommsAnalyzer().link_budget(leo_trajectory, terminal, comms, link, ctx=ctx, sample_step_s=30.0)
+    # Explicit 0.0 stays a valid force-free request.
+    CommsAnalyzer().link_budget(
+        leo_trajectory, terminal, comms, link, ctx=ctx, sample_step_s=30.0, central_mu_km3_s2=0.0
+    )
+    # A negative mu is rejected by the resolver.
+    with pytest.raises(ValueError, match="central_mu_km3_s2 must be finite"):
+        CommsAnalyzer().link_budget(
+            leo_trajectory,
+            terminal,
+            comms,
+            link,
+            ctx=ctx,
+            sample_step_s=30.0,
+            central_mu_km3_s2=-1.0,
+        )
+
+
 def test_closed_form_margin_chain(closed_form_budget):
     """MILESTONE KEY TEST: margin equals the closed-form dB chain at
     every above-mask sample within 1e-9 dB."""
