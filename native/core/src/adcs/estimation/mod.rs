@@ -1,9 +1,16 @@
-//! Attitude estimation layer (M4): truth snapshots, navigation states, and
-//! the `AttitudeEstimator` seam consumed by the FSW pipeline.
+//! Attitude estimation layer (M5): truth snapshots, navigation states, and
+//! the `AttitudeEstimator` seam consumed by the FSW pipeline, plus the M5
+//! MEKF (`mekf`) and TRIAD initializer (`triad`).
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial (`v_I = C_BI(q) v_B`); rotational SI units (rad, rad/s,
 //! N*m*s); translational km, km/s.
+
+pub mod mekf;
+pub mod triad;
+
+pub use mekf::{InitialAttitude, Mekf, MekfConfig};
+pub use triad::triad_attitude;
 
 use super::sensors::Measurement;
 use crate::{
@@ -27,6 +34,12 @@ pub struct AttitudeTruth {
     pub omega_b_rad_s: [f64; 3],
     /// True stored wheel momenta, N*m*s, one per wheel.
     pub wheel_momenta_nms: Vec<f64>,
+    /// True CMG gimbal angles, rad, one per gimbal in suite declaration
+    /// order (M6; empty without CMGs). Decoded from the flat rigid-body
+    /// gimbal block by the simulation service and consumed by the CMG
+    /// steering allocator through `AllocationFeedback::gimbal_angles_rad` —
+    /// estimators never read it.
+    pub gimbal_angles_rad: Vec<f64>,
     /// True inertial position, km.
     pub position_i_km: [f64; 3],
     /// True inertial velocity, km/s.
@@ -34,8 +47,6 @@ pub struct AttitudeTruth {
 }
 
 /// Estimated attitude state produced by an [`AttitudeEstimator`].
-///
-/// M5 adds covariance; M4 deliberately carries none.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NavigationState {
     /// Estimate epoch, seconds.
@@ -44,6 +55,32 @@ pub struct NavigationState {
     pub q_bi: Quat,
     /// Estimated body angular rate, rad/s.
     pub omega_b_rad_s: [f64; 3],
+    /// Estimated gyro bias, rad/s; `None` when the estimator carries no
+    /// bias state (e.g. `PerfectNav`).
+    pub gyro_bias_rad_s: Option<[f64; 3]>,
+    /// Row-major 6x6 error-state covariance, ordered attitude error xyz
+    /// then gyro-bias error xyz (blocks in rad^2, rad^2/s, rad^2/s^2);
+    /// `None` when the estimator carries no covariance (e.g. `PerfectNav`).
+    pub covariance: Option<[[f64; 6]; 6]>,
+}
+
+/// One estimator measurement-update diagnostic record, drained by the
+/// pipeline once per tick via
+/// [`AttitudeEstimator::drain_update_records`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EstimatorUpdateRecord {
+    /// Measurement time, seconds.
+    pub t_s: f64,
+    /// Name of the sensor whose measurement was fused.
+    pub sensor: String,
+    /// Innovation (measurement residual) vector, measurement units.
+    pub innovation: Vec<f64>,
+    /// Innovation-covariance diagonal, measurement units squared.
+    pub s_diag: Vec<f64>,
+    /// Normalized innovation squared (chi-square statistic).
+    pub nis: f64,
+    /// Gate outcome: true iff the update was accepted (fused).
+    pub accepted: bool,
 }
 
 /// Attitude estimator seam (sense -> ESTIMATE -> guide -> control ->
@@ -74,6 +111,14 @@ pub trait AttitudeEstimator: Send {
     ///
     /// Returns a validation error if the estimator has never been fed.
     fn navigation_state(&self) -> LeibnizResult<NavigationState>;
+
+    /// Drain the per-update diagnostic records accumulated since the last
+    /// drain; called once per control tick by the pipeline. The honest
+    /// default is empty — estimators that produce no innovation
+    /// diagnostics (e.g. `PerfectNav`) keep it.
+    fn drain_update_records(&mut self) -> Vec<EstimatorUpdateRecord> {
+        Vec::new()
+    }
 }
 
 /// Latest truth snapshot stored by [`PerfectNav`]; the quaternion is kept
@@ -165,6 +210,8 @@ impl AttitudeEstimator for PerfectNav {
             t_s: sample.t_s,
             q_bi,
             omega_b_rad_s: sample.omega_b_rad_s,
+            gyro_bias_rad_s: None,
+            covariance: None,
         })
     }
 }
@@ -180,6 +227,7 @@ mod tests {
             q_bi,
             omega_b_rad_s,
             wheel_momenta_nms: vec![0.05, -0.02],
+            gimbal_angles_rad: Vec::new(),
             position_i_km: [7000.0, 0.0, 0.0],
             velocity_i_km_s: [0.0, 7.5, 0.0],
         }
@@ -257,8 +305,10 @@ mod tests {
 
         let measurement = Measurement {
             t_s: 13.0,
+            sensor: "star".to_string(),
             kind: MeasurementKind::StarTrackerQuaternion {
                 q_bi: [0.0, 1.0, 0.0, 0.0],
+                r_att_rad2: [[0.0; 3]; 3],
             },
         };
         nav.update(&measurement).expect("update is a no-op");
@@ -301,6 +351,7 @@ mod tests {
 
         let gyro = Measurement {
             t_s: 2.5,
+            sensor: "gyro".to_string(),
             kind: MeasurementKind::GyroRate {
                 omega_b_rad_s: [0.1, 0.0, 0.0],
             },

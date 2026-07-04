@@ -11,5 +11,6 @@ pub mod integrators;
 pub mod maneuvers;
 pub mod poincare;
 pub mod propagation;
+pub mod rpo;
 pub mod trajectory;
 pub mod transfers;

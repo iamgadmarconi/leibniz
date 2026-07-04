@@ -169,6 +169,7 @@ fn mtq_suite() -> ActuatorSuiteSpec {
             gmst0_rad: FIELD_GMST0_RAD,
         }),
         rcs: None,
+        cmgs: Vec::new(),
     }
 }
 
@@ -258,6 +259,7 @@ fn mtq_command(dipoles_a_m2: [f64; 3]) -> ActuatorCommands {
         wheel_torques_nm: Vec::new(),
         mtq_dipoles_a_m2: dipoles_a_m2.to_vec(),
         rcs_throttles: Vec::new(),
+        cmg_gimbal_rates_rad_s: Vec::new(),
     }
 }
 
@@ -610,6 +612,7 @@ fn zoh_schedule_public_surface_holds_frozen_lookup_semantics() {
                 wheel_torques_nm: Vec::new(),
                 mtq_dipoles_a_m2: vec![1.0, 2.0],
                 rcs_throttles: Vec::new(),
+                cmg_gimbal_rates_rad_s: Vec::new(),
             },
         ],
     );

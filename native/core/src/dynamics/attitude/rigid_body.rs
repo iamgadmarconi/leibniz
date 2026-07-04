@@ -5,6 +5,7 @@ use crate::{
         attitude::{
             actuators::ActuatorSuite,
             commands::ActuatorCommandSource,
+            composition::check_actuator_counts,
             reference_orbit::ReferenceOrbit,
             state,
             torques::{
@@ -20,7 +21,7 @@ use crate::{
     },
     math::numerics::{
         math::{add3, cross3, mul_mat3_vec3, sub3},
-        quaternion::quat_kinematics,
+        quaternion::{quat_kinematics, quat_rotate},
     },
     mission::attitude::MassProperties,
     runtime::{
@@ -78,11 +79,13 @@ fn invert3(m: &[[f64; 3]; 3]) -> LeibnizResult<[[f64; 3]; 3]> {
 
 /// Decorator over the translational stack adding quaternion kinematics and
 /// Euler rigid-body EOM (M3: reaction-wheel momentum states, actuator
-/// torques, environmental torques additive; gimbal/CMG states are M6).
+/// torques, environmental torques additive; M6: single-gimbal CMG states
+/// and RCS force/mass coupling on coupled mass-carrying layouts —
+/// attitude-only RCS stays torque-only exactly as M3).
 ///
 /// Conventions: scalar-first Hamilton quaternion [qw, qx, qy, qz],
 /// body-to-inertial (v_I = C_BI(q) v_B); translational km/km/s, rotational
-/// SI (rad, rad/s, N*m, kg*m^2).
+/// SI (rad, rad/s, N*m, N*m*s, kg*m^2).
 pub(crate) struct RigidBodyDynamics {
     layout: RigidBodyLayout,
     /// EFFECTIVE body-frame inertia `J_eff = J_total - sum_i I_ws,i s_i
@@ -114,29 +117,17 @@ fn det3(m: &[[f64; 3]; 3]) -> f64 {
 }
 
 impl RigidBodyDynamics {
-    /// M3 actuator gating: gimbal (CMG) states stay rejected until M6; the
-    /// layout wheel count must agree with the actuator suite (0 without a
-    /// suite); commands require a suite.
+    /// Actuator gating: the layout wheel count must agree with the actuator
+    /// suite's wheel count and the layout gimbal count with the suite's CMG
+    /// count (both 0 without a suite); commands require a suite.
     fn validate_actuator_support(
         layout: RigidBodyLayout,
         actuators: Option<&ActuatorSuite>,
         commands: Option<&Arc<dyn ActuatorCommandSource>>,
     ) -> LeibnizResult<()> {
-        if layout.gimbal_count() > 0 {
-            return Err(LeibnizError::validation(
-                "rigid-body gimbal dynamic states arrive with CMG support (M6); \
-                 M3 layouts require gimbal_count == 0",
-            ));
-        }
         let suite_wheel_count = actuators.map_or(0, ActuatorSuite::wheel_count);
-        if layout.wheel_count() != suite_wheel_count {
-            return Err(LeibnizError::validation(format!(
-                "rigid-body layout wheel_count {} does not match the actuator \
-                 suite wheel count {}",
-                layout.wheel_count(),
-                suite_wheel_count,
-            )));
-        }
+        let suite_cmg_count = actuators.map_or(0, ActuatorSuite::cmg_count);
+        check_actuator_counts(layout, suite_wheel_count, suite_cmg_count)?;
         if commands.is_some() && actuators.is_none() {
             return Err(LeibnizError::validation(
                 "actuator commands require an actuator suite",
@@ -208,6 +199,21 @@ impl RigidBodyDynamics {
             return Err(LeibnizError::validation(
                 "coupled rigid-body dynamics require a coupled layout \
                  (attitude-only layouts use attitude_only)",
+            ));
+        }
+        // M6 RCS 6DOF coupling rule: a coupled layout whose suite carries an
+        // RCS needs the live mass state (it divides the force and integrates
+        // the mass flow). Attitude-only RCS stays torque-only exactly as M3
+        // (force and mass flow reported, never coupled), so `attitude_only`
+        // deliberately has no such check.
+        if let Some(suite) = &actuators
+            && suite.has_rcs()
+            && !layout.has_mass()
+        {
+            return Err(LeibnizError::validation(
+                "coupled rigid-body layouts with an RCS require has_mass == \
+                 true (the live mass state divides the RCS force and \
+                 integrates the mass flow)",
             ));
         }
         let base_context = base.context();
@@ -421,12 +427,13 @@ impl DynamicsModel for RigidBodyDynamics {
         }
 
         // 5. Actuator evaluation: fills the wheel block of dy with the
-        //    realized motor torques (hdot_i = u_i) and returns the platform
-        //    torque plus the internal wheel momentum. During service
-        //    propagation the shared ZOH schedule's per-segment hold makes
-        //    this lookup resolve to the active segment's OWN command at
-        //    every stage time — including final stages evaluated exactly at
-        //    the segment's closed right endpoint, where the raw
+        //    realized motor torques (hdot_i = u_i) and the gimbal block with
+        //    the realized gimbal rates (deltadot_j), and returns the
+        //    platform torque plus the internal wheel + CMG momentum. During
+        //    service propagation the shared ZOH schedule's per-segment hold
+        //    makes this lookup resolve to the active segment's OWN command
+        //    at every stage time — including final stages evaluated exactly
+        //    at the segment's closed right endpoint, where the raw
         //    right-continuous lookup would return the NEXT command.
         let commands = self
             .commands
@@ -434,20 +441,57 @@ impl DynamicsModel for RigidBodyDynamics {
             .and_then(|source| source.commands_at(t));
         let wheel_offset = self.layout.wheel_offset();
         let wheel_count = self.layout.wheel_count();
+        // Wheel block [wheel_offset, gimbal_offset) and gimbal block
+        // [gimbal_offset, dim) are adjacent: one split yields both.
+        let (wheel_hdot_out, gimbal_rate_out) = dy[wheel_offset..].split_at_mut(wheel_count);
         let evaluation = suite.evaluate(
             t,
             &snapshot,
             commands,
             state::read_wheel_momenta(self.layout, y),
-            &mut dy[wheel_offset..wheel_offset + wheel_count],
+            state::read_gimbal_angles(self.layout, y),
+            wheel_hdot_out,
+            gimbal_rate_out,
         )?;
 
-        // 6. Euler equations with wheel momentum (Schaub and Junkins,
-        //    absolute axial wheel momenta): omega_dot = J_eff_inv * (tau_env
-        //    + tau_act - omega x (J_eff omega + sum_i s_i h_i)). The wheel
-        //    reaction -s_i u_i is already inside tau_act; wheel torques are
-        //    internal, so total H_I is conserved through wheel actuation
-        //    while MTQ/RCS torques are external and change it.
+        // 6. M6 RCS 6DOF coupling (COUPLED layouts only; attitude-only RCS
+        //    stays torque-only exactly as M3). The arithmetic always runs
+        //    when an RCS is present — a zero force adds exactly zero — and
+        //    a depleted/invalid mass state is a hard error (a silently
+        //    zeroed thruster would hide a broken run).
+        if self.layout.coupled() && suite.has_rcs() {
+            // The constructor rule (coupled + RCS requires has_mass) makes
+            // this unreachable; kept as a defensive guard.
+            let mass_index = self.layout.mass_index().ok_or_else(|| {
+                LeibnizError::validation("rigid-body RCS coupling requires a mass state (has_mass)")
+            })?;
+            let m_kg = y[mass_index];
+            if !m_kg.is_finite() || m_kg <= 0.0 {
+                return Err(LeibnizError::validation(format!(
+                    "rigid-body RCS coupling: mass state depleted or invalid \
+                     (m = {m_kg} kg must be finite and > 0)",
+                )));
+            }
+            // NAMED CONVERSION POINT (mirrors the mu/r^3 units note below):
+            // the body-frame thruster force (N) rotates to inertial with the
+            // snapshot's normalized body-to-inertial quaternion; newton per
+            // kg is exactly m/s^2, and the 1e-3 factor converts m/s^2 to the
+            // translational km/s^2 unit system.
+            let force_i_n = quat_rotate(snapshot.q_bi, evaluation.rcs_force_b_n);
+            for (k, &f_k) in force_i_n.iter().enumerate() {
+                dy[3 + k] += f_k / m_kg * 1.0e-3;
+            }
+            dy[mass_index] += -evaluation.rcs_mass_flow_kg_s;
+        }
+
+        // 7. Euler equations with internal momentum (Schaub and Junkins,
+        //    absolute axial wheel momenta; M6 adds CMG rotor momentum):
+        //    omega_dot = J_eff_inv * (tau_env + tau_act - omega x (J_eff
+        //    omega + sum_i s_i h_i + h_cmg)). The wheel reaction -s_i u_i
+        //    and the CMG gimbal torque -sum_j h_rj deltadot_j t_j are
+        //    already inside tau_act; wheel and CMG torques are internal, so
+        //    total H_I is conserved through them while MTQ/RCS torques are
+        //    external and change it.
         let momentum_b_nms = add3(
             mul_mat3_vec3(self.inertia_b_kg_m2, omega),
             evaluation.internal_momentum_b_nms,
@@ -461,7 +505,6 @@ impl DynamicsModel for RigidBodyDynamics {
         );
         let omega_offset = self.layout.omega_offset();
         dy[omega_offset..omega_offset + 3].copy_from_slice(&omega_dot);
-        // Gimbal block untouched (gimbal_count is validated to 0 until M6).
         Ok(())
     }
 
@@ -549,7 +592,10 @@ mod tests {
                 quat_norm, quat_normalize, quat_rotate, quat_rotate_inv,
             },
         },
-        mission::attitude::{MagnetorquerSpec, ReactionWheelSpec},
+        mission::{
+            attitude::{CmgSpec, MagnetorquerSpec, ReactionWheelSpec},
+            spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
+        },
         runtime::units::GravParam,
     };
 
@@ -588,6 +634,7 @@ mod tests {
             wheel_torques_nm,
             mtq_dipoles_a_m2: Vec::new(),
             rcs_throttles: Vec::new(),
+            cmg_gimbal_rates_rad_s: Vec::new(),
         }
     }
 
@@ -617,6 +664,7 @@ mod tests {
             magnetorquers: Vec::new(),
             magnetic_field: None,
             rcs: None,
+            cmgs: Vec::new(),
         };
         ActuatorSuite::build(&spec, props, None).expect("wheel suite should build")
     }
@@ -1243,6 +1291,7 @@ mod tests {
                 gmst0_rad: 0.0,
             }),
             rcs: None,
+            cmgs: Vec::new(),
         };
         let field = DipoleFieldModel::new(2025.0, 0.0).expect("field should build");
 
@@ -1286,6 +1335,7 @@ mod tests {
                     wheel_torques_nm: Vec::new(),
                     mtq_dipoles_a_m2: dipoles,
                     rcs_throttles: Vec::new(),
+                    cmg_gimbal_rates_rad_s: Vec::new(),
                 })),
             )
             .expect("actuated attitude-only model should build");
@@ -1413,7 +1463,9 @@ mod tests {
             "error must name both wheel counts: {err}"
         );
 
-        // Gimbal (CMG) states are an M6 feature.
+        // Gimbal states in the layout demand an actuator suite: with no
+        // suite the gimbal/CMG counts (1 vs 0) disagree, and both must be
+        // named (mirrors the wheel-count rule).
         let err = unwrap_err(
             RigidBodyDynamics::attitude_only(
                 &props,
@@ -1423,11 +1475,11 @@ mod tests {
                 None,
                 None,
             ),
-            "gimbal_count 1 in M3",
+            "gimbal_count 1 without an actuator suite",
         );
         assert!(
-            err.to_string().contains("CMG support (M6)"),
-            "unexpected error: {err}"
+            err.to_string().contains("gimbal_count 1") && err.to_string().contains("CMG count 0"),
+            "error must name both gimbal/CMG counts: {err}"
         );
 
         // Commands without an actuator suite.
@@ -1523,6 +1575,532 @@ mod tests {
         assert!(
             err.to_string().contains("non-coupled"),
             "unexpected error: {err}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 10. M6 CMG truth dynamics
+    // -----------------------------------------------------------------------
+
+    /// Four-CMG pyramid: gimbal axes tilted 54.73 deg off +z at azimuths
+    /// 0/90/180/270 deg, tangential zero-angle wheel axes (unit and
+    /// orthogonal by construction), rotor momenta 5 N*m*s each.
+    fn pyramid_cmg_specs(
+        max_gimbal_rate_rad_s: f64,
+        gimbal_limits_rad: Option<(f64, f64)>,
+    ) -> Vec<CmgSpec> {
+        let beta = 54.73_f64.to_radians();
+        (0..4)
+            .map(|j| {
+                let psi = std::f64::consts::FRAC_PI_2 * j as f64;
+                CmgSpec::new(
+                    format!("cmg-{j}"),
+                    [beta.sin() * psi.cos(), beta.sin() * psi.sin(), beta.cos()],
+                    [-psi.sin(), psi.cos(), 0.0],
+                    5.0,
+                    max_gimbal_rate_rad_s,
+                    gimbal_limits_rad,
+                )
+                .expect("cmg spec should build")
+            })
+            .collect()
+    }
+
+    fn cmg_suite(specs: &[CmgSpec], props: &MassProperties) -> ActuatorSuite {
+        let spec = ActuatorSuiteSpec {
+            reaction_wheels: Vec::new(),
+            magnetorquers: Vec::new(),
+            magnetic_field: None,
+            rcs: None,
+            cmgs: specs.to_vec(),
+        };
+        ActuatorSuite::build(&spec, props, None).expect("CMG suite should build")
+    }
+
+    fn cmg_commands(rates: Vec<f64>) -> ActuatorCommands {
+        ActuatorCommands {
+            wheel_torques_nm: Vec::new(),
+            mtq_dipoles_a_m2: Vec::new(),
+            rcs_throttles: Vec::new(),
+            cmg_gimbal_rates_rad_s: rates,
+        }
+    }
+
+    /// Hand-computed CMG cluster momentum sum_j h_rj s_j(delta_j), built
+    /// from the spec getters and cross3 only (independent oracle).
+    fn hand_h_cmg(specs: &[CmgSpec], deltas: &[f64]) -> [f64; 3] {
+        let mut h = [0.0; 3];
+        for (spec, &delta) in specs.iter().zip(deltas) {
+            let w = spec.wheel_axis_b_at_zero();
+            let gxw = cross3(spec.gimbal_axis_b(), w);
+            let s = add3(scale3(w, delta.cos()), scale3(gxw, delta.sin()));
+            h = add3(h, scale3(s, spec.rotor_momentum_nms()));
+        }
+        h
+    }
+
+    /// MILESTONE KEY TEST (M6, b): total inertial angular momentum
+    /// H_I = C_BI(q) (J_eff omega + h_cmg(delta)) is conserved to relative
+    /// 1e-10 through 200 s of nonzero ZOH gimbal-rate commands on the
+    /// torque-free 4-CMG pyramid (gimbal torques are INTERNAL), while omega
+    /// visibly changes (the test cannot pass vacuously).
+    #[test]
+    fn h_inertial_conserved_through_cmg_gimbal_motion() {
+        let inertia = diag(10.0, 12.0, 14.0);
+        let props = mass_properties(inertia);
+        let specs = pyramid_cmg_specs(1.5, None);
+        let cmg_layout = layout(false, false, 0, 4);
+        let rates = vec![0.02, -0.015, 0.01, -0.005];
+        let model = RigidBodyDynamics::attitude_only(
+            &props,
+            cmg_layout,
+            Vec::new(),
+            kepler_placeholder(),
+            Some(cmg_suite(&specs, &props)),
+            Some(held(cmg_commands(rates.clone()))),
+        )
+        .expect("CMG attitude-only model should build");
+        let dim = cmg_layout.dim();
+        assert_eq!(dim, 11);
+
+        let omega0 = [0.05, -0.04, 0.03];
+        let samples = 100; // 0..=200 s, step 2 s
+        let t_eval = time_grid(samples, 2.0);
+        let y0 = [
+            1.0, 0.0, 0.0, 0.0, // q
+            omega0[0], omega0[1], omega0[2], // omega
+            0.0, 0.0, 0.0, 0.0, // gimbal angles
+        ];
+        // Plan-mandated tolerances for the key test: rtol 1e-12, atol 1e-14.
+        let result = propagate_with_tols(&model, &y0, &t_eval, 1e-12, 1e-14);
+
+        let row = |i: usize| &result.states_flat[i * dim..(i + 1) * dim];
+        let h_total = |r: &[f64]| -> [f64; 3] {
+            let q = quat_normalize([r[0], r[1], r[2], r[3]]).expect("q should normalize");
+            let omega = [r[4], r[5], r[6]];
+            quat_rotate(
+                q,
+                add3(mul_mat3_vec3(inertia, omega), hand_h_cmg(&specs, &r[7..11])),
+            )
+        };
+
+        let h0 = h_total(row(0));
+        let h0_norm = norm3(h0);
+        for i in 0..=samples {
+            let drift = norm3(sub3(h_total(row(i)), h0)) / h0_norm;
+            assert!(
+                drift <= 1e-10,
+                "sample {i} (t = {}): |H_I(t) - H_I(0)| / |H_I(0)| = {drift:e} > 1e-10",
+                result.times[i]
+            );
+        }
+
+        // Unclamped, stop-free constant gimbal rates integrate to
+        // delta = rate * T exactly (ZOH bookkeeping).
+        let final_row = row(samples);
+        for (j, &rate) in rates.iter().enumerate() {
+            let expected = rate * 200.0;
+            assert!(
+                (final_row[7 + j] - expected).abs() <= 1e-10,
+                "gimbal {j}: delta(T) = {} differs from rate*T = {expected}",
+                final_row[7 + j]
+            );
+        }
+
+        // Non-vacuous: omega must visibly change under gimbal motion.
+        let omega_final = [final_row[4], final_row[5], final_row[6]];
+        assert!(
+            norm3(sub3(omega_final, omega0)) > 1e-4,
+            "omega change {:e} rad/s <= 1e-4: the CMG motion did nothing",
+            norm3(sub3(omega_final, omega0))
+        );
+    }
+
+    /// (c) Gimbal rate clamp and stop semantics at the RHS level: a 2x-limit
+    /// command realizes exactly the limit in the dy gimbal entry
+    /// (bit-compare); at the max stop a positive commanded rate is zeroed
+    /// while a negative one passes, symmetric at the min stop.
+    #[test]
+    fn gimbal_rate_clamp_and_stops_realize_in_dy() {
+        let props = mass_properties(diag(10.0, 10.0, 8.0));
+        let max_rate = 1.5;
+        let specs = vec![
+            CmgSpec::new(
+                "cmg-z",
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                5.0,
+                max_rate,
+                Some((-0.5, 0.5)),
+            )
+            .expect("cmg spec should build"),
+        ];
+        let cmg_layout = layout(false, false, 0, 1);
+        let rhs_gimbal_dot = |commanded: f64, delta: f64| -> f64 {
+            let model = RigidBodyDynamics::attitude_only(
+                &props,
+                cmg_layout,
+                Vec::new(),
+                kepler_placeholder(),
+                Some(cmg_suite(&specs, &props)),
+                Some(held(cmg_commands(vec![commanded]))),
+            )
+            .expect("CMG attitude-only model should build");
+            let y = [1.0, 0.0, 0.0, 0.0, 0.01, -0.02, 0.03, delta];
+            let mut dy = [f64::NAN; 8];
+            model.rhs(0.0, &y, &mut dy).expect("rhs should succeed");
+            dy[7]
+        };
+
+        // 2x the limit realizes exactly the limit (bit-compare).
+        assert_eq!(
+            rhs_gimbal_dot(2.0 * max_rate, 0.0).to_bits(),
+            max_rate.to_bits()
+        );
+        assert_eq!(
+            rhs_gimbal_dot(-2.0 * max_rate, 0.0).to_bits(),
+            (-max_rate).to_bits()
+        );
+        // In-range commands pass through bitwise.
+        assert_eq!(rhs_gimbal_dot(0.7, 0.0).to_bits(), 0.7_f64.to_bits());
+
+        // Stop semantics: at the max stop a positive rate is zeroed, a
+        // negative one passes; symmetric at the min stop.
+        assert_eq!(rhs_gimbal_dot(0.7, 0.5), 0.0);
+        assert_eq!(rhs_gimbal_dot(-0.7, 0.5), -0.7);
+        assert_eq!(rhs_gimbal_dot(-0.7, -0.5), 0.0);
+        assert_eq!(rhs_gimbal_dot(0.7, -0.5), 0.7);
+    }
+
+    // -----------------------------------------------------------------------
+    // 11. M6 RCS 6DOF coupling
+    // -----------------------------------------------------------------------
+
+    /// Minimal TranslationalMass7 two-body base for the coupled RCS tests:
+    /// two-body acceleration on the leading 6 states, zero intrinsic mass
+    /// derivative (RCS mass flow is added by the rigid-body decorator).
+    struct TwoBodyMassBase {
+        mu_km3_s2: f64,
+    }
+
+    impl DynamicsModel for TwoBodyMassBase {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn name(&self) -> &'static str {
+            "two_body_mass_base"
+        }
+
+        fn dim(&self) -> usize {
+            7
+        }
+
+        fn rhs(&self, _t: f64, y: &[f64], dy: &mut [f64]) -> LeibnizResult<()> {
+            let r = [y[0], y[1], y[2]];
+            let r_norm = norm3(r);
+            let factor = -self.mu_km3_s2 / (r_norm * r_norm * r_norm);
+            dy[0] = y[3];
+            dy[1] = y[4];
+            dy[2] = y[5];
+            dy[3] = factor * r[0];
+            dy[4] = factor * r[1];
+            dy[5] = factor * r[2];
+            dy[6] = 0.0;
+            Ok(())
+        }
+
+        fn context(&self) -> DynamicsContext {
+            DynamicsContext {
+                frame: StateFrame::InertialCartesian,
+                units: UnitSystem::DimensionalKm,
+                state_layout: StateLayout::TranslationalMass7,
+                perturbation_transform: PerturbationTransform::Identity,
+            }
+        }
+    }
+
+    impl AccelDiagnosticsProvider for TwoBodyMassBase {}
+
+    const MU_EARTH: f64 = 398600.4418;
+
+    /// Two-thruster pure couple (the fixture from `actuators/mod.rs`):
+    /// positions +/-[1, 0, 0] m, directions +/-[0, 1, 0], 10 N each, so the
+    /// force cancels exactly and the torque is a pure couple about +z.
+    fn pure_couple_rcs() -> PropulsionSystem {
+        PropulsionSystem::new(
+            vec![FuelTank::new("tank", 50.0).expect("tank should build")],
+            vec![
+                ThrusterSpec::new("rcs+x", [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 10.0, 220.0)
+                    .expect("thruster should build"),
+                ThrusterSpec::new("rcs-x", [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], 10.0, 220.0)
+                    .expect("thruster should build"),
+            ],
+            vec![0, 0],
+        )
+        .expect("propulsion system should build")
+    }
+
+    fn rcs_suite(propulsion: PropulsionSystem, props: &MassProperties) -> ActuatorSuite {
+        let spec = ActuatorSuiteSpec {
+            reaction_wheels: Vec::new(),
+            magnetorquers: Vec::new(),
+            magnetic_field: None,
+            rcs: Some(propulsion),
+            cmgs: Vec::new(),
+        };
+        ActuatorSuite::build(&spec, props, None).expect("RCS suite should build")
+    }
+
+    fn rcs_commands(throttles: Vec<f64>) -> ActuatorCommands {
+        ActuatorCommands {
+            wheel_torques_nm: Vec::new(),
+            mtq_dipoles_a_m2: Vec::new(),
+            rcs_throttles: throttles,
+            cmg_gimbal_rates_rad_s: Vec::new(),
+        }
+    }
+
+    /// Coupled has-mass RCS model over the two-body mass base.
+    fn coupled_rcs_model(
+        propulsion: PropulsionSystem,
+        props: &MassProperties,
+        commands: Option<Arc<dyn ActuatorCommandSource>>,
+    ) -> RigidBodyDynamics {
+        RigidBodyDynamics::coupled(
+            Box::new(TwoBodyMassBase {
+                mu_km3_s2: MU_EARTH,
+            }),
+            props,
+            layout(true, true, 0, 0),
+            Vec::new(),
+            Some(rcs_suite(propulsion, props)),
+            commands,
+        )
+        .expect("coupled RCS model should build")
+    }
+
+    /// MILESTONE KEY TEST (M6, d): a two-thruster pure couple at full
+    /// throttle applies torque but exactly zero net force — dy[3..6] must
+    /// match the command-free model within 1e-15 per component, the mass
+    /// derivative must equal minus the total mass flow bitwise, and
+    /// omega_dot must differ (the couple torques the body).
+    #[test]
+    fn pure_couple_rcs_applies_torque_with_zero_net_force() {
+        let props = mass_properties(diag(10.0, 10.0, 8.0));
+        let propulsion = pure_couple_rcs();
+        let throttles = vec![1.0, 1.0];
+        let with_commands = coupled_rcs_model(
+            propulsion.clone(),
+            &props,
+            Some(held(rcs_commands(throttles.clone()))),
+        );
+        let without_commands = coupled_rcs_model(propulsion.clone(), &props, None);
+
+        let q = quat_from_axis_angle([0.3, -0.5, 0.8], 1.1).expect("quat should build");
+        let m_kg = 500.0;
+        let y = [
+            7000.0,
+            0.0,
+            0.0,
+            0.0,
+            (MU_EARTH / 7000.0).sqrt(),
+            0.0,
+            m_kg,
+            q[0],
+            q[1],
+            q[2],
+            q[3],
+            0.05,
+            -0.03,
+            0.08,
+        ];
+        let mut dy_with = [f64::NAN; 14];
+        let mut dy_without = [f64::NAN; 14];
+        with_commands
+            .rhs(0.0, &y, &mut dy_with)
+            .expect("rhs should succeed");
+        without_commands
+            .rhs(0.0, &y, &mut dy_without)
+            .expect("rhs should succeed");
+
+        // Zero net force: the velocity derivatives agree within 1e-15 per
+        // component (the thruster force sum cancels exactly).
+        for k in 3..6 {
+            assert!(
+                (dy_with[k] - dy_without[k]).abs() <= 1e-15,
+                "dy[{k}]: {} vs {} differ by more than 1e-15",
+                dy_with[k],
+                dy_without[k]
+            );
+        }
+
+        // Mass derivative: exactly minus the total mass flow (bitwise; the
+        // base writes 0.0, so 0.0 + (-mdot) == -mdot).
+        let mass_flow = propulsion
+            .total_mass_flow(&throttles)
+            .expect("mass flow should evaluate");
+        assert!(mass_flow > 0.0, "the fixture must consume propellant");
+        assert_eq!(
+            dy_with[6].to_bits(),
+            (-mass_flow).to_bits(),
+            "dy[mass] must be exactly -total_mass_flow"
+        );
+        assert_eq!(dy_without[6], 0.0, "command-free mass derivative is zero");
+
+        // The couple torques the body: omega_dot must differ.
+        assert_ne!(
+            &dy_with[11..14],
+            &dy_without[11..14],
+            "the pure couple must change omega_dot"
+        );
+    }
+
+    /// (e) Single off-axis thruster on the coupled stack: the velocity
+    /// derivative increment must equal quat_rotate(q, F_b) / m * 1e-3
+    /// bitwise (same operation order as the RHS named conversion point),
+    /// and H_I is NOT conserved (external torque) — its drift over 100 s
+    /// exceeds 1e-6.
+    #[test]
+    fn off_axis_rcs_couples_force_and_breaks_h_conservation() {
+        let props = mass_properties(diag(10.0, 10.0, 8.0));
+        let single = PropulsionSystem::new(
+            vec![FuelTank::new("tank", 50.0).expect("tank should build")],
+            vec![
+                ThrusterSpec::new("rcs-1", [0.5, 0.4, 0.0], [0.0, 0.0, 1.0], 10.0, 220.0)
+                    .expect("thruster should build"),
+            ],
+            vec![0],
+        )
+        .expect("propulsion system should build");
+        let throttles = vec![0.1];
+        let with_commands = coupled_rcs_model(
+            single.clone(),
+            &props,
+            Some(held(rcs_commands(throttles.clone()))),
+        );
+        let without_commands = coupled_rcs_model(single.clone(), &props, None);
+
+        let q_raw = quat_from_axis_angle([1.0, -2.0, 0.5], 0.9).expect("quat should build");
+        let m_kg = 500.0;
+        let y = [
+            7000.0,
+            0.0,
+            0.0,
+            0.0,
+            (MU_EARTH / 7000.0).sqrt(),
+            0.0,
+            m_kg,
+            q_raw[0],
+            q_raw[1],
+            q_raw[2],
+            q_raw[3],
+            0.05,
+            -0.03,
+            0.08,
+        ];
+        let mut dy_with = [f64::NAN; 14];
+        let mut dy_without = [f64::NAN; 14];
+        with_commands
+            .rhs(0.0, &y, &mut dy_with)
+            .expect("rhs should succeed");
+        without_commands
+            .rhs(0.0, &y, &mut dy_without)
+            .expect("rhs should succeed");
+
+        // Hand computation with the SAME operation order as the RHS named
+        // conversion point: base + (f_i[k] / m * 1e-3), with the force
+        // rotated by the snapshot's normalized quaternion.
+        let q_n = quat_normalize(q_raw).expect("quat should normalize");
+        let force_b = single
+            .total_force_b(&throttles)
+            .expect("force should evaluate");
+        let force_i = quat_rotate(q_n, force_b);
+        for k in 0..3 {
+            let expected = dy_without[3 + k] + force_i[k] / m_kg * 1.0e-3;
+            assert_eq!(
+                dy_with[3 + k].to_bits(),
+                expected.to_bits(),
+                "dy[{}] must bit-match base + quat_rotate(q, F_b)/m*1e-3",
+                3 + k
+            );
+        }
+
+        // H_I (attitude momentum) is NOT conserved: the off-axis thruster
+        // exerts an external torque, so the drift over 100 s is large.
+        let t_eval = [0.0, 100.0];
+        let result = propagate_with_tols(&with_commands, &y, &t_eval, 1e-10, 1e-12);
+        let h_at = |r: &[f64]| -> [f64; 3] {
+            let q = quat_normalize([r[7], r[8], r[9], r[10]]).expect("q should normalize");
+            quat_rotate(
+                q,
+                mul_mat3_vec3(props.inertia_b_kg_m2(), [r[11], r[12], r[13]]),
+            )
+        };
+        let h0 = h_at(&result.states_flat[0..14]);
+        let h1 = h_at(&result.states_flat[14..28]);
+        assert!(
+            norm3(sub3(h1, h0)) > 1e-6,
+            "an external RCS torque must break H_I conservation \
+             (drift {:e} <= 1e-6)",
+            norm3(sub3(h1, h0))
+        );
+    }
+
+    /// (f) M6 constructor rules: a coupled layout carrying an RCS without a
+    /// mass state is rejected with an error naming has_mass; an
+    /// attitude-only RCS suite still builds and leaves no translational
+    /// state (torque-only, exactly as M3).
+    #[test]
+    fn coupled_rcs_requires_mass_state_and_attitude_only_stays_torque_only() {
+        let props = mass_properties(diag(10.0, 10.0, 8.0));
+
+        // Coupled + RCS + has_mass == false is rejected, naming has_mass.
+        let base = ModelFactory::build(&ModelSpec::TwoBody {
+            mu: GravParam::new(MU_EARTH),
+        })
+        .expect("two-body base should build");
+        let err = unwrap_err(
+            RigidBodyDynamics::coupled(
+                base,
+                &props,
+                layout(true, false, 0, 0),
+                Vec::new(),
+                Some(rcs_suite(pure_couple_rcs(), &props)),
+                None,
+            ),
+            "coupled RCS layout without a mass state",
+        );
+        assert!(
+            err.to_string().contains("has_mass"),
+            "the rejection must name has_mass: {err}"
+        );
+
+        // Attitude-only + RCS builds (torque-only) with no translational
+        // state: dim is exactly the 7-dim attitude block.
+        let model = RigidBodyDynamics::attitude_only(
+            &props,
+            layout(false, false, 0, 0),
+            Vec::new(),
+            kepler_placeholder(),
+            Some(rcs_suite(pure_couple_rcs(), &props)),
+            Some(held(rcs_commands(vec![1.0, 1.0]))),
+        )
+        .expect("attitude-only RCS model should build");
+        assert_eq!(
+            model.dim(),
+            7,
+            "attitude-only leaves no translational state"
+        );
+
+        // Its RHS applies the couple torque but has no translational or
+        // mass slots to write: only q and omega derivatives are filled.
+        let y = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut dy = [f64::NAN; 7];
+        model.rhs(0.0, &y, &mut dy).expect("rhs should succeed");
+        assert!(
+            dy[4..7].iter().any(|&v| v != 0.0),
+            "the pure couple must torque the attitude-only body"
         );
     }
 }

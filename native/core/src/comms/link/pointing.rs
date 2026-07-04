@@ -101,7 +101,11 @@ pub fn pointing_loss_db(pattern: &GainPattern, off_boresight_rad: f64, frequency
     // Negative infinity minus negative infinity is NaN (both gains hit the
     // gain_dbi fail-safe); the contract is never-NaN, so fail safe to the
     // no-closure direction.
-    if loss_db.is_nan() { f64::INFINITY } else { loss_db }
+    if loss_db.is_nan() {
+        f64::INFINITY
+    } else {
+        loss_db
+    }
 }
 
 /// Attitude-driven spacecraft-antenna pointing: an [`AttitudeSource`]

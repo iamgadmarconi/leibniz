@@ -1,6 +1,7 @@
 pub mod attitude;
 pub mod comms;
 pub mod constellation;
+pub mod fov;
 pub mod objectives;
 pub mod power;
 pub mod recipes;

@@ -206,7 +206,12 @@ pub(crate) fn prepare_dynamics(
     })
 }
 
-fn align_state_layout(
+/// Align a freshly built model to the requested state layout (the ONLY
+/// auto-promotion is `Translational6` to `TranslationalMass7` via
+/// `MassAugmentedDynamics`). `pub(crate)` so the M6 coupled AOCS simulation
+/// service (`adcs/simulation/service.rs`) reuses the same single promotion
+/// seam when building its mass-carrying two-body truth base.
+pub(crate) fn align_state_layout(
     model: Box<dyn PropagationDynamics>,
     state_layout: StateLayout,
 ) -> LeibnizResult<Box<dyn PropagationDynamics>> {

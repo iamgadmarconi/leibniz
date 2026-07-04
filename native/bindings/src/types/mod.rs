@@ -7,11 +7,13 @@
 //! across the Python/Rust boundary; the compute entry points live in
 //! [`crate::modules`].
 
+pub(crate) mod adcs;
 pub mod analysis;
 pub mod comms;
 pub mod dynamics;
 pub mod environment;
 pub mod mission;
+pub(crate) mod rpo;
 pub mod runtime;
 
 use pyo3::{prelude::*, types::PyModule};

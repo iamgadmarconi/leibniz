@@ -58,8 +58,16 @@ mod tests {
             accepted_steps: 2,
             rejected_steps: 0,
         };
-        Trajectory::new(times, states, 6, frame, UnitSystem::DimensionalKm, meta, None)
-            .expect("test trajectory builds")
+        Trajectory::new(
+            times,
+            states,
+            6,
+            frame,
+            UnitSystem::DimensionalKm,
+            meta,
+            None,
+        )
+        .expect("test trajectory builds")
     }
 
     /// FROZEN epoch-anchoring rule: with `epoch_et` set the span is

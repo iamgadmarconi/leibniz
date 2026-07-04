@@ -293,7 +293,11 @@ mod tests {
     fn report_hand_oracle_pairs_and_statuses() {
         // geometric:  [0,100]   [200,300]      [400,500]
         // achieved:  [-10,100]  [210,250]                  [600,650]
-        let geometric = vec![window(0.0, 100.0), window(200.0, 300.0), window(400.0, 500.0)];
+        let geometric = vec![
+            window(0.0, 100.0),
+            window(200.0, 300.0),
+            window(400.0, 500.0),
+        ];
         let achieved = vec![
             window(-10.0, 100.0),
             window(210.0, 250.0),
@@ -462,10 +466,7 @@ mod tests {
         let report = achieved_vs_geometric(&geometric, &achieved, 0.0);
         assert_eq!(
             report.lost_intervals,
-            vec![
-                (10.0, 10.0 + edge_tol_s),
-                (100.0 - 2.0 * edge_tol_s, 100.0)
-            ]
+            vec![(10.0, 10.0 + edge_tol_s), (100.0 - 2.0 * edge_tol_s, 100.0)]
         );
 
         // A fully Lost window is unaffected by the filter (its one
