@@ -13,6 +13,11 @@
 //! capacity with setup/teardown gaps. All carry an optional
 //! `rf_propagation` block (C3) selecting the atmospheric RF propagation
 //! model; absent means free space only (the C1/C2 behavior).
+//! `comms-contacts` (station mode) and `simulate-comms` additionally
+//! carry an optional `attitude` block (C9): inline sampled attitude
+//! telemetry driving spacecraft-antenna pointing; absent means ideal
+//! pointing (the exact C1-C8 behavior). `comms-schedule` carries NO
+//! attitude block (documented v1 deferral).
 //!
 //! As with every DTO in this crate, these do only string-enum parsing; all
 //! structural validation is delegated to the core validated constructors.
@@ -426,6 +431,36 @@ fn default_rain_height_km() -> f64 {
     4.0
 }
 
+/// Optional post-hoc attitude telemetry (C9): the `AdcsTelemetryView`-shaped
+/// attitude channel (`times_s` plus `q_true_bi`) driving attitude-dependent
+/// spacecraft-antenna pointing.
+///
+/// v1 input is this INLINE sample array. Documented deferrals: a separate
+/// telemetry FILE reference and an inline simulate-adcs-style spec are NOT
+/// accepted in v1 — no adcs operation surface exists at ADCS milestone M4;
+/// revisit when the ADCS branch lands its simulate surface.
+///
+/// Quaternions and times pass through UNCHANGED (the deg-in/rad-in-core
+/// convention does not apply here); all structural validation (channel
+/// lengths, monotonic times, unit quaternions, finite epoch) is delegated
+/// to the core `TelemetryAttitudeSource::from_samples` constructor.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AttitudeTelemetryDto {
+    /// Sample times, seconds, strictly increasing; relative to
+    /// `epoch_et_s`.
+    pub times_s: Vec<f64>,
+    /// Body-to-inertial quaternion per sample, scalar-first Hamilton
+    /// `[qw, qx, qy, qz]`, unit within 1e-9, parallel to `times_s`.
+    pub q_true_bi: Vec<[f64; 4]>,
+    /// Absolute TDB `et` offset (seconds past J2000) added to every
+    /// `times_s` entry; defaults to 0.0, meaning `times_s` are already
+    /// absolute `et`.
+    #[serde(default)]
+    pub epoch_et_s: f64,
+}
+
 /// Top-level mirror DTO for the `comms-contacts` operation (C2):
 /// RF-feasible contact windows (elevation AND link closure AND optional
 /// extra constraints through the access engine) plus a per-sample
@@ -506,6 +541,14 @@ pub struct CommsContactsDto {
     /// Optional root-finder / TCA tuning for the access engine.
     #[serde(default)]
     pub config: Option<AccessConfigDto>,
+    /// Optional C9 attitude telemetry: attitude-driven pointing of the
+    /// SPACECRAFT antenna — downlink rotates the transmit boresight,
+    /// uplink the receive boresight; the ground antenna always tracks
+    /// ideally. Absent means ideal pointing — the exact C1-C8 behavior,
+    /// regression-locked. Station mode only: relay mode rejects the
+    /// block in v1 (the relay ground legs are frozen ideal-pointing).
+    #[serde(default)]
+    pub attitude: Option<AttitudeTelemetryDto>,
 }
 
 /// Bent-pipe relay path block (C5, relay mode of `comms-contacts`): an
@@ -597,9 +640,10 @@ pub enum RelayEndDto {
 ///
 /// v1 scope (FROZEN): a SINGLE ground DOWNLINK feeding the onboard
 /// recorder — uplink-driven and relay-fed simulations are documented
-/// deferrals — with IDEAL POINTING (the C9 attitude seam). The optional
-/// C7 `power` block gates the transmit side; absent means ungated, the
-/// exact C6 behavior (regression-locked).
+/// deferrals. The optional C9 `attitude` block drives spacecraft-antenna
+/// pointing; absent means ideal pointing (the exact C1-C8 behavior,
+/// regression-locked). The optional C7 `power` block gates the transmit
+/// side; absent means ungated, the exact C6 behavior (regression-locked).
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -675,6 +719,13 @@ pub struct SimulateCommsDto {
     /// Optional root-finder / TCA tuning for the access engine.
     #[serde(default)]
     pub config: Option<AccessConfigDto>,
+    /// Optional C9 attitude telemetry: attitude-driven pointing of the
+    /// SPACECRAFT antenna — downlink rotates the transmit boresight,
+    /// uplink the receive boresight (v1 accepts only downlink here); the
+    /// ground antenna always tracks ideally. Absent means ideal pointing
+    /// — the exact C1-C8 behavior, regression-locked.
+    #[serde(default)]
+    pub attitude: Option<AttitudeTelemetryDto>,
 }
 
 fn default_overhead_efficiency() -> f64 {
@@ -694,8 +745,11 @@ fn default_overhead_efficiency() -> f64 {
 ///
 /// Deliberate v1 omissions (documented deferrals, kept to the
 /// `comms-contacts` surface): NO `extra_constraints`, NO
-/// `tracking_limits`, and NO relay sources — a schedule is built from
-/// direct spacecraft-to-ground opportunities only.
+/// `tracking_limits`, NO relay sources — a schedule is built from
+/// direct spacecraft-to-ground opportunities only — and NO C9
+/// `attitude` block (schedule opportunities stay ideal-pointing in v1;
+/// attitude-driven pointing lives on the `comms-contacts` and
+/// `simulate-comms` surfaces).
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

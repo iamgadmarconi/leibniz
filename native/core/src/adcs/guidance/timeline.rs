@@ -204,6 +204,7 @@ mod tests {
             nav,
             orbit_r_i_km: [radius_km, 0.0, 0.0],
             orbit_v_i_km_s: [0.0, (MU_EARTH_KM3_S2 / radius_km).sqrt(), 0.0],
+            targets: None,
         }
     }
 

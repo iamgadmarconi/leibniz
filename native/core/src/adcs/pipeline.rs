@@ -7,11 +7,13 @@
 //! adding, removing, or reordering one sensor — or a dropout that skips
 //! draws — never perturbs any other sensor's noise sequence.
 
+use std::sync::Arc;
+
 use super::{
     allocation::{AllocationResult, TorqueAllocator},
     control::{AttitudeController, ControlInputs, ControllerOutput},
     estimation::{AttitudeEstimator, AttitudeTruth, NavigationState},
-    guidance::{AttitudeReference, GuidanceContext, ModeManager},
+    guidance::{AttitudeReference, GuidanceContext, GuidanceTargetQuery, ModeManager},
     sensors::{AttitudeSensor, Measurement},
 };
 use crate::{
@@ -64,6 +66,11 @@ pub struct FswPipeline {
     controller: Box<dyn AttitudeController>,
     /// Torque allocator mapping controller outputs onto actuator commands.
     allocator: Box<dyn TorqueAllocator>,
+    /// Optional guidance environment facet (C9): inertial target
+    /// kinematics for the closed-loop tracking modes, handed to every
+    /// tick's [`GuidanceContext`]. `None` means no tracking mode may be
+    /// active (the modes fail loudly).
+    guidance_targets: Option<Arc<dyn GuidanceTargetQuery>>,
 }
 
 impl FswPipeline {
@@ -114,7 +121,18 @@ impl FswPipeline {
             mode_manager,
             controller,
             allocator,
+            guidance_targets: None,
         })
+    }
+
+    /// Attach the guidance environment facet (C9 builder): the closed-loop
+    /// tracking modes (`GroundStationTrack` / `TargetTrack`) resolve their
+    /// target kinematics through it per tick. Without it the facet slot in
+    /// the [`GuidanceContext`] stays `None` — the exact pre-C9 behavior —
+    /// and any tracking mode fails loudly on its first tick.
+    pub fn with_guidance_targets(mut self, targets: Arc<dyn GuidanceTargetQuery>) -> Self {
+        self.guidance_targets = Some(targets);
+        self
     }
 
     /// Initialize ALL stateful stages at the simulation start time: the mode
@@ -179,6 +197,7 @@ impl FswPipeline {
             nav: &nav,
             orbit_r_i_km: truth.position_i_km,
             orbit_v_i_km_s: truth.velocity_i_km_s,
+            targets: self.guidance_targets.as_deref(),
         };
         let (reference, mode_transition) = self.mode_manager.resolve(&ctx)?;
         if mode_transition.is_some() {
@@ -249,6 +268,7 @@ impl FswPipeline {
             nav: &nav,
             orbit_r_i_km: truth.position_i_km,
             orbit_v_i_km_s: truth.velocity_i_km_s,
+            targets: self.guidance_targets.as_deref(),
         };
         self.mode_manager.active_reference(&ctx)
     }

@@ -81,6 +81,30 @@
 //! link-closed intervals; absent means ungated (the exact C6/C7
 //! behavior, regression-locked).
 //!
+//! C9 wires the optional `attitude` block into `comms-contacts` (station
+//! mode) and `simulate-comms`: the inline attitude telemetry lowers ONCE
+//! onto a shared [`TelemetryAttitudeSource`] (core is the single
+//! validation source; quaternions and `et` seconds pass through
+//! unchanged) and drives the SPACECRAFT antenna on the
+//! direction-resolved pointed end (downlink = transmit boresight, uplink
+//! = receive boresight; the ground antenna always tracks ideally).
+//! `comms-contacts` runs the contact search TWICE per terminal — once
+//! with `attitude: None` (the GEOMETRIC ideal-pointing baseline) and
+//! once attitude-driven (the ACHIEVED result) — and pairs the window
+//! lists through [`achieved_vs_geometric`] with the access config
+//! `brent_tol_s` as the edge tolerance: contact and sample rows ALWAYS
+//! carry the achieved run, sample rows gain the `off_boresight_rad` /
+//! `pointing_loss_db` explicit-null columns (the C4 fixed-column-set
+//! precedent), and attitude-enabled runs add per-station
+//! `geometric_contact` and `lost_interval` rows plus the per-station
+//! efficiency summary. `simulate-comms` places the lowered source into
+//! its [`ContactRequest`] with NO geometric double-run (the recorder
+//! march consumes achieved windows/rates by construction); both
+//! top-level jsons carry `attitude_enabled`. Relay mode REJECTS the
+//! attitude block and `comms-schedule` carries none (documented v1
+//! deferrals). Absent attitude means ideal pointing — the exact C1-C8
+//! behavior, regression-locked.
+//!
 //! The operations resolve real body rotations (station geometry), so they
 //! require a full SPICE backend; the analytic `NullSpice` backend is
 //! rejected up front with an actionable message.
@@ -90,7 +114,8 @@ use std::sync::Arc;
 use native_core::{
     analysis::{
         access::{AccessConstraint, AccessWindow, OcclusionConstraint},
-        comms::per_pass_volume,
+        adcs::{AttitudeSource, TelemetryAttitudeSource},
+        comms::{AchievedContactReport, PairStatus, achieved_vs_geometric, per_pass_volume},
         coverage::GroundStationSpec,
     },
     comms::{
@@ -127,11 +152,11 @@ use crate::{
     dto::{
         analysis::{AccessConfigDto, AnalysisPropagationDto},
         comms::{
-            AcmDto, AntennaDto, CommsContactsDto, CommsLinkBudgetDto, CommsScheduleDto,
-            CommsSubsystemDto, DataGenerationDto, GainPatternDto, GroundTerminalDto,
-            LinkDirectionDto, LinkSelectionDto, ModemDto, PolarizationDto, PowerDto,
-            RainPolarizationDto, ReceiverDto, ReceiverNoiseDto, RecorderDto, RelayDto, RelayEndDto,
-            RelayLegDto, RfPropagationDto, ScheduleSpacecraftDto, SimulateCommsDto,
+            AcmDto, AntennaDto, AttitudeTelemetryDto, CommsContactsDto, CommsLinkBudgetDto,
+            CommsScheduleDto, CommsSubsystemDto, DataGenerationDto, GainPatternDto,
+            GroundTerminalDto, LinkDirectionDto, LinkSelectionDto, ModemDto, PolarizationDto,
+            PowerDto, RainPolarizationDto, ReceiverDto, ReceiverNoiseDto, RecorderDto, RelayDto,
+            RelayEndDto, RelayLegDto, RfPropagationDto, ScheduleSpacecraftDto, SimulateCommsDto,
             SolarArrayPointingDto, TrackingLimitsDto, TransmitterDto, TransponderDto,
         },
     },
@@ -464,6 +489,36 @@ fn tracking_limits_into_core(dto: TrackingLimitsDto) -> Result<TrackingLimits, C
         .validate()
         .map_err(|e| CliError::from(e).at("/spec/tracking_limits"))?;
     Ok(limits)
+}
+
+/// Lower the optional C9 attitude-telemetry block onto a shared
+/// [`AttitudeSource`] (an [`Arc`], because station mode hands one clone
+/// per terminal to the achieved contact search). Core is the SINGLE
+/// validation source: channel lengths, strictly increasing times, unit
+/// quaternions (within 1e-9), and the finite epoch all reject inside
+/// [`TelemetryAttitudeSource::from_samples`] with field-naming messages;
+/// errors anchor at `path` (`/spec/attitude` on both operations).
+fn attitude_into_core(
+    dto: AttitudeTelemetryDto,
+    path: &str,
+) -> Result<Arc<dyn AttitudeSource>, CliError> {
+    let source = TelemetryAttitudeSource::from_samples(dto.times_s, dto.q_true_bi, dto.epoch_et_s)
+        .map_err(|e| CliError::from(e).at(path))?;
+    Ok(Arc::new(source))
+}
+
+/// Reject the C9 attitude block in relay mode (FROZEN v1 scope: the
+/// relay ground legs are ideal-pointing). Both `run` and `validate` call
+/// this BEFORE dispatching to the relay path.
+fn validate_relay_attitude_rejection(dto: &CommsContactsDto) -> Result<(), CliError> {
+    if dto.relay.is_some() && dto.attitude.is_some() {
+        return Err(CliError::validation(
+            "comms-contacts relay mode does not support attitude in v1; the relay ground legs \
+             are frozen ideal-pointing",
+        )
+        .at("/spec/attitude"));
+    }
+    Ok(())
 }
 
 /// Check an explicit `central_mu_km3_s2` DTO value: it must be finite and
@@ -1423,12 +1478,15 @@ pub struct ContactRowDto {
 
 /// One evaluated contact instant (`kind = "sample"`), tagged with the
 /// terminal's station id. Mirror of [`ContactSamplePoint`]: topocentric
-/// geometry, the C4 Doppler/modem columns, and the link margin.
+/// geometry, the C4 Doppler/modem columns, the C9 pointing columns, and
+/// the link margin.
 ///
 /// The two modem columns serialize as EXPLICIT nulls when the modem block
 /// is absent (no `skip_serializing_if`): rows stay self-describing with a
 /// fixed column set — a deliberate contrast with the `max_elevation_rad`
-/// contact-window field, which omits its key when absent.
+/// contact-window field, which omits its key when absent. The two C9
+/// pointing columns (`off_boresight_rad`, `pointing_loss_db`) follow the
+/// same explicit-null precedent when the attitude block is absent.
 #[derive(Debug, Serialize)]
 pub struct ContactSampleRowDto {
     /// Row discriminator, always `"sample"`.
@@ -1462,6 +1520,13 @@ pub struct ContactSampleRowDto {
     /// Atmospheric loss, dB (elevation and frequency dependent; 0.0 under
     /// `free_space_only`).
     pub atmospheric_db: f64,
+    /// Spacecraft-antenna off-boresight angle, rad (C9); null when the
+    /// run carried no attitude block (ideal pointing — the pre-C9
+    /// behavior).
+    pub off_boresight_rad: Option<f64>,
+    /// Pointing loss applied at this instant, dB (C9); null when the run
+    /// carried no attitude block.
+    pub pointing_loss_db: Option<f64>,
     /// Whether the sample sits at or above the station's minimum
     /// elevation mask (below it the free-space margin is physically
     /// meaningless — e.g. through-the-planet geometry — and the link can
@@ -1497,31 +1562,115 @@ fn contact_sample_row(station_id: &str, s: &ContactSamplePoint) -> ContactSample
         achieved_info_rate_bps: s.achieved_info_rate_bps,
         margin_db: s.margin_db,
         atmospheric_db: s.atmospheric_db,
+        off_boresight_rad: s.off_boresight_rad,
+        pointing_loss_db: s.pointing_loss_db,
         above_min_elevation: s.above_min_elevation,
     }
 }
 
+/// One ideal-pointing contact window of an attitude-enabled run
+/// (`kind = "geometric_contact"`): the exact [`ContactRowDto`] field set
+/// with the `kind` discriminator swapped. Only emitted when the run
+/// carried an attitude block.
+fn geometric_contact_row(station_id: &str, w: &AccessWindow) -> ContactRowDto {
+    ContactRowDto {
+        kind: "geometric_contact".to_string(),
+        ..contact_row(station_id, w)
+    }
+}
+
+/// One interval of geometric contact lost to pointing
+/// (`kind = "lost_interval"`), from the achieved-vs-geometric report's
+/// set difference (strictly positive length only, time order). Only
+/// emitted when the run carried an attitude block.
+#[derive(Debug, Serialize)]
+pub struct LostIntervalRowDto {
+    /// Row discriminator, always `"lost_interval"`.
+    pub kind: String,
+    /// Station id of the terminal this lost interval belongs to.
+    pub station_id: String,
+    /// Interval start epoch (TDB seconds past J2000).
+    pub start_epoch_et_s: f64,
+    /// Interval end epoch (TDB seconds past J2000).
+    pub end_epoch_et_s: f64,
+    /// Interval duration (seconds).
+    pub duration_s: f64,
+}
+
+/// The C9 attitude-comparison block of one station: the ideal-pointing
+/// GEOMETRIC windows (the `attitude: None` baseline run) plus the
+/// [`achieved_vs_geometric`] report pairing the attitude-driven windows
+/// against them.
+struct StationAttitudeReport {
+    /// Ideal-pointing contact windows, in window order.
+    geometric_windows: Vec<AccessWindow>,
+    /// Report over `geometric_windows` vs the achieved windows.
+    report: AchievedContactReport,
+}
+
+/// Per-station input to [`build_comms_contacts_output`]: the station id,
+/// the contact result whose windows and samples the rows ALWAYS carry
+/// (the ACHIEVED attitude-driven result when the run carried an attitude
+/// block; the plain single-run result otherwise), and the optional C9
+/// attitude-comparison block (present iff attitude was enabled).
+struct StationContactData {
+    station_id: String,
+    result: ContactResult,
+    attitude: Option<StationAttitudeReport>,
+}
+
 /// Build the `comms-contacts` output from the per-terminal results (input
 /// order preserved). Row order: for each terminal, all contact rows
-/// (window order) then all sample rows (time order); the `kind` field
-/// discriminates. The top-level json carries only counts and the
-/// per-station summary (no duplicated row vectors), mirroring
-/// `build_access_output`.
+/// (window order), then — attitude-enabled runs only — all
+/// `geometric_contact` rows (window order) and all `lost_interval` rows
+/// (time order), then all sample rows (time order); the `kind` field
+/// discriminates. Contact and sample rows ALWAYS carry the achieved
+/// (attitude-driven) result. The top-level json carries only counts, the
+/// `attitude_enabled` flag, and the per-station summary (no duplicated
+/// row vectors), mirroring `build_access_output`; the top-level
+/// `contact_count` / `sample_count` stay achieved-only. When attitude is
+/// enabled, each per-station summary gains `geometric_contact_count`,
+/// `geometric_total_duration_s`, `achieved_total_duration_s`,
+/// `efficiency`, and the `degraded_count` / `lost_count` pair-status
+/// counts from the report.
 fn build_comms_contacts_output(
     direction: LinkDirection,
     modem_enabled: bool,
     tracking_limits_enabled: bool,
-    station_results: &[(String, ContactResult)],
+    attitude_enabled: bool,
+    station_results: &[StationContactData],
 ) -> Result<OperationOutput, CliError> {
     let mut rows: Vec<Value> = Vec::new();
     let mut stations: Vec<Value> = Vec::with_capacity(station_results.len());
     let mut contact_count = 0usize;
     let mut sample_count = 0usize;
-    for (station_id, result) in station_results {
+    for station in station_results {
+        let station_id = &station.station_id;
+        let result = &station.result;
         for window in &result.windows {
             rows.push(
                 serde_json::to_value(contact_row(station_id, window)).map_err(CliError::from)?,
             );
+        }
+        if let Some(attitude) = &station.attitude {
+            for window in &attitude.geometric_windows {
+                rows.push(
+                    serde_json::to_value(geometric_contact_row(station_id, window))
+                        .map_err(CliError::from)?,
+                );
+            }
+            for &(start_et_s, end_et_s) in &attitude.report.lost_intervals {
+                rows.push(
+                    serde_json::to_value(LostIntervalRowDto {
+                        kind: "lost_interval".to_string(),
+                        station_id: station_id.clone(),
+                        start_epoch_et_s: start_et_s,
+                        end_epoch_et_s: end_et_s,
+                        duration_s: end_et_s - start_et_s,
+                    })
+                    .map_err(CliError::from)?,
+                );
+            }
         }
         for sample in &result.series {
             rows.push(
@@ -1532,11 +1681,43 @@ fn build_comms_contacts_output(
         contact_count += result.windows.len();
         sample_count += result.series.len();
         let total_contact_duration_s: f64 = result.windows.iter().map(|w| w.duration_s).sum();
-        stations.push(json!({
+        let mut summary = json!({
             "station_id": station_id,
             "contact_count": result.windows.len(),
             "total_contact_duration_s": total_contact_duration_s,
-        }));
+        });
+        if let Some(attitude) = &station.attitude {
+            let report = &attitude.report;
+            let degraded_count = report
+                .pairs
+                .iter()
+                .filter(|p| p.status == PairStatus::Degraded)
+                .count();
+            let lost_count = report
+                .pairs
+                .iter()
+                .filter(|p| p.status == PairStatus::Lost)
+                .count();
+            let entries = summary
+                .as_object_mut()
+                .expect("the station summary literal is an object");
+            entries.insert(
+                "geometric_contact_count".to_string(),
+                json!(attitude.geometric_windows.len()),
+            );
+            entries.insert(
+                "geometric_total_duration_s".to_string(),
+                json!(report.geometric_total_s),
+            );
+            entries.insert(
+                "achieved_total_duration_s".to_string(),
+                json!(report.achieved_total_s),
+            );
+            entries.insert("efficiency".to_string(), json!(report.efficiency));
+            entries.insert("degraded_count".to_string(), json!(degraded_count));
+            entries.insert("lost_count".to_string(), json!(lost_count));
+        }
+        stations.push(summary);
     }
     let json = json!({
         "ok": true,
@@ -1544,6 +1725,7 @@ fn build_comms_contacts_output(
         "direction": direction.as_str(),
         "modem_enabled": modem_enabled,
         "tracking_limits_enabled": tracking_limits_enabled,
+        "attitude_enabled": attitude_enabled,
         "station_count": station_results.len(),
         "contact_count": contact_count,
         "sample_count": sample_count,
@@ -1941,6 +2123,15 @@ pub fn run_comms_link_budget(
 /// with the resolved `mu` and the terminal station's parent body — is
 /// appended AFTER the shared lowered extra constraints for that
 /// terminal's compute call.
+///
+/// C9: relay mode rejects the `attitude` block up front (frozen v1). In
+/// station mode the block lowers ONCE onto a shared
+/// [`TelemetryAttitudeSource`]; when present, EACH terminal runs
+/// [`ContactService::compute`] TWICE — once with `attitude: None` (the
+/// GEOMETRIC ideal-pointing baseline) and once with a clone of the
+/// shared source (the ACHIEVED result the rows carry) — and the window
+/// lists pair through [`achieved_vs_geometric`] with the access config
+/// `brent_tol_s` as the edge tolerance.
 pub fn run_comms_contacts(
     spec: Value,
     ctx: Context<'_>,
@@ -1950,8 +2141,10 @@ pub fn run_comms_contacts(
     let dto: CommsContactsDto =
         serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
     // C5 mode selection FIRST: exactly one of `link` (station mode) /
-    // `relay` (relay mode) must be present.
+    // `relay` (relay mode) must be present. C9: relay mode rejects the
+    // attitude block (frozen v1) BEFORE dispatching to the relay path.
     validate_mode_exclusivity(&dto)?;
+    validate_relay_attitude_rejection(&dto)?;
     if dto.relay.is_some() {
         return run_comms_contacts_relay(dto, ctx);
     }
@@ -1993,6 +2186,18 @@ pub fn run_comms_contacts(
         .map(tracking_limits_into_core)
         .transpose()?;
     let tracking_limits_enabled = tracking_limits.is_some();
+    // C9: lower the attitude block ONCE onto a shared source; each
+    // terminal's achieved run clones the `Arc`.
+    let attitude: Option<Arc<dyn AttitudeSource>> = dto
+        .attitude
+        .map(|a| attitude_into_core(a, "/spec/attitude"))
+        .transpose()?;
+    let attitude_enabled = attitude.is_some();
+    // One lowered access config shared by every per-terminal request; its
+    // `brent_tol_s` doubles as the achieved-vs-geometric edge tolerance
+    // (window edges are Brent-refined to exactly that tolerance).
+    let access_config = access_config_into_core(dto.config.clone());
+    let edge_tol_s = access_config.brent_tol_s;
 
     let (trajectory, scenario) = propagate_trajectory(dto.propagation, ctx)?;
     // Extract the central-body name before dropping the scenario: the
@@ -2027,7 +2232,7 @@ pub fn run_comms_contacts(
     let constraint_refs: Vec<&dyn AccessConstraint> =
         owned_constraints.iter().map(|c| c.as_ref()).collect();
 
-    let mut station_results: Vec<(String, ContactResult)> = Vec::with_capacity(terminals.len());
+    let mut station_results: Vec<StationContactData> = Vec::with_capacity(terminals.len());
     for terminal in terminals {
         let station_id = terminal.station().id.clone();
         // C4 tracking-limits gate: ONE per-terminal constraint at that
@@ -2093,16 +2298,51 @@ pub fn run_comms_contacts(
                 modem: modem.clone(),
             },
             closure_threshold_db: dto.closure_threshold_db,
-            access_config: access_config_into_core(dto.config.clone()),
+            access_config: access_config.clone(),
+            // The GEOMETRIC ideal-pointing baseline; the C9 achieved run
+            // below overrides this with a clone of the shared source.
+            attitude: None,
         };
-        let result =
-            ContactService::compute(request, &per_terminal_refs, ctx).map_err(CliError::from)?;
-        station_results.push((station_id, result));
+        match &attitude {
+            // No attitude block: the single ideal-pointing run (the exact
+            // C1-C8 behavior, regression-locked).
+            None => {
+                let result = ContactService::compute(request, &per_terminal_refs, ctx)
+                    .map_err(CliError::from)?;
+                station_results.push(StationContactData {
+                    station_id,
+                    result,
+                    attitude: None,
+                });
+            }
+            // C9: TWO runs per terminal — the ideal-pointing GEOMETRIC
+            // baseline, then the attitude-driven ACHIEVED result the rows
+            // carry — paired through the achieved-vs-geometric report.
+            Some(source) => {
+                let geometric = ContactService::compute(request.clone(), &per_terminal_refs, ctx)
+                    .map_err(CliError::from)?;
+                let mut achieved_request = request;
+                achieved_request.attitude = Some(Arc::clone(source));
+                let achieved = ContactService::compute(achieved_request, &per_terminal_refs, ctx)
+                    .map_err(CliError::from)?;
+                let report =
+                    achieved_vs_geometric(&geometric.windows, &achieved.windows, edge_tol_s);
+                station_results.push(StationContactData {
+                    station_id,
+                    result: achieved,
+                    attitude: Some(StationAttitudeReport {
+                        geometric_windows: geometric.windows,
+                        report,
+                    }),
+                });
+            }
+        }
     }
     build_comms_contacts_output(
         direction,
         modem_enabled,
         tracking_limits_enabled,
+        attitude_enabled,
         &station_results,
     )
 }
@@ -2338,14 +2578,16 @@ pub struct SimulateCommsStepRowDto {
 /// contact window IN ORDER (with the per-pass downlinked volume from
 /// [`per_pass_volume`]), then one `step` row per telemetry sample; step
 /// rows carry the four C7 power columns iff the telemetry power group is
-/// non-empty. The top-level json carries counts and the scalar summary
-/// ONLY (no duplicated row vectors — the frozen convention, mirroring
-/// `build_access_output`); the C7 `transmit_gate_event_count` key is
-/// always present, and `transmit_gate_events` is the (possibly empty)
-/// event array — gate events are few and are summary data, not rows, so
-/// the no-duplicated-row-vector convention is respected.
+/// non-empty. The top-level json carries counts, the C9
+/// `attitude_enabled` flag, and the scalar summary ONLY (no duplicated
+/// row vectors — the frozen convention, mirroring `build_access_output`);
+/// the C7 `transmit_gate_event_count` key is always present, and
+/// `transmit_gate_events` is the (possibly empty) event array — gate
+/// events are few and are summary data, not rows, so the
+/// no-duplicated-row-vector convention is respected.
 fn build_simulate_comms_output(
     response: &CommsSimulationResponse,
+    attitude_enabled: bool,
 ) -> Result<OperationOutput, CliError> {
     let volumes =
         per_pass_volume(&response.telemetry, &response.windows).map_err(CliError::from)?;
@@ -2403,6 +2645,7 @@ fn build_simulate_comms_output(
     let json = json!({
         "ok": true,
         "operation": "simulate-comms",
+        "attitude_enabled": attitude_enabled,
         "pass_count": summary.pass_count,
         "sample_count": summary.sample_count,
         "total_generated_bits": summary.total_generated_bits,
@@ -2421,16 +2664,21 @@ fn build_simulate_comms_output(
 
 /// Deserialize, lower, run, and shape the `simulate-comms` operation
 /// (C6): one ground DOWNLINK draining the onboard recorder over its
-/// RF-feasible contacts (v1: ideal pointing; the optional C7 `power`
-/// block gates the transmit side — absent means ungated, the exact C6
-/// behavior).
+/// RF-feasible contacts (the optional C7 `power` block gates the
+/// transmit side — absent means ungated, the exact C6 behavior; the
+/// optional C9 `attitude` block drives spacecraft-antenna pointing —
+/// absent means ideal pointing, the exact C1-C8 behavior).
 ///
 /// The contact search lowers exactly like `run_comms_link_budget` (one
 /// terminal; the FROZEN C4 central-mu precedence; the trajectory span as
 /// the default time window), wraps the [`LinkBudgetRequest`] in a
-/// [`ContactRequest`], and hands [`ContactSource::Ground`] plus the
-/// lowered generation profile / recorder spec to
-/// [`CommsSimulationService`] for the deterministic data-flow march.
+/// [`ContactRequest`] (carrying the lowered C9 attitude source when
+/// present), and hands [`ContactSource::Ground`] plus the lowered
+/// generation profile / recorder spec to [`CommsSimulationService`] for
+/// the deterministic data-flow march. There is NO geometric double-run
+/// on this surface: the recorder march consumes the achieved
+/// windows/rates by construction; the achieved-vs-geometric comparison
+/// lives on the `comms-contacts` report.
 pub fn run_simulate_comms(
     spec: Value,
     ctx: Context<'_>,
@@ -2458,6 +2706,13 @@ pub fn run_simulate_comms(
     let direction = direction_into_core(&direction);
     let rf_propagation = rf_propagation_into_core(dto.rf_propagation);
     let modem = dto.modem.map(modem_into_core).transpose()?;
+    // C9: lower the optional attitude block onto the shared source the
+    // ContactRequest below carries.
+    let attitude: Option<Arc<dyn AttitudeSource>> = dto
+        .attitude
+        .map(|a| attitude_into_core(a, "/spec/attitude"))
+        .transpose()?;
+    let attitude_enabled = attitude.is_some();
 
     // The contact search needs the trajectory and — for the C4 central-mu
     // resolution — the scenario's central body name.
@@ -2491,6 +2746,7 @@ pub fn run_simulate_comms(
         link,
         closure_threshold_db: dto.closure_threshold_db,
         access_config: access_config_into_core(dto.config),
+        attitude,
     };
     let generation = generation_into_core(dto.generation, "/spec/generation")?;
     let recorder = recorder_into_core(dto.recorder, "/spec/recorder")?;
@@ -2516,15 +2772,16 @@ pub fn run_simulate_comms(
     };
 
     let response = CommsSimulationService::simulate(request, ctx).map_err(CliError::from)?;
-    build_simulate_comms_output(&response)
+    build_simulate_comms_output(&response, attitude_enabled)
 }
 
 /// Cheap structural validate-time mirror of [`run_simulate_comms`] (no
 /// `Context`, no propagation): the FROZEN downlink-only scope gate, the
 /// shared numeric checks (including the C8 schedule-interval pairs), the
-/// optional-block lowerings, the structural constructor lowering of both
-/// RF chains, single-terminal link-end resolution (reusing
-/// [`validate_contact_link_ends`] with a one-element slice), the
+/// optional-block lowerings (including the C9 attitude block through the
+/// core-validating [`attitude_into_core`]), the structural constructor
+/// lowering of both RF chains, single-terminal link-end resolution
+/// (reusing [`validate_contact_link_ends`] with a one-element slice), the
 /// generation/recorder lowerings, the optional C7 power block (its
 /// structural lowering plus the Context-free mirror of the core
 /// service's transmitter-key rule), and the propagation block last.
@@ -2543,6 +2800,11 @@ fn validate_simulate_comms(spec: Value) -> Result<(), CliError> {
     validate_rf_propagation(dto.rf_propagation)?;
     if let Some(modem) = dto.modem {
         modem_into_core(modem)?;
+    }
+    // C9: the structural attitude lowering (cheap, no Context; core is
+    // the single validation source).
+    if let Some(attitude) = dto.attitude {
+        attitude_into_core(attitude, "/spec/attitude")?;
     }
     if let Some(mu_km3_s2) = dto.central_mu_km3_s2 {
         validate_explicit_central_mu(mu_km3_s2)?;
@@ -3147,6 +3409,10 @@ fn run_comms_schedule(
                     },
                     closure_threshold_db: lowered.closure_threshold_db,
                     access_config: access_config_into_core(lowered.config.clone()),
+                    // C9 documented deferral: comms-schedule carries no
+                    // attitude block (opportunities stay ideal-pointing
+                    // in v1).
+                    attitude: None,
                 },
             });
         }
@@ -3264,8 +3530,11 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             let dto: CommsContactsDto =
                 serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
             // C5 mode selection FIRST: exactly one of `link` (station
-            // mode) / `relay` (relay mode) must be present.
+            // mode) / `relay` (relay mode) must be present. C9: relay
+            // mode rejects the attitude block (frozen v1) BEFORE
+            // dispatching to the relay path.
             validate_mode_exclusivity(&dto)?;
+            validate_relay_attitude_rejection(&dto)?;
             if dto.relay.is_some() {
                 return validate_comms_contacts_relay(dto);
             }
@@ -3337,6 +3606,11 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
             if let Some(limits) = dto.tracking_limits {
                 tracking_limits_into_core(limits)?;
             }
+            // C9: the structural attitude lowering (cheap, no Context;
+            // core is the single validation source).
+            if let Some(attitude) = dto.attitude {
+                attitude_into_core(attitude, "/spec/attitude")?;
+            }
             // Cheaply lower every extra constraint so unknown-registry-body
             // and empty-occluder-list errors surface at validate time; the
             // central-body *name* comes straight from the raw DTO (no
@@ -3382,7 +3656,16 @@ pub fn example(operation: &str) -> Option<Value> {
 /// end-to-end. The explicit `free_space_only` RF propagation block (C3)
 /// spells out the default zero-atmosphere chain, and the C4
 /// `tracking_limits` block gates each terminal's contact search on a
-/// 250 kHz receiver Doppler tracking bound.
+/// 250 kHz receiver Doppler tracking bound. The C9 `attitude` block is a
+/// minimal two-sample inline telemetry channel (identity attitude,
+/// `epoch_et_s` 0.0) exercising the attitude-driven pointing path
+/// through the validate chain (and the `roundtrip_examples` auto-test).
+/// Its `times_s` MUST cover the full propagation `t_eval_s` span
+/// (0..5400 s): with no explicit `time_span_et_s` the run defaults the
+/// link span to the trajectory span, and `ContactRequest::validate`
+/// rejects any span not contained in the attitude time bounds (a test
+/// pins this containment so the shipped example never fails at run
+/// time).
 fn comms_contacts_example() -> Value {
     json!({
         "schema_version": "1",
@@ -3446,6 +3729,11 @@ fn comms_contacts_example() -> Value {
             "tracking_limits": { "max_abs_doppler_hz": 250000.0 },
             "closure_threshold_db": 3.0,
             "extra_constraints": [{ "type": "occlusion", "bodies": ["earth"] }],
+            "attitude": {
+                "times_s": [0.0, 5400.0],
+                "q_true_bi": [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+                "epoch_et_s": 0.0
+            },
             "sample_step_s": 60.0
         }
     })
@@ -4036,6 +4324,52 @@ mod tests {
             .expect("canonical comms-contacts example spec should validate");
     }
 
+    /// Run-time containment guard the structural validate chain cannot see
+    /// (C9): with no explicit `time_span_et_s` the run defaults the link
+    /// span to the FULL trajectory span, and `ContactRequest::validate`
+    /// rejects any span not contained in the attitude time bounds — so the
+    /// shipped example's attitude channel must cover the whole propagation
+    /// `t_eval_s` grid or every real run of the canonical example fails at
+    /// run time (the `roundtrip_examples` auto-test never propagates the
+    /// trajectory, so it cannot catch this).
+    #[test]
+    fn comms_contacts_example_attitude_covers_default_time_span() {
+        let spec = contacts_example_spec();
+        let dto: CommsContactsDto =
+            serde_json::from_value(spec).expect("canonical example spec should deserialize");
+
+        let attitude = dto
+            .attitude
+            .expect("the canonical example carries the C9 attitude block");
+        let source =
+            attitude_into_core(attitude, "/spec/attitude").expect("attitude block should lower");
+        let (att_start, att_end) = source.time_bounds();
+
+        // The effective span the run would evaluate: the explicit
+        // time_span_et_s when present, otherwise the absolute trajectory
+        // span — scenario epoch plus the t_eval_s grid ends (the exact
+        // absolute_trajectory_span arithmetic for an epoch-anchored grid).
+        let (span_start, span_end) = match dto.time_span_et_s {
+            Some([start, end]) => (start, end),
+            None => {
+                let epoch_et_s = dto.propagation.scenario.epoch_et_s.unwrap_or(0.0);
+                let options = &comms_contacts_example()["spec"]["propagation"]["options"];
+                let t_eval = &options["t_eval_s"];
+                (
+                    epoch_et_s + t_eval["start"].as_f64().expect("t_eval start"),
+                    epoch_et_s + t_eval["stop"].as_f64().expect("t_eval stop"),
+                )
+            }
+        };
+
+        assert!(
+            span_start >= att_start && span_end <= att_end,
+            "the example's attitude time bounds ({att_start}, {att_end}) must contain the \
+             effective link time span ({span_start}, {span_end}): ContactRequest::validate \
+             rejects the run otherwise"
+        );
+    }
+
     #[test]
     fn validate_rejects_empty_terminals() {
         let mut spec = contacts_example_spec();
@@ -4254,7 +4588,18 @@ mod tests {
             // passthrough (0.0 would be indistinguishable from a dropped
             // field defaulting).
             atmospheric_db: 0.75,
+            off_boresight_rad: None,
+            pointing_loss_db: None,
             above_min_elevation: true,
+        }
+    }
+
+    /// Wrap a synthetic result as attitude-free per-station builder input.
+    fn station_data(station_id: &str, result: ContactResult) -> StationContactData {
+        StationContactData {
+            station_id: station_id.to_string(),
+            result,
+            attitude: None,
         }
     }
 
@@ -4266,8 +4611,8 @@ mod tests {
     #[test]
     fn contacts_output_orders_and_counts_rows() {
         let station_results = vec![
-            (
-                "dss-14".to_string(),
+            station_data(
+                "dss-14",
                 ContactResult {
                     windows: vec![
                         synthetic_window(100.0, 220.0, Some(0.9)),
@@ -4276,8 +4621,8 @@ mod tests {
                     series: vec![synthetic_sample(100.0, 3.5), synthetic_sample(160.0, 4.1)],
                 },
             ),
-            (
-                "dss-43".to_string(),
+            station_data(
+                "dss-43",
                 ContactResult {
                     windows: vec![synthetic_window(400.0, 700.0, None)],
                     // A below-mask sample: the free-space margin is still a
@@ -4291,9 +4636,14 @@ mod tests {
                 },
             ),
         ];
-        let out =
-            build_comms_contacts_output(LinkDirection::Downlink, false, false, &station_results)
-                .expect("output should build");
+        let out = build_comms_contacts_output(
+            LinkDirection::Downlink,
+            false,
+            false,
+            false,
+            &station_results,
+        )
+        .expect("output should build");
 
         assert_eq!(out.json["ok"], json!(true));
         assert_eq!(out.json["operation"], json!("comms-contacts"));
@@ -4545,16 +4895,21 @@ mod tests {
     /// verbatim in the streamed row JSON (no service run needed).
     #[test]
     fn contacts_row_carries_atmospheric_db() {
-        let station_results = vec![(
-            "dss-14".to_string(),
+        let station_results = vec![station_data(
+            "dss-14",
             ContactResult {
                 windows: vec![synthetic_window(100.0, 220.0, Some(0.9))],
                 series: vec![synthetic_sample(100.0, 3.5)],
             },
         )];
-        let out =
-            build_comms_contacts_output(LinkDirection::Downlink, false, false, &station_results)
-                .expect("output should build");
+        let out = build_comms_contacts_output(
+            LinkDirection::Downlink,
+            false,
+            false,
+            false,
+            &station_results,
+        )
+        .expect("output should build");
         let rows = out.rows.expect("rows should stream");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1]["kind"], json!("sample"));
@@ -5590,12 +5945,14 @@ mod tests {
                 sample_count: 5,
             },
         };
-        let out = build_simulate_comms_output(&response).expect("output should build");
+        let out = build_simulate_comms_output(&response, false).expect("output should build");
 
-        // Top-level json: ok, counts, the five summary totals, and the
-        // (always present) C7 gate-event summary ONLY.
+        // Top-level json: ok, counts, the C9 attitude flag, the five
+        // summary totals, and the (always present) C7 gate-event summary
+        // ONLY.
         assert_eq!(out.json["ok"], json!(true));
         assert_eq!(out.json["operation"], json!("simulate-comms"));
+        assert_eq!(out.json["attitude_enabled"], json!(false));
         assert_eq!(out.json["pass_count"], json!(1));
         assert_eq!(out.json["sample_count"], json!(5));
         assert_eq!(out.json["total_generated_bits"], json!(256.0));
@@ -5610,9 +5967,9 @@ mod tests {
         let top = out.json.as_object().expect("json should be an object");
         assert_eq!(
             top.len(),
-            11,
-            "the top-level json must carry counts, summary, and the gate-event \
-             summary only, got keys: {:?}",
+            12,
+            "the top-level json must carry counts, the attitude flag, summary, \
+             and the gate-event summary only, got keys: {:?}",
             top.keys().collect::<Vec<_>>()
         );
         assert!(
@@ -5949,7 +6306,7 @@ mod tests {
                 sample_count: 5,
             },
         };
-        let out = build_simulate_comms_output(&response).expect("output should build");
+        let out = build_simulate_comms_output(&response, false).expect("output should build");
 
         // Top-level json: the gate-event summary joins the C6 keys.
         assert_eq!(out.json["transmit_gate_event_count"], json!(1));
@@ -5960,9 +6317,9 @@ mod tests {
         let top = out.json.as_object().expect("json should be an object");
         assert_eq!(
             top.len(),
-            11,
-            "the top-level json must carry counts, summary, and the gate-event \
-             summary only, got keys: {:?}",
+            12,
+            "the top-level json must carry counts, the attitude flag, summary, \
+             and the gate-event summary only, got keys: {:?}",
             top.keys().collect::<Vec<_>>()
         );
 
@@ -6641,5 +6998,412 @@ mod tests {
             "message must name the operation, got: {}",
             err.message
         );
+    }
+
+    // ── attitude coupling (C9) ───────────────────────────────────────────────
+
+    /// A well-formed minimal attitude block (two identity-quaternion
+    /// samples, absolute times).
+    fn attitude_block() -> Value {
+        json!({
+            "times_s": [0.0, 5400.0],
+            "q_true_bi": [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+            "epoch_et_s": 0.0
+        })
+    }
+
+    /// An identity attitude quaternion for hand-built lowering cases.
+    const Q_ID: [f64; 4] = [1.0, 0.0, 0.0, 0.0];
+
+    /// C9 rejection surface: serde rejects unknown fields inside the
+    /// attitude block (`deny_unknown_fields`); the lowering — core as the
+    /// SINGLE validation source — rejects a channel length mismatch,
+    /// non-increasing times, a non-unit quaternion (norm 1.01), and a
+    /// non-finite epoch, every error anchored at `/spec/attitude` with a
+    /// message naming the offending field; relay mode plus attitude
+    /// rejects at `/spec/attitude` with the frozen message on BOTH the
+    /// validate and run paths, BEFORE dispatching to the relay path.
+    #[test]
+    fn attitude_dto_rejections() {
+        // serde: an unknown field inside the attitude block fails the
+        // deserialization of the whole spec (Parse at /spec, naming it).
+        let mut spec = contacts_example_spec();
+        spec["attitude"]["bogus"] = json!(1.0);
+        let err = validate("comms-contacts", spec)
+            .expect_err("an unknown attitude field must be rejected");
+        assert_eq!(err.kind, ErrorKind::Parse);
+        assert_eq!(err.path.as_deref(), Some("/spec"));
+        assert!(
+            err.message.contains("bogus"),
+            "message must name the unknown field, got: {}",
+            err.message
+        );
+        // The same rejection on the bare DTO (dto-level serde check).
+        let mut block = attitude_block();
+        block["bogus"] = json!(1.0);
+        let err = serde_json::from_value::<AttitudeTelemetryDto>(block)
+            .expect_err("deny_unknown_fields must hold on the attitude DTO");
+        assert!(
+            err.to_string().contains("bogus"),
+            "serde message must name the unknown field, got: {err}"
+        );
+
+        // Lowering rejections: each error carries /spec/attitude and a
+        // message naming the offending field (the core messages).
+        let cases: Vec<(AttitudeTelemetryDto, &str)> = vec![
+            // Channel length mismatch (2 times vs 1 quaternion).
+            (
+                AttitudeTelemetryDto {
+                    times_s: vec![0.0, 1.0],
+                    q_true_bi: vec![Q_ID],
+                    epoch_et_s: 0.0,
+                },
+                "q_bi",
+            ),
+            // Non-increasing times.
+            (
+                AttitudeTelemetryDto {
+                    times_s: vec![0.0, 0.0],
+                    q_true_bi: vec![Q_ID; 2],
+                    epoch_et_s: 0.0,
+                },
+                "times_s",
+            ),
+            // Non-unit quaternion (norm 1.01, well past the 1e-9
+            // tolerance).
+            (
+                AttitudeTelemetryDto {
+                    times_s: vec![0.0, 1.0],
+                    q_true_bi: vec![Q_ID, [1.01, 0.0, 0.0, 0.0]],
+                    epoch_et_s: 0.0,
+                },
+                "q_bi[1]",
+            ),
+            // Non-finite epoch (unreachable from JSON; the helper still
+            // guards it).
+            (
+                AttitudeTelemetryDto {
+                    times_s: vec![0.0, 1.0],
+                    q_true_bi: vec![Q_ID; 2],
+                    epoch_et_s: f64::NAN,
+                },
+                "epoch_et_s",
+            ),
+        ];
+        for (dto, needle) in cases {
+            let err = attitude_into_core(dto, "/spec/attitude")
+                .expect_err("the bad attitude block must be rejected by the core lowering");
+            assert_eq!(err.kind, ErrorKind::Validation);
+            assert_eq!(err.path.as_deref(), Some("/spec/attitude"));
+            assert!(
+                err.message.contains(needle),
+                "message must name '{needle}', got: {}",
+                err.message
+            );
+        }
+        // The non-unit case names the offending norm value too.
+        let err = attitude_into_core(
+            AttitudeTelemetryDto {
+                times_s: vec![0.0, 1.0],
+                q_true_bi: vec![Q_ID, [1.01, 0.0, 0.0, 0.0]],
+                epoch_et_s: 0.0,
+            },
+            "/spec/attitude",
+        )
+        .expect_err("a non-unit quaternion must be rejected");
+        assert!(
+            err.message.contains("1.01") && err.message.contains("unit quaternion"),
+            "message must name the value and the unit rule, got: {}",
+            err.message
+        );
+
+        // Relay mode plus attitude: the frozen v1 rejection, at
+        // /spec/attitude, on the validate path...
+        let mut spec = relay_spec();
+        spec["attitude"] = attitude_block();
+        let err = validate("comms-contacts", spec.clone())
+            .expect_err("relay mode plus attitude must be rejected");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/attitude"));
+        assert!(
+            err.message
+                .contains("relay mode does not support attitude in v1")
+                && err.message.contains("ideal-pointing"),
+            "message must carry the frozen relay rejection, got: {}",
+            err.message
+        );
+        // ...and on the run path, BEFORE dispatching to the relay path
+        // (NullSpice: nothing beyond the structural gate may run).
+        let spice = NullSpice;
+        let bodies = BodyRegistry::new();
+        let ctx = Context::new(&spice, &bodies);
+        let err = run("comms-contacts", spec, ctx, Backend::Full)
+            .expect_err("relay mode plus attitude must be rejected on the run path");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/attitude"));
+    }
+
+    /// C9 row shaping: with attitude absent every sample row serializes
+    /// `off_boresight_rad` / `pointing_loss_db` as EXPLICIT nulls (the C4
+    /// fixed-column-set precedent) and the top json carries
+    /// `attitude_enabled: false` with NO geometric summary keys and no
+    /// geometric/lost rows; with populated samples the values round-trip
+    /// exactly.
+    #[test]
+    fn contacts_rows_carry_pointing_columns() {
+        let station_results = vec![station_data(
+            "dss-14",
+            ContactResult {
+                windows: vec![synthetic_window(100.0, 220.0, Some(0.9))],
+                series: vec![synthetic_sample(100.0, 3.5), synthetic_sample(160.0, 4.1)],
+            },
+        )];
+        let out = build_comms_contacts_output(
+            LinkDirection::Downlink,
+            false,
+            false,
+            false,
+            &station_results,
+        )
+        .expect("output should build");
+
+        assert_eq!(out.json["attitude_enabled"], json!(false));
+        let station = out.json["stations"][0]
+            .as_object()
+            .expect("station summary should be an object");
+        for key in [
+            "geometric_contact_count",
+            "geometric_total_duration_s",
+            "achieved_total_duration_s",
+            "efficiency",
+            "degraded_count",
+            "lost_count",
+        ] {
+            assert!(
+                !station.contains_key(key),
+                "attitude-absent summaries must not carry '{key}'"
+            );
+        }
+
+        let rows = out.rows.expect("rows should stream");
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter().all(|r| {
+                let kind = r["kind"].as_str().expect("kind should be a string");
+                kind != "geometric_contact" && kind != "lost_interval"
+            }),
+            "attitude-absent runs must emit no geometric/lost rows"
+        );
+        for row in &rows[1..] {
+            let obj = row.as_object().expect("sample row should be an object");
+            assert_eq!(row["kind"], json!("sample"));
+            for key in ["off_boresight_rad", "pointing_loss_db"] {
+                assert!(obj.contains_key(key), "key '{key}' must be present");
+                assert!(
+                    matches!(obj.get(key), Some(Value::Null)),
+                    "'{key}' must be an explicit JSON null"
+                );
+            }
+        }
+
+        // Populated pointing columns round-trip the values exactly.
+        let populated = ContactSamplePoint {
+            off_boresight_rad: Some(0.0125),
+            pointing_loss_db: Some(1.75),
+            ..synthetic_sample(160.0, 2.5)
+        };
+        let row = serde_json::to_value(contact_sample_row("dss-14", &populated))
+            .expect("row should serialize");
+        assert_eq!(row["off_boresight_rad"], json!(0.0125));
+        assert_eq!(row["pointing_loss_db"], json!(1.75));
+    }
+
+    /// C9 report shaping: hand-built geometric/achieved window lists flow
+    /// through the report-enabled output builder — `geometric_contact`
+    /// and `lost_interval` rows appear in the documented per-terminal
+    /// order (contact, geometric_contact, lost_interval, sample) with
+    /// exact epochs, and the per-station summary matches an in-test
+    /// `achieved_vs_geometric` recompute EXACTLY on the f64 fields;
+    /// row-count arithmetic stays consistent.
+    #[test]
+    fn attitude_report_block_shape() {
+        // geometric: [100, 200]      [300, 400]
+        // achieved:     [120, 200]              (second window fully lost)
+        let geometric = vec![
+            synthetic_window(100.0, 200.0, Some(0.9)),
+            synthetic_window(300.0, 400.0, None),
+        ];
+        let achieved = vec![synthetic_window(120.0, 200.0, Some(0.8))];
+        let report = achieved_vs_geometric(&geometric, &achieved, 1e-3);
+        let station_results = vec![StationContactData {
+            station_id: "dss-14".to_string(),
+            result: ContactResult {
+                windows: achieved.clone(),
+                series: vec![ContactSamplePoint {
+                    off_boresight_rad: Some(0.02),
+                    pointing_loss_db: Some(0.5),
+                    ..synthetic_sample(150.0, 3.0)
+                }],
+            },
+            attitude: Some(StationAttitudeReport {
+                geometric_windows: geometric.clone(),
+                report,
+            }),
+        }];
+        let out = build_comms_contacts_output(
+            LinkDirection::Downlink,
+            false,
+            false,
+            true,
+            &station_results,
+        )
+        .expect("output should build");
+
+        assert_eq!(out.json["attitude_enabled"], json!(true));
+        // Row-count arithmetic: 1 achieved contact + 2 geometric + 2 lost
+        // intervals + 1 sample, in the documented per-terminal order.
+        let rows = out.rows.expect("rows should stream");
+        assert_eq!(rows.len(), 6);
+        let kinds: Vec<&str> = rows
+            .iter()
+            .map(|r| r["kind"].as_str().expect("kind should be a string"))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "contact",
+                "geometric_contact",
+                "geometric_contact",
+                "lost_interval",
+                "lost_interval",
+                "sample"
+            ]
+        );
+
+        // The contact row carries the ACHIEVED window.
+        assert_eq!(rows[0]["start_epoch_et_s"], json!(120.0));
+        assert_eq!(rows[0]["end_epoch_et_s"], json!(200.0));
+        // Geometric rows: the exact ContactRowDto field set with the
+        // swapped kind, in window order, exact epochs.
+        assert_eq!(rows[1]["station_id"], json!("dss-14"));
+        assert_eq!(rows[1]["start_epoch_et_s"], json!(100.0));
+        assert_eq!(rows[1]["end_epoch_et_s"], json!(200.0));
+        assert_eq!(rows[1]["duration_s"], json!(100.0));
+        assert_eq!(rows[1]["tca_epoch_et_s"], json!(150.0));
+        assert_eq!(rows[1]["tca_range_km"], json!(1234.5));
+        assert_eq!(rows[1]["max_elevation_rad"], json!(0.9));
+        assert_eq!(rows[2]["start_epoch_et_s"], json!(300.0));
+        assert_eq!(rows[2]["end_epoch_et_s"], json!(400.0));
+        // Lost intervals: the exact set difference, in time order.
+        assert_eq!(rows[3]["station_id"], json!("dss-14"));
+        assert_eq!(rows[3]["start_epoch_et_s"], json!(100.0));
+        assert_eq!(rows[3]["end_epoch_et_s"], json!(120.0));
+        assert_eq!(rows[3]["duration_s"], json!(20.0));
+        assert_eq!(rows[4]["start_epoch_et_s"], json!(300.0));
+        assert_eq!(rows[4]["end_epoch_et_s"], json!(400.0));
+        assert_eq!(rows[4]["duration_s"], json!(100.0));
+        // Sample rows stream last and carry the populated pointing
+        // columns.
+        assert_eq!(rows[5]["off_boresight_rad"], json!(0.02));
+        assert_eq!(rows[5]["pointing_loss_db"], json!(0.5));
+
+        // The per-station summary matches the in-test recompute EXACTLY
+        // (f64 equality on the report fields).
+        let expected = achieved_vs_geometric(&geometric, &achieved, 1e-3);
+        assert_eq!(expected.geometric_total_s, 200.0);
+        assert_eq!(expected.achieved_total_s, 80.0);
+        assert_eq!(expected.efficiency, 0.4);
+        let station = &out.json["stations"][0];
+        assert_eq!(station["station_id"], json!("dss-14"));
+        assert_eq!(station["contact_count"], json!(1));
+        assert_eq!(station["geometric_contact_count"], json!(2));
+        assert_eq!(
+            station["geometric_total_duration_s"],
+            json!(expected.geometric_total_s)
+        );
+        assert_eq!(
+            station["achieved_total_duration_s"],
+            json!(expected.achieved_total_s)
+        );
+        assert_eq!(station["efficiency"], json!(expected.efficiency));
+        assert_eq!(station["degraded_count"], json!(1));
+        assert_eq!(station["lost_count"], json!(1));
+        // Top-level counts stay achieved-only.
+        assert_eq!(out.json["contact_count"], json!(1));
+        assert_eq!(out.json["sample_count"], json!(1));
+        assert_eq!(out.json["station_count"], json!(1));
+    }
+
+    /// MILESTONE KEY TEST (C9 transport): the canonical `comms-contacts`
+    /// example now carries the minimal inline attitude block and passes
+    /// the full validate chain (also auto-covered by
+    /// `roundtrip_examples.rs` on both feature builds, schema_version
+    /// "1"); the `simulate-comms` example deliberately stays
+    /// attitude-free (the field is optional — absent means ideal
+    /// pointing).
+    #[test]
+    fn contacts_example_validates() {
+        let spec = contacts_example_spec();
+        // The attitude channel must cover the FULL default link span (the
+        // 0..5400 s propagation grid): see
+        // `comms_contacts_example_attitude_covers_default_time_span`.
+        assert_eq!(spec["attitude"]["times_s"], json!([0.0, 5400.0]));
+        assert_eq!(
+            spec["attitude"]["q_true_bi"],
+            json!([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]])
+        );
+        assert_eq!(spec["attitude"]["epoch_et_s"], json!(0.0));
+        validate("comms-contacts", spec)
+            .expect("canonical comms-contacts example with the attitude block should validate");
+
+        assert!(
+            simulate_example_spec().get("attitude").is_none(),
+            "the simulate-comms example stays attitude-free"
+        );
+    }
+
+    /// C9: the `simulate-comms` output builder carries `attitude_enabled`
+    /// reflecting the input flag (no geometric double-run exists on this
+    /// surface — the recorder march consumes achieved windows/rates by
+    /// construction).
+    #[test]
+    fn simulate_attitude_flag() {
+        fn minimal_response() -> CommsSimulationResponse {
+            CommsSimulationResponse {
+                telemetry: CommsTelemetry {
+                    times_s: vec![0.0, 1.0],
+                    capacity_bits: 1024.0,
+                    recorder_fill_bits: vec![0.0, 128.0],
+                    generation_rate_bps: vec![128.0, 128.0],
+                    downlink_rate_bps: vec![0.0, 0.0],
+                    margin_db: vec![-2.0, -1.0],
+                    link_closed: vec![false, false],
+                    cumulative_generated_bits: vec![0.0, 128.0],
+                    cumulative_downlinked_bits: vec![0.0, 0.0],
+                    cumulative_dropped_bits: vec![0.0, 0.0],
+                    battery_wh: Vec::new(),
+                    solar_input_w: Vec::new(),
+                    load_w: Vec::new(),
+                    transmit_gated: Vec::new(),
+                    transmit_gate_events: Vec::new(),
+                },
+                windows: Vec::new(),
+                summary: CommsSimulationSummary {
+                    total_generated_bits: 128.0,
+                    total_downlinked_bits: 0.0,
+                    total_dropped_bits: 0.0,
+                    peak_fill_bits: 128.0,
+                    final_fill_bits: 128.0,
+                    pass_count: 0,
+                    sample_count: 2,
+                },
+            }
+        }
+        let out =
+            build_simulate_comms_output(&minimal_response(), true).expect("output should build");
+        assert_eq!(out.json["attitude_enabled"], json!(true));
+        let out =
+            build_simulate_comms_output(&minimal_response(), false).expect("output should build");
+        assert_eq!(out.json["attitude_enabled"], json!(false));
     }
 }

@@ -7,8 +7,8 @@ static link budget, the C2 RF-feasible contact windows, the C3
 atmospheric RF propagation integration, the C4 modem layer, the C5
 inter-satellite links + bent-pipe relay paths, the C6 data-volume /
 recorder / data-flow simulation layer, the C7 power subsystem +
-transmit gating extension, and the C8 contact-scheduling layer with
-station contention. C0: the frozen
+transmit gating extension, the C8 contact-scheduling layer with
+station contention, and the C9 ADCS attitude coupling. C0: the frozen
 dB/unit-convention home (`comms/link/units.rs`), the closed antenna
 gain-pattern enum (`comms/link/pattern.rs`), the ground-terminal composition
 (`comms/network/terminal.rs`), and the spacecraft RF hardware spec home
@@ -212,6 +212,53 @@ end-to-end (`comms-schedule` output feeds `simulate-comms` input);
 (regression-locked). The scheduling layer is fully deterministic — no
 RNG anywhere in C8.
 
+C9 adds the ADCS attitude coupling on top of C2–C8, with NO changes to
+the frozen chain order or the access engine: attitude-driven antenna
+pointing replaces the IdealPointing zero angles through the SAME
+`LinkSample` seam the chain has carried since C1.
+`comms/link/pointing.rs` is the new pointing single home: `PointedEnd`
+(which end of the unidirectional link carries the attitude-driven
+spacecraft antenna), `AttitudePointing` (an `Arc` of the analysis-layer
+`AttitudeSource` plus a unit `boresight_b` and the pointed end), and the
+pub fns `off_boresight_rad` (the FROZEN atan2 angle between the
+attitude-rotated body boresight and the line of sight, fail-soft π) and
+`pointing_loss_db` (boresight gain minus off-axis gain through the
+`GainPattern` surface). `LinkClosureConstraint` gains the optional
+attitude path (`with_attitude_pointing`): `g` evaluates the C1 chain
+with the attitude-driven off-boresight angle on the pointed end (the
+other end stays ideal), fail-safe `+inf` when the source errors, under
+the FROZEN calling convention that the OBSERVER is the attitude-bearing
+spacecraft; `PartialEq` compares the attitude source `Arc` by IDENTITY
+(`Arc::ptr_eq`), never by value. `ContactRequest` gains the optional
+`attitude` field (an `Arc` of the `AttitudeSource` trait object; `None`
+= ideal pointing, the exact pre-C9 behavior, regression-locked),
+validated for time-bounds containment of the request span (the
+`TRAJECTORY_CONTAINMENT_TOL_S` reuse), and the contact series gains the
+two pointing columns `off_boresight_rad` / `pointing_loss_db` (`None`
+means ideal pointing). The attitude itself comes from the analysis
+layer — the `AttitudeSource` trait + `TelemetryAttitudeSource` over the
+frozen `AdcsTelemetryView` in `analysis/adcs/attitude_source.rs`
+([adcs-analysis.md](adcs-analysis.md)) — and the achieved-vs-geometric
+contact report is pure interval algebra in
+`analysis/comms/achieved.rs` ([comms-analysis.md](comms-analysis.md));
+comms depends on analysis, never the reverse. Closed-loop: the ADCS
+guidance registry gains the `AntennaAlign` mode (point a body-frame
+antenna boresight along a fixed inertial direction) AND the tracking
+modes `GroundStationTrack` / `TargetTrack` (point the boresight at a
+MOVING inertial target — link objectives drive attitude toward a
+station) through the `GuidanceTargetQuery` env extension of
+`GuidanceContext` ([adcs.md](adcs.md)); the closed-loop key oracle
+(pass tracks a rotating-Earth station within controller settle bounds)
+lives in `native/core/tests/adcs_ground_station_track_c9.rs`. Transport: `comms-contacts` and `simulate-comms`
+gain the optional `attitude` block (`AttitudeTelemetryDto`: inline
+`times_s` / `q_true_bi` / `epoch_et_s`); `comms-contacts` with attitude
+runs the achieved-vs-geometric DOUBLE run, emitting the new
+`geometric_contact` and `lost_interval` row kinds plus a per-station
+efficiency summary; `simulate-comms` reports the top-level
+`attitude_enabled` flag; relay mode and `comms-schedule` are explicitly
+attitude-free in v1 (the crosslink series and relay legs stay
+IdealPointing).
+
 Consumers: C2, C3, C4, and C5 are now landed — `LinkClosureConstraint`
 consumes `margin_db` through the frozen switching function
 (atmosphere-aware since C3), the contact series consumes the topocentric
@@ -228,11 +275,12 @@ integral as the scheduled drain rate of the recorder march
 — the transmit power gate rides the same march through
 `PowerFlowInput`, consuming the `mission/power.rs` specs and the frozen
 `environment/eclipse` cylindrical shadow
-([power.md](power.md)). Next: C9 attitude-driven off-boresight angles
-inject through the same `LinkSample` seam (the IdealPointing zero angles
-are the remaining C9 placeholder — UNCHANGED by C4, C5, and C6,
-including the crosslink series) without touching the
-frozen chain order. `analysis/coverage/station.rs` delegates all
+([power.md](power.md)). C9 is landed — attitude-driven off-boresight
+angles inject through the same `LinkSample` seam without touching the
+frozen chain order: the ground contact gate and series consume the
+analysis-layer `AttitudeSource` seam, while the crosslink series and
+relay legs stay IdealPointing (the documented v1 scope).
+`analysis/coverage/station.rs` delegates all
 ENU/elevation math to the topocentric home (see [analysis.md](analysis.md)).
 
 ## FROZEN Conventions
@@ -289,8 +337,9 @@ are defects.
   regression invariant). Because the attenuation is never negative,
   contacts computed with atmosphere are always a SUBSET of the free-space
   contacts (containment + non-increasing total duration, a frozen property
-  test). The seam shape and the frozen chain order are unchanged; the
-  IdealPointing zero off-boresight angles remain the C9 seam.
+  test). The seam shape and the frozen chain order are unchanged;
+  since C9 the attitude-driven off-boresight angles inject through that
+  same seam (ideal pointing remains the default).
 - **Doppler rate (C4)**: `doppler_rate_hz_s` is the EXACT time derivative
   of the frozen C2 shift — no finite differences: the range acceleration
   is the analytic relative-acceleration projection
@@ -574,6 +623,30 @@ are defects.
   user-controlled cardinality is bounded like every other batch/sample
   cap (an unbounded value would OOM or hang the run instead of failing
   validation).
+- **Off-boresight angle (C9)**: the off-boresight angle of an
+  attitude-driven spacecraft antenna is the angle between the
+  attitude-rotated body boresight `quat_rotate(q_true_bi, boresight_b)`
+  and the line-of-sight direction, computed in the numerically robust
+  `atan2(‖u × los‖, u · los)` form — in `[0, π]`, scale-invariant in the
+  line of sight. Fail-soft, never panics, never NaN: non-finite inputs, a
+  degenerate line of sight, or a degenerate rotated boresight return
+  exactly `π` (maximally off-pointed), which flows through the gain
+  pattern to the fail-safe no-access direction. Single home
+  `comms/link/pointing.rs::off_boresight_rad`; the quaternion convention
+  is the frozen scalar-first Hamilton body-to-inertial single home
+  (`math/numerics/quaternion.rs` — never a second implementation).
+- **Attitude telemetry node hits are bit-exact; inter-node attitude is
+  slerp (C9)**: a queried epoch exactly equal to a stored attitude
+  sample time returns the stored quaternion BIT-EXACTLY (no
+  interpolation round-trip); epochs strictly between nodes interpolate
+  by spherical linear interpolation along the shortest arc (`quat_slerp`
+  in the quaternion single home — its bit-exact endpoint property is
+  frozen precisely so the node-hit contract can build on it). The
+  `TelemetryAttitudeSource` contract lives on the analysis page
+  ([adcs-analysis.md](adcs-analysis.md)); attitude sources fail
+  EXPLICITLY for out-of-range epochs (never silently clamp), and the
+  constraint layer converts those errors into the fail-safe `+inf`
+  no-access convention.
 
 ## Native Core
 
@@ -584,6 +657,9 @@ are defects.
   `combined_cn0_dbhz` combination helper here
 - `native/core/src/comms/link/pattern.rs` — `GainPattern` closed enum with
   the C0 gain formulas
+- `native/core/src/comms/link/pointing.rs` — NEW (C9). Attitude-driven
+  pointing single home: `PointedEnd`, `AttitudePointing`, the FROZEN
+  `off_boresight_rad` angle, and `pointing_loss_db`
 - `native/core/src/comms/link/budget.rs` — C1 static link-budget chain:
   `fspl_db`, `LinkDirection`, `LinkSample`, `LinkBudget`,
   `LinkBudgetBreakdown` (frozen chain order, frozen per-term test surface)
@@ -599,14 +675,16 @@ are defects.
 - `native/core/src/comms/constraints/mod.rs` — comms access-constraint home
   (C2): RF feasibility as `AccessConstraint` switching functions
 - `native/core/src/comms/constraints/link_closure.rs` —
-  `LinkClosureConstraint` (the RF link-closure switching function)
+  `LinkClosureConstraint` (the RF link-closure switching function); C9
+  adds the optional `AttitudePointing` attitude path
 - `native/core/src/comms/constraints/doppler.rs` — C4
   `DopplerTrackableConstraint`: receiver Doppler/Doppler-rate tracking
   feasibility as an access switching function
 - `native/core/src/comms/contacts.rs` — C2 contact search:
   `ContactRequest` / `ContactService` / `ContactResult` /
   `ContactSamplePoint` (windows + per-sample series; C4 Doppler-rate and
-  modem columns)
+  modem columns; C9 optional `attitude` field and the two pointing
+  columns)
 - `native/core/src/comms/modem/mod.rs` — modem-layer home (C4 LANDED:
   MODCOD tables, BER/FER, ACM, `ModemConfig`, Doppler rate and tracking
   limits)
@@ -685,7 +763,9 @@ are defects.
   adds the optional `power` request field, the (f1)–(f4) power rules,
   and the solar-series precompute; C8 adds the optional `schedule`
   request field, validation rule (g), and the scheduled-∩-closed gate
-  windows (step 5-pre)
+  windows (step 5-pre); C9: the embedded ground `ContactRequest.attitude`
+  field flows through unchanged (attitude-gated contact windows drive
+  the drain)
 - `native/core/src/comms/simulation/power.rs` — NEW (C7). The power
   evaluation home for the data-flow march: `SOLAR_CONSTANT_W_M2`,
   `solar_irradiance_w_m2`, `SECONDS_PER_HOUR`, `PowerFlowInput`,
@@ -697,7 +777,8 @@ are defects.
   `PowerSubsystem` (documented in [power.md](power.md))
 - `native/core/src/analysis/comms/` — the C6 analysis layer
   (`CommsTelemetry` frozen SoA contract + backlog/latency/pass-volume/
-  overflow metrics), documented in
+  overflow metrics); C9 adds the achieved-vs-geometric contact report
+  (`achieved.rs`) — documented in
   [comms-analysis.md](comms-analysis.md)
 - `native/core/src/mission/comms.rs` — spacecraft RF hardware spec home
   (`AntennaSpec`, `TransmitterSpec`, `ReceiverSpec`, the C5
@@ -737,12 +818,16 @@ are defects.
 | `ModemConfig` | `native/core/src/comms/modem/config.rs:26` | Request-boundary modem configuration: `symbol_rate_hz`, `modcod_ids` (ladder order preserved, most-robust first on BOTH axes: strictly increasing spectral efficiency AND required C/N0), `acm` |
 | `TrackingLimits` | `native/core/src/comms/modem/doppler.rs:154` | Receiver tracking-loop limits: `max_abs_doppler_hz` / `max_abs_doppler_rate_hz_s`, each `Option<f64>` (`None` = that bound disabled; at least one must be present) |
 | `DopplerTrackableConstraint` | `native/core/src/comms/constraints/doppler.rs:48` | C4 access constraint: trackable iff the instantaneous Doppler shift AND rate stay inside the `TrackingLimits` (`g` = max of the limit excesses, `g < 0` = access); carries the carrier frequency, the two-body `central_mu_km3_s2` (default 0.0 = force-free), and an optional `station_body` for the ground-side uniform-rotation term |
-| `LinkClosureConstraint` | `native/core/src/comms/constraints/link_closure.rs:46` | C2 access constraint gating on RF link closure (atmosphere-aware since C3): a validated `LinkBudget`, a finite `closure_threshold_db`, plus the `RfPropagationConfig` and its built model (default `FreeSpaceOnly` — the bit-identical legacy C2 path). The switching function is the CORRECTED frozen form `g = closure_threshold_db − margin_db` (`g < 0` = link closed = access — NOT `required − achieved`, which is inconsistent for nonzero thresholds; see FROZEN Conventions). Fail-safe `+inf` rule: non-finite position components, a near-origin target on the atmospheric path (no local-up direction), or a NaN result return exactly `f64::INFINITY` (maximally violated, no access — never panics, never NaN); coincident states flow to `+inf` automatically via the `fspl_db` fail-safe |
-| `ContactRequest` | `native/core/src/comms/contacts.rs:63` | Validated-input request (`Validatable` → `Validated<ContactRequest>`): a full C1 `LinkBudgetRequest` (trajectory, terminal, RF chains, direction, named ends, rate, requirement, span, step, the C3 `rf_propagation` model shared by the gate and the series, and the C4 `central_mu_km3_s2`/`modem` fields) plus `closure_threshold_db` and the `AccessConfig` root-finder/TCA tuning |
-| `ContactSamplePoint` | `native/core/src/comms/contacts.rs:78` | One evaluated contact instant: `t_et_s` (absolute `et` s), `azimuth_rad` (North toward East, `[0, 2π)`), `elevation_rad`, `range_km`, `range_rate_km_s` (FROZEN sign: positive = opening), `doppler_hz` (first-order shift `f_rx − f_tx`), the C4 columns `doppler_rate_hz_s` (`:94`, the exact analytic time derivative of the shift) / `selected_modcod` (`:97`) / `achieved_info_rate_bps` (`:100`, both `None` when `request.link.modem` is `None`), `margin_db`, `atmospheric_db`, `above_min_elevation` (station-mask visibility flag mirroring the C1 rows: below-mask samples carry physically meaningless free-space margins) |
-| `ContactSamplePoint.atmospheric_db` | `native/core/src/comms/contacts.rs:105` | C3: the per-instant atmospheric loss column, dB — elevation and frequency dependent from the request's `environment/rf` model; exactly 0.0 under `FreeSpaceOnly` (preserving the C2 series bit-identically) |
-| `ContactResult` | `native/core/src/comms/contacts.rs:117` | Brent-refined `AccessWindow`s (elevation AND link closure AND extras) plus the full per-sample series in strictly increasing time order |
-| `ContactService` | `native/core/src/comms/contacts.rs:184` | C2 application service: RF-feasible contact windows + the per-sample contact series over a propagated pass |
+| `LinkClosureConstraint` | `native/core/src/comms/constraints/link_closure.rs:56` | C2 access constraint gating on RF link closure (atmosphere-aware since C3): a validated `LinkBudget`, a finite `closure_threshold_db`, plus the `RfPropagationConfig` and its built model (default `FreeSpaceOnly` — the bit-identical legacy C2 path) and — C9 — the optional `AttitudePointing` (default `None` = ideal pointing). The switching function is the CORRECTED frozen form `g = closure_threshold_db − margin_db` (`g < 0` = link closed = access — NOT `required − achieved`, which is inconsistent for nonzero thresholds; see FROZEN Conventions). Fail-safe `+inf` rule: non-finite position components, a near-origin target on the atmospheric path (no local-up direction), or a NaN result return exactly `f64::INFINITY` (maximally violated, no access — never panics, never NaN); coincident states flow to `+inf` automatically via the `fspl_db` fail-safe |
+| `ContactRequest` | `native/core/src/comms/contacts.rs:80` | Validated-input request (`Validatable` → `Validated<ContactRequest>`): a full C1 `LinkBudgetRequest` (trajectory, terminal, RF chains, direction, named ends, rate, requirement, span, step, the C3 `rf_propagation` model shared by the gate and the series, and the C4 `central_mu_km3_s2`/`modem` fields) plus `closure_threshold_db` and the `AccessConfig` root-finder/TCA tuning |
+| `ContactSamplePoint` | `native/core/src/comms/contacts.rs:103` | One evaluated contact instant: `t_et_s` (absolute `et` s), `azimuth_rad` (North toward East, `[0, 2π)`), `elevation_rad`, `range_km`, `range_rate_km_s` (FROZEN sign: positive = opening), `doppler_hz` (first-order shift `f_rx − f_tx`), the C4 columns `doppler_rate_hz_s` (`:119`, the exact analytic time derivative of the shift) / `selected_modcod` (`:122`) / `achieved_info_rate_bps` (`:125`, both `None` when `request.link.modem` is `None`), `margin_db`, `atmospheric_db`, `above_min_elevation` (station-mask visibility flag mirroring the C1 rows: below-mask samples carry physically meaningless free-space margins) |
+| `ContactSamplePoint.atmospheric_db` | `native/core/src/comms/contacts.rs:130` | C3: the per-instant atmospheric loss column, dB — elevation and frequency dependent from the request's `environment/rf` model; exactly 0.0 under `FreeSpaceOnly` (preserving the C2 series bit-identically) |
+| `PointedEnd` | `native/core/src/comms/link/pointing.rs:40` | NEW (C9). Closed enum naming which end of the unidirectional link carries the attitude-driven spacecraft antenna: `Transmit` (e.g. downlink — the spacecraft transmits) / `Receive` (e.g. uplink); the other end keeps ideal pointing |
+| `AttitudePointing` | `native/core/src/comms/link/pointing.rs:100` | NEW (C9). Attitude-driven spacecraft-antenna pointing: an `Arc<dyn AttitudeSource>` (the analysis-layer post-hoc attitude seam, [adcs-analysis.md](adcs-analysis.md)), the body-frame `boresight_b` (validated finite unit within 1e-9 — the frozen antenna-frame tolerance), and the `PointedEnd`; private fields, construct via `new` |
+| `ContactRequest.attitude` | `native/core/src/comms/contacts.rs:97` | NEW (C9). `Option<Arc<dyn AttitudeSource>>` — attitude-driven spacecraft-antenna pointing applied to BOTH the contact gate and the series; `None` = ideal pointing (the exact pre-C9 behavior, regression-locked); when `Some`, the source `time_bounds()` must contain the request span within `TRAJECTORY_CONTAINMENT_TOL_S` (see Validation Rules) |
+| `ContactSamplePoint.off_boresight_rad` / `.pointing_loss_db` | `native/core/src/comms/contacts.rs:133` / `:136` | NEW (C9). The two attitude-pointing columns: spacecraft-antenna off-boresight angle (rad, the FROZEN atan2 form) and the resulting pointing loss (dB) at each instant; BOTH `None` = ideal pointing (the pre-C9 rows are unchanged — the C4 modem-column optionality precedent) |
+| `ContactResult` | `native/core/src/comms/contacts.rs:148` | Brent-refined `AccessWindow`s (elevation AND link closure AND extras) plus the full per-sample series in strictly increasing time order |
+| `ContactService` | `native/core/src/comms/contacts.rs:237` | C2 application service: RF-feasible contact windows + the per-sample contact series over a propagated pass |
 | `GroundTerminalSpec` | `native/core/src/comms/network/terminal.rs:20` | Ground station (`GroundStationSpec`) composed with its RF chain (antennas, transmitters, receivers); empty chain = geometry-only terminal, valid |
 | `Polarization` | `native/core/src/mission/comms.rs:27` | Antenna polarization sense: `Rhcp`, `Lhcp`, `Linear` (plane anchored by `reference_b`) |
 | `AntennaSpec` | `native/core/src/mission/comms.rs:45` | Body-mounted antenna: frozen antenna frame `{position_b (m), boresight_b, reference_b}`, `GainPattern`, `Polarization` |
@@ -755,7 +840,7 @@ are defects.
 | `LinkSpec` | `native/core/src/comms/network/link.rs:108` | NEW (C5). ONE unidirectional link between two `LinkEnd`s (FROZEN: duplex = two specs): tx/rx ends, transmitter/receiver name-refs resolved on their own ends, `bit_rate_bps`, `required_ebn0_db`, `rf_propagation`, optional `modem` — the end-agnostic generalization of the C1 request shape |
 | `RelayPath` | `native/core/src/comms/network/relay.rs:32` | NEW (C5). Ordered bent-pipe relay path: `legs[i]` feeds `legs[i+1]` through `transponders[i]` (named `TransponderSpec` on the shared junction spacecraft, so `transponders.len() == legs.len() - 1`); private fields, construct via `new` (validates) |
 | `CrosslinkContactRequest` | `native/core/src/comms/crosslink.rs:122` | NEW (C5). Validated-input request (`Validatable` → `Validated<CrosslinkContactRequest>`): a space-to-space `LinkSpec`, occluder `BodyId` list (empty = never blocked), `skimming_altitude_km`, `closure_threshold_db`, absolute `et` `time_span`, `sample_step_s`, `central_mu_km3_s2` (two-body Doppler-rate acceleration at BOTH ends, `0.0` = force-free), `AccessConfig` |
-| `CrosslinkSamplePoint` | `native/core/src/comms/crosslink.rs:315` | NEW (C5). One ISL series instant: `t_et_s`, `range_km`, `range_rate_km_s` (positive = opening), `doppler_hz`, `doppler_rate_hz_s`, the C4 modem columns `selected_modcod`/`achieved_info_rate_bps` (`None` when `link.modem` is `None`), `margin_db` (IdealPointing free space — the C9 seam), `occluded` (self-describing-row flag: occluded rows carry physically meaningless margins) |
+| `CrosslinkSamplePoint` | `native/core/src/comms/crosslink.rs:315` | NEW (C5). One ISL series instant: `t_et_s`, `range_km`, `range_rate_km_s` (positive = opening), `doppler_hz`, `doppler_rate_hz_s`, the C4 modem columns `selected_modcod`/`achieved_info_rate_bps` (`None` when `link.modem` is `None`), `margin_db` (IdealPointing free space — attitude-free in v1 per the C9 freeze), `occluded` (self-describing-row flag: occluded rows carry physically meaningless margins) |
 | `CrosslinkContactResult` | `native/core/src/comms/crosslink.rs:346` | NEW (C5). Brent-refined ISL windows (occlusion AND link closure) plus the full per-sample series in strictly increasing time order |
 | `CrosslinkContactService` | `native/core/src/comms/crosslink.rs:356` | NEW (C5). Application service: RF-feasible crosslink windows + series for one space-to-space `LinkSpec` |
 | `RelayContactRequest` | `native/core/src/comms/relay.rs:65` | NEW (C5). Validated-input request (`Validatable` → `Validated<RelayContactRequest>`): a `RelayPath`, occluders (applied to EVERY crosslink leg), `skimming_altitude_km`, `closure_threshold_db`, `time_span`, `sample_step_s`, `central_mu_km3_s2`, `AccessConfig`; leg-level span containment / sample caps / occluder resolution are DELEGATED to the per-leg sub-request validations inside `compute` (all validated BEFORE any leg runs) |
@@ -773,7 +858,7 @@ are defects.
 | `CommsSimulationRequest` | `native/core/src/comms/simulation/service.rs:130` | NEW (C6). Validated-input request (`Validatable` → `Validated<CommsSimulationRequest>`): `source`, `generation` profile, `recorder` spec, `sim_step_s: Option<f64>` (`None` = the FROZEN default: the march runs on the source's own contact sample grid), `overhead_efficiency` (the frozen throughput convention's framing/protocol overhead as a single efficiency factor in `(0, 1]`, scaling the scheduled drain rate; `1.0` = no overhead; the Eb/N0 chain is untouched) |
 | `CommsSimulationSummary` | `native/core/src/comms/simulation/service.rs:155` | NEW (C6). Scalar run summary: `total_generated_bits` / `total_downlinked_bits` / `total_dropped_bits` (the LAST cumulative entries), `peak_fill_bits` (max fold over fill), `final_fill_bits`, `pass_count` (window count), `sample_count` |
 | `CommsSimulationResponse` | `native/core/src/comms/simulation/service.rs:175` | NEW (C6). Full response: the `CommsTelemetry` SoA ([comms-analysis.md](comms-analysis.md)), the RF-feasible contact `windows` (the C5 end-to-end windows for a relay source), and the scalar `summary` |
-| `CommsSimulationService` | `native/core/src/comms/simulation/service.rs:397` | NEW (C6). Application service: contact search → data-flow march → telemetry assembly (ideal pointing — the C9 seam; C7 adds the optional transmit power gate) |
+| `CommsSimulationService` | `native/core/src/comms/simulation/service.rs:397` | NEW (C6). Application service: contact search → data-flow march → telemetry assembly (ideal pointing by default; since C9 the embedded ground `ContactRequest.attitude` flows through unchanged, making the drain windows attitude-aware; C7 adds the optional transmit power gate) |
 | `SOLAR_CONSTANT_W_M2` / `solar_irradiance_w_m2` | `native/core/src/comms/simulation/power.rs:31` / `:45` | NEW (C7). Total solar irradiance at 1 au (`1361.0` W/m²) and the inverse-square irradiance at a spacecraft-to-sun range (`SOLAR_CONSTANT_W_M2 · (AU_KM · AU_KM) / (d · d)`, the frozen op order, sharing the SRP models' `AU_KM` home) — the single named homes; every consumer references them, never the literals |
 | `SECONDS_PER_HOUR` | `native/core/src/comms/simulation/power.rs:50` | NEW (C7). `3600.0` — the single named seconds-to-hours conversion for Wh math |
 | `PowerFlowInput` | `native/core/src/comms/simulation/power.rs:56` | NEW (C7). Borrowed power-model input to one data-flow march: `battery: &BatterySpec`, scalar `base_load_w` / `transmit_load_w` (W), per-sample `solar_input_w: &[f64]` parallel to the march grid; re-exported at `comms::` and `comms::simulation::` |
@@ -838,13 +923,20 @@ are defects.
 | `DopplerTrackableConstraint::with_station_body` | `native/core/src/comms/constraints/doppler.rs:101` | Consuming builder: the station parent body for the ground-side uniform-rotation contribution (`a_tgt = omega × v_tgt` with `omega` extracted per evaluation) |
 | `DopplerTrackableConstraint` getters | `native/core/src/comms/constraints/doppler.rs:107`-`:124` | `frequency_hz`, `limits`, `central_mu_km3_s2`, `station_body` |
 | `DopplerTrackableConstraint::g` (`AccessConstraint` impl) | `native/core/src/comms/constraints/doppler.rs:156` | Switching function `g` = the max over the configured limit excesses (`abs(shift) − max_abs_doppler_hz`, `abs(rate) − max_abs_doppler_rate_hz_s`; AND semantics), so `g < 0` = trackable = access; continuous (Brent-refinable); FROZEN calling convention: observer = the SPACECRAFT, target = the ground-anchored endpoint (the `ElevationConstraint` trap note); never panics — `f64::INFINITY` fail-safe on non-finite states, frame failure, or NaN; `name()` = `"doppler_trackable"` (`:234`) |
-| `LinkClosureConstraint::new` | `native/core/src/comms/constraints/link_closure.rs:69` | Build from a validated `LinkBudget` (already validated by `new`/`from_ends`, not re-validated) plus `closure_threshold_db`, which must be finite (rejection names the field); the RF propagation model starts as `FreeSpaceOnly` (preserving the C2 semantics bit-identically); getters `budget` `:95`, `closure_threshold_db` `:101` |
-| `LinkClosureConstraint::with_rf_propagation` | `native/core/src/comms/constraints/link_closure.rs:88` | NEW (C3) consuming builder: select the `RfPropagationConfig` applied per instant; validates through `build_rf_propagation` (which calls `config.validate()`), storing both the pure-data config and the built model (the config is the model's single identity — `Clone` rebuilds from it) |
-| `LinkClosureConstraint::rf_propagation` | `native/core/src/comms/constraints/link_closure.rs:106` | NEW (C3) getter: the `RfPropagationConfig` applied per instant (`Copy`; round-trips the builder) |
-| `LinkClosureConstraint::g` (`AccessConstraint` impl) | `native/core/src/comms/constraints/link_closure.rs:170` | The corrected FROZEN switching function `g = closure_threshold_db − margin_db` (`g < 0` = access), evaluating the C1 chain at the instant's slant range with the IdealPointing angles (the C9 seam) and — since C3 — the configured per-instant atmospheric term. Under `FreeSpaceOnly` the term is 0.0 with NO elevation derivation (the bit-identical legacy C2 path, valid for arbitrary space targets); under `ItuAnalytic` the station-local elevation is derived from the ground-anchored target's radial J2000 position (`up = unit(target)`, spherical geodesy) and the attenuation is the model at (budget frequency, elevation). `g` stays continuous in time (the validity-floor clamp keeps the attenuation continuous in elevation — Brent-refinable); fail-safe `+inf` on non-finite positions, a near-origin target on the atmospheric path, or NaN; `name()` = `"link_closure"` (`:215`) |
+| `LinkClosureConstraint::new` | `native/core/src/comms/constraints/link_closure.rs:83` | Build from a validated `LinkBudget` (already validated by `new`/`from_ends`, not re-validated) plus `closure_threshold_db`, which must be finite (rejection names the field); the RF propagation model starts as `FreeSpaceOnly` (preserving the C2 semantics bit-identically); getters `budget` `:122`, `closure_threshold_db` `:128` |
+| `LinkClosureConstraint::with_rf_propagation` | `native/core/src/comms/constraints/link_closure.rs:114` | NEW (C3) consuming builder: select the `RfPropagationConfig` applied per instant; validates through `build_rf_propagation` (which calls `config.validate()`), storing both the pure-data config and the built model (the config is the model's single identity — `Clone` rebuilds from it) |
+| `LinkClosureConstraint::rf_propagation` | `native/core/src/comms/constraints/link_closure.rs:133` | NEW (C3) getter: the `RfPropagationConfig` applied per instant (`Copy`; round-trips the builder) |
+| `LinkClosureConstraint::g` (`AccessConstraint` impl) | `native/core/src/comms/constraints/link_closure.rs:230` | The corrected FROZEN switching function `g = closure_threshold_db − margin_db` (`g < 0` = access), evaluating the C1 chain at the instant's slant range with the IdealPointing angles (the C9 seam) and — since C3 — the configured per-instant atmospheric term. Under `FreeSpaceOnly` the term is 0.0 with NO elevation derivation (the bit-identical legacy C2 path, valid for arbitrary space targets); under `ItuAnalytic` the station-local elevation is derived from the ground-anchored target's radial J2000 position (`up = unit(target)`, spherical geodesy) and the attenuation is the model at (budget frequency, elevation). `g` stays continuous in time (the validity-floor clamp keeps the attenuation continuous in elevation — Brent-refinable); fail-safe `+inf` on non-finite positions, a near-origin target on the atmospheric path, or NaN; `name()` = `"link_closure"` (`:297`) |
+| `off_boresight_rad` | `native/core/src/comms/link/pointing.rs:61` | NEW (C9). The FROZEN off-boresight angle: `atan2(‖u × los‖, u · los)` with `u = quat_rotate(q_bi, boresight_b)` (quaternion single home) — in `[0, π]`, scale-invariant in `los_i` (need not be unit); fail-soft `π` (never panics, never NaN) on non-finite inputs, a line of sight with norm at most 1e-12, a rotated boresight with norm at most 1e-12, or a NaN overflow through the cross product |
+| `pointing_loss_db` | `native/core/src/comms/link/pointing.rs:92` | NEW (C9). Pointing loss `pattern.gain_dbi(0.0, f) − pattern.gain_dbi(θ, f)` (dB, through the `GainPattern` dBi surface; dB math single home `comms/link/units.rs`); pure, never panics; can be `+inf` when the off-axis gain is `−inf` (the `GainPattern::gain_dbi` fail-safe — the link can never close) |
+| `AttitudePointing::new` | `native/core/src/comms/link/pointing.rs:117` | NEW (C9). Validating constructor: `boresight_b` finite and unit within 1e-9 (rejection names the field; the `mission/comms.rs` antenna-vector tolerance); getters `source` `:131`, `boresight_b` `:136`, `end` `:141` |
+| `LinkClosureConstraint::with_attitude_pointing` | `native/core/src/comms/constraints/link_closure.rs:101` | NEW (C9) consuming builder: apply attitude-driven spacecraft-antenna pointing; without it the constraint keeps ideal pointing (zero off-boresight at both ends — the exact pre-C9 behavior, bit-identical, regression-locked). `PartialEq` compares the attitude as: both `None`, or both `Some` with equal pointed end, per-component bit-equal boresight, and `Arc::ptr_eq` source IDENTITY (a trait object has no value equality) |
+| `LinkClosureConstraint::g` attitude path | `native/core/src/comms/constraints/link_closure.rs:262` | NEW (C9). With attitude present: sample the source at the instant (`attitude_at(epoch_et)`), compute the FROZEN off-boresight angle against the observer-to-target line of sight, and route it onto the pointed end (`Transmit` → `tx_off_boresight_rad`, `Receive` → `rx_off_boresight_rad`; the other end stays exactly 0.0). FROZEN calling convention: the OBSERVER MUST be the attitude-bearing spacecraft (the `ContactService` pairing — the `ElevationConstraint` observer-is-the-spacecraft trap note). Fail-safe `+inf` when the source errors (never panics, never NaN); `g` stays continuous inside the source bounds (the `AttitudeSource` contract requires continuity — Brent-refinable) |
+| `ContactRequest::validate` attitude rule (d) | `native/core/src/comms/contacts.rs:206` | NEW (C9). When `attitude` is `Some`: the source `time_bounds()` must contain `link.time_span` within `TRAJECTORY_CONTAINMENT_TOL_S` (1e-6 s, the C1 containment reuse) — an uncontained span would otherwise surface as silent fail-safe no-access instants instead of a loud request rejection |
+| `ContactService::compute` C9 pointing path | `native/core/src/comms/contacts.rs:306` | NEW (C9). With `attitude` present: the link-closure gate carries an `AttitudePointing` built from the request source, the resolved spacecraft antenna boresight, and the pointed end derived from the FROZEN link direction (downlink → `Transmit`, uplink → `Receive`), and every series sample fills `off_boresight_rad` / `pointing_loss_db` from the SAME source and boresight (the Brent-refined window edges agree with the series margins); `None` leaves the gate and every pre-C9 column bit-identical (regression-locked) |
 | `doppler_shift_hz` | `native/core/src/comms/modem/doppler.rs:48` | First-order Doppler shift `f_rx − f_tx = −(f · km_to_m(range_rate_km_s) / c)` Hz — FROZEN sign `f_rx = f_tx·(1 − range_rate/c)` with positive range rate = opening; `km_to_m` and `SPEED_OF_LIGHT_M_S` from the `comms/link/units.rs` single home; fail-soft neutral: exactly `0.0` on non-finite/non-positive frequency or non-finite rate, exactly `+0.0` (not IEEE `−0.0`) at zero rate. Bit-frozen C2 code: the single home for the shift formula, inherited unchanged by the C4 rate as its exact time derivative |
-| `ContactRequest::validate` (`Validatable` impl) | `native/core/src/comms/contacts.rs:132` | (a) the embedded `LinkBudgetRequest` runs the FULL C1 validation chain (including the C3 `rf_propagation` config check and the C4 `central_mu_km3_s2`/`modem` steps 4.6-4.7); (b) `closure_threshold_db` finite; (c) `AccessConfig` tuning: `brent_tol_s`/`tca_tol_s` finite and strictly positive, `brent_max_iter`/`tca_max_iter` at least 1 — every rejection names the field |
-| `ContactService::compute` | `native/core/src/comms/contacts.rs:202` | Validate; resolve the link ends and build the budget ONCE via the single-home resolver; run `compute_access` with observer = spacecraft trajectory, target = station (so `ElevationConstraint`'s observer-is-the-spacecraft semantics hold) and the AND stack [elevation, link closure carrying the request's `rf_propagation` model via `with_rf_propagation` (C3 — the Brent-refined window edges agree with the series margins), caller extras in order]; evaluate the per-sample series on the SAME deterministic grid as C1 (single-home `sample_count`) with the per-sample `atmospheric_db` from the same model and — C4 — the Doppler-rate column through the shared `sample_range_acceleration` single home plus the modem columns through the shared `ModemSeriesState` (the modem layer only READS the evaluated C/N0, so every pre-C4 column and the windows stay bit-identical); enrich windows — `max_elevation_rad` from in-window series samples (`compute_access` never sets it; `None` when no sample falls inside), `target_id` = station id, `observer_id` stays `None`; wrapped in `run_observed("comms.contacts", …)`; errors propagate loudly (the +inf fail-safe is for constraints only); fully deterministic — bit-identical replay is a test invariant |
+| `ContactRequest::validate` (`Validatable` impl) | `native/core/src/comms/contacts.rs:156` | (a) the embedded `LinkBudgetRequest` runs the FULL C1 validation chain (including the C3 `rf_propagation` config check and the C4 `central_mu_km3_s2`/`modem` steps 4.6-4.7); (b) `closure_threshold_db` finite; (c) `AccessConfig` tuning: `brent_tol_s`/`tca_tol_s` finite and strictly positive, `brent_max_iter`/`tca_max_iter` at least 1 — every rejection names the field |
+| `ContactService::compute` | `native/core/src/comms/contacts.rs:255` | Validate; resolve the link ends and build the budget ONCE via the single-home resolver; run `compute_access` with observer = spacecraft trajectory, target = station (so `ElevationConstraint`'s observer-is-the-spacecraft semantics hold) and the AND stack [elevation, link closure carrying the request's `rf_propagation` model via `with_rf_propagation` (C3 — the Brent-refined window edges agree with the series margins), caller extras in order]; evaluate the per-sample series on the SAME deterministic grid as C1 (single-home `sample_count`) with the per-sample `atmospheric_db` from the same model and — C4 — the Doppler-rate column through the shared `sample_range_acceleration` single home plus the modem columns through the shared `ModemSeriesState` (the modem layer only READS the evaluated C/N0, so every pre-C4 column and the windows stay bit-identical); enrich windows — `max_elevation_rad` from in-window series samples (`compute_access` never sets it; `None` when no sample falls inside), `target_id` = station id, `observer_id` stays `None`; wrapped in `run_observed("comms.contacts", …)`; errors propagate loudly (the +inf fail-safe is for constraints only); fully deterministic — bit-identical replay is a test invariant |
 | `GroundTerminalSpec::new` | `native/core/src/comms/network/terminal.rs:29` | Terminal with an empty RF chain (geometry-only, valid) |
 | `GroundTerminalSpec::with_antennas` / `with_transmitters` / `with_receivers` | `native/core/src/comms/network/terminal.rs:39` / `:46` / `:53` | Consuming builders replacing each list; re-validate the whole terminal |
 | `GroundTerminalSpec::validate` | `native/core/src/comms/network/terminal.rs:61` | Station geometry, then the shared RF-chain rules |
@@ -999,7 +1091,7 @@ are defects.
   `central_mu_km3_s2` DTO value must be finite and at least 0.0
   (`/spec/central_mu_km3_s2`); absent resolves the scenario central body
   from `global_body_registry()` (`mu_km3_s2`), else 0.0 force-free
-  (`native/config/src/operations/comms.rs:432` / `:448`)
+  (`native/config/src/operations/comms.rs:527` / `:543`)
 - `LinkBudgetRequest` (in `Validatable::validate` order,
   `native/core/src/comms/link/service.rs:426`): (1) both end specs
   self-validate (station geometry + full RF chains); (2–3) direction-based
@@ -1026,14 +1118,14 @@ are defects.
 - `LinkClosureConstraint::new`: `closure_threshold_db` must be finite —
   the FROZEN switching function `g = closure_threshold_db − margin_db`
   must stay meaningful for Brent refinement
-  (`native/core/src/comms/constraints/link_closure.rs:69`);
+  (`native/core/src/comms/constraints/link_closure.rs:83`);
   `with_rf_propagation` validates the config through
   `build_rf_propagation` (windows: water vapor `[0, 50]` g/m³, rain rate
   `[0, 500]` mm/h, exceedance `[0.001, 5]` %, rain height `[0, 20]` km —
   the `environment/rf` single source)
-  (`native/core/src/comms/constraints/link_closure.rs:88`)
+  (`native/core/src/comms/constraints/link_closure.rs:114`)
 - `ContactRequest` (in `Validatable::validate` order,
-  `native/core/src/comms/contacts.rs:132`): (a) the embedded
+  `native/core/src/comms/contacts.rs:163`): (a) the embedded
   `LinkBudgetRequest` runs the FULL C1 chain above (including the C3
   `rf_propagation` step 4.5 and the C4 `central_mu_km3_s2`/`modem` steps
   4.6-4.7); (b)
@@ -1184,12 +1276,12 @@ are defects.
 - `simulate-comms` transport rejections (C6,
   `native/config/src/operations/comms.rs`): the FROZEN downlink-only v1
   scope gate FIRST — `link.direction` must be `downlink`
-  (`/spec/link/direction`, `validate_simulate_comms_direction` `:2166`);
+  (`/spec/link/direction`, `validate_simulate_comms_direction` `:2434`);
   generation profiles bubble the core message at `/spec/generation`
-  (`generation_into_core` `:2088`); recorder bounds bubble the core
-  message at `/spec/recorder` (`recorder_into_core` `:2121`);
+  (`generation_into_core` `:2356`); recorder bounds bubble the core
+  message at `/spec/recorder` (`recorder_into_core` `:2389`);
   `sim_step_s` finite and strictly positive at `/spec/sim_step_s`
-  (`validate_sim_step` `:2180`); `overhead_efficiency` finite, strictly
+  (`validate_sim_step` `:2448`); `overhead_efficiency` finite, strictly
   positive, at most 1.0 at `/spec/overhead_efficiency`
   (`validate_overhead_efficiency`; serde default 1.0 = no overhead); the
   shared link-number / closure-threshold / sampling checks and
@@ -1200,13 +1292,13 @@ are defects.
 - `simulate-comms` transport power rejections (C7,
   `native/config/src/operations/comms.rs`): the optional `power` block
   lowers through the core validated constructors (`power_into_core`
-  `:2131` — the Validated-lowering idiom, wildcard-free pointing
+  `:2399` — the Validated-lowering idiom, wildcard-free pointing
   match); component errors anchor at `/spec/power/solar_array`,
   `/spec/power/battery`, and `/spec/power/loads` with the core messages
   bubbled, the aggregate at `/spec/power`; `validate` runs the
   Context-free mirror of core rule (f4) — the gated link transmitter
   must carry a named transmit load, rejected at `/spec/power/loads`
-  naming the transmitter (`:2504`); `deny_unknown_fields` holds inside
+  naming the transmitter (`:2827`); `deny_unknown_fields` holds inside
   the block (a stray key inside `power` is a parse error at `/spec`
   naming the field); the power-free canonical example is byte-locked to
   the C6 shape (no `power` key)
@@ -1281,6 +1373,32 @@ are defects.
   start strictly before end, rejected at `/spec/schedule/i`; NaN pairs
   are unreachable from JSON (helper-tested); the canonical example
   carries NO `schedule` key (byte-locked to the pre-C8 shape)
+- `AttitudePointing::new` (C9): `boresight_b` finite and unit within
+  `1e-9` (the frozen antenna-frame tolerance; rejection names the
+  field); the attitude source itself carries no numeric bounds here —
+  its own constructor validated it
+  (`native/core/src/comms/link/pointing.rs:117`)
+- `ContactRequest` attitude rule (d) (C9, applied when `attitude` is
+  `Some`): the source `time_bounds()` must contain `link.time_span`
+  within `TRAJECTORY_CONTAINMENT_TOL_S` (1e-6 s — the C1 containment
+  reuse), so neither the gate nor the series can ever query the source
+  out of range (`native/core/src/comms/contacts.rs:206`)
+- C9 transport attitude rejections (`comms-contacts` /
+  `simulate-comms`, `native/config/src/operations/comms.rs`): the
+  optional `attitude` block (`AttitudeTelemetryDto`) is structurally
+  mirrored on BOTH the validate and run paths at `/spec/attitude` —
+  non-empty parallel `times_s`/`q_true_bi`, finite strictly increasing
+  times, finite unit quaternions within 1e-9, finite `epoch_et_s`, and
+  request-span containment, bubbling the core
+  `TelemetryAttitudeSource`/`ContactRequest` messages;
+  `deny_unknown_fields` holds inside the block; relay mode rejects an
+  `attitude` block with the frozen v1 message on both paths and
+  `comms-schedule` carries no attitude field at all (serde rejects it
+  structurally — both documented v1 deferrals); the canonical
+  `comms-contacts` example carries a minimal inline `attitude` block
+  (identity quaternions over `[0, 600]` s) while the `simulate-comms`
+  example stays attitude-free (the field is optional — absent means
+  ideal pointing)
 
 ## Cross-References
 
@@ -1294,8 +1412,8 @@ are defects.
   [environment.md](environment.md), section "RF Propagation Module (C3)";
   consumed here by `LinkAnalysisService`
   (`native/core/src/comms/link/service.rs:685`), `ContactService`
-  (`native/core/src/comms/contacts.rs:249`), and `LinkClosureConstraint`
-  (`native/core/src/comms/constraints/link_closure.rs:88`)
+  (`native/core/src/comms/contacts.rs:284`), and `LinkClosureConstraint`
+  (`native/core/src/comms/constraints/link_closure.rs:114`)
 - Coverage station delegation (no duplicate ENU math):
   `native/core/src/analysis/coverage/station.rs` — [analysis.md](analysis.md)
 - Analysis access engine (UNCHANGED by C2 — `LinkClosureConstraint` plugs
@@ -1311,26 +1429,26 @@ are defects.
 - Quaternion single home: `native/core/src/math/numerics/quaternion.rs` —
   [attitude.md](attitude.md)
 - Transport surface for `comms-link-budget` (serde/DTOs live ONLY here, per
-  the layering rules): input DTOs `native/config/src/dto/comms.rs:28`
+  the layering rules): input DTOs `native/config/src/dto/comms.rs:35`
   (`CommsLinkBudgetDto` + nested terminal/subsystem/link DTOs, degrees at
   the JSON boundary); handlers `native/config/src/operations/comms.rs`
-  (`run_comms_link_budget` `:1827`, module `run`/`validate`/`example`
-  `:2384`/`:2406`/`:2553`, NDJSON row mirror `LinkBudgetRowDto` `:1224`,
-  module-local `require_full_backend` `:118`); catalog entry
+  (`run_comms_link_budget` `:2049`, module `run`/`validate`/`example`
+  `:2846`/`:3485`/`:3641`, NDJSON row mirror `LinkBudgetRowDto` `:1319`,
+  module-local `require_full_backend` `:176`); catalog entry
   `native/config/src/registry.rs:404` (`needs_spice: true`,
   `implemented: true`, schema of `CommsLinkBudgetDto`); CLI subcommand
   `leibniz comms link-budget` `native/cli/src/main.rs:96` (dispatch
   `:273`, `comms-{sub}` mapping); `roundtrip_examples.rs` auto-covers the
   example envelope
 - Transport surface for `comms-contacts` (C2): input DTO `CommsContactsDto`
-  `native/config/src/dto/comms.rs:431` (multi-terminal: shared propagation,
+  `native/config/src/dto/comms.rs:486` (multi-terminal: shared propagation,
   spacecraft chain, link selection, closure threshold defaulting to 0.0,
   and `extra_constraints` reusing `AccessConstraintDto`); handlers
-  `native/config/src/operations/comms.rs` (`run_comms_contacts` `:1904`,
-  per-terminal end resolution `validate_contact_link_ends` `:524`, NDJSON
-  row mirrors `ContactRowDto` `:1364` / `ContactSampleRowDto` `:1393` with a
+  `native/config/src/operations/comms.rs` (`run_comms_contacts` `:2135`,
+  per-terminal end resolution `validate_contact_link_ends` `:619`, NDJSON
+  row mirrors `ContactRowDto` `:1459` / `ContactSampleRowDto` `:1491` with a
   `kind` discriminator, output shaping `build_comms_contacts_output`
-  `:1470`, example `:2571`); catalog `OperationInfo` entry
+  `:1636`, example `:3663`); catalog `OperationInfo` entry
   `native/config/src/registry.rs:416` (`needs_spice: true`,
   `implemented: true`, schema of `CommsContactsDto`); CLI `leibniz comms
   contacts` via the same `comms-{sub}` mapping; `roundtrip_examples.rs`
@@ -1348,41 +1466,41 @@ are defects.
   `extra_constraints`
 - Transport surface for the C3 `rf_propagation` block (both comms
   operations): DTO enum `RfPropagationDto`
-  `native/config/src/dto/comms.rs:372` (`free_space_only` /
+  `native/config/src/dto/comms.rs:397` (`free_space_only` /
   `itu_analytic` with serde defaults water 7.5 g/m³, rain 0.0 mm/h,
   exceedance 0.01 %, height 4.0 km, circular; `RainPolarizationDto`
-  `:348`); optional field on `CommsLinkBudgetDto` `:40` and
-  `CommsContactsDto` `:453` (absent = `FreeSpaceOnly`, the C1/C2
+  `:373`); optional field on `CommsLinkBudgetDto` `:47` and
+  `CommsContactsDto` `:508` (absent = `FreeSpaceOnly`, the C1/C2
   behavior); lowering `rf_propagation_into_core`
-  `native/config/src/operations/comms.rs:339` and
-  `rain_polarization_into_core` `:323`; validate-time check
-  `validate_rf_propagation` `:364` anchoring core messages at
+  `native/config/src/operations/comms.rs:404` and
+  `rain_polarization_into_core` `:388`; validate-time check
+  `validate_rf_propagation` `:429` anchoring core messages at
   `/spec/rf_propagation`; both canonical examples carry a block
   (`itu_analytic` on `comms-link-budget`, `free_space_only` on
   `comms-contacts`), auto-covered by `roundtrip_examples.rs`
 - Transport surface for the C4 modem/Doppler blocks: DTOs `ModemDto`
-  `native/config/src/dto/comms.rs:72`, `AcmDto` `:91` (internally tagged
-  `fixed_mod_cod` / `threshold_hysteresis`), `TrackingLimitsDto` `:117`;
+  `native/config/src/dto/comms.rs:79`, `AcmDto` `:98` (internally tagged
+  `fixed_mod_cod` / `threshold_hysteresis`), `TrackingLimitsDto` `:124`;
   optional fields `modem`/`central_mu_km3_s2` on `CommsLinkBudgetDto`
-  `:45`/`:52` and on `CommsContactsDto` `:458`/`:465` plus
-  `tracking_limits` `:471` (contacts only); lowering `modem_into_core`
-  `native/config/src/operations/comms.rs:390` and
-  `tracking_limits_into_core` `:418` (the CORE `ModemConfig::validate` /
+  `:52`/`:59` and on `CommsContactsDto` `:513`/`:520` plus
+  `tracking_limits` `:526` (contacts only); lowering `modem_into_core`
+  `native/config/src/operations/comms.rs:455` and
+  `tracking_limits_into_core` `:483` (the CORE `ModemConfig::validate` /
   `TrackingLimits::validate` are the single numeric sources; errors at
   `/spec/modem` and `/spec/tracking_limits`); central-mu resolution
-  `validate_explicit_central_mu` `:432` / `resolve_central_mu` `:448`
+  `validate_explicit_central_mu` `:527` / `resolve_central_mu` `:543`
   with the FROZEN precedence explicit-then-registry-then-0.0; row columns
   `range_rate_km_s`/`doppler_hz`/`doppler_rate_hz_s`/`selected_modcod`/
-  `achieved_info_rate_bps` on `LinkBudgetRowDto` `:1234`-`:1246` and
+  `achieved_info_rate_bps` on `LinkBudgetRowDto` `:1329`-`:1341` and
   `doppler_rate_hz_s`/`selected_modcod`/`achieved_info_rate_bps` on
-  `ContactSampleRowDto` `:1413`-`:1419` (the two modem columns serialize as
+  `ContactSampleRowDto` `:1511`-`:1517` (the two modem columns serialize as
   EXPLICIT nulls when the modem block is absent — no
   `skip_serializing_if`; self-describing rows, a deliberate contrast with
   `max_elevation_rad`); top-level flags `modem_enabled`
   (`comms-link-budget` and `comms-contacts`) and
   `tracking_limits_enabled` (`comms-contacts`); per-terminal
   `DopplerTrackableConstraint` wiring inside `run_comms_contacts`
-  `:1904` (one constraint per terminal at that terminal's resolved
+  `:2135` (one constraint per terminal at that terminal's resolved
   transmitting carrier, appended after the shared extra constraints);
   both extended examples auto-covered by `roundtrip_examples.rs`
 - Transport surface for the C5 relay mode of `comms-contacts` (the
@@ -1425,38 +1543,38 @@ are defects.
   never imports from the comms domain (layering: comms depends on
   analysis, never the reverse)
 - Transport surface for `simulate-comms` (C6): input DTOs
-  `SimulateCommsDto` `native/config/src/dto/comms.rs:586` (one ground
+  `SimulateCommsDto` `native/config/src/dto/comms.rs:650` (one ground
   terminal + spacecraft chain + link selection + optional
   `rf_propagation`/`modem`/`central_mu_km3_s2` + `closure_threshold_db`
   + `generation` + `recorder` + `sample_step_s` + optional `sim_step_s`,
-  absent = the contact-search step), `DataGenerationDto` `:662`
+  absent = the contact-search step), `DataGenerationDto` `:828`
   (internally tagged `constant_rate` / `duty_cycled` /
   `piecewise_timeline`; knot times RELATIVE to the simulation start),
-  `PiecewiseRateStepDto` `:690`, `RecorderDto` `:704`
+  `PiecewiseRateStepDto` `:856`, `RecorderDto` `:870`
   (`initial_fill_bits` defaults to 0.0); handlers
   `native/config/src/operations/comms.rs` — the FROZEN downlink-only v1
-  rule `validate_simulate_comms_direction` `:2166` (uplink-driven and
+  rule `validate_simulate_comms_direction` `:2434` (uplink-driven and
   relay-fed simulations are documented deferrals), runner
-  `run_simulate_comms` `:2386` (lowers exactly like a one-terminal
+  `run_simulate_comms` `:2682` (lowers exactly like a one-terminal
   station-mode contact search, wraps the `LinkBudgetRequest` in a
   `ContactRequest`, and hands `ContactSource::Ground` + the lowered
   profile/recorder to `CommsSimulationService`), validate mirror
-  `validate_simulate_comms` `:2472`, lowerings `generation_into_core`
-  `:2088` / `recorder_into_core` `:2121`, sim-step guard
-  `validate_sim_step` `:2180`, NDJSON row mirrors
-  `SimulateCommsPassRowDto` `:2212` (kind `pass`, one per window IN
+  `validate_simulate_comms` `:2790`, lowerings `generation_into_core`
+  `:2356` / `recorder_into_core` `:2389`, sim-step guard
+  `validate_sim_step` `:2448`, NDJSON row mirrors
+  `SimulateCommsPassRowDto` `:2500` (kind `pass`, one per window IN
   ORDER, enriched with the `per_pass_volume` downlinked-bits
   attribution; `max_elevation_rad` omits its key when absent — the C2
-  precedent) and `SimulateCommsStepRowDto` `:2242` (kind `step`, one per
+  precedent) and `SimulateCommsStepRowDto` `:2530` (kind `step`, one per
   telemetry sample AFTER every pass row; FIXED self-describing 10-key
   column set plus — since C7 — ONE documented optional group, the four
-  power columns), output shaping `build_simulate_comms_output` `:2299`
+  power columns), output shaping `build_simulate_comms_output` `:2588`
   (top-level json carries ONLY `ok`, `operation`, `pass_count`,
   `sample_count`, the five summary keys `total_generated_bits` /
   `total_downlinked_bits` / `total_dropped_bits` / `peak_fill_bits` /
   `final_fill_bits`, and — since C7 — the always-present
   `transmit_gate_event_count` / `transmit_gate_events` keys — no
-  duplicated row vectors), example `:2874`; catalog `OperationInfo`
+  duplicated row vectors), example `:3833`; catalog `OperationInfo`
   entry `native/config/src/registry.rs:429` (`needs_spice: true`,
   `implemented: true`, schema of `SimulateCommsDto`); CLI `leibniz comms
   simulate` — a SPECIAL CASE mapping `simulate` to the catalog name
@@ -1467,27 +1585,27 @@ are defects.
 - Transport surface for the C7 `power` block of `simulate-comms` (the
   catalog entry, CLI subcommand, and canonical example are UNCHANGED —
   the example carries NO `power` key, byte-locked to the C6 shape):
-  DTOs `PowerDto` `native/config/src/dto/comms.rs:788`, `SolarArrayDto`
-  `:733`, `SolarArrayPointingDto` `:718` (internally tagged
-  `sun_tracking` / `body_fixed_lvlh`), `BatteryDto` `:747`, `LoadsDto`
-  `:775`, `TransmitLoadDto` `:763`, optional `power` field on
-  `SimulateCommsDto` `:627` (serde default — absent means ungated);
+  DTOs `PowerDto` `native/config/src/dto/comms.rs:954`, `SolarArrayDto`
+  `:899`, `SolarArrayPointingDto` `:884` (internally tagged
+  `sun_tracking` / `body_fixed_lvlh`), `BatteryDto` `:913`, `LoadsDto`
+  `:941`, `TransmitLoadDto` `:929`, optional `power` field on
+  `SimulateCommsDto` `:691` (serde default — absent means ungated);
   lowering `power_into_core`
-  `native/config/src/operations/comms.rs:2131` (errors anchored at the
-  offending sub-block), run wiring `:2454`, validate mirror of core
-  rule (f4) `:2504`; `step` rows gain the four optional power columns
+  `native/config/src/operations/comms.rs:2399` (errors anchored at the
+  offending sub-block), run wiring `:2759`, validate mirror of core
+  rule (f4) `:2827`; `step` rows gain the four optional power columns
   `battery_wh` / `solar_input_w` / `load_w` / `transmit_gated`
-  (`SimulateCommsStepRowDto` `:2274`-`:2286`, present TOGETHER iff the
+  (`SimulateCommsStepRowDto` `:2562`-`:2574`, present TOGETHER iff the
   telemetry power group is non-empty, each key omitted entirely
   otherwise — the C2 max-elevation precedent; pass rows are unchanged);
   the top-level summary always carries `transmit_gate_event_count` plus
   the `transmit_gate_events` array (`build_simulate_comms_output`
-  `:2299` — gate events are few and are summary data, not rows, so the
+  `:2588` — gate events are few and are summary data, not rows, so the
   no-duplicated-row-vector convention is respected)
 - Power component page (the C7 spec/evaluation homes, FROZEN power
   conventions, and validation windows): [power.md](power.md)
 - Transport surface for `comms-schedule` (C8): input DTOs
-  `CommsScheduleDto` `native/config/src/dto/comms.rs:700`
+  `CommsScheduleDto` `native/config/src/dto/comms.rs:756`
   (constellation `spacecraft` + `ground_terminals` + shared `link`
   selection + optional `rf_propagation`/`modem`/`central_mu_km3_s2`
   (the FROZEN explicit-then-registry-then-0.0 precedence against the
@@ -1496,32 +1614,32 @@ are defects.
   trajectory spans) + `sample_step_s` + optional `config` + optional
   `trim_min_contact_s`; documented v1 omissions: no
   `extra_constraints`, no `tracking_limits`, no relay sources) and
-  `ScheduleSpacecraftDto` `:749` (id, priority, its OWN `propagation`
+  `ScheduleSpacecraftDto` `:805` (id, priority, its OWN `propagation`
   block — the `RelayDto` `user_propagation` precedent — and `comms`
   chain); `GroundTerminalDto` gains the C8 capacity fields
-  `antenna_count`/`setup_s`/`teardown_s` `:147`-`:155` (serde defaults
+  `antenna_count`/`setup_s`/`teardown_s` `:154`-`:162` (serde defaults
   1 / 0.0 / 0.0, so every pre-C8 terminal spec lowers unchanged —
   regression-locked by `capacity_lowering_roundtrip`); handlers
   `native/config/src/operations/comms.rs` — the shared lowering chain
-  `lower_comms_schedule` `:2720` with the helper validators
-  (`validate_schedule_spacecraft_entries` `:2606`,
-  `validate_trim_floor` `:2647`, `validate_schedule_link_ends`
-  `:2666`), runner `run_comms_schedule` `:3001` (propagate each
+  `lower_comms_schedule` `:2990` with the helper validators
+  (`validate_schedule_spacecraft_entries` `:2869`,
+  `validate_trim_floor` `:2910`, `validate_schedule_link_ends`
+  `:2929`), runner `run_comms_schedule` `:3290` (propagate each
   spacecraft in input order, batch items in the FROZEN row-major order
   — spacecraft OUTER, terminals INNER — through `ContactBatchService`,
   any failed item fails the operation with the FIRST error in input
   order, then `GreedyPriorityScheduler` + `ScheduleMetrics` over the
   shared horizon), Context-free validate mirror
-  `validate_comms_schedule` `:3172`, NDJSON row mirrors
-  `ScheduledContactRowDto` `:2818` (kind `scheduled_contact`) /
-  `RejectedOpportunityRowDto` `:2854` (kind `rejected_opportunity`,
+  `validate_comms_schedule` `:3466`, NDJSON row mirrors
+  `ScheduledContactRowDto` `:3107` (kind `scheduled_contact`) /
+  `RejectedOpportunityRowDto` `:3143` (kind `rejected_opportunity`,
   `reason` via the stable `RejectionReason::as_str` ids), output
-  shaping `build_comms_schedule_output` `:2921` (contacts then
+  shaping `build_comms_schedule_output` `:3210` (contacts then
   rejected, both in schedule order; the top-level json carries ONLY
   counts, `satisfied_fraction`, `total_scheduled_volume_bits`,
   `time_span_et_s`, and the `station_utilization`/`spacecraft_volume`
   summary arrays — no duplicated row vectors), example
-  `comms_schedule_example` `:3599`; catalog `OperationInfo` entry
+  `comms_schedule_example` `:3909`; catalog `OperationInfo` entry
   `native/config/src/registry.rs:441` (`needs_spice: true`,
   `implemented: true`, schema of `CommsScheduleDto`); CLI `leibniz
   comms schedule` via the generic `comms-{sub}` mapping
@@ -1533,20 +1651,69 @@ are defects.
   UNCHANGED — the example carries NO `schedule` key, byte-locked to
   the pre-C8 shape by `simulate_comms_example_locks_no_schedule_key`):
   optional field `SimulateCommsDto.schedule`
-  `native/config/src/dto/comms.rs:672` (`Vec<[f64; 2]>` absolute-`et`
+  `native/config/src/dto/comms.rs:718` (`Vec<[f64; 2]>` absolute-`et`
   pairs — typically the `scheduled_contact` row epochs emitted by
   `comms-schedule`, closing the schedule-then-simulate loop);
   structural mirror `validate_schedule_intervals`
-  `native/config/src/operations/comms.rs:2224` run on BOTH the
+  `native/config/src/operations/comms.rs:2465` run on BOTH the
   validate and run paths (rejections at `/spec/schedule/i`); lowering
   onto the core `Option<Vec<(f64, f64)>>` tuples inside
-  `run_simulate_comms` `:2509`
+  `run_simulate_comms` `:2766`
 - C8 telemetry semantics under a schedule: with `schedule` present the
   `CommsTelemetry.link_closed` channel carries the composed
   DRAIN-ELIGIBILITY gate (scheduled AND RF-closed) rather than raw RF
   closure — the telemetry contract and its consumers are documented in
   [comms-analysis.md](comms-analysis.md); `response.windows` and
   `summary.pass_count` stay the RAW RF-feasible windows
+- C9 attitude source seam (the analysis-layer post-hoc attitude
+  sampling consumed by `AttitudePointing` and `ContactRequest.attitude`):
+  the `AttitudeSource` trait + `TelemetryAttitudeSource` over the frozen
+  `AdcsTelemetryView`, `native/core/src/analysis/adcs/attitude_source.rs`,
+  and the `quat_slerp` extension of the quaternion single home
+  (`native/core/src/math/numerics/quaternion.rs`) —
+  [adcs-analysis.md](adcs-analysis.md); comms depends on analysis, never
+  the reverse (the trait lives in analysis precisely so both comms and
+  the future ADCS M11 machinery can consume it)
+- C9 achieved-vs-geometric contact report (pure interval algebra over
+  `AccessWindow` lists — the analysis-layer consumer of an
+  attitude-gated run paired against an ideal-pointing run):
+  `native/core/src/analysis/comms/achieved.rs`
+  (`AchievedContactReport`, `ContactWindowPair`, `PairStatus`,
+  `achieved_vs_geometric`) — [comms-analysis.md](comms-analysis.md)
+- C9 closed-loop guidance: the `AntennaAlign`, `GroundStationTrack`,
+  and `TargetTrack` modes + their wildcard-free registry/validate arms
+  in `native/core/src/adcs/guidance/modes.rs`; the tracking modes
+  resolve their moving target through the `GuidanceTargetQuery` env
+  extension of `GuidanceContext`
+  (`native/core/src/adcs/guidance/mod.rs:52`), plumbed
+  `AocsSimulationRequest.guidance_targets` →
+  `FswPipeline::with_guidance_targets` — [adcs.md](adcs.md)
+- Transport surface for the C9 `attitude` block (both the catalog
+  entries and CLI subcommands are UNCHANGED; the canonical
+  `comms-contacts` example carries a minimal inline `attitude` block
+  while the `simulate-comms` example stays attitude-free):
+  `AttitudeTelemetryDto`
+  `native/config/src/dto/comms.rs:450` (inline `times_s` / `q_true_bi` /
+  `epoch_et_s` — times seconds RELATIVE to the epoch, quaternions
+  scalar-first Hamilton body-to-inertial, `epoch_et_s` serde-default
+  0.0); optional `attitude` field on `CommsContactsDto` `:551` and
+  `SimulateCommsDto` `:728` (absent = ideal pointing, the exact pre-C9
+  output byte-identically); `comms-contacts` with attitude runs the
+  achieved-vs-geometric DOUBLE run — the attitude-gated (achieved)
+  windows/series plus an ideal-pointing (geometric) reference run
+  through the SAME engine — emitting the new `geometric_contact` and
+  `lost_interval` row kinds and a per-station efficiency summary
+  alongside the C2 `contact`/`sample` rows; the two pointing columns
+  `off_boresight_rad`/`pointing_loss_db` serialize as EXPLICIT nulls
+  when attitude is absent (self-describing rows — the C4 modem-column
+  precedent); `simulate-comms` reports the top-level `attitude_enabled`
+  flag; relay mode rejects an `attitude` block loudly (the C5
+  relay-mode rejection precedent) and `comms-schedule` carries no
+  attitude field at all — both explicitly attitude-free in v1; locked
+  by the `operations/comms.rs` tests `attitude_dto_rejections`,
+  `contacts_rows_carry_pointing_columns`, `attitude_report_block_shape`,
+  `simulate_attitude_flag`, and `contacts_example_validates`
+  (`cargo test -p leibniz-config`)
 - C5/C6/C9 seams: C4 is LANDED — Doppler rate, receiver tracking limits,
   MODCOD/BER/FER, and ACM all live in the frozen `comms/modem/` home,
   with `DopplerTrackableConstraint` in `comms/constraints/doppler.rs`;
@@ -1559,13 +1726,16 @@ are defects.
   `comms/simulation/`, with the modem-absent fallback = the raw bit rate
   (FER 0.0); C3 atmospheric losses are LANDED — the `environment/rf`
   model supplies `atmospheric_db` per instant in
-  `LinkClosureConstraint::g`, the C1 series, and the contact series — and
-  C9 attitude-driven off-boresight angles inject through the same
-  `LinkSample` seam (the IdealPointing zero angles are the remaining C9
-  evaluation placeholder — the C9 attitude seam is UNCHANGED by C4, C5,
-  C6, and C7, including the crosslink series and the relay legs); C9
-  closed-loop station tracking additionally waits on the ADCS
-  `GuidanceContext` environment extension — [adcs.md](adcs.md); C7
+  `LinkClosureConstraint::g`, the C1 series, and the contact series;
+  C9 is LANDED — attitude-driven off-boresight angles inject through
+  the same `LinkSample` seam on the ground contact gate and series
+  (`AttitudePointing` via `with_attitude_pointing` and
+  `ContactRequest.attitude`; the crosslink series and relay legs stay
+  IdealPointing — the documented v1 scope), the `AntennaAlign` guidance
+  mode is registered, and C9 closed-loop STATION tracking is LANDED —
+  `GroundStationTrack` / `TargetTrack` through the `GuidanceTargetQuery`
+  env extension of `GuidanceContext`, key oracle in
+  `adcs_ground_station_track_c9.rs` — [adcs.md](adcs.md); C7
   power gating is LANDED — the transmit power gate rides the C6 march
   (documented in [power.md](power.md); relay-fed power gating stays a
   documented deferral)
@@ -1577,8 +1747,9 @@ are defects.
   "Modem Layer (C4) Native Cases",
   "Inter-Satellite Links and Bent-Pipe Relay (C5) Native Cases",
   "Data Volume, Recorder, and Data-Flow Simulation (C6) Native Cases",
-  "Power Subsystem and Transmit Gating (C7) Native Cases", and
-  "Contact Scheduling and Station Contention (C8) Native Cases";
+  "Power Subsystem and Transmit Gating (C7) Native Cases",
+  "Contact Scheduling and Station Contention (C8) Native Cases", and
+  "ADCS Attitude Coupling (C9) Native Cases";
   `native/core/tests/comms_foundations_c0.rs`,
   `native/core/tests/comms_link_budget_c1.rs`,
   `native/core/tests/comms_contacts_c2.rs`,
@@ -1587,4 +1758,6 @@ are defects.
   `native/core/tests/comms_isl_relay_c5.rs`,
   `native/core/tests/comms_dataflow_c6.rs`,
   `native/core/tests/comms_power_c7.rs`,
-  `native/core/tests/comms_scheduling_c8.rs`
+  `native/core/tests/comms_scheduling_c8.rs`,
+  `native/core/tests/comms_adcs_coupling_c9.rs`,
+  `native/core/tests/adcs_antenna_align_c9.rs`

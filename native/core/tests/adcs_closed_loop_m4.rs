@@ -131,6 +131,7 @@ fn request(
         tick_count,
         estimator: EstimatorConfig::PerfectNav,
         guidance,
+        guidance_targets: None,
         controller: ControllerConfig::QuaternionFeedbackPd { gains: pd_gains() },
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,

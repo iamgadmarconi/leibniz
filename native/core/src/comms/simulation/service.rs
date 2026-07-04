@@ -1103,6 +1103,7 @@ mod tests {
             },
             closure_threshold_db: -1.0e6,
             access_config: AccessConfig::default(),
+            attitude: None,
         }
     }
 
@@ -1736,6 +1737,7 @@ mod tests {
             },
             closure_threshold_db: -1.0e6,
             access_config: AccessConfig::default(),
+            attitude: None,
         };
 
         let response = simulate_with_identity_spice(CommsSimulationRequest {

@@ -4,8 +4,12 @@
 //! body-to-inertial; rotational SI units (rad, rad/s, N*m*s); seeded RNG
 //! substreams derive from `seed` via `math/rng.rs` only.
 
+use std::sync::Arc;
+
 use super::super::{
-    allocation::WheelAllocatorConfig, control::ControllerConfig, guidance::ModeTimeline,
+    allocation::WheelAllocatorConfig,
+    control::ControllerConfig,
+    guidance::{GuidanceTargetQuery, ModeTimeline},
 };
 use crate::{
     dynamics::{
@@ -45,6 +49,12 @@ pub struct AocsSimulationRequest {
     pub estimator: EstimatorConfig,
     /// Guidance mode timeline.
     pub guidance: ModeTimeline,
+    /// Optional guidance environment facet (C9): inertial target
+    /// kinematics for the closed-loop tracking modes
+    /// (`GroundStationTrack` / `TargetTrack`). REQUIRED when the timeline
+    /// contains a tracking mode (validated at the request boundary);
+    /// `None` otherwise is the exact pre-C9 behavior.
+    pub guidance_targets: Option<Arc<dyn GuidanceTargetQuery>>,
     /// Controller configuration.
     pub controller: ControllerConfig,
     /// Torque allocator configuration.
@@ -250,6 +260,25 @@ impl Validatable for AocsSimulationRequest {
             )));
         }
 
+        // C9: a tracking mode (GroundStationTrack / TargetTrack) resolves
+        // its target through the guidance environment facet per tick, so a
+        // tracking timeline without a facet would fail on its first
+        // resolved tick — reject at the request boundary instead.
+        if self.guidance_targets.is_none()
+            && let Some(entry) = self
+                .guidance
+                .entries()
+                .iter()
+                .find(|entry| entry.mode.requires_target_facet())
+        {
+            return Err(LeibnizError::validation(format!(
+                "aocs simulation request: the guidance timeline entry starting at {} s \
+                 uses a target-tracking mode, which requires guidance_targets (the C9 \
+                 GuidanceTargetQuery facet); none was supplied",
+                entry.start_s,
+            )));
+        }
+
         self.estimator.validate()?;
         self.controller.validate()?;
         self.allocator.validate()?;
@@ -372,6 +401,7 @@ mod tests {
             tick_count: 10,
             estimator: EstimatorConfig::PerfectNav,
             guidance: timeline_at(0.0),
+            guidance_targets: None,
             controller: ControllerConfig::QuaternionFeedbackPd {
                 gains: PdGains {
                     kp_nm_per_rad: [0.1; 3],
@@ -503,6 +533,80 @@ mod tests {
         let mut request = base_request();
         request.guidance = timeline_at(10.0);
         expect_validation_containing(request, &["guidance timeline", "t_start_s"]);
+    }
+
+    /// C9: a tracking-mode timeline (GroundStationTrack / TargetTrack)
+    /// without the guidance environment facet is rejected at the request
+    /// boundary — the mode would otherwise fail on its first resolved
+    /// tick, deep inside the run. Supplying the facet validates, and a
+    /// facet on a non-tracking timeline stays harmless.
+    #[test]
+    fn tracking_timeline_without_target_facet_rejected() {
+        /// Trivial facet stub for the validation-path test.
+        #[derive(Debug)]
+        struct StubTargets;
+        impl GuidanceTargetQuery for StubTargets {
+            fn target_state_i(
+                &self,
+                _target_id: &str,
+                _t_s: f64,
+            ) -> LeibnizResult<([f64; 3], [f64; 3])> {
+                Ok(([42_000.0, 0.0, 0.0], [0.0; 3]))
+            }
+        }
+
+        let tracking_timeline = |start_s: f64| {
+            ModeTimeline::new(vec![
+                ModeTimelineEntry {
+                    start_s: 0.0,
+                    mode: GuidanceModeConfig::InertialHold {
+                        q_ri: QUAT_IDENTITY,
+                    },
+                },
+                ModeTimelineEntry {
+                    start_s,
+                    mode: GuidanceModeConfig::GroundStationTrack {
+                        station_id: "dss-14".to_string(),
+                        boresight_b: [0.0, 0.0, 1.0],
+                    },
+                },
+            ])
+            .expect("timeline builds")
+        };
+
+        // Tracking entry anywhere in the timeline, no facet: rejected,
+        // naming the entry start and the facet.
+        let mut request = base_request();
+        request.guidance = tracking_timeline(5.0);
+        expect_validation_containing(
+            request,
+            &["guidance_targets", "target-tracking", "5 s"],
+        );
+
+        // Same timeline WITH the facet validates.
+        let mut request = base_request();
+        request.guidance = tracking_timeline(5.0);
+        request.guidance_targets = Some(Arc::new(StubTargets));
+        request.validate().expect("tracking timeline with facet validates");
+
+        // TargetTrack triggers the same guard.
+        let mut request = base_request();
+        request.guidance = ModeTimeline::new(vec![ModeTimelineEntry {
+            start_s: 0.0,
+            mode: GuidanceModeConfig::TargetTrack {
+                target_id: "chaser".to_string(),
+                boresight_b: [0.0, 0.0, 1.0],
+            },
+        }])
+        .expect("timeline builds");
+        expect_validation_containing(request, &["guidance_targets", "target-tracking"]);
+
+        // A facet on a non-tracking timeline is harmless.
+        let mut request = base_request();
+        request.guidance_targets = Some(Arc::new(StubTargets));
+        request
+            .validate()
+            .expect("facet on a non-tracking timeline validates");
     }
 
     #[test]

@@ -23,20 +23,36 @@
 //! preserving C2 bit-identically), `above_min_elevation` (station-mask
 //! visibility flag, mirroring the C1 link series: below-mask samples —
 //! including through-the-planet geometry — carry physically meaningless
-//! margins). Fully deterministic (no RNG): bit-identical replay is a
+//! margins), `off_boresight_rad` (rad) / `pointing_loss_db` (dB) — the
+//! C9 pointing columns: the attitude seam is now LIVE. When
+//! `request.attitude` carries an `AttitudeSource`, the spacecraft-antenna
+//! off-boresight angle (attitude-rotated body boresight against the
+//! station line of sight, `comms/link/pointing.rs` single home) enters
+//! the frozen C1 chain on the direction-resolved pointed end (downlink =
+//! transmit, uplink = receive) in BOTH the link-closure gate and the
+//! series, and both columns fill in; when `request.attitude` is `None`
+//! both columns stay `None`, the `LinkSample` angles stay the literal
+//! 0.0, and every pre-C9 column and the windows stay bit-identical.
+//! Fully deterministic (no RNG): bit-identical replay is a
 //! test invariant. The grid-snap, direction-resolution, range-
 //! acceleration, and modem-column logic is reused from
 //! `comms/link/service.rs` (single home), never duplicated here.
 
+use std::sync::Arc;
+
 use crate::{
-    analysis::access::{
-        AccessConfig, AccessConstraint, AccessWindow, ElevationConstraint, StateProvider,
-        compute_access,
+    analysis::{
+        access::{
+            AccessConfig, AccessConstraint, AccessWindow, ElevationConstraint, StateProvider,
+            compute_access,
+        },
+        adcs::AttitudeSource,
     },
     comms::{
         constraints::LinkClosureConstraint,
         link::{
-            budget::{LinkBudget, LinkSample},
+            budget::{LinkBudget, LinkDirection, LinkSample},
+            pointing::{AttitudePointing, PointedEnd, off_boresight_rad, pointing_loss_db},
             service::{
                 LinkBudgetRequest, ModemSeriesState, resolve_link_ends, sample_count,
                 sample_range_acceleration,
@@ -48,6 +64,7 @@ use crate::{
         frames::{FrameAxes, TopocentricFrame, orientation::j2000_to_axes_rotation},
         rf::build_rf_propagation,
     },
+    math::numerics::math::sub3,
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -70,6 +87,14 @@ pub struct ContactRequest {
     pub closure_threshold_db: f64,
     /// Root-finder / TCA tuning forwarded to the access engine.
     pub access_config: AccessConfig,
+    /// Optional attitude-driven spacecraft-antenna pointing (C9): `None`
+    /// means ideal pointing (zero off-boresight at both ends — the exact
+    /// pre-C9 behavior). `Some` samples the body-to-inertial attitude per
+    /// instant and drives the spacecraft antenna on the
+    /// direction-resolved pointed end (downlink = transmit, uplink =
+    /// receive) in both the link-closure gate and the series; its
+    /// `time_bounds` must contain `link.time_span`.
+    pub attitude: Option<Arc<dyn AttitudeSource>>,
 }
 
 /// One evaluated sample instant of the contact series: topocentric
@@ -103,6 +128,12 @@ pub struct ContactSamplePoint {
     /// Atmospheric loss applied at this instant, dB (elevation and
     /// frequency dependent per sample; exactly 0.0 under `FreeSpaceOnly`).
     pub atmospheric_db: f64,
+    /// Spacecraft-antenna off-boresight angle at this instant, rad (C9);
+    /// `None` means ideal pointing (the pre-C9 behavior).
+    pub off_boresight_rad: Option<f64>,
+    /// Pointing loss applied at this instant, dB (C9); `None` means ideal
+    /// pointing (the pre-C9 behavior).
+    pub pointing_loss_db: Option<f64>,
     /// Whether the sample sits at or above the station's minimum elevation
     /// mask (C1 self-describing-row invariant: below the mask the
     /// free-space chain still reports large positive margins for
@@ -134,6 +165,7 @@ impl Validatable for ContactRequest {
             link,
             closure_threshold_db,
             access_config,
+            attitude,
         } = self;
 
         // (a) The heavy lifting: full C1 link-request validation.
@@ -171,10 +203,34 @@ impl Validatable for ContactRequest {
             }
         }
 
+        // (d) C9 attitude containment: the source's time bounds must
+        //     contain the evaluated span EXACTLY (no slack). The
+        //     `AttitudeSource` trait contract requires implementations to
+        //     fail explicitly for epochs outside `time_bounds` and never
+        //     clamp, so any slack here would admit spans whose edge
+        //     samples a strictly conforming source must reject — the
+        //     series would then error loudly mid-run while the window
+        //     gate maps the identical epoch to fail-safe no-access (two
+        //     different failure semantics in one run), all AFTER
+        //     validation succeeded. Exact containment keeps every epoch
+        //     the engine can query inside the bounds.
+        if let Some(source) = &attitude {
+            let (span_start, span_end) = link.time_span;
+            let (att_start, att_end) = source.time_bounds();
+            if span_start < att_start || span_end > att_end {
+                return Err(LeibnizError::validation(format!(
+                    "contact request attitude source time bounds ({att_start}, {att_end}) must \
+                     contain the link time_span ({span_start}, {span_end}): out-of-bounds epochs \
+                     would fail the per-sample attitude query"
+                )));
+            }
+        }
+
         Ok(Validated::new(Self {
             link,
             closure_threshold_db,
             access_config,
+            attitude,
         }))
     }
 }
@@ -226,9 +282,39 @@ impl ContactService {
             // (`FreeSpaceOnly` keeps the C2 gate bit-identically).
             let station = request.link.terminal.station();
             let elevation = ElevationConstraint::new(station);
-            let link_gate =
+            let mut link_gate =
                 LinkClosureConstraint::new(budget.clone(), request.closure_threshold_db)?
                     .with_rf_propagation(request.link.rf_propagation)?;
+            // C9 attitude wiring: derive the pointed end and its body
+            // boresight from the ALREADY-resolved ends (FROZEN direction
+            // convention: downlink = spacecraft transmits, uplink =
+            // spacecraft receives; `resolve_link_ends` above already
+            // rejected crosslinks, so that arm is unreachable). The same
+            // pointing drives the window gate AND the series columns.
+            let attitude_pointing: Option<(Arc<dyn AttitudeSource>, [f64; 3], PointedEnd)> =
+                match &request.attitude {
+                    Some(source) => {
+                        let (boresight_b, end) = match request.link.direction {
+                            LinkDirection::Downlink => {
+                                (tx_antenna.boresight_b(), PointedEnd::Transmit)
+                            }
+                            LinkDirection::Uplink => {
+                                (rx_antenna.boresight_b(), PointedEnd::Receive)
+                            }
+                            LinkDirection::Crosslink => unreachable!(
+                                "resolve_link_ends rejects the crosslink direction before this \
+                                 point"
+                            ),
+                        };
+                        link_gate = link_gate.with_attitude_pointing(AttitudePointing::new(
+                            Arc::clone(source),
+                            boresight_b,
+                            end,
+                        )?);
+                        Some((Arc::clone(source), boresight_b, end))
+                    }
+                    None => None,
+                };
             let mut constraints: Vec<&dyn AccessConstraint> =
                 Vec::with_capacity(2 + extra_constraints.len());
             constraints.push(&elevation);
@@ -291,8 +377,7 @@ impl ContactService {
                     [ecef6[0], ecef6[1], ecef6[2]],
                     [ecef6[3], ecef6[4], ecef6[5]],
                 );
-                // IdealPointing angles remain 0.0 (the C9 seam); the
-                // atmospheric term is supplied per sample by the
+                // The atmospheric term is supplied per sample by the
                 // `environment/rf` model selected by `rf_propagation`
                 // (elevation and frequency dependent; exactly 0.0 under
                 // `FreeSpaceOnly`, preserving C2 bit-identically).
@@ -301,10 +386,55 @@ impl ContactService {
                 // `above_min_elevation`.
                 let atmospheric_db =
                     rf_model.attenuation_db(budget.frequency_hz(), aer.elevation_rad);
+                // C9 pointing: with an attitude source, the
+                // attitude-rotated body boresight against the station
+                // line of sight yields the off-boresight angle on the
+                // pointed end (the other end stays the literal 0.0);
+                // without one, both angles stay the literal 0.0 and the
+                // columns stay `None` — the pre-C9 series bit-identically.
+                let (tx_off_boresight_rad, rx_off_boresight_rad, off_boresight, pointing_loss) =
+                    match &attitude_pointing {
+                        Some((source, boresight_b, end)) => {
+                            // Errors propagate loudly (the documented
+                            // series convention); the validation
+                            // containment guard makes them unreachable in
+                            // practice.
+                            let q_bi = source.attitude_at(t_et_s)?;
+                            // Station J2000 position: the body-fixed rest
+                            // state through the inverse transform of this
+                            // sample's `xf` — exactly the
+                            // `sample_range_acceleration` pattern (single
+                            // home in link/service.rs).
+                            let inv = xf.inverse();
+                            let st6 = inv.apply(&[
+                                station_ecef_km[0],
+                                station_ecef_km[1],
+                                station_ecef_km[2],
+                                0.0,
+                                0.0,
+                                0.0,
+                            ]);
+                            let los_i =
+                                sub3([st6[0], st6[1], st6[2]], [state[0], state[1], state[2]]);
+                            let theta = off_boresight_rad(q_bi, *boresight_b, los_i);
+                            let pointed_pattern = match end {
+                                PointedEnd::Transmit => tx_antenna.pattern(),
+                                PointedEnd::Receive => rx_antenna.pattern(),
+                            };
+                            let loss_db =
+                                pointing_loss_db(pointed_pattern, theta, budget.frequency_hz());
+                            let (tx_rad, rx_rad) = match end {
+                                PointedEnd::Transmit => (theta, 0.0),
+                                PointedEnd::Receive => (0.0, theta),
+                            };
+                            (tx_rad, rx_rad, Some(theta), Some(loss_db))
+                        }
+                        None => (0.0, 0.0, None, None),
+                    };
                 let breakdown = budget.evaluate(&LinkSample {
                     range_km: aer.range_km,
-                    tx_off_boresight_rad: 0.0,
-                    rx_off_boresight_rad: 0.0,
+                    tx_off_boresight_rad,
+                    rx_off_boresight_rad,
                     atmospheric_db,
                 });
                 let margin_db = breakdown.margin_db;
@@ -349,6 +479,11 @@ impl ContactService {
                     achieved_info_rate_bps,
                     margin_db,
                     atmospheric_db,
+                    // C9 pointing columns: `None` = ideal pointing (the
+                    // pre-C9 behavior); `Some` when the request carries an
+                    // attitude source.
+                    off_boresight_rad: off_boresight,
+                    pointing_loss_db: pointing_loss,
                     // Same mask rule as the C1 link series (single home for
                     // the convention: link/service.rs).
                     above_min_elevation: aer.elevation_rad >= min_elevation_rad,
@@ -717,6 +852,7 @@ mod tests {
             link: flyby_link_request(tuned_required_ebn0_db()),
             closure_threshold_db,
             access_config: AccessConfig::default(),
+            attitude: None,
         }
     }
 
@@ -785,6 +921,7 @@ mod tests {
             },
             closure_threshold_db: 0.0,
             access_config: AccessConfig::default(),
+            attitude: None,
         }
     }
 
@@ -975,6 +1112,7 @@ mod tests {
                 brent_tol_s: 1e-8,
                 ..AccessConfig::default()
             },
+            attitude: None,
         };
         let result =
             ContactService::compute(request, &[], ctx).expect("contact compute should succeed");
@@ -1153,6 +1291,7 @@ mod tests {
             },
             closure_threshold_db: 0.0,
             access_config: AccessConfig::default(),
+            attitude: None,
         };
         let frequency_hz = budget_of(&request.link).frequency_hz();
 
@@ -1274,10 +1413,22 @@ mod tests {
         );
     }
 
+    /// Bit-pattern snapshot of one series sample: the nine numeric
+    /// columns, the C4 achieved rate, the C4 selected MODCOD id, and the
+    /// two C9 pointing columns (off-boresight, pointing loss) as
+    /// optional bits.
+    type SampleBits = (
+        [u64; 9],
+        Option<u64>,
+        Option<&'static str>,
+        [Option<u64>; 2],
+    );
+
     /// All nine numeric series columns plus the C4 modem columns
-    /// (achieved rate as bits, selected id verbatim) for bit-identical
-    /// replay assertions.
-    fn sample_bits(sample: &ContactSamplePoint) -> ([u64; 9], Option<u64>, Option<&'static str>) {
+    /// (achieved rate as bits, selected id verbatim) and the C9 pointing
+    /// columns (off-boresight and pointing loss as optional bits) for
+    /// bit-identical replay assertions.
+    fn sample_bits(sample: &ContactSamplePoint) -> SampleBits {
         (
             [
                 sample.t_et_s,
@@ -1293,6 +1444,10 @@ mod tests {
             .map(f64::to_bits),
             sample.achieved_info_rate_bps.map(f64::to_bits),
             sample.selected_modcod,
+            [
+                sample.off_boresight_rad.map(f64::to_bits),
+                sample.pointing_loss_db.map(f64::to_bits),
+            ],
         )
     }
 
@@ -1611,6 +1766,7 @@ mod tests {
             },
             closure_threshold_db: 0.0,
             access_config: AccessConfig::default(),
+            attitude: None,
         };
 
         let spice = RotatingSpice {
@@ -1738,5 +1894,355 @@ mod tests {
         for (i, (a, b)) in first.series.iter().zip(second.series.iter()).enumerate() {
             assert_eq!(sample_bits(a), sample_bits(b), "sample {i} replay");
         }
+    }
+
+    // -----------------------------------------------------------------
+    // C9: attitude-driven pointing
+    // -----------------------------------------------------------------
+
+    /// Fixed-attitude mock with explicit bounds: this module codes
+    /// against the frozen `AttitudeSource` trait only.
+    #[derive(Debug)]
+    struct FixedAttitudeSource {
+        q_bi: crate::math::numerics::quaternion::Quat,
+        bounds: (f64, f64),
+    }
+
+    impl AttitudeSource for FixedAttitudeSource {
+        fn attitude_at(
+            &self,
+            epoch_et_s: f64,
+        ) -> LeibnizResult<crate::math::numerics::quaternion::Quat> {
+            let (lo, hi) = self.bounds;
+            if !(lo..=hi).contains(&epoch_et_s) {
+                return Err(LeibnizError::validation(format!(
+                    "FixedAttitudeSource: epoch {epoch_et_s} outside bounds ({lo}, {hi})"
+                )));
+            }
+            Ok(self.q_bi)
+        }
+
+        fn time_bounds(&self) -> (f64, f64) {
+            self.bounds
+        }
+    }
+
+    /// Identity-attitude source covering the given bounds.
+    fn identity_attitude_source(bounds: (f64, f64)) -> Arc<dyn AttitudeSource> {
+        Arc::new(FixedAttitudeSource {
+            q_bi: crate::math::numerics::quaternion::QUAT_IDENTITY,
+            bounds,
+        })
+    }
+
+    /// C9 regression pin: an attitude-None run is the pre-attitude series
+    /// BIT-IDENTICALLY — both new columns `None` on every sample, the
+    /// margins bit-equal to the ideal (zero off-boresight) chain
+    /// recompute, and two identical runs replay every column and window
+    /// epoch bit-exactly.
+    #[test]
+    fn attitude_none_series_bit_identical() {
+        let request = flyby_contact_request(0.0);
+        assert!(request.attitude.is_none(), "the fixture is pre-attitude");
+        let budget = budget_of(&request.link);
+
+        let first = compute_with_identity_spice(flyby_contact_request(0.0))
+            .expect("first attitude-None run should succeed");
+        let second = compute_with_identity_spice(flyby_contact_request(0.0))
+            .expect("second attitude-None run should succeed");
+
+        assert_eq!(first.series.len(), 21);
+        for (i, sample) in first.series.iter().enumerate() {
+            // Both new fields stay None (ideal pointing).
+            assert_eq!(sample.off_boresight_rad, None, "sample {i} off-boresight");
+            assert_eq!(sample.pointing_loss_db, None, "sample {i} pointing loss");
+            // Margins unchanged: bit-equal to the ideal chain (literal
+            // 0.0 off-boresight angles), the pre-C9 evaluation.
+            let expected_margin_db = budget
+                .evaluate(&LinkSample::ideal_free_space(sample.range_km))
+                .margin_db;
+            assert_eq!(
+                sample.margin_db.to_bits(),
+                expected_margin_db.to_bits(),
+                "sample {i} margin vs pre-attitude ideal chain"
+            );
+        }
+
+        // Bit-identical replay of the full column set and window epochs.
+        assert_eq!(first.series.len(), second.series.len());
+        for (i, (a, b)) in first.series.iter().zip(second.series.iter()).enumerate() {
+            assert_eq!(sample_bits(a), sample_bits(b), "sample {i} replay");
+        }
+        assert_eq!(first.windows.len(), second.windows.len());
+        assert!(!first.windows.is_empty());
+        for (i, (a, b)) in first.windows.iter().zip(second.windows.iter()).enumerate() {
+            assert_eq!(
+                a.start_epoch_et.to_bits(),
+                b.start_epoch_et.to_bits(),
+                "window {i} start"
+            );
+            assert_eq!(
+                a.end_epoch_et.to_bits(),
+                b.end_epoch_et.to_bits(),
+                "window {i} end"
+            );
+        }
+    }
+
+    /// C9 series columns populated: with an identity-attitude source the
+    /// spacecraft body boresight [0, 0, 1] stays +z in J2000 while the
+    /// flyby line of sight lies in the x-y plane, so every sample's
+    /// off-boresight angle is exactly pi/2 — and every column matches an
+    /// in-test recompute of theta (through the pub `off_boresight_rad`),
+    /// the pattern rolloff, and the chain margin within 1e-12 (bit-exact
+    /// where the code path is identical).
+    #[test]
+    fn attitude_series_columns_populated() {
+        let mut request = flyby_contact_request(0.0);
+        let source = identity_attitude_source((0.0, 1200.0));
+        request.attitude = Some(Arc::clone(&source));
+        let budget = budget_of(&request.link);
+        let tx_pattern = gaussian(SC_PEAK_GAIN_DBI, 0.02);
+
+        let result = compute_with_identity_spice(request).expect("attitude run should succeed");
+        assert_eq!(result.series.len(), 21);
+
+        for (i, sample) in result.series.iter().enumerate() {
+            let theta = sample
+                .off_boresight_rad
+                .expect("attitude runs populate off_boresight_rad");
+            let loss_db = sample
+                .pointing_loss_db
+                .expect("attitude runs populate pointing_loss_db");
+
+            // In-test recompute of theta: identity rotation, so ECEF ==
+            // J2000 and the station rest state IS its J2000 position.
+            let t = sample.t_et_s;
+            let sc_pos = [7378.137, FLYBY_Y0_KM + FLYBY_VY_KM_S * t, 0.0];
+            let los_i = sub3([6378.137, 0.0, 0.0], sc_pos);
+            let expected_theta = off_boresight_rad(
+                crate::math::numerics::quaternion::QUAT_IDENTITY,
+                [0.0, 0.0, 1.0],
+                los_i,
+            );
+            assert!(
+                (theta - expected_theta).abs() <= 1e-12,
+                "sample {i}: theta {theta} vs recompute {expected_theta}"
+            );
+            // Closed form: boresight +z against an in-plane los is pi/2.
+            assert!(
+                (theta - FRAC_PI_2).abs() <= 1e-12,
+                "sample {i}: theta {theta} vs pi/2"
+            );
+
+            // Pointing loss = the transmit-pattern rolloff at theta
+            // (downlink pointed end = Transmit).
+            let expected_loss_db = pointing_loss_db(&tx_pattern, theta, budget.frequency_hz());
+            assert!(
+                (loss_db - expected_loss_db).abs() <= 1e-12,
+                "sample {i}: pointing loss {loss_db} vs rolloff {expected_loss_db}"
+            );
+
+            // Margin: bit-equal to the chain with theta on the transmit
+            // slot (identical code path).
+            let expected_margin_db = budget
+                .evaluate(&LinkSample {
+                    range_km: sample.range_km,
+                    tx_off_boresight_rad: theta,
+                    rx_off_boresight_rad: 0.0,
+                    atmospheric_db: 0.0,
+                })
+                .margin_db;
+            assert_eq!(
+                sample.margin_db.to_bits(),
+                expected_margin_db.to_bits(),
+                "sample {i} margin vs in-test chain with theta"
+            );
+        }
+    }
+
+    /// C9 UPLINK attitude arm (service level): on an uplink the pointed
+    /// end is the SPACECRAFT RECEIVE antenna — its body boresight drives
+    /// the off-boresight angle and the loss lands on the receive
+    /// `LinkSample` slot with the receive pattern. The spacecraft antenna
+    /// boresight (`[1, 0, 0]`) and pattern (Gaussian hpbw 0.02) are chosen
+    /// DIFFERENT from the ground antenna's (`[0, 0, 1]`, hpbw 0.01), so a
+    /// flipped arm — ground boresight, or `PointedEnd::Transmit` routing
+    /// onto the ground pattern — fails the per-sample theta and margin
+    /// oracles while every downlink test stays green.
+    #[test]
+    fn attitude_uplink_points_spacecraft_receive_antenna() {
+        // Spacecraft subsystem whose receive antenna boresight is +x
+        // (differs from the ground dish's +z).
+        let sc_boresight_b = [1.0, 0.0, 0.0];
+        let rx_pattern = gaussian(SC_PEAK_GAIN_DBI, 0.02);
+        let spacecraft = CommsSubsystem::new()
+            .with_antennas(vec![
+                AntennaSpec::new(
+                    "hga-x",
+                    [0.0, 0.0, 1.0],
+                    sc_boresight_b,
+                    [0.0, 1.0, 0.0],
+                    rx_pattern.clone(),
+                    Polarization::Rhcp,
+                )
+                .expect("spacecraft antenna should build"),
+            ])
+            .expect("antennas should validate")
+            .with_receivers(vec![
+                ReceiverSpec::new(
+                    "sc-rx",
+                    "hga-x",
+                    ReceiverNoise::SystemNoiseTemperature { temp_k: 300.0 },
+                    0.5,
+                )
+                .expect("spacecraft receiver should build"),
+            ])
+            .expect("receivers should validate");
+
+        let request = ContactRequest {
+            link: LinkBudgetRequest {
+                trajectory: flyby_trajectory(),
+                terminal: ground_terminal_with_mask(30.0),
+                spacecraft_comms: spacecraft,
+                direction: LinkDirection::Uplink,
+                transmitter: "gs-tx".to_string(),
+                receiver: "sc-rx".to_string(),
+                bit_rate_bps: BIT_RATE_BPS,
+                required_ebn0_db: REQUIRED_EBN0_DB,
+                time_span: (0.0, 1200.0),
+                sample_step_s: 60.0,
+                rf_propagation: RfPropagationConfig::FreeSpaceOnly,
+                central_mu_km3_s2: 0.0,
+                modem: None,
+            },
+            closure_threshold_db: 0.0,
+            access_config: AccessConfig::default(),
+            attitude: Some(identity_attitude_source((0.0, 1200.0))),
+        };
+        let budget = budget_of(&request.link);
+        // Uplink: the carrier is the GROUND transmitter's.
+        assert_eq!(budget.frequency_hz(), GROUND_FREQUENCY_HZ);
+
+        let result =
+            compute_with_identity_spice(request).expect("uplink attitude run should succeed");
+        assert_eq!(result.series.len(), 21);
+
+        let mut saw_distinct_theta = false;
+        let mut previous_theta: Option<f64> = None;
+        for (i, sample) in result.series.iter().enumerate() {
+            let theta = sample
+                .off_boresight_rad
+                .expect("uplink attitude runs populate off_boresight_rad");
+            let loss_db = sample
+                .pointing_loss_db
+                .expect("uplink attitude runs populate pointing_loss_db");
+
+            // Theta oracle: identity attitude keeps the SPACECRAFT
+            // receive boresight +x in J2000; the line of sight runs
+            // spacecraft -> station. Using the ground boresight (+z,
+            // perpendicular to the in-plane los at every sample) would
+            // give the constant pi/2 instead.
+            let t = sample.t_et_s;
+            let sc_pos = [7378.137, FLYBY_Y0_KM + FLYBY_VY_KM_S * t, 0.0];
+            let los_i = sub3([6378.137, 0.0, 0.0], sc_pos);
+            let expected_theta = off_boresight_rad(
+                crate::math::numerics::quaternion::QUAT_IDENTITY,
+                sc_boresight_b,
+                los_i,
+            );
+            assert!(
+                (theta - expected_theta).abs() <= 1e-12,
+                "sample {i}: theta {theta} vs spacecraft-boresight recompute {expected_theta}"
+            );
+
+            // Loss oracle: the RECEIVE pattern's rolloff at theta.
+            let expected_loss_db = pointing_loss_db(&rx_pattern, theta, budget.frequency_hz());
+            assert!(
+                (loss_db - expected_loss_db).abs() <= 1e-12,
+                "sample {i}: pointing loss {loss_db} vs rx rolloff {expected_loss_db}"
+            );
+
+            // Margin oracle: theta lands on the RECEIVE slot (transmit
+            // stays the literal 0.0) — bit-exact identical code path.
+            let expected_margin_db = budget
+                .evaluate(&LinkSample {
+                    range_km: sample.range_km,
+                    tx_off_boresight_rad: 0.0,
+                    rx_off_boresight_rad: theta,
+                    atmospheric_db: 0.0,
+                })
+                .margin_db;
+            assert_eq!(
+                sample.margin_db.to_bits(),
+                expected_margin_db.to_bits(),
+                "sample {i} margin vs in-test chain with theta on the receive slot"
+            );
+
+            // Non-vacuity for the boresight mutation: the +x-boresight
+            // theta varies over the flyby (the +z ground boresight would
+            // pin it at pi/2 for every sample).
+            if let Some(previous) = previous_theta
+                && (theta - previous).abs() > 1e-3
+            {
+                saw_distinct_theta = true;
+            }
+            previous_theta = Some(theta);
+        }
+        assert!(
+            saw_distinct_theta,
+            "the uplink fixture must sweep the off-boresight angle across samples"
+        );
+    }
+
+    /// C9 validation: an attitude source whose bounds do not cover the
+    /// request span is rejected at the request boundary, naming BOTH
+    /// spans.
+    #[test]
+    fn attitude_request_rejects_uncovered_span() {
+        let mut request = flyby_contact_request(0.0);
+        request.attitude = Some(identity_attitude_source((0.0, 500.0)));
+        let err = request
+            .validate()
+            .map(|_| ())
+            .expect_err("an uncovered span must be rejected");
+        let msg = err.to_string();
+        for needle in ["attitude source time bounds", "(0, 500)", "(0, 1200)"] {
+            assert!(
+                msg.contains(needle),
+                "message '{msg}' should contain '{needle}'"
+            );
+        }
+    }
+
+    /// C9 validation is EXACTLY as strict as the `AttitudeSource` trait
+    /// contract (fail outside `time_bounds`, never clamp): a span poking
+    /// even a sub-microsecond sliver past the bounds is rejected — any
+    /// containment slack here would admit spans whose edge samples a
+    /// strictly conforming source must reject at run time, after
+    /// validation succeeded. Bounds exactly equal to the span still
+    /// validate.
+    #[test]
+    fn attitude_request_containment_is_exact() {
+        // Bounds ending 5e-7 s short of the span end: inside the old 1e-6
+        // slack, but a conforming source with these exact bounds errors on
+        // the final series sample. Must be rejected at validation.
+        let mut request = flyby_contact_request(0.0);
+        request.attitude = Some(identity_attitude_source((0.0, 1200.0 - 5e-7)));
+        expect_rejection(request, "attitude source time bounds");
+
+        // Bounds starting 5e-7 s after the span start: same rejection on
+        // the leading edge.
+        let mut request = flyby_contact_request(0.0);
+        request.attitude = Some(identity_attitude_source((5e-7, 1200.0)));
+        expect_rejection(request, "attitude source time bounds");
+
+        // Bounds exactly equal to the span validate (the common case: an
+        // attitude channel built over the same grid as the trajectory).
+        let mut request = flyby_contact_request(0.0);
+        request.attitude = Some(identity_attitude_source((0.0, 1200.0)));
+        request
+            .validate()
+            .expect("bounds exactly equal to the span must validate");
     }
 }

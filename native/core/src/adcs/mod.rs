@@ -33,8 +33,9 @@ pub use control::{
 };
 pub use estimation::{AttitudeEstimator, AttitudeTruth, NavigationState, PerfectNav};
 pub use guidance::{
-    AttitudeGuidance, AttitudeReference, GuidanceContext, GuidanceModeConfig, GuidanceModeRegistry,
-    InertialHold, LvlhHold, ModeManager, ModeTimeline, ModeTimelineEntry,
+    AntennaAlign, AttitudeGuidance, AttitudeReference, GroundStationTrack, GuidanceContext,
+    GuidanceModeConfig, GuidanceModeRegistry, GuidanceTargetQuery, InertialHold, LvlhHold,
+    ModeManager, ModeTimeline, ModeTimelineEntry, TargetTrack,
 };
 pub use pipeline::{FswPipeline, FswTickOutput};
 pub use sensors::{AttitudeSensor, Measurement, MeasurementKind};

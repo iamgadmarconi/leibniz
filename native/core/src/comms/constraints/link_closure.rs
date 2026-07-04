@@ -1,5 +1,5 @@
-//! `LinkClosureConstraint` (C2, atmosphere-aware since C3): the RF
-//! link-closure switching function.
+//! `LinkClosureConstraint` (C2; atmosphere-aware since C3,
+//! attitude-aware since C9): the RF link-closure switching function.
 //!
 //! FROZEN conventions: `margin_db = achieved - required` (single numeric
 //! home [`LinkBudget`], all dB math via `comms/link/units.rs`); the link
@@ -7,21 +7,31 @@
 //! is `g = closure_threshold_db - margin_db` (the comms.md-corrected form,
 //! NOT required-minus-achieved) so `g < 0` = link closed = access,
 //! matching the existing access-engine convention. `g` is continuous in
-//! time: the margin is continuous in range under the IdealPointing
-//! assumption, and the C3 atmospheric term is continuous in elevation (the
-//! `environment/rf` validity-floor clamp keeps the attenuation continuous
-//! there too) with the elevation continuous in the J2000 states — exactly
-//! what the `compute_access` Brent root refinement requires; fail-safe
+//! time: the margin is continuous in range, the C3 atmospheric term is
+//! continuous in elevation (the `environment/rf` validity-floor clamp
+//! keeps the attenuation continuous there too) with the elevation
+//! continuous in the J2000 states, and the C9 attitude-pointing term is
+//! continuous because a slerp attitude is continuous in time and the
+//! off-boresight angle is continuous in the states — exactly what the
+//! `compute_access` Brent root refinement requires; fail-safe
 //! `f64::INFINITY` on any degenerate input mirrors the other constraints
 //! (never panic, never NaN). Under `FreeSpaceOnly` (the `new` default) the
 //! evaluation path is BIT-IDENTICAL to the C2 free-space constraint: the
-//! atmospheric term is 0.0 with no elevation derivation at all.
+//! atmospheric term is 0.0 with no elevation derivation at all. Without
+//! `with_attitude_pointing` both off-boresight angles are the literal
+//! `0.0` of the pre-C9 IdealPointing path, bit-identically; with it the
+//! C9 seam is DELIVERED: the attitude-driven off-boresight angle of the
+//! pointed end enters the frozen C1 chain through [`LinkSample`].
 
 use core::fmt;
+use std::sync::Arc;
 
 use crate::{
     analysis::access::AccessConstraint,
-    comms::link::budget::{LinkBudget, LinkSample},
+    comms::link::{
+        budget::{LinkBudget, LinkSample},
+        pointing::{AttitudePointing, PointedEnd, off_boresight_rad},
+    },
     environment::rf::{RfPropagationConfig, RfPropagationModel, build_rf_propagation},
     math::numerics::math::{dot3, norm3, scale3, sub3},
     runtime::{
@@ -54,6 +64,10 @@ pub struct LinkClosureConstraint {
     rf_propagation: RfPropagationConfig,
     /// The built model matching `rf_propagation` (rebuilt on clone).
     rf_model: Box<dyn RfPropagationModel>,
+    /// Optional attitude-driven spacecraft-antenna pointing (C9); `None`
+    /// means ideal pointing (zero off-boresight at both ends — the exact
+    /// pre-C9 behavior).
+    attitude: Option<AttitudePointing>,
 }
 
 impl LinkClosureConstraint {
@@ -77,7 +91,16 @@ impl LinkClosureConstraint {
             closure_threshold_db,
             rf_propagation: RfPropagationConfig::FreeSpaceOnly,
             rf_model: build_rf_propagation(&RfPropagationConfig::FreeSpaceOnly)?,
+            attitude: None,
         })
+    }
+
+    /// Apply attitude-driven spacecraft-antenna pointing (C9 builder);
+    /// without it the constraint keeps ideal pointing (zero off-boresight
+    /// at both ends — the exact pre-C9 behavior).
+    pub fn with_attitude_pointing(mut self, pointing: AttitudePointing) -> Self {
+        self.attitude = Some(pointing);
+        self
     }
 
     /// Select the RF propagation model applied per instant (C3 builder).
@@ -122,17 +145,34 @@ impl Clone for LinkClosureConstraint {
             rf_propagation: self.rf_propagation,
             rf_model: build_rf_propagation(&self.rf_propagation)
                 .expect("validated rf propagation config must rebuild"),
+            attitude: self.attitude.clone(),
         }
     }
 }
 
 impl PartialEq for LinkClosureConstraint {
     /// Pure-data equality: budget, threshold, and RF propagation config
-    /// (the built model is fully determined by the config).
+    /// (the built model is fully determined by the config). The C9
+    /// attitude pointing compares as: both `None`, or both `Some` with
+    /// equal end, per-component bit-equal boresight, and `Arc::ptr_eq`
+    /// attitude sources (identity, not value, for the trait object).
     fn eq(&self, other: &Self) -> bool {
+        let attitude_eq = match (&self.attitude, &other.attitude) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.end() == b.end()
+                    && a.boresight_b()
+                        .iter()
+                        .zip(b.boresight_b().iter())
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                    && Arc::ptr_eq(a.source(), b.source())
+            }
+            _ => false,
+        };
         self.budget == other.budget
             && self.closure_threshold_db == other.closure_threshold_db
             && self.rf_propagation == other.rf_propagation
+            && attitude_eq
     }
 }
 
@@ -143,15 +183,16 @@ impl fmt::Debug for LinkClosureConstraint {
             .field("closure_threshold_db", &self.closure_threshold_db)
             .field("rf_propagation", &self.rf_propagation)
             .field("rf_model", &self.rf_model.model_id())
+            .field("attitude", &self.attitude)
             .finish()
     }
 }
 
 impl AccessConstraint for LinkClosureConstraint {
     /// `g = closure_threshold_db - margin_db` evaluated at the instant's
-    /// slant range with the IdealPointing angles (zero off-boresight at
-    /// both ends — the C9 seam) and the configured per-instant atmospheric
-    /// term.
+    /// slant range with the configured per-instant atmospheric term and —
+    /// when attitude pointing is configured (C9) — the attitude-driven
+    /// off-boresight angle on the pointed end.
     ///
     /// Under `FreeSpaceOnly` the atmospheric term is 0.0 WITHOUT any
     /// elevation derivation — the bit-identical legacy C2 path, valid for
@@ -161,17 +202,32 @@ impl AccessConstraint for LinkClosureConstraint {
     /// `GroundStationSpec` `StateProvider` includes body rotation), so
     /// `up = unit(target)`; `sin_el = dot(observer - target, up) / range`
     /// clamped into [-1, 1]; `elevation = asin(sin_el)`; the attenuation
-    /// is the model at (budget frequency, elevation). `g` stays continuous
-    /// (the attenuation is continuous in elevation by the validity-floor
-    /// clamp, and the elevation is continuous in the states), which the
-    /// `compute_access` Brent refinement requires.
+    /// is the model at (budget frequency, elevation).
     ///
-    /// Fail-safe: non-finite position components, a target-position norm
-    /// below [`TARGET_UP_DEGENERATE_KM`] on the atmospheric path, or a NaN
-    /// result return `f64::INFINITY` (maximally violated, no access).
-    /// Coincident states flow automatically: range 0 gives `fspl_db`
-    /// +infinity, margin -infinity, `g` +infinity.
-    fn g(&self, _epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], _ctx: &Context<'_>) -> f64 {
+    /// C9 attitude path: without `with_attitude_pointing` both
+    /// off-boresight angles are the literal `0.0` (the pre-C9
+    /// IdealPointing path, bit-identical). With it, the body-to-inertial
+    /// attitude is sampled at `epoch_et` from the `AttitudeSource` and the
+    /// line of sight is `target - observer` — FROZEN orientation contract:
+    /// the OBSERVER must be the attitude-bearing spacecraft and the TARGET
+    /// the far end, exactly the `ContactService` convention (mirroring the
+    /// `ElevationConstraint` observer-is-the-spacecraft trap). The angle
+    /// lands on the transmit or receive [`LinkSample`] slot per
+    /// [`PointedEnd`]; the other end keeps `0.0`.
+    ///
+    /// `g` stays continuous in time (what the `compute_access` Brent
+    /// refinement requires): the attenuation is continuous in elevation by
+    /// the validity-floor clamp, the elevation is continuous in the
+    /// states, a slerp attitude is continuous in time, and the
+    /// off-boresight angle is continuous in the states.
+    ///
+    /// Fail-safe (never panic, never NaN): non-finite position components,
+    /// a target-position norm below [`TARGET_UP_DEGENERATE_KM`] on the
+    /// atmospheric path, an erroring attitude source, or a NaN result
+    /// return `f64::INFINITY` (maximally violated, no access). Coincident
+    /// states flow automatically: range 0 gives `fspl_db` +infinity,
+    /// margin -infinity, `g` +infinity.
+    fn g(&self, epoch_et: f64, observer: &[f64; 6], target: &[f64; 6], _ctx: &Context<'_>) -> f64 {
         let observer_pos = [observer[0], observer[1], observer[2]];
         let target_pos = [target[0], target[1], target[2]];
         if observer_pos
@@ -203,12 +259,34 @@ impl AccessConstraint for LinkClosureConstraint {
                     .attenuation_db(self.budget.frequency_hz(), elevation_rad)
             }
         };
+        let (tx_off_boresight_rad, rx_off_boresight_rad) = match &self.attitude {
+            // Ideal pointing: both angles are the literal 0.0 — the
+            // pre-C9 path MUST stay bit-identical.
+            None => (0.0, 0.0),
+            Some(pointing) => {
+                let Ok(q_bi) = pointing.source().attitude_at(epoch_et) else {
+                    // Fail-safe: an erroring attitude source means no
+                    // access (never panic, never NaN).
+                    return f64::INFINITY;
+                };
+                // FROZEN orientation contract: the observer is the
+                // attitude-bearing spacecraft and the target is the far
+                // end (the ContactService convention, mirroring the
+                // ElevationConstraint observer-is-the-spacecraft trap).
+                let los_i = sub3(target_pos, observer_pos);
+                let theta = off_boresight_rad(q_bi, pointing.boresight_b(), los_i);
+                match pointing.end() {
+                    PointedEnd::Transmit => (theta, 0.0),
+                    PointedEnd::Receive => (0.0, theta),
+                }
+            }
+        };
         let margin_db = self
             .budget
             .evaluate(&LinkSample {
                 range_km,
-                tx_off_boresight_rad: 0.0,
-                rx_off_boresight_rad: 0.0,
+                tx_off_boresight_rad,
+                rx_off_boresight_rad,
                 atmospheric_db,
             })
             .margin_db;
@@ -236,13 +314,17 @@ mod tests {
     use super::*;
     use crate::{
         analysis::access::{CompositeConstraint, RangeConstraint},
+        analysis::adcs::AttitudeSource,
         comms::link::pattern::GainPattern,
         environment::{
             bodies::BodyRegistry,
             rf::{ELEVATION_VALIDITY_FLOOR_RAD, RainPolarization},
             spice::SpiceBackend,
         },
-        math::numerics::math::add3,
+        math::numerics::{
+            math::add3,
+            quaternion::{QUAT_IDENTITY, Quat, quat_from_axis_angle},
+        },
         mission::comms::{Polarization, ReceiverNoise},
     };
 
@@ -780,5 +862,350 @@ mod tests {
                 "g across the floor: below {g_below}, above {g_above}"
             );
         });
+    }
+
+    // -----------------------------------------------------------------
+    // C9 attitude-pointing tests. Mock AttitudeSource impls only: this
+    // package codes against the frozen trait, never
+    // TelemetryAttitudeSource.
+    // -----------------------------------------------------------------
+
+    /// Fixed-attitude mock (body-to-inertial, scalar-first Hamilton).
+    #[derive(Debug)]
+    struct MockAttitudeSource {
+        q_bi: Quat,
+    }
+
+    impl AttitudeSource for MockAttitudeSource {
+        fn attitude_at(&self, _epoch_et_s: f64) -> LeibnizResult<Quat> {
+            Ok(self.q_bi)
+        }
+
+        fn time_bounds(&self) -> (f64, f64) {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        }
+    }
+
+    /// Always-erroring mock (e.g. an epoch outside the telemetry span).
+    #[derive(Debug)]
+    struct FailSource;
+
+    impl AttitudeSource for FailSource {
+        fn attitude_at(&self, _epoch_et_s: f64) -> LeibnizResult<Quat> {
+            Err(LeibnizError::validation("FailSource always errors"))
+        }
+
+        fn time_bounds(&self) -> (f64, f64) {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Pointing whose fixed attitude tilts the `[1, 0, 0]` body boresight
+    /// exactly `angle_rad` away from the `+x` line of sight of the
+    /// `ORIGIN` -> `target_at(...)` fixture geometry (rotation about `z`,
+    /// an axis perpendicular to the los).
+    fn off_x_pointing(angle_rad: f64, end: PointedEnd) -> AttitudePointing {
+        let q_bi =
+            quat_from_axis_angle([0.0, 0.0, 1.0], angle_rad).expect("axis-angle quat builds");
+        AttitudePointing::new(
+            Arc::new(MockAttitudeSource { q_bi }),
+            [1.0, 0.0, 0.0],
+            end,
+        )
+        .expect("pointing should build")
+    }
+
+    /// MILESTONE KEY TEST (constraint form): tilting the transmit
+    /// boresight by half the 0.05 rad tx HPBW raises `g` by exactly the
+    /// 3.0 dB Gaussian rolloff (frozen C0 oracle) relative to the
+    /// no-attitude twin, within 1e-12; a full-HPBW tilt gives 12.0 dB.
+    #[test]
+    fn attitude_margin_drop_equals_pattern_rolloff() {
+        with_ctx(|ctx| {
+            let target = target_at(1500.0);
+            let g_without = constraint(0.0).g(0.0, &ORIGIN, &target, ctx);
+            for (angle_rad, expected_drop_db) in [(0.025, 3.0), (0.05, 12.0)] {
+                let with_attitude = constraint(0.0)
+                    .with_attitude_pointing(off_x_pointing(angle_rad, PointedEnd::Transmit));
+                let g_with = with_attitude.g(0.0, &ORIGIN, &target, ctx);
+                let drop_db = g_with - g_without;
+                assert!(
+                    (drop_db - expected_drop_db).abs() <= 1e-12,
+                    "angle {angle_rad} rad: g rose by {drop_db} dB, \
+                     expected the {expected_drop_db} dB Gaussian rolloff"
+                );
+            }
+        });
+    }
+
+    /// `PointedEnd` routes the angle onto the correct `LinkSample` slot:
+    /// with `Receive`, the drop equals the RX pattern rolloff (hpbw 0.01:
+    /// exactly 3.0 dB at 0.005 rad) rather than the TX pattern's; and a
+    /// GOverT-mode receiver sees the same drop (the `budget.rs`
+    /// `g_over_t_db_k` boresight-delta contract).
+    #[test]
+    fn attitude_end_routing_tx_vs_rx() {
+        with_ctx(|ctx| {
+            let target = target_at(1500.0);
+            let g_without = constraint(0.0).g(0.0, &ORIGIN, &target, ctx);
+            // 0.005 rad on the RECEIVE slot: half the 0.01 rad rx HPBW,
+            // exactly 3.0 dB.
+            let g_rx = constraint(0.0)
+                .with_attitude_pointing(off_x_pointing(0.005, PointedEnd::Receive))
+                .g(0.0, &ORIGIN, &target, ctx);
+            assert!(
+                (g_rx - g_without - 3.0).abs() <= 1e-12,
+                "rx-end drop {} dB, expected the 3.0 dB rx rolloff",
+                g_rx - g_without
+            );
+            // The SAME 0.005 rad on the TRANSMIT slot lands on the tx
+            // pattern (hpbw 0.05): 12*(0.005/0.05)^2 = 0.12 dB — the
+            // angle demonstrably reaches the correct slot.
+            let g_tx = constraint(0.0)
+                .with_attitude_pointing(off_x_pointing(0.005, PointedEnd::Transmit))
+                .g(0.0, &ORIGIN, &target, ctx);
+            assert!(
+                (g_tx - g_without - 0.12).abs() <= 1e-12,
+                "tx-end drop {} dB, expected the 0.12 dB tx rolloff",
+                g_tx - g_without
+            );
+
+            // GOverT-mode receiver: the composite figure is
+            // boresight-referenced, so the off-boresight DELTA still
+            // applies and the drop is the same 3.0 dB.
+            let g_over_t_budget = || {
+                LinkBudget::new(
+                    8.425e9,
+                    17.3,
+                    1.7,
+                    gaussian(27.0, 0.05),
+                    Polarization::Rhcp,
+                    gaussian(52.3, 0.01),
+                    Polarization::Linear,
+                    ReceiverNoise::GOverT {
+                        g_over_t_db_k: 30.0,
+                    },
+                    0.35,
+                    3.7e6,
+                    4.4,
+                )
+                .expect("GOverT budget should build")
+            };
+            let g_gt_without = LinkClosureConstraint::new(g_over_t_budget(), 0.0)
+                .expect("constraint should build")
+                .g(0.0, &ORIGIN, &target, ctx);
+            let g_gt_with = LinkClosureConstraint::new(g_over_t_budget(), 0.0)
+                .expect("constraint should build")
+                .with_attitude_pointing(off_x_pointing(0.005, PointedEnd::Receive))
+                .g(0.0, &ORIGIN, &target, ctx);
+            assert!(
+                (g_gt_with - g_gt_without - 3.0).abs() <= 1e-12,
+                "GOverT rx-end drop {} dB, expected 3.0 dB",
+                g_gt_with - g_gt_without
+            );
+        });
+    }
+
+    /// An erroring attitude source is fail-safe: exactly `f64::INFINITY`
+    /// (no access, never panic); and adversarial non-finite states with a
+    /// healthy source still never produce NaN.
+    #[test]
+    fn attitude_fail_safe_infinity_on_source_error() {
+        with_ctx(|ctx| {
+            let failing = constraint(0.0).with_attitude_pointing(
+                AttitudePointing::new(Arc::new(FailSource), [1.0, 0.0, 0.0], PointedEnd::Transmit)
+                    .expect("pointing should build"),
+            );
+            assert_eq!(
+                failing.g(0.0, &ORIGIN, &target_at(1500.0), ctx),
+                f64::INFINITY
+            );
+
+            // Adversarial grid with a healthy attitude source: never NaN.
+            let healthy =
+                constraint(0.0).with_attitude_pointing(off_x_pointing(0.0, PointedEnd::Transmit));
+            let values = [
+                0.0,
+                -0.0,
+                1.0,
+                -1.0,
+                1e-300,
+                1e300,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            for &a in &values {
+                for &b in &values {
+                    let observer = [a, b, 0.0, 0.0, 0.0, 0.0];
+                    let target = [b, a, 1.0, 0.0, 0.0, 0.0];
+                    let g = healthy.g(0.0, &observer, &target, ctx);
+                    assert!(!g.is_nan(), "observer x/y = {a}/{b}, target x/y = {b}/{a}");
+                }
+            }
+            // Coincident states (degenerate los) stay fail-safe +infinity.
+            assert_eq!(healthy.g(0.0, &ORIGIN, &ORIGIN, ctx), f64::INFINITY);
+        });
+    }
+
+    /// COMBINED C3 + C9 path: a constraint carrying BOTH an `ItuAnalytic`
+    /// atmosphere and attitude pointing evaluates `g` as threshold minus
+    /// the margin of ONE `LinkSample` carrying BOTH the per-instant
+    /// atmospheric term (factory model at the derived elevation) and the
+    /// attitude-driven off-boresight angle on the pointed slot — bit-exact
+    /// against the in-test recompute. Twin-difference oracles pin each
+    /// term's independence: adding the attitude on top of the atmosphere
+    /// raises `g` by exactly the pattern rolloff at theta, and the
+    /// atmospheric contribution is identical with and without attitude. A
+    /// regression that drops, double-counts, or reorders either term only
+    /// when the other is present (e.g. an early return or a rebuilt
+    /// `LinkSample` in the attitude arm) fails here while every
+    /// single-term test stays green.
+    #[test]
+    fn atmosphere_and_attitude_combined_g_algebra() {
+        with_ctx(|ctx| {
+            let threshold_db = 3.0;
+            let range_km = 1500.0;
+            let budget = fixture_budget();
+            let model = build_rf_propagation(&itu_config()).expect("itu model should build");
+            let target = ground_target_state();
+
+            // Identity attitude, boresight +x: theta is the angle between
+            // +x and the observer-to-target line of sight (well off
+            // boresight for every construction elevation below).
+            let pointing = AttitudePointing::new(
+                Arc::new(MockAttitudeSource {
+                    q_bi: QUAT_IDENTITY,
+                }),
+                [1.0, 0.0, 0.0],
+                PointedEnd::Transmit,
+            )
+            .expect("pointing should build");
+
+            for el_deg in [10.0_f64, 30.0, 60.0] {
+                let el_rad = el_deg.to_radians();
+                let observer = observer_at_elevation(el_rad, range_km);
+                let observer_pos = [observer[0], observer[1], observer[2]];
+
+                let combined = itu_constraint(threshold_db)
+                    .with_attitude_pointing(pointing.clone());
+                let g_both = combined.g(0.0, &observer, &target, ctx);
+
+                // In-test mirror of BOTH terms on one LinkSample.
+                let derived_range_km = norm3(sub3(GROUND_TARGET_KM, observer_pos));
+                let up = scale3(GROUND_TARGET_KM, 1.0 / norm3(GROUND_TARGET_KM));
+                let sin_el = (dot3(sub3(observer_pos, GROUND_TARGET_KM), up) / derived_range_km)
+                    .clamp(-1.0, 1.0);
+                let atmospheric_db =
+                    model.attenuation_db(budget.frequency_hz(), sin_el.asin());
+                let los_i = sub3(GROUND_TARGET_KM, observer_pos);
+                let theta = off_boresight_rad(QUAT_IDENTITY, [1.0, 0.0, 0.0], los_i);
+                let expected_margin_db = budget
+                    .evaluate(&LinkSample {
+                        range_km: derived_range_km,
+                        tx_off_boresight_rad: theta,
+                        rx_off_boresight_rad: 0.0,
+                        atmospheric_db,
+                    })
+                    .margin_db;
+                assert_eq!(
+                    g_both.to_bits(),
+                    (threshold_db - expected_margin_db).to_bits(),
+                    "el {el_deg} deg: combined g {g_both} vs in-test recompute {}",
+                    threshold_db - expected_margin_db
+                );
+
+                // Non-vacuity: both terms are live and material.
+                assert!(
+                    atmospheric_db > 0.0,
+                    "el {el_deg} deg: atmospheric term must be strictly positive"
+                );
+                assert!(
+                    theta > 0.01,
+                    "el {el_deg} deg: off-boresight angle {theta} rad must be material"
+                );
+
+                // Twin-difference oracles. (1) Attitude on top of the
+                // atmosphere raises g by exactly the tx Gaussian rolloff
+                // at theta (hpbw 0.05, peak delta 12*(theta/hpbw)^2).
+                let g_atmo_only = itu_constraint(threshold_db).g(0.0, &observer, &target, ctx);
+                let rolloff_db = 12.0 * (theta / 0.05).powi(2);
+                assert!(
+                    ((g_both - g_atmo_only) - rolloff_db).abs() <= 1e-9,
+                    "el {el_deg} deg: attitude delta {} dB vs rolloff {rolloff_db} dB",
+                    g_both - g_atmo_only
+                );
+                // (2) The atmospheric contribution is IDENTICAL with and
+                // without attitude (free-space twins isolate it).
+                let g_free_attitude = constraint(threshold_db)
+                    .with_attitude_pointing(pointing.clone())
+                    .g(0.0, &observer, &target, ctx);
+                let g_free_plain = constraint(threshold_db).g(0.0, &observer, &target, ctx);
+                assert!(
+                    ((g_both - g_free_attitude) - (g_atmo_only - g_free_plain)).abs() <= 1e-9,
+                    "el {el_deg} deg: atmospheric delta must not depend on attitude presence \
+                     (with attitude {}, without {})",
+                    g_both - g_free_attitude,
+                    g_atmo_only - g_free_plain
+                );
+            }
+        });
+    }
+
+    /// A `new()` constraint (attitude `None`) reproduces the pre-C9
+    /// fixture grid bit-identically (the `threshold_algebra_bit_exact`
+    /// grid), and `PartialEq` distinguishes attitude presence while twins
+    /// sharing one `Arc` compare equal (identity-based source equality).
+    #[test]
+    fn attitude_none_bit_identical_regression() {
+        with_ctx(|ctx| {
+            let budget = fixture_budget();
+            for threshold_db in [0.0, 3.0, -2.5] {
+                let none_constraint = constraint(threshold_db);
+                for range_km in [500.0, 1500.0, 5000.0] {
+                    let g = none_constraint.g(0.0, &ORIGIN, &target_at(range_km), ctx);
+                    let expected = threshold_db
+                        - budget
+                            .evaluate(&LinkSample::ideal_free_space(range_km))
+                            .margin_db;
+                    assert_eq!(
+                        g.to_bits(),
+                        expected.to_bits(),
+                        "range {range_km} km, threshold {threshold_db} dB: \
+                         attitude-None g {g} must stay bit-identical to {expected}"
+                    );
+                }
+            }
+        });
+
+        // PartialEq: attitude presence distinguishes from the no-attitude
+        // twin; two twins sharing one Arc source compare equal.
+        let source: Arc<dyn AttitudeSource> = Arc::new(MockAttitudeSource {
+            q_bi: QUAT_IDENTITY,
+        });
+        let pointing =
+            AttitudePointing::new(Arc::clone(&source), [1.0, 0.0, 0.0], PointedEnd::Transmit)
+                .expect("pointing should build");
+        let plain = constraint(0.0);
+        let with_attitude = constraint(0.0).with_attitude_pointing(pointing.clone());
+        assert_ne!(plain, with_attitude);
+        let twin = constraint(0.0).with_attitude_pointing(pointing);
+        assert_eq!(with_attitude, twin);
+        // Clone clones the attitude Option (Arc clone), keeping the Arc
+        // identity: an owned clone still compares equal to the twin.
+        let assert_owned_equal = |owned: LinkClosureConstraint, other: &LinkClosureConstraint| {
+            assert_eq!(&owned, other);
+        };
+        assert_owned_equal(with_attitude.clone(), &twin);
+        // An identical-quat but DIFFERENT Arc source is not equal
+        // (identity-based, not value-based, equality).
+        let other_source: Arc<dyn AttitudeSource> = Arc::new(MockAttitudeSource {
+            q_bi: QUAT_IDENTITY,
+        });
+        let other = constraint(0.0).with_attitude_pointing(
+            AttitudePointing::new(other_source, [1.0, 0.0, 0.0], PointedEnd::Transmit)
+                .expect("pointing should build"),
+        );
+        assert_ne!(with_attitude, other);
     }
 }

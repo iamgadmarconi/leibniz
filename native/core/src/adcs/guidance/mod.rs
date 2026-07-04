@@ -8,7 +8,10 @@
 pub mod modes;
 pub mod timeline;
 
-pub use modes::{GuidanceModeConfig, GuidanceModeRegistry, InertialHold, LvlhHold};
+pub use modes::{
+    AntennaAlign, GroundStationTrack, GuidanceModeConfig, GuidanceModeRegistry, InertialHold,
+    LvlhHold, TargetTrack,
+};
 pub use timeline::{ModeManager, ModeTimeline, ModeTimelineEntry};
 
 use super::estimation::NavigationState;
@@ -26,6 +29,32 @@ pub struct AttitudeReference {
     pub alpha_ref_b_rad_s2: [f64; 3],
 }
 
+/// Narrow guidance environment facet (C9 `GuidanceContext` env extension):
+/// inertial kinematics of named tracking targets as a function of tick
+/// time. This is the seam the closed-loop tracking modes
+/// ([`GroundStationTrack`] / [`TargetTrack`]) query; implementations own
+/// the target motion model (e.g. a rotating-Earth ground station, another
+/// spacecraft's trajectory). Per the target-state facet-trait rule, modes
+/// code against THIS narrow trait — never a full resolved environment.
+/// The ADCS `AocsEnvironment` (M5/M6) subsumes this facet when it lands;
+/// keep the trait surface identical rather than fork a second target
+/// query.
+///
+/// # Contract
+///
+/// - `target_state_i` returns the target's inertial position (km) and
+///   velocity (km/s) at tick time `t_s` (the simulation time axis).
+/// - Implementations fail explicitly ([`crate::runtime::errors::LeibnizError::validation`])
+///   for unknown target ids or times outside their validity; they never
+///   silently return a placeholder state.
+/// - Deterministic: identical `(target_id, t_s)` queries return identical
+///   states (bit-identical replay is a test invariant).
+pub trait GuidanceTargetQuery: Send + Sync + core::fmt::Debug {
+    /// Inertial state `(position_km, velocity_km_s)` of the named tracking
+    /// target at tick time `t_s`.
+    fn target_state_i(&self, target_id: &str, t_s: f64) -> LeibnizResult<([f64; 3], [f64; 3])>;
+}
+
 /// Per-tick guidance evaluation context (sense -> estimate -> GUIDE ->
 /// control -> allocate).
 #[derive(Debug, Clone)]
@@ -38,6 +67,12 @@ pub struct GuidanceContext<'a> {
     pub orbit_r_i_km: [f64; 3],
     /// Inertial orbit velocity, km/s.
     pub orbit_v_i_km_s: [f64; 3],
+    /// Optional guidance environment facet (C9): inertial target
+    /// kinematics for the closed-loop tracking modes. `None` means no
+    /// target-tracking mode may be active — [`GroundStationTrack`] and
+    /// [`TargetTrack`] fail loudly with a validation error rather than
+    /// silently holding attitude.
+    pub targets: Option<&'a dyn GuidanceTargetQuery>,
 }
 
 /// Attitude guidance mode seam.

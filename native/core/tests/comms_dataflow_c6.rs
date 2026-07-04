@@ -278,6 +278,7 @@ fn leo_contact_request() -> ContactRequest {
         },
         closure_threshold_db: -1.0e6,
         access_config: AccessConfig::default(),
+        attitude: None,
     }
 }
 
