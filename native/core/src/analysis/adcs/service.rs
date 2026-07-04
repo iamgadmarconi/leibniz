@@ -16,11 +16,16 @@
 //! frozen (analysis never depends on the `adcs` FSW module), and the request
 //! carries the telemetry view by value.
 
+use std::sync::Arc;
+
 use crate::{
     analysis::{
         access::{AccessConfig, StateProvider},
         adcs::{
-            achieved_access::{AchievedAccessReport, compute_achieved_access},
+            achieved_access::{
+                AchievedAccessReport, AttitudeChannel, AttitudeSource, BodyFovConstraint,
+                TelemetryAttitudeSource, compute_achieved_access, shrink_fov,
+            },
             agility::{AgilityConfig, AgilityReport, assess_agility},
             budgets::{BudgetReport, WheelBudgetConfig, assess_budgets},
             pointing::{
@@ -31,7 +36,7 @@ use crate::{
             telemetry::AdcsTelemetryView,
         },
     },
-    mission::{fov::FovGeometry, spacecraft::PayloadSpec},
+    mission::spacecraft::PayloadSpec,
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -122,44 +127,25 @@ impl Validatable for PayloadAssessmentRequest {
                      within the telemetry epoch span ({telemetry_start_et}, {telemetry_end_et})",
                 )));
             }
-            if self.payload.boresight_b().is_none() || self.payload.fov().is_none() {
-                return Err(LeibnizError::validation(
-                    "payload assessment: achieved-access assessment requires the payload to \
-                     declare both boresight_b and fov",
-                ));
-            }
-            // Statically checkable tier-construction preconditions (mirror
-            // BodyFovConstraint::new and shrink_fov, so failures surface here
-            // instead of after the metric fan-out has already started).
-            if let Some(fov) = self.payload.fov() {
-                if matches!(fov, FovGeometry::Rectangular { .. })
-                    && self.payload.reference_b().is_none()
-                {
-                    return Err(LeibnizError::validation(
-                        "payload assessment: achieved-access assessment with a Rectangular \
-                         FOV requires the payload to declare reference_b (the along-track \
-                         body axis of the sensor frame)",
-                    ));
-                }
-                if let Some(pointing) = self.payload.pointing() {
-                    let min_half_angle_rad = match fov {
-                        FovGeometry::Circular { half_angle_rad } => half_angle_rad,
-                        FovGeometry::Rectangular {
-                            cross_track_rad,
-                            along_track_rad,
-                        } => cross_track_rad.min(along_track_rad),
-                    };
-                    if pointing.accuracy_rad() >= min_half_angle_rad {
-                        return Err(LeibnizError::validation(format!(
-                            "payload assessment: the declared pointing accuracy budget \
-                             ({} rad) must be strictly below every FOV half-angle \
-                             (smallest: {min_half_angle_rad} rad) — the within-budget \
-                             access tier shrinks the FOV by the accuracy budget and the \
-                             shrunk field of view must stay strictly positive",
-                            pointing.accuracy_rad(),
-                        )));
-                    }
-                }
+            // Exercise the REAL tier constructors (and `shrink_fov`) in a dry
+            // run so every payload/FOV precondition they own — boresight and
+            // fov declared, a Rectangular FOV requiring reference_b, and the
+            // pointing accuracy staying strictly below the shrunk FOV — surfaces
+            // at the gate instead of after the metric fan-out has already
+            // started. The constructed tiers are discarded; only their errors
+            // matter. `epoch0_et` is finite (checked above) and the telemetry is
+            // validated, so the attitude source builds. This is the same
+            // extraction/construction path `compute_achieved_access` runs, so
+            // the preconditions live in exactly one place.
+            let attitude: Arc<dyn AttitudeSource> = Arc::new(TelemetryAttitudeSource::new(
+                &self.telemetry,
+                AttitudeChannel::True,
+                self.epoch0_et,
+            )?);
+            BodyFovConstraint::from_payload(&self.payload, Arc::clone(&attitude))?;
+            if let (Some(pointing), Some(fov)) = (self.payload.pointing(), self.payload.fov()) {
+                let shrunk = shrink_fov(fov, pointing.accuracy_rad())?;
+                BodyFovConstraint::from_payload_with_fov(&self.payload, shrunk, attitude)?;
             }
             if !access.config.brent_tol_s.is_finite() || access.config.brent_tol_s <= 0.0 {
                 return Err(LeibnizError::validation(format!(

@@ -1272,6 +1272,166 @@ pub(crate) fn controller_into_core(
     Ok(config)
 }
 
+/// The common FSW-block lowering shared by `simulate-adcs`
+/// ([`adcs_request_from_dto`]) and `simulate-rpo`
+/// (`rpo::rpo_request_from_dto`): everything on the FSW surface EXCEPT the
+/// guidance timeline (which is ADCS-only — RPO drives per-phase attitude
+/// modes off the phases).
+pub(crate) type FswCommonConfig = (
+    EstimatorConfig,
+    ControllerConfig,
+    WheelAllocatorConfig,
+    Option<SlewConfig>,
+    Option<CmgSteeringConfig>,
+    Option<MomentumManagerConfig>,
+);
+
+/// Lower the FSW sub-DTOs shared by both simulation schemas into their
+/// validated core configs, pinning each failure under `base_path`
+/// (`/spec/fsw` for ADCS, `/spec/chaser/fsw` for RPO). The guidance
+/// timeline is deliberately excluded — it is ADCS-only.
+pub(crate) fn fsw_common_into_core(
+    estimator: &EstimatorDto,
+    controller: &ControllerDto,
+    allocator: Option<&AllocatorDto>,
+    slew: Option<&SlewDto>,
+    cmg_steering: Option<&CmgSteeringDto>,
+    momentum_manager: Option<&MomentumManagerDto>,
+    base_path: &str,
+) -> Result<FswCommonConfig, CliError> {
+    let estimator = estimator_into_core(estimator, &format!("{base_path}/estimator"))?;
+    let controller = controller_into_core(controller, &format!("{base_path}/controller"))?;
+    let allocator = WheelAllocatorConfig {
+        null_space_unload_per_s: allocator.map_or(0.0, |allocator| allocator.null_space_unload_per_s),
+    };
+    let slew = match slew {
+        None => None,
+        Some(slew) => {
+            let config = SlewConfig {
+                max_rate_rad_s: slew.max_rate_rad_s,
+                max_accel_rad_s2: slew.max_accel_rad_s2,
+            };
+            config
+                .validate()
+                .map_err(|e| CliError::from(e).at(&format!("{base_path}/slew")))?;
+            Some(config)
+        }
+    };
+    let cmg_steering = cmg_steering.map(|cmg| CmgSteeringConfig {
+        lambda0_n2m2s2: cmg.lambda0_n2m2s2,
+        singularity_measure_scale: cmg.singularity_measure_scale,
+    });
+    let momentum_manager = match momentum_manager {
+        None => None,
+        Some(manager) => {
+            let config = MomentumManagerConfig {
+                h_trigger_nms: manager.h_trigger_nms,
+                h_target_nms: manager.h_target_nms,
+                k_mtq_per_s: manager.k_mtq_per_s,
+                rcs: manager.rcs.as_ref().map(|rcs| RcsDesatConfig {
+                    k_per_s: rcs.k_per_s,
+                }),
+            };
+            config
+                .validate()
+                .map_err(|e| CliError::from(e).at(&format!("{base_path}/momentum_manager")))?;
+            Some(config)
+        }
+    };
+    Ok((
+        estimator,
+        controller,
+        allocator,
+        slew,
+        cmg_steering,
+        momentum_manager,
+    ))
+}
+
+/// Enforce the magnetorquer / truth-side-field pairing rule shared by both
+/// schemas and lower the field. Magnetorquers physically actuate against a
+/// truth-side field, so the field is required exactly when magnetorquers
+/// are declared. `attitude_label` / `field_label` name the two blocks in
+/// the message (e.g. `spacecraft.attitude` / `truth_magnetic_field` for
+/// ADCS, prefixed with `chaser.` for RPO); `field_path` is the JSON pointer
+/// every failure is pinned to.
+pub(crate) fn magnetorquer_field_pairing_check(
+    has_magnetorquers: bool,
+    field: Option<&MagneticFieldDto>,
+    attitude_label: &str,
+    field_label: &str,
+    field_path: &str,
+) -> Result<Option<MagneticFieldConfig>, CliError> {
+    if has_magnetorquers && field.is_none() {
+        return Err(CliError::validation(format!(
+            "{attitude_label} declares magnetorquers but {field_label} is \
+             absent — magnetorquers actuate against a truth-side field model"
+        ))
+        .at(field_path));
+    }
+    if !has_magnetorquers && field.is_some() {
+        return Err(CliError::validation(format!(
+            "{field_label} is declared but {attitude_label} has no \
+             magnetorquers — drop the field or declare magnetorquer specs"
+        ))
+        .at(field_path));
+    }
+    match field {
+        None => Ok(None),
+        Some(field) => {
+            let config = magnetic_field_into_core(field);
+            config
+                .validate()
+                .map_err(|e| CliError::from(e).at(field_path))?;
+            Ok(Some(config))
+        }
+    }
+}
+
+/// Assemble the [`SensorSuiteSpec`] from an attitude subsystem DTO, lowering
+/// each sensor list through its core constructor at `path`. Shared by both
+/// simulation schemas (hardware specs are re-validated here; suite-level
+/// rules re-run in the core request validation).
+pub(crate) fn sensor_suite_into_core(
+    dto: &AttitudeSubsystemDto,
+    path: &str,
+) -> Result<SensorSuiteSpec, CliError> {
+    Ok(SensorSuiteSpec {
+        gyros: gyros_into_core(&dto.gyros, path)?,
+        star_trackers: star_trackers_into_core(&dto.star_trackers, path)?,
+        magnetometers: magnetometers_into_core(&dto.magnetometers, path)?,
+        sun_sensors: sun_sensors_into_core(&dto.sun_sensors, path)?,
+        orbit: dto.orbit_knowledge.as_ref().map(orbit_knowledge_into_core),
+    })
+}
+
+/// Enforce the shared reaction-wheel / CMG `u8` count ceiling
+/// (`RigidBodyLayout` stores counts as `u8`) and return the validated
+/// counts. `op` names the operation in the message (`simulate-adcs` /
+/// `simulate-rpo`); failures pin to `path`.
+pub(crate) fn wheel_gimbal_u8_guard(
+    wheel_count: usize,
+    gimbal_count: usize,
+    op: &str,
+    path: &str,
+) -> Result<(u8, u8), CliError> {
+    if wheel_count > usize::from(u8::MAX) {
+        return Err(CliError::validation(format!(
+            "{op} supports at most {} reaction wheels (got {wheel_count})",
+            u8::MAX,
+        ))
+        .at(path));
+    }
+    if gimbal_count > usize::from(u8::MAX) {
+        return Err(CliError::validation(format!(
+            "{op} supports at most {} CMGs (got {gimbal_count})",
+            u8::MAX,
+        ))
+        .at(path));
+    }
+    Ok((wheel_count as u8, gimbal_count as u8))
+}
+
 /// Build a validated [`AocsSimulationRequest`] from an
 /// [`AdcsSimulationDto`].
 ///
@@ -1315,21 +1475,9 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
         .transpose()?;
 
     let wheel_count = reaction_wheels.len();
-    if wheel_count > usize::from(u8::MAX) {
-        return Err(CliError::validation(format!(
-            "simulate-adcs supports at most {} reaction wheels (got {wheel_count})",
-            u8::MAX,
-        ))
-        .at(attitude_path));
-    }
     let gimbal_count = cmgs.len();
-    if gimbal_count > usize::from(u8::MAX) {
-        return Err(CliError::validation(format!(
-            "simulate-adcs supports at most {} CMGs (got {gimbal_count})",
-            u8::MAX,
-        ))
-        .at(attitude_path));
-    }
+    let (wheel_count_u8, gimbal_count_u8) =
+        wheel_gimbal_u8_guard(wheel_count, gimbal_count, "simulate-adcs", attitude_path)?;
 
     // Truth mode: attitude-only (reference orbit) or coupled two-body base.
     // Under coupled truth with carry_mass, `spacecraft.mass_kg` is the ONLY
@@ -1373,41 +1521,19 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
         }
     };
 
-    let layout = RigidBodyLayout::new(
-        coupled_flag,
-        has_mass,
-        wheel_count as u8,
-        gimbal_count as u8,
-    )
-    .map_err(|e| CliError::from(e).at("/spec/truth"))?;
+    let layout = RigidBodyLayout::new(coupled_flag, has_mass, wheel_count_u8, gimbal_count_u8)
+        .map_err(|e| CliError::from(e).at("/spec/truth"))?;
 
     // Truth-side magnetic field pairing surfaced at the field's own path
     // (the actuator-suite validation enforces the same rule with a
     // suite-relative message).
-    if !magnetorquers.is_empty() && dto.truth_magnetic_field.is_none() {
-        return Err(CliError::validation(
-            "spacecraft.attitude declares magnetorquers but truth_magnetic_field \
-             is absent — magnetorquers actuate against a truth-side field model",
-        )
-        .at("/spec/truth_magnetic_field"));
-    }
-    if magnetorquers.is_empty() && dto.truth_magnetic_field.is_some() {
-        return Err(CliError::validation(
-            "truth_magnetic_field is declared but spacecraft.attitude has no \
-             magnetorquers — drop the field or declare magnetorquer specs",
-        )
-        .at("/spec/truth_magnetic_field"));
-    }
-    let truth_magnetic_field = match &dto.truth_magnetic_field {
-        None => None,
-        Some(field) => {
-            let config = magnetic_field_into_core(field);
-            config
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/truth_magnetic_field"))?;
-            Some(config)
-        }
-    };
+    let truth_magnetic_field = magnetorquer_field_pairing_check(
+        !magnetorquers.is_empty(),
+        dto.truth_magnetic_field.as_ref(),
+        "spacecraft.attitude",
+        "truth_magnetic_field",
+        "/spec/truth_magnetic_field",
+    )?;
 
     let mut torques = Vec::with_capacity(dto.torques.len());
     for (index, torque) in dto.torques.iter().enumerate() {
@@ -1418,63 +1544,22 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
 
     // Sensor suite (hardware specs already validated by their `new`
     // constructors above; suite-level rules re-run in the core request
-    // validation).
-    let sensors = SensorSuiteSpec {
-        gyros: gyros_into_core(&attitude.gyros, attitude_path)?,
-        star_trackers: star_trackers_into_core(&attitude.star_trackers, attitude_path)?,
-        magnetometers: magnetometers_into_core(&attitude.magnetometers, attitude_path)?,
-        sun_sensors: sun_sensors_into_core(&attitude.sun_sensors, attitude_path)?,
-        orbit: attitude
-            .orbit_knowledge
-            .as_ref()
-            .map(orbit_knowledge_into_core),
-    };
+    // validation). Shared with `simulate-rpo`.
+    let sensors = sensor_suite_into_core(attitude, attitude_path)?;
 
-    // FSW stack.
-    let estimator = estimator_into_core(&dto.fsw.estimator, "/spec/fsw/estimator")?;
+    // FSW stack. Guidance is ADCS-only; the rest of the FSW surface lowers
+    // through the shared helper (`simulate-rpo` takes the SAME path).
     let guidance = guidance_into_core(&dto.fsw.guidance, "/spec/fsw/guidance")?;
-    let controller = controller_into_core(&dto.fsw.controller, "/spec/fsw/controller")?;
-    let allocator = WheelAllocatorConfig {
-        null_space_unload_per_s: dto
-            .fsw
-            .allocator
-            .as_ref()
-            .map_or(0.0, |allocator| allocator.null_space_unload_per_s),
-    };
-    let slew = match &dto.fsw.slew {
-        None => None,
-        Some(slew) => {
-            let config = SlewConfig {
-                max_rate_rad_s: slew.max_rate_rad_s,
-                max_accel_rad_s2: slew.max_accel_rad_s2,
-            };
-            config
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/fsw/slew"))?;
-            Some(config)
-        }
-    };
-    let cmg_allocator = dto.fsw.cmg_steering.as_ref().map(|cmg| CmgSteeringConfig {
-        lambda0_n2m2s2: cmg.lambda0_n2m2s2,
-        singularity_measure_scale: cmg.singularity_measure_scale,
-    });
-    let momentum_manager = match &dto.fsw.momentum_manager {
-        None => None,
-        Some(manager) => {
-            let config = MomentumManagerConfig {
-                h_trigger_nms: manager.h_trigger_nms,
-                h_target_nms: manager.h_target_nms,
-                k_mtq_per_s: manager.k_mtq_per_s,
-                rcs: manager.rcs.as_ref().map(|rcs| RcsDesatConfig {
-                    k_per_s: rcs.k_per_s,
-                }),
-            };
-            config
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/fsw/momentum_manager"))?;
-            Some(config)
-        }
-    };
+    let (estimator, controller, allocator, slew, cmg_allocator, momentum_manager) =
+        fsw_common_into_core(
+            &dto.fsw.estimator,
+            &dto.fsw.controller,
+            dto.fsw.allocator.as_ref(),
+            dto.fsw.slew.as_ref(),
+            dto.fsw.cmg_steering.as_ref(),
+            dto.fsw.momentum_manager.as_ref(),
+            "/spec/fsw",
+        )?;
 
     // Run controls: REUSE the shared integrator DTO exactly as propagate
     // does, defaulting to the plan-frozen DOP853 configuration.

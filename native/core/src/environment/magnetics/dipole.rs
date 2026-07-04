@@ -25,7 +25,7 @@
 //! the coefficients do NOT evolve with `t_s` during a run (secular variation
 //! over a propagation span of days is negligible at degree 1).
 
-use super::{MagneticFieldConfig, MagneticFieldModel};
+use super::{A_KM, GmstFrame, MIN_RADIUS_KM, MagneticFieldConfig, MagneticFieldModel, NT_TO_TESLA};
 use crate::{
     math::numerics::math::{dot3, is_finite_vec3, norm3, scale3, sub3},
     runtime::errors::LeibnizResult,
@@ -40,16 +40,6 @@ const H11_2025_NT: f64 = 4545.5;
 const G10_DOT_NT_YR: f64 = 12.6;
 const G11_DOT_NT_YR: f64 = 10.0;
 const H11_DOT_NT_YR: f64 = -21.5;
-/// IGRF reference (magnetic) Earth radius, km.
-const A_KM: f64 = 6371.2;
-/// Earth rotation rate, rad/s (GMST rate).
-const OMEGA_EARTH_RAD_S: f64 = 7.2921150e-5;
-/// UNITS NOTE — named unit-conversion point: coefficients are nT, fields are
-/// returned in tesla.
-const NT_TO_TESLA: f64 = 1.0e-9;
-/// Fail-soft radius floor (km): positions closer to the geocenter than this
-/// return a zero field instead of blowing up the 1/r^3 kernel.
-const MIN_RADIUS_KM: f64 = 1.0;
 
 /// IGRF-14 degree-1 tilted dipole (hardcoded g10/g11/h11 + secular rates —
 /// no file I/O).
@@ -118,17 +108,12 @@ impl MagneticFieldModel for DipoleFieldModel {
             return [0.0; 3];
         }
         // GMST-only J2000 -> ECEF frame rotation R3(theta); see module docs.
-        let theta = self.gmst0_rad + OMEGA_EARTH_RAD_S * t_s;
-        let (sin_t, cos_t) = theta.sin_cos();
-        let [x_i, y_i, z_i] = r_i_km;
-        let r_ecef_km = [x_i * cos_t + y_i * sin_t, -x_i * sin_t + y_i * cos_t, z_i];
-        let [bx_e, by_e, bz_e] = self.b_field_ecef_t(t_s, r_ecef_km);
-        // Rotate the field back with R3(theta)^T (ECEF -> J2000).
-        [
-            bx_e * cos_t - by_e * sin_t,
-            bx_e * sin_t + by_e * cos_t,
-            bz_e,
-        ]
+        // The transform is shared with every field strategy; this model
+        // contributes only its ECEF dipole kernel.
+        let frame = GmstFrame::at(self.gmst0_rad, t_s);
+        let r_ecef_km = frame.j2000_to_ecef_pos(r_i_km);
+        let b_ecef = self.b_field_ecef_t(t_s, r_ecef_km);
+        frame.ecef_field_to_j2000(b_ecef)
     }
 }
 
@@ -136,7 +121,7 @@ impl MagneticFieldModel for DipoleFieldModel {
 mod tests {
     use std::f64::consts::PI;
 
-    use super::*;
+    use super::{super::OMEGA_EARTH_RAD_S, *};
     use crate::{
         math::numerics::math::{cross3, normalize3},
         runtime::errors::LeibnizError,

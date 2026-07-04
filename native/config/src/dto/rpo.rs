@@ -23,10 +23,7 @@
 //!   timeline: per-phase attitude modes come from `phases[i].attitude`.
 
 use native_core::{
-    adcs::{
-        AocsEnvironmentSpec, CmgSteeringConfig, MomentumManagerConfig, RcsDesatConfig,
-        SensorSuiteSpec, SlewConfig, WheelAllocatorConfig,
-    },
+    adcs::AocsEnvironmentSpec,
     dynamics::{
         attitude::{ActuatorSuiteSpec, RigidBodySpec},
         rpo::{
@@ -48,9 +45,9 @@ use crate::{
         adcs::{
             AllocatorDto, CmgSteeringDto, ControllerDto, EnvironmentDto, EstimatorDto,
             GuidanceModeDto, MagneticFieldDto, MomentumManagerDto, RunDto, SlewDto,
-            TorqueConfigDto, attitude_subsystem_into_core, controller_into_core,
-            environment_into_core, estimator_into_core, guidance_mode_into_core,
-            magnetic_field_into_core, rcs_into_core, torque_into_core,
+            TorqueConfigDto, attitude_subsystem_into_core, environment_into_core,
+            fsw_common_into_core, guidance_mode_into_core, magnetorquer_field_pairing_check,
+            rcs_into_core, sensor_suite_into_core, torque_into_core, wheel_gimbal_u8_guard,
         },
         spacecraft::SpacecraftDto,
     },
@@ -241,9 +238,10 @@ pub struct RpoFswDto {
     #[serde(default)]
     pub slew: Option<SlewDto>,
     /// CMG steering allocator (selects the CMG cluster as the primary
-    /// torque actuator).
+    /// torque actuator). Canonical field name shared with the
+    /// `simulate-adcs` FSW surface (mirrors the core `CmgSteeringConfig`).
     #[serde(default)]
-    pub cmg_allocator: Option<CmgSteeringDto>,
+    pub cmg_steering: Option<CmgSteeringDto>,
     /// Wheel momentum manager (MTQ/RCS desaturation).
     #[serde(default)]
     pub momentum_manager: Option<MomentumManagerDto>,
@@ -837,21 +835,9 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
         .transpose()?;
 
     let wheel_count = subsystem.reaction_wheels().len();
-    if wheel_count > usize::from(u8::MAX) {
-        return Err(CliError::validation(format!(
-            "simulate-rpo supports at most {} reaction wheels (got {wheel_count})",
-            u8::MAX,
-        ))
-        .at(attitude_path));
-    }
     let gimbal_count = subsystem.cmgs().len();
-    if gimbal_count > usize::from(u8::MAX) {
-        return Err(CliError::validation(format!(
-            "simulate-rpo supports at most {} CMGs (got {gimbal_count})",
-            u8::MAX,
-        ))
-        .at(attitude_path));
-    }
+    let (wheel_count_u8, gimbal_count_u8) =
+        wheel_gimbal_u8_guard(wheel_count, gimbal_count, "simulate-rpo", attitude_path)?;
 
     // The chaser truth is ALWAYS coupled orbit+attitude 6DOF; carry_mass
     // seeds the live mass state from `spacecraft.mass_kg` (the ONLY mass
@@ -859,8 +845,8 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
     let layout = RigidBodyLayout::new(
         true,
         dto.chaser.carry_mass,
-        wheel_count as u8,
-        gimbal_count as u8,
+        wheel_count_u8,
+        gimbal_count_u8,
     )
     .map_err(|e| CliError::from(e).at("/spec/chaser"))?;
     let mass0_kg = dto
@@ -870,33 +856,14 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
 
     // Truth-side magnetic field pairing surfaced at the field's own path
     // (the actuator-suite validation enforces the same rule with a
-    // suite-relative message).
-    if !subsystem.magnetorquers().is_empty() && dto.chaser.truth_magnetic_field.is_none() {
-        return Err(CliError::validation(
-            "chaser.spacecraft.attitude declares magnetorquers but \
-             chaser.truth_magnetic_field is absent — magnetorquers actuate \
-             against a truth-side field model",
-        )
-        .at("/spec/chaser/truth_magnetic_field"));
-    }
-    if subsystem.magnetorquers().is_empty() && dto.chaser.truth_magnetic_field.is_some() {
-        return Err(CliError::validation(
-            "chaser.truth_magnetic_field is declared but \
-             chaser.spacecraft.attitude has no magnetorquers — drop the field \
-             or declare magnetorquer specs",
-        )
-        .at("/spec/chaser/truth_magnetic_field"));
-    }
-    let truth_magnetic_field = match &dto.chaser.truth_magnetic_field {
-        None => None,
-        Some(field) => {
-            let config = magnetic_field_into_core(field);
-            config
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/chaser/truth_magnetic_field"))?;
-            Some(config)
-        }
-    };
+    // suite-relative message). Shared with `simulate-adcs`.
+    let truth_magnetic_field = magnetorquer_field_pairing_check(
+        !subsystem.magnetorquers().is_empty(),
+        dto.chaser.truth_magnetic_field.as_ref(),
+        "chaser.spacecraft.attitude",
+        "chaser.truth_magnetic_field",
+        "/spec/chaser/truth_magnetic_field",
+    )?;
 
     let mut torques = Vec::with_capacity(dto.chaser.torques.len());
     for (index, torque) in dto.chaser.torques.iter().enumerate() {
@@ -915,60 +882,25 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
         },
     };
 
-    // Sensor suite from the spacecraft attitude block, exactly as
-    // `adcs_request_from_dto` shapes it.
-    let sensors = SensorSuiteSpec {
-        gyros: subsystem.gyros().to_vec(),
-        star_trackers: subsystem.star_trackers().to_vec(),
-        magnetometers: subsystem.magnetometers().to_vec(),
-        sun_sensors: subsystem.sun_sensors().to_vec(),
-        orbit: subsystem.orbit_knowledge().cloned(),
-    };
+    // Sensor suite from the spacecraft attitude block, through the SAME
+    // shared helper `adcs_request_from_dto` uses.
+    let sensors = sensor_suite_into_core(attitude, attitude_path)?;
 
     // ── FSW stack ──
+    // RPO has NO guidance timeline (per-phase modes drive attitude); the
+    // rest of the FSW surface lowers through the shared helper, the SAME
+    // path `simulate-adcs` takes.
     let fsw = &dto.chaser.fsw;
-    let estimator = estimator_into_core(&fsw.estimator, "/spec/chaser/fsw/estimator")?;
-    let controller = controller_into_core(&fsw.controller, "/spec/chaser/fsw/controller")?;
-    let allocator = WheelAllocatorConfig {
-        null_space_unload_per_s: fsw
-            .allocator
-            .as_ref()
-            .map_or(0.0, |allocator| allocator.null_space_unload_per_s),
-    };
-    let slew = match &fsw.slew {
-        None => None,
-        Some(slew) => {
-            let config = SlewConfig {
-                max_rate_rad_s: slew.max_rate_rad_s,
-                max_accel_rad_s2: slew.max_accel_rad_s2,
-            };
-            config
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/chaser/fsw/slew"))?;
-            Some(config)
-        }
-    };
-    let cmg_allocator = fsw.cmg_allocator.as_ref().map(|cmg| CmgSteeringConfig {
-        lambda0_n2m2s2: cmg.lambda0_n2m2s2,
-        singularity_measure_scale: cmg.singularity_measure_scale,
-    });
-    let momentum_manager = match &fsw.momentum_manager {
-        None => None,
-        Some(manager) => {
-            let config = MomentumManagerConfig {
-                h_trigger_nms: manager.h_trigger_nms,
-                h_target_nms: manager.h_target_nms,
-                k_mtq_per_s: manager.k_mtq_per_s,
-                rcs: manager.rcs.as_ref().map(|rcs| RcsDesatConfig {
-                    k_per_s: rcs.k_per_s,
-                }),
-            };
-            config
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/chaser/fsw/momentum_manager"))?;
-            Some(config)
-        }
-    };
+    let (estimator, controller, allocator, slew, cmg_allocator, momentum_manager) =
+        fsw_common_into_core(
+            &fsw.estimator,
+            &fsw.controller,
+            fsw.allocator.as_ref(),
+            fsw.slew.as_ref(),
+            fsw.cmg_steering.as_ref(),
+            fsw.momentum_manager.as_ref(),
+            "/spec/chaser/fsw",
+        )?;
 
     let wheel_momenta0_nms = dto
         .chaser

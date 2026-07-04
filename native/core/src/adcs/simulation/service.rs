@@ -41,19 +41,23 @@ use super::{
 use crate::{
     adcs::{
         allocation::{
-            AllocationFeedback, AllocationResult, CmgSteeringAllocator, CompositeAllocator,
-            MtqAllocator, RcsAllocator, RcsAllocatorConfig, TorqueAllocator,
-            WheelPseudoinverseAllocator,
+            AllocationFeedback, AllocationResult, CmgSteeringAllocator, CmgSteeringConfig,
+            CompositeAllocator, MtqAllocator, RcsAllocator, RcsAllocatorConfig, TorqueAllocator,
+            WheelAllocatorConfig, WheelPseudoinverseAllocator,
         },
-        control::{AttitudeController, ControllerOutput, ControllerRegistry, MomentumManager},
+        control::{
+            AttitudeController, ControllerConfig, ControllerOutput, ControllerRegistry,
+            MomentumManager, MomentumManagerConfig,
+        },
         estimation::{AttitudeEstimator, AttitudeTruth, Mekf, PerfectNav},
         guidance::ModeManager,
         pipeline::{FswPipeline, FswTickOutput},
-        sensors::{build_aocs_environment, build_sensor_suite},
+        sensors::{AocsEnvironmentSpec, SensorSuiteSpec, build_aocs_environment, build_sensor_suite},
     },
     analysis::adcs::AdcsTelemetryView,
     dynamics::{
         attitude::{
+            ActuatorSuiteSpec,
             commands::{ActuatorCommandSource, ActuatorCommands},
             composition::{build_attitude_only_rigid_body, build_coupled_rigid_body},
             reference_orbit::ReferenceOrbit,
@@ -241,14 +245,7 @@ impl AocsSimulationService {
             None => build_attitude_only_rigid_body(&request.rigid_body, None, None)?,
         };
 
-        // Compile-checked closed set (no wildcard arm): a new
-        // EstimatorConfig variant must not compile until it gets an arm.
-        let estimator: Box<dyn AttitudeEstimator> = match &request.estimator {
-            EstimatorConfig::PerfectNav => Box::new(PerfectNav::new()),
-            EstimatorConfig::Mekf(config) => Box::new(Mekf::new(config.clone())?),
-        };
         let mode_manager = ModeManager::new(&request.guidance, request.slew.clone())?;
-        let controller = ControllerRegistry::build(&request.controller)?;
         let actuators = request.rigid_body.actuators.as_ref().ok_or_else(|| {
             // Unreachable: request validation enforces an actuator suite.
             LeibnizError::validation(
@@ -256,91 +253,33 @@ impl AocsSimulationService {
                  actuator suite",
             )
         })?;
-        // Allocator chain (M6): the primary is the wheel pseudoinverse or —
-        // when a CMG steering config is present — the SR-inverse CMG
-        // steering law; suite magnetorquers add an MTQ stage; an RCS stage
-        // is built only when BOTH an RCS suite and a momentum-manager RCS
-        // desat config exist (RcsAllocatorConfig min_duty is FROZEN at 0.0
-        // for M6 — the DTO surface arrives M7). The composite is shaped by
-        // the LAYOUT wheel/gimbal counts, and the primary is wrapped so its
-        // command channels are always suite-shaped (a CMG primary
-        // zero-fills an optional wheel channel and vice versa).
-        let primary: Box<dyn TorqueAllocator> = match &request.cmg_allocator {
-            Some(config) => Box::new(CmgSteeringAllocator::new(&actuators.cmgs, config.clone())?),
-            None => Box::new(WheelPseudoinverseAllocator::new(
-                &actuators.reaction_wheels,
-                request.allocator,
-            )?),
-        };
-        let primary = SuiteShapedPrimary {
-            inner: primary,
-            wheel_count: layout.wheel_count(),
-            gimbal_count: layout.gimbal_count(),
-        };
-        let mtq = if actuators.magnetorquers.is_empty() {
-            None
-        } else {
-            Some(MtqAllocator::new(&actuators.magnetorquers)?)
-        };
-        let rcs = match (
-            actuators.rcs.as_ref(),
+        // Suite-shaped allocator chain and FSW pipeline via the shared adcs
+        // simulation helpers (Finding 1): construction is byte-identical to
+        // the RPO prepare path. The estimator, allocator chain, momentum
+        // manager, sensor suite, environment, and `FswPipeline::new` all
+        // live in `build_fsw_pipeline`; only the mode manager (an AOCS
+        // timeline here, a phase mode manager under RPO) differs.
+        let allocator = build_allocator_chain(
+            actuators,
+            layout,
+            request.cmg_allocator.as_ref(),
+            request.allocator,
             request
                 .momentum_manager
                 .as_ref()
-                .and_then(|m| m.rcs.as_ref()),
-        ) {
-            (Some(system), Some(_)) => Some(RcsAllocator::new(
-                system,
-                request.rigid_body.mass_properties.com_offset_b_m(),
-                RcsAllocatorConfig { min_duty: 0.0 },
-            )?),
-            _ => None,
-        };
-        // The composite's throttle channel is shaped by the SUITE thruster
-        // count: a suite can carry an RCS system without an RCS desat
-        // stage (rcs above is None), and the truth-side
-        // `ActuatorSuite::validate_commands` still demands a suite-shaped
-        // throttle vector every tick.
-        let suite_rcs_thruster_count = actuators
-            .rcs
-            .as_ref()
-            .map_or(0, |system| system.thrusters().len());
-        let allocator = CompositeAllocator::new(
-            Box::new(primary),
-            layout.wheel_count(),
-            layout.gimbal_count(),
-            mtq,
-            rcs,
-            suite_rcs_thruster_count,
-        );
-        // Momentum manager (M6): staged between CONTROL and ALLOCATE by the
-        // pipeline; request validation guaranteed a non-empty wheel suite
-        // and at least one desaturation authority.
-        let momentum = match &request.momentum_manager {
-            Some(config) => Some(MomentumManager::new(
-                &actuators.reaction_wheels,
-                config.clone(),
-            )?),
-            None => None,
-        };
-        // Frozen per-sensor substream convention: the pipeline derives one
-        // stream per sensor, `substream(seed, "adcs.sensors.<name>")`. An
-        // empty suite builds no sensors (and thus no streams, no draws) —
-        // the M4-equivalent behavior.
-        //
-        // KNOWLEDGE SEAM: this environment is the FSW-side belief
-        // (`request.environment`); the truth suite's `magnetic_field` was
-        // consumed by the dynamics build above and may deliberately differ.
-        let sensors = build_sensor_suite(&request.sensors, request.control_dt_s)?;
-        let environment = build_aocs_environment(&request.environment)?;
-        let pipeline = FswPipeline::new(
-            sensors,
-            estimator,
+                .and_then(|m| m.rcs.as_ref())
+                .is_some(),
+            request.rigid_body.mass_properties.com_offset_b_m(),
+        )?;
+        let pipeline = build_fsw_pipeline(
+            &request.estimator,
+            &request.sensors,
+            &request.environment,
+            &request.controller,
+            request.momentum_manager.as_ref(),
+            actuators,
             mode_manager,
-            controller,
-            Box::new(allocator),
-            momentum,
-            environment,
+            allocator,
             request.control_dt_s,
             request.seed,
         )?;
@@ -415,7 +354,6 @@ impl AocsSimulationService {
         let t_start = prepared.t_start_s;
         let dt = prepared.control_dt_s;
         let interior_multiplicity = prepared.interior_multiplicity.max(1);
-        let dim = layout.dim();
         let wheel_count = layout.wheel_count();
         let event_options = EventOptions::default();
 
@@ -486,52 +424,29 @@ impl AocsSimulationService {
                     tick_output.allocation.commands.clone(),
                 ))))?;
 
-            // (e) One truth segment per control tick, evaluated on the
-            // interior gyro sub-grid (the M4 two-point t_eval when m = 1).
+            // (e)+(f) One truth segment per control tick on the interior
+            // gyro sub-grid (the M4 two-point t_eval when m = 1), decoded
+            // into the next pending truths with the quaternion block
+            // renormalized at the handoff — the shared event-free segment
+            // step (Finding 3, the frozen renormalize-between-segments hook,
+            // mirror of `renormalize_rigid_body_handoff` in
+            // propagation/service.rs). Decoded truths use the RAW-row
+            // quaternion projection (`state::normalized_quat` normalizes on
+            // read); the handoff state renormalizes the same raw row-m
+            // quaternion in place, so the boundary truth and the next
+            // segment's initial state agree bit-for-bit.
             let t_eval = build_segment_t_eval(t_start, dt, k, interior_multiplicity);
-            let segment = propagate_segment(
+            let (next_truths, next_state) = step_event_free_segment(
                 &prepared.dynamics,
                 &state,
                 &t_eval,
                 prepared.integrator,
-                None,
                 &event_options,
+                layout,
+                prepared.reference_orbit.as_ref(),
             )?;
-            if segment.times.len() != interior_multiplicity + 1
-                || segment.states_flat.len() != (interior_multiplicity + 1) * dim
-            {
-                return Err(LeibnizError::validation(format!(
-                    "aocs simulation: truth segment for tick {k} returned {} \
-                     sample rows, expected {} (an event-free segment must \
-                     evaluate the full sub-sample grid)",
-                    segment.times.len(),
-                    interior_multiplicity + 1,
-                )));
-            }
-
-            // Decode rows 1..=m into the next pending truths. Decoded
-            // truths use the RAW-row quaternion projection
-            // (`state::normalized_quat` normalizes on read); the handoff
-            // state below renormalizes the same raw row-m quaternion in
-            // place, so the boundary truth and the next segment's initial
-            // state agree bit-for-bit.
-            pending_truths.clear();
-            for j in 1..=interior_multiplicity {
-                let row = &segment.states_flat[j * dim..(j + 1) * dim];
-                pending_truths.push(decode_truth(
-                    layout,
-                    row,
-                    segment.times[j],
-                    prepared.reference_orbit.as_ref(),
-                )?);
-            }
-
-            state = segment.final_state;
-
-            // (f) Renormalize the quaternion block between segments — the
-            // frozen renormalize-between-segments hook (mirror of
-            // `renormalize_rigid_body_handoff` in propagation/service.rs).
-            renormalize_quat_block(&mut state, layout)?;
+            pending_truths = next_truths;
+            state = next_state;
         }
 
         // Terminal sample: the command channels repeat the last tick
@@ -785,6 +700,168 @@ pub(crate) fn renormalize_quat_block(
     })?;
     state[offset..offset + 4].copy_from_slice(&normalized);
     Ok(())
+}
+
+/// Build the suite-shaped composite allocator chain shared by the AOCS and
+/// RPO prepare paths (Finding 1). The primary is the SR-inverse CMG
+/// steering law when a CMG steering config is present, else the wheel
+/// pseudoinverse; it is wrapped in [`SuiteShapedPrimary`] so its command
+/// channels are always suite-shaped (a CMG primary zero-fills an optional
+/// wheel channel and vice versa). Suite magnetorquers add an MTQ stage; an
+/// RCS stage is built ONLY when BOTH an RCS suite exists AND a
+/// momentum-manager RCS desat config exists (`momentum_has_rcs`) — the
+/// `RcsAllocatorConfig` `min_duty` is FROZEN at 0.0 for M6. The composite is
+/// shaped by the LAYOUT wheel/gimbal counts, and its throttle channel is
+/// shaped by the SUITE thruster count (a suite can carry an RCS system
+/// without an RCS desat stage, and the truth-side
+/// `ActuatorSuite::validate_commands` still demands a suite-shaped throttle
+/// vector every tick).
+pub(crate) fn build_allocator_chain(
+    actuators: &ActuatorSuiteSpec,
+    layout: RigidBodyLayout,
+    cmg_allocator: Option<&CmgSteeringConfig>,
+    wheel_allocator: WheelAllocatorConfig,
+    momentum_has_rcs: bool,
+    com_offset_b_m: [f64; 3],
+) -> LeibnizResult<CompositeAllocator> {
+    let primary: Box<dyn TorqueAllocator> = match cmg_allocator {
+        Some(config) => Box::new(CmgSteeringAllocator::new(&actuators.cmgs, config.clone())?),
+        None => Box::new(WheelPseudoinverseAllocator::new(
+            &actuators.reaction_wheels,
+            wheel_allocator,
+        )?),
+    };
+    let primary = SuiteShapedPrimary {
+        inner: primary,
+        wheel_count: layout.wheel_count(),
+        gimbal_count: layout.gimbal_count(),
+    };
+    let mtq = if actuators.magnetorquers.is_empty() {
+        None
+    } else {
+        Some(MtqAllocator::new(&actuators.magnetorquers)?)
+    };
+    let rcs = match (actuators.rcs.as_ref(), momentum_has_rcs) {
+        (Some(system), true) => Some(RcsAllocator::new(
+            system,
+            com_offset_b_m,
+            RcsAllocatorConfig { min_duty: 0.0 },
+        )?),
+        _ => None,
+    };
+    let suite_rcs_thruster_count = actuators
+        .rcs
+        .as_ref()
+        .map_or(0, |system| system.thrusters().len());
+    Ok(CompositeAllocator::new(
+        Box::new(primary),
+        layout.wheel_count(),
+        layout.gimbal_count(),
+        mtq,
+        rcs,
+        suite_rcs_thruster_count,
+    ))
+}
+
+/// Assemble the FSW pipeline shared by the AOCS and RPO prepare paths
+/// (Finding 1): the compile-checked estimator (no wildcard arm — a new
+/// `EstimatorConfig` variant must not compile until it gets an arm), the
+/// registry-built controller, the momentum manager (staged between CONTROL
+/// and ALLOCATE by the pipeline), the sensor suite, and the environment,
+/// wired into `FswPipeline::new` with the pre-built `allocator` and the
+/// caller's `mode_manager` (an AOCS timeline manager under
+/// `AocsSimulationService`, a single-entry phase manager under
+/// `RpoSimulationService`).
+///
+/// Frozen per-sensor substream convention: the pipeline derives one stream
+/// per sensor, `substream(seed, "adcs.sensors.<name>")`. An empty suite
+/// builds no sensors (and thus no streams, no draws).
+///
+/// KNOWLEDGE SEAM: `environment` is the FSW-side belief; the truth suite's
+/// `magnetic_field` was consumed by the dynamics build in the caller and
+/// may deliberately differ.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_fsw_pipeline(
+    estimator_config: &EstimatorConfig,
+    sensors_spec: &SensorSuiteSpec,
+    environment_spec: &AocsEnvironmentSpec,
+    controller_config: &ControllerConfig,
+    momentum_config: Option<&MomentumManagerConfig>,
+    actuators: &ActuatorSuiteSpec,
+    mode_manager: ModeManager,
+    allocator: CompositeAllocator,
+    control_dt_s: f64,
+    seed: u64,
+) -> LeibnizResult<FswPipeline> {
+    let estimator: Box<dyn AttitudeEstimator> = match estimator_config {
+        EstimatorConfig::PerfectNav => Box::new(PerfectNav::new()),
+        EstimatorConfig::Mekf(config) => Box::new(Mekf::new(config.clone())?),
+    };
+    let controller = ControllerRegistry::build(controller_config)?;
+    let momentum = match momentum_config {
+        Some(config) => Some(MomentumManager::new(
+            &actuators.reaction_wheels,
+            config.clone(),
+        )?),
+        None => None,
+    };
+    let sensors = build_sensor_suite(sensors_spec, control_dt_s)?;
+    let environment = build_aocs_environment(environment_spec)?;
+    FswPipeline::new(
+        sensors,
+        estimator,
+        mode_manager,
+        controller,
+        Box::new(allocator),
+        momentum,
+        environment,
+        control_dt_s,
+        seed,
+    )
+}
+
+/// One event-free truth segment step shared by the AOCS run loop and both
+/// RPO event-free paths (Finding 3): propagate `state` over `t_eval`, guard
+/// the row count against the full sub-sample grid, decode every row AFTER
+/// the first into the next pending truths, and renormalize the quaternion
+/// block of the handoff (final) state in place — the frozen
+/// renormalize-between-segments hook. Returns the decoded pending truths
+/// and the renormalized handoff state.
+///
+/// Row-indexing contract (identical at every call site): an event-free
+/// segment must evaluate EXACTLY `t_eval.len()` rows, and the pending
+/// truths are rows `1..t_eval.len()` (the boundary at index 0 is the tick's
+/// own start, already consumed). The renormalization touches only the
+/// quaternion block, so translational-margin evaluators reading the handoff
+/// state see the same value whether or not the block was renormalized.
+pub(crate) fn step_event_free_segment(
+    dynamics: &RigidBodyDynamics,
+    state: &[f64],
+    t_eval: &[f64],
+    integrator: IntegratorConfig,
+    event_options: &EventOptions,
+    layout: RigidBodyLayout,
+    reference_orbit: Option<&ReferenceOrbit>,
+) -> LeibnizResult<(Vec<AttitudeTruth>, Vec<f64>)> {
+    let dim = layout.dim();
+    let segment = propagate_segment(dynamics, state, t_eval, integrator, None, event_options)?;
+    if segment.times.len() != t_eval.len() || segment.states_flat.len() != t_eval.len() * dim {
+        return Err(LeibnizError::validation(format!(
+            "closed-loop simulation: an event-free truth segment returned {} \
+             sample rows, expected {} (the full sub-sample grid must be \
+             evaluated)",
+            segment.times.len(),
+            t_eval.len(),
+        )));
+    }
+    let mut pending_truths = Vec::with_capacity(t_eval.len().saturating_sub(1));
+    for j in 1..t_eval.len() {
+        let row = &segment.states_flat[j * dim..(j + 1) * dim];
+        pending_truths.push(decode_truth(layout, row, segment.times[j], reference_orbit)?);
+    }
+    let mut final_state = segment.final_state;
+    renormalize_quat_block(&mut final_state, layout)?;
+    Ok((pending_truths, final_state))
 }
 
 #[cfg(test)]

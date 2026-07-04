@@ -337,20 +337,46 @@ impl BodyFovConstraint {
         payload: &PayloadSpec,
         attitude: Arc<dyn AttitudeSource>,
     ) -> LeibnizResult<Self> {
-        let Some(boresight_b) = payload.boresight_b() else {
-            return Err(LeibnizError::validation(format!(
-                "payload '{}' has no boresight_b declared; BodyFovConstraint requires it",
-                payload.name(),
-            )));
-        };
-        let Some(fov) = payload.fov() else {
-            return Err(LeibnizError::validation(format!(
-                "payload '{}' has no fov declared; BodyFovConstraint requires it",
-                payload.name(),
-            )));
-        };
-        Self::new(fov, boresight_b, payload.reference_b(), attitude)
+        let (fov, boresight_b, reference_b) = payload_axes(payload)?;
+        Self::new(fov, boresight_b, reference_b, attitude)
     }
+
+    /// Build from a mission [`PayloadSpec`] but with an explicit FOV override
+    /// (e.g. the accuracy-shrunk within-budget FOV) in place of the declared
+    /// one. The boresight/reference extraction and its canonical
+    /// "payload '...' has no ... declared" errors live in [`payload_axes`], the
+    /// single home shared with [`Self::from_payload`].
+    pub fn from_payload_with_fov(
+        payload: &PayloadSpec,
+        fov: FovGeometry,
+        attitude: Arc<dyn AttitudeSource>,
+    ) -> LeibnizResult<Self> {
+        let (_declared_fov, boresight_b, reference_b) = payload_axes(payload)?;
+        Self::new(fov, boresight_b, reference_b, attitude)
+    }
+}
+
+/// Extract the `(fov, boresight_b, reference_b)` axes a [`BodyFovConstraint`]
+/// needs from a mission [`PayloadSpec`], with the canonical
+/// "payload '...' has no boresight_b/fov declared" error messages. Single home
+/// for payload axis extraction, shared by [`BodyFovConstraint::from_payload`],
+/// [`BodyFovConstraint::from_payload_with_fov`] and the within-budget tier.
+fn payload_axes(
+    payload: &PayloadSpec,
+) -> LeibnizResult<(FovGeometry, [f64; 3], Option<[f64; 3]>)> {
+    let Some(boresight_b) = payload.boresight_b() else {
+        return Err(LeibnizError::validation(format!(
+            "payload '{}' has no boresight_b declared; BodyFovConstraint requires it",
+            payload.name(),
+        )));
+    };
+    let Some(fov) = payload.fov() else {
+        return Err(LeibnizError::validation(format!(
+            "payload '{}' has no fov declared; BodyFovConstraint requires it",
+            payload.name(),
+        )));
+    };
+    Ok((fov, boresight_b, payload.reference_b()))
 }
 
 impl AccessConstraint for BodyFovConstraint {
@@ -640,23 +666,14 @@ pub fn compute_achieved_access(
     // accuracy requirement (only when the payload declares one).
     let within_budget = match payload.pointing() {
         Some(pointing) => {
-            let fov = payload.fov().ok_or_else(|| {
-                LeibnizError::validation(format!(
-                    "payload '{}' has no fov declared; BodyFovConstraint requires it",
-                    payload.name(),
-                ))
-            })?;
-            let boresight_b = payload.boresight_b().ok_or_else(|| {
-                LeibnizError::validation(format!(
-                    "payload '{}' has no boresight_b declared; BodyFovConstraint requires it",
-                    payload.name(),
-                ))
-            })?;
+            // Reuse the canonical payload extraction for the declared FOV, then
+            // route the shrunk FOV through the same axis/error path as the
+            // plain tiers (`from_payload_with_fov`).
+            let (fov, _, _) = payload_axes(payload)?;
             let shrunk = shrink_fov(fov, pointing.accuracy_rad())?;
-            let budget_constraint = BodyFovConstraint::new(
+            let budget_constraint = BodyFovConstraint::from_payload_with_fov(
+                payload,
                 shrunk,
-                boresight_b,
-                payload.reference_b(),
                 Arc::clone(&true_source),
             )?;
             Some(run_tier(&budget_constraint)?)
