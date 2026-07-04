@@ -1,6 +1,16 @@
 use std::ops::Deref;
 
-use crate::runtime::errors::{LeibnizError, LeibnizResult};
+use crate::{
+    math::numerics::{
+        math::{is_finite_vec3, norm3, normalize3},
+        quaternion::quat_norm,
+    },
+    runtime::errors::{LeibnizError, LeibnizResult},
+};
+
+/// Tolerance on the deviation of a direction-vector or quaternion norm from
+/// unity, shared by [`require_unit_vec3`] and [`require_unit_quat`].
+const UNIT_NORM_TOL: f64 = 1.0e-9;
 
 /// A request that has passed validation. Cannot be constructed
 /// without calling `Validatable::validate()`.
@@ -132,6 +142,42 @@ pub fn require_optional_positive_finite(v: Option<f64>, label: &str) -> LeibnizR
     {
         return Err(LeibnizError::validation(format!(
             "{label} must be finite and > 0 when provided"
+        )));
+    }
+    Ok(())
+}
+
+/// Require that a 3-vector is finite and unit-norm within [`UNIT_NORM_TOL`];
+/// returns the EXACTLY-normalized vector (normalize after the tolerance check
+/// so downstream math is exactly unit). Single home for body-axis and
+/// direction-vector validation across the ADCS guidance, RPO, and analysis
+/// packages. Validate-only callers ignore the returned vector (`?`).
+#[inline]
+pub fn require_unit_vec3(v: [f64; 3], label: &str) -> LeibnizResult<[f64; 3]> {
+    if !is_finite_vec3(v) {
+        return Err(LeibnizError::validation(format!(
+            "{label} components must be finite, got {v:?}"
+        )));
+    }
+    let norm = norm3(v);
+    if (norm - 1.0).abs() > UNIT_NORM_TOL {
+        return Err(LeibnizError::validation(format!(
+            "{label} must be a unit vector within {UNIT_NORM_TOL:e} (got {v:?}, norm {norm})"
+        )));
+    }
+    normalize3(v)
+        .ok_or_else(|| LeibnizError::validation(format!("{label} norm {norm} is degenerate")))
+}
+
+/// Require that a scalar-first Hamilton quaternion `[qw, qx, qy, qz]` is
+/// finite and unit-norm within [`UNIT_NORM_TOL`]. Single home for
+/// quaternion-parameter validation.
+#[inline]
+pub fn require_unit_quat(q: [f64; 4], label: &str) -> LeibnizResult<()> {
+    let norm = quat_norm(q);
+    if !norm.is_finite() || (norm - 1.0).abs() > UNIT_NORM_TOL {
+        return Err(LeibnizError::validation(format!(
+            "{label} must be a unit quaternion within {UNIT_NORM_TOL:e} (got {q:?}, norm {norm})"
         )));
     }
     Ok(())

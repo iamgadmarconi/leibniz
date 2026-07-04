@@ -44,12 +44,9 @@ use crate::{
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
+        validation::require_unit_vec3,
     },
 };
-
-/// Unit-vector norm tolerance for body axes (mirrors
-/// `UNIT_VECTOR_TOLERANCE` in `mission/spacecraft.rs`).
-const UNIT_VECTOR_TOLERANCE: f64 = 1.0e-9;
 
 /// Maximum allowed |dot| between the boresight and reference body axes
 /// (mirrors `AXIS_ORTHOGONALITY_TOLERANCE` in `mission/spacecraft.rs`).
@@ -166,9 +163,9 @@ impl BodyFovConstraint {
         reference_b: Option<[f64; 3]>,
         attitude: Arc<dyn AttitudeSource>,
     ) -> LeibnizResult<Self> {
-        validate_unit_axis(boresight_b, "BodyFovConstraint boresight_b")?;
+        require_unit_vec3(boresight_b, "BodyFovConstraint boresight_b")?;
         if let Some(reference_b) = reference_b {
-            validate_unit_axis(reference_b, "BodyFovConstraint reference_b")?;
+            require_unit_vec3(reference_b, "BodyFovConstraint reference_b")?;
             let axis_dot = dot3(boresight_b, reference_b);
             if axis_dot.abs() > AXIS_ORTHOGONALITY_TOLERANCE {
                 return Err(LeibnizError::validation(format!(
@@ -264,7 +261,7 @@ impl AccessConstraint for BodyFovConstraint {
         }
         // Fail-safe: an out-of-span / degenerate query (Err) maps to "no
         // access" (INFINITY), mirroring the never-panic AccessConstraint rule.
-        let Some(q) = self.attitude.attitude_at(epoch_et).ok() else {
+        let Ok(q) = self.attitude.attitude_at(epoch_et) else {
             return f64::INFINITY;
         };
         // Inertial into body frame.
@@ -297,22 +294,6 @@ impl AccessConstraint for BodyFovConstraint {
     fn name(&self) -> &str {
         "body_fov"
     }
-}
-
-/// Finite unit vector within [`UNIT_VECTOR_TOLERANCE`].
-fn validate_unit_axis(vector: [f64; 3], what: &str) -> LeibnizResult<()> {
-    if !is_finite_vec3(vector) {
-        return Err(LeibnizError::validation(format!(
-            "{what} components must be finite, got {vector:?}",
-        )));
-    }
-    let norm = norm3(vector);
-    if (norm - 1.0).abs() > UNIT_VECTOR_TOLERANCE {
-        return Err(LeibnizError::validation(format!(
-            "{what} must be a unit vector, got norm {norm}",
-        )));
-    }
-    Ok(())
 }
 
 /// FOV half-angle bound mirroring `PayloadSpec::validate`: open (0, pi/2).
