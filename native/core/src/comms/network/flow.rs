@@ -3,6 +3,12 @@
 //! capacity-and-backpressure-limited transfer over a
 //! [`DirectedChannel`], delivery into a destination store.
 //!
+//! Since N2 the march core is the caller-labeled [`PairFlowSim`] (the
+//! N1 semantics UNCHANGED with the two slots named by the caller —
+//! every error names the slot's label); [`TwoNodeFlowSim`] is a thin
+//! bit-identical wrapper labeling its slots `"downlink"` / `"uplink"`.
+//! This labeled pair march is the seam the N3 N-node march extends.
+//!
 //! FROZEN N1 semantic decisions (implementers MUST NOT diverge):
 //! - INTEGER-BIT accounting: buffers and per-step transfers are whole
 //!   `u64` bits; [`bits_per_step`](super::channel::bits_per_step) is
@@ -28,11 +34,13 @@
 //!   3. otherwise `generated = bits_per_step(profile.rate_bps(i as f64 *
 //!      step_s), step_s)` — grid time as the PRODUCT, never repeated
 //!      addition — and the step executes:
-//!   4. per-direction allocated transmit time from [`Duplex`] (FROZEN
-//!      rule): `Fdd` = the full `step_s` for each direction;
-//!      `HalfDuplex { downlink_share }` — BOTH directions closed:
-//!      `step_s * share` down / `step_s * (1 - share)` up; exactly ONE
-//!      closed: the full `step_s` to it; NEITHER: zero;
+//!   4. per-slot allocated transmit time from [`Duplex`] (FROZEN
+//!      rule): `Fdd` = the full `step_s` for each slot;
+//!      `HalfDuplex { downlink_share }` — the share is the FIRST
+//!      slot's (the downlink in the N1 wrapper; the field name is N1
+//!      public API and does not change): BOTH slots closed: `step_s *
+//!      share` to the first / `step_s * (1 - share)` to the second;
+//!      exactly ONE closed: the full `step_s` to it; NEITHER: zero;
 //!   5. `cap_bits = bits_per_step(channel.rate_bps[i],
 //!      allocated_time)` when `channel.closed[i]`, else `0`;
 //!   6. `transfer = min(cap_bits, source_fill + generated, dest_free)`
@@ -139,14 +147,18 @@ pub struct TwoNodeFlowOutput {
     pub uplink: Option<DirectedFlowSeries>,
 }
 
-/// Deterministic 2-node integer-bit directed-flow simulator (the N1
-/// core the N2/N3 network march generalizes).
+/// Deterministic 2-node integer-bit directed-flow simulator: since N2 a
+/// thin BIT-IDENTICAL wrapper over the caller-labeled [`PairFlowSim`]
+/// (downlink maps to the `first` slot labeled `"downlink"`, uplink to
+/// the `second` slot labeled `"uplink"`) — the N1 public types,
+/// behavior, and error strings are unchanged.
 pub struct TwoNodeFlowSim;
 
 impl TwoNodeFlowSim {
     /// March both present directions over the shared sim grid (the
     /// FROZEN march order and the EXACT conservation invariant in the
-    /// module header).
+    /// module header) — delegated verbatim to [`PairFlowSim::run`] with
+    /// the fixed `"downlink"` / `"uplink"` slot labels.
     ///
     /// The two directions are fully independent buffer-wise (downlink:
     /// spacecraft source to ground sink; uplink: ground queue to
@@ -168,6 +180,113 @@ impl TwoNodeFlowSim {
     /// (re-validated defensively). `u64` overflow anywhere in the
     /// accounting is a LOUD error — never wraps.
     pub fn run(input: &TwoNodeFlowInput<'_>) -> LeibnizResult<TwoNodeFlowOutput> {
+        // Reject the no-direction case HERE with the N1 error string
+        // naming THIS type's fields — the shared [`PairFlowSim`] check
+        // has no labels for absent slots and would name "first" /
+        // "second", which do not exist on [`TwoNodeFlowInput`].
+        if input.downlink.is_none() && input.uplink.is_none() {
+            return Err(LeibnizError::validation(
+                "network flow input must carry at least one direction \
+                 (downlink and uplink both absent)",
+            ));
+        }
+        let output = PairFlowSim::run(&PairFlowInput {
+            step_s: input.step_s,
+            duplex: input.duplex,
+            first: input.downlink.clone().map(|spec| LabeledFlowSpec {
+                label: "downlink",
+                spec,
+            }),
+            second: input.uplink.clone().map(|spec| LabeledFlowSpec {
+                label: "uplink",
+                spec,
+            }),
+        })?;
+        Ok(TwoNodeFlowOutput {
+            downlink: output.first,
+            uplink: output.second,
+        })
+    }
+}
+
+/// One caller-labeled slot of the generalized pair flow march (the N2
+/// seam the N3 N-node march extends): the label names the slot in every
+/// error message the march emits for it.
+///
+/// SCAFFOLD-FROZEN N2 shape (owner: P2-pair-flow-march).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabeledFlowSpec<'a> {
+    /// Slot label for error messages (non-empty; DISTINCT from the
+    /// other slot's label when both are present — the N2 service uses
+    /// `"a_to_b"` / `"b_to_a"`).
+    pub label: &'static str,
+    /// The slot's directed-flow spec (channel, generation, buffers).
+    pub spec: DirectedFlowSpec<'a>,
+}
+
+/// Borrowed input to one caller-labeled pair flow march: the shared
+/// step, the duplex scheme, and up to two labeled slots (at least one
+/// present).
+///
+/// SCAFFOLD-FROZEN N2 shape (owner: P2-pair-flow-march). FROZEN duplex
+/// reading: [`Duplex::HalfDuplex`]'s `downlink_share` is the FIRST
+/// slot's share (the field name is N1 public API and does not change) —
+/// both slots closed: `step_s * share` to `first` and
+/// `step_s * (1 - share)` to `second`; exactly one closed: the full
+/// step to it; neither: zero; [`Duplex::Fdd`]: the full step each.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairFlowInput<'a> {
+    /// Fixed march step, seconds (finite, strictly positive).
+    pub step_s: f64,
+    /// Duplex scheme allocating transmit time between the slots (the
+    /// FROZEN first-slot share reading above).
+    pub duplex: Duplex,
+    /// First slot (receives the half-duplex `downlink_share`), when
+    /// present.
+    pub first: Option<LabeledFlowSpec<'a>>,
+    /// Second slot (receives the complement share), when present.
+    pub second: Option<LabeledFlowSpec<'a>>,
+}
+
+/// Output of one caller-labeled pair flow march: one series per present
+/// slot (`PartialEq` so bit-identical replay is asserted with `==`).
+///
+/// SCAFFOLD-FROZEN N2 shape (owner: P2-pair-flow-march).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairFlowOutput {
+    /// First slot's series, when the input carried that slot.
+    pub first: Option<DirectedFlowSeries>,
+    /// Second slot's series, when the input carried that slot.
+    pub second: Option<DirectedFlowSeries>,
+}
+
+/// Deterministic caller-labeled 2-slot integer-bit flow march: the N1
+/// march semantics UNCHANGED with the slot naming generalized
+/// ([`TwoNodeFlowSim`] is a thin bit-identical wrapper mapping downlink
+/// to `first` / uplink to `second`) — the N2 seam the N3 N-node march
+/// extends.
+pub struct PairFlowSim;
+
+impl PairFlowSim {
+    /// March both present slots over the shared sim grid — the FROZEN
+    /// N1 march order (record state, final-sample `transferred = 0`
+    /// with the generation volume never evaluated, generation via
+    /// `bits_per_step` at the grid time as the PRODUCT, duplex
+    /// allocation, transfer `min`, drop-new AFTER transfer, checked
+    /// `u64` arithmetic) with every error naming the slot's label.
+    ///
+    /// # Errors
+    ///
+    /// `LeibnizError::validation` naming the field (and slot label): no
+    /// slot present; empty or non-distinct labels when both slots are
+    /// present (the rejection names BOTH labels); `step_s` not finite
+    /// or not strictly positive; the N1 per-spec defensive checks
+    /// (profile, buffer specs, channel shape) with label-named
+    /// messages; series lengths unequal across present slots or above
+    /// `MAX_DATA_FLOW_SAMPLES` (imported from
+    /// `comms::simulation::flow` — never a new const). `u64` overflow
+    /// anywhere in the accounting is a LOUD error — never wraps.
+    pub fn run(input: &PairFlowInput<'_>) -> LeibnizResult<PairFlowOutput> {
         if !input.step_s.is_finite() || input.step_s <= 0.0 {
             return Err(LeibnizError::validation(format!(
                 "network flow step_s must be finite and > 0, got {}",
@@ -175,33 +294,56 @@ impl TwoNodeFlowSim {
             )));
         }
         input.duplex.validate()?;
-        if let Some(spec) = &input.downlink {
-            validate_direction_spec("downlink", spec)?;
+        // Slot labels: non-empty per present slot, distinct when both
+        // are present (never fires for the N1 wrapper's fixed
+        // "downlink" / "uplink" labels).
+        if input.first.as_ref().is_some_and(|s| s.label.is_empty()) {
+            return Err(LeibnizError::validation(
+                "network flow first slot label must be non-empty",
+            ));
         }
-        if let Some(spec) = &input.uplink {
-            validate_direction_spec("uplink", spec)?;
+        if input.second.as_ref().is_some_and(|s| s.label.is_empty()) {
+            return Err(LeibnizError::validation(
+                "network flow second slot label must be non-empty",
+            ));
         }
-        // One shared sim grid: the present directions' series lengths
-        // must agree (and at least one direction must be present).
-        let downlink_len = input.downlink.as_ref().map(|s| s.channel.rate_bps.len());
-        let uplink_len = input.uplink.as_ref().map(|s| s.channel.rate_bps.len());
-        let n = match (downlink_len, uplink_len) {
-            (Some(down_len), Some(up_len)) => {
-                if down_len != up_len {
+        if let (Some(first), Some(second)) = (&input.first, &input.second)
+            && first.label == second.label
+        {
+            return Err(LeibnizError::validation(format!(
+                "network flow slot labels must be distinct when both slots are \
+                 present, got '{}' and '{}'",
+                first.label, second.label
+            )));
+        }
+        if let Some(slot) = &input.first {
+            validate_slot_spec(slot.label, &slot.spec)?;
+        }
+        if let Some(slot) = &input.second {
+            validate_slot_spec(slot.label, &slot.spec)?;
+        }
+        // One shared sim grid: the present slots' series lengths must
+        // agree (and at least one slot must be present).
+        let n = match (&input.first, &input.second) {
+            (Some(first), Some(second)) => {
+                let first_len = first.spec.channel.rate_bps.len();
+                let second_len = second.spec.channel.rate_bps.len();
+                if first_len != second_len {
                     return Err(LeibnizError::validation(format!(
-                        "network flow downlink channel length ({down_len}) must equal \
-                         uplink channel length ({up_len}) — both directions march one \
-                         shared sim grid"
+                        "network flow {} channel length ({first_len}) must equal \
+                         {} channel length ({second_len}) — both directions march one \
+                         shared sim grid",
+                        first.label, second.label
                     )));
                 }
-                down_len
+                first_len
             }
-            (Some(down_len), None) => down_len,
-            (None, Some(up_len)) => up_len,
+            (Some(first), None) => first.spec.channel.rate_bps.len(),
+            (None, Some(second)) => second.spec.channel.rate_bps.len(),
             (None, None) => {
                 return Err(LeibnizError::validation(
                     "network flow input must carry at least one direction \
-                     (downlink and uplink both absent)",
+                     (first and second slots both absent)",
                 ));
             }
         };
@@ -212,23 +354,23 @@ impl TwoNodeFlowSim {
             )));
         }
 
-        let mut downlink = input
-            .downlink
+        let mut first = input
+            .first
             .as_ref()
-            .map(|spec| DirectionState::new("downlink", spec, n));
-        let mut uplink = input
-            .uplink
+            .map(|slot| SlotState::new(slot.label, &slot.spec, n));
+        let mut second = input
+            .second
             .as_ref()
-            .map(|spec| DirectionState::new("uplink", spec, n));
+            .map(|slot| SlotState::new(slot.label, &slot.spec, n));
 
         for i in 0..n {
             // (1) Record state-at-sample (fills and the three cumulative
             // channels; the transferred channel is pushed by the step or
             // the final-sample rule below).
-            if let Some(state) = downlink.as_mut() {
+            if let Some(state) = first.as_mut() {
                 state.record_sample();
             }
-            if let Some(state) = uplink.as_mut() {
+            if let Some(state) = second.as_mut() {
                 state.record_sample();
             }
             // (2) Final sample: transferred = 0, no step follows. The
@@ -238,67 +380,63 @@ impl TwoNodeFlowSim {
             // the accounting never uses (C6 records only the rate at
             // the final sample).
             if i == n - 1 {
-                if let Some(state) = downlink.as_mut() {
+                if let Some(state) = first.as_mut() {
                     state.series.transferred_bits_step.push(0);
                 }
-                if let Some(state) = uplink.as_mut() {
+                if let Some(state) = second.as_mut() {
                     state.series.transferred_bits_step.push(0);
                 }
                 break;
             }
             // (3) Per-step generated volume for the step ahead.
-            let downlink_generated = downlink
+            let first_generated = first
                 .as_ref()
                 .map(|state| state.generated_bits(i, input.step_s))
                 .transpose()?;
-            let uplink_generated = uplink
+            let second_generated = second
                 .as_ref()
                 .map(|state| state.generated_bits(i, input.step_s))
                 .transpose()?;
             // (4) Duplex transmit-time allocation from the two closure
-            // gates at the step-start sample (an absent direction is
-            // never closed).
-            let downlink_closed = downlink.as_ref().is_some_and(|state| state.closed(i));
-            let uplink_closed = uplink.as_ref().is_some_and(|state| state.closed(i));
-            let (downlink_time_s, uplink_time_s) = allocated_transmit_time_s(
-                input.duplex,
-                input.step_s,
-                downlink_closed,
-                uplink_closed,
-            );
-            // (5)-(8) Execute the step per direction (independent buffer
-            // states; the order between directions is not observable).
-            if let (Some(state), Some(generated)) = (downlink.as_mut(), downlink_generated) {
-                state.step(i, generated, downlink_time_s)?;
+            // gates at the step-start sample (an absent slot is never
+            // closed).
+            let first_closed = first.as_ref().is_some_and(|state| state.closed(i));
+            let second_closed = second.as_ref().is_some_and(|state| state.closed(i));
+            let (first_time_s, second_time_s) =
+                allocated_transmit_time_s(input.duplex, input.step_s, first_closed, second_closed);
+            // (5)-(8) Execute the step per slot (independent buffer
+            // states; the order between slots is not observable).
+            if let (Some(state), Some(generated)) = (first.as_mut(), first_generated) {
+                state.step(i, generated, first_time_s)?;
             }
-            if let (Some(state), Some(generated)) = (uplink.as_mut(), uplink_generated) {
-                state.step(i, generated, uplink_time_s)?;
+            if let (Some(state), Some(generated)) = (second.as_mut(), second_generated) {
+                state.step(i, generated, second_time_s)?;
             }
         }
 
-        Ok(TwoNodeFlowOutput {
-            downlink: downlink.map(|state| state.series),
-            uplink: uplink.map(|state| state.series),
+        Ok(PairFlowOutput {
+            first: first.map(|state| state.series),
+            second: second.map(|state| state.series),
         })
     }
 }
 
-/// Defensive validation of one direction's spec: profile, buffer specs,
-/// and the channel series shape (every rejection names the direction and
-/// field).
-fn validate_direction_spec(direction: &str, spec: &DirectedFlowSpec<'_>) -> LeibnizResult<()> {
+/// Defensive validation of one slot's spec: profile, buffer specs, and
+/// the channel series shape (every rejection names the slot's label and
+/// the field).
+fn validate_slot_spec(label: &str, spec: &DirectedFlowSpec<'_>) -> LeibnizResult<()> {
     spec.generation.validate()?;
     spec.source_buffer.validate()?;
     spec.destination_store.validate()?;
     let n = spec.channel.rate_bps.len();
     if n == 0 {
         return Err(LeibnizError::validation(format!(
-            "network flow {direction} channel rate_bps must contain at least 1 sample, got 0"
+            "network flow {label} channel rate_bps must contain at least 1 sample, got 0"
         )));
     }
     if spec.channel.closed.len() != n {
         return Err(LeibnizError::validation(format!(
-            "network flow {direction} channel closed length ({}) must equal rate_bps \
+            "network flow {label} channel closed length ({}) must equal rate_bps \
              length ({n})",
             spec.channel.closed.len()
         )));
@@ -306,7 +444,7 @@ fn validate_direction_spec(direction: &str, spec: &DirectedFlowSpec<'_>) -> Leib
     for (index, &rate_bps) in spec.channel.rate_bps.iter().enumerate() {
         if !rate_bps.is_finite() || rate_bps < 0.0 {
             return Err(LeibnizError::validation(format!(
-                "network flow {direction} channel rate_bps[{index}] must be finite and \
+                "network flow {label} channel rate_bps[{index}] must be finite and \
                  >= 0, got {rate_bps}"
             )));
         }
@@ -315,20 +453,21 @@ fn validate_direction_spec(direction: &str, spec: &DirectedFlowSpec<'_>) -> Leib
 }
 
 /// FROZEN duplex allocation rule (module header): per-step transmit time
-/// `(downlink_s, uplink_s)` from the duplex scheme and the two closure
-/// gates at the step-start sample. `Fdd` grants each direction the full
-/// step independently; `HalfDuplex` shares it — BOTH closed:
-/// `step_s * share` down / `step_s * (1 - share)` up; exactly ONE
+/// `(first_s, second_s)` from the duplex scheme and the two closure
+/// gates at the step-start sample. `Fdd` grants each slot the full step
+/// independently; `HalfDuplex` shares it — `downlink_share` is the
+/// FIRST slot's share (the downlink in the N1 wrapper): BOTH closed:
+/// `step_s * share` first / `step_s * (1 - share)` second; exactly ONE
 /// closed: the full step to it; NEITHER: zero.
 fn allocated_transmit_time_s(
     duplex: Duplex,
     step_s: f64,
-    downlink_closed: bool,
-    uplink_closed: bool,
+    first_closed: bool,
+    second_closed: bool,
 ) -> (f64, f64) {
     match duplex {
         Duplex::Fdd => (step_s, step_s),
-        Duplex::HalfDuplex { downlink_share } => match (downlink_closed, uplink_closed) {
+        Duplex::HalfDuplex { downlink_share } => match (first_closed, second_closed) {
             (true, true) => (step_s * downlink_share, step_s * (1.0 - downlink_share)),
             (true, false) => (step_s, 0.0),
             (false, true) => (0.0, step_s),
@@ -337,11 +476,13 @@ fn allocated_transmit_time_s(
     }
 }
 
-/// Live integer-bit accounting state of one direction during the march
+/// Live integer-bit accounting state of one slot during the march
 /// (buffer capacities copied out of the validated specs; fills seeded
 /// from the initial fills).
-struct DirectionState<'a> {
-    /// Direction label for error messages (`"downlink"` / `"uplink"`).
+struct SlotState<'a> {
+    /// Slot label for error messages (the N1 wrapper passes
+    /// `"downlink"` / `"uplink"`; the N2 ISL service `"a_to_b"` /
+    /// `"b_to_a"`).
     label: &'static str,
     /// Directed capacity/closure series on the shared sim grid.
     channel: &'a DirectedChannel,
@@ -365,7 +506,7 @@ struct DirectionState<'a> {
     series: DirectedFlowSeries,
 }
 
-impl<'a> DirectionState<'a> {
+impl<'a> SlotState<'a> {
     /// Seed the state from a validated spec, pre-sizing the six output
     /// channels for `sample_count` entries.
     fn new(label: &'static str, spec: &DirectedFlowSpec<'a>, sample_count: usize) -> Self {
@@ -496,7 +637,7 @@ impl<'a> DirectionState<'a> {
         Ok(())
     }
 
-    /// Checked `u64` add naming the direction, quantity, and sample on
+    /// Checked `u64` add naming the slot, quantity, and sample on
     /// overflow — never wraps.
     fn checked_add(&self, a: u64, b: u64, sample: usize, what: &str) -> LeibnizResult<u64> {
         a.checked_add(b).ok_or_else(|| {
@@ -508,8 +649,8 @@ impl<'a> DirectionState<'a> {
         })
     }
 
-    /// Checked `u64` subtract naming the direction, quantity, and sample
-    /// on underflow — never wraps (the march's min-bounds make underflow
+    /// Checked `u64` subtract naming the slot, quantity, and sample on
+    /// underflow — never wraps (the march's min-bounds make underflow
     /// unreachable; the checked form keeps the convention explicit).
     fn checked_sub(&self, a: u64, b: u64, sample: usize, what: &str) -> LeibnizResult<u64> {
         a.checked_sub(b).ok_or_else(|| {
@@ -1047,10 +1188,11 @@ mod tests {
             );
         }
 
-        // No direction present.
+        // No direction present — the N1 wrapper string naming THIS
+        // type's fields, not the pair-march slot names.
         expect_rejects(
             &make_input(1.0, Duplex::Fdd, None, None),
-            &["at least one direction"],
+            &["at least one direction", "downlink and uplink both absent"],
         );
 
         // Invalid duplex share (defensive re-validation).
@@ -1227,5 +1369,418 @@ mod tests {
                 "error '{err}' should contain '{needle}'"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // N2: caller-labeled pair flow march (PairFlowSim) and the
+    // TwoNodeFlowSim wrapper equivalence.
+    // ------------------------------------------------------------------
+
+    /// Wrap a spec in a labeled slot.
+    fn labeled<'a>(label: &'static str, spec: DirectedFlowSpec<'a>) -> LabeledFlowSpec<'a> {
+        LabeledFlowSpec { label, spec }
+    }
+
+    /// Assert `PairFlowSim::run` rejects with a message carrying every
+    /// needle (the label-naming contract).
+    fn expect_pair_rejects(input: &PairFlowInput<'_>, needles: &[&str]) {
+        let err = PairFlowSim::run(input)
+            .expect_err("input should be rejected")
+            .to_string();
+        for needle in needles {
+            assert!(
+                err.contains(needle),
+                "error '{err}' should contain '{needle}'"
+            );
+        }
+    }
+
+    /// MILESTONE KEY TEST (N2): labeled crosslink slots march with EXACT
+    /// integer-bit conservation — and the first slot reproduces the N1
+    /// downlink closed form bit-for-bit (the march semantics are the N1
+    /// march UNCHANGED, only the naming generalizes).
+    #[test]
+    fn pair_flow_labeled_slot_conservation_exact() {
+        // a_to_b: the exact scenario of the N1 downlink closed-form test
+        // (1000 bits/step generated, 4000 bits/step capacity over window
+        // [4, 8) of 12 samples, recorder seeded with 2000 bits).
+        let n = 12;
+        let mut a_closed = vec![false; n];
+        a_closed[4..8].fill(true);
+        let a_ch = channel(LinkDirection::Crosslink, 4000.0, a_closed);
+        let a_gen = DataGenerationProfile::ConstantRate { rate_bps: 1000.0 };
+        // b_to_a: independent reverse slot, always closed, slower.
+        let b_ch = channel(LinkDirection::Crosslink, 500.0, vec![true; n]);
+        let b_gen = DataGenerationProfile::ConstantRate { rate_bps: 250.0 };
+        let input = PairFlowInput {
+            step_s: 1.0,
+            duplex: Duplex::Fdd,
+            first: Some(labeled(
+                "a_to_b",
+                DirectedFlowSpec {
+                    channel: &a_ch,
+                    generation: &a_gen,
+                    source_buffer: finite(1_000_000, 2000),
+                    destination_store: infinite(0),
+                },
+            )),
+            second: Some(labeled(
+                "b_to_a",
+                DirectedFlowSpec {
+                    channel: &b_ch,
+                    generation: &b_gen,
+                    source_buffer: infinite(0),
+                    destination_store: finite(100_000, 0),
+                },
+            )),
+        };
+        let output = PairFlowSim::run(&input).expect("march should run");
+        let first = output.first.expect("first slot series present");
+        let second = output.second.expect("second slot series present");
+        // The labeled march reproduces the N1 closed form exactly.
+        assert_eq!(
+            first.source_fill_bits,
+            vec![
+                2000, 3000, 4000, 5000, 6000, 3000, 0, 0, 0, 1000, 2000, 3000
+            ]
+        );
+        assert_eq!(
+            first.transferred_bits_step,
+            vec![0, 0, 0, 0, 4000, 4000, 1000, 1000, 0, 0, 0, 0]
+        );
+        // Always-closed reverse slot: pass-through 250 bits every step.
+        assert_eq!(second.transferred_bits_step, {
+            let mut expected = vec![250; n - 1];
+            expected.push(0);
+            expected
+        });
+        assert_exact_conservation(&first, "a_to_b");
+        assert_exact_conservation(&second, "b_to_a");
+    }
+
+    /// Every per-spec defensive rejection names the slot's LABEL (the
+    /// N1 messages with the direction naming generalized).
+    #[test]
+    fn pair_flow_label_named_rejections() {
+        let generation = DataGenerationProfile::ConstantRate { rate_bps: 100.0 };
+        let good_ch = channel(LinkDirection::Crosslink, 1000.0, vec![true; 3]);
+        let good_spec = DirectedFlowSpec {
+            channel: &good_ch,
+            generation: &generation,
+            source_buffer: finite(1000, 0),
+            destination_store: infinite(0),
+        };
+
+        // Empty channel series names "a_to_b".
+        let empty_ch = channel(LinkDirection::Crosslink, 1000.0, vec![]);
+        expect_pair_rejects(
+            &PairFlowInput {
+                step_s: 1.0,
+                duplex: Duplex::Fdd,
+                first: Some(labeled(
+                    "a_to_b",
+                    DirectedFlowSpec {
+                        channel: &empty_ch,
+                        ..good_spec.clone()
+                    },
+                )),
+                second: None,
+            },
+            &["a_to_b", "rate_bps", "at least 1"],
+        );
+
+        // Non-finite rate in the SECOND slot names "b_to_a" and the
+        // sample index.
+        let mut nan_ch = channel(LinkDirection::Crosslink, 1000.0, vec![true; 3]);
+        nan_ch.rate_bps[1] = f64::NAN;
+        expect_pair_rejects(
+            &PairFlowInput {
+                step_s: 1.0,
+                duplex: Duplex::Fdd,
+                first: Some(labeled("a_to_b", good_spec.clone())),
+                second: Some(labeled(
+                    "b_to_a",
+                    DirectedFlowSpec {
+                        channel: &nan_ch,
+                        ..good_spec.clone()
+                    },
+                )),
+            },
+            &["b_to_a", "rate_bps[1]", "finite"],
+        );
+
+        // Series-length mismatch across slots names BOTH labels.
+        let longer_ch = channel(LinkDirection::Crosslink, 1000.0, vec![true; 4]);
+        expect_pair_rejects(
+            &PairFlowInput {
+                step_s: 1.0,
+                duplex: Duplex::Fdd,
+                first: Some(labeled("a_to_b", good_spec.clone())),
+                second: Some(labeled(
+                    "b_to_a",
+                    DirectedFlowSpec {
+                        channel: &longer_ch,
+                        ..good_spec.clone()
+                    },
+                )),
+            },
+            &["a_to_b channel length (3)", "b_to_a channel length (4)"],
+        );
+    }
+
+    /// Slot-label rules: non-empty per present slot, DISTINCT when both
+    /// are present (the rejection names both labels), at least one slot.
+    #[test]
+    fn pair_flow_slot_label_rules() {
+        let generation = DataGenerationProfile::ConstantRate { rate_bps: 100.0 };
+        let ch = channel(LinkDirection::Crosslink, 1000.0, vec![true; 3]);
+        let spec = DirectedFlowSpec {
+            channel: &ch,
+            generation: &generation,
+            source_buffer: finite(1000, 0),
+            destination_store: infinite(0),
+        };
+
+        expect_pair_rejects(
+            &PairFlowInput {
+                step_s: 1.0,
+                duplex: Duplex::Fdd,
+                first: Some(labeled("", spec.clone())),
+                second: None,
+            },
+            &["first slot label", "non-empty"],
+        );
+        expect_pair_rejects(
+            &PairFlowInput {
+                step_s: 1.0,
+                duplex: Duplex::Fdd,
+                first: Some(labeled("a_to_b", spec.clone())),
+                second: Some(labeled("", spec.clone())),
+            },
+            &["second slot label", "non-empty"],
+        );
+        // Duplicate labels: the rejection names both.
+        expect_pair_rejects(
+            &PairFlowInput {
+                step_s: 1.0,
+                duplex: Duplex::Fdd,
+                first: Some(labeled("isl", spec.clone())),
+                second: Some(labeled("isl", spec.clone())),
+            },
+            &["distinct", "'isl'"],
+        );
+        // No slot present.
+        expect_pair_rejects(
+            &PairFlowInput {
+                step_s: 1.0,
+                duplex: Duplex::Fdd,
+                first: None,
+                second: None,
+            },
+            &[
+                "at least one direction",
+                "first and second slots both absent",
+            ],
+        );
+    }
+
+    /// FROZEN first-slot half-duplex reading: `downlink_share` is the
+    /// FIRST slot's share — both closed splits the step
+    /// `bits_per_step(rate, step * share)` first /
+    /// `bits_per_step(rate, step * (1 - share))` second; exactly one
+    /// closed takes the full step; neither moves nothing.
+    #[test]
+    fn pair_flow_half_duplex_first_slot_share_closed_form() {
+        // Grid regions: [0,2) both closed, [2,4) first only, [4,6)
+        // second only; sample 6 final. Rate 4096 bit/s, step 1 s, share
+        // 0.25. Abundant prefilled sources and infinite stores: the
+        // transfer equals the allocated capacity exactly.
+        let n = 7;
+        let mut first_closed = vec![false; n];
+        first_closed[0..4].fill(true);
+        let mut second_closed = vec![false; n];
+        second_closed[0..2].fill(true);
+        second_closed[4..6].fill(true);
+        let first_ch = channel(LinkDirection::Crosslink, 4096.0, first_closed);
+        let second_ch = channel(LinkDirection::Crosslink, 4096.0, second_closed);
+        let generation = DataGenerationProfile::ConstantRate { rate_bps: 0.0 };
+        let input = PairFlowInput {
+            step_s: 1.0,
+            duplex: Duplex::HalfDuplex {
+                downlink_share: 0.25,
+            },
+            first: Some(labeled(
+                "a_to_b",
+                DirectedFlowSpec {
+                    channel: &first_ch,
+                    generation: &generation,
+                    source_buffer: infinite(1_000_000),
+                    destination_store: infinite(0),
+                },
+            )),
+            second: Some(labeled(
+                "b_to_a",
+                DirectedFlowSpec {
+                    channel: &second_ch,
+                    generation: &generation,
+                    source_buffer: infinite(1_000_000),
+                    destination_store: infinite(0),
+                },
+            )),
+        };
+        let output = PairFlowSim::run(&input).expect("march should run");
+        let first = output.first.expect("first slot series present");
+        let second = output.second.expect("second slot series present");
+        // Closed-form shares through bits_per_step, THE rounding point.
+        let first_share_bits = bits_per_step(4096.0, 1.0 * 0.25).expect("first share cap");
+        let second_share_bits = bits_per_step(4096.0, 1.0 * (1.0 - 0.25)).expect("second cap");
+        assert_eq!(first_share_bits, 1024);
+        assert_eq!(second_share_bits, 3072);
+        assert_eq!(
+            first.transferred_bits_step,
+            vec![1024, 1024, 4096, 4096, 0, 0, 0],
+            "first slot: share while both closed, full step alone"
+        );
+        assert_eq!(
+            second.transferred_bits_step,
+            vec![3072, 3072, 0, 0, 4096, 4096, 0],
+            "second slot: complement share while both closed, full step alone"
+        );
+        assert_exact_conservation(&first, "a_to_b");
+        assert_exact_conservation(&second, "b_to_a");
+    }
+
+    /// MILESTONE KEY TEST (N2): the TwoNodeFlowSim wrapper is
+    /// BIT-IDENTICAL to a direct PairFlowSim run on the mapped input
+    /// (downlink -> first "downlink", uplink -> second "uplink"), on
+    /// both the success and the error path.
+    #[test]
+    fn two_node_wrapper_equivalence_bit_identical() {
+        let n = 300;
+        let mut down_closed = vec![false; n];
+        down_closed[40..120].fill(true);
+        down_closed[200..260].fill(true);
+        let mut up_closed = vec![false; n];
+        up_closed[80..160].fill(true);
+        let down_ch = channel(LinkDirection::Downlink, 12_345.6, down_closed);
+        let up_ch = channel(LinkDirection::Uplink, 6_789.1, up_closed);
+        let down_gen = DataGenerationProfile::DutyCycled {
+            rate_bps: 4321.0,
+            period_s: 120.0,
+            duty_fraction: 0.4,
+        };
+        let up_gen = DataGenerationProfile::PiecewiseTimeline {
+            steps: vec![(0.0, 500.0), (100.0, 0.0), (250.0, 2500.0)],
+        };
+        let downlink_spec = DirectedFlowSpec {
+            channel: &down_ch,
+            generation: &down_gen,
+            source_buffer: finite(400_000, 1000),
+            destination_store: infinite(0),
+        };
+        let uplink_spec = DirectedFlowSpec {
+            channel: &up_ch,
+            generation: &up_gen,
+            source_buffer: infinite(0),
+            destination_store: finite(150_000, 0),
+        };
+        let two_node = TwoNodeFlowSim::run(&TwoNodeFlowInput {
+            step_s: 1.5,
+            duplex: Duplex::HalfDuplex {
+                downlink_share: 0.625,
+            },
+            downlink: Some(downlink_spec.clone()),
+            uplink: Some(uplink_spec.clone()),
+        })
+        .expect("wrapper march should run");
+        let pair = PairFlowSim::run(&PairFlowInput {
+            step_s: 1.5,
+            duplex: Duplex::HalfDuplex {
+                downlink_share: 0.625,
+            },
+            first: Some(labeled("downlink", downlink_spec.clone())),
+            second: Some(labeled("uplink", uplink_spec)),
+        })
+        .expect("labeled march should run");
+        assert_eq!(two_node.downlink, pair.first, "downlink == first slot");
+        assert_eq!(two_node.uplink, pair.second, "uplink == second slot");
+
+        // Error path: the wrapper's label-named rejection is the N1
+        // error string verbatim.
+        let mut nan_ch = channel(LinkDirection::Downlink, 1000.0, vec![true; 3]);
+        nan_ch.rate_bps[1] = f64::NAN;
+        let bad_spec = DirectedFlowSpec {
+            channel: &nan_ch,
+            ..downlink_spec
+        };
+        let wrapper_err = TwoNodeFlowSim::run(&TwoNodeFlowInput {
+            step_s: 1.0,
+            duplex: Duplex::Fdd,
+            downlink: Some(bad_spec.clone()),
+            uplink: None,
+        })
+        .expect_err("wrapper should reject")
+        .to_string();
+        let pair_err = PairFlowSim::run(&PairFlowInput {
+            step_s: 1.0,
+            duplex: Duplex::Fdd,
+            first: Some(labeled("downlink", bad_spec)),
+            second: None,
+        })
+        .expect_err("labeled march should reject")
+        .to_string();
+        assert_eq!(wrapper_err, pair_err, "identical error strings");
+        assert!(
+            wrapper_err.contains("downlink") && wrapper_err.contains("rate_bps[1]"),
+            "N1 error string still names the direction: '{wrapper_err}'"
+        );
+    }
+
+    /// Bit-identical replay of the labeled march: two runs on identical
+    /// inputs compare equal with `==` (full struct equality).
+    #[test]
+    fn pair_flow_bit_identical_replay() {
+        let n = 200;
+        let mut a_closed = vec![false; n];
+        a_closed[30..90].fill(true);
+        let mut b_closed = vec![false; n];
+        b_closed[60..150].fill(true);
+        let a_ch = channel(LinkDirection::Crosslink, 9_876.5, a_closed);
+        let b_ch = channel(LinkDirection::Crosslink, 5_432.1, b_closed);
+        let a_gen = DataGenerationProfile::DutyCycled {
+            rate_bps: 1500.0,
+            period_s: 60.0,
+            duty_fraction: 0.5,
+        };
+        let b_gen = DataGenerationProfile::ConstantRate { rate_bps: 333.0 };
+        let input = PairFlowInput {
+            step_s: 2.5,
+            duplex: Duplex::HalfDuplex {
+                downlink_share: 0.375,
+            },
+            first: Some(labeled(
+                "a_to_b",
+                DirectedFlowSpec {
+                    channel: &a_ch,
+                    generation: &a_gen,
+                    source_buffer: finite(250_000, 4321),
+                    destination_store: finite(500_000, 0),
+                },
+            )),
+            second: Some(labeled(
+                "b_to_a",
+                DirectedFlowSpec {
+                    channel: &b_ch,
+                    generation: &b_gen,
+                    source_buffer: finite(80_000, 0),
+                    destination_store: finite(60_000, 100),
+                },
+            )),
+        };
+        let first_run = PairFlowSim::run(&input).expect("march should run");
+        let second_run = PairFlowSim::run(&input).expect("march should run");
+        assert_eq!(first_run, second_run, "replay must be bit-identical");
+        assert_exact_conservation(first_run.first.as_ref().expect("first slot"), "a_to_b");
+        assert_exact_conservation(first_run.second.as_ref().expect("second slot"), "b_to_a");
     }
 }
