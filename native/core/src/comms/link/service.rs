@@ -306,6 +306,33 @@ pub(crate) fn sample_count(start: f64, end: f64, step: f64) -> f64 {
     snapped + 1.0
 }
 
+/// ZOH source-series index for sim sample `i` on an explicit march grid:
+/// `floor(i * dt / source_step_s)`, clamped to the series end.
+///
+/// The ratio is computed on the RELATIVE offset `i * dt` — NEVER on the
+/// absolute grid time `t_i - start`: for realistic `et` epochs (ulp of
+/// order 1e-7 s near 8e8 s) that subtraction rounds at the epoch's ulp
+/// and can land just below a source-knot boundary, flooring to the
+/// PREVIOUS source sample even when the sim timestamp is bit-identical
+/// to the source sample's. A ratio within [`SAMPLE_GRID_SNAP_REL_TOL`]
+/// (relative) of an integer snaps to it before flooring — the same
+/// single-home snap rule as the grid-count formula — so grid-coincident
+/// sim samples always map to the coincident source sample.
+///
+/// Single grid-math home (with [`sample_count`] and
+/// [`SAMPLE_GRID_SNAP_REL_TOL`]): the C6 simulation service and the N1
+/// network channel derivation both import it — never re-derive it.
+pub(crate) fn zoh_source_index(i: usize, dt: f64, source_step_s: f64, series_len: usize) -> usize {
+    let ratio = i as f64 * dt / source_step_s;
+    let nearest = ratio.round();
+    let snapped = if (ratio - nearest).abs() <= SAMPLE_GRID_SNAP_REL_TOL * nearest.max(1.0) {
+        nearest
+    } else {
+        ratio.floor()
+    };
+    (snapped as usize).min(series_len - 1)
+}
+
 /// Spacecraft position norm at or below which the two-body acceleration
 /// is fail-soft zero (km), mirroring `comms/modem/doppler.rs` and
 /// `topocentric.rs` (avoids 0/0 at the frame center).

@@ -38,6 +38,32 @@
 //! power-gating ground-only restriction is unchanged and independent).
 //! `None` reproduces the C6/C7 behavior exactly (regression-locked).
 //!
+//! N1 PER-DIRECTION ROUTING (FROZEN): the (a2) downlink-only scope gate
+//! (commit `f08cf579`) is REMOVED — the service now routes on the
+//! source direction immediately after validation. DOWNLINK ground and
+//! RELAY sources run the existing recorder-drain path
+//! character-for-character (the bit-identical regression lock: the
+//! untouched c6/c7/c8/golden suites). An UPLINK ground source lowers
+//! into the integer-bit 2-node network engine
+//! (`NetworkSimulationService`, `comms/network/sim.rs`): FDD, the
+//! ground queue [`BufferCapacity::Infinite`] with fill `0`, the
+//! spacecraft store from [`buffer_spec_from_recorder`] (whole bits at
+//! most `2^53` — validation rule (a2'), the integer-engine boundary:
+//! rejected loudly, never rounded), the C8 schedule passed through
+//! per-direction. The response maps back into the UNCHANGED
+//! [`CommsTelemetry`] / [`CommsSimulationSummary`] shapes:
+//! `recorder_fill_bits` carries the spacecraft UPLINK store fill;
+//! `downlink_rate_bps` is the frozen C6 telemetry id whose semantics
+//! generalize to the achieved TRANSFER RATE ACROSS THE REQUESTED LINK
+//! (`transferred_bits_step[i] / dt`, final sample `0.0`);
+//! `cumulative_downlinked_bits` counts bits transferred to the link's
+//! receiving end (delivered); the five C7 power channels stay EMPTY
+//! (rule (f3) keeps power downlink-only, so power + uplink rejects
+//! with the existing (f3) message). Every integer channel converts
+//! `u64 -> f64` exactly (at most `2^53` — checked loudly). The
+//! transport-level downlink gate in `native/config` intentionally
+//! stays until N4 (no DTO changes in N1).
+//!
 //! FROZEN service choices (each documented at its step inside
 //! [`CommsSimulationService::simulate`]):
 //! - `sim_step_s = None` selects the FROZEN default march grid: the
@@ -72,14 +98,23 @@
 use crate::{
     analysis::{
         access::{AccessWindow, StateProvider},
-        comms::{CommsTelemetry, TransmitGateEvent},
+        comms::{CommsTelemetry, FlowDirection, TransmitGateEvent},
     },
     comms::{
         contacts::{ContactRequest, ContactSamplePoint, ContactService},
         intervals::intersect_windows,
         link::{
             budget::LinkDirection,
-            service::{SAMPLE_GRID_SNAP_REL_TOL, sample_count},
+            service::{sample_count, zoh_source_index},
+        },
+        network::{
+            channel::{Duplex, MAX_EXACT_F64_BITS},
+            flow::DirectedFlowSeries,
+            node::{BufferCapacity, BufferSpec, buffer_spec_from_recorder},
+            sim::{
+                DirectedChannelReport, NetworkChannelRequest, NetworkSimulationRequest,
+                NetworkSimulationService,
+            },
         },
         relay::{RelayContactRequest, RelayContactService, RelayEndToEndSample},
         simulation::{
@@ -99,12 +134,17 @@ use crate::{
 };
 
 /// Which contact machinery supplies the RF-feasible windows and the
-/// per-sample drain rates for the data-flow march: one link or one
-/// bent-pipe relay path feeds the recorder drain.
+/// per-sample transfer rates for the data-flow march: one link or one
+/// bent-pipe relay path feeds the flow.
 ///
-/// The service is deliberately direction-agnostic — the drain schedule
-/// abstracts which end owns the buffer — and the transport layer
-/// restricts the v1 operation to downlink.
+/// N1 PER-DIRECTION SEMANTICS: ground sources route on
+/// `link.direction` — DOWNLINK drains the onboard recorder over the
+/// existing C6 march (as do relay sources), UPLINK fills the onboard
+/// store through the integer-bit 2-node network engine
+/// (`comms/network`). The crosslink direction is unrepresentable here
+/// (`LinkBudgetRequest` rejects it at its own boundary). The
+/// transport-level downlink gate in `native/config` intentionally
+/// stays until N4.
 #[expect(
     clippy::large_enum_variant,
     reason = "one request per simulation run, never stored in bulk; the \
@@ -231,6 +271,14 @@ impl Validatable for CommsSimulationRequest {
     /// Rules, in check order (every rejection names the field):
     /// - (a) the embedded [`ContactRequest`] / [`RelayContactRequest`]
     ///   passes its own validation (the validated inner is re-wrapped);
+    /// - (a2') N1 integer-engine boundary (REPLACES the removed (a2)
+    ///   downlink-only scope gate of commit `f08cf579`): a Ground
+    ///   source with `link.direction` = [`LinkDirection::Uplink`]
+    ///   lowers into the integer-bit network engine, so the recorder
+    ///   capacity and initial fill must be whole numbers of bits at
+    ///   most `2^53` (checked through [`buffer_spec_from_recorder`] —
+    ///   rejected loudly, never rounded). Downlink and relay sources
+    ///   keep the float-bit C6 path and are NOT subject to this rule;
     /// - (b) the [`DataGenerationProfile`] validates;
     /// - (c) the [`RecorderSpec`] validates (defense in depth: an
     ///   invalid spec is unconstructible through its public API);
@@ -279,22 +327,20 @@ impl Validatable for CommsSimulationRequest {
             ContactSource::Relay(request) => ContactSource::Relay(request.validate()?.into_inner()),
         };
 
-        // (a2) FROZEN v1 data-flow scope gate: the recorder-drain model is a
-        // downlink (the spacecraft transmits and the onboard recorder
-        // drains). Reject an uplink ground link here — at the shared core
-        // boundary — so EVERY transport fails identically. The JSON
-        // `simulate-comms` op gates this before lowering too; enforcing it
-        // here also closes the PyO3 path, which otherwise (with `power` =
-        // None) would silently drain the recorder over ground-to-space
-        // windows and report an inverted `total_downlinked_bits`.
+        // (a2') N1 integer-engine boundary (the (a2) downlink-only scope
+        // gate of commit f08cf579 is REMOVED — uplink ground sources now
+        // carry correct per-direction semantics through the network
+        // engine): an uplink recorder becomes the spacecraft's
+        // integer-bit uplink store, so its capacity and initial fill
+        // must be whole numbers of bits at most 2^53 — the
+        // buffer_spec_from_recorder bridge rejects loudly and NEVER
+        // rounds (bits_per_step in comms/network/channel.rs stays the
+        // single rounding point). Downlink/relay sources keep the
+        // float-bit C6 march and skip this rule.
         if let ContactSource::Ground(request) = &source
-            && request.link.direction != LinkDirection::Downlink
+            && request.link.direction == LinkDirection::Uplink
         {
-            return Err(LeibnizError::validation(
-                "simulate-comms is downlink-only in v1: the recorder-drain \
-                 model requires the spacecraft to transmit, but the ground \
-                 link direction is uplink",
-            ));
+            buffer_spec_from_recorder(&recorder)?;
         }
 
         // (b) Generation profile.
@@ -461,29 +507,6 @@ impl SourceSeries {
     }
 }
 
-/// ZOH source-series index for sim sample `i` on an explicit march grid:
-/// `floor(i * dt / source_step_s)`, clamped to the series end.
-///
-/// The ratio is computed on the RELATIVE offset `i * dt` — NEVER on the
-/// absolute grid time `t_i - start`: for realistic `et` epochs (ulp of
-/// order 1e-7 s near 8e8 s) that subtraction rounds at the epoch's ulp
-/// and can land just below a source-knot boundary, flooring to the
-/// PREVIOUS source sample even when the sim timestamp is bit-identical
-/// to the source sample's. A ratio within [`SAMPLE_GRID_SNAP_REL_TOL`]
-/// (relative) of an integer snaps to it before flooring — the same
-/// single-home snap rule as the grid-count formula — so grid-coincident
-/// sim samples always map to the coincident source sample.
-fn zoh_source_index(i: usize, dt: f64, source_step_s: f64, series_len: usize) -> usize {
-    let ratio = i as f64 * dt / source_step_s;
-    let nearest = ratio.round();
-    let snapped = if (ratio - nearest).abs() <= SAMPLE_GRID_SNAP_REL_TOL * nearest.max(1.0) {
-        nearest
-    } else {
-        ratio.floor()
-    };
-    (snapped as usize).min(series_len - 1)
-}
-
 /// Application service: contact search, then data-flow march, then
 /// telemetry assembly.
 pub struct CommsSimulationService;
@@ -492,7 +515,14 @@ impl CommsSimulationService {
     /// Run one comms data-flow simulation over the requested contacts.
     ///
     /// Steps (FROZEN choices restated inline):
-    /// 1. validate the request and destructure it;
+    /// 1. validate the request and destructure it; then ROUTE on the
+    ///    source direction (the N1 per-direction semantics): an UPLINK
+    ///    ground source diverts into
+    ///    [`Self::simulate_uplink_ground`] (the integer-bit network
+    ///    lowering; `power` is `None` there by rule (f3)), while
+    ///    downlink ground and relay sources continue through steps 2-9
+    ///    below CHARACTER-FOR-CHARACTER (the bit-identical C6/C7/C8
+    ///    regression lock);
     /// 2. read the source scalars (`time_span`, `sample_step_s`, the
     ///    modem-absent fallback rate) and derive the sim grid scalars
     ///    `dt = sim_step_s.unwrap_or(source_step)` and the single-home
@@ -565,6 +595,28 @@ impl CommsSimulationService {
                 power,
                 schedule,
             } = request.validate()?.into_inner();
+
+            // (1b) FROZEN N1 per-direction routing: an UPLINK ground
+            //      source lowers into the integer-bit 2-node network
+            //      engine (`power` is None here — rule (f3) rejected
+            //      power + uplink above). Downlink ground and relay
+            //      sources fall through to the UNTOUCHED C6 path below.
+            let source = match source {
+                ContactSource::Ground(contact)
+                    if contact.link.direction == LinkDirection::Uplink =>
+                {
+                    return Self::simulate_uplink_ground(
+                        contact,
+                        generation,
+                        recorder,
+                        sim_step_s,
+                        overhead_efficiency,
+                        schedule,
+                        ctx,
+                    );
+                }
+                source => source,
+            };
 
             // (2) Source scalars, read BEFORE the move into the engine,
             //     and the sim grid scalars: the single-home grid-snap
@@ -809,6 +861,9 @@ impl CommsSimulationService {
             let telemetry = CommsTelemetry {
                 times_s,
                 capacity_bits: recorder.capacity_bits(),
+                // C6 fill semantics: the fill channel is the SOURCE
+                // recorder; downlinked bits leave it.
+                direction: FlowDirection::Downlink,
                 recorder_fill_bits: flow.fill_bits,
                 generation_rate_bps: flow.generation_rate_bps,
                 downlink_rate_bps: flow.downlink_rate_bps,
@@ -851,6 +906,227 @@ impl CommsSimulationService {
             })
         })
     }
+
+    /// Lower one UPLINK ground request into the integer-bit 2-node
+    /// network engine and map the result back into the
+    /// [`CommsTelemetry`] / [`CommsSimulationSummary`] shapes (the N1
+    /// per-direction routing target — see the module header), with
+    /// `telemetry.direction = FlowDirection::Uplink` marking the
+    /// inverted fill semantics for consumers.
+    ///
+    /// FROZEN lowering (the P4 seam contract):
+    /// - the network request carries ONLY the uplink direction:
+    ///   `NetworkChannelRequest { contact, generation (the GROUND queue
+    ///   profile), source_buffer: Infinite/0 (the FROZEN ground-queue
+    ///   convention), destination_store: buffer_spec_from_recorder
+    ///   (whole bits — validated at rule (a2'), re-run here
+    ///   defensively), schedule }`, `duplex: Fdd`, and the request's
+    ///   `sim_step_s` / `overhead_efficiency` verbatim;
+    /// - `times_s` comes from the network response (one shared
+    ///   single-home grid — never re-derived here);
+    /// - `recorder_fill_bits` = the uplink DESTINATION store fill (the
+    ///   spacecraft store; `u64 -> f64` exact at most `2^53` — the
+    ///   (a2') boundary). Delivered bits ENTER this channel (`fill =
+    ///   fill0 + delivered`), the INVERSE of the C6 downlink drain —
+    ///   marked by `direction: FlowDirection::Uplink` so the
+    ///   downlink-FIFO analysis metrics gate loudly instead of silently
+    ///   mis-computing. The ground-queue backlog (the network engine's
+    ///   `source_fill_bits`) is NOT carried as a channel; consumers
+    ///   recover it exactly as `generated - downlinked - dropped` (the
+    ///   C6 conservation identity does NOT hold among the reported
+    ///   channels in this direction);
+    /// - `generation_rate_bps[i]` = `profile.rate_bps(i * dt)` with the
+    ///   relative grid time computed as the PRODUCT (the frozen grid
+    ///   rule, mirroring `DataFlowSim` step 2);
+    /// - `downlink_rate_bps[i]` = `transferred_bits_step[i] / dt` — the
+    ///   frozen C6 channel id, semantics generalized to the achieved
+    ///   transfer rate across the REQUESTED link (the final sample is
+    ///   `0.0`: the flow contract puts no step after it);
+    /// - `margin_db` / `link_closed` from the report (`link_closed` =
+    ///   the drain-eligibility gate including the C8 schedule, as in
+    ///   C6);
+    /// - the three cumulative channels from the integer series
+    ///   (`cumulative_downlinked_bits` = delivered — bits transferred
+    ///   to the link's receiving end), converted exactly;
+    /// - the five C7 power channels stay EMPTY (rule (f3) rejects
+    ///   power + uplink);
+    /// - summary: totals from the LAST cumulative entries, peak/final
+    ///   fill from the store channel, `pass_count` = RAW uplink window
+    ///   count, `sample_count` = the shared grid length (the C6 step 8
+    ///   reduction, verbatim).
+    ///
+    /// # Errors
+    ///
+    /// Network-engine errors (validation, contact search, channel
+    /// lowering, flow march) propagate loudly; a missing uplink report
+    /// or an integer channel above `2^53` is a loud runtime error —
+    /// the mapping never rounds or placeholders.
+    fn simulate_uplink_ground(
+        contact: ContactRequest,
+        generation: DataGenerationProfile,
+        recorder: RecorderSpec,
+        sim_step_s: Option<f64>,
+        overhead_efficiency: f64,
+        schedule: Option<Vec<(f64, f64)>>,
+        ctx: Context<'_>,
+    ) -> LeibnizResult<CommsSimulationResponse> {
+        // Grid step read BEFORE the contact moves into the engine
+        // (dt = sim_step_s.unwrap_or(source_step) — the shared frozen
+        // grid rule; the network service derives the same grid).
+        let dt = sim_step_s.unwrap_or(contact.link.sample_step_s);
+        // The integer-engine boundary: rule (a2') already validated
+        // this bridge; re-run defensively for the value (never rounds).
+        let destination_store = buffer_spec_from_recorder(&recorder)?;
+
+        let network_request = NetworkSimulationRequest {
+            downlink: None,
+            uplink: Some(NetworkChannelRequest {
+                contact,
+                generation: generation.clone(),
+                // FROZEN ground-queue convention: infinite source
+                // buffer, initially empty.
+                source_buffer: BufferSpec::new(BufferCapacity::Infinite, 0)?,
+                destination_store,
+                schedule,
+            }),
+            duplex: Duplex::Fdd,
+            sim_step_s,
+            overhead_efficiency,
+        };
+        let response = NetworkSimulationService::simulate(network_request, ctx)?;
+
+        let Some(report) = response.uplink else {
+            return Err(LeibnizError::runtime(
+                "comms simulation: the network engine returned no uplink report for an \
+                 uplink request; the N1 lowering contract was violated",
+            ));
+        };
+        let DirectedChannelReport {
+            windows,
+            margin_db,
+            closed: link_closed,
+            series:
+                DirectedFlowSeries {
+                    destination_fill_bits,
+                    transferred_bits_step,
+                    cumulative_generated_bits,
+                    cumulative_delivered_bits,
+                    cumulative_dropped_bits,
+                    ..
+                },
+            ..
+        } = report;
+
+        let times_s = response.times_s;
+        let n = times_s.len();
+        if n == 0 {
+            return Err(LeibnizError::runtime(
+                "comms simulation: the network engine returned an empty grid; the \
+                 deterministic sample grid contract was violated",
+            ));
+        }
+
+        // Telemetry mapping. Every integer channel converts exactly
+        // (at most 2^53 — checked loudly); per-step transfers are
+        // bounded by 2^53 at the bits_per_step rounding point, so the
+        // rate division is exact-input by construction.
+        let generation_rate_bps: Vec<f64> = (0..n)
+            // Relative grid time as the PRODUCT (the frozen grid rule).
+            .map(|i| generation.rate_bps(i as f64 * dt))
+            .collect();
+        let downlink_rate_bps: Vec<f64> = transferred_bits_step
+            .iter()
+            .map(|&bits| bits as f64 / dt)
+            .collect();
+        let telemetry = CommsTelemetry {
+            times_s,
+            capacity_bits: recorder.capacity_bits(),
+            // N1 fill semantics marker: the fill channel is the
+            // DESTINATION store (delivered bits enter it) — the
+            // direction gate for the downlink-FIFO analysis metrics.
+            direction: FlowDirection::Uplink,
+            recorder_fill_bits: exact_bits_channel(
+                "destination_fill_bits",
+                &destination_fill_bits,
+            )?,
+            generation_rate_bps,
+            downlink_rate_bps,
+            margin_db,
+            link_closed,
+            cumulative_generated_bits: exact_bits_channel(
+                "cumulative_generated_bits",
+                &cumulative_generated_bits,
+            )?,
+            cumulative_downlinked_bits: exact_bits_channel(
+                "cumulative_delivered_bits",
+                &cumulative_delivered_bits,
+            )?,
+            cumulative_dropped_bits: exact_bits_channel(
+                "cumulative_dropped_bits",
+                &cumulative_dropped_bits,
+            )?,
+            // The five C7 power channels stay EMPTY: rule (f3) keeps
+            // the transmit power gate downlink-only in v1.
+            battery_wh: Vec::new(),
+            solar_input_w: Vec::new(),
+            load_w: Vec::new(),
+            transmit_gated: Vec::new(),
+            transmit_gate_events: Vec::new(),
+        };
+        // DEFENSIVE shape re-validation (defense in depth, the C6 step
+        // 7 convention: lengths, monotonic times, fill within capacity).
+        telemetry.validate()?;
+
+        // Summary: the C6 step 8 reduction verbatim — totals from the
+        // LAST cumulative entries, the peak a max-fold over the fill
+        // channel (NaN-free by construction — the telemetry just
+        // validated), pass_count = RAW uplink window count.
+        let last = n - 1;
+        let summary = CommsSimulationSummary {
+            total_generated_bits: telemetry.cumulative_generated_bits[last],
+            total_downlinked_bits: telemetry.cumulative_downlinked_bits[last],
+            total_dropped_bits: telemetry.cumulative_dropped_bits[last],
+            peak_fill_bits: telemetry
+                .recorder_fill_bits
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max),
+            final_fill_bits: telemetry.recorder_fill_bits[last],
+            pass_count: windows.len(),
+            sample_count: n,
+        };
+
+        Ok(CommsSimulationResponse {
+            telemetry,
+            windows,
+            summary,
+        })
+    }
+}
+
+/// Convert one integer-bit network channel into the frozen f64
+/// telemetry representation: every entry must be at most `2^53` (the
+/// f64 exact-integer bound, [`MAX_EXACT_F64_BITS`]) so the conversion
+/// is EXACT — an entry above the bound is a loud runtime error naming
+/// the channel and index; the mapping NEVER rounds (the N1 single
+/// rounding point stays `bits_per_step`).
+fn exact_bits_channel(name: &str, bits: &[u64]) -> LeibnizResult<Vec<f64>> {
+    // 2^53 is exactly representable in f64, so the as-cast of the
+    // shared crate const is lossless.
+    let bound = MAX_EXACT_F64_BITS as u64;
+    bits.iter()
+        .enumerate()
+        .map(|(index, &value)| {
+            if value > bound {
+                return Err(LeibnizError::runtime(format!(
+                    "comms simulation: {name}[{index}] = {value} bits exceeds 2^53 \
+                     ({bound} bits), the f64 exact-integer bound of the frozen \
+                     CommsTelemetry contract — the integer-to-float mapping never rounds"
+                )));
+            }
+            Ok(value as f64)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1144,6 +1420,20 @@ mod tests {
             power: None,
             schedule: None,
         }
+    }
+
+    /// The ground fixture re-pointed UPLINK (ground transmitter to
+    /// spacecraft receiver) so the embedded contact request validates
+    /// on its own and the N1 per-direction rules are attributable.
+    fn uplink_ground_request() -> CommsSimulationRequest {
+        let mut request = ground_request(None, None);
+        let ContactSource::Ground(contact) = &mut request.source else {
+            panic!("fixture should be a ground source");
+        };
+        contact.link.direction = LinkDirection::Uplink;
+        contact.link.transmitter = "gs-tx".to_string();
+        contact.link.receiver = "sc-rx".to_string();
+        request
     }
 
     // ----- Relay fixture (the relay.rs symmetric bent pipe) -----------
@@ -1509,6 +1799,51 @@ mod tests {
             panic!("fixture should be a relay source");
         }
         expect_rejects(request, &["time_span"]);
+    }
+
+    /// N1 rule (a2') — the (a2) downlink-only scope gate of commit
+    /// f08cf579 is REMOVED: an uplink ground source with a whole-bit
+    /// recorder now VALIDATES (the per-direction routing lowers it into
+    /// the network engine instead of rejecting it), while a fractional
+    /// or above-2^53 recorder capacity / initial fill rejects loudly
+    /// through the `buffer_spec_from_recorder` integer-engine boundary
+    /// — never rounded. A DOWNLINK source keeps the float-bit C6 path:
+    /// the same fractional recorder stays valid there
+    /// (regression-locking the rule's uplink-only scope).
+    #[test]
+    fn uplink_validates_and_integer_boundary_gates_the_recorder() {
+        // Whole-bit recorder (the 1e12 / 1e11 fixture): accepted.
+        uplink_ground_request()
+            .validate()
+            .expect("a whole-bit uplink request must validate");
+
+        // Fractional capacity rejects naming the capacity field.
+        let mut request = uplink_ground_request();
+        request.recorder =
+            RecorderSpec::new(1.0e9 + 0.5, 0.0).expect("fractional recorder should build");
+        expect_rejects(request, &["capacity"]);
+
+        // Fractional initial fill rejects naming the fill field.
+        let mut request = uplink_ground_request();
+        request.recorder =
+            RecorderSpec::new(1.0e9, 0.25).expect("fractional-fill recorder should build");
+        expect_rejects(request, &["initial"]);
+
+        // Above the 2^53 exact-integer bound rejects (2^54 is a whole
+        // number of bits, but not exactly bridgeable).
+        let mut request = uplink_ground_request();
+        request.recorder = RecorderSpec::new(2.0 * MAX_EXACT_F64_BITS, 0.0)
+            .expect("oversize recorder should build");
+        expect_rejects(request, &["capacity"]);
+
+        // The SAME fractional recorder on a DOWNLINK source stays valid
+        // (the rule is uplink-scoped; C6 keeps float bits).
+        let mut request = ground_request(None, None);
+        request.recorder =
+            RecorderSpec::new(1.0e9 + 0.5, 0.0).expect("fractional recorder should build");
+        request
+            .validate()
+            .expect("a fractional downlink recorder must keep validating");
     }
 
     /// FROZEN default grid (`to_bits` tolerance 0): `sim_step_s = None`
@@ -2062,35 +2397,20 @@ mod tests {
             ],
         );
 
-        // (a2) An uplink ground source is rejected by the UNCONDITIONAL v1
-        // downlink-only scope gate, which fires before the power branch —
-        // the recorder-drain model requires the spacecraft to transmit. The
-        // RF chain is re-pointed (ground transmitter, spacecraft receiver)
-        // so the embedded contact request itself validates and the rejection
-        // is attributable to the scope gate alone.
-        let mut request = ground_request(None, None);
-        let ContactSource::Ground(contact) = &mut request.source else {
-            panic!("fixture should be a ground source");
-        };
-        contact.link.direction = LinkDirection::Uplink;
-        contact.link.transmitter = "gs-tx".to_string();
-        contact.link.receiver = "sc-rx".to_string();
+        // (f3) An uplink ground source WITH a power block: the N1
+        // per-direction routing accepts uplink data flow (the (a2)
+        // downlink-only scope gate is REMOVED), but the C7 transmit
+        // power gate stays downlink-only — the spacecraft transmits —
+        // so the rejection now comes from rule (f3) and names the
+        // direction rule. The big_recorder fixture is whole-bit, so
+        // rule (a2') passes and the rejection is attributable to (f3)
+        // alone.
+        let mut request = uplink_ground_request();
         request.power = Some(power_subsystem(128.0, 0.25));
-        expect_rejects(request, &["downlink-only", "uplink"]);
-
-        // (a2) Regression: the gate is unconditional, so an uplink ground
-        // source with NO power block is rejected too. This closes the PyO3
-        // path, which formerly reached the recorder-drain sim with `power =
-        // None` and reported an inverted `total_downlinked_bits` over a
-        // ground-to-space contact.
-        let mut request = ground_request(None, None);
-        let ContactSource::Ground(contact) = &mut request.source else {
-            panic!("fixture should be a ground source");
-        };
-        contact.link.direction = LinkDirection::Uplink;
-        contact.link.transmitter = "gs-tx".to_string();
-        contact.link.receiver = "sc-rx".to_string();
-        expect_rejects(request, &["downlink-only", "uplink"]);
+        expect_rejects(
+            request,
+            &["power gating requires link.direction = downlink", "uplink"],
+        );
 
         // (f4) The loads spec must key the ground link's transmitter:
         // the rejection names the transmitter and the LoadSpec home.
