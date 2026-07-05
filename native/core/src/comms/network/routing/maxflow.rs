@@ -51,7 +51,12 @@
 //! accumulation), deterministic tie-breaks by vertex index. A problem
 //! whose arc count exceeds [`MAX_TIME_EXPANDED_ARCS`] is rejected via
 //! `LeibnizError::validation` naming `sim_step_s`/`sample_count` —
-//! never silently degraded. Each step of the plan is ordered ascending
+//! never silently degraded. Same-step directed transfer cycles are
+//! CANCELLED cost-neutrally out of each destination run (storage arcs
+//! cost 1 exactly like transmission arcs, so the SSP optimum may
+//! legitimately carry crossed same-step flows; the cancelled plan is
+//! an equal-cost optimum with identical net balances — see
+//! `cancel_transfer_cycles`). Each step of the plan is ordered ascending
 //! destination, then DOWNSTREAM-FIRST within the destination
 //! (descending topological rank of the sending node over the step's
 //! transfer DAG, ties by ascending edge index): a relay's departure
@@ -302,11 +307,31 @@ fn compute_plan(problem: &RoutingProblem<'_>) -> LeibnizResult<Vec<Vec<EdgeAssig
             destination,
             &residual_tx,
         )?;
+        // Group the run's transfers per step and CANCEL same-step
+        // directed transfer cycles ([`cancel_transfer_cycles`]): the
+        // SSP optimum legitimately contains crossed/cyclic same-step
+        // flows (storage arcs also cost 1, so exchanging a cycle for
+        // storage is cost-NEUTRAL — both are members of the min-cost
+        // optimum set), and the march needs the cycle-free
+        // representative. Cancelling BEFORE the residual subtraction
+        // returns the circulation's capacity to later destination runs.
+        let mut step_transfers: BTreeMap<usize, Vec<(usize, u64)>> = BTreeMap::new();
         for ((step, edge_index), bits) in run_flows {
-            // The solver never exceeds the residual capacity it was
-            // built from; the subtraction cannot underflow.
-            residual_tx[edge_index][step] -= bits;
-            flows.insert((step, edge_index, destination.clone()), bits);
+            step_transfers
+                .entry(step)
+                .or_default()
+                .push((edge_index, bits));
+        }
+        for (step, transfers) in step_transfers {
+            for (edge_index, bits) in
+                cancel_transfer_cycles(transfers, &edge_ends, topology.nodes.len())
+            {
+                // The solver never exceeds the residual capacity it was
+                // built from (and cancellation only shrinks transfers);
+                // the subtraction cannot underflow.
+                residual_tx[edge_index][step] -= bits;
+                flows.insert((step, edge_index, destination.clone()), bits);
+            }
         }
     }
 
@@ -348,11 +373,14 @@ fn compute_plan(problem: &RoutingProblem<'_>) -> LeibnizResult<Vec<Vec<EdgeAssig
 /// ascending edge index), so every relay's departure executes before
 /// its same-step arrival deposits.
 ///
-/// The min-cost plan cannot contain a directed transfer cycle within a
-/// step — every transmission arc costs 1, so a cycle would strictly
-/// raise the cost without moving extra flow — which makes the ranking
-/// total; a cycle is an internal solver-invariant breach, rejected
-/// loudly (never reordered silently into an infeasible plan).
+/// Same-step directed transfer cycles were already removed by
+/// [`cancel_transfer_cycles`] when the destination run's flows were
+/// accepted (a min-cost optimum MAY contain them — storage arcs cost 1
+/// exactly like transmission arcs, so a cycle exchanges cost-neutrally
+/// for storage and the SSP tie-breaks can pick either representative),
+/// which makes the ranking total; a remaining cycle is an internal
+/// invariant breach, rejected loudly (never reordered silently into an
+/// infeasible plan).
 fn order_downstream_first(
     edge_bits: Vec<(usize, u64)>,
     edge_ends: &[(usize, usize)],
@@ -402,6 +430,123 @@ fn order_downstream_first(
         (std::cmp::Reverse(rank[edge_ends[edge_index].0]), edge_index)
     });
     Ok(ordered)
+}
+
+/// Cancel same-step directed transfer cycles out of one (step,
+/// destination) flow set, keeping every node's NET transfer balance —
+/// and therefore every boundary buffer occupancy, the delivered
+/// volume, and the conservation identity — EXACTLY unchanged: for each
+/// directed cycle in the node-space transfer multigraph, subtract the
+/// cycle's minimum bits from every edge on it (the bits then simply
+/// stay put for the step — feasible always: storage arcs are
+/// uncapacitated, and reducing a transfer never violates capacity).
+///
+/// WHY cycles are legitimate solver output (not an invariant breach):
+/// storage arcs cost 1 exactly like transmission arcs, so exchanging a
+/// crossed pair (`a -> b` and `b -> a` in one step) for two storage
+/// steps is cost-NEUTRAL — both representatives are min-cost optima,
+/// and the SSP solver's deterministic tie-breaks can produce the
+/// cyclic one. The march, however, needs the cycle-free representative
+/// (its sequential per-step execution ranks senders downstream-first,
+/// which requires a DAG). Cost neutrality also means the cancelled
+/// plan is still a min-cost optimum.
+///
+/// Fully deterministic: cycles are located by an iterative ascending
+/// three-color DFS over adjacency lists built in flow order (ascending
+/// edge index — the `BTreeMap` accumulation order), and each
+/// cancellation zeroes at least one transfer, so the loop terminates
+/// after at most `edge_bits.len()` rounds. Zeroed transfers are
+/// dropped from the returned set.
+fn cancel_transfer_cycles(
+    mut edge_bits: Vec<(usize, u64)>,
+    edge_ends: &[(usize, usize)],
+    node_count: usize,
+) -> Vec<(usize, u64)> {
+    loop {
+        // Adjacency of the POSITIVE transfers, slot-indexed into
+        // `edge_bits` (parallel edges stay distinct), built in
+        // ascending slot order — deterministic DFS visitation.
+        let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+        for (slot, &(edge_index, bits)) in edge_bits.iter().enumerate() {
+            if bits > 0 {
+                adjacency[edge_ends[edge_index].0].push(slot);
+            }
+        }
+        let Some(cycle_slots) = find_transfer_cycle(&adjacency, edge_ends, &edge_bits, node_count)
+        else {
+            break;
+        };
+        // The cycle's bottleneck; subtracting it zeroes at least one
+        // transfer and leaves every cycle node's net balance unchanged
+        // (one incoming and one outgoing cycle edge each shrink by the
+        // same amount).
+        let bottleneck = cycle_slots
+            .iter()
+            .map(|&slot| edge_bits[slot].1)
+            .min()
+            .unwrap_or(0);
+        for &slot in &cycle_slots {
+            edge_bits[slot].1 -= bottleneck;
+        }
+    }
+    edge_bits.retain(|&(_, bits)| bits > 0);
+    edge_bits
+}
+
+/// One directed cycle of the positive-transfer multigraph as the slots
+/// (into `edge_bits`) of its edges, or `None` when the graph is
+/// acyclic. Iterative three-color DFS, start nodes ascending, children
+/// in adjacency order (ascending slot) — fully deterministic; the
+/// first back edge found closes the reported cycle.
+fn find_transfer_cycle(
+    adjacency: &[Vec<usize>],
+    edge_ends: &[(usize, usize)],
+    edge_bits: &[(usize, u64)],
+    node_count: usize,
+) -> Option<Vec<usize>> {
+    // 0 = unvisited, 1 = on the current DFS path, 2 = fully explored.
+    let mut color = vec![0_u8; node_count];
+    for start in 0..node_count {
+        if color[start] != 0 {
+            continue;
+        }
+        // The explicit DFS stack: (node, next child cursor); the slot
+        // taken to reach stack[k + 1] from stack[k] sits in
+        // path_slots[k] (always exactly one shorter than the stack).
+        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        let mut path_slots: Vec<usize> = Vec::new();
+        color[start] = 1;
+        while let Some(&(node, cursor)) = stack.last() {
+            if let Some(&slot) = adjacency[node].get(cursor) {
+                stack.last_mut().expect("stack is non-empty").1 += 1;
+                let next = edge_ends[edge_bits[slot].0].1;
+                match color[next] {
+                    0 => {
+                        color[next] = 1;
+                        stack.push((next, 0));
+                        path_slots.push(slot);
+                    }
+                    1 => {
+                        // Back edge: the path from `next`'s stack
+                        // position plus this slot closes the cycle.
+                        let position = stack
+                            .iter()
+                            .position(|&(on_path, _)| on_path == next)
+                            .expect("a gray node is always on the DFS path");
+                        let mut cycle = path_slots[position..].to_vec();
+                        cycle.push(slot);
+                        return Some(cycle);
+                    }
+                    _ => {}
+                }
+            } else {
+                color[node] = 2;
+                stack.pop();
+                path_slots.pop();
+            }
+        }
+    }
+    None
 }
 
 /// The FROZEN arc-count guard, computed STRUCTURALLY (before any graph

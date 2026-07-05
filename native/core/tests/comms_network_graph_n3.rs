@@ -36,7 +36,7 @@ use native_core::{
     comms::{
         DataGenerationProfile, LinkDirection,
         network::{
-            BufferCapacity, BufferSpec, Contact, DirectedChannel, EdgeCapacityGrid,
+            BufferCapacity, BufferSpec, Contact, DirectedChannel, Duplex, EdgeCapacityGrid,
             MAX_NETWORK_EDGES, MAX_NETWORK_NODES, NetworkNodeSpec, NetworkTopology, NodeId,
             NodeKind, TrafficDemand, bits_per_step, contact_plan, generated_bits_for_step,
             lower_capacities,
@@ -47,6 +47,12 @@ use native_core::{
 
 fn node(name: &str) -> NodeId {
     NodeId::new(name).expect("test node id is non-empty")
+}
+
+/// One `Duplex::Fdd` flag per edge — the N3-neutral duplex slice (the
+/// N4 `lower_capacities` signature with bit-identical N3 behavior).
+fn all_fdd(topology: &NetworkTopology) -> Vec<Duplex> {
+    vec![Duplex::Fdd; topology.edges.len()]
 }
 
 fn finite(capacity_bits: u64, initial_fill_bits: u64) -> BufferSpec {
@@ -349,7 +355,8 @@ fn capacity_grid_matches_hand_computed_bits() {
         ],
     )
     .expect("topology should build");
-    let grid = lower_capacities(&topology, step_s).expect("lowering should succeed");
+    let grid =
+        lower_capacities(&topology, step_s, &all_fdd(&topology)).expect("lowering should succeed");
 
     assert_eq!(
         grid.bits[0],
@@ -368,7 +375,7 @@ fn capacity_grid_matches_hand_computed_bits() {
     );
     // And the bad-step rejection names the field.
     expect_validation_error(
-        lower_capacities(&topology, 0.0),
+        lower_capacities(&topology, 0.0, &all_fdd(&topology)),
         &["lower_capacities", "step_s", "> 0"],
     );
 }
@@ -406,7 +413,8 @@ fn contact_plan_runs_volumes_and_order() {
         ],
     )
     .expect("topology should build");
-    let grid = lower_capacities(&topology, step_s).expect("lowering should succeed");
+    let grid =
+        lower_capacities(&topology, step_s, &all_fdd(&topology)).expect("lowering should succeed");
     let contacts = contact_plan(&topology, &grid).expect("plan should build");
 
     assert_eq!(
@@ -558,7 +566,8 @@ fn generation_volume_home_matches_bits_per_step() {
 fn deterministic_replay() {
     let build = || {
         let topology = line_topology();
-        let grid = lower_capacities(&topology, 10.0).expect("lowering should succeed");
+        let grid = lower_capacities(&topology, 10.0, &all_fdd(&topology))
+            .expect("lowering should succeed");
         let contacts = contact_plan(&topology, &grid).expect("plan should build");
         let distances = topology.hop_distances();
         let demand = TrafficDemand {

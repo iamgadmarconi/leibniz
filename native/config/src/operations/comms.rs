@@ -1,5 +1,5 @@
 //! The comms operations: `comms-link-budget`, `comms-contacts`,
-//! `simulate-comms`, and `comms-schedule`.
+//! `simulate-comms`, `comms-schedule`, and `simulate-comms-network`.
 //!
 //! Recipe (mirrors `operations/analysis.rs`): deserialize the envelope
 //! spec into the mirror DTO, lower the shared `propagation` block and run
@@ -105,6 +105,30 @@
 //! deferrals). Absent attitude means ideal pointing — the exact C1-C8
 //! behavior, regression-locked.
 //!
+//! N4 adds `simulate-comms-network`: the multi-node store-and-forward
+//! network simulation over the frozen
+//! [`CommsNetworkSimulationService`] domain seam. The DTO
+//! ([`CommsNetworkDto`]) mirrors the domain request — nodes with
+//! per-destination INTEGER-BIT buffers and optional C7 `power` blocks
+//! (spacecraft only; ground Tx is ungated by the FROZEN convention),
+//! directed edges each embedding exactly one C2 ground-contact or C5
+//! crosslink engine spec (the `ground`/`crosslink` mode-exclusivity, the
+//! C5 `link`/`relay` precedent) plus the N4 `duplex` flag and contention
+//! `priority`, C6 generation-profile demands, the routing `policy`, and
+//! the optional (Tx node x Rx antenna) `contention` block. The ONE
+//! shared sim grid (`time_span_et_s` + `sample_step_s`) is declared at
+//! the top level and copied into every embedded engine request, so the
+//! FROZEN shared-grid rule holds by construction. The output is ONE
+//! structured JSON object (no ndjson rows): the network response is
+//! inherently nested — per-edge series, per-(node, destination) buffer
+//! fills, per-destination latency — so the single-json shape (the
+//! `cr3bp`/`transfers` precedent) avoids duplicating the response
+//! vectors into rows. Integer-bit totals serialize as exact JSON
+//! integers (`u64`); the `latency_bit_steps_sum` accumulator is `u128`
+//! and serializes as a DECIMAL STRING (exactness over convenience). No
+//! C9 `attitude` block (documented v1 deferral, the `comms-schedule`
+//! precedent).
+//!
 //! The operations resolve real body rotations (station geometry), so they
 //! require a full SPICE backend; the analytic `NullSpice` backend is
 //! rejected up front with an actionable message.
@@ -122,13 +146,21 @@ use native_core::{
         AcmConfig, CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService,
         ContactBatchItem, ContactBatchItemResult, ContactBatchService, ContactRequest,
         ContactResult, ContactSamplePoint, ContactScheduler, ContactService, ContactSource,
-        CrosslinkSamplePoint, DataGenerationProfile, DopplerTrackableConstraint, GainPattern,
-        GreedyPriorityScheduler, GroundTerminalSpec, LinkAnalysisService, LinkBudgetRequest,
-        LinkDirection, LinkEnd, LinkSpec, MAX_CONTACT_BATCH_SIZE, ModemConfig, RejectedOpportunity,
+        CrosslinkContactRequest, CrosslinkSamplePoint, DataGenerationProfile,
+        DopplerTrackableConstraint, GainPattern, GreedyPriorityScheduler, GroundTerminalSpec,
+        LinkAnalysisService, LinkBudgetRequest, LinkDirection, LinkEnd, LinkSpec,
+        MAX_ANTENNA_COUNT, MAX_CONTACT_BATCH_SIZE, ModemConfig, RejectedOpportunity,
         RelayContactRequest, RelayContactResult, RelayContactService, RelayEndToEndSample,
         RelayLegContact, RelayPath, Schedule, ScheduleMetrics, ScheduledContact, StationCapacity,
         TrackingLimits,
         link::{LinkBudgetSamplePoint, LinkBudgetSeries},
+        network::{
+            BufferCapacity, BufferSpec, CommsNetworkSimulationRequest,
+            CommsNetworkSimulationResponse, CommsNetworkSimulationService, Duplex,
+            NetworkContentionRequest, NetworkDemandRequest, NetworkEdgeContactRequest,
+            NetworkEdgeRequest, NetworkNodeRequest, NetworkReceiverRequest, NodeKind,
+            RoutingPolicyKind,
+        },
     },
     dynamics::{propagation::PropagationService, trajectory::Trajectory},
     environment::{
@@ -143,7 +175,10 @@ use native_core::{
         power::{BatterySpec, LoadSpec, PowerSubsystem, SolarArrayPointing, SolarArraySpec},
         scenario::{BodyId, ScenarioSpec},
     },
-    runtime::{context::Context, validation::Validated},
+    runtime::{
+        context::Context,
+        validation::{Validatable, Validated},
+    },
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -153,11 +188,13 @@ use crate::{
         analysis::{AccessConfigDto, AnalysisPropagationDto},
         comms::{
             AcmDto, AntennaDto, AttitudeTelemetryDto, CommsContactsDto, CommsLinkBudgetDto,
-            CommsScheduleDto, CommsSubsystemDto, DataGenerationDto, GainPatternDto,
-            GroundTerminalDto, LinkDirectionDto, LinkSelectionDto, ModemDto, PolarizationDto,
-            PowerDto, RainPolarizationDto, ReceiverDto, ReceiverNoiseDto, RecorderDto, RelayDto,
-            RelayEndDto, RelayLegDto, RfPropagationDto, ScheduleSpacecraftDto, SimulateCommsDto,
-            SolarArrayPointingDto, TrackingLimitsDto, TransmitterDto, TransponderDto,
+            CommsNetworkDto, CommsScheduleDto, CommsSubsystemDto, DataGenerationDto, DuplexDto,
+            GainPatternDto, GroundTerminalDto, LinkDirectionDto, LinkSelectionDto, ModemDto,
+            NetworkBufferDto, NetworkCrosslinkContactDto, NetworkEdgeDto, NetworkGroundContactDto,
+            NetworkNodeKindDto, PolarizationDto, PowerDto, RainPolarizationDto, ReceiverDto,
+            ReceiverNoiseDto, RecorderDto, RelayDto, RelayEndDto, RelayLegDto, RfPropagationDto,
+            RoutingPolicyDto, ScheduleSpacecraftDto, SimulateCommsDto, SolarArrayPointingDto,
+            TrackingLimitsDto, TransmitterDto, TransponderDto,
         },
     },
     error::CliError,
@@ -2846,6 +2883,7 @@ pub fn run(
         "comms-contacts" => run_comms_contacts(spec, ctx, backend),
         "simulate-comms" => run_simulate_comms(spec, ctx, backend),
         "comms-schedule" => run_comms_schedule(spec, ctx, backend),
+        "simulate-comms-network" => run_simulate_comms_network(spec, ctx, backend),
         other => Err(CliError::unsupported(format!(
             "operation '{other}' is not a comms operation"
         ))),
@@ -3468,6 +3506,1405 @@ fn validate_comms_schedule(spec: Value) -> Result<(), CliError> {
     Ok(())
 }
 
+// ── simulate-comms-network (N4) ──────────────────────────────────────────────
+
+/// Lower the routing-policy string enum (wildcard-free match — a new DTO
+/// variant fails to compile until it gets an arm here).
+fn routing_policy_into_core(dto: RoutingPolicyDto) -> RoutingPolicyKind {
+    match dto {
+        RoutingPolicyDto::Greedy => RoutingPolicyKind::Greedy,
+        RoutingPolicyDto::MinCostMaxFlow => RoutingPolicyKind::MinCostMaxFlow,
+        RoutingPolicyDto::ContactGraphRouting => RoutingPolicyKind::ContactGraphRouting,
+    }
+}
+
+/// Stable snake_case id of a routing policy (echoed in the output json).
+fn routing_policy_id(dto: RoutingPolicyDto) -> &'static str {
+    match dto {
+        RoutingPolicyDto::Greedy => "greedy",
+        RoutingPolicyDto::MinCostMaxFlow => "min_cost_max_flow",
+        RoutingPolicyDto::ContactGraphRouting => "contact_graph_routing",
+    }
+}
+
+/// Lower the duplex flag (the DTO `share` key maps onto the domain
+/// `downlink_share` — the FROZEN N4 reading: THE DECLARING EDGE'S OWN
+/// transmit-time fraction of the shared step when both directions are
+/// closed).
+fn duplex_into_core(dto: DuplexDto) -> Duplex {
+    match dto {
+        DuplexDto::Fdd => Duplex::Fdd,
+        DuplexDto::HalfDuplex { share } => Duplex::HalfDuplex {
+            downlink_share: share,
+        },
+    }
+}
+
+/// Serialize a domain duplex flag back into the DTO JSON shape (the
+/// per-edge response echo).
+fn duplex_to_json(duplex: Duplex) -> Value {
+    match duplex {
+        Duplex::Fdd => json!({ "type": "fdd" }),
+        Duplex::HalfDuplex { downlink_share } => {
+            json!({ "type": "half_duplex", "share": downlink_share })
+        }
+    }
+}
+
+/// Lower the node-kind string enum.
+fn network_node_kind_into_core(dto: NetworkNodeKindDto) -> NodeKind {
+    match dto {
+        NetworkNodeKindDto::Spacecraft => NodeKind::Spacecraft,
+        NetworkNodeKindDto::GroundStation => NodeKind::GroundStation,
+    }
+}
+
+/// Lower one per-destination buffer through the core validated
+/// constructor (`capacity_bits` absent means [`BufferCapacity::Infinite`]
+/// — the FROZEN ground source/sink convention); errors anchor at `path`.
+fn network_buffer_into_core(dto: &NetworkBufferDto, path: &str) -> Result<BufferSpec, CliError> {
+    let capacity = match dto.capacity_bits {
+        Some(bits) => BufferCapacity::FiniteBits(bits),
+        None => BufferCapacity::Infinite,
+    };
+    BufferSpec::new(capacity, dto.initial_fill_bits).map_err(|e| CliError::from(e).at(path))
+}
+
+/// Lower occluder body keys onto core [`BodyId`]s and resolve them
+/// against the registry (the [`relay_occluders_into_core`] recipe with a
+/// caller-supplied path base).
+fn occluders_into_core(occluders: &[String], base_path: &str) -> Result<Vec<BodyId>, CliError> {
+    let ids: Vec<BodyId> = occluders
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            BodyId::new(name.clone()).map_err(|e| CliError::from(e).at(&format!("{base_path}/{i}")))
+        })
+        .collect::<Result<_, _>>()?;
+    OcclusionConstraint::new(&ids).map_err(|e| CliError::from(e).at(base_path))?;
+    Ok(ids)
+}
+
+/// Lower and run one edge-embedded propagation block, with lowering
+/// errors anchored at the caller's per-edge path (the
+/// [`propagate_user_trajectory`] recipe).
+fn propagate_network_trajectory(
+    dto: AnalysisPropagationDto,
+    path: &str,
+    ctx: Context<'_>,
+) -> Result<(Trajectory, Validated<ScenarioSpec>), CliError> {
+    let (request, scenario) = analysis_propagation_into_core(dto, path)?;
+    let response = PropagationService::propagate(request, ctx).map_err(CliError::from)?;
+    Ok((response.trajectory, Arc::unwrap_or_clone(scenario)))
+}
+
+/// The Tx-side transmitter name of one network edge (the name the N4
+/// power transmit-load rule resolves): a ground edge names
+/// `link.transmitter` (for a downlink that IS the spacecraft
+/// transmitter; an uplink's ground Tx end is never powered — power on
+/// ground nodes is rejected up front), a crosslink edge names its
+/// `from`-side `transmitter`. `None` only for a structurally invalid
+/// edge (neither engine spec), which the exclusivity rule rejects first.
+fn network_edge_tx_transmitter(edge: &NetworkEdgeDto) -> Option<&str> {
+    if let Some(ground) = &edge.ground {
+        return Some(&ground.link.transmitter);
+    }
+    if let Some(crosslink) = &edge.crosslink {
+        return Some(&crosslink.transmitter);
+    }
+    None
+}
+
+/// Structural (Context-free) validation of the network DTO, shared by
+/// the run and validate arms so `run` rejects everything `validate`
+/// rejects. Every rejection carries a JSON-pointer path; the core
+/// request/topology validation re-checks the domain rules at run time
+/// (defense in depth, single validation source for the numeric rules).
+///
+/// Rules, in check order:
+/// - (a) at least two nodes with valid unique ids; buffer destination
+///   keys unique per node; buffer specs lower through the core
+///   constructor;
+/// - (b) power blocks on SPACECRAFT nodes only (ground Tx is UNGATED by
+///   the FROZEN convention) and structurally lowerable;
+/// - (c) at least one edge; per edge: endpoints name registered nodes,
+///   EXACTLY one of `ground` / `crosslink` (the C5 mode-exclusivity
+///   precedent), schedule intervals well-formed, finite priority,
+///   closure threshold finite, link numbers finite (ground), crosslink
+///   numbers finite with non-empty chain names and registry-resolvable
+///   occluders, explicit central mu valid;
+/// - (d) duplex: each flag validates (`share` finite in `[0, 1]`) and
+///   every `half_duplex` edge has EXACTLY ONE reverse edge, itself
+///   `half_duplex`, with the two shares summing to at most `1.0` (the
+///   FROZEN N4 reverse-pair rule; slack below 1.0 models guard time);
+/// - (e) the power transmit-load rule: every Tx edge of a powered node
+///   resolves a `loads.transmit_loads` entry by its Tx-side transmitter
+///   name;
+/// - (f) at least one demand; per demand: endpoints registered,
+///   origin != destination, generation profile lowers through the core
+///   validator;
+/// - (g) contention: receivers name registered nodes (at most one entry
+///   per node), `antenna_count` in 1..=[`MAX_ANTENNA_COUNT`],
+///   setup/teardown finite and non-negative, `min_contact_s` finite and
+///   strictly positive when present;
+/// - (h) the shared grid numbers: `sample_step_s` and `time_span_et_s`
+///   (the shared C2 rule), `sim_step_s`, and `overhead_efficiency`.
+fn validate_network_structure(dto: &CommsNetworkDto) -> Result<(), CliError> {
+    // (a) Nodes: at least two (a network moves bits BETWEEN nodes),
+    //     non-empty unique ids, unique buffer keys, core-lowered specs.
+    if dto.nodes.len() < 2 {
+        return Err(CliError::validation(format!(
+            "simulate-comms-network requires at least two nodes, got {}",
+            dto.nodes.len()
+        ))
+        .at("/spec/nodes"));
+    }
+    let mut node_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (i, node) in dto.nodes.iter().enumerate() {
+        if node.id.trim().is_empty() {
+            return Err(CliError::validation(
+                "network node id must be non-empty (edges, buffers, demands, and reports \
+                 are keyed by node id)",
+            )
+            .at(&format!("/spec/nodes/{i}/id")));
+        }
+        if !node_ids.insert(node.id.as_str()) {
+            return Err(CliError::validation(format!(
+                "duplicate node id '{}': buffers and reports are keyed by node id, so \
+                 every node needs a unique one",
+                node.id
+            ))
+            .at(&format!("/spec/nodes/{i}/id")));
+        }
+        let mut destinations: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (j, buffer) in node.buffers.iter().enumerate() {
+            if buffer.destination.trim().is_empty() {
+                return Err(CliError::validation(
+                    "buffer destination must be non-empty (per-destination buffers are \
+                     keyed by final-destination node id)",
+                )
+                .at(&format!("/spec/nodes/{i}/buffers/{j}/destination")));
+            }
+            if !destinations.insert(buffer.destination.as_str()) {
+                return Err(CliError::validation(format!(
+                    "duplicate buffer destination '{}' on node '{}': per-destination \
+                     buffers are keyed uniquely (merging them silently would hide a \
+                     capacity error)",
+                    buffer.destination, node.id
+                ))
+                .at(&format!("/spec/nodes/{i}/buffers/{j}/destination")));
+            }
+            network_buffer_into_core(buffer, &format!("/spec/nodes/{i}/buffers/{j}"))?;
+        }
+        // (b) Power on spacecraft only (the FROZEN ground-Tx-ungated
+        //     convention), structurally lowerable. The transmit-load
+        //     rule (e) runs after the edges are checked.
+        if node.power.is_some() && node.kind != NetworkNodeKindDto::Spacecraft {
+            return Err(CliError::validation(format!(
+                "node '{}' is not a spacecraft: the power block gates SPACECRAFT \
+                 transmit edges only (ground Tx is ungated by the frozen convention)",
+                node.id
+            ))
+            .at(&format!("/spec/nodes/{i}/power")));
+        }
+        if let Some(power) = &node.power {
+            power_into_core(power.clone(), &format!("/spec/nodes/{i}/power"))?;
+        }
+    }
+
+    // (c) Edges: at least one; per-edge structural rules.
+    if dto.edges.is_empty() {
+        return Err(CliError::validation(
+            "simulate-comms-network requires at least one edge (an edgeless network \
+             moves nothing)",
+        )
+        .at("/spec/edges"));
+    }
+    for (i, edge) in dto.edges.iter().enumerate() {
+        let base = format!("/spec/edges/{i}");
+        for (field, value) in [("from", &edge.from), ("to", &edge.to)] {
+            if !node_ids.contains(value.as_str()) {
+                return Err(CliError::validation(format!(
+                    "edge {field} '{value}' does not name a registered node"
+                ))
+                .at(&format!("{base}/{field}")));
+            }
+        }
+        match (&edge.ground, &edge.crosslink) {
+            (Some(_), Some(_)) => {
+                return Err(CliError::validation(
+                    "provide exactly one of ground or crosslink per edge (both present)",
+                )
+                .at(&base));
+            }
+            (None, None) => {
+                return Err(CliError::validation(
+                    "provide exactly one of ground or crosslink per edge (neither present)",
+                )
+                .at(&base));
+            }
+            (Some(ground), None) => {
+                validate_link_numbers(&ground.link)
+                    .map_err(|e| e.at(&format!("{base}/ground/link")))?;
+                validate_closure_threshold(ground.closure_threshold_db)
+                    .map_err(|e| e.at(&format!("{base}/ground/closure_threshold_db")))?;
+                if let Some(mu_km3_s2) = ground.central_mu_km3_s2 {
+                    validate_explicit_central_mu(mu_km3_s2)
+                        .map_err(|e| e.at(&format!("{base}/ground/central_mu_km3_s2")))?;
+                }
+            }
+            (None, Some(crosslink)) => {
+                if !crosslink.bit_rate_bps.is_finite() || crosslink.bit_rate_bps <= 0.0 {
+                    return Err(CliError::validation(format!(
+                        "crosslink bit_rate_bps must be finite and strictly positive, got {}",
+                        crosslink.bit_rate_bps
+                    ))
+                    .at(&format!("{base}/crosslink/bit_rate_bps")));
+                }
+                if !crosslink.required_ebn0_db.is_finite() {
+                    return Err(CliError::validation(format!(
+                        "crosslink required_ebn0_db must be finite, got {}",
+                        crosslink.required_ebn0_db
+                    ))
+                    .at(&format!("{base}/crosslink/required_ebn0_db")));
+                }
+                for (field, value) in [
+                    ("transmitter", &crosslink.transmitter),
+                    ("receiver", &crosslink.receiver),
+                ] {
+                    if value.trim().is_empty() {
+                        return Err(CliError::validation(format!(
+                            "crosslink {field} name must be non-empty"
+                        ))
+                        .at(&format!("{base}/crosslink/{field}")));
+                    }
+                }
+                if !crosslink.skimming_altitude_km.is_finite()
+                    || crosslink.skimming_altitude_km < 0.0
+                {
+                    return Err(CliError::validation(format!(
+                        "crosslink skimming_altitude_km must be finite and non-negative, \
+                         got {}",
+                        crosslink.skimming_altitude_km
+                    ))
+                    .at(&format!("{base}/crosslink/skimming_altitude_km")));
+                }
+                occluders_into_core(&crosslink.occluders, &format!("{base}/crosslink/occluders"))?;
+                validate_closure_threshold(crosslink.closure_threshold_db)
+                    .map_err(|e| e.at(&format!("{base}/crosslink/closure_threshold_db")))?;
+                if let Some(mu_km3_s2) = crosslink.central_mu_km3_s2 {
+                    validate_explicit_central_mu(mu_km3_s2)
+                        .map_err(|e| e.at(&format!("{base}/crosslink/central_mu_km3_s2")))?;
+                }
+            }
+        }
+        if let Some(intervals) = &edge.schedule {
+            for (j, [start, end]) in intervals.iter().enumerate() {
+                if !start.is_finite() || !end.is_finite() || start >= end {
+                    return Err(CliError::validation(format!(
+                        "schedule interval must be finite with start < end, got \
+                         [{start}, {end}]"
+                    ))
+                    .at(&format!("{base}/schedule/{j}")));
+                }
+            }
+        }
+        if !edge.priority.is_finite() {
+            return Err(CliError::validation(format!(
+                "edge priority must be finite, got {}",
+                edge.priority
+            ))
+            .at(&format!("{base}/priority")));
+        }
+    }
+
+    // (d) Duplex flags plus the FROZEN N4 reverse-pair rule (the
+    //     Context-free mirror of `graph::validate_duplexes`).
+    for (i, edge) in dto.edges.iter().enumerate() {
+        let DuplexDto::HalfDuplex { share } = edge.duplex else {
+            continue;
+        };
+        if !share.is_finite() || !(0.0..=1.0).contains(&share) {
+            return Err(CliError::validation(format!(
+                "half_duplex share must be finite and within [0.0, 1.0], got {share}"
+            ))
+            .at(&format!("/spec/edges/{i}/duplex/share")));
+        }
+        let reverse_indices: Vec<usize> = dto
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| other.from == edge.to && other.to == edge.from)
+            .map(|(j, _)| j)
+            .collect();
+        match reverse_indices.as_slice() {
+            [] => {
+                return Err(CliError::validation(format!(
+                    "half_duplex edge '{}' -> '{}' has no reverse edge: the TDD time \
+                     share is split between the two directions of ONE physical link, so \
+                     the reverse edge must exist and also declare half_duplex",
+                    edge.from, edge.to
+                ))
+                .at(&format!("/spec/edges/{i}/duplex")));
+            }
+            [j] => {
+                let DuplexDto::HalfDuplex {
+                    share: reverse_share,
+                } = dto.edges[*j].duplex
+                else {
+                    return Err(CliError::validation(format!(
+                        "half_duplex edge '{}' -> '{}' has a reverse edge that does not \
+                         declare half_duplex: both directions of one TDD link must carry \
+                         the flag",
+                        edge.from, edge.to
+                    ))
+                    .at(&format!("/spec/edges/{}/duplex", *j)));
+                };
+                let sum = share + reverse_share;
+                if !sum.is_finite() || sum > 1.0 {
+                    return Err(CliError::validation(format!(
+                        "half_duplex shares of edge pair '{}' <-> '{}' must sum to at \
+                         most 1.0 (slack models guard time), got {share} + \
+                         {reverse_share} = {sum}",
+                        edge.from, edge.to
+                    ))
+                    .at(&format!("/spec/edges/{i}/duplex/share")));
+                }
+            }
+            _ => {
+                return Err(CliError::validation(format!(
+                    "half_duplex edge '{}' -> '{}' has {} parallel reverse edges: the \
+                     TDD share pairing is ambiguous (declare exactly one reverse edge)",
+                    edge.from,
+                    edge.to,
+                    reverse_indices.len()
+                ))
+                .at(&format!("/spec/edges/{i}/duplex")));
+            }
+        }
+    }
+
+    // (e) The power transmit-load rule (the Context-free mirror of the
+    //     P4 service rule): every Tx edge of a powered node resolves a
+    //     named transmit load by its Tx-side transmitter name.
+    for (i, node) in dto.nodes.iter().enumerate() {
+        let Some(power) = &node.power else { continue };
+        let power = power_into_core(power.clone(), &format!("/spec/nodes/{i}/power"))?;
+        for (e, edge) in dto.edges.iter().enumerate() {
+            if edge.from != node.id {
+                continue;
+            }
+            let Some(transmitter) = network_edge_tx_transmitter(edge) else {
+                continue; // unreachable past rule (c); never panic here
+            };
+            if power.loads().transmit_load_w(transmitter).is_none() {
+                return Err(CliError::validation(format!(
+                    "power.loads.transmit_loads on node '{}' must name the transmitter \
+                     '{transmitter}' of its Tx edge {e} ('{}' -> '{}'): the transmit \
+                     gate needs its load",
+                    node.id, edge.from, edge.to
+                ))
+                .at(&format!("/spec/nodes/{i}/power/loads")));
+            }
+        }
+    }
+
+    // (f) Demands: at least one; registered distinct endpoints; the
+    //     core generation validator as the single numeric source.
+    if dto.demands.is_empty() {
+        return Err(CliError::validation(
+            "simulate-comms-network requires at least one demand (the march moves \
+             traffic, not bare geometry)",
+        )
+        .at("/spec/demands"));
+    }
+    for (i, demand) in dto.demands.iter().enumerate() {
+        for (field, value) in [
+            ("origin", &demand.origin),
+            ("destination", &demand.destination),
+        ] {
+            if !node_ids.contains(value.as_str()) {
+                return Err(CliError::validation(format!(
+                    "demand {field} '{value}' does not name a registered node"
+                ))
+                .at(&format!("/spec/demands/{i}/{field}")));
+            }
+        }
+        if demand.origin == demand.destination {
+            return Err(CliError::validation(format!(
+                "demand origin and destination must differ, got '{}' for both",
+                demand.origin
+            ))
+            .at(&format!("/spec/demands/{i}")));
+        }
+        generation_into_core(
+            demand.generation.clone(),
+            &format!("/spec/demands/{i}/generation"),
+        )?;
+    }
+
+    // (g) Contention: registered receivers, one entry per node, the
+    //     antenna/gap/floor bounds (the C8 StationCapacity rules).
+    if let Some(contention) = &dto.contention {
+        if contention.receivers.is_empty() {
+            return Err(CliError::validation(
+                "contention.receivers must be non-empty (an empty contention block \
+                 would silently schedule nothing)",
+            )
+            .at("/spec/contention/receivers"));
+        }
+        let mut receiver_nodes: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (i, receiver) in contention.receivers.iter().enumerate() {
+            if !node_ids.contains(receiver.node.as_str()) {
+                return Err(CliError::validation(format!(
+                    "contention receiver node '{}' does not name a registered node",
+                    receiver.node
+                ))
+                .at(&format!("/spec/contention/receivers/{i}/node")));
+            }
+            if !receiver_nodes.insert(receiver.node.as_str()) {
+                return Err(CliError::validation(format!(
+                    "duplicate contention receiver node '{}': antenna capacity is keyed \
+                     by receiving node (at most one entry per node)",
+                    receiver.node
+                ))
+                .at(&format!("/spec/contention/receivers/{i}/node")));
+            }
+            if receiver.antenna_count == 0 || receiver.antenna_count > MAX_ANTENNA_COUNT {
+                return Err(CliError::validation(format!(
+                    "contention receiver antenna_count must be within \
+                     1..={MAX_ANTENNA_COUNT}, got {}",
+                    receiver.antenna_count
+                ))
+                .at(&format!("/spec/contention/receivers/{i}/antenna_count")));
+            }
+            for (field, value) in [
+                ("setup_s", receiver.setup_s),
+                ("teardown_s", receiver.teardown_s),
+            ] {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(CliError::validation(format!(
+                        "contention receiver {field} must be finite and non-negative, \
+                         got {value}"
+                    ))
+                    .at(&format!("/spec/contention/receivers/{i}/{field}")));
+                }
+            }
+        }
+        if let Some(floor) = contention.min_contact_s
+            && (!floor.is_finite() || floor <= 0.0)
+        {
+            return Err(CliError::validation(format!(
+                "contention min_contact_s must be finite and strictly positive, got \
+                 {floor}"
+            ))
+            .at("/spec/contention/min_contact_s"));
+        }
+    }
+
+    // (h) The shared grid numbers (the C2/C6 checks over the top-level
+    //     span the operation copies into every embedded request).
+    validate_sampling(dto.sample_step_s, Some(dto.time_span_et_s))?;
+    validate_sim_step(dto.sim_step_s)?;
+    validate_overhead_efficiency(dto.overhead_efficiency)?;
+    Ok(())
+}
+
+/// Lower one ground-edge engine spec onto a core [`ContactRequest`] over
+/// the shared grid, propagating the spacecraft-side trajectory (the
+/// [`run_simulate_comms`] contact lowering with per-edge error paths; NO
+/// attitude block on the network surface — documented v1 deferral).
+fn network_ground_contact_into_core(
+    dto: NetworkGroundContactDto,
+    time_span: (f64, f64),
+    sample_step_s: f64,
+    base: &str,
+    ctx: Context<'_>,
+) -> Result<ContactRequest, CliError> {
+    let terminal =
+        ground_terminal_into_core(dto.ground_terminal, &format!("{base}/ground_terminal"))?;
+    let spacecraft_comms =
+        comms_subsystem_into_core(dto.spacecraft_comms, &format!("{base}/spacecraft_comms"))?;
+    let direction = direction_into_core(&dto.link.direction);
+    let rf_propagation = rf_propagation_into_core(dto.rf_propagation);
+    let modem = dto.modem.map(modem_into_core).transpose()?;
+    let (trajectory, scenario) =
+        propagate_network_trajectory(dto.propagation, &format!("{base}/propagation"), ctx)?;
+    let central: Option<String> = scenario
+        .central_body()
+        .map(|body| body.as_str().to_string());
+    drop(scenario);
+    let central_mu_km3_s2 = resolve_central_mu(dto.central_mu_km3_s2, central.as_deref())?;
+    Ok(ContactRequest {
+        link: LinkBudgetRequest {
+            trajectory,
+            terminal,
+            spacecraft_comms,
+            direction,
+            transmitter: dto.link.transmitter,
+            receiver: dto.link.receiver,
+            bit_rate_bps: dto.link.bit_rate_bps,
+            required_ebn0_db: dto.link.required_ebn0_db,
+            time_span,
+            sample_step_s,
+            rf_propagation,
+            central_mu_km3_s2,
+            modem,
+        },
+        closure_threshold_db: dto.closure_threshold_db,
+        access_config: access_config_into_core(dto.config),
+        attitude: None,
+    })
+}
+
+/// Lower one crosslink-edge engine spec onto a core
+/// [`CrosslinkContactRequest`] over the shared grid, propagating BOTH
+/// spacecraft trajectories (the C5 [`LinkEnd::SpacecraftAntenna`]
+/// lowering; the edge's `from` endpoint is the TX side). The FROZEN C4
+/// central-mu precedence resolves against the TX scenario's central body
+/// (core validation requires matching frame origins at both ends).
+fn network_crosslink_contact_into_core(
+    dto: NetworkCrosslinkContactDto,
+    time_span: (f64, f64),
+    sample_step_s: f64,
+    base: &str,
+    ctx: Context<'_>,
+) -> Result<CrosslinkContactRequest, CliError> {
+    let tx_comms = comms_subsystem_into_core(dto.tx_comms, &format!("{base}/tx_comms"))?;
+    let rx_comms = comms_subsystem_into_core(dto.rx_comms, &format!("{base}/rx_comms"))?;
+    let occluders = occluders_into_core(&dto.occluders, &format!("{base}/occluders"))?;
+    let rf_propagation = rf_propagation_into_core(dto.rf_propagation);
+    let modem = dto.modem.map(modem_into_core).transpose()?;
+    let (tx_trajectory, tx_scenario) =
+        propagate_network_trajectory(dto.tx_propagation, &format!("{base}/tx_propagation"), ctx)?;
+    let central: Option<String> = tx_scenario
+        .central_body()
+        .map(|body| body.as_str().to_string());
+    drop(tx_scenario);
+    let central_mu_km3_s2 = resolve_central_mu(dto.central_mu_km3_s2, central.as_deref())?;
+    let (rx_trajectory, rx_scenario) =
+        propagate_network_trajectory(dto.rx_propagation, &format!("{base}/rx_propagation"), ctx)?;
+    drop(rx_scenario);
+    Ok(CrosslinkContactRequest {
+        link: LinkSpec {
+            tx: LinkEnd::SpacecraftAntenna {
+                trajectory: tx_trajectory,
+                comms: tx_comms,
+            },
+            transmitter: dto.transmitter,
+            rx: LinkEnd::SpacecraftAntenna {
+                trajectory: rx_trajectory,
+                comms: rx_comms,
+            },
+            receiver: dto.receiver,
+            bit_rate_bps: dto.bit_rate_bps,
+            required_ebn0_db: dto.required_ebn0_db,
+            rf_propagation,
+            modem,
+        },
+        occluders,
+        skimming_altitude_km: dto.skimming_altitude_km,
+        closure_threshold_db: dto.closure_threshold_db,
+        time_span,
+        sample_step_s,
+        central_mu_km3_s2,
+        access_config: access_config_into_core(dto.config),
+    })
+}
+
+/// One RAW contact window of a network edge report (`windows` entries;
+/// report windows stay RAW — schedule/contention gates surface only
+/// through the `closed` column).
+#[derive(Debug, Serialize)]
+pub struct NetworkWindowDto {
+    /// Window start epoch (TDB seconds past J2000).
+    pub start_et_s: f64,
+    /// Window end epoch (TDB seconds past J2000).
+    pub end_et_s: f64,
+    /// Window duration (seconds).
+    pub duration_s: f64,
+}
+
+/// One per-edge report of a `simulate-comms-network` response: identity,
+/// duplex echo, RAW windows, the lowered capacity/gate columns, and the
+/// marched integer-bit transfer series.
+#[derive(Debug, Serialize)]
+pub struct NetworkEdgeReportDto {
+    /// Transmitting node id.
+    pub from: String,
+    /// Receiving node id.
+    pub to: String,
+    /// Edge direction (`uplink` | `downlink` | `crosslink`, READ from
+    /// the embedded engine request).
+    pub direction: String,
+    /// Duplex echo of the request edge (the DTO JSON shape).
+    pub duplex: Value,
+    /// Number of RAW contact windows.
+    pub pass_count: usize,
+    /// RAW contact windows.
+    pub windows: Vec<NetworkWindowDto>,
+    /// Per-sample throughput-convention rate, bit/s.
+    pub rate_bps: Vec<f64>,
+    /// Per-sample drain-eligibility gate.
+    pub closed: Vec<bool>,
+    /// WHOLE bits the edge moved during each step (the single-rounding-
+    /// point integer-bit series; the final sample is always 0).
+    pub transferred_bits_step: Vec<u64>,
+    /// Exact sum of `transferred_bits_step`, whole bits.
+    pub total_transferred_bits: u64,
+}
+
+/// One per-(node, destination) buffer fill series (whole bits,
+/// state-at-sample).
+#[derive(Debug, Serialize)]
+pub struct NetworkBufferSeriesDto {
+    /// Node holding the buffer.
+    pub node: String,
+    /// FINAL destination keying the buffer.
+    pub destination: String,
+    /// Fill at each sim sample, whole bits.
+    pub fill_bits: Vec<u64>,
+}
+
+/// Per-destination delivery-latency totals (`latency_bit_steps_sum` is
+/// an EXACT `u128` accumulator and serializes as a DECIMAL STRING —
+/// exactness over convenience; every other bit total is a JSON `u64`).
+#[derive(Debug, Serialize)]
+pub struct NetworkLatencyDto {
+    /// FINAL destination these totals cover.
+    pub destination: String,
+    /// Total bits delivered to the destination's self-store.
+    pub delivered_bits: u64,
+    /// Minimum latency over delivered cohorts, steps (`null` when
+    /// nothing was delivered).
+    pub min_latency_steps: Option<u64>,
+    /// Maximum latency over delivered cohorts, steps (`null` when
+    /// nothing was delivered).
+    pub max_latency_steps: Option<u64>,
+    /// Exact sum of `bits * latency_steps` over delivered cohorts, as a
+    /// decimal string (`u128` — never rounded through a float).
+    pub latency_bit_steps_sum: String,
+    /// Mean latency, seconds (`null` when nothing was delivered).
+    pub mean_latency_s: Option<f64>,
+}
+
+/// One per-powered-node power report (the N4 transmit-gate telemetry).
+#[derive(Debug, Serialize)]
+pub struct NetworkPowerReportDto {
+    /// The powered node id.
+    pub node: String,
+    /// Battery energy at each sim sample, Wh (starts FULL — the frozen
+    /// C7 convention).
+    pub battery_wh: Vec<f64>,
+    /// Actual total load drawn during each step, W.
+    pub total_load_w: Vec<f64>,
+    /// Per-step transmit-suppression flag.
+    pub transmit_suppressed: Vec<bool>,
+    /// Minimum battery energy over the series, Wh.
+    pub min_battery_wh: f64,
+    /// Number of transmit-suppressed steps.
+    pub transmit_suppressed_steps: usize,
+}
+
+/// One scheduled Tx-to-Rx contact of the N4 contention report.
+#[derive(Debug, Serialize)]
+pub struct NetworkScheduledContactDto {
+    /// Transmitting node id.
+    pub tx_id: String,
+    /// Receiving node id.
+    pub rx_id: String,
+    /// Zero-based antenna index at the receiving node.
+    pub antenna_index: usize,
+    /// Scheduled contact start, absolute `et` seconds.
+    pub start_et_s: f64,
+    /// Scheduled contact end, absolute `et` seconds.
+    pub end_et_s: f64,
+    /// Antenna busy start (`start - setup_s`).
+    pub busy_start_et_s: f64,
+    /// Antenna busy end (`end + teardown_s`).
+    pub busy_end_et_s: f64,
+    /// Whether the contact was trimmed from its opportunity window.
+    pub trimmed: bool,
+    /// Mean achievable information rate over the opportunity, bit/s.
+    pub mean_rate_bps: f64,
+    /// Peak achievable information rate over the opportunity, bit/s.
+    pub peak_rate_bps: f64,
+    /// Scheduling priority of the placed opportunity.
+    pub priority: f64,
+    /// Scheduled volume, bits (`mean_rate_bps * (end - start)`).
+    pub scheduled_volume_bits: f64,
+}
+
+/// One rejected Tx-to-Rx opportunity of the N4 contention report.
+#[derive(Debug, Serialize)]
+pub struct NetworkRejectedOpportunityDto {
+    /// Transmitting node id.
+    pub tx_id: String,
+    /// Receiving node id.
+    pub rx_id: String,
+    /// Opportunity start, absolute `et` seconds.
+    pub start_et_s: f64,
+    /// Opportunity end, absolute `et` seconds.
+    pub end_et_s: f64,
+    /// Mean achievable information rate, bit/s.
+    pub mean_rate_bps: f64,
+    /// Peak achievable information rate, bit/s.
+    pub peak_rate_bps: f64,
+    /// Scheduling priority.
+    pub priority: f64,
+    /// Stable snake_case rejection reason (`no_free_antenna` |
+    /// `tx_node_busy` | `trim_below_floor`).
+    pub reason: String,
+}
+
+/// Build the `simulate-comms-network` output: ONE structured JSON object
+/// (no ndjson rows — the response is inherently nested, and duplicating
+/// its vectors into rows would violate the no-duplication convention;
+/// the `cr3bp`/`transfers` single-json precedent). Integer-bit totals
+/// are exact JSON integers; `latency_bit_steps_sum` is a decimal string
+/// (`u128`); float channels round-trip bitwise through serde_json's
+/// shortest-roundtrip formatting (the python/CLI parity oracle).
+fn build_simulate_comms_network_output(
+    response: &CommsNetworkSimulationResponse,
+    policy: &'static str,
+) -> Result<OperationOutput, CliError> {
+    let mut edges = Vec::with_capacity(response.edges.len());
+    for report in &response.edges {
+        // Exact integer sum (u128 accumulator, loud on the impossible
+        // u64 overflow — never a silent wrap or saturation).
+        let total: u128 = report
+            .transferred_bits_step
+            .iter()
+            .map(|&bits| u128::from(bits))
+            .sum();
+        let total_transferred_bits = u64::try_from(total).map_err(|_| {
+            CliError::runtime(format!(
+                "edge '{}' -> '{}' total transferred bits {total} overflows u64; the \
+                 integer-bit accounting contract was violated",
+                report.from, report.to
+            ))
+        })?;
+        edges.push(NetworkEdgeReportDto {
+            from: report.from.to_string(),
+            to: report.to.to_string(),
+            direction: report.direction.as_str().to_string(),
+            duplex: duplex_to_json(report.duplex),
+            pass_count: report.pass_count,
+            windows: report
+                .windows
+                .iter()
+                .map(|w| NetworkWindowDto {
+                    start_et_s: w.start_epoch_et,
+                    end_et_s: w.end_epoch_et,
+                    duration_s: w.duration_s,
+                })
+                .collect(),
+            rate_bps: report.rate_bps.clone(),
+            closed: report.closed.clone(),
+            transferred_bits_step: report.transferred_bits_step.clone(),
+            total_transferred_bits,
+        });
+    }
+
+    let buffers: Vec<NetworkBufferSeriesDto> = response
+        .buffer_series
+        .iter()
+        .map(|series| NetworkBufferSeriesDto {
+            node: series.node.to_string(),
+            destination: series.destination.to_string(),
+            fill_bits: series.fill_bits.clone(),
+        })
+        .collect();
+
+    let latency: Vec<NetworkLatencyDto> = response
+        .latency
+        .iter()
+        .map(|row| NetworkLatencyDto {
+            destination: row.destination.to_string(),
+            delivered_bits: row.delivered_bits,
+            min_latency_steps: row.min_latency_steps,
+            max_latency_steps: row.max_latency_steps,
+            latency_bit_steps_sum: row.latency_bit_steps_sum.to_string(),
+            mean_latency_s: row.mean_latency_s,
+        })
+        .collect();
+
+    let power: Vec<NetworkPowerReportDto> = response
+        .power
+        .iter()
+        .map(|report| NetworkPowerReportDto {
+            node: report.node.to_string(),
+            battery_wh: report.battery_wh.clone(),
+            total_load_w: report.total_load_w.clone(),
+            transmit_suppressed: report.transmit_suppressed.clone(),
+            min_battery_wh: report.min_battery_wh,
+            transmit_suppressed_steps: report.transmit_suppressed_steps,
+        })
+        .collect();
+
+    let schedule: Option<Value> = match &response.schedule {
+        None => None,
+        Some(report) => {
+            let contacts: Vec<NetworkScheduledContactDto> = report
+                .contacts
+                .iter()
+                .map(|c| NetworkScheduledContactDto {
+                    tx_id: c.tx_id.clone(),
+                    rx_id: c.rx_id.clone(),
+                    antenna_index: c.antenna_index,
+                    start_et_s: c.start_et_s,
+                    end_et_s: c.end_et_s,
+                    busy_start_et_s: c.busy_start_et_s,
+                    busy_end_et_s: c.busy_end_et_s,
+                    trimmed: c.trimmed,
+                    mean_rate_bps: c.mean_rate_bps,
+                    peak_rate_bps: c.peak_rate_bps,
+                    priority: c.priority,
+                    scheduled_volume_bits: c.scheduled_volume_bits,
+                })
+                .collect();
+            let rejected: Vec<NetworkRejectedOpportunityDto> = report
+                .rejected
+                .iter()
+                .map(|r| NetworkRejectedOpportunityDto {
+                    tx_id: r.opportunity.tx_id.clone(),
+                    rx_id: r.opportunity.rx_id.clone(),
+                    start_et_s: r.opportunity.start_et_s,
+                    end_et_s: r.opportunity.end_et_s,
+                    mean_rate_bps: r.opportunity.mean_rate_bps,
+                    peak_rate_bps: r.opportunity.peak_rate_bps,
+                    priority: r.opportunity.priority,
+                    reason: r.reason.as_str().to_string(),
+                })
+                .collect();
+            Some(json!({
+                "strategy_id": report.strategy_id,
+                "contacts": serde_json::to_value(contacts).map_err(CliError::from)?,
+                "rejected": serde_json::to_value(rejected).map_err(CliError::from)?,
+            }))
+        }
+    };
+
+    let summary = &response.summary;
+    let dropped_by_destination: Vec<Value> = summary
+        .dropped_bits_by_destination
+        .iter()
+        .map(|(destination, bits)| {
+            json!({ "destination": destination.to_string(), "dropped_bits": bits })
+        })
+        .collect();
+
+    let json = json!({
+        "ok": true,
+        "operation": "simulate-comms-network",
+        "policy": policy,
+        "sample_count": summary.sample_count,
+        "times_et_s": response.times_s,
+        "edges": serde_json::to_value(edges).map_err(CliError::from)?,
+        "buffers": serde_json::to_value(buffers).map_err(CliError::from)?,
+        "latency": serde_json::to_value(latency).map_err(CliError::from)?,
+        "power": serde_json::to_value(power).map_err(CliError::from)?,
+        "schedule": schedule,
+        "summary": {
+            "generated_bits": summary.generated_bits,
+            "delivered_bits": summary.delivered_bits,
+            "dropped_bits": summary.dropped_bits,
+            "in_transit_end_bits": summary.in_transit_end_bits,
+            "dropped_bits_by_destination": dropped_by_destination,
+            "sample_count": summary.sample_count,
+        },
+    });
+    Ok(OperationOutput::single(json))
+}
+
+/// Deserialize, lower, run, and shape the `simulate-comms-network`
+/// operation (N4): the multi-node store-and-forward network march over
+/// the [`CommsNetworkSimulationService`] domain seam.
+///
+/// Order: the shared structural checks FIRST (run must reject everything
+/// validate rejects), then per-edge engine lowering — each embedded
+/// propagation block runs [`PropagationService`] and the shared
+/// `time_span_et_s` / `sample_step_s` pair is copied into every engine
+/// request (the FROZEN one-shared-sim-grid rule holds by construction) —
+/// then node/demand/contention lowering, the core request validation
+/// (the single domain validation source: direction-vs-kind, duplex
+/// reverse pairs, power resolution, grid caps), and ONE deterministic
+/// service run.
+pub fn run_simulate_comms_network(
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    require_full_backend("simulate-comms-network", backend)?;
+    let dto: CommsNetworkDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    validate_network_structure(&dto)?;
+
+    let policy = routing_policy_into_core(dto.policy);
+    let policy_id = routing_policy_id(dto.policy);
+    let time_span = (dto.time_span_et_s[0], dto.time_span_et_s[1]);
+
+    // Nodes: buffers through the core constructor, optional C7 power
+    // blocks through the C7 lowering (spacecraft-only checked above).
+    let mut nodes = Vec::with_capacity(dto.nodes.len());
+    for (i, node) in dto.nodes.into_iter().enumerate() {
+        let mut buffers = Vec::with_capacity(node.buffers.len());
+        for (j, buffer) in node.buffers.iter().enumerate() {
+            let spec = network_buffer_into_core(buffer, &format!("/spec/nodes/{i}/buffers/{j}"))?;
+            buffers.push((buffer.destination.clone(), spec));
+        }
+        let power = node
+            .power
+            .map(|power| power_into_core(power, &format!("/spec/nodes/{i}/power")))
+            .transpose()?;
+        nodes.push(NetworkNodeRequest {
+            id: node.id,
+            kind: network_node_kind_into_core(node.kind),
+            buffers,
+            power,
+        });
+    }
+
+    // Edges: exactly one engine spec each (checked above); the embedded
+    // propagations run here, per-edge error paths throughout.
+    let mut edges = Vec::with_capacity(dto.edges.len());
+    for (i, edge) in dto.edges.into_iter().enumerate() {
+        let base = format!("/spec/edges/{i}");
+        let contact = match (edge.ground, edge.crosslink) {
+            (Some(ground), None) => {
+                NetworkEdgeContactRequest::Ground(network_ground_contact_into_core(
+                    ground,
+                    time_span,
+                    dto.sample_step_s,
+                    &format!("{base}/ground"),
+                    ctx,
+                )?)
+            }
+            (None, Some(crosslink)) => {
+                NetworkEdgeContactRequest::Crosslink(network_crosslink_contact_into_core(
+                    crosslink,
+                    time_span,
+                    dto.sample_step_s,
+                    &format!("{base}/crosslink"),
+                    ctx,
+                )?)
+            }
+            // Defensive: the exclusivity rule fired in
+            // `validate_network_structure`; never panic in transport
+            // code.
+            _ => {
+                return Err(CliError::validation(
+                    "provide exactly one of ground or crosslink per edge",
+                )
+                .at(&base));
+            }
+        };
+        edges.push(NetworkEdgeRequest {
+            from: edge.from,
+            to: edge.to,
+            contact,
+            schedule: edge.schedule.map(|intervals| {
+                intervals
+                    .into_iter()
+                    .map(|[start, end]| (start, end))
+                    .collect()
+            }),
+            duplex: duplex_into_core(edge.duplex),
+            priority: edge.priority,
+        });
+    }
+
+    // Demands (generation profiles re-lowered through the core
+    // validator — the single numeric source).
+    let mut demands = Vec::with_capacity(dto.demands.len());
+    for (i, demand) in dto.demands.into_iter().enumerate() {
+        let generation =
+            generation_into_core(demand.generation, &format!("/spec/demands/{i}/generation"))?;
+        demands.push(NetworkDemandRequest {
+            origin: demand.origin,
+            destination: demand.destination,
+            generation,
+        });
+    }
+
+    // Contention block (structural bounds checked above; the domain
+    // re-validates through `RxAntennaCapacity`).
+    let contention = dto.contention.map(|contention| NetworkContentionRequest {
+        receivers: contention
+            .receivers
+            .into_iter()
+            .map(|receiver| NetworkReceiverRequest {
+                node: receiver.node,
+                antenna_count: receiver.antenna_count,
+                setup_s: receiver.setup_s,
+                teardown_s: receiver.teardown_s,
+            })
+            .collect(),
+        min_contact_s: contention.min_contact_s,
+    });
+
+    // The core request validation (the single domain validation source),
+    // then ONE deterministic service run.
+    let request = CommsNetworkSimulationRequest {
+        nodes,
+        edges,
+        demands,
+        policy,
+        sim_step_s: dto.sim_step_s,
+        overhead_efficiency: dto.overhead_efficiency,
+        contention,
+    };
+    let validated = request
+        .validate()
+        .map_err(|e| CliError::from(e).at("/spec"))?;
+    let response =
+        CommsNetworkSimulationService::simulate(validated, ctx).map_err(CliError::from)?;
+    build_simulate_comms_network_output(&response, policy_id)
+}
+
+/// Cheap structural validate-time mirror of
+/// [`run_simulate_comms_network`] (no `Context`, no propagation): the
+/// shared structural checks, then per edge the RF-chain constructor
+/// lowerings, direction-resolved link-end resolution (ground edges — the
+/// [`validate_contact_link_ends`] single-terminal reuse, errors
+/// re-anchored at the edge), crosslink transmitter/receiver resolution,
+/// the RF-propagation window checks with the resolved-carrier
+/// cross-check, modem lowerings, and the structural propagation-block
+/// lowerings. `run` repeats these checks implicitly through the core
+/// request validation.
+fn validate_simulate_comms_network(spec: Value) -> Result<(), CliError> {
+    let dto: CommsNetworkDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    validate_network_structure(&dto)?;
+
+    for (i, edge) in dto.edges.into_iter().enumerate() {
+        let base = format!("/spec/edges/{i}");
+        match (edge.ground, edge.crosslink) {
+            (Some(ground), None) => {
+                let terminal = ground_terminal_into_core(
+                    ground.ground_terminal,
+                    &format!("{base}/ground/ground_terminal"),
+                )?;
+                let spacecraft_comms = comms_subsystem_into_core(
+                    ground.spacecraft_comms,
+                    &format!("{base}/ground/spacecraft_comms"),
+                )?;
+                let direction = direction_into_core(&ground.link.direction);
+                validate_contact_link_ends(
+                    &ground.link,
+                    direction,
+                    std::slice::from_ref(&terminal),
+                    &spacecraft_comms,
+                )
+                .map_err(|e| e.at(&format!("{base}/ground/link")))?;
+                let rf_config = validate_rf_propagation(ground.rf_propagation)
+                    .map_err(|e| e.at(&format!("{base}/ground/rf_propagation")))?;
+                // The transmitting end resolved above: cross-check the
+                // carrier against the RF model's validity windows.
+                let transmitter = match direction {
+                    LinkDirection::Downlink => {
+                        spacecraft_comms.transmitter(&ground.link.transmitter)
+                    }
+                    LinkDirection::Uplink => terminal.transmitter(&ground.link.transmitter),
+                    // Defensive: unreachable from JSON (LinkDirectionDto
+                    // has only uplink/downlink).
+                    LinkDirection::Crosslink => {
+                        return Err(CliError::validation(
+                            "ground edge link.direction must be 'uplink' or 'downlink'",
+                        )
+                        .at(&format!("{base}/ground/link/direction")));
+                    }
+                };
+                if let Some(transmitter) = transmitter {
+                    validate_rf_carrier(&rf_config, transmitter.frequency_hz())
+                        .map_err(|e| e.at(&format!("{base}/ground/rf_propagation")))?;
+                }
+                if let Some(modem) = ground.modem {
+                    modem_into_core(modem)?;
+                }
+                analysis_propagation_into_core(
+                    ground.propagation,
+                    &format!("{base}/ground/propagation"),
+                )?;
+            }
+            (None, Some(crosslink)) => {
+                let tx_comms = comms_subsystem_into_core(
+                    crosslink.tx_comms,
+                    &format!("{base}/crosslink/tx_comms"),
+                )?;
+                let rx_comms = comms_subsystem_into_core(
+                    crosslink.rx_comms,
+                    &format!("{base}/crosslink/rx_comms"),
+                )?;
+                if tx_comms.transmitter(&crosslink.transmitter).is_none() {
+                    return Err(CliError::validation(format!(
+                        "crosslink transmitter '{}' does not resolve in tx_comms (the \
+                         transmitting end)",
+                        crosslink.transmitter
+                    ))
+                    .at(&format!("{base}/crosslink/transmitter")));
+                }
+                if rx_comms.receiver(&crosslink.receiver).is_none() {
+                    return Err(CliError::validation(format!(
+                        "crosslink receiver '{}' does not resolve in rx_comms (the \
+                         receiving end)",
+                        crosslink.receiver
+                    ))
+                    .at(&format!("{base}/crosslink/receiver")));
+                }
+                let rf_config = validate_rf_propagation(crosslink.rf_propagation)
+                    .map_err(|e| e.at(&format!("{base}/crosslink/rf_propagation")))?;
+                if let Some(transmitter) = tx_comms.transmitter(&crosslink.transmitter) {
+                    validate_rf_carrier(&rf_config, transmitter.frequency_hz())
+                        .map_err(|e| e.at(&format!("{base}/crosslink/rf_propagation")))?;
+                }
+                if let Some(modem) = crosslink.modem {
+                    modem_into_core(modem)?;
+                }
+                analysis_propagation_into_core(
+                    crosslink.tx_propagation,
+                    &format!("{base}/crosslink/tx_propagation"),
+                )?;
+                analysis_propagation_into_core(
+                    crosslink.rx_propagation,
+                    &format!("{base}/crosslink/rx_propagation"),
+                )?;
+            }
+            // Defensive: the exclusivity rule fired in
+            // `validate_network_structure`.
+            _ => {
+                return Err(CliError::validation(
+                    "provide exactly one of ground or crosslink per edge",
+                )
+                .at(&base));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Canonical `simulate-comms-network` example (N4): the 3-node line
+/// `sc-a -ISL-> sc-b -downlink-> gs-eq` with every N4 feature
+/// exercised — a half-duplex ISL pair (shares 0.6/0.4, guard slack 0.0),
+/// a C7 power block on the relay `sc-b` (its two Tx-edge transmitters
+/// carry named transmit loads), and a contention block putting both the
+/// ground station and the ISL receiver `sc-b` under single-antenna
+/// contention with a 60 s trimming floor. The downlink carries the
+/// HIGHEST priority (3.0) so it wins `sc-b`'s exclusive transmit chain
+/// over the full-span reverse ISL, which is TRIMMED back to the free
+/// Tx time (`trimmed: true` in the schedule report — the min_contact_s
+/// floor path exercised for real). `sc-a` flies the shared circular
+/// LEO 30 degrees of phase
+/// ahead of `sc-b` (the line of sight clears the Earth limb by about
+/// 72 km, so the `earth` occluder is exercised without blocking), and
+/// `sc-a`'s constant-rate telemetry must store-and-forward through
+/// `sc-b` to reach the ground.
+fn simulate_comms_network_example() -> Value {
+    // The shared spacecraft RF chain: an X-band downlink transmitter
+    // plus a K-band ISL transmit/receive pair.
+    let spacecraft_comms = json!({
+        "antennas": [
+            {
+                "name": "hga",
+                "boresight_b": [0.0, 0.0, 1.0],
+                "reference_b": [1.0, 0.0, 0.0],
+                "pattern": {
+                    "type": "gaussian",
+                    "peak_gain_dbi": 27.0,
+                    "half_power_beamwidth_deg": 4.0
+                },
+                "polarization": "rhcp"
+            },
+            {
+                "name": "isl-ant",
+                "boresight_b": [0.0, 1.0, 0.0],
+                "reference_b": [1.0, 0.0, 0.0],
+                "pattern": {
+                    "type": "gaussian",
+                    "peak_gain_dbi": 30.0,
+                    "half_power_beamwidth_deg": 3.0
+                },
+                "polarization": "rhcp"
+            }
+        ],
+        "transmitters": [
+            {
+                "name": "x-tx",
+                "frequency_hz": 8.425e9,
+                "rf_power_w": 20.0,
+                "line_loss_db": 1.5,
+                "antenna": "hga"
+            },
+            {
+                "name": "isl-tx",
+                "frequency_hz": 23.0e9,
+                "rf_power_w": 5.0,
+                "line_loss_db": 1.0,
+                "antenna": "isl-ant"
+            }
+        ],
+        "receivers": [{
+            "name": "isl-rx",
+            "antenna": "isl-ant",
+            "noise": { "type": "system_noise_temperature", "temp_k": 500.0 },
+            "line_loss_db": 0.5
+        }]
+    });
+    // Equatorial station placed under the shared equatorial LEO's
+    // mid-span overhead pass (the example orbit never rises over a
+    // mid-latitude site): one ~394 s RF window near et 2500-2890 s.
+    let ground_terminal = json!({
+        "station": {
+            "id": "gs-eq",
+            "lat_deg": 0.0,
+            "lon_deg": -112.8,
+            "alt_km": 0.0,
+            "min_elevation_deg": 6.0
+        },
+        "antennas": [{
+            "name": "dish-34m",
+            "boresight_b": [0.0, 0.0, 1.0],
+            "reference_b": [1.0, 0.0, 0.0],
+            "pattern": {
+                "type": "parabolic",
+                "diameter_m": 34.0,
+                "aperture_efficiency": 0.7
+            },
+            "polarization": "rhcp"
+        }],
+        "receivers": [{
+            "name": "x-down",
+            "antenna": "dish-34m",
+            "noise": { "type": "system_noise_temperature", "temp_k": 21.0 },
+            "line_loss_db": 0.2
+        }]
+    });
+    // sc-a: the shared circular LEO, 30 degrees of phase ahead
+    // (position rotated by 30 deg in the orbit plane, velocity
+    // tangential — same speed 7.72585 km/s).
+    let mut propagation_a = crate::operations::analysis::leo_propagation_block();
+    propagation_a["initial_state"]["layout"]["position_km"] =
+        json!([5783.317646472482, 3339.0, 0.0]);
+    propagation_a["initial_state"]["layout"]["velocity_kms"] =
+        json!([-3.862925, 6.690782365828006, 0.0]);
+    let crosslink_a_to_b = json!({
+        "tx_propagation": propagation_a,
+        "tx_comms": spacecraft_comms,
+        "transmitter": "isl-tx",
+        "rx_propagation": crate::operations::analysis::leo_propagation_block(),
+        "rx_comms": spacecraft_comms,
+        "receiver": "isl-rx",
+        "bit_rate_bps": 2.0e6,
+        "required_ebn0_db": 4.4,
+        "occluders": ["earth"],
+        "closure_threshold_db": 0.0
+    });
+    let mut crosslink_b_to_a = crosslink_a_to_b.clone();
+    crosslink_b_to_a["tx_propagation"] = crate::operations::analysis::leo_propagation_block();
+    crosslink_b_to_a["rx_propagation"] = crosslink_a_to_b["tx_propagation"].clone();
+    json!({
+        "schema_version": "1",
+        "operation": "simulate-comms-network",
+        "spec": {
+            "nodes": [
+                {
+                    "id": "sc-a",
+                    "kind": "spacecraft",
+                    "buffers": [
+                        { "destination": "gs", "capacity_bits": 8_589_934_592u64 }
+                    ]
+                },
+                {
+                    "id": "sc-b",
+                    "kind": "spacecraft",
+                    "buffers": [
+                        { "destination": "gs", "capacity_bits": 8_589_934_592u64 }
+                    ],
+                    "power": {
+                        "solar_array": {
+                            "area_m2": 4.0,
+                            "cell_efficiency": 0.3,
+                            "pointing": { "type": "sun_tracking" }
+                        },
+                        "battery": {
+                            "capacity_wh": 200.0,
+                            "depth_of_discharge_limit": 0.6,
+                            "charge_efficiency": 0.95,
+                            "discharge_efficiency": 0.95
+                        },
+                        "loads": {
+                            "base_load_w": 20.0,
+                            "transmit_loads": [
+                                { "transmitter": "x-tx", "transmit_load_w": 60.0 },
+                                { "transmitter": "isl-tx", "transmit_load_w": 40.0 }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "id": "gs",
+                    "kind": "ground_station",
+                    "buffers": [
+                        { "destination": "gs" }
+                    ]
+                }
+            ],
+            "edges": [
+                {
+                    "from": "sc-a",
+                    "to": "sc-b",
+                    "crosslink": crosslink_a_to_b,
+                    "duplex": { "type": "half_duplex", "share": 0.6 },
+                    "priority": 2.0
+                },
+                {
+                    "from": "sc-b",
+                    "to": "sc-a",
+                    "crosslink": crosslink_b_to_a,
+                    "duplex": { "type": "half_duplex", "share": 0.4 },
+                    "priority": 1.5
+                },
+                {
+                    "from": "sc-b",
+                    "to": "gs",
+                    "ground": {
+                        "propagation": crate::operations::analysis::leo_propagation_block(),
+                        "ground_terminal": ground_terminal,
+                        "spacecraft_comms": spacecraft_comms,
+                        "link": {
+                            "direction": "downlink",
+                            "transmitter": "x-tx",
+                            "receiver": "x-down",
+                            "bit_rate_bps": 1.0e6,
+                            "required_ebn0_db": 4.4
+                        },
+                        "closure_threshold_db": 0.0
+                    },
+                    "duplex": { "type": "fdd" },
+                    "priority": 3.0
+                }
+            ],
+            "demands": [{
+                "origin": "sc-a",
+                "destination": "gs",
+                "generation": { "type": "constant_rate", "rate_bps": 2.0e5 }
+            }],
+            "policy": "greedy",
+            "contention": {
+                "receivers": [
+                    { "node": "gs", "antenna_count": 1, "setup_s": 60.0, "teardown_s": 60.0 },
+                    { "node": "sc-b", "antenna_count": 1 },
+                    { "node": "sc-a", "antenna_count": 1 }
+                ],
+                "min_contact_s": 60.0
+            },
+            "time_span_et_s": [0.0, 5400.0],
+            "sample_step_s": 60.0,
+            "overhead_efficiency": 0.96
+        }
+    })
+}
+
 // ── Validation ────────────────────────────────────────────────────────────────
 
 /// Validate a comms spec by running the cheap part of the lowering chain
@@ -3621,6 +5058,7 @@ pub fn validate(operation: &str, spec: Value) -> Result<(), CliError> {
         }
         "simulate-comms" => validate_simulate_comms(spec),
         "comms-schedule" => validate_comms_schedule(spec),
+        "simulate-comms-network" => validate_simulate_comms_network(spec),
         other => Err(CliError::unsupported(format!(
             "operation '{other}' is not a comms operation"
         ))),
@@ -3636,6 +5074,7 @@ pub fn example(operation: &str) -> Option<Value> {
         "comms-contacts" => Some(comms_contacts_example()),
         "simulate-comms" => Some(simulate_comms_example()),
         "comms-schedule" => Some(comms_schedule_example()),
+        "simulate-comms-network" => Some(simulate_comms_network_example()),
         _ => None,
     }
 }
@@ -7400,5 +8839,553 @@ mod tests {
         let out =
             build_simulate_comms_output(&minimal_response(), false).expect("output should build");
         assert_eq!(out.json["attitude_enabled"], json!(false));
+    }
+
+    // ── simulate-comms-network (N4) ──────────────────────────────────
+
+    use native_core::comms::{
+        TxRxOpportunity, TxRxRejectedOpportunity, TxRxRejectionReason, TxRxScheduledContact,
+        network::{
+            CommsNetworkSimulationSummary, DeliveryLatency, NetworkEdgeReport,
+            NetworkNodePowerReport, NetworkScheduleReport, NodeDestinationSeries, NodeId,
+        },
+    };
+
+    fn network_example_spec() -> Value {
+        simulate_comms_network_example()["spec"].clone()
+    }
+
+    fn expect_network_rejection(spec: Value, path_needle: &str, needles: &[&str]) {
+        let err = validate("simulate-comms-network", spec)
+            .expect_err("spec should be rejected by validate");
+        assert_eq!(err.kind, ErrorKind::Validation, "kind for {needles:?}");
+        let path = err.path.clone().unwrap_or_default();
+        assert!(
+            path.contains(path_needle),
+            "path '{path}' should contain '{path_needle}' (message: {})",
+            err.message
+        );
+        for needle in needles {
+            assert!(
+                err.message.contains(needle),
+                "message '{}' should contain '{needle}'",
+                err.message
+            );
+        }
+    }
+
+    /// MILESTONE KEY TEST (N4 transport): the canonical
+    /// `simulate-comms-network` example passes the full validate chain
+    /// (also auto-covered by `roundtrip_examples.rs`) and exercises
+    /// EVERY N4 surface feature — the half-duplex ISL pair, the C7
+    /// power block on the relay, and the contention block.
+    #[test]
+    fn simulate_comms_network_example_validates() {
+        let spec = network_example_spec();
+        assert_eq!(spec["edges"][0]["duplex"]["type"], json!("half_duplex"));
+        assert_eq!(spec["edges"][1]["duplex"]["type"], json!("half_duplex"));
+        assert!(
+            spec["nodes"][1]["power"].is_object(),
+            "the example powers the relay sc-b"
+        );
+        assert!(
+            spec["contention"]["receivers"].is_array(),
+            "the example carries a contention block"
+        );
+        validate("simulate-comms-network", spec)
+            .expect("canonical simulate-comms-network example should validate");
+    }
+
+    #[test]
+    fn network_rejects_edge_mode_exclusivity() {
+        // Both engine specs on one edge.
+        let mut spec = network_example_spec();
+        spec["edges"][2]["crosslink"] = spec["edges"][0]["crosslink"].clone();
+        expect_network_rejection(
+            spec,
+            "/spec/edges/2",
+            &["exactly one of ground or crosslink"],
+        );
+
+        // Neither engine spec.
+        let mut spec = network_example_spec();
+        spec["edges"][2]
+            .as_object_mut()
+            .expect("edge is an object")
+            .remove("ground");
+        expect_network_rejection(
+            spec,
+            "/spec/edges/2",
+            &["exactly one of ground or crosslink"],
+        );
+    }
+
+    #[test]
+    fn network_rejects_unknown_endpoints_and_duplicate_node_ids() {
+        let mut spec = network_example_spec();
+        spec["edges"][2]["to"] = json!("nowhere");
+        expect_network_rejection(
+            spec,
+            "/spec/edges/2/to",
+            &["'nowhere'", "does not name a registered node"],
+        );
+
+        let mut spec = network_example_spec();
+        spec["nodes"][1]["id"] = json!("sc-a");
+        expect_network_rejection(spec, "/spec/nodes/1/id", &["duplicate node id", "sc-a"]);
+
+        let mut spec = network_example_spec();
+        spec["demands"][0]["origin"] = json!("ghost");
+        expect_network_rejection(
+            spec,
+            "/spec/demands/0/origin",
+            &["'ghost'", "does not name a registered node"],
+        );
+
+        let mut spec = network_example_spec();
+        spec["demands"][0]["origin"] = json!("gs");
+        expect_network_rejection(
+            spec,
+            "/spec/demands/0",
+            &["origin and destination must differ"],
+        );
+    }
+
+    #[test]
+    fn network_rejects_bad_buffers() {
+        // Duplicate per-destination buffer key.
+        let mut spec = network_example_spec();
+        spec["nodes"][0]["buffers"]
+            .as_array_mut()
+            .expect("buffers is an array")
+            .push(json!({ "destination": "gs", "capacity_bits": 1024 }));
+        expect_network_rejection(
+            spec,
+            "/spec/nodes/0/buffers/1",
+            &["duplicate buffer destination", "gs"],
+        );
+
+        // The core BufferSpec rule: initial fill above a finite capacity.
+        let mut spec = network_example_spec();
+        spec["nodes"][0]["buffers"][0] =
+            json!({ "destination": "gs", "capacity_bits": 10, "initial_fill_bits": 20 });
+        expect_network_rejection(spec, "/spec/nodes/0/buffers/0", &["initial_fill_bits"]);
+    }
+
+    /// MILESTONE KEY TEST (N4 transport, the FROZEN reverse-pair rule
+    /// mirror): a half-duplex edge without a reverse edge, with a
+    /// non-half-duplex reverse, or with shares summing above 1.0 is
+    /// rejected naming the edge pair.
+    #[test]
+    fn network_rejects_half_duplex_pairing() {
+        // Missing reverse edge: drop the sc-b -> sc-a ISL.
+        let mut spec = network_example_spec();
+        spec["edges"].as_array_mut().expect("edges").remove(1);
+        expect_network_rejection(
+            spec,
+            "/spec/edges/0/duplex",
+            &["has no reverse edge", "half_duplex"],
+        );
+
+        // Reverse edge exists but declares fdd.
+        let mut spec = network_example_spec();
+        spec["edges"][1]["duplex"] = json!({ "type": "fdd" });
+        expect_network_rejection(
+            spec,
+            "/spec/edges/1/duplex",
+            &["reverse edge that does not declare half_duplex"],
+        );
+
+        // Shares sum above 1.0.
+        let mut spec = network_example_spec();
+        spec["edges"][1]["duplex"] = json!({ "type": "half_duplex", "share": 0.5 });
+        expect_network_rejection(
+            spec,
+            "/spec/edges/0/duplex/share",
+            &["must sum to at most 1.0", "0.6 + 0.5"],
+        );
+
+        // Share outside [0, 1].
+        let mut spec = network_example_spec();
+        spec["edges"][0]["duplex"] = json!({ "type": "half_duplex", "share": 1.5 });
+        expect_network_rejection(
+            spec,
+            "/spec/edges/0/duplex/share",
+            &["within [0.0, 1.0]", "1.5"],
+        );
+    }
+
+    /// MILESTONE KEY TEST (N4 transport, the FROZEN power conventions):
+    /// a power block on a ground node is rejected (ground Tx is
+    /// UNGATED), and a powered node whose Tx-edge transmitter lacks a
+    /// named transmit load is rejected naming the transmitter and edge.
+    #[test]
+    fn network_rejects_power_rules() {
+        // Power on the ground station.
+        let mut spec = network_example_spec();
+        spec["nodes"][2]["power"] = spec["nodes"][1]["power"].clone();
+        expect_network_rejection(
+            spec,
+            "/spec/nodes/2/power",
+            &["not a spacecraft", "ground Tx is ungated"],
+        );
+
+        // Drop the isl-tx transmit load: sc-b's Tx edge 1 (the reverse
+        // ISL) no longer resolves a load.
+        let mut spec = network_example_spec();
+        spec["nodes"][1]["power"]["loads"]["transmit_loads"] =
+            json!([{ "transmitter": "x-tx", "transmit_load_w": 60.0 }]);
+        expect_network_rejection(
+            spec,
+            "/spec/nodes/1/power/loads",
+            &["'isl-tx'", "transmit gate needs its load"],
+        );
+    }
+
+    #[test]
+    fn network_rejects_contention_rules() {
+        let mut spec = network_example_spec();
+        spec["contention"]["receivers"][0]["node"] = json!("ghost");
+        expect_network_rejection(
+            spec,
+            "/spec/contention/receivers/0/node",
+            &["'ghost'", "does not name a registered node"],
+        );
+
+        let mut spec = network_example_spec();
+        spec["contention"]["receivers"][1]["node"] = json!("gs");
+        expect_network_rejection(
+            spec,
+            "/spec/contention/receivers/1/node",
+            &["duplicate contention receiver node", "gs"],
+        );
+
+        let mut spec = network_example_spec();
+        spec["contention"]["receivers"][0]["antenna_count"] = json!(0);
+        expect_network_rejection(
+            spec,
+            "/spec/contention/receivers/0/antenna_count",
+            &["antenna_count"],
+        );
+
+        let mut spec = network_example_spec();
+        spec["contention"]["receivers"][0]["setup_s"] = json!(-1.0);
+        expect_network_rejection(
+            spec,
+            "/spec/contention/receivers/0/setup_s",
+            &["setup_s", "non-negative"],
+        );
+
+        let mut spec = network_example_spec();
+        spec["contention"]["min_contact_s"] = json!(0.0);
+        expect_network_rejection(
+            spec,
+            "/spec/contention/min_contact_s",
+            &["min_contact_s", "strictly positive"],
+        );
+    }
+
+    #[test]
+    fn network_rejects_bad_numbers() {
+        // Edge schedule interval with start >= end.
+        let mut spec = network_example_spec();
+        spec["edges"][2]["schedule"] = json!([[300.0, 300.0]]);
+        expect_network_rejection(spec, "/spec/edges/2/schedule/0", &["start < end"]);
+
+        // Non-finite edge priority (JSON has no NaN; use a string to
+        // hit serde, and a big-but-finite check via the share instead).
+        let mut spec = network_example_spec();
+        spec["edges"][0]["priority"] = json!(f64::MAX);
+        spec["edges"][1]["priority"] = json!(f64::MAX);
+        validate("simulate-comms-network", spec)
+            .expect("finite priorities validate (only non-finite rejects)");
+
+        // Bad overhead efficiency.
+        let mut spec = network_example_spec();
+        spec["overhead_efficiency"] = json!(1.5);
+        expect_network_rejection(spec, "/spec/overhead_efficiency", &["overhead_efficiency"]);
+
+        // Bad sim step.
+        let mut spec = network_example_spec();
+        spec["sim_step_s"] = json!(-30.0);
+        expect_network_rejection(spec, "/spec/sim_step_s", &["sim_step_s"]);
+
+        // Empty time span.
+        let mut spec = network_example_spec();
+        spec["time_span_et_s"] = json!([5400.0, 5400.0]);
+        expect_network_rejection(spec, "/spec/time_span_et_s", &["start < end"]);
+
+        // Non-positive crosslink bit rate.
+        let mut spec = network_example_spec();
+        spec["edges"][0]["crosslink"]["bit_rate_bps"] = json!(0.0);
+        expect_network_rejection(
+            spec,
+            "/spec/edges/0/crosslink/bit_rate_bps",
+            &["bit_rate_bps", "strictly positive"],
+        );
+
+        // Unknown crosslink occluder body.
+        let mut spec = network_example_spec();
+        spec["edges"][0]["crosslink"]["occluders"] = json!(["not-a-body"]);
+        expect_network_rejection(spec, "/spec/edges/0/crosslink/occluders", &["not-a-body"]);
+    }
+
+    #[test]
+    fn network_rejects_unresolved_chain_names() {
+        // Ground edge: receiver name unknown at the ground terminal.
+        let mut spec = network_example_spec();
+        spec["edges"][2]["ground"]["link"]["receiver"] = json!("no-such-rx");
+        expect_network_rejection(
+            spec,
+            "/spec/edges/2/ground/link",
+            &["'no-such-rx'", "does not resolve"],
+        );
+
+        // Crosslink edge: transmitter unknown in tx_comms.
+        let mut spec = network_example_spec();
+        spec["edges"][0]["crosslink"]["transmitter"] = json!("no-such-tx");
+        expect_network_rejection(
+            spec,
+            "/spec/edges/0/crosslink/transmitter",
+            &["'no-such-tx'", "does not resolve in tx_comms"],
+        );
+
+        // Crosslink edge: receiver unknown in rx_comms.
+        let mut spec = network_example_spec();
+        spec["edges"][1]["crosslink"]["receiver"] = json!("no-such-rx");
+        expect_network_rejection(
+            spec,
+            "/spec/edges/1/crosslink/receiver",
+            &["'no-such-rx'", "does not resolve in rx_comms"],
+        );
+    }
+
+    #[test]
+    fn network_rejects_unknown_fields_and_wrong_types() {
+        // Unknown top-level key (deny_unknown_fields).
+        let mut spec = network_example_spec();
+        spec["not_a_field"] = json!(1);
+        let err = validate("simulate-comms-network", spec).expect_err("unknown key rejected");
+        assert_eq!(err.path.as_deref(), Some("/spec"));
+
+        // Unknown duplex tag.
+        let mut spec = network_example_spec();
+        spec["edges"][0]["duplex"] = json!({ "type": "simplex" });
+        let err = validate("simulate-comms-network", spec).expect_err("unknown duplex rejected");
+        assert_eq!(err.path.as_deref(), Some("/spec"));
+
+        // Unknown policy string.
+        let mut spec = network_example_spec();
+        spec["policy"] = json!("fastest");
+        let err = validate("simulate-comms-network", spec).expect_err("unknown policy rejected");
+        assert_eq!(err.path.as_deref(), Some("/spec"));
+    }
+
+    #[test]
+    fn simulate_comms_network_run_requires_full_backend() {
+        let spice = NullSpice;
+        let registry = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &registry);
+        let err = run(
+            "simulate-comms-network",
+            network_example_spec(),
+            ctx,
+            Backend::AnalyticOnly,
+        )
+        .expect_err("the analytic backend must be rejected");
+        assert!(
+            err.message.contains("simulate-comms-network")
+                && err.message.contains("real SPICE backend"),
+            "unexpected message: {}",
+            err.message
+        );
+    }
+
+    /// MILESTONE KEY TEST (N4 transport output shaping, exact): a
+    /// synthetic domain response serializes with integer-bit totals as
+    /// EXACT JSON integers, the `u128` latency accumulator as a decimal
+    /// string, the duplex echo in the DTO JSON shape, the power and
+    /// schedule report blocks, and the frozen top-level keys.
+    #[test]
+    fn network_output_shaping_exact() {
+        let node = |name: &str| NodeId::new(name).expect("node id");
+        let window = AccessWindow {
+            start_epoch_et: 100.0,
+            end_epoch_et: 160.0,
+            duration_s: 60.0,
+            tca_epoch_et: 130.0,
+            tca_range_km: 1000.0,
+            max_elevation_rad: None,
+            observer_id: None,
+            target_id: None,
+        };
+        let response = CommsNetworkSimulationResponse {
+            times_s: vec![0.0, 60.0, 120.0],
+            edges: vec![NetworkEdgeReport {
+                from: node("sc-a"),
+                to: node("gs"),
+                direction: LinkDirection::Downlink,
+                windows: vec![window],
+                rate_bps: vec![0.0, 1.0e6, 1.0e6],
+                closed: vec![false, true, true],
+                transferred_bits_step: vec![0, 60_000_000, 0],
+                pass_count: 1,
+                duplex: Duplex::HalfDuplex {
+                    downlink_share: 0.75,
+                },
+            }],
+            buffer_series: vec![NodeDestinationSeries {
+                node: node("sc-a"),
+                destination: node("gs"),
+                fill_bits: vec![1024, 512, 0],
+            }],
+            latency: vec![DeliveryLatency {
+                destination: node("gs"),
+                delivered_bits: 60_000_000,
+                min_latency_steps: Some(1),
+                max_latency_steps: Some(2),
+                // Above u64::MAX: the string channel must stay exact.
+                latency_bit_steps_sum: (u64::MAX as u128) + 3,
+                mean_latency_s: Some(90.0),
+            }],
+            power: vec![NetworkNodePowerReport {
+                node: node("sc-a"),
+                battery_wh: vec![200.0, 199.5, 199.25],
+                total_load_w: vec![80.0, 20.0, 20.0],
+                transmit_suppressed: vec![false, true, false],
+                min_battery_wh: 199.25,
+                transmit_suppressed_steps: 1,
+            }],
+            schedule: Some(NetworkScheduleReport {
+                contacts: vec![TxRxScheduledContact {
+                    tx_id: "sc-a".to_string(),
+                    rx_id: "gs".to_string(),
+                    antenna_index: 0,
+                    start_et_s: 100.0,
+                    end_et_s: 160.0,
+                    busy_start_et_s: 40.0,
+                    busy_end_et_s: 220.0,
+                    trimmed: false,
+                    mean_rate_bps: 1.0e6,
+                    peak_rate_bps: 1.0e6,
+                    priority: 2.0,
+                    scheduled_volume_bits: 6.0e7,
+                    source_index: 0,
+                }],
+                rejected: vec![TxRxRejectedOpportunity {
+                    opportunity: TxRxOpportunity {
+                        tx_id: "sc-b".to_string(),
+                        rx_id: "gs".to_string(),
+                        start_et_s: 110.0,
+                        end_et_s: 150.0,
+                        mean_rate_bps: 5.0e5,
+                        peak_rate_bps: 6.0e5,
+                        priority: 1.0,
+                        source_index: 1,
+                    },
+                    reason: TxRxRejectionReason::NoFreeAntenna,
+                }],
+                strategy_id: "greedy-txrx-v1".to_string(),
+            }),
+            summary: CommsNetworkSimulationSummary {
+                dropped_bits_by_destination: vec![(node("gs"), 7)],
+                generated_bits: 60_001_031,
+                delivered_bits: 60_000_000,
+                dropped_bits: 7,
+                in_transit_end_bits: 1024,
+                sample_count: 3,
+            },
+        };
+        let out =
+            build_simulate_comms_network_output(&response, "greedy").expect("output should build");
+        assert!(out.rows.is_none(), "single-json output (no ndjson rows)");
+        let json = out.json;
+
+        assert_eq!(json["ok"], json!(true));
+        assert_eq!(json["operation"], json!("simulate-comms-network"));
+        assert_eq!(json["policy"], json!("greedy"));
+        assert_eq!(json["sample_count"], json!(3));
+        assert_eq!(json["times_et_s"], json!([0.0, 60.0, 120.0]));
+
+        // Edge report: identity, duplex echo, exact integer series.
+        let edge = &json["edges"][0];
+        assert_eq!(edge["from"], json!("sc-a"));
+        assert_eq!(edge["to"], json!("gs"));
+        assert_eq!(edge["direction"], json!("downlink"));
+        assert_eq!(
+            edge["duplex"],
+            json!({ "type": "half_duplex", "share": 0.75 })
+        );
+        assert_eq!(edge["pass_count"], json!(1));
+        assert_eq!(edge["windows"][0]["start_et_s"], json!(100.0));
+        assert_eq!(edge["transferred_bits_step"], json!([0, 60_000_000, 0]));
+        assert_eq!(edge["total_transferred_bits"], json!(60_000_000u64));
+
+        // Buffer series: exact whole-bit fills.
+        let buffer = &json["buffers"][0];
+        assert_eq!(buffer["node"], json!("sc-a"));
+        assert_eq!(buffer["destination"], json!("gs"));
+        assert_eq!(buffer["fill_bits"], json!([1024, 512, 0]));
+
+        // Latency: the u128 accumulator serializes as a decimal string.
+        let latency = &json["latency"][0];
+        assert_eq!(latency["delivered_bits"], json!(60_000_000u64));
+        assert_eq!(
+            latency["latency_bit_steps_sum"],
+            json!("18446744073709551618")
+        );
+        assert_eq!(latency["mean_latency_s"], json!(90.0));
+
+        // Power report.
+        let power = &json["power"][0];
+        assert_eq!(power["node"], json!("sc-a"));
+        assert_eq!(power["transmit_suppressed"], json!([false, true, false]));
+        assert_eq!(power["min_battery_wh"], json!(199.25));
+        assert_eq!(power["transmit_suppressed_steps"], json!(1));
+
+        // Schedule report: stable strategy id and snake_case reason.
+        let schedule = &json["schedule"];
+        assert_eq!(schedule["strategy_id"], json!("greedy-txrx-v1"));
+        assert_eq!(schedule["contacts"][0]["antenna_index"], json!(0));
+        assert_eq!(schedule["rejected"][0]["reason"], json!("no_free_antenna"));
+
+        // Summary: EXACT integer conservation channels.
+        let summary = &json["summary"];
+        assert_eq!(summary["generated_bits"], json!(60_001_031u64));
+        assert_eq!(summary["delivered_bits"], json!(60_000_000u64));
+        assert_eq!(summary["dropped_bits"], json!(7u64));
+        assert_eq!(summary["in_transit_end_bits"], json!(1024u64));
+        assert_eq!(
+            summary["dropped_bits_by_destination"][0],
+            json!({ "destination": "gs", "dropped_bits": 7 })
+        );
+    }
+
+    /// A response with no power/contention serializes `power` as an
+    /// empty array and `schedule` as null (empty-means-absent stays
+    /// distinguishable at the transport boundary).
+    #[test]
+    fn network_output_neutral_blocks() {
+        let response = CommsNetworkSimulationResponse {
+            times_s: vec![0.0],
+            edges: Vec::new(),
+            buffer_series: Vec::new(),
+            latency: Vec::new(),
+            power: Vec::new(),
+            schedule: None,
+            summary: CommsNetworkSimulationSummary {
+                dropped_bits_by_destination: Vec::new(),
+                generated_bits: 0,
+                delivered_bits: 0,
+                dropped_bits: 0,
+                in_transit_end_bits: 0,
+                sample_count: 1,
+            },
+        };
+        let out = build_simulate_comms_network_output(&response, "contact_graph_routing")
+            .expect("output should build");
+        assert_eq!(out.json["policy"], json!("contact_graph_routing"));
+        assert_eq!(out.json["power"], json!([]));
+        assert!(out.json["schedule"].is_null());
     }
 }

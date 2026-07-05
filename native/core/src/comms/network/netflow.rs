@@ -6,9 +6,13 @@
 //! conservation totals.
 //!
 //! FROZEN march per sample `i` (generalizes the N1 order — implementers
-//! MUST NOT diverge):
+//! MUST NOT diverge; the N4 POWER HOOKS interleave at the EXACT points
+//! named below — owner: P2-network-power-gating — and with
+//! `power: None` every executed float op stays bit-identical to N3):
 //! 1. record state-at-sample for every `(node, dest)` buffer + the
-//!    cumulative channels;
+//!    cumulative channels; N4 power hook: record each powered node's
+//!    battery state-at-sample (`NodePowerSeries::battery_wh`, starting
+//!    FULL at sample 0);
 //! 2. FINAL sample: per-edge transferred = 0, generation volume never
 //!    evaluated, stop;
 //! 3. per-demand generation via `graph::generated_bits_for_step`
@@ -20,8 +24,16 @@
 //!    generated bits (bits RECEIVED during step `i` are NOT
 //!    forwardable until `i + 1` — the ONE-HOP-PER-STEP
 //!    store-and-forward rule, matching the max-flow time-expanded arcs
-//!    `(u, i) -> (v, i + 1)`);
-//! 5. `policy.step_assignments(i, &snapshot, problem)`;
+//!    `(u, i) -> (v, i + 1)`); N4 power hook (BEFORE step 5): per
+//!    powered node compute `gate[node] =
+//!    transmit_gate_allows(battery, b, solar[i], base_load_w,
+//!    would_be_tx_load_w, step_s)` with `would_be_tx_load_w` = the sum
+//!    of `edge_transmit_loads_w` over the node's Tx edges whose step
+//!    capacity is non-zero (`capacities.bits[e][i] > 0` stands in for
+//!    the closure gate — a lowered grid carries capacity only on
+//!    closed samples);
+//! 5. `policy.step_assignments(i, &snapshot, problem)` (policies stay
+//!    power-unaware — the gate never enters the snapshot);
 //! 6. execute assignments IN RETURNED ORDER with live clamping:
 //!    transfer = `min(requested, remaining edge capacity bits[e][i],
 //!    remaining forwardable at (from, dest), remaining free space at
@@ -30,13 +42,26 @@
 //!    `policy.name()` and the step; `to == final destination` deposits
 //!    into the destination's self-keyed store and counts DELIVERED
 //!    with `latency_steps = (i + 1) - gen_step` (cohorts keep their
-//!    original `gen_step` across hops);
+//!    original `gen_step` across hops); N4 power hook (IN step 6): an
+//!    assignment on a Tx edge of a gate-OFF powered node live-clamps
+//!    to ZERO transferred bits (no new rounding point — power only
+//!    zeroes whole-step transfers, conservation stays EXACT);
 //! 7. `policy.observe_step(i, &executed)` with the ACTUAL clamped
-//!    transfers;
+//!    transfers (the CGR bookkeeping hook — power clamps feed back
+//!    here too);
 //! 8. drop-new overflow AFTER transfers: any `(node, dest)` fill above
 //!    capacity (only origins can overflow — transfers are
 //!    free-space-clamped) drops newest cohorts first, accumulated per
-//!    destination.
+//!    destination; N4 power hook (AFTER step 8): per powered node
+//!    `actual_load_w = base_load_w + sum(loads of Tx edges that
+//!    moved non-zero bits this step)`, then `b =
+//!    battery_step_wh(battery, b, solar[i] - actual_load_w, step_s)`
+//!    (the direct min/max
+//!    ASSIGNMENT clamp — the C6 lesson) and `transmit_suppressed[i]` =
+//!    gate OFF AND `would_be_tx_load_w > 0` AND the node had
+//!    forwardable bits for some destination
+//!    (`transmit_gate_allows` / `battery_step_wh` come from
+//!    `comms/simulation/power.rs` — NEVER reimplemented).
 //!
 //! FROZEN N3 conventions restated: INTEGER BITS; `bits_per_step`
 //! (`comms/network/channel.rs`) is the SINGLE rounding point (per-step
@@ -86,9 +111,13 @@ use crate::{
                 Contact, EdgeCapacityGrid, NetworkTopology, TrafficDemand, generated_bits_for_step,
             },
             node::{BufferCapacity, NodeId},
+            power::{NetworkPowerInput, NodePowerModel, NodePowerSeries},
             routing::{BufferSnapshot, EdgeAssignment, RoutingPolicy, RoutingProblem},
         },
-        simulation::flow::MAX_DATA_FLOW_SAMPLES,
+        simulation::{
+            flow::MAX_DATA_FLOW_SAMPLES,
+            power::{battery_step_wh, transmit_gate_allows},
+        },
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -112,6 +141,12 @@ pub struct NetworkFlowInput<'a> {
     /// Sim march step, seconds (grid time is `start + i * step_s` as
     /// the PRODUCT).
     pub step_s: f64,
+    /// Optional per-spacecraft-node power gating (SCAFFOLD-FROZEN N4
+    /// field, owner: P2-network-power-gating). `None` = ungated, and
+    /// every executed float op is bit-identical to the N3 march (the
+    /// P2 regression invariant). A plain reference field keeps the
+    /// input `Copy`.
+    pub power: Option<&'a NetworkPowerInput>,
 }
 
 /// Per-`(node, destination)` buffer-fill series, one value per sim
@@ -204,6 +239,10 @@ pub struct NetworkFlowOutput {
     /// destination — the march step 8), deterministic destination
     /// order; feeds the P6 per-destination summary.
     pub dropped_bits_by_destination: Vec<(NodeId, u64)>,
+    /// Per-powered-node power telemetry (SCAFFOLD-FROZEN N4 field,
+    /// owner: P2-network-power-gating), parallel to the power input's
+    /// node models; EMPTY when the input's `power` is `None`.
+    pub power_series: Vec<NodePowerSeries>,
     /// Scalar conservation totals (the EXACT `==` identity).
     pub totals: NetworkFlowTotals,
 }
@@ -222,15 +261,24 @@ impl NetworkFlowSim {
     ///
     /// # Errors
     ///
-    /// Defensive input re-validation (shape/cap re-guards), policy
-    /// errors (propagated loudly), and LOUD validation errors naming
-    /// `policy.name()` and the step on an out-of-range `edge_index` or
-    /// unregistered destination in an assignment.
+    /// Defensive input re-validation (shape/cap re-guards and — with
+    /// `power: Some` — the full [`NetworkPowerInput::validate`] rule
+    /// list), policy errors (propagated loudly), and LOUD validation
+    /// errors naming `policy.name()` and the step on an out-of-range
+    /// `edge_index` or unregistered destination in an assignment.
     pub fn run(
         input: &NetworkFlowInput<'_>,
         policy: &mut dyn RoutingPolicy,
     ) -> LeibnizResult<NetworkFlowOutput> {
         let mut state = MarchState::new(input)?;
+        // N4 power hooks: validate + seed the per-node power state.
+        // `None` = ungated — the march touches no power float op, so
+        // every executed float op is bit-identical to the N3 march
+        // (the P2 regression invariant).
+        let mut power_state = match input.power {
+            Some(power) => Some(PowerMarchState::new(power, input.topology)?),
+            None => None,
+        };
         let problem = RoutingProblem {
             topology: input.topology,
             capacities: input.capacities,
@@ -250,18 +298,27 @@ impl NetworkFlowSim {
         for i in 0..n {
             // (1) Record state-at-sample for every (node, dest) buffer
             // (the per-edge transfer channel is pushed by the step or
-            // the final-sample rule below).
+            // the final-sample rule below); N4 power hook: each powered
+            // node's battery state-at-sample (starts FULL at sample 0).
             for (fills, queue) in pair_fills.iter_mut().zip(state.pairs.values()) {
                 fills.push(queue.fill_bits);
+            }
+            if let Some(power) = power_state.as_mut() {
+                power.record_sample();
             }
             // (2) Final sample: per-edge transferred = 0, no step
             // follows and the generation volume is NEVER evaluated
             // (nothing accumulates it; its 2^53 bits_per_step bound
             // must not reject a run over a value the accounting never
-            // uses — the N1/C6 rule).
+            // uses — the N1/C6 rule); N4 power hook: the recorded load
+            // is the base load only and nothing is suppressed (the C7
+            // final-sample rule).
             if i == n - 1 {
                 for series in edge_transfers.iter_mut() {
                     series.push(0);
+                }
+                if let Some(power) = power_state.as_mut() {
+                    power.record_final_sample();
                 }
                 break;
             }
@@ -276,22 +333,240 @@ impl NetworkFlowSim {
             // excluded (delivered bits never move again).
             let forwardable = state.forwardable_map();
             let snapshot = BufferSnapshot::new(forwardable.clone());
+            // N4 power hook (BEFORE step 5): the per-node transmit
+            // gates for this step (ZOH — decided at step start, held
+            // across the step; policies stay unaware).
+            if let Some(power) = power_state.as_mut() {
+                power.compute_gates(i, input.capacities, input.step_s, &forwardable);
+            }
             // (5) The policy's forwarding decision for this step.
             let assignments = policy.step_assignments(i, &snapshot, &problem)?;
-            // (6) Execute IN RETURNED ORDER with live clamping.
-            let (executed, edge_moved) =
-                state.execute_assignments(i, &assignments, forwardable, policy.name())?;
+            // (6) Execute IN RETURNED ORDER with live clamping (+ the
+            // N4 zero clamp on gate-OFF declared Tx edges; the empty
+            // mask of an unpowered march gates nothing).
+            let edge_gate_off = power_state
+                .as_ref()
+                .map_or(&[][..], |power| power.edge_gate_off.as_slice());
+            let (executed, edge_moved) = state.execute_assignments(
+                i,
+                &assignments,
+                forwardable,
+                policy.name(),
+                edge_gate_off,
+            )?;
             // (7) Feed back the ACTUAL clamped transfers (the CGR
-            // volume-bookkeeping hook).
+            // volume-bookkeeping hook — power clamps feed back too).
             policy.observe_step(i, &executed);
             // (8) Drop-new overflow AFTER the step's transfers.
             state.apply_drop_new_overflow(i)?;
+            // N4 power hook (AFTER step 8): actual load from the edges
+            // that MOVED bits, battery update through the C7 homes,
+            // and the suppression flag.
+            if let Some(power) = power_state.as_mut() {
+                power.finish_step(i, &edge_moved, input.step_s);
+            }
             for (series, moved) in edge_transfers.iter_mut().zip(edge_moved) {
                 series.push(moved);
             }
         }
 
-        state.into_output(pair_fills, edge_transfers, input.step_s)
+        let power_series = power_state.map_or_else(Vec::new, PowerMarchState::into_series);
+        state.into_output(pair_fills, edge_transfers, input.step_s, power_series)
+    }
+}
+
+/// Live N4 power state of ONE powered spacecraft node: the validated
+/// model, its resolved node index, the running battery, the current
+/// step's gate decision, and the output series under construction.
+struct NodePowerState<'a> {
+    /// The validated node power model.
+    model: &'a NodePowerModel,
+    /// Positional index of the node in the topology (resolved once —
+    /// registration is guaranteed by `NetworkPowerInput::validate`).
+    node_index: usize,
+    /// Live battery state, Wh (starts FULL at `capacity_wh` — the
+    /// frozen C7 v1 convention).
+    battery_wh: f64,
+    /// The current step's transmit gate (the before-step-5 hook; held
+    /// across the whole step — ZOH).
+    gate_on: bool,
+    /// The current step's would-be transmit load, W: the declared Tx
+    /// edges with non-zero step capacity.
+    would_be_tx_load_w: f64,
+    /// Whether the node held forwardable bits for SOME destination at
+    /// the current step (feeds `transmit_suppressed`).
+    had_forwardable: bool,
+    /// Battery state-at-sample series, Wh (`NodePowerSeries` channel).
+    battery_series: Vec<f64>,
+    /// Actual per-step total load series, W.
+    load_series: Vec<f64>,
+    /// Per-step suppression flags.
+    suppressed_series: Vec<bool>,
+}
+
+/// Live N4 power-gating state of one march (present only when the
+/// input carries `power: Some`; with `None` the march touches none of
+/// these float ops — the bit-identical N3 regression invariant).
+///
+/// The hooks reuse `transmit_gate_allows` / `battery_step_wh` from the
+/// C7 home `comms/simulation/power.rs` VERBATIM — this layer adds only
+/// the per-node/per-edge bookkeeping (the frozen convention).
+struct PowerMarchState<'a> {
+    /// One state per powered node, parallel to the power input's
+    /// `nodes` (the output series order).
+    nodes: Vec<NodePowerState<'a>>,
+    /// Per-edge gate-OFF mask for the CURRENT step: `true` on the
+    /// DECLARED Tx edges (`edge_transmit_loads_w` entries) of gate-OFF
+    /// powered nodes — the step-6 live zero-clamp mask. An undeclared
+    /// Tx edge draws no transmit power and is never gated (the P4
+    /// service declares every Tx edge of a powered node).
+    edge_gate_off: Vec<bool>,
+}
+
+impl<'a> PowerMarchState<'a> {
+    /// Validate the power input against the topology (the full
+    /// `NetworkPowerInput::validate` rule list — ground nodes rejected,
+    /// Tx-edge/load/solar rules) and seed the live state: every battery
+    /// starts FULL (the frozen C7 v1 convention).
+    fn new(power: &'a NetworkPowerInput, topology: &NetworkTopology) -> LeibnizResult<Self> {
+        power.validate(topology, topology.sample_count)?;
+        let n = topology.sample_count;
+        let nodes = power
+            .nodes
+            .iter()
+            .map(|model| {
+                // Registered by the validation above — re-guarded, never
+                // trusted silently (the march convention).
+                let node_index = topology.node_index(&model.node).ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "network march powered node \"{}\" vanished from the topology \
+                         after validation",
+                        model.node
+                    ))
+                })?;
+                Ok(NodePowerState {
+                    model,
+                    node_index,
+                    battery_wh: model.battery.capacity_wh(),
+                    gate_on: true,
+                    would_be_tx_load_w: 0.0,
+                    had_forwardable: false,
+                    battery_series: Vec::with_capacity(n),
+                    load_series: Vec::with_capacity(n),
+                    suppressed_series: Vec::with_capacity(n),
+                })
+            })
+            .collect::<LeibnizResult<Vec<_>>>()?;
+        Ok(Self {
+            nodes,
+            edge_gate_off: vec![false; topology.edges.len()],
+        })
+    }
+
+    /// March step 1 power hook: battery state-at-sample (before any
+    /// update — mirrors the buffer fill recording; sample 0 is the
+    /// FULL battery).
+    fn record_sample(&mut self) {
+        for node in &mut self.nodes {
+            node.battery_series.push(node.battery_wh);
+        }
+    }
+
+    /// March step 2 power hook (final sample): no step follows — the
+    /// recorded load is the base load only and nothing is suppressed
+    /// (the C7 final-sample rule).
+    fn record_final_sample(&mut self) {
+        for node in &mut self.nodes {
+            node.load_series.push(node.model.base_load_w);
+            node.suppressed_series.push(false);
+        }
+    }
+
+    /// March before-step-5 power hook: per powered node `gate =
+    /// transmit_gate_allows(battery, b, solar[i], base_load_w,
+    /// would_be_tx_load_w, step_s)` with `would_be_tx_load_w` = the sum
+    /// of `edge_transmit_loads_w` over the node's declared Tx edges
+    /// whose step capacity is non-zero (`capacities.bits[e][i] > 0`
+    /// stands in for the closure gate — a lowered grid carries capacity
+    /// only on closed samples). Also latches which nodes hold
+    /// forwardable bits (feeds `transmit_suppressed`) and rebuilds the
+    /// per-edge gate-OFF mask.
+    fn compute_gates(
+        &mut self,
+        i: usize,
+        capacities: &EdgeCapacityGrid,
+        step_s: f64,
+        forwardable: &BTreeMap<(usize, NodeId), u64>,
+    ) {
+        self.edge_gate_off.fill(false);
+        for node in &mut self.nodes {
+            let mut would_be_tx_load_w = 0.0;
+            for &(edge_index, load_w) in &node.model.edge_transmit_loads_w {
+                // In range by validation; row length re-guarded by
+                // MarchState::new.
+                if capacities.bits[edge_index][i] > 0 {
+                    would_be_tx_load_w += load_w;
+                }
+            }
+            node.would_be_tx_load_w = would_be_tx_load_w;
+            node.had_forwardable = forwardable
+                .iter()
+                .any(|((node_index, _), &bits)| *node_index == node.node_index && bits > 0);
+            node.gate_on = transmit_gate_allows(
+                &node.model.battery,
+                node.battery_wh,
+                node.model.solar_input_w[i],
+                node.model.base_load_w,
+                would_be_tx_load_w,
+                step_s,
+            );
+            if !node.gate_on {
+                for &(edge_index, _) in &node.model.edge_transmit_loads_w {
+                    self.edge_gate_off[edge_index] = true;
+                }
+            }
+        }
+    }
+
+    /// March after-step-8 power hook: `actual_load_w = base_load_w +
+    /// sum(loads of declared Tx edges that moved > 0 bits this step)`,
+    /// then `b = battery_step_wh(battery, b, solar[i] - actual_load_w,
+    /// step_s)` (the direct min/max ASSIGNMENT clamp — the C6 lesson)
+    /// and `transmit_suppressed[i]` = gate OFF AND
+    /// `would_be_tx_load_w > 0` AND the node had forwardable bits for
+    /// some destination.
+    fn finish_step(&mut self, i: usize, edge_moved: &[u64], step_s: f64) {
+        for node in &mut self.nodes {
+            let mut actual_load_w = node.model.base_load_w;
+            for &(edge_index, load_w) in &node.model.edge_transmit_loads_w {
+                if edge_moved[edge_index] > 0 {
+                    actual_load_w += load_w;
+                }
+            }
+            node.battery_wh = battery_step_wh(
+                &node.model.battery,
+                node.battery_wh,
+                node.model.solar_input_w[i] - actual_load_w,
+                step_s,
+            );
+            node.load_series.push(actual_load_w);
+            node.suppressed_series
+                .push(!node.gate_on && node.would_be_tx_load_w > 0.0 && node.had_forwardable);
+        }
+    }
+
+    /// The output telemetry, parallel to the power input's node models
+    /// (the `NetworkFlowOutput::power_series` contract).
+    fn into_series(self) -> Vec<NodePowerSeries> {
+        self.nodes
+            .into_iter()
+            .map(|node| NodePowerSeries {
+                node: node.model.node.clone(),
+                battery_wh: node.battery_series,
+                total_load_w: node.load_series,
+                transmit_suppressed: node.suppressed_series,
+            })
+            .collect()
     }
 }
 
@@ -690,12 +965,20 @@ impl<'a> MarchState<'a> {
     /// ORDER with live clamping; returns the ACTUAL executed transfers
     /// (parallel to the assignments, bits clamped) and the per-edge
     /// moved totals for this step.
+    ///
+    /// `edge_gate_off` is the N4 per-edge power mask for THIS step: a
+    /// `true` edge (a declared Tx edge of a gate-OFF powered node)
+    /// live-clamps its assignments to ZERO transferred bits — power
+    /// only zeroes whole-step transfers, so conservation stays EXACT
+    /// (no new rounding point). The empty slice of an unpowered march
+    /// gates nothing.
     fn execute_assignments(
         &mut self,
         i: usize,
         assignments: &[EdgeAssignment],
         mut forwardable_remaining: BTreeMap<(usize, NodeId), u64>,
         policy_name: &str,
+        edge_gate_off: &[bool],
     ) -> LeibnizResult<(Vec<EdgeAssignment>, Vec<u64>)> {
         let edge_count = self.topology.edges.len();
         // Live per-edge remaining capacity for THIS step (bits[e][i]).
@@ -726,14 +1009,23 @@ impl<'a> MarchState<'a> {
             // Live clamping: requested, remaining edge capacity,
             // remaining forwardable at (from, dest) — 0 for an
             // unregistered or self-store pair — and remaining free
-            // space at (to, dest) — 0 for an unregistered pair.
+            // space at (to, dest) — 0 for an unregistered pair. The N4
+            // power hook (module header step 6): a gate-OFF declared
+            // Tx edge clamps the WHOLE step's transfer to zero (ZOH —
+            // the gate decision is held across the step; the zero is
+            // visible to the policy through observe_step).
+            let gated_off = edge_gate_off.get(e).copied().unwrap_or(false);
             let forwardable_bits = forwardable_remaining.get(&from_key).copied().unwrap_or(0);
             let free_bits = self.pairs.get(&to_key).map_or(0, CohortQueue::free_bits);
-            let transfer = assignment
-                .bits
-                .min(edge_remaining[e])
-                .min(forwardable_bits)
-                .min(free_bits);
+            let transfer = if gated_off {
+                0
+            } else {
+                assignment
+                    .bits
+                    .min(edge_remaining[e])
+                    .min(forwardable_bits)
+                    .min(free_bits)
+            };
             if transfer > 0 {
                 // Withdraw FIFO (oldest first) from the sender —
                 // cohorts keep their original gen_step across hops.
@@ -867,13 +1159,16 @@ impl<'a> MarchState<'a> {
 
     /// Assemble the output: buffer/edge series, per-destination latency
     /// and drop lists (deterministic BTree destination order,
-    /// zero-activity destinations included), and the EXACT conservation
-    /// totals. Seconds appear ONLY here (the reporting boundary).
+    /// zero-activity destinations included), the per-powered-node power
+    /// telemetry (empty for an unpowered march), and the EXACT
+    /// conservation totals. Seconds appear ONLY here (the reporting
+    /// boundary).
     fn into_output(
         self,
         pair_fills: Vec<Vec<u64>>,
         edge_transfers: Vec<Vec<u64>>,
         step_s: f64,
+        power_series: Vec<NodePowerSeries>,
     ) -> LeibnizResult<NetworkFlowOutput> {
         let mut in_transit_end_bits = 0_u64;
         let final_sample = self.topology.sample_count - 1;
@@ -921,6 +1216,7 @@ impl<'a> MarchState<'a> {
             edge_series,
             latency,
             dropped_bits_by_destination,
+            power_series,
             totals: NetworkFlowTotals {
                 generated_bits: self.generated_bits,
                 delivered_bits: self.delivered_bits,
@@ -1148,6 +1444,7 @@ mod tests {
                 contacts: &[],
                 demands: &[],
                 step_s: 1.0,
+                power: None,
             },
             policy,
         )
@@ -1538,6 +1835,7 @@ mod tests {
                     contacts: &[],
                     demands: &[],
                     step_s,
+                    power: None,
                 },
                 &mut TablePolicy::new(&[]),
             )
@@ -1635,6 +1933,7 @@ mod tests {
                     contacts: &[],
                     demands,
                     step_s: 1.0,
+                    power: None,
                 },
                 &mut TablePolicy::new(&[]),
             )
@@ -1682,5 +1981,286 @@ mod tests {
             run_line(&topology, &grid, &mut policy).expect("march should run")
         };
         assert_eq!(build(), build(), "replay must be bit-identical");
+    }
+
+    // -----------------------------------------------------------------
+    // N4 power hooks (gate, live clamp, battery telemetry)
+    // -----------------------------------------------------------------
+
+    /// Dyadic battery: capacity 100 Wh, DoD 0.5 (floor exactly 50 Wh),
+    /// both efficiencies 1.0 — with `step_s = 3600` every Wh op is
+    /// exact (`delta_wh == net_w`), so all power assertions hold
+    /// bit-exactly (the C7 test idiom).
+    fn dyadic_battery() -> crate::mission::power::BatterySpec {
+        crate::mission::power::BatterySpec::new(100.0, 0.5, 1.0, 1.0)
+            .expect("battery spec should build")
+    }
+
+    fn power_model(
+        name: &str,
+        base_load_w: f64,
+        loads: &[(usize, f64)],
+        solar_w: f64,
+        n: usize,
+    ) -> NodePowerModel {
+        NodePowerModel {
+            node: node(name),
+            battery: dyadic_battery(),
+            base_load_w,
+            edge_transmit_loads_w: loads.to_vec(),
+            solar_input_w: vec![solar_w; n],
+        }
+    }
+
+    fn run_powered(
+        topology: &NetworkTopology,
+        grid: &EdgeCapacityGrid,
+        policy: &mut dyn RoutingPolicy,
+        power: &NetworkPowerInput,
+        step_s: f64,
+    ) -> LeibnizResult<NetworkFlowOutput> {
+        NetworkFlowSim::run(
+            &NetworkFlowInput {
+                topology,
+                capacities: grid,
+                contacts: &[],
+                demands: &[],
+                step_s,
+                power: Some(power),
+            },
+            policy,
+        )
+    }
+
+    /// The frozen gate/clamp/telemetry closed form on the 3-node line:
+    /// sat-a's declared Tx edge transfers on step 0 (gate ON), the
+    /// projected floor breach gates every later step (whole-step ZERO
+    /// clamps, suppression flagged), and the battery/load series match
+    /// the hand-computed dyadic values bit-exactly.
+    #[test]
+    fn power_gate_clamps_declared_tx_edge_and_battery_tracks_closed_form() {
+        let n = 8;
+        let (topology, grid) = line_topology(
+            n,
+            finite(1_000_000, 50_000),
+            finite(1_000_000, 0),
+            [4_000, 4_000],
+        );
+        // base 2 W + Tx 30 W on edge 0; no solar; step 3600 s makes
+        // delta_wh == net_w exactly. Gate: step 0 projects 100 - 32 =
+        // 68 >= 50 (ON); step 1 projects 68 - 32 = 36 < 50 (OFF);
+        // gated steps drain the base load only (2 Wh/step).
+        let power = NetworkPowerInput {
+            nodes: vec![power_model("sat-a", 2.0, &[(0, 30.0)], 0.0, n)],
+        };
+        let mut policy = TablePolicy::new(&[((1, "gs"), 0), ((2, "gs"), 1)]);
+        let output = run_powered(&topology, &grid, &mut policy, &power, 3600.0)
+            .expect("powered march should run");
+
+        // Edge 0 moves only on step 0; B relays its receipt on step 1.
+        assert_eq!(
+            output.edge_series[0].transferred_bits_step,
+            vec![4_000, 0, 0, 0, 0, 0, 0, 0],
+            "the gate-OFF steps clamp the declared Tx edge to ZERO"
+        );
+        assert_eq!(
+            output.edge_series[1].transferred_bits_step,
+            vec![0, 4_000, 0, 0, 0, 0, 0, 0],
+            "the unpowered relay node stays ungated"
+        );
+        assert_eq!(output.totals.delivered_bits, 4_000);
+        assert_eq!(output.totals.in_transit_end_bits, 46_000);
+
+        // Power telemetry, bit-exact dyadic closed form.
+        assert_eq!(output.power_series.len(), 1);
+        let series = &output.power_series[0];
+        assert_eq!(series.node, node("sat-a"));
+        assert_eq!(
+            series.battery_wh,
+            vec![100.0, 68.0, 66.0, 64.0, 62.0, 60.0, 58.0, 56.0]
+        );
+        assert_eq!(
+            series.total_load_w,
+            vec![32.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+            "moved-edge loads on step 0, base only after (final = base)"
+        );
+        assert_eq!(
+            series.transmit_suppressed,
+            vec![false, true, true, true, true, true, true, false],
+            "suppressed = gate OFF with a would-be load and forwardable bits"
+        );
+
+        // The zero clamp is visible to the policy (observe_step).
+        assert_eq!(
+            policy.observed[1],
+            (1, vec![assignment(0, "gs", 0), assignment(1, "gs", 4_000)]),
+            "step 1: sat-a's clamp reported as an actual zero transfer"
+        );
+    }
+
+    /// `transmit_suppressed` needs ALL THREE conditions: a gate-OFF
+    /// step with a zero would-be load (no closed declared Tx edge —
+    /// sat-a) or without forwardable bits (sat-b) never flags.
+    #[test]
+    fn suppression_requires_would_be_load_and_forwardable_bits() {
+        let n = 4;
+        // Edge 0 capacity 0 everywhere (never closed); edge 1 open.
+        let (topology, grid) = line_topology(
+            n,
+            finite(1_000_000, 5_000),
+            finite(1_000_000, 0),
+            [0, 3_000],
+        );
+        let power = NetworkPowerInput {
+            nodes: vec![
+                // sat-a: base 100 W drains 100 -> 50 (floor) after one
+                // step, so the gate is OFF from step 1 — but its only
+                // declared edge is never closed (would_be = 0).
+                power_model("sat-a", 100.0, &[(0, 30.0)], 0.0, n),
+                // sat-b: a 1000 W transmitter always projects below the
+                // floor (gate OFF, would_be > 0) — but it never holds
+                // forwardable bits (edge 0 never delivers to it).
+                power_model("sat-b", 0.0, &[(1, 1_000.0)], 0.0, n),
+            ],
+        };
+        let mut policy = TablePolicy::new(&[((1, "gs"), 0), ((2, "gs"), 1)]);
+        let output = run_powered(&topology, &grid, &mut policy, &power, 3600.0)
+            .expect("powered march should run");
+
+        let sat_a = &output.power_series[0];
+        assert_eq!(sat_a.battery_wh, vec![100.0, 50.0, 50.0, 50.0]);
+        assert_eq!(sat_a.total_load_w, vec![100.0, 100.0, 100.0, 100.0]);
+        assert_eq!(
+            sat_a.transmit_suppressed,
+            vec![false; 4],
+            "zero would-be load (edge never closed) never flags"
+        );
+        let sat_b = &output.power_series[1];
+        assert_eq!(sat_b.battery_wh, vec![100.0, 100.0, 100.0, 100.0]);
+        assert_eq!(
+            sat_b.transmit_suppressed,
+            vec![false; 4],
+            "no forwardable bits never flags"
+        );
+        assert_eq!(output.totals.delivered_bits, 0);
+        assert_eq!(output.totals.in_transit_end_bits, 5_000);
+    }
+
+    /// An UNDECLARED Tx edge is never gated: a powered node whose
+    /// battery sits at the floor still relays over an edge missing
+    /// from `edge_transmit_loads_w` (it draws no transmit power — the
+    /// P4 service declares every Tx edge of a powered node).
+    #[test]
+    fn undeclared_tx_edge_is_never_gated() {
+        let n = 4;
+        let (topology, grid) = line_topology(
+            n,
+            finite(1_000_000, 9_000),
+            finite(1_000_000, 0),
+            [3_000, 3_000],
+        );
+        // sat-b powered with NO declared edges; base 100 W parks the
+        // battery at the floor after one step (gate OFF from step 1).
+        let power = NetworkPowerInput {
+            nodes: vec![power_model("sat-b", 100.0, &[], 0.0, n)],
+        };
+        let mut policy = TablePolicy::new(&[((1, "gs"), 0), ((2, "gs"), 1)]);
+        let output = run_powered(&topology, &grid, &mut policy, &power, 3600.0)
+            .expect("powered march should run");
+        assert_eq!(
+            output.edge_series[1].transferred_bits_step,
+            vec![0, 3_000, 3_000, 0],
+            "the undeclared downlink relays normally despite the OFF gate"
+        );
+        assert_eq!(
+            output.power_series[0].battery_wh,
+            vec![100.0, 50.0, 50.0, 50.0]
+        );
+        assert_eq!(
+            output.power_series[0].transmit_suppressed,
+            vec![false; 4],
+            "no declared edge means a zero would-be load"
+        );
+    }
+
+    /// With `power: None` the output carries no power series and every
+    /// flow channel equals a NEVER-gating powered run (abundant solar):
+    /// the power hooks change nothing but the telemetry.
+    #[test]
+    fn power_none_matches_never_gating_powered_run() {
+        let n = 10;
+        let build_inputs =
+            || line_topology(n, finite(50_000, 12_345), finite(4_000, 0), [3_000, 2_000]);
+        let (topology, grid) = build_inputs();
+
+        let mut policy = TablePolicy::new(&[((1, "gs"), 0), ((2, "gs"), 1)]);
+        let ungated = run_line(&topology, &grid, &mut policy).expect("march should run");
+        assert!(ungated.power_series.is_empty(), "power: None -> no series");
+
+        // Abundant solar: the gate never trips.
+        let power = NetworkPowerInput {
+            nodes: vec![power_model("sat-a", 2.0, &[(0, 30.0)], 1.0e6, n)],
+        };
+        let mut policy = TablePolicy::new(&[((1, "gs"), 0), ((2, "gs"), 1)]);
+        let powered = run_powered(&topology, &grid, &mut policy, &power, 1.0)
+            .expect("powered march should run");
+        assert_eq!(powered.buffer_series, ungated.buffer_series);
+        assert_eq!(powered.edge_series, ungated.edge_series);
+        assert_eq!(powered.latency, ungated.latency);
+        assert_eq!(
+            powered.dropped_bits_by_destination,
+            ungated.dropped_bits_by_destination
+        );
+        assert_eq!(powered.totals, ungated.totals);
+        assert_eq!(powered.power_series.len(), 1);
+        assert_eq!(
+            powered.power_series[0].transmit_suppressed,
+            vec![false; n],
+            "the never-tripping gate suppresses nothing"
+        );
+    }
+
+    /// The power input is validated at the march boundary: a ground
+    /// node model and a stranger node reject loudly naming the field
+    /// (the full rule matrix lives in `power::tests`).
+    #[test]
+    fn powered_march_validates_the_power_input() {
+        let (topology, grid) = line_topology(4, finite(1_000, 0), finite(1_000, 0), [100, 100]);
+        let power = NetworkPowerInput {
+            nodes: vec![power_model("gs", 0.0, &[], 0.0, 4)],
+        };
+        expect_validation_error(
+            run_powered(&topology, &grid, &mut TablePolicy::new(&[]), &power, 1.0),
+            &["nodes[0].node", "gs", "Spacecraft", "UNGATED"],
+        );
+        let power = NetworkPowerInput {
+            nodes: vec![power_model("nowhere", 0.0, &[], 0.0, 4)],
+        };
+        expect_validation_error(
+            run_powered(&topology, &grid, &mut TablePolicy::new(&[]), &power, 1.0),
+            &["nodes[0].node", "nowhere", "not a registered"],
+        );
+    }
+
+    /// Bit-identical replay WITH active gating: two independent powered
+    /// marches compare equal with `==` on the full output (power
+    /// telemetry included).
+    #[test]
+    fn powered_march_deterministic_replay_bit_identical() {
+        let build = || {
+            let n = 10;
+            let (topology, grid) =
+                line_topology(n, finite(50_000, 12_345), finite(4_000, 0), [3_000, 2_000]);
+            let power = NetworkPowerInput {
+                nodes: vec![
+                    power_model("sat-a", 2.0, &[(0, 30.0)], 10.0, n),
+                    power_model("sat-b", 1.0, &[(1, 40.0)], 5.0, n),
+                ],
+            };
+            let mut policy = TablePolicy::new(&[((1, "gs"), 0), ((2, "gs"), 1)]);
+            run_powered(&topology, &grid, &mut policy, &power, 3600.0)
+                .expect("powered march should run")
+        };
+        assert_eq!(build(), build(), "powered replay must be bit-identical");
     }
 }

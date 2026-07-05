@@ -23,19 +23,31 @@
 //!   information bit rate);
 //! - time is TDB `et` seconds past J2000; rates are bit/s;
 //! - FULLY DETERMINISTIC — no RNG anywhere in the scheduling layer.
+//!
+//! The N4 layer (`txrx`) generalizes the C8 core from (spacecraft x
+//! ground antenna) to any (Tx node x Rx antenna) — ISL antenna
+//! contention included; `scheduler::GreedyPriorityScheduler` becomes a
+//! BIT-IDENTICAL thin wrapper over `txrx::GreedyTxRxScheduler` (owner:
+//! P3-txrx-scheduler).
 
 pub mod batch;
 pub mod metrics;
 pub mod opportunity;
 pub mod scheduler;
+pub mod txrx;
 
 pub use batch::{
     ContactBatchItem, ContactBatchItemResult, ContactBatchResponse, ContactBatchService,
     ContactItemResponse, MAX_CONTACT_BATCH_SIZE, opportunities_from_windows,
+    window_mean_peak_rates,
 };
 pub use metrics::{ScheduleMetrics, SpacecraftVolume, StationUtilization};
 pub use opportunity::ContactOpportunity;
 pub use scheduler::{
     ContactScheduler, GreedyPriorityScheduler, RejectedOpportunity, RejectionReason, Schedule,
     ScheduledContact, StationCapacity,
+};
+pub use txrx::{
+    GreedyTxRxScheduler, RxAntennaCapacity, TxRxOpportunity, TxRxRejectedOpportunity,
+    TxRxRejectionReason, TxRxSchedule, TxRxScheduledContact,
 };

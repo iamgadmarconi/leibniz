@@ -452,14 +452,24 @@ fn validate_slot_spec(label: &str, spec: &DirectedFlowSpec<'_>) -> LeibnizResult
     Ok(())
 }
 
-/// FROZEN duplex allocation rule (module header): per-step transmit time
-/// `(first_s, second_s)` from the duplex scheme and the two closure
-/// gates at the step-start sample. `Fdd` grants each slot the full step
-/// independently; `HalfDuplex` shares it — `downlink_share` is the
-/// FIRST slot's share (the downlink in the N1 wrapper): BOTH closed:
+/// FROZEN duplex allocation rule — THE SINGLE HOME (module header,
+/// promoted `pub` for N4): per-step transmit time `(first_s, second_s)`
+/// from the duplex scheme and the two closure gates at the step-start
+/// sample. `Fdd` grants each slot the full step independently;
+/// `HalfDuplex` shares it — `downlink_share` is the FIRST slot's share
+/// (the downlink in the N1 wrapper; on an N-node edge the DECLARING
+/// edge's own share — see `graph::lower_capacities`): BOTH closed:
 /// `step_s * share` first / `step_s * (1 - share)` second; exactly ONE
 /// closed: the full step to it; NEITHER: zero.
-fn allocated_transmit_time_s(
+///
+/// N4 promotion note: this function is the ONE allocation rule for
+/// every duplex consumer — the N1/N2 pair marches keep calling it
+/// (bit-identical) and the N4 duplex-aware `graph::lower_capacities`
+/// calls it with the edge's own / reverse-edge closure gates. The
+/// allocation modifies the SECONDS argument fed into `bits_per_step`
+/// BEFORE the floor — `bits_per_step` stays the single rounding point;
+/// never re-derive or post-floor this rule.
+pub fn allocated_transmit_time_s(
     duplex: Duplex,
     step_s: f64,
     first_closed: bool,
@@ -898,6 +908,45 @@ mod tests {
             vec![1000, 1000, 1000, 1000, 700, 400]
         );
         assert_exact_conservation(&series, "downlink");
+    }
+
+    /// Direct sweep of the promoted pub N4 seam
+    /// [`allocated_transmit_time_s`] (THE single-home allocation rule
+    /// — the N1/N2 pair marches and the N4 `graph::lower_capacities`
+    /// both call it): `Fdd` grants both slots the FULL step regardless
+    /// of the gates; `HalfDuplex` splits `(step * share, step * (1 -
+    /// share))` when both are closed, grants exactly-one-closed the
+    /// full step, and neither-closed nothing. Exact `==` — dyadic
+    /// factors, no float tolerance.
+    #[test]
+    fn allocated_transmit_time_matrix_exact() {
+        let step_s = 10.0;
+        for gates in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(
+                allocated_transmit_time_s(Duplex::Fdd, step_s, gates.0, gates.1),
+                (step_s, step_s),
+                "Fdd gates {gates:?}"
+            );
+        }
+        let half = Duplex::HalfDuplex {
+            downlink_share: 0.75,
+        };
+        assert_eq!(
+            allocated_transmit_time_s(half, step_s, true, true),
+            (7.5, 2.5)
+        );
+        assert_eq!(
+            allocated_transmit_time_s(half, step_s, true, false),
+            (10.0, 0.0)
+        );
+        assert_eq!(
+            allocated_transmit_time_s(half, step_s, false, true),
+            (0.0, 10.0)
+        );
+        assert_eq!(
+            allocated_transmit_time_s(half, step_s, false, false),
+            (0.0, 0.0)
+        );
     }
 
     /// FROZEN half-duplex allocation rule: both closed splits the step

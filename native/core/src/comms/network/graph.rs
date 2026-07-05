@@ -21,8 +21,14 @@
 //! - Directions (FROZEN): uplink = ground to space, downlink = space
 //!   to ground, crosslink = space to space; every edge's direction is
 //!   checked against its endpoint node kinds.
-//! - No `Duplex`, no power, no antenna contention in the N-node layer
-//!   (N4): each directed edge is independent — FDD semantics.
+//! - N4 duplex enters the N-node layer HERE, statically at
+//!   capacity-lowering time ([`lower_capacities`] takes a `duplexes`
+//!   slice parallel to the edges; [`validate_duplexes`] enforces the
+//!   FROZEN reverse-pair rule; [`reverse_edge_index`] is the
+//!   deterministic pairing home). Power gating is DYNAMIC and lives in
+//!   the march (`comms/network/netflow.rs` + `comms/network/power.rs`);
+//!   antenna contention lives at the service seam
+//!   (`comms/scheduling/txrx.rs`).
 //! - Errors via `LeibnizError::validation` naming the field, never
 //!   silent clamps; fully deterministic (`BTreeMap` everywhere, no
 //!   RNG, no `HashMap`) — bit-identical replay is a REQUIRED test
@@ -39,7 +45,8 @@ use crate::{
     comms::{
         link::budget::LinkDirection,
         network::{
-            channel::{DirectedChannel, bits_per_step},
+            channel::{DirectedChannel, Duplex, bits_per_step},
+            flow::allocated_transmit_time_s,
             node::{BufferSpec, NodeId, NodeKind},
         },
         simulation::{flow::MAX_DATA_FLOW_SAMPLES, profile::DataGenerationProfile},
@@ -274,7 +281,7 @@ impl NetworkTopology {
 
     /// Static hop-distance table over the EVER-CLOSED edge set
     /// (`[from_index][to_index]`, BFS, `None` = unreachable,
-    /// deterministic) — the greedy policy's static distance table.
+    /// deterministic).
     ///
     /// An edge participates iff ANY sample of its `closed` series is
     /// `true` (the ever-closed set — time-independent by design; the
@@ -285,13 +292,82 @@ impl NetworkTopology {
     /// [`NetworkTopology::new`]; reachable only by mutating the public
     /// fields) are ignored here — downstream consumers re-validate at
     /// their own boundaries.
+    ///
+    /// NOTE: forwarding wants
+    /// [`NetworkTopology::active_hop_distances`] — an edge can be
+    /// closed at every sample yet carry ZERO whole-bit capacity at
+    /// every sample (a half-duplex share-0 direction, a rate flooring
+    /// to zero bits per step), and such an edge must never shorten a
+    /// forwarding distance it cannot serve.
     pub fn hop_distances(&self) -> Vec<Vec<Option<usize>>> {
+        self.hop_distances_where(|edge, _| edge.closed.iter().any(|&closed| closed))
+    }
+
+    /// Static hop-distance table over the EVER-ACTIVE edge set
+    /// (`[from_index][to_index]`, BFS, `None` = unreachable,
+    /// deterministic) — the greedy policy's static distance table.
+    ///
+    /// An edge participates iff ANY sample is ACTIVE — non-zero
+    /// whole-bit capacity on a closed sample, exactly the
+    /// [`contact_plan`] run-membership rule (`bits[e][i] > 0 &&
+    /// closed[i]`; a grid lowered by [`lower_capacities`] already
+    /// implies the closure — non-zero capacity only exists on closed
+    /// samples — the explicit AND keeps hand-built grids honest). An
+    /// ever-closed edge whose every closed sample lowers to ZERO bits
+    /// (the N4 half-duplex share-0 direction, a rate flooring below
+    /// one bit per step) is EXCLUDED: it can never move a bit, so it
+    /// must not shorten any hop distance — a strict-progress policy
+    /// would otherwise starve routable bits behind it forever.
+    ///
+    /// # Errors
+    ///
+    /// `LeibnizError::validation` naming the field: a grid whose edge
+    /// count or per-edge lengths disagree with the topology (defensive
+    /// re-checks — the fields are public).
+    pub fn active_hop_distances(
+        &self,
+        capacities: &EdgeCapacityGrid,
+    ) -> LeibnizResult<Vec<Vec<Option<usize>>>> {
+        if capacities.bits.len() != self.edges.len() {
+            return Err(LeibnizError::validation(format!(
+                "network active_hop_distances capacities cover {} edges but the \
+                 topology has {} — the grid must be lowered from THIS topology",
+                capacities.bits.len(),
+                self.edges.len()
+            )));
+        }
+        for (e, edge_bits) in capacities.bits.iter().enumerate() {
+            if edge_bits.len() != self.sample_count {
+                return Err(LeibnizError::validation(format!(
+                    "network active_hop_distances capacities.bits[{e}] length {} must \
+                     equal the topology sample_count {}",
+                    edge_bits.len(),
+                    self.sample_count
+                )));
+            }
+        }
+        Ok(self.hop_distances_where(|edge, e| {
+            capacities.bits[e]
+                .iter()
+                .zip(&edge.closed)
+                .any(|(&step_bits, &closed)| step_bits > 0 && closed)
+        }))
+    }
+
+    /// The shared BFS core of [`NetworkTopology::hop_distances`] and
+    /// [`NetworkTopology::active_hop_distances`]: the participation
+    /// predicate (over the edge and its index) selects the edge set,
+    /// everything else is identical.
+    fn hop_distances_where(
+        &self,
+        participates: impl Fn(&DirectedChannel, usize) -> bool,
+    ) -> Vec<Vec<Option<usize>>> {
         let n = self.nodes.len();
-        // Adjacency over the ever-closed edge set, edge-index order
+        // Adjacency over the participating edge set, edge-index order
         // (deterministic; duplicates are harmless to BFS).
         let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for edge in &self.edges {
-            if !edge.closed.iter().any(|&closed| closed) {
+        for (e, edge) in self.edges.iter().enumerate() {
+            if !participates(edge, e) {
                 continue;
             }
             if let (Some(from_index), Some(to_index)) =
@@ -391,31 +467,69 @@ pub struct EdgeCapacityGrid {
 }
 
 /// Lower a topology's edge series into the per-step integer-bit
-/// [`EdgeCapacityGrid`] (SCAFFOLD-FROZEN signature, owner:
-/// P1-network-graph).
+/// [`EdgeCapacityGrid`] (SCAFFOLD-FROZEN N4 signature, owner:
+/// P1-duplex-capacity).
 ///
-/// FROZEN rule: `bits[e][i] = bits_per_step(rate_bps[i], step_s)` when
-/// `closed[i]`, else 0; index `n - 1` is FORCED 0 (no step follows the
-/// final sample — the march records state there and stops).
-/// `bits_per_step` (`comms/network/channel.rs`) stays THE single
-/// rounding point.
+/// `duplexes` is a parallel slice to `topology.edges` (one flag per
+/// directed edge — a PARALLEL slice, never a `DirectedChannel` field).
+///
+/// FROZEN N3 rule (unchanged, the `Fdd` path — asserted bit-identical
+/// to the N3 all-`Fdd` output by the P1 regression): `bits[e][i] =
+/// bits_per_step(rate_bps[i], step_s)` when `closed[i]`, else 0; index
+/// `n - 1` is FORCED 0 (no step follows the final sample — the march
+/// records state there and stops).
+///
+/// FROZEN N4 duplex rule (owner: P1-duplex-capacity): duplex is applied
+/// STATICALLY here at capacity-lowering time (the allocation depends
+/// only on the two directions' closed flags, never on march state). For
+/// an edge `e` with `Duplex::HalfDuplex { downlink_share: s }`:
+/// `bits[e][i] = bits_per_step(rate_bps[i],
+/// allocated_transmit_time_s(duplex, step_s, this_closed, reverse_closed).0)`
+/// where `this_closed = edges[e].closed[i]` and `reverse_closed` is the
+/// closure gate of the reverse edge ([`reverse_edge_index`]; `false`
+/// when no reverse edge exists — unreachable past
+/// [`validate_duplexes`], so a directly driven unpaired edge keeps the
+/// full step while its own gate holds). The FROZEN N4 reading:
+/// `downlink_share` on an N-node edge is THE DECLARING EDGE'S OWN
+/// transmit-time fraction of the shared step when BOTH directions are
+/// closed; exactly-one-closed gets the FULL step; `Fdd` edges keep the
+/// full step (bit-identical to the N3 output). The allocation modifies
+/// the SECONDS argument BEFORE the floor — `bits_per_step`
+/// (`comms/network/channel.rs`) stays THE single rounding point; never
+/// post-floor.
+///
+/// The FROZEN pairing rule ([`validate_duplexes`]) is NOT re-run here
+/// (the service seam validates at topology build); only the per-flag
+/// scalar rule is re-checked defensively so a junk share can never
+/// inflate the allocated seconds silently.
 ///
 /// # Errors
 ///
 /// `LeibnizError::validation` naming the field: a non-finite or
-/// non-positive `step_s`; a topology whose edge series no longer match
-/// its `sample_count` or fail `validate_shape()` (defensive re-checks —
-/// the fields are public, this seam never trusts silently); a
-/// `rate_bps[i] * step_s` product beyond `2^53` (the f64 exact-integer
-/// bound, propagated from the single rounding point naming the edge and
-/// sample).
+/// non-positive `step_s`; a `duplexes` slice whose length differs from
+/// `topology.edges`; an out-of-range `HalfDuplex` share (defensive
+/// `Duplex::validate` re-check naming the edge); a topology whose edge
+/// series no longer match its `sample_count` or fail `validate_shape()`
+/// (defensive re-checks — the fields are public, this seam never trusts
+/// silently); a `rate_bps[i] * allocated_s` product beyond `2^53` (the
+/// f64 exact-integer bound, propagated from the single rounding point
+/// naming the edge and sample).
 pub fn lower_capacities(
     topology: &NetworkTopology,
     step_s: f64,
+    duplexes: &[Duplex],
 ) -> LeibnizResult<EdgeCapacityGrid> {
     if !step_s.is_finite() || step_s <= 0.0 {
         return Err(LeibnizError::validation(format!(
             "network lower_capacities step_s must be finite and > 0, got {step_s}"
+        )));
+    }
+    if duplexes.len() != topology.edges.len() {
+        return Err(LeibnizError::validation(format!(
+            "network lower_capacities duplexes length {} must equal the topology edge \
+             count {} — one duplex flag per directed edge",
+            duplexes.len(),
+            topology.edges.len()
         )));
     }
     let n = topology.sample_count;
@@ -439,14 +553,67 @@ pub fn lower_capacities(
                 edge.rate_bps.len()
             )));
         }
+        // FROZEN N4 duplex lowering (module rustdoc above): resolve the
+        // reverse edge's closure gate ONCE per HalfDuplex edge. The
+        // share is re-validated defensively (a parallel public slice —
+        // a junk share must never inflate the allocated seconds
+        // silently), and the reverse series is length-checked BEFORE
+        // indexing (its own loop iteration may not have run yet).
+        let reverse_closed: Option<&[bool]> = match duplexes[e] {
+            Duplex::Fdd => None,
+            Duplex::HalfDuplex { .. } => {
+                duplexes[e].validate().map_err(|err| {
+                    LeibnizError::validation(format!("network lower_capacities edges[{e}]: {err}"))
+                })?;
+                match reverse_edge_index(topology, e) {
+                    Some(r) => {
+                        let closed = topology.edges[r].closed.as_slice();
+                        if closed.len() != n {
+                            return Err(LeibnizError::validation(format!(
+                                "network lower_capacities edges[{r}] (the reverse edge \
+                                 of edges[{e}]) closed series length {} must equal the \
+                                 topology sample_count {n}",
+                                closed.len()
+                            )));
+                        }
+                        Some(closed)
+                    }
+                    // No reverse edge: unreachable past
+                    // validate_duplexes (the FROZEN pairing rule);
+                    // driven directly the reverse direction is NEVER
+                    // closed, so the declaring edge keeps the full
+                    // step while its own gate holds.
+                    None => None,
+                }
+            }
+        };
         let mut edge_bits = Vec::with_capacity(n);
         for i in 0..n {
             // Index n - 1 is FORCED 0: no step follows the final
-            // sample (the march records state there and stops).
+            // sample (the march records state there and stops). A shut
+            // own-gate is 0 through EITHER duplex path (Fdd: the N3
+            // rule; HalfDuplex: the allocation grants an unclosed
+            // first slot 0.0 s and `floor(rate * 0.0) == 0`) — the
+            // shared early 0 keeps the Fdd float ops bit-identical to
+            // the N3 output.
             let step_capacity_bits = if i + 1 == n || !edge.closed[i] {
                 0
             } else {
-                bits_per_step(edge.rate_bps[i], step_s).map_err(|err| {
+                // FROZEN N4 rule: the allocation modifies the SECONDS
+                // argument BEFORE the floor through THE single-home
+                // allocation rule (`flow::allocated_transmit_time_s`);
+                // slot `.0` is the DECLARING edge's own transmit time.
+                // `bits_per_step` stays THE single rounding point —
+                // never post-floor.
+                let allocated_s = match duplexes[e] {
+                    Duplex::Fdd => step_s,
+                    Duplex::HalfDuplex { .. } => {
+                        let other_closed = reverse_closed.is_some_and(|closed| closed[i]);
+                        allocated_transmit_time_s(duplexes[e], step_s, edge.closed[i], other_closed)
+                            .0
+                    }
+                };
+                bits_per_step(edge.rate_bps[i], allocated_s).map_err(|err| {
                     LeibnizError::validation(format!(
                         "network lower_capacities edges[{e}] at sample {i}: {err}"
                     ))
@@ -457,6 +624,137 @@ pub fn lower_capacities(
         bits.push(edge_bits);
     }
     Ok(EdgeCapacityGrid { bits })
+}
+
+/// Index of the REVERSE edge of `edges[edge_index]` — the
+/// lowest-index edge running `(to, from)` against the given edge's
+/// `(from, to)` — or `None` when no reverse edge exists (or
+/// `edge_index` is out of range).
+///
+/// SCAFFOLD-FROZEN N4 seam (owner: P1-duplex-capacity — the
+/// deterministic lowest-index rule is FROZEN): the half-duplex
+/// lowering reads the reverse direction's closure gate through this
+/// single home, and [`validate_duplexes`] pairs `HalfDuplex` shares
+/// through it. Parallel duplicate reverse edges are a
+/// [`validate_duplexes`] rejection, never resolved silently here.
+pub fn reverse_edge_index(topology: &NetworkTopology, edge_index: usize) -> Option<usize> {
+    let edge = topology.edges.get(edge_index)?;
+    topology
+        .edges
+        .iter()
+        .position(|candidate| candidate.from == edge.to && candidate.to == edge.from)
+}
+
+/// Validate a duplex slice against the topology (SCAFFOLD-FROZEN N4
+/// signature, owner: P1-duplex-capacity).
+///
+/// FROZEN N4 pairing rule (implementers MUST NOT diverge; every
+/// rejection `LeibnizError::validation` naming `edges[index]`):
+/// - `duplexes` parallels `topology.edges` (equal lengths);
+/// - every `HalfDuplex` edge must have a reverse edge
+///   ([`reverse_edge_index`]);
+/// - the reverse edge must ALSO declare `HalfDuplex` (the two
+///   directions share ONE physical window — a mixed Fdd/HalfDuplex
+///   pair is rejected);
+/// - each share validates via `Duplex::validate`;
+/// - the two shares' sum must be finite and AT MOST `1.0` — a sum
+///   strictly below `1.0` models guard time; there is NO
+///   exact-equality requirement (never an exact-equality trap);
+/// - a `HalfDuplex` edge with parallel duplicate reverse edges is
+///   rejected loudly (the reverse pairing must be unambiguous).
+///
+/// `Fdd` edges carry no pairing constraints (a reverse edge may be
+/// absent — the FDD directions are independent); a mixed pair is still
+/// caught from its `HalfDuplex` side, and duplicate parallels of the
+/// DECLARING edge are caught when the reverse edge (itself
+/// `HalfDuplex` by the mixed-pair rule) fails its own ambiguity check
+/// — so a fully validated slice always pairs symmetrically.
+///
+/// # Errors
+///
+/// `LeibnizError::validation` naming `edges[index]` (and the paired
+/// index where one exists) for every rule above.
+pub fn validate_duplexes(topology: &NetworkTopology, duplexes: &[Duplex]) -> LeibnizResult<()> {
+    if duplexes.len() != topology.edges.len() {
+        return Err(LeibnizError::validation(format!(
+            "network validate_duplexes duplexes length {} must equal the topology edge \
+             count {} — one duplex flag per directed edge",
+            duplexes.len(),
+            topology.edges.len()
+        )));
+    }
+    for (e, duplex) in duplexes.iter().enumerate() {
+        // Per-flag scalar rule (Fdd is vacuously valid).
+        duplex.validate().map_err(|err| {
+            LeibnizError::validation(format!("network validate_duplexes edges[{e}]: {err}"))
+        })?;
+        let Duplex::HalfDuplex {
+            downlink_share: own_share,
+        } = *duplex
+        else {
+            continue;
+        };
+        let edge = &topology.edges[e];
+        // FROZEN rule: the reverse pairing must be unambiguous —
+        // parallel duplicate reverse edges reject loudly, never
+        // resolved silently to the lowest index.
+        let reverse_indices: Vec<usize> = topology
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| candidate.from == edge.to && candidate.to == edge.from)
+            .map(|(r, _)| r)
+            .collect();
+        if reverse_indices.len() > 1 {
+            return Err(LeibnizError::validation(format!(
+                "network validate_duplexes edges[{e}] (\"{}\" -> \"{}\") declares \
+                 HalfDuplex but has {} parallel reverse edges (edges[{}] and edges[{}]) \
+                 — the reverse pairing must be unambiguous",
+                edge.from,
+                edge.to,
+                reverse_indices.len(),
+                reverse_indices[0],
+                reverse_indices[1]
+            )));
+        }
+        // FROZEN rule: every HalfDuplex edge must have a reverse edge
+        // (the two directions share ONE physical window).
+        let Some(&r) = reverse_indices.first() else {
+            return Err(LeibnizError::validation(format!(
+                "network validate_duplexes edges[{e}] (\"{}\" -> \"{}\") declares \
+                 HalfDuplex but has no reverse edge (\"{}\" -> \"{}\") — half-duplex \
+                 time is shared between the two directions of one window",
+                edge.from, edge.to, edge.to, edge.from
+            )));
+        };
+        // FROZEN rule: the reverse must ALSO declare HalfDuplex — a
+        // mixed Fdd/HalfDuplex pair is rejected.
+        let Duplex::HalfDuplex {
+            downlink_share: reverse_share,
+        } = duplexes[r]
+        else {
+            return Err(LeibnizError::validation(format!(
+                "network validate_duplexes edges[{e}] (\"{}\" -> \"{}\") declares \
+                 HalfDuplex but its reverse edges[{r}] declares Fdd — both directions \
+                 of one shared window must declare HalfDuplex",
+                edge.from, edge.to
+            )));
+        };
+        // FROZEN rule: the two shares' sum must be finite and AT MOST
+        // 1.0 — slack strictly below 1.0 models guard time (NO
+        // exact-equality requirement). Both shares are finite in
+        // [0, 1] past Duplex::validate; the finiteness re-check keeps
+        // the frozen rule explicit.
+        let share_sum = own_share + reverse_share;
+        if !share_sum.is_finite() || share_sum > 1.0 {
+            return Err(LeibnizError::validation(format!(
+                "network validate_duplexes edges[{e}] and edges[{r}] HalfDuplex shares \
+                 sum to {share_sum} ({own_share} + {reverse_share}) — the sum must be \
+                 finite and at most 1.0 (slack below 1.0 models guard time)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// One scheduled contact: a maximal run of non-zero-capacity closed
@@ -1124,6 +1422,12 @@ mod tests {
     // lower_capacities
     // -----------------------------------------------------------------
 
+    /// One `Duplex::Fdd` flag per edge — the N3-neutral duplex slice
+    /// (the N4 signature with bit-identical N3 behavior).
+    fn all_fdd(topology: &NetworkTopology) -> Vec<Duplex> {
+        vec![Duplex::Fdd; topology.edges.len()]
+    }
+
     /// The capacity grid equals hand-computed `bits_per_step` values
     /// with exact `==`: closed samples floor `rate * dt`, open samples
     /// are 0, and index n - 1 is FORCED 0 even when closed.
@@ -1140,7 +1444,8 @@ mod tests {
             ],
         )
         .expect("topology should build");
-        let grid = lower_capacities(&topology, step_s).expect("lowering should succeed");
+        let grid = lower_capacities(&topology, step_s, &all_fdd(&topology))
+            .expect("lowering should succeed");
 
         assert_eq!(grid.bits.len(), 2);
         // Edge 0: 1e6 * 10 = 10_000_000 bits on closed steps; open
@@ -1184,7 +1489,8 @@ mod tests {
             )],
         )
         .expect("topology should build");
-        let grid = lower_capacities(&topology, 10.0).expect("lowering should succeed");
+        let grid = lower_capacities(&topology, 10.0, &all_fdd(&topology))
+            .expect("lowering should succeed");
         assert_eq!(grid.bits, vec![vec![0]]);
     }
 
@@ -1196,7 +1502,7 @@ mod tests {
         let topology = line_topology();
         for bad_step in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             expect_validation_error(
-                lower_capacities(&topology, bad_step),
+                lower_capacities(&topology, bad_step, &all_fdd(&topology)),
                 &["lower_capacities", "step_s", "> 0"],
             );
         }
@@ -1206,7 +1512,7 @@ mod tests {
         drifted.edges[1].rate_bps.pop();
         drifted.edges[1].closed.pop();
         expect_validation_error(
-            lower_capacities(&drifted, 10.0),
+            lower_capacities(&drifted, 10.0, &all_fdd(&drifted)),
             &["lower_capacities", "edges[1]", "length 5", "sample_count 6"],
         );
         // Beyond the exact-integer bound: 2^53 * 2 propagates from the
@@ -1223,9 +1529,442 @@ mod tests {
         )
         .expect("topology should build");
         expect_validation_error(
-            lower_capacities(&huge, 2.0),
+            lower_capacities(&huge, 2.0, &all_fdd(&huge)),
             &["lower_capacities", "edges[0]", "sample 0", "2^53"],
         );
+        // Duplex slice length mismatch (one flag per directed edge).
+        expect_validation_error(
+            lower_capacities(&topology, 10.0, &[Duplex::Fdd]),
+            &["lower_capacities", "duplexes length 1", "edge count 2"],
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // reverse_edge_index — the deterministic pairing home
+    // -----------------------------------------------------------------
+
+    /// A spacecraft <-> ground pair on one shared grid: edge 0 the
+    /// downlink, edge 1 the uplink, explicit closure gates.
+    fn pair_topology(
+        down_bps: f64,
+        up_bps: f64,
+        down_closed: &[bool],
+        up_closed: &[bool],
+    ) -> NetworkTopology {
+        NetworkTopology::new(
+            vec![spacecraft("sc-a", &[]), ground("gs-1", &[])],
+            vec![
+                edge(
+                    "sc-a",
+                    "gs-1",
+                    LinkDirection::Downlink,
+                    down_bps,
+                    down_closed,
+                ),
+                edge("gs-1", "sc-a", LinkDirection::Uplink, up_bps, up_closed),
+            ],
+        )
+        .expect("pair topology should build")
+    }
+
+    /// The FROZEN lowest-index rule: the reverse of an edge is the
+    /// LOWEST-index `(to, from)` edge; unpaired edges and out-of-range
+    /// indices map to `None`.
+    #[test]
+    fn reverse_edge_index_lowest_index_rule() {
+        let closed = [true; 4];
+        // Edge 1 and edge 2 are parallel duplicates (gs-1 -> sc-a):
+        // edge 0's reverse resolves to the LOWEST index, 1.
+        let topology = NetworkTopology::new(
+            vec![spacecraft("sc-a", &[]), ground("gs-1", &[])],
+            vec![
+                edge("sc-a", "gs-1", LinkDirection::Downlink, 1.0e6, &closed),
+                edge("gs-1", "sc-a", LinkDirection::Uplink, 1.0e6, &closed),
+                edge("gs-1", "sc-a", LinkDirection::Uplink, 2.0e6, &closed),
+            ],
+        )
+        .expect("topology should build");
+        assert_eq!(reverse_edge_index(&topology, 0), Some(1));
+        assert_eq!(reverse_edge_index(&topology, 1), Some(0));
+        assert_eq!(reverse_edge_index(&topology, 2), Some(0));
+        assert_eq!(reverse_edge_index(&topology, 3), None, "out of range");
+
+        // No reverse edge registered: None.
+        let one_way = NetworkTopology::new(
+            vec![spacecraft("sc-a", &[]), ground("gs-1", &[])],
+            vec![edge(
+                "sc-a",
+                "gs-1",
+                LinkDirection::Downlink,
+                1.0e6,
+                &closed,
+            )],
+        )
+        .expect("topology should build");
+        assert_eq!(reverse_edge_index(&one_way, 0), None);
+    }
+
+    // -----------------------------------------------------------------
+    // validate_duplexes — the FROZEN pairing rule
+    // -----------------------------------------------------------------
+
+    /// Accepted pairings: all-`Fdd` (reverse edges optional), a
+    /// half-duplex pair summing EXACTLY to 1.0 (allowed — no
+    /// exact-equality trap), and one summing strictly below 1.0
+    /// (guard time).
+    #[test]
+    fn validate_duplexes_accepts_valid_pairings() {
+        let closed = [true; 4];
+        let topology = pair_topology(1.0e6, 2.0e6, &closed, &closed);
+        // All-Fdd always validates, paired or not.
+        validate_duplexes(&topology, &[Duplex::Fdd, Duplex::Fdd]).expect("all-Fdd should validate");
+        let one_way = NetworkTopology::new(
+            vec![spacecraft("sc-a", &[]), ground("gs-1", &[])],
+            vec![edge(
+                "sc-a",
+                "gs-1",
+                LinkDirection::Downlink,
+                1.0e6,
+                &closed,
+            )],
+        )
+        .expect("topology should build");
+        validate_duplexes(&one_way, &[Duplex::Fdd]).expect("unpaired Fdd should validate");
+        // Shares summing exactly to 1.0.
+        validate_duplexes(
+            &topology,
+            &[
+                Duplex::HalfDuplex {
+                    downlink_share: 0.75,
+                },
+                Duplex::HalfDuplex {
+                    downlink_share: 0.25,
+                },
+            ],
+        )
+        .expect("shares summing to exactly 1.0 should validate");
+        // Shares summing strictly below 1.0 (guard time).
+        validate_duplexes(
+            &topology,
+            &[
+                Duplex::HalfDuplex {
+                    downlink_share: 0.5,
+                },
+                Duplex::HalfDuplex {
+                    downlink_share: 0.25,
+                },
+            ],
+        )
+        .expect("shares summing below 1.0 model guard time");
+    }
+
+    /// Every pairing-rule rejection names `edges[index]`: length
+    /// mismatch, a junk share, a missing reverse edge, a mixed
+    /// Fdd/HalfDuplex pair, an over-1.0 share sum, and ambiguous
+    /// parallel duplicate reverse edges.
+    #[test]
+    fn validate_duplexes_rejections() {
+        let closed = [true; 4];
+        let topology = pair_topology(1.0e6, 2.0e6, &closed, &closed);
+        let half = |share: f64| Duplex::HalfDuplex {
+            downlink_share: share,
+        };
+        // Length mismatch.
+        expect_validation_error(
+            validate_duplexes(&topology, &[Duplex::Fdd]),
+            &["validate_duplexes", "duplexes length 1", "edge count 2"],
+        );
+        // Junk share (via Duplex::validate), naming the edge.
+        for bad_share in [f64::NAN, -0.1, 1.5] {
+            expect_validation_error(
+                validate_duplexes(&topology, &[half(bad_share), half(0.25)]),
+                &["validate_duplexes", "edges[0]", "downlink_share"],
+            );
+        }
+        // Missing reverse edge.
+        let one_way = NetworkTopology::new(
+            vec![spacecraft("sc-a", &[]), ground("gs-1", &[])],
+            vec![edge(
+                "sc-a",
+                "gs-1",
+                LinkDirection::Downlink,
+                1.0e6,
+                &closed,
+            )],
+        )
+        .expect("topology should build");
+        expect_validation_error(
+            validate_duplexes(&one_way, &[half(0.5)]),
+            &["validate_duplexes", "edges[0]", "no reverse edge"],
+        );
+        // Mixed pair: the reverse must also declare HalfDuplex.
+        expect_validation_error(
+            validate_duplexes(&topology, &[half(0.5), Duplex::Fdd]),
+            &["validate_duplexes", "edges[0]", "edges[1]", "Fdd"],
+        );
+        // Share sum above 1.0 names both edges and the shares.
+        expect_validation_error(
+            validate_duplexes(&topology, &[half(0.75), half(0.5)]),
+            &[
+                "validate_duplexes",
+                "edges[0]",
+                "edges[1]",
+                "1.25",
+                "at most 1.0",
+            ],
+        );
+        // Ambiguous parallel duplicate reverse edges reject loudly,
+        // never resolved silently to the lowest index.
+        let duplicated = NetworkTopology::new(
+            vec![spacecraft("sc-a", &[]), ground("gs-1", &[])],
+            vec![
+                edge("sc-a", "gs-1", LinkDirection::Downlink, 1.0e6, &closed),
+                edge("gs-1", "sc-a", LinkDirection::Uplink, 1.0e6, &closed),
+                edge("gs-1", "sc-a", LinkDirection::Uplink, 2.0e6, &closed),
+            ],
+        )
+        .expect("topology should build");
+        expect_validation_error(
+            validate_duplexes(&duplicated, &[half(0.5), half(0.25), half(0.25)]),
+            &[
+                "validate_duplexes",
+                "edges[0]",
+                "parallel reverse edges",
+                "edges[1]",
+                "edges[2]",
+                "unambiguous",
+            ],
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // lower_capacities — the FROZEN N4 half-duplex lowering
+    // -----------------------------------------------------------------
+
+    /// Both directions closed: each edge gets ITS OWN share of the
+    /// shared step — `floor(rate * step * share)` per direction, exact
+    /// `==`, cross-checked against the single rounding point fed the
+    /// allocated SECONDS.
+    #[test]
+    fn lower_capacities_half_duplex_both_closed_share_split() {
+        let step_s = 10.0;
+        let closed = [true; 6];
+        let topology = pair_topology(1.0e6, 2.0e6, &closed, &closed);
+        let duplexes = [
+            Duplex::HalfDuplex {
+                downlink_share: 0.75,
+            },
+            Duplex::HalfDuplex {
+                downlink_share: 0.25,
+            },
+        ];
+        let grid = lower_capacities(&topology, step_s, &duplexes).expect("lowering should succeed");
+        // Downlink: 1e6 * (10 * 0.75) = 7_500_000; uplink: 2e6 *
+        // (10 * 0.25) = 5_000_000; index n - 1 forced 0.
+        assert_eq!(
+            grid.bits[0],
+            vec![7_500_000, 7_500_000, 7_500_000, 7_500_000, 7_500_000, 0]
+        );
+        assert_eq!(
+            grid.bits[1],
+            vec![5_000_000, 5_000_000, 5_000_000, 5_000_000, 5_000_000, 0]
+        );
+        // Cross-check against the single rounding point fed the
+        // allocated seconds (never post-floored).
+        for i in 0..5 {
+            assert_eq!(
+                grid.bits[0][i],
+                bits_per_step(1.0e6, step_s * 0.75).expect("valid inputs"),
+                "downlink bits[{i}]"
+            );
+            assert_eq!(
+                grid.bits[1][i],
+                bits_per_step(2.0e6, step_s * 0.25).expect("valid inputs"),
+                "uplink bits[{i}]"
+            );
+        }
+    }
+
+    /// Exactly one direction closed gets the FULL step; a shut own
+    /// gate is always 0.
+    #[test]
+    fn lower_capacities_half_duplex_one_closed_gets_full_step() {
+        let step_s = 10.0;
+        let down_closed = [true; 6];
+        let up_closed = [true, true, true, false, false, false];
+        let topology = pair_topology(1.0e6, 2.0e6, &down_closed, &up_closed);
+        let duplexes = [
+            Duplex::HalfDuplex {
+                downlink_share: 0.5,
+            },
+            Duplex::HalfDuplex {
+                downlink_share: 0.5,
+            },
+        ];
+        let grid = lower_capacities(&topology, step_s, &duplexes).expect("lowering should succeed");
+        // Downlink: both closed on 0..=2 (half the step: 5_000_000),
+        // alone on 3..=4 (the FULL step: 10_000_000), final forced 0.
+        assert_eq!(
+            grid.bits[0],
+            vec![5_000_000, 5_000_000, 5_000_000, 10_000_000, 10_000_000, 0]
+        );
+        // Uplink: both closed on 0..=2 (half the step: 10_000_000),
+        // own gate shut after (0).
+        assert_eq!(
+            grid.bits[1],
+            vec![10_000_000, 10_000_000, 10_000_000, 0, 0, 0]
+        );
+    }
+
+    /// The allocation modifies the SECONDS argument BEFORE the floor:
+    /// `floor(3.5 * (1.0 * 0.875)) = 3` — post-flooring the full-step
+    /// capacity first (`floor(3.5) * 0.875 = 2.625 -> 2`) would lose a
+    /// bit. All factors dyadic, so the oracle is exact.
+    #[test]
+    fn lower_capacities_half_duplex_seconds_allocated_before_floor() {
+        let step_s = 1.0;
+        let closed = [true; 3];
+        let topology = pair_topology(3.5, 3.5, &closed, &closed);
+        let duplexes = [
+            Duplex::HalfDuplex {
+                downlink_share: 0.875,
+            },
+            Duplex::HalfDuplex {
+                downlink_share: 0.125,
+            },
+        ];
+        let grid = lower_capacities(&topology, step_s, &duplexes).expect("lowering should succeed");
+        // Downlink: floor(3.5 * 0.875) = floor(3.0625) = 3 (the
+        // post-floor result would be 2). Uplink: floor(3.5 * 0.125) =
+        // floor(0.4375) = 0.
+        assert_eq!(grid.bits[0], vec![3, 3, 0]);
+        assert_eq!(grid.bits[1], vec![0, 0, 0]);
+    }
+
+    /// An unpaired HalfDuplex edge driven directly (unreachable past
+    /// `validate_duplexes`): the reverse direction is NEVER closed, so
+    /// the edge keeps the FULL step while its own gate holds — the
+    /// documented fallback, never a silent zero.
+    #[test]
+    fn lower_capacities_half_duplex_unpaired_edge_keeps_full_step() {
+        let closed = [true, false, true, true];
+        let topology = NetworkTopology::new(
+            vec![spacecraft("sc-a", &[]), ground("gs-1", &[])],
+            vec![edge(
+                "sc-a",
+                "gs-1",
+                LinkDirection::Downlink,
+                1.0e6,
+                &closed,
+            )],
+        )
+        .expect("topology should build");
+        let grid = lower_capacities(
+            &topology,
+            10.0,
+            &[Duplex::HalfDuplex {
+                downlink_share: 0.25,
+            }],
+        )
+        .expect("lowering should succeed");
+        assert_eq!(grid.bits[0], vec![10_000_000, 0, 10_000_000, 0]);
+    }
+
+    /// A junk HalfDuplex share rejects loudly at the lowering seam
+    /// (defensive re-check — a parallel public slice must never
+    /// inflate the allocated seconds silently), naming the edge.
+    #[test]
+    fn lower_capacities_half_duplex_junk_share_rejects() {
+        let closed = [true; 4];
+        let topology = pair_topology(1.0e6, 2.0e6, &closed, &closed);
+        for bad_share in [f64::NAN, -0.1, 1.5, f64::INFINITY] {
+            expect_validation_error(
+                lower_capacities(
+                    &topology,
+                    10.0,
+                    &[
+                        Duplex::HalfDuplex {
+                            downlink_share: bad_share,
+                        },
+                        Duplex::HalfDuplex {
+                            downlink_share: 0.25,
+                        },
+                    ],
+                ),
+                &["lower_capacities", "edges[0]", "downlink_share"],
+            );
+        }
+    }
+
+    /// In a mixed net the `Fdd` edges keep the FULL step — their
+    /// column is bit-identical to an all-`Fdd` lowering of the same
+    /// topology (the N3 baseline).
+    #[test]
+    fn lower_capacities_mixed_net_fdd_edges_bit_identical_to_all_fdd() {
+        let step_s = 10.0;
+        let closed = [true; 5];
+        let topology = NetworkTopology::new(
+            vec![
+                spacecraft("sc-a", &[]),
+                spacecraft("sc-b", &[]),
+                ground("gs-1", &[]),
+            ],
+            vec![
+                edge("sc-a", "sc-b", LinkDirection::Crosslink, 1.0e6, &closed),
+                edge("sc-b", "sc-a", LinkDirection::Crosslink, 1.0e6, &closed),
+                edge("sc-b", "gs-1", LinkDirection::Downlink, 12.34, &closed),
+            ],
+        )
+        .expect("topology should build");
+        let mixed = lower_capacities(
+            &topology,
+            step_s,
+            &[
+                Duplex::HalfDuplex {
+                    downlink_share: 0.5,
+                },
+                Duplex::HalfDuplex {
+                    downlink_share: 0.5,
+                },
+                Duplex::Fdd,
+            ],
+        )
+        .expect("mixed lowering should succeed");
+        let all_fdd_grid = lower_capacities(&topology, step_s, &all_fdd(&topology))
+            .expect("all-Fdd lowering should succeed");
+        // The Fdd edge's column is untouched by its half-duplex
+        // neighbors (bit-identical to the N3 all-Fdd baseline).
+        assert_eq!(mixed.bits[2], all_fdd_grid.bits[2]);
+        assert_eq!(mixed.bits[2], vec![123, 123, 123, 123, 0]);
+        // And the ISL pair splits its shared step.
+        assert_eq!(
+            mixed.bits[0],
+            vec![5_000_000, 5_000_000, 5_000_000, 5_000_000, 0]
+        );
+        assert_eq!(mixed.bits[1], mixed.bits[0]);
+    }
+
+    /// Bit-identical replay of a mixed-duplex lowering (the REQUIRED
+    /// determinism invariant): two independent builds compare equal
+    /// with `==`.
+    #[test]
+    fn lower_capacities_mixed_duplex_deterministic_replay() {
+        let build = || {
+            let down_closed = [true, true, false, true, true, true];
+            let up_closed = [true, false, true, true, false, true];
+            let topology = pair_topology(1.7e6, 0.9e6, &down_closed, &up_closed);
+            let duplexes = [
+                Duplex::HalfDuplex {
+                    downlink_share: 0.625,
+                },
+                Duplex::HalfDuplex {
+                    downlink_share: 0.25,
+                },
+            ];
+            validate_duplexes(&topology, &duplexes).expect("pairing should validate");
+            lower_capacities(&topology, 10.0, &duplexes).expect("lowering should succeed")
+        };
+        assert_eq!(build(), build(), "replay must be bit-identical");
     }
 
     // -----------------------------------------------------------------
@@ -1252,7 +1991,8 @@ mod tests {
             )],
         )
         .expect("topology should build");
-        let grid = lower_capacities(&topology, step_s).expect("lowering should succeed");
+        let grid = lower_capacities(&topology, step_s, &all_fdd(&topology))
+            .expect("lowering should succeed");
         let contacts = contact_plan(&topology, &grid).expect("plan should build");
         assert_eq!(
             contacts,
@@ -1290,7 +2030,8 @@ mod tests {
             vec![channel],
         )
         .expect("topology should build");
-        let grid = lower_capacities(&topology, 10.0).expect("lowering should succeed");
+        let grid = lower_capacities(&topology, 10.0, &all_fdd(&topology))
+            .expect("lowering should succeed");
         let contacts = contact_plan(&topology, &grid).expect("plan should build");
         assert_eq!(
             contacts,
@@ -1346,7 +2087,8 @@ mod tests {
             ],
         )
         .expect("topology should build");
-        let grid = lower_capacities(&topology, 10.0).expect("lowering should succeed");
+        let grid = lower_capacities(&topology, 10.0, &all_fdd(&topology))
+            .expect("lowering should succeed");
         let contacts = contact_plan(&topology, &grid).expect("plan should build");
         let keys: Vec<(usize, usize)> = contacts
             .iter()
@@ -1502,7 +2244,8 @@ mod tests {
     fn deterministic_replay() {
         let build = || {
             let topology = line_topology();
-            let grid = lower_capacities(&topology, 10.0).expect("lowering should succeed");
+            let grid = lower_capacities(&topology, 10.0, &all_fdd(&topology))
+                .expect("lowering should succeed");
             let contacts = contact_plan(&topology, &grid).expect("plan should build");
             let distances = topology.hop_distances();
             let demand = TrafficDemand {

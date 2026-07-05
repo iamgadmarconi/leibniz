@@ -56,7 +56,7 @@ use native_core::{
         crosslink::CrosslinkContactRequest,
         network::{
             BufferCapacity, BufferSpec, CommsNetworkSimulationRequest,
-            CommsNetworkSimulationResponse, CommsNetworkSimulationService, DeliveryLatency,
+            CommsNetworkSimulationResponse, CommsNetworkSimulationService, DeliveryLatency, Duplex,
             NetworkDemandRequest, NetworkEdgeContactRequest, NetworkEdgeRequest,
             NetworkNodeRequest, NodeKind, RoutingPolicyKind,
         },
@@ -360,6 +360,7 @@ fn spacecraft_node(id: &str, gs_buffer: BufferSpec) -> NetworkNodeRequest {
         id: id.to_string(),
         kind: NodeKind::Spacecraft,
         buffers: vec![("gs".to_string(), gs_buffer)],
+        power: None,
     }
 }
 
@@ -368,6 +369,7 @@ fn ground_node() -> NetworkNodeRequest {
         id: "gs".to_string(),
         kind: NodeKind::GroundStation,
         buffers: vec![("gs".to_string(), infinite_buffer())],
+        power: None,
     }
 }
 
@@ -386,6 +388,8 @@ fn isl_edge(
             rx_theta_rad,
         )),
         schedule,
+        duplex: Duplex::Fdd,
+        priority: 0.0,
     }
 }
 
@@ -400,6 +404,8 @@ fn downlink_edge(
         to: "gs".to_string(),
         contact: NetworkEdgeContactRequest::Ground(downlink_contact(theta_rad, bit_rate_bps)),
         schedule,
+        duplex: Duplex::Fdd,
+        priority: 0.0,
     }
 }
 
@@ -447,6 +453,7 @@ fn line_request(
         policy,
         sim_step_s: None,
         overhead_efficiency: OVERHEAD,
+        contention: None,
     }
 }
 
@@ -475,6 +482,7 @@ fn diamond_request(policy: RoutingPolicyKind) -> CommsNetworkSimulationRequest {
         policy,
         sim_step_s: None,
         overhead_efficiency: OVERHEAD,
+        contention: None,
     }
 }
 

@@ -45,7 +45,7 @@ use native_core::{
     comms::{
         DataGenerationProfile, LinkDirection,
         network::{
-            BufferCapacity, BufferSnapshot, BufferSpec, DeliveryLatency, DirectedChannel,
+            BufferCapacity, BufferSnapshot, BufferSpec, DeliveryLatency, DirectedChannel, Duplex,
             EdgeAssignment, GreedyPolicy, MinCostMaxFlowPolicy, NetworkFlowInput,
             NetworkFlowOutput, NetworkFlowSim, NetworkNodeSpec, NetworkTopology, NodeId, NodeKind,
             RoutingPolicy, RoutingProblem, TrafficDemand, contact_plan, lower_capacities,
@@ -127,7 +127,8 @@ fn run_march(
     policy: &mut dyn RoutingPolicy,
 ) -> NetworkFlowOutput {
     let topology = NetworkTopology::new(nodes, edges).expect("topology should build");
-    let capacities = lower_capacities(&topology, step_s).expect("capacity lowering should succeed");
+    let capacities = lower_capacities(&topology, step_s, &vec![Duplex::Fdd; topology.edges.len()])
+        .expect("capacity lowering should succeed");
     let contacts = contact_plan(&topology, &capacities).expect("contact plan should build");
     let input = NetworkFlowInput {
         topology: &topology,
@@ -135,6 +136,7 @@ fn run_march(
         contacts: &contacts,
         demands,
         step_s,
+        power: None,
     };
     NetworkFlowSim::run(&input, policy).expect("march should succeed")
 }
@@ -538,7 +540,8 @@ fn prepare_rejects_time_expanded_graphs_above_the_arc_cap() {
         .collect();
 
     let topology = NetworkTopology::new(nodes, edges).expect("topology should build");
-    let capacities = lower_capacities(&topology, 1.0).expect("capacity lowering should succeed");
+    let capacities = lower_capacities(&topology, 1.0, &vec![Duplex::Fdd; topology.edges.len()])
+        .expect("capacity lowering should succeed");
     let problem = RoutingProblem {
         topology: &topology,
         capacities: &capacities,
@@ -752,6 +755,49 @@ fn initial_fill_bits_route_without_any_demand() {
         edge_steps(&output, 0),
         &[100, 100, 100, 100, 100, 0, 0, 0, 0, 0]
     );
+}
+
+/// REVIEW-FIX ORACLE: crossed same-step flows are CANCELLED, never an
+/// error. Two spacecraft each pre-loaded with 1 bit for the ground
+/// station, a bidirectional crosslink open only at step 0, b's
+/// downlink at step 1 and a's at step 2 (1 bit/step everywhere): the
+/// SSP tie-breaks legitimately route a's bit `a -> b` at step 0 and
+/// b's bit over the FORWARD `b -> a` arc at the same step — a crossed
+/// pair, cost-NEUTRAL against two storage steps (storage arcs cost 1
+/// exactly like transmission arcs), so it is a member of the min-cost
+/// optimum set, NOT a solver invariant breach. The cancellation pass
+/// must exchange the cycle for storage (identical net balances), and
+/// the plan delivers both bits over the nodes' OWN downlinks instead
+/// of failing with "directed transfer cycle".
+#[test]
+fn crossed_same_step_flows_cancel_instead_of_erroring() {
+    let closed_at = |step: usize| -> Vec<bool> { (0..4).map(|i| i == step).collect() };
+    let nodes = vec![
+        node_spec("a", NodeKind::Spacecraft, &[("g", finite_filled(1_000, 1))]),
+        node_spec("b", NodeKind::Spacecraft, &[("g", finite_filled(1_000, 1))]),
+        node_spec("g", NodeKind::GroundStation, &[("g", infinite())]),
+    ];
+    let edges = vec![
+        channel("a", "b", LinkDirection::Crosslink, 1.0, closed_at(0)),
+        channel("b", "a", LinkDirection::Crosslink, 1.0, closed_at(0)),
+        channel("b", "g", LinkDirection::Downlink, 1.0, closed_at(1)),
+        channel("a", "g", LinkDirection::Downlink, 1.0, closed_at(2)),
+    ];
+    let mut policy = MinCostMaxFlowPolicy::new();
+    let output = run_march(nodes, edges, &[], 1.0, &mut policy);
+
+    // Conservation with initial fills: `initial_in_transit + generated
+    // == delivered + in_transit_end + dropped` (exact, u64).
+    assert_eq!(output.totals.generated_bits, 0, "fills only, no demand");
+    assert_eq!(output.totals.delivered_bits, 2, "both fills deliver");
+    assert_eq!(output.totals.in_transit_end_bits, 0);
+    assert_eq!(output.totals.dropped_bits, 0);
+    // The cancelled circulation never marches: the crosslink pair
+    // moves NOTHING, each bit rides its own node's downlink.
+    assert_eq!(edge_steps(&output, 0), &[0, 0, 0, 0], "a->b cancelled");
+    assert_eq!(edge_steps(&output, 1), &[0, 0, 0, 0], "b->a cancelled");
+    assert_eq!(edge_steps(&output, 2), &[0, 1, 0, 0], "b's own downlink");
+    assert_eq!(edge_steps(&output, 3), &[0, 0, 1, 0], "a's own downlink");
 }
 
 /// Bit-identical replay (the REQUIRED N3 determinism invariant): two
