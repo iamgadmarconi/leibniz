@@ -17,7 +17,11 @@ from leibniz.api.adcs import (
     ReactionWheel,
     TimelineEntry,
 )
-from leibniz.api.dynamics.propagator import AccelerationDiagnosticsConfig, EventConfig
+from leibniz.api.dynamics.propagator import (
+    AccelerationDiagnosticsConfig,
+    EventConfig,
+    IntegratorConfig,
+)
 from leibniz.api.dynamics.elements import CartesianElements, to_keplerian_series
 from leibniz.api.environment.frames import Frames, GroundTrack
 from leibniz.api.mission.planner import Planner
@@ -222,7 +226,11 @@ class TestSimulationRun:
         assert not hasattr(run["sat"], "comms")
 
     def test_event_and_diagnostics_survive_unified_result_boundary(self):
-        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation = Simulation(
+            _leo_scenario(),
+            ctx=_ctx(),
+            config=IntegratorConfig(max_steps=100_000),
+        )
         simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
 
         run = simulation.run(
