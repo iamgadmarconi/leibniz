@@ -2,7 +2,7 @@
 //!
 //! Subcommands either run a JSON [`OperationEnvelope`](leibniz_config::OperationEnvelope)
 //! directly (`run`) or build one with a fixed operation name from a spec file
-//! (`propagate`, `transfer`, `cr3bp`, …). Output goes to stdout as pure machine
+//! (`simulate`, `propagate`, `transfer`, `cr3bp`, …). Output goes to stdout as pure machine
 //! JSON; a human summary and logs go to stderr. On any error the error envelope
 //! is printed to stdout and the process exits with the mapped exit code.
 
@@ -60,6 +60,11 @@ enum Command {
     /// Run a full OperationEnvelope from a file or stdin (`-`).
     Run {
         /// Envelope JSON path, or `-` for stdin.
+        file: String,
+    },
+    /// Run the unified spacecraft-centric simulation operation (`simulate`).
+    Simulate {
+        /// Spec JSON path, or `-` for stdin.
         file: String,
     },
     /// Propagate a spacecraft state (operation `propagate`).
@@ -248,6 +253,10 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let text = io::read_input(file)?;
             let envelope: OperationEnvelope = serde_json::from_str(&text)?;
             run_envelope(cli, envelope, format)
+        }
+        Command::Simulate { file } => {
+            let env = envelope_from_spec("simulate".to_string(), file)?;
+            run_envelope(cli, env, format)
         }
         Command::Propagate { file } => {
             let env = envelope_from_spec("propagate".to_string(), file)?;

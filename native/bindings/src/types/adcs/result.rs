@@ -291,6 +291,36 @@ impl PyAdcsResult {
         }
         Ok(list)
     }
+
+    /// The full result payload as one dict. Array channels keep the same
+    /// NumPy representation as the individual getters.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("times_s", self.times_s(py))?;
+        out.set_item("q_true", self.q_true(py)?)?;
+        out.set_item("q_ref", self.q_ref(py)?)?;
+        out.set_item("omega_true", self.omega_true(py)?)?;
+        out.set_item("omega_ref", self.omega_ref(py)?)?;
+        out.set_item("torque_cmd", self.torque_cmd(py)?)?;
+        out.set_item("torque_achieved", self.torque_achieved(py)?)?;
+        out.set_item("wheel_momentum", self.wheel_momentum(py)?)?;
+        out.set_item("wheel_torque", self.wheel_torque(py)?)?;
+        out.set_item("wheel_count", self.wheel_count())?;
+        out.set_item("final_state", self.final_state())?;
+        out.set_item("t_final_s", self.t_final_s())?;
+        out.set_item("seed", self.seed())?;
+        out.set_item("nav_times_s", self.nav_times_s(py))?;
+        out.set_item("q_est", self.q_est(py)?)?;
+        out.set_item("omega_est", self.omega_est(py)?)?;
+        out.set_item("bias_est", self.bias_est(py)?)?;
+        out.set_item("cov_diag", self.cov_diag(py)?)?;
+        out.set_item("attitude_err", self.attitude_err(py)?)?;
+        out.set_item("nees", self.nees(py))?;
+        out.set_item("mode_transitions", self.mode_transitions(py)?)?;
+        out.set_item("desat_events", self.desat_events(py)?)?;
+        out.set_item("dropouts", self.dropouts(py)?)?;
+        Ok(out)
+    }
 }
 
 /// One item of a `simulate_adcs_batch` sweep: exactly one of `result`

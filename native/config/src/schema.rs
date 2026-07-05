@@ -162,6 +162,22 @@ mod tests {
     }
 
     #[test]
+    fn simulate_schema_is_spacecraft_centric() {
+        let schema = schema_for(Some("simulate")).expect("simulate schema");
+        let obj = schema.as_object().expect("schema is an object");
+        assert_eq!(obj["$schema"], DRAFT_2020_12);
+        let props = obj["properties"].as_object().expect("properties");
+        assert!(props.contains_key("scenario"));
+        assert!(props.contains_key("spacecraft"));
+        assert!(props.contains_key("options"));
+        assert!(
+            !props.contains_key("initial_state"),
+            "unified simulate schema must not expose the old scalar propagate state root"
+        );
+        assert_eq!(props["spacecraft"]["type"], "array");
+    }
+
+    #[test]
     fn envelope_schema_when_no_operation() {
         let schema = schema_for(None).expect("envelope schema");
         let obj = schema.as_object().expect("schema is an object");

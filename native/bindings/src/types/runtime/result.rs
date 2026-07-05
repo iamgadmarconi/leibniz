@@ -154,7 +154,7 @@ impl ManeuverExecutionReport {
         self.unresolved_command_count
     }
 
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         let outcomes = PyList::empty(py);
         for outcome in &self.outcomes {
@@ -169,7 +169,9 @@ impl ManeuverExecutionReport {
 }
 
 impl ManeuverExecutionReport {
-    fn from_core(report: native_core::dynamics::propagation::ManeuverExecutionReport) -> Self {
+    pub(crate) fn from_core(
+        report: native_core::dynamics::propagation::ManeuverExecutionReport,
+    ) -> Self {
         Self {
             outcomes: report
                 .outcomes

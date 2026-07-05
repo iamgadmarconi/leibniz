@@ -18,6 +18,7 @@ pub mod options;
 pub mod planning;
 pub mod rpo;
 pub mod scenario;
+pub mod simulation;
 pub mod spacecraft;
 pub mod state;
 pub mod transfers;
@@ -26,15 +27,18 @@ pub use maneuvers::{ManeuverCommandDto, ManeuverPlanDto};
 pub use options::PropagationOptionsDto;
 pub use scenario::ScenarioSpecDto;
 use serde::Deserialize;
+pub use simulation::SimulationDto;
 pub use spacecraft::SpacecraftDto;
 pub use state::SpacecraftStateDto;
 
-/// Top-level mirror DTO for the `propagate` operation spec.
+/// Top-level mirror DTO for the scalar `propagate` operation spec.
 ///
-/// This is the structural mirror of a [`native_core::dynamics::propagation::PropagationRequest`]
-/// (spacecraft + initial state + scenario + options) plus an optional maneuver
-/// plan. It is deserialized from the envelope `spec` and lowered to a core
-/// request by [`crate::translate::propagation_request_from_dto`].
+/// This preserves the established serialized scalar shape (spacecraft +
+/// initial state + scenario + options) while the runnable `propagate` path
+/// lowers representable inputs into [`native_core::simulation::SimulationSpec`].
+/// The standalone propagation-request lowering remains available for internal
+/// config surfaces that still need native propagation features not yet exposed
+/// by the unified simulation result.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

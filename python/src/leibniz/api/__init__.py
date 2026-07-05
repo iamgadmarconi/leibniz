@@ -6,17 +6,32 @@ from .dynamics.transfers import Transfer, lambert_from_trajectories
 from .dynamics.cr3bp import CR3BP
 from .dynamics.elements import KeplerianElements
 from .environment.frames import Frames
-from .mission.simulation import Simulation
+from .mission.simulation import (
+    Simulation,
+    SimulationRun,
+    SpacecraftSimulationResult,
+    run_simulation,
+)
 from .mission.scenario import Scenario
 from .mission.spacecraft import FuelTank, PropulsionSpec, Spacecraft, SpacecraftState, ThrusterSpec
 from .mission.objectives import circularize, constraints, set_apoapsis, set_periapsis
-from .mission.planner import BurnTrigger, EventTrigger, ImpulsiveBurn, ManeuverCommand, ManeuverPlan, Planner
+from .mission.planner import (
+    BurnTrigger,
+    EventTrigger,
+    ImpulsiveBurn,
+    ManeuverCommand,
+    ManeuverPlan,
+    Planner,
+)
 from .mission.rpo import RpoResult, RpoSimulation
 
 __all__ = [
     "Propagator",
     "EventConfig",
     "Simulation",
+    "SimulationRun",
+    "SpacecraftSimulationResult",
+    "run_simulation",
     "Context",
     "Scenario",
     "Spacecraft",

@@ -77,6 +77,23 @@ fn example_propagate(_operation: &str) -> Option<Value> {
     Some(crate::operations::propagate::example())
 }
 
+fn run_simulate(
+    _operation: &str,
+    spec: Value,
+    ctx: Context<'_>,
+    backend: Backend,
+) -> Result<OperationOutput, CliError> {
+    crate::operations::simulate::run(spec, ctx, backend)
+}
+
+fn validate_simulate(_operation: &str, spec: Value) -> Result<(), CliError> {
+    crate::operations::simulate::validate(spec)
+}
+
+fn example_simulate(_operation: &str) -> Option<Value> {
+    Some(crate::operations::simulate::example())
+}
+
 fn run_adcs(
     _operation: &str,
     spec: Value,
@@ -173,7 +190,7 @@ pub fn operations() -> &'static [OperationInfo] {
         OperationInfo {
             operation: "propagate",
             domain: "propagation",
-            summary: "Propagate a spacecraft state under a dynamics scenario",
+            summary: "Propagate a scalar spacecraft config through the unified simulation service",
             needs_spice: false,
             implemented: true,
             run: run_propagate,
@@ -181,6 +198,18 @@ pub fn operations() -> &'static [OperationInfo] {
             example: example_propagate,
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::PropagationDto>,
+        },
+        OperationInfo {
+            operation: "simulate",
+            domain: "simulation",
+            summary: "Unified spacecraft-centric simulation over one scenario and one or more spacecraft",
+            needs_spice: false,
+            implemented: true,
+            run: run_simulate,
+            validate: validate_simulate,
+            example: example_simulate,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::SimulationDto>,
         },
         // ADCS
         OperationInfo {
@@ -701,6 +730,7 @@ mod tests {
         let names: Vec<&str> = operations().iter().map(|o| o.operation).collect();
         for expected in [
             "propagate",
+            "simulate",
             "transfer-lambert",
             "cr3bp-libration-points",
             "cr3bp-heteroclinic",
