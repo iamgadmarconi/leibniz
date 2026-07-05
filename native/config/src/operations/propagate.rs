@@ -16,10 +16,9 @@ use crate::{
 pub fn run(spec: Value, ctx: Context<'_>, backend: Backend) -> Result<OperationOutput, CliError> {
     let dto: PropagationDto =
         serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-    // Backend-compatibility guard: reject scenarios that need real ephemeris /
-    // frames / spherical-harmonics gravity / NRLMSIS when only the analytic
-    // NullSpice backend is active, so we never silently integrate against a
-    // zero-ephemeris environment and return wrong results.
+    // Backend capability guard: reject scenarios that need real ephemeris,
+    // frames, gravity coefficients, or atmosphere models when only the
+    // analytic NullSpice backend is active.
     if !backend.is_full()
         && let Some(reason) = scenario_analytic_backend_gap(&dto.scenario)
     {
@@ -31,7 +30,7 @@ pub fn run(spec: Value, ctx: Context<'_>, backend: Backend) -> Result<OperationO
         .at("/spec/scenario"));
     }
     let spec = propagation_simulation_spec_from_dto(dto)?;
-    let run = SimulationService::run(spec, ctx).map_err(CliError::from)?;
+    let run = SimulationService::run_with_parallelism(spec, ctx, None).map_err(CliError::from)?;
     build_propagation_output_from_simulation(run)
 }
 

@@ -1,5 +1,6 @@
 """Tests for Simulation.run() returning unified spacecraft simulation outputs."""
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,6 +12,7 @@ from leibniz.api.adcs import (
     AdcsSimulation,
     AttitudeSubsystem,
     InertialHold,
+    LvlhHold,
     MassProperties,
     Pd,
     PerfectNav,
@@ -20,6 +22,13 @@ from leibniz.api.adcs import (
 from leibniz.api.dynamics.elements import CartesianElements, to_keplerian_series
 from leibniz.api.environment.frames import Frames, GroundTrack
 from leibniz.api.mission.planner import Planner
+from leibniz.api.mission.rpo import (
+    ElapsedInPhase,
+    HoldPoint,
+    Phase,
+    RpoSimulation,
+    TargetLvlhHold,
+)
 from leibniz.api.mission.scenario import Scenario
 from leibniz.api.mission.simulation import Simulation, SimulationRun, run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
@@ -83,6 +92,55 @@ def _adcs_sim() -> AdcsSimulation:
             controller=Pd([0.02, 0.02, 0.016], [0.4, 0.4, 0.32]),
         )
         .run_options(tick_count=2, seed=11)
+    )
+
+
+def _rpo_sim() -> RpoSimulation:
+    attitude = AttitudeSubsystem(
+        mass_properties=MassProperties(
+            inertia_b_kg_m2=[
+                [10.0, 0.0, 0.0],
+                [0.0, 10.0, 0.0],
+                [0.0, 0.0, 8.0],
+            ],
+        ),
+        reaction_wheels=[
+            ReactionWheel("rw-x", [1.0, 0.0, 0.0], 0.2, 50.0, 0.05),
+            ReactionWheel("rw-y", [0.0, 1.0, 0.0], 0.2, 50.0, 0.05),
+            ReactionWheel("rw-z", [0.0, 0.0, 1.0], 0.2, 50.0, 0.05),
+        ],
+    )
+    return (
+        RpoSimulation()
+        .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
+        .initial_state(
+            r0_lvlh_km=[0.0, -0.5, 0.0],
+            v0_lvlh_km_s=[0.0, 0.0, 0.0],
+            q0_bi=[1.0, 0.0, 0.0, 0.0],
+            omega0_b_rad_s=[0.0, 0.0, 0.0],
+        )
+        .target(
+            mu_km3_s2=MU_EARTH,
+            r0_km=[7000.0, 0.0, 0.0],
+            v0_km_s=[0.0, np.sqrt(MU_EARTH / 7000.0), 0.0],
+            attitude=TargetLvlhHold(),
+        )
+        .torques([{"type": "gravity_gradient", "mu_km3_s2": MU_EARTH}])
+        .fsw(
+            control_dt_s=2.0,
+            estimator=PerfectNav(),
+            controller=Pd([0.02, 0.02, 0.016], [0.4, 0.4, 0.32]),
+        )
+        .phases(
+            [
+                Phase(
+                    name="hold",
+                    translational=HoldPoint([0.0, -0.5, 0.0], correction_period_s=400.0),
+                    attitude=LvlhHold(),
+                    exit=[ElapsedInPhase(60.0)],
+                )
+            ]
+        )
     )
 
 
@@ -179,7 +237,7 @@ class TestSimulationSetup:
         assert "sat" in rendered
         assert "two_body" in rendered
 
-    def test_add_rpo_passes_run_arguments_to_spec_builder(self):
+    def test_add_rpo_materializes_spec_against_simulation_time_span(self, monkeypatch):
         class RpoSpec:
             def __init__(self) -> None:
                 self.kwargs = None
@@ -188,13 +246,60 @@ class TestSimulationSetup:
                 self.kwargs = kwargs
                 return {"target": {}, "chaser": {}, "phases": [], "run": kwargs}
 
+        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+            return _dummy_native_simulation_run([item.id for item in spacecraft])
+
+        monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
         spec = RpoSpec()
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
-        simulation.add_rpo("sat", spec, tick_count=4, seed=12)
+        simulation.add_rpo("sat", spec, seed=12)
+        simulation.run(time_span=(0, 4), num_points=2)
 
-        assert spec.kwargs["tick_count"] == 4
+        assert spec.kwargs["time_span"] == (0, 4)
         assert spec.kwargs["seed"] == 12
+
+    def test_component_builders_derive_run_grid_from_simulation_time_span(
+        self,
+        monkeypatch,
+    ):
+        captured_specs: dict[str, dict[str, str | None]] = {}
+
+        class FakeSimulationSpacecraft:
+            def __init__(
+                self,
+                spacecraft_id,
+                spacecraft,
+                state,
+                maneuver_plan=None,
+                adcs_spec_json=None,
+                rpo_spec_json=None,
+            ) -> None:
+                self.id = spacecraft_id
+                captured_specs[spacecraft_id] = {
+                    "adcs": adcs_spec_json,
+                    "rpo": rpo_spec_json,
+                }
+
+        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+            return _dummy_native_simulation_run([item.id for item in spacecraft])
+
+        monkeypatch.setattr(_native, "SimulationSpacecraft", FakeSimulationSpacecraft)
+        monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
+
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(_leo_spacecraft("adcs-sat"), _leo_state(), adcs=_adcs_sim())
+        simulation.add_spacecraft(_leo_spacecraft("rpo-sat"), _leo_state(), rpo=_rpo_sim())
+
+        simulation.run(time_span=(10.0, 70.0), num_points=2)
+
+        adcs_run = json.loads(captured_specs["adcs-sat"]["adcs"])["run"]
+        rpo_run = json.loads(captured_specs["rpo-sat"]["rpo"])["run"]
+        assert adcs_run["t_start_s"] == 10.0
+        assert adcs_run["tick_count"] == 60
+        assert adcs_run["seed"] == 11
+        assert rpo_run["t_start_s"] == 10.0
+        assert rpo_run["tick_count"] == 30
 
     def test_run_no_spacecraft_raises(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
@@ -228,7 +333,7 @@ class TestSimulationRun:
         assert run["sat-2"].trajectory.n_points == 80
 
     def test_failures_raise_native_error(self, monkeypatch):
-        def fake_run_simulation(scenario, spacecraft, options, ctx):
+        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
             raise RuntimeError("simulation failed for 'sat-2'")
 
         monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
@@ -240,18 +345,30 @@ class TestSimulationRun:
         with pytest.raises(NativeError, match="sat-2"):
             simulation.run(time_span=(0, 3600), num_points=2)
 
-    def test_run_rejects_max_threads_until_core_supports_parallel_simulation(self):
+    def test_run_forwards_max_threads_to_unified_native_surface(self, monkeypatch):
+        calls: dict[str, object] = {}
+
+        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+            calls["spacecraft_ids"] = [item.id for item in spacecraft]
+            calls["max_threads"] = max_threads
+            return _dummy_native_simulation_run(calls["spacecraft_ids"], num_points=2)
+
+        monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
+
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
 
-        with pytest.raises(NotImplementedError, match="parallel execution"):
-            simulation.run(time_span=(0, 3600), num_points=2, max_threads=4)
+        run = simulation.run(time_span=(0, 3600), num_points=2, max_threads=4)
+
+        assert calls["max_threads"] == 4
+        assert run["sat"].trajectory.n_points == 2
 
     def test_run_simulation_function_uses_unified_native_surface(self, monkeypatch):
         calls: dict[str, object] = {}
 
-        def fake_run_simulation(scenario, spacecraft, options, ctx):
+        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
             calls["spacecraft_ids"] = [item.id for item in spacecraft]
+            calls["max_threads"] = max_threads
             return _dummy_native_simulation_run(calls["spacecraft_ids"], num_points=3)
 
         monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
@@ -262,9 +379,11 @@ class TestSimulationRun:
             time_span=(0, 3600),
             num_points=3,
             ctx=_ctx(),
+            max_threads=3,
         )
 
         assert calls["spacecraft_ids"] == ["sat-direct"]
+        assert calls["max_threads"] == 3
         assert run["sat-direct"].trajectory.n_points == 3
 
     def test_mixed_orbit_and_adcs_outputs_share_one_run(self):
@@ -277,7 +396,7 @@ class TestSimulationRun:
         assert sat.trajectory.n_points == 2
         assert sat.adcs is not None
         assert sat.adcs.seed == 11
-        assert sat.adcs.times_s.shape == (3,)
+        assert sat.adcs.times_s.shape == (61,)
         assert run.to_dict()["spacecraft"][0]["adcs"]["seed"] == 11
 
 

@@ -27,6 +27,7 @@ from typing import Sequence
 
 import numpy as np
 
+from .._time import tick_count_from_span
 from ..adcs.hardware import AttitudeSubsystem, _quat, _vec3
 
 # ── Target attitude profiles ─────────────────────────────────────────────────
@@ -706,7 +707,9 @@ class RpoSimulation:
 
     def to_spec_dict(
         self,
-        tick_count: int,
+        tick_count: int | None = None,
+        *,
+        time_span: tuple[float, float] | None = None,
         t_start_s: float = 0.0,
         seed: int = 0,
         integrator: dict | None = None,
@@ -728,6 +731,18 @@ class RpoSimulation:
             raise ValueError(
                 "RpoSimulation is missing required blocks: " + ", ".join(missing)
             )
+        if time_span is not None:
+            if len(time_span) != 2:
+                raise ValueError("RPO time_span must be a two-item tuple")
+            t_start_s = float(time_span[0])
+            tick_count = tick_count_from_span(
+                start_s=t_start_s,
+                end_s=float(time_span[1]),
+                control_dt_s=float(self._fsw["control_dt_s"]),
+                label="RPO",
+            )
+        if tick_count is None:
+            raise ValueError("RpoSimulation.to_spec_dict requires tick_count or time_span")
         chaser: dict = {
             "spacecraft": self._spacecraft,
             "initial_state": self._initial_state,
