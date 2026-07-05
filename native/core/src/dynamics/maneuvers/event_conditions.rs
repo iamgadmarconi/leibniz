@@ -552,8 +552,13 @@ impl PreparedEventConditionData {
                 let sun = sun.clone();
                 BuiltEventFn {
                     func: Box::new(move |t, y| {
-                        eclipse_visible_sun_fraction(y, &occulting_body, occulting_radius_km, &sun, t)
-                            - 0.5
+                        eclipse_visible_sun_fraction(
+                            y,
+                            &occulting_body,
+                            occulting_radius_km,
+                            &sun,
+                            t,
+                        ) - 0.5
                     }),
                     direction: -1,
                 }
@@ -568,8 +573,13 @@ impl PreparedEventConditionData {
                 let sun = sun.clone();
                 BuiltEventFn {
                     func: Box::new(move |t, y| {
-                        eclipse_visible_sun_fraction(y, &occulting_body, occulting_radius_km, &sun, t)
-                            - 0.5
+                        eclipse_visible_sun_fraction(
+                            y,
+                            &occulting_body,
+                            occulting_radius_km,
+                            &sun,
+                            t,
+                        ) - 0.5
                     }),
                     direction: 1,
                 }

@@ -99,7 +99,11 @@ impl From<IgrfCoefficientLoadError> for LeibnizError {
 /// Support Fortran `D`/`d` exponents by rewriting them to `E`/`e` before
 /// parsing (same precedent as gravity's `parse_fortran_float`).
 fn parse_fortran_float(token: &str) -> Option<f64> {
-    token.replace('D', "E").replace('d', "e").parse::<f64>().ok()
+    token
+        .replace('D', "E")
+        .replace('d', "e")
+        .parse::<f64>()
+        .ok()
 }
 
 /// Parsed IGRF-14 coefficient table: per (n, m) with flat index
@@ -118,8 +122,7 @@ impl IgrfCoefficientTable {
     /// knots), linear secular-variation extrapolation in (2025.0, 2030.0].
     fn coeff_at_epoch(main: &[f64; N_EPOCHS], sv: f64, e: f64) -> f64 {
         if e <= LAST_KNOT_YEAR {
-            let i = (((e - EPOCH_FIRST_YEAR) / EPOCH_STEP_YR).floor() as usize)
-                .min(N_EPOCHS - 2);
+            let i = (((e - EPOCH_FIRST_YEAR) / EPOCH_STEP_YR).floor() as usize).min(N_EPOCHS - 2);
             let t = (e - (EPOCH_FIRST_YEAR + EPOCH_STEP_YR * i as f64)) / EPOCH_STEP_YR;
             main[i] * (1.0 - t) + main[i + 1] * t
         } else {
@@ -343,7 +346,12 @@ impl IgrfFieldModel {
         }
         .validate()?;
         let table = embedded_table()?;
-        Ok(Self::from_table(table, epoch_decimal_year, gmst0_rad, n_max))
+        Ok(Self::from_table(
+            table,
+            epoch_decimal_year,
+            gmst0_rad,
+            n_max,
+        ))
     }
 
     /// Build the model from an on-disk IGRF coefficient file at `path`.
@@ -360,7 +368,12 @@ impl IgrfFieldModel {
         }
         .validate()?;
         let table = load_table_cached(path)?;
-        Ok(Self::from_table(&table, epoch_decimal_year, gmst0_rad, n_max))
+        Ok(Self::from_table(
+            &table,
+            epoch_decimal_year,
+            gmst0_rad,
+            n_max,
+        ))
     }
 
     /// Freeze the Gauss coefficients at `epoch_decimal_year` (see module docs:

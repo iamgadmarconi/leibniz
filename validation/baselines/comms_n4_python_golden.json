@@ -1,0 +1,1037 @@
+{
+  "description": "N4 python-side golden baseline: the canonical simulate-comms-network example scenario (3-node line sc-a -ISL-> sc-b -downlink-> gs-eq with the half-duplex ISL pair, the C7 power block on sc-b, and the Tx-to-Rx contention block) run through CommsAnalyzer.simulate_network over et 0..5400 s at 60 s. Regenerate ONLY after an intended behavior change via LEIBNIZ_REGEN_GOLDEN=1 (see python/tests/api/comms/test_network.py).",
+  "determinism": "The case uses no stochastic model - the network pipeline is deterministic by construction; back-to-back in-process runs are asserted bitwise-identical in test_network.py.",
+  "status": "pending-external-comparison",
+  "spec": {
+    "nodes": [
+      {
+        "id": "sc-a",
+        "kind": "spacecraft",
+        "buffers": [
+          {
+            "destination": "gs",
+            "capacity_bits": 8589934592
+          }
+        ]
+      },
+      {
+        "id": "sc-b",
+        "kind": "spacecraft",
+        "buffers": [
+          {
+            "destination": "gs",
+            "capacity_bits": 8589934592
+          }
+        ],
+        "power": {
+          "solar_array": {
+            "area_m2": 4.0,
+            "cell_efficiency": 0.3,
+            "pointing": {
+              "type": "sun_tracking"
+            }
+          },
+          "battery": {
+            "capacity_wh": 200.0,
+            "depth_of_discharge_limit": 0.6,
+            "charge_efficiency": 0.95,
+            "discharge_efficiency": 0.95
+          },
+          "loads": {
+            "base_load_w": 20.0,
+            "transmit_loads": [
+              {
+                "transmitter": "x-tx",
+                "transmit_load_w": 60.0
+              },
+              {
+                "transmitter": "isl-tx",
+                "transmit_load_w": 40.0
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "gs",
+        "kind": "ground_station",
+        "buffers": [
+          {
+            "destination": "gs"
+          }
+        ]
+      }
+    ],
+    "edges": [
+      {
+        "from": "sc-a",
+        "to": "sc-b",
+        "crosslink": {
+          "tx_propagation": {
+            "spacecraft": {
+              "mass_kg": 500.0,
+              "area_m2": 10.0,
+              "cd": 2.2,
+              "cr": 1.2
+            },
+            "initial_state": {
+              "time": {
+                "type": "ephemeris_time",
+                "epoch_et_s": 0.0
+              },
+              "frame": {
+                "name": "J2000",
+                "semantics": "physical_cartesian"
+              },
+              "layout": {
+                "type": "translational",
+                "position_km": [
+                  5783.317646472482,
+                  3339.0,
+                  0.0
+                ],
+                "velocity_kms": [
+                  -3.862925,
+                  6.690782365828006,
+                  0.0
+                ]
+              }
+            },
+            "scenario": {
+              "dynamics": {
+                "type": "two_body"
+              },
+              "frame": "J2000",
+              "epoch_et_s": 0.0,
+              "central_body": "earth",
+              "body_ids": [
+                "earth"
+              ],
+              "perturbations": []
+            },
+            "options": {
+              "t_eval_s": {
+                "start": 0.0,
+                "stop": 5400.0,
+                "num": 181
+              },
+              "integrator": {
+                "method": "dop853",
+                "order": 8,
+                "rtol": 1e-09,
+                "atol": 1e-09,
+                "max_step": 60.0,
+                "min_step": 1e-06,
+                "max_steps": 100000
+              }
+            }
+          },
+          "tx_comms": {
+            "antennas": [
+              {
+                "name": "hga",
+                "boresight_b": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "reference_b": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "pattern": {
+                  "type": "gaussian",
+                  "peak_gain_dbi": 27.0,
+                  "half_power_beamwidth_deg": 4.0
+                },
+                "polarization": "rhcp"
+              },
+              {
+                "name": "isl-ant",
+                "boresight_b": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "reference_b": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "pattern": {
+                  "type": "gaussian",
+                  "peak_gain_dbi": 30.0,
+                  "half_power_beamwidth_deg": 3.0
+                },
+                "polarization": "rhcp"
+              }
+            ],
+            "transmitters": [
+              {
+                "name": "x-tx",
+                "frequency_hz": 8425000000.0,
+                "rf_power_w": 20.0,
+                "line_loss_db": 1.5,
+                "antenna": "hga"
+              },
+              {
+                "name": "isl-tx",
+                "frequency_hz": 23000000000.0,
+                "rf_power_w": 5.0,
+                "line_loss_db": 1.0,
+                "antenna": "isl-ant"
+              }
+            ],
+            "receivers": [
+              {
+                "name": "isl-rx",
+                "antenna": "isl-ant",
+                "noise": {
+                  "type": "system_noise_temperature",
+                  "temp_k": 500.0
+                },
+                "line_loss_db": 0.5
+              }
+            ]
+          },
+          "transmitter": "isl-tx",
+          "rx_propagation": {
+            "spacecraft": {
+              "mass_kg": 500.0,
+              "area_m2": 10.0,
+              "cd": 2.2,
+              "cr": 1.2
+            },
+            "initial_state": {
+              "time": {
+                "type": "ephemeris_time",
+                "epoch_et_s": 0.0
+              },
+              "frame": {
+                "name": "J2000",
+                "semantics": "physical_cartesian"
+              },
+              "layout": {
+                "type": "translational",
+                "position_km": [
+                  6678.0,
+                  0.0,
+                  0.0
+                ],
+                "velocity_kms": [
+                  0.0,
+                  7.72585,
+                  0.0
+                ]
+              }
+            },
+            "scenario": {
+              "dynamics": {
+                "type": "two_body"
+              },
+              "frame": "J2000",
+              "epoch_et_s": 0.0,
+              "central_body": "earth",
+              "body_ids": [
+                "earth"
+              ],
+              "perturbations": []
+            },
+            "options": {
+              "t_eval_s": {
+                "start": 0.0,
+                "stop": 5400.0,
+                "num": 181
+              },
+              "integrator": {
+                "method": "dop853",
+                "order": 8,
+                "rtol": 1e-09,
+                "atol": 1e-09,
+                "max_step": 60.0,
+                "min_step": 1e-06,
+                "max_steps": 100000
+              }
+            }
+          },
+          "rx_comms": {
+            "antennas": [
+              {
+                "name": "hga",
+                "boresight_b": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "reference_b": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "pattern": {
+                  "type": "gaussian",
+                  "peak_gain_dbi": 27.0,
+                  "half_power_beamwidth_deg": 4.0
+                },
+                "polarization": "rhcp"
+              },
+              {
+                "name": "isl-ant",
+                "boresight_b": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "reference_b": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "pattern": {
+                  "type": "gaussian",
+                  "peak_gain_dbi": 30.0,
+                  "half_power_beamwidth_deg": 3.0
+                },
+                "polarization": "rhcp"
+              }
+            ],
+            "transmitters": [
+              {
+                "name": "x-tx",
+                "frequency_hz": 8425000000.0,
+                "rf_power_w": 20.0,
+                "line_loss_db": 1.5,
+                "antenna": "hga"
+              },
+              {
+                "name": "isl-tx",
+                "frequency_hz": 23000000000.0,
+                "rf_power_w": 5.0,
+                "line_loss_db": 1.0,
+                "antenna": "isl-ant"
+              }
+            ],
+            "receivers": [
+              {
+                "name": "isl-rx",
+                "antenna": "isl-ant",
+                "noise": {
+                  "type": "system_noise_temperature",
+                  "temp_k": 500.0
+                },
+                "line_loss_db": 0.5
+              }
+            ]
+          },
+          "receiver": "isl-rx",
+          "bit_rate_bps": 2000000.0,
+          "required_ebn0_db": 4.4,
+          "occluders": [
+            "earth"
+          ],
+          "closure_threshold_db": 0.0
+        },
+        "duplex": {
+          "type": "half_duplex",
+          "share": 0.6
+        },
+        "priority": 2.0
+      },
+      {
+        "from": "sc-b",
+        "to": "sc-a",
+        "crosslink": {
+          "tx_propagation": {
+            "spacecraft": {
+              "mass_kg": 500.0,
+              "area_m2": 10.0,
+              "cd": 2.2,
+              "cr": 1.2
+            },
+            "initial_state": {
+              "time": {
+                "type": "ephemeris_time",
+                "epoch_et_s": 0.0
+              },
+              "frame": {
+                "name": "J2000",
+                "semantics": "physical_cartesian"
+              },
+              "layout": {
+                "type": "translational",
+                "position_km": [
+                  6678.0,
+                  0.0,
+                  0.0
+                ],
+                "velocity_kms": [
+                  0.0,
+                  7.72585,
+                  0.0
+                ]
+              }
+            },
+            "scenario": {
+              "dynamics": {
+                "type": "two_body"
+              },
+              "frame": "J2000",
+              "epoch_et_s": 0.0,
+              "central_body": "earth",
+              "body_ids": [
+                "earth"
+              ],
+              "perturbations": []
+            },
+            "options": {
+              "t_eval_s": {
+                "start": 0.0,
+                "stop": 5400.0,
+                "num": 181
+              },
+              "integrator": {
+                "method": "dop853",
+                "order": 8,
+                "rtol": 1e-09,
+                "atol": 1e-09,
+                "max_step": 60.0,
+                "min_step": 1e-06,
+                "max_steps": 100000
+              }
+            }
+          },
+          "tx_comms": {
+            "antennas": [
+              {
+                "name": "hga",
+                "boresight_b": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "reference_b": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "pattern": {
+                  "type": "gaussian",
+                  "peak_gain_dbi": 27.0,
+                  "half_power_beamwidth_deg": 4.0
+                },
+                "polarization": "rhcp"
+              },
+              {
+                "name": "isl-ant",
+                "boresight_b": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "reference_b": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "pattern": {
+                  "type": "gaussian",
+                  "peak_gain_dbi": 30.0,
+                  "half_power_beamwidth_deg": 3.0
+                },
+                "polarization": "rhcp"
+              }
+            ],
+            "transmitters": [
+              {
+                "name": "x-tx",
+                "frequency_hz": 8425000000.0,
+                "rf_power_w": 20.0,
+                "line_loss_db": 1.5,
+                "antenna": "hga"
+              },
+              {
+                "name": "isl-tx",
+                "frequency_hz": 23000000000.0,
+                "rf_power_w": 5.0,
+                "line_loss_db": 1.0,
+                "antenna": "isl-ant"
+              }
+            ],
+            "receivers": [
+              {
+                "name": "isl-rx",
+                "antenna": "isl-ant",
+                "noise": {
+                  "type": "system_noise_temperature",
+                  "temp_k": 500.0
+                },
+                "line_loss_db": 0.5
+              }
+            ]
+          },
+          "transmitter": "isl-tx",
+          "rx_propagation": {
+            "spacecraft": {
+              "mass_kg": 500.0,
+              "area_m2": 10.0,
+              "cd": 2.2,
+              "cr": 1.2
+            },
+            "initial_state": {
+              "time": {
+                "type": "ephemeris_time",
+                "epoch_et_s": 0.0
+              },
+              "frame": {
+                "name": "J2000",
+                "semantics": "physical_cartesian"
+              },
+              "layout": {
+                "type": "translational",
+                "position_km": [
+                  5783.317646472482,
+                  3339.0,
+                  0.0
+                ],
+                "velocity_kms": [
+                  -3.862925,
+                  6.690782365828006,
+                  0.0
+                ]
+              }
+            },
+            "scenario": {
+              "dynamics": {
+                "type": "two_body"
+              },
+              "frame": "J2000",
+              "epoch_et_s": 0.0,
+              "central_body": "earth",
+              "body_ids": [
+                "earth"
+              ],
+              "perturbations": []
+            },
+            "options": {
+              "t_eval_s": {
+                "start": 0.0,
+                "stop": 5400.0,
+                "num": 181
+              },
+              "integrator": {
+                "method": "dop853",
+                "order": 8,
+                "rtol": 1e-09,
+                "atol": 1e-09,
+                "max_step": 60.0,
+                "min_step": 1e-06,
+                "max_steps": 100000
+              }
+            }
+          },
+          "rx_comms": {
+            "antennas": [
+              {
+                "name": "hga",
+                "boresight_b": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "reference_b": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "pattern": {
+                  "type": "gaussian",
+                  "peak_gain_dbi": 27.0,
+                  "half_power_beamwidth_deg": 4.0
+                },
+                "polarization": "rhcp"
+              },
+              {
+                "name": "isl-ant",
+                "boresight_b": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "reference_b": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "pattern": {
+                  "type": "gaussian",
+                  "peak_gain_dbi": 30.0,
+                  "half_power_beamwidth_deg": 3.0
+                },
+                "polarization": "rhcp"
+              }
+            ],
+            "transmitters": [
+              {
+                "name": "x-tx",
+                "frequency_hz": 8425000000.0,
+                "rf_power_w": 20.0,
+                "line_loss_db": 1.5,
+                "antenna": "hga"
+              },
+              {
+                "name": "isl-tx",
+                "frequency_hz": 23000000000.0,
+                "rf_power_w": 5.0,
+                "line_loss_db": 1.0,
+                "antenna": "isl-ant"
+              }
+            ],
+            "receivers": [
+              {
+                "name": "isl-rx",
+                "antenna": "isl-ant",
+                "noise": {
+                  "type": "system_noise_temperature",
+                  "temp_k": 500.0
+                },
+                "line_loss_db": 0.5
+              }
+            ]
+          },
+          "receiver": "isl-rx",
+          "bit_rate_bps": 2000000.0,
+          "required_ebn0_db": 4.4,
+          "occluders": [
+            "earth"
+          ],
+          "closure_threshold_db": 0.0
+        },
+        "duplex": {
+          "type": "half_duplex",
+          "share": 0.4
+        },
+        "priority": 1.5
+      },
+      {
+        "from": "sc-b",
+        "to": "gs",
+        "ground": {
+          "propagation": {
+            "spacecraft": {
+              "mass_kg": 500.0,
+              "area_m2": 10.0,
+              "cd": 2.2,
+              "cr": 1.2
+            },
+            "initial_state": {
+              "time": {
+                "type": "ephemeris_time",
+                "epoch_et_s": 0.0
+              },
+              "frame": {
+                "name": "J2000",
+                "semantics": "physical_cartesian"
+              },
+              "layout": {
+                "type": "translational",
+                "position_km": [
+                  6678.0,
+                  0.0,
+                  0.0
+                ],
+                "velocity_kms": [
+                  0.0,
+                  7.72585,
+                  0.0
+                ]
+              }
+            },
+            "scenario": {
+              "dynamics": {
+                "type": "two_body"
+              },
+              "frame": "J2000",
+              "epoch_et_s": 0.0,
+              "central_body": "earth",
+              "body_ids": [
+                "earth"
+              ],
+              "perturbations": []
+            },
+            "options": {
+              "t_eval_s": {
+                "start": 0.0,
+                "stop": 5400.0,
+                "num": 181
+              },
+              "integrator": {
+                "method": "dop853",
+                "order": 8,
+                "rtol": 1e-09,
+                "atol": 1e-09,
+                "max_step": 60.0,
+                "min_step": 1e-06,
+                "max_steps": 100000
+              }
+            }
+          },
+          "ground_terminal": {
+            "station": {
+              "id": "gs-eq",
+              "lat_deg": 0.0,
+              "lon_deg": -112.8,
+              "alt_km": 0.0,
+              "min_elevation_deg": 6.0
+            },
+            "antennas": [
+              {
+                "name": "dish-34m",
+                "boresight_b": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "reference_b": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "pattern": {
+                  "type": "parabolic",
+                  "diameter_m": 34.0,
+                  "aperture_efficiency": 0.7
+                },
+                "polarization": "rhcp"
+              }
+            ],
+            "receivers": [
+              {
+                "name": "x-down",
+                "antenna": "dish-34m",
+                "noise": {
+                  "type": "system_noise_temperature",
+                  "temp_k": 21.0
+                },
+                "line_loss_db": 0.2
+              }
+            ]
+          },
+          "spacecraft_comms": {
+            "antennas": [
+              {
+                "name": "hga",
+                "boresight_b": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "reference_b": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "pattern": {
+                  "type": "gaussian",
+                  "peak_gain_dbi": 27.0,
+                  "half_power_beamwidth_deg": 4.0
+                },
+                "polarization": "rhcp"
+              },
+              {
+                "name": "isl-ant",
+                "boresight_b": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "reference_b": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "pattern": {
+                  "type": "gaussian",
+                  "peak_gain_dbi": 30.0,
+                  "half_power_beamwidth_deg": 3.0
+                },
+                "polarization": "rhcp"
+              }
+            ],
+            "transmitters": [
+              {
+                "name": "x-tx",
+                "frequency_hz": 8425000000.0,
+                "rf_power_w": 20.0,
+                "line_loss_db": 1.5,
+                "antenna": "hga"
+              },
+              {
+                "name": "isl-tx",
+                "frequency_hz": 23000000000.0,
+                "rf_power_w": 5.0,
+                "line_loss_db": 1.0,
+                "antenna": "isl-ant"
+              }
+            ],
+            "receivers": [
+              {
+                "name": "isl-rx",
+                "antenna": "isl-ant",
+                "noise": {
+                  "type": "system_noise_temperature",
+                  "temp_k": 500.0
+                },
+                "line_loss_db": 0.5
+              }
+            ]
+          },
+          "link": {
+            "direction": "downlink",
+            "transmitter": "x-tx",
+            "receiver": "x-down",
+            "bit_rate_bps": 1000000.0,
+            "required_ebn0_db": 4.4
+          },
+          "closure_threshold_db": 0.0
+        },
+        "duplex": {
+          "type": "fdd"
+        },
+        "priority": 3.0
+      }
+    ],
+    "demands": [
+      {
+        "origin": "sc-a",
+        "destination": "gs",
+        "generation": {
+          "type": "constant_rate",
+          "rate_bps": 200000.0
+        }
+      }
+    ],
+    "policy": "greedy",
+    "time_span_et_s": [
+      0.0,
+      5400.0
+    ],
+    "sample_step_s": 60.0,
+    "overhead_efficiency": 0.96,
+    "contention": {
+      "receivers": [
+        {
+          "node": "gs",
+          "antenna_count": 1,
+          "setup_s": 60.0,
+          "teardown_s": 60.0
+        },
+        {
+          "node": "sc-b",
+          "antenna_count": 1,
+          "setup_s": 0.0,
+          "teardown_s": 0.0
+        },
+        {
+          "node": "sc-a",
+          "antenna_count": 1,
+          "setup_s": 0.0,
+          "teardown_s": 0.0
+        }
+      ],
+      "min_contact_s": 60.0
+    }
+  },
+  "summary": {
+    "delivered_bits": 403200000,
+    "dropped_bits": 0,
+    "dropped_bits_by_destination": [
+      {
+        "destination": "gs",
+        "dropped_bits": 0
+      }
+    ],
+    "generated_bits": 1080000000,
+    "in_transit_end_bits": 676800000,
+    "sample_count": 91
+  },
+  "edges": [
+    {
+      "from": "sc-a",
+      "to": "sc-b",
+      "direction": "crosslink",
+      "duplex": {
+        "share": 0.6,
+        "type": "half_duplex"
+      },
+      "pass_count": 1,
+      "windows": [
+        {
+          "duration_s": 5400.0,
+          "end_et_s": 5400.0,
+          "start_et_s": 0.0
+        }
+      ],
+      "total_transferred_bits": 1080000000
+    },
+    {
+      "from": "sc-b",
+      "to": "sc-a",
+      "direction": "crosslink",
+      "duplex": {
+        "share": 0.4,
+        "type": "half_duplex"
+      },
+      "pass_count": 1,
+      "windows": [
+        {
+          "duration_s": 5400.0,
+          "end_et_s": 5400.0,
+          "start_et_s": 0.0
+        }
+      ],
+      "total_transferred_bits": 0
+    },
+    {
+      "from": "sc-b",
+      "to": "gs",
+      "direction": "downlink",
+      "duplex": {
+        "type": "fdd"
+      },
+      "pass_count": 1,
+      "windows": [
+        {
+          "duration_s": 393.53210085716455,
+          "end_et_s": 2891.232088823338,
+          "start_et_s": 2497.6999879661735
+        }
+      ],
+      "total_transferred_bits": 403200000
+    }
+  ],
+  "latency": [
+    {
+      "delivered_bits": 403200000,
+      "destination": "gs",
+      "latency_bit_steps_sum": "11973600000",
+      "max_latency_steps": 43,
+      "mean_latency_s": 1781.7857142857144,
+      "min_latency_steps": 16
+    }
+  ],
+  "power": [
+    {
+      "node": "sc-b",
+      "min_battery_wh": 185.26315789473648,
+      "transmit_suppressed_steps": 0,
+      "battery_wh_subsample": [
+        200.0,
+        199.29824561403507,
+        195.7894736842104,
+        192.28070175438575,
+        188.77192982456108,
+        200.0,
+        200.0,
+        200.0,
+        200.0,
+        200.0
+      ]
+    }
+  ],
+  "schedule": {
+    "contacts": [
+      {
+        "antenna_index": 0,
+        "busy_end_et_s": 2951.232088823338,
+        "busy_start_et_s": 2437.6999879661735,
+        "end_et_s": 2891.232088823338,
+        "mean_rate_bps": 1000000.0,
+        "peak_rate_bps": 1000000.0,
+        "priority": 3.0,
+        "rx_id": "gs",
+        "scheduled_volume_bits": 393532100.85716456,
+        "start_et_s": 2497.6999879661735,
+        "trimmed": false,
+        "tx_id": "sc-b"
+      },
+      {
+        "antenna_index": 0,
+        "busy_end_et_s": 5400.0,
+        "busy_start_et_s": 0.0,
+        "end_et_s": 5400.0,
+        "mean_rate_bps": 2000000.0,
+        "peak_rate_bps": 2000000.0,
+        "priority": 2.0,
+        "rx_id": "sc-b",
+        "scheduled_volume_bits": 10800000000.0,
+        "start_et_s": 0.0,
+        "trimmed": false,
+        "tx_id": "sc-a"
+      },
+      {
+        "antenna_index": 0,
+        "busy_end_et_s": 2497.6999879661735,
+        "busy_start_et_s": 0.0,
+        "end_et_s": 2497.6999879661735,
+        "mean_rate_bps": 2000000.0,
+        "peak_rate_bps": 2000000.0,
+        "priority": 1.5,
+        "rx_id": "sc-a",
+        "scheduled_volume_bits": 4995399975.932347,
+        "start_et_s": 0.0,
+        "trimmed": true,
+        "tx_id": "sc-b"
+      }
+    ],
+    "rejected": [],
+    "strategy_id": "greedy-txrx-v1"
+  },
+  "series_subsample": {
+    "stride": 10,
+    "times_et_s": [
+      0.0,
+      600.0,
+      1200.0,
+      1800.0,
+      2400.0,
+      3000.0,
+      3600.0,
+      4200.0,
+      4800.0,
+      5400.0
+    ],
+    "downlink_rate_bps": [
+      960000.0,
+      960000.0,
+      960000.0,
+      960000.0,
+      960000.0,
+      960000.0,
+      960000.0,
+      960000.0,
+      960000.0,
+      960000.0
+    ],
+    "sc_a_gs_fill_bits": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "tolerances": {
+    "integer_bits": "exact",
+    "window_epochs_abs_s": 0.001,
+    "schedule_epochs_abs_s": 0.001,
+    "times_abs_s": 1e-09,
+    "rate_abs_bps": 1e-06,
+    "battery_abs_wh": 1e-06
+  }
+}

@@ -23,14 +23,13 @@ use crate::{
         access::{AccessConfig, StateProvider},
         adcs::{
             achieved_access::{
-                AchievedAccessReport, AttitudeChannel, AttitudeSource, BodyFovConstraint,
-                TelemetryAttitudeSource, compute_achieved_access, shrink_fov,
+                AchievedAccessReport, BodyFovConstraint, compute_achieved_access, shrink_fov,
             },
             agility::{AgilityConfig, AgilityReport, assess_agility},
+            attitude_source::{AttitudeChannel, AttitudeSource, TelemetryAttitudeSource},
             budgets::{BudgetReport, WheelBudgetConfig, assess_budgets},
             pointing::{
-                PointingConfig, PointingReference, PointingReport, StabilityConfig,
-                assess_pointing,
+                PointingConfig, PointingReference, PointingReport, StabilityConfig, assess_pointing,
             },
             requirements::{RequirementsReport, evaluate_requirements},
             telemetry::AdcsTelemetryView,
@@ -137,11 +136,12 @@ impl Validatable for PayloadAssessmentRequest {
             // validated, so the attitude source builds. This is the same
             // extraction/construction path `compute_achieved_access` runs, so
             // the preconditions live in exactly one place.
-            let attitude: Arc<dyn AttitudeSource> = Arc::new(TelemetryAttitudeSource::new(
-                &self.telemetry,
-                AttitudeChannel::True,
-                self.epoch0_et,
-            )?);
+            let attitude: Arc<dyn AttitudeSource> =
+                Arc::new(TelemetryAttitudeSource::from_view_channel(
+                    &self.telemetry,
+                    AttitudeChannel::True,
+                    self.epoch0_et,
+                )?);
             BodyFovConstraint::from_payload(&self.payload, Arc::clone(&attitude))?;
             if let (Some(pointing), Some(fov)) = (self.payload.pointing(), self.payload.fov()) {
                 let shrunk = shrink_fov(fov, pointing.accuracy_rad())?;
@@ -286,11 +286,9 @@ impl PayloadAssessmentService {
 mod tests {
     use super::*;
     use crate::{
-        environment::bodies::BodyRegistry,
-        environment::spice::SpiceBackend,
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
         math::numerics::quaternion::QUAT_IDENTITY,
-        mission::fov::FovGeometry,
-        mission::spacecraft::PointingRequirement,
+        mission::{fov::FovGeometry, spacecraft::PointingRequirement},
         runtime::errors::LeibnizError,
     };
 
@@ -605,7 +603,10 @@ mod tests {
             access: Some(access_spec((0.0, 2.0), 0.5)),
             ..request_without_metrics()
         };
-        assert!(request.validate().is_ok(), "accuracy below half-angle passes");
+        assert!(
+            request.validate().is_ok(),
+            "accuracy below half-angle passes"
+        );
     }
 
     /// Degenerate Brent tolerances silently degrade every window edge to the

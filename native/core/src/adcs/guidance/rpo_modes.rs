@@ -23,17 +23,16 @@ use super::{AttitudeGuidance, AttitudeReference, GuidanceContext, RpoGuidanceTar
 use crate::{
     math::numerics::{
         math::{
-            cross3, dot3, is_finite_vec3, mul_mat3, norm3, normalize3, scale3, sub3,
-            transpose_mul_mat3_vec3, transpose3,
+            cross3, dot3, mul_mat3, norm3, normalize3, scale3, sub3, transpose_mul_mat3_vec3,
+            transpose3,
         },
         quaternion::{quat_canonicalize, quat_from_dcm, quat_mul, quat_rotate_inv},
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::require_unit_vec3,
+    },
 };
-
-/// Maximum allowed deviation of a configured body axis norm from unity
-/// (mirrors `UNIT_TOL` in `target_ephemeris.rs`).
-const UNIT_TOL: f64 = 1e-9;
 
 /// Maximum allowed |cos| between a TRIAD primary/secondary axis pair
 /// before the pair is rejected as nearly parallel (roll degree of freedom
@@ -48,18 +47,6 @@ const MIN_RANGE_KM: f64 = 1e-9;
 /// Minimum |r x v| of the target orbit, km^2/s, below which the orbit
 /// normal (secondary inertial reference) is degenerate.
 const MIN_ORBIT_NORMAL_KM2_S: f64 = 1e-12;
-
-/// Validation helper: `v` must be finite and unit within [`UNIT_TOL`]
-/// (mirrors `require_unit_vec3` in `target_ephemeris.rs`).
-fn require_unit_vec3(v: [f64; 3], label: &str) -> LeibnizResult<()> {
-    if !is_finite_vec3(v) || (norm3(v) - 1.0).abs() > UNIT_TOL {
-        return Err(LeibnizError::validation(format!(
-            "{label} must be a unit vector within {UNIT_TOL:e} (got {v:?}, norm {})",
-            norm3(v),
-        )));
-    }
-    Ok(())
-}
 
 /// Validation helper: reject a nearly parallel primary/secondary axis pair
 /// (|cos| above [`PARALLEL_COS_MAX`]): the TRIAD roll degree of freedom is

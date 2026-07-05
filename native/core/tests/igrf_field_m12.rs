@@ -15,11 +15,13 @@
 //! agree between ppigrf and the exact evaluation to the fixture's printed
 //! precision (about 5e-7 nT).
 
-use native_core::environment::magnetics::{
-    DipoleFieldModel, IgrfFieldModel, MagneticFieldConfig, MagneticFieldModel,
-    build_magnetic_field,
+use native_core::{
+    environment::magnetics::{
+        DipoleFieldModel, IgrfFieldModel, MagneticFieldConfig, MagneticFieldModel,
+        build_magnetic_field,
+    },
+    runtime::errors::LeibnizError,
 };
-use native_core::runtime::errors::LeibnizError;
 
 const NT_TO_TESLA: f64 = 1.0e-9;
 const A_KM: f64 = 6371.2;

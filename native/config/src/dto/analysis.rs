@@ -89,9 +89,16 @@ pub enum AccessEndpointDto {
 
 /// Mirror of the built-in access constraints this build exposes.
 ///
-/// `range` and `elevation` are the data-only, hand-authorable constraints. The
-/// remaining core constraints (`AngularSeparation`, `Fov`, `LineOfSight`,
-/// `Occlusion`, …) require non-serializable state providers / sensor
+/// `range` and `elevation` are the data-only, hand-authorable constraints.
+/// `line_of_sight` checks Earth-limb (or another single body's) blockage,
+/// with a radius that is either explicitly supplied or resolved from the
+/// global body registry; `occlusion` checks blockage by any of a set of
+/// bodies whose radii resolve from the global body registry (the typical
+/// form for crosslinks). Both interpret the observer/target states in the
+/// scenario central body's J2000 frame (falling back to the core defaults
+/// when the scenario has no central body), and `skimming_altitude_km` raises
+/// the effective blocking radius. The remaining core constraints (`Fov`,
+/// `AngularSeparation`) require non-serializable state providers / sensor
 /// composition and are not wired here.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -118,6 +125,33 @@ pub enum AccessConstraintDto {
         /// Parent-body equatorial radius (km); defaults to Earth's mean radius.
         #[serde(default = "default_earth_radius_km")]
         body_radius_km: f64,
+    },
+    /// Direct line of sight not blocked by a single body sphere (C2).
+    ///
+    /// `body` must resolve in the global body registry (unknown keys are
+    /// rejected at validate time).
+    LineOfSight {
+        /// Potentially blocking body key (defaults to `"earth"`).
+        #[serde(default = "default_station_body")]
+        body: String,
+        /// Blocking-body radius (km); resolves from the global body
+        /// registry for `body` when omitted.
+        #[serde(default)]
+        body_radius_km: Option<f64>,
+        /// Grazing altitude added to the body radius (km; defaults to 0).
+        #[serde(default)]
+        skimming_altitude_km: f64,
+    },
+    /// Line of sight not occluded by any of a set of bodies (C2); radii
+    /// resolve from the global body registry. This JSON surface requires a
+    /// non-empty `bodies` list (the trivially-true empty never-blocks form
+    /// is core/bindings-only and is rejected here with a validation error).
+    Occlusion {
+        /// Occluding body keys.
+        bodies: Vec<String>,
+        /// Grazing altitude added to each body radius (km; defaults to 0).
+        #[serde(default)]
+        skimming_altitude_km: f64,
     },
 }
 

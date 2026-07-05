@@ -14,7 +14,9 @@ use crate::{
         math::{add3, cross3, dot3, is_finite_vec3, norm3, normalize3, scale3},
         quaternion::quat_norm,
     },
-    mission::{attitude::AttitudeSubsystem, fov::FovGeometry},
+    mission::{
+        attitude::AttitudeSubsystem, comms::CommsSubsystem, fov::FovGeometry, power::PowerSubsystem,
+    },
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         rigid_body_layout::RigidBodyLayout,
@@ -747,6 +749,8 @@ pub struct Spacecraft {
     propulsion: Option<PropulsionSystem>,
     payloads: Vec<PayloadSpec>,
     attitude: Option<AttitudeSubsystem>,
+    comms: Option<CommsSubsystem>,
+    power: Option<PowerSubsystem>,
     docking_ports: Vec<DockingPort>,
 }
 
@@ -757,6 +761,8 @@ impl Spacecraft {
             propulsion: None,
             payloads: Vec::new(),
             attitude: None,
+            comms: None,
+            power: None,
             docking_ports: Vec::new(),
         };
         spacecraft.validate()?;
@@ -781,6 +787,18 @@ impl Spacecraft {
         Ok(self)
     }
 
+    pub fn with_comms(mut self, comms: CommsSubsystem) -> LeibnizResult<Self> {
+        self.comms = Some(comms);
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn with_power(mut self, power: PowerSubsystem) -> LeibnizResult<Self> {
+        self.power = Some(power);
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn with_docking_ports(mut self, docking_ports: Vec<DockingPort>) -> LeibnizResult<Self> {
         self.docking_ports = docking_ports;
         self.validate()?;
@@ -797,6 +815,12 @@ impl Spacecraft {
         }
         if let Some(attitude) = &self.attitude {
             attitude.validate()?;
+        }
+        if let Some(comms) = &self.comms {
+            comms.validate()?;
+        }
+        if let Some(power) = &self.power {
+            power.validate()?;
         }
         for port in &self.docking_ports {
             port.validate()?;
@@ -825,6 +849,14 @@ impl Spacecraft {
 
     pub fn attitude(&self) -> Option<&AttitudeSubsystem> {
         self.attitude.as_ref()
+    }
+
+    pub fn comms(&self) -> Option<&CommsSubsystem> {
+        self.comms.as_ref()
+    }
+
+    pub fn power(&self) -> Option<&PowerSubsystem> {
+        self.power.as_ref()
     }
 
     pub fn docking_ports(&self) -> &[DockingPort] {

@@ -134,7 +134,7 @@ impl PyPropagationOptions {
     pub(crate) fn to_core(&self) -> PyResult<CorePropagationOptions> {
         CorePropagationOptions::new(
             self.t_eval.clone(),
-            self.integrator.config.clone(),
+            self.integrator.config,
             NativeEventConfig::from_parts(
                 self.event_type.as_deref(),
                 self.event_component,

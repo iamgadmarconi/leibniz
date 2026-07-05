@@ -161,7 +161,7 @@ fn run_dynamics(
 
 /// The full, authoritative catalog of operations.
 pub fn operations() -> &'static [OperationInfo] {
-    use crate::operations::{analysis, cr3bp, dynamics, planning, transfers};
+    use crate::operations::{analysis, comms, cr3bp, dynamics, planning, transfers};
     #[cfg(feature = "schema")]
     use crate::schema::{
         TransferFlybySchema, TransferLambertSchema, TransferMgaEnumerationSchema,
@@ -488,6 +488,74 @@ pub fn operations() -> &'static [OperationInfo] {
             example: analysis::example,
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::analysis::GroundTrackDto>,
+        },
+        // Comms
+        OperationInfo {
+            operation: "comms-link-budget",
+            domain: "comms",
+            summary: "Evaluate a static RF link-budget time series over a propagated pass",
+            needs_spice: true,
+            implemented: true,
+            run: comms::run,
+            validate: comms::validate,
+            example: comms::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::comms::CommsLinkBudgetDto>,
+        },
+        OperationInfo {
+            operation: "comms-contacts",
+            domain: "comms",
+            summary: "Compute RF-feasible contact windows and a per-sample \
+                      az/el/range/range-rate/Doppler/margin series over a propagated pass",
+            needs_spice: true,
+            implemented: true,
+            run: comms::run,
+            validate: comms::validate,
+            example: comms::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::comms::CommsContactsDto>,
+        },
+        OperationInfo {
+            operation: "simulate-comms",
+            domain: "comms",
+            summary: "Simulate onboard data generation, recorder fill/drain, and downlinked \
+                      volume over RF-feasible contacts (v1: ideal pointing, no power gating)",
+            needs_spice: true,
+            implemented: true,
+            run: comms::run,
+            validate: comms::validate,
+            example: comms::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::comms::SimulateCommsDto>,
+        },
+        OperationInfo {
+            operation: "comms-schedule",
+            domain: "comms",
+            summary: "Compute pairwise RF contact opportunities for a constellation over \
+                      ground terminals and schedule them greedily against per-station antenna \
+                      capacity with setup/teardown gaps.",
+            needs_spice: true,
+            implemented: true,
+            run: comms::run,
+            validate: comms::validate,
+            example: comms::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::comms::CommsScheduleDto>,
+        },
+        OperationInfo {
+            operation: "simulate-comms-network",
+            domain: "comms",
+            summary: "Simulate a multi-node store-and-forward comms network (uplink, \
+                      downlink, and inter-satellite links; per-destination integer-bit \
+                      buffers; greedy/max-flow/CGR routing; FDD/TDD duplex, power gating, \
+                      and Tx-to-Rx antenna contention).",
+            needs_spice: true,
+            implemented: true,
+            run: comms::run,
+            validate: comms::validate,
+            example: comms::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::comms::CommsNetworkDto>,
         },
         // Planning / discovery
         OperationInfo {

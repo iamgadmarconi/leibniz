@@ -335,6 +335,7 @@ pub struct HeteroclinicSectionConfig {
 impl HeteroclinicSectionConfig {
     #[new]
     #[pyo3(signature = (section_axis, plane_coord0, plane_coord1, delta_v_tol=0.01, ballistic_tol=0.001, eps2d=0.01, section_offset=None, section_direction=None))]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         section_axis: &str,
         plane_coord0: &str,

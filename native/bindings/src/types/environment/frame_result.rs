@@ -41,13 +41,13 @@ impl TerminatorResult {
     fn lon<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         rows_to_array2(&self.lon, "lon")
             .map(|a| a.into_pyarray(py))
-            .map_err(|e| PyValueError::new_err(e))
+            .map_err(PyValueError::new_err)
     }
     #[getter]
     fn lat<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         rows_to_array2(&self.lat, "lat")
             .map(|a| a.into_pyarray(py))
-            .map_err(|e| PyValueError::new_err(e))
+            .map_err(PyValueError::new_err)
     }
     #[getter]
     fn subsolar_lon<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
@@ -203,8 +203,8 @@ impl FrameOutputResult {
     fn trajectory_states<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
         match &self.trajectory_states {
             Some(states) => {
-                let arr = rows_to_array2(states, "trajectory_states")
-                    .map_err(|e| PyValueError::new_err(e))?;
+                let arr =
+                    rows_to_array2(states, "trajectory_states").map_err(PyValueError::new_err)?;
                 Ok(arr.into_pyarray(py).into_any().unbind())
             }
             None => Ok(py.None()),
@@ -272,7 +272,7 @@ impl BatchFrameOutputResult {
             match item {
                 Some(states) => {
                     let arr = rows_to_array2(states, "trajectory_states")
-                        .map_err(|e| PyValueError::new_err(e))?;
+                        .map_err(PyValueError::new_err)?;
                     list.append(arr.into_pyarray(py))?;
                 }
                 None => list.append(py.None())?,

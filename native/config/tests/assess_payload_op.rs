@@ -456,4 +456,3 @@ fn budgets_limits_come_from_declared_hardware() {
         );
     }
 }
-

@@ -241,7 +241,7 @@ impl PyScenarioSpec {
         frame = "J2000",
         perturbations = None,
     ))]
-    #[expect(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         dynamics: Py<PyDynamicsSpec>,
@@ -277,7 +277,7 @@ impl PyScenarioSpec {
 }
 
 impl PyScenarioSpec {
-    #[expect(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         dynamics: PyDynamicsSpec,
         body_names: Option<Vec<String>>,

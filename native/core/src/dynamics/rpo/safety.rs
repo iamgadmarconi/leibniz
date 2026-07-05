@@ -26,13 +26,12 @@ use super::{
 };
 use crate::{
     dynamics::events::event_crossed,
-    math::numerics::math::{dot3, is_finite_vec3, norm3},
-    runtime::errors::{LeibnizError, LeibnizResult},
+    math::numerics::math::{dot3, norm3},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::require_unit_vec3,
+    },
 };
-
-/// Unit-vector tolerance for corridor axes (mirrors `require_unit_vec3` in
-/// `rpo/simulation/request.rs`).
-const UNIT_VEC_TOL: f64 = 1e-9;
 
 /// Minimum LVLH position norm (km) below which corridor containment is
 /// degenerate (the chaser sits at the target).
@@ -40,19 +39,6 @@ const MIN_CORRIDOR_POSITION_KM: f64 = 1e-12;
 
 /// Maximum passive-abort screen sample count.
 const MAX_PASSIVE_ABORT_SAMPLES: usize = 10_000;
-
-/// Validation helper: `v` must be finite and unit within [`UNIT_VEC_TOL`]
-/// (mirrors `require_unit_vec3` in `rpo/simulation/request.rs`).
-fn require_unit_vec3(v: [f64; 3], label: &str) -> LeibnizResult<()> {
-    if !is_finite_vec3(v) || (norm3(v) - 1.0).abs() > UNIT_VEC_TOL {
-        return Err(LeibnizError::validation(format!(
-            "{label} must be a unit vector within {UNIT_VEC_TOL:e} \
-             (got {v:?}, norm {})",
-            norm3(v),
-        )));
-    }
-    Ok(())
-}
 
 /// What the monitor does when a safety condition's margin crosses zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

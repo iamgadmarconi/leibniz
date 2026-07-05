@@ -46,9 +46,7 @@ use native_core::{
     },
     analysis::adcs::AdcsTelemetryView,
     dynamics::{
-        attitude::{
-            ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig,
-        },
+        attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
         integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::ManeuverPlan,
         propagation::{
@@ -67,14 +65,10 @@ use native_core::{
     mission::{
         attitude::{MagnetorquerSpec, MassProperties, ReactionWheelSpec},
         scenario::{BodyId, DynamicsSpec, ScenarioSpec},
-        spacecraft::{
-            FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag,
-        },
+        spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
-        context::Context,
-        errors::LeibnizResult,
-        rigid_body_layout::RigidBodyLayout,
+        context::Context, errors::LeibnizResult, rigid_body_layout::RigidBodyLayout,
         validation::Validated,
     },
 };
@@ -188,9 +182,7 @@ fn assert_rows_match(file_name: &str, stored: &[Vec<f64>], fresh: &[Vec<f64>], t
             fresh_row.len(),
             "{file_name} row {index}: column count",
         );
-        for (column, (stored_value, fresh_value)) in
-            stored_row.iter().zip(fresh_row).enumerate()
-        {
+        for (column, (stored_value, fresh_value)) in stored_row.iter().zip(fresh_row).enumerate() {
             assert!(
                 (stored_value - fresh_value).abs() <= tol,
                 "{file_name} row {index} column {column}: stored {stored_value} \
@@ -352,7 +344,16 @@ fn detumble_rows(view: &AdcsTelemetryView) -> Vec<Vec<f64>> {
         .map(|sample| {
             let q = view.q_true_bi[sample];
             let w = view.omega_true_b_rad_s[sample];
-            vec![view.times_s[sample], q[0], q[1], q[2], q[3], w[0], w[1], w[2]]
+            vec![
+                view.times_s[sample],
+                q[0],
+                q[1],
+                q[2],
+                q[3],
+                w[0],
+                w[1],
+                w[2],
+            ]
         })
         .collect()
 }
@@ -396,7 +397,12 @@ fn detumble_bdot_baseline_matches_stored_artifact() {
     let window_maxima: Vec<f64> = view
         .omega_true_b_rad_s
         .chunks(200)
-        .map(|chunk| chunk.iter().map(|&omega| norm3(omega)).fold(0.0_f64, f64::max))
+        .map(|chunk| {
+            chunk
+                .iter()
+                .map(|&omega| norm3(omega))
+                .fold(0.0_f64, f64::max)
+        })
         .collect();
     for (index, pair) in window_maxima.windows(2).enumerate() {
         assert!(
@@ -733,8 +739,7 @@ fn gg_capture_libration_baseline_matches_stored_artifact() {
         crossings.len(),
     );
     let half_periods: Vec<f64> = crossings.windows(2).map(|pair| pair[1] - pair[0]).collect();
-    let mean_half_period =
-        half_periods.iter().sum::<f64>() / half_periods.len() as f64;
+    let mean_half_period = half_periods.iter().sum::<f64>() / half_periods.len() as f64;
     let omega_measured = std::f64::consts::PI / mean_half_period;
     let relative_error = (omega_measured - omega_analytic).abs() / omega_analytic;
     assert!(
@@ -747,10 +752,7 @@ fn gg_capture_libration_baseline_matches_stored_artifact() {
     // (b) Undamped capture libration: max |pitch| at most 0.040 rad over
     // the run, and at least 0.030 rad inside every complete
     // libration-period-length window (no decay, no divergence).
-    let max_pitch = fresh
-        .iter()
-        .map(|row| row[8].abs())
-        .fold(0.0_f64, f64::max);
+    let max_pitch = fresh.iter().map(|row| row[8].abs()).fold(0.0_f64, f64::max);
     assert!(
         max_pitch <= 0.040,
         "max |pitch| = {max_pitch} rad must stay at most 0.040 (2 deg \
@@ -806,7 +808,8 @@ fn gg_capture_libration_baseline_matches_stored_artifact() {
 /// `omega0 = [0, -n, 0]` matches the LVLH rate). Fixed-step RK4 on this
 /// scalar ODE — sharing NO code with the production attitude dynamics.
 fn pendulum_pitch_reference() -> Vec<f64> {
-    let k = 3.0 * (MU_KM3_S2 / ORBIT_RADIUS_KM.powi(3))
+    let k = 3.0
+        * (MU_KM3_S2 / ORBIT_RADIUS_KM.powi(3))
         * ((GG_INERTIA_DIAG[0] - GG_INERTIA_DIAG[2]) / GG_INERTIA_DIAG[1]);
     let accel = |theta: f64| -k * theta.sin() * theta.cos();
     // 256 RK4 substeps per 30 s sample: local truncation error is orders of
@@ -889,8 +892,7 @@ fn detumble_baseline_artifact_satisfies_energy_decay_physics() {
 
     // Unit quaternion per row (renormalized truth state, 1e-9 gate).
     for (index, row) in rows.iter().enumerate() {
-        let norm =
-            (row[1] * row[1] + row[2] * row[2] + row[3] * row[3] + row[4] * row[4]).sqrt();
+        let norm = (row[1] * row[1] + row[2] * row[2] + row[3] * row[3] + row[4] * row[4]).sqrt();
         assert!(
             (norm - 1.0).abs() <= 1.0e-9,
             "row {index}: |q| = {norm} must be 1 within 1e-9",

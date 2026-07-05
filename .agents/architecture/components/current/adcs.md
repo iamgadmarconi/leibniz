@@ -43,9 +43,10 @@ facade. Module map:
 - `guidance/` — `AttitudeGuidance` seam, `InertialHold` / `LvlhHold` (M4)
   plus the five M6 modes (`SunPointing`, `VelocityAligned`,
   `GroundTargetTrack` in `pointing.rs`; `QuaternionProfile`, `Detumble` in
-  `profile.rs`), eigenaxis slew shaping (`slew.rs`), and the
-  `ModeTimeline` / `ModeManager` sequencing (M6 wraps transitions in
-  planned slews)
+  `profile.rs`) and the C9 comms mode `AntennaAlign`
+  (fixed-inertial-direction antenna pointing, in `modes.rs`), eigenaxis slew
+  shaping (`slew.rs`), and the `ModeTimeline` / `ModeManager` sequencing
+  (M6 wraps transitions in planned slews)
 - `control/` — `AttitudeController` seam, the M4 quaternion-feedback PD,
   and the M6 controllers: PID with clamping anti-windup (`pid.rs`),
   per-axis analytic-CARE LQR (`lqr.rs`), filtered B-dot detumble
@@ -68,6 +69,19 @@ guidance, torque models, and the environment) OR — since M6 — coupled 6DOF:
 a two-body translational base wrapped by the rigid-body decorator via
 `build_coupled_rigid_body`, with r, v read from the leading translational
 state block.
+
+The comms C9 milestone adds the `AntennaAlign` guidance mode — hold the
+attitude that points a body-frame antenna boresight along a FIXED
+inertial direction (the mode ignores the orbit state) — registered
+through the same closed `GuidanceModeConfig` / `GuidanceModeRegistry`
+seam (wildcard-free arms in both `build` and `validate`, so each new
+variant broke compilation at every match site until it gained one).
+`AntennaAlign` is the ONLY guidance mode surviving from the C9 comms
+work, and it needs no target-query seam. Ground-station tracking is a
+self-contained ADCS M6 concern: it reuses the `GroundTargetTrack`
+pointing mode (`native/core/src/adcs/guidance/pointing.rs`), a
+rotating-spherical-body station model that resolves its target
+internally, so `GuidanceContext` carries no guidance-env target facet.
 
 Everything here is native-core domain code: no serde, no PyO3, no bindings.
 
@@ -441,18 +455,19 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `SensorSuiteSpec` | `native/core/src/adcs/sensors/suite.rs:39` | Declarative onboard sensor suite; `Default` empty suite is the M4-equivalent behavior |
 | `NavTelemetry` | `native/core/src/adcs/simulation/nav_telemetry.rs:22` | Navigation telemetry SoA: one row per control tick (no terminal row); estimate + optional covariance-family channels (empty-equals-absent) + chronological update/dropout records |
 | `AttitudeReference` | `native/core/src/adcs/guidance/mod.rs:25` | Commanded reference: q_ri, reference rate (rad/s), reference angular acceleration (rad/s², zero in all steady modes; populated by the M6 eigenaxis slew) |
-| `GuidanceContext` | `native/core/src/adcs/guidance/mod.rs:75` | Per-tick guidance inputs: time, nav estimate, inertial orbit r (km) / v (km/s), M6 `sun_direction_i` (from the AOCS environment; `None` without a sun model), M9 `pub target` slot (`:90`; see the M9 — RPO Seams section: populated ONLY by the RPO simulation service, always `None` under `simulate-adcs`) |
+| `GuidanceContext` | `native/core/src/adcs/guidance/mod.rs:77` | Per-tick guidance inputs: `t_s`, `nav` estimate, inertial orbit `orbit_r_i_km` (km) / `orbit_v_i_km_s` (km/s), M6 `sun_direction_i` (from the AOCS environment; `None` without a sun model), M9 `pub target` slot (`:92`; see the M9 — RPO Seams section: populated ONLY by the RPO simulation service, always `None` under `simulate-adcs`) |
 | `AttitudeGuidance` (trait) | `native/core/src/adcs/guidance/mod.rs:55` | Guidance mode seam: stable `mode_id` + `reference(ctx)`; fails explicitly on degenerate input, never silently holds identity |
 | `InertialHold` | `native/core/src/adcs/guidance/modes.rs:41` | Fixed reference-to-inertial quaternion hold (canonicalized, normalized at construction) |
 | `LvlhHold` | `native/core/src/adcs/guidance/modes.rs:84` | LVLH tracking via `rsw_basis_from_rv` (frozen body-axes-equal-RSW-triad convention) |
+| `AntennaAlign` | `native/core/src/adcs/guidance/modes.rs:231` | NEW (C9). Antenna-align guidance: the FROZEN deterministic shortest rotation taking the body `boresight_b` onto the inertial `target_dir_i` (the roll about the boresight is pinned by the shortest-rotation choice — deterministic, not physically constrained); both vectors validated and stored EXACTLY unit; the orbit state is ignored (fixed inertial target); `mode_id` = `"antenna_align"` |
 | `SunPointing` | `native/core/src/adcs/guidance/pointing.rs:92` | M6: TRIAD construction pointing `boresight_b` at the environment sun, `secondary_b` toward the orbit normal; zero reference rates (frozen id `sun_pointing`) |
 | `VelocityAligned` | `native/core/src/adcs/guidance/pointing.rs:154` | M6: TRIAD construction aligning `boresight_b` with the inertial velocity direction, secondary toward the orbit normal; zero reference rates (frozen id `velocity_aligned`) |
 | `GroundTargetTrack` | `native/core/src/adcs/guidance/pointing.rs:224` | M6: TRIAD construction pointing `boresight_b` at a fixed surface target on a rotating spherical body, secondary toward the velocity; FROZEN finite-difference rate model (h = 0.1 s, linearized state) (frozen id `ground_target_track`) |
 | `QuaternionProfile` | `native/core/src/adcs/guidance/profile.rs:44` | M6: time-tagged quaternion track with constant-eigenaxis segment interpolation (analytic slerp), endpoint clamping, and frozen hemisphere continuity (frozen id `quaternion_profile`) |
 | `Detumble` | `native/core/src/adcs/guidance/profile.rs:185` | M6: rate-damping reference echoing the attitude estimate with zero rates, pairing a timeline slot with the B-dot controller (frozen id `detumble`) |
 | `SlewConfig` | `native/core/src/adcs/guidance/slew.rs:31` | M6: eigenaxis slew limits — `max_rate_rad_s`, `max_accel_rad_s2` (both strictly positive finite) |
-| `GuidanceModeConfig` | `native/core/src/adcs/guidance/modes.rs:149` | Declarative mode config: `InertialHold`, `LvlhHold`, M6 `SunPointing`, `GroundTargetTrack`, `VelocityAligned`, `QuaternionProfile`, `Detumble`, M9 `TargetPointing` (`:187`) and `PortAlignment` (`:195`) — the RPO variants (see the M9 — RPO Seams section) |
-| `GuidanceModeRegistry` | `native/core/src/adcs/guidance/modes.rs:229` | Closed-set registry, compile-checked match with NO wildcard arm |
+| `GuidanceModeConfig` | `native/core/src/adcs/guidance/modes.rs:282` | Declarative mode config: `InertialHold`, `LvlhHold`, M6 `SunPointing`, `GroundTargetTrack`, `VelocityAligned`, `QuaternionProfile`, `Detumble`, the C9 comms variant `AntennaAlign` (`:290`), and M9 `TargetPointing` (`:327`) and `PortAlignment` (`:335`) — the RPO variants (see the M9 — RPO Seams section) |
+| `GuidanceModeRegistry` | `native/core/src/adcs/guidance/modes.rs:398` | Closed-set registry, compile-checked match with NO wildcard arm; the C9 comms variant `AntennaAlign` gained its arm in BOTH `build` and `validate` |
 | `ModeTimelineEntry` | `native/core/src/adcs/guidance/timeline.rs:22` | One timeline entry: activation time + mode config |
 | `ModeTimeline` | `native/core/src/adcs/guidance/timeline.rs:31` | Validated chronological timeline; frozen right-continuous lookup matching the ZOH convention |
 | `ModeManager` | `native/core/src/adcs/guidance/timeline.rs:81` | Stateful per-tick mode resolution; emits one `ModeTransitionRecord` per mode change (reused from `analysis/adcs` — single home); M6 optionally wraps transitions in planned eigenaxis slews |
@@ -512,13 +527,16 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `NavTelemetry::validate` | `native/core/src/adcs/simulation/nav_telemetry.rs:56` | Full channels match `times_s`; covariance-family channels all-empty or all-full; update/dropout records chronological |
 | `AttitudeGuidance::reference` | `native/core/src/adcs/guidance/mod.rs:63` | Evaluate the mode's attitude reference for a tick context |
 | `InertialHold::new` / `LvlhHold::new` | `native/core/src/adcs/guidance/modes.rs:52` / `:89` | M4 mode constructors (`InertialHold` validates + canonicalizes the quaternion) |
+| `AntennaAlign::new` | `native/core/src/adcs/guidance/modes.rs:238` | NEW (C9). Validating constructor: `boresight_b` and `target_dir_i` each finite, non-zero, unit within `1e-9` (`UNIT_VEC_TOL`), stored NORMALIZED (exactly unit downstream — the quaternion-home style); degenerate input is rejected explicitly with the field named — guidance never silently holds identity |
+| `AntennaAlign::reference` (`AttitudeGuidance` impl) | `native/core/src/adcs/guidance/modes.rs:270` | NEW (C9). The FROZEN deterministic shortest-rotation construction: with `b = boresight_b`, `t = target_dir_i`, `c = b·t`, `axis = b×t` — `‖axis‖ > 1e-12` rotates about the unit axis by `atan2(‖axis‖, c)`; parallel (`c > 0`) is the identity; ANTIPARALLEL rotates by π about the deterministic perpendicular `unit(b × e)`, `e` the standard basis vector along the smallest-magnitude component of `b` (ties broken by lowest index). The result is canonicalized (`quat_canonicalize`); `omega_ref_b_rad_s` and `alpha_ref_b_rad_s2` are exactly zero (the target is inertially fixed — the orbit state is ignored); the reference is constant and bit-stable across ticks and calls (a test asserts `to_bits` equality) |
 | `SunPointing::new` / `VelocityAligned::new` | `native/core/src/adcs/guidance/pointing.rs:105` / `:168` | M6 constructors: boresight/secondary finite, unit within 1e-9, mutually orthogonal within 1e-9 |
 | `GroundTargetTrack::new` | `native/core/src/adcs/guidance/pointing.rs:250` | M6 constructor: axes as above; latitude in [−π/2, π/2]; finite longitude/rotation rate/gmst0; strictly positive body radius |
 | `QuaternionProfile::new` | `native/core/src/adcs/guidance/profile.rs:58` | M6 constructor: equal track lengths, at least 2 knots, finite strictly increasing times, unit knots; stores hemisphere-continuous normalized knots |
 | `Detumble::new` | `native/core/src/adcs/guidance/profile.rs:190` | M6 constructor (no configuration) |
 | `SlewConfig::validate` | `native/core/src/adcs/guidance/slew.rs:40` | Both slew limits strictly positive finite |
-| `GuidanceModeConfig::validate` / `GuidanceModeRegistry::build` | `native/core/src/adcs/guidance/modes.rs:188` / `:237` | Per-variant structural validation (M6 variants delegate to their constructors); config → boxed mode, NO wildcard arm |
+| `GuidanceModeConfig::validate` / `GuidanceModeRegistry::build` | `native/core/src/adcs/guidance/modes.rs:344` / `:406` | Per-variant structural validation (M6 variants delegate to their constructors; the C9 `AntennaAlign` arm validates by construct-and-discard through `AntennaAlign::new`, the single validation source); config → boxed mode (the C9 `AntennaAlign` arm boxes `AntennaAlign::new`), NO wildcard arm |
 | `ModeTimeline::new` | `native/core/src/adcs/guidance/timeline.rs:40` | Non-empty, finite strictly increasing starts, every mode config validates |
+| `ModeTimeline::entries` / `first_start_s` / `active_index_at` | `native/core/src/adcs/guidance/timeline.rs:54` / `:59` / `:71` | Accessors + frozen right-continuous active-entry lookup (`None` strictly before the first start; last entry active indefinitely) |
 | `ModeManager::new` / `resolve` / `active_mode_id` / `reset` / `active_reference` | `native/core/src/adcs/guidance/timeline.rs:106` / `:146` / `:207` / `:216` / `:231` | Prebuild one mode per entry + optional `SlewConfig`; per-tick resolution with M6 slew wrapping (record emitted once at slew start; `active_mode_id` reports the TARGET id; first activation never slews); reset forgets mode and slew; terminal-reference evaluation is slew-aware |
 | `AttitudeController::control` / `reset` | `native/core/src/adcs/control/mod.rs:86` / `:92` | Compute the tick command; reset internal state (pipeline calls it on every mode transition) |
 | `PdGains::validate` / `QuaternionFeedbackPd::new` | `native/core/src/adcs/control/pd.rs:28` / `:97` | Every gain finite and strictly positive; PD constructor (rejects non-finite nav/reference BEFORE computing, `:112`-`:126`) |
@@ -662,10 +680,16 @@ Component-level rules:
   every mode config validates
   (`native/core/src/adcs/guidance/timeline.rs:40`)
 - `InertialHold` / `GuidanceModeConfig::InertialHold`: finite unit
-  quaternion within `1e-9` (`native/core/src/adcs/guidance/modes.rs:21`)
+  quaternion within `1e-9` (`native/core/src/adcs/guidance/modes.rs:27`)
 - LVLH guidance rejects degenerate geometry BEFORE evaluating the basis
-  (non-finite r/v, `|r| <= 1e-6 km`, `|r × v| <= 1e-12 km²/s`)
+  (non-finite r/v, `|r| <= 1e-6 km`, `|r × v| <= 1e-12 km²/s`) — guidance
+  never silently holds identity attitude
   (`native/core/src/adcs/guidance/modes.rs:104`-`:121`)
+- `AntennaAlign` / `GuidanceModeConfig::AntennaAlign` (C9):
+  `boresight_b` and `target_dir_i` each finite, non-zero, unit within
+  `1e-9` (`UNIT_VEC_TOL`), normalized on construction; the config arm
+  validates by construct-and-discard through `AntennaAlign::new`
+  (single validation source, mirroring the registry arm)
 - M6 pointing modes: boresight/secondary axes finite, unit within `1e-9`,
   mutually orthogonal within `1e-9` (`AXIS_TOL`,
   `native/core/src/adcs/guidance/pointing.rs:32`, `:40`); `SunPointing`
@@ -680,9 +704,12 @@ Component-level rules:
   `SLEW_SKIP_ANGLE_RAD = 1e-9` (the manager SKIPS the slew for those
   instead) (`native/core/src/adcs/guidance/slew.rs:92`,
   `native/core/src/adcs/guidance/timeline.rs:191`-`:198`)
+- `ModeManager::resolve` errors when the tick time precedes the first
+  timeline start (`native/core/src/adcs/guidance/timeline.rs:118`)
 - `PdGains` / `PidGains` / `LqrConfig` / `BdotConfig`: see the Public API
   rows above; every controller rejects non-finite nav/reference (and for
-  PID/B-dot, `dt_s`; for B-dot, field) inputs BEFORE computing
+  PID/B-dot, `dt_s`; for B-dot, field) inputs BEFORE computing — a NaN
+  command never reaches the ZOH actuator seam
   (`native/core/src/adcs/control/pd.rs:112`,
   `native/core/src/adcs/control/pid.rs:130`,
   `native/core/src/adcs/control/lqr.rs:147`,
@@ -1293,6 +1320,16 @@ section "High-Fidelity Field and External-Comparison Baselines (M12)".
   and the `leibniz.api.adcs` facade (`python/src/leibniz/api/adcs/`);
   examples `examples/python/11_adcs_pointing.py` and
   `examples/rust/examples/11_adcs_pointing.rs` (see the M7 section above)
+- Comms C9 coupling: the closed-loop ground-station-tracking deliverable
+  is the ADCS M6 mode `GroundTargetTrack` (a self-contained
+  rotating-spherical-body station model that resolves its target
+  internally; key oracle: the closed-loop pass tracks a rotating-Earth
+  station within the controller settle bounds —
+  `adcs_ground_station_track_c9.rs`, which drives `GroundTargetTrack`),
+  with `AntennaAlign` as the fixed-inertial-direction sibling
+  ([comms.md](comms.md)); the post-hoc side (the `AttitudeSource` seam over
+  `AdcsTelemetryView.q_true_bi`) is documented in
+  [adcs-analysis.md](adcs-analysis.md)
 - Plan: ADCS/RPO master plan milestones M4 (closed loop with perfect
   navigation), M5 (sensor models + MEKF), M6 (full controller set,
   guidance modes + slew shaping, CMG/MTQ/RCS allocation, momentum
@@ -1307,8 +1344,9 @@ section "High-Fidelity Field and External-Comparison Baselines (M12)".
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Closed-Loop ADCS with Perfect Navigation (M4) Native Cases",
   "Sensors + MEKF (M5) Native Cases",
-  "Full ADCS + CMG + Coupled 6DOF (M6) Native Cases", and
-  "ADCS User Surface (M7) Cases" (the M9 seams are covered by
+  "Full ADCS + CMG + Coupled 6DOF (M6) Native Cases",
+  "ADCS User Surface (M7) Cases", and
+  "ADCS Attitude Coupling (C9) Native Cases" (the M9 seams are covered by
   "RPO Guidance and Operation (M9) Native Cases" — notably
   `rpo_attitude_modes_m9.rs` and `rpo_simulation_m9.rs`); public-API
   integration tests `native/core/tests/adcs_closed_loop_m4.rs`,
@@ -1316,7 +1354,7 @@ section "High-Fidelity Field and External-Comparison Baselines (M12)".
   `adcs_mekf_m5.rs`, `adcs_closed_loop_m5.rs`,
   `adcs_closed_loop_m5_montecarlo.rs`, `adcs_closed_loop_m6.rs`,
   `attitude_cmg_rcs_m6.rs`, `adcs_scripted_controller_m7.rs`,
-  `adcs_batch_m7.rs`; transport tests
+  `adcs_batch_m7.rs`, `adcs_antenna_align_c9.rs`; transport tests
   `native/config/tests/roundtrip_examples.rs` (auto-covers
   `simulate-adcs`) and `native/config/tests/adcs_golden.rs`; Python tests
   `python/tests/api/test_adcs.py`

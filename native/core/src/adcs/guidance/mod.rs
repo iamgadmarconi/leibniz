@@ -12,7 +12,7 @@ pub mod rpo_modes;
 pub mod slew;
 pub mod timeline;
 
-pub use modes::{GuidanceModeConfig, GuidanceModeRegistry, InertialHold, LvlhHold};
+pub use modes::{AntennaAlign, GuidanceModeConfig, GuidanceModeRegistry, InertialHold, LvlhHold};
 pub use pointing::{GroundTargetTrack, SunPointing, VelocityAligned};
 pub use profile::{Detumble, QuaternionProfile};
 pub use rpo_modes::{PortAlignment, TargetPointing};

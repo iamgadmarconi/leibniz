@@ -29,7 +29,7 @@ const AXIS_ORTHOGONALITY_TOLERANCE: f64 = 1.0e-9;
 const QUATERNION_NORM_TOLERANCE: f64 = 1.0e-9;
 const MISALIGNMENT_MIN_ABS_DET: f64 = 1.0e-12;
 
-fn validate_name(name: &str, what: &str) -> LeibnizResult<()> {
+pub(crate) fn validate_name(name: &str, what: &str) -> LeibnizResult<()> {
     if name.trim().is_empty() {
         return Err(LeibnizError::validation(format!(
             "{what} name must be non-empty"
@@ -38,7 +38,7 @@ fn validate_name(name: &str, what: &str) -> LeibnizResult<()> {
     Ok(())
 }
 
-fn validate_unit_vector(vector: [f64; 3], what: &str) -> LeibnizResult<()> {
+pub(crate) fn validate_unit_vector(vector: [f64; 3], what: &str) -> LeibnizResult<()> {
     if !is_finite_vec3(vector) {
         return Err(LeibnizError::validation(format!(
             "{what} components must be finite"
@@ -55,7 +55,7 @@ fn validate_unit_vector(vector: [f64; 3], what: &str) -> LeibnizResult<()> {
     Ok(())
 }
 
-fn validate_finite_positive(value: f64, what: &str) -> LeibnizResult<()> {
+pub(crate) fn validate_finite_positive(value: f64, what: &str) -> LeibnizResult<()> {
     if !value.is_finite() || value <= 0.0 {
         return Err(LeibnizError::validation(format!(
             "{what} must be a finite positive number"
@@ -64,7 +64,7 @@ fn validate_finite_positive(value: f64, what: &str) -> LeibnizResult<()> {
     Ok(())
 }
 
-fn validate_finite_non_negative(value: f64, what: &str) -> LeibnizResult<()> {
+pub(crate) fn validate_finite_non_negative(value: f64, what: &str) -> LeibnizResult<()> {
     if !value.is_finite() || value < 0.0 {
         return Err(LeibnizError::validation(format!(
             "{what} must be a finite non-negative number"

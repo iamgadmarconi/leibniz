@@ -489,5 +489,8 @@ fn access_tier_plumbing_over_exact_nadir_telemetry() {
         .iter()
         .find(|verdict| verdict.name == "pointing_accuracy")
         .expect("pointing_accuracy verdict present");
-    assert!(accuracy.pass, "perfect tracking passes the accuracy requirement");
+    assert!(
+        accuracy.pass,
+        "perfect tracking passes the accuracy requirement"
+    );
 }

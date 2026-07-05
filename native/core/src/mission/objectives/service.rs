@@ -35,7 +35,7 @@ const DEFAULT_PLANNING_MAX_BURNS: u32 = 2;
 pub struct PlanningService;
 
 impl PlanningService {
-    #[expect(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         objective: &ManeuverObjective,
         constraints: &ObjectiveConstraints,

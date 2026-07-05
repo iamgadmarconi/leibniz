@@ -7,6 +7,7 @@ pub(crate) mod orientation;
 pub mod request;
 pub mod service;
 pub mod spec;
+pub mod topocentric;
 pub mod transform;
 pub(crate) mod tree;
 mod types;
@@ -22,6 +23,7 @@ pub(crate) use request::FrameRequest;
 pub use request::{MAX_FRAME_TIME_SAMPLES, MAX_FRAME_TRAJECTORY_STATES, validate_len_limit};
 pub use service::FrameService;
 pub use spec::{FrameParamValue, normalize_frame_type};
+pub use topocentric::{AzElRange, AzElRangeRates, TopocentricFrame};
 pub use transform::{FrameTransform, FrameTransformService};
 pub(crate) use types::{
     FrameBody, FrameBundle, FrameContext, FrameResult, ReferenceData, TrajectoryData,

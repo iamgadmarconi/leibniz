@@ -29,161 +29,32 @@ use std::sync::Arc;
 use crate::{
     analysis::{
         access::{AccessConfig, AccessConstraint, AccessWindow, StateProvider, compute_access},
-        adcs::telemetry::AdcsTelemetryView,
+        adcs::{
+            attitude_source::{AttitudeChannel, AttitudeSource, TelemetryAttitudeSource},
+            telemetry::AdcsTelemetryView,
+        },
         coverage::scan::fov_boundary_offset,
     },
     dynamics::attitude::ReferenceOrbit,
     math::numerics::{
         math::{cross3, dot3, is_finite_vec3, norm3, normalize3, scale3, sub3},
-        quaternion::{
-            Quat, quat_error, quat_from_axis_angle, quat_mul, quat_normalize, quat_rotate_inv,
-            quat_rotation_vector,
-        },
+        quaternion::quat_rotate_inv,
     },
     mission::{fov::FovGeometry, spacecraft::PayloadSpec},
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
+        validation::require_unit_vec3,
     },
 };
-
-/// Unit-vector norm tolerance for body axes (mirrors
-/// `UNIT_VECTOR_TOLERANCE` in `mission/spacecraft.rs`).
-const UNIT_VECTOR_TOLERANCE: f64 = 1.0e-9;
 
 /// Maximum allowed |dot| between the boresight and reference body axes
 /// (mirrors `AXIS_ORTHOGONALITY_TOLERANCE` in `mission/spacecraft.rs`).
 const AXIS_ORTHOGONALITY_TOLERANCE: f64 = 1.0e-9;
 
-/// Below this rotation-vector norm two attitude samples are treated as
-/// identical and interpolation returns the left knot.
-const INTERPOLATION_MIN_ANGLE_RAD: f64 = 1.0e-12;
-
 /// Interval lengths at or below this are treated as zero and dropped by
 /// [`interval_difference`].
 const INTERVAL_ZERO_LENGTH_S: f64 = 1.0e-12;
-
-// ---------------------------------------------------------------------------
-// Attitude sources
-// ---------------------------------------------------------------------------
-
-/// A queryable body-to-inertial attitude history.
-///
-/// Returns the unit scalar-first Hamilton quaternion `q_BI` at the requested
-/// epoch (`v_I = C_BI(q) v_B`), or `None` when the attitude is unavailable
-/// (epoch outside the source's span, degenerate data).
-///
-/// Consumers are fail-safe: `None` maps to a switching-function value of
-/// `f64::INFINITY` (no access), mirroring the never-panic rule of
-/// [`AccessConstraint`] in `analysis/access/constraint.rs`.
-pub trait AttitudeSource: Send + Sync {
-    /// Body-to-inertial quaternion at `epoch_et`, or `None` when unavailable.
-    fn q_bi_at(&self, epoch_et: f64) -> Option<Quat>;
-}
-
-/// Which telemetry attitude channel a [`TelemetryAttitudeSource`] samples.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttitudeChannel {
-    /// The truth attitude channel (`q_true_bi`).
-    True,
-    /// The commanded/reference attitude channel (`q_ref_bi`).
-    Commanded,
-}
-
-/// [`AttitudeSource`] backed by an [`AdcsTelemetryView`] channel.
-///
-/// Telemetry times are seconds relative to `epoch0_et`; queries are in ET
-/// seconds past J2000 (the constructor is the named conversion point:
-/// `epoch = epoch0_et + t_s`).
-///
-/// Between samples the attitude is interpolated **geodesically**: the
-/// canonical (shortest-arc) relative rotation between the bracketing knots is
-/// scaled by the fractional time and applied on the right of the left knot.
-/// This is EXACT for constant-rate single-axis motion (e.g. an ideal nadir
-/// pointing law over a circular orbit), which the closed-form milestone tests
-/// rely on.
-pub struct TelemetryAttitudeSource {
-    times_et: Vec<f64>,
-    quats: Vec<Quat>,
-}
-
-impl TelemetryAttitudeSource {
-    /// Build from a telemetry view, selecting the attitude `channel` and
-    /// anchoring relative telemetry times at `epoch0_et`.
-    pub fn new(
-        view: &AdcsTelemetryView,
-        channel: AttitudeChannel,
-        epoch0_et: f64,
-    ) -> LeibnizResult<Self> {
-        // Guarantees non-empty, finite, strictly increasing times_s and
-        // unit-ish quaternion channels parallel to times_s.
-        view.validate()?;
-        if !epoch0_et.is_finite() {
-            return Err(LeibnizError::validation(format!(
-                "TelemetryAttitudeSource: epoch0_et must be finite, got {epoch0_et}",
-            )));
-        }
-        let times_et: Vec<f64> = view.times_s.iter().map(|&t| epoch0_et + t).collect();
-        let raw = match channel {
-            AttitudeChannel::True => &view.q_true_bi,
-            AttitudeChannel::Commanded => &view.q_ref_bi,
-        };
-        let mut quats = Vec::with_capacity(raw.len());
-        for (i, &q) in raw.iter().enumerate() {
-            let unit = quat_normalize(q).ok_or_else(|| {
-                LeibnizError::validation(format!(
-                    "TelemetryAttitudeSource: attitude sample {i} has a degenerate \
-                     (zero or non-finite) quaternion norm",
-                ))
-            })?;
-            quats.push(unit);
-        }
-        Ok(Self { times_et, quats })
-    }
-}
-
-impl AttitudeSource for TelemetryAttitudeSource {
-    fn q_bi_at(&self, epoch_et: f64) -> Option<Quat> {
-        if !epoch_et.is_finite() {
-            return None;
-        }
-        let first = *self.times_et.first()?;
-        let last = *self.times_et.last()?;
-        // Inclusive bounds: both endpoints are valid query epochs.
-        if epoch_et < first || epoch_et > last {
-            return None;
-        }
-        // First index whose knot time is >= epoch_et (in [0, len - 1] given
-        // the bounds check above).
-        let idx = self.times_et.partition_point(|&t| t < epoch_et);
-        if self.times_et[idx] == epoch_et {
-            // Exact knot hit: return the stored sample bitwise.
-            return Some(self.quats[idx]);
-        }
-        // Strictly inside the bracketing pair (idx >= 1 since epoch > first).
-        let t0 = self.times_et[idx - 1];
-        let t1 = self.times_et[idx];
-        let q0 = self.quats[idx - 1];
-        let q1 = self.quats[idx];
-        let u = (epoch_et - t0) / (t1 - t0);
-        // Shortest-arc relative rotation (quat_error canonicalizes).
-        let dq = quat_error(q0, q1);
-        let rv = quat_rotation_vector(dq);
-        let angle = norm3(rv);
-        if angle < INTERPOLATION_MIN_ANGLE_RAD {
-            return Some(q0);
-        }
-        let axis = scale3(rv, 1.0 / angle);
-        // Fail-safe: any construction failure or non-finite intermediate
-        // yields None (consumers map it to "no access").
-        let step = quat_from_axis_angle(axis, angle * u).ok()?;
-        let q = quat_mul(q0, step);
-        if !q.iter().all(|c| c.is_finite()) {
-            return None;
-        }
-        quat_normalize(q)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // State providers
@@ -292,9 +163,9 @@ impl BodyFovConstraint {
         reference_b: Option<[f64; 3]>,
         attitude: Arc<dyn AttitudeSource>,
     ) -> LeibnizResult<Self> {
-        validate_unit_axis(boresight_b, "BodyFovConstraint boresight_b")?;
+        require_unit_vec3(boresight_b, "BodyFovConstraint boresight_b")?;
         if let Some(reference_b) = reference_b {
-            validate_unit_axis(reference_b, "BodyFovConstraint reference_b")?;
+            require_unit_vec3(reference_b, "BodyFovConstraint reference_b")?;
             let axis_dot = dot3(boresight_b, reference_b);
             if axis_dot.abs() > AXIS_ORTHOGONALITY_TOLERANCE {
                 return Err(LeibnizError::validation(format!(
@@ -361,9 +232,7 @@ impl BodyFovConstraint {
 /// "payload '...' has no boresight_b/fov declared" error messages. Single home
 /// for payload axis extraction, shared by [`BodyFovConstraint::from_payload`],
 /// [`BodyFovConstraint::from_payload_with_fov`] and the within-budget tier.
-fn payload_axes(
-    payload: &PayloadSpec,
-) -> LeibnizResult<(FovGeometry, [f64; 3], Option<[f64; 3]>)> {
+fn payload_axes(payload: &PayloadSpec) -> LeibnizResult<(FovGeometry, [f64; 3], Option<[f64; 3]>)> {
     let Some(boresight_b) = payload.boresight_b() else {
         return Err(LeibnizError::validation(format!(
             "payload '{}' has no boresight_b declared; BodyFovConstraint requires it",
@@ -390,7 +259,9 @@ impl AccessConstraint for BodyFovConstraint {
         if !is_finite_vec3(dir_j2000) || norm3(dir_j2000) < 1e-15 {
             return f64::INFINITY;
         }
-        let Some(q) = self.attitude.q_bi_at(epoch_et) else {
+        // Fail-safe: an out-of-span / degenerate query (Err) maps to "no
+        // access" (INFINITY), mirroring the never-panic AccessConstraint rule.
+        let Ok(q) = self.attitude.attitude_at(epoch_et) else {
             return f64::INFINITY;
         };
         // Inertial into body frame.
@@ -423,22 +294,6 @@ impl AccessConstraint for BodyFovConstraint {
     fn name(&self) -> &str {
         "body_fov"
     }
-}
-
-/// Finite unit vector within [`UNIT_VECTOR_TOLERANCE`].
-fn validate_unit_axis(vector: [f64; 3], what: &str) -> LeibnizResult<()> {
-    if !is_finite_vec3(vector) {
-        return Err(LeibnizError::validation(format!(
-            "{what} components must be finite, got {vector:?}",
-        )));
-    }
-    let norm = norm3(vector);
-    if (norm - 1.0).abs() > UNIT_VECTOR_TOLERANCE {
-        return Err(LeibnizError::validation(format!(
-            "{what} must be a unit vector, got norm {norm}",
-        )));
-    }
-    Ok(())
 }
 
 /// FOV half-angle bound mirroring `PayloadSpec::validate`: open (0, pi/2).
@@ -625,16 +480,14 @@ pub fn compute_achieved_access(
         )));
     }
 
-    let commanded: Arc<dyn AttitudeSource> = Arc::new(TelemetryAttitudeSource::new(
+    let commanded: Arc<dyn AttitudeSource> = Arc::new(TelemetryAttitudeSource::from_view_channel(
         telemetry,
         AttitudeChannel::Commanded,
         epoch0_et,
     )?);
-    let true_source: Arc<dyn AttitudeSource> = Arc::new(TelemetryAttitudeSource::new(
-        telemetry,
-        AttitudeChannel::True,
-        epoch0_et,
-    )?);
+    let true_source: Arc<dyn AttitudeSource> = Arc::new(
+        TelemetryAttitudeSource::from_view_channel(telemetry, AttitudeChannel::True, epoch0_et)?,
+    );
 
     // Geometric tier: ideal pointing (the boresight flies the commanded
     // attitude exactly) with the declared FOV. from_payload also enforces
@@ -716,12 +569,10 @@ pub fn compute_achieved_access(
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
-
     use super::*;
     use crate::{
         environment::{bodies::BodyRegistry, spice::SpiceBackend},
-        math::numerics::quaternion::{QUAT_IDENTITY, quat_canonicalize},
+        math::numerics::quaternion::{QUAT_IDENTITY, Quat},
     };
 
     // -----------------------------------------------------------------------
@@ -759,94 +610,6 @@ mod tests {
             omega_true_b_rad_s: vec![[0.0; 3]; 2],
             ..Default::default()
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // (a) Geodesic midpoint interpolation
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn midpoint_interpolation_between_90_degree_samples_gives_45_degrees() {
-        let q0 = QUAT_IDENTITY;
-        let q1 = quat_from_axis_angle([0.0, 0.0, 1.0], FRAC_PI_2).unwrap();
-        let source = two_sample_view(q0, q1);
-        let source = TelemetryAttitudeSource::new(&source, AttitudeChannel::True, 0.0).unwrap();
-
-        let expected = quat_from_axis_angle([0.0, 0.0, 1.0], FRAC_PI_4).unwrap();
-        let q = source.q_bi_at(0.5).expect("midpoint must be covered");
-        let q = quat_canonicalize(q);
-        let expected = quat_canonicalize(expected);
-        for i in 0..4 {
-            assert!(
-                (q[i] - expected[i]).abs() <= 1e-12,
-                "component {i}: got {}, expected {}",
-                q[i],
-                expected[i],
-            );
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // (b) Span bounds + exact-knot behavior
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn q_bi_at_none_outside_span_some_at_endpoints_and_bitwise_at_knots() {
-        let q0 = QUAT_IDENTITY;
-        let q1 = quat_from_axis_angle([0.0, 0.0, 1.0], 0.3).unwrap();
-        let view = two_sample_view(q0, q1);
-        let source = TelemetryAttitudeSource::new(&view, AttitudeChannel::True, 10.0).unwrap();
-
-        // Strictly outside the [10, 11] epoch span.
-        assert!(source.q_bi_at(10.0 - 1e-9).is_none());
-        assert!(source.q_bi_at(11.0 + 1e-9).is_none());
-        assert!(source.q_bi_at(f64::NAN).is_none());
-
-        // Inclusive endpoints.
-        assert!(source.q_bi_at(10.0).is_some());
-        assert!(source.q_bi_at(11.0).is_some());
-
-        // Exact-knot epochs return the stored (normalized) sample bitwise.
-        let expected0 = quat_normalize(q0).unwrap();
-        let expected1 = quat_normalize(q1).unwrap();
-        let got0 = source.q_bi_at(10.0).unwrap();
-        let got1 = source.q_bi_at(11.0).unwrap();
-        for i in 0..4 {
-            assert_eq!(
-                got0[i].to_bits(),
-                expected0[i].to_bits(),
-                "knot 0, component {i}"
-            );
-            assert_eq!(
-                got1[i].to_bits(),
-                expected1[i].to_bits(),
-                "knot 1, component {i}"
-            );
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // (c) Constructor rejections
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn constructor_rejects_degenerate_quaternion_sample_and_non_finite_epoch0() {
-        let mut view = two_sample_view(QUAT_IDENTITY, QUAT_IDENTITY);
-        view.q_true_bi[1] = [0.0, 0.0, 0.0, 0.0];
-        assert!(matches!(
-            TelemetryAttitudeSource::new(&view, AttitudeChannel::True, 0.0),
-            Err(LeibnizError::Validation(_)),
-        ));
-
-        let view = two_sample_view(QUAT_IDENTITY, QUAT_IDENTITY);
-        assert!(matches!(
-            TelemetryAttitudeSource::new(&view, AttitudeChannel::True, f64::NAN),
-            Err(LeibnizError::Validation(_)),
-        ));
-        assert!(matches!(
-            TelemetryAttitudeSource::new(&view, AttitudeChannel::Commanded, f64::INFINITY),
-            Err(LeibnizError::Validation(_)),
-        ));
     }
 
     // -----------------------------------------------------------------------
@@ -921,7 +684,9 @@ mod tests {
 
     fn identity_source() -> Arc<dyn AttitudeSource> {
         let view = two_sample_view(QUAT_IDENTITY, QUAT_IDENTITY);
-        Arc::new(TelemetryAttitudeSource::new(&view, AttitudeChannel::True, 0.0).unwrap())
+        Arc::new(
+            TelemetryAttitudeSource::from_view_channel(&view, AttitudeChannel::True, 0.0).unwrap(),
+        )
     }
 
     #[test]

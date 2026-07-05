@@ -25,10 +25,10 @@ use native_core::{
         SensorSuiteSpec, WheelAllocatorConfig,
     },
     analysis::adcs::{
-        assess_pointing, pointing_error_series, PointingConfig, PointingReference, PointingSample,
+        PointingConfig, PointingReference, PointingSample, assess_pointing, pointing_error_series,
     },
     dynamics::attitude::{
-        torques::TorqueModelConfig, ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec,
+        ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig,
     },
     mission::attitude::{MassProperties, ReactionWheelSpec},
     runtime::rigid_body_layout::RigidBodyLayout,
@@ -454,11 +454,7 @@ fn y_to_svg(value: f64, y: f64, height: f64, max_value: f64) -> f64 {
 }
 
 fn nice_upper(value: f64) -> f64 {
-    if value > 0.0 {
-        value * 1.12
-    } else {
-        1.0
-    }
+    if value > 0.0 { value * 1.12 } else { 1.0 }
 }
 
 fn scale_vec3(values: [f64; 3], scale: f64) -> [f64; 3] {

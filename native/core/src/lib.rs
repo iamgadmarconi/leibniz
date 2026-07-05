@@ -12,6 +12,7 @@ pub mod adcs;
 // Remove entries as the legacy modules are cleaned up.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub mod analysis;
+pub mod comms;
 #[allow(
     clippy::clone_on_copy,
     clippy::collapsible_if,

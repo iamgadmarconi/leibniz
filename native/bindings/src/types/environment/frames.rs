@@ -2,6 +2,9 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Variant names are part of the public Python API; keep the flight-dynamics
+// acronym spelling (LVLH) rather than the clippy-preferred casing.
+#[expect(clippy::upper_case_acronyms)]
 pub enum FrameType {
     SunInertial = 0,
     BodyInertial = 1,
