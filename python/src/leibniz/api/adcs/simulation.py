@@ -15,6 +15,7 @@ from typing import Sequence
 
 import leibniz._native as _native
 
+from .._time import tick_count_from_span
 from .hardware import AttitudeSubsystem, _quat, _vec3
 from .results import AdcsResult
 
@@ -256,9 +257,24 @@ class AdcsSimulation:
 
     # ── Spec assembly and execution ───────────────────────────────────────
 
-    def to_spec_dict(self) -> dict:
+    def to_spec_dict(
+        self,
+        *,
+        time_span: tuple[float, float] | None = None,
+        tick_count: int | None = None,
+        t_start_s: float | None = None,
+        seed: int | None = None,
+        integrator: dict | None = None,
+    ) -> dict:
         """Assemble the frozen ``simulate-adcs`` spec dict (the envelope's
         ``spec`` member; validates through ``leibniz validate``)."""
+        run = self._runtime_run_block(
+            time_span=time_span,
+            tick_count=tick_count,
+            t_start_s=t_start_s,
+            seed=seed,
+            integrator=integrator,
+        )
         missing = [
             name
             for name, value in (
@@ -266,7 +282,7 @@ class AdcsSimulation:
                 ("initial_state", self._initial_state),
                 ("truth", self._truth),
                 ("fsw", self._fsw),
-                ("run", self._run),
+                ("run", run),
             )
             if value is None
         ]
@@ -281,11 +297,57 @@ class AdcsSimulation:
             "torques": self._torques,
             "environment": self._environment,
             "fsw": self._fsw,
-            "run": self._run,
+            "run": run,
         }
         if self._truth_magnetic_field is not None:
             spec["truth_magnetic_field"] = self._truth_magnetic_field
         return copy.deepcopy(spec)
+
+    def _runtime_run_block(
+        self,
+        *,
+        time_span: tuple[float, float] | None,
+        tick_count: int | None,
+        t_start_s: float | None,
+        seed: int | None,
+        integrator: dict | None,
+    ) -> dict | None:
+        run = copy.deepcopy(self._run)
+        if time_span is None and tick_count is None:
+            return run
+        if self._fsw is None:
+            return None
+        control_dt_s = float(self._fsw["control_dt_s"])
+        if time_span is not None:
+            if len(time_span) != 2:
+                raise ValueError("ADCS time_span must be a two-item tuple")
+            start_s = float(time_span[0])
+            end_s = float(time_span[1])
+            derived_ticks = tick_count_from_span(
+                start_s=start_s,
+                end_s=end_s,
+                control_dt_s=control_dt_s,
+                label="ADCS",
+            )
+            if tick_count is not None and int(tick_count) != derived_ticks:
+                raise ValueError(
+                    "ADCS tick_count does not match time_span and control_dt_s"
+                )
+            tick_count = derived_ticks
+            if t_start_s is None:
+                t_start_s = start_s
+        if tick_count is None:
+            return run
+
+        if run is None:
+            run = {}
+        run["t_start_s"] = float(0.0 if t_start_s is None else t_start_s)
+        run["tick_count"] = int(tick_count)
+        run["seed"] = int(run.get("seed", 0) if seed is None else seed)
+        selected_integrator = run.get("integrator") if integrator is None else integrator
+        if selected_integrator is not None:
+            run["integrator"] = dict(selected_integrator)
+        return run
 
     def run(self, controller=None) -> AdcsResult:
         """Run the simulation via ``leibniz._native.simulate_adcs``.

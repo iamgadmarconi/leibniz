@@ -1,10 +1,11 @@
-//! Serializable response DTOs built from a [`PropagationResponse`].
+//! Serializable response DTOs for config operation results.
 //!
 //! `native-core` result types carry no serde derives, so we mirror them here by
 //! reading their public getters/fields. The trajectory is reshaped into rows of
 //! length `dim()` via `state_at_index`, alongside the times and frame/metadata
-//! mirrors. The same per-sample rows are surfaced through `OperationOutput.rows`
-//! for ndjson emission.
+//! mirrors. `propagate` uses the single-spacecraft view, while `simulate` keeps
+//! the unified per-spacecraft result shape. The same per-sample rows are
+//! surfaced through `OperationOutput.rows` for ndjson emission.
 
 pub mod adcs;
 pub mod assess;
@@ -67,7 +68,7 @@ pub struct SpacecraftRunDto {
     pub id: String,
     /// Propagated trajectory for this spacecraft.
     pub trajectory: TrajectoryDto,
-    /// Maneuver execution report, when the core simulation model supports one.
+    /// Maneuver execution report, when a plan was executed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maneuver_report: Option<ManeuverReportDto>,
 }

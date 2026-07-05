@@ -42,7 +42,7 @@ fn spec_from_value(
 /// Run a unified spacecraft-centric simulation.
 pub fn run(spec: Value, ctx: Context<'_>, backend: Backend) -> Result<OperationOutput, CliError> {
     let spec = spec_from_value(spec, backend)?;
-    let run = SimulationService::run(spec, ctx).map_err(CliError::from)?;
+    let run = SimulationService::run_with_parallelism(spec, ctx, None).map_err(CliError::from)?;
     build_simulation_output(run)
 }
 

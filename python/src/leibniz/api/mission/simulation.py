@@ -166,6 +166,26 @@ def _simulation_spec_json(
     )
 
 
+def _materialize_component_specs(
+    specs: Mapping[str, object],
+    *,
+    time_span: tuple[float, float],
+    label_prefix: str,
+    per_object_kwargs: Mapping[str, Mapping[str, object]] | None = None,
+) -> dict[str, str]:
+    materialized: dict[str, str] = {}
+    per_object_kwargs = per_object_kwargs or {}
+    for spacecraft_id, spec in specs.items():
+        spec_kwargs = {"time_span": time_span}
+        spec_kwargs.update(per_object_kwargs.get(spacecraft_id, {}))
+        materialized[spacecraft_id] = _simulation_spec_json(
+            spec,
+            label=f"{label_prefix} for {spacecraft_id}",
+            spec_kwargs=spec_kwargs,
+        )
+    return materialized
+
+
 def run_simulation(
     scenario: Scenario,
     spacecraft: Sequence[
@@ -181,12 +201,14 @@ def run_simulation(
     maneuver_plans: Mapping[str, object] | None = None,
     adcs: Mapping[str, object] | None = None,
     rpo: Mapping[str, object] | None = None,
+    max_threads: int | None = None,
 ) -> SimulationRun:
     """Run the unified spacecraft-centric simulation API."""
     normalized = _normalize_spacecraft_inputs(spacecraft)
     maneuver_plans = maneuver_plans or {}
     adcs = adcs or {}
     rpo = rpo or {}
+    component_spec_kwargs = {"time_span": time_span}
     objects = [
         _native.SimulationSpacecraft(
             spacecraft_id,
@@ -196,10 +218,12 @@ def run_simulation(
             _simulation_spec_json(
                 adcs.get(spacecraft_id),
                 label=f"ADCS spec for {spacecraft_id}",
+                spec_kwargs=component_spec_kwargs,
             ),
             _simulation_spec_json(
                 rpo.get(spacecraft_id),
                 label=f"RPO spec for {spacecraft_id}",
+                spec_kwargs=component_spec_kwargs,
             ),
         )
         for spacecraft_id, sc, state in normalized
@@ -216,6 +240,7 @@ def run_simulation(
         objects,
         options,
         ctx.native,
+        max_threads,
     )
     return SimulationRun(native_run)
 
@@ -257,8 +282,9 @@ class Simulation:
         self._spacecraft: dict[str, Spacecraft] = {}
         self._states: dict[str, SpacecraftState] = {}
         self._planners: dict[str, Planner] = {}
-        self._adcs_specs: dict[str, str] = {}
-        self._rpo_specs: dict[str, str] = {}
+        self._adcs_specs: dict[str, object] = {}
+        self._rpo_specs: dict[str, object] = {}
+        self._rpo_run_options: dict[str, dict[str, object]] = {}
 
     @property
     def scenario(self) -> Scenario:
@@ -296,15 +322,9 @@ class Simulation:
         if planner is not None:
             self._planners[sc.name] = planner
         if adcs is not None:
-            self._adcs_specs[sc.name] = _simulation_spec_json(
-                adcs,
-                label=f"ADCS spec for {sc.name}",
-            )
+            self._adcs_specs[sc.name] = adcs
         if rpo is not None:
-            self._rpo_specs[sc.name] = _simulation_spec_json(
-                rpo,
-                label=f"RPO spec for {sc.name}",
-            )
+            self._rpo_specs[sc.name] = rpo
         return self
 
     def add_spacecraft_many(
@@ -324,10 +344,7 @@ class Simulation:
     def add_adcs(self, spacecraft_name: str, spec: object) -> "Simulation":
         if spacecraft_name not in self._spacecraft:
             raise ValueError(f"Spacecraft '{spacecraft_name}' not in simulation.")
-        self._adcs_specs[spacecraft_name] = _simulation_spec_json(
-            spec,
-            label=f"ADCS spec for {spacecraft_name}",
-        )
+        self._adcs_specs[spacecraft_name] = spec
         return self
 
     def add_rpo(
@@ -335,26 +352,16 @@ class Simulation:
         spacecraft_name: str,
         spec: object,
         *,
-        tick_count: int | None = None,
-        t_start_s: float = 0.0,
         seed: int = 0,
         integrator: dict | None = None,
     ) -> "Simulation":
         if spacecraft_name not in self._spacecraft:
             raise ValueError(f"Spacecraft '{spacecraft_name}' not in simulation.")
-        spec_kwargs: dict[str, object] = {}
-        if tick_count is not None:
-            spec_kwargs = {
-                "tick_count": tick_count,
-                "t_start_s": t_start_s,
-                "seed": seed,
-                "integrator": integrator,
-            }
-        self._rpo_specs[spacecraft_name] = _simulation_spec_json(
-            spec,
-            label=f"RPO spec for {spacecraft_name}",
-            spec_kwargs=spec_kwargs,
-        )
+        self._rpo_specs[spacecraft_name] = spec
+        self._rpo_run_options[spacecraft_name] = {
+            "seed": seed,
+            "integrator": integrator,
+        }
         return self
 
     def get_spacecraft(self, name: str) -> Spacecraft:
@@ -378,14 +385,20 @@ class Simulation:
         """Run all spacecraft and return mixed outputs keyed by spacecraft id."""
         if not self._spacecraft:
             raise ValueError("No spacecraft in simulation. Call add_spacecraft() first.")
-        if max_threads is not None:
-            raise NotImplementedError(
-                "Simulation.run(max_threads=...) depends on native_core::simulation "
-                "parallel execution support"
-            )
 
         names = list(self._spacecraft.keys())
         try:
+            adcs_specs = _materialize_component_specs(
+                self._adcs_specs,
+                time_span=time_span,
+                label_prefix="ADCS spec",
+            )
+            rpo_specs = _materialize_component_specs(
+                self._rpo_specs,
+                time_span=time_span,
+                label_prefix="RPO spec",
+                per_object_kwargs=self._rpo_run_options,
+            )
             return run_simulation(
                 self._scenario,
                 [(name, self._spacecraft[name], self._states[name]) for name in names],
@@ -400,8 +413,9 @@ class Simulation:
                     for name, planner in self._planners.items()
                     if planner.has_burns
                 },
-                adcs=self._adcs_specs,
-                rpo=self._rpo_specs,
+                adcs=adcs_specs,
+                rpo=rpo_specs,
+                max_threads=max_threads,
             )
         except Exception as exc:
             if isinstance(exc, (ValueError, NotImplementedError)):

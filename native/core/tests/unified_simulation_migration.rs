@@ -207,7 +207,7 @@ fn simulation_run_returns_outputs_lookup_by_spacecraft_id() -> LeibnizResult<()>
 fn mixed_propagation_and_adcs_outputs_share_one_simulation_service() -> LeibnizResult<()> {
     let spec = SimulationSpec::new(
         earth_two_body_scenario()?,
-        vec![simulated_spacecraft("sat-adcs")?.with_adcs(adcs_request(2)?)?],
+        vec![simulated_spacecraft("sat-adcs")?.with_adcs(adcs_request(60)?)?],
         propagation_options()?,
     )?;
 
@@ -220,7 +220,7 @@ fn mixed_propagation_and_adcs_outputs_share_one_simulation_service() -> LeibnizR
     let adcs = spacecraft_run
         .adcs()
         .expect("mixed propagation+ADCS run should carry ADCS output");
-    assert_eq!(adcs.telemetry.len(), 3);
-    assert_eq!(adcs.nav.times_s.len(), 2);
+    assert_eq!(adcs.telemetry.len(), 61);
+    assert_eq!(adcs.nav.times_s.len(), 60);
     Ok(())
 }

@@ -157,6 +157,7 @@ def test_simulation_run_returns_outputs_keyed_by_spacecraft_id(monkeypatch):
         maneuver_plans=None,
         adcs=None,
         rpo=None,
+        max_threads=None,
     ):
         return _simulation_run(spacecraft, num_points=num_points)
 
@@ -187,6 +188,7 @@ def test_comms_analysis_consumes_simulation_run_output(monkeypatch):
         maneuver_plans=None,
         adcs=None,
         rpo=None,
+        max_threads=None,
     ):
         return _simulation_run(spacecraft, num_points=num_points)
 

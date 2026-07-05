@@ -14,13 +14,14 @@ use crate::{
 };
 
 #[pyfunction]
-#[pyo3(signature = (scenario, spacecraft, options, ctx))]
+#[pyo3(signature = (scenario, spacecraft, options, ctx, max_threads = None))]
 pub(crate) fn run_simulation(
     py: Python<'_>,
     scenario: PyScenarioSpec,
     spacecraft: Vec<SimulationSpacecraft>,
     options: PyPropagationOptions,
     ctx: &PyContext,
+    max_threads: Option<usize>,
 ) -> PyResult<SimulationRun> {
     let scenario = scenario.to_core()?;
     let spacecraft = spacecraft
@@ -32,7 +33,7 @@ pub(crate) fn run_simulation(
     let ctx = ctx.inner;
 
     let run = py
-        .detach(move || SimulationService::run(spec, ctx))
+        .detach(move || SimulationService::run_with_parallelism(spec, ctx, max_threads))
         .map_err(to_py_err)?;
     SimulationRun::from_core(run)
 }
@@ -212,6 +213,7 @@ mod tests {
                 vec![spacecraft("sat-1")],
                 options(),
                 &test_context(),
+                None,
             )
             .expect("unified orbit-only simulation should run");
 
@@ -220,5 +222,25 @@ mod tests {
             assert_eq!(sat.id, "sat-1");
             assert_eq!(sat.trajectory.inner.n_points(), 2);
         });
+    }
+
+    #[test]
+    fn source_routes_parallelism_cap_to_core_service() {
+        let source = include_str!("simulation.rs");
+
+        assert!(
+            source.contains(
+                "#[pyo3(signature = (scenario, spacecraft, options, ctx, max_threads = None))]"
+            ),
+            "run_simulation must expose max_threads as an optional Python argument",
+        );
+        assert!(
+            source.contains("max_threads: Option<usize>"),
+            "run_simulation must accept max_threads as an Option<usize>",
+        );
+        assert!(
+            source.contains("SimulationService::run_with_parallelism(spec, ctx, max_threads)"),
+            "run_simulation must forward max_threads to the core simulation service",
+        );
     }
 }

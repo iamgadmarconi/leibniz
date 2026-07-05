@@ -1,0 +1,468 @@
+use native_core::{
+    adcs::{
+        AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
+        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec,
+        WheelAllocatorConfig,
+    },
+    dynamics::{
+        attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
+        integrators::{IntegratorConfig, IntegratorMethod},
+        propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
+        rpo::{
+            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig, RpoExitRule,
+            RpoPhaseSpec, RpoRunOutcome, RpoSimulationRequest, RpoTargetAttitudeConfig,
+            RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode, TranslationalGuidanceConfig,
+        },
+    },
+    environment::{bodies::BodyRegistry, spice::SpiceBackend},
+    math::numerics::quaternion::QUAT_IDENTITY,
+    mission::{
+        attitude::{MassProperties, ReactionWheelSpec},
+        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+    },
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+        rigid_body_layout::RigidBodyLayout,
+        validation::Validated,
+    },
+    simulation::{
+        SimulatedObjectId, SimulatedSpacecraft, SimulationRun, SimulationService, SimulationSpec,
+    },
+};
+
+const MU_EARTH_KM3_S2: f64 = 398600.4418;
+const RPO_TARGET_RADIUS_KM: f64 = 7000.0;
+const RPO_CONTROL_DT_S: f64 = 2.0;
+const RPO_SEED: u64 = 7;
+
+#[derive(Clone, Copy)]
+struct NoOpSpice;
+
+impl SpiceBackend for NoOpSpice {
+    fn load_kernels(&self) -> LeibnizResult<()> {
+        Ok(())
+    }
+
+    fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+        Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+    }
+
+    fn pxform(&self, _from_frame: &str, _to_frame: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    }
+
+    fn sxform(&self, _from_frame: &str, _to_frame: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+        Ok([
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+
+    fn spkezr(
+        &self,
+        _target: &str,
+        _et: f64,
+        _frame: &str,
+        _abcorr: &str,
+        _observer: &str,
+    ) -> LeibnizResult<[f64; 6]> {
+        Err(LeibnizError::runtime(
+            "NoOpSpice does not provide ephemeris states",
+        ))
+    }
+}
+
+fn context<'a>(spice: &'a NoOpSpice, bodies: &'a BodyRegistry) -> Context<'a> {
+    Context::new(spice, bodies)
+}
+
+fn earth_two_body_scenario() -> LeibnizResult<Validated<ScenarioSpec>> {
+    ScenarioSpec::new(
+        DynamicsSpec::TwoBody,
+        "J2000",
+        Some(0.0),
+        Some(BodyId::new("earth")?),
+        vec![BodyId::new("earth")?],
+        Vec::new(),
+    )
+}
+
+fn propagation_options() -> LeibnizResult<PropagationOptions> {
+    PropagationOptions::new(
+        vec![0.0, 60.0],
+        IntegratorConfig {
+            method: IntegratorMethod::Dop853,
+            order: 8,
+            rtol: 1.0e-9,
+            atol: 1.0e-9,
+            max_step: 60.0,
+            min_step: 1.0e-6,
+            max_steps: 100_000,
+        },
+        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        DiagnosticsOptions::default(),
+    )
+}
+
+fn simulated_spacecraft(
+    id: &str,
+    radius_km: f64,
+    speed_km_s: f64,
+) -> LeibnizResult<SimulatedSpacecraft> {
+    let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
+    let spacecraft = Spacecraft::new(physical)?;
+    let state = SpacecraftState::translational(
+        TimeTag::EphemerisTime(0.0),
+        FrameSpec::physical("J2000"),
+        [radius_km, 0.0, 0.0],
+        [0.0, speed_km_s, 0.0],
+    )?;
+
+    SimulatedSpacecraft::new(SimulatedObjectId::new(id)?, spacecraft, state)
+}
+
+fn independent_spacecraft_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            simulated_spacecraft("sat-a", 6678.0, 7.72585)?,
+            simulated_spacecraft("sat-b", 6878.0, 7.61263)?,
+            simulated_spacecraft("sat-c", 7078.0, 7.50421)?,
+        ],
+        propagation_options()?,
+    )
+}
+
+fn adcs_request(tick_count: usize) -> LeibnizResult<AocsSimulationRequest> {
+    let mass_properties = MassProperties::new(
+        [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
+        [0.0; 3],
+    )?;
+    let reaction_wheels = vec![
+        ReactionWheelSpec::new("rw-x", [1.0, 0.0, 0.0], 0.2, 50.0, 0.05)?,
+        ReactionWheelSpec::new("rw-y", [0.0, 1.0, 0.0], 0.2, 50.0, 0.05)?,
+        ReactionWheelSpec::new("rw-z", [0.0, 0.0, 1.0], 0.2, 50.0, 0.05)?,
+    ];
+
+    Ok(AocsSimulationRequest {
+        rigid_body: RigidBodySpec {
+            mass_properties,
+            layout: RigidBodyLayout::new(false, false, 3, 0)?,
+            torques: Vec::new(),
+            reference_orbit: Some(ReferenceOrbit::Kepler {
+                mu_km3_s2: MU_EARTH_KM3_S2,
+                r0_km: [7000.0, 0.0, 0.0],
+                v0_km_s: [0.0, (MU_EARTH_KM3_S2 / 7000.0).sqrt(), 0.0],
+            }),
+            actuators: Some(ActuatorSuiteSpec {
+                reaction_wheels,
+                magnetorquers: Vec::new(),
+                magnetic_field: None,
+                rcs: None,
+                cmgs: Vec::new(),
+            }),
+        },
+        q0_bi: QUAT_IDENTITY,
+        omega0_b_rad_s: [0.0; 3],
+        wheel_momenta0_nms: vec![0.0; 3],
+        t_start_s: 0.0,
+        control_dt_s: 1.0,
+        tick_count,
+        estimator: EstimatorConfig::PerfectNav,
+        sensors: SensorSuiteSpec::default(),
+        environment: AocsEnvironmentSpec::default(),
+        guidance: ModeTimeline::new(vec![ModeTimelineEntry {
+            start_s: 0.0,
+            mode: GuidanceModeConfig::InertialHold {
+                q_ri: QUAT_IDENTITY,
+            },
+        }])?,
+        controller: ControllerConfig::QuaternionFeedbackPd {
+            gains: PdGains {
+                kp_nm_per_rad: [0.0995, 0.0995, 0.0795],
+                kd_nms_per_rad: [1.99, 1.99, 1.59],
+            },
+        },
+        allocator: WheelAllocatorConfig {
+            null_space_unload_per_s: 0.0,
+        },
+        integrator: AocsSimulationRequest::default_integrator(),
+        slew: None,
+        cmg_allocator: None,
+        momentum_manager: None,
+        coupled: None,
+        seed: 42,
+    })
+}
+
+fn mixed_orbit_adcs_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            simulated_spacecraft("sat-orbit", 6678.0, 7.72585)?,
+            simulated_spacecraft("sat-adcs", 6878.0, 7.61263)?.with_adcs(adcs_request(60)?)?,
+        ],
+        propagation_options()?,
+    )
+}
+
+fn rpo_target() -> RpoTargetConfig {
+    RpoTargetConfig {
+        mu_km3_s2: MU_EARTH_KM3_S2,
+        r0_km: [RPO_TARGET_RADIUS_KM, 0.0, 0.0],
+        v0_km_s: [0.0, (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(), 0.0],
+        attitude: RpoTargetAttitudeConfig::Scripted(ScriptedAttitudeMode::LvlhHold),
+        port: None,
+    }
+}
+
+fn rpo_chaser() -> LeibnizResult<RpoChaserConfig> {
+    let mass_properties = MassProperties::new(
+        [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
+        [0.0; 3],
+    )?;
+    let reaction_wheels = vec![
+        ReactionWheelSpec::new("rw-x", [1.0, 0.0, 0.0], 0.2, 50.0, 0.05)?,
+        ReactionWheelSpec::new("rw-y", [0.0, 1.0, 0.0], 0.2, 50.0, 0.05)?,
+        ReactionWheelSpec::new("rw-z", [0.0, 0.0, 1.0], 0.2, 50.0, 0.05)?,
+    ];
+
+    Ok(RpoChaserConfig {
+        rigid_body: RigidBodySpec {
+            mass_properties,
+            layout: RigidBodyLayout::new(true, false, 3, 0)?,
+            torques: vec![TorqueModelConfig::GravityGradient {
+                mu_km3_s2: MU_EARTH_KM3_S2,
+            }],
+            reference_orbit: None,
+            actuators: Some(ActuatorSuiteSpec {
+                reaction_wheels,
+                magnetorquers: Vec::new(),
+                magnetic_field: None,
+                rcs: None,
+                cmgs: Vec::new(),
+            }),
+        },
+        r0_lvlh_km: [0.0, -0.5, 0.0],
+        v0_lvlh_km_s: [0.0; 3],
+        q0_bi: QUAT_IDENTITY,
+        omega0_b_rad_s: [0.0; 3],
+        wheel_momenta0_nms: vec![0.0; 3],
+        mass0_kg: None,
+        estimator: EstimatorConfig::PerfectNav,
+        sensors: SensorSuiteSpec::default(),
+        environment: AocsEnvironmentSpec::default(),
+        controller: ControllerConfig::QuaternionFeedbackPd {
+            gains: PdGains {
+                kp_nm_per_rad: [0.02, 0.02, 0.016],
+                kd_nms_per_rad: [0.4, 0.4, 0.32],
+            },
+        },
+        allocator: WheelAllocatorConfig {
+            null_space_unload_per_s: 0.0,
+        },
+        slew: None,
+        cmg_allocator: None,
+        momentum_manager: None,
+    })
+}
+
+fn rpo_phase() -> RpoPhaseSpec {
+    RpoPhaseSpec {
+        name: "hold".to_string(),
+        translational: TranslationalGuidanceConfig::HoldPoint {
+            position_lvlh_km: [0.0, -0.5, 0.0],
+            correction_period_s: 400.0,
+        },
+        attitude: GuidanceModeConfig::LvlhHold,
+        exit: vec![RpoExitRule::ElapsedInPhase { duration_s: 60.0 }],
+        max_duration_s: None,
+    }
+}
+
+fn rpo_request(tick_count: usize) -> LeibnizResult<RpoSimulationRequest> {
+    Ok(RpoSimulationRequest {
+        target: rpo_target(),
+        chaser: rpo_chaser()?,
+        phases: vec![rpo_phase()],
+        abort: RpoAbortPolicy::default(),
+        navigation: RelativeNavConfig::Truth,
+        safety: SafetyConfig::default(),
+        docking: None,
+        burn_model: RpoBurnModelConfig::Impulsive,
+        t_start_s: 0.0,
+        control_dt_s: RPO_CONTROL_DT_S,
+        tick_count,
+        integrator: RpoSimulationRequest::default_integrator(),
+        seed: RPO_SEED,
+    })
+}
+
+fn mixed_orbit_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            simulated_spacecraft("sat-orbit", 6678.0, 7.72585)?,
+            simulated_spacecraft("sat-rpo", 6878.0, 7.61263)?.with_rpo(rpo_request(30)?)?,
+        ],
+        propagation_options()?,
+    )
+}
+
+fn mismatched_adcs_span_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![simulated_spacecraft("sat-adcs", 6878.0, 7.61263)?.with_adcs(adcs_request(2)?)?],
+        propagation_options()?,
+    )
+}
+
+fn assert_ordered_ids_and_trajectories_match(left: &SimulationRun, right: &SimulationRun) {
+    let left_runs = left.spacecraft();
+    let right_runs = right.spacecraft();
+    assert_eq!(left_runs.len(), right_runs.len());
+
+    for (left_run, right_run) in left_runs.iter().zip(right_runs) {
+        assert_eq!(left_run.id().as_str(), right_run.id().as_str());
+        assert_eq!(
+            left_run.trajectory().times(),
+            right_run.trajectory().times()
+        );
+        assert_eq!(
+            left_run.trajectory().states_flat(),
+            right_run.trajectory().states_flat()
+        );
+        assert_eq!(left_run.trajectory().dim(), right_run.trajectory().dim());
+    }
+}
+
+#[test]
+fn run_with_parallelism_keeps_ordered_ids_and_trajectories_for_independent_spacecraft()
+-> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let sequential =
+        SimulationService::run_with_parallelism(independent_spacecraft_spec()?, ctx, Some(1))?;
+    let default_parallel =
+        SimulationService::run_with_parallelism(independent_spacecraft_spec()?, ctx, None)?;
+
+    assert_ordered_ids_and_trajectories_match(&sequential, &default_parallel);
+    Ok(())
+}
+
+#[test]
+fn run_with_parallelism_rejects_zero_max_threads() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let result =
+        SimulationService::run_with_parallelism(independent_spacecraft_spec()?, ctx, Some(0));
+    let Err(err) = result else {
+        panic!("Some(0) max_threads should be rejected");
+    };
+
+    assert!(
+        err.to_string().contains("max_threads"),
+        "error should mention max_threads: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn run_with_parallelism_rejects_component_span_that_does_not_match_clock() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let result =
+        SimulationService::run_with_parallelism(mismatched_adcs_span_spec()?, ctx, Some(1));
+    let Err(err) = result else {
+        panic!("mismatched ADCS span should be rejected");
+    };
+
+    assert!(
+        err.to_string().contains("must match simulation clock span"),
+        "error should name the clock-span mismatch: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_adcs() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let run = SimulationService::run_with_parallelism(mixed_orbit_adcs_spec()?, ctx, Some(1))?;
+
+    assert_eq!(
+        run.spacecraft()
+            .iter()
+            .map(|spacecraft| spacecraft.id().as_str())
+            .collect::<Vec<_>>(),
+        vec!["sat-orbit", "sat-adcs"]
+    );
+    assert!(run.spacecraft_by_id("sat-orbit").is_some());
+
+    let adcs_run = run
+        .spacecraft_by_id("sat-adcs")
+        .expect("sat-adcs result should be addressable by id");
+    assert_eq!(adcs_run.trajectory().n_points(), 2);
+    let adcs = adcs_run
+        .adcs()
+        .expect("mixed orbit+ADCS spacecraft should carry ADCS output");
+    assert_eq!(adcs.telemetry.len(), 61);
+    assert_eq!(adcs.nav.times_s.len(), 60);
+    Ok(())
+}
+
+#[test]
+fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let sequential =
+        SimulationService::run_with_parallelism(mixed_orbit_rpo_spec()?, ctx, Some(1))?;
+    let default_parallel =
+        SimulationService::run_with_parallelism(mixed_orbit_rpo_spec()?, ctx, None)?;
+
+    assert_eq!(
+        sequential
+            .spacecraft()
+            .iter()
+            .map(|spacecraft| spacecraft.id().as_str())
+            .collect::<Vec<_>>(),
+        vec!["sat-orbit", "sat-rpo"]
+    );
+
+    let rpo_run = sequential
+        .spacecraft_by_id("sat-rpo")
+        .expect("sat-rpo result should be addressable by id");
+    assert_eq!(rpo_run.trajectory().n_points(), 2);
+    let rpo = rpo_run
+        .rpo()
+        .expect("mixed orbit+RPO spacecraft should carry RPO output");
+    assert_eq!(rpo.seed, RPO_SEED);
+    assert_eq!(rpo.outcome, RpoRunOutcome::SpanComplete);
+    assert_eq!(rpo.telemetry.len(), 31);
+    assert_eq!(rpo.telemetry.times_s.first().copied(), Some(0.0));
+    assert_eq!(rpo.telemetry.times_s.last().copied(), Some(60.0));
+
+    let parallel_rpo = default_parallel
+        .spacecraft_by_id("sat-rpo")
+        .and_then(|spacecraft| spacecraft.rpo())
+        .expect("parallel lane result should carry RPO output");
+    assert_eq!(parallel_rpo.telemetry.times_s, rpo.telemetry.times_s);
+    assert_eq!(parallel_rpo.outcome, rpo.outcome);
+    Ok(())
+}

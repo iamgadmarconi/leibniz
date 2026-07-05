@@ -1,24 +1,25 @@
 //! Unified spacecraft-centric simulation boundary.
 //!
-//! This module is the new public orchestration surface for simulation runs:
-//! callers provide one [`SimulationSpec`] containing all modeled spacecraft,
-//! and receive one [`SimulationRun`] with per-object telemetry. Domain engines
-//! such as propagation, ADCS, and RPO remain implementation details behind this
-//! boundary.
+//! This module is the public simulation surface: callers provide one
+//! [`SimulationSpec`] containing all modeled spacecraft and receive one
+//! [`SimulationRun`] with per-object telemetry. Execution is owned by the
+//! engine module, which builds object lanes over one shared simulation clock.
 
 use std::{collections::HashSet, sync::Arc};
 
 pub mod comms;
+pub mod engine;
 pub use comms::SimulationRunCommsAdapter;
+pub use engine::{
+    ObjectStateStore, SimulationClock, SimulationComponent, SimulationEngine, SpacecraftLane,
+};
 
 use crate::{
-    adcs::{AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService},
+    adcs::{AocsSimulationRequest, AocsSimulationResponse},
     dynamics::{
         maneuvers::types::ManeuverPlan,
-        propagation::{
-            ManeuverExecutionReport, PropagationOptions, PropagationRequest, PropagationService,
-        },
-        rpo::{RpoSimulationRequest, RpoSimulationResponse, RpoSimulationService},
+        propagation::{ManeuverExecutionReport, PropagationOptions},
+        rpo::{RpoSimulationRequest, RpoSimulationResponse},
         trajectory::Trajectory,
     },
     mission::{
@@ -309,33 +310,19 @@ pub struct SimulationService;
 impl SimulationService {
     /// Run a validated simulation spec.
     pub fn run(spec: Validated<SimulationSpec>, ctx: Context<'_>) -> LeibnizResult<SimulationRun> {
-        let (scenario, spacecraft, options) = spec.into_inner().into_parts();
-        let mut results = Vec::with_capacity(spacecraft.len());
+        SimulationEngine::run_with_parallelism(spec, ctx, Some(1))
+    }
 
-        for object in spacecraft {
-            let (id, spacecraft, initial_state, maneuver_plan, adcs, rpo) = object.into_parts();
-            let request = PropagationRequest::new_shared(
-                spacecraft,
-                initial_state,
-                scenario.clone(),
-                options.clone(),
-            )?
-            .with_plan(maneuver_plan);
-            let response = PropagationService::propagate(request, ctx)?;
-            let adcs = adcs.map(AocsSimulationService::simulate).transpose()?;
-            let rpo = rpo.map(RpoSimulationService::simulate).transpose()?;
-            results.push(SpacecraftRun {
-                id,
-                trajectory: response.trajectory,
-                maneuver_report: response.maneuver_report,
-                adcs,
-                rpo,
-            });
-        }
-
-        Ok(SimulationRun {
-            spacecraft: results,
-        })
+    /// Run a validated simulation spec with parallel spacecraft lanes.
+    ///
+    /// `None` uses rayon's global pool. `Some(1)` is deterministic sequential
+    /// execution. `Some(0)` is invalid.
+    pub fn run_with_parallelism(
+        spec: Validated<SimulationSpec>,
+        ctx: Context<'_>,
+        max_threads: Option<usize>,
+    ) -> LeibnizResult<SimulationRun> {
+        SimulationEngine::run_with_parallelism(spec, ctx, max_threads)
     }
 }
 
@@ -588,7 +575,7 @@ mod tests {
             earth_two_body_scenario(),
             vec![
                 spacecraft("sat-1")
-                    .with_adcs(adcs_request(2))
+                    .with_adcs(adcs_request(60))
                     .expect("adcs request should attach"),
             ],
             options(),
@@ -605,8 +592,8 @@ mod tests {
             .expect("sat-1 result should be present");
         assert_eq!(sat_1.trajectory().n_points(), 2);
         let adcs = sat_1.adcs().expect("sat-1 should include ADCS output");
-        assert_eq!(adcs.telemetry.len(), 3);
-        assert_eq!(adcs.nav.times_s.len(), 2);
+        assert_eq!(adcs.telemetry.len(), 61);
+        assert_eq!(adcs.nav.times_s.len(), 60);
     }
 
     #[test]
