@@ -263,6 +263,37 @@ pub struct PreparedRpoSimulation {
     seed: u64,
 }
 
+/// Reusable runtime for one prepared RPO lane.
+///
+/// The service owns validation and preparation; this type owns the mutable
+/// run-loop state so higher-level simulation schedulers can prepare RPO once
+/// and execute it through the same response contract.
+pub struct RpoLaneRuntime {
+    ephemeris: TrajectoryTargetEphemeris,
+    dynamics: RigidBodyDynamics,
+    pipeline: FswPipeline,
+    layout: RigidBodyLayout,
+    sequencer: RpoSequencer,
+    executor: BurnExecutor,
+    navigation: Box<dyn RelativeNavigation>,
+    cw: CwModel,
+    guidance: Box<dyn TranslationalGuidance>,
+    slew: Option<SlewConfig>,
+    dv_budget_km_s: Option<f64>,
+    safety: SafetyConfig,
+    monitor: Option<SafetyMonitor>,
+    capture: Option<CaptureContext>,
+    planner: Option<RcsFiniteBurnPlanner>,
+    burn_model: RpoBurnModelConfig,
+    state: Vec<f64>,
+    t_start: f64,
+    dt: f64,
+    tick_count: usize,
+    interior_multiplicity: usize,
+    integrator: IntegratorConfig,
+    seed: u64,
+}
+
 /// Capture-detection context prepared from a docking configuration: the
 /// hold-time detector plus the CHASER port (from the docking config) and
 /// the REQUIRED target port (from the target config).
@@ -584,10 +615,71 @@ impl RpoSimulationService {
         })
     }
 
-    /// Run a prepared simulation to completion (see the module docs for
-    /// the FROZEN per-tick order).
     pub fn run(prepared: PreparedRpoSimulation) -> LeibnizResult<RpoSimulationResponse> {
+        RpoLaneRuntime::new(prepared)?.run_to_response()
+    }
+}
+
+impl RpoLaneRuntime {
+    /// Create a reusable RPO lane runtime from a prepared simulation.
+    pub fn new(prepared: PreparedRpoSimulation) -> LeibnizResult<Self> {
         let PreparedRpoSimulation {
+            ephemeris,
+            dynamics,
+            pipeline,
+            layout,
+            sequencer,
+            executor,
+            navigation,
+            cw,
+            guidance,
+            slew,
+            dv_budget_km_s,
+            safety,
+            monitor,
+            capture,
+            planner,
+            burn_model,
+            state0,
+            t_start_s,
+            control_dt_s,
+            tick_count,
+            interior_multiplicity,
+            integrator,
+            seed,
+        } = prepared;
+
+        Ok(Self {
+            ephemeris,
+            dynamics,
+            pipeline,
+            layout,
+            sequencer,
+            executor,
+            navigation,
+            cw,
+            guidance,
+            slew,
+            dv_budget_km_s,
+            safety,
+            monitor,
+            capture,
+            planner,
+            burn_model,
+            state: state0,
+            t_start: t_start_s,
+            dt: control_dt_s,
+            tick_count,
+            interior_multiplicity,
+            integrator,
+            seed,
+        })
+    }
+
+    /// Run the prepared runtime to completion (see the module docs for
+    /// the FROZEN per-tick order).
+    pub fn run_to_response(self) -> LeibnizResult<RpoSimulationResponse> {
+        let RpoLaneRuntime {
             ephemeris,
             mut dynamics,
             mut pipeline,
@@ -604,14 +696,14 @@ impl RpoSimulationService {
             mut capture,
             planner,
             burn_model,
-            state0,
-            t_start_s: t_start,
-            control_dt_s: dt,
+            state: state0,
+            t_start,
+            dt,
             tick_count,
             interior_multiplicity,
             integrator,
             seed,
-        } = prepared;
+        } = self;
 
         let interior_multiplicity = interior_multiplicity.max(1);
         let wheel_count = layout.wheel_count();

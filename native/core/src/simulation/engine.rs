@@ -11,13 +11,13 @@ use rayon::prelude::*;
 
 use super::{SimulatedObjectId, SimulationRun, SimulationSpec, SpacecraftRun};
 use crate::{
-    adcs::{AocsSimulationRequest, AocsSimulationService, PreparedAocsSimulation},
+    adcs::{AocsLaneRuntime, AocsSimulationRequest, AocsSimulationService},
     dynamics::{
         maneuvers::types::ManeuverPlan,
         propagation::{
             PreparedPropagation, PropagationOptions, PropagationRequest, PropagationService,
         },
-        rpo::{PreparedRpoSimulation, RpoSimulationRequest, RpoSimulationService},
+        rpo::{RpoLaneRuntime, RpoSimulationRequest, RpoSimulationService},
         trajectory::Trajectory,
     },
     mission::{
@@ -145,7 +145,7 @@ impl SimulationComponent for TrajectoryComponent {
 }
 
 struct AdcsComponent {
-    prepared: Option<PreparedAocsSimulation>,
+    runtime: Option<AocsLaneRuntime>,
 }
 
 impl AdcsComponent {
@@ -159,25 +159,26 @@ impl AdcsComponent {
         )?;
         let validated = request.validate()?;
         let prepared = AocsSimulationService::prepare(validated)?;
+        let runtime = AocsLaneRuntime::new(prepared)?;
         Ok(Self {
-            prepared: Some(prepared),
+            runtime: Some(runtime),
         })
     }
 }
 
 impl SimulationComponent for AdcsComponent {
     fn run(&mut self, state: &mut ObjectStateStore) -> LeibnizResult<()> {
-        let prepared = self.prepared.take().ok_or_else(|| {
+        let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("ADCS component was executed more than once in one lane")
         })?;
-        let response = AocsSimulationService::run(prepared)?;
+        let response = runtime.run_to_response()?;
         state.adcs = Some(response);
         Ok(())
     }
 }
 
 struct RpoComponent {
-    prepared: Option<PreparedRpoSimulation>,
+    runtime: Option<RpoLaneRuntime>,
 }
 
 impl RpoComponent {
@@ -191,18 +192,19 @@ impl RpoComponent {
         )?;
         let validated = request.validate()?;
         let prepared = RpoSimulationService::prepare(validated)?;
+        let runtime = RpoLaneRuntime::new(prepared)?;
         Ok(Self {
-            prepared: Some(prepared),
+            runtime: Some(runtime),
         })
     }
 }
 
 impl SimulationComponent for RpoComponent {
     fn run(&mut self, state: &mut ObjectStateStore) -> LeibnizResult<()> {
-        let prepared = self.prepared.take().ok_or_else(|| {
+        let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("RPO component was executed more than once in one lane")
         })?;
-        let response = RpoSimulationService::run(prepared)?;
+        let response = runtime.run_to_response()?;
         state.rpo = Some(response);
         Ok(())
     }

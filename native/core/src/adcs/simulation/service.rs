@@ -179,6 +179,184 @@ impl PreparedAocsSimulation {
     }
 }
 
+/// Engine-owned execution state for one prepared AOCS component.
+///
+/// The runtime owns the mutable truth, FSW pipeline, pending sensor truths,
+/// and telemetry recorders that used to live only inside
+/// [`AocsSimulationService::run`]. This gives the unified simulation engine a
+/// concrete lane component to execute while preserving the standalone ADCS
+/// service result contract.
+pub struct AocsLaneRuntime {
+    dynamics: RigidBodyDynamics,
+    pipeline: FswPipeline,
+    layout: RigidBodyLayout,
+    reference_orbit: Option<ReferenceOrbit>,
+    state: Vec<f64>,
+    t_start_s: f64,
+    control_dt_s: f64,
+    tick_count: usize,
+    interior_multiplicity: usize,
+    integrator: IntegratorConfig,
+    seed: u64,
+    recorder: AocsTelemetryRecorder,
+    nav_recorder: NavTelemetryRecorder,
+    pending_truths: Vec<AttitudeTruth>,
+    next_tick_index: usize,
+    event_options: EventOptions,
+}
+
+impl AocsLaneRuntime {
+    /// Initialize the runtime from a prepared AOCS simulation.
+    pub fn new(prepared: PreparedAocsSimulation) -> LeibnizResult<Self> {
+        let PreparedAocsSimulation {
+            dynamics,
+            mut pipeline,
+            layout,
+            reference_orbit,
+            state0,
+            t_start_s,
+            control_dt_s,
+            tick_count,
+            interior_multiplicity,
+            integrator,
+            seed,
+        } = prepared;
+
+        let interior_multiplicity = interior_multiplicity.max(1);
+        let wheel_count = layout.wheel_count();
+        pipeline.initialize(t_start_s)?;
+        let pending_truths = vec![decode_truth(
+            layout,
+            &state0,
+            t_start_s,
+            reference_orbit.as_ref(),
+        )?];
+
+        Ok(Self {
+            dynamics,
+            pipeline,
+            layout,
+            reference_orbit,
+            state: state0,
+            t_start_s,
+            control_dt_s,
+            tick_count,
+            interior_multiplicity,
+            integrator,
+            seed,
+            recorder: AocsTelemetryRecorder::new(wheel_count, tick_count + 1),
+            nav_recorder: NavTelemetryRecorder::new(tick_count),
+            pending_truths,
+            next_tick_index: 0,
+            event_options: EventOptions::default(),
+        })
+    }
+
+    /// Advance one control tick. Returns `false` when the runtime has already
+    /// consumed every tick and is ready to finish.
+    pub fn advance_next_tick(&mut self) -> LeibnizResult<bool> {
+        if self.next_tick_index >= self.tick_count {
+            return Ok(false);
+        }
+
+        let k = self.next_tick_index;
+        let t_k = self.t_start_s + k as f64 * self.control_dt_s;
+        let mut tick_output = self
+            .pipeline
+            .tick(&self.pending_truths, self.control_dt_s)?;
+
+        let boundary = self.pending_truths.last().ok_or_else(|| {
+            LeibnizError::validation("aocs simulation: no pending truth sample at a control tick")
+        })?;
+        self.recorder.record_tick(
+            t_k,
+            boundary.q_bi,
+            boundary.omega_b_rad_s,
+            &boundary.wheel_momenta_nms,
+            &tick_output,
+        )?;
+
+        record_nav_tick(
+            &mut self.nav_recorder,
+            t_k,
+            &tick_output,
+            boundary.q_bi,
+            &self.pipeline,
+        )?;
+        self.nav_recorder.record_events(
+            std::mem::take(&mut tick_output.update_records),
+            std::mem::take(&mut tick_output.dropouts),
+        );
+
+        self.dynamics
+            .set_command_source(Some(Arc::new(HeldCommands(
+                tick_output.allocation.commands.clone(),
+            ))))?;
+
+        let t_eval = build_segment_t_eval(
+            self.t_start_s,
+            self.control_dt_s,
+            k,
+            self.interior_multiplicity,
+        );
+        let (next_truths, next_state) = step_event_free_segment(
+            &self.dynamics,
+            &self.state,
+            &t_eval,
+            self.integrator,
+            &self.event_options,
+            self.layout,
+            self.reference_orbit.as_ref(),
+        )?;
+        self.pending_truths = next_truths;
+        self.state = next_state;
+        self.next_tick_index += 1;
+        Ok(true)
+    }
+
+    /// Finish after all ticks and emit the frozen ADCS response.
+    pub fn finish(mut self) -> LeibnizResult<AocsSimulationResponse> {
+        if self.next_tick_index != self.tick_count {
+            return Err(LeibnizError::runtime(format!(
+                "aocs runtime finish called after {} of {} ticks",
+                self.next_tick_index, self.tick_count
+            )));
+        }
+
+        let t_final_s = self.t_start_s + self.tick_count as f64 * self.control_dt_s;
+        let terminal_truth = decode_truth(
+            self.layout,
+            &self.state,
+            t_final_s,
+            self.reference_orbit.as_ref(),
+        )?;
+        let terminal_reference = self.pipeline.terminal_reference(&terminal_truth)?;
+        self.recorder.record_terminal(
+            t_final_s,
+            terminal_truth.q_bi,
+            terminal_truth.omega_b_rad_s,
+            &terminal_truth.wheel_momenta_nms,
+            &terminal_reference,
+        )?;
+        let telemetry = self.recorder.finish()?;
+        let nav = self.nav_recorder.finish()?;
+
+        Ok(AocsSimulationResponse {
+            telemetry,
+            final_state_flat: self.state,
+            t_final_s,
+            seed: self.seed,
+            nav,
+        })
+    }
+
+    /// Run all remaining ticks and finish.
+    pub fn run_to_response(mut self) -> LeibnizResult<AocsSimulationResponse> {
+        while self.advance_next_tick()? {}
+        self.finish()
+    }
+}
+
 /// Closed-loop AOCS simulation orchestration boundary.
 pub struct AocsSimulationService;
 
@@ -351,135 +529,8 @@ impl AocsSimulationService {
     /// control tick evaluated on the interior gyro sub-grid, the held
     /// command source swapped between segments, navigation telemetry
     /// recorded once per tick.
-    pub fn run(mut prepared: PreparedAocsSimulation) -> LeibnizResult<AocsSimulationResponse> {
-        let layout = prepared.layout;
-        let t_start = prepared.t_start_s;
-        let dt = prepared.control_dt_s;
-        let interior_multiplicity = prepared.interior_multiplicity.max(1);
-        let wheel_count = layout.wheel_count();
-        let event_options = EventOptions::default();
-
-        let mut recorder = AocsTelemetryRecorder::new(wheel_count, prepared.tick_count + 1);
-        let mut nav_recorder = NavTelemetryRecorder::new(prepared.tick_count);
-        let mut state = std::mem::take(&mut prepared.state0);
-
-        prepared.pipeline.initialize(t_start)?;
-
-        // Truth samples handed to the NEXT pipeline tick: tick 0 sees
-        // exactly the initial state at t_start; tick k > 0 sees the m
-        // sub-samples of segment k-1 (interior gyro times plus the
-        // boundary truth at t_k).
-        let mut pending_truths = vec![decode_truth(
-            layout,
-            &state,
-            t_start,
-            prepared.reference_orbit.as_ref(),
-        )?];
-
-        for k in 0..prepared.tick_count {
-            // Multiplicative tick times, never accumulated: the same k
-            // always yields the bit-identical t_k (determinism contract;
-            // the same frozen formula builds the segment t_eval below).
-            let t_k = t_start + k as f64 * dt;
-
-            // (a)+(b) One FSW tick in the frozen order, fed the pending
-            // truth sub-samples (sensors sample on their own cadence).
-            let mut tick_output = prepared.pipeline.tick(&pending_truths, dt)?;
-
-            // (c) Record main telemetry from the LAST pending truth — the
-            // boundary sample at t_k — exactly as M4 (recorder API and
-            // channel semantics unchanged).
-            let boundary = pending_truths.last().ok_or_else(|| {
-                // Unreachable: pending_truths is rebuilt non-empty below.
-                LeibnizError::validation(
-                    "aocs simulation: no pending truth sample at a control tick",
-                )
-            })?;
-            recorder.record_tick(
-                t_k,
-                boundary.q_bi,
-                boundary.omega_b_rad_s,
-                &boundary.wheel_momenta_nms,
-                &tick_output,
-            )?;
-
-            // (c') Record navigation telemetry (one row per tick), then
-            // fold this tick's update records and dropouts in.
-            record_nav_tick(
-                &mut nav_recorder,
-                t_k,
-                &tick_output,
-                boundary.q_bi,
-                &prepared.pipeline,
-            )?;
-            nav_recorder.record_events(
-                std::mem::take(&mut tick_output.update_records),
-                std::mem::take(&mut tick_output.dropouts),
-            );
-
-            // (d) Swap the held command source BETWEEN segments — never
-            // during one (the exclusive borrow makes an in-flight swap
-            // statically impossible).
-            prepared
-                .dynamics
-                .set_command_source(Some(Arc::new(HeldCommands(
-                    tick_output.allocation.commands.clone(),
-                ))))?;
-
-            // (e)+(f) One truth segment per control tick on the interior
-            // gyro sub-grid (the M4 two-point t_eval when m = 1), decoded
-            // into the next pending truths with the quaternion block
-            // renormalized at the handoff — the shared event-free segment
-            // step (Finding 3, the frozen renormalize-between-segments hook,
-            // mirror of `renormalize_rigid_body_handoff` in
-            // propagation/service.rs). Decoded truths use the RAW-row
-            // quaternion projection (`state::normalized_quat` normalizes on
-            // read); the handoff state renormalizes the same raw row-m
-            // quaternion in place, so the boundary truth and the next
-            // segment's initial state agree bit-for-bit.
-            let t_eval = build_segment_t_eval(t_start, dt, k, interior_multiplicity);
-            let (next_truths, next_state) = step_event_free_segment(
-                &prepared.dynamics,
-                &state,
-                &t_eval,
-                prepared.integrator,
-                &event_options,
-                layout,
-                prepared.reference_orbit.as_ref(),
-            )?;
-            pending_truths = next_truths;
-            state = next_state;
-        }
-
-        // Terminal sample: the command channels repeat the last tick
-        // (commands are ZOH-held, so the terminal sample carries the
-        // still-active hold), while the REFERENCE is re-evaluated at
-        // t_final by the active guidance mode — repeating the previous
-        // tick's reference would pair fresh truth with a one-tick-stale
-        // reference and manufacture a spurious n*dt pointing-error sample
-        // for rotating references (e.g. LVLH). No navigation row is
-        // recorded here: the terminal sample has no FSW tick behind it.
-        let t_final_s = t_start + prepared.tick_count as f64 * dt;
-        let terminal_truth =
-            decode_truth(layout, &state, t_final_s, prepared.reference_orbit.as_ref())?;
-        let terminal_reference = prepared.pipeline.terminal_reference(&terminal_truth)?;
-        recorder.record_terminal(
-            t_final_s,
-            terminal_truth.q_bi,
-            terminal_truth.omega_b_rad_s,
-            &terminal_truth.wheel_momenta_nms,
-            &terminal_reference,
-        )?;
-        let telemetry = recorder.finish()?;
-        let nav = nav_recorder.finish()?;
-
-        Ok(AocsSimulationResponse {
-            telemetry,
-            final_state_flat: state,
-            t_final_s,
-            seed: prepared.seed,
-            nav,
-        })
+    pub fn run(prepared: PreparedAocsSimulation) -> LeibnizResult<AocsSimulationResponse> {
+        AocsLaneRuntime::new(prepared)?.run_to_response()
     }
 }
 
@@ -1149,6 +1200,12 @@ mod tests {
         let validated = request(2).validate().expect("request validates");
         let prepared = AocsSimulationService::prepare(validated).expect("prepare succeeds");
         let via_prepare = AocsSimulationService::run(prepared).expect("run succeeds");
+        let validated = request(2).validate().expect("request validates");
+        let prepared = AocsSimulationService::prepare(validated).expect("prepare succeeds");
+        let via_runtime = AocsLaneRuntime::new(prepared)
+            .expect("runtime initializes")
+            .run_to_response()
+            .expect("runtime run succeeds");
 
         assert_eq!(
             via_simulate.final_state_flat.len(),
@@ -1164,6 +1221,18 @@ mod tests {
                 a.to_bits(),
                 b.to_bits(),
                 "final_state_flat[{i}] must be bit-identical across entry points",
+            );
+        }
+        for (i, (a, b)) in via_simulate
+            .final_state_flat
+            .iter()
+            .zip(&via_runtime.final_state_flat)
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "final_state_flat[{i}] must be bit-identical through AocsLaneRuntime",
             );
         }
     }
