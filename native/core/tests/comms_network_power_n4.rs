@@ -298,10 +298,11 @@ fn downlink_fixture(
 // ---------------------------------------------------------------------------
 
 /// Base 2 W + transmit 30 W against a 100 Wh / floor-50 battery with
-/// no solar: the FROZEN gate transmits on steps 0 and 1 (projected 68
-/// then exactly-the-floor 50 — the at-least boundary of the C7 rule)
-/// and gates every later step. Ungated the same scenario drains
-/// 4000 bits every step, so the delivered delta is EXACTLY the four
+/// no solar: the FROZEN gate transmits on step 0 only (projected
+/// 100 - 32 = 68 >= 50) and gates every later step (step 1 projects
+/// 68 - 32 = 36 < 50, and the base drain alone never recovers above
+/// the transmit projection). Ungated the same scenario drains
+/// 4000 bits every step, so the delivered delta is EXACTLY the five
 /// gated-away whole-step transfers — power adds no rounding point.
 #[test]
 fn power_gated_vs_ungated_delivered_delta_closed_form() {

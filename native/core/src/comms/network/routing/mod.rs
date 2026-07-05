@@ -38,7 +38,7 @@ use crate::{
         graph::{Contact, EdgeCapacityGrid, NetworkTopology, TrafficDemand},
         node::NodeId,
     },
-    runtime::errors::LeibnizResult,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
 
 pub mod cgr;
@@ -70,6 +70,167 @@ pub struct RoutingProblem<'a> {
     /// Sim march step, seconds (grid time is `start + i * step_s` as
     /// the PRODUCT).
     pub step_s: f64,
+}
+
+/// The resolved endpoint indices [`validate_problem_shape`] hands back
+/// alongside its validation: everything a caller needs to index the
+/// topology infallibly afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProblemShape {
+    /// `(from_index, to_index)` per topology edge, parallel to
+    /// `topology.edges` — resolved ONCE here (the single endpoint
+    /// resolution home; callers never re-run per-edge `node_index`
+    /// loops).
+    pub edge_endpoints: Vec<(usize, usize)>,
+    /// Origin node index per demand, parallel to `problem.demands`.
+    pub demand_origins: Vec<usize>,
+}
+
+/// The ONE defensive problem-shape validation shared by every routing
+/// policy's `prepare` AND the netflow march boundary (the C6
+/// defense-in-depth precedent — upstream constructors validate first,
+/// these seams still reject loudly, never trust): the capacity grid
+/// carries one row per topology edge and one entry per sample, every
+/// edge endpoint resolves to a registered node, and every demand's
+/// endpoints resolve and differ. Every rejection is
+/// `LeibnizError::validation` prefixed with the caller's `actor` so a
+/// multi-policy run stays diagnosable.
+pub(crate) fn validate_problem_shape(
+    problem: &RoutingProblem<'_>,
+    actor: &str,
+) -> LeibnizResult<ProblemShape> {
+    let topology = problem.topology;
+    if problem.capacities.bits.len() != topology.edges.len() {
+        return Err(LeibnizError::validation(format!(
+            "{actor} capacities.bits must carry one row per topology edge ({} edges), \
+             got {} rows",
+            topology.edges.len(),
+            problem.capacities.bits.len()
+        )));
+    }
+    for (e, row) in problem.capacities.bits.iter().enumerate() {
+        if row.len() != topology.sample_count {
+            return Err(LeibnizError::validation(format!(
+                "{actor} capacities.bits[{e}] length {} must equal the topology \
+                 sample_count {}",
+                row.len(),
+                topology.sample_count
+            )));
+        }
+    }
+    let mut edge_endpoints = Vec::with_capacity(topology.edges.len());
+    for (e, edge) in topology.edges.iter().enumerate() {
+        let Some(from_index) = topology.node_index(&edge.from) else {
+            return Err(LeibnizError::validation(format!(
+                "{actor} edges[{e}].from \"{}\" is not a registered topology node",
+                edge.from
+            )));
+        };
+        let Some(to_index) = topology.node_index(&edge.to) else {
+            return Err(LeibnizError::validation(format!(
+                "{actor} edges[{e}].to \"{}\" is not a registered topology node",
+                edge.to
+            )));
+        };
+        edge_endpoints.push((from_index, to_index));
+    }
+    let mut demand_origins = Vec::with_capacity(problem.demands.len());
+    for (k, demand) in problem.demands.iter().enumerate() {
+        let Some(origin_index) = topology.node_index(&demand.origin) else {
+            return Err(LeibnizError::validation(format!(
+                "{actor} demands[{k}].origin \"{}\" is not a registered topology node",
+                demand.origin
+            )));
+        };
+        if topology.node_index(&demand.destination).is_none() {
+            return Err(LeibnizError::validation(format!(
+                "{actor} demands[{k}].destination \"{}\" is not a registered topology \
+                 node",
+                demand.destination
+            )));
+        }
+        if demand.origin == demand.destination {
+            return Err(LeibnizError::validation(format!(
+                "{actor} demands[{k}] origin and destination must differ, got \"{}\" \
+                 for both",
+                demand.origin
+            )));
+        }
+        demand_origins.push(origin_index);
+    }
+    Ok(ProblemShape {
+        edge_endpoints,
+        demand_origins,
+    })
+}
+
+/// The ONE `step_assignments`-before-`prepare` lifecycle rejection
+/// every policy shares — never a silent empty answer.
+pub(crate) fn before_prepare_error(actor: &str) -> LeibnizError {
+    LeibnizError::validation(format!(
+        "{actor} step_assignments called before prepare — the march calls prepare \
+         exactly once before the first step"
+    ))
+}
+
+/// The ONE out-of-range-step lifecycle rejection every policy shares.
+pub(crate) fn step_out_of_range_error(
+    actor: &str,
+    step: usize,
+    sample_count: usize,
+) -> LeibnizError {
+    LeibnizError::validation(format!(
+        "{actor} step_assignments step {step} is out of range for the prepared \
+         sample_count {sample_count}"
+    ))
+}
+
+/// THE ONE routable-destination rule (FROZEN, shared by the max-flow
+/// and CGR policies — formerly two divergent "frozen" copies): the
+/// destination set is the demand destinations UNION every registered
+/// node's NON-SELF buffer key carrying a NON-ZERO initial fill, keyed
+/// by ascending `NodeId` with the resolved node index.
+///
+/// The tighter fill-and-non-self filter is safe for BOTH policies: a
+/// buffer key with zero initial fill and no demand can never hold a
+/// bit addressed to that destination (bits exist only from demands or
+/// initial fills), and a fill in the destination's own self-store is
+/// terminal — routes toward such destinations are provably
+/// undeliverable work, pruned identically by both. A fill keyed by an
+/// UNREGISTERED id is inert here — those bits wait/stay visibly,
+/// exactly like the march.
+///
+/// # Errors
+///
+/// `LeibnizError::validation` naming the demand when its destination
+/// is not a registered node (the callers validate demands first — the
+/// defensive re-check never trusts silently).
+pub(crate) fn routable_destinations<'a>(
+    problem: &RoutingProblem<'a>,
+) -> LeibnizResult<BTreeMap<&'a NodeId, usize>> {
+    let topology = problem.topology;
+    let mut destinations: BTreeMap<&'a NodeId, usize> = BTreeMap::new();
+    for (k, demand) in problem.demands.iter().enumerate() {
+        let Some(dest_index) = topology.node_index(&demand.destination) else {
+            return Err(LeibnizError::validation(format!(
+                "network routable destinations demands[{k}].destination \"{}\" is not \
+                 a registered topology node",
+                demand.destination
+            )));
+        };
+        destinations.insert(&demand.destination, dest_index);
+    }
+    for node in &topology.nodes {
+        for (dest, spec) in &node.buffers {
+            if spec.initial_fill_bits > 0
+                && node.id != *dest
+                && let Some(dest_index) = topology.node_index(dest)
+            {
+                destinations.entry(dest).or_insert(dest_index);
+            }
+        }
+    }
+    Ok(destinations)
 }
 
 /// Step-start forwardable bits per `(node_index, destination)` handed

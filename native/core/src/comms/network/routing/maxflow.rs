@@ -23,9 +23,15 @@
 //! - boundary arcs `entry(u, i) -> main(u, i)`, capacity = the
 //!   `(u, dest)` buffer capacity (`u64::MAX` for `Infinite`), cost 0:
 //!   bits HELD across a boundary plus bits ARRIVING over it together
-//!   never exceed the buffer — exactly the march's fill-at-sample
-//!   bound, so the plan is feasible bit for bit, with NO pass-through
-//!   headroom assumption;
+//!   never exceed the buffer — the march's fill-at-sample bound for
+//!   every bit the model ROUTES, with NO pass-through headroom
+//!   assumption. QUALIFICATION: supply the model deliberately leaves
+//!   UNROUTED (unroutable generation, undeliverable initial fill —
+//!   flow that never reaches the sink simply does not exist in the
+//!   model) still occupies real buffer space in the march, which the
+//!   boundary arcs did NOT charge — a planned transfer into such a
+//!   buffer can then hit the march's live free-space clamp (see the
+//!   replay claim below);
 //! - per-demand source arcs `supersource -> main(origin, i)` with
 //!   capacity `graph::generated_bits_for_step` (the ONE shared
 //!   generation home — identical integers to the march), cost 0 —
@@ -40,8 +46,9 @@
 //! FROZEN commodity rule (documented, not hidden): single-commodity
 //! min-cost max-flow PER DESTINATION in ascending destination `NodeId`
 //! order — the destinations are the demand destinations UNION every
-//! registered node's buffer key carrying a non-zero initial fill —
-//! each run consuming the residual transmission capacities of the
+//! registered node's non-self buffer key carrying a non-zero initial
+//! fill (THE ONE rule, `routing::routable_destinations`, shared with
+//! CGR) — each run consuming the residual transmission capacities of the
 //! previous; jointly-optimal multi-commodity routing is NOT claimed in
 //! v1 (single-destination networks, the milestone oracles, are exactly
 //! optimal).
@@ -63,7 +70,15 @@
 //! executes before its same-step arrival, so the march's live
 //! free-space clamp sees exactly the model's boundary occupancy and
 //! the plan replays with a NO-OP re-clamp even on zero-headroom relay
-//! buffers (asserted in tests).
+//! buffers (asserted in tests) — PROVIDED no deliberately-unrouted
+//! same-destination supply occupies a receiving buffer. When the model
+//! leaves supply unrouted (max flow below total supply), those bits
+//! sit in real buffers the model treated as free, and the march's live
+//! clamp MAY bind on a planned transfer into them: the replay is then
+//! clamp-limited (clamped bits wait visibly; the EXACT conservation
+//! identity always holds), not volume-identical to the plan. Problems
+//! whose supply is fully routed — the milestone oracles — replay
+//! clamp-free.
 //!
 //! Model boundary (documented, not hidden): sink arcs are
 //! uncapacitated — a FINITE destination self-store is clamped by the
@@ -82,11 +97,18 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use crate::{
     comms::network::{
         graph,
-        node::{BufferCapacity, NodeId},
-        routing::{BufferSnapshot, EdgeAssignment, RoutingPolicy, RoutingProblem},
+        node::NodeId,
+        routing::{
+            BufferSnapshot, EdgeAssignment, RoutingPolicy, RoutingProblem, before_prepare_error,
+            routable_destinations, step_out_of_range_error, validate_problem_shape,
+        },
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
+
+/// Actor prefix of every max-flow validation error (the shared shape /
+/// lifecycle helpers splice it in front of their canonical messages).
+const ACTOR: &str = "min-cost-max-flow";
 
 /// Guard on the time-expanded graph size: a problem whose arc count
 /// exceeds this is rejected loudly (`LeibnizError::validation` naming
@@ -148,8 +170,10 @@ impl RoutingPolicy for MinCostMaxFlowPolicy {
     }
 
     /// Replay the prepared plan: the step's precomputed assignment
-    /// slice (feasible by construction — the march's defensive re-clamp
-    /// is a no-op).
+    /// slice (capacity- and boundary-feasible by construction; the
+    /// march's defensive re-clamp is a no-op unless deliberately
+    /// unrouted same-destination supply occupies a receiving buffer —
+    /// the module-header qualification).
     ///
     /// # Errors
     ///
@@ -163,17 +187,10 @@ impl RoutingPolicy for MinCostMaxFlowPolicy {
         _problem: &RoutingProblem<'_>,
     ) -> LeibnizResult<Vec<EdgeAssignment>> {
         let Some(plan) = &self.plan else {
-            return Err(LeibnizError::validation(
-                "min-cost-max-flow step_assignments called before prepare — the march \
-                 calls prepare exactly once before the first step",
-            ));
+            return Err(before_prepare_error(ACTOR));
         };
         let Some(assignments) = plan.get(step) else {
-            return Err(LeibnizError::validation(format!(
-                "min-cost-max-flow step_assignments step {step} is out of range for the \
-                 prepared plan's sample_count {}",
-                plan.len()
-            )));
+            return Err(step_out_of_range_error(ACTOR, step, plan.len()));
         };
         Ok(assignments.clone())
     }
@@ -206,88 +223,31 @@ fn compute_plan(problem: &RoutingProblem<'_>) -> LeibnizResult<Vec<Vec<EdgeAssig
             "min-cost-max-flow topology sample_count must be >= 1, got 0",
         ));
     }
-    if problem.capacities.bits.len() != topology.edges.len() {
-        return Err(LeibnizError::validation(format!(
-            "min-cost-max-flow capacities.bits must carry one row per topology edge \
-             ({} edges), got {} rows",
-            topology.edges.len(),
-            problem.capacities.bits.len()
-        )));
-    }
-    for (e, row) in problem.capacities.bits.iter().enumerate() {
-        if row.len() != n {
-            return Err(LeibnizError::validation(format!(
-                "min-cost-max-flow capacities.bits[{e}] length {} must equal the \
-                 topology sample_count {n}",
-                row.len()
-            )));
-        }
-    }
-    // Edge endpoint indices (registered by topology construction; a
-    // hand-built topology that skipped `NetworkTopology::new` rejects
-    // loudly here rather than panicking downstream).
-    let mut edge_ends = Vec::with_capacity(topology.edges.len());
-    for (e, edge) in topology.edges.iter().enumerate() {
-        let (Some(from), Some(to)) = (
-            topology.node_index(&edge.from),
-            topology.node_index(&edge.to),
-        ) else {
-            return Err(LeibnizError::validation(format!(
-                "min-cost-max-flow edges[{e}] from \"{}\" / to \"{}\" must both be \
-                 registered topology nodes",
-                edge.from, edge.to
-            )));
-        };
-        edge_ends.push((from, to));
-    }
-    // Demand endpoint indices (the P1 `validate_demands` rules the plan
-    // depends on for safe indexing, re-checked loudly).
-    let mut demand_origins = Vec::with_capacity(problem.demands.len());
-    for (k, demand) in problem.demands.iter().enumerate() {
-        let Some(origin) = topology.node_index(&demand.origin) else {
-            return Err(LeibnizError::validation(format!(
-                "min-cost-max-flow demands[{k}] origin \"{}\" must be a registered \
-                 topology node",
-                demand.origin
-            )));
-        };
-        if topology.node_index(&demand.destination).is_none() {
-            return Err(LeibnizError::validation(format!(
-                "min-cost-max-flow demands[{k}] destination \"{}\" must be a \
-                 registered topology node",
-                demand.destination
-            )));
-        }
-        if demand.origin == demand.destination {
-            return Err(LeibnizError::validation(format!(
-                "min-cost-max-flow demands[{k}] origin must differ from destination, \
-                 both are \"{}\"",
-                demand.origin
-            )));
-        }
-        demand_origins.push(origin);
-    }
+    // The shared shape re-checks (capacity grid shape, edge/demand
+    // endpoint registration) plus the resolved endpoint indices — the
+    // ONE shape/resolution home (`routing::validate_problem_shape`).
+    let shape = validate_problem_shape(problem, ACTOR)?;
+    let edge_ends = shape.edge_endpoints;
+    let demand_origins = shape.demand_origins;
+    // The full FROZEN demand matrix is the P1 home
+    // `NetworkTopology::validate_demands` (origin buffers the
+    // destination, the destination self-stores) — re-run here, never
+    // re-rolled, so plans are never computed against demands the march
+    // cannot execute.
+    topology
+        .validate_demands(problem.demands)
+        .map_err(|err| LeibnizError::validation(format!("min-cost-max-flow: {err}")))?;
 
     // FROZEN commodity order: distinct destinations ascending NodeId —
-    // the demand destinations UNION every registered node's buffer key
+    // THE ONE routable-destination rule
+    // (`routing::routable_destinations`, shared with CGR): the demand
+    // destinations UNION every registered node's non-self buffer key
     // carrying a non-zero initial fill (the march seeds fills as
     // gen_step-0 cohorts; the model routes them identically). A fill
     // keyed by an unregistered id or sitting in the destination's own
     // self-store is inert here — those bits wait/stay visibly, exactly
     // like the march.
-    let mut destinations: BTreeSet<&NodeId> = problem
-        .demands
-        .iter()
-        .map(|demand| &demand.destination)
-        .collect();
-    for node in &topology.nodes {
-        for (dest, spec) in &node.buffers {
-            if spec.initial_fill_bits > 0 && node.id != *dest && topology.node_index(dest).is_some()
-            {
-                destinations.insert(dest);
-            }
-        }
-    }
+    let destinations = routable_destinations(problem)?;
 
     guard_arc_count(problem, &destinations)?;
 
@@ -299,12 +259,13 @@ fn compute_plan(problem: &RoutingProblem<'_>) -> LeibnizResult<Vec<Vec<EdgeAssig
     // `(edge_index, destination)`.
     let mut flows: BTreeMap<(usize, usize, NodeId), u64> = BTreeMap::new();
 
-    for destination in destinations {
+    for (&destination, &dest_index) in &destinations {
         let run_flows = run_destination(
             problem,
             &edge_ends,
             &demand_origins,
             destination,
+            dest_index,
             &residual_tx,
         )?;
         // Group the run's transfers per step and CANCEL same-step
@@ -559,7 +520,7 @@ fn find_transfer_cycle(
 /// above [`MAX_TIME_EXPANDED_ARCS`].
 fn guard_arc_count(
     problem: &RoutingProblem<'_>,
-    destinations: &BTreeSet<&NodeId>,
+    destinations: &BTreeMap<&NodeId, usize>,
 ) -> LeibnizResult<()> {
     let topology = problem.topology;
     let n = topology.sample_count;
@@ -572,7 +533,7 @@ fn guard_arc_count(
         ))
     };
     let mut total_arcs: usize = 0;
-    for destination in destinations {
+    for destination in destinations.keys() {
         let buffered_nodes = topology
             .nodes
             .iter()
@@ -617,27 +578,25 @@ fn run_destination(
     edge_ends: &[(usize, usize)],
     demand_origins: &[usize],
     destination: &NodeId,
+    dest_index: usize,
     residual_tx: &[Vec<u64>],
 ) -> LeibnizResult<BTreeMap<(usize, usize), u64>> {
     let topology = problem.topology;
     let n = topology.sample_count;
     let node_count = topology.nodes.len();
-    let dest_index = topology
-        .node_index(destination)
-        .expect("run destinations are registered (checked by the caller)");
     // Per-node buffer capacity for THIS destination (None = no
     // `(u, dest)` buffer: the march can neither hold nor receive bits
-    // there, so the model gives the node no entry).
+    // there, so the model gives the node no entry). The boundary arc
+    // charges held + arriving bits against the FULL capacity — the
+    // single-home headroom rule above an EMPTY buffer (`u64::MAX` for
+    // `Infinite`: deposits never wrap).
     let buffer_caps: Vec<Option<u64>> = topology
         .nodes
         .iter()
         .map(|node| {
             node.buffers
                 .get(destination)
-                .map(|spec| match spec.capacity {
-                    BufferCapacity::Infinite => u64::MAX,
-                    BufferCapacity::FiniteBits(bits) => bits,
-                })
+                .map(|spec| spec.capacity.headroom_bits(0))
         })
         .collect();
     // ENTRY vertex slots: one per non-destination node with a non-zero
@@ -941,7 +900,7 @@ mod tests {
         network::{
             channel::DirectedChannel,
             graph::{EdgeCapacityGrid, NetworkNodeSpec, NetworkTopology, TrafficDemand},
-            node::{BufferSpec, NodeKind},
+            node::{BufferCapacity, BufferSpec, NodeKind},
         },
         simulation::profile::DataGenerationProfile,
     };
@@ -1307,7 +1266,7 @@ mod tests {
                 &self_addressed,
                 1.0,
             )),
-            &["demands[0]", "origin must differ from destination"],
+            &["demands[0]", "origin and destination must differ"],
         );
     }
 

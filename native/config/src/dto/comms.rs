@@ -39,7 +39,7 @@
 //! FROZEN deg-in convention: angles are degrees at the DTO boundary and
 //! radians in core (lowering converts).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::dto::analysis::{AccessConfigDto, AccessConstraintDto, AnalysisPropagationDto};
 
@@ -1085,8 +1085,11 @@ pub struct NetworkNodeDto {
 }
 
 /// Duplex scheme of one directed edge (N4): mirror of
-/// `native_core::comms::network::Duplex`.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+/// `native_core::comms::network::Duplex`. Derives `Serialize` too: the
+/// per-edge response echo (`duplex_to_json` in `operations/comms.rs`)
+/// serializes THROUGH this DTO, so the request schema and the echo
+/// share exactly one serde shape.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DuplexDto {

@@ -3,8 +3,8 @@
 //! OWNER: P1-network-flow-core. This file compiles as a separate crate:
 //! only `pub` items of native-core are reachable, so it guards the
 //! re-export wiring of the N1 node/flow layer (`NodeId` / `NodeKind` /
-//! `BufferCapacity` / `BufferSpec` / `NodeBuffers` /
-//! `buffer_spec_from_recorder`, and the `TwoNodeFlowSim` march family).
+//! `BufferCapacity` / `BufferSpec` / `buffer_spec_from_recorder`, and
+//! the `TwoNodeFlowSim` march family).
 //!
 //! ORACLES (the P1 contract; FROZEN in `comms/network/flow.rs`):
 //! - EXACT `==` integer-bit conservation per direction —
@@ -23,14 +23,12 @@
 //! quantity passes through `bits_per_step` (THE single rounding point),
 //! so the assertions are exact `==` — no float tolerance anywhere.
 
-use std::collections::BTreeMap;
-
 use native_core::{
     comms::{
         DataGenerationProfile, LinkDirection,
         network::{
             BufferCapacity, BufferSpec, DirectedChannel, DirectedFlowSeries, DirectedFlowSpec,
-            Duplex, NodeBuffers, NodeId, NodeKind, TwoNodeFlowInput, TwoNodeFlowSim, bits_per_step,
+            Duplex, NodeId, NodeKind, TwoNodeFlowInput, TwoNodeFlowSim, bits_per_step,
             buffer_spec_from_recorder,
         },
     },
@@ -524,23 +522,30 @@ fn node_layer_public_api() {
     BufferSpec::new(BufferCapacity::Infinite, u64::MAX)
         .expect("any fill is valid against an infinite capacity");
 
-    // NodeBuffers keyed by final destination: drop-new deposit and loud
-    // withdraw through the public API.
-    let ground = node("gs-1");
-    let mut buffers = NodeBuffers::from_specs(BTreeMap::from([(
-        ground.clone(),
-        BufferSpec::new(BufferCapacity::FiniteBits(100), 90).expect("spec should build"),
-    )]))
-    .expect("buffers should build");
-    let outcome = buffers.deposit(&ground, 25);
-    assert_eq!(outcome.accepted_bits, 10, "accepts exactly the free space");
-    assert_eq!(outcome.dropped_bits, 15, "drop-new overflow visible");
-    assert_eq!(buffers.available_bits(&ground), 100);
-    assert_eq!(buffers.free_bits(&ground), Some(0));
-    buffers.withdraw(&ground, 100).expect("withdraw the fill");
-    assert!(
-        buffers.withdraw(&ground, 1).is_err(),
-        "underflowing withdraw must reject loudly"
+    // The single-home buffer arithmetic through the public API: the
+    // headroom rule bounds a drop-new deposit exactly, and the
+    // drop-over-capacity rule reports exactly the excess.
+    let capacity = BufferCapacity::FiniteBits(100);
+    assert_eq!(
+        capacity.headroom_bits(90),
+        10,
+        "accepts exactly the free space"
+    );
+    assert_eq!(
+        25_u64 - capacity.headroom_bits(90).min(25),
+        15,
+        "drop-new overflow visible"
+    );
+    assert_eq!(
+        capacity.drop_over_capacity_bits(115),
+        15,
+        "the drop-AFTER-transfer pass removes exactly the excess"
+    );
+    assert_eq!(capacity.headroom_bits(100), 0, "a full buffer has none");
+    assert_eq!(
+        BufferCapacity::Infinite.headroom_bits(0),
+        u64::MAX,
+        "infinite headroom is the u64 representability bound"
     );
 
     // The recorder bridge converts whole-bit specs exactly and never

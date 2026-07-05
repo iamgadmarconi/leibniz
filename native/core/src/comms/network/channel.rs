@@ -38,6 +38,7 @@ use crate::{
         crosslink::CrosslinkContactResult,
         link::{budget::LinkDirection, service::zoh_source_index},
         network::node::NodeId,
+        simulation::profile::DataGenerationProfile,
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
@@ -83,6 +84,20 @@ impl Duplex {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Whether this scheme time-shares ONE physical window between the
+    /// two directions and therefore requires BOTH directions present
+    /// (`HalfDuplex`; time-sharing a single direction is meaningless),
+    /// versus granting each direction the full step independently
+    /// (`Fdd`). EXHAUSTIVE match — a new duplex variant breaks
+    /// compilation here instead of silently falling through a
+    /// `matches!` at every request-validation site.
+    pub fn requires_both_directions(&self) -> bool {
+        match self {
+            Self::Fdd => false,
+            Self::HalfDuplex { .. } => true,
         }
     }
 }
@@ -136,6 +151,33 @@ pub fn bits_per_step(rate_bps: f64, dt_s: f64) -> LeibnizResult<u64> {
         )));
     }
     Ok(product_bits.floor() as u64)
+}
+
+/// Whole bits one [`DataGenerationProfile`] produces during step
+/// `step` of the shared sim grid:
+/// `bits_per_step(profile.rate_bps(step as f64 * step_s), step_s)`
+/// with grid time computed as the PRODUCT (the frozen grid rule —
+/// never repeated addition; profile times are relative to the sim
+/// start, the C6 convention).
+///
+/// THE ONE per-step generation formula, kept beside the single
+/// rounding point: `graph::generated_bits_for_step` (the demand-level
+/// home the netflow march and the max-flow source arcs share) and the
+/// N1/N2 pair-flow march both delegate here — the formula is never
+/// re-inlined.
+///
+/// # Errors
+///
+/// `LeibnizError::validation` propagated from [`bits_per_step`]: a
+/// non-finite or negative profile rate, a non-finite or negative
+/// `step_s`, or a `rate * step_s` product beyond `2^53` (the f64
+/// exact-integer bound) — junk never floors silently.
+pub fn generation_bits_per_step(
+    profile: &DataGenerationProfile,
+    step: usize,
+    step_s: f64,
+) -> LeibnizResult<u64> {
+    bits_per_step(profile.rate_bps(step as f64 * step_s), step_s)
 }
 
 /// One directed edge of the 2-node network: per-sample capacity and
@@ -207,6 +249,19 @@ pub struct ChannelGrid {
     pub source_step_s: f64,
 }
 
+impl ChannelGrid {
+    /// THE single default-grid definition: EXACT step equality
+    /// (`step_s == source_step_s`) selects the index-identical lookup
+    /// (`j = i`); any other step selects the single-home ZOH
+    /// floor-index lookup. Every consumer (the series lowerings, the
+    /// report columns, and the sim services' defensive grid checks)
+    /// derives the flag from HERE — never from `sim_step_s.is_none()`,
+    /// which diverges when a caller passes the source step explicitly.
+    pub fn is_default_grid(&self) -> bool {
+        self.step_s == self.source_step_s
+    }
+}
+
 /// Defensive grid-scalar re-checks shared by every series lowering (the
 /// sim services validate their requests at their own boundaries first;
 /// this seam still rejects loudly, never trusts — the C6
@@ -257,7 +312,7 @@ fn checked_default_grid(
             "network channel {series_label} series must be non-empty"
         )));
     }
-    let default_grid = grid.step_s == grid.source_step_s;
+    let default_grid = grid.is_default_grid();
     if default_grid && series_len != grid.sample_count {
         return Err(LeibnizError::validation(format!(
             "network channel {series_label} series length {series_len} must equal the \
@@ -525,6 +580,39 @@ pub fn crosslink_columns(
         occluded.push(result.series[j].occluded);
     }
     Ok((margin_db, occluded))
+}
+
+/// Per-sim-sample margin report column of one C2 [`ContactResult`] on
+/// the shared sim grid — the contact counterpart of
+/// [`crosslink_columns`], consumed by the N1
+/// `NetworkSimulationService` per-direction report.
+///
+/// Uses the SAME source-index mapping as the channel lowerings (the C6
+/// steps 5a/5b rule): `j = i` on the default grid
+/// ([`ChannelGrid::is_default_grid`] — exact step equality; series
+/// length checked equal to `grid.sample_count`), else the single-home
+/// ZOH floor index via `zoh_source_index` (`comms/link/service.rs` —
+/// never re-derived) — so the report column stays sample-aligned with
+/// the capacity series.
+///
+/// # Errors
+///
+/// `LeibnizError::validation` naming the field: the same grid-scalar
+/// and source-series rejections as [`channel_from_contact`] (no
+/// throughput scalars here — this is a report column, not capacity).
+pub fn contact_columns(result: &ContactResult, grid: ChannelGrid) -> LeibnizResult<Vec<f64>> {
+    validate_grid(grid)?;
+    let series_len = result.series.len();
+    let default_grid = checked_default_grid(series_len, grid, "contact")?;
+
+    Ok((0..grid.sample_count)
+        .map(|i| {
+            // The SAME source-index mapping as the channel lowerings
+            // (C6 step 5a) — report and capacity columns never drift.
+            let j = source_index(i, default_grid, grid, series_len);
+            result.series[j].margin_db
+        })
+        .collect())
 }
 
 #[cfg(test)]

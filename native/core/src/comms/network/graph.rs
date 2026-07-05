@@ -45,7 +45,7 @@ use crate::{
     comms::{
         link::budget::LinkDirection,
         network::{
-            channel::{DirectedChannel, Duplex, bits_per_step},
+            channel::{DirectedChannel, Duplex, bits_per_step, generation_bits_per_step},
             flow::allocated_transmit_time_s,
             node::{BufferSpec, NodeId, NodeKind},
         },
@@ -298,8 +298,12 @@ impl NetworkTopology {
     /// closed at every sample yet carry ZERO whole-bit capacity at
     /// every sample (a half-duplex share-0 direction, a rate flooring
     /// to zero bits per step), and such an edge must never shorten a
-    /// forwarding distance it cannot serve.
-    pub fn hop_distances(&self) -> Vec<Vec<Option<usize>>> {
+    /// forwarding distance it cannot serve. No production path consumes
+    /// the ever-closed table, so it is TEST-ONLY (kept as the
+    /// closure-only baseline the graph unit tests contrast the active
+    /// table against).
+    #[cfg(test)]
+    pub(crate) fn hop_distances(&self) -> Vec<Vec<Option<usize>>> {
         self.hop_distances_where(|edge, _| edge.closed.iter().any(|&closed| closed))
     }
 
@@ -342,6 +346,20 @@ impl NetworkTopology {
                     "network active_hop_distances capacities.bits[{e}] length {} must \
                      equal the topology sample_count {}",
                     edge_bits.len(),
+                    self.sample_count
+                )));
+            }
+        }
+        // The closure series the activity predicate zips against must
+        // be grid-shaped too (the fields are public — a drifted series
+        // would silently TRUNCATE the zip below and misclassify late
+        // samples; the contact_plan re-check precedent).
+        for (e, edge) in self.edges.iter().enumerate() {
+            if edge.closed.len() != self.sample_count {
+                return Err(LeibnizError::validation(format!(
+                    "network active_hop_distances edges[{e}] closed series length {} \
+                     must equal the topology sample_count {}",
+                    edge.closed.len(),
                     self.sample_count
                 )));
             }
@@ -670,17 +688,53 @@ pub fn reverse_edge_index(topology: &NetworkTopology, edge_index: usize) -> Opti
 /// `HalfDuplex` by the mixed-pair rule) fails its own ambiguity check
 /// — so a fully validated slice always pairs symmetrically.
 ///
+/// Delegates to [`validate_duplex_pairs`] — the PURE transport-shared
+/// home of the pairing rules — over the topology's edge endpoints.
+///
 /// # Errors
 ///
 /// `LeibnizError::validation` naming `edges[index]` (and the paired
 /// index where one exists) for every rule above.
 pub fn validate_duplexes(topology: &NetworkTopology, duplexes: &[Duplex]) -> LeibnizResult<()> {
-    if duplexes.len() != topology.edges.len() {
+    let endpoints: Vec<(&str, &str)> = topology
+        .edges
+        .iter()
+        .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+        .collect();
+    validate_duplex_pairs(&endpoints, duplexes)
+}
+
+/// The PURE, `Context`-free home of the FROZEN N4 duplex pairing rules
+/// — the TRANSPORT-SHARED seam: it operates on nothing but the
+/// pre-trajectory edge shape data (per-edge `(from, to)` id pair plus
+/// the parallel [`Duplex`] slice), so the config layer's request
+/// mirror validates the SAME rule bodies against declared edges before
+/// any trajectory or engine exists ([`validate_duplexes`] is the
+/// topology-level delegate). Rules, restated from
+/// [`validate_duplexes`] (every rejection `LeibnizError::validation`
+/// naming `edges[index]`):
+///
+/// - `duplexes` parallels `endpoints` (equal lengths);
+/// - each flag validates via `Duplex::validate`;
+/// - every `HalfDuplex` edge has exactly ONE reverse edge (an edge
+///   running `(to, from)` against its `(from, to)`): a missing reverse
+///   and ambiguous parallel duplicates both reject loudly;
+/// - the reverse edge ALSO declares `HalfDuplex` (a mixed
+///   Fdd/HalfDuplex pair is rejected);
+/// - the two shares' sum is finite and AT MOST `1.0` (slack strictly
+///   below `1.0` models guard time — never an exact-equality trap).
+///
+/// # Errors
+///
+/// `LeibnizError::validation` naming `edges[index]` (and the paired
+/// index where one exists) for every rule above.
+pub fn validate_duplex_pairs(endpoints: &[(&str, &str)], duplexes: &[Duplex]) -> LeibnizResult<()> {
+    if duplexes.len() != endpoints.len() {
         return Err(LeibnizError::validation(format!(
             "network validate_duplexes duplexes length {} must equal the topology edge \
              count {} — one duplex flag per directed edge",
             duplexes.len(),
-            topology.edges.len()
+            endpoints.len()
         )));
     }
     for (e, duplex) in duplexes.iter().enumerate() {
@@ -694,24 +748,21 @@ pub fn validate_duplexes(topology: &NetworkTopology, duplexes: &[Duplex]) -> Lei
         else {
             continue;
         };
-        let edge = &topology.edges[e];
+        let (from, to) = endpoints[e];
         // FROZEN rule: the reverse pairing must be unambiguous —
         // parallel duplicate reverse edges reject loudly, never
         // resolved silently to the lowest index.
-        let reverse_indices: Vec<usize> = topology
-            .edges
+        let reverse_indices: Vec<usize> = endpoints
             .iter()
             .enumerate()
-            .filter(|(_, candidate)| candidate.from == edge.to && candidate.to == edge.from)
+            .filter(|(_, candidate)| candidate.0 == to && candidate.1 == from)
             .map(|(r, _)| r)
             .collect();
         if reverse_indices.len() > 1 {
             return Err(LeibnizError::validation(format!(
-                "network validate_duplexes edges[{e}] (\"{}\" -> \"{}\") declares \
+                "network validate_duplexes edges[{e}] (\"{from}\" -> \"{to}\") declares \
                  HalfDuplex but has {} parallel reverse edges (edges[{}] and edges[{}]) \
                  — the reverse pairing must be unambiguous",
-                edge.from,
-                edge.to,
                 reverse_indices.len(),
                 reverse_indices[0],
                 reverse_indices[1]
@@ -721,10 +772,9 @@ pub fn validate_duplexes(topology: &NetworkTopology, duplexes: &[Duplex]) -> Lei
         // (the two directions share ONE physical window).
         let Some(&r) = reverse_indices.first() else {
             return Err(LeibnizError::validation(format!(
-                "network validate_duplexes edges[{e}] (\"{}\" -> \"{}\") declares \
-                 HalfDuplex but has no reverse edge (\"{}\" -> \"{}\") — half-duplex \
-                 time is shared between the two directions of one window",
-                edge.from, edge.to, edge.to, edge.from
+                "network validate_duplexes edges[{e}] (\"{from}\" -> \"{to}\") declares \
+                 HalfDuplex but has no reverse edge (\"{to}\" -> \"{from}\") — half-duplex \
+                 time is shared between the two directions of one window"
             )));
         };
         // FROZEN rule: the reverse must ALSO declare HalfDuplex — a
@@ -734,10 +784,9 @@ pub fn validate_duplexes(topology: &NetworkTopology, duplexes: &[Duplex]) -> Lei
         } = duplexes[r]
         else {
             return Err(LeibnizError::validation(format!(
-                "network validate_duplexes edges[{e}] (\"{}\" -> \"{}\") declares \
+                "network validate_duplexes edges[{e}] (\"{from}\" -> \"{to}\") declares \
                  HalfDuplex but its reverse edges[{r}] declares Fdd — both directions \
-                 of one shared window must declare HalfDuplex",
-                edge.from, edge.to
+                 of one shared window must declare HalfDuplex"
             )));
         };
         // FROZEN rule: the two shares' sum must be finite and AT MOST
@@ -874,7 +923,10 @@ pub fn contact_plan(
 ///
 /// THE ONE generation-volume home: the netflow march AND the max-flow
 /// source arcs both call this — so both see IDENTICAL integers
-/// (`bits_per_step` stays the single rounding point).
+/// (`bits_per_step` stays the single rounding point). Delegates to the
+/// ONE per-step generation formula
+/// (`channel::generation_bits_per_step`, kept beside the single
+/// rounding point) — the N1/N2 pair-flow march shares it.
 ///
 /// # Errors
 ///
@@ -887,10 +939,7 @@ pub fn generated_bits_for_step(
     step: usize,
     step_s: f64,
 ) -> LeibnizResult<u64> {
-    // Grid time as the PRODUCT (the frozen grid rule — never repeated
-    // addition); profile times are relative to the sim start (the C6
-    // convention).
-    bits_per_step(demand.generation.rate_bps(step as f64 * step_s), step_s)
+    generation_bits_per_step(&demand.generation, step, step_s)
 }
 
 #[cfg(test)]
@@ -1354,6 +1403,27 @@ mod tests {
         assert_eq!(distances[1], vec![None, Some(0), None]);
     }
 
+    /// `active_hop_distances` re-checks EVERY series it zips: a closure
+    /// series drifted off the shared grid (public fields) rejects
+    /// loudly naming the edge — never a silently truncated zip that
+    /// misclassifies late samples.
+    #[test]
+    fn active_hop_distances_rejects_drifted_closed_series() {
+        let mut topology = line_topology();
+        let grid = lower_capacities(&topology, 10.0, &[Duplex::Fdd, Duplex::Fdd])
+            .expect("lowering should succeed");
+        topology.edges[1].closed.pop();
+        expect_validation_error(
+            topology.active_hop_distances(&grid),
+            &[
+                "active_hop_distances",
+                "edges[1]",
+                "closed series length 5",
+                "sample_count 6",
+            ],
+        );
+    }
+
     // -----------------------------------------------------------------
     // validate_demands
     // -----------------------------------------------------------------
@@ -1734,6 +1804,31 @@ mod tests {
                 "edges[2]",
                 "unambiguous",
             ],
+        );
+    }
+
+    /// The PURE transport-shared home ([`validate_duplex_pairs`])
+    /// enforces the same rules on bare `(from, to)` id pairs — no
+    /// topology, no trajectories (the config mirror's calling shape).
+    #[test]
+    fn validate_duplex_pairs_pure_home_matches_the_topology_delegate() {
+        let half = |share: f64| Duplex::HalfDuplex {
+            downlink_share: share,
+        };
+        let endpoints = [("sc-a", "gs-1"), ("gs-1", "sc-a")];
+        validate_duplex_pairs(&endpoints, &[half(0.75), half(0.25)])
+            .expect("a valid pair validates through the pure home");
+        expect_validation_error(
+            validate_duplex_pairs(&endpoints, &[half(0.75), Duplex::Fdd]),
+            &["validate_duplexes", "edges[0]", "edges[1]", "Fdd"],
+        );
+        expect_validation_error(
+            validate_duplex_pairs(&[("sc-a", "gs-1")], &[half(0.5)]),
+            &["validate_duplexes", "edges[0]", "no reverse edge"],
+        );
+        expect_validation_error(
+            validate_duplex_pairs(&endpoints, &[half(0.75)]),
+            &["validate_duplexes", "duplexes length 1", "edge count 2"],
         );
     }
 

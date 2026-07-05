@@ -346,9 +346,11 @@ fn monotone_progress_never_targets_a_non_decreasing_distance_edge() {
     );
 
     // The generic invariant, checked against the P1 single home: every
-    // assignment strictly decreases the hop distance to its
-    // destination and stays within the edge's step capacity.
-    let distances = topology.hop_distances();
+    // assignment strictly decreases the ever-ACTIVE hop distance to
+    // its destination and stays within the edge's step capacity.
+    let distances = topology
+        .active_hop_distances(&capacities)
+        .expect("grid-shaped inputs");
     for (step, assignments) in per_step.iter().enumerate() {
         let mut moved_per_edge = vec![0_u64; topology.edges.len()];
         for assignment in assignments {

@@ -405,16 +405,16 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
             ))
             .at(access_path));
         }
-        if let Some(brent_tol_s) = access.brent_tol_s {
-            if !brent_tol_s.is_finite() || brent_tol_s <= 0.0 {
-                return Err(CliError::validation(format!(
-                    "the access metric brent_tol_s must be finite and strictly \
-                     positive, got {brent_tol_s} (a degenerate tolerance \
-                     silently degrades every window edge to the coarse-sample \
-                     bracket midpoint)",
-                ))
-                .at(access_path));
-            }
+        if let Some(brent_tol_s) = access.brent_tol_s
+            && (!brent_tol_s.is_finite() || brent_tol_s <= 0.0)
+        {
+            return Err(CliError::validation(format!(
+                "the access metric brent_tol_s must be finite and strictly \
+                 positive, got {brent_tol_s} (a degenerate tolerance \
+                 silently degrades every window edge to the coarse-sample \
+                 bracket midpoint)",
+            ))
+            .at(access_path));
         }
         if let Some([start_s, end_s]) = access.time_span_s {
             let sim_start_s = simulate.t_start_s;

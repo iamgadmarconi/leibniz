@@ -457,12 +457,17 @@ fn contact_plan_runs_volumes_and_order() {
 // ---------------------------------------------------------------------
 
 /// Line sc-a -> sc-b -> gs-1: distances follow the directed
-/// reachability; nothing flows against the arrows.
+/// reachability; nothing flows against the arrows (the ever-ACTIVE
+/// table over the lowered grid — the greedy policy's production path).
 #[test]
-fn hop_distances_line() {
+fn active_hop_distances_line() {
     let topology = line_topology();
+    let grid =
+        lower_capacities(&topology, 10.0, &all_fdd(&topology)).expect("lowering should succeed");
     assert_eq!(
-        topology.hop_distances(),
+        topology
+            .active_hop_distances(&grid)
+            .expect("grid-shaped inputs"),
         vec![
             vec![Some(0), Some(1), Some(2)],
             vec![None, Some(0), Some(1)],
@@ -474,9 +479,10 @@ fn hop_distances_line() {
 }
 
 /// Diamond sc-a -> {sc-b, sc-c} -> gs-1 with one never-closed arm: the
-/// EVER-CLOSED rule drops the dead arm from the table.
+/// EVER-ACTIVE rule drops the dead arm from the table (a never-closed
+/// edge lowers to zero capacity everywhere).
 #[test]
-fn hop_distances_diamond_with_never_closed_arm() {
+fn active_hop_distances_diamond_with_never_closed_arm() {
     let closed = [true; 4];
     let topology = NetworkTopology::new(
         vec![
@@ -494,8 +500,12 @@ fn hop_distances_diamond_with_never_closed_arm() {
         ],
     )
     .expect("diamond should build");
+    let grid =
+        lower_capacities(&topology, 10.0, &all_fdd(&topology)).expect("lowering should succeed");
     assert_eq!(
-        topology.hop_distances(),
+        topology
+            .active_hop_distances(&grid)
+            .expect("grid-shaped inputs"),
         vec![
             vec![Some(0), Some(1), Some(1), Some(2)],
             vec![None, Some(0), None, Some(1)],
@@ -569,7 +579,9 @@ fn deterministic_replay() {
         let grid = lower_capacities(&topology, 10.0, &all_fdd(&topology))
             .expect("lowering should succeed");
         let contacts = contact_plan(&topology, &grid).expect("plan should build");
-        let distances = topology.hop_distances();
+        let distances = topology
+            .active_hop_distances(&grid)
+            .expect("grid-shaped inputs");
         let demand = TrafficDemand {
             origin: node("sc-a"),
             destination: node("gs-1"),

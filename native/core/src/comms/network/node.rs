@@ -1,8 +1,10 @@
 //! Network nodes and per-destination integer-bit buffers (N1, plan
 //! DOMAIN layer): [`NodeId`] / [`NodeKind`] identify the 2-node
-//! endpoints, [`BufferSpec`] / [`BufferCapacity`] describe one node's
-//! per-destination buffer, and [`NodeBuffers`] holds the live
-//! integer-bit buffer states keyed by FINAL destination.
+//! endpoints, and [`BufferSpec`] / [`BufferCapacity`] describe one
+//! node's per-destination buffer. [`BufferCapacity::headroom_bits`] /
+//! [`BufferCapacity::drop_over_capacity_bits`] are the SINGLE HOME of
+//! the buffer arithmetic (free-space headroom and the drop-new
+//! overflow computation) every flow layer delegates to.
 //!
 //! FROZEN N1 conventions restated (the accounting contract lives in
 //! `comms/network/flow.rs`): buffers and per-step transfers are WHOLE
@@ -18,8 +20,6 @@
 //! — never silent clamps; fully deterministic (`BTreeMap` keyed by
 //! [`NodeId`] for deterministic iteration order — no RNG anywhere;
 //! bit-identical replay is a REQUIRED test invariant).
-
-use std::collections::BTreeMap;
 
 use crate::{
     comms::network::channel::MAX_EXACT_F64_BITS,
@@ -80,6 +80,36 @@ pub enum BufferCapacity {
     FiniteBits(u64),
 }
 
+impl BufferCapacity {
+    /// Free space above `fill_bits`, whole bits — THE single-home
+    /// headroom rule of the N1 buffer arithmetic (the flow marches and
+    /// the max-flow boundary arcs all delegate here, never re-derive):
+    ///
+    /// - [`BufferCapacity::Infinite`]: the `u64` representability
+    ///   headroom `u64::MAX - fill_bits` — the hard bound even for an
+    ///   "infinite" buffer, so deposits never wrap;
+    /// - [`BufferCapacity::FiniteBits`]: `capacity - fill_bits`,
+    ///   SATURATING at 0 — a generation-overfilled origin reports zero
+    ///   free space until the drop-new pass restores the invariant.
+    pub fn headroom_bits(self, fill_bits: u64) -> u64 {
+        match self {
+            Self::Infinite => u64::MAX - fill_bits,
+            Self::FiniteBits(capacity_bits) => capacity_bits.saturating_sub(fill_bits),
+        }
+    }
+
+    /// Bits `fill_bits` exceeds a FINITE capacity by — THE single-home
+    /// drop-new overflow computation (0 when the fill is within
+    /// capacity, and always 0 for [`BufferCapacity::Infinite`]): the
+    /// amount the drop-new policy removes AFTER a step's transfers.
+    pub fn drop_over_capacity_bits(self, fill_bits: u64) -> u64 {
+        match self {
+            Self::Infinite => 0,
+            Self::FiniteBits(capacity_bits) => fill_bits.saturating_sub(capacity_bits),
+        }
+    }
+}
+
 /// Validated spec of one per-destination buffer: capacity plus the
 /// initial fill, whole bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,156 +151,6 @@ impl BufferSpec {
             )));
         }
         Ok(())
-    }
-}
-
-/// Outcome of one [`NodeBuffers::deposit`]: how many bits the buffer
-/// accepted and how many it dropped (drop-new overflow).
-///
-/// Conservation by construction: `accepted_bits + dropped_bits` equals
-/// the deposited amount exactly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DepositOutcome {
-    /// Bits accepted into the buffer.
-    pub accepted_bits: u64,
-    /// Bits dropped by the drop-new overflow policy.
-    pub dropped_bits: u64,
-}
-
-/// Live per-destination buffer state of one node, whole bits.
-///
-/// State of ONE per-destination buffer (private: the map entry of
-/// [`NodeBuffers`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DestinationBuffer {
-    /// Buffer capacity.
-    capacity: BufferCapacity,
-    /// Current fill, whole bits; within the finite capacity by
-    /// construction.
-    fill_bits: u64,
-}
-
-/// The live buffers of one node, keyed by FINAL DESTINATION (the FROZEN
-/// per-destination granularity decision), whole bits.
-///
-/// `BTreeMap` keyed by [`NodeId`] for deterministic iteration order
-/// (bit-identical replay is a REQUIRED test invariant). Destinations are
-/// registered at construction ([`NodeBuffers::from_specs`]); an
-/// unregistered destination behaves as a zero-capacity buffer — it holds
-/// nothing (`available_bits` = 0, `free_bits` = `Some(0)`) and a deposit
-/// to it drops every bit (drop-new; the drop is visible in the
-/// conservation accounting, never silent).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NodeBuffers {
-    /// Per-destination buffer states, keyed by final destination.
-    buffers: BTreeMap<NodeId, DestinationBuffer>,
-}
-
-impl NodeBuffers {
-    /// Build the node's buffers from per-destination specs (each spec
-    /// re-validated defensively — the fields are public).
-    pub fn from_specs(specs: BTreeMap<NodeId, BufferSpec>) -> LeibnizResult<Self> {
-        let mut buffers = BTreeMap::new();
-        for (destination, spec) in specs {
-            spec.validate()?;
-            buffers.insert(
-                destination,
-                DestinationBuffer {
-                    capacity: spec.capacity,
-                    fill_bits: spec.initial_fill_bits,
-                },
-            );
-        }
-        Ok(Self { buffers })
-    }
-
-    /// Bits currently buffered for `dest`, whole bits (0 for an
-    /// unregistered destination).
-    pub fn available_bits(&self, dest: &NodeId) -> u64 {
-        self.buffers.get(dest).map_or(0, |buffer| buffer.fill_bits)
-    }
-
-    /// Free space of the `dest` buffer, whole bits: `None` means
-    /// infinite (the ground source/sink); `Some(0)` for a full — or
-    /// unregistered — destination.
-    pub fn free_bits(&self, dest: &NodeId) -> Option<u64> {
-        match self.buffers.get(dest) {
-            None => Some(0),
-            Some(buffer) => match buffer.capacity {
-                BufferCapacity::Infinite => None,
-                // fill <= capacity by construction; the subtraction
-                // cannot underflow.
-                BufferCapacity::FiniteBits(capacity_bits) => Some(capacity_bits - buffer.fill_bits),
-            },
-        }
-    }
-
-    /// Deposit `bits` into the `dest` buffer (drop-new overflow: bits
-    /// beyond the free space are dropped, never the already-buffered
-    /// ones), returning exactly how many were accepted and dropped
-    /// (`accepted_bits + dropped_bits == bits` by construction).
-    ///
-    /// A [`BufferCapacity::Infinite`] buffer accepts every bit up to the
-    /// `u64` representability headroom (`u64::MAX - fill`); bits beyond
-    /// it are reported dropped in the outcome rather than wrapping —
-    /// never silent (the drop stays visible in the conservation
-    /// accounting) and unreachable through `bits_per_step`-bounded
-    /// inputs on the capped sim grid. An unregistered destination
-    /// behaves as a zero-capacity buffer: every bit drops.
-    pub fn deposit(&mut self, dest: &NodeId, bits: u64) -> DepositOutcome {
-        let Some(buffer) = self.buffers.get_mut(dest) else {
-            // Unregistered destination: zero-capacity buffer — every
-            // bit drops (visible in the outcome, never silent).
-            return DepositOutcome {
-                accepted_bits: 0,
-                dropped_bits: bits,
-            };
-        };
-        let headroom_bits = match buffer.capacity {
-            // The u64 headroom is the hard representability bound even
-            // for an "infinite" buffer — deposits never wrap.
-            BufferCapacity::Infinite => u64::MAX - buffer.fill_bits,
-            // fill <= capacity by construction; the subtraction cannot
-            // underflow.
-            BufferCapacity::FiniteBits(capacity_bits) => capacity_bits - buffer.fill_bits,
-        };
-        let accepted_bits = u64::min(bits, headroom_bits);
-        // accepted <= headroom by the min above, so the sum stays within
-        // u64 (and within a finite capacity) — the add cannot wrap.
-        buffer.fill_bits += accepted_bits;
-        DepositOutcome {
-            accepted_bits,
-            // accepted <= bits by the min above; cannot underflow.
-            dropped_bits: bits - accepted_bits,
-        }
-    }
-
-    /// Withdraw `bits` from the `dest` buffer; a withdrawal beyond the
-    /// buffered amount is a LOUD `LeibnizError` naming the destination
-    /// and amounts — never a silent clamp. An unregistered destination
-    /// holds nothing: any non-zero withdrawal from it is rejected.
-    pub fn withdraw(&mut self, dest: &NodeId, bits: u64) -> LeibnizResult<()> {
-        let Some(buffer) = self.buffers.get_mut(dest) else {
-            if bits == 0 {
-                return Ok(());
-            }
-            return Err(LeibnizError::validation(format!(
-                "network buffer withdraw of {bits} bits for destination \"{dest}\" \
-                 exceeds the buffered 0 bits (unregistered destination) — never \
-                 clamped silently"
-            )));
-        };
-        let fill_bits = buffer.fill_bits;
-        match fill_bits.checked_sub(bits) {
-            Some(remaining_bits) => {
-                buffer.fill_bits = remaining_bits;
-                Ok(())
-            }
-            None => Err(LeibnizError::validation(format!(
-                "network buffer withdraw of {bits} bits for destination \"{dest}\" \
-                 exceeds the buffered {fill_bits} bits — never clamped silently"
-            ))),
-        }
     }
 }
 
@@ -319,170 +199,70 @@ fn exact_whole_bits(value_bits: f64, field: &str) -> LeibnizResult<u64> {
 mod tests {
     use super::*;
 
-    fn node(name: &str) -> NodeId {
-        NodeId::new(name).expect("node id should build")
-    }
-
-    fn buffers(specs: &[(&str, BufferCapacity, u64)]) -> NodeBuffers {
-        let map: BTreeMap<NodeId, BufferSpec> = specs
-            .iter()
-            .map(|&(name, capacity, initial_fill_bits)| {
-                (
-                    node(name),
-                    BufferSpec::new(capacity, initial_fill_bits).expect("spec should build"),
-                )
-            })
-            .collect();
-        NodeBuffers::from_specs(map).expect("buffers should build")
-    }
-
+    /// The single-home headroom rule: a finite buffer reports exactly
+    /// its free space (saturating at 0 above capacity — the
+    /// generation-overfilled origin case), an infinite one the `u64`
+    /// representability headroom.
     #[test]
-    fn deposit_accepts_up_to_free_space_and_drops_the_rest() {
-        let ground = node("gs-1");
-        let mut nb = buffers(&[("gs-1", BufferCapacity::FiniteBits(100), 30)]);
-
-        // Fits entirely: everything accepted, nothing dropped.
+    fn headroom_bits_finite_and_infinite() {
+        let finite = BufferCapacity::FiniteBits(100);
+        assert_eq!(finite.headroom_bits(0), 100);
+        assert_eq!(finite.headroom_bits(30), 70);
+        assert_eq!(finite.headroom_bits(100), 0, "a full buffer has none");
         assert_eq!(
-            nb.deposit(&ground, 50),
-            DepositOutcome {
-                accepted_bits: 50,
-                dropped_bits: 0
-            }
+            finite.headroom_bits(140),
+            0,
+            "over-capacity fill saturates to 0 free space — never wraps"
         );
-        assert_eq!(nb.available_bits(&ground), 80);
-        assert_eq!(nb.free_bits(&ground), Some(20));
 
-        // Overflows: exactly the free space accepted, the rest dropped
-        // (drop-new: the buffered bits stay).
+        let infinite = BufferCapacity::Infinite;
+        assert_eq!(infinite.headroom_bits(0), u64::MAX);
         assert_eq!(
-            nb.deposit(&ground, 50),
-            DepositOutcome {
-                accepted_bits: 20,
-                dropped_bits: 30
-            }
+            infinite.headroom_bits(u64::MAX - 5),
+            5,
+            "the u64 representability headroom is the hard bound"
         );
-        assert_eq!(nb.available_bits(&ground), 100);
-        assert_eq!(nb.free_bits(&ground), Some(0));
-
-        // Full buffer: everything dropped.
-        assert_eq!(
-            nb.deposit(&ground, 10),
-            DepositOutcome {
-                accepted_bits: 0,
-                dropped_bits: 10
-            }
-        );
-        assert_eq!(nb.available_bits(&ground), 100);
+        assert_eq!(infinite.headroom_bits(u64::MAX), 0);
     }
 
+    /// The single-home drop-new computation: only a finite buffer's
+    /// over-capacity fill drops, exactly the excess.
     #[test]
-    fn deposit_infinite_accepts_everything_up_to_the_u64_headroom() {
-        let sink = node("gs-1");
-        let mut nb = buffers(&[("gs-1", BufferCapacity::Infinite, 0)]);
-
-        // An infinite buffer accepts arbitrarily large deposits.
+    fn drop_over_capacity_bits_finite_and_infinite() {
+        let finite = BufferCapacity::FiniteBits(100);
+        assert_eq!(finite.drop_over_capacity_bits(0), 0);
+        assert_eq!(finite.drop_over_capacity_bits(100), 0, "full is not over");
         assert_eq!(
-            nb.deposit(&sink, 1 << 60),
-            DepositOutcome {
-                accepted_bits: 1 << 60,
-                dropped_bits: 0
-            }
+            finite.drop_over_capacity_bits(130),
+            30,
+            "exactly the excess"
         );
-        assert_eq!(nb.available_bits(&sink), 1 << 60);
-        assert_eq!(nb.free_bits(&sink), None, "infinite free space is None");
 
-        // The u64 representability headroom is the hard bound: bits
-        // beyond it report as dropped (visible, never wrapped).
-        let mut near_full = buffers(&[("gs-1", BufferCapacity::Infinite, u64::MAX - 5)]);
-        assert_eq!(
-            near_full.deposit(&sink, 10),
-            DepositOutcome {
-                accepted_bits: 5,
-                dropped_bits: 5
-            }
-        );
-        assert_eq!(near_full.available_bits(&sink), u64::MAX);
+        let infinite = BufferCapacity::Infinite;
+        assert_eq!(infinite.drop_over_capacity_bits(0), 0);
+        assert_eq!(infinite.drop_over_capacity_bits(u64::MAX), 0);
     }
 
+    /// The two primitives conserve by construction: for any fill and
+    /// deposit, accepted (up to the headroom) plus dropped equals the
+    /// deposit, and the drop-new pass restores fill <= capacity.
     #[test]
-    fn deposit_to_unregistered_destination_drops_every_bit() {
-        let mut nb = buffers(&[("gs-1", BufferCapacity::FiniteBits(100), 0)]);
-        let stranger = node("sc-9");
+    fn headroom_and_drop_new_compose_conservatively() {
+        let capacity = BufferCapacity::FiniteBits(100);
+        let fill = 90_u64;
+        let deposit = 25_u64;
+        let accepted = deposit.min(capacity.headroom_bits(fill));
+        assert_eq!(accepted, 10, "accepts exactly the free space");
+        assert_eq!(deposit - accepted, 15, "drop-new overflow visible");
+
+        // The N1 drop-AFTER-transfer order: an unclamped deposit
+        // overfills, then the drop-new pass removes exactly the excess.
+        let overfilled = fill + deposit;
+        assert_eq!(capacity.drop_over_capacity_bits(overfilled), 15);
         assert_eq!(
-            nb.deposit(&stranger, 42),
-            DepositOutcome {
-                accepted_bits: 0,
-                dropped_bits: 42
-            }
+            overfilled - capacity.drop_over_capacity_bits(overfilled),
+            100
         );
-        assert_eq!(nb.available_bits(&stranger), 0);
-        assert_eq!(nb.free_bits(&stranger), Some(0));
-    }
-
-    #[test]
-    fn withdraw_happy_path_and_loud_underflow() {
-        let dest = node("gs-1");
-        let mut nb = buffers(&[("gs-1", BufferCapacity::FiniteBits(100), 60)]);
-
-        nb.withdraw(&dest, 25).expect("withdraw within the fill");
-        assert_eq!(nb.available_bits(&dest), 35);
-        nb.withdraw(&dest, 35).expect("withdraw to exactly empty");
-        assert_eq!(nb.available_bits(&dest), 0);
-        nb.withdraw(&dest, 0).expect("zero withdraw is a no-op");
-
-        // Underflow rejects loudly naming destination and amounts, and
-        // leaves the state untouched.
-        let mut loaded = buffers(&[("gs-1", BufferCapacity::FiniteBits(100), 10)]);
-        let err = loaded
-            .withdraw(&dest, 11)
-            .expect_err("underflowing withdraw must be rejected")
-            .to_string();
-        for needle in ["11 bits", "gs-1", "10 bits", "never clamped"] {
-            assert!(
-                err.contains(needle),
-                "error '{err}' should contain '{needle}'"
-            );
-        }
-        assert_eq!(
-            loaded.available_bits(&dest),
-            10,
-            "failed withdraw is a no-op"
-        );
-
-        // Unregistered destination: zero withdraw fine, non-zero loud.
-        let stranger = node("sc-9");
-        loaded
-            .withdraw(&stranger, 0)
-            .expect("zero withdraw from an unregistered destination is a no-op");
-        let err = loaded
-            .withdraw(&stranger, 1)
-            .expect_err("non-zero withdraw from an unregistered destination must reject")
-            .to_string();
-        for needle in ["sc-9", "unregistered"] {
-            assert!(
-                err.contains(needle),
-                "error '{err}' should contain '{needle}'"
-            );
-        }
-    }
-
-    #[test]
-    fn from_specs_revalidates_defensively() {
-        // The fields are public: a hand-built spec can violate the
-        // fill-within-capacity rule and must be caught by from_specs.
-        let bad = BufferSpec {
-            capacity: BufferCapacity::FiniteBits(5),
-            initial_fill_bits: 6,
-        };
-        let err = NodeBuffers::from_specs(BTreeMap::from([(node("gs-1"), bad)]))
-            .expect_err("invalid spec must be rejected")
-            .to_string();
-        for needle in ["initial_fill_bits", "5 bits", "6"] {
-            assert!(
-                err.contains(needle),
-                "error '{err}' should contain '{needle}'"
-            );
-        }
     }
 
     #[test]

@@ -3,9 +3,10 @@
 //! C8 FROZEN conventions:
 //! - DETERMINISTIC GREEDY scheduling over a TOTAL processing order:
 //!   priority descending, then start ascending, then spacecraft id, then
-//!   station id (see [`ContactOpportunity::total_order`] for the full
-//!   tie-break chain) — no two distinct opportunities ever compare equal,
-//!   so replay is bit-identical;
+//!   station id (single-homed since N4 as
+//!   [`TxRxOpportunity::total_order`] — the full tie-break chain) — no
+//!   two distinct opportunities ever compare equal, so replay is
+//!   bit-identical;
 //! - per-station capacity is `antenna_count` simultaneous contacts, with
 //!   SETUP/TEARDOWN busy gaps around each scheduled contact
 //!   (`busy = [start - setup_s, end + teardown_s]`); TOUCHING busy

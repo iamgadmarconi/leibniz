@@ -43,13 +43,14 @@ from .specs import (
     RfPropagation,
     ScheduleSpacecraft,
     TrackingLimits,
+    _finite,
 )
 
 _NETWORK_POLICIES = ("greedy", "min_cost_max_flow", "contact_graph_routing")
 
 
 class CommsAnalyzer:
-    """Orchestrates the four comms operations over the native bindings.
+    """Orchestrates the five comms operations over the native bindings.
 
     Usage::
 
@@ -414,18 +415,34 @@ class CommsAnalyzer:
                 f"unknown routing policy '{policy}'; expected one of "
                 f"{list(_NETWORK_POLICIES)}"
             )
-        start_et_s, end_et_s = (float(time_span_et_s[0]), float(time_span_et_s[1]))
         payload: dict = {
             "nodes": [node.to_payload() for node in nodes],
             "edges": [edge.to_payload() for edge in edges],
             "demands": [demand.to_payload() for demand in demands],
             "policy": policy,
-            "time_span_et_s": [start_et_s, end_et_s],
-            "sample_step_s": float(sample_step_s),
-            "overhead_efficiency": float(overhead_efficiency),
+            "time_span_et_s": [
+                _finite(time_span_et_s[0], "time_span_et_s[0]"),
+                _finite(time_span_et_s[1], "time_span_et_s[1]"),
+            ],
+            "sample_step_s": _finite(sample_step_s, "sample_step_s"),
+            "overhead_efficiency": _finite(overhead_efficiency, "overhead_efficiency"),
         }
         if contention is not None:
             payload["contention"] = contention.to_payload()
         if sim_step_s is not None:
-            payload["sim_step_s"] = float(sim_step_s)
-        return json.loads(_native.simulate_comms_network(json.dumps(payload), ctx.native))
+            payload["sim_step_s"] = _finite(sim_step_s, "sim_step_s")
+        try:
+            # allow_nan=False is the transport backstop: the spec
+            # scalars are already checked field-by-field above, but the
+            # raw ground/crosslink engine fragments stay unvalidated
+            # dicts — a NaN/inf there would otherwise serialize as the
+            # non-standard `NaN`/`Infinity` JSON tokens and die deep in
+            # serde with a useless `/spec` parse error.
+            request = json.dumps(payload, allow_nan=False)
+        except ValueError as error:
+            raise ValueError(
+                "the network request contains a non-finite float (NaN/Infinity "
+                "is not valid JSON); check the raw ground/crosslink engine-spec "
+                "fragments"
+            ) from error
+        return json.loads(_native.simulate_comms_network(request, ctx.native))
