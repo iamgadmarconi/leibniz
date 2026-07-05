@@ -542,6 +542,21 @@ pub fn operations() -> &'static [OperationInfo] {
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::comms::CommsScheduleDto>,
         },
+        OperationInfo {
+            operation: "simulate-comms-network",
+            domain: "comms",
+            summary: "Simulate a multi-node store-and-forward comms network (uplink, \
+                      downlink, and inter-satellite links; per-destination integer-bit \
+                      buffers; greedy/max-flow/CGR routing; FDD/TDD duplex, power gating, \
+                      and Tx-to-Rx antenna contention).",
+            needs_spice: true,
+            implemented: true,
+            run: comms::run,
+            validate: comms::validate,
+            example: comms::example,
+            #[cfg(feature = "schema")]
+            schema: schema_of::<crate::dto::comms::CommsNetworkDto>,
+        },
         // Planning / discovery
         OperationInfo {
             operation: "plan",

@@ -1954,6 +1954,63 @@ module path `leibniz.api.comms.specs`.
 - C10 telemetry-to-numpy mapping (the C6 `CommsTelemetry` channels on
   `CommsSimulationResult`, empty-means-absent mapped to `None`):
   [comms-analysis.md](comms-analysis.md)
+- Transport surface for `simulate-comms-network` (N4, the multi-node
+  store-and-forward network march over
+  `native/core/src/comms/network/`): input DTOs
+  `native/config/src/dto/comms.rs:1000` — `CommsNetworkDto` (nodes
+  with per-destination INTEGER-BIT buffers and optional C7 `power`
+  blocks reusing `PowerDto`; directed edges each embedding EXACTLY one
+  ground-contact (`NetworkGroundContactDto`, the C2 station-mode
+  fragment) or crosslink (`NetworkCrosslinkContactDto`, the C5
+  fragment) engine spec plus optional C8 `schedule` intervals, the N4
+  `duplex` flag, and a contention `priority`; C6
+  `DataGenerationDto`-profiled `demands`; the routing `policy`
+  (`greedy` | `min_cost_max_flow` | `contact_graph_routing`); an
+  optional (Tx node x Rx antenna) `contention` block; and the ONE
+  shared sim grid `time_span_et_s` + `sample_step_s`), with
+  `DuplexDto` deriving `Serialize` too so the per-edge response echo
+  serializes through the SAME serde shape as the request; handlers
+  `native/config/src/operations/comms.rs` — the shared Context-free
+  structural pass `validate_network_structure` run by BOTH arms
+  (node/id/buffer rules; the self-loop and direction-vs-kind mirrors
+  of the core topology rules; the demand origin-buffer/self-store
+  mirrors of `graph::validate_demands`; the FROZEN N4 duplex
+  reverse-pair rule DELEGATED to the PURE transport-shared core home
+  `comms::network::graph::validate_duplex_pairs`, never re-implemented
+  in config; power subsystems and generation profiles lower ONCE and
+  are reused by the run path), runner `run_simulate_comms_network`
+  (per-edge engine lowering onto `ContactRequest` /
+  `CrosslinkContactRequest` over the shared grid, the core
+  `CommsNetworkSimulationRequest::validate` as the single domain
+  validation source, ONE deterministic
+  `CommsNetworkSimulationService` run), Context-free validate mirror
+  `validate_simulate_comms_network` (per-edge RF-chain constructor
+  lowerings, link-end/crosslink name resolution, the shared
+  `validate_direction_carrier` carrier cross-check, and per-edge modem
+  lowerings anchored at `/spec/edges/<k>/ground/modem` /
+  `/spec/edges/<k>/crosslink/modem`), output shaping
+  `build_simulate_comms_network_output` (ONE structured JSON object —
+  no ndjson rows; integer-bit totals as EXACT JSON integers; the
+  `u128` `latency_bit_steps_sum` as a decimal string; per-edge duplex
+  echo, buffer/latency/power series, and the optional schedule
+  report), example `simulate_comms_network_example` (the 3-node line
+  `sc-a -ISL-> sc-b -downlink-> gs` with a half-duplex ISL pair, a C7
+  power block on the relay, and a contention block; auto-covered by
+  `roundtrip_examples.rs`); catalog `OperationInfo` entry
+  `native/config/src/registry.rs:546` (`needs_spice: true`,
+  `implemented: true`, schema of `CommsNetworkDto`); CLI: dispatched
+  through the generic `leibniz run` envelope (the `comms-{sub}`
+  subcommand prefixing cannot produce the `simulate-`-prefixed catalog
+  name); python binding `simulate_comms_network`
+  (`native/bindings/src/modules/comms/compute.rs`) marshals the SAME
+  frozen JSON schema through the shared
+  `support/json_ops.rs::run_json_operation` runner (GIL released;
+  `CliError` kind `Runtime` raises `RuntimeError`, everything else
+  `ValueError` — the `to_py_err` policy; the `assess_payload` runner
+  shares the same home), and the python facade lives in
+  `python/src/leibniz/api/comms/` (`test_network.py` pins the
+  transport shape, conservation, golden replay, and python-vs-CLI
+  parity)
 - Validation coverage: `validation/VALIDATION_MATRIX.md`, sections
   "Comms Foundations (C0) Native Cases",
   "Static Link Budget (C1) Native Cases",
@@ -1964,8 +2021,9 @@ module path `leibniz.api.comms.specs`.
   "Data Volume, Recorder, and Data-Flow Simulation (C6) Native Cases",
   "Power Subsystem and Transmit Gating (C7) Native Cases",
   "Contact Scheduling and Station Contention (C8) Native Cases",
-  "ADCS Attitude Coupling (C9) Native Cases", and
-  "Comms User Surface and External Validation (C10) Native Cases";
+  "ADCS Attitude Coupling (C9) Native Cases",
+  "Comms User Surface and External Validation (C10) Native Cases", and
+  "Comms Network Store-and-Forward (N1-N4) Native Cases";
   `native/core/tests/comms_foundations_c0.rs`,
   `native/core/tests/comms_link_budget_c1.rs`,
   `native/core/tests/comms_contacts_c2.rs`,

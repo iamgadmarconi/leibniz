@@ -11,7 +11,10 @@
 //! first and propagates the validation error.
 
 use crate::{
-    analysis::{access::AccessWindow, comms::telemetry::CommsTelemetry},
+    analysis::{
+        access::AccessWindow,
+        comms::telemetry::{CommsTelemetry, FlowDirection},
+    },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -67,6 +70,11 @@ pub struct OverflowEvent {
 }
 
 /// Backlog statistics over a validated telemetry run.
+///
+/// Direction-agnostic: the stats describe whatever store
+/// `recorder_fill_bits` watches — the source recorder under
+/// [`FlowDirection::Downlink`], the spacecraft destination store under
+/// [`FlowDirection::Uplink`] (the N1 mapping).
 ///
 /// `peak_fill_time_s` is the FIRST sample time attaining the peak (frozen
 /// tie-break). `mean_fill_bits` is the TIME-WEIGHTED trapezoidal mean:
@@ -155,6 +163,19 @@ fn acceptance_epoch(times: &[f64], accepted: &[f64], coord: f64, cursor: &mut us
 /// Oldest-onboard-data age series over a validated telemetry run: the
 /// plan's "age of oldest stored bit" approximation.
 ///
+/// DOWNLINK ONLY (N1 direction gate): this metric hard-codes the C6
+/// downlink FIFO-drain semantics — `oldest_coord =
+/// cumulative_downlinked_bits[i] - fill0` assumes downlinked bits LEAVE
+/// `recorder_fill_bits`. Under the N1 uplink mapping delivered bits
+/// ENTER that channel instead (`fill = fill0 + downlinked`), and the
+/// same arithmetic would silently date the store's oldest bit by when
+/// the GROUND generation stream crossed the delivered coordinate — a
+/// wrong answer with no error. A view whose
+/// [`direction`](CommsTelemetry::direction) is not
+/// [`FlowDirection::Downlink`] is therefore rejected loudly (the repo's
+/// never-silently convention) until N4's network surface carries a
+/// per-direction latency metric.
+///
 /// This is a FIFO sample-resolution APPROXIMATION with these frozen
 /// modeling choices:
 ///
@@ -186,6 +207,18 @@ fn acceptance_epoch(times: &[f64], accepted: &[f64], coord: f64, cursor: &mut us
 /// whole series linear in the sample count.
 pub fn data_latency_series(view: &CommsTelemetry) -> LeibnizResult<Vec<DataLatencySample>> {
     view.validate()?;
+    // N1 direction gate (see the doc above): the downlink FIFO-drain
+    // arithmetic below silently mis-dates the oldest stored bit on
+    // uplink-mapped telemetry — reject loudly instead.
+    if view.direction != FlowDirection::Downlink {
+        return Err(LeibnizError::validation(format!(
+            "data_latency_series supports only FlowDirection::Downlink telemetry (the \
+             C6 FIFO-drain fill semantics); got {:?}, whose recorder_fill_bits is the \
+             DESTINATION store (delivered bits enter it), so the downlink oldest-bit \
+             arithmetic would silently mis-date the stored data",
+            view.direction
+        )));
+    }
     let times = &view.times_s;
     let fill0 = view.recorder_fill_bits[0];
     let accepted: Vec<f64> = view
@@ -341,6 +374,7 @@ mod tests {
         CommsTelemetry {
             times_s: times,
             capacity_bits: capacity,
+            direction: FlowDirection::Downlink,
             recorder_fill_bits: fill,
             generation_rate_bps: vec![0.0; n],
             downlink_rate_bps: vec![0.0; n],
@@ -653,6 +687,46 @@ mod tests {
         assert!(
             overflow_events(&quiet)
                 .expect("quiet view must validate")
+                .is_empty()
+        );
+    }
+
+    /// N1 REGRESSION (direction gate): `data_latency_series` hard-codes
+    /// the downlink FIFO-drain fill semantics, so an uplink-mapped view
+    /// (delivered bits ENTER `recorder_fill_bits`) must be rejected
+    /// loudly naming the direction — never silently mis-dated. The
+    /// direction-agnostic metrics keep working on the same view.
+    #[test]
+    fn latency_rejects_uplink_direction_loudly() {
+        // Uplink-shaped channels (the N1 mapping): fill = fill0 +
+        // downlinked (delivered), while generation outruns the link.
+        let mut v = view(
+            vec![0.0, 1.0, 2.0, 3.0],
+            1024.0,
+            vec![0.0, 128.0, 256.0, 384.0],
+            vec![0.0, 256.0, 512.0, 768.0],
+            vec![0.0, 128.0, 256.0, 384.0],
+            vec![0.0; 4],
+        );
+        v.direction = FlowDirection::Uplink;
+        let err = data_latency_series(&v)
+            .expect_err("uplink telemetry must be rejected by the latency metric")
+            .to_string();
+        for needle in ["data_latency_series", "Downlink", "Uplink"] {
+            assert!(
+                err.contains(needle),
+                "error '{err}' should contain '{needle}'"
+            );
+        }
+        // The direction-agnostic metrics stay available on uplink views.
+        let stats = backlog_stats(&v).expect("backlog_stats is direction-agnostic");
+        assert_eq!(stats.peak_fill_bits, 384.0);
+        let volumes =
+            per_pass_volume(&v, &[window(0.0, 3.0)]).expect("per_pass_volume works on uplink");
+        assert_eq!(volumes[0].downlinked_bits, 384.0);
+        assert!(
+            overflow_events(&v)
+                .expect("overflow_events works on uplink")
                 .is_empty()
         );
     }

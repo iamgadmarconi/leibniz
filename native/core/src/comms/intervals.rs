@@ -97,6 +97,54 @@ pub fn intersect_windows(a: &[AccessWindow], b: &[AccessWindow]) -> Vec<AccessWi
     out
 }
 
+/// Lift one absolute `(start, end)` interval into an [`AccessWindow`]
+/// gate value — THE single lift shared by the C8 manual-schedule gates
+/// of every sim service and the N4 txrx scheduled-contact gates: the
+/// tca fields are placeholders (`tca_epoch_et = start`, range 0.0) —
+/// [`intersect_windows`] inherits tca from its a-side (the REAL
+/// windows), so these never surface.
+pub(crate) fn interval_window(start_et: f64, end_et: f64) -> AccessWindow {
+    AccessWindow {
+        start_epoch_et: start_et,
+        end_epoch_et: end_et,
+        duration_s: end_et - start_et,
+        tca_epoch_et: start_et,
+        tca_range_km: 0.0,
+        max_elevation_rad: None,
+        observer_id: None,
+        target_id: None,
+    }
+}
+
+/// FROZEN C8 schedule gate windows (the C6 step 5-pre rule) — THE
+/// single home every sim service (C8 `CommsSimulationService`, N1
+/// `NetworkSimulationService`, N2 `IslSimulationService`, N3/N4
+/// `CommsNetworkSimulationService`) delegates to, never re-inlines.
+///
+/// `None` schedule means the gate is the RAW response windows — the
+/// schedule-free code path, bit-identical (callers keep using the raw
+/// list directly). `Some` lifts the (validated, possibly
+/// unsorted/overlapping) schedule intervals into [`AccessWindow`]
+/// values via [`interval_window`] and intersects them with the RAW
+/// response windows through [`intersect_windows`]: the response
+/// windows are the a-side, so tca fields are inherited from the REAL
+/// windows; zero-length (touching) overlaps are dropped there and
+/// overlapping inputs are coalesced there. An empty schedule yields no
+/// gate windows — the drain gate is never open. Report windows stay
+/// RAW: the gate surfaces only through the `closed` channel.
+pub(crate) fn schedule_gate_windows(
+    raw_windows: &[AccessWindow],
+    schedule: Option<&[(f64, f64)]>,
+) -> Option<Vec<AccessWindow>> {
+    schedule.map(|intervals| {
+        let schedule_windows: Vec<AccessWindow> = intervals
+            .iter()
+            .map(|&(start_et, end_et)| interval_window(start_et, end_et))
+            .collect();
+        intersect_windows(raw_windows, &schedule_windows)
+    })
+}
+
 /// Intersect every leg's window list (AND across all legs): the
 /// geometry-and-per-leg-closure envelope of a multi-leg relay path,
 /// computed as a left fold of [`intersect_windows`].

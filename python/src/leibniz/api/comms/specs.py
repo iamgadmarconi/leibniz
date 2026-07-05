@@ -1,4 +1,4 @@
-"""Comms spec builders for the python user surface (C10).
+"""Comms spec builders for the python user surface (C10 + N4).
 
 Each class here is a small, declarative dataclass that lowers to the
 corresponding ``leibniz._native`` comms DTO via ``to_native()`` (the
@@ -6,6 +6,16 @@ corresponding ``leibniz._native`` comms DTO via ``to_native()`` (the
 delegated to the native constructors — the wrapped ``native_core`` spec
 types are the single validation source; ``ValueError`` messages surface
 from core unchanged.
+
+The N4 network specs (``NetworkNodeSpec``/``NetworkEdgeSpec``/
+``NetworkDemandSpec``/``NetworkContentionSpec``/``DuplexSpec``) build
+JSON payload fragments via ``to_payload()`` instead: the
+``simulate-comms-network`` operation is marshaled through the SINGLE
+frozen transport schema shared with the CLI
+(``leibniz_config::dto::comms::CommsNetworkDto``), so python-vs-CLI
+parity is bitwise by construction. ``to_payload()`` validation is loud
+and structural only — the transport/core chain is the single numeric
+validation source.
 
 FROZEN conventions: degrees at the python boundary (radians in core);
 frequencies Hz, power W, temperatures K, rates bit/s, dB link math;
@@ -17,6 +27,7 @@ quaternions scalar-first Hamilton ``[qw, qx, qy, qz]`` body-to-inertial.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -32,11 +43,18 @@ __all__ = [
     "Battery",
     "CommsSubsystem",
     "DataGeneration",
+    "DuplexSpec",
     "GainPattern",
     "GroundTerminal",
     "LinkSelection",
     "Loads",
     "Modem",
+    "NetworkBufferSpec",
+    "NetworkContentionSpec",
+    "NetworkDemandSpec",
+    "NetworkEdgeSpec",
+    "NetworkNodeSpec",
+    "NetworkReceiverSpec",
     "PowerSubsystem",
     "Receiver",
     "Recorder",
@@ -48,6 +66,41 @@ __all__ = [
     "Transponder",
     "terminal_from_catalog",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Lowering helpers (loud SHAPE checks: finiteness and integrality — the
+# python charter; semantic rules stay in the transport/core chain)
+# ---------------------------------------------------------------------------
+
+
+def _finite(value, field: str) -> float:
+    """Lower one scalar to ``float``, rejecting NaN/inf loudly.
+
+    Non-finite floats would otherwise serialize as the non-standard JSON
+    tokens ``NaN``/``Infinity`` and die deep in the transport parser
+    with a useless ``/spec`` parse error — reject here, naming the
+    offending field.
+    """
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{field} must be finite, got {number}")
+    return number
+
+
+def _integer(value, field: str) -> int:
+    """Lower one scalar to ``int``, rejecting non-integral values loudly.
+
+    A bare ``int()`` silently truncates (``int(1000.7) == 1000``),
+    violating the FROZEN whole-bits convention — accept ints and
+    integral floats only, naming the offending field.
+    """
+    if isinstance(value, (float, np.floating)):
+        number = float(value)
+        if not (math.isfinite(number) and number.is_integer()):
+            raise ValueError(f"{field} must be a whole number, got {number}")
+        return int(number)
+    return int(value)
 
 
 # ---------------------------------------------------------------------------
@@ -604,20 +657,58 @@ class DataGeneration:
         """Piecewise-constant ``(t_s, rate_bps)`` timeline."""
         return cls(kind="piecewise", steps=tuple((float(t), float(r)) for t, r in steps))
 
-    def to_native(self):
-        """Lower to the ``leibniz._native.DataGeneration`` DTO."""
+    def _lower(self) -> tuple[object, dict]:
+        """THE single kind-dispatch, producing BOTH encodings at once:
+        the ``leibniz._native`` DTO and the transport JSON fragment. A
+        new kind added here lands in both lowerings by construction —
+        the thin ``to_native``/``to_payload`` adapters never dispatch on
+        their own."""
         if self.kind == "constant_rate":
-            return _native.DataGeneration.constant_rate(self.rate_bps)
+            rate_bps = _finite(self.rate_bps, "DataGeneration.rate_bps")
+            return (
+                _native.DataGeneration.constant_rate(rate_bps),
+                {"type": "constant_rate", "rate_bps": rate_bps},
+            )
         if self.kind == "duty_cycled":
-            return _native.DataGeneration.duty_cycled(
-                self.rate_bps, self.period_s, self.duty_fraction
+            rate_bps = _finite(self.rate_bps, "DataGeneration.rate_bps")
+            period_s = _finite(self.period_s, "DataGeneration.period_s")
+            duty_fraction = _finite(self.duty_fraction, "DataGeneration.duty_fraction")
+            return (
+                _native.DataGeneration.duty_cycled(rate_bps, period_s, duty_fraction),
+                {
+                    "type": "duty_cycled",
+                    "rate_bps": rate_bps,
+                    "period_s": period_s,
+                    "duty_fraction": duty_fraction,
+                },
             )
         if self.kind == "piecewise":
-            return _native.DataGeneration.piecewise(list(self.steps))
+            steps = [
+                (
+                    _finite(t, f"DataGeneration.steps[{i}].t_s"),
+                    _finite(r, f"DataGeneration.steps[{i}].rate_bps"),
+                )
+                for i, (t, r) in enumerate(self.steps)
+            ]
+            return (
+                _native.DataGeneration.piecewise(steps),
+                {
+                    "type": "piecewise_timeline",
+                    "steps": [{"t_s": t, "rate_bps": r} for t, r in steps],
+                },
+            )
         raise ValueError(
             f"unknown data generation kind '{self.kind}'; expected "
             "'constant_rate', 'duty_cycled', or 'piecewise'"
         )
+
+    def to_native(self):
+        """Lower to the ``leibniz._native.DataGeneration`` DTO."""
+        return self._lower()[0]
+
+    def to_payload(self) -> dict:
+        """Build the ``DataGenerationDto`` JSON fragment (N4 transport)."""
+        return self._lower()[1]
 
 
 @dataclass(kw_only=True)
@@ -685,18 +776,42 @@ class SolarArray:
             normal_lvlh=tuple(float(x) for x in normal_lvlh),
         )
 
+    def _lower(self) -> tuple[object, dict]:
+        """THE single kind-dispatch, producing BOTH encodings at once
+        (see :meth:`DataGeneration._lower`)."""
+        area_m2 = _finite(self.area_m2, "SolarArray.area_m2")
+        cell_efficiency = _finite(self.cell_efficiency, "SolarArray.cell_efficiency")
+        if self.kind == "sun_tracking":
+            native = _native.SolarArray.sun_tracking(area_m2, cell_efficiency)
+            pointing = {"type": "sun_tracking"}
+        elif self.kind == "body_fixed_lvlh":
+            normal_lvlh = [
+                _finite(x, f"SolarArray.normal_lvlh[{i}]")
+                for i, x in enumerate(self.normal_lvlh)
+            ]
+            native = _native.SolarArray.body_fixed_lvlh(area_m2, cell_efficiency, normal_lvlh)
+            pointing = {"type": "body_fixed_lvlh", "normal_lvlh": normal_lvlh}
+        else:
+            raise ValueError(
+                f"unknown solar array kind '{self.kind}'; expected 'sun_tracking' "
+                "or 'body_fixed_lvlh'"
+            )
+        return (
+            native,
+            {
+                "area_m2": area_m2,
+                "cell_efficiency": cell_efficiency,
+                "pointing": pointing,
+            },
+        )
+
     def to_native(self):
         """Lower to the ``leibniz._native.SolarArray`` DTO."""
-        if self.kind == "sun_tracking":
-            return _native.SolarArray.sun_tracking(self.area_m2, self.cell_efficiency)
-        if self.kind == "body_fixed_lvlh":
-            return _native.SolarArray.body_fixed_lvlh(
-                self.area_m2, self.cell_efficiency, list(self.normal_lvlh)
-            )
-        raise ValueError(
-            f"unknown solar array kind '{self.kind}'; expected 'sun_tracking' "
-            "or 'body_fixed_lvlh'"
-        )
+        return self._lower()[0]
+
+    def to_payload(self) -> dict:
+        """Build the ``SolarArrayDto`` JSON fragment (N4 transport)."""
+        return self._lower()[1]
 
 
 @dataclass(kw_only=True)
@@ -716,14 +831,39 @@ class Battery:
     charge_efficiency: float
     discharge_efficiency: float
 
+    def _lower(self) -> tuple[object, dict]:
+        """THE single lowering, producing BOTH encodings at once from
+        one field enumeration (see :meth:`DataGeneration._lower`)."""
+        capacity_wh = _finite(self.capacity_wh, "Battery.capacity_wh")
+        depth_of_discharge_limit = _finite(
+            self.depth_of_discharge_limit, "Battery.depth_of_discharge_limit"
+        )
+        charge_efficiency = _finite(self.charge_efficiency, "Battery.charge_efficiency")
+        discharge_efficiency = _finite(
+            self.discharge_efficiency, "Battery.discharge_efficiency"
+        )
+        return (
+            _native.Battery(
+                capacity_wh,
+                depth_of_discharge_limit,
+                charge_efficiency,
+                discharge_efficiency,
+            ),
+            {
+                "capacity_wh": capacity_wh,
+                "depth_of_discharge_limit": depth_of_discharge_limit,
+                "charge_efficiency": charge_efficiency,
+                "discharge_efficiency": discharge_efficiency,
+            },
+        )
+
     def to_native(self):
         """Lower to the ``leibniz._native.Battery`` DTO."""
-        return _native.Battery(
-            self.capacity_wh,
-            self.depth_of_discharge_limit,
-            self.charge_efficiency,
-            self.discharge_efficiency,
-        )
+        return self._lower()[0]
+
+    def to_payload(self) -> dict:
+        """Build the ``BatteryDto`` JSON fragment (N4 transport)."""
+        return self._lower()[1]
 
 
 @dataclass(kw_only=True)
@@ -739,12 +879,32 @@ class Loads:
     base_load_w: float
     transmit_loads: tuple[tuple[str, float], ...] = ()
 
+    def _lower(self) -> tuple[object, dict]:
+        """THE single lowering, producing BOTH encodings at once from
+        one field enumeration (see :meth:`DataGeneration._lower`)."""
+        base_load_w = _finite(self.base_load_w, "Loads.base_load_w")
+        transmit_loads = [
+            (name, _finite(watts, f"Loads.transmit_loads[{name!r}]"))
+            for name, watts in self.transmit_loads
+        ]
+        return (
+            _native.Loads(base_load_w, transmit_loads),
+            {
+                "base_load_w": base_load_w,
+                "transmit_loads": [
+                    {"transmitter": name, "transmit_load_w": watts}
+                    for name, watts in transmit_loads
+                ],
+            },
+        )
+
     def to_native(self):
         """Lower to the ``leibniz._native.Loads`` DTO."""
-        return _native.Loads(
-            self.base_load_w,
-            [(name, float(watts)) for name, watts in self.transmit_loads],
-        )
+        return self._lower()[0]
+
+    def to_payload(self) -> dict:
+        """Build the ``LoadsDto`` JSON fragment (N4 transport)."""
+        return self._lower()[1]
 
 
 @dataclass(kw_only=True)
@@ -761,13 +921,29 @@ class PowerSubsystem:
     battery: Battery
     loads: Loads
 
+    def _lower(self) -> tuple[object, dict]:
+        """THE single lowering, producing BOTH encodings at once from
+        one child dispatch each (see :meth:`DataGeneration._lower`)."""
+        solar_native, solar_payload = self.solar_array._lower()
+        battery_native, battery_payload = self.battery._lower()
+        loads_native, loads_payload = self.loads._lower()
+        return (
+            _native.PowerSubsystem(solar_native, battery_native, loads_native),
+            {
+                "solar_array": solar_payload,
+                "battery": battery_payload,
+                "loads": loads_payload,
+            },
+        )
+
     def to_native(self):
         """Lower to the ``leibniz._native.PowerSubsystem`` DTO."""
-        return _native.PowerSubsystem(
-            self.solar_array.to_native(),
-            self.battery.to_native(),
-            self.loads.to_native(),
-        )
+        return self._lower()[0]
+
+    def to_payload(self) -> dict:
+        """Build the ``PowerDto`` JSON fragment (N4 transport — the C7
+        power shapes reused verbatim by the network node blocks)."""
+        return self._lower()[1]
 
 
 # ---------------------------------------------------------------------------
@@ -799,6 +975,297 @@ class AttitudeTelemetry:
         times = np.ascontiguousarray(self.times_s, dtype=np.float64)
         quats = np.ascontiguousarray(self.q_bi, dtype=np.float64)
         return _native.AttitudeTelemetry(times, quats, self.epoch_et_s)
+
+
+# ---------------------------------------------------------------------------
+# Store-and-forward network (N4)
+# ---------------------------------------------------------------------------
+
+_NODE_KINDS = ("spacecraft", "ground_station")
+
+
+@dataclass(frozen=True, kw_only=True)
+class DuplexSpec:
+    """Duplex scheme of one directed network edge (N4).
+
+    Build via the classmethods only. FROZEN N4 reading: the half-duplex
+    ``share`` is THE DECLARING EDGE'S OWN transmit-time fraction of the
+    shared step when BOTH directions are closed (exactly one closed
+    direction gets the full step); the reverse edge must also declare
+    half-duplex, and the two shares must sum to at most 1.0 (slack below
+    1.0 models guard time — transport/core validation).
+
+    Attributes:
+        kind: ``"fdd"`` or ``"half_duplex"``.
+        share: Half-duplex transmit-time share in [0, 1].
+    """
+
+    kind: str = "fdd"
+    share: float | None = None
+
+    @classmethod
+    def fdd(cls) -> DuplexSpec:
+        """Frequency-division duplex: both directions get the full step."""
+        return cls(kind="fdd")
+
+    @classmethod
+    def half_duplex(cls, share: float) -> DuplexSpec:
+        """Half-duplex (TDD) with this edge's own transmit-time share."""
+        return cls(kind="half_duplex", share=float(share))
+
+    def to_payload(self) -> dict:
+        """Build the duplex JSON fragment (N4 transport)."""
+        if self.kind == "fdd":
+            return {"type": "fdd"}
+        if self.kind == "half_duplex":
+            if self.share is None:
+                raise ValueError(
+                    "half_duplex duplex requires a share (build via "
+                    "DuplexSpec.half_duplex(share))"
+                )
+            return {"type": "half_duplex", "share": _finite(self.share, "DuplexSpec.share")}
+        raise ValueError(
+            f"unknown duplex kind '{self.kind}'; expected 'fdd' or 'half_duplex'"
+        )
+
+
+@dataclass(kw_only=True)
+class NetworkBufferSpec:
+    """One per-destination buffer of a network node (N4, WHOLE bits).
+
+    Attributes:
+        destination: FINAL destination node id this buffer stores bits
+            for.
+        capacity_bits: Buffer capacity, whole bits; ``None`` means
+            effectively INFINITE (the FROZEN ground source/sink
+            convention).
+        initial_fill_bits: Initial fill, whole bits (at most the finite
+            capacity — core validation).
+    """
+
+    destination: str
+    capacity_bits: int | None = None
+    initial_fill_bits: int = 0
+
+    def to_payload(self) -> dict:
+        """Build the ``NetworkBufferDto`` JSON fragment."""
+        if not str(self.destination).strip():
+            raise ValueError("buffer destination must be a non-empty node id")
+        payload: dict = {"destination": self.destination}
+        if self.capacity_bits is not None:
+            payload["capacity_bits"] = _integer(
+                self.capacity_bits, "NetworkBufferSpec.capacity_bits"
+            )
+        if self.initial_fill_bits:
+            payload["initial_fill_bits"] = _integer(
+                self.initial_fill_bits, "NetworkBufferSpec.initial_fill_bits"
+            )
+        return payload
+
+
+@dataclass(kw_only=True)
+class NetworkNodeSpec:
+    """One node of a comms network request (N4).
+
+    Attributes:
+        id: Caller-chosen node id (non-empty, unique in the request).
+        kind: ``"spacecraft"`` (finite recorders; may carry ``power``)
+            or ``"ground_station"`` (effectively infinite source/sink).
+        buffers: Per-destination :class:`NetworkBufferSpec` entries
+            (unique destination keys — transport validation).
+        power: Optional C7 :class:`PowerSubsystem` gating this node's
+            TRANSMIT edges (spacecraft only — ground Tx is UNGATED by
+            the FROZEN convention; every Tx-edge transmitter must carry
+            a named transmit load).
+    """
+
+    id: str
+    kind: str
+    buffers: tuple[NetworkBufferSpec, ...] = ()
+    power: PowerSubsystem | None = None
+
+    def to_payload(self) -> dict:
+        """Build the ``NetworkNodeDto`` JSON fragment."""
+        if not str(self.id).strip():
+            raise ValueError("network node id must be non-empty")
+        if self.kind not in _NODE_KINDS:
+            raise ValueError(
+                f"unknown network node kind '{self.kind}'; expected one of "
+                f"{list(_NODE_KINDS)}"
+            )
+        payload: dict = {
+            "id": self.id,
+            "kind": self.kind,
+            "buffers": [buffer.to_payload() for buffer in self.buffers],
+        }
+        if self.power is not None:
+            payload["power"] = self.power.to_payload()
+        return payload
+
+
+@dataclass(kw_only=True)
+class NetworkEdgeSpec:
+    """One directed edge of a comms network request (N4).
+
+    Exactly one of ``ground`` / ``crosslink`` must be provided: the raw
+    JSON engine-spec fragment of the frozen transport schema (the C2
+    ground-contact / C5 crosslink shapes of
+    ``leibniz_config::dto::comms::NetworkGroundContactDto`` /
+    ``NetworkCrosslinkContactDto``, including the trajectory-producing
+    ``propagation`` blocks). The fragments stay raw dicts on this
+    surface: propagation is a transport concept (the python-native
+    workflow passes ``Trajectory`` objects to the OTHER analyzer
+    methods), and mirroring the whole propagation schema into
+    dataclasses would fork the single source of truth.
+
+    Attributes:
+        from_node: Transmitting node id (payload key ``from``).
+        to_node: Receiving node id (payload key ``to``).
+        ground: Ground-link engine spec fragment (dict), or ``None``.
+        crosslink: Crosslink engine spec fragment (dict), or ``None``.
+        schedule: Optional absolute ``(start_et_s, end_et_s)`` C8
+            schedule intervals gating the edge drain.
+        duplex: The :class:`DuplexSpec` (defaults to FDD).
+        priority: Contention processing priority (higher schedules
+            first); ignored without a contention block.
+    """
+
+    from_node: str
+    to_node: str
+    ground: dict | None = None
+    crosslink: dict | None = None
+    schedule: tuple[tuple[float, float], ...] | None = None
+    duplex: DuplexSpec = DuplexSpec()
+    priority: float = 0.0
+
+    def to_payload(self) -> dict:
+        """Build the ``NetworkEdgeDto`` JSON fragment."""
+        for field_name, value in (("from_node", self.from_node), ("to_node", self.to_node)):
+            if not str(value).strip():
+                raise ValueError(f"network edge {field_name} must be a non-empty node id")
+        if (self.ground is None) == (self.crosslink is None):
+            raise ValueError(
+                "provide exactly one of ground or crosslink per network edge "
+                f"('{self.from_node}' -> '{self.to_node}')"
+            )
+        engine = self.ground if self.ground is not None else self.crosslink
+        if not isinstance(engine, dict):
+            raise ValueError(
+                "the network edge engine spec must be a dict (the frozen "
+                "transport JSON fragment)"
+            )
+        payload: dict = {"from": self.from_node, "to": self.to_node}
+        if self.ground is not None:
+            payload["ground"] = self.ground
+        else:
+            payload["crosslink"] = self.crosslink
+        if self.schedule is not None:
+            payload["schedule"] = [
+                [
+                    _finite(pair[0], f"NetworkEdgeSpec.schedule[{j}].start_et_s"),
+                    _finite(pair[1], f"NetworkEdgeSpec.schedule[{j}].end_et_s"),
+                ]
+                for j, pair in enumerate(self.schedule)
+            ]
+        payload["duplex"] = self.duplex.to_payload()
+        payload["priority"] = _finite(self.priority, "NetworkEdgeSpec.priority")
+        return payload
+
+
+@dataclass(kw_only=True)
+class NetworkDemandSpec:
+    """One traffic demand of a comms network request (N4).
+
+    Attributes:
+        origin: Node generating the bits (must register a buffer for
+            the destination).
+        destination: FINAL destination node (must register its own
+            self-store).
+        generation: The C6 :class:`DataGeneration` profile (times
+            relative to the simulation start).
+    """
+
+    origin: str
+    destination: str
+    generation: DataGeneration
+
+    def to_payload(self) -> dict:
+        """Build the ``NetworkDemandDto`` JSON fragment.
+
+        Shape checks only (the python charter): the semantic
+        ``origin != destination`` rule belongs to the transport/core
+        chain, which rejects naming the ``/spec/demands`` pointer.
+        """
+        for field_name, value in (("origin", self.origin), ("destination", self.destination)):
+            if not str(value).strip():
+                raise ValueError(f"network demand {field_name} must be a non-empty node id")
+        return {
+            "origin": self.origin,
+            "destination": self.destination,
+            "generation": self.generation.to_payload(),
+        }
+
+
+@dataclass(kw_only=True)
+class NetworkReceiverSpec:
+    """One receiving node's antenna capacity in the contention block.
+
+    Attributes:
+        node: Receiving node id (at most one entry per node).
+        antenna_count: Simultaneous-contact capacity (1..=128 — core
+            validation).
+        setup_s: Pre-contact setup gap, seconds.
+        teardown_s: Post-contact teardown gap, seconds.
+    """
+
+    node: str
+    antenna_count: int = 1
+    setup_s: float = 0.0
+    teardown_s: float = 0.0
+
+    def to_payload(self) -> dict:
+        """Build the ``NetworkReceiverDto`` JSON fragment.
+
+        Shape checks only (the python charter): the semantic
+        ``antenna_count`` 1..=128 bound belongs to the transport/core
+        chain, which rejects naming the ``antenna_count`` pointer.
+        """
+        if not str(self.node).strip():
+            raise ValueError("contention receiver node must be a non-empty node id")
+        return {
+            "node": self.node,
+            "antenna_count": _integer(self.antenna_count, "NetworkReceiverSpec.antenna_count"),
+            "setup_s": _finite(self.setup_s, "NetworkReceiverSpec.setup_s"),
+            "teardown_s": _finite(self.teardown_s, "NetworkReceiverSpec.teardown_s"),
+        }
+
+
+@dataclass(kw_only=True)
+class NetworkContentionSpec:
+    """The (Tx node x Rx antenna) contention block of a network request.
+
+    Attributes:
+        receivers: :class:`NetworkReceiverSpec` entries (registered
+            nodes, at most one per node — transport validation).
+        min_contact_s: Optional trimming floor, seconds (finite, > 0);
+            ``None`` disables trimming.
+    """
+
+    receivers: tuple[NetworkReceiverSpec, ...]
+    min_contact_s: float | None = None
+
+    def to_payload(self) -> dict:
+        """Build the ``NetworkContentionDto`` JSON fragment."""
+        if not self.receivers:
+            raise ValueError("contention receivers must be non-empty")
+        payload: dict = {
+            "receivers": [receiver.to_payload() for receiver in self.receivers],
+        }
+        if self.min_contact_s is not None:
+            payload["min_contact_s"] = _finite(
+                self.min_contact_s, "NetworkContentionSpec.min_contact_s"
+            )
+        return payload
 
 
 # ---------------------------------------------------------------------------

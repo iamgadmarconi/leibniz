@@ -1,10 +1,14 @@
-"""CommsAnalyzer: the comms analysis orchestrator (C10).
+"""CommsAnalyzer: the comms analysis orchestrator (C10 + N4).
 
 Thin, stateless methods delegating to the ``leibniz._native`` comms
 compute functions (the ``CoverageAnalyzer`` shape): every spec dataclass
 is lowered via ``to_native()``, the runtime context via ``ctx.native``,
 and results come back as the native result classes with numpy channels
-already attached.
+already attached. The N4 ``simulate_network`` method is the exception:
+it marshals the request as JSON through the SINGLE frozen
+``simulate-comms-network`` transport schema shared with the CLI (spec
+dataclasses lower via ``to_payload()``) and returns the parsed response
+dict — python-vs-CLI parity is bitwise by construction.
 
 FROZEN conventions: ``margin_db = achieved - required`` (a link closes
 iff ``margin_db >= closure_threshold_db``; the access switching function
@@ -18,6 +22,8 @@ python boundary; the scheduler and data-flow sim are fully deterministic
 
 from __future__ import annotations
 
+import json
+
 import leibniz._native as _native
 
 from ..runtime.context import Context
@@ -28,16 +34,23 @@ from .specs import (
     GroundTerminal,
     LinkSelection,
     Modem,
+    NetworkContentionSpec,
+    NetworkDemandSpec,
+    NetworkEdgeSpec,
+    NetworkNodeSpec,
     PowerSubsystem,
     Recorder,
     RfPropagation,
     ScheduleSpacecraft,
     TrackingLimits,
+    _finite,
 )
+
+_NETWORK_POLICIES = ("greedy", "min_cost_max_flow", "contact_graph_routing")
 
 
 class CommsAnalyzer:
-    """Orchestrates the four comms operations over the native bindings.
+    """Orchestrates the five comms operations over the native bindings.
 
     Usage::
 
@@ -48,6 +61,9 @@ class CommsAnalyzer:
         sim      = analyzer.simulate(traj, terminal, comms, link,
                                      recorder, generation, ctx=ctx)
         schedule = analyzer.schedule(spacecraft, [terminal], link, ctx=ctx)
+        network  = analyzer.simulate_network(nodes, edges, demands, ctx=ctx,
+                                             time_span_et_s=(0.0, 5400.0),
+                                             sample_step_s=60.0)
     """
 
     # -- Static link budget (C1/C3/C4) --------------------------------------
@@ -329,3 +345,104 @@ class CommsAnalyzer:
             config=config,
             max_threads=max_threads,
         )
+
+    # -- Store-and-forward network simulation (N4) -----------------------------
+
+    def simulate_network(
+        self,
+        nodes: list[NetworkNodeSpec],
+        edges: list[NetworkEdgeSpec],
+        demands: list[NetworkDemandSpec],
+        *,
+        ctx: Context,
+        time_span_et_s: tuple[float, float],
+        sample_step_s: float,
+        policy: str = "greedy",
+        contention: NetworkContentionSpec | None = None,
+        sim_step_s: float | None = None,
+        overhead_efficiency: float = 1.0,
+    ) -> dict:
+        """Run the multi-node store-and-forward network simulation (N4).
+
+        Marshals the request through the SINGLE frozen
+        ``simulate-comms-network`` transport schema shared with the CLI
+        (``leibniz_config::dto::comms::CommsNetworkDto``) and returns the
+        parsed response dict. FROZEN conventions: INTEGER-BIT accounting
+        (the conservation identity ``generated == delivered +
+        in_transit_end + dropped`` holds EXACTLY on zero initial fills);
+        per-destination buffers (ground = effectively infinite
+        source/sink, spacecraft = finite recorders); uplink = ground to
+        space, downlink = space to ground, crosslink = space to space;
+        ``margin_db = achieved - required`` with closure iff
+        ``margin_db >= closure_threshold_db``; times are absolute TDB
+        ``et`` seconds; fully deterministic (bit-identical replay is a
+        test invariant).
+
+        Args:
+            nodes: :class:`NetworkNodeSpec` entries (unique ids; the
+                spacecraft nodes may carry C7 power blocks — ground Tx
+                is UNGATED by the frozen convention).
+            edges: :class:`NetworkEdgeSpec` entries, each embedding
+                exactly one ground-contact or crosslink engine-spec
+                fragment plus the N4 duplex flag and contention
+                priority.
+            demands: :class:`NetworkDemandSpec` entries (origin,
+                final destination, C6 generation profile).
+            ctx: Runtime context with a loaded SPICE backend.
+            time_span_et_s: Shared absolute ``(start_et_s, end_et_s)``
+                span copied into EVERY embedded engine request (the
+                FROZEN one-shared-sim-grid rule).
+            sample_step_s: Shared contact-search sample step, seconds.
+            policy: ``"greedy"``, ``"min_cost_max_flow"``, or
+                ``"contact_graph_routing"``.
+            contention: Optional :class:`NetworkContentionSpec` putting
+                receiving nodes under (Tx node x Rx antenna) contention.
+            sim_step_s: Optional data-flow march step, seconds; ``None``
+                marches on the contact sample grid.
+            overhead_efficiency: Protocol overhead as a single
+                efficiency factor in (0, 1].
+
+        Returns:
+            The response dict: ``times_et_s``, per-edge reports
+            (windows, ``rate_bps``, ``closed``,
+            ``transferred_bits_step`` whole bits, duplex echo),
+            ``buffers`` fill series, ``latency`` rows, ``power``
+            reports, the optional ``schedule`` report, and the exact
+            integer-bit ``summary`` (numpy-friendly lists throughout).
+        """
+        if policy not in _NETWORK_POLICIES:
+            raise ValueError(
+                f"unknown routing policy '{policy}'; expected one of "
+                f"{list(_NETWORK_POLICIES)}"
+            )
+        payload: dict = {
+            "nodes": [node.to_payload() for node in nodes],
+            "edges": [edge.to_payload() for edge in edges],
+            "demands": [demand.to_payload() for demand in demands],
+            "policy": policy,
+            "time_span_et_s": [
+                _finite(time_span_et_s[0], "time_span_et_s[0]"),
+                _finite(time_span_et_s[1], "time_span_et_s[1]"),
+            ],
+            "sample_step_s": _finite(sample_step_s, "sample_step_s"),
+            "overhead_efficiency": _finite(overhead_efficiency, "overhead_efficiency"),
+        }
+        if contention is not None:
+            payload["contention"] = contention.to_payload()
+        if sim_step_s is not None:
+            payload["sim_step_s"] = _finite(sim_step_s, "sim_step_s")
+        try:
+            # allow_nan=False is the transport backstop: the spec
+            # scalars are already checked field-by-field above, but the
+            # raw ground/crosslink engine fragments stay unvalidated
+            # dicts — a NaN/inf there would otherwise serialize as the
+            # non-standard `NaN`/`Infinity` JSON tokens and die deep in
+            # serde with a useless `/spec` parse error.
+            request = json.dumps(payload, allow_nan=False)
+        except ValueError as error:
+            raise ValueError(
+                "the network request contains a non-finite float (NaN/Infinity "
+                "is not valid JSON); check the raw ground/crosslink engine-spec "
+                "fragments"
+            ) from error
+        return json.loads(_native.simulate_comms_network(request, ctx.native))

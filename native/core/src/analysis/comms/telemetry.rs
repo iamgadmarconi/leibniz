@@ -129,9 +129,40 @@ impl TransmitGateEvent {
     }
 }
 
+/// Direction of the simulated flow a [`CommsTelemetry`] run describes
+/// (N1) — the FILL-CHANNEL SEMANTICS depend on it. Defined here, not
+/// reused from the comms domain, because analysis never imports from
+/// comms (the frozen layering rule).
+///
+/// - [`Downlink`](Self::Downlink) (the C6 semantics, the default):
+///   `recorder_fill_bits` watches the SOURCE recorder; downlinked bits
+///   LEAVE it, so `fill = fill0 + generated - downlinked - dropped`
+///   holds (up to producer rounding).
+/// - [`Uplink`](Self::Uplink) (the N1 ground-to-space mapping):
+///   `recorder_fill_bits` watches the DESTINATION store; delivered bits
+///   ENTER it, so `fill = fill0 + downlinked` holds EXACTLY instead.
+///   The ground-queue backlog is NOT carried as a channel — recover it
+///   as `generated - downlinked - dropped`.
+///
+/// A metric that hard-codes one direction's fill semantics MUST gate on
+/// this field (see
+/// [`data_latency_series`](crate::analysis::comms::metrics::data_latency_series))
+/// rather than silently mis-computing on the other direction. N4's
+/// dedicated network surface supersedes this marker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FlowDirection {
+    /// Space-to-ground drain: `recorder_fill_bits` is the source
+    /// recorder (the C6 FIFO-drain semantics).
+    #[default]
+    Downlink,
+    /// Ground-to-space fill: `recorder_fill_bits` is the destination
+    /// store (the N1 uplink mapping).
+    Uplink,
+}
+
 /// Structure-of-arrays comms data-flow telemetry (frozen C6 field set
-/// plus the OPTIONAL C7 power group: other packages compile against
-/// these exact fields).
+/// plus the OPTIONAL C7 power group and the N1 `direction` marker:
+/// other packages compile against these exact fields).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CommsTelemetry {
     /// Sample times, absolute TDB `et` seconds past J2000 (strictly
@@ -139,6 +170,9 @@ pub struct CommsTelemetry {
     pub times_s: Vec<f64>,
     /// Recorder capacity, bits (scalar run-context field).
     pub capacity_bits: f64,
+    /// Direction of the simulated flow (scalar run-context field): fixes
+    /// the fill-channel semantics — see [`FlowDirection`].
+    pub direction: FlowDirection,
     /// Recorder fill at each sample, bits (within `[0, capacity_bits]`).
     pub recorder_fill_bits: Vec<f64>,
     /// Generation rate at each sample, bit/s.
@@ -373,6 +407,7 @@ mod tests {
         CommsTelemetry {
             times_s: vec![0.0, 1.0, 2.0, 3.0, 4.0],
             capacity_bits: 1024.0,
+            direction: FlowDirection::Downlink,
             recorder_fill_bits: vec![0.0, 128.0, 256.0, 128.0, 0.0],
             generation_rate_bps: vec![128.0, 128.0, 0.0, 0.0, 0.0],
             downlink_rate_bps: vec![0.0, 0.0, 128.0, 128.0, 0.0],

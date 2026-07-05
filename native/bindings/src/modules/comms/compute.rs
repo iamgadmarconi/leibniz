@@ -1,5 +1,6 @@
-//! Comms compute pyfunctions (C10): the four python-facing analysis
-//! entry points over the landed C0-C9 core comms surface.
+//! Comms compute pyfunctions (C10 + N4): the five python-facing entry
+//! points over the landed C0-C9 core comms surface and the N1-N4
+//! store-and-forward network simulation.
 //!
 //! FROZEN conventions restated for every function here:
 //! - dB discipline: all chain math in core `comms/link/units.rs`;
@@ -19,6 +20,16 @@
 //!
 //! Every compute clones its inputs, then runs the core service inside
 //! `py.detach` (GIL released) and maps `LeibnizError` via `to_py_err`.
+//!
+//! `simulate_comms_network` (N4) is the exception to the typed-DTO
+//! pattern: requests are marshaled as JSON strings through the SINGLE
+//! frozen transport schema (`leibniz_config::dto::comms::CommsNetworkDto`,
+//! dispatched via the `simulate-comms-network` operation runner) — never
+//! a parallel typed tree — so the CLI, Python, and the golden tests
+//! share exactly one network config schema and python-vs-CLI parity is
+//! bitwise by construction (the `assess_payload` precedent). serde stays
+//! confined to `leibniz-config` and this bindings crate; `native-core`
+//! never sees it.
 
 use std::sync::Arc;
 
@@ -61,7 +72,7 @@ fn resolve_central_mu(explicit: Option<f64>, central_body: Option<&str>) -> PyRe
 }
 
 use crate::{
-    support::{py_errors::to_py_err, time_span::absolute_time_span},
+    support::{json_ops::run_json_operation, py_errors::to_py_err, time_span::absolute_time_span},
     types::{
         analysis::access::PyAccessConfig,
         comms::{
@@ -602,11 +613,52 @@ fn compute_comms_schedule(
     Ok(CommsScheduleResult::from_core(schedule, metrics))
 }
 
-/// Register the four comms compute entry points on the extension module.
+/// Run one `simulate-comms-network` operation (N4) from a JSON spec
+/// string, returning the response as a compact JSON string.
+///
+/// `spec_json` is the frozen `simulate-comms-network` transport schema
+/// shared with the CLI (`leibniz_config::dto::comms::CommsNetworkDto`):
+/// nodes with per-destination INTEGER-BIT buffers and optional C7
+/// `power` blocks (spacecraft only — ground Tx is ungated by the FROZEN
+/// convention), directed edges each embedding exactly one C2
+/// ground-contact or C5 crosslink engine spec plus the N4 `duplex` flag
+/// and contention `priority`, C6 generation-profile demands, the
+/// routing `policy` (`greedy` | `min_cost_max_flow` |
+/// `contact_graph_routing`), an optional (Tx node x Rx antenna)
+/// `contention` block, and the ONE shared sim grid (`time_span_et_s` +
+/// `sample_step_s`).
+///
+/// FROZEN conventions restated: integer-bit conservation holds EXACTLY
+/// (`generated == delivered + in_transit_end + dropped` on zero initial
+/// fills — no float tolerance); uplink = ground to space, downlink =
+/// space to ground, crosslink = space to space;
+/// `margin_db = achieved - required` with closure iff
+/// `margin_db >= closure_threshold_db`; times are absolute TDB `et`
+/// seconds; fully deterministic (bit-identical replay is a test
+/// invariant). The caller's context supplies the REAL SPICE backend
+/// (station geometry needs body rotations); failures carry the
+/// `CliError` display — kind, JSON-pointer path, and message — mapped
+/// by kind exactly like the four typed siblings map `LeibnizError`
+/// through `to_py_err`: `Runtime` raises `RuntimeError`, everything
+/// else `ValueError` (the shared `support::json_ops` runner).
+#[pyfunction]
+fn simulate_comms_network(py: Python<'_>, spec_json: &str, ctx: &PyContext) -> PyResult<String> {
+    use leibniz_config::registry::Backend;
+
+    let ctx = ctx.inner;
+    // Pure-Rust run (no controller-callback path exists in the network
+    // op): parse + lower + propagate + march with the GIL released.
+    run_json_operation(py, spec_json, move |value| {
+        leibniz_config::operations::comms::run_simulate_comms_network(value, ctx, Backend::Full)
+    })
+}
+
+/// Register the five comms compute entry points on the extension module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_comms_link_budget, m)?)?;
     m.add_function(wrap_pyfunction!(compute_comms_contacts, m)?)?;
     m.add_function(wrap_pyfunction!(simulate_comms, m)?)?;
     m.add_function(wrap_pyfunction!(compute_comms_schedule, m)?)?;
+    m.add_function(wrap_pyfunction!(simulate_comms_network, m)?)?;
     Ok(())
 }
