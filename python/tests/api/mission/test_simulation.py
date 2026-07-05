@@ -17,6 +17,7 @@ from leibniz.api.adcs import (
     ReactionWheel,
     TimelineEntry,
 )
+from leibniz.api.dynamics.propagator import AccelerationDiagnosticsConfig, EventConfig
 from leibniz.api.dynamics.elements import CartesianElements, to_keplerian_series
 from leibniz.api.environment.frames import Frames, GroundTrack
 from leibniz.api.mission.planner import Planner
@@ -90,7 +91,9 @@ class _DummyNativeSpacecraftResult:
     def __init__(self, spacecraft_id: str, trajectory, maneuver_report=None) -> None:
         self.id = spacecraft_id
         self.trajectory = trajectory
+        self.event = None
         self.maneuver_report = maneuver_report
+        self.accel_diagnostics = None
         self.adcs = None
         self.rpo = None
 
@@ -98,7 +101,9 @@ class _DummyNativeSpacecraftResult:
         return {
             "id": self.id,
             "trajectory": self.trajectory,
+            "event": self.event,
             "maneuver_report": self.maneuver_report,
+            "accel_diagnostics": self.accel_diagnostics,
             "adcs": self.adcs,
             "rpo": self.rpo,
         }
@@ -215,6 +220,31 @@ class TestSimulationRun:
         assert run["sat"].adcs is None
         assert run["sat"].rpo is None
         assert not hasattr(run["sat"], "comms")
+
+    def test_event_and_diagnostics_survive_unified_result_boundary(self):
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
+
+        run = simulation.run(
+            time_span=(0, ONE_ORBIT),
+            num_points=200,
+            event=EventConfig(
+                "plane_crossing",
+                event_component=0,
+                event_value=0.0,
+                direction=-1,
+            ),
+            diagnostics=AccelerationDiagnosticsConfig(enabled=True, max_points=5000),
+        )
+
+        sat = run["sat"]
+        assert sat.event is not None
+        assert sat.event.time > 0.0
+        assert sat.accel_diagnostics is not None
+        assert sat.accel_diagnostics.n_samples > 0
+        as_dict = sat.to_dict()
+        assert as_dict["event"]["time"] == sat.event.time
+        assert as_dict["accel_diagnostics"]["term_ids"] == sat.accel_diagnostics.term_ids
 
     def test_multi_spacecraft_returns_each_mixed_output(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())

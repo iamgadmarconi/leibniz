@@ -544,6 +544,7 @@ class RpoSimulation:
         self._fsw: dict | None = None
         self._phases: list[dict] | None = None
         self._abort: dict | None = None
+        self._run: dict | None = None
 
     # ── Builder setters ───────────────────────────────────────────────────
 
@@ -702,11 +703,29 @@ class RpoSimulation:
         self._abort = policy.to_dict()
         return self
 
+    def run_options(
+        self,
+        tick_count: int,
+        seed: int = 0,
+        t_start_s: float = 0.0,
+        integrator: dict | None = None,
+    ) -> RpoSimulation:
+        """Set run controls for attach-ready unified simulation specs."""
+        run: dict = {
+            "t_start_s": float(t_start_s),
+            "tick_count": int(tick_count),
+            "seed": int(seed),
+        }
+        if integrator is not None:
+            run["integrator"] = dict(integrator)
+        self._run = run
+        return self
+
     # ── Spec assembly and execution ───────────────────────────────────────
 
     def to_spec_dict(
         self,
-        tick_count: int,
+        tick_count: int | None = None,
         t_start_s: float = 0.0,
         seed: int = 0,
         integrator: dict | None = None,
@@ -721,6 +740,7 @@ class RpoSimulation:
                 ("target", self._target),
                 ("fsw", self._fsw),
                 ("phases", self._phases),
+                ("run", self._run if tick_count is None else True),
             )
             if value is None
         ]
@@ -739,13 +759,16 @@ class RpoSimulation:
             chaser["carry_mass"] = True
         if self._truth_magnetic_field is not None:
             chaser["truth_magnetic_field"] = self._truth_magnetic_field
-        run: dict = {
-            "t_start_s": float(t_start_s),
-            "tick_count": int(tick_count),
-            "seed": int(seed),
-        }
-        if integrator is not None:
-            run["integrator"] = dict(integrator)
+        if tick_count is None:
+            run = copy.deepcopy(self._run)
+        else:
+            run = {
+                "t_start_s": float(t_start_s),
+                "tick_count": int(tick_count),
+                "seed": int(seed),
+            }
+            if integrator is not None:
+                run["integrator"] = dict(integrator)
         spec: dict = {
             "target": self._target,
             "chaser": chaser,

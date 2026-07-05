@@ -35,8 +35,16 @@ class SpacecraftSimulationResult:
         return self._native_result.trajectory
 
     @property
+    def event(self):
+        return self._native_result.event
+
+    @property
     def maneuver_report(self):
         return self._native_result.maneuver_report
+
+    @property
+    def accel_diagnostics(self):
+        return self._native_result.accel_diagnostics
 
     @property
     def adcs(self):

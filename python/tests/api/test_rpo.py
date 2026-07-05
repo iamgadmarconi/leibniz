@@ -122,6 +122,18 @@ def build_sim(
     )
 
 
+def test_run_options_make_builder_attach_ready() -> None:
+    spec = build_sim().run_options(tick_count=TICK_COUNT, seed=SEED).to_spec_dict()
+
+    assert spec["run"]["tick_count"] == TICK_COUNT
+    assert spec["run"]["seed"] == SEED
+
+
+def test_to_spec_dict_without_run_options_names_missing_run_block() -> None:
+    with pytest.raises(ValueError, match="run"):
+        build_sim().to_spec_dict()
+
+
 @pytest.fixture(scope="module")
 def canonical_result() -> RpoResult:
     return build_sim().run(tick_count=TICK_COUNT, seed=SEED)

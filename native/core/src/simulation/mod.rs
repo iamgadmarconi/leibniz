@@ -14,9 +14,11 @@ pub use comms::SimulationRunCommsAdapter;
 use crate::{
     adcs::{AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService},
     dynamics::{
+        dynamics::perturbations::AccelDiagnostics,
         maneuvers::types::ManeuverPlan,
         propagation::{
-            ManeuverExecutionReport, PropagationOptions, PropagationRequest, PropagationService,
+            EventOutcome, ManeuverExecutionReport, PropagationOptions, PropagationRequest,
+            PropagationService,
         },
         rpo::{RpoSimulationRequest, RpoSimulationResponse, RpoSimulationService},
         trajectory::Trajectory,
@@ -251,7 +253,9 @@ impl Validatable for SimulationSpec {
 pub struct SpacecraftRun {
     id: SimulatedObjectId,
     trajectory: Trajectory,
+    event: Option<EventOutcome>,
     maneuver_report: Option<ManeuverExecutionReport>,
+    accel_diagnostics: Option<AccelDiagnostics>,
     adcs: Option<AocsSimulationResponse>,
     rpo: Option<RpoSimulationResponse>,
 }
@@ -267,9 +271,19 @@ impl SpacecraftRun {
         &self.trajectory
     }
 
+    /// Propagation event outcome for this object, when requested and triggered.
+    pub fn event(&self) -> Option<&EventOutcome> {
+        self.event.as_ref()
+    }
+
     /// Maneuver report for this object, when a plan was executed.
     pub fn maneuver_report(&self) -> Option<&ManeuverExecutionReport> {
         self.maneuver_report.as_ref()
+    }
+
+    /// Propagation acceleration diagnostics for this object, when requested.
+    pub fn accel_diagnostics(&self) -> Option<&AccelDiagnostics> {
+        self.accel_diagnostics.as_ref()
     }
 
     /// ADCS/AOCS telemetry for this object, when requested.
@@ -327,7 +341,9 @@ impl SimulationService {
             results.push(SpacecraftRun {
                 id,
                 trajectory: response.trajectory,
+                event: response.event,
                 maneuver_report: response.maneuver_report,
+                accel_diagnostics: response.accel_diagnostics,
                 adcs,
                 rpo,
             });

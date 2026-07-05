@@ -31,7 +31,7 @@ use crate::{
             spacecraft::{PySpacecraftSpec, PySpacecraftState},
         },
         rpo::result::PyRpoResult,
-        runtime::result::ManeuverExecutionReport,
+        runtime::result::{AccelerationDiagnostics, ManeuverExecutionReport, PyEventOutcome},
     },
 };
 
@@ -142,7 +142,9 @@ impl SimulationSpacecraft {
 pub struct SpacecraftSimulationResult {
     pub(crate) id: String,
     pub(crate) trajectory: Trajectory,
+    pub(crate) event: Option<PyEventOutcome>,
     pub(crate) maneuver_report: Option<ManeuverExecutionReport>,
+    pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
     pub(crate) adcs: Option<PyAdcsResult>,
     pub(crate) rpo: Option<PyRpoResult>,
 }
@@ -160,8 +162,18 @@ impl SpacecraftSimulationResult {
     }
 
     #[getter]
+    fn event(&self) -> Option<PyEventOutcome> {
+        self.event.clone()
+    }
+
+    #[getter]
     fn maneuver_report(&self) -> Option<ManeuverExecutionReport> {
         self.maneuver_report.clone()
+    }
+
+    #[getter]
+    fn accel_diagnostics(&self) -> Option<AccelerationDiagnostics> {
+        self.accel_diagnostics.clone()
     }
 
     #[getter]
@@ -189,6 +201,18 @@ impl SpacecraftSimulationResult {
             d.set_item("maneuver_report", report.to_dict(py)?)?;
         } else {
             d.set_item("maneuver_report", py.None())?;
+        }
+        if let Some(event) = &self.event {
+            let event = Py::new(py, event.clone())?;
+            d.set_item("event", event.bind(py).call_method0("to_dict")?)?;
+        } else {
+            d.set_item("event", py.None())?;
+        }
+        if let Some(diag) = &self.accel_diagnostics {
+            let diag = Py::new(py, diag.clone())?;
+            d.set_item("accel_diagnostics", diag.bind(py).call_method0("to_dict")?)?;
+        } else {
+            d.set_item("accel_diagnostics", py.None())?;
         }
         if let Some(adcs) = &self.adcs {
             let adcs = Py::new(py, adcs.clone())?;
@@ -219,10 +243,15 @@ impl SpacecraftSimulationResult {
         Ok(Self {
             id: run.id().as_str().to_string(),
             trajectory: Trajectory::from_core(run.trajectory().clone())?,
+            event: run.event().cloned().map(PyEventOutcome::from_core),
             maneuver_report: run
                 .maneuver_report()
                 .cloned()
                 .map(ManeuverExecutionReport::from_core),
+            accel_diagnostics: run
+                .accel_diagnostics()
+                .cloned()
+                .map(AccelerationDiagnostics::from_core),
             adcs: run.adcs().cloned().map(PyAdcsResult::from_response),
             rpo: run.rpo().cloned().map(PyRpoResult::from_response),
         })

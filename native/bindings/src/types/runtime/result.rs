@@ -226,7 +226,9 @@ impl PyEventOutcome {
 }
 
 impl PyEventOutcome {
-    fn from_core(event: native_core::dynamics::propagation::service::EventOutcome) -> Self {
+    pub(crate) fn from_core(
+        event: native_core::dynamics::propagation::service::EventOutcome,
+    ) -> Self {
         Self {
             time: event.time,
             state: event.state,
