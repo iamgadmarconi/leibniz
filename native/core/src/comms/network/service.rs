@@ -30,8 +30,34 @@
 //!   single rounding point; the EXACT `==` conservation identity
 //!   (`initial_in_transit + generated == delivered + in_transit_end +
 //!   dropped`) holds on the reported series — no tolerance.
-//! - No `Duplex`, no power, no antenna contention in the N-node layer
-//!   (N4): each directed edge is independent — FDD semantics.
+//! - FROZEN N4 semantics (this service composes the P1/P2/P3 seams):
+//!   per-edge `Duplex` is applied STATICALLY at capacity-lowering time
+//!   (`graph::lower_capacities`, with the reverse-pair rule
+//!   `graph::validate_duplexes` fired at topology build; the
+//!   allocation flows through the single-home
+//!   `allocated_transmit_time_s` BEFORE the `bits_per_step` floor —
+//!   never a new rounding point). Per-node C7 power gates every
+//!   SPACECRAFT transmit edge DYNAMICALLY inside the march
+//!   (`power::NetworkPowerInput` into `NetworkFlowSim`; ground Tx is
+//!   UNGATED by the frozen convention, the battery starts FULL, and
+//!   the solar series is precomputed HERE on the shared grid — the C6
+//!   rule (f) generalized: the node trajectory is read from the
+//!   LOWEST-INDEX incident edge's node-side embedded request, must be
+//!   central-body-centered (`FrameOrigin::CentralBody`), and the
+//!   central body is the occulting body). (Tx node x Rx antenna)
+//!   contention runs at THIS seam: one `TxRxOpportunity` per (edge,
+//!   COMPOSED gate window — the manual `schedule` intersection when
+//!   present, else the RAW RF-feasible windows) for every edge whose
+//!   Rx node is declared in `contention.receivers` (the FROZEN opt-in
+//!   v1 pool — edges toward undeclared receivers bypass the scheduler
+//!   unchanged), rates from the C4 contact series (the single-home C8
+//!   `window_mean_peak_rates` derivation), priority = the edge's
+//!   `priority`, `source_index` = the edge index; the P3
+//!   `GreedyTxRxScheduler` places them, then each contended edge's
+//!   gate windows are intersected with the contacts placed FOR THAT
+//!   EDGE (attributed via `source_index` — parallel same-endpoint
+//!   edges never alias) through the single-home `intersect_windows`
+//!   (both gates compose; report windows stay RAW).
 //! - Relay reconciliation (FROZEN): a C5 bent-pipe `RelayPath` = ONE
 //!   composed zero-buffer instant-forward edge lowered from the C5
 //!   relay budget (source to ground, rate series = the relay-path
@@ -43,28 +69,45 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    analysis::access::AccessWindow,
+    analysis::access::{AccessWindow, StateProvider},
     comms::{
-        contacts::{ContactRequest, ContactService},
-        crosslink::{CrosslinkContactRequest, CrosslinkContactService},
+        contacts::{ContactRequest, ContactResult, ContactService},
+        crosslink::{CrosslinkContactRequest, CrosslinkContactResult, CrosslinkContactService},
         intervals::intersect_windows,
         link::{budget::LinkDirection, service::sample_count},
         network::{
-            channel::{ChannelGrid, DirectedChannel, channel_from_contact, channel_from_crosslink},
+            channel::{
+                ChannelGrid, DirectedChannel, Duplex, channel_from_contact, channel_from_crosslink,
+            },
             graph::{
                 NetworkNodeSpec, NetworkTopology, TrafficDemand, contact_plan, lower_capacities,
+                validate_duplexes,
             },
+            link::LinkEnd,
             netflow::{
                 DeliveryLatency, NetworkFlowInput, NetworkFlowOutput, NetworkFlowSim,
                 NodeDestinationSeries,
             },
             node::{BufferSpec, NodeId, NodeKind},
+            power::{NetworkPowerInput, NodePowerModel, NodePowerSeries},
             routing::{
                 ContactGraphRoutingPolicy, GreedyPolicy, MinCostMaxFlowPolicy, RoutingPolicy,
             },
         },
-        simulation::{flow::MAX_DATA_FLOW_SAMPLES, profile::DataGenerationProfile},
+        scheduling::{
+            batch::window_mean_peak_rates,
+            txrx::{
+                GreedyTxRxScheduler, RxAntennaCapacity, TxRxOpportunity, TxRxRejectedOpportunity,
+                TxRxSchedule, TxRxScheduledContact,
+            },
+        },
+        simulation::{
+            flow::MAX_DATA_FLOW_SAMPLES, power::solar_input_w, profile::DataGenerationProfile,
+        },
     },
+    dynamics::trajectory::Trajectory,
+    environment::frames::FrameOrigin,
+    mission::power::PowerSubsystem,
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
@@ -128,6 +171,19 @@ pub struct NetworkEdgeRequest {
     /// `intersect_windows` intersection with the RAW windows (report
     /// windows stay RAW). `None` means ungated by schedule.
     pub schedule: Option<Vec<(f64, f64)>>,
+    /// Duplex scheme of this directed edge (SCAFFOLD-FROZEN N4 shape,
+    /// owner: P4-network-service-integration; default `Duplex::Fdd` —
+    /// the N3-neutral value). `HalfDuplex` follows the FROZEN N4
+    /// reading: `downlink_share` is THIS edge's own transmit-time
+    /// fraction of the shared step when BOTH directions are closed
+    /// (the reverse edge must also declare `HalfDuplex`; the shares'
+    /// sum at most 1.0 — `graph::validate_duplexes`).
+    pub duplex: Duplex,
+    /// Contention processing priority of this edge (SCAFFOLD-FROZEN N4
+    /// shape, owner: P4-network-service-integration; higher schedules
+    /// first). IGNORED without a request-level `contention` block;
+    /// default `0.0`.
+    pub priority: f64,
 }
 
 /// One node of the network request: caller-chosen id, kind, and its
@@ -146,6 +202,18 @@ pub struct NetworkNodeRequest {
     /// Per-destination buffer specs, keyed by final-destination node
     /// id.
     pub buffers: Vec<(String, BufferSpec)>,
+    /// Optional C7 power subsystem gating this node's transmit edges
+    /// (SCAFFOLD-FROZEN N4 shape, owner:
+    /// P4-network-service-integration; the `mission/power.rs` type —
+    /// never a new power model). `Spacecraft` nodes ONLY: validation
+    /// rejects it on Ground/Relay nodes (ground Tx is UNGATED by the
+    /// FROZEN convention). Every Tx edge of a powered node must
+    /// resolve a transmit-load entry in `subsystem.loads()` by the
+    /// edge's Tx-side transmitter name; the solar series is
+    /// precomputed from the node's trajectory read off its
+    /// LOWEST-INDEX incident edge (central-body-centered — the C6
+    /// rule (f) precedent). `None` means ungated.
+    pub power: Option<PowerSubsystem>,
 }
 
 /// One traffic demand of the network request: origin, final
@@ -163,6 +231,48 @@ pub struct NetworkDemandRequest {
     pub destination: String,
     /// Generation profile at the origin.
     pub generation: DataGenerationProfile,
+}
+
+/// One receiving node's antenna capacity in the contention block: the
+/// P3 `RxAntennaCapacity` request mirror.
+///
+/// SCAFFOLD-FROZEN N4 shape (owner: P4-network-service-integration).
+#[derive(Debug, Clone)]
+pub struct NetworkReceiverRequest {
+    /// Receiving node id (must name a registered node).
+    pub node: String,
+    /// Number of independently steerable antennas
+    /// (simultaneous-contact capacity; 1..=`MAX_ANTENNA_COUNT`).
+    pub antenna_count: usize,
+    /// Pre-contact setup gap, seconds (finite, >= 0).
+    pub setup_s: f64,
+    /// Post-contact teardown gap, seconds (finite, >= 0).
+    pub teardown_s: f64,
+}
+
+/// Optional (Tx node x Rx antenna) contention block: when present, one
+/// `TxRxOpportunity` per (edge, composed gate window — the manual
+/// `schedule` intersection when present, else the RAW RF-feasible
+/// windows) is built for every edge whose RECEIVING node is declared
+/// below (the FROZEN opt-in v1 pool — edges toward undeclared
+/// receivers bypass the scheduler with their gates unchanged, and the
+/// Tx-node exclusivity rule applies among contended edges only), the
+/// P3 `GreedyTxRxScheduler` places them, and each contended edge's
+/// gate windows are intersected with the contacts placed for THAT edge
+/// (attributed by edge index — parallel same-endpoint edges never
+/// share contacts; both gates compose; report windows stay RAW; a
+/// contended edge whose every opportunity is rejected never opens).
+///
+/// SCAFFOLD-FROZEN N4 shape (owner: P4-network-service-integration).
+#[derive(Debug, Clone)]
+pub struct NetworkContentionRequest {
+    /// Receiving nodes under antenna contention (registered node ids,
+    /// at most one entry per node).
+    pub receivers: Vec<NetworkReceiverRequest>,
+    /// Optional trimming floor, seconds (finite, > 0): blocked
+    /// opportunities may be shortened to the free capacity, but never
+    /// below this floor. `None` disables trimming.
+    pub min_contact_s: Option<f64>,
 }
 
 /// Validated-input request for one multi-hop comms network simulation.
@@ -186,6 +296,11 @@ pub struct CommsNetworkSimulationRequest {
     /// `(0.0, 1.0]` (the FROZEN throughput convention — the C6 rule
     /// (e)), applied to every edge's rate series.
     pub overhead_efficiency: f64,
+    /// Optional (Tx node x Rx antenna) contention block
+    /// (SCAFFOLD-FROZEN N4 shape, owner:
+    /// P4-network-service-integration). `None` means no antenna
+    /// contention — the N3-neutral value.
+    pub contention: Option<NetworkContentionRequest>,
 }
 
 /// The shared grid scalars of one embedded engine request: `(time_span,
@@ -218,6 +333,8 @@ fn validate_edge_request(
         to,
         contact,
         schedule,
+        duplex,
+        priority,
     } = request;
 
     // (d1) Endpoint ids build valid NodeIds (non-empty — the
@@ -282,11 +399,31 @@ fn validate_edge_request(
         }
     }
 
+    // (d4) The N4 per-edge fields: the duplex flag validates its own
+    //      share bounds here (`Duplex::validate` — the reverse-pair
+    //      rule needs the built topology and fires in
+    //      `graph::validate_duplexes` at topology build); the
+    //      contention priority must be finite (it feeds the FROZEN
+    //      total processing order, where a NaN would poison the
+    //      comparator chain).
+    duplex.validate().map_err(|err| {
+        LeibnizError::validation(format!(
+            "network multihop simulation edges[{index}].duplex: {err}"
+        ))
+    })?;
+    if !priority.is_finite() {
+        return Err(LeibnizError::validation(format!(
+            "network multihop simulation edges[{index}].priority must be finite, \
+             got {priority}"
+        )));
+    }
     Ok(NetworkEdgeRequest {
         from,
         to,
         contact,
         schedule,
+        duplex,
+        priority,
     })
 }
 
@@ -327,7 +464,29 @@ impl Validatable for CommsNetworkSimulationRequest {
     /// - (h) `sim_step_s`, when `Some(dt)` (the C6 rule (d) verbatim):
     ///   `dt` finite and strictly positive, and the derived sim sample
     ///   count over the shared span (single-home grid-snap
-    ///   [`sample_count`]) at most [`MAX_DATA_FLOW_SAMPLES`].
+    ///   [`sample_count`]) at most [`MAX_DATA_FLOW_SAMPLES`];
+    /// - (i) per powered node (the N4 rule, mirroring the C6 rule
+    ///   (f)): the [`PowerSubsystem`] re-validates (defense in depth);
+    ///   the node kind is `Spacecraft` (ground Tx is UNGATED by the
+    ///   FROZEN convention — a power block on a ground node is
+    ///   rejected loudly); every Tx edge from the node resolves a
+    ///   transmit-load entry in `subsystem.loads()` by the edge's
+    ///   Tx-side transmitter name (the error names the transmitter);
+    ///   the node has at least one incident edge and the node-side
+    ///   trajectory of the LOWEST-INDEX incident edge (ground edge:
+    ///   the spacecraft trajectory; crosslink: the tx/rx end by
+    ///   endpoint id) is central-body-centered
+    ///   (`FrameOrigin::CentralBody` — the solar precompute reads it);
+    /// - (j) the optional contention block: at least one receiver;
+    ///   every receiver names a registered node, at most once;
+    ///   `min_contact_s`, when present, validates through the
+    ///   single-home `GreedyTxRxScheduler::with_trimming` rule (finite
+    ///   and strictly positive); each receiver validates through the
+    ///   P3 [`RxAntennaCapacity`] rules.
+    ///
+    /// The N4 duplex fields validate per edge inside rule (d) (see
+    /// [`validate_edge_request`] rule (d4)); the reverse-pair rule is
+    /// `graph::validate_duplexes` at topology build.
     fn validate(self) -> LeibnizResult<Validated<Self>> {
         let Self {
             nodes,
@@ -336,6 +495,7 @@ impl Validatable for CommsNetworkSimulationRequest {
             policy,
             sim_step_s,
             overhead_efficiency,
+            contention,
         } = self;
 
         // (a) At least one demand.
@@ -481,6 +641,135 @@ impl Validatable for CommsNetworkSimulationRequest {
             }
         }
 
+        // (i) Per-node power rules (the N4 rule, mirroring the C6 rule
+        //     (f)): subsystem re-validation, Spacecraft-only, Tx-edge
+        //     transmit-load resolution, and the central-body-centered
+        //     node trajectory read off the lowest-index incident edge.
+        for (i, node) in nodes.iter().enumerate() {
+            let Some(subsystem) = &node.power else {
+                continue;
+            };
+            // (i1) The subsystem re-validates (defense in depth — the
+            //      request fields are public).
+            subsystem.validate().map_err(|err| {
+                LeibnizError::validation(format!(
+                    "network multihop simulation nodes[{i}].power: {err}"
+                ))
+            })?;
+            // (i2) Spacecraft nodes ONLY: ground Tx is UNGATED by the
+            //      FROZEN convention, so a ground power block would be
+            //      silently meaningless — reject it loudly instead.
+            if node.kind != NodeKind::Spacecraft {
+                return Err(LeibnizError::validation(format!(
+                    "network multihop simulation nodes[{i}].power is supported on \
+                     Spacecraft nodes only (ground Tx is ungated by the frozen \
+                     convention), got kind {:?} for node '{}'",
+                    node.kind, node.id
+                )));
+            }
+            // (i3) Every Tx edge of the powered node must resolve a
+            //      transmit-load entry by its Tx-side transmitter name
+            //      (the C6 rule (f4) generalized per edge).
+            for (e, edge) in edges.iter().enumerate() {
+                if edge.from != node.id {
+                    continue;
+                }
+                let transmitter = edge_transmitter_name(&edge.contact);
+                if subsystem.loads().transmit_load_w(transmitter).is_none() {
+                    return Err(LeibnizError::validation(format!(
+                        "network multihop simulation nodes[{i}].power loads carry no \
+                         transmit load entry for transmitter '{transmitter}' \
+                         (edges[{e}] transmits from node '{}'): the mission/power.rs \
+                         LoadSpec must key it",
+                        node.id
+                    )));
+                }
+            }
+            // (i4) The node trajectory feeding the solar precompute is
+            //      read from the LOWEST-INDEX incident edge's node-side
+            //      embedded request and must be central-body-centered
+            //      (the C6 rule (f) precedent — the central body is the
+            //      occulting body).
+            let Some((e, edge)) = edges
+                .iter()
+                .enumerate()
+                .find(|(_, edge)| edge.from == node.id || edge.to == node.id)
+            else {
+                return Err(LeibnizError::validation(format!(
+                    "network multihop simulation nodes[{i}].power needs at least one \
+                     incident edge on node '{}' (the node trajectory for the solar \
+                     precompute is read from the lowest-index incident edge's \
+                     embedded request)",
+                    node.id
+                )));
+            };
+            let trajectory = node_side_trajectory(edge, node.id.as_str(), e)?;
+            let origin = &trajectory.frame().origin;
+            if !matches!(origin, FrameOrigin::CentralBody(_)) {
+                return Err(LeibnizError::validation(format!(
+                    "network multihop simulation nodes[{i}].power needs a \
+                     central-body-centered node trajectory \
+                     (FrameOrigin::CentralBody) on edges[{e}], got frame origin \
+                     {origin:?}"
+                )));
+            }
+        }
+
+        // (j) The optional contention block, in check order: (j1) at
+        //     least one receiver; (j2) registration + uniqueness per
+        //     receiver; (j3) the trimming floor (through the
+        //     single-home with_trimming rule); (j4) the P3 capacity
+        //     rules per receiver.
+        if let Some(contention) = &contention {
+            // (j1) An empty contention block gates nothing.
+            if contention.receivers.is_empty() {
+                return Err(LeibnizError::validation(
+                    "network multihop simulation contention.receivers must carry at \
+                     least one receiver (an empty contention block gates nothing — \
+                     omit the block instead)",
+                ));
+            }
+            // (j2) Every receiver names a registered node, at most
+            //      once.
+            let registered: BTreeSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
+            for (r, receiver) in contention.receivers.iter().enumerate() {
+                if !registered.contains(receiver.node.as_str()) {
+                    return Err(LeibnizError::validation(format!(
+                        "network multihop simulation contention.receivers[{r}].node \
+                         '{}' must name a registered node",
+                        receiver.node
+                    )));
+                }
+                if !seen.insert(receiver.node.as_str()) {
+                    return Err(LeibnizError::validation(format!(
+                        "network multihop simulation contention.receivers[{r}].node \
+                         '{}' is a duplicate receiver entry (at most one per node)",
+                        receiver.node
+                    )));
+                }
+            }
+            // (j3) The trimming floor: finite and strictly positive —
+            //      THE with_trimming rule, never re-derived.
+            if let Some(min_contact_s) = contention.min_contact_s {
+                GreedyTxRxScheduler::with_trimming(min_contact_s).map_err(|err| {
+                    LeibnizError::validation(format!(
+                        "network multihop simulation contention.min_contact_s: {err}"
+                    ))
+                })?;
+            }
+            // (j4) The P3 capacity rules (antenna count within the
+            //      single-home resource cap, finite non-negative
+            //      setup/teardown gaps).
+            for (r, receiver) in contention.receivers.iter().enumerate() {
+                rx_antenna_capacity(receiver).validate().map_err(|err| {
+                    LeibnizError::validation(format!(
+                        "network multihop simulation contention.receivers[{r}]: {err}"
+                    ))
+                })?;
+            }
+        }
+
         Ok(Validated::new(Self {
             nodes,
             edges,
@@ -488,6 +777,7 @@ impl Validatable for CommsNetworkSimulationRequest {
             policy,
             sim_step_s,
             overhead_efficiency,
+            contention,
         }))
     }
 }
@@ -519,6 +809,46 @@ pub struct NetworkEdgeReport {
     pub transferred_bits_step: Vec<u64>,
     /// Number of RAW contact windows.
     pub pass_count: usize,
+    /// Duplex scheme echo of the request edge (SCAFFOLD-FROZEN N4
+    /// shape, owner: P4-network-service-integration).
+    pub duplex: Duplex,
+}
+
+/// Per-powered-node power report: the P2 `NodePowerSeries` telemetry
+/// plus the summary scalars.
+///
+/// SCAFFOLD-FROZEN N4 shape (owner: P4-network-service-integration).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetworkNodePowerReport {
+    /// The powered node (id echo).
+    pub node: NodeId,
+    /// Battery energy at each sim sample, Wh (state-at-sample;
+    /// starts FULL — the frozen C7 v1 convention).
+    pub battery_wh: Vec<f64>,
+    /// Actual total load drawn during each step, W.
+    pub total_load_w: Vec<f64>,
+    /// Per-step transmit-suppression flag (gate OFF with a non-zero
+    /// would-be transmit load and forwardable bits).
+    pub transmit_suppressed: Vec<bool>,
+    /// Minimum battery energy over the series, Wh.
+    pub min_battery_wh: f64,
+    /// Number of steps with `transmit_suppressed[i] == true`.
+    pub transmit_suppressed_steps: usize,
+}
+
+/// The contention schedule report: the P3 txrx schedule (scheduled and
+/// rejected contacts) plus the strategy id.
+///
+/// SCAFFOLD-FROZEN N4 shape (owner: P4-network-service-integration).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetworkScheduleReport {
+    /// Scheduled Tx-to-Rx contacts, in the frozen processing order.
+    pub contacts: Vec<TxRxScheduledContact>,
+    /// Rejected opportunities with reasons, same order.
+    pub rejected: Vec<TxRxRejectedOpportunity>,
+    /// Stable scheduler strategy id (`"greedy-txrx-v1"` —
+    /// deterministic-replay provenance).
+    pub strategy_id: String,
 }
 
 /// Scalar summary of one network simulation: per-destination dropped
@@ -564,6 +894,14 @@ pub struct CommsNetworkSimulationResponse {
     /// Per-destination delivery-latency totals (the P2 types re-used,
     /// deterministic destination order).
     pub latency: Vec<DeliveryLatency>,
+    /// Per-powered-node power reports (SCAFFOLD-FROZEN N4 shape,
+    /// owner: P4-network-service-integration); EMPTY when no node
+    /// carries a power block.
+    pub power: Vec<NetworkNodePowerReport>,
+    /// The contention schedule report (SCAFFOLD-FROZEN N4 shape,
+    /// owner: P4-network-service-integration); `None` when the request
+    /// carries no contention block.
+    pub schedule: Option<NetworkScheduleReport>,
     /// Scalar summary (per-destination drops + the EXACT conservation
     /// totals).
     pub summary: CommsNetworkSimulationSummary,
@@ -587,17 +925,56 @@ struct SharedScalars {
     overhead_efficiency: f64,
 }
 
-/// Per-edge data prepared BEFORE the topology build: the RAW response
-/// windows (report windows; `pass_count` counts them) and the lowered
-/// directed channel (moved into the topology; the reports read it back
-/// from `topology.edges`).
+/// Per-edge data prepared BEFORE the contention pass and the topology
+/// build: the RAW response windows (report windows; `pass_count` counts
+/// them), the composed gate windows so far (manual C8 schedule only —
+/// the N4 contention pass intersects further), the generic
+/// `(t_et_s, rate_bps)` sample view the contention pass reduces
+/// opportunity rates from, and the live engine result (the channel
+/// lowering is DEFERRED until the final gate is known — with no
+/// contention the lowering inputs are identical to N3, bit-for-bit).
 struct PreparedEdge {
-    /// RAW contact/crosslink windows (the schedule gate never rewrites
-    /// them).
+    /// Transmitting node.
+    from: NodeId,
+    /// Receiving node.
+    to: NodeId,
+    /// RAW contact/crosslink windows (no gate ever rewrites them).
     windows: Vec<AccessWindow>,
-    /// The lowered directed channel (capacity + drain-eligibility
-    /// gate).
-    channel: DirectedChannel,
+    /// Gate windows composed so far: `None` = the RAW windows (the
+    /// schedule-free path, bit-identical), `Some` = the manual C8
+    /// schedule intersection (and, after the contention pass, the
+    /// scheduled-contact intersection on top).
+    gate_windows: Option<Vec<AccessWindow>>,
+    /// The generic `(t_et_s, rate_bps)` sample view of the engine
+    /// series (the FROZEN C8 per-sample rule: the C4 modem achieved
+    /// rate when present, else the fallback) — the contention pass
+    /// reduces per-gate-window opportunity rates from it through the
+    /// single-home `window_mean_peak_rates`.
+    samples: Vec<(f64, f64)>,
+    /// The FROZEN modem-absent fallback rate (`link.bit_rate_bps`) —
+    /// the reduction's defensive empty-series fallback.
+    fallback_rate_bps: f64,
+    /// The live engine result + lowering scalars (consumed by
+    /// [`lower_prepared`] once the final gate is composed).
+    engine: PreparedEngine,
+}
+
+/// The engine result one prepared edge lowers from (kept alive past the
+/// contention pass; capacity comes ONLY from these engines' C1-C5
+/// chains).
+enum PreparedEngine {
+    /// C2 ground contact result (direction READ from the request).
+    Ground {
+        result: ContactResult,
+        fallback_rate_bps: f64,
+        direction: LinkDirection,
+    },
+    /// C5 crosslink result (direction hard-set `Crosslink` by the
+    /// lowering).
+    Crosslink {
+        result: CrosslinkContactResult,
+        fallback_rate_bps: f64,
+    },
 }
 
 /// FROZEN C8 schedule gate windows (the C6 step 5-pre verbatim —
@@ -619,19 +996,85 @@ fn schedule_gate_windows(
     schedule.map(|intervals| {
         let schedule_windows: Vec<AccessWindow> = intervals
             .iter()
-            .map(|&(start_et, end_et)| AccessWindow {
-                start_epoch_et: start_et,
-                end_epoch_et: end_et,
-                duration_s: end_et - start_et,
-                tca_epoch_et: start_et,
-                tca_range_km: 0.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            })
+            .map(|&(start_et, end_et)| interval_window(start_et, end_et))
             .collect();
         intersect_windows(raw_windows, &schedule_windows)
     })
+}
+
+/// Lift one absolute `(start, end)` interval into an [`AccessWindow`]
+/// gate value (the ONE in-file lift shared by the manual C8 schedule
+/// and the N4 txrx scheduled contacts): the tca fields are placeholders
+/// — the single-home `intersect_windows` inherits tca from its a-side
+/// (the REAL windows), so these never surface.
+fn interval_window(start_et: f64, end_et: f64) -> AccessWindow {
+    AccessWindow {
+        start_epoch_et: start_et,
+        end_epoch_et: end_et,
+        duration_s: end_et - start_et,
+        tca_epoch_et: start_et,
+        tca_range_km: 0.0,
+        max_elevation_rad: None,
+        observer_id: None,
+        target_id: None,
+    }
+}
+
+/// The Tx-side transmitter name of one edge (the N4 power rule (i3)
+/// lookup key): a Ground edge transmits through `link.transmitter`
+/// (spacecraft transmitter on a downlink, ground transmitter on an
+/// uplink — a powered node is a spacecraft, so a resolved lookup is
+/// always the spacecraft chain), a Crosslink edge through the C5
+/// `link.transmitter` tx-end chain.
+fn edge_transmitter_name(contact: &NetworkEdgeContactRequest) -> &str {
+    match contact {
+        NetworkEdgeContactRequest::Ground(request) => &request.link.transmitter,
+        NetworkEdgeContactRequest::Crosslink(request) => &request.link.transmitter,
+    }
+}
+
+/// The node-side trajectory of one edge incident to `node_id` (the N4
+/// power rule (i4) / solar-precompute read; `index` names the edge in
+/// rejections): a Ground edge carries exactly one trajectory — the
+/// spacecraft side, which IS the powered node's side (power attaches to
+/// Spacecraft nodes only); a Crosslink edge resolves the tx/rx end by
+/// the endpoint id, and a ground-terminal end there is rejected loudly
+/// (no trajectory to read states from).
+fn node_side_trajectory<'a>(
+    edge: &'a NetworkEdgeRequest,
+    node_id: &str,
+    index: usize,
+) -> LeibnizResult<&'a Trajectory> {
+    match &edge.contact {
+        NetworkEdgeContactRequest::Ground(request) => Ok(&request.link.trajectory),
+        NetworkEdgeContactRequest::Crosslink(request) => {
+            let (end, side) = if edge.from == node_id {
+                (&request.link.tx, "tx")
+            } else {
+                (&request.link.rx, "rx")
+            };
+            match end {
+                LinkEnd::SpacecraftAntenna { trajectory, .. } => Ok(trajectory),
+                LinkEnd::GroundTerminal { .. } => Err(LeibnizError::validation(format!(
+                    "network multihop simulation edges[{index}] crosslink {side} end \
+                     incident to powered node '{node_id}' must be a spacecraft end \
+                     (a trajectory to read power states from), got a ground terminal"
+                ))),
+            }
+        }
+    }
+}
+
+/// The P3 [`RxAntennaCapacity`] of one contention receiver request
+/// (the request mirror mapped 1:1; `node` becomes the scheduler's
+/// `rx_id`).
+fn rx_antenna_capacity(receiver: &NetworkReceiverRequest) -> RxAntennaCapacity {
+    RxAntennaCapacity {
+        rx_id: receiver.node.clone(),
+        antenna_count: receiver.antenna_count,
+        setup_s: receiver.setup_s,
+        teardown_s: receiver.teardown_s,
+    }
 }
 
 /// Defensive series-length grid check (the C6 step-4 contract, shared
@@ -657,16 +1100,18 @@ fn check_series_grid(series_len: usize, scalars: SharedScalars, index: usize) ->
     Ok(())
 }
 
-/// Lower one edge onto the shared grid (steps 2-4 of
+/// Prepare one edge (steps 2-4a of
 /// [`CommsNetworkSimulationService::simulate`]): run the C2 contact /
 /// C5 crosslink engine (capacity ONLY from the C1-C5 chain — never
-/// reimplemented), check the grid contract, compose the C8 schedule
-/// gate windows, and build the [`DirectedChannel`] via
-/// `channel_from_contact` / `channel_from_crosslink`. The Ground path
-/// READS the edge direction from `link.direction`; the crosslink path
-/// hard-sets `Crosslink` inside the P1 lowering. `fallback_rate_bps =
-/// link.bit_rate_bps` (the raw information bit rate, FER `0.0` — the
-/// FROZEN modem-absent rule).
+/// reimplemented), check the grid contract, compose the manual C8
+/// schedule gate windows, and extract the generic `(t_et_s, rate_bps)`
+/// sample view (the contention pass reduces its per-gate-window
+/// opportunity rates from it). The Ground path READS the edge direction from
+/// `link.direction`; the crosslink path hard-sets `Crosslink` inside
+/// the deferred lowering. `fallback_rate_bps = link.bit_rate_bps` (the
+/// raw information bit rate, FER `0.0` — the FROZEN modem-absent
+/// rule). The channel lowering itself is [`lower_prepared`], run AFTER
+/// the contention gates compose.
 fn prepare_edge(
     request: NetworkEdgeRequest,
     scalars: SharedScalars,
@@ -678,6 +1123,11 @@ fn prepare_edge(
         to,
         contact,
         schedule,
+        // N4 fields read by `simulate` BEFORE the request moves here
+        // (duplex threads into the capacity lowering and the report
+        // echo; priority feeds the contention pass).
+        duplex: _,
+        priority: _,
     } = request;
 
     // Endpoint ids re-built defensively (validated non-empty at the
@@ -710,24 +1160,34 @@ fn prepare_edge(
             // (3) Defensive grid check.
             check_series_grid(result.series.len(), scalars, index)?;
 
-            // (4) C8 schedule gate windows + the directed-channel
-            //     lowering (capacity from the existing C1-C4 chain —
-            //     the FROZEN capacity single home).
-            let schedule_gate = schedule_gate_windows(&result.windows, schedule.as_deref());
-            let gate_windows: &[AccessWindow] = schedule_gate.as_deref().unwrap_or(&result.windows);
-            let channel = channel_from_contact(
-                &result,
-                gate_windows,
-                scalars.grid,
-                scalars.overhead_efficiency,
-                fallback_rate_bps,
+            // (4a) Manual C8 schedule gate windows + the generic
+            //      sample view (the FROZEN C8 per-sample rule: the C4
+            //      modem achieved rate when present, else the fallback
+            //      — the contention pass reduces its per-gate-window
+            //      opportunity rates from this view).
+            let gate_windows = schedule_gate_windows(&result.windows, schedule.as_deref());
+            let samples: Vec<(f64, f64)> = result
+                .series
+                .iter()
+                .map(|sample| {
+                    (
+                        sample.t_et_s,
+                        sample.achieved_info_rate_bps.unwrap_or(fallback_rate_bps),
+                    )
+                })
+                .collect();
+            Ok(PreparedEdge {
                 from,
                 to,
-                direction,
-            )?;
-            Ok(PreparedEdge {
-                windows: result.windows,
-                channel,
+                windows: result.windows.clone(),
+                gate_windows,
+                samples,
+                fallback_rate_bps,
+                engine: PreparedEngine::Ground {
+                    result,
+                    fallback_rate_bps,
+                    direction,
+                },
             })
         }
         NetworkEdgeContactRequest::Crosslink(crosslink) => {
@@ -742,31 +1202,362 @@ fn prepare_edge(
             // (3) Defensive grid check.
             check_series_grid(result.series.len(), scalars, index)?;
 
-            // (4) C8 schedule gate windows + the crosslink lowering
-            //     (direction hard-set `Crosslink` by the P1 seam).
-            let schedule_gate = schedule_gate_windows(&result.windows, schedule.as_deref());
-            let gate_windows: &[AccessWindow] = schedule_gate.as_deref().unwrap_or(&result.windows);
-            let channel = channel_from_crosslink(
-                &result,
-                gate_windows,
-                scalars.grid,
-                scalars.overhead_efficiency,
-                fallback_rate_bps,
+            // (4a) Manual C8 schedule gate windows + the generic
+            //      sample view (identical rule to the ground path over
+            //      the crosslink series).
+            let gate_windows = schedule_gate_windows(&result.windows, schedule.as_deref());
+            let samples: Vec<(f64, f64)> = result
+                .series
+                .iter()
+                .map(|sample| {
+                    (
+                        sample.t_et_s,
+                        sample.achieved_info_rate_bps.unwrap_or(fallback_rate_bps),
+                    )
+                })
+                .collect();
+            Ok(PreparedEdge {
                 from,
                 to,
-            )?;
-            Ok(PreparedEdge {
-                windows: result.windows,
-                channel,
+                windows: result.windows.clone(),
+                gate_windows,
+                samples,
+                fallback_rate_bps,
+                engine: PreparedEngine::Crosslink {
+                    result,
+                    fallback_rate_bps,
+                },
             })
         }
     }
 }
 
+/// Lower one prepared edge into its [`DirectedChannel`] with the FINAL
+/// composed gate windows (step 4c of
+/// [`CommsNetworkSimulationService::simulate`]): `None` gate = the RAW
+/// windows (the schedule-free path — bit-identical to N3), `Some` = the
+/// manual-schedule / contention intersection. Returns the channel plus
+/// the RAW report windows.
+fn lower_prepared(
+    prepared: PreparedEdge,
+    scalars: SharedScalars,
+) -> LeibnizResult<(DirectedChannel, Vec<AccessWindow>)> {
+    let PreparedEdge {
+        from,
+        to,
+        windows,
+        gate_windows,
+        samples: _,
+        fallback_rate_bps: _,
+        engine,
+    } = prepared;
+    let gate: &[AccessWindow] = gate_windows.as_deref().unwrap_or(&windows);
+    let channel = match &engine {
+        PreparedEngine::Ground {
+            result,
+            fallback_rate_bps,
+            direction,
+        } => channel_from_contact(
+            result,
+            gate,
+            scalars.grid,
+            scalars.overhead_efficiency,
+            *fallback_rate_bps,
+            from,
+            to,
+            *direction,
+        )?,
+        PreparedEngine::Crosslink {
+            result,
+            fallback_rate_bps,
+        } => channel_from_crosslink(
+            result,
+            gate,
+            scalars.grid,
+            scalars.overhead_efficiency,
+            *fallback_rate_bps,
+            from,
+            to,
+        )?,
+    };
+    Ok((channel, windows))
+}
+
+/// The precomputed plan of one POWERED node, captured from the request
+/// BEFORE the edge requests move into the contact engines (the
+/// request-validation rules (i1)-(i4) guarantee every lookup below
+/// resolves; failures at capture time are defensive `runtime` errors).
+struct PoweredNodePlan {
+    /// The powered node.
+    node: NodeId,
+    /// The node's C7 power subsystem (solar array, battery, loads).
+    subsystem: PowerSubsystem,
+    /// The node-side trajectory of the LOWEST-INDEX incident edge
+    /// (central-body-centered by rule (i4)) — the solar-precompute
+    /// state source.
+    trajectory: Trajectory,
+    /// Per-Tx-edge transmit loads `(edge_index, load_w)` resolved by
+    /// the edges' Tx-side transmitter names (rule (i3)).
+    edge_transmit_loads_w: Vec<(usize, f64)>,
+}
+
+/// Capture the powered-node plans from the validated request (step 1b
+/// of [`CommsNetworkSimulationService::simulate`]) — trajectory and
+/// subsystem clones taken BEFORE the edge requests move into the
+/// engines.
+fn powered_node_plans(
+    nodes: &[NetworkNodeRequest],
+    edges: &[NetworkEdgeRequest],
+) -> LeibnizResult<Vec<PoweredNodePlan>> {
+    let mut plans = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let Some(subsystem) = &node.power else {
+            continue;
+        };
+        let node_id = NodeId::new(node.id.as_str()).map_err(|err| {
+            LeibnizError::validation(format!(
+                "network multihop simulation nodes[{i}].id must build a valid \
+                 node id: {err}"
+            ))
+        })?;
+        // Rule (i3) re-resolution: every Tx edge's transmit load by
+        // the Tx-side transmitter name (validated already — a miss
+        // here is a defensive runtime error, never silent).
+        let mut edge_transmit_loads_w = Vec::new();
+        for (e, edge) in edges.iter().enumerate() {
+            if edge.from != node.id {
+                continue;
+            }
+            let transmitter = edge_transmitter_name(&edge.contact);
+            let load_w = subsystem
+                .loads()
+                .transmit_load_w(transmitter)
+                .ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "comms network multihop simulation: transmitter '{transmitter}' \
+                         (edges[{e}], powered node '{}') lost its transmit load entry \
+                         after request validation",
+                        node.id
+                    ))
+                })?;
+            edge_transmit_loads_w.push((e, load_w));
+        }
+        // Rule (i4) re-resolution: the lowest-index incident edge's
+        // node-side trajectory.
+        let (e, edge) = edges
+            .iter()
+            .enumerate()
+            .find(|(_, edge)| edge.from == node.id || edge.to == node.id)
+            .ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "comms network multihop simulation: powered node '{}' lost its \
+                     incident edge after request validation",
+                    node.id
+                ))
+            })?;
+        let trajectory = node_side_trajectory(edge, node.id.as_str(), e)?.clone();
+        plans.push(PoweredNodePlan {
+            node: node_id,
+            subsystem: subsystem.clone(),
+            trajectory,
+            edge_transmit_loads_w,
+        });
+    }
+    Ok(plans)
+}
+
+/// Assemble the P2 power input from the powered-node plans (step 5b of
+/// [`CommsNetworkSimulationService::simulate`]) — the C6 step (2c)
+/// precedent generalized per node: per plan, hoist the central-body and
+/// sun registry lookups ONCE, then walk the shared grid (`t_i = start +
+/// i * dt` as the PRODUCT) sampling the spacecraft state through
+/// [`StateProvider::state_at`], the sun state through the SPICE-backed
+/// `CelestialBody::state_at` relative to the central body, and the C7
+/// single home [`solar_input_w`] with the central body — at the origin
+/// of the trajectory frame — as the occulting body (CYLINDRICAL shadow,
+/// the frozen v1 eclipse model). `None` when no node is powered (the
+/// bit-identical N3 path).
+fn build_power_input(
+    plans: Vec<PoweredNodePlan>,
+    grid: ChannelGrid,
+    ctx: Context<'_>,
+) -> LeibnizResult<Option<NetworkPowerInput>> {
+    if plans.is_empty() {
+        return Ok(None);
+    }
+    let mut models = Vec::with_capacity(plans.len());
+    for plan in plans {
+        // The occulting body is the central body at the origin of the
+        // node trajectory frame (rule (i4) validated CentralBody; a
+        // mismatch here is a defensive runtime error).
+        let origin = &plan.trajectory.frame().origin;
+        let FrameOrigin::CentralBody(central_name) = origin else {
+            return Err(LeibnizError::runtime(format!(
+                "comms network multihop simulation: powered node '{}' lost its \
+                 central-body-centered trajectory after request validation (frame \
+                 origin {origin:?})",
+                plan.node
+            )));
+        };
+        // Both body lookups hoisted out of the sample loop (the C6
+        // step 2c rule).
+        let central = ctx.bodies().get(central_name).ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "network multihop simulation power evaluation: central body \
+                 '{central_name}' of powered node '{}' is not in the body registry",
+                plan.node
+            ))
+        })?;
+        let sun = ctx.bodies().get("sun").ok_or_else(|| {
+            LeibnizError::validation(format!(
+                "network multihop simulation power evaluation needs 'sun' in the \
+                 body registry (powered node '{}')",
+                plan.node
+            ))
+        })?;
+        let mut solar_series = Vec::with_capacity(grid.sample_count);
+        for i in 0..grid.sample_count {
+            // Grid time as the PRODUCT (the frozen grid rule).
+            let t_i = grid.start_et_s + i as f64 * grid.step_s;
+            // Spacecraft state: the Trajectory StateProvider (offsets
+            // by the metadata epoch, normalizes axes to J2000); errors
+            // propagate loudly.
+            let state = StateProvider::state_at(&plan.trajectory, t_i, &ctx)?;
+            // Sun state relative to the central body via the SPICE
+            // path (spkezr, NAIF ids, abcorr NONE); errors propagate
+            // loudly.
+            let sun_state = sun.state_at(t_i, central, "J2000", &ctx)?;
+            solar_series.push(solar_input_w(
+                plan.subsystem.solar_array(),
+                [state[0], state[1], state[2]],
+                [state[3], state[4], state[5]],
+                [sun_state[0], sun_state[1], sun_state[2]],
+                [0.0; 3],
+                central.radius_km,
+            ));
+        }
+        models.push(NodePowerModel {
+            node: plan.node,
+            battery: plan.subsystem.battery().clone(),
+            base_load_w: plan.subsystem.loads().base_load_w(),
+            edge_transmit_loads_w: plan.edge_transmit_loads_w,
+            solar_input_w: solar_series,
+        });
+    }
+    Ok(Some(NetworkPowerInput { nodes: models }))
+}
+
+/// Run the (Tx node x Rx antenna) contention pass (step 4b of
+/// [`CommsNetworkSimulationService::simulate`]): build one
+/// [`TxRxOpportunity`] per (contended edge, COMPOSED gate window — the
+/// manual C8 schedule intersection when present, else the RAW
+/// RF-feasible windows; an opportunity must never cover time the
+/// edge's own gate excludes, or a blacked-out edge books antenna time
+/// it can never use and starves competing edges) — rates reduced over
+/// those windows through the single-home
+/// `scheduling::batch::window_mean_peak_rates` (the FROZEN C8/C4
+/// derivation), tx/rx ids = the edge endpoints, priority = the edge's
+/// request priority, `source_index` = the edge index (contact
+/// provenance) — schedule them through the P3 [`GreedyTxRxScheduler`],
+/// then intersect each contended edge's gate windows with the contacts
+/// PLACED FOR THAT EDGE (attributed via `source_index`: parallel edges
+/// sharing both endpoints never alias — a rejected opportunity's edge
+/// must NOT open under its sibling's contact) through the single-home
+/// [`intersect_windows`] (both gates compose; a contended edge with no
+/// scheduled contact gets an EMPTY gate — it never opens; report
+/// windows stay RAW). Edges whose Rx node is not declared in
+/// `contention.receivers` bypass the pass unchanged (the FROZEN opt-in
+/// v1 pool).
+fn apply_contention(
+    contention: &NetworkContentionRequest,
+    prepared: &mut [PreparedEdge],
+    priorities: &[f64],
+) -> LeibnizResult<NetworkScheduleReport> {
+    // Receivers into the P3 capacities (validated at the request
+    // boundary — rule (j); the scheduler re-validates defensively).
+    let receivers: Vec<RxAntennaCapacity> = contention
+        .receivers
+        .iter()
+        .map(rx_antenna_capacity)
+        .collect();
+    let contended: BTreeSet<&str> = contention
+        .receivers
+        .iter()
+        .map(|receiver| receiver.node.as_str())
+        .collect();
+
+    // One opportunity per (contended edge, COMPOSED gate window — the
+    // manual C8 schedule already intersected; the scheduler must never
+    // book antenna or Tx-chain time over an interval the edge's own
+    // gate excludes), in edge order; rates reduced over the SAME
+    // windows through the single-home C8/C4 derivation. `source_index`
+    // = the edge index, so every placed contact is attributable to the
+    // exact edge that submitted the opportunity.
+    let mut opportunities = Vec::new();
+    for (e, edge) in prepared.iter().enumerate() {
+        if !contended.contains(edge.to.as_str()) {
+            continue;
+        }
+        let base: &[AccessWindow] = edge.gate_windows.as_deref().unwrap_or(&edge.windows);
+        let rates = window_mean_peak_rates(base, &edge.samples, edge.fallback_rate_bps);
+        for (window, &(mean_rate_bps, peak_rate_bps)) in base.iter().zip(&rates) {
+            opportunities.push(TxRxOpportunity {
+                tx_id: edge.from.as_str().to_string(),
+                rx_id: edge.to.as_str().to_string(),
+                start_et_s: window.start_epoch_et,
+                end_et_s: window.end_epoch_et,
+                mean_rate_bps,
+                peak_rate_bps,
+                priority: priorities[e],
+                source_index: e,
+            });
+        }
+    }
+
+    let scheduler = match contention.min_contact_s {
+        Some(min_contact_s) => GreedyTxRxScheduler::with_trimming(min_contact_s)?,
+        None => GreedyTxRxScheduler::new(),
+    };
+    let TxRxSchedule { contacts, rejected } = scheduler.schedule(&opportunities, &receivers)?;
+
+    // Scheduled contact intervals keyed by the ORIGINATING EDGE
+    // (`source_index`, echoed by the scheduler): parallel edges sharing
+    // both endpoints are distinct contenders — a rejected edge's gate
+    // stays SHUT over its sibling's placed contact, so the marched
+    // flows respect the scheduler's Tx-chain/antenna no-overlap
+    // invariants exactly.
+    let mut scheduled: BTreeMap<usize, Vec<AccessWindow>> = BTreeMap::new();
+    for contact in &contacts {
+        scheduled
+            .entry(contact.source_index)
+            .or_default()
+            .push(interval_window(contact.start_et_s, contact.end_et_s));
+    }
+    for (e, edge) in prepared.iter_mut().enumerate() {
+        if !contended.contains(edge.to.as_str()) {
+            continue;
+        }
+        let scheduled_windows = scheduled.get(&e).map(Vec::as_slice).unwrap_or(&[]);
+        // Both gates compose: the manual C8 schedule intersection (or
+        // the RAW windows) intersected again with THIS edge's scheduled
+        // contacts — the single-home interval math, never re-derived.
+        let base: &[AccessWindow] = edge.gate_windows.as_deref().unwrap_or(&edge.windows);
+        let composed = intersect_windows(base, scheduled_windows);
+        edge.gate_windows = Some(composed);
+    }
+
+    Ok(NetworkScheduleReport {
+        contacts,
+        rejected,
+        strategy_id: scheduler.strategy_id().to_string(),
+    })
+}
+
 /// Application service: per-edge C2/C5 contact search + C8 schedule
-/// gating, directed-channel lowering onto the shared grid, P1 topology
-/// build, then ONE P2 netflow march under the requested routing
-/// policy.
+/// gating + the N4 contention pass, directed-channel lowering onto the
+/// shared grid, P1 topology build with duplex-aware capacities, the
+/// per-node solar precompute feeding the P2 power gate, then ONE P2
+/// netflow march under the requested routing policy.
 pub struct CommsNetworkSimulationService;
 
 impl CommsNetworkSimulationService {
@@ -775,36 +1566,55 @@ impl CommsNetworkSimulationService {
     /// (SCAFFOLD-FROZEN signature, owner:
     /// P6-network-service-and-cross-policy-tests).
     ///
-    /// Steps (FROZEN — mirror the N1/N2 service structure; the module
-    /// header restates the semantics):
+    /// Steps (FROZEN N4 pipeline order — mirror the N1/N2 service
+    /// structure; the module header restates the semantics):
     /// 1. derive the ONE shared sim grid (`dt =
     ///    sim_step_s.unwrap_or(source step)`, single-home grid-snap
     ///    `sample_count`, capped by `MAX_DATA_FLOW_SAMPLES`) — rule
     ///    (b) guarantees an edge and rule (e) makes the grid scalars
     ///    identical across edges, so `edges[0]` is the reference;
+    ///    read the per-edge duplex/priority flags and capture the
+    ///    powered-node plans (subsystem + node-side trajectory clones)
+    ///    BEFORE the requests move into the engines;
     /// 2. per edge run `ContactService::compute` /
     ///    `CrosslinkContactService::compute` (capacity ONLY from the
     ///    C1-C5 chain);
-    /// 3. compose C8 schedule gate windows via the single-home
-    ///    `intersect_windows` (RAW windows on the a-side; report
-    ///    windows stay RAW);
-    /// 4. lower via `channel_from_contact` / `channel_from_crosslink`
-    ///    onto the shared `ChannelGrid`;
-    /// 5. build `NetworkTopology` + `lower_capacities` +
-    ///    `contact_plan` + demands (P1 — the FROZEN
-    ///    direction-vs-kind, registration, and self-store rules fire
-    ///    here);
+    /// 3. compose the manual C8 schedule gate windows via the
+    ///    single-home `intersect_windows` (RAW windows on the a-side;
+    ///    report windows stay RAW) and extract the generic sample view
+    ///    the opportunity rates reduce from;
+    /// 4. when `contention` is present, run the P3 txrx pass
+    ///    ([`apply_contention`]): opportunities per (contended edge,
+    ///    composed gate window) with the edge index as provenance;
+    ///    each edge's OWN scheduled contact intervals intersect its
+    ///    gate windows (both gates
+    ///    compose); THEN lower every edge via `channel_from_contact` /
+    ///    `channel_from_crosslink` onto the shared `ChannelGrid` with
+    ///    its FINAL gate;
+    /// 5. build `NetworkTopology` (the FROZEN direction-vs-kind,
+    ///    registration, and self-store rules fire here), run the P1
+    ///    duplex checks (`validate_duplexes` — the reverse-pair rule),
+    ///    the duplex-aware `lower_capacities`, `contact_plan`, and the
+    ///    demand validation; assemble the P2 power input
+    ///    ([`build_power_input`]: per powered node the solar series on
+    ///    the shared grid — the C6 step 2c precedent) and validate it
+    ///    against the topology;
     /// 6. instantiate the policy from [`RoutingPolicyKind`]
     ///    (closed-enum match, no wildcard) and march
-    ///    `NetworkFlowSim::run` (P2);
+    ///    `NetworkFlowSim::run` (P2) with the power input;
     /// 7. assemble the response (`times_s = start + i * dt` as the
-    ///    PRODUCT; `pass_count` = RAW window count per edge).
+    ///    PRODUCT; `pass_count` = RAW window count per edge; per-edge
+    ///    duplex echo; the per-powered-node power reports; the
+    ///    contention schedule report).
     ///
     /// # Errors
     ///
     /// Contact/crosslink-engine errors, grid-contract violations,
-    /// channel-lowering errors, topology/demand validation errors, and
-    /// march/policy errors all propagate loudly.
+    /// contention-scheduler errors, channel-lowering errors,
+    /// topology/demand/duplex/power validation errors, solar-precompute
+    /// resolution errors (a central body or sun missing from the body
+    /// registry, provider/SPICE state failures), and march/policy
+    /// errors all propagate loudly.
     pub fn simulate(
         request: Validated<CommsNetworkSimulationRequest>,
         ctx: Context<'_>,
@@ -820,6 +1630,7 @@ impl CommsNetworkSimulationService {
                 policy,
                 sim_step_s,
                 overhead_efficiency,
+                contention,
             } = request.into_inner();
             let reference = edges.first().ok_or_else(|| {
                 LeibnizError::runtime(
@@ -841,20 +1652,50 @@ impl CommsNetworkSimulationService {
                 overhead_efficiency,
             };
 
-            // (2)-(4) Per edge: contact/crosslink engine, grid check,
-            //     schedule gate windows, and the channel lowering.
-            let mut channels = Vec::with_capacity(edges.len());
-            let mut edge_windows = Vec::with_capacity(edges.len());
+            // (1b) N4 pre-reads, taken BEFORE the requests move into
+            //      the engines: the per-edge duplex flags (thread into
+            //      the duplex-aware capacity lowering and echo into
+            //      the reports), the per-edge contention priorities,
+            //      and the powered-node plans (subsystem + node-side
+            //      trajectory clones + Tx-edge transmit loads).
+            let duplexes: Vec<Duplex> = edges.iter().map(|edge| edge.duplex).collect();
+            let priorities: Vec<f64> = edges.iter().map(|edge| edge.priority).collect();
+            let power_plans = powered_node_plans(&nodes, &edges)?;
+
+            // (2)-(4a) Per edge: contact/crosslink engine, grid check,
+            //     manual schedule gate windows, opportunity rates —
+            //     the channel lowering is deferred until the
+            //     contention gates compose.
+            let mut prepared = Vec::with_capacity(edges.len());
             for (index, edge) in edges.into_iter().enumerate() {
-                let prepared = prepare_edge(edge, scalars, index, ctx)?;
-                channels.push(prepared.channel);
-                edge_windows.push(prepared.windows);
+                prepared.push(prepare_edge(edge, scalars, index, ctx)?);
+            }
+
+            // (4b) The P3 contention pass: txrx opportunities per
+            //      (contended edge, composed gate window) -> greedy
+            //      schedule -> per-edge gate-window intersection (both
+            //      gates compose; contacts attributed by edge index).
+            let schedule = match &contention {
+                None => None,
+                Some(block) => Some(apply_contention(block, &mut prepared, &priorities)?),
+            };
+
+            // (4c) Lower every edge with its FINAL composed gate (with
+            //      no contention this is the N3 lowering verbatim —
+            //      bit-identical inputs).
+            let mut channels = Vec::with_capacity(prepared.len());
+            let mut edge_windows = Vec::with_capacity(prepared.len());
+            for edge in prepared {
+                let (channel, windows) = lower_prepared(edge, scalars)?;
+                channels.push(channel);
+                edge_windows.push(windows);
             }
 
             // (5) The P1 build: validated topology (direction-vs-kind,
-            //     registration, series shapes), the lowered per-step
-            //     capacity grid, the scheduled contact plan, and the
-            //     validated demands.
+            //     registration, series shapes), the FROZEN N4
+            //     reverse-pair duplex rule, the duplex-aware lowered
+            //     per-step capacity grid, the scheduled contact plan,
+            //     and the validated demands.
             let mut node_specs = Vec::with_capacity(nodes.len());
             for (i, node) in nodes.into_iter().enumerate() {
                 let id = NodeId::new(node.id).map_err(|err| {
@@ -880,7 +1721,13 @@ impl CommsNetworkSimulationService {
                 });
             }
             let topology = NetworkTopology::new(node_specs, channels)?;
-            let capacities = lower_capacities(&topology, dt)?;
+            // The FROZEN N4 reverse-pair duplex rule (P1): every
+            // HalfDuplex edge pairs with a HalfDuplex reverse edge and
+            // the shares sum to at most 1.0 — fired at topology build,
+            // BEFORE the duplex-aware capacity lowering reads the
+            // reverse closure gates.
+            validate_duplexes(&topology, &duplexes)?;
+            let capacities = lower_capacities(&topology, dt, &duplexes)?;
             let contacts = contact_plan(&topology, &capacities)?;
             let mut traffic = Vec::with_capacity(demands.len());
             for (i, demand) in demands.into_iter().enumerate() {
@@ -904,8 +1751,19 @@ impl CommsNetworkSimulationService {
             }
             topology.validate_demands(&traffic)?;
 
+            // (5b) The P2 power input: per powered node the solar
+            //      series on the shared grid (the C6 step 2c
+            //      precedent) + the model assembly, validated against
+            //      the topology (`None` when no node is powered — the
+            //      bit-identical N3 path).
+            let power_input = build_power_input(power_plans, scalars.grid, ctx)?;
+            if let Some(input) = &power_input {
+                input.validate(&topology, n)?;
+            }
+
             // (6) The routing policy (closed-enum match — no wildcard,
-            //     the registry idiom) and ONE netflow march.
+            //     the registry idiom) and ONE netflow march under the
+            //     power gate.
             let mut routing: Box<dyn RoutingPolicy> = match policy {
                 RoutingPolicyKind::Greedy => Box::new(GreedyPolicy::new()),
                 RoutingPolicyKind::MinCostMaxFlow => Box::new(MinCostMaxFlowPolicy::new()),
@@ -920,6 +1778,7 @@ impl CommsNetworkSimulationService {
                     contacts: &contacts,
                     demands: &traffic,
                     step_s: dt,
+                    power: power_input.as_ref(),
                 },
                 routing.as_mut(),
             )?;
@@ -933,8 +1792,37 @@ impl CommsNetworkSimulationService {
                 edge_series,
                 latency,
                 dropped_bits_by_destination,
+                power_series,
                 totals,
             } = output;
+            let expected_power_nodes = power_input
+                .as_ref()
+                .map(|input| input.nodes.len())
+                .unwrap_or(0);
+            if power_series.len() != expected_power_nodes {
+                return Err(LeibnizError::runtime(format!(
+                    "comms network multihop simulation: the march returned {} power \
+                     series for {expected_power_nodes} powered nodes; the march power \
+                     contract was violated",
+                    power_series.len()
+                )));
+            }
+            for series in &power_series {
+                if series.battery_wh.len() != n
+                    || series.total_load_w.len() != n
+                    || series.transmit_suppressed.len() != n
+                {
+                    return Err(LeibnizError::runtime(format!(
+                        "comms network multihop simulation: power series for node '{}' \
+                         ({}, {}, {}) differs from the shared grid sample count {n}; \
+                         the march grid contract was violated",
+                        series.node,
+                        series.battery_wh.len(),
+                        series.total_load_w.len(),
+                        series.transmit_suppressed.len()
+                    )));
+                }
+            }
             if edge_series.len() != topology.edges.len() {
                 return Err(LeibnizError::runtime(format!(
                     "comms network multihop simulation: the march returned {} edge \
@@ -976,7 +1864,8 @@ impl CommsNetworkSimulationService {
                 .into_iter()
                 .zip(edge_windows)
                 .zip(edge_series)
-                .map(|((channel, windows), series)| {
+                .zip(duplexes)
+                .map(|(((channel, windows), series), duplex)| {
                     let pass_count = windows.len();
                     NetworkEdgeReport {
                         from: channel.from,
@@ -987,6 +1876,34 @@ impl CommsNetworkSimulationService {
                         closed: channel.closed,
                         transferred_bits_step: series.transferred_bits_step,
                         pass_count,
+                        duplex,
+                    }
+                })
+                .collect();
+
+            // Per-powered-node power reports: the P2 telemetry series
+            // plus the summary scalars (min over a non-empty series —
+            // the grid has at least one sample; the suppressed-step
+            // count over the flags).
+            let power = power_series
+                .into_iter()
+                .map(|series| {
+                    let NodePowerSeries {
+                        node,
+                        battery_wh,
+                        total_load_w,
+                        transmit_suppressed,
+                    } = series;
+                    let min_battery_wh = battery_wh.iter().copied().fold(f64::INFINITY, f64::min);
+                    let transmit_suppressed_steps =
+                        transmit_suppressed.iter().filter(|&&flag| flag).count();
+                    NetworkNodePowerReport {
+                        node,
+                        battery_wh,
+                        total_load_w,
+                        transmit_suppressed,
+                        min_battery_wh,
+                        transmit_suppressed_steps,
                     }
                 })
                 .collect();
@@ -1000,6 +1917,8 @@ impl CommsNetworkSimulationService {
                 edges: reports,
                 buffer_series,
                 latency,
+                power,
+                schedule,
                 summary: CommsNetworkSimulationSummary {
                     dropped_bits_by_destination,
                     generated_bits: totals.generated_bits,
@@ -1262,6 +2181,7 @@ mod tests {
                 .into_iter()
                 .map(|(destination, spec)| (destination.to_string(), spec))
                 .collect(),
+            power: None,
         }
     }
 
@@ -1272,6 +2192,8 @@ mod tests {
             to: "sc-b".to_string(),
             contact: NetworkEdgeContactRequest::Crosslink(crosslink_contact()),
             schedule: None,
+            duplex: Duplex::Fdd,
+            priority: 0.0,
         }
     }
 
@@ -1283,6 +2205,8 @@ mod tests {
             to: "gs".to_string(),
             contact: NetworkEdgeContactRequest::Ground(ground_contact(LinkDirection::Downlink)),
             schedule: None,
+            duplex: Duplex::Fdd,
+            priority: 0.0,
         }
     }
 
@@ -1293,6 +2217,8 @@ mod tests {
             to: "sc-b".to_string(),
             contact: NetworkEdgeContactRequest::Ground(ground_contact(LinkDirection::Uplink)),
             schedule: None,
+            duplex: Duplex::Fdd,
+            priority: 0.0,
         }
     }
 
@@ -1330,6 +2256,7 @@ mod tests {
             policy: RoutingPolicyKind::Greedy,
             sim_step_s: None,
             overhead_efficiency: 1.0,
+            contention: None,
         }
     }
 
@@ -1565,5 +2492,260 @@ mod tests {
             },
             &["sim_step_s", "MAX_DATA_FLOW_SAMPLES"],
         );
+    }
+
+    // -----------------------------------------------------------------
+    // N4 validation: duplex/priority (rule d4), power (rule i), and
+    // contention (rule j)
+    // -----------------------------------------------------------------
+
+    use crate::mission::power::{BatterySpec, LoadSpec, SolarArrayPointing, SolarArraySpec};
+
+    /// Sun-tracking power subsystem with unit efficiencies and the
+    /// given transmit-load table (base load 1.0 W).
+    fn power_subsystem(transmit_loads_w: Vec<(&str, f64)>) -> PowerSubsystem {
+        PowerSubsystem::new(
+            SolarArraySpec::new(2.0, 0.25, SolarArrayPointing::SunTracking)
+                .expect("solar array should build"),
+            BatterySpec::new(64.0, 0.5, 1.0, 1.0).expect("battery should build"),
+            LoadSpec::new(
+                1.0,
+                transmit_loads_w
+                    .into_iter()
+                    .map(|(name, load_w)| (name.to_string(), load_w))
+                    .collect(),
+            )
+            .expect("loads should build"),
+        )
+        .expect("power subsystem should build")
+    }
+
+    fn receiver(node: &str, antenna_count: usize) -> NetworkReceiverRequest {
+        NetworkReceiverRequest {
+            node: node.to_string(),
+            antenna_count,
+            setup_s: 0.0,
+            teardown_s: 0.0,
+        }
+    }
+
+    #[test]
+    fn duplex_rejections_name_edge_and_field() {
+        // An out-of-range HalfDuplex share is a Duplex::validate rule
+        // surfaced with the edge index (rule d4).
+        for share in [-0.25, 1.0 + 1e-9, f64::NAN, f64::INFINITY] {
+            let mut request = base_request();
+            request.edges[0].duplex = Duplex::HalfDuplex {
+                downlink_share: share,
+            };
+            expect_rejects(request, &["edges[0].duplex", "downlink_share"]);
+        }
+
+        // A well-formed HalfDuplex share passes the request boundary:
+        // the reverse-pair rule needs the built topology and fires at
+        // simulate time (graph::validate_duplexes).
+        let mut request = base_request();
+        request.edges[0].duplex = Duplex::HalfDuplex {
+            downlink_share: 0.5,
+        };
+        request
+            .validate()
+            .expect("a valid HalfDuplex share should pass the request boundary");
+    }
+
+    #[test]
+    fn priority_rejections_name_edge_and_field() {
+        for priority in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut request = base_request();
+            request.edges[1].priority = priority;
+            expect_rejects(request, &["edges[1].priority", "finite"]);
+        }
+
+        // Any finite priority is valid (higher schedules first; the
+        // value is inert without a contention block).
+        let mut request = base_request();
+        request.edges[1].priority = -3.5;
+        request
+            .validate()
+            .expect("a finite priority should validate");
+    }
+
+    #[test]
+    fn power_on_ground_node_rejected() {
+        // Ground Tx is UNGATED by the frozen convention: a power block
+        // on a GroundStation node is rejected loudly (rule i2), never
+        // silently ignored.
+        let mut request = base_request();
+        request.nodes[2].power = Some(power_subsystem(vec![("gs-tx", 10.0)]));
+        expect_rejects(
+            request,
+            &["nodes[2].power", "Spacecraft nodes only", "ungated"],
+        );
+    }
+
+    #[test]
+    fn power_missing_transmit_load_rejected() {
+        // sc-b transmits on edges[1] (the downlink) through 'sc-tx';
+        // a loads table keying only another name is rejected naming
+        // the transmitter and the edge (rule i3).
+        let mut request = base_request();
+        request.nodes[1].power = Some(power_subsystem(vec![("other-tx", 10.0)]));
+        expect_rejects(
+            request,
+            &["nodes[1].power", "transmitter 'sc-tx'", "edges[1]"],
+        );
+    }
+
+    #[test]
+    fn power_requires_an_incident_edge() {
+        // A powered node with no incident edge has no trajectory to
+        // read the solar series from (rule i4).
+        let mut request = base_request();
+        let mut isolated = node("sc-c", NodeKind::Spacecraft, vec![]);
+        isolated.power = Some(power_subsystem(vec![("sc-tx", 10.0)]));
+        request.nodes.push(isolated);
+        expect_rejects(request, &["nodes[3].power", "incident edge"]);
+    }
+
+    #[test]
+    fn power_requires_central_body_trajectory() {
+        // A sun-origin (non-CentralBody) trajectory pair passes the
+        // crosslink boundary (same origin, no occluders) but the
+        // powered node's solar precompute needs FrameOrigin::CentralBody
+        // (rule i4) — rejected naming the node and the edge.
+        fn sun_circular_trajectory(n_rad_s: f64, delta0_rad: f64) -> Trajectory {
+            let times: Vec<f64> = (0..=21).map(|i| 60.0 * i as f64).collect();
+            let mut states = Vec::with_capacity(times.len() * 6);
+            for &t in &times {
+                let theta = delta0_rad + n_rad_s * t;
+                let (s, c) = theta.sin_cos();
+                let v = R_ORBIT_KM * n_rad_s;
+                states.extend_from_slice(&[
+                    R_ORBIT_KM * c,
+                    R_ORBIT_KM * s,
+                    0.0,
+                    -v * s,
+                    v * c,
+                    0.0,
+                ]);
+            }
+            let meta = metadata(times.len());
+            let frame = Frame {
+                origin: FrameOrigin::Sun,
+                axes: FrameAxes::Inertial(InertialAxes::J2000),
+            };
+            Trajectory::new(
+                times,
+                states,
+                6,
+                frame,
+                UnitSystem::DimensionalKm,
+                meta,
+                None,
+            )
+            .expect("fixture trajectory should build")
+        }
+
+        let mut request = base_request();
+        if let NetworkEdgeContactRequest::Crosslink(crosslink) = &mut request.edges[0].contact {
+            crosslink.link.tx = LinkEnd::SpacecraftAntenna {
+                trajectory: sun_circular_trajectory(1.0e-3, 0.0),
+                comms: spacecraft_subsystem(),
+            };
+            crosslink.link.rx = LinkEnd::SpacecraftAntenna {
+                trajectory: sun_circular_trajectory(2.0e-3, 0.4),
+                comms: spacecraft_subsystem(),
+            };
+        } else {
+            unreachable!("edges[0] is the crosslink edge");
+        }
+        request.nodes[0].power = Some(power_subsystem(vec![("sc-tx", 10.0)]));
+        expect_rejects(
+            request,
+            &["nodes[0].power", "central-body-centered", "edges[0]"],
+        );
+    }
+
+    #[test]
+    fn power_on_spacecraft_node_validates() {
+        // A well-formed power block on a spacecraft node passes the
+        // request boundary: subsystem valid, kind Spacecraft, every Tx
+        // edge's transmitter keyed, and the lowest-index incident
+        // edge's node-side trajectory central-body-centered.
+        let mut request = base_request();
+        request.nodes[0].power = Some(power_subsystem(vec![("sc-tx", 10.0)]));
+        request
+            .validate()
+            .expect("a powered spacecraft node should validate");
+    }
+
+    #[test]
+    fn contention_rejections_name_field() {
+        // (j1) An empty receivers list gates nothing — rejected.
+        let mut request = base_request();
+        request.contention = Some(NetworkContentionRequest {
+            receivers: Vec::new(),
+            min_contact_s: None,
+        });
+        expect_rejects(request, &["contention.receivers", "at least one"]);
+
+        // (j2) An unregistered receiver node.
+        let mut request = base_request();
+        request.contention = Some(NetworkContentionRequest {
+            receivers: vec![receiver("nowhere", 1)],
+            min_contact_s: None,
+        });
+        expect_rejects(
+            request,
+            &["contention.receivers[0].node 'nowhere'", "registered"],
+        );
+
+        // (j2) A duplicate receiver entry.
+        let mut request = base_request();
+        request.contention = Some(NetworkContentionRequest {
+            receivers: vec![receiver("gs", 1), receiver("gs", 2)],
+            min_contact_s: None,
+        });
+        expect_rejects(request, &["contention.receivers[1].node 'gs'", "duplicate"]);
+
+        // (j3) The trimming floor (the single-home with_trimming rule).
+        for min_contact_s in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut request = base_request();
+            request.contention = Some(NetworkContentionRequest {
+                receivers: vec![receiver("gs", 1)],
+                min_contact_s: Some(min_contact_s),
+            });
+            expect_rejects(request, &["contention.min_contact_s", "min_contact_s"]);
+        }
+    }
+
+    #[test]
+    fn contention_receiver_capacity_rules_reject_naming_receiver() {
+        // (j4) The P3 RxAntennaCapacity rules surface naming the
+        // receiver index (an antenna count of zero violates the
+        // 1..=MAX_ANTENNA_COUNT resource cap).
+        let mut request = base_request();
+        request.contention = Some(NetworkContentionRequest {
+            receivers: vec![receiver("gs", 0)],
+            min_contact_s: None,
+        });
+        expect_rejects(request, &["contention.receivers[0]", "antenna_count"]);
+    }
+
+    #[test]
+    fn contention_block_validates() {
+        // A well-formed contention block (registered receivers, valid
+        // capacities, valid trimming floor) passes the request
+        // boundary.
+        let mut request = base_request();
+        request.edges[0].priority = 2.0;
+        request.edges[1].priority = 1.0;
+        request.contention = Some(NetworkContentionRequest {
+            receivers: vec![receiver("sc-b", 1), receiver("gs", 2)],
+            min_contact_s: Some(30.0),
+        });
+        request
+            .validate()
+            .expect("a well-formed contention block should validate");
     }
 }

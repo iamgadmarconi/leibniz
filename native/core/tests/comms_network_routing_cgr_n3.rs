@@ -38,7 +38,7 @@ use native_core::comms::{
     LinkDirection,
     network::{
         BufferCapacity, BufferSpec, CgrRouteSummary, Contact, ContactGraphRoutingPolicy,
-        DirectedChannel, EdgeCapacityGrid, MinCostMaxFlowPolicy, NetworkFlowInput,
+        DirectedChannel, Duplex, EdgeCapacityGrid, MinCostMaxFlowPolicy, NetworkFlowInput,
         NetworkFlowOutput, NetworkFlowSim, NetworkNodeSpec, NetworkTopology, NodeId, NodeKind,
         RoutingPolicy, RoutingProblem, TrafficDemand, contact_plan, lower_capacities,
     },
@@ -111,7 +111,8 @@ fn one_shot_demand(origin: &str, destination: &str) -> TrafficDemand {
 /// Lower a topology through the P1 chain: capacity grid + scheduled
 /// contact plan.
 fn lower(topology: &NetworkTopology) -> (EdgeCapacityGrid, Vec<Contact>) {
-    let capacities = lower_capacities(topology, STEP_S).expect("capacity lowering should succeed");
+    let capacities = lower_capacities(topology, STEP_S, &vec![Duplex::Fdd; topology.edges.len()])
+        .expect("capacity lowering should succeed");
     let contacts = contact_plan(topology, &capacities).expect("contact plan should succeed");
     (capacities, contacts)
 }
@@ -149,6 +150,7 @@ fn march(
         contacts,
         demands,
         step_s: STEP_S,
+        power: None,
     };
     let mut policy = ContactGraphRoutingPolicy::new();
     NetworkFlowSim::run(&input, &mut policy).expect("CGR march should succeed")
@@ -647,6 +649,7 @@ fn aging_relay_route_yields_to_a_later_direct_window_and_matches_maxflow() {
         contacts: &contacts,
         demands: &demands,
         step_s: STEP_S,
+        power: None,
     };
     let mut maxflow = MinCostMaxFlowPolicy::new();
     let via_maxflow =

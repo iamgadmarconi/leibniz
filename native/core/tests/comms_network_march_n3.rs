@@ -371,6 +371,7 @@ fn two_node_march_reproduces_pair_flow_drain_semantics() {
             contacts: &[],
             demands: &[],
             step_s: 1.0,
+            power: None,
         },
         &mut policy,
     )
@@ -449,6 +450,7 @@ fn two_node_march_reproduces_pair_flow_with_generation() {
             contacts: &[],
             demands: &demands,
             step_s: 1.0,
+            power: None,
         },
         &mut policy,
     )
@@ -531,6 +533,7 @@ fn three_node_relay_conservation_and_latency_closed_form() {
             contacts: &[],
             demands: &[],
             step_s,
+            power: None,
         },
         &mut policy,
     )
@@ -644,6 +647,7 @@ fn free_space_backpressure_never_moves_one_bit_beyond() {
             contacts: &[],
             demands: &[],
             step_s: 1.0,
+            power: None,
         },
         &mut policy,
     )
@@ -722,6 +726,7 @@ fn drop_new_overflow_after_transfer_with_fifo_latency() {
             contacts: &[],
             demands: &demands,
             step_s: 1.0,
+            power: None,
         },
         &mut policy,
     )
@@ -814,6 +819,7 @@ fn assignments_execute_in_returned_order() {
                 contacts: &[],
                 demands: &[],
                 step_s: 1.0,
+                power: None,
             },
             &mut ScriptedPolicy::new(script),
         )
@@ -892,6 +898,7 @@ fn loud_bad_assignment_errors_name_policy_and_step() {
                 contacts: &[],
                 demands: &[],
                 step_s: 1.0,
+                power: None,
             },
             &mut ScriptedPolicy::new(script),
         )
@@ -964,6 +971,7 @@ fn full_output_bit_identical_replay() {
                 contacts: &[],
                 demands: &[],
                 step_s: 1.5,
+                power: None,
             },
             &mut policy,
         )
@@ -1020,6 +1028,7 @@ fn final_sample_generation_volume_never_evaluated() {
             contacts: &[],
             demands: &demands,
             step_s: 1.0,
+            power: None,
         },
         &mut policy,
     )

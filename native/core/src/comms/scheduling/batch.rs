@@ -258,37 +258,23 @@ pub fn opportunities_from_windows(
     series: &[ContactSamplePoint],
     fallback_rate_bps: f64,
 ) -> Vec<ContactOpportunity> {
+    // The FROZEN per-sample rule extracted into the generic view; the
+    // reduction itself is single-homed in [`window_mean_peak_rates`]
+    // (the N4 network contention pass reduces through the SAME home).
+    let samples: Vec<(f64, f64)> = series
+        .iter()
+        .map(|sample| {
+            (
+                sample.t_et_s,
+                sample.achieved_info_rate_bps.unwrap_or(fallback_rate_bps),
+            )
+        })
+        .collect();
     windows
         .iter()
-        .map(|window| {
-            let mut count = 0_usize;
-            let mut sum_bps = 0.0_f64;
-            let mut peak_bps = f64::NEG_INFINITY;
-            for sample in series {
-                // FROZEN membership: both endpoints inclusive.
-                if sample.t_et_s >= window.start_epoch_et && sample.t_et_s <= window.end_epoch_et {
-                    let rate_bps = sample.achieved_info_rate_bps.unwrap_or(fallback_rate_bps);
-                    count += 1;
-                    sum_bps += rate_bps;
-                    peak_bps = peak_bps.max(rate_bps);
-                }
-            }
-            let (mean_rate_bps, peak_rate_bps) = if count > 0 {
-                // FROZEN one-ulp FP guard: the repeated-add mean can
-                // round one ulp above the true max when every in-window
-                // rate is the same non-dyadic value; clamp so the
-                // `mean <= peak` opportunity invariant always holds.
-                ((sum_bps / count as f64).min(peak_bps), peak_bps)
-            } else if let Some(nearest) = nearest_to_midpoint(series, window) {
-                let rate_bps = nearest.achieved_info_rate_bps.unwrap_or(fallback_rate_bps);
-                (rate_bps, rate_bps)
-            } else {
-                // Defensive fallback: an empty series alongside windows
-                // cannot happen through `ContactService` (documented,
-                // never a panic).
-                (fallback_rate_bps, fallback_rate_bps)
-            };
-            ContactOpportunity {
+        .zip(window_mean_peak_rates(windows, &samples, fallback_rate_bps))
+        .map(
+            |(window, (mean_rate_bps, peak_rate_bps))| ContactOpportunity {
                 spacecraft_id: spacecraft_id.to_string(),
                 station_id: station_id.to_string(),
                 start_et_s: window.start_epoch_et,
@@ -296,27 +282,75 @@ pub fn opportunities_from_windows(
                 mean_rate_bps,
                 peak_rate_bps,
                 priority,
-            }
-        })
+            },
+        )
         .collect()
 }
 
-/// The series sample nearest the window midpoint `0.5 * (start + end)`;
-/// exact-distance ties resolve to the EARLIER sample (strict `<` over a
-/// series in increasing time order). `None` only for an empty series.
-fn nearest_to_midpoint<'a>(
-    series: &'a [ContactSamplePoint],
-    window: &AccessWindow,
-) -> Option<&'a ContactSamplePoint> {
-    let midpoint_et_s = 0.5 * (window.start_epoch_et + window.end_epoch_et);
-    let mut best: Option<(&ContactSamplePoint, f64)> = None;
-    for sample in series {
-        let distance_s = (sample.t_et_s - midpoint_et_s).abs();
-        if best.is_none_or(|(_, best_distance_s)| distance_s < best_distance_s) {
-            best = Some((sample, distance_s));
-        }
-    }
-    best.map(|(sample, _)| sample)
+/// Per-window `(mean, peak)` achievable information rates over a
+/// generic `(t_et_s, rate_bps)` sample view — the SINGLE HOME of the
+/// FROZEN C4 mean/peak opportunity-rate derivation shared by the C8
+/// batch surface ([`opportunities_from_windows`] delegates here) and
+/// the N4 network contention pass (which reduces its per-edge contact
+/// and crosslink series through this same function, so the rule can
+/// never drift between the two surfaces):
+/// - window membership is both endpoints INCLUSIVE (the C6 gate
+///   convention);
+/// - `peak` is the `f64::max` fold; `mean` is the series-order
+///   repeated-add arithmetic mean CLAMPED to `peak` (the one-ulp FP
+///   guard documented in [`opportunities_from_windows`]);
+/// - a window with NO sample inside takes both rates from the sample
+///   nearest its midpoint `0.5 * (start + end)`, exact-distance ties
+///   to the EARLIER sample (strict `<` over the increasing-time
+///   series);
+/// - an empty sample view falls back to `fallback_rate_bps` for both —
+///   documented defensive, never a panic.
+pub fn window_mean_peak_rates(
+    windows: &[AccessWindow],
+    samples: &[(f64, f64)],
+    fallback_rate_bps: f64,
+) -> Vec<(f64, f64)> {
+    windows
+        .iter()
+        .map(|window| {
+            let mut count = 0_usize;
+            let mut sum_bps = 0.0_f64;
+            let mut peak_bps = f64::NEG_INFINITY;
+            for &(t_et_s, rate_bps) in samples {
+                // FROZEN membership: both endpoints inclusive.
+                if t_et_s >= window.start_epoch_et && t_et_s <= window.end_epoch_et {
+                    count += 1;
+                    sum_bps += rate_bps;
+                    peak_bps = peak_bps.max(rate_bps);
+                }
+            }
+            if count > 0 {
+                // FROZEN one-ulp FP guard: the repeated-add mean can
+                // round one ulp above the true max when every in-window
+                // rate is the same non-dyadic value; clamp so the
+                // `mean <= peak` opportunity invariant always holds.
+                ((sum_bps / count as f64).min(peak_bps), peak_bps)
+            } else {
+                // Nearest-to-midpoint fallback, exact-distance ties to
+                // the EARLIER sample (strict `<` in series order).
+                let midpoint_et_s = 0.5 * (window.start_epoch_et + window.end_epoch_et);
+                let mut best: Option<(f64, f64)> = None;
+                for &(t_et_s, rate_bps) in samples {
+                    let distance_s = (t_et_s - midpoint_et_s).abs();
+                    if best.is_none_or(|(best_distance_s, _)| distance_s < best_distance_s) {
+                        best = Some((distance_s, rate_bps));
+                    }
+                }
+                match best {
+                    Some((_, rate_bps)) => (rate_bps, rate_bps),
+                    // Defensive fallback: an empty series alongside
+                    // windows cannot happen through `ContactService`
+                    // (documented, never a panic).
+                    None => (fallback_rate_bps, fallback_rate_bps),
+                }
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -3,8 +3,11 @@
 //!
 //! FROZEN v1 forwarding rule (fully deterministic — implementers MUST
 //! NOT diverge):
-//! - `prepare` caches `topology.hop_distances()` (BFS over the
-//!   ever-closed edge set — the static distance table);
+//! - `prepare` caches `topology.active_hop_distances()` (BFS over the
+//!   ever-ACTIVE edge set — non-zero whole-bit capacity on a closed
+//!   sample, the `contact_plan` run-membership rule — the static
+//!   distance table; an ever-closed edge with zero capacity at every
+//!   sample never shortens a distance it cannot serve);
 //! - at each step, iterate nodes ascending node index, destinations
 //!   ascending `NodeId`; forward the FULL forwardable amount over
 //!   CLOSED outgoing edges taken in ascending
@@ -33,9 +36,10 @@ use crate::{
 };
 
 /// The static per-march tables [`RoutingPolicy::prepare`] caches: the
-/// FROZEN hop-distance table (`topology.hop_distances()` — BFS over
-/// the ever-closed edge set, the P1 single home, never re-derived) and
-/// the resolved `(from, to)` node indices of every edge.
+/// FROZEN hop-distance table (`topology.active_hop_distances()` — BFS
+/// over the ever-ACTIVE edge set, the P1 single home, never
+/// re-derived) and the resolved `(from, to)` node indices of every
+/// edge.
 #[derive(Debug)]
 struct GreedyTables {
     /// `distances[from_index][to_index]`, `None` = unreachable
@@ -146,9 +150,15 @@ impl RoutingPolicy for GreedyPolicy {
         }
 
         // The FROZEN greedy distance table: BFS hop distances over the
-        // ever-closed edge set (the P1 single home — never re-derived
-        // here), validated square before any step indexes it.
-        let distances = topology.hop_distances();
+        // ever-ACTIVE edge set (non-zero whole-bit capacity on a
+        // closed sample — the P1 single home, never re-derived here).
+        // NOT the ever-closed set: an edge closed at every sample yet
+        // lowering to ZERO bits at every sample (a half-duplex share-0
+        // direction, a rate flooring below one bit per step) would
+        // shorten distances it can never serve, and the strict-progress
+        // rule would starve routable bits behind it forever. Validated
+        // square before any step indexes it.
+        let distances = topology.active_hop_distances(problem.capacities)?;
         if distances.len() != node_count || distances.iter().any(|row| row.len() != node_count) {
             return Err(LeibnizError::validation(format!(
                 "network routing policy \"{}\" hop-distance table must be square with one \
@@ -279,7 +289,7 @@ impl RoutingPolicy for GreedyPolicy {
                 if from_index != node_index {
                     continue;
                 }
-                // The closure gate of THIS step (the ever-closed set
+                // The closure gate of THIS step (the ever-active set
                 // only shaped the static distance table).
                 let Some(&closed) = topology
                     .edges

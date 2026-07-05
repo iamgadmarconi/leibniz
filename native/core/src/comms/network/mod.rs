@@ -42,10 +42,48 @@
 //! received during step `i` are forwardable at `i + 1` (matching the
 //! max-flow time-expanded arcs `(u, i) -> (v, i + 1)`); bits generated
 //! during step `i` ARE forwardable at the origin the same step (the N1
-//! pass-through rule). No `Duplex`/power/contention in the N-node
-//! layer (N4). A C5 bent-pipe `RelayPath` maps onto ONE composed
-//! directed edge (the zero-buffer instant-forward special case) —
-//! never a second relay model.
+//! pass-through rule). A C5 bent-pipe `RelayPath` maps onto ONE
+//! composed directed edge (the zero-buffer instant-forward special
+//! case) — never a second relay model.
+//!
+//! The N4 layer brings `Duplex`, power, and contention to the N-node
+//! layer — three seams at three pipeline stages:
+//!
+//! - DUPLEX is applied STATICALLY at capacity-lowering time
+//!   (`graph::lower_capacities` with a `Duplex` slice parallel to the
+//!   edges; the reverse-pair rule `graph::validate_duplexes` /
+//!   `graph::reverse_edge_index` fires at topology build): the
+//!   allocation depends only on the two directions' closure gates,
+//!   never on march state, and flows through THE single-home
+//!   [`allocated_transmit_time_s`] BEFORE the `bits_per_step` floor —
+//!   `bits_per_step` stays the single rounding point. A `HalfDuplex`
+//!   edge's `downlink_share` is the DECLARING edge's own transmit-time
+//!   fraction of the shared step when BOTH directions are closed;
+//!   exactly-one-closed gets the full step; the paired shares sum to
+//!   at most `1.0` (slack models guard time).
+//! - POWER gates every SPACECRAFT transmit edge DYNAMICALLY inside the
+//!   march (`power::NetworkPowerInput` into `netflow::NetworkFlowSim`
+//!   — battery state depends on the actual transfers, so the gate
+//!   lives in the march, NOT in capacity lowering): ground Tx is
+//!   UNGATED by the frozen convention, the battery starts FULL, and
+//!   the C7 homes (`comms/simulation/power.rs` /
+//!   `mission/power.rs`) are reused verbatim — power only zeroes
+//!   whole-step transfers, so conservation stays EXACT. The solar
+//!   series is precomputed by the application service from each
+//!   powered node's lowest-index incident edge's node-side trajectory
+//!   (central-body-centered; the central body is the occulting body).
+//! - (Tx node x Rx antenna) CONTENTION runs at the service seam: the
+//!   generalized C8 scheduler (`comms/scheduling/txrx.rs`) places one
+//!   opportunity per (edge, RAW RF-feasible window) for edges whose
+//!   Rx node is declared under contention, and the scheduled contact
+//!   intervals intersect the edges' gate windows through the
+//!   single-home `intersect_windows` (an edge-level manual schedule
+//!   additionally intersects — both gates compose; report windows
+//!   stay RAW).
+//!
+//! The C5 bent-pipe `RelayPath` reconciliation is unchanged: ONE
+//! composed zero-buffer instant-forward edge — never a second relay
+//! model.
 //!
 //! FROZEN N1 conventions (restated in each submodule): INTEGER-BIT
 //! accounting with EXACT `==` per-direction conservation
@@ -65,6 +103,7 @@ pub mod isl;
 pub mod link;
 pub mod netflow;
 pub mod node;
+pub mod power;
 pub mod relay;
 pub mod routing;
 pub mod service;
@@ -77,11 +116,12 @@ pub use channel::{
 };
 pub use flow::{
     DirectedFlowSeries, DirectedFlowSpec, LabeledFlowSpec, PairFlowInput, PairFlowOutput,
-    PairFlowSim, TwoNodeFlowInput, TwoNodeFlowOutput, TwoNodeFlowSim,
+    PairFlowSim, TwoNodeFlowInput, TwoNodeFlowOutput, TwoNodeFlowSim, allocated_transmit_time_s,
 };
 pub use graph::{
     Contact, EdgeCapacityGrid, MAX_NETWORK_EDGES, MAX_NETWORK_NODES, NetworkNodeSpec,
     NetworkTopology, TrafficDemand, contact_plan, generated_bits_for_step, lower_capacities,
+    reverse_edge_index, validate_duplexes,
 };
 pub use isl::{
     IslChannelRequest, IslDirectionReport, IslSimulationRequest, IslSimulationResponse,
@@ -96,6 +136,7 @@ pub use node::{
     BufferCapacity, BufferSpec, DepositOutcome, NodeBuffers, NodeId, NodeKind,
     buffer_spec_from_recorder,
 };
+pub use power::{NetworkPowerInput, NodePowerModel, NodePowerSeries};
 pub use relay::RelayPath;
 pub use routing::{
     BufferSnapshot, CgrRouteSummary, ContactGraphRoutingPolicy, EdgeAssignment, GreedyPolicy,
@@ -103,8 +144,9 @@ pub use routing::{
 };
 pub use service::{
     CommsNetworkSimulationRequest, CommsNetworkSimulationResponse, CommsNetworkSimulationService,
-    CommsNetworkSimulationSummary, NetworkDemandRequest, NetworkEdgeContactRequest,
-    NetworkEdgeReport, NetworkEdgeRequest, NetworkNodeRequest, RoutingPolicyKind,
+    CommsNetworkSimulationSummary, NetworkContentionRequest, NetworkDemandRequest,
+    NetworkEdgeContactRequest, NetworkEdgeReport, NetworkEdgeRequest, NetworkNodePowerReport,
+    NetworkNodeRequest, NetworkReceiverRequest, NetworkScheduleReport, RoutingPolicyKind,
 };
 pub use sim::{
     DirectedChannelReport, DirectedFlowTotals, GROUND_NODE_ID, NetworkChannelRequest,

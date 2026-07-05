@@ -25,7 +25,7 @@
 //! Topologies are hand-built struct literals (the fields are public by
 //! design) so these tests stay independent of the P1 constructor; the
 //! FROZEN distance table itself comes from the P1 single home
-//! `NetworkTopology::hop_distances` — never re-derived here.
+//! `NetworkTopology::active_hop_distances` — never re-derived here.
 
 use std::collections::BTreeMap;
 
@@ -475,6 +475,47 @@ fn unreachable_destination_waits_visibly() {
         per_step,
         vec![vec![assignment(0, "gs-1", 80)]],
         "only the reachable destination forwards; sc-d's bits wait"
+    );
+}
+
+/// REVIEW-FIX ORACLE: an EVER-CLOSED edge that lowers to ZERO whole
+/// bits at every sample (exactly the N4 half-duplex
+/// `downlink_share: 0.0` outcome for a reverse pair with identical
+/// closure windows, or a rate flooring below one bit per step) is
+/// OUTSIDE the distance table — it can never move a bit, so it must
+/// not shadow the real route. Here the direct sc-a -> gs-1 edge is
+/// closed at every sample with zero capacity while the
+/// sc-a -> sc-b -> gs-1 relay carries 10 bits/step: the bits ride the
+/// relay instead of starving forever behind the phantom one-hop
+/// shortcut (which would make every real next hop non-decreasing under
+/// the strict-progress rule).
+#[test]
+fn zero_capacity_closed_edge_never_shadows_the_real_route() {
+    let topology = topology(
+        vec![
+            node_spec("sc-a", NodeKind::Spacecraft, &["gs-1"]),
+            node_spec("sc-b", NodeKind::Spacecraft, &["gs-1"]),
+            node_spec("gs-1", NodeKind::GroundStation, &["gs-1"]),
+        ],
+        vec![
+            // Closed EVERY sample, zero bits EVERY sample (below).
+            channel("sc-a", "gs-1", LinkDirection::Downlink, vec![true, true]),
+            channel("sc-a", "sc-b", LinkDirection::Crosslink, vec![true, false]),
+            channel("sc-b", "gs-1", LinkDirection::Downlink, vec![true, false]),
+        ],
+    );
+    let capacities = EdgeCapacityGrid {
+        bits: vec![vec![0, 0], vec![10, 0], vec![10, 0]],
+    };
+    let per_step = run_greedy(
+        &problem(&topology, &capacities),
+        &[snapshot(&[(0, "gs-1", 5)])],
+    );
+    assert_eq!(
+        per_step,
+        vec![vec![assignment(1, "gs-1", 5)]],
+        "the bits take the crosslink toward sc-b — never starved behind \
+         the zero-capacity direct edge"
     );
 }
 

@@ -1,7 +1,8 @@
 //! Mirror DTOs for the comms domain: the `comms-link-budget`,
-//! `comms-contacts`, `simulate-comms`, and `comms-schedule` operations.
+//! `comms-contacts`, `simulate-comms`, `comms-schedule`, and
+//! `simulate-comms-network` operations.
 //!
-//! All four operations are scenario-backed: they reuse the shared
+//! The first four operations are scenario-backed: they reuse the shared
 //! [`AnalysisPropagationDto`] (propagate-then-analyze pattern) to produce
 //! the pass trajectory. `comms-link-budget` evaluates a static RF link
 //! budget against one ground terminal; `comms-contacts` searches for
@@ -18,6 +19,20 @@
 //! telemetry driving spacecraft-antenna pointing; absent means ideal
 //! pointing (the exact C1-C8 behavior). `comms-schedule` carries NO
 //! attitude block (documented v1 deferral).
+//!
+//! `simulate-comms-network` (N4) mirrors the N-node store-and-forward
+//! `CommsNetworkSimulationRequest`: nodes (id, kind, per-destination
+//! integer-bit buffers, optional C7 power block reusing [`PowerDto`]),
+//! directed edges (endpoints plus exactly one embedded ground-contact or
+//! crosslink engine spec reusing the C2/C5 fragments, optional C8
+//! schedule intervals, the N4 `duplex` flag, and a contention
+//! `priority`), traffic demands (the C6 [`DataGenerationDto`] fragment),
+//! a routing `policy`, and an optional (Tx node x Rx antenna)
+//! `contention` block. The ONE shared sim grid (`time_span_et_s`,
+//! `sample_step_s`) lives at the top level and is copied into every
+//! embedded engine request, satisfying the FROZEN shared-grid rule by
+//! construction. It carries NO C9 `attitude` block (documented v1
+//! deferral, the `comms-schedule` precedent).
 //!
 //! As with every DTO in this crate, these do only string-enum parsing; all
 //! structural validation is delegated to the core validated constructors.
@@ -947,7 +962,9 @@ pub struct LoadsDto {
 }
 
 /// Mirror of `native_core::mission::power::PowerSubsystem` (C7): the
-/// optional power block of `simulate-comms`.
+/// optional power block of `simulate-comms` (and, per spacecraft node,
+/// of `simulate-comms-network` — the N4 transmit gate reuses the C7
+/// shapes verbatim).
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -958,4 +975,335 @@ pub struct PowerDto {
     pub battery: BatteryDto,
     /// Electrical loads (base plus named transmit loads).
     pub loads: LoadsDto,
+}
+
+// ── simulate-comms-network (N4) ──────────────────────────────────────────────
+
+/// Top-level mirror DTO for the `simulate-comms-network` operation (N4):
+/// the multi-node, multi-link store-and-forward network simulation
+/// (`native_core::comms::network::CommsNetworkSimulationRequest`).
+///
+/// FROZEN conventions restated: INTEGER-BIT accounting (buffers and
+/// per-step transfers are whole bits; the conservation identity holds
+/// EXACTLY); buffers are PER-DESTINATION per node (ground stations are
+/// effectively infinite source/sink, spacecraft carry finite recorders);
+/// uplink = ground to space, downlink = space to ground, crosslink =
+/// space to space; `margin_db = achieved - required` with closure iff
+/// `margin_db >= closure_threshold_db`; times are absolute TDB `et`
+/// seconds; fully deterministic (bit-identical replay is a test
+/// invariant). The ONE shared sim grid (`time_span_et_s`,
+/// `sample_step_s`) is declared HERE and copied into every embedded
+/// engine request — per-edge grids cannot diverge by construction.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CommsNetworkDto {
+    /// Network nodes (distinct ids; kinds drive the FROZEN
+    /// direction-vs-kind edge checks).
+    pub nodes: Vec<NetworkNodeDto>,
+    /// Directed edges, each embedding exactly one contact engine spec.
+    pub edges: Vec<NetworkEdgeDto>,
+    /// Traffic demands (at least one).
+    pub demands: Vec<NetworkDemandDto>,
+    /// Routing policy the march runs (`greedy` | `min_cost_max_flow` |
+    /// `contact_graph_routing`).
+    pub policy: RoutingPolicyDto,
+    /// Optional (Tx node x Rx antenna) contention block; absent means
+    /// no antenna contention (the N3 behavior).
+    #[serde(default)]
+    pub contention: Option<NetworkContentionDto>,
+    /// Shared absolute `[start_et_s, end_et_s]` evaluation span, TDB
+    /// seconds, copied into EVERY embedded engine request (the FROZEN
+    /// one-shared-sim-grid rule).
+    pub time_span_et_s: [f64; 2],
+    /// Shared contact-search sample step, seconds, copied into every
+    /// embedded engine request.
+    pub sample_step_s: f64,
+    /// Optional data-flow march step (seconds); absent selects the
+    /// contact-search `sample_step_s` grid.
+    #[serde(default)]
+    pub sim_step_s: Option<f64>,
+    /// Framing/protocol overhead as a single efficiency factor in
+    /// `(0.0, 1.0]` applied to every edge's rate series (the FROZEN
+    /// throughput convention). Defaults to `1.0` (no overhead).
+    #[serde(default = "default_overhead_efficiency")]
+    pub overhead_efficiency: f64,
+}
+
+/// Mirror of `native_core::comms::network::NodeKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum NetworkNodeKindDto {
+    /// Spacecraft node: finite onboard recorder buffers; the only kind
+    /// that may carry a `power` block (ground Tx is UNGATED by the
+    /// FROZEN convention).
+    Spacecraft,
+    /// Ground-station node: effectively infinite source/sink buffers.
+    GroundStation,
+}
+
+/// One per-destination buffer of a network node (N4): mirror of
+/// `native_core::comms::network::BufferSpec` keyed by final-destination
+/// node id. Bits are WHOLE integer counts (`u64`) — the FROZEN
+/// integer-bit accounting convention.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkBufferDto {
+    /// FINAL destination this buffer stores bits for.
+    pub destination: String,
+    /// Buffer capacity, whole bits; absent means effectively INFINITE
+    /// (the FROZEN ground source/sink convention).
+    #[serde(default)]
+    pub capacity_bits: Option<u64>,
+    /// Initial fill, whole bits (defaults to 0; at most the finite
+    /// capacity).
+    #[serde(default)]
+    pub initial_fill_bits: u64,
+}
+
+/// One node of the network request (N4).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkNodeDto {
+    /// Caller-chosen node id (non-empty, unique within the request).
+    pub id: String,
+    /// Node kind.
+    pub kind: NetworkNodeKindDto,
+    /// Per-destination buffers (unique destination keys).
+    #[serde(default)]
+    pub buffers: Vec<NetworkBufferDto>,
+    /// Optional C7 power block gating this node's TRANSMIT edges
+    /// (Spacecraft nodes only — ground Tx is ungated by the FROZEN
+    /// convention). Every Tx edge of a powered node must resolve a
+    /// `loads.transmit_loads` entry by the edge's Tx-side transmitter
+    /// name. Absent means ungated.
+    #[serde(default)]
+    pub power: Option<PowerDto>,
+}
+
+/// Duplex scheme of one directed edge (N4): mirror of
+/// `native_core::comms::network::Duplex`.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DuplexDto {
+    /// Frequency-division duplex: both directions get the FULL step
+    /// time independently (the default — the N3 behavior).
+    #[default]
+    Fdd,
+    /// Half-duplex (TDD): the FROZEN N4 reading — `share` is THE
+    /// DECLARING EDGE'S OWN transmit-time fraction of the shared step
+    /// when BOTH directions are closed (exactly one closed direction
+    /// gets the full step). The reverse edge must also declare
+    /// `half_duplex`, and the two shares must sum to at most `1.0`
+    /// (slack below 1.0 models guard time).
+    HalfDuplex {
+        /// This edge's own transmit-time share in `[0.0, 1.0]`.
+        share: f64,
+    },
+}
+
+/// Ground-link contact engine spec of one network edge (N4): the C2
+/// `comms-contacts` station-mode fragment. The `link.direction`
+/// (`uplink` or `downlink`) is READ as the edge direction and checked
+/// against the endpoint node kinds at topology build.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkGroundContactDto {
+    /// Trajectory-producing propagation inputs of the SPACECRAFT side
+    /// (the edge's spacecraft endpoint).
+    pub propagation: AnalysisPropagationDto,
+    /// Ground terminal (station geometry plus RF chain) of the ground
+    /// endpoint.
+    pub ground_terminal: GroundTerminalDto,
+    /// Spacecraft RF chain.
+    pub spacecraft_comms: CommsSubsystemDto,
+    /// Link selection (direction, ends, rate, requirement); the
+    /// direction is READ as the edge direction.
+    pub link: LinkSelectionDto,
+    /// Atmospheric RF propagation model (C3); absent means free space
+    /// only.
+    #[serde(default)]
+    pub rf_propagation: Option<RfPropagationDto>,
+    /// Optional C4 modem layer (MODCOD ladder plus ACM policy).
+    #[serde(default)]
+    pub modem: Option<ModemDto>,
+    /// Two-body `mu` (km^3/s^2) for the analytic Doppler-rate term
+    /// (FROZEN C4 precedence: explicit wins; absent resolves the
+    /// scenario central body's registry `mu`, else `0.0`).
+    #[serde(default)]
+    pub central_mu_km3_s2: Option<f64>,
+    /// Closure threshold, dB: the link closes iff
+    /// `margin_db >= closure_threshold_db` (defaults to 0.0).
+    #[serde(default)]
+    pub closure_threshold_db: f64,
+    /// Optional root-finder / TCA tuning for the access engine.
+    #[serde(default)]
+    pub config: Option<AccessConfigDto>,
+}
+
+/// Crosslink (ISL) contact engine spec of one network edge (N4): the C5
+/// crosslink fragment — two trajectory-backed spacecraft ends with
+/// Earth-limb (occluder) geometry. The edge direction is hard-set to
+/// `crosslink`; the edge's `from` endpoint is the TX side and `to` the
+/// RX side.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkCrosslinkContactDto {
+    /// Trajectory-producing propagation inputs of the TRANSMITTING
+    /// spacecraft (the edge's `from` endpoint).
+    pub tx_propagation: AnalysisPropagationDto,
+    /// RF chain of the transmitting spacecraft.
+    pub tx_comms: CommsSubsystemDto,
+    /// Transmitter name, resolved in `tx_comms`.
+    pub transmitter: String,
+    /// Trajectory-producing propagation inputs of the RECEIVING
+    /// spacecraft (the edge's `to` endpoint).
+    pub rx_propagation: AnalysisPropagationDto,
+    /// RF chain of the receiving spacecraft.
+    pub rx_comms: CommsSubsystemDto,
+    /// Receiver name, resolved in `rx_comms`.
+    pub receiver: String,
+    /// Information bit rate, bit/s.
+    pub bit_rate_bps: f64,
+    /// Required Eb/N0, dB (`margin_db = achieved - required`).
+    pub required_ebn0_db: f64,
+    /// Atmospheric RF propagation model (C3); absent means free space
+    /// only (crosslinks are typically exo-atmospheric).
+    #[serde(default)]
+    pub rf_propagation: Option<RfPropagationDto>,
+    /// Optional C4 modem layer (MODCOD ladder plus ACM policy).
+    #[serde(default)]
+    pub modem: Option<ModemDto>,
+    /// Occluder body keys (e.g. `["earth"]`); empty (the default) means
+    /// the line of sight is never blocked.
+    #[serde(default)]
+    pub occluders: Vec<String>,
+    /// Grazing altitude added to each occluder radius, km (defaults to
+    /// 0.0).
+    #[serde(default)]
+    pub skimming_altitude_km: f64,
+    /// Two-body `mu` (km^3/s^2) for the analytic Doppler-rate term at
+    /// BOTH ends (FROZEN C4 precedence: explicit wins; absent resolves
+    /// the TX scenario central body's registry `mu`, else `0.0`).
+    #[serde(default)]
+    pub central_mu_km3_s2: Option<f64>,
+    /// Closure threshold, dB (defaults to 0.0).
+    #[serde(default)]
+    pub closure_threshold_db: f64,
+    /// Optional root-finder / TCA tuning for the access engine.
+    #[serde(default)]
+    pub config: Option<AccessConfigDto>,
+}
+
+/// One directed edge of the network request (N4): endpoint node ids
+/// plus EXACTLY ONE embedded contact engine spec (`ground` or
+/// `crosslink` — the C5 `link`/`relay` mode-exclusivity precedent).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkEdgeDto {
+    /// Transmitting node id (must name a registered node).
+    pub from: String,
+    /// Receiving node id (must name a registered node).
+    pub to: String,
+    /// Ground-link engine spec (exactly one of `ground` / `crosslink`
+    /// must be present).
+    #[serde(default)]
+    pub ground: Option<NetworkGroundContactDto>,
+    /// Crosslink engine spec (exactly one of `ground` / `crosslink`
+    /// must be present).
+    #[serde(default)]
+    pub crosslink: Option<NetworkCrosslinkContactDto>,
+    /// Optional C8 schedule intervals, absolute `et` seconds
+    /// `[start, end]` pairs: the edge drains only over scheduled
+    /// INTERSECT link-closed intervals. Absent means ungated by
+    /// schedule.
+    #[serde(default)]
+    pub schedule: Option<Vec<[f64; 2]>>,
+    /// Duplex scheme (defaults to `fdd` — the N3 behavior).
+    #[serde(default)]
+    pub duplex: DuplexDto,
+    /// Contention processing priority (higher schedules first);
+    /// IGNORED without a request-level `contention` block. Defaults to
+    /// 0.0.
+    #[serde(default)]
+    pub priority: f64,
+}
+
+/// One traffic demand of the network request (N4): origin, FINAL
+/// destination, and the C6 generation profile (times relative to the
+/// simulation start).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkDemandDto {
+    /// Node generating the bits (must register a buffer for the
+    /// destination).
+    pub origin: String,
+    /// FINAL destination node (must register its own self-store).
+    pub destination: String,
+    /// Generation profile at the origin.
+    pub generation: DataGenerationDto,
+}
+
+/// Routing policy of the network march (N4): mirror of
+/// `native_core::comms::network::RoutingPolicyKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum RoutingPolicyDto {
+    /// Greedy monotone-progress per-node forwarding.
+    Greedy,
+    /// Per-destination min-cost/max-flow over the time-expanded graph.
+    MinCostMaxFlow,
+    /// Contact Graph Routing over the scheduled contact plan.
+    ContactGraphRouting,
+}
+
+/// One receiving node's antenna capacity in the N4 contention block:
+/// mirror of `native_core::comms::network::NetworkReceiverRequest`.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkReceiverDto {
+    /// Receiving node id (must name a registered node; at most one
+    /// entry per node).
+    pub node: String,
+    /// Number of independently steerable antennas
+    /// (simultaneous-contact capacity); defaults to 1; core validation
+    /// bounds it to 1..=128 (`MAX_ANTENNA_COUNT`).
+    #[serde(default = "default_antenna_count")]
+    pub antenna_count: usize,
+    /// Pre-contact setup gap, seconds (finite, >= 0; defaults to 0.0).
+    #[serde(default)]
+    pub setup_s: f64,
+    /// Post-contact teardown gap, seconds (finite, >= 0; defaults to
+    /// 0.0).
+    #[serde(default)]
+    pub teardown_s: f64,
+}
+
+/// Optional (Tx node x Rx antenna) contention block (N4): when present,
+/// the per-(edge, RF-feasible window) opportunities run through the
+/// generalized greedy Tx-to-Rx scheduler and each edge's gate windows
+/// are intersected with its scheduled intervals (an edge-level manual
+/// `schedule` additionally intersects — both gates compose; report
+/// windows stay RAW).
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkContentionDto {
+    /// Receiving nodes under antenna contention.
+    pub receivers: Vec<NetworkReceiverDto>,
+    /// Optional trimming floor, seconds (finite, > 0): blocked
+    /// opportunities may be shortened to the free capacity, but never
+    /// below this floor. Absent disables trimming.
+    #[serde(default)]
+    pub min_contact_s: Option<f64>,
 }

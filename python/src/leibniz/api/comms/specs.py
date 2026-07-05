@@ -1,4 +1,4 @@
-"""Comms spec builders for the python user surface (C10).
+"""Comms spec builders for the python user surface (C10 + N4).
 
 Each class here is a small, declarative dataclass that lowers to the
 corresponding ``leibniz._native`` comms DTO via ``to_native()`` (the
@@ -6,6 +6,16 @@ corresponding ``leibniz._native`` comms DTO via ``to_native()`` (the
 delegated to the native constructors — the wrapped ``native_core`` spec
 types are the single validation source; ``ValueError`` messages surface
 from core unchanged.
+
+The N4 network specs (``NetworkNodeSpec``/``NetworkEdgeSpec``/
+``NetworkDemandSpec``/``NetworkContentionSpec``/``DuplexSpec``) build
+JSON payload fragments via ``to_payload()`` instead: the
+``simulate-comms-network`` operation is marshaled through the SINGLE
+frozen transport schema shared with the CLI
+(``leibniz_config::dto::comms::CommsNetworkDto``), so python-vs-CLI
+parity is bitwise by construction. ``to_payload()`` validation is loud
+and structural only — the transport/core chain is the single numeric
+validation source.
 
 FROZEN conventions: degrees at the python boundary (radians in core);
 frequencies Hz, power W, temperatures K, rates bit/s, dB link math;
@@ -32,11 +42,18 @@ __all__ = [
     "Battery",
     "CommsSubsystem",
     "DataGeneration",
+    "DuplexSpec",
     "GainPattern",
     "GroundTerminal",
     "LinkSelection",
     "Loads",
     "Modem",
+    "NetworkBufferSpec",
+    "NetworkContentionSpec",
+    "NetworkDemandSpec",
+    "NetworkEdgeSpec",
+    "NetworkNodeSpec",
+    "NetworkReceiverSpec",
     "PowerSubsystem",
     "Receiver",
     "Recorder",
@@ -619,6 +636,27 @@ class DataGeneration:
             "'constant_rate', 'duty_cycled', or 'piecewise'"
         )
 
+    def to_payload(self) -> dict:
+        """Build the ``DataGenerationDto`` JSON fragment (N4 transport)."""
+        if self.kind == "constant_rate":
+            return {"type": "constant_rate", "rate_bps": float(self.rate_bps)}
+        if self.kind == "duty_cycled":
+            return {
+                "type": "duty_cycled",
+                "rate_bps": float(self.rate_bps),
+                "period_s": float(self.period_s),
+                "duty_fraction": float(self.duty_fraction),
+            }
+        if self.kind == "piecewise":
+            return {
+                "type": "piecewise_timeline",
+                "steps": [{"t_s": t, "rate_bps": r} for t, r in self.steps],
+            }
+        raise ValueError(
+            f"unknown data generation kind '{self.kind}'; expected "
+            "'constant_rate', 'duty_cycled', or 'piecewise'"
+        )
+
 
 @dataclass(kw_only=True)
 class ScheduleSpacecraft:
@@ -698,6 +736,23 @@ class SolarArray:
             "or 'body_fixed_lvlh'"
         )
 
+    def to_payload(self) -> dict:
+        """Build the ``SolarArrayDto`` JSON fragment (N4 transport)."""
+        if self.kind == "sun_tracking":
+            pointing = {"type": "sun_tracking"}
+        elif self.kind == "body_fixed_lvlh":
+            pointing = {"type": "body_fixed_lvlh", "normal_lvlh": list(self.normal_lvlh)}
+        else:
+            raise ValueError(
+                f"unknown solar array kind '{self.kind}'; expected 'sun_tracking' "
+                "or 'body_fixed_lvlh'"
+            )
+        return {
+            "area_m2": float(self.area_m2),
+            "cell_efficiency": float(self.cell_efficiency),
+            "pointing": pointing,
+        }
+
 
 @dataclass(kw_only=True)
 class Battery:
@@ -725,6 +780,15 @@ class Battery:
             self.discharge_efficiency,
         )
 
+    def to_payload(self) -> dict:
+        """Build the ``BatteryDto`` JSON fragment (N4 transport)."""
+        return {
+            "capacity_wh": float(self.capacity_wh),
+            "depth_of_discharge_limit": float(self.depth_of_discharge_limit),
+            "charge_efficiency": float(self.charge_efficiency),
+            "discharge_efficiency": float(self.discharge_efficiency),
+        }
+
 
 @dataclass(kw_only=True)
 class Loads:
@@ -745,6 +809,16 @@ class Loads:
             self.base_load_w,
             [(name, float(watts)) for name, watts in self.transmit_loads],
         )
+
+    def to_payload(self) -> dict:
+        """Build the ``LoadsDto`` JSON fragment (N4 transport)."""
+        return {
+            "base_load_w": float(self.base_load_w),
+            "transmit_loads": [
+                {"transmitter": name, "transmit_load_w": float(watts)}
+                for name, watts in self.transmit_loads
+            ],
+        }
 
 
 @dataclass(kw_only=True)
@@ -768,6 +842,15 @@ class PowerSubsystem:
             self.battery.to_native(),
             self.loads.to_native(),
         )
+
+    def to_payload(self) -> dict:
+        """Build the ``PowerDto`` JSON fragment (N4 transport — the C7
+        power shapes reused verbatim by the network node blocks)."""
+        return {
+            "solar_array": self.solar_array.to_payload(),
+            "battery": self.battery.to_payload(),
+            "loads": self.loads.to_payload(),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -799,6 +882,295 @@ class AttitudeTelemetry:
         times = np.ascontiguousarray(self.times_s, dtype=np.float64)
         quats = np.ascontiguousarray(self.q_bi, dtype=np.float64)
         return _native.AttitudeTelemetry(times, quats, self.epoch_et_s)
+
+
+# ---------------------------------------------------------------------------
+# Store-and-forward network (N4)
+# ---------------------------------------------------------------------------
+
+_NETWORK_POLICIES = ("greedy", "min_cost_max_flow", "contact_graph_routing")
+_NODE_KINDS = ("spacecraft", "ground_station")
+
+
+@dataclass(frozen=True, kw_only=True)
+class DuplexSpec:
+    """Duplex scheme of one directed network edge (N4).
+
+    Build via the classmethods only. FROZEN N4 reading: the half-duplex
+    ``share`` is THE DECLARING EDGE'S OWN transmit-time fraction of the
+    shared step when BOTH directions are closed (exactly one closed
+    direction gets the full step); the reverse edge must also declare
+    half-duplex, and the two shares must sum to at most 1.0 (slack below
+    1.0 models guard time — transport/core validation).
+
+    Attributes:
+        kind: ``"fdd"`` or ``"half_duplex"``.
+        share: Half-duplex transmit-time share in [0, 1].
+    """
+
+    kind: str = "fdd"
+    share: float | None = None
+
+    @classmethod
+    def fdd(cls) -> DuplexSpec:
+        """Frequency-division duplex: both directions get the full step."""
+        return cls(kind="fdd")
+
+    @classmethod
+    def half_duplex(cls, share: float) -> DuplexSpec:
+        """Half-duplex (TDD) with this edge's own transmit-time share."""
+        return cls(kind="half_duplex", share=float(share))
+
+    def to_payload(self) -> dict:
+        """Build the duplex JSON fragment (N4 transport)."""
+        if self.kind == "fdd":
+            return {"type": "fdd"}
+        if self.kind == "half_duplex":
+            if self.share is None:
+                raise ValueError(
+                    "half_duplex duplex requires a share (build via "
+                    "DuplexSpec.half_duplex(share))"
+                )
+            return {"type": "half_duplex", "share": float(self.share)}
+        raise ValueError(
+            f"unknown duplex kind '{self.kind}'; expected 'fdd' or 'half_duplex'"
+        )
+
+
+@dataclass(kw_only=True)
+class NetworkBufferSpec:
+    """One per-destination buffer of a network node (N4, WHOLE bits).
+
+    Attributes:
+        destination: FINAL destination node id this buffer stores bits
+            for.
+        capacity_bits: Buffer capacity, whole bits; ``None`` means
+            effectively INFINITE (the FROZEN ground source/sink
+            convention).
+        initial_fill_bits: Initial fill, whole bits (at most the finite
+            capacity — core validation).
+    """
+
+    destination: str
+    capacity_bits: int | None = None
+    initial_fill_bits: int = 0
+
+    def to_payload(self) -> dict:
+        """Build the ``NetworkBufferDto`` JSON fragment."""
+        if not str(self.destination).strip():
+            raise ValueError("buffer destination must be a non-empty node id")
+        payload: dict = {"destination": self.destination}
+        if self.capacity_bits is not None:
+            payload["capacity_bits"] = int(self.capacity_bits)
+        if self.initial_fill_bits:
+            payload["initial_fill_bits"] = int(self.initial_fill_bits)
+        return payload
+
+
+@dataclass(kw_only=True)
+class NetworkNodeSpec:
+    """One node of a comms network request (N4).
+
+    Attributes:
+        id: Caller-chosen node id (non-empty, unique in the request).
+        kind: ``"spacecraft"`` (finite recorders; may carry ``power``)
+            or ``"ground_station"`` (effectively infinite source/sink).
+        buffers: Per-destination :class:`NetworkBufferSpec` entries
+            (unique destination keys — transport validation).
+        power: Optional C7 :class:`PowerSubsystem` gating this node's
+            TRANSMIT edges (spacecraft only — ground Tx is UNGATED by
+            the FROZEN convention; every Tx-edge transmitter must carry
+            a named transmit load).
+    """
+
+    id: str
+    kind: str
+    buffers: tuple[NetworkBufferSpec, ...] = ()
+    power: PowerSubsystem | None = None
+
+    def to_payload(self) -> dict:
+        """Build the ``NetworkNodeDto`` JSON fragment."""
+        if not str(self.id).strip():
+            raise ValueError("network node id must be non-empty")
+        if self.kind not in _NODE_KINDS:
+            raise ValueError(
+                f"unknown network node kind '{self.kind}'; expected one of "
+                f"{list(_NODE_KINDS)}"
+            )
+        payload: dict = {
+            "id": self.id,
+            "kind": self.kind,
+            "buffers": [buffer.to_payload() for buffer in self.buffers],
+        }
+        if self.power is not None:
+            payload["power"] = self.power.to_payload()
+        return payload
+
+
+@dataclass(kw_only=True)
+class NetworkEdgeSpec:
+    """One directed edge of a comms network request (N4).
+
+    Exactly one of ``ground`` / ``crosslink`` must be provided: the raw
+    JSON engine-spec fragment of the frozen transport schema (the C2
+    ground-contact / C5 crosslink shapes of
+    ``leibniz_config::dto::comms::NetworkGroundContactDto`` /
+    ``NetworkCrosslinkContactDto``, including the trajectory-producing
+    ``propagation`` blocks). The fragments stay raw dicts on this
+    surface: propagation is a transport concept (the python-native
+    workflow passes ``Trajectory`` objects to the OTHER analyzer
+    methods), and mirroring the whole propagation schema into
+    dataclasses would fork the single source of truth.
+
+    Attributes:
+        from_node: Transmitting node id (payload key ``from``).
+        to_node: Receiving node id (payload key ``to``).
+        ground: Ground-link engine spec fragment (dict), or ``None``.
+        crosslink: Crosslink engine spec fragment (dict), or ``None``.
+        schedule: Optional absolute ``(start_et_s, end_et_s)`` C8
+            schedule intervals gating the edge drain.
+        duplex: The :class:`DuplexSpec` (defaults to FDD).
+        priority: Contention processing priority (higher schedules
+            first); ignored without a contention block.
+    """
+
+    from_node: str
+    to_node: str
+    ground: dict | None = None
+    crosslink: dict | None = None
+    schedule: tuple[tuple[float, float], ...] | None = None
+    duplex: DuplexSpec = DuplexSpec()
+    priority: float = 0.0
+
+    def to_payload(self) -> dict:
+        """Build the ``NetworkEdgeDto`` JSON fragment."""
+        for field_name, value in (("from_node", self.from_node), ("to_node", self.to_node)):
+            if not str(value).strip():
+                raise ValueError(f"network edge {field_name} must be a non-empty node id")
+        if (self.ground is None) == (self.crosslink is None):
+            raise ValueError(
+                "provide exactly one of ground or crosslink per network edge "
+                f"('{self.from_node}' -> '{self.to_node}')"
+            )
+        engine = self.ground if self.ground is not None else self.crosslink
+        if not isinstance(engine, dict):
+            raise ValueError(
+                "the network edge engine spec must be a dict (the frozen "
+                "transport JSON fragment)"
+            )
+        payload: dict = {"from": self.from_node, "to": self.to_node}
+        if self.ground is not None:
+            payload["ground"] = self.ground
+        else:
+            payload["crosslink"] = self.crosslink
+        if self.schedule is not None:
+            intervals = []
+            for pair in self.schedule:
+                start, end = (float(pair[0]), float(pair[1]))
+                if not (start < end):
+                    raise ValueError(
+                        f"network edge schedule interval must have start < end, got "
+                        f"[{start}, {end}]"
+                    )
+                intervals.append([start, end])
+            payload["schedule"] = intervals
+        payload["duplex"] = self.duplex.to_payload()
+        payload["priority"] = float(self.priority)
+        return payload
+
+
+@dataclass(kw_only=True)
+class NetworkDemandSpec:
+    """One traffic demand of a comms network request (N4).
+
+    Attributes:
+        origin: Node generating the bits (must register a buffer for
+            the destination).
+        destination: FINAL destination node (must register its own
+            self-store).
+        generation: The C6 :class:`DataGeneration` profile (times
+            relative to the simulation start).
+    """
+
+    origin: str
+    destination: str
+    generation: DataGeneration
+
+    def to_payload(self) -> dict:
+        """Build the ``NetworkDemandDto`` JSON fragment."""
+        for field_name, value in (("origin", self.origin), ("destination", self.destination)):
+            if not str(value).strip():
+                raise ValueError(f"network demand {field_name} must be a non-empty node id")
+        if self.origin == self.destination:
+            raise ValueError(
+                f"network demand origin and destination must differ, got "
+                f"'{self.origin}' for both"
+            )
+        return {
+            "origin": self.origin,
+            "destination": self.destination,
+            "generation": self.generation.to_payload(),
+        }
+
+
+@dataclass(kw_only=True)
+class NetworkReceiverSpec:
+    """One receiving node's antenna capacity in the contention block.
+
+    Attributes:
+        node: Receiving node id (at most one entry per node).
+        antenna_count: Simultaneous-contact capacity (1..=128 — core
+            validation).
+        setup_s: Pre-contact setup gap, seconds.
+        teardown_s: Post-contact teardown gap, seconds.
+    """
+
+    node: str
+    antenna_count: int = 1
+    setup_s: float = 0.0
+    teardown_s: float = 0.0
+
+    def to_payload(self) -> dict:
+        """Build the ``NetworkReceiverDto`` JSON fragment."""
+        if not str(self.node).strip():
+            raise ValueError("contention receiver node must be a non-empty node id")
+        if int(self.antenna_count) < 1:
+            raise ValueError(
+                f"contention receiver antenna_count must be at least 1, got "
+                f"{self.antenna_count}"
+            )
+        return {
+            "node": self.node,
+            "antenna_count": int(self.antenna_count),
+            "setup_s": float(self.setup_s),
+            "teardown_s": float(self.teardown_s),
+        }
+
+
+@dataclass(kw_only=True)
+class NetworkContentionSpec:
+    """The (Tx node x Rx antenna) contention block of a network request.
+
+    Attributes:
+        receivers: :class:`NetworkReceiverSpec` entries (registered
+            nodes, at most one per node — transport validation).
+        min_contact_s: Optional trimming floor, seconds (finite, > 0);
+            ``None`` disables trimming.
+    """
+
+    receivers: tuple[NetworkReceiverSpec, ...]
+    min_contact_s: float | None = None
+
+    def to_payload(self) -> dict:
+        """Build the ``NetworkContentionDto`` JSON fragment."""
+        if not self.receivers:
+            raise ValueError("contention receivers must be non-empty")
+        payload: dict = {
+            "receivers": [receiver.to_payload() for receiver in self.receivers],
+        }
+        if self.min_contact_s is not None:
+            payload["min_contact_s"] = float(self.min_contact_s)
+        return payload
 
 
 # ---------------------------------------------------------------------------
