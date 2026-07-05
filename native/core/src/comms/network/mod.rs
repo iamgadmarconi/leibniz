@@ -24,6 +24,29 @@
 //! application service (`isl::IslSimulationService`, caller-named
 //! nodes, slot labels `"a_to_b"` / `"b_to_a"`).
 //!
+//! The N3 layer (store-and-forward network + routing) generalizes the
+//! pair seams to N nodes / M directed edges: the validated
+//! [`NetworkTopology`](graph::NetworkTopology) with per-destination
+//! integer-bit buffers, its time-expanded lowering
+//! ([`EdgeCapacityGrid`](graph::EdgeCapacityGrid) + the scheduled
+//! [`Contact`](graph::Contact) plan) through the SAME C1-C5 capacity
+//! chain (`graph`), the deterministic one-hop-per-step cohort march
+//! with generation-to-delivery latency (`netflow`), the
+//! [`RoutingPolicy`](routing::RoutingPolicy) strategy seam with the
+//! three v1 policies — greedy monotone-progress forwarding,
+//! per-destination min-cost/max-flow over the time-expanded graph, and
+//! Contact Graph Routing over the scheduled contact plan (`routing`) —
+//! and the multi-hop application service
+//! (`service::CommsNetworkSimulationService`,
+//! `"comms.network.multihop.simulate"`). ONE-HOP-PER-STEP rule: bits
+//! received during step `i` are forwardable at `i + 1` (matching the
+//! max-flow time-expanded arcs `(u, i) -> (v, i + 1)`); bits generated
+//! during step `i` ARE forwardable at the origin the same step (the N1
+//! pass-through rule). No `Duplex`/power/contention in the N-node
+//! layer (N4). A C5 bent-pipe `RelayPath` maps onto ONE composed
+//! directed edge (the zero-buffer instant-forward special case) —
+//! never a second relay model.
+//!
 //! FROZEN N1 conventions (restated in each submodule): INTEGER-BIT
 //! accounting with EXACT `==` per-direction conservation
 //! (`initial_source_fill + generated == delivered + source_fill_end +
@@ -37,10 +60,14 @@
 
 pub mod channel;
 pub mod flow;
+pub mod graph;
 pub mod isl;
 pub mod link;
+pub mod netflow;
 pub mod node;
 pub mod relay;
+pub mod routing;
+pub mod service;
 pub mod sim;
 pub mod terminal;
 
@@ -52,16 +79,33 @@ pub use flow::{
     DirectedFlowSeries, DirectedFlowSpec, LabeledFlowSpec, PairFlowInput, PairFlowOutput,
     PairFlowSim, TwoNodeFlowInput, TwoNodeFlowOutput, TwoNodeFlowSim,
 };
+pub use graph::{
+    Contact, EdgeCapacityGrid, MAX_NETWORK_EDGES, MAX_NETWORK_NODES, NetworkNodeSpec,
+    NetworkTopology, TrafficDemand, contact_plan, generated_bits_for_step, lower_capacities,
+};
 pub use isl::{
     IslChannelRequest, IslDirectionReport, IslSimulationRequest, IslSimulationResponse,
     IslSimulationService, IslSimulationSummary,
 };
 pub use link::{LinkEnd, LinkSpec};
+pub use netflow::{
+    DeliveryLatency, EdgeFlowSeries, NetworkFlowInput, NetworkFlowOutput, NetworkFlowSim,
+    NetworkFlowTotals, NodeDestinationSeries,
+};
 pub use node::{
     BufferCapacity, BufferSpec, DepositOutcome, NodeBuffers, NodeId, NodeKind,
     buffer_spec_from_recorder,
 };
 pub use relay::RelayPath;
+pub use routing::{
+    BufferSnapshot, CgrRouteSummary, ContactGraphRoutingPolicy, EdgeAssignment, GreedyPolicy,
+    MinCostMaxFlowPolicy, RoutingPolicy, RoutingProblem,
+};
+pub use service::{
+    CommsNetworkSimulationRequest, CommsNetworkSimulationResponse, CommsNetworkSimulationService,
+    CommsNetworkSimulationSummary, NetworkDemandRequest, NetworkEdgeContactRequest,
+    NetworkEdgeReport, NetworkEdgeRequest, NetworkNodeRequest, RoutingPolicyKind,
+};
 pub use sim::{
     DirectedChannelReport, DirectedFlowTotals, GROUND_NODE_ID, NetworkChannelRequest,
     NetworkSimulationRequest, NetworkSimulationResponse, NetworkSimulationService,
