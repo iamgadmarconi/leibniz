@@ -67,7 +67,7 @@ pub use sequencer::{
     SequencerStep,
 };
 pub use simulation::{
-    PreparedRpoSimulation, RpoChaserConfig, RpoRunOutcome, RpoSimulationRequest,
+    PreparedRpoSimulation, RpoChaserConfig, RpoLaneRuntime, RpoRunOutcome, RpoSimulationRequest,
     RpoSimulationResponse, RpoSimulationService, RpoTargetAttitudeConfig, RpoTargetConfig,
     RpoTelemetry,
 };

@@ -14,9 +14,9 @@ use native_core::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
         rpo::{
             RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig, RpoExitRule,
-            RpoPhaseSpec, RpoRunOutcome, RpoSimulationRequest, RpoSimulationResponse,
-            RpoSimulationService, RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConfig,
-            ScriptedAttitudeMode, TranslationalGuidanceConfig, glideslope_duration,
+            RpoLaneRuntime, RpoPhaseSpec, RpoRunOutcome, RpoSimulationRequest,
+            RpoSimulationResponse, RpoSimulationService, RpoTargetAttitudeConfig, RpoTargetConfig,
+            SafetyConfig, ScriptedAttitudeMode, TranslationalGuidanceConfig, glideslope_duration,
             glideslope_range_at,
         },
     },
@@ -455,6 +455,60 @@ fn replay_is_bit_identical() {
             );
         }
     }
+}
+
+#[test]
+fn prepared_runtime_matches_simulate_bitwise() {
+    let tick_count = 250;
+    let via_simulate =
+        RpoSimulationService::simulate(vbar_request(tick_count)).expect("simulate succeeds");
+    let validated = vbar_request(tick_count)
+        .validate()
+        .expect("request validates");
+    let prepared = RpoSimulationService::prepare(validated).expect("prepare succeeds");
+    let via_runtime = RpoLaneRuntime::new(prepared)
+        .expect("runtime initializes")
+        .run_to_response()
+        .expect("runtime run succeeds");
+    validate_response(&via_simulate);
+    validate_response(&via_runtime);
+
+    assert_eq!(via_runtime.outcome, via_simulate.outcome);
+    assert_bits_eq(
+        via_runtime.t_final_s,
+        via_simulate.t_final_s,
+        "runtime.t_final_s",
+    );
+    assert_bits_eq(
+        via_runtime.total_dv_km_s,
+        via_simulate.total_dv_km_s,
+        "runtime.total_dv_km_s",
+    );
+    assert_scalar_channel_bits(
+        &via_runtime.final_chaser_state_flat,
+        &via_simulate.final_chaser_state_flat,
+        "runtime.final_chaser_state_flat",
+    );
+    assert_scalar_channel_bits(
+        &via_runtime.telemetry.times_s,
+        &via_simulate.telemetry.times_s,
+        "runtime.rpo.times_s",
+    );
+    assert_scalar_channel_bits(
+        &via_runtime.telemetry.range_km,
+        &via_simulate.telemetry.range_km,
+        "runtime.rpo.range_km",
+    );
+    assert_scalar_channel_bits(
+        &via_runtime.adcs.times_s,
+        &via_simulate.adcs.times_s,
+        "runtime.adcs.times_s",
+    );
+    assert_scalar_channel_bits(
+        &via_runtime.nav.times_s,
+        &via_simulate.nav.times_s,
+        "runtime.nav.times_s",
+    );
 }
 
 // ---------------------------------------------------------------------

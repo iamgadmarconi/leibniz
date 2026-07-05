@@ -13,5 +13,5 @@ pub mod telemetry;
 pub use request::{
     RpoChaserConfig, RpoSimulationRequest, RpoTargetAttitudeConfig, RpoTargetConfig,
 };
-pub use service::{PreparedRpoSimulation, RpoSimulationService};
+pub use service::{PreparedRpoSimulation, RpoLaneRuntime, RpoSimulationService};
 pub use telemetry::{RpoRunOutcome, RpoSimulationResponse, RpoTelemetry};
