@@ -75,8 +75,10 @@
 //! `MAX_DATA_FLOW_SAMPLES` imported from `comms::simulation::flow`
 //! (the re-guard — never a new const); the FIFO cohort queue (private)
 //! implements per-destination buffers ON TOP of
-//! `BufferSpec`/`BufferCapacity` — `NodeBuffers` stays the N1/N2
-//! scalar home, cohorts add the gen-step dimension latency needs;
+//! `BufferSpec`/`BufferCapacity` — the `BufferCapacity`
+//! headroom/drop-new primitives (`comms/network/node.rs`) stay the
+//! single arithmetic home, cohorts add the gen-step dimension latency
+//! needs;
 //! errors via `LeibnizError::validation` naming the field, never
 //! silent clamps; fully deterministic (`BTreeMap` everywhere, no RNG,
 //! no `HashMap`) — bit-identical replay is a REQUIRED test invariant.
@@ -112,7 +114,10 @@ use crate::{
             },
             node::{BufferCapacity, NodeId},
             power::{NetworkPowerInput, NodePowerModel, NodePowerSeries},
-            routing::{BufferSnapshot, EdgeAssignment, RoutingPolicy, RoutingProblem},
+            routing::{
+                BufferSnapshot, EdgeAssignment, RoutingPolicy, RoutingProblem,
+                validate_problem_shape,
+            },
         },
         simulation::{
             flow::MAX_DATA_FLOW_SAMPLES,
@@ -572,7 +577,7 @@ impl<'a> PowerMarchState<'a> {
 
 /// One FIFO cohort: `bits` bits sharing one generation step. The
 /// `gen_step` is preserved across hops (the latency dimension the
-/// scalar N1 `NodeBuffers` home does not carry) — a delivery during
+/// scalar N1 buffer arithmetic does not carry) — a delivery during
 /// step `i` reports `latency_steps = (i + 1) - gen_step`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cohort {
@@ -624,18 +629,14 @@ impl CohortQueue {
         }
     }
 
-    /// Free space, whole bits: `capacity - fill` for a finite buffer
-    /// (saturating — a generation-overfilled origin reports 0 free
-    /// until the step-8 clamp), the `u64` representability headroom for
-    /// an infinite one (the N1 `NodeBuffers` convention: deposits never
-    /// wrap).
+    /// Free space, whole bits — THE single-home headroom rule
+    /// (`BufferCapacity::headroom_bits`): `capacity - fill` for a
+    /// finite buffer (saturating — a generation-overfilled origin
+    /// reports 0 free until the step-8 clamp), the `u64`
+    /// representability headroom for an infinite one (the N1
+    /// convention: deposits never wrap).
     fn free_bits(&self) -> u64 {
-        match self.capacity {
-            BufferCapacity::Infinite => u64::MAX - self.fill_bits,
-            BufferCapacity::FiniteBits(capacity_bits) => {
-                capacity_bits.saturating_sub(self.fill_bits)
-            }
-        }
+        self.capacity.headroom_bits(self.fill_bits)
     }
 
     /// Deposit `bits` tagged `gen_step` at the queue back (coalescing
@@ -703,20 +704,19 @@ impl CohortQueue {
     }
 
     /// The march step 8: drop-new overflow — any fill above a FINITE
-    /// capacity drops the NEWEST cohorts first (queue back), splitting
-    /// the last partially-dropped one; returns the dropped amount
-    /// (only generation-overfilled origins can be above capacity —
-    /// transfers are free-space-clamped).
+    /// capacity (THE single-home
+    /// `BufferCapacity::drop_over_capacity_bits` computation) drops
+    /// the NEWEST cohorts first (queue back), splitting the last
+    /// partially-dropped one; returns the dropped amount (only
+    /// generation-overfilled origins can be above capacity — transfers
+    /// are free-space-clamped).
     fn drop_new_overflow(&mut self, step: usize) -> LeibnizResult<u64> {
-        let BufferCapacity::FiniteBits(capacity_bits) = self.capacity else {
-            return Ok(0);
-        };
-        if self.fill_bits <= capacity_bits {
+        let dropped = self.capacity.drop_over_capacity_bits(self.fill_bits);
+        if dropped == 0 {
             return Ok(0);
         }
-        // fill > capacity: the subtraction cannot underflow.
-        let dropped = self.fill_bits - capacity_bits;
-        self.fill_bits = capacity_bits;
+        // dropped <= fill by the saturating rule; cannot underflow.
+        self.fill_bits -= dropped;
         let mut excess = dropped;
         while excess > 0 {
             let Some(mut newest) = self.cohorts.pop_back() else {
@@ -811,50 +811,32 @@ impl<'a> MarchState<'a> {
                  limit MAX_DATA_FLOW_SAMPLES = {MAX_DATA_FLOW_SAMPLES}"
             )));
         }
-        // Capacity grid shape: one row per edge, one entry per sample.
-        if input.capacities.bits.len() != topology.edges.len() {
-            return Err(LeibnizError::validation(format!(
-                "network march capacities.bits must carry one row per topology \
-                 edge, got {} rows for {} edges",
-                input.capacities.bits.len(),
-                topology.edges.len()
-            )));
-        }
-        for (e, row) in input.capacities.bits.iter().enumerate() {
-            if row.len() != n {
-                return Err(LeibnizError::validation(format!(
-                    "network march capacities.bits[{e}] length ({}) must equal the \
-                     topology sample_count ({n})",
-                    row.len()
-                )));
-            }
-        }
-        // Edge endpoints: registered and distinct (the march moves bits
-        // between their buffer tables).
-        let mut edge_endpoints = Vec::with_capacity(topology.edges.len());
-        for (e, edge) in topology.edges.iter().enumerate() {
-            let Some(from_index) = topology.node_index(&edge.from) else {
-                return Err(LeibnizError::validation(format!(
-                    "network march edges[{e}].from \"{}\" is not a registered \
-                     topology node",
-                    edge.from
-                )));
-            };
-            let Some(to_index) = topology.node_index(&edge.to) else {
-                return Err(LeibnizError::validation(format!(
-                    "network march edges[{e}].to \"{}\" is not a registered \
-                     topology node",
-                    edge.to
-                )));
-            };
+        // The shared shape re-checks (capacity grid shape, edge/demand
+        // endpoint registration) plus the resolved endpoint indices —
+        // the ONE shape/resolution home shared with every routing
+        // policy's prepare (`routing::validate_problem_shape`).
+        let shape = validate_problem_shape(
+            &RoutingProblem {
+                topology,
+                capacities: input.capacities,
+                contacts: input.contacts,
+                demands: input.demands,
+                step_s: input.step_s,
+            },
+            "network march",
+        )?;
+        let edge_endpoints = shape.edge_endpoints;
+        // Self-loops: march-specific (the shared home only registers
+        // endpoints; the march moves bits between two DISTINCT buffer
+        // tables).
+        for (e, &(from_index, to_index)) in edge_endpoints.iter().enumerate() {
             if from_index == to_index {
                 return Err(LeibnizError::validation(format!(
                     "network march edges[{e}] must not be a self-loop, got \
                      \"{}\" -> \"{}\"",
-                    edge.from, edge.to
+                    topology.edges[e].from, topology.edges[e].to
                 )));
             }
-            edge_endpoints.push((from_index, to_index));
         }
         // Buffer specs re-validated defensively (the fields are public
         // — the P1 construction is the home, this seam never trusts
@@ -874,42 +856,22 @@ impl<'a> MarchState<'a> {
                 );
             }
         }
-        // Demand re-guards: exactly what the march's own accounting
-        // relies on (the deposit target exists and the delivered ==
-        // self-store-delta identity cannot be corrupted by a self
-        // demand). The full matrix is `validate_demands` (P1).
-        let mut demand_origins = Vec::with_capacity(input.demands.len());
+        // Demand re-guards: the endpoint rules already ran in the
+        // shared shape home above; the march additionally re-guards
+        // exactly what its own accounting relies on (a valid profile
+        // and a registered deposit target — the delivered ==
+        // self-store-delta identity cannot be corrupted). The full
+        // matrix is `validate_demands` (P1, run by the P6 service).
+        let demand_origins = shape.demand_origins;
         for (k, demand) in input.demands.iter().enumerate() {
             demand.generation.validate()?;
-            let Some(origin_index) = topology.node_index(&demand.origin) else {
-                return Err(LeibnizError::validation(format!(
-                    "network march demands[{k}].origin \"{}\" is not a registered \
-                     topology node",
-                    demand.origin
-                )));
-            };
-            if topology.node_index(&demand.destination).is_none() {
-                return Err(LeibnizError::validation(format!(
-                    "network march demands[{k}].destination \"{}\" is not a \
-                     registered topology node",
-                    demand.destination
-                )));
-            }
-            if demand.origin == demand.destination {
-                return Err(LeibnizError::validation(format!(
-                    "network march demands[{k}] origin and destination must \
-                     differ, got \"{}\" for both",
-                    demand.origin
-                )));
-            }
-            if !pairs.contains_key(&(origin_index, demand.destination.clone())) {
+            if !pairs.contains_key(&(demand_origins[k], demand.destination.clone())) {
                 return Err(LeibnizError::validation(format!(
                     "network march demands[{k}] origin \"{}\" must register a \
                      buffer keyed by destination \"{}\"",
                     demand.origin, demand.destination
                 )));
             }
-            demand_origins.push(origin_index);
         }
         Ok(Self {
             topology,
@@ -1864,7 +1826,7 @@ mod tests {
         };
         expect_validation_error(
             run(&topology, &ragged, 1.0),
-            &["capacities.bits[1]", "length (2)", "sample_count (3)"],
+            &["capacities.bits[1]", "length 2", "sample_count 3"],
         );
 
         // Edge endpoint registration and self-loops.

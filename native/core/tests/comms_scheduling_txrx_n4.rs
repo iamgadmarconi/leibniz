@@ -408,23 +408,22 @@ fn trimming_floor_on_generalized_core() {
     }
 }
 
-/// `RxAntennaCapacity::from_terminal` reads the same C8 capacity fields
-/// as `StationCapacity::from_terminal` (public-surface composition
-/// guard).
+/// The C8 `StationCapacity::from_terminal` reader stays the ONE
+/// terminal-to-capacity bridge (the core's mirror was production-dead
+/// and deleted): the terminal capacity fields land 1:1 and validate.
 #[test]
-fn from_terminal_matches_station_capacity() {
+fn from_terminal_reads_the_terminal_capacity_fields() {
     let terminal = GroundTerminalSpec::new(GroundStationSpec::new("dss-14", 35.4, -116.9))
         .with_antenna_count(3)
         .expect("antenna count 3")
         .with_setup_teardown_s(30.0, 45.0)
         .expect("setup/teardown");
-    let rx = RxAntennaCapacity::from_terminal(&terminal);
     let station = StationCapacity::from_terminal(&terminal);
-    assert_eq!(rx.rx_id, station.station_id);
-    assert_eq!(rx.antenna_count, station.antenna_count);
-    assert_eq!(rx.setup_s.to_bits(), station.setup_s.to_bits());
-    assert_eq!(rx.teardown_s.to_bits(), station.teardown_s.to_bits());
-    rx.validate().expect("terminal-derived rx capacity");
+    assert_eq!(station.station_id, "dss-14");
+    assert_eq!(station.antenna_count, 3);
+    assert_eq!(station.setup_s.to_bits(), 30.0f64.to_bits());
+    assert_eq!(station.teardown_s.to_bits(), 45.0f64.to_bits());
+    station.validate().expect("terminal-derived capacity");
 }
 
 /// Draw a dyadic value (multiple of 1/8) in [lo, hi): sums and

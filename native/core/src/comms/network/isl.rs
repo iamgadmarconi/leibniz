@@ -58,7 +58,7 @@ use crate::{
     analysis::access::AccessWindow,
     comms::{
         crosslink::{CrosslinkContactRequest, CrosslinkContactService},
-        intervals::intersect_windows,
+        intervals::schedule_gate_windows,
         link::service::sample_count,
         network::{
             channel::{
@@ -69,9 +69,14 @@ use crate::{
                 PairFlowOutput, PairFlowSim,
             },
             node::{BufferSpec, NodeId},
+            service_common::{
+                SharedScalars, check_flow_series_lengths, check_series_grid,
+                validate_overhead_efficiency, validate_schedule_intervals,
+                validate_shared_grid_scalars, validate_sim_step,
+            },
             sim::DirectedFlowTotals,
         },
-        simulation::{flow::MAX_DATA_FLOW_SAMPLES, profile::DataGenerationProfile},
+        simulation::profile::DataGenerationProfile,
     },
     runtime::{
         context::Context,
@@ -197,7 +202,7 @@ impl Validatable for IslSimulationRequest {
         //     share — the first slot; the field name is N1 public API
         //     and does not change).
         duplex.validate()?;
-        if matches!(duplex, Duplex::HalfDuplex { .. }) && (a_to_b.is_none() || b_to_a.is_none()) {
+        if duplex.requires_both_directions() && (a_to_b.is_none() || b_to_a.is_none()) {
             return Err(LeibnizError::validation(
                 "isl simulation duplex HalfDuplex requires BOTH directions present \
                  (its downlink_share is the a_to_b share of the shared window \
@@ -233,70 +238,33 @@ impl Validatable for IslSimulationRequest {
 
         // (e) One shared grid when both directions are present:
         //     identical time_span AND sample_step_s (exact f64 equality
-        //     — the two crosslink grids must be the SAME single-home
-        //     construction; same-geometry stays the caller's
+        //     — the single-home rule; same-geometry stays the caller's
         //     responsibility, per the module header).
         if let (Some(a), Some(b)) = (&a_to_b, &b_to_a) {
-            let a_span = a.crosslink.time_span;
-            let b_span = b.crosslink.time_span;
-            if a_span != b_span {
-                return Err(LeibnizError::validation(format!(
-                    "isl simulation a_to_b and b_to_a crosslink contacts must share an \
-                     identical time_span (one shared sim grid), got a_to_b \
-                     ({}, {}) vs b_to_a ({}, {})",
-                    a_span.0, a_span.1, b_span.0, b_span.1
-                )));
-            }
-            let a_step = a.crosslink.sample_step_s;
-            let b_step = b.crosslink.sample_step_s;
-            if a_step != b_step {
-                return Err(LeibnizError::validation(format!(
-                    "isl simulation a_to_b and b_to_a crosslink contacts must share an \
-                     identical sample_step_s (one shared sim grid), got a_to_b \
-                     {a_step} vs b_to_a {b_step}"
-                )));
-            }
+            validate_shared_grid_scalars(
+                "isl simulation",
+                "a_to_b",
+                "b_to_a",
+                (a.crosslink.time_span, a.crosslink.sample_step_s),
+                (b.crosslink.time_span, b.crosslink.sample_step_s),
+            )?;
         }
 
-        // (f) Overhead efficiency: a single factor in (0.0, 1.0] (the
-        //     FROZEN throughput convention's framing/protocol overhead
-        //     — the C6 rule (e) verbatim).
-        if !overhead_efficiency.is_finite()
-            || overhead_efficiency <= 0.0
-            || overhead_efficiency > 1.0
-        {
-            return Err(LeibnizError::validation(format!(
-                "isl simulation overhead_efficiency must be finite, > 0, and <= 1, \
-                 got {overhead_efficiency}"
-            )));
-        }
+        // (f) Overhead efficiency: the single-home C6 rule (e).
+        validate_overhead_efficiency("isl simulation", overhead_efficiency)?;
 
-        // (g) Explicit march step (the C6 rule (d) verbatim): finite,
-        //     strictly positive, and within the sample cap over the
-        //     shared span. The `None` default needs no cap check here:
-        //     the crosslink contacts' own grids are already capped by
-        //     their request validation, and the flow march re-guards
-        //     the cap defensively.
-        if let Some(dt) = sim_step_s {
-            if !dt.is_finite() || dt <= 0.0 {
-                return Err(LeibnizError::validation(format!(
-                    "isl simulation sim_step_s must be finite and > 0, got {dt}"
-                )));
-            }
-            // Rule (a) guarantees a present direction; rule (e) makes
-            // the spans identical when both are present.
-            if let Some(reference) = a_to_b.as_ref().or(b_to_a.as_ref()) {
-                let (start, end) = reference.crosslink.time_span;
-                let count = sample_count(start, end, dt);
-                if count > MAX_DATA_FLOW_SAMPLES as f64 {
-                    return Err(LeibnizError::validation(format!(
-                        "isl simulation sim_step_s = {dt} yields {count} samples over \
-                         the shared time span ({start}, {end}), exceeding the supported \
-                         limit MAX_DATA_FLOW_SAMPLES = {MAX_DATA_FLOW_SAMPLES}"
-                    )));
-                }
-            }
-        }
+        // (g) Explicit march step: the single-home C6 rule (d) with
+        //     the MAX_DATA_FLOW_SAMPLES cap over the shared span (rule
+        //     (a) guarantees a present direction; rule (e) makes the
+        //     spans identical when both are present).
+        validate_sim_step(
+            "isl simulation",
+            sim_step_s,
+            a_to_b
+                .as_ref()
+                .or(b_to_a.as_ref())
+                .map(|reference| reference.crosslink.time_span),
+        )?;
 
         Ok(Validated::new(Self {
             node_a,
@@ -344,27 +312,9 @@ fn validate_channel_request(
     source_buffer.validate()?;
     destination_store.validate()?;
 
-    // (d4) The optional C8 schedule (the C6 rule (g) verbatim): every
-    //      interval well-formed; an EMPTY vec is valid (zero scheduled
-    //      contact time — the drain gate is never open). Sorting /
-    //      disjointness is NOT required here: the single-home interval
-    //      math coalesces defensively downstream.
-    if let Some(intervals) = &schedule {
-        for (index, &(start_et, end_et)) in intervals.iter().enumerate() {
-            if !start_et.is_finite() || !end_et.is_finite() {
-                return Err(LeibnizError::validation(format!(
-                    "isl simulation {slot}.schedule[{index}] endpoints must be \
-                     finite, got ({start_et}, {end_et})"
-                )));
-            }
-            if start_et >= end_et {
-                return Err(LeibnizError::validation(format!(
-                    "isl simulation {slot}.schedule[{index}] start must be strictly \
-                     before end, got ({start_et}, {end_et})"
-                )));
-            }
-        }
-    }
+    // (d4) The optional C8 schedule: the single-home C6 rule (g) (an
+    //      EMPTY vec is valid — zero scheduled contact time).
+    validate_schedule_intervals(schedule.as_deref(), &format!("isl simulation {slot}"))?;
 
     Ok(IslChannelRequest {
         crosslink,
@@ -436,24 +386,6 @@ pub struct IslSimulationResponse {
     pub summary: IslSimulationSummary,
 }
 
-/// The shared sim grid + throughput scalars of one run (derived ONCE at
-/// step 1 of [`IslSimulationService::simulate`] and handed to every
-/// per-direction lowering).
-#[derive(Clone, Copy)]
-struct SharedScalars {
-    /// The shared channel grid (start, march step, single-home sample
-    /// count, crosslink-source step).
-    grid: ChannelGrid,
-    /// Whether the march runs on the FROZEN default grid
-    /// (`sim_step_s = None`): index-identical series lookup `j = i`
-    /// (the C6 step 5a rule), else the ZOH floor-index lookup — both
-    /// applied inside the P1 lowering seams, never re-derived here.
-    default_grid: bool,
-    /// Framing/protocol overhead efficiency applied to every
-    /// direction's rate series.
-    overhead_efficiency: f64,
-}
-
 /// Per-direction data prepared BEFORE the flow march: the RAW C5
 /// response windows, the sim-grid margin/occlusion columns, the lowered
 /// channel, and the owned flow-spec ingredients (the march borrows
@@ -522,53 +454,22 @@ fn prepare_direction(
     //     (service convention).
     let result = CrosslinkContactService::compute(crosslink, ctx)?;
 
-    // (3) Defensive series-length grid check (the C6 step-4 contract):
-    //     on the default grid the count equals the source series length
-    //     by construction (identical single-home formula).
-    let series_len = result.series.len();
-    if series_len == 0 {
-        return Err(LeibnizError::runtime(format!(
-            "comms isl simulation: the {slot} crosslink engine returned an empty \
-             series; the deterministic sample grid contract was violated"
-        )));
-    }
-    if scalars.default_grid && series_len != scalars.grid.sample_count {
-        return Err(LeibnizError::runtime(format!(
-            "comms isl simulation: {slot} source series length {series_len} differs \
-             from the derived grid count {}; the shared deterministic sample grid \
-             contract was violated",
-            scalars.grid.sample_count
-        )));
-    }
+    // (3) Defensive series-length grid check (the single-home C6
+    //     step-4 contract).
+    check_series_grid(
+        "comms isl simulation",
+        slot,
+        "crosslink",
+        result.series.len(),
+        scalars.grid,
+    )?;
 
-    // (4) FROZEN C8 schedule gate windows (the C6 step 5-pre verbatim).
-    // `None` leaves the gate as the RAW response windows — the
-    // schedule-free code path, bit-identical. `Some` lifts the
-    // (validated, possibly unsorted/overlapping) schedule intervals
-    // into `AccessWindow` values and intersects them with the raw
-    // response windows through the single-home `intersect_windows`
-    // (`comms/intervals.rs`, never re-derived): the response windows
-    // are the a-side, so tca fields are inherited from the REAL
-    // windows; zero-length (touching) overlaps are dropped there and
-    // overlapping inputs are coalesced there. An empty schedule yields
-    // no gate windows — the drain gate is never open. Report windows
-    // stay RAW: the gate surfaces only through `closed`.
-    let schedule_gate = schedule.as_ref().map(|intervals| {
-        let schedule_windows: Vec<AccessWindow> = intervals
-            .iter()
-            .map(|&(start_et, end_et)| AccessWindow {
-                start_epoch_et: start_et,
-                end_epoch_et: end_et,
-                duration_s: end_et - start_et,
-                tca_epoch_et: start_et,
-                tca_range_km: 0.0,
-                max_elevation_rad: None,
-                observer_id: None,
-                target_id: None,
-            })
-            .collect();
-        intersect_windows(&result.windows, &schedule_windows)
-    });
+    // (4) FROZEN C8 schedule gate windows: the single-home
+    // `intervals::schedule_gate_windows` (the C6 step 5-pre rule —
+    // `None` leaves the gate as the RAW response windows, the
+    // schedule-free bit-identical path; report windows stay RAW: the
+    // gate surfaces only through `closed`).
+    let schedule_gate = schedule_gate_windows(&result.windows, schedule.as_deref());
     let gate_windows: &[AccessWindow] = schedule_gate.as_deref().unwrap_or(&result.windows);
 
     // (5) The directed channel: capacity from the existing C5/C4
@@ -611,33 +512,9 @@ fn assemble_direction(
     slot: &'static str,
 ) -> LeibnizResult<(IslDirectionReport, DirectedFlowTotals)> {
     // Defensive: every flow channel parallel to the shared grid (the
-    // march guarantees it; the LAST-entry reads below must never
-    // panic).
-    for (name, len) in [
-        ("source_fill_bits", series.source_fill_bits.len()),
-        ("destination_fill_bits", series.destination_fill_bits.len()),
-        ("transferred_bits_step", series.transferred_bits_step.len()),
-        (
-            "cumulative_generated_bits",
-            series.cumulative_generated_bits.len(),
-        ),
-        (
-            "cumulative_delivered_bits",
-            series.cumulative_delivered_bits.len(),
-        ),
-        (
-            "cumulative_dropped_bits",
-            series.cumulative_dropped_bits.len(),
-        ),
-    ] {
-        if len != sample_count {
-            return Err(LeibnizError::runtime(format!(
-                "comms isl simulation: {slot} flow series channel {name} length \
-                 {len} differs from the shared grid sample count {sample_count}; the \
-                 march grid contract was violated"
-            )));
-        }
-    }
+    // single-home six-channel re-validation; the LAST-entry reads
+    // below must never panic).
+    check_flow_series_lengths("comms isl simulation", slot, &series, sample_count)?;
 
     let last = sample_count - 1;
     let totals = DirectedFlowTotals {
@@ -674,7 +551,9 @@ impl IslSimulationService {
     ///    sim_step_s.unwrap_or(crosslink sample_step_s)`, `n =
     ///    sample_count(start, end, dt)` (single-home, never
     ///    re-derived), `ChannelGrid` with `source_step_s = crosslink
-    ///    sample_step_s`, `default_grid = sim_step_s.is_none()`;
+    ///    sample_step_s` (the default grid is
+    ///    `ChannelGrid::is_default_grid` — exact step equality, THE
+    ///    single definition);
     /// 2. per present direction run `CrosslinkContactService::compute`
     ///    (C5 — capacity, closure, and Earth-limb occlusion NEVER
     ///    recomputed here); `fallback_rate_bps =
@@ -743,7 +622,6 @@ impl IslSimulationService {
                     sample_count: n,
                     source_step_s,
                 },
-                default_grid: sim_step_s.is_none(),
                 overhead_efficiency,
             };
 

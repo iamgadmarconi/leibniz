@@ -28,7 +28,7 @@
 //! `link_closed` channel carries the DRAIN-ELIGIBILITY gate (scheduled
 //! AND RF-closed): the schedule enters ONLY through those flags —
 //! [`DataFlowSim`] itself is unchanged and keeps gating on them. The
-//! gate windows come from the single-home [`intersect_windows`]
+//! gate windows come from the single-home [`schedule_gate_windows`]
 //! (`comms/intervals.rs`, never re-derived) applied to the RAW
 //! RF-feasible response windows and the schedule intervals; zero-length
 //! (touching) overlaps are dropped there, and unsorted/overlapping
@@ -88,8 +88,8 @@
 //!   framing/protocol overhead as a single efficiency factor — no
 //!   protocol stack in v1);
 //! - the C8 schedule gate: when `schedule` is `Some`, the step (5c)
-//!   membership list becomes `intersect_windows(&windows,
-//!   &schedule_windows)` — the RAW response windows on the a-side (tca
+//!   membership list becomes `schedule_gate_windows(&windows,
+//!   schedule)` — the RAW response windows on the a-side (tca
 //!   inheritance from the real windows), the schedule intervals lifted
 //!   into `AccessWindow` values on the b-side; when `None` the
 //!   membership list stays the raw response windows (the C6/C7 code
@@ -102,7 +102,7 @@ use crate::{
     },
     comms::{
         contacts::{ContactRequest, ContactSamplePoint, ContactService},
-        intervals::intersect_windows,
+        intervals::schedule_gate_windows,
         link::{
             budget::LinkDirection,
             service::{sample_count, zoh_source_index},
@@ -743,36 +743,15 @@ impl CommsSimulationService {
                 )));
             }
 
-            // (5-pre) FROZEN C8 schedule gate windows. `None` leaves the
-            // step (5c) membership list as the RAW response windows —
-            // the C6/C7 code path, bit-identical (regression-locked).
-            // `Some` lifts the (validated, possibly unsorted/overlapping)
-            // schedule intervals into `AccessWindow` values and
-            // intersects them with the raw response windows through the
-            // single-home `intersect_windows` (`comms/intervals.rs`,
-            // never re-derived): the response windows are the a-side, so
-            // tca fields are inherited from the REAL windows; zero-length
-            // (touching) overlaps are dropped there and overlapping
-            // inputs are coalesced there. An empty schedule yields no
-            // gate windows — the drain gate is never open. The gate is
+            // (5-pre) FROZEN C8 schedule gate windows: the single-home
+            // `intervals::schedule_gate_windows` (never re-derived).
+            // `None` leaves the step (5c) membership list as the RAW
+            // response windows — the C6/C7 code path, bit-identical
+            // (regression-locked). An empty schedule yields no gate
+            // windows — the drain gate is never open. The gate is
             // source-agnostic (Ground AND Relay): the schedule enters
             // the march ONLY through the `link_closed` flags.
-            let schedule_gate = schedule.as_ref().map(|intervals| {
-                let schedule_windows: Vec<AccessWindow> = intervals
-                    .iter()
-                    .map(|&(start_et, end_et)| AccessWindow {
-                        start_epoch_et: start_et,
-                        end_epoch_et: end_et,
-                        duration_s: end_et - start_et,
-                        tca_epoch_et: start_et,
-                        tca_range_km: 0.0,
-                        max_elevation_rad: None,
-                        observer_id: None,
-                        target_id: None,
-                    })
-                    .collect();
-                intersect_windows(&windows, &schedule_windows)
-            });
+            let schedule_gate = schedule_gate_windows(&windows, schedule.as_deref());
             let gate_windows: &[AccessWindow] = schedule_gate.as_deref().unwrap_or(&windows);
 
             // (5) Per-sample parallel vectors.
@@ -880,23 +859,9 @@ impl CommsSimulationService {
             };
             telemetry.validate()?;
 
-            // (8) Summary: totals from the LAST cumulative entries; the
-            //     peak is a max-fold over the fill channel (NaN-free by
-            //     construction — the telemetry just validated).
-            let last = n - 1;
-            let summary = CommsSimulationSummary {
-                total_generated_bits: telemetry.cumulative_generated_bits[last],
-                total_downlinked_bits: telemetry.cumulative_downlinked_bits[last],
-                total_dropped_bits: telemetry.cumulative_dropped_bits[last],
-                peak_fill_bits: telemetry
-                    .recorder_fill_bits
-                    .iter()
-                    .copied()
-                    .fold(f64::NEG_INFINITY, f64::max),
-                final_fill_bits: telemetry.recorder_fill_bits[last],
-                pass_count: windows.len(),
-                sample_count: n,
-            };
+            // (8) Summary: the single-home step 8 reduction
+            //     (`summarize` — shared with the uplink path).
+            let summary = summarize(&telemetry, windows.len());
 
             // (9) Response.
             Ok(CommsSimulationResponse {
@@ -1077,30 +1042,41 @@ impl CommsSimulationService {
         // 7 convention: lengths, monotonic times, fill within capacity).
         telemetry.validate()?;
 
-        // Summary: the C6 step 8 reduction verbatim — totals from the
-        // LAST cumulative entries, the peak a max-fold over the fill
-        // channel (NaN-free by construction — the telemetry just
-        // validated), pass_count = RAW uplink window count.
-        let last = n - 1;
-        let summary = CommsSimulationSummary {
-            total_generated_bits: telemetry.cumulative_generated_bits[last],
-            total_downlinked_bits: telemetry.cumulative_downlinked_bits[last],
-            total_dropped_bits: telemetry.cumulative_dropped_bits[last],
-            peak_fill_bits: telemetry
-                .recorder_fill_bits
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max),
-            final_fill_bits: telemetry.recorder_fill_bits[last],
-            pass_count: windows.len(),
-            sample_count: n,
-        };
+        // Summary: the single-home step 8 reduction (`summarize` —
+        // shared with the downlink path), pass_count = RAW uplink
+        // window count.
+        let summary = summarize(&telemetry, windows.len());
 
         Ok(CommsSimulationResponse {
             telemetry,
             windows,
             summary,
         })
+    }
+}
+
+/// The C6 step 8 summary reduction — THE single home shared by the
+/// downlink (recorder-drain) and uplink (network-lowered) paths:
+/// totals from the LAST cumulative entries, the peak a max-fold over
+/// the fill channel (NaN-free by construction — the caller validates
+/// the telemetry first), `pass_count` = the RAW window count, and
+/// `sample_count` = the shared grid length (`telemetry.times_s` —
+/// validated non-empty and parallel to every channel).
+fn summarize(telemetry: &CommsTelemetry, pass_count: usize) -> CommsSimulationSummary {
+    let n = telemetry.times_s.len();
+    let last = n - 1;
+    CommsSimulationSummary {
+        total_generated_bits: telemetry.cumulative_generated_bits[last],
+        total_downlinked_bits: telemetry.cumulative_downlinked_bits[last],
+        total_dropped_bits: telemetry.cumulative_dropped_bits[last],
+        peak_fill_bits: telemetry
+            .recorder_fill_bits
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max),
+        final_fill_bits: telemetry.recorder_fill_bits[last],
+        pass_count,
+        sample_count: n,
     }
 }
 

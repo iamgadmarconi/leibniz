@@ -1,9 +1,10 @@
 //! `ContactScheduler` (C8): deterministic greedy priority scheduling of
 //! contact opportunities against per-station antenna capacity.
 //!
-//! FROZEN conventions: the total processing order is the
-//! [`ContactOpportunity::total_order`] comparator chain (priority
-//! descending, start ascending, spacecraft id, station id, ...);
+//! FROZEN conventions: the total processing order is the single-homed
+//! [`TxRxOpportunity::total_order`] comparator chain (priority
+//! descending, start ascending, spacecraft id -> tx id, station id ->
+//! rx id, ...);
 //! per-station capacity is `antenna_count` simultaneous contacts with
 //! setup/teardown busy gaps and TOUCHING busy endpoints allowed;
 //! per-SPACECRAFT exclusivity (v1: one transmit chain per spacecraft) —
@@ -30,7 +31,7 @@ use super::{
     txrx::{GreedyTxRxScheduler, RxAntennaCapacity, TxRxOpportunity, TxRxRejectionReason},
 };
 use crate::{
-    comms::network::terminal::{GroundTerminalSpec, MAX_ANTENNA_COUNT},
+    comms::network::terminal::GroundTerminalSpec,
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -41,8 +42,10 @@ pub struct StationCapacity {
     /// Ground station id (matches `ContactOpportunity::station_id`).
     pub station_id: String,
     /// Number of independently steerable antennas (simultaneous-contact
-    /// capacity); at least 1 and at most [`MAX_ANTENNA_COUNT`] (the
-    /// scheduler allocates and scans one occupancy list per antenna).
+    /// capacity); at least 1 and at most
+    /// [`MAX_ANTENNA_COUNT`](crate::comms::network::terminal::MAX_ANTENNA_COUNT)
+    /// (the scheduler allocates and scans one occupancy list per
+    /// antenna).
     pub antenna_count: usize,
     /// Pre-contact setup gap, seconds (antenna busy from
     /// `start - setup_s`).
@@ -54,36 +57,24 @@ pub struct StationCapacity {
 
 impl StationCapacity {
     /// Validate the capacity: non-empty station id, `antenna_count`
-    /// between 1 and [`MAX_ANTENNA_COUNT`] (the single-home resource cap
-    /// from `network/terminal.rs`), finite non-negative setup/teardown
-    /// gaps.
+    /// between 1 and
+    /// [`MAX_ANTENNA_COUNT`](crate::comms::network::terminal::MAX_ANTENNA_COUNT)
+    /// (the single-home resource cap from `network/terminal.rs`),
+    /// finite non-negative setup/teardown gaps.
+    ///
+    /// The rule BODIES are single-homed in
+    /// [`RxAntennaCapacity::validate`] (the N4 core) — this delegate
+    /// only rewrites the actor prefix so the C8 error surface keeps
+    /// naming `station capacity`/`station_id`.
     pub fn validate(&self) -> LeibnizResult<()> {
-        if self.station_id.is_empty() {
-            return Err(LeibnizError::validation(
-                "station capacity station_id must be non-empty".to_string(),
-            ));
-        }
-        if self.antenna_count < 1 {
-            return Err(LeibnizError::validation(format!(
-                "station capacity '{}' antenna_count must be at least 1, got {}",
-                self.station_id, self.antenna_count
-            )));
-        }
-        if self.antenna_count > MAX_ANTENNA_COUNT {
-            return Err(LeibnizError::validation(format!(
-                "station capacity '{}' antenna_count must be at most {MAX_ANTENNA_COUNT}, got {}",
-                self.station_id, self.antenna_count
-            )));
-        }
-        for (value, field) in [(self.setup_s, "setup_s"), (self.teardown_s, "teardown_s")] {
-            if !value.is_finite() || value < 0.0 {
-                return Err(LeibnizError::validation(format!(
-                    "station capacity '{}' {field} must be finite and >= 0, got {value}",
-                    self.station_id
-                )));
-            }
-        }
-        Ok(())
+        self.to_rx_capacity().validate().map_err(|err| match err {
+            LeibnizError::Validation(message) => LeibnizError::Validation(
+                message
+                    .replacen("rx antenna capacity", "station capacity", 1)
+                    .replacen("rx_id", "station_id", 1),
+            ),
+            other => other,
+        })
     }
 
     /// Read the capacity off a ground terminal spec (the C8
@@ -97,6 +88,18 @@ impl StationCapacity {
             antenna_count: terminal.antenna_count(),
             setup_s: terminal.setup_s(),
             teardown_s: terminal.teardown_s(),
+        }
+    }
+
+    /// The generalized-core mirror of this capacity (`station_id`
+    /// becomes the core's `rx_id`; the other fields map 1:1) — the ONE
+    /// mapping the validate delegate and the schedule wrapper share.
+    fn to_rx_capacity(&self) -> RxAntennaCapacity {
+        RxAntennaCapacity {
+            rx_id: self.station_id.clone(),
+            antenna_count: self.antenna_count,
+            setup_s: self.setup_s,
+            teardown_s: self.teardown_s,
         }
     }
 }
@@ -196,16 +199,18 @@ pub trait ContactScheduler: Send + Sync {
 }
 
 /// Greedy priority scheduler v1 (FROZEN): process opportunities in the
-/// [`ContactOpportunity::total_order`] total order, placing each on the
+/// single-homed [`TxRxOpportunity::total_order`] total order (the C8
+/// chain under `spacecraft_id -> tx_id` / `station_id -> rx_id`),
+/// placing each on the
 /// first free antenna of its station provided its spacecraft is not
 /// already committed elsewhere over the window (one transmit chain per
 /// spacecraft); no preemption; optional trimming with a `min_contact_s`
 /// floor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GreedyPriorityScheduler {
-    /// Trimming floor, seconds; `None` disables trimming (blocked
-    /// opportunities are rejected whole).
-    trim_min_contact_s: Option<f64>,
+    /// The single-homed generalized core, built ONCE at construction
+    /// (its trimming floor is this wrapper's trimming floor).
+    core: GreedyTxRxScheduler,
 }
 
 impl GreedyPriorityScheduler {
@@ -213,27 +218,23 @@ impl GreedyPriorityScheduler {
     /// whole).
     pub fn new() -> Self {
         Self {
-            trim_min_contact_s: None,
+            core: GreedyTxRxScheduler::new(),
         }
     }
 
     /// Scheduler with trimming enabled: blocked opportunities may be
     /// shortened to the free capacity, but never below `min_contact_s`
-    /// (finite, strictly positive).
+    /// (finite, strictly positive — THE single-home `with_trimming`
+    /// rule of the core).
     pub fn with_trimming(min_contact_s: f64) -> LeibnizResult<Self> {
-        if !min_contact_s.is_finite() || min_contact_s <= 0.0 {
-            return Err(LeibnizError::validation(format!(
-                "scheduler min_contact_s must be finite and > 0, got {min_contact_s}"
-            )));
-        }
         Ok(Self {
-            trim_min_contact_s: Some(min_contact_s),
+            core: GreedyTxRxScheduler::with_trimming(min_contact_s)?,
         })
     }
 
     /// The trimming floor, seconds; `None` means trimming is disabled.
     pub fn trim_min_contact_s(&self) -> Option<f64> {
-        self.trim_min_contact_s
+        self.core.trim_min_contact_s()
     }
 }
 
@@ -322,20 +323,11 @@ impl ContactScheduler for GreedyPriorityScheduler {
             .collect();
         let receivers: Vec<RxAntennaCapacity> = stations
             .iter()
-            .map(|station| RxAntennaCapacity {
-                rx_id: station.station_id.clone(),
-                antenna_count: station.antenna_count,
-                setup_s: station.setup_s,
-                teardown_s: station.teardown_s,
-            })
+            .map(StationCapacity::to_rx_capacity)
             .collect();
-        let core = match self.trim_min_contact_s {
-            // `with_trimming` re-checks the floor; ours already passed
-            // the identical rule, so the `?` is unreachable in practice.
-            Some(floor) => GreedyTxRxScheduler::with_trimming(floor)?,
-            None => GreedyTxRxScheduler::new(),
-        };
-        let schedule = core.schedule_validated(&tx_opportunities, &receivers);
+        // The core is stored at construction — no per-call rebuild, no
+        // "unreachable" `?` to document away.
+        let schedule = self.core.schedule_validated(&tx_opportunities, &receivers);
 
         // Map back to the public C8 types.
         Ok(Schedule {
@@ -385,7 +377,8 @@ impl ContactScheduler for GreedyPriorityScheduler {
 mod tests {
     use super::*;
     use crate::{
-        analysis::coverage::station::GroundStationSpec, comms::scheduling::txrx::busy_conflict,
+        analysis::coverage::station::GroundStationSpec,
+        comms::{network::terminal::MAX_ANTENNA_COUNT, scheduling::txrx::busy_conflict},
         math::rng::SeededRng,
     };
 

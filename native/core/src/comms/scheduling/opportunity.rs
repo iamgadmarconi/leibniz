@@ -3,7 +3,9 @@
 //!
 //! FROZEN conventions: time is TDB `et` seconds past J2000; rates are
 //! bit/s; the total processing order is the frozen comparator chain of
-//! [`ContactOpportunity::total_order`] — fully deterministic, no RNG.
+//! the N4 core `TxRxOpportunity::total_order` (`scheduling/txrx.rs` —
+//! the single home since N4; the C8 wrapper maps `spacecraft_id ->
+//! tx_id`, `station_id -> rx_id`) — fully deterministic, no RNG.
 
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 
@@ -88,34 +90,10 @@ impl ContactOpportunity {
     pub fn duration_s(&self) -> f64 {
         self.end_et_s - self.start_et_s
     }
-
-    /// The FROZEN total processing order (deterministic greedy replay):
-    /// priority DESCENDING (via `f64::total_cmp`), then `start_et_s`
-    /// ascending, then `spacecraft_id` ascending, then `station_id`
-    /// ascending, then `end_et_s` ascending, then `mean_rate_bps`
-    /// ascending, then `peak_rate_bps` ascending.
-    ///
-    /// The chain compares EVERY field, so two opportunities that compare
-    /// `Equal` are field-identical: any stable or unstable sort therefore
-    /// yields the same output sequence regardless of the input
-    /// permutation — this is the permutation-stability guarantee that
-    /// makes the greedy pass bit-identical across replays.
-    pub fn total_order(a: &Self, b: &Self) -> std::cmp::Ordering {
-        b.priority
-            .total_cmp(&a.priority)
-            .then_with(|| a.start_et_s.total_cmp(&b.start_et_s))
-            .then_with(|| a.spacecraft_id.cmp(&b.spacecraft_id))
-            .then_with(|| a.station_id.cmp(&b.station_id))
-            .then_with(|| a.end_et_s.total_cmp(&b.end_et_s))
-            .then_with(|| a.mean_rate_bps.total_cmp(&b.mean_rate_bps))
-            .then_with(|| a.peak_rate_bps.total_cmp(&b.peak_rate_bps))
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cmp::Ordering;
-
     use super::*;
 
     /// A valid baseline opportunity for mutation-based rejection tests.
@@ -232,95 +210,8 @@ mod tests {
             .expect("zero rates and negative priority are valid");
     }
 
-    #[test]
-    fn total_order_properties() {
-        // Priority DESCENDS first: higher priority sorts before lower.
-        let hi = opportunity(); // priority 2.0
-        let mut lo = opportunity();
-        lo.priority = 1.0;
-        assert_eq!(ContactOpportunity::total_order(&hi, &lo), Ordering::Less);
-        assert_eq!(ContactOpportunity::total_order(&lo, &hi), Ordering::Greater);
-
-        // Equal priority: earlier start sorts first.
-        let early = opportunity();
-        let mut late = opportunity();
-        late.start_et_s = 1200.0;
-        assert_eq!(
-            ContactOpportunity::total_order(&early, &late),
-            Ordering::Less
-        );
-        // ... even when the later-start one has a "better looking" id.
-        let mut late_better_id = late;
-        late_better_id.spacecraft_id = "sat-0".to_string();
-        assert_eq!(
-            ContactOpportunity::total_order(&early, &late_better_id),
-            Ordering::Less
-        );
-
-        // Equal priority and start: spacecraft id ascending.
-        let a = opportunity(); // sat-a
-        let mut b = opportunity();
-        b.spacecraft_id = "sat-b".to_string();
-        assert_eq!(ContactOpportunity::total_order(&a, &b), Ordering::Less);
-
-        // Equal priority, start, spacecraft: station id ascending.
-        let s1 = opportunity(); // gs-1
-        let mut s2 = opportunity();
-        s2.station_id = "gs-2".to_string();
-        assert_eq!(ContactOpportunity::total_order(&s1, &s2), Ordering::Less);
-
-        // Deeper tie-breaks: end, then mean rate, then peak rate ascending.
-        let base = opportunity();
-        let mut longer = opportunity();
-        longer.end_et_s = 1700.0;
-        assert_eq!(
-            ContactOpportunity::total_order(&base, &longer),
-            Ordering::Less
-        );
-        let mut faster_mean = opportunity();
-        faster_mean.mean_rate_bps = 9.0e6;
-        assert_eq!(
-            ContactOpportunity::total_order(&base, &faster_mean),
-            Ordering::Less
-        );
-        let mut faster_peak = opportunity();
-        faster_peak.peak_rate_bps = 2.0e7;
-        assert_eq!(
-            ContactOpportunity::total_order(&base, &faster_peak),
-            Ordering::Less
-        );
-
-        // Equal on ALL fields compares Equal (field-identical guarantee).
-        assert_eq!(
-            ContactOpportunity::total_order(&opportunity(), &opportunity()),
-            Ordering::Equal
-        );
-    }
-
-    #[test]
-    fn total_order_antisymmetry_and_transitivity() {
-        // Hand triple: a before b on priority, b before c on start.
-        let a = opportunity(); // priority 2.0, start 1000
-        let mut b = opportunity();
-        b.priority = 1.0;
-        b.start_et_s = 900.0;
-        b.end_et_s = 1500.0;
-        let mut c = opportunity();
-        c.priority = 1.0;
-        c.start_et_s = 1100.0;
-        c.end_et_s = 1700.0;
-
-        // Antisymmetry: order(x, y) is the reverse of order(y, x).
-        for (x, y) in [(&a, &b), (&b, &c), (&a, &c)] {
-            assert_eq!(
-                ContactOpportunity::total_order(x, y),
-                ContactOpportunity::total_order(y, x).reverse()
-            );
-        }
-
-        // Transitivity spot check: a < b and b < c implies a < c.
-        assert_eq!(ContactOpportunity::total_order(&a, &b), Ordering::Less);
-        assert_eq!(ContactOpportunity::total_order(&b, &c), Ordering::Less);
-        assert_eq!(ContactOpportunity::total_order(&a, &c), Ordering::Less);
-    }
+    // The total-order property suite (priority-descending chain,
+    // permutation stability, antisymmetry, transitivity) lives on the
+    // single-homed core comparator — `TxRxOpportunity::total_order` in
+    // `scheduling/txrx.rs` (`total_order_generalizes_the_c8_chain`).
 }

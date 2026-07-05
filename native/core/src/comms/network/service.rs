@@ -58,10 +58,9 @@
 //!   EDGE (attributed via `source_index` — parallel same-endpoint
 //!   edges never alias) through the single-home `intersect_windows`
 //!   (both gates compose; report windows stay RAW).
-//! - Relay reconciliation (FROZEN): a C5 bent-pipe `RelayPath` = ONE
-//!   composed zero-buffer instant-forward edge lowered from the C5
-//!   relay budget (source to ground, rate series = the relay-path
-//!   end-to-end achieved rate) — never a second relay model.
+//! - Relay reconciliation: see the canonical FROZEN statement in the
+//!   `graph` module header (ONE composed edge — never a second relay
+//!   model).
 //! - Errors via `LeibnizError::validation` naming the field, never
 //!   silent clamps; fully deterministic — the response is `PartialEq`
 //!   so bit-identical replay is asserted with `==`.
@@ -73,7 +72,7 @@ use crate::{
     comms::{
         contacts::{ContactRequest, ContactResult, ContactService},
         crosslink::{CrosslinkContactRequest, CrosslinkContactResult, CrosslinkContactService},
-        intervals::intersect_windows,
+        intervals::{intersect_windows, interval_window, schedule_gate_windows},
         link::{budget::LinkDirection, service::sample_count},
         network::{
             channel::{
@@ -93,6 +92,10 @@ use crate::{
             routing::{
                 ContactGraphRoutingPolicy, GreedyPolicy, MinCostMaxFlowPolicy, RoutingPolicy,
             },
+            service_common::{
+                SharedScalars, check_series_grid, validate_overhead_efficiency,
+                validate_schedule_intervals, validate_shared_grid_scalars, validate_sim_step,
+            },
         },
         scheduling::{
             batch::window_mean_peak_rates,
@@ -101,9 +104,7 @@ use crate::{
                 TxRxSchedule, TxRxScheduledContact,
             },
         },
-        simulation::{
-            flow::MAX_DATA_FLOW_SAMPLES, power::solar_input_w, profile::DataGenerationProfile,
-        },
+        simulation::{power::solar_input_w, profile::DataGenerationProfile},
     },
     dynamics::trajectory::Trajectory,
     environment::frames::FrameOrigin,
@@ -206,7 +207,7 @@ pub struct NetworkNodeRequest {
     /// (SCAFFOLD-FROZEN N4 shape, owner:
     /// P4-network-service-integration; the `mission/power.rs` type —
     /// never a new power model). `Spacecraft` nodes ONLY: validation
-    /// rejects it on Ground/Relay nodes (ground Tx is UNGATED by the
+    /// rejects it on `GroundStation` nodes (ground Tx is UNGATED by the
     /// FROZEN convention). Every Tx edge of a powered node must
     /// resolve a transmit-load entry in `subsystem.loads()` by the
     /// edge's Tx-side transmitter name; the solar series is
@@ -377,27 +378,12 @@ fn validate_edge_request(
         ),
     };
 
-    // (d3) The optional C8 schedule (the C6 rule (g) verbatim): every
-    //      interval well-formed; an EMPTY vec is valid (zero scheduled
-    //      contact time — the drain gate is never open). Sorting /
-    //      disjointness is NOT required here: the single-home interval
-    //      math coalesces defensively downstream.
-    if let Some(intervals) = &schedule {
-        for (j, &(start_et, end_et)) in intervals.iter().enumerate() {
-            if !start_et.is_finite() || !end_et.is_finite() {
-                return Err(LeibnizError::validation(format!(
-                    "network multihop simulation edges[{index}].schedule[{j}] endpoints \
-                     must be finite, got ({start_et}, {end_et})"
-                )));
-            }
-            if start_et >= end_et {
-                return Err(LeibnizError::validation(format!(
-                    "network multihop simulation edges[{index}].schedule[{j}] start must \
-                     be strictly before end, got ({start_et}, {end_et})"
-                )));
-            }
-        }
-    }
+    // (d3) The optional C8 schedule: the single-home C6 rule (g) (an
+    //      EMPTY vec is valid — zero scheduled contact time).
+    validate_schedule_intervals(
+        schedule.as_deref(),
+        &format!("network multihop simulation edges[{index}]"),
+    )?;
 
     // (d4) The N4 per-edge fields: the duplex flag validates its own
     //      share bounds here (`Duplex::validate` — the reverse-pair
@@ -558,27 +544,18 @@ impl Validatable for CommsNetworkSimulationRequest {
             .collect::<LeibnizResult<Vec<_>>>()?;
 
         // (e) ONE shared sim grid: identical time_span AND
-        //     sample_step_s across every embedded request (exact f64
-        //     equality against edges[0] — the grids must be the SAME
-        //     single-home construction).
+        //     sample_step_s across every embedded request (the
+        //     single-home exact-equality rule, checked against
+        //     edges[0]).
         let (reference_span, reference_step) = edge_grid_scalars(&edges[0].contact);
         for (i, edge) in edges.iter().enumerate().skip(1) {
-            let (span, step) = edge_grid_scalars(&edge.contact);
-            if span != reference_span {
-                return Err(LeibnizError::validation(format!(
-                    "network multihop simulation edges[{i}] must share an identical \
-                     time_span with edges[0] (one shared sim grid), got edges[{i}] \
-                     ({}, {}) vs edges[0] ({}, {})",
-                    span.0, span.1, reference_span.0, reference_span.1
-                )));
-            }
-            if step != reference_step {
-                return Err(LeibnizError::validation(format!(
-                    "network multihop simulation edges[{i}] must share an identical \
-                     sample_step_s with edges[0] (one shared sim grid), got edges[{i}] \
-                     {step} vs edges[0] {reference_step}"
-                )));
-            }
+            validate_shared_grid_scalars(
+                "network multihop simulation",
+                "edges[0]",
+                &format!("edges[{i}]"),
+                (reference_span, reference_step),
+                edge_grid_scalars(&edge.contact),
+            )?;
         }
 
         // (f) Per-demand checks: valid endpoint ids and a valid
@@ -604,42 +581,16 @@ impl Validatable for CommsNetworkSimulationRequest {
             })?;
         }
 
-        // (g) Overhead efficiency: a single factor in (0.0, 1.0] (the
-        //     FROZEN throughput convention's framing/protocol overhead
-        //     — the C6 rule (e) verbatim).
-        if !overhead_efficiency.is_finite()
-            || overhead_efficiency <= 0.0
-            || overhead_efficiency > 1.0
-        {
-            return Err(LeibnizError::validation(format!(
-                "network multihop simulation overhead_efficiency must be finite, > 0, \
-                 and <= 1, got {overhead_efficiency}"
-            )));
-        }
+        // (g) Overhead efficiency: the single-home C6 rule (e).
+        validate_overhead_efficiency("network multihop simulation", overhead_efficiency)?;
 
-        // (h) Explicit march step (the C6 rule (d) verbatim): finite,
-        //     strictly positive, and within the sample cap over the
-        //     shared span. The `None` default needs no cap check here:
-        //     the contacts' own grids are already capped by their
-        //     request validation, and the topology/march re-guard the
-        //     cap defensively.
-        if let Some(dt) = sim_step_s {
-            if !dt.is_finite() || dt <= 0.0 {
-                return Err(LeibnizError::validation(format!(
-                    "network multihop simulation sim_step_s must be finite and > 0, \
-                     got {dt}"
-                )));
-            }
-            let (start, end) = reference_span;
-            let count = sample_count(start, end, dt);
-            if count > MAX_DATA_FLOW_SAMPLES as f64 {
-                return Err(LeibnizError::validation(format!(
-                    "network multihop simulation sim_step_s = {dt} yields {count} samples \
-                     over the shared time span ({start}, {end}), exceeding the supported \
-                     limit MAX_DATA_FLOW_SAMPLES = {MAX_DATA_FLOW_SAMPLES}"
-                )));
-            }
-        }
+        // (h) Explicit march step: the single-home C6 rule (d) with
+        //     the MAX_DATA_FLOW_SAMPLES cap over the shared span.
+        validate_sim_step(
+            "network multihop simulation",
+            sim_step_s,
+            Some(reference_span),
+        )?;
 
         // (i) Per-node power rules (the N4 rule, mirroring the C6 rule
         //     (f)): subsystem re-validation, Spacecraft-only, Tx-edge
@@ -667,42 +618,37 @@ impl Validatable for CommsNetworkSimulationRequest {
                     node.kind, node.id
                 )));
             }
-            // (i3) Every Tx edge of the powered node must resolve a
-            //      transmit-load entry by its Tx-side transmitter name
-            //      (the C6 rule (f4) generalized per edge).
-            for (e, edge) in edges.iter().enumerate() {
-                if edge.from != node.id {
-                    continue;
-                }
-                let transmitter = edge_transmitter_name(&edge.contact);
-                if subsystem.loads().transmit_load_w(transmitter).is_none() {
-                    return Err(LeibnizError::validation(format!(
+            // (i3)+(i4) The ONE power-binding resolver: every Tx edge
+            //      resolves a transmit-load entry by its Tx-side
+            //      transmitter name (the C6 rule (f4) generalized per
+            //      edge), and the node trajectory feeding the solar
+            //      precompute is read from the LOWEST-INDEX incident
+            //      edge's node-side embedded request (the C6 rule (f)
+            //      precedent — the central body is the occulting body).
+            let binding = resolve_power_binding(
+                node.id.as_str(),
+                subsystem,
+                &edges,
+                &|e, transmitter| {
+                    LeibnizError::validation(format!(
                         "network multihop simulation nodes[{i}].power loads carry no \
                          transmit load entry for transmitter '{transmitter}' \
                          (edges[{e}] transmits from node '{}'): the mission/power.rs \
                          LoadSpec must key it",
                         node.id
-                    )));
-                }
-            }
-            // (i4) The node trajectory feeding the solar precompute is
-            //      read from the LOWEST-INDEX incident edge's node-side
-            //      embedded request and must be central-body-centered
-            //      (the C6 rule (f) precedent — the central body is the
-            //      occulting body).
-            let Some((e, edge)) = edges
-                .iter()
-                .enumerate()
-                .find(|(_, edge)| edge.from == node.id || edge.to == node.id)
-            else {
-                return Err(LeibnizError::validation(format!(
-                    "network multihop simulation nodes[{i}].power needs at least one \
-                     incident edge on node '{}' (the node trajectory for the solar \
-                     precompute is read from the lowest-index incident edge's \
-                     embedded request)",
-                    node.id
-                )));
-            };
+                    ))
+                },
+                &|| {
+                    LeibnizError::validation(format!(
+                        "network multihop simulation nodes[{i}].power needs at least one \
+                         incident edge on node '{}' (the node trajectory for the solar \
+                         precompute is read from the lowest-index incident edge's \
+                         embedded request)",
+                        node.id
+                    ))
+                },
+            )?;
+            let (e, edge) = binding.trajectory_edge;
             let trajectory = node_side_trajectory(edge, node.id.as_str(), e)?;
             let origin = &trajectory.frame().origin;
             if !matches!(origin, FrameOrigin::CentralBody(_)) {
@@ -907,24 +853,6 @@ pub struct CommsNetworkSimulationResponse {
     pub summary: CommsNetworkSimulationSummary,
 }
 
-/// The shared sim grid + throughput scalars of one run (derived ONCE at
-/// step 1 of [`CommsNetworkSimulationService::simulate`] and handed to
-/// every per-edge lowering).
-#[derive(Clone, Copy)]
-struct SharedScalars {
-    /// The shared channel grid (start, march step, single-home sample
-    /// count, contact-source step).
-    grid: ChannelGrid,
-    /// Whether the march runs on the FROZEN default grid
-    /// (`sim_step_s = None`): index-identical series lookup `j = i`
-    /// (the C6 step 5a rule), else the ZOH floor-index lookup — both
-    /// applied inside the P1/N1 lowering seams, never re-derived here.
-    default_grid: bool,
-    /// Framing/protocol overhead efficiency applied to every edge's
-    /// rate series.
-    overhead_efficiency: f64,
-}
-
 /// Per-edge data prepared BEFORE the contention pass and the topology
 /// build: the RAW response windows (report windows; `pass_count` counts
 /// them), the composed gate windows so far (manual C8 schedule only —
@@ -961,63 +889,17 @@ struct PreparedEdge {
 
 /// The engine result one prepared edge lowers from (kept alive past the
 /// contention pass; capacity comes ONLY from these engines' C1-C5
-/// chains).
+/// chains — the FROZEN modem-absent fallback rate lives ONCE on
+/// [`PreparedEdge::fallback_rate_bps`], never duplicated here).
 enum PreparedEngine {
     /// C2 ground contact result (direction READ from the request).
     Ground {
         result: ContactResult,
-        fallback_rate_bps: f64,
         direction: LinkDirection,
     },
     /// C5 crosslink result (direction hard-set `Crosslink` by the
     /// lowering).
-    Crosslink {
-        result: CrosslinkContactResult,
-        fallback_rate_bps: f64,
-    },
-}
-
-/// FROZEN C8 schedule gate windows (the C6 step 5-pre verbatim —
-/// identical to the N1/N2 services). `None` schedule means the gate is
-/// the RAW response windows — the schedule-free code path,
-/// bit-identical. `Some` lifts the (validated, possibly
-/// unsorted/overlapping) schedule intervals into `AccessWindow` values
-/// and intersects them with the RAW response windows through the
-/// single-home `intersect_windows` (`comms/intervals.rs`, never
-/// re-derived): the response windows are the a-side, so tca fields are
-/// inherited from the REAL windows; zero-length (touching) overlaps are
-/// dropped there and overlapping inputs are coalesced there. An empty
-/// schedule yields no gate windows — the drain gate is never open.
-/// Report windows stay RAW: the gate surfaces only through `closed`.
-fn schedule_gate_windows(
-    raw_windows: &[AccessWindow],
-    schedule: Option<&[(f64, f64)]>,
-) -> Option<Vec<AccessWindow>> {
-    schedule.map(|intervals| {
-        let schedule_windows: Vec<AccessWindow> = intervals
-            .iter()
-            .map(|&(start_et, end_et)| interval_window(start_et, end_et))
-            .collect();
-        intersect_windows(raw_windows, &schedule_windows)
-    })
-}
-
-/// Lift one absolute `(start, end)` interval into an [`AccessWindow`]
-/// gate value (the ONE in-file lift shared by the manual C8 schedule
-/// and the N4 txrx scheduled contacts): the tca fields are placeholders
-/// — the single-home `intersect_windows` inherits tca from its a-side
-/// (the REAL windows), so these never surface.
-fn interval_window(start_et: f64, end_et: f64) -> AccessWindow {
-    AccessWindow {
-        start_epoch_et: start_et,
-        end_epoch_et: end_et,
-        duration_s: end_et - start_et,
-        tca_epoch_et: start_et,
-        tca_range_km: 0.0,
-        max_elevation_rad: None,
-        observer_id: None,
-        target_id: None,
-    }
+    Crosslink { result: CrosslinkContactResult },
 }
 
 /// The Tx-side transmitter name of one edge (the N4 power rule (i3)
@@ -1031,6 +913,62 @@ fn edge_transmitter_name(contact: &NetworkEdgeContactRequest) -> &str {
         NetworkEdgeContactRequest::Ground(request) => &request.link.transmitter,
         NetworkEdgeContactRequest::Crosslink(request) => &request.link.transmitter,
     }
+}
+
+/// One powered node's resolved bindings (the output of
+/// [`resolve_power_binding`]): the per-Tx-edge transmit loads plus the
+/// LOWEST-INDEX incident edge the node trajectory is read from.
+struct PowerBinding<'a> {
+    /// Per-Tx-edge transmit loads `(edge_index, load_w)`, resolved by
+    /// the edges' Tx-side transmitter names (rule (i3)).
+    edge_transmit_loads_w: Vec<(usize, f64)>,
+    /// The lowest-index incident `(edge_index, edge)` pair — the
+    /// node-side trajectory source (rule (i4)).
+    trajectory_edge: (usize, &'a NetworkEdgeRequest),
+}
+
+/// THE power-binding resolver (the ONE rule shared by validation rule
+/// (i) and the powered-node plan capture — formerly two copies): per
+/// powered node, every Tx edge (`edge.from == node_id`) resolves its
+/// transmit load in `subsystem.loads()` by the edge's Tx-side
+/// transmitter name (rule (i3)), and the node trajectory source is the
+/// LOWEST-INDEX incident edge (rule (i4) — [`node_side_trajectory`]
+/// reads the node-side end off it). The two callers supply their own
+/// error builders: loud `validation` text at the request boundary,
+/// defensive `runtime` text at capture time (after validation already
+/// proved the lookups resolve).
+fn resolve_power_binding<'a>(
+    node_id: &str,
+    subsystem: &PowerSubsystem,
+    edges: &'a [NetworkEdgeRequest],
+    missing_load: &dyn Fn(usize, &str) -> LeibnizError,
+    no_incident_edge: &dyn Fn() -> LeibnizError,
+) -> LeibnizResult<PowerBinding<'a>> {
+    // Rule (i3): every Tx edge's transmit load by the Tx-side
+    // transmitter name.
+    let mut edge_transmit_loads_w = Vec::new();
+    for (e, edge) in edges.iter().enumerate() {
+        if edge.from != node_id {
+            continue;
+        }
+        let transmitter = edge_transmitter_name(&edge.contact);
+        let load_w = subsystem
+            .loads()
+            .transmit_load_w(transmitter)
+            .ok_or_else(|| missing_load(e, transmitter))?;
+        edge_transmit_loads_w.push((e, load_w));
+    }
+    // Rule (i4): the LOWEST-INDEX incident edge carries the node-side
+    // trajectory the solar precompute reads.
+    let trajectory_edge = edges
+        .iter()
+        .enumerate()
+        .find(|(_, edge)| edge.from == node_id || edge.to == node_id)
+        .ok_or_else(no_incident_edge)?;
+    Ok(PowerBinding {
+        edge_transmit_loads_w,
+        trajectory_edge,
+    })
 }
 
 /// The node-side trajectory of one edge incident to `node_id` (the N4
@@ -1077,27 +1015,22 @@ fn rx_antenna_capacity(receiver: &NetworkReceiverRequest) -> RxAntennaCapacity {
     }
 }
 
-/// Defensive series-length grid check (the C6 step-4 contract, shared
-/// by both engine paths): on the default grid the count equals the
-/// source series length by construction (identical single-home
-/// formula); an empty series is always a violation.
-fn check_series_grid(series_len: usize, scalars: SharedScalars, index: usize) -> LeibnizResult<()> {
-    if series_len == 0 {
-        return Err(LeibnizError::runtime(format!(
-            "comms network multihop simulation: the edges[{index}] contact engine \
-             returned an empty series; the deterministic sample grid contract was \
-             violated"
-        )));
-    }
-    if scalars.default_grid && series_len != scalars.grid.sample_count {
-        return Err(LeibnizError::runtime(format!(
-            "comms network multihop simulation: edges[{index}] source series length \
-             {series_len} differs from the derived grid count {}; the shared \
-             deterministic sample grid contract was violated",
-            scalars.grid.sample_count
-        )));
-    }
-    Ok(())
+/// The generic `(t_et_s, rate_bps)` sample view shared by both engine
+/// paths (the FROZEN C8 per-sample rule: the C4 modem achieved rate
+/// when present, else the fallback) — the contention pass reduces its
+/// per-gate-window opportunity rates from this view.
+fn rate_sample_view<S>(
+    series: &[S],
+    sample: impl Fn(&S) -> (f64, Option<f64>),
+    fallback_rate_bps: f64,
+) -> Vec<(f64, f64)> {
+    series
+        .iter()
+        .map(|entry| {
+            let (t_et_s, achieved_info_rate_bps) = sample(entry);
+            (t_et_s, achieved_info_rate_bps.unwrap_or(fallback_rate_bps))
+        })
+        .collect()
 }
 
 /// Prepare one edge (steps 2-4a of
@@ -1145,91 +1078,75 @@ fn prepare_edge(
         ))
     })?;
 
-    match contact {
+    // The FROZEN modem-absent fallback rate, read BEFORE the request
+    // moves into its engine (both engine families carry it on
+    // `link.bit_rate_bps`).
+    let fallback_rate_bps = match &contact {
+        NetworkEdgeContactRequest::Ground(request) => request.link.bit_rate_bps,
+        NetworkEdgeContactRequest::Crosslink(request) => request.link.bit_rate_bps,
+    };
+
+    // (2) The engine (errors propagate loudly — service convention)
+    //     plus the per-family pieces: the RAW windows, the generic
+    //     sample view, and the live result the deferred lowering
+    //     consumes.
+    let (windows, samples, engine) = match contact {
         NetworkEdgeContactRequest::Ground(contact) => {
-            // Scalars read BEFORE the contact moves into the engine:
-            // the link direction (READ as the edge direction) and the
-            // FROZEN modem-absent fallback rate.
+            // The link direction is READ as the edge direction BEFORE
+            // the contact moves into the engine.
             let direction = contact.link.direction;
-            let fallback_rate_bps = contact.link.bit_rate_bps;
-
-            // (2) The C2 contact engine; errors propagate loudly
-            //     (service convention).
             let result = ContactService::compute(contact, &[], ctx)?;
-
-            // (3) Defensive grid check.
-            check_series_grid(result.series.len(), scalars, index)?;
-
-            // (4a) Manual C8 schedule gate windows + the generic
-            //      sample view (the FROZEN C8 per-sample rule: the C4
-            //      modem achieved rate when present, else the fallback
-            //      — the contention pass reduces its per-gate-window
-            //      opportunity rates from this view).
-            let gate_windows = schedule_gate_windows(&result.windows, schedule.as_deref());
-            let samples: Vec<(f64, f64)> = result
-                .series
-                .iter()
-                .map(|sample| {
-                    (
-                        sample.t_et_s,
-                        sample.achieved_info_rate_bps.unwrap_or(fallback_rate_bps),
-                    )
-                })
-                .collect();
-            Ok(PreparedEdge {
-                from,
-                to,
-                windows: result.windows.clone(),
-                gate_windows,
-                samples,
+            let samples = rate_sample_view(
+                &result.series,
+                |sample| (sample.t_et_s, sample.achieved_info_rate_bps),
                 fallback_rate_bps,
-                engine: PreparedEngine::Ground {
-                    result,
-                    fallback_rate_bps,
-                    direction,
-                },
-            })
+            );
+            (
+                result.windows.clone(),
+                samples,
+                PreparedEngine::Ground { result, direction },
+            )
         }
         NetworkEdgeContactRequest::Crosslink(crosslink) => {
-            // The FROZEN modem-absent fallback rate, read BEFORE the
-            // crosslink moves into the engine.
-            let fallback_rate_bps = crosslink.link.bit_rate_bps;
-
-            // (2) The C5 crosslink engine — capacity, closure, and
-            //     Earth-limb occlusion NEVER recomputed here.
+            // The C5 crosslink engine — capacity, closure, and
+            // Earth-limb occlusion NEVER recomputed here.
             let result = CrosslinkContactService::compute(crosslink, ctx)?;
-
-            // (3) Defensive grid check.
-            check_series_grid(result.series.len(), scalars, index)?;
-
-            // (4a) Manual C8 schedule gate windows + the generic
-            //      sample view (identical rule to the ground path over
-            //      the crosslink series).
-            let gate_windows = schedule_gate_windows(&result.windows, schedule.as_deref());
-            let samples: Vec<(f64, f64)> = result
-                .series
-                .iter()
-                .map(|sample| {
-                    (
-                        sample.t_et_s,
-                        sample.achieved_info_rate_bps.unwrap_or(fallback_rate_bps),
-                    )
-                })
-                .collect();
-            Ok(PreparedEdge {
-                from,
-                to,
-                windows: result.windows.clone(),
-                gate_windows,
-                samples,
+            let samples = rate_sample_view(
+                &result.series,
+                |sample| (sample.t_et_s, sample.achieved_info_rate_bps),
                 fallback_rate_bps,
-                engine: PreparedEngine::Crosslink {
-                    result,
-                    fallback_rate_bps,
-                },
-            })
+            );
+            (
+                result.windows.clone(),
+                samples,
+                PreparedEngine::Crosslink { result },
+            )
         }
-    }
+    };
+
+    // (3) Defensive grid check (the single-home C6 step-4 contract;
+    //     the sample view is 1:1 with the engine series).
+    check_series_grid(
+        "comms network multihop simulation",
+        &format!("edges[{index}]"),
+        "contact",
+        samples.len(),
+        scalars.grid,
+    )?;
+
+    // (4a) Manual C8 schedule gate windows: the single-home
+    //      `intervals::schedule_gate_windows` (report windows stay
+    //      RAW; the N4 contention pass intersects further).
+    let gate_windows = schedule_gate_windows(&windows, schedule.as_deref());
+    Ok(PreparedEdge {
+        from,
+        to,
+        windows,
+        gate_windows,
+        samples,
+        fallback_rate_bps,
+        engine,
+    })
 }
 
 /// Lower one prepared edge into its [`DirectedChannel`] with the FINAL
@@ -1248,34 +1165,27 @@ fn lower_prepared(
         windows,
         gate_windows,
         samples: _,
-        fallback_rate_bps: _,
+        fallback_rate_bps,
         engine,
     } = prepared;
     let gate: &[AccessWindow] = gate_windows.as_deref().unwrap_or(&windows);
     let channel = match &engine {
-        PreparedEngine::Ground {
-            result,
-            fallback_rate_bps,
-            direction,
-        } => channel_from_contact(
+        PreparedEngine::Ground { result, direction } => channel_from_contact(
             result,
             gate,
             scalars.grid,
             scalars.overhead_efficiency,
-            *fallback_rate_bps,
+            fallback_rate_bps,
             from,
             to,
             *direction,
         )?,
-        PreparedEngine::Crosslink {
-            result,
-            fallback_rate_bps,
-        } => channel_from_crosslink(
+        PreparedEngine::Crosslink { result } => channel_from_crosslink(
             result,
             gate,
             scalars.grid,
             scalars.overhead_efficiency,
-            *fallback_rate_bps,
+            fallback_rate_bps,
             from,
             to,
         )?,
@@ -1320,47 +1230,36 @@ fn powered_node_plans(
                  node id: {err}"
             ))
         })?;
-        // Rule (i3) re-resolution: every Tx edge's transmit load by
-        // the Tx-side transmitter name (validated already — a miss
-        // here is a defensive runtime error, never silent).
-        let mut edge_transmit_loads_w = Vec::new();
-        for (e, edge) in edges.iter().enumerate() {
-            if edge.from != node.id {
-                continue;
-            }
-            let transmitter = edge_transmitter_name(&edge.contact);
-            let load_w = subsystem
-                .loads()
-                .transmit_load_w(transmitter)
-                .ok_or_else(|| {
-                    LeibnizError::runtime(format!(
-                        "comms network multihop simulation: transmitter '{transmitter}' \
-                         (edges[{e}], powered node '{}') lost its transmit load entry \
-                         after request validation",
-                        node.id
-                    ))
-                })?;
-            edge_transmit_loads_w.push((e, load_w));
-        }
-        // Rule (i4) re-resolution: the lowest-index incident edge's
-        // node-side trajectory.
-        let (e, edge) = edges
-            .iter()
-            .enumerate()
-            .find(|(_, edge)| edge.from == node.id || edge.to == node.id)
-            .ok_or_else(|| {
+        // Rules (i3)+(i4) re-resolution through the ONE power-binding
+        // resolver (validated already — a miss here is a defensive
+        // runtime error, never silent).
+        let binding = resolve_power_binding(
+            node.id.as_str(),
+            subsystem,
+            edges,
+            &|e, transmitter| {
+                LeibnizError::runtime(format!(
+                    "comms network multihop simulation: transmitter '{transmitter}' \
+                     (edges[{e}], powered node '{}') lost its transmit load entry \
+                     after request validation",
+                    node.id
+                ))
+            },
+            &|| {
                 LeibnizError::runtime(format!(
                     "comms network multihop simulation: powered node '{}' lost its \
                      incident edge after request validation",
                     node.id
                 ))
-            })?;
+            },
+        )?;
+        let (e, edge) = binding.trajectory_edge;
         let trajectory = node_side_trajectory(edge, node.id.as_str(), e)?.clone();
         plans.push(PoweredNodePlan {
             node: node_id,
             subsystem: subsystem.clone(),
             trajectory,
-            edge_transmit_loads_w,
+            edge_transmit_loads_w: binding.edge_transmit_loads_w,
         });
     }
     Ok(plans)
@@ -1501,6 +1400,15 @@ fn apply_contention(
         let base: &[AccessWindow] = edge.gate_windows.as_deref().unwrap_or(&edge.windows);
         let rates = window_mean_peak_rates(base, &edge.samples, edge.fallback_rate_bps);
         for (window, &(mean_rate_bps, peak_rate_bps)) in base.iter().zip(&rates) {
+            // A zero-duration (or inverted) gate window carries no
+            // schedulable time: the access engine can emit degenerate
+            // `[t, t]` windows, and the P3 scheduler loudly rejects
+            // `start >= end` — skip it HERE so one degenerate window
+            // never aborts the whole multihop run (it contributes
+            // nothing to the schedule or the gate either way).
+            if window.end_epoch_et <= window.start_epoch_et {
+                continue;
+            }
             opportunities.push(TxRxOpportunity {
                 tx_id: edge.from.as_str().to_string(),
                 rx_id: edge.to.as_str().to_string(),
@@ -1648,7 +1556,6 @@ impl CommsNetworkSimulationService {
                     sample_count: n,
                     source_step_s,
                 },
-                default_grid: sim_step_s.is_none(),
                 overhead_efficiency,
             };
 
@@ -2747,5 +2654,52 @@ mod tests {
         request
             .validate()
             .expect("a well-formed contention block should validate");
+    }
+
+    /// Regression (N4 review): a contended edge whose gate-window set
+    /// includes a ZERO-DURATION window (the access engine can emit
+    /// degenerate `[t, t]` windows) must not abort the contention pass
+    /// — the P3 scheduler rejects `start >= end` opportunities loudly,
+    /// so the pass skips them: the run succeeds, the real window
+    /// schedules, and the degenerate window contributes nothing.
+    #[test]
+    fn apply_contention_skips_zero_duration_gate_windows() {
+        let prepared_edge = PreparedEdge {
+            from: NodeId::new("sc-a").expect("node id"),
+            to: NodeId::new("gs").expect("node id"),
+            windows: vec![interval_window(0.0, 100.0), interval_window(150.0, 150.0)],
+            gate_windows: None,
+            samples: vec![(0.0, 1.0e6), (60.0, 1.0e6)],
+            fallback_rate_bps: 1.0e6,
+            engine: PreparedEngine::Ground {
+                result: ContactResult {
+                    windows: Vec::new(),
+                    series: Vec::new(),
+                },
+                direction: LinkDirection::Downlink,
+            },
+        };
+        let contention = NetworkContentionRequest {
+            receivers: vec![receiver("gs", 1)],
+            min_contact_s: None,
+        };
+        let mut prepared = vec![prepared_edge];
+
+        let report = apply_contention(&contention, &mut prepared, &[0.0])
+            .expect("a zero-duration window is skipped, never aborts the run");
+        assert_eq!(report.contacts.len(), 1, "only the real window schedules");
+        assert_eq!(report.contacts[0].start_et_s, 0.0);
+        assert_eq!(report.contacts[0].end_et_s, 100.0);
+        assert!(report.rejected.is_empty(), "nothing was rejected");
+
+        // The composed gate covers exactly the scheduled real window —
+        // the degenerate window contributed nothing.
+        let gate = prepared[0]
+            .gate_windows
+            .as_deref()
+            .expect("a contended edge always composes a gate");
+        assert_eq!(gate.len(), 1);
+        assert_eq!(gate[0].start_epoch_et, 0.0);
+        assert_eq!(gate[0].end_epoch_et, 100.0);
     }
 }

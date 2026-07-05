@@ -42,9 +42,8 @@
 //! received during step `i` are forwardable at `i + 1` (matching the
 //! max-flow time-expanded arcs `(u, i) -> (v, i + 1)`); bits generated
 //! during step `i` ARE forwardable at the origin the same step (the N1
-//! pass-through rule). A C5 bent-pipe `RelayPath` maps onto ONE
-//! composed directed edge (the zero-buffer instant-forward special
-//! case) — never a second relay model.
+//! pass-through rule). Relay reconciliation: see the canonical FROZEN
+//! statement in the `graph` module header.
 //!
 //! The N4 layer brings `Duplex`, power, and contention to the N-node
 //! layer — three seams at three pipeline stages:
@@ -81,9 +80,8 @@
 //!   additionally intersects — both gates compose; report windows
 //!   stay RAW).
 //!
-//! The C5 bent-pipe `RelayPath` reconciliation is unchanged: ONE
-//! composed zero-buffer instant-forward edge — never a second relay
-//! model.
+//! The C5 bent-pipe `RelayPath` reconciliation is unchanged (the
+//! canonical FROZEN statement lives in the `graph` module header).
 //!
 //! FROZEN N1 conventions (restated in each submodule): INTEGER-BIT
 //! accounting with EXACT `==` per-direction conservation
@@ -107,12 +105,13 @@ pub mod power;
 pub mod relay;
 pub mod routing;
 pub mod service;
+pub(crate) mod service_common;
 pub mod sim;
 pub mod terminal;
 
 pub use channel::{
     ChannelGrid, DirectedChannel, Duplex, bits_per_step, channel_from_contact,
-    channel_from_crosslink, crosslink_columns,
+    channel_from_crosslink, contact_columns, crosslink_columns, generation_bits_per_step,
 };
 pub use flow::{
     DirectedFlowSeries, DirectedFlowSpec, LabeledFlowSpec, PairFlowInput, PairFlowOutput,
@@ -132,10 +131,7 @@ pub use netflow::{
     DeliveryLatency, EdgeFlowSeries, NetworkFlowInput, NetworkFlowOutput, NetworkFlowSim,
     NetworkFlowTotals, NodeDestinationSeries,
 };
-pub use node::{
-    BufferCapacity, BufferSpec, DepositOutcome, NodeBuffers, NodeId, NodeKind,
-    buffer_spec_from_recorder,
-};
+pub use node::{BufferCapacity, BufferSpec, NodeId, NodeKind, buffer_spec_from_recorder};
 pub use power::{NetworkPowerInput, NodePowerModel, NodePowerSeries};
 pub use relay::RelayPath;
 pub use routing::{

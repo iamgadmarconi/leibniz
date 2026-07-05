@@ -355,8 +355,8 @@ def ctx():
     return Context()
 
 
-def _run_case(ctx) -> dict:
-    case = _network_case()
+def _run_case(ctx, case: dict | None = None) -> dict:
+    case = _network_case() if case is None else case
     return CommsAnalyzer().simulate_network(
         case["nodes"],
         case["edges"],
@@ -474,24 +474,76 @@ def test_edge_engine_exclusivity_is_loud():
 
 
 def test_spec_validation_is_loud():
+    """The python-side SHAPE checks (the charter: types, finiteness,
+    integrality, exclusivity — never semantic rules, which belong to
+    the transport/core chain and are asserted across the boundary
+    below)."""
     with pytest.raises(ValueError, match="non-empty node id"):
         NetworkBufferSpec(destination=" ").to_payload()
     with pytest.raises(ValueError, match="unknown network node kind"):
         NetworkNodeSpec(id="x", kind="relay").to_payload()
-    with pytest.raises(ValueError, match="origin and destination must differ"):
-        NetworkDemandSpec(
-            origin="gs", destination="gs", generation=DataGeneration.constant_rate(1.0)
-        ).to_payload()
-    with pytest.raises(ValueError, match="start < end"):
-        NetworkEdgeSpec(
-            from_node="a", to_node="b", ground={"stub": True}, schedule=((10.0, 10.0),)
-        ).to_payload()
     with pytest.raises(ValueError, match="requires a share"):
         DuplexSpec(kind="half_duplex").to_payload()
-    with pytest.raises(ValueError, match="at least 1"):
-        NetworkReceiverSpec(node="gs", antenna_count=0).to_payload()
     with pytest.raises(ValueError, match="non-empty"):
         NetworkContentionSpec(receivers=()).to_payload()
+
+
+def test_non_finite_scalars_are_rejected_naming_the_field():
+    """NaN/inf must never reach the JSON transport (the non-standard
+    `NaN`/`Infinity` tokens die deep in serde with a useless `/spec`
+    parse error) — every spec scalar is checked at to_payload() time
+    with the offending field named."""
+    with pytest.raises(ValueError, match="DataGeneration.rate_bps must be finite"):
+        NetworkDemandSpec(
+            origin="sc-a",
+            destination="gs",
+            generation=DataGeneration.constant_rate(float("nan")),
+        ).to_payload()
+    with pytest.raises(ValueError, match=r"NetworkEdgeSpec.schedule\[0\].end_et_s must be finite"):
+        NetworkEdgeSpec(
+            from_node="a",
+            to_node="b",
+            ground={"stub": True},
+            schedule=((0.0, float("inf")),),
+        ).to_payload()
+    with pytest.raises(ValueError, match="NetworkEdgeSpec.priority must be finite"):
+        NetworkEdgeSpec(
+            from_node="a", to_node="b", ground={"stub": True}, priority=float("nan")
+        ).to_payload()
+    with pytest.raises(ValueError, match="DuplexSpec.share must be finite"):
+        DuplexSpec.half_duplex(float("nan")).to_payload()
+    with pytest.raises(ValueError, match="NetworkReceiverSpec.setup_s must be finite"):
+        NetworkReceiverSpec(node="gs", setup_s=float("inf")).to_payload()
+    with pytest.raises(ValueError, match="NetworkContentionSpec.min_contact_s must be finite"):
+        NetworkContentionSpec(
+            receivers=(NetworkReceiverSpec(node="gs"),), min_contact_s=float("nan")
+        ).to_payload()
+    with pytest.raises(ValueError, match="SolarArray.area_m2 must be finite"):
+        PowerSubsystem(
+            solar_array=SolarArray.sun_tracking(float("inf"), 0.3),
+            battery=_relay_power().battery,
+            loads=_relay_power().loads,
+        ).to_payload()
+
+
+def test_fractional_bit_counts_are_rejected_naming_the_field():
+    """WHOLE bits is FROZEN: a bare int() would silently truncate
+    1000.7 to 1000 — non-integral values are rejected loudly instead
+    (integral floats still lower)."""
+    with pytest.raises(ValueError, match="NetworkBufferSpec.capacity_bits must be a whole number"):
+        NetworkBufferSpec(destination="gs", capacity_bits=1000.7).to_payload()
+    with pytest.raises(
+        ValueError, match="NetworkBufferSpec.initial_fill_bits must be a whole number"
+    ):
+        NetworkBufferSpec(destination="gs", initial_fill_bits=0.5).to_payload()
+    with pytest.raises(
+        ValueError, match="NetworkReceiverSpec.antenna_count must be a whole number"
+    ):
+        NetworkReceiverSpec(node="gs", antenna_count=1.5).to_payload()
+    assert NetworkBufferSpec(destination="gs", capacity_bits=1000.0).to_payload() == {
+        "destination": "gs",
+        "capacity_bits": 1000,
+    }
 
 
 def test_unknown_policy_is_loud(ctx):
@@ -506,6 +558,57 @@ def test_unknown_policy_is_loud(ctx):
             sample_step_s=SAMPLE_STEP_S,
             policy="fastest",
         )
+
+
+# ---------------------------------------------------------------------------
+# Semantic rules cross the boundary: the python layer does SHAPE checks
+# only, so these invalid specs must reach the native JSON transport and
+# come back as ValueError with the /spec pointer naming the field (the
+# core/transport chain is the single semantic validation source).
+# ---------------------------------------------------------------------------
+
+
+def test_core_rejects_demand_self_loop_across_the_boundary(ctx):
+    """origin == destination passes the python shape checks and is
+    rejected BY CORE across the JSON transport, naming the demand."""
+    case = _network_case()
+    case["demands"][0].origin = "gs"  # destination is already "gs"
+    with pytest.raises(
+        ValueError, match=r"/spec/demands/0.*origin and destination must differ.*'gs'"
+    ):
+        _run_case(ctx, case)
+
+
+def test_core_rejects_degenerate_schedule_interval_across_the_boundary(ctx):
+    """An empty [start, start] schedule interval passes the python
+    finiteness check and is rejected BY CORE, naming the interval."""
+    case = _network_case()
+    case["edges"][2].schedule = ((10.0, 10.0),)
+    with pytest.raises(ValueError, match=r"/spec/edges/2/schedule/0.*start < end"):
+        _run_case(ctx, case)
+
+
+def test_core_rejects_zero_antenna_count_across_the_boundary(ctx):
+    """antenna_count = 0 is integral (python shape check passes) and is
+    rejected BY CORE with the 1..=128 bound, naming the receiver."""
+    case = _network_case()
+    case["contention"].receivers[0].antenna_count = 0
+    with pytest.raises(
+        ValueError,
+        match=r"/spec/contention/receivers/0/antenna_count.*must be within 1",
+    ):
+        _run_case(ctx, case)
+
+
+def test_non_finite_float_in_raw_engine_fragment_is_loud(ctx):
+    """The ground/crosslink engine fragments are RAW transport dicts
+    (unvalidated python-side), so a NaN there reaches serialization —
+    json.dumps(allow_nan=False) turns the non-standard `NaN` token into
+    a loud ValueError instead of a useless deep serde parse error."""
+    case = _network_case()
+    case["edges"][2].ground["link"]["bit_rate_bps"] = float("nan")
+    with pytest.raises(ValueError, match="non-finite float"):
+        _run_case(ctx, case)
 
 
 # ---------------------------------------------------------------------------

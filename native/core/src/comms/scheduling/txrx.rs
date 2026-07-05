@@ -41,7 +41,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    comms::network::terminal::{GroundTerminalSpec, MAX_ANTENNA_COUNT},
+    comms::network::terminal::MAX_ANTENNA_COUNT,
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
@@ -252,22 +252,6 @@ impl RxAntennaCapacity {
             }
         }
         Ok(())
-    }
-
-    /// Read the capacity off a ground terminal spec (the C8
-    /// `antenna_count` / `setup_s` / `teardown_s` terminal fields —
-    /// mirrors `StationCapacity::from_terminal`).
-    ///
-    /// Infallible: the terminal's builders already validated the
-    /// capacity fields (`antenna_count >= 1`, finite non-negative
-    /// gaps).
-    pub fn from_terminal(terminal: &GroundTerminalSpec) -> Self {
-        Self {
-            rx_id: terminal.station().id.clone(),
-            antenna_count: terminal.antenna_count(),
-            setup_s: terminal.setup_s(),
-            teardown_s: terminal.teardown_s(),
-        }
     }
 }
 
@@ -771,7 +755,7 @@ mod tests {
     use std::cmp::Ordering;
 
     use super::*;
-    use crate::{analysis::coverage::station::GroundStationSpec, math::rng::SeededRng};
+    use crate::math::rng::SeededRng;
 
     /// Master seed / substream name for the seeded property tests (the
     /// frozen substream idiom from `math/rng.rs`).
@@ -1002,21 +986,6 @@ mod tests {
                 .expect_err("bad gap");
             assert!(err.to_string().contains(field));
         }
-    }
-
-    #[test]
-    fn from_terminal_copies_capacity_fields() {
-        let terminal = GroundTerminalSpec::new(GroundStationSpec::new("dss-14", 35.4, -116.9))
-            .with_antenna_count(3)
-            .expect("antenna count 3")
-            .with_setup_teardown_s(30.0, 45.0)
-            .expect("setup/teardown");
-        let capacity = RxAntennaCapacity::from_terminal(&terminal);
-        assert_eq!(capacity.rx_id, "dss-14");
-        assert_eq!(capacity.antenna_count, 3);
-        assert_eq!(capacity.setup_s.to_bits(), 30.0f64.to_bits());
-        assert_eq!(capacity.teardown_s.to_bits(), 45.0f64.to_bits());
-        capacity.validate().expect("terminal-derived capacity");
     }
 
     /// MILESTONE KEY TEST: the C8 known-optimum contention case run on

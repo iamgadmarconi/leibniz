@@ -5,11 +5,15 @@
 //! FROZEN CGR route search (implementers MUST NOT diverge):
 //! - `prepare` ingests `problem.contacts` (the P1 contact plan = the
 //!   route table's contacts, each with residual `volume_bits`) and
-//!   runs Dijkstra over the contact graph computing, per
-//!   `(node, destination)`, the route with EARLIEST arrival time
-//!   (arrival at a contact = `max(contact.start_sample, arrival at
-//!   previous node) + 1` step transmission), tie-broken by fewest hops
-//!   then lexicographic `edge_index` sequence — fully deterministic;
+//!   runs a label-setting Dijkstra over the contact graph (ONE label
+//!   per contact) computing, per `(node, destination)`, a route with
+//!   EARLIEST arrival time (arrival at a contact =
+//!   `max(contact.start_sample, arrival at previous node) + 1` step
+//!   transmission). The `(fewest hops, lexicographic edge_index
+//!   sequence, contact sequence)` tail of the label key is a
+//!   DETERMINISTIC LOCAL selection rule applied at each label
+//!   replacement, NOT a global optimum claim — see the honest
+//!   tie-break note below; fully deterministic either way;
 //! - `step_assignments`: for each `(node, dest)` ascending
 //!   `(node index, NodeId)` with forwardable bits, if the best route's
 //!   FIRST contact is active at this step, assign `min(forwardable,
@@ -28,11 +32,23 @@
 //! - a contact is USABLE at recomputation sample `now` iff residual
 //!   volume remains AND `end_sample >= now` (a fully future window
 //!   stays usable — bits wait for it: the store-and-forward rule);
-//! - the total tie-break order is `(arrival, hops, edge_index
+//! - the label comparison key is `(arrival, hops, edge_index
 //!   sequence, contact index sequence)` — the trailing contact
 //!   sequence (unique per contact vertex, appended for determinism
 //!   when parallel contacts share one edge sequence) makes the order
 //!   TOTAL, so the linear min-selection is unambiguous;
+//! - HONEST tie-break scope: the EARLIEST-ARRIVAL metric is exact
+//!   (arrival extension is monotone, so the label-setting Dijkstra is
+//!   sound for it). The hops/edge-sequence components, however, only
+//!   break ties AMONG THE LABELS THAT SURVIVE the one-label-per-contact
+//!   replacement rule — they are NOT a global fewest-hops guarantee:
+//!   window waiting (`max(start, arrival)`) can equalize arrivals
+//!   downstream of a contact where a strictly-later-arriving but
+//!   fewer-hop prefix was already discarded, so an equal-arrival route
+//!   with globally fewer hops may be missed. A Pareto label SET per
+//!   contact would recover the guarantee and is deliberately NOT
+//!   implemented in v1 (deterministic selection is what the march
+//!   needs);
 //! - recomputation: the earliest-arrival metric is a FUNCTION OF `now`
 //!   (`max(start_sample, now) + 1` per hop), so a table computed
 //!   earlier can silently go stale as the march advances even when no
@@ -40,14 +56,18 @@
 //!   rebuilds the WHOLE table over the remaining contacts at every
 //!   step (deterministic; never a stale route);
 //! - the route-search work is guarded STRUCTURALLY at `prepare`:
-//!   `sample_count * node_count * contacts^2` above
-//!   [`MAX_CGR_ROUTE_SEARCH_WORK`] is rejected via
-//!   `LeibnizError::validation` naming the fields — an effective hang
-//!   (e.g. a fluttering closure gate scheduling one contact per open
-//!   sample) is never silently accepted;
-//! - the destination set is the demand destinations UNION every
-//!   registered-node buffer key (initial-fill bits are routable too),
-//!   ascending `NodeId`.
+//!   `sample_count * node_count * contacts^2 * chain_bound` (the chain
+//!   bound `min(contacts, sample_count)` charges the per-label-scan
+//!   key comparisons and per-relaxation sequence clones, both
+//!   O(chain length)) above [`MAX_CGR_ROUTE_SEARCH_WORK`] is rejected
+//!   via `LeibnizError::validation` naming the fields — an effective
+//!   hang (e.g. a fluttering closure gate scheduling one contact per
+//!   open sample, or long relay chains) is never silently accepted;
+//! - the destination set is THE ONE routable-destination rule
+//!   (`routing::routable_destinations`, shared with max-flow): the
+//!   demand destinations UNION every registered node's non-self buffer
+//!   key with a non-zero initial fill (initial-fill bits are routable
+//!   too), ascending `NodeId`.
 //!
 //! FROZEN N3 conventions restated: INTEGER BITS (`bits_per_step` in
 //! `comms/network/channel.rs` is the single rounding point — consumed
@@ -63,19 +83,30 @@ use crate::{
     comms::network::{
         graph::Contact,
         node::NodeId,
-        routing::{BufferSnapshot, EdgeAssignment, RoutingPolicy, RoutingProblem},
+        routing::{
+            BufferSnapshot, EdgeAssignment, RoutingPolicy, RoutingProblem, before_prepare_error,
+            routable_destinations, step_out_of_range_error, validate_problem_shape,
+        },
     },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
 
+/// Actor prefix of every CGR validation error (the shared shape /
+/// lifecycle helpers splice it in front of their canonical messages).
+const ACTOR: &str = "contact-graph-routing";
+
 /// Guard on the CGR route-search work: the march recomputes the route
-/// table every step, and one recomputation costs up to
-/// `node_count * contacts^2` label scans, so a problem whose
-/// `sample_count * node_count * contacts^2` product exceeds this is
-/// rejected loudly at `prepare` (`LeibnizError::validation` naming
-/// `sample_count`/contacts/nodes) — never silently degraded into an
-/// effective hang (the sibling max-flow policy's
-/// `MAX_TIME_EXPANDED_ARCS` precedent).
+/// table every step, one recomputation costs up to
+/// `node_count * contacts^2` label scans, and each scan compares (and
+/// each relaxation clones) edge/contact sequences of up to the chain
+/// length — bounded by `min(contacts, sample_count)` — so a problem
+/// whose `sample_count * node_count * contacts^2 * chain_bound`
+/// product exceeds this is rejected loudly at `prepare`
+/// (`LeibnizError::validation` naming `sample_count`/contacts/nodes) —
+/// never silently degraded into an effective hang (the sibling
+/// max-flow policy's `MAX_TIME_EXPANDED_ARCS` precedent). Long relay
+/// chains trip the guard through the chain factor even when the raw
+/// contact count alone would not.
 ///
 /// N3 const (owner: P5-routing-cgr).
 pub const MAX_CGR_ROUTE_SEARCH_WORK: u128 = 1_000_000_000;
@@ -163,10 +194,10 @@ fn contact_covering(contacts: &[Contact], edge_index: usize, step: usize) -> Opt
 }
 
 /// The FROZEN CGR route search from one source node at sample `now`:
-/// Dijkstra over the contact graph (vertices = usable contacts, one
-/// label each) computing, per destination node index, the best route
-/// (`None` = unroutable — the caller leaves those bits waiting
-/// visibly, never errors).
+/// label-setting Dijkstra over the contact graph (vertices = usable
+/// contacts, ONE label each) computing, per destination node index,
+/// an earliest-arrival route (`None` = unroutable — the caller leaves
+/// those bits waiting visibly, never errors).
 ///
 /// Arrival rule (FROZEN): transmission over a contact departs at
 /// `max(contact.start_sample, arrival at the contact's transmitting
@@ -174,9 +205,19 @@ fn contact_covering(contacts: &[Contact], edge_index: usize, step: usize) -> Opt
 /// there — and takes ONE step (the march's one-hop-per-step rule), so
 /// arrival = departure + 1; a departure past `end_sample` is
 /// infeasible. Extension strictly increases the arrival, so settling
-/// labels in ascending key order is exact Dijkstra; ties across
-/// vertices are impossible (the contact sequence is unique per
-/// vertex), so the linear min-selection is fully deterministic.
+/// labels in ascending key order is exact Dijkstra FOR THE ARRIVAL
+/// METRIC; ties across vertices are impossible (the contact sequence
+/// is unique per vertex), so the linear min-selection is fully
+/// deterministic.
+///
+/// HONEST tie-break scope (the module-header note): the hops /
+/// edge-sequence key components only order the labels that SURVIVE
+/// the one-label-per-contact replacement — they are a deterministic
+/// selection rule among equal-arrival candidates the search still
+/// holds, NOT a global fewest-hops guarantee (window waiting can
+/// equalize arrivals downstream of a discarded fewer-hop prefix). A
+/// Pareto label set would recover the global guarantee and is
+/// deliberately NOT implemented in v1.
 ///
 /// Inputs are validated by `prepare` (edge indices in range, endpoint
 /// indices < `node_count`); this private search indexes directly.
@@ -403,53 +444,28 @@ impl RoutingPolicy for ContactGraphRoutingPolicy {
     ///
     /// Defensive input re-validation (`LeibnizError::validation`
     /// naming the field — the P1 constructors validate first, this
-    /// seam never trusts silently): a capacity grid whose shape
-    /// disagrees with the topology, an edge endpoint that is not a
-    /// registered node, a contact with an out-of-range `edge_index`,
-    /// an inverted run, or an `end_sample` past the grid, a demand
-    /// destination that is not a registered node, and a route-search
-    /// work product above [`MAX_CGR_ROUTE_SEARCH_WORK`] (never
-    /// silently degraded into an effective hang).
+    /// seam never trusts silently): the shared
+    /// `routing::validate_problem_shape` rules (capacity grid shape,
+    /// edge/demand endpoint registration), a contact with an
+    /// out-of-range `edge_index`, an inverted run, an `end_sample`
+    /// past the grid, or one OVERLAPPING another contact of the same
+    /// edge (the disjoint contact_plan-run invariant the
+    /// residual-volume bookkeeping depends on), the full FROZEN demand
+    /// matrix (`NetworkTopology::validate_demands` — the P1 home), and
+    /// a route-search work product above
+    /// [`MAX_CGR_ROUTE_SEARCH_WORK`] (never silently degraded into an
+    /// effective hang).
     fn prepare(&mut self, problem: &RoutingProblem<'_>) -> LeibnizResult<()> {
         // Re-entrancy: drop every trace of a previous problem first.
         *self = Self::default();
 
         let topology = problem.topology;
-        if problem.capacities.bits.len() != topology.edges.len() {
-            return Err(LeibnizError::validation(format!(
-                "contact-graph-routing capacities.bits must carry one row per topology \
-                 edge ({} edges), got {} rows",
-                topology.edges.len(),
-                problem.capacities.bits.len()
-            )));
-        }
-        for (edge_index, row) in problem.capacities.bits.iter().enumerate() {
-            if row.len() != topology.sample_count {
-                return Err(LeibnizError::validation(format!(
-                    "contact-graph-routing capacities.bits[{edge_index}] length {} must \
-                     equal the topology sample_count {}",
-                    row.len(),
-                    topology.sample_count
-                )));
-            }
-        }
-        for (edge_index, edge) in topology.edges.iter().enumerate() {
-            let from_index = topology.node_index(&edge.from).ok_or_else(|| {
-                LeibnizError::validation(format!(
-                    "contact-graph-routing edges[{edge_index}].from \"{}\" is not a \
-                     registered node id",
-                    edge.from
-                ))
-            })?;
-            let to_index = topology.node_index(&edge.to).ok_or_else(|| {
-                LeibnizError::validation(format!(
-                    "contact-graph-routing edges[{edge_index}].to \"{}\" is not a \
-                     registered node id",
-                    edge.to
-                ))
-            })?;
-            self.edge_endpoints.push((from_index, to_index));
-        }
+        // The shared shape re-checks (capacity grid shape, edge/demand
+        // endpoint registration) plus the resolved endpoint indices —
+        // the ONE shape/resolution home
+        // (`routing::validate_problem_shape`).
+        let shape = validate_problem_shape(problem, ACTOR)?;
+        self.edge_endpoints = shape.edge_endpoints;
         for (contact_index, contact) in problem.contacts.iter().enumerate() {
             if contact.edge_index >= topology.edges.len() {
                 return Err(LeibnizError::validation(format!(
@@ -475,26 +491,76 @@ impl RoutingPolicy for ContactGraphRoutingPolicy {
             }
         }
         // The FROZEN structural work guard: the march recomputes the
-        // route table every step and one recomputation costs up to
-        // node_count * contacts^2 label scans — reject an effective
-        // hang loudly BEFORE any search runs (u128: the product cannot
-        // overflow for any representable input).
+        // route table every step; one recomputation costs up to
+        // node_count * contacts^2 label SCANS, and each scan compares
+        // (and each relaxation clones) edge/contact sequences of up to
+        // the chain length — bounded by BOTH the contact count (one
+        // label per contact, no repeats on a chain) and the sample
+        // count (arrival strictly increases per hop). Reject an
+        // effective hang loudly BEFORE any search runs (u128: the
+        // product cannot overflow for any representable input).
+        let chain_bound = problem.contacts.len().min(topology.sample_count).max(1) as u128;
         let search_work = (topology.sample_count as u128)
             * (topology.nodes.len() as u128)
             * (problem.contacts.len() as u128)
-            * (problem.contacts.len() as u128);
+            * (problem.contacts.len() as u128)
+            * chain_bound;
         if search_work > MAX_CGR_ROUTE_SEARCH_WORK {
             return Err(LeibnizError::validation(format!(
                 "contact-graph-routing route-search work {search_work} (sample_count \
-                 {} x {} nodes x {} contacts^2) exceeds MAX_CGR_ROUTE_SEARCH_WORK \
-                 ({MAX_CGR_ROUTE_SEARCH_WORK}) — reduce sample_count (a coarser \
-                 sim_step_s), the contact count, or the node count; never silently \
-                 degraded",
+                 {} x {} nodes x {} contacts^2 x chain bound {chain_bound}) exceeds \
+                 MAX_CGR_ROUTE_SEARCH_WORK ({MAX_CGR_ROUTE_SEARCH_WORK}) — reduce \
+                 sample_count (a coarser sim_step_s), the contact count, or the node \
+                 count; never silently degraded",
                 topology.sample_count,
                 topology.nodes.len(),
                 problem.contacts.len()
             )));
         }
+        // FROZEN disjointness re-guard (after the size guard — the
+        // O(contacts log contacts) sweep below is safe on any guarded
+        // input): the contacts of ONE edge must be disjoint runs (the
+        // `graph::contact_plan` construction). The volume bookkeeping
+        // (`contact_covering` in `observe_step`) debits THE unique
+        // contact covering a transfer's `(edge, step)` — under
+        // overlapping same-edge contacts only the lowest-index one
+        // would ever be debited, leaving PHANTOM residual volume on
+        // the shadowed contact for the route search to spend twice.
+        // Rejected loudly, never book-kept wrong.
+        let mut runs_by_edge: BTreeMap<usize, Vec<(usize, usize, usize)>> = BTreeMap::new();
+        for (contact_index, contact) in problem.contacts.iter().enumerate() {
+            runs_by_edge.entry(contact.edge_index).or_default().push((
+                contact.start_sample,
+                contact.end_sample,
+                contact_index,
+            ));
+        }
+        for (edge_index, mut runs) in runs_by_edge {
+            runs.sort_unstable();
+            for pair in runs.windows(2) {
+                let (start_a, end_a, index_a) = pair[0];
+                let (start_b, end_b, index_b) = pair[1];
+                if start_b <= end_a {
+                    return Err(LeibnizError::validation(format!(
+                        "contact-graph-routing contacts[{index_b}] (samples \
+                         {start_b}..={end_b}) overlaps contacts[{index_a}] (samples \
+                         {start_a}..={end_a}) on edge {edge_index} — contacts on one \
+                         edge must be disjoint runs (the graph::contact_plan \
+                         construction), or the residual-volume bookkeeping would \
+                         double-count the shadowed contact"
+                    )));
+                }
+            }
+        }
+
+        // The full FROZEN demand matrix is the P1 home
+        // `NetworkTopology::validate_demands` (origin buffers the
+        // destination, the destination self-stores) — re-run here,
+        // never re-rolled, so route tables are never computed against
+        // demands the march cannot execute.
+        topology
+            .validate_demands(problem.demands)
+            .map_err(|err| LeibnizError::validation(format!("contact-graph-routing: {err}")))?;
 
         self.contacts = problem.contacts.to_vec();
         self.residual_bits = problem
@@ -505,29 +571,18 @@ impl RoutingPolicy for ContactGraphRoutingPolicy {
         self.node_ids = topology.nodes.iter().map(|node| node.id.clone()).collect();
         self.sample_count = topology.sample_count;
 
-        // Routable destinations: demand destinations (must be
-        // registered) UNION registered-node buffer keys (initial-fill
-        // bits are routable too; a buffer keyed by an unregistered id
-        // is inert here — those bits wait visibly, never an error).
-        let mut destinations: BTreeMap<NodeId, usize> = BTreeMap::new();
-        for (demand_index, demand) in problem.demands.iter().enumerate() {
-            let dest_index = topology.node_index(&demand.destination).ok_or_else(|| {
-                LeibnizError::validation(format!(
-                    "contact-graph-routing demands[{demand_index}].destination \"{}\" \
-                     is not a registered node id",
-                    demand.destination
-                ))
-            })?;
-            destinations.insert(demand.destination.clone(), dest_index);
-        }
-        for node in &topology.nodes {
-            for dest in node.buffers.keys() {
-                if let Some(dest_index) = topology.node_index(dest) {
-                    destinations.entry(dest.clone()).or_insert(dest_index);
-                }
-            }
-        }
-        self.destinations = destinations.into_iter().collect();
+        // Routable destinations: THE ONE rule
+        // (`routing::routable_destinations`, shared with max-flow) —
+        // the demand destinations UNION every registered node's
+        // non-self buffer key carrying a NON-ZERO initial fill
+        // (initial-fill bits are routable too; a zero fill without a
+        // demand or a fill keyed by an unregistered id is provably
+        // undeliverable/inert — pruned here, its bits wait visibly,
+        // never an error).
+        self.destinations = routable_destinations(problem)?
+            .into_iter()
+            .map(|(destination, dest_index)| (destination.clone(), dest_index))
+            .collect();
 
         // The march starts at sample 0: the initial table is the
         // prepare-time route search over the full contact plan.
@@ -553,17 +608,10 @@ impl RoutingPolicy for ContactGraphRoutingPolicy {
         problem: &RoutingProblem<'_>,
     ) -> LeibnizResult<Vec<EdgeAssignment>> {
         if !self.prepared {
-            return Err(LeibnizError::validation(
-                "contact-graph-routing step_assignments called before prepare — the \
-                 march prepares the policy exactly once before marching",
-            ));
+            return Err(before_prepare_error(ACTOR));
         }
         if step >= self.sample_count {
-            return Err(LeibnizError::validation(format!(
-                "contact-graph-routing step {step} is out of range for the prepared \
-                 sample_count {}",
-                self.sample_count
-            )));
+            return Err(step_out_of_range_error(ACTOR, step, self.sample_count));
         }
         // FROZEN per-step recomputation: the earliest-arrival metric
         // is a function of `now`, so a table computed at an earlier
@@ -1325,12 +1373,23 @@ mod tests {
         assert_eq!(step4, vec![assignment(2, "g", 100)]);
     }
 
-    /// Buffer keys are routable destinations even without a demand:
-    /// initial-fill bits addressed to a registered node still get a
-    /// route.
+    /// Buffer keys carrying a NON-ZERO initial fill are routable
+    /// destinations even without a demand (the ONE
+    /// `routable_destinations` rule): the fill bits still get a route.
+    /// A zero-fill buffer key without any demand is provably inert and
+    /// is pruned from the table (no bits addressed to it can ever
+    /// exist).
     #[test]
     fn buffer_keys_route_without_demands() {
-        let topology = line_topology(8);
+        let mut topology = line_topology(8);
+        // a's g-keyed buffer carries a real initial fill: routable.
+        topology.nodes[0].buffers.insert(
+            node("g"),
+            BufferSpec {
+                capacity: BufferCapacity::FiniteBits(1_000_000),
+                initial_fill_bits: 64,
+            },
+        );
         let capacities = grid(2, 8, &[(0, 0, 6, 100), (1, 0, 6, 100)]);
         let contacts = [contact(0, 0, 6, 700), contact(1, 0, 6, 700)];
         let problem = RoutingProblem {
@@ -1347,6 +1406,24 @@ mod tests {
             .step_assignments(0, &snapshot(&[(0, "g", 64)]), &problem)
             .expect("assignments should succeed");
         assert_eq!(step0, vec![assignment(0, "g", 64)]);
+
+        // The zero-fill, demand-free variant prunes the destination:
+        // no routes, the (hand-built) snapshot bits wait visibly.
+        let inert = line_topology(8);
+        let problem = RoutingProblem {
+            topology: &inert,
+            capacities: &capacities,
+            contacts: &contacts,
+            demands: &[],
+            step_s: 1.0,
+        };
+        let mut policy = ContactGraphRoutingPolicy::new();
+        policy.prepare(&problem).expect("prepare should succeed");
+        assert_eq!(
+            policy.route_summary(),
+            Vec::new(),
+            "a destination no bit can ever be addressed to is pruned"
+        );
     }
 
     /// Unroutable pairs get NO assignments — the bits wait visibly and
@@ -1501,8 +1578,34 @@ mod tests {
         let stranger = [demand("a", "mars")];
         expect_prepare_rejects(
             &problem(&topology, &capacities, &contacts, &stranger),
-            &["demands[0].destination", "mars", "not a registered node"],
+            &["demands[0].destination", "mars", "not a registered"],
         );
+
+        // Overlapping same-edge contacts reject loudly (the disjoint
+        // contact_plan-run invariant the residual-volume bookkeeping
+        // depends on: only the lowest-index covering contact would
+        // ever be debited, leaving phantom volume on the shadowed one).
+        let overlapping = [contact(0, 0, 4, 500), contact(0, 3, 6, 400)];
+        expect_prepare_rejects(
+            &problem(&topology, &capacities, &overlapping, &demands),
+            &[
+                "contact-graph-routing",
+                "contacts[1]",
+                "overlaps contacts[0]",
+                "edge 0",
+                "disjoint",
+            ],
+        );
+        // Disjoint runs on ONE edge (even touching back-to-back) and
+        // same-sample runs on DIFFERENT edges stay accepted.
+        let disjoint = [
+            contact(0, 0, 2, 300),
+            contact(0, 3, 6, 400),
+            contact(1, 0, 6, 700),
+        ];
+        ContactGraphRoutingPolicy::new()
+            .prepare(&problem(&topology, &capacities, &disjoint, &demands))
+            .expect("disjoint same-edge runs are valid");
     }
 
     /// The structural work guard: a contact plan whose per-step
@@ -1534,6 +1637,37 @@ mod tests {
                 "sample_count 1000",
                 "4000 contacts",
                 "never silently degraded",
+            ],
+        );
+    }
+
+    /// The chain-length factor of the work guard: a shape whose raw
+    /// `sample_count * nodes * contacts^2` product stays under the cap
+    /// (100 x 3 x 1500^2 = 6.75e8 < 1e9) still trips it once the
+    /// per-scan sequence-comparison cost is charged (x chain bound
+    /// min(1500, 100) = 100 -> 6.75e10) — long chains are never
+    /// silently under-budgeted.
+    #[test]
+    fn prepare_work_guard_charges_the_chain_length() {
+        let sample_count = 100;
+        let topology = line_topology(sample_count);
+        let capacities = grid(2, sample_count, &[]);
+        let contacts: Vec<Contact> = (0..1_500).map(|_| contact(0, 0, 0, 1)).collect();
+        let demands = [demand("a", "g")];
+        let problem = RoutingProblem {
+            topology: &topology,
+            capacities: &capacities,
+            contacts: &contacts,
+            demands: &demands,
+            step_s: 1.0,
+        };
+        expect_validation_error(
+            ContactGraphRoutingPolicy::new().prepare(&problem),
+            &[
+                "contact-graph-routing",
+                "MAX_CGR_ROUTE_SEARCH_WORK",
+                "1500 contacts",
+                "chain bound 100",
             ],
         );
     }

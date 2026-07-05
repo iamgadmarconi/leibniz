@@ -72,7 +72,7 @@ fn resolve_central_mu(explicit: Option<f64>, central_body: Option<&str>) -> PyRe
 }
 
 use crate::{
-    support::{py_errors::to_py_err, time_span::absolute_time_span},
+    support::{json_ops::run_json_operation, py_errors::to_py_err, time_span::absolute_time_span},
     types::{
         analysis::access::PyAccessConfig,
         comms::{
@@ -636,28 +636,21 @@ fn compute_comms_schedule(
 /// `margin_db >= closure_threshold_db`; times are absolute TDB `et`
 /// seconds; fully deterministic (bit-identical replay is a test
 /// invariant). The caller's context supplies the REAL SPICE backend
-/// (station geometry needs body rotations); failures map to
-/// `ValueError` carrying the `CliError` display — kind, JSON-pointer
-/// path, and message.
+/// (station geometry needs body rotations); failures carry the
+/// `CliError` display — kind, JSON-pointer path, and message — mapped
+/// by kind exactly like the four typed siblings map `LeibnizError`
+/// through `to_py_err`: `Runtime` raises `RuntimeError`, everything
+/// else `ValueError` (the shared `support::json_ops` runner).
 #[pyfunction]
 fn simulate_comms_network(py: Python<'_>, spec_json: &str, ctx: &PyContext) -> PyResult<String> {
-    use leibniz_config::{CliError, registry::Backend};
+    use leibniz_config::registry::Backend;
 
     let ctx = ctx.inner;
     // Pure-Rust run (no controller-callback path exists in the network
     // op): parse + lower + propagate + march with the GIL released.
-    py.detach(move || -> Result<String, String> {
-        let value: serde_json::Value = serde_json::from_str(spec_json)
-            .map_err(|e| CliError::from(e).at("/spec").to_string())?;
-        let output = leibniz_config::operations::comms::run_simulate_comms_network(
-            value,
-            ctx,
-            Backend::Full,
-        )
-        .map_err(|err| err.to_string())?;
-        serde_json::to_string(&output.json).map_err(|err| CliError::from(err).to_string())
+    run_json_operation(py, spec_json, move |value| {
+        leibniz_config::operations::comms::run_simulate_comms_network(value, ctx, Backend::Full)
     })
-    .map_err(PyValueError::new_err)
 }
 
 /// Register the five comms compute entry points on the extension module.

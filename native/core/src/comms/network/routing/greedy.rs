@@ -31,9 +31,16 @@
 //! invariant.
 
 use crate::{
-    comms::network::routing::{BufferSnapshot, EdgeAssignment, RoutingPolicy, RoutingProblem},
+    comms::network::routing::{
+        BufferSnapshot, EdgeAssignment, RoutingPolicy, RoutingProblem, before_prepare_error,
+        step_out_of_range_error, validate_problem_shape,
+    },
     runtime::errors::{LeibnizError, LeibnizResult},
 };
+
+/// Actor prefix of every greedy validation error (the shared shape /
+/// lifecycle helpers splice it in front of their canonical messages).
+const ACTOR: &str = "network routing policy \"greedy\"";
 
 /// The static per-march tables [`RoutingPolicy::prepare`] caches: the
 /// FROZEN hop-distance table (`topology.active_hop_distances()` — BFS
@@ -79,74 +86,38 @@ impl RoutingPolicy for GreedyPolicy {
     }
 
     /// Cache the FROZEN static tables: the hop-distance table
-    /// (`topology.hop_distances()`) and the per-edge endpoint indices.
+    /// (`topology.active_hop_distances()`) and the per-edge endpoint
+    /// indices.
     ///
     /// # Errors
     ///
     /// Defensive shape re-checks (`LeibnizError::validation` naming
     /// the field — the P1 constructor validates at its own boundary;
-    /// this seam still rejects loudly, never trusts): a capacity grid
-    /// without exactly one row per edge or one entry per sample, an
-    /// edge `closed` series shorter than the shared grid, an edge
-    /// endpoint that is not a registered node, or a non-square
-    /// hop-distance table.
+    /// this seam still rejects loudly, never trusts): the shared
+    /// [`validate_problem_shape`] rules (capacity grid shape, edge and
+    /// demand endpoint registration), an edge `closed` series shorter
+    /// than the shared grid, or a non-square hop-distance table.
     fn prepare(&mut self, problem: &RoutingProblem<'_>) -> LeibnizResult<()> {
         let topology = problem.topology;
         let node_count = topology.nodes.len();
-        let edge_count = topology.edges.len();
 
-        // Defensive shape re-checks of the lowered capacity grid the
-        // step splits will index (the C6 defense-in-depth precedent).
-        if problem.capacities.bits.len() != edge_count {
-            return Err(LeibnizError::validation(format!(
-                "network routing policy \"{}\" capacities.bits must carry one row per \
-                 topology edge ({edge_count}), got {}",
-                self.name(),
-                problem.capacities.bits.len()
-            )));
-        }
-        for (edge_index, row) in problem.capacities.bits.iter().enumerate() {
-            if row.len() != topology.sample_count {
-                return Err(LeibnizError::validation(format!(
-                    "network routing policy \"{}\" capacities.bits[{edge_index}] must carry \
-                     one entry per sim sample ({}), got {}",
-                    self.name(),
-                    topology.sample_count,
-                    row.len()
-                )));
-            }
-        }
+        // The shared defensive shape re-checks (capacity grid shape,
+        // endpoint registration, demand endpoints) plus the resolved
+        // per-edge endpoint indices — the ONE shape/resolution home.
+        let shape = validate_problem_shape(problem, ACTOR)?;
 
-        // Resolve every edge's endpoint indices once (and re-check the
-        // closure series the per-step gate reads is grid-shaped).
-        let mut edge_endpoints = Vec::with_capacity(edge_count);
+        // Re-check the closure series the per-step gate reads is
+        // grid-shaped (greedy-specific: the other policies never index
+        // `closed` directly).
         for (edge_index, edge) in topology.edges.iter().enumerate() {
             if edge.closed.len() != topology.sample_count {
                 return Err(LeibnizError::validation(format!(
-                    "network routing policy \"{}\" edges[{edge_index}].closed must carry \
-                     one entry per sim sample ({}), got {}",
-                    self.name(),
+                    "{ACTOR} edges[{edge_index}].closed must carry one entry per sim \
+                     sample ({}), got {}",
                     topology.sample_count,
                     edge.closed.len()
                 )));
             }
-            let from_index = topology.node_index(&edge.from).ok_or_else(|| {
-                LeibnizError::validation(format!(
-                    "network routing policy \"{}\" edges[{edge_index}].from \"{}\" is not \
-                     a registered topology node",
-                    self.name(),
-                    edge.from
-                ))
-            })?;
-            let to_index = topology.node_index(&edge.to).ok_or_else(|| {
-                LeibnizError::validation(format!(
-                    "network routing policy \"{}\" edges[{edge_index}].to \"{}\" is not \
-                     a registered topology node",
-                    self.name(),
-                    edge.to
-                ))
-            })?;
-            edge_endpoints.push((from_index, to_index));
         }
 
         // The FROZEN greedy distance table: BFS hop distances over the
@@ -161,15 +132,14 @@ impl RoutingPolicy for GreedyPolicy {
         let distances = topology.active_hop_distances(problem.capacities)?;
         if distances.len() != node_count || distances.iter().any(|row| row.len() != node_count) {
             return Err(LeibnizError::validation(format!(
-                "network routing policy \"{}\" hop-distance table must be square with one \
-                 row and column per topology node ({node_count})",
-                self.name()
+                "{ACTOR} hop-distance table must be square with one row and column per \
+                 topology node ({node_count})"
             )));
         }
 
         self.tables = Some(GreedyTables {
             distances,
-            edge_endpoints,
+            edge_endpoints: shape.edge_endpoints,
         });
         Ok(())
     }
@@ -178,8 +148,12 @@ impl RoutingPolicy for GreedyPolicy {
     /// `(node index, destination)` visitation, strict-progress CLOSED
     /// candidate edges ordered by `(next-hop distance, edge index)`,
     /// splits up to each edge's REMAINING step capacity — the returned
-    /// requests are already capacity-feasible, so the march's live
-    /// clamp is a no-op on greedy output.
+    /// requests are already CAPACITY-feasible, so the march's live
+    /// capacity clamp is a no-op on greedy output. The march's
+    /// forwardable and free-space clamps may still bind (greedy asks
+    /// for the full forwardable amount without consulting the
+    /// receiving buffers' free space): a clamped transfer simply
+    /// leaves the remainder waiting, visible in-transit.
     ///
     /// # Errors
     ///
@@ -195,40 +169,27 @@ impl RoutingPolicy for GreedyPolicy {
         problem: &RoutingProblem<'_>,
     ) -> LeibnizResult<Vec<EdgeAssignment>> {
         let Some(tables) = self.tables.as_ref() else {
-            return Err(LeibnizError::validation(format!(
-                "network routing policy \"{}\" step_assignments(step {step}) called \
-                 before prepare — the march calls prepare ONCE before the first step",
-                self.name()
-            )));
+            return Err(before_prepare_error(ACTOR));
         };
         let topology = problem.topology;
         let node_count = topology.nodes.len();
         let edge_count = topology.edges.len();
         if tables.distances.len() != node_count || tables.edge_endpoints.len() != edge_count {
             return Err(LeibnizError::validation(format!(
-                "network routing policy \"{}\" step_assignments(step {step}) received a \
-                 problem with {node_count} nodes and {edge_count} edges but was prepared \
-                 against {} nodes and {} edges — prepare and the march must share ONE \
-                 problem",
-                self.name(),
+                "{ACTOR} step_assignments(step {step}) received a problem with \
+                 {node_count} nodes and {edge_count} edges but was prepared against {} \
+                 nodes and {} edges — prepare and the march must share ONE problem",
                 tables.distances.len(),
                 tables.edge_endpoints.len()
             )));
         }
         if step >= topology.sample_count {
-            return Err(LeibnizError::validation(format!(
-                "network routing policy \"{}\" step {step} is out of range for the shared \
-                 sim grid of {} samples",
-                self.name(),
-                topology.sample_count
-            )));
+            return Err(step_out_of_range_error(ACTOR, step, topology.sample_count));
         }
         if problem.capacities.bits.len() != edge_count {
             return Err(LeibnizError::validation(format!(
-                "network routing policy \"{}\" step_assignments(step {step}) \
-                 capacities.bits must carry one row per topology edge ({edge_count}), \
-                 got {}",
-                self.name(),
+                "{ACTOR} step_assignments(step {step}) capacities.bits must carry one \
+                 row per topology edge ({edge_count}), got {}",
                 problem.capacities.bits.len()
             )));
         }
@@ -388,7 +349,8 @@ mod tests {
 
     /// Hand-built directed channel: the rate series is inert to greedy
     /// (capacity comes from the lowered grid); `closed` drives the
-    /// per-step gate and the ever-closed distance table.
+    /// per-step gate and, with the grid, the ever-ACTIVE distance
+    /// table.
     fn channel(
         from: &str,
         to: &str,
@@ -508,7 +470,11 @@ mod tests {
         };
         expect_validation_error(
             GreedyPolicy::new().prepare(&problem),
-            &["greedy", "capacities.bits", "one row per topology edge (2)"],
+            &[
+                "greedy",
+                "capacities.bits",
+                "one row per topology edge (2 edges)",
+            ],
         );
 
         // A row shorter than the shared grid.
@@ -524,11 +490,7 @@ mod tests {
         };
         expect_validation_error(
             GreedyPolicy::new().prepare(&problem),
-            &[
-                "greedy",
-                "capacities.bits[1]",
-                "one entry per sim sample (3)",
-            ],
+            &["greedy", "capacities.bits[1]", "sample_count 3"],
         );
     }
 
@@ -587,7 +549,7 @@ mod tests {
         policy.prepare(&problem).expect("line fixture prepares");
         expect_validation_error(
             policy.step_assignments(3, &snapshot(&[]), &problem),
-            &["greedy", "step 3", "3 samples"],
+            &["greedy", "step 3", "sample_count 3"],
         );
     }
 

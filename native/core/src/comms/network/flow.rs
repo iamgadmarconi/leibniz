@@ -70,7 +70,7 @@
 use crate::{
     comms::{
         network::{
-            channel::{DirectedChannel, Duplex, bits_per_step},
+            channel::{DirectedChannel, Duplex, bits_per_step, generation_bits_per_step},
             node::{BufferCapacity, BufferSpec},
         },
         simulation::{flow::MAX_DATA_FLOW_SAMPLES, profile::DataGenerationProfile},
@@ -422,33 +422,17 @@ impl PairFlowSim {
 }
 
 /// Defensive validation of one slot's spec: profile, buffer specs, and
-/// the channel series shape (every rejection names the slot's label and
-/// the field).
+/// the channel series shape — the shape rules are THE single home
+/// [`DirectedChannel::validate_shape`] (equal non-zero lengths, finite
+/// non-negative rates), never re-implemented; every rejection names
+/// the slot's label.
 fn validate_slot_spec(label: &str, spec: &DirectedFlowSpec<'_>) -> LeibnizResult<()> {
     spec.generation.validate()?;
     spec.source_buffer.validate()?;
     spec.destination_store.validate()?;
-    let n = spec.channel.rate_bps.len();
-    if n == 0 {
-        return Err(LeibnizError::validation(format!(
-            "network flow {label} channel rate_bps must contain at least 1 sample, got 0"
-        )));
-    }
-    if spec.channel.closed.len() != n {
-        return Err(LeibnizError::validation(format!(
-            "network flow {label} channel closed length ({}) must equal rate_bps \
-             length ({n})",
-            spec.channel.closed.len()
-        )));
-    }
-    for (index, &rate_bps) in spec.channel.rate_bps.iter().enumerate() {
-        if !rate_bps.is_finite() || rate_bps < 0.0 {
-            return Err(LeibnizError::validation(format!(
-                "network flow {label} channel rate_bps[{index}] must be finite and \
-                 >= 0, got {rate_bps}"
-            )));
-        }
-    }
+    spec.channel
+        .validate_shape()
+        .map_err(|err| LeibnizError::validation(format!("network flow {label} channel: {err}")))?;
     Ok(())
 }
 
@@ -561,11 +545,12 @@ impl<'a> SlotState<'a> {
     }
 
     /// March step (3): whole bits generated over the step starting at
-    /// sample `i` — through [`bits_per_step`], THE single rounding
-    /// point, at the grid time computed as the PRODUCT (the cast is
-    /// exact below `MAX_DATA_FLOW_SAMPLES`).
+    /// sample `i` — through the ONE per-step generation formula
+    /// (`channel::generation_bits_per_step`, kept beside the single
+    /// rounding point; the N3 demand home delegates to the same
+    /// formula), at the grid time computed as the PRODUCT.
     fn generated_bits(&self, i: usize, step_s: f64) -> LeibnizResult<u64> {
-        bits_per_step(self.generation.rate_bps(i as f64 * step_s), step_s)
+        generation_bits_per_step(self.generation, i, step_s)
     }
 
     /// Closure gate at sample `i` (validated in range by the shared
@@ -597,11 +582,20 @@ impl<'a> SlotState<'a> {
             "source fill + generated",
         )?;
         let mut transfer_bits = u64::min(cap_bits, available_bits);
-        if let BufferCapacity::FiniteBits(capacity_bits) = self.destination_capacity {
-            // fill <= capacity by construction; cannot underflow.
-            transfer_bits = u64::min(transfer_bits, capacity_bits - self.destination_fill_bits);
+        if matches!(self.destination_capacity, BufferCapacity::FiniteBits(_)) {
+            // A finite store bounds the transfer to its free space —
+            // the single-home headroom rule. An Infinite store is
+            // deliberately NOT headroom-clamped here: the checked add
+            // below keeps the N1 loud-overflow contract instead of
+            // silently pinning at the u64 bound.
+            transfer_bits = u64::min(
+                transfer_bits,
+                self.destination_capacity
+                    .headroom_bits(self.destination_fill_bits),
+            );
         }
-        // (7) Drop-new overflow applied AFTER the step's transfer.
+        // (7) Drop-new overflow applied AFTER the step's transfer,
+        // through the single-home drop-over-capacity rule.
         // transfer <= available by the min above, so the subtraction
         // cannot underflow — checked anyway (never wraps).
         let after_bits = self.checked_sub(
@@ -610,14 +604,9 @@ impl<'a> SlotState<'a> {
             i,
             "source fill after transfer",
         )?;
-        let clamped_bits = match self.source_capacity {
-            BufferCapacity::Infinite => after_bits,
-            BufferCapacity::FiniteBits(capacity_bits) => u64::min(after_bits, capacity_bits),
-        };
-        // clamped <= after by the min above; cannot underflow — checked
-        // anyway (never wraps).
-        let dropped_bits = self.checked_sub(after_bits, clamped_bits, i, "dropped bits")?;
-        self.source_fill_bits = clamped_bits;
+        let dropped_bits = self.source_capacity.drop_over_capacity_bits(after_bits);
+        // dropped <= after by the saturating rule; cannot underflow.
+        self.source_fill_bits = after_bits - dropped_bits;
         // (8) Delivered bits land in the destination store (2-node: the
         // destination IS the final destination — delivered and stored
         // simultaneously). For a finite store the transfer is bounded by
@@ -1269,7 +1258,7 @@ mod tests {
                 }),
                 None,
             ),
-            &["downlink", "rate_bps", "at least 1"],
+            &["downlink", "rate_bps", "non-zero lengths"],
         );
 
         // closed / rate_bps length mismatch.
@@ -1287,7 +1276,7 @@ mod tests {
                 }),
                 None,
             ),
-            &["downlink", "closed length (2)", "rate_bps length (3)"],
+            &["downlink", "rate_bps length 3", "closed length 2"],
         );
 
         // Non-finite / negative rate names the direction and index.
@@ -1535,7 +1524,7 @@ mod tests {
                 )),
                 second: None,
             },
-            &["a_to_b", "rate_bps", "at least 1"],
+            &["a_to_b", "rate_bps", "non-zero lengths"],
         );
 
         // Non-finite rate in the SECOND slot names "b_to_a" and the
