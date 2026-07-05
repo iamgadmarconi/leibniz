@@ -1,0 +1,76 @@
+//! Unified spacecraft-centric simulation DTOs.
+//!
+//! This is the canonical serialized simulation surface for configs that lower
+//! into [`native_core::simulation::SimulationSpec`]: one scenario, one shared
+//! run/options block, and one or more named spacecraft objects with their own
+//! physical model and initial state.
+
+use serde::Deserialize;
+
+use crate::dto::{
+    maneuvers::ManeuverPlanDto,
+    options::{IntegratorConfigDto, OutputSamplingDto, PropagationOptionsDto, TEvalDto},
+    scenario::ScenarioSpecDto,
+    spacecraft::SpacecraftDto,
+    state::SpacecraftStateDto,
+};
+
+/// Root DTO for the unified `simulate` operation.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SimulationDto {
+    /// Dynamics scenario shared by every simulated spacecraft.
+    pub scenario: ScenarioSpecDto,
+    /// One or more spacecraft objects, each with a stable serialized id.
+    pub spacecraft: Vec<SimulatedSpacecraftDto>,
+    /// Shared run/propagation options.
+    pub options: SimulationOptionsDto,
+}
+
+/// One spacecraft entry inside a unified simulation spec.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SimulatedSpacecraftDto {
+    /// Stable object id used to label output telemetry.
+    pub id: String,
+    /// Spacecraft physical and subsystem definition.
+    pub spacecraft: SpacecraftDto,
+    /// Initial state for this spacecraft.
+    pub initial_state: SpacecraftStateDto,
+    /// Optional maneuver plan applied during this spacecraft's propagation.
+    #[serde(default)]
+    pub maneuvers: Option<ManeuverPlanDto>,
+}
+
+/// Options accepted by the unified `simulate` operation.
+///
+/// This intentionally excludes propagation event and acceleration-diagnostic
+/// options until the core [`native_core::simulation::SimulationRun`] exposes
+/// per-spacecraft event/diagnostic telemetry. Unknown fields remain parse
+/// errors rather than being accepted and ignored.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SimulationOptionsDto {
+    /// Output evaluation grid (seconds).
+    pub t_eval_s: TEvalDto,
+    /// Integrator configuration.
+    pub integrator: IntegratorConfigDto,
+    /// Optional output sampling mode override.
+    #[serde(default)]
+    pub output_sampling: Option<OutputSamplingDto>,
+}
+
+impl SimulationOptionsDto {
+    pub(crate) fn into_propagation_options(self) -> PropagationOptionsDto {
+        PropagationOptionsDto {
+            t_eval_s: self.t_eval_s,
+            integrator: self.integrator,
+            event: None,
+            diagnostics: None,
+            output_sampling: self.output_sampling,
+        }
+    }
+}

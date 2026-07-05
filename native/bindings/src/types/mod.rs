@@ -15,6 +15,7 @@ pub mod environment;
 pub mod mission;
 pub(crate) mod rpo;
 pub mod runtime;
+pub mod simulation;
 
 use pyo3::{prelude::*, types::PyModule};
 
@@ -96,6 +97,9 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<runtime::result::TrajectoryQuantities>()?;
     m.add_class::<runtime::result::ModelInfo>()?;
     m.add_class::<runtime::result::ObjectiveRecipeInfo>()?;
+    m.add_class::<simulation::SimulationSpacecraft>()?;
+    m.add_class::<simulation::SpacecraftSimulationResult>()?;
+    m.add_class::<simulation::SimulationRun>()?;
     m.add_class::<dynamics::propagation_options::DiagnosticsConfig>()?;
     m.add_class::<dynamics::propagation_options::PyPropagationOptions>()?;
     m.add_class::<dynamics::propagation_request::PyPropagationRequest>()?;

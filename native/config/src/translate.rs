@@ -28,6 +28,7 @@ use native_core::{
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{state_layout::StateLayout, validation::Validated},
+    simulation::{SimulatedObjectId, SimulatedSpacecraft, SimulationSpec},
 };
 
 use crate::{
@@ -43,6 +44,7 @@ use crate::{
             PropagationOptionsDto, TEvalDto,
         },
         scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
+        simulation::{SimulatedSpacecraftDto, SimulationDto, SimulationOptionsDto},
         spacecraft::SpacecraftDto,
         state::{
             FrameSemanticsDto, SpacecraftStateDto, StateLayoutDto, StateVectorLayoutDto, TimeTagDto,
@@ -512,6 +514,101 @@ pub fn propagation_request_from_dto(dto: PropagationDto) -> Result<PropagationRe
         }
         None => Ok(request),
     }
+}
+
+// ── Unified SimulationSpec ────────────────────────────────────────────────────
+
+fn simulation_options_into_core(
+    dto: SimulationOptionsDto,
+    path: &str,
+) -> Result<PropagationOptions, CliError> {
+    options_into_core(dto.into_propagation_options(), path)
+}
+
+fn simulated_spacecraft_into_core(
+    dto: SimulatedSpacecraftDto,
+    path: &str,
+) -> Result<SimulatedSpacecraft, CliError> {
+    let id =
+        SimulatedObjectId::new(dto.id).map_err(|e| CliError::from(e).at(&format!("{path}/id")))?;
+    let spacecraft = spacecraft_into_core(dto.spacecraft, &format!("{path}/spacecraft"))?;
+    let initial_state = state_into_core(dto.initial_state, &format!("{path}/initial_state"))?;
+    let mut object = SimulatedSpacecraft::new(id, spacecraft, initial_state)
+        .map_err(|e| CliError::from(e).at(path))?;
+    if let Some(plan_dto) = dto.maneuvers {
+        let plan = maneuver_plan_into_core(plan_dto, &format!("{path}/maneuvers"))?;
+        object = object
+            .with_maneuver_plan(plan)
+            .map_err(|e| CliError::from(e).at(path))?;
+    }
+    Ok(object)
+}
+
+/// Build a validated [`SimulationSpec`] from the unified [`SimulationDto`].
+pub fn simulation_spec_from_dto(dto: SimulationDto) -> Result<Validated<SimulationSpec>, CliError> {
+    let scenario = scenario_into_core(dto.scenario, "/spec/scenario")?;
+    let options = simulation_options_into_core(dto.options, "/spec/options")?;
+
+    let mut spacecraft = Vec::with_capacity(dto.spacecraft.len());
+    for (i, object) in dto.spacecraft.into_iter().enumerate() {
+        spacecraft.push(simulated_spacecraft_into_core(
+            object,
+            &format!("/spec/spacecraft/{i}"),
+        )?);
+    }
+
+    SimulationSpec::new(scenario, spacecraft, options).map_err(|e| CliError::from(e).at("/spec"))
+}
+
+fn ensure_propagation_options_supported_by_simulation(
+    dto: &PropagationOptionsDto,
+) -> Result<(), CliError> {
+    if dto.event.is_some() {
+        return Err(CliError::unsupported(
+            "unified simulation output does not expose propagation event results yet",
+        )
+        .at("/spec/options/event"));
+    }
+    if dto.diagnostics.is_some() {
+        return Err(CliError::unsupported(
+            "unified simulation output does not expose acceleration diagnostics yet",
+        )
+        .at("/spec/options/diagnostics"));
+    }
+    Ok(())
+}
+
+/// Lower the existing scalar `propagate` spec shape into the unified
+/// [`SimulationSpec`] model when it can be represented without dropping
+/// behavior.
+pub fn propagation_simulation_spec_from_dto(
+    dto: PropagationDto,
+) -> Result<Validated<SimulationSpec>, CliError> {
+    ensure_propagation_options_supported_by_simulation(&dto.options)?;
+
+    let scenario = scenario_into_core(dto.scenario, "/spec/scenario")?;
+    let options = simulation_options_into_core(
+        SimulationOptionsDto {
+            t_eval_s: dto.options.t_eval_s,
+            integrator: dto.options.integrator,
+            output_sampling: dto.options.output_sampling,
+        },
+        "/spec/options",
+    )?;
+    let id = SimulatedObjectId::new("spacecraft")
+        .map_err(|e| CliError::from(e).at("/spec/spacecraft/id"))?;
+    let spacecraft = spacecraft_into_core(dto.spacecraft, "/spec/spacecraft")?;
+    let initial_state = state_into_core(dto.initial_state, "/spec/initial_state")?;
+    let mut object = SimulatedSpacecraft::new(id, spacecraft, initial_state)
+        .map_err(|e| CliError::from(e).at("/spec/spacecraft"))?;
+    if let Some(plan_dto) = dto.maneuvers {
+        let plan = maneuver_plan_into_core(plan_dto, "/spec/maneuvers")?;
+        object = object
+            .with_maneuver_plan(plan)
+            .map_err(|e| CliError::from(e).at("/spec/spacecraft"))?;
+    }
+
+    SimulationSpec::new(scenario, vec![object], options).map_err(|e| CliError::from(e).at("/spec"))
 }
 
 // ── Analysis propagation block ──────────────────────────────────────────────

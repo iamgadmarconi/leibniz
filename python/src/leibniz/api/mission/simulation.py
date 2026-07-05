@@ -1,17 +1,231 @@
-from typing import Optional
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from typing import Iterator, Optional, Sequence
+
+import numpy as np
+import leibniz._native as _native
 
 from ...core.errors import NativeError
+from ..dynamics.propagator import (
+    AccelerationDiagnosticsConfig,
+    EventConfig,
+    IntegratorConfig,
+    PyPropagationOptions,
+)
 from ..runtime.context import Context
 from .planner import Planner
-from ..dynamics.propagator import PropagationResponse, Propagator
 from .scenario import Scenario
 from .spacecraft import Spacecraft, SpacecraftState
+
+
+class SpacecraftSimulationResult:
+    """Per-spacecraft mixed simulation outputs."""
+
+    def __init__(self, native_result: object) -> None:
+        self._native_result = native_result
+
+    @property
+    def id(self) -> str:
+        return self._native_result.id
+
+    @property
+    def trajectory(self):
+        return self._native_result.trajectory
+
+    @property
+    def maneuver_report(self):
+        return self._native_result.maneuver_report
+
+    @property
+    def adcs(self):
+        return self._native_result.adcs
+
+    @property
+    def rpo(self):
+        return self._native_result.rpo
+
+    def to_dict(self) -> dict:
+        return self._native_result.to_dict()
+
+    def __repr__(self) -> str:
+        return repr(self._native_result)
+
+
+class SimulationRun(Mapping[str, SpacecraftSimulationResult]):
+    """Unified simulation result keyed by spacecraft id."""
+
+    def __init__(self, native_run: object) -> None:
+        self._native_run = native_run
+        self._spacecraft = {
+            item.id: SpacecraftSimulationResult(item)
+            for item in native_run.spacecraft
+        }
+
+    @property
+    def spacecraft(self) -> dict[str, SpacecraftSimulationResult]:
+        return dict(self._spacecraft)
+
+    @property
+    def spacecraft_ids(self) -> list[str]:
+        return list(self._spacecraft.keys())
+
+    def by_spacecraft(self, spacecraft_id: str) -> SpacecraftSimulationResult:
+        try:
+            return self._spacecraft[spacecraft_id]
+        except KeyError as exc:
+            raise KeyError(f"spacecraft '{spacecraft_id}' not in simulation run") from exc
+
+    def to_dict(self) -> dict:
+        return self._native_run.to_dict()
+
+    def __getitem__(self, spacecraft_id: str) -> SpacecraftSimulationResult:
+        return self._spacecraft[spacecraft_id]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._spacecraft)
+
+    def __len__(self) -> int:
+        return len(self._spacecraft)
+
+    def __repr__(self) -> str:
+        return repr(self._native_run)
+
+
+def _build_native_options(
+    time_span: tuple[float, float],
+    num_points: int,
+    *,
+    config: IntegratorConfig,
+    diagnostics: AccelerationDiagnosticsConfig | None,
+    event: EventConfig | None,
+) -> PyPropagationOptions:
+    native_diag = None if diagnostics is None else diagnostics.to_native()
+    event_kwargs = {} if event is None else event.to_native_kwargs()
+    t_eval = (
+        [time_span[0]]
+        if num_points < 2
+        else np.linspace(time_span[0], time_span[1], num_points, dtype=np.float64).tolist()
+    )
+    return PyPropagationOptions(
+        t_eval=t_eval,
+        integrator=config.to_native(),
+        diagnostics=native_diag,
+        **event_kwargs,
+    )
+
+
+def _normalize_spacecraft_inputs(
+    spacecraft: Sequence[
+        tuple[str, Spacecraft, SpacecraftState] | tuple[Spacecraft, SpacecraftState]
+    ],
+) -> list[tuple[str, Spacecraft, SpacecraftState]]:
+    normalized: list[tuple[str, Spacecraft, SpacecraftState]] = []
+    for item in spacecraft:
+        if len(item) == 2:
+            sc, state = item
+            spacecraft_id = sc.name
+        elif len(item) == 3:
+            spacecraft_id, sc, state = item
+        else:
+            raise ValueError(
+                "spacecraft entries must be (Spacecraft, SpacecraftState) "
+                "or (id, Spacecraft, SpacecraftState)"
+            )
+        normalized.append((str(spacecraft_id), sc, state))
+    return normalized
+
+
+def _native_maneuver_plan(value: object | None) -> object | None:
+    if value is None:
+        return None
+    if isinstance(value, Planner):
+        return value.maneuver_plan.native
+    native = getattr(value, "native", None)
+    return native if native is not None else value
+
+
+def _simulation_spec_json(
+    value: object | None,
+    *,
+    label: str,
+    spec_kwargs: Mapping[str, object] | None = None,
+) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        return json.dumps(value)
+    to_spec_dict = getattr(value, "to_spec_dict", None)
+    if callable(to_spec_dict):
+        return json.dumps(to_spec_dict(**dict(spec_kwargs or {})))
+    raise TypeError(
+        f"{label} must be a JSON string, mapping, or object with to_spec_dict()"
+    )
+
+
+def run_simulation(
+    scenario: Scenario,
+    spacecraft: Sequence[
+        tuple[str, Spacecraft, SpacecraftState] | tuple[Spacecraft, SpacecraftState]
+    ],
+    time_span: tuple[float, float],
+    num_points: int = 1000,
+    *,
+    ctx: Context,
+    config: IntegratorConfig | None = None,
+    diagnostics: AccelerationDiagnosticsConfig | None = None,
+    event: EventConfig | None = None,
+    maneuver_plans: Mapping[str, object] | None = None,
+    adcs: Mapping[str, object] | None = None,
+    rpo: Mapping[str, object] | None = None,
+) -> SimulationRun:
+    """Run the unified spacecraft-centric simulation API."""
+    normalized = _normalize_spacecraft_inputs(spacecraft)
+    maneuver_plans = maneuver_plans or {}
+    adcs = adcs or {}
+    rpo = rpo or {}
+    objects = [
+        _native.SimulationSpacecraft(
+            spacecraft_id,
+            sc.to_native_spec(),
+            state.to_native_state(),
+            _native_maneuver_plan(maneuver_plans.get(spacecraft_id)),
+            _simulation_spec_json(
+                adcs.get(spacecraft_id),
+                label=f"ADCS spec for {spacecraft_id}",
+            ),
+            _simulation_spec_json(
+                rpo.get(spacecraft_id),
+                label=f"RPO spec for {spacecraft_id}",
+            ),
+        )
+        for spacecraft_id, sc, state in normalized
+    ]
+    options = _build_native_options(
+        time_span,
+        num_points,
+        config=config or IntegratorConfig(),
+        diagnostics=diagnostics,
+        event=event,
+    )
+    native_run = _native.run_simulation(
+        scenario.to_native_spec(),
+        objects,
+        options,
+        ctx.native,
+    )
+    return SimulationRun(native_run)
 
 
 class Simulation:
     """Top-level simulation orchestrator.
 
-    Composes a Scenario, one or more Spacecraft objects, and a Propagator.
+    Composes a Scenario and one or more Spacecraft objects, then returns a
+    unified per-spacecraft result. Each spacecraft result carries the orbit
+    trajectory plus any requested maneuver, ADCS, or RPO/guidance outputs.
 
     Usage::
 
@@ -23,9 +237,9 @@ class Simulation:
 
         simulation = Simulation(scenario, ctx=Context())
         simulation.add_spacecraft(Spacecraft("sat-1"), state)
-        responses = simulation.run(time_span=(0, 86400))
+        run = simulation.run(time_span=(0, 86400))
 
-        trajectory = responses["sat-1"].trajectory
+        trajectory = run["sat-1"].trajectory
     """
 
     def __init__(
@@ -33,22 +247,30 @@ class Simulation:
         scenario: Scenario,
         *,
         ctx: Context,
-        propagator: Optional[Propagator] = None,
+        config: Optional[IntegratorConfig] = None,
+        diagnostics: Optional[AccelerationDiagnosticsConfig] = None,
     ) -> None:
         self._scenario = scenario
         self._ctx = ctx
-        self._propagator = propagator or Propagator()
+        self._config = config or IntegratorConfig()
+        self._diagnostics = diagnostics
         self._spacecraft: dict[str, Spacecraft] = {}
         self._states: dict[str, SpacecraftState] = {}
         self._planners: dict[str, Planner] = {}
+        self._adcs_specs: dict[str, str] = {}
+        self._rpo_specs: dict[str, str] = {}
 
     @property
     def scenario(self) -> Scenario:
         return self._scenario
 
     @property
-    def propagator(self) -> Propagator:
-        return self._propagator
+    def config(self) -> IntegratorConfig:
+        return self._config
+
+    @property
+    def diagnostics_config(self) -> AccelerationDiagnosticsConfig | None:
+        return self._diagnostics
 
     @property
     def spacecraft(self) -> dict[str, Spacecraft]:
@@ -63,6 +285,9 @@ class Simulation:
         sc: Spacecraft,
         state: SpacecraftState,
         planner: Optional[Planner] = None,
+        *,
+        adcs: object | None = None,
+        rpo: object | None = None,
     ) -> "Simulation":
         if sc.name in self._spacecraft:
             raise ValueError(f"Spacecraft '{sc.name}' already in simulation.")
@@ -70,6 +295,16 @@ class Simulation:
         self._states[sc.name] = state
         if planner is not None:
             self._planners[sc.name] = planner
+        if adcs is not None:
+            self._adcs_specs[sc.name] = _simulation_spec_json(
+                adcs,
+                label=f"ADCS spec for {sc.name}",
+            )
+        if rpo is not None:
+            self._rpo_specs[sc.name] = _simulation_spec_json(
+                rpo,
+                label=f"RPO spec for {sc.name}",
+            )
         return self
 
     def add_spacecraft_many(
@@ -84,6 +319,42 @@ class Simulation:
         if spacecraft_name not in self._spacecraft:
             raise ValueError(f"Spacecraft '{spacecraft_name}' not in simulation.")
         self._planners[spacecraft_name] = planner
+        return self
+
+    def add_adcs(self, spacecraft_name: str, spec: object) -> "Simulation":
+        if spacecraft_name not in self._spacecraft:
+            raise ValueError(f"Spacecraft '{spacecraft_name}' not in simulation.")
+        self._adcs_specs[spacecraft_name] = _simulation_spec_json(
+            spec,
+            label=f"ADCS spec for {spacecraft_name}",
+        )
+        return self
+
+    def add_rpo(
+        self,
+        spacecraft_name: str,
+        spec: object,
+        *,
+        tick_count: int | None = None,
+        t_start_s: float = 0.0,
+        seed: int = 0,
+        integrator: dict | None = None,
+    ) -> "Simulation":
+        if spacecraft_name not in self._spacecraft:
+            raise ValueError(f"Spacecraft '{spacecraft_name}' not in simulation.")
+        spec_kwargs: dict[str, object] = {}
+        if tick_count is not None:
+            spec_kwargs = {
+                "tick_count": tick_count,
+                "t_start_s": t_start_s,
+                "seed": seed,
+                "integrator": integrator,
+            }
+        self._rpo_specs[spacecraft_name] = _simulation_spec_json(
+            spec,
+            label=f"RPO spec for {spacecraft_name}",
+            spec_kwargs=spec_kwargs,
+        )
         return self
 
     def get_spacecraft(self, name: str) -> Spacecraft:
@@ -101,44 +372,41 @@ class Simulation:
         num_points: int = 1000,
         *,
         max_threads: int | None = None,
-    ) -> dict[str, PropagationResponse]:
-        """Propagate all spacecraft and return canonical responses keyed by name."""
+        diagnostics: AccelerationDiagnosticsConfig | None = None,
+        event: EventConfig | None = None,
+    ) -> SimulationRun:
+        """Run all spacecraft and return mixed outputs keyed by spacecraft id."""
         if not self._spacecraft:
             raise ValueError("No spacecraft in simulation. Call add_spacecraft() first.")
+        if max_threads is not None:
+            raise NotImplementedError(
+                "Simulation.run(max_threads=...) depends on native_core::simulation "
+                "parallel execution support"
+            )
 
         names = list(self._spacecraft.keys())
-        spacecraft_list = list(self._spacecraft.values())
-        states = [self._states[name] for name in names]
-        maneuver_plans = [
-            planner.maneuver_plan if (planner := self._planners.get(name)) and planner.has_burns else None
-            for name in names
-        ]
-
-        batch_response = self._propagator.propagate_batch(
-            self._scenario,
-            spacecraft_list,
-            states,
-            time_span,
-            num_points,
-            ctx=self._ctx,
-            maneuver_plans_per_spacecraft=maneuver_plans,
-            max_threads=max_threads,
-        )
-
-        failures = [
-            (name, item.error)
-            for name, item in zip(names, batch_response.results)
-            if getattr(item, "error", None) is not None
-        ]
-        if failures:
-            failure_text = ", ".join(f"{name}: {error}" for name, error in failures)
-            raise NativeError(f"Simulation propagation failed for {failure_text}")
-
-        return {
-            name: item.response
-            for name, item in zip(names, batch_response.results)
-            if getattr(item, "response", None) is not None
-        }
+        try:
+            return run_simulation(
+                self._scenario,
+                [(name, self._spacecraft[name], self._states[name]) for name in names],
+                time_span,
+                num_points,
+                ctx=self._ctx,
+                config=self._config,
+                diagnostics=diagnostics or self._diagnostics,
+                event=event,
+                maneuver_plans={
+                    name: planner.maneuver_plan
+                    for name, planner in self._planners.items()
+                    if planner.has_burns
+                },
+                adcs=self._adcs_specs,
+                rpo=self._rpo_specs,
+            )
+        except Exception as exc:
+            if isinstance(exc, (ValueError, NotImplementedError)):
+                raise
+            raise NativeError(str(exc)) from exc
 
     def __repr__(self) -> str:
         sc_names = ", ".join(self._spacecraft.keys()) or "none"

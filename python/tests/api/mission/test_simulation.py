@@ -1,4 +1,4 @@
-"""Tests for Simulation.run() returning canonical propagation responses."""
+"""Tests for Simulation.run() returning unified spacecraft simulation outputs."""
 
 from types import SimpleNamespace
 
@@ -7,12 +7,21 @@ import pytest
 
 import leibniz._native as _native
 from leibniz.api.runtime.context import Context
+from leibniz.api.adcs import (
+    AdcsSimulation,
+    AttitudeSubsystem,
+    InertialHold,
+    MassProperties,
+    Pd,
+    PerfectNav,
+    ReactionWheel,
+    TimelineEntry,
+)
 from leibniz.api.dynamics.elements import CartesianElements, to_keplerian_series
 from leibniz.api.environment.frames import Frames, GroundTrack
 from leibniz.api.mission.planner import Planner
-from leibniz.api.dynamics.propagator import Propagator
 from leibniz.api.mission.scenario import Scenario
-from leibniz.api.mission.simulation import Simulation
+from leibniz.api.mission.simulation import Simulation, SimulationRun, run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 from leibniz.core.errors import NativeError
 
@@ -42,12 +51,68 @@ def _ctx() -> Context:
     return Context()
 
 
-def _dummy_native_batch_results(
-    count: int,
-    *,
-    num_points: int = 2,
-    maneuver_report=None,
-):
+def _adcs_sim() -> AdcsSimulation:
+    attitude = AttitudeSubsystem(
+        mass_properties=MassProperties(
+            inertia_b_kg_m2=[
+                [10.0, 0.0, 0.0],
+                [0.0, 10.0, 0.0],
+                [0.0, 0.0, 8.0],
+            ],
+        ),
+        reaction_wheels=[
+            ReactionWheel("rw-x", [1.0, 0.0, 0.0], 0.2, 50.0, 0.05),
+            ReactionWheel("rw-y", [0.0, 1.0, 0.0], 0.2, 50.0, 0.05),
+            ReactionWheel("rw-z", [0.0, 0.0, 1.0], 0.2, 50.0, 0.05),
+        ],
+    )
+    return (
+        AdcsSimulation()
+        .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
+        .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0], omega0_b_rad_s=[0.01, -0.005, 0.02])
+        .truth_attitude_only(
+            mu_km3_s2=398600.4418,
+            r0_km=[7000.0, 0.0, 0.0],
+            v0_km_s=[0.0, 7.546053, 0.0],
+        )
+        .torques([{"type": "gravity_gradient", "mu_km3_s2": 398600.4418}])
+        .fsw(
+            control_dt_s=1.0,
+            estimator=PerfectNav(),
+            guidance=[TimelineEntry(0.0, InertialHold([1.0, 0.0, 0.0, 0.0]))],
+            controller=Pd([0.02, 0.02, 0.016], [0.4, 0.4, 0.32]),
+        )
+        .run_options(tick_count=2, seed=11)
+    )
+
+
+class _DummyNativeSpacecraftResult:
+    def __init__(self, spacecraft_id: str, trajectory, maneuver_report=None) -> None:
+        self.id = spacecraft_id
+        self.trajectory = trajectory
+        self.maneuver_report = maneuver_report
+        self.adcs = None
+        self.rpo = None
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "trajectory": self.trajectory,
+            "maneuver_report": self.maneuver_report,
+            "adcs": self.adcs,
+            "rpo": self.rpo,
+        }
+
+
+class _DummyNativeSimulationRun:
+    def __init__(self, spacecraft):
+        self.spacecraft = spacecraft
+
+    def to_dict(self):
+        return {"spacecraft": [item.to_dict() for item in self.spacecraft]}
+
+
+def _dummy_native_simulation_run(ids: list[str], *, num_points: int = 2):
     trajectory = _native.Trajectory(
         np.array([0.0, 1.0], dtype=np.float64),
         np.array(
@@ -63,19 +128,8 @@ def _dummy_native_batch_results(
     )
     if num_points != 2:
         trajectory = trajectory.resample(num_points)
-    native_response = SimpleNamespace(
-        trajectory=trajectory,
-        event=None,
-        accel_diagnostics=None,
-        maneuver_report=maneuver_report,
-        provider_cache_stats=SimpleNamespace(sun=None, central_body=None, rotation=None),
-        egm_cache_stats=SimpleNamespace(hits=0, misses=0, evictions=0, entries=0),
-    )
-    return SimpleNamespace(
-        results=[SimpleNamespace(response=native_response, error=None) for _ in range(count)],
-        wall_time_ms=0.0,
-        success_count=count,
-        failure_count=0,
+    return _DummyNativeSimulationRun(
+        [_DummyNativeSpacecraftResult(spacecraft_id, trajectory) for spacecraft_id in ids]
     )
 
 
@@ -83,7 +137,7 @@ class TestSimulationSetup:
     def test_create_simulation(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         assert simulation.scenario is not None
-        assert simulation.propagator is not None
+        assert simulation.config is not None
 
     def test_add_spacecraft(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
@@ -125,6 +179,23 @@ class TestSimulationSetup:
         assert "sat" in rendered
         assert "two_body" in rendered
 
+    def test_add_rpo_passes_run_arguments_to_spec_builder(self):
+        class RpoSpec:
+            def __init__(self) -> None:
+                self.kwargs = None
+
+            def to_spec_dict(self, **kwargs):
+                self.kwargs = kwargs
+                return {"target": {}, "chaser": {}, "phases": [], "run": kwargs}
+
+        spec = RpoSpec()
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
+        simulation.add_rpo("sat", spec, tick_count=4, seed=12)
+
+        assert spec.kwargs["tick_count"] == 4
+        assert spec.kwargs["seed"] == 12
+
     def test_run_no_spacecraft_raises(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         with pytest.raises(ValueError, match="No spacecraft"):
@@ -132,41 +203,35 @@ class TestSimulationSetup:
 
 
 class TestSimulationRun:
-    def test_single_spacecraft_returns_responses_by_name(self):
+    def test_single_spacecraft_returns_mixed_outputs_by_name(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
 
-        responses = simulation.run(time_span=(0, 3600), num_points=100)
+        run = simulation.run(time_span=(0, 3600), num_points=100)
 
-        assert isinstance(responses, dict)
-        assert list(responses.keys()) == ["sat"]
-        assert responses["sat"].trajectory.n_points == 100
+        assert isinstance(run, SimulationRun)
+        assert list(run.keys()) == ["sat"]
+        assert run["sat"].trajectory.n_points == 100
+        assert run["sat"].adcs is None
+        assert run["sat"].rpo is None
+        assert not hasattr(run["sat"], "comms")
 
-    def test_multi_spacecraft_returns_each_response(self):
+    def test_multi_spacecraft_returns_each_mixed_output(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         simulation.add_spacecraft(_leo_spacecraft("sat-1"), _leo_state())
         simulation.add_spacecraft(_leo_spacecraft("sat-2"), _leo_state())
 
-        responses = simulation.run(time_span=(0, 3600), num_points=80)
+        run = simulation.run(time_span=(0, 3600), num_points=80)
 
-        assert len(responses) == 2
-        assert responses["sat-1"].trajectory.n_points == 80
-        assert responses["sat-2"].trajectory.n_points == 80
+        assert len(run) == 2
+        assert run["sat-1"].trajectory.n_points == 80
+        assert run["sat-2"].trajectory.n_points == 80
 
     def test_failures_raise_native_error(self, monkeypatch):
-        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
-            success = _dummy_native_batch_results(1).results[0].response
-            return SimpleNamespace(
-                results=[
-                    SimpleNamespace(response=success, error=None),
-                    SimpleNamespace(response=None, error="Propagation failed for 'sat-2'"),
-                ],
-                wall_time_ms=0.0,
-                success_count=1,
-                failure_count=1,
-            )
+        def fake_run_simulation(scenario, spacecraft, options, ctx):
+            raise RuntimeError("simulation failed for 'sat-2'")
 
-        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
+        monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
 
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         simulation.add_spacecraft(_leo_spacecraft("sat-1"), _leo_state())
@@ -175,83 +240,60 @@ class TestSimulationRun:
         with pytest.raises(NativeError, match="sat-2"):
             simulation.run(time_span=(0, 3600), num_points=2)
 
-    def test_run_forwards_max_threads(self, monkeypatch):
-        calls: dict[str, object] = {}
-
-        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
-            calls["max_threads"] = max_threads
-            return _dummy_native_batch_results(1, num_points=2)
-
-        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
-
+    def test_run_rejects_max_threads_until_core_supports_parallel_simulation(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
 
-        simulation.run(time_span=(0, 3600), num_points=2, max_threads=4)
+        with pytest.raises(NotImplementedError, match="parallel execution"):
+            simulation.run(time_span=(0, 3600), num_points=2, max_threads=4)
 
-        assert calls["max_threads"] == 4
+    def test_run_simulation_function_uses_unified_native_surface(self, monkeypatch):
+        calls: dict[str, object] = {}
+
+        def fake_run_simulation(scenario, spacecraft, options, ctx):
+            calls["spacecraft_ids"] = [item.id for item in spacecraft]
+            return _dummy_native_simulation_run(calls["spacecraft_ids"], num_points=3)
+
+        monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
+
+        run = run_simulation(
+            _leo_scenario(),
+            [("sat-direct", _leo_spacecraft("unused-name"), _leo_state())],
+            time_span=(0, 3600),
+            num_points=3,
+            ctx=_ctx(),
+        )
+
+        assert calls["spacecraft_ids"] == ["sat-direct"]
+        assert run["sat-direct"].trajectory.n_points == 3
+
+    def test_mixed_orbit_and_adcs_outputs_share_one_run(self):
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(_leo_spacecraft(), _leo_state(), adcs=_adcs_sim())
+
+        run = simulation.run(time_span=(0, 60), num_points=2)
+
+        sat = run["sat"]
+        assert sat.trajectory.n_points == 2
+        assert sat.adcs is not None
+        assert sat.adcs.seed == 11
+        assert sat.adcs.times_s.shape == (3,)
+        assert run.to_dict()["spacecraft"][0]["adcs"]["seed"] == 11
 
 
 class TestSimulationWithBurns:
-    def test_planner_maneuver_plan_flows_through_typed_batch_binding(self, monkeypatch):
-        calls: dict[str, object] = {}
-        captured_kwargs: dict[str, object] = {}
-        report = SimpleNamespace(
-            outcomes=[
-                SimpleNamespace(
-                    command_index=0,
-                    kind="impulsive",
-                    status="executed",
-                    scheduled_epoch_et=3000.0,
-                    executed_epoch_et=3000.0,
-                    delta_v_mps=np.array([0.0, 0.1, 0.0], dtype=np.float64),
-                    mass_delta_kg=None,
-                    message=None,
-                )
-            ],
-            executed_delta_v_mps=100.0,
-            unresolved_command_count=0,
-        )
-
-        def fake_propagate_batch_typed(requests, ctx, max_threads=None):
-            calls["requests"] = requests
-            calls["ctx"] = ctx
-            calls["max_threads"] = max_threads
-            return _dummy_native_batch_results(1, num_points=2, maneuver_report=report)
-
-        original_to_native_spec = Spacecraft.to_native_spec
-
-        def tracking_to_native_spec(self):
-            captured_kwargs[self.name] = True
-            return original_to_native_spec(self)
-
-        monkeypatch.setattr(_native, "propagate_batch_typed", fake_propagate_batch_typed)
-        monkeypatch.setattr(Spacecraft, "to_native_spec", tracking_to_native_spec)
-
-        simulation = Simulation(_leo_scenario(), ctx=_ctx())
-        planner = Planner()
-        planner.add_impulsive_burn(0.0, 0.1, 0.0, frame="vnb", epoch=3000.0)
-        simulation.add_spacecraft(_leo_spacecraft(), _leo_state(), planner=planner)
-
-        responses = simulation.run(time_span=(0, ONE_ORBIT), num_points=2)
-
-        requests = calls["requests"]
-        assert len(requests) == 1
-        assert isinstance(requests[0], _native.PyPropagationRequest)
-        assert isinstance(requests[0].maneuver_plan, _native.PyManeuverPlan)
-        assert captured_kwargs["sat"] is True
-        assert responses["sat"].maneuver_report is report
-        assert not hasattr(responses["sat"], "event_hit")
-
-    def test_planner_with_epoch_burn(self):
+    def test_planner_with_epoch_burn_returns_maneuver_report(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         planner = Planner()
         planner.add_impulsive_burn(0.0, 0.1, 0.0, frame="vnb", epoch=3000.0)
 
         simulation.add_spacecraft(_leo_spacecraft(), _leo_state(), planner=planner)
-        responses = simulation.run(time_span=(0, ONE_ORBIT), num_points=200)
+        run = simulation.run(time_span=(0, ONE_ORBIT), num_points=200)
 
-        assert responses["sat"].trajectory.n_points == 200
+        report = run["sat"].maneuver_report
+        assert report is not None
+        assert report.executed_delta_v_mps > 0.0
+        assert report.unresolved_command_count == 0
 
     def test_set_planner_after_add(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
@@ -274,8 +316,8 @@ class TestCanonicalResponseConsumers:
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
 
-        responses = simulation.run(time_span=(0, 3600), num_points=50)
-        trajectory = responses["sat"].trajectory
+        run = simulation.run(time_span=(0, 3600), num_points=50)
+        trajectory = run["sat"].trajectory
 
         cartesian = [CartesianElements.from_list(list(state)) for state in trajectory.states]
         elements = to_keplerian_series(cartesian, MU_EARTH)

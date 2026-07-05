@@ -1,0 +1,223 @@
+//! The unified `simulate` operation.
+//!
+//! This is the spacecraft-centric config surface over
+//! [`native_core::simulation`]: deserialize one scenario plus a list of named
+//! spacecraft, lower through [`native_core::simulation::SimulationSpec`], run
+//! [`native_core::simulation::SimulationService`], and shape per-spacecraft
+//! telemetry for JSON/NDJSON output.
+
+use native_core::{runtime::context::Context, simulation::SimulationService};
+use serde_json::{Value, json};
+
+use crate::{
+    dto::SimulationDto,
+    error::CliError,
+    output::build_simulation_output,
+    registry::{Backend, OperationOutput},
+    translate::{scenario_analytic_backend_gap, simulation_spec_from_dto},
+};
+
+fn spec_from_value(
+    spec: Value,
+    backend: Backend,
+) -> Result<
+    native_core::runtime::validation::Validated<native_core::simulation::SimulationSpec>,
+    CliError,
+> {
+    let dto: SimulationDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    if !backend.is_full()
+        && let Some(reason) = scenario_analytic_backend_gap(&dto.scenario)
+    {
+        return Err(CliError::config(format!(
+            "{reason}; the analytic backend cannot supply this. \
+             Pass --cspice <cspice-dll> together with --kernels-dir (or set LEIBNIZ_KERNELS / \
+             LEIBNIZ_DATA) to run with the real SPICE backend"
+        ))
+        .at("/spec/scenario"));
+    }
+    simulation_spec_from_dto(dto)
+}
+
+/// Run a unified spacecraft-centric simulation.
+pub fn run(spec: Value, ctx: Context<'_>, backend: Backend) -> Result<OperationOutput, CliError> {
+    let spec = spec_from_value(spec, backend)?;
+    let run = SimulationService::run(spec, ctx).map_err(CliError::from)?;
+    build_simulation_output(run)
+}
+
+/// Validate a unified simulation spec without invoking the service.
+pub fn validate(spec: Value) -> Result<(), CliError> {
+    spec_from_value(spec, Backend::Full).map(|_| ())
+}
+
+/// Canonical example envelope for the unified `simulate` operation.
+pub fn example() -> Value {
+    json!({
+        "schema_version": "1",
+        "operation": "simulate",
+        "spec": {
+            "scenario": {
+                "dynamics": { "type": "two_body" },
+                "frame": "J2000",
+                "epoch_et_s": 0.0,
+                "central_body": "earth",
+                "body_ids": ["earth"],
+                "perturbations": []
+            },
+            "spacecraft": [
+                {
+                    "id": "observer",
+                    "spacecraft": {
+                        "mass_kg": 500.0,
+                        "area_m2": 10.0,
+                        "cd": 2.2,
+                        "cr": 1.2
+                    },
+                    "initial_state": {
+                        "time": { "type": "ephemeris_time", "epoch_et_s": 0.0 },
+                        "frame": { "name": "J2000", "semantics": "physical_cartesian" },
+                        "layout": {
+                            "type": "translational",
+                            "position_km": [6678.0, 0.0, 0.0],
+                            "velocity_kms": [0.0, 7.72585, 0.0]
+                        }
+                    }
+                },
+                {
+                    "id": "target",
+                    "spacecraft": {
+                        "mass_kg": 300.0,
+                        "area_m2": 6.0,
+                        "cd": 2.1,
+                        "cr": 1.15
+                    },
+                    "initial_state": {
+                        "time": { "type": "ephemeris_time", "epoch_et_s": 0.0 },
+                        "frame": { "name": "J2000", "semantics": "physical_cartesian" },
+                        "layout": {
+                            "type": "translational",
+                            "position_km": [6878.0, 0.0, 0.0],
+                            "velocity_kms": [0.0, 7.61268, 0.0]
+                        }
+                    }
+                }
+            ],
+            "options": {
+                "t_eval_s": { "start": 0.0, "stop": 600.0, "num": 4 },
+                "integrator": {
+                    "method": "dop853",
+                    "order": 8,
+                    "rtol": 1e-9,
+                    "atol": 1e-9,
+                    "max_step": 60.0,
+                    "min_step": 1e-6,
+                    "max_steps": 100000
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use native_core::{
+        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        runtime::errors::LeibnizResult,
+    };
+
+    use super::*;
+
+    struct NullSpice;
+
+    impl SpiceBackend for NullSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            let mut identity = [[0.0; 6]; 6];
+            for (index, row) in identity.iter_mut().enumerate() {
+                row[index] = 1.0;
+            }
+            Ok(identity)
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
+
+    fn example_spec() -> Value {
+        example()["spec"].clone()
+    }
+
+    #[test]
+    fn validate_accepts_unified_example_spec() {
+        validate(example_spec()).expect("unified example spec should validate");
+    }
+
+    #[test]
+    fn run_emits_per_spacecraft_results_and_rows() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let output =
+            run(example_spec(), ctx, Backend::AnalyticOnly).expect("example run should succeed");
+
+        assert_eq!(output.json["ok"], true);
+        assert_eq!(output.json["operation"], "simulate");
+        assert_eq!(output.json["spacecraft_count"], 2);
+        let rows = output.rows.expect("simulate emits ndjson rows");
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0]["spacecraft_id"], "observer");
+        assert_eq!(rows[4]["spacecraft_id"], "target");
+    }
+
+    #[test]
+    fn duplicate_spacecraft_ids_are_rejected_loudly() {
+        let mut spec = example_spec();
+        spec["spacecraft"][1]["id"] = json!("observer");
+        let err = validate(spec).expect_err("duplicate ids must be rejected");
+        assert_eq!(err.kind, crate::error::ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec"));
+        assert!(err.message.contains("duplicate 'observer'"));
+    }
+
+    #[test]
+    fn validate_accepts_per_spacecraft_maneuver_plan() {
+        let mut spec = example_spec();
+        spec["spacecraft"][0]["maneuvers"] = json!({
+            "commands": [
+                { "type": "impulsive", "epoch_s": 100.0, "delta_v_kms": [0.0, 0.01, 0.0] }
+            ]
+        });
+
+        validate(spec).expect("per-spacecraft maneuver plan should validate");
+    }
+}

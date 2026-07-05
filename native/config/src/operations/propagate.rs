@@ -1,14 +1,15 @@
-//! The `propagate` operation: run a real propagation from a JSON config.
+//! The `propagate` operation: run the scalar propagation config shape through
+//! the unified spacecraft-centric simulation service.
 
-use native_core::{dynamics::propagation::PropagationService, runtime::context::Context};
+use native_core::{runtime::context::Context, simulation::SimulationService};
 use serde_json::{Value, json};
 
 use crate::{
     dto::PropagationDto,
     error::CliError,
-    output::build_propagation_output,
+    output::build_propagation_output_from_simulation,
     registry::{Backend, OperationOutput},
-    translate::{propagation_request_from_dto, scenario_analytic_backend_gap},
+    translate::{propagation_simulation_spec_from_dto, scenario_analytic_backend_gap},
 };
 
 /// Deserialize, lower, run, and shape a `propagate` operation.
@@ -29,23 +30,26 @@ pub fn run(spec: Value, ctx: Context<'_>, backend: Backend) -> Result<OperationO
         ))
         .at("/spec/scenario"));
     }
-    let request = propagation_request_from_dto(dto)?;
-    let response = PropagationService::propagate(request, ctx).map_err(CliError::from)?;
-    build_propagation_output(response)
+    let spec = propagation_simulation_spec_from_dto(dto)?;
+    let run = SimulationService::run(spec, ctx).map_err(CliError::from)?;
+    build_propagation_output_from_simulation(run)
 }
 
-/// Deserialize and lower a `propagate` spec into a validated core request,
+/// Deserialize and lower a `propagate` spec into a validated core simulation,
 /// running the full `into_core` constructor chain *without* invoking the
-/// (expensive) propagation service.
+/// (expensive) simulation service.
 ///
 /// Shared by [`run`] and [`validate`] so validation exercises exactly the same
 /// path the run would take.
 fn build_request(
     spec: Value,
-) -> Result<native_core::dynamics::propagation::PropagationRequest, CliError> {
+) -> Result<
+    native_core::runtime::validation::Validated<native_core::simulation::SimulationSpec>,
+    CliError,
+> {
     let dto: PropagationDto =
         serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-    propagation_request_from_dto(dto)
+    propagation_simulation_spec_from_dto(dto)
 }
 
 /// Validate a `propagate` spec: run the full lowering chain and discard the
@@ -107,7 +111,10 @@ mod tests {
     use super::*;
     use crate::{
         dto::{PropagationDto, scenario::ScenarioSpecDto},
-        translate::{propagation_request_from_dto, scenario_analytic_backend_gap},
+        translate::{
+            propagation_request_from_dto, propagation_simulation_spec_from_dto,
+            scenario_analytic_backend_gap,
+        },
     };
 
     fn example_spec() -> Value {
@@ -119,27 +126,32 @@ mod tests {
     fn builds_propagation_request_from_sample_dto() {
         let dto: PropagationDto =
             serde_json::from_value(example_spec()).expect("example spec should deserialize");
-        let request =
-            propagation_request_from_dto(dto).expect("example DTO should lower to a core request");
+        let spec = propagation_simulation_spec_from_dto(dto)
+            .expect("example DTO should lower to a core simulation spec");
+        let spec = spec.into_inner();
 
         // The composed request mirrors the example inputs.
-        assert_eq!(request.spacecraft().physical().mass_kg(), 500.0);
-        assert_eq!(request.options().t_eval.len(), 13);
-        assert_eq!(request.options().t_eval[0], 0.0);
-        assert_eq!(request.options().t_eval[12], 3600.0);
         assert_eq!(
-            request.initial_state().to_state_vector(),
+            spec.spacecraft()[0].spacecraft().physical().mass_kg(),
+            500.0
+        );
+        assert_eq!(spec.spacecraft()[0].id().as_str(), "spacecraft");
+        assert_eq!(spec.options().t_eval.len(), 13);
+        assert_eq!(spec.options().t_eval[0], 0.0);
+        assert_eq!(spec.options().t_eval[12], 3600.0);
+        assert_eq!(
+            spec.spacecraft()[0].initial_state().to_state_vector(),
             vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0]
         );
-        assert_eq!(request.scenario_spec().epoch_et(), Some(0.0));
+        assert_eq!(spec.scenario().epoch_et(), Some(0.0));
     }
 
     #[test]
     fn linspace_t_eval_is_strictly_increasing_and_pinned() {
         let dto: PropagationDto =
             serde_json::from_value(example_spec()).expect("example spec should deserialize");
-        let request = propagation_request_from_dto(dto).expect("request should build");
-        let t_eval = &request.options().t_eval;
+        let spec = propagation_simulation_spec_from_dto(dto).expect("simulation spec should build");
+        let t_eval = &spec.options().t_eval;
         for w in t_eval.windows(2) {
             assert!(w[1] > w[0], "t_eval must be strictly increasing");
         }
@@ -164,6 +176,35 @@ mod tests {
     fn validate_accepts_example_spec() {
         // The validate path runs the full into_core chain without the service.
         validate(example_spec()).expect("example spec should validate");
+    }
+
+    #[test]
+    fn validate_accepts_maneuvers_on_unified_simulation_spacecraft() {
+        let mut spec = example_spec();
+        spec["maneuvers"] = json!({
+            "commands": [
+                { "type": "impulsive", "epoch_s": 100.0, "delta_v_kms": [0.0, 0.01, 0.0] }
+            ]
+        });
+        let dto: PropagationDto =
+            serde_json::from_value(spec).expect("spec with maneuver should deserialize");
+        let spec = propagation_simulation_spec_from_dto(dto)
+            .expect("unified simulation spec should carry maneuver plans")
+            .into_inner();
+        assert!(!spec.spacecraft()[0].maneuver_plan().is_empty());
+    }
+
+    #[test]
+    fn validate_rejects_event_output_until_unified_simulation_exposes_it() {
+        let mut spec = example_spec();
+        spec["options"]["event"] = json!({
+            "event_type": "plane_crossing",
+            "component": 0,
+            "value": 0.0
+        });
+        let err = validate(spec).expect_err("event output must not be silently dropped");
+        assert_eq!(err.kind, crate::error::ErrorKind::Unsupported);
+        assert_eq!(err.path.as_deref(), Some("/spec/options/event"));
     }
 
     #[test]

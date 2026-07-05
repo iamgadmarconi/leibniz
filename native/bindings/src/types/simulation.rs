@@ -1,0 +1,284 @@
+//! Python-facing DTOs for the unified spacecraft-centric simulation API.
+//!
+//! The native-core surface returns one result per simulated spacecraft. Each
+//! result can carry propagation, maneuver, ADCS, and RPO/guidance payloads;
+//! comms stays an analysis layer over the completed trajectory.
+
+use leibniz_config::{
+    dto::{adcs::adcs_request_from_json, rpo::rpo_request_from_json},
+    error::CliError,
+};
+use native_core::{
+    runtime::validation::Validatable,
+    simulation::{
+        SimulatedObjectId, SimulatedSpacecraft as CoreSimulatedSpacecraft,
+        SimulationRun as CoreSimulationRun,
+    },
+};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyDict, PyList},
+};
+
+use crate::{
+    support::py_errors::to_py_err,
+    types::{
+        adcs::result::PyAdcsResult,
+        dynamics::trajectory::Trajectory,
+        mission::{
+            maneuver_plan::PyManeuverPlan,
+            spacecraft::{PySpacecraftSpec, PySpacecraftState},
+        },
+        rpo::result::PyRpoResult,
+        runtime::result::ManeuverExecutionReport,
+    },
+};
+
+#[pyclass(name = "SimulationSpacecraft", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct SimulationSpacecraft {
+    pub(crate) id: String,
+    pub(crate) spacecraft: PySpacecraftSpec,
+    pub(crate) state: PySpacecraftState,
+    pub(crate) maneuver_plan: Option<PyManeuverPlan>,
+    pub(crate) adcs_spec_json: Option<String>,
+    pub(crate) rpo_spec_json: Option<String>,
+}
+
+#[pymethods]
+impl SimulationSpacecraft {
+    #[new]
+    #[pyo3(signature = (id, spacecraft, state, maneuver_plan = None, adcs_spec_json = None, rpo_spec_json = None))]
+    fn new(
+        id: String,
+        spacecraft: PySpacecraftSpec,
+        state: PySpacecraftState,
+        maneuver_plan: Option<PyManeuverPlan>,
+        adcs_spec_json: Option<String>,
+        rpo_spec_json: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            spacecraft,
+            state,
+            maneuver_plan,
+            adcs_spec_json,
+            rpo_spec_json,
+        }
+    }
+
+    #[getter]
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    #[getter]
+    fn spacecraft(&self) -> PySpacecraftSpec {
+        self.spacecraft.clone()
+    }
+
+    #[getter]
+    fn state(&self) -> PySpacecraftState {
+        self.state.clone()
+    }
+
+    #[getter]
+    fn maneuver_plan(&self) -> Option<PyManeuverPlan> {
+        self.maneuver_plan.clone()
+    }
+
+    #[getter]
+    fn has_adcs(&self) -> bool {
+        self.adcs_spec_json.is_some()
+    }
+
+    #[getter]
+    fn has_rpo(&self) -> bool {
+        self.rpo_spec_json.is_some()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("SimulationSpacecraft(id={})", self.id)
+    }
+}
+
+impl SimulationSpacecraft {
+    pub(crate) fn into_core(self) -> PyResult<CoreSimulatedSpacecraft> {
+        let mut object = CoreSimulatedSpacecraft::new(
+            SimulatedObjectId::new(self.id).map_err(to_py_err)?,
+            self.spacecraft.to_core()?,
+            self.state.to_core()?,
+        )
+        .map_err(to_py_err)?;
+
+        if let Some(plan) = self.maneuver_plan {
+            object = object
+                .with_maneuver_plan(plan.core_plan().clone())
+                .map_err(to_py_err)?;
+        }
+
+        if let Some(spec_json) = self.adcs_spec_json {
+            let request = adcs_request_from_json(&spec_json)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            object = object.with_adcs(request).map_err(to_py_err)?;
+        }
+
+        if let Some(spec_json) = self.rpo_spec_json {
+            let request = rpo_request_from_json(&spec_json)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?
+                .validate()
+                .map(|validated| validated.into_inner())
+                .map_err(|err| PyValueError::new_err(CliError::from(err).at("/rpo").to_string()))?;
+            object = object.with_rpo(request).map_err(to_py_err)?;
+        }
+
+        Ok(object)
+    }
+}
+
+#[pyclass(name = "SpacecraftSimulationResult", frozen, skip_from_py_object)]
+#[derive(Debug, Clone)]
+pub struct SpacecraftSimulationResult {
+    pub(crate) id: String,
+    pub(crate) trajectory: Trajectory,
+    pub(crate) maneuver_report: Option<ManeuverExecutionReport>,
+    pub(crate) adcs: Option<PyAdcsResult>,
+    pub(crate) rpo: Option<PyRpoResult>,
+}
+
+#[pymethods]
+impl SpacecraftSimulationResult {
+    #[getter]
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    #[getter]
+    fn trajectory(&self) -> Trajectory {
+        self.trajectory.clone()
+    }
+
+    #[getter]
+    fn maneuver_report(&self) -> Option<ManeuverExecutionReport> {
+        self.maneuver_report.clone()
+    }
+
+    #[getter]
+    fn adcs(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.adcs {
+            Some(result) => Ok(Py::new(py, result.clone())?.into_any()),
+            None => Ok(py.None()),
+        }
+    }
+
+    #[getter]
+    fn rpo(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.rpo {
+            Some(result) => Ok(Py::new(py, result.clone())?.into_any()),
+            None => Ok(py.None()),
+        }
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("id", self.id.clone())?;
+        let trajectory = Py::new(py, self.trajectory.clone())?;
+        d.set_item("trajectory", trajectory.bind(py).call_method0("to_dict")?)?;
+        if let Some(report) = &self.maneuver_report {
+            d.set_item("maneuver_report", report.to_dict(py)?)?;
+        } else {
+            d.set_item("maneuver_report", py.None())?;
+        }
+        if let Some(adcs) = &self.adcs {
+            let adcs = Py::new(py, adcs.clone())?;
+            d.set_item("adcs", adcs.bind(py).call_method0("to_dict")?)?;
+        } else {
+            d.set_item("adcs", py.None())?;
+        }
+        if let Some(rpo) = &self.rpo {
+            let rpo = Py::new(py, rpo.clone())?;
+            d.set_item("rpo", rpo.bind(py).call_method0("to_dict")?)?;
+        } else {
+            d.set_item("rpo", py.None())?;
+        }
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SpacecraftSimulationResult(id={}, points={})",
+            self.id,
+            self.trajectory.inner.n_points()
+        )
+    }
+}
+
+impl SpacecraftSimulationResult {
+    fn from_core(run: &native_core::simulation::SpacecraftRun) -> PyResult<Self> {
+        Ok(Self {
+            id: run.id().as_str().to_string(),
+            trajectory: Trajectory::from_core(run.trajectory().clone())?,
+            maneuver_report: run
+                .maneuver_report()
+                .cloned()
+                .map(ManeuverExecutionReport::from_core),
+            adcs: run.adcs().cloned().map(PyAdcsResult::from_response),
+            rpo: run.rpo().cloned().map(PyRpoResult::from_response),
+        })
+    }
+}
+
+#[pyclass(name = "SimulationRun", frozen, skip_from_py_object)]
+#[derive(Debug, Clone)]
+pub struct SimulationRun {
+    pub(crate) spacecraft: Vec<SpacecraftSimulationResult>,
+}
+
+#[pymethods]
+impl SimulationRun {
+    #[getter]
+    fn spacecraft(&self) -> Vec<SpacecraftSimulationResult> {
+        self.spacecraft.clone()
+    }
+
+    #[getter]
+    fn spacecraft_ids(&self) -> Vec<String> {
+        self.spacecraft
+            .iter()
+            .map(|result| result.id.clone())
+            .collect()
+    }
+
+    fn spacecraft_by_id(&self, id: &str) -> Option<SpacecraftSimulationResult> {
+        self.spacecraft
+            .iter()
+            .find(|result| result.id == id)
+            .cloned()
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        let spacecraft = PyList::empty(py);
+        for result in &self.spacecraft {
+            spacecraft.append(result.to_dict(py)?)?;
+        }
+        d.set_item("spacecraft", spacecraft)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("SimulationRun(spacecraft={})", self.spacecraft.len())
+    }
+}
+
+impl SimulationRun {
+    pub(crate) fn from_core(run: CoreSimulationRun) -> PyResult<Self> {
+        let spacecraft = run
+            .spacecraft()
+            .iter()
+            .map(SpacecraftSimulationResult::from_core)
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(Self { spacecraft })
+    }
+}

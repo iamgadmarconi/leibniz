@@ -13,4 +13,5 @@ pub mod dynamics;
 pub mod planning;
 pub mod propagate;
 pub mod rpo;
+pub mod simulate;
 pub mod transfers;
