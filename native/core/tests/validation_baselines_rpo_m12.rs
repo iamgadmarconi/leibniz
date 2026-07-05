@@ -248,10 +248,7 @@ fn propagate_on_grid(
         .enumerate()
         .map(|(i, _)| {
             let row = &flat[i * dim..(i + 1) * dim];
-            (
-                [row[0], row[1], row[2]],
-                [row[3], row[4], row[5]],
-            )
+            ([row[0], row[1], row[2]], [row[3], row[4], row[5]])
         })
         .collect()
 }
@@ -428,8 +425,7 @@ fn lvlh_relative_state_baseline_matches_stored_artifact() {
         );
         for axis in 0..3 {
             assert!(
-                (fresh_row.position_lvlh_km[axis] - stored_row.position_lvlh_km[axis]).abs()
-                    < 1e-9,
+                (fresh_row.position_lvlh_km[axis] - stored_row.position_lvlh_km[axis]).abs() < 1e-9,
                 "row {index}: LVLH position component {axis} {} vs stored {}",
                 fresh_row.position_lvlh_km[axis],
                 stored_row.position_lvlh_km[axis]
@@ -615,10 +611,7 @@ fn stumpff(psi: f64) -> (f64, f64) {
         ((1.0 - sq.cos()) / psi, (sq - sq.sin()) / (psi * sq))
     } else if psi < -1.0e-6 {
         let sq = (-psi).sqrt();
-        (
-            (1.0 - sq.cosh()) / psi,
-            (sq.sinh() - sq) / (-psi * sq),
-        )
+        ((1.0 - sq.cosh()) / psi, (sq.sinh() - sq) / (-psi * sq))
     } else {
         // Series: C = 1/2 - psi/24 + psi^2/720, S = 1/6 - psi/120 + psi^2/5040.
         (
@@ -652,8 +645,7 @@ fn kepler_fg_propagate(
     for _ in 0..100 {
         let psi = chi * chi * alpha;
         let (c2, c3) = stumpff(psi);
-        let r = chi * chi * c2 + rdotv / sqrt_mu * chi * (1.0 - psi * c3)
-            + r0n * (1.0 - psi * c2);
+        let r = chi * chi * c2 + rdotv / sqrt_mu * chi * (1.0 - psi * c3) + r0n * (1.0 - psi * c2);
         let f_val = sqrt_mu * dt_s
             - chi * chi * chi * c3
             - rdotv / sqrt_mu * chi * chi * c2
@@ -763,8 +755,7 @@ fn lvlh_baseline_matches_independent_kepler_fg_oracle() {
         let oracle = oracle_relative_state(t_r, t_v, c_r, c_v);
         for axis in 0..3 {
             assert!(
-                (oracle.position_lvlh_km[axis] - stored_row.position_lvlh_km[axis]).abs()
-                    < 1.0e-7,
+                (oracle.position_lvlh_km[axis] - stored_row.position_lvlh_km[axis]).abs() < 1.0e-7,
                 "row {index} (t = {t} s): LVLH position component {axis} oracle {} vs \
                  artifact {}",
                 oracle.position_lvlh_km[axis],

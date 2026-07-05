@@ -38,8 +38,7 @@ use native_core::{
     analysis::{
         access::AccessConfig,
         adcs::{
-            AdcsTelemetryView, FixedTargetProvider, ReferenceOrbitProvider,
-            compute_achieved_access,
+            AdcsTelemetryView, FixedTargetProvider, ReferenceOrbitProvider, compute_achieved_access,
         },
     },
     dynamics::attitude::ReferenceOrbit,
@@ -137,8 +136,7 @@ fn q_nadir(t: f64) -> Quat {
 /// tilt (body axis 3 maps to the in-plane transverse direction, so the
 /// boresight image becomes `cos(beta) * (-r_hat) + sin(beta) * z_hat`).
 fn q_true(t: f64) -> Quat {
-    let q_tilt =
-        quat_from_axis_angle([0.0, 0.0, 1.0], BETA_RAD).expect("tilt quaternion builds");
+    let q_tilt = quat_from_axis_angle([0.0, 0.0, 1.0], BETA_RAD).expect("tilt quaternion builds");
     quat_mul(q_nadir(t), q_tilt)
 }
 
@@ -290,8 +288,7 @@ fn oracle_edges_s(gamma_eff_rad: f64, window_index: usize) -> (f64, f64) {
         let half = c_overhead.acos() / n;
         (center - half, center + half)
     } else {
-        let center =
-            (-PHI0_RAD + std::f64::consts::PI + 2.0 * std::f64::consts::PI * orbit) / n;
+        let center = (-PHI0_RAD + std::f64::consts::PI + 2.0 * std::f64::consts::PI * orbit) / n;
         let half = (std::f64::consts::PI - c_antipodal.acos()) / n;
         (center - half, center + half)
     }
@@ -507,10 +504,7 @@ fn fov_baseline_artifact_is_well_formed() {
             row.tier
         );
         for value in [row.window_index, row.start_s, row.end_s, row.duration_s] {
-            assert!(
-                value.is_finite(),
-                "row {index}: all values must be finite"
-            );
+            assert!(value.is_finite(), "row {index}: all values must be finite");
         }
         assert!(
             row.end_s > row.start_s,

@@ -405,21 +405,20 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
             ))
             .at(access_path));
         }
-        if let Some(brent_tol_s) = access.brent_tol_s {
-            if !brent_tol_s.is_finite() || brent_tol_s <= 0.0 {
-                return Err(CliError::validation(format!(
-                    "the access metric brent_tol_s must be finite and strictly \
-                     positive, got {brent_tol_s} (a degenerate tolerance \
-                     silently degrades every window edge to the coarse-sample \
-                     bracket midpoint)",
-                ))
-                .at(access_path));
-            }
+        if let Some(brent_tol_s) = access.brent_tol_s
+            && (!brent_tol_s.is_finite() || brent_tol_s <= 0.0)
+        {
+            return Err(CliError::validation(format!(
+                "the access metric brent_tol_s must be finite and strictly \
+                 positive, got {brent_tol_s} (a degenerate tolerance \
+                 silently degrades every window edge to the coarse-sample \
+                 bracket midpoint)",
+            ))
+            .at(access_path));
         }
         if let Some([start_s, end_s]) = access.time_span_s {
             let sim_start_s = simulate.t_start_s;
-            let sim_end_s =
-                simulate.t_start_s + simulate.tick_count as f64 * simulate.control_dt_s;
+            let sim_end_s = simulate.t_start_s + simulate.tick_count as f64 * simulate.control_dt_s;
             if !start_s.is_finite() || !end_s.is_finite() || start_s >= end_s {
                 return Err(CliError::validation(format!(
                     "the access metric time_span_s must be finite and strictly \
@@ -472,17 +471,12 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
     // Metric SELECTION is the presence of the metrics.pointing section (the
     // frozen omitted-section-skips-the-metric rule); an omitted reference
     // inside a selected section defaults to the commanded attitude.
-    let pointing = dto
-        .metrics
-        .pointing
-        .map(|metric| match metric.reference {
-            None | Some(PointingReferenceDto::Commanded {}) => {
-                PointingReference::CommandedAttitude
-            }
-            Some(PointingReferenceDto::InertialDirection { direction }) => {
-                PointingReference::InertialDirection(direction)
-            }
-        });
+    let pointing = dto.metrics.pointing.map(|metric| match metric.reference {
+        None | Some(PointingReferenceDto::Commanded {}) => PointingReference::CommandedAttitude,
+        Some(PointingReferenceDto::InertialDirection { direction }) => {
+            PointingReference::InertialDirection(direction)
+        }
+    });
 
     let agility = dto.metrics.agility.map(|metric| AgilityConfig {
         settle_tolerance_rad: metric.settle_tolerance_rad,

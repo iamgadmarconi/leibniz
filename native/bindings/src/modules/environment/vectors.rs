@@ -30,6 +30,7 @@ use crate::{
     trajectory_times = None,
     frame_params = None,
 ))]
+#[expect(clippy::too_many_arguments)]
 fn compute_frame_xyz_basis<'py>(
     py: Python<'py>,
     frame_type: &str,
@@ -132,6 +133,7 @@ fn compute_lvlh_basis<'py>(
     trajectory_times = None,
     frame_params = None,
 ))]
+#[expect(clippy::too_many_arguments)]
 fn compute_frame_vectors<'py>(
     py: Python<'py>,
     frame_type: &str,

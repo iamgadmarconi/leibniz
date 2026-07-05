@@ -19,12 +19,7 @@
 //! body-to-inertial; translational km and km/s; SI rotational units (rad,
 //! rad/s, N*m, N*m*s).
 
-use std::{
-    error::Error,
-    fmt::Write as _,
-    fs,
-    path::Path,
-};
+use std::{error::Error, fmt::Write as _, fs, path::Path};
 
 use native_core::{
     adcs::{

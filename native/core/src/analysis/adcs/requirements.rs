@@ -94,8 +94,7 @@ pub fn evaluate_requirements(
 mod tests {
     use super::*;
     use crate::{
-        analysis::adcs::pointing::WorstWindow,
-        mission::spacecraft::PointingStabilityRequirement,
+        analysis::adcs::pointing::WorstWindow, mission::spacecraft::PointingStabilityRequirement,
     };
 
     /// Hand-built pointing report with the given worst-case error and
@@ -140,7 +139,10 @@ mod tests {
         assert_eq!(verdict.name, "pointing_accuracy");
         assert_eq!(verdict.required, 0.01);
         assert_eq!(verdict.achieved, Some(0.008));
-        assert!(verdict.pass, "0.008 rad achieved vs 0.01 rad required passes");
+        assert!(
+            verdict.pass,
+            "0.008 rad achieved vs 0.01 rad required passes"
+        );
         let margin = verdict.margin.expect("margin defined when achieved is");
         assert!(
             (margin - 0.002).abs() <= 1e-15,

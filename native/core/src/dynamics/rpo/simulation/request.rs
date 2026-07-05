@@ -46,26 +46,16 @@ use crate::{
         },
         integrators::{IntegratorConfig, IntegratorMethod, validate_steps, validate_tol},
     },
-    math::numerics::{
-        math::{cross3, dot3, is_finite_vec3, norm3},
-        quaternion::quat_norm,
-    },
+    math::numerics::math::{cross3, dot3, is_finite_vec3, norm3},
     mission::spacecraft::DockingPort,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         validation::{
             Validatable, Validated, require_all_finite, require_finite, require_positive_finite,
+            require_unit_quat, require_unit_vec3,
         },
     },
 };
-
-/// Maximum allowed deviation of a validated quaternion norm from unity
-/// (mirrors `UNIT_QUAT_TOL` in `adcs/simulation/request.rs` and `UNIT_TOL`
-/// in `rpo/target_ephemeris.rs`).
-const UNIT_QUAT_TOL: f64 = 1e-9;
-
-/// Maximum allowed deviation of a validated unit vector norm from unity.
-const UNIT_VEC_TOL: f64 = 1e-9;
 
 /// Minimum target position norm (km) for a well-defined RSW/LVLH frame —
 /// CW guidance needs a well-defined target frame over the whole run, so
@@ -125,37 +115,14 @@ impl RpoTargetAttitudeConfig {
                 ..
             } => {
                 require_unit_vec3(*boresight_b, "target attitude SunPoint boresight_b")?;
-                require_unit_vec3(*reference_b, "target attitude SunPoint reference_b")
+                require_unit_vec3(*reference_b, "target attitude SunPoint reference_b")?;
                 // The nearly-parallel TRIAD pair rejection and the sun-line
                 // conditioning checks need the trajectory span; they run at
                 // ephemeris construction in prepare.
+                Ok(())
             }
         }
     }
-}
-
-/// Validation helper: `q` must be finite and unit within [`UNIT_QUAT_TOL`].
-fn require_unit_quat(q: [f64; 4], label: &str) -> LeibnizResult<()> {
-    let norm = quat_norm(q);
-    if !norm.is_finite() || (norm - 1.0).abs() > UNIT_QUAT_TOL {
-        return Err(LeibnizError::validation(format!(
-            "{label} must be a unit quaternion within {UNIT_QUAT_TOL:e} \
-             (got {q:?}, norm {norm})",
-        )));
-    }
-    Ok(())
-}
-
-/// Validation helper: `v` must be finite and unit within [`UNIT_VEC_TOL`].
-fn require_unit_vec3(v: [f64; 3], label: &str) -> LeibnizResult<()> {
-    if !is_finite_vec3(v) || (norm3(v) - 1.0).abs() > UNIT_VEC_TOL {
-        return Err(LeibnizError::validation(format!(
-            "{label} must be a unit vector within {UNIT_VEC_TOL:e} \
-             (got {v:?}, norm {})",
-            norm3(v),
-        )));
-    }
-    Ok(())
 }
 
 /// Target vehicle configuration: a two-body Kepler orbit, a scripted

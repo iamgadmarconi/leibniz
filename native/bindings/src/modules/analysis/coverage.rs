@@ -86,6 +86,7 @@ fn compute_footprint(
 
 #[pyfunction]
 #[pyo3(signature = (sensor, positions, velocities, times, body_radius_km, stride = 10, n_boundary = 32, frame_basis = None, body_center_ecl = None))]
+#[expect(clippy::too_many_arguments)]
 fn compute_footprint_series<'py>(
     py: Python<'py>,
     sensor: Sensor,
@@ -150,6 +151,7 @@ fn compute_swath<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (scenario, trajectory, sensor, ctx, *, reference_body=None, time_span=None, grid=None, sample_step_s=30.0))]
+#[expect(clippy::too_many_arguments)]
 fn compute_scenario_coverage_grid(
     py: Python<'_>,
     scenario: PyRef<'_, PyScenarioSpec>,

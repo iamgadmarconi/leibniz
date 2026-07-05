@@ -2,7 +2,7 @@
 
 ## Overview
 
-The spacecraft component defines configuration types (Spacecraft, PhysicalProperties, propulsion, payloads, optional attitude subsystem, docking ports), a typed state value object (SpacecraftState) with multiple layout semantics, and the bindings/Python layers that transport these across the FFI boundary.
+The spacecraft component defines configuration types (Spacecraft, PhysicalProperties, propulsion, payloads, optional attitude subsystem, optional comms subsystem, docking ports), a typed state value object (SpacecraftState) with multiple layout semantics, and the bindings/Python layers that transport these across the FFI boundary.
 
 M8 adds the RPO-facing mission surface: `DockingPort` (body-fixed port with a meters lever arm and unit orthogonal boresight/reference axes), `Spacecraft::with_docking_ports` / `docking_ports`, the backward-compatible `PayloadSpec` extension (optional boresight/reference directions, FOV geometry, pointing requirement), `PointingRequirement` / `PointingStabilityRequirement`, and the relocation of `FovGeometry` to its single home `native/core/src/mission/fov.rs` (re-exported from `analysis::coverage::sensor` so every existing coverage/access call site compiles unchanged). Consumers: the RPO relative-state and target-ephemeris code ([rpo.md](rpo.md)) and the plan milestones M9–M11 (guidance, docking capture, payload assessment).
 
@@ -50,8 +50,9 @@ M8 adds the RPO-facing mission surface: `DockingPort` (body-fixed port with a me
 | `PointingRequirement` | `native/core/src/mission/spacecraft.rs:585` | M8: payload pointing requirement — `accuracy_rad` in (0, π) + optional stability; mission-layer mirror of the analysis-side `StabilityConfig` (see FROZEN conventions) |
 | `PayloadSpec` | `native/core/src/mission/spacecraft.rs:630` | Named payload; M8 extension fields (all optional, backward compatible): `boresight_b`, `reference_b`, `fov: FovGeometry`, `pointing: PointingRequirement` |
 | `FovGeometry` | `native/core/src/mission/fov.rs:11` | Circular (half-angle) or Rectangular (cross/along-track half-angles) FOV; M8 single home, re-exported from `analysis::coverage::sensor` (`native/core/src/analysis/coverage/sensor.rs:11`) for compatibility |
-| `Spacecraft` | `native/core/src/mission/spacecraft.rs:742` | Validated config: physical + optional propulsion + payloads + optional attitude + M8 docking ports |
+| `Spacecraft` | `native/core/src/mission/spacecraft.rs:742` | Validated config: physical + optional propulsion + payloads + optional attitude + optional comms + M8 docking ports |
 | `AttitudeSubsystem` | `native/core/src/mission/attitude.rs:779` | Attitude hardware/sensor config carried by `Spacecraft.attitude`; see [attitude.md](attitude.md) |
+| `CommsSubsystem` | `native/core/src/mission/comms.rs:557` | RF hardware config (antennas, transmitters, receivers) carried by `Spacecraft.comms`; see [comms.md](comms.md) |
 | `TimeTag` | `native/core/src/mission/spacecraft.rs:833` | Enum: EphemerisTime, RelativeSeconds, Nondimensional |
 | `FrameSemantics` | `native/core/src/mission/spacecraft.rs:856` | Enum: PhysicalCartesian, RotatingNondimensional, HamiltonianCanonical |
 | `FrameSpec` | `native/core/src/mission/spacecraft.rs:863` | Frame name + semantics pair |
@@ -105,9 +106,11 @@ M8 adds the RPO-facing mission surface: `DockingPort` (body-fixed port with a me
 | `Spacecraft::with_propulsion` | `native/core/src/mission/spacecraft.rs:763` | Builder: attach propulsion system |
 | `Spacecraft::with_payloads` | `native/core/src/mission/spacecraft.rs:769` | Builder: attach payload specs |
 | `Spacecraft::with_attitude` | `native/core/src/mission/spacecraft.rs:775` | Builder: attach `AttitudeSubsystem`; revalidates the spacecraft |
+| `Spacecraft::with_comms` | `native/core/src/mission/spacecraft.rs:458` | Builder: attach `CommsSubsystem`; revalidates the spacecraft |
 | `Spacecraft::with_docking_ports` | `native/core/src/mission/spacecraft.rs:781` | M8 builder: attach docking ports; revalidates (per-port rules + unique trimmed names) |
-| `Spacecraft::validate` | `native/core/src/mission/spacecraft.rs:787` | Delegate validation to all sub-components (incl. attitude and docking ports); docking-port names unique after trimming |
+| `Spacecraft::validate` | `native/core/src/mission/spacecraft.rs:787` | Delegate validation to all sub-components (incl. attitude, comms, and docking ports); docking-port names unique after trimming |
 | `Spacecraft::physical` / `propulsion` / `payloads` / `attitude` | `native/core/src/mission/spacecraft.rs:811`-`:823` | Getters |
+| `Spacecraft::comms` | `native/core/src/mission/spacecraft.rs:497` | Getter: `Option<&CommsSubsystem>`; `None` when no comms subsystem is configured |
 | `Spacecraft::docking_ports` | `native/core/src/mission/spacecraft.rs:827` | M8 getter: declared docking ports in input order (`&[DockingPort]`) |
 | `FrameSpec::physical` | `native/core/src/mission/spacecraft.rs:869` | Construct PhysicalCartesian frame |
 | `FrameSpec::rotating_nondimensional` | `native/core/src/mission/spacecraft.rs:876` | Construct RotatingNondimensional frame |
@@ -253,6 +256,9 @@ surface arrives with the M9 `simulate-rpo` operation.
   attitude subsystem is attached
   (`native/core/src/mission/spacecraft.rs:795`); see
   [attitude.md](attitude.md) for its rules
+- `Spacecraft::validate` delegates to `CommsSubsystem::validate` when a comms
+  subsystem is attached (`native/core/src/mission/spacecraft.rs:475`); see
+  [comms.md](comms.md) for its rules
 - `SpacecraftState::from_state_vector` rejects `Arbitrary` layout
   (`native/core/src/mission/spacecraft.rs:1119`)
 - Binding `parse_state_layout_name` rejects `"arbitrary"`
@@ -271,6 +277,7 @@ surface arrives with the M9 `simulate-rpo` operation.
 - StateLayout enum: `native/core/src/runtime/state_layout.rs:4`
 - Unit wrappers (MassKg, AreaM2, etc.): `native/core/src/runtime/units.rs:42`-`:90`
 - `AttitudeSubsystem` and component specs: `native/core/src/mission/attitude.rs` — [attitude.md](attitude.md)
+- `CommsSubsystem` and RF hardware specs: `native/core/src/mission/comms.rs` — [comms.md](comms.md)
 - M8 RPO consumers of `DockingPort` (`PortRelativeState`,
   `TargetEphemeris::docking_port`): [rpo.md](rpo.md)
 - `FovGeometry` consumers (`SensorSpec`, `FovConstraint`, footprint scan)

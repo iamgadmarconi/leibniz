@@ -842,13 +842,8 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
     // The chaser truth is ALWAYS coupled orbit+attitude 6DOF; carry_mass
     // seeds the live mass state from `spacecraft.mass_kg` (the ONLY mass
     // source in this schema).
-    let layout = RigidBodyLayout::new(
-        true,
-        dto.chaser.carry_mass,
-        wheel_count_u8,
-        gimbal_count_u8,
-    )
-    .map_err(|e| CliError::from(e).at("/spec/chaser"))?;
+    let layout = RigidBodyLayout::new(true, dto.chaser.carry_mass, wheel_count_u8, gimbal_count_u8)
+        .map_err(|e| CliError::from(e).at("/spec/chaser"))?;
     let mass0_kg = dto
         .chaser
         .carry_mass

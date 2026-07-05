@@ -47,6 +47,7 @@ pub(super) fn normalize_body_id(value: &str) -> String {
 
 #[pyfunction]
 #[pyo3(signature = (r1, r2, tof_seconds, mu, revolutions = 0, prograde = true, path = "short", branch = "right"))]
+#[expect(clippy::too_many_arguments)]
 fn solve_lambert<'py>(
     py: Python<'py>,
     r1: PyReadonlyArray1<'py, f64>,
@@ -103,6 +104,7 @@ fn solve_lambert<'py>(
     branch = "right",
     ctx,
 ))]
+#[expect(clippy::too_many_arguments)]
 fn solve_lambert_transfer(
     py: Python<'_>,
     departure_body: &str,
@@ -282,6 +284,7 @@ fn solve_lambert_propagation_transfer(
     path = "short",
     branch = "right",
 ))]
+#[expect(clippy::too_many_arguments)]
 fn solve_lambert_trajectory_transfer(
     py: Python<'_>,
     departure_trajectory: &PyTrajectory,
@@ -357,6 +360,7 @@ fn solve_lambert_trajectory_transfer(
     branch = "right",
     ctx,
 ))]
+#[expect(clippy::too_many_arguments)]
 fn solve_porkchop_transfer<'py>(
     py: Python<'py>,
     departure_body: &str,
@@ -485,7 +489,7 @@ fn compute_tisserand_grids_transfer<'py>(
     ctx: &PyContext,
 ) -> PyResult<Vec<TisserandBodyGrid>> {
     let request = TransferRequest::from_spec_with_context(
-        TransferSpec::tisserand_body_lookup(body_names.clone(), v_inf_range, n_vinf, n_points),
+        TransferSpec::tisserand_body_lookup(body_names, v_inf_range, n_vinf, n_points),
         ctx.inner,
     )
     .map_err(to_py_err)?;
@@ -542,6 +546,7 @@ fn compute_tisserand_grids_transfer<'py>(
     path = "short",
     branch = "right"
 ))]
+#[expect(clippy::too_many_arguments)]
 fn solve_lambert_porkchop<'py>(
     py: Python<'py>,
     departure_states: PyReadonlyArray2<'py, f64>,
@@ -963,7 +968,7 @@ fn parse_tisserand_body(d: &Bound<'_, PyDict>) -> PyResult<(TisserandBodySpec, S
         .transpose()?
         .unwrap_or_else(|| "#888888".to_string());
     let spec = TisserandBodySpec {
-        body_id: body_id.clone(),
+        body_id,
         semi_major_axis_km,
         mu_body,
         radius_km,

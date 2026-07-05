@@ -41,6 +41,7 @@ fn validate_max_steps(max_steps: usize) -> PyResult<()> {
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments)]
 fn dispatch_integrator(
     method: &str,
     order: u8,
@@ -142,6 +143,7 @@ fn extract_clmo_h(obj: &Bound<'_, PyList>) -> PyResult<Vec<Vec<u32>>> {
 
 #[pyfunction]
 #[pyo3(signature = (rhs, y0, t_eval, order=4, event_fn=None, event_type=None, event_component=0, event_value=0.0, direction=0, terminal=true, xtol=1e-12, gtol=1e-12))]
+#[expect(clippy::too_many_arguments)]
 fn integrate_fixed<'py>(
     py: Python<'py>,
     rhs: &Bound<'py, PyAny>,
@@ -198,6 +200,7 @@ fn integrate_fixed<'py>(
     pack_result(py, result)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn integrate_adaptive_impl<'py>(
     py: Python<'py>,
     method: &str,
@@ -279,6 +282,7 @@ fn integrate_adaptive_impl<'py>(
     xtol=1e-12,
     gtol=1e-12
 ))]
+#[expect(clippy::too_many_arguments)]
 fn integrate_rk45<'py>(
     py: Python<'py>,
     rhs: &Bound<'py, PyAny>,
@@ -339,6 +343,7 @@ fn integrate_rk45<'py>(
     xtol=1e-12,
     gtol=1e-12
 ))]
+#[expect(clippy::too_many_arguments)]
 fn integrate_dop853<'py>(
     py: Python<'py>,
     rhs: &Bound<'py, PyAny>,
@@ -397,6 +402,7 @@ fn integrate_dop853<'py>(
     xtol = 1e-12,
     gtol = 1e-12,
 ))]
+#[expect(clippy::too_many_arguments)]
 fn integrate_symplectic<'py>(
     py: Python<'py>,
     jac_h: &Bound<'py, PyList>,
@@ -417,7 +423,7 @@ fn integrate_symplectic<'py>(
     validate_direction(direction)?;
     validate_event_tolerances(xtol, gtol)?;
 
-    if order < 2 || order % 2 != 0 {
+    if order < 2 || !order.is_multiple_of(2) {
         return Err(PyValueError::new_err(
             "Symplectic integrator order must be even and >= 2",
         ));

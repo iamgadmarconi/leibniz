@@ -45,9 +45,9 @@ pub use estimation::{
     NavigationState, PerfectNav, triad_attitude,
 };
 pub use guidance::{
-    AttitudeGuidance, AttitudeReference, Detumble, GroundTargetTrack, GuidanceContext,
-    GuidanceModeConfig, GuidanceModeRegistry, InertialHold, LvlhHold, ModeManager, ModeTimeline,
-    ModeTimelineEntry, QuaternionProfile, RpoGuidanceTarget, SlewConfig, SunPointing,
+    AntennaAlign, AttitudeGuidance, AttitudeReference, Detumble, GroundTargetTrack,
+    GuidanceContext, GuidanceModeConfig, GuidanceModeRegistry, InertialHold, LvlhHold, ModeManager,
+    ModeTimeline, ModeTimelineEntry, QuaternionProfile, RpoGuidanceTarget, SlewConfig, SunPointing,
     TargetPortGeometry, VelocityAligned,
 };
 pub use pipeline::{FswPipeline, FswTickOutput};

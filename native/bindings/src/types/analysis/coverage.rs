@@ -209,7 +209,7 @@ impl GroundStation {
         body_name = "earth",
         body_radius_km = 6378.137,
     ))]
-    #[expect(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: String,
         lat_deg: f64,

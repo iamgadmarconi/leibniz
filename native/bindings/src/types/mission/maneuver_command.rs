@@ -52,6 +52,7 @@ impl PyManeuverCommand {
         body = None,
         frame_origin = None
     ))]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn finite(
         thruster_throttles: Vec<(String, f64)>,
         trigger: PyBurnTrigger,

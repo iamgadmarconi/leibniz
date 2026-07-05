@@ -1,4 +1,5 @@
-//! Guidance mode implementations and the mode registry (M4).
+//! Guidance mode implementations and the mode registry (M4; C9 adds the
+//! antenna-align mode).
 //!
 //! FROZEN quaternion convention: scalar-first Hamilton `[qw, qx, qy, qz]`,
 //! body-to-inertial, home `math/numerics/quaternion.rs`.
@@ -12,28 +13,60 @@ use crate::{
     environment::frames::rsw_basis_from_rv,
     math::numerics::{
         math::{cross3, dot3, is_finite_vec3, mul_mat3_vec3, norm3, scale3, transpose3},
-        quaternion::{Quat, quat_canonicalize, quat_from_dcm, quat_norm, quat_normalize},
+        quaternion::{
+            QUAT_IDENTITY, Quat, quat_canonicalize, quat_from_axis_angle, quat_from_dcm,
+            quat_normalize,
+        },
     },
-    runtime::errors::{LeibnizError, LeibnizResult},
+    runtime::{
+        errors::{LeibnizError, LeibnizResult},
+        validation::{require_unit_quat, require_unit_vec3},
+    },
 };
 
-/// Maximum allowed deviation of a configured quaternion norm from unity.
-const UNIT_QUAT_TOL: f64 = 1e-9;
+/// Below this cross-product norm a boresight/target pair is treated as
+/// exactly (anti)parallel by the shortest-rotation construction.
+const PARALLEL_SIN_TOL: f64 = 1e-12;
 
-/// Reject a configured quaternion that is non-finite or deviates from unit
-/// norm by more than [`UNIT_QUAT_TOL`].
-fn require_unit_quat(q: [f64; 4], label: &str) -> LeibnizResult<()> {
-    if !q.iter().all(|component| component.is_finite()) {
-        return Err(LeibnizError::validation(format!(
-            "{label} quaternion components must be finite"
-        )));
+/// FROZEN deterministic shortest rotation taking the unit vector `from`
+/// onto the unit vector `to`, canonicalized by the caller. With
+/// `c = dot3(from, to)`, `axis = cross3(from, to)`:
+///
+/// - `norm3(axis) > PARALLEL_SIN_TOL`: rotate about the unit axis by
+///   `atan2(norm3(axis), c)`;
+/// - parallel (`c > 0`): identity;
+/// - antiparallel: rotate by pi about the deterministic perpendicular
+///   `unit(cross3(from, e))`, `e` the standard basis vector along the
+///   smallest `|from|` component (ties broken by lowest index).
+///
+/// Single home for the [`AntennaAlign`] pointing construction. Both inputs
+/// must be exactly unit (the constructor normalizes); then this never
+/// errors in practice.
+fn shortest_rotation_quat(from: [f64; 3], to: [f64; 3]) -> LeibnizResult<Quat> {
+    let c = dot3(from, to);
+    let axis = cross3(from, to);
+    let sin_angle = norm3(axis);
+
+    if sin_angle > PARALLEL_SIN_TOL {
+        // `quat_from_axis_angle` normalizes the axis internally, so this
+        // is exactly the unit-axis rotation of the frozen form.
+        quat_from_axis_angle(axis, sin_angle.atan2(c))
+    } else if c > 0.0 {
+        Ok(QUAT_IDENTITY)
+    } else {
+        // Antiparallel: pi about the deterministic perpendicular axis.
+        // `from` is exactly unit, so its smallest |component| is at most
+        // 1/sqrt(3) and the cross product below is never degenerate.
+        let mut min_index = 0;
+        for i in 1..3 {
+            if from[i].abs() < from[min_index].abs() {
+                min_index = i;
+            }
+        }
+        let mut e = [0.0; 3];
+        e[min_index] = 1.0;
+        quat_from_axis_angle(cross3(from, e), std::f64::consts::PI)
     }
-    if (quat_norm(q) - 1.0).abs() > UNIT_QUAT_TOL {
-        return Err(LeibnizError::validation(format!(
-            "{label} quaternion must have unit norm within {UNIT_QUAT_TOL:e}"
-        )));
-    }
-    Ok(())
 }
 
 /// Inertial-hold guidance: a fixed reference-to-inertial quaternion.
@@ -144,6 +177,64 @@ impl AttitudeGuidance for LvlhHold {
     }
 }
 
+/// Antenna-align guidance (C9): hold an attitude that points a body-frame
+/// antenna boresight along a fixed inertial direction. Internal
+/// representation is owned by the c9-antenna-align package.
+///
+/// The reference is the FROZEN deterministic shortest rotation taking the
+/// boresight onto the target direction; the roll about the boresight is
+/// pinned by that shortest-rotation choice (deterministic, not physically
+/// constrained). Use [`GroundTargetTrack`] instead to point at a rotating
+/// ground station; `AntennaAlign` is the fixed-inertial-direction sibling.
+pub struct AntennaAlign {
+    /// Antenna boresight direction in the body frame, exactly unit.
+    boresight_b: [f64; 3],
+    /// Target direction in inertial axes, exactly unit.
+    target_dir_i: [f64; 3],
+}
+
+impl AntennaAlign {
+    /// New antenna-align mode pointing `boresight_b` (body frame) along
+    /// `target_dir_i` (inertial axes).
+    ///
+    /// Both vectors must be finite and unit (validated by the single-home
+    /// [`crate::runtime::validation::require_unit_vec3`]); both are stored
+    /// exactly normalized so downstream math is unit. Degenerate input is
+    /// rejected explicitly here — guidance never silently holds identity
+    /// attitude.
+    pub fn new(boresight_b: [f64; 3], target_dir_i: [f64; 3]) -> LeibnizResult<Self> {
+        Ok(Self {
+            boresight_b: require_unit_vec3(boresight_b, "antenna align boresight_b")?,
+            target_dir_i: require_unit_vec3(target_dir_i, "antenna align target_dir_i")?,
+        })
+    }
+}
+
+impl AttitudeGuidance for AntennaAlign {
+    fn mode_id(&self) -> &'static str {
+        "antenna_align"
+    }
+
+    /// FROZEN deterministic shortest rotation taking `boresight_b` onto
+    /// `target_dir_i` (single home [`shortest_rotation_quat`]),
+    /// canonicalized.
+    ///
+    /// The target is inertially fixed, so the orbit state is ignored and
+    /// the reference rates are zero. The result is constant across ticks
+    /// and calls — bit-stable (a test asserts `to_bits` equality). The
+    /// roll about the boresight is pinned by the shortest-rotation choice
+    /// (deterministic, not physically constrained). Construction rejects
+    /// every degenerate input, so this never errors in practice.
+    fn reference(&self, _ctx: &GuidanceContext<'_>) -> LeibnizResult<AttitudeReference> {
+        let q_raw = shortest_rotation_quat(self.boresight_b, self.target_dir_i)?;
+        Ok(AttitudeReference {
+            q_ri: quat_canonicalize(q_raw),
+            omega_ref_b_rad_s: [0.0; 3],
+            alpha_ref_b_rad_s2: [0.0; 3],
+        })
+    }
+}
+
 /// Declarative guidance mode configuration (frozen inter-package contract).
 #[derive(Debug, Clone)]
 pub enum GuidanceModeConfig {
@@ -151,6 +242,13 @@ pub enum GuidanceModeConfig {
     InertialHold { q_ri: [f64; 4] },
     /// Track the LVLH frame of the reference orbit.
     LvlhHold,
+    /// Align a body-frame antenna boresight along a fixed inertial
+    /// direction (C9). The roll about the boresight is pinned by the
+    /// frozen shortest-rotation construction (deterministic).
+    AntennaAlign {
+        boresight_b: [f64; 3],
+        target_dir_i: [f64; 3],
+    },
     /// Point `boresight_b` at the sun, `secondary_b` resolving the roll
     /// degree of freedom.
     SunPointing {
@@ -207,6 +305,10 @@ impl GuidanceModeConfig {
                 require_unit_quat(*q_ri, "inertial hold config")
             }
             GuidanceModeConfig::LvlhHold => Ok(()),
+            GuidanceModeConfig::AntennaAlign {
+                boresight_b,
+                target_dir_i,
+            } => AntennaAlign::new(*boresight_b, *target_dir_i).map(|_| ()),
             GuidanceModeConfig::SunPointing {
                 boresight_b,
                 secondary_b,
@@ -263,6 +365,10 @@ impl GuidanceModeRegistry {
         match config {
             GuidanceModeConfig::InertialHold { q_ri } => Ok(Box::new(InertialHold::new(*q_ri)?)),
             GuidanceModeConfig::LvlhHold => Ok(Box::new(LvlhHold::new())),
+            GuidanceModeConfig::AntennaAlign {
+                boresight_b,
+                target_dir_i,
+            } => Ok(Box::new(AntennaAlign::new(*boresight_b, *target_dir_i)?)),
             GuidanceModeConfig::SunPointing {
                 boresight_b,
                 secondary_b,
@@ -315,7 +421,7 @@ mod tests {
     use super::*;
     use crate::{
         adcs::estimation::NavigationState,
-        math::numerics::quaternion::{QUAT_IDENTITY, quat_to_dcm},
+        math::numerics::quaternion::{QUAT_IDENTITY, quat_norm, quat_to_dcm},
     };
 
     const MU_EARTH_KM3_S2: f64 = 398600.4418;
@@ -538,6 +644,13 @@ mod tests {
             GuidanceModeRegistry::build(&GuidanceModeConfig::Detumble).expect("detumble builds");
         assert_eq!(detumble.mode_id(), "detumble");
 
+        let antenna = GuidanceModeRegistry::build(&GuidanceModeConfig::AntennaAlign {
+            boresight_b: [1.0, 0.0, 0.0],
+            target_dir_i: [0.0, 0.0, 1.0],
+        })
+        .expect("antenna align builds");
+        assert_eq!(antenna.mode_id(), "antenna_align");
+
         assert!(matches!(
             GuidanceModeRegistry::build(&GuidanceModeConfig::InertialHold {
                 q_ri: [1.01, 0.0, 0.0, 0.0],
@@ -598,5 +711,124 @@ mod tests {
         GuidanceModeConfig::Detumble
             .validate()
             .expect("detumble config is structural-free");
+    }
+
+    // -------------------------------------------------------------------
+    // AntennaAlign (C9): fixed-inertial-direction antenna pointing.
+    // -------------------------------------------------------------------
+
+    fn unit(v: [f64; 3]) -> [f64; 3] {
+        crate::math::numerics::math::normalize3(v).expect("non-degenerate vector")
+    }
+
+    /// Boresight body axis expressed in inertial axes: C_BI(q_ri) * boresight_b.
+    fn antenna_boresight_i(q_ri: Quat, boresight_b: [f64; 3]) -> [f64; 3] {
+        crate::math::numerics::quaternion::quat_rotate(q_ri, boresight_b)
+    }
+
+    #[test]
+    fn antenna_align_maps_boresight_onto_target_dir() {
+        let (r_km, v_km_s) = circular_orbit_rv();
+        let nav = nav_stub();
+        let ctx = guidance_ctx(&nav, 0.0, r_km, v_km_s);
+
+        let boresight_b = unit([0.0, 0.0, 1.0]);
+        let target_dir_i = unit([1.0, 2.0, 3.0]);
+        let mode = AntennaAlign::new(boresight_b, target_dir_i).expect("valid axes");
+        assert_eq!(mode.mode_id(), "antenna_align");
+
+        let reference = mode.reference(&ctx).expect("antenna reference");
+        let bore_i = antenna_boresight_i(reference.q_ri, boresight_b);
+        for i in 0..3 {
+            assert!(
+                (bore_i[i] - target_dir_i[i]).abs() <= 1e-12,
+                "boresight_i[{i}] = {} must equal target_dir_i[{i}] = {} within 1e-12",
+                bore_i[i],
+                target_dir_i[i]
+            );
+        }
+        // Fixed inertial target: reference rates are exactly zero.
+        assert_eq!(reference.omega_ref_b_rad_s, [0.0; 3]);
+        assert_eq!(reference.alpha_ref_b_rad_s2, [0.0; 3]);
+    }
+
+    #[test]
+    fn antenna_align_is_bit_stable_and_orbit_independent() {
+        let nav = nav_stub();
+        let boresight_b = [1.0, 0.0, 0.0];
+        let target_dir_i = unit([0.2, -0.9, 0.4]);
+        let mode = AntennaAlign::new(boresight_b, target_dir_i).expect("valid axes");
+
+        // Two very different orbit states must produce a bit-identical
+        // reference (the mode ignores the orbit state entirely).
+        let a = mode
+            .reference(&guidance_ctx(
+                &nav,
+                0.0,
+                [7000.0, 0.0, 0.0],
+                [0.0, 7.5, 0.0],
+            ))
+            .expect("reference a");
+        let b = mode
+            .reference(&guidance_ctx(
+                &nav,
+                1234.5,
+                [-6500.0, 2500.0, -1200.0],
+                [-2.1, 6.8, 1.3],
+            ))
+            .expect("reference b");
+        for i in 0..4 {
+            assert_eq!(
+                a.q_ri[i].to_bits(),
+                b.q_ri[i].to_bits(),
+                "antenna align q_ri[{i}] must be bit-identical across ticks/orbits"
+            );
+        }
+    }
+
+    #[test]
+    fn antenna_align_handles_antiparallel_target() {
+        let nav = nav_stub();
+        let boresight_b = [0.0, 0.0, 1.0];
+        let target_dir_i = [0.0, 0.0, -1.0]; // exactly antiparallel
+        let mode = AntennaAlign::new(boresight_b, target_dir_i).expect("valid axes");
+        let reference = mode
+            .reference(&guidance_ctx(
+                &nav,
+                0.0,
+                [7000.0, 0.0, 0.0],
+                [0.0, 7.5, 0.0],
+            ))
+            .expect("antiparallel reference");
+        let bore_i = antenna_boresight_i(reference.q_ri, boresight_b);
+        for i in 0..3 {
+            assert!(
+                (bore_i[i] - target_dir_i[i]).abs() <= 1e-12,
+                "antiparallel boresight_i[{i}] = {} must equal target[{i}] = {}",
+                bore_i[i],
+                target_dir_i[i]
+            );
+        }
+    }
+
+    #[test]
+    fn antenna_align_rejects_non_unit_and_non_finite_axes() {
+        assert!(matches!(
+            AntennaAlign::new([1.1, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            Err(LeibnizError::Validation(_))
+        ));
+        assert!(matches!(
+            AntennaAlign::new([1.0, 0.0, 0.0], [f64::NAN, 0.0, 0.0]),
+            Err(LeibnizError::Validation(_))
+        ));
+        // Config-level validation delegates to the constructor.
+        assert!(matches!(
+            GuidanceModeConfig::AntennaAlign {
+                boresight_b: [1.0, 0.0, 0.0],
+                target_dir_i: [0.0, 0.0, 2.0],
+            }
+            .validate(),
+            Err(LeibnizError::Validation(_))
+        ));
     }
 }

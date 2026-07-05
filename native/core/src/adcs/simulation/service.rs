@@ -52,7 +52,9 @@ use crate::{
         estimation::{AttitudeEstimator, AttitudeTruth, Mekf, PerfectNav},
         guidance::ModeManager,
         pipeline::{FswPipeline, FswTickOutput},
-        sensors::{AocsEnvironmentSpec, SensorSuiteSpec, build_aocs_environment, build_sensor_suite},
+        sensors::{
+            AocsEnvironmentSpec, SensorSuiteSpec, build_aocs_environment, build_sensor_suite,
+        },
     },
     analysis::adcs::AdcsTelemetryView,
     dynamics::{
@@ -857,7 +859,12 @@ pub(crate) fn step_event_free_segment(
     let mut pending_truths = Vec::with_capacity(t_eval.len().saturating_sub(1));
     for j in 1..t_eval.len() {
         let row = &segment.states_flat[j * dim..(j + 1) * dim];
-        pending_truths.push(decode_truth(layout, row, segment.times[j], reference_orbit)?);
+        pending_truths.push(decode_truth(
+            layout,
+            row,
+            segment.times[j],
+            reference_orbit,
+        )?);
     }
     let mut final_state = segment.final_state;
     renormalize_quat_block(&mut final_state, layout)?;

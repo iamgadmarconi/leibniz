@@ -1302,7 +1302,8 @@ pub(crate) fn fsw_common_into_core(
     let estimator = estimator_into_core(estimator, &format!("{base_path}/estimator"))?;
     let controller = controller_into_core(controller, &format!("{base_path}/controller"))?;
     let allocator = WheelAllocatorConfig {
-        null_space_unload_per_s: allocator.map_or(0.0, |allocator| allocator.null_space_unload_per_s),
+        null_space_unload_per_s: allocator
+            .map_or(0.0, |allocator| allocator.null_space_unload_per_s),
     };
     let slew = match slew {
         None => None,
