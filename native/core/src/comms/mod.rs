@@ -53,9 +53,10 @@ pub use relay::{
 pub use scheduling::{
     ContactBatchItem, ContactBatchItemResult, ContactBatchResponse, ContactBatchService,
     ContactItemResponse, ContactOpportunity, ContactScheduler, GreedyPriorityScheduler,
-    MAX_CONTACT_BATCH_SIZE, RejectedOpportunity, RejectionReason, Schedule, ScheduleMetrics,
-    ScheduledContact, SpacecraftVolume, StationCapacity, StationUtilization,
-    opportunities_from_windows,
+    GreedyTxRxScheduler, MAX_CONTACT_BATCH_SIZE, RejectedOpportunity, RejectionReason,
+    RxAntennaCapacity, Schedule, ScheduleMetrics, ScheduledContact, SpacecraftVolume,
+    StationCapacity, StationUtilization, TxRxOpportunity, TxRxRejectedOpportunity,
+    TxRxRejectionReason, TxRxSchedule, TxRxScheduledContact, opportunities_from_windows,
 };
 pub use simulation::{
     CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService,

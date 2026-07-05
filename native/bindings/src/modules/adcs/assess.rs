@@ -23,12 +23,14 @@
 //! run is pure Rust — there is no controller-callback path in the assess
 //! op — so the body executes inside `py.detach` (GIL released).
 
-use leibniz_config::{CliError, registry::Backend};
+use leibniz_config::registry::Backend;
 use native_core::{
     environment::{bodies::BodyRegistry, spice::SpiceBackend},
     runtime::{context::Context, errors::LeibnizResult},
 };
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::prelude::*;
+
+use crate::support::json_ops::run_json_operation;
 
 /// A SPICE backend that returns identity transforms and zero-state vectors.
 ///
@@ -80,26 +82,22 @@ impl SpiceBackend for NullSpice {
 /// spec under `simulate`, the `payload` under assessment, and the `metrics`
 /// selections.
 ///
-/// Failures map to `ValueError` carrying the `CliError` display — kind,
-/// JSON-pointer path (when located), and message — the same policy as
-/// `lower_spec` in `simulate.rs`.
+/// Failures carry the `CliError` display — kind, JSON-pointer path
+/// (when located), and message — mapped by kind through the shared
+/// `support::json_ops` runner (`Runtime` raises `RuntimeError`,
+/// everything else `ValueError` — the `to_py_err` policy).
 #[pyfunction]
 pub(crate) fn assess_payload(py: Python<'_>, spec_json: &str) -> PyResult<String> {
     // Pure-Rust run (no controller path exists for assess): execute the
     // whole parse + simulate + assess pipeline with the GIL released.
-    py.detach(move || -> Result<String, String> {
-        let value: serde_json::Value = serde_json::from_str(spec_json)
-            .map_err(|e| CliError::from(e).at("/spec").to_string())?;
+    run_json_operation(py, spec_json, |value| {
         // Local borrows only: the null backend and registry live for the
         // duration of the run (the CLI `Runtime` pattern, inlined).
         let spice = NullSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let output = leibniz_config::operations::assess::run(value, ctx, Backend::AnalyticOnly)
-            .map_err(|err| err.to_string())?;
-        serde_json::to_string(&output.json).map_err(|err| CliError::from(err).to_string())
+        leibniz_config::operations::assess::run(value, ctx, Backend::AnalyticOnly)
     })
-    .map_err(PyValueError::new_err)
 }
 
 #[cfg(test)]

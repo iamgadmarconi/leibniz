@@ -1039,7 +1039,7 @@ impl CommsSimulationResult {
 #[cfg(test)]
 mod tests {
     use native_core::{
-        analysis::comms::CommsTelemetry,
+        analysis::comms::{CommsTelemetry, FlowDirection},
         comms::{
             GainPattern as CoreGainPattern,
             link::{LinkBudget, LinkBudgetSamplePoint, LinkBudgetSeries, LinkSample},
@@ -1366,6 +1366,7 @@ mod tests {
         let telemetry = CommsTelemetry {
             times_s: vec![0.0, 10.0, 20.0],
             capacity_bits: 1.0e9,
+            direction: FlowDirection::Downlink,
             recorder_fill_bits: vec![0.0, 1.0e6, 2.0e6],
             generation_rate_bps: vec![1.0e5; n],
             downlink_rate_bps: vec![0.0, 5.0e5, 5.0e5],
