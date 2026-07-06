@@ -13,7 +13,7 @@ use native_core::{
     adcs::AocsSimulationResponse,
     dynamics::{maneuvers::types::ManeuverPlan, rpo::RpoSimulationResponse},
     simulation::{
-        SimulatedObjectId, SimulatedSpacecraft as CoreSimulatedSpacecraft,
+        ComponentOutput, SimulatedObjectId, SimulatedSpacecraft as CoreSimulatedSpacecraft,
         SimulationRun as CoreSimulationRun, SpacecraftComponentSpec, StateRecordMetadata,
     },
 };
@@ -226,6 +226,29 @@ impl SimulationComponentPayload {
         let output = self.to_py(py)?;
         Ok(output.bind(py).call_method0("to_dict")?.unbind())
     }
+}
+
+type ComponentPayloadConverter = fn(&ComponentOutput) -> Option<SimulationComponentPayload>;
+
+const COMPONENT_PAYLOAD_CONVERTERS: &[ComponentPayloadConverter] =
+    &[convert_adcs_payload, convert_rpo_payload];
+
+fn convert_adcs_payload(output: &ComponentOutput) -> Option<SimulationComponentPayload> {
+    output.payload::<AocsSimulationResponse>().map(|response| {
+        SimulationComponentPayload::Adcs(PyAdcsResult::from_response(response.clone()))
+    })
+}
+
+fn convert_rpo_payload(output: &ComponentOutput) -> Option<SimulationComponentPayload> {
+    output.payload::<RpoSimulationResponse>().map(|response| {
+        SimulationComponentPayload::Rpo(PyRpoResult::from_response(response.clone()))
+    })
+}
+
+fn convert_component_payload(output: &ComponentOutput) -> Option<SimulationComponentPayload> {
+    COMPONENT_PAYLOAD_CONVERTERS
+        .iter()
+        .find_map(|converter| converter(output))
 }
 
 #[pyclass(name = "SimulationComponentOutput", frozen, skip_from_py_object)]
@@ -526,11 +549,7 @@ impl SpacecraftSimulationResult {
     fn from_core(run: &native_core::simulation::SpacecraftRun) -> PyResult<Self> {
         let mut components = BTreeMap::new();
         for (id, output) in run.components() {
-            let payload = if let Some(response) = output.payload::<AocsSimulationResponse>() {
-                SimulationComponentPayload::Adcs(PyAdcsResult::from_response(response.clone()))
-            } else if let Some(response) = output.payload::<RpoSimulationResponse>() {
-                SimulationComponentPayload::Rpo(PyRpoResult::from_response(response.clone()))
-            } else {
+            let Some(payload) = convert_component_payload(output) else {
                 continue;
             };
             components.insert(
