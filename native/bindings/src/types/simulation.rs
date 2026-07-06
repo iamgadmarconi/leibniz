@@ -209,12 +209,12 @@ impl SimulationSpacecraft {
 }
 
 #[derive(Debug, Clone)]
-enum SimulationComponentOutput {
+enum SimulationComponentPayload {
     Adcs(PyAdcsResult),
     Rpo(PyRpoResult),
 }
 
-impl SimulationComponentOutput {
+impl SimulationComponentPayload {
     fn to_py(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match self {
             Self::Adcs(result) => Ok(Py::new(py, result.clone())?.into_any()),
@@ -225,6 +225,61 @@ impl SimulationComponentOutput {
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let output = self.to_py(py)?;
         Ok(output.bind(py).call_method0("to_dict")?.unbind())
+    }
+}
+
+#[pyclass(name = "SimulationComponentOutput", frozen, skip_from_py_object)]
+#[derive(Debug, Clone)]
+pub struct SimulationComponentOutput {
+    id: String,
+    kind: String,
+    channel: String,
+    payload_type: String,
+    payload: SimulationComponentPayload,
+}
+
+#[pymethods]
+impl SimulationComponentOutput {
+    #[getter]
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    #[getter]
+    fn kind(&self) -> String {
+        self.kind.clone()
+    }
+
+    #[getter]
+    fn channel(&self) -> String {
+        self.channel.clone()
+    }
+
+    #[getter]
+    fn payload_type(&self) -> String {
+        self.payload_type.clone()
+    }
+
+    #[getter]
+    fn payload(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.payload.to_py(py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("id", self.id.clone())?;
+        d.set_item("kind", self.kind.clone())?;
+        d.set_item("channel", self.channel.clone())?;
+        d.set_item("payload_type", self.payload_type.clone())?;
+        d.set_item("payload", self.payload.to_dict(py)?)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SimulationComponentOutput(id={}, kind={}, channel={})",
+            self.id, self.kind, self.channel
+        )
     }
 }
 
@@ -338,8 +393,6 @@ pub struct SpacecraftSimulationResult {
     pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
     pub(crate) provider_cache_stats: Option<PyProviderCacheStats>,
     pub(crate) egm_cache_stats: Option<PyCacheStats>,
-    pub(crate) adcs: Option<PyAdcsResult>,
-    pub(crate) rpo: Option<PyRpoResult>,
     state_records: Vec<SimulationStateRecord>,
     components: BTreeMap<String, SimulationComponentOutput>,
 }
@@ -385,28 +438,24 @@ impl SpacecraftSimulationResult {
     }
 
     #[getter]
-    fn adcs(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match &self.adcs {
-            Some(result) => Ok(Py::new(py, result.clone())?.into_any()),
-            None => Ok(py.None()),
-        }
-    }
-
-    #[getter]
-    fn rpo(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match &self.rpo {
-            Some(result) => Ok(Py::new(py, result.clone())?.into_any()),
-            None => Ok(py.None()),
-        }
-    }
-
-    #[getter]
     fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let components = PyDict::new(py);
         for (id, output) in &self.components {
-            components.set_item(id, output.to_py(py)?)?;
+            components.set_item(id, Py::new(py, output.clone())?)?;
         }
         Ok(components)
+    }
+
+    fn component(&self, id: &str) -> Option<SimulationComponentOutput> {
+        self.components.get(id).cloned()
+    }
+
+    fn components_by_kind(&self, kind: &str) -> Vec<SimulationComponentOutput> {
+        self.components
+            .values()
+            .filter(|output| output.kind == kind)
+            .cloned()
+            .collect()
     }
 
     #[getter]
@@ -450,20 +499,6 @@ impl SpacecraftSimulationResult {
         } else {
             d.set_item("egm_cache_stats", py.None())?;
         }
-        if let Some(adcs) = &self.adcs {
-            let adcs = Py::new(py, adcs.clone())?;
-            let value = adcs.bind(py).call_method0("to_dict")?;
-            d.set_item("adcs", &value)?;
-        } else {
-            d.set_item("adcs", py.None())?;
-        }
-        if let Some(rpo) = &self.rpo {
-            let rpo = Py::new(py, rpo.clone())?;
-            let value = rpo.bind(py).call_method0("to_dict")?;
-            d.set_item("rpo", &value)?;
-        } else {
-            d.set_item("rpo", py.None())?;
-        }
         for (id, output) in &self.components {
             components.set_item(id, output.to_dict(py)?)?;
         }
@@ -490,22 +525,24 @@ impl SpacecraftSimulationResult {
 impl SpacecraftSimulationResult {
     fn from_core(run: &native_core::simulation::SpacecraftRun) -> PyResult<Self> {
         let mut components = BTreeMap::new();
-        let mut adcs = None;
-        let mut rpo = None;
         for (id, output) in run.components() {
-            if let Some(response) = output.payload::<AocsSimulationResponse>() {
-                let result = PyAdcsResult::from_response(response.clone());
-                if adcs.is_none() {
-                    adcs = Some(result.clone());
-                }
-                components.insert(id.clone(), SimulationComponentOutput::Adcs(result));
+            let payload = if let Some(response) = output.payload::<AocsSimulationResponse>() {
+                SimulationComponentPayload::Adcs(PyAdcsResult::from_response(response.clone()))
             } else if let Some(response) = output.payload::<RpoSimulationResponse>() {
-                let result = PyRpoResult::from_response(response.clone());
-                if rpo.is_none() {
-                    rpo = Some(result.clone());
-                }
-                components.insert(id.clone(), SimulationComponentOutput::Rpo(result));
-            }
+                SimulationComponentPayload::Rpo(PyRpoResult::from_response(response.clone()))
+            } else {
+                continue;
+            };
+            components.insert(
+                id.clone(),
+                SimulationComponentOutput {
+                    id: output.component_id().to_string(),
+                    kind: output.kind().as_str().to_string(),
+                    channel: output.channel().as_str().to_string(),
+                    payload_type: output.payload_type_name().to_string(),
+                    payload,
+                },
+            );
         }
 
         Ok(Self {
@@ -534,8 +571,6 @@ impl SpacecraftSimulationResult {
                 .into_iter()
                 .map(SimulationStateRecord::from_core)
                 .collect(),
-            adcs,
-            rpo,
             components,
         })
     }

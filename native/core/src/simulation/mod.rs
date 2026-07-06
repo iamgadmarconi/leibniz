@@ -29,11 +29,9 @@ pub use kernel::{
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
 
 use crate::{
-    adcs::AocsSimulationResponse,
     dynamics::{
         maneuvers::types::ManeuverPlan,
         propagation::{PropagationOptions, service::EventOutcome},
-        rpo::RpoSimulationResponse,
         trajectory::Trajectory,
     },
     mission::{
@@ -432,16 +430,6 @@ impl SpacecraftRun {
         self.state.egm_cache_stats()
     }
 
-    /// ADCS/AOCS telemetry for this object, when requested.
-    pub fn adcs(&self) -> Option<&AocsSimulationResponse> {
-        self.state.adcs()
-    }
-
-    /// RPO/guidance telemetry for this object, when requested.
-    pub fn rpo(&self) -> Option<&RpoSimulationResponse> {
-        self.state.rpo()
-    }
-
     /// Component outputs keyed by component id.
     pub fn components(&self) -> BTreeMap<String, &ComponentOutput> {
         self.state.components()
@@ -462,20 +450,6 @@ impl SpacecraftRun {
 }
 
 impl ObjectStateStore {
-    /// Recorded ADCS/AOCS telemetry, when an ADCS component produced one.
-    pub fn adcs(&self) -> Option<&AocsSimulationResponse> {
-        self.components()
-            .into_values()
-            .find_map(ComponentOutput::payload::<AocsSimulationResponse>)
-    }
-
-    /// Recorded RPO/guidance telemetry, when an RPO component produced one.
-    pub fn rpo(&self) -> Option<&RpoSimulationResponse> {
-        self.components()
-            .into_values()
-            .find_map(ComponentOutput::payload::<RpoSimulationResponse>)
-    }
-
     /// Borrow one component output payload by component id and concrete type.
     pub fn component_payload<T>(&self, id: &str) -> Option<&T>
     where
@@ -540,9 +514,9 @@ mod tests {
     use super::*;
     use crate::{
         adcs::{
-            AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
-            GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec,
-            WheelAllocatorConfig,
+            AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
+            EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
+            SensorSuiteSpec, WheelAllocatorConfig,
         },
         dynamics::{
             attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
@@ -970,7 +944,9 @@ mod tests {
             .spacecraft_by_id("sat-1")
             .expect("sat-1 result should be present");
         assert!(sat.trajectory().is_none());
-        let adcs = sat.adcs().expect("sat-1 should include ADCS output");
+        let adcs = sat
+            .component_payload::<AocsSimulationResponse>("adcs")
+            .expect("sat-1 should include ADCS output");
         assert_eq!(adcs.telemetry.times_s.len(), 61);
         assert_eq!(adcs.telemetry.wheel_count, 3);
         assert_eq!(
@@ -1205,19 +1181,17 @@ mod tests {
                 .payload::<AocsSimulationResponse>()
                 .is_some()
         );
-        let adcs = sat_1.adcs().expect("sat-1 should include ADCS output");
         let adcs_via_generic = sat_1
             .component_payload::<AocsSimulationResponse>("adcs")
             .expect("ADCS output should be available through generic component payload lookup");
-        assert_eq!(adcs_via_generic.telemetry.len(), adcs.telemetry.len());
         assert!(
             sat_1
                 .state()
                 .component_payload::<AocsSimulationResponse>("missing")
                 .is_none()
         );
-        assert_eq!(adcs.telemetry.len(), 61);
-        assert_eq!(adcs.nav.times_s.len(), 60);
+        assert_eq!(adcs_via_generic.telemetry.len(), 61);
+        assert_eq!(adcs_via_generic.nav.times_s.len(), 60);
         let adcs_samples = sat_1
             .state()
             .component_state_samples(StateChannel::Attitude, "adcs");
@@ -1338,7 +1312,7 @@ mod tests {
         assert_eq!(object_state_samples[0].time_s, 0.0);
         assert_eq!(object_state_samples[60].time_s, 60.0);
         let adcs = sat
-            .adcs()
+            .component_payload::<AocsSimulationResponse>("adcs")
             .expect("sat-adcs-only should include ADCS output");
         assert_eq!(adcs.telemetry.len(), 61);
         assert_eq!(adcs.nav.times_s.len(), 60);

@@ -364,7 +364,7 @@ pub fn run_adcs_component(request: AocsSimulationRequest) -> LeibnizResult<AocsS
     let ctx = Context::new(&spice, &bodies);
     let run = SimulationService::run(spec, ctx)?;
     run.spacecraft_by_id("adcs")
-        .and_then(|object| object.adcs())
+        .and_then(|object| object.component_payload::<AocsSimulationResponse>("adcs"))
         .cloned()
         .ok_or_else(|| LeibnizError::runtime("ADCS component produced no output"))
 }
@@ -390,7 +390,7 @@ pub fn run_rpo_component(request: RpoSimulationRequest) -> LeibnizResult<RpoSimu
     let ctx = Context::new(&spice, &bodies);
     let run = SimulationService::run(spec, ctx)?;
     run.spacecraft_by_id("rpo")
-        .and_then(|object| object.rpo())
+        .and_then(|object| object.component_payload::<RpoSimulationResponse>("rpo"))
         .cloned()
         .ok_or_else(|| LeibnizError::runtime("RPO component produced no output"))
 }

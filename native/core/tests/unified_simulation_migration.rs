@@ -1,8 +1,8 @@
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
-        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec,
-        WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
+        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
+        SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
@@ -303,7 +303,7 @@ fn mixed_propagation_and_adcs_outputs_share_one_simulation_service() -> LeibnizR
         2
     );
     let adcs = spacecraft_run
-        .adcs()
+        .component_payload::<AocsSimulationResponse>("adcs")
         .expect("mixed propagation+ADCS run should carry ADCS output");
     assert_eq!(adcs.telemetry.len(), 61);
     assert_eq!(adcs.nav.times_s.len(), 60);

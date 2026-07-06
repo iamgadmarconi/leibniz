@@ -384,19 +384,29 @@ mod tests {
         assert_eq!(output.json["operation"], "simulate");
         assert_eq!(output.json["spacecraft_count"], 3);
         assert_eq!(output.json["time_grid_s"], json!([0.0, 6.0]));
-        assert!(output.json["spacecraft"][0]["adcs"].is_object());
-        assert!(output.json["spacecraft"][0]["rpo"].is_null());
-        assert!(output.json["spacecraft"][1]["adcs"].is_null());
-        assert!(output.json["spacecraft"][1]["rpo"].is_object());
-        assert!(output.json["spacecraft"][2]["adcs"].is_null());
-        assert!(output.json["spacecraft"][2]["rpo"].is_null());
-        assert!(output.json["spacecraft"][0]["components"]["adcs"].is_object());
-        assert!(output.json["spacecraft"][1]["components"]["rpo"].is_object());
-        assert_eq!(output.json["spacecraft"][0]["adcs"]["tick_count"], json!(3));
-        assert_eq!(
-            output.json["spacecraft"][1]["rpo"]["outcome"],
-            json!("span_complete")
+        for object in output.json["spacecraft"].as_array().unwrap() {
+            let object = object.as_object().unwrap();
+            assert!(
+                !object.contains_key("adcs") && !object.contains_key("rpo"),
+                "component-specific projections must not be emitted at spacecraft result scope"
+            );
+        }
+        let adcs_component = &output.json["spacecraft"][0]["components"]["adcs"];
+        let rpo_component = &output.json["spacecraft"][1]["components"]["rpo"];
+        assert_eq!(adcs_component["id"], json!("adcs"));
+        assert_eq!(adcs_component["kind"], json!("adcs"));
+        assert_eq!(adcs_component["channel"], json!("attitude"));
+        assert!(
+            adcs_component["payload_type"]
+                .as_str()
+                .unwrap()
+                .contains("AocsSimulationResponse")
         );
+        assert_eq!(adcs_component["payload"]["tick_count"], json!(3));
+        assert_eq!(rpo_component["id"], json!("rpo"));
+        assert_eq!(rpo_component["kind"], json!("rpo"));
+        assert_eq!(rpo_component["channel"], json!("relative_motion"));
+        assert_eq!(rpo_component["payload"]["outcome"], json!("span_complete"));
 
         let rows = output.rows.expect("simulate emits mixed rows");
         assert!(
@@ -412,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn run_derives_adcs_projection_from_component_kind_not_component_id() {
+    fn run_preserves_component_identity_as_generic_output_key() {
         let spice = NullSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
@@ -422,8 +432,16 @@ mod tests {
         let output = run(spec, ctx, Backend::AnalyticOnly)
             .expect("custom-id ADCS component simulate run should succeed");
 
-        assert!(output.json["spacecraft"][0]["adcs"].is_object());
-        assert!(output.json["spacecraft"][0]["components"]["body-loop"].is_object());
+        assert!(
+            !output.json["spacecraft"][0]
+                .as_object()
+                .unwrap()
+                .contains_key("adcs")
+        );
+        let component = &output.json["spacecraft"][0]["components"]["body-loop"];
+        assert_eq!(component["id"], json!("body-loop"));
+        assert_eq!(component["kind"], json!("adcs"));
+        assert_eq!(component["payload"]["tick_count"], json!(3));
         assert!(output.json["spacecraft"][0]["components"]["adcs"].is_null());
 
         let rows = output.rows.expect("simulate emits mixed rows");

@@ -207,7 +207,7 @@ fn run_embedded_adcs_component(
     let spec = SimulationSpec::new(scenario, vec![object], options)?;
     let run = SimulationService::run(spec, ctx)?;
     run.spacecraft_by_id("assessed-spacecraft")
-        .and_then(|object| object.adcs())
+        .and_then(|object| object.component_payload::<AocsSimulationResponse>("adcs"))
         .cloned()
         .ok_or_else(|| {
             native_core::runtime::errors::LeibnizError::runtime(
