@@ -74,8 +74,7 @@ def _simulation_run(spacecraft_entries, *, num_points: int = 2):
                 id=spacecraft_id,
                 trajectory=_native_response(num_points).trajectory,
                 maneuver_report=None,
-                adcs=None,
-                rpo=None,
+                components={},
             )
         )
     return simulation_api.SimulationRun(SimpleNamespace(spacecraft=native_items))

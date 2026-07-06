@@ -25,7 +25,7 @@ use native_core::{
         trajectory::Trajectory,
     },
     environment::frames::{Frame, FrameOrigin},
-    simulation::{ComponentKind, ComponentOutput, SimulationRun},
+    simulation::{ComponentOutput, SimulationRun},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -64,15 +64,24 @@ pub struct SpacecraftRunDto {
     /// Per-term acceleration diagnostics, when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accel_diagnostics: Option<AccelDiagnosticsDto>,
-    /// ADCS/AOCS component telemetry, when this object included ADCS.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adcs: Option<Value>,
-    /// RPO/guidance component telemetry, when this object included RPO.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rpo: Option<Value>,
     /// Component telemetry keyed by component id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub components: BTreeMap<String, Value>,
+}
+
+/// Generic component output envelope keyed by component id.
+#[derive(Debug, Serialize)]
+pub struct ComponentOutputDto {
+    /// Stable component id from the request.
+    pub id: String,
+    /// Stable component family.
+    pub kind: &'static str,
+    /// Primary state channel written by this output.
+    pub channel: &'static str,
+    /// Rust payload type stored by the kernel.
+    pub payload_type: String,
+    /// Component-native serialized output payload.
+    pub payload: Value,
 }
 
 /// Mirror of a [`Trajectory`]: times, per-sample state rows, frame and metadata.
@@ -324,7 +333,7 @@ fn build_component_output(
     component: &ComponentOutput,
     rows: &mut Vec<Value>,
 ) -> Result<Value, CliError> {
-    let output = if let Some(response) = component.payload::<AocsSimulationResponse>() {
+    let payload = if let Some(response) = component.payload::<AocsSimulationResponse>() {
         adcs::build_adcs_output(response.clone())?
     } else if let Some(response) = component.payload::<RpoSimulationResponse>() {
         rpo::build_rpo_output(response.clone())?
@@ -335,7 +344,15 @@ fn build_component_output(
             component.payload_type_name()
         )));
     };
-    nested_component_output(spacecraft_id, component_id, output, rows)
+    let payload = nested_component_output(spacecraft_id, component_id, payload, rows)?;
+    serde_json::to_value(ComponentOutputDto {
+        id: component.component_id().to_string(),
+        kind: component.kind().as_str(),
+        channel: component.channel().as_str(),
+        payload_type: component.payload_type_name().to_string(),
+        payload,
+    })
+    .map_err(CliError::from)
 }
 
 /// Build the canonical `simulate` output from a unified core run.
@@ -350,39 +367,16 @@ pub fn build_simulation_output(run: SimulationRun) -> Result<OperationOutput, Cl
             rows.extend(trajectory_rows(Some(&id), trajectory));
         }
         let mut components = BTreeMap::new();
-        let mut adcs_projection = None;
-        let mut adcs_projection_count = 0_usize;
-        let mut rpo_projection = None;
-        let mut rpo_projection_count = 0_usize;
         for (component_id, component) in object.components() {
             let value = build_component_output(&id, &component_id, component, &mut rows)?;
-            match component.kind() {
-                ComponentKind::Adcs => {
-                    adcs_projection_count += 1;
-                    adcs_projection.get_or_insert_with(|| value.clone());
-                }
-                ComponentKind::Rpo => {
-                    rpo_projection_count += 1;
-                    rpo_projection.get_or_insert_with(|| value.clone());
-                }
-                _ => {}
-            }
             components.insert(component_id.clone(), value);
         }
-        let adcs = (adcs_projection_count == 1)
-            .then_some(adcs_projection)
-            .flatten();
-        let rpo = (rpo_projection_count == 1)
-            .then_some(rpo_projection)
-            .flatten();
         spacecraft.push(SpacecraftRunDto {
             id,
             trajectory,
             event: object.event().map(event_dto),
             maneuver_report: object.maneuver_report().map(maneuver_report_dto),
             accel_diagnostics: object.accel_diagnostics().map(accel_diagnostics_dto),
-            adcs,
-            rpo,
             components,
         });
     }

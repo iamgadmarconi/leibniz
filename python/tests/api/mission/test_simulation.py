@@ -169,16 +169,14 @@ class _DummyNativeSpacecraftResult:
         self.id = spacecraft_id
         self.trajectory = trajectory
         self.maneuver_report = maneuver_report
-        self.adcs = None
-        self.rpo = None
+        self.components = {}
 
     def to_dict(self):
         return {
             "id": self.id,
             "trajectory": self.trajectory,
             "maneuver_report": self.maneuver_report,
-            "adcs": self.adcs,
-            "rpo": self.rpo,
+            "components": {},
         }
 
 
@@ -355,8 +353,9 @@ class TestSimulationRun:
         assert isinstance(run, SimulationRun)
         assert list(run.keys()) == ["sat"]
         assert run["sat"].trajectory.n_points == 100
-        assert run["sat"].adcs is None
-        assert run["sat"].rpo is None
+        assert run["sat"].components == {}
+        assert not hasattr(run["sat"], "adcs")
+        assert not hasattr(run["sat"], "rpo")
         assert not hasattr(run["sat"], "comms")
 
     def test_multi_spacecraft_returns_each_mixed_output(self):
@@ -436,13 +435,20 @@ class TestSimulationRun:
 
         sat = run["sat"]
         assert sat.trajectory.n_points == 2
-        assert sat.adcs is not None
-        assert sat.adcs.seed == 11
-        assert sat.adcs.times_s.shape == (61,)
+        component = sat.component("body-loop")
+        assert component is not None
+        assert component.id == "body-loop"
+        assert component.kind == "adcs"
+        assert component.channel == "attitude"
+        assert component.payload.seed == 11
+        assert component.payload.times_s.shape == (61,)
         assert "adcs" not in sat.components
-        assert sat.components["body-loop"].seed == sat.adcs.seed
-        assert run.to_dict()["spacecraft"][0]["adcs"]["seed"] == 11
-        assert run.to_dict()["spacecraft"][0]["components"]["body-loop"]["seed"] == 11
+        assert sat.components["body-loop"].payload.seed == 11
+        assert sat.components_by_kind("adcs")[0].id == "body-loop"
+        serialized = run.to_dict()["spacecraft"][0]
+        assert "adcs" not in serialized
+        assert serialized["components"]["body-loop"]["kind"] == "adcs"
+        assert serialized["components"]["body-loop"]["payload"]["seed"] == 11
 
     def test_run_exposes_generic_state_record_index(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())

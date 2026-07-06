@@ -114,14 +114,12 @@ def _dummy_native_simulation_run(ids: list[str], num_points: int = 2):
                 id=spacecraft_id,
                 trajectory=trajectory,
                 maneuver_report=None,
-                adcs=None,
-                rpo=None,
+                components={},
                 to_dict=lambda spacecraft_id=spacecraft_id: {
                     "id": spacecraft_id,
                     "trajectory": trajectory.to_dict(),
                     "maneuver_report": None,
-                    "adcs": None,
-                    "rpo": None,
+                    "components": {},
                 },
             )
             for spacecraft_id in ids

@@ -1,8 +1,8 @@
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
-        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec,
-        WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
+        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
+        SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
@@ -11,9 +11,9 @@ use native_core::{
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
         rpo::{
             RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig, RpoExitRule,
-            RpoPhaseSpec, RpoRunOutcome, RpoSimulationRequest, RpoTargetAttitudeConfig,
-            RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode, TranslationalCommand,
-            TranslationalGuidanceConfig,
+            RpoPhaseSpec, RpoRunOutcome, RpoSimulationRequest, RpoSimulationResponse,
+            RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode,
+            TranslationalCommand, TranslationalGuidanceConfig,
         },
     },
     environment::{bodies::BodyRegistry, spice::SpiceBackend},
@@ -925,7 +925,7 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_adcs() ->
         adcs_run.object_state_samples()[60].state.time()
     );
     let adcs = adcs_run
-        .adcs()
+        .component_payload::<AocsSimulationResponse>("adcs")
         .expect("mixed orbit+ADCS spacecraft should carry ADCS output");
     assert_eq!(adcs.telemetry.len(), 61);
     assert_eq!(adcs.nav.times_s.len(), 60);
@@ -1041,7 +1041,9 @@ fn mixed_adcs_uses_authoritative_object_state_without_private_truth_propagation(
     }
 
     let final_object_state = object_state_samples[60].state.to_state_vector();
-    let adcs = sat.adcs().expect("sat-adcs should include ADCS output");
+    let adcs = sat
+        .component_payload::<AocsSimulationResponse>("adcs")
+        .expect("sat-adcs should include ADCS output");
     assert_eq!(
         adcs.final_state_flat, final_object_state,
         "ADCS final response should use the trajectory-produced terminal object state"
@@ -1087,7 +1089,7 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
         rpo_run.object_state_samples()[30].state.time()
     );
     let rpo = rpo_run
-        .rpo()
+        .component_payload::<RpoSimulationResponse>("rpo")
         .expect("mixed orbit+RPO spacecraft should carry RPO output");
     assert_eq!(rpo.seed, RPO_SEED);
     assert_eq!(rpo.outcome, RpoRunOutcome::SpanComplete);
@@ -1145,7 +1147,7 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
 
     let parallel_rpo = default_parallel
         .spacecraft_by_id("sat-rpo")
-        .and_then(|spacecraft| spacecraft.rpo())
+        .and_then(|spacecraft| spacecraft.component_payload::<RpoSimulationResponse>("rpo"))
         .expect("parallel lane result should carry RPO output");
     assert_eq!(parallel_rpo.telemetry.times_s, rpo.telemetry.times_s);
     assert_eq!(parallel_rpo.outcome, rpo.outcome);
@@ -1191,7 +1193,7 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
     );
     assert_eq!(rpo_run.object_state_samples().len(), 31);
     let rpo = rpo_run
-        .rpo()
+        .component_payload::<RpoSimulationResponse>("rpo")
         .expect("object-sourced RPO spacecraft should carry RPO output");
     assert_eq!(rpo.seed, RPO_SEED);
     assert_eq!(rpo.outcome, RpoRunOutcome::SpanComplete);
@@ -1253,7 +1255,9 @@ fn mixed_rpo_uses_authoritative_object_state_without_private_truth_propagation()
     }
 
     let final_object_state = object_state_samples[30].state.to_state_vector();
-    let rpo = rpo_run.rpo().expect("sat-rpo should include RPO output");
+    let rpo = rpo_run
+        .component_payload::<RpoSimulationResponse>("rpo")
+        .expect("sat-rpo should include RPO output");
     assert_eq!(
         rpo.final_chaser_state_flat, final_object_state,
         "RPO final response should use the trajectory-produced terminal object state"
@@ -1291,7 +1295,7 @@ fn mixed_rpo_impulsive_commands_are_realized_by_trajectory_lane() -> LeibnizResu
     );
 
     let rpo = impulsive_run
-        .rpo()
+        .component_payload::<RpoSimulationResponse>("rpo")
         .expect("sat-rpo should include RPO output");
     assert!(
         rpo.burns
@@ -1371,11 +1375,11 @@ fn spacecraft_sourced_rpo_consumes_target_trajectory_intervals_at_runtime() -> L
 
     let nominal_rpo = nominal
         .spacecraft_by_id("sat-rpo")
-        .and_then(|spacecraft| spacecraft.rpo())
+        .and_then(|spacecraft| spacecraft.component_payload::<RpoSimulationResponse>("rpo"))
         .expect("nominal RPO output should be present");
     let maneuvered_rpo = maneuvered
         .spacecraft_by_id("sat-rpo")
-        .and_then(|spacecraft| spacecraft.rpo())
+        .and_then(|spacecraft| spacecraft.component_payload::<RpoSimulationResponse>("rpo"))
         .expect("maneuvered RPO output should be present");
     assert_eq!(
         maneuvered_rpo.telemetry.times_s,

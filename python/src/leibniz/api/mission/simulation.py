@@ -162,24 +162,27 @@ class SpacecraftSimulationResult:
         return self._native_result.egm_cache_stats
 
     @property
-    def adcs(self):
-        return self._native_result.adcs
-
-    @property
-    def rpo(self):
-        return self._native_result.rpo
-
-    @property
     def components(self) -> dict[str, object]:
         components = getattr(self._native_result, "components", None)
         if components is not None:
             return dict(components)
-        result: dict[str, object] = {}
-        if self.adcs is not None:
-            result["adcs"] = self.adcs
-        if self.rpo is not None:
-            result["rpo"] = self.rpo
-        return result
+        return {}
+
+    def component(self, component_id: str) -> object | None:
+        component = getattr(self._native_result, "component", None)
+        if component is not None:
+            return component(component_id)
+        return self.components.get(component_id)
+
+    def components_by_kind(self, kind: str) -> list[object]:
+        components_by_kind = getattr(self._native_result, "components_by_kind", None)
+        if components_by_kind is not None:
+            return list(components_by_kind(kind))
+        return [
+            component
+            for component in self.components.values()
+            if getattr(component, "kind", None) == kind
+        ]
 
     @property
     def state_records(self) -> list[object]:
