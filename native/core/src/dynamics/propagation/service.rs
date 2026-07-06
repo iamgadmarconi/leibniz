@@ -35,6 +35,7 @@ use crate::{
         trajectory::{Trajectory, TrajectoryMetadata},
     },
     environment::frames::FrameOrigin,
+    mission::spacecraft::SpacecraftState,
     runtime::{
         context::Context,
         errors::LeibnizResult,
@@ -146,6 +147,17 @@ pub struct PropagationResponse {
     pub provider_cache_stats: ProviderCacheStats,
     /// Cache statistics for the EGM gravity-coefficient cache.
     pub egm_cache_stats: CacheStats,
+}
+
+/// One propagation state sample emitted by an incremental simulation lane.
+#[derive(Debug, Clone)]
+pub struct PropagationTickSample {
+    /// Monotonic sample index assigned by the lane runtime.
+    pub sample_index: usize,
+    /// Simulation time for the sample, seconds.
+    pub time_s: f64,
+    /// Typed spacecraft state materialized at `time_s`.
+    pub state: SpacecraftState,
 }
 
 // ── Internal command types ──────────────────────────────────────────────────
@@ -403,45 +415,349 @@ impl PropagationService {
                     .set_maneuver_report(build_maneuver_report(&execution_plan, &command_outcomes));
             }
 
-            // Collect diagnostics
-            if diagnostics.return_accel_diagnostics {
-                if let Some(stitched) = stitch_for_diagnostics(builder.segments()) {
-                    if let Some(diag) = super::diagnostics::collect_requested_accel_diagnostics(
-                        diagnostics,
-                        &stitched,
-                        dynamics.model.as_ref(),
-                    ) {
-                        builder.set_diagnostics(diag);
-                    }
-                }
-            }
-
-            // Build metadata, frame, and assemble response
-            let ctx = dynamics.model.context();
-            let metadata = TrajectoryMetadata {
-                epoch_et,
-                state_layout: ctx.state_layout,
-                accepted_steps: 0,
-                rejected_steps: 0,
-            };
-            let frame = super::response::build_frame_from_context(&ctx, origin);
-            let mut response = builder.build(metadata, frame, ctx.units)?;
-
-            if matches!(
+            finalize_response_from_builder(
+                builder,
+                diagnostics,
                 output_sampling,
-                crate::dynamics::propagation::options::OutputSampling::RequestedGrid
-            ) && super::response::should_resample_maneuver_output_to_grid(
-                &response.trajectory,
                 &t_eval,
+                &dynamics,
+                epoch_et,
+                origin,
+            )
+        })
+    }
+}
+
+fn finalize_response_from_builder(
+    mut builder: ResponseBuilder,
+    diagnostics: super::diagnostics::DiagnosticsOptions,
+    output_sampling: crate::dynamics::propagation::options::OutputSampling,
+    t_eval: &[f64],
+    dynamics: &PreparedDynamics<'_>,
+    epoch_et: Option<f64>,
+    origin: PreparedFrameOrigin,
+) -> LeibnizResult<PropagationResponse> {
+    if diagnostics.return_accel_diagnostics {
+        if let Some(stitched) = stitch_for_diagnostics(builder.segments()) {
+            if let Some(diag) = super::diagnostics::collect_requested_accel_diagnostics(
+                diagnostics,
+                &stitched,
+                dynamics.model.as_ref(),
             ) {
-                response.trajectory = response.trajectory.sample_at(&t_eval)?;
+                builder.set_diagnostics(diag);
             }
-            response.provider_cache_stats = dynamics
-                .environment
-                .as_ref()
-                .map(|env| env.cache_stats())
-                .unwrap_or_default();
-            Ok(response)
+        }
+    }
+
+    let ctx = dynamics.model.context();
+    let metadata = TrajectoryMetadata {
+        epoch_et,
+        state_layout: ctx.state_layout,
+        accepted_steps: 0,
+        rejected_steps: 0,
+    };
+    let frame = super::response::build_frame_from_context(&ctx, origin);
+    let mut response = builder.build(metadata, frame, ctx.units)?;
+
+    if matches!(
+        output_sampling,
+        crate::dynamics::propagation::options::OutputSampling::RequestedGrid
+    ) && super::response::should_resample_maneuver_output_to_grid(&response.trajectory, t_eval)
+    {
+        response.trajectory = response.trajectory.sample_at(t_eval)?;
+    }
+    response.provider_cache_stats = dynamics
+        .environment
+        .as_ref()
+        .map(|env| env.cache_stats())
+        .unwrap_or_default();
+    Ok(response)
+}
+
+/// Runtime adapter used by the simulation kernel to advance propagation as a
+/// lane component instead of forcing every trajectory to run as one batch.
+pub struct PropagationLaneRuntime {
+    mode: PropagationLaneRuntimeMode,
+    next_sample_index: usize,
+    last_sample_time_s: Option<f64>,
+}
+
+enum PropagationLaneRuntimeMode {
+    Incremental(IncrementalPropagationLane),
+    Batch(BatchPropagationLane),
+}
+
+impl PropagationLaneRuntime {
+    /// Build a lane runtime from an already prepared propagation.
+    ///
+    /// Nominal coasts use the incremental path. Propagations that still rely
+    /// on command-queue or rigid-body handoff semantics are kept behind the
+    /// compatibility batch path until those lower-level semantics are exposed
+    /// as resumable runtime state.
+    pub fn new(prepared: PreparedPropagation<'static>) -> Self {
+        let mode = if IncrementalPropagationLane::supports(&prepared) {
+            PropagationLaneRuntimeMode::Incremental(IncrementalPropagationLane::new(prepared))
+        } else {
+            PropagationLaneRuntimeMode::Batch(BatchPropagationLane::new(prepared))
+        };
+        Self {
+            mode,
+            next_sample_index: 0,
+            last_sample_time_s: None,
+        }
+    }
+
+    /// Runtime end time, seconds.
+    pub fn t_end_s(&self) -> f64 {
+        match &self.mode {
+            PropagationLaneRuntimeMode::Incremental(runtime) => runtime.t_end_s(),
+            PropagationLaneRuntimeMode::Batch(runtime) => runtime.t_end_s(),
+        }
+    }
+
+    /// Advance propagation state to `time_s` and return a newly emitted sample.
+    ///
+    /// Repeated calls for the same time are idempotent and return `Ok(None)`.
+    pub fn advance_to(&mut self, time_s: f64) -> LeibnizResult<Option<PropagationTickSample>> {
+        if self
+            .last_sample_time_s
+            .is_some_and(|previous| (time_s - previous).abs() <= 1.0e-12)
+        {
+            return Ok(None);
+        }
+
+        let state = match &mut self.mode {
+            PropagationLaneRuntimeMode::Incremental(runtime) => runtime.advance_to(time_s)?,
+            PropagationLaneRuntimeMode::Batch(runtime) => runtime.state_at(time_s)?,
+        };
+        let sample = PropagationTickSample {
+            sample_index: self.next_sample_index,
+            time_s,
+            state,
+        };
+        self.next_sample_index += 1;
+        self.last_sample_time_s = Some(time_s);
+        Ok(Some(sample))
+    }
+
+    /// Advance to the terminal time and return the terminal sample if it has
+    /// not already been emitted.
+    pub fn advance_to_end(&mut self) -> LeibnizResult<Option<PropagationTickSample>> {
+        self.advance_to(self.t_end_s())
+    }
+
+    /// Finish propagation and assemble the public response.
+    pub fn finish(self) -> LeibnizResult<PropagationResponse> {
+        match self.mode {
+            PropagationLaneRuntimeMode::Incremental(runtime) => runtime.finish(),
+            PropagationLaneRuntimeMode::Batch(runtime) => runtime.finish(),
+        }
+    }
+}
+
+struct IncrementalPropagationLane {
+    current_state: Vec<f64>,
+    current_time_s: f64,
+    t_start_s: f64,
+    t_end_s: f64,
+    requested_t_eval: Vec<f64>,
+    integrator: IntegratorConfig,
+    dynamics: PreparedDynamics<'static>,
+    diagnostics: super::diagnostics::DiagnosticsOptions,
+    output_sampling: crate::dynamics::propagation::options::OutputSampling,
+    epoch_et: Option<f64>,
+    origin: PreparedFrameOrigin,
+    dispatcher: EventDispatcher,
+    builder: ResponseBuilder,
+    next_segment_index: usize,
+    steps_per_segment: usize,
+    stopped: bool,
+}
+
+impl IncrementalPropagationLane {
+    fn supports(prepared: &PreparedPropagation<'_>) -> bool {
+        prepared.execution_plan.is_empty()
+            && prepared.attitude_commands.is_none()
+            && prepared.rigid_body_layout.is_none()
+    }
+
+    fn new(prepared: PreparedPropagation<'static>) -> Self {
+        let PreparedPropagation {
+            y0,
+            t_eval,
+            integrator,
+            event,
+            event_options,
+            dynamics,
+            diagnostics,
+            output_sampling,
+            execution_plan: _,
+            epoch_et,
+            origin,
+            attitude_commands: _,
+            rigid_body_layout: _,
+        } = prepared;
+        let t_start_s = t_eval[0];
+        let t_end_s = t_eval[t_eval.len() - 1];
+        let steps_per_segment = t_eval.len().max(2);
+        let locators: Vec<EventLocator> = event.into_iter().collect();
+        let dispatcher = EventDispatcher::new(locators, event_options).with_refined_events(true);
+        Self {
+            current_state: y0,
+            current_time_s: t_start_s,
+            t_start_s,
+            t_end_s,
+            requested_t_eval: t_eval,
+            integrator,
+            dynamics,
+            diagnostics,
+            output_sampling,
+            epoch_et,
+            origin,
+            dispatcher,
+            builder: ResponseBuilder::new(),
+            next_segment_index: 0,
+            steps_per_segment,
+            stopped: false,
+        }
+    }
+
+    fn t_end_s(&self) -> f64 {
+        self.t_end_s
+    }
+
+    fn advance_to(&mut self, time_s: f64) -> LeibnizResult<SpacecraftState> {
+        if time_s < self.t_start_s - 1.0e-12 || time_s > self.t_end_s + 1.0e-12 {
+            return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                "propagation lane sample time {time_s} s is outside [{}, {}] s",
+                self.t_start_s, self.t_end_s
+            )));
+        }
+
+        if !self.stopped && time_s > self.current_time_s + 1.0e-12 {
+            let (state, arrived_time, terminal_hit) = coast_to(
+                self.dynamics.model.as_ref(),
+                &self.current_state,
+                self.current_time_s,
+                time_s,
+                &self.requested_t_eval,
+                self.integrator,
+                self.steps_per_segment,
+                &self.dispatcher,
+                &mut self.builder,
+                &mut self.next_segment_index,
+            )?;
+            self.current_state = state;
+            self.current_time_s = arrived_time;
+            self.stopped = terminal_hit;
+        }
+
+        self.materialize_state_at(time_s)
+    }
+
+    fn finish(mut self) -> LeibnizResult<PropagationResponse> {
+        if !self.stopped && self.current_time_s < self.t_end_s - 1.0e-12 {
+            let (state, arrived_time, terminal_hit) = coast_to(
+                self.dynamics.model.as_ref(),
+                &self.current_state,
+                self.current_time_s,
+                self.t_end_s,
+                &self.requested_t_eval,
+                self.integrator,
+                self.steps_per_segment,
+                &self.dispatcher,
+                &mut self.builder,
+                &mut self.next_segment_index,
+            )?;
+            self.current_state = state;
+            self.current_time_s = arrived_time;
+            self.stopped = terminal_hit;
+        }
+
+        finalize_response_from_builder(
+            self.builder,
+            self.diagnostics,
+            self.output_sampling,
+            &self.requested_t_eval,
+            &self.dynamics,
+            self.epoch_et,
+            self.origin,
+        )
+    }
+
+    fn materialize_state_at(&self, time_s: f64) -> LeibnizResult<SpacecraftState> {
+        let ctx = self.dynamics.model.context();
+        let metadata = TrajectoryMetadata {
+            epoch_et: self.epoch_et,
+            state_layout: ctx.state_layout,
+            accepted_steps: 0,
+            rejected_steps: 0,
+        };
+        let frame = super::response::build_frame_from_context(&ctx, self.origin.clone());
+        let trajectory = Trajectory::new_internal(
+            vec![time_s],
+            self.current_state.clone(),
+            self.current_state.len(),
+            frame,
+            ctx.units,
+            metadata,
+            None,
+        )?;
+        trajectory.typed_state_at_index(0)
+    }
+}
+
+struct BatchPropagationLane {
+    t_end_s: f64,
+    prepared: Option<PreparedPropagation<'static>>,
+    response: Option<PropagationResponse>,
+}
+
+impl BatchPropagationLane {
+    fn new(prepared: PreparedPropagation<'static>) -> Self {
+        let t_end_s = prepared.t_eval[prepared.t_eval.len() - 1];
+        Self {
+            t_end_s,
+            prepared: Some(prepared),
+            response: None,
+        }
+    }
+
+    fn t_end_s(&self) -> f64 {
+        self.t_end_s
+    }
+
+    fn ensure_response(&mut self) -> LeibnizResult<()> {
+        if self.response.is_none() {
+            let prepared = self.prepared.take().ok_or_else(|| {
+                crate::runtime::errors::LeibnizError::runtime(
+                    "batch propagation lane was executed more than once",
+                )
+            })?;
+            self.response = Some(PropagationService::run(prepared)?);
+        }
+        Ok(())
+    }
+
+    fn state_at(&mut self, time_s: f64) -> LeibnizResult<SpacecraftState> {
+        self.ensure_response()?;
+        self.response
+            .as_ref()
+            .ok_or_else(|| {
+                crate::runtime::errors::LeibnizError::runtime(
+                    "batch propagation response was not materialized",
+                )
+            })?
+            .trajectory
+            .state_at(time_s)
+    }
+
+    fn finish(mut self) -> LeibnizResult<PropagationResponse> {
+        self.ensure_response()?;
+        self.response.take().ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::runtime(
+                "batch propagation lane did not materialize a response",
+            )
         })
     }
 }

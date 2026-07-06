@@ -918,6 +918,26 @@ mod tests {
         assert_eq!(adcs_samples.len(), 60);
         assert_eq!(adcs_samples[0].sample_index, 1);
         assert_eq!(adcs_samples[0].time_s, 1.0);
+
+        let trajectory_records = sat_1
+            .state()
+            .history(&StateKey::trajectory_sample())
+            .expect("trajectory samples should be published through the generic state store");
+        assert_eq!(trajectory_records.len(), 61);
+        let last_tick_sample = match trajectory_records[59].value() {
+            StateValue::TrajectorySample(sample) => sample,
+            other => panic!("unexpected trajectory tick sample value: {other:?}"),
+        };
+        assert_eq!(last_tick_sample.sample_index, 59);
+        assert_eq!(last_tick_sample.time_s, 59.0);
+        assert_eq!(trajectory_records[59].provenance().tick_index, Some(59));
+        let final_sample = match trajectory_records[60].value() {
+            StateValue::TrajectorySample(sample) => sample,
+            other => panic!("unexpected final trajectory sample value: {other:?}"),
+        };
+        assert_eq!(final_sample.sample_index, 60);
+        assert_eq!(final_sample.time_s, 60.0);
+        assert_eq!(trajectory_records[60].provenance().tick_index, None);
     }
 
     #[test]

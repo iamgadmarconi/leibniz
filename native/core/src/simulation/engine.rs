@@ -22,8 +22,7 @@ use crate::{
     dynamics::{
         maneuvers::types::ManeuverPlan,
         propagation::{
-            PreparedPropagation, PropagationOptions, PropagationRequest, PropagationResponse,
-            PropagationService,
+            PropagationLaneRuntime, PropagationOptions, PropagationRequest, PropagationService,
         },
         rpo::simulation::{RpoComponentCompiler, RpoLaneRuntime},
     },
@@ -265,9 +264,7 @@ fn validate_output_samples_on_control_grid(
 
 struct TrajectoryComponent {
     contract: ComponentContract,
-    prepared: Option<PreparedPropagation<'static>>,
-    response: Option<PropagationResponse>,
-    published_samples: usize,
+    runtime: Option<PropagationLaneRuntime>,
 }
 
 impl TrajectoryComponent {
@@ -284,6 +281,7 @@ impl TrajectoryComponent {
         let request = PropagationRequest::new_shared(spacecraft, initial_state, scenario, options)?
             .with_plan(maneuver_plan);
         let prepared = PropagationService::prepare_with_context(request, ctx)?;
+        let runtime = PropagationLaneRuntime::new(prepared);
         let cadence = match clock.control_dt_s() {
             Some(dt_s) => ComponentCadence::ControlTick {
                 dt_s,
@@ -305,46 +303,8 @@ impl TrajectoryComponent {
                     StateChannel::Diagnostics,
                 ],
             ),
-            prepared: Some(prepared),
-            response: None,
-            published_samples: 0,
+            runtime: Some(runtime),
         })
-    }
-
-    fn ensure_response(&mut self) -> LeibnizResult<()> {
-        if self.response.is_none() {
-            let prepared = self.prepared.take().ok_or_else(|| {
-                LeibnizError::runtime(
-                    "trajectory component was executed more than once in one lane",
-                )
-            })?;
-            self.response = Some(PropagationService::run(prepared)?);
-        }
-        Ok(())
-    }
-
-    fn publish_samples_through(
-        &mut self,
-        through_time_s: f64,
-        writes: &mut StateUnitOfWork,
-    ) -> LeibnizResult<()> {
-        self.ensure_response()?;
-        let response = self
-            .response
-            .as_ref()
-            .ok_or_else(|| LeibnizError::runtime("trajectory response was not materialized"))?;
-        let trajectory = &response.trajectory;
-        while self.published_samples < trajectory.n_points() {
-            let sample_index = self.published_samples;
-            let sample_time_s = trajectory.times()[sample_index];
-            if sample_time_s > through_time_s + CLOCK_ENDPOINT_TOL_S {
-                break;
-            }
-            let state = trajectory.typed_state_at_index(sample_index)?;
-            writes.put_trajectory_sample(sample_index, sample_time_s, state);
-            self.published_samples += 1;
-        }
-        Ok(())
     }
 }
 
@@ -359,7 +319,12 @@ impl SimulationComponent for TrajectoryComponent {
         _state: &ObjectStateStore,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<bool> {
-        self.publish_samples_through(tick.time_s, writes)?;
+        let runtime = self.runtime.as_mut().ok_or_else(|| {
+            LeibnizError::runtime("trajectory component was executed after it was finalized")
+        })?;
+        if let Some(sample) = runtime.advance_to(tick.time_s)? {
+            writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample.state);
+        }
         Ok(true)
     }
 
@@ -368,16 +333,16 @@ impl SimulationComponent for TrajectoryComponent {
         _state: &ObjectStateStore,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<()> {
-        self.ensure_response()?;
-        let t_end_s = self
-            .response
-            .as_ref()
-            .and_then(|response| response.trajectory.times().last().copied())
-            .ok_or_else(|| LeibnizError::runtime("trajectory response has no samples"))?;
-        self.publish_samples_through(t_end_s, writes)?;
-        let response = self.response.take().ok_or_else(|| {
-            LeibnizError::runtime("trajectory component did not materialize a response")
+        let runtime = self.runtime.as_mut().ok_or_else(|| {
+            LeibnizError::runtime("trajectory component was finalized more than once")
         })?;
+        if let Some(sample) = runtime.advance_to_end()? {
+            writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample.state);
+        }
+        let runtime = self.runtime.take().ok_or_else(|| {
+            LeibnizError::runtime("trajectory component did not materialize a runtime")
+        })?;
+        let response = runtime.finish()?;
         writes.put_trajectory(response.trajectory);
         writes.put_event(response.event);
         writes.put_maneuver_report(response.maneuver_report);
