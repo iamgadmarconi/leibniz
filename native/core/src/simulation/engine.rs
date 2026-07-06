@@ -1511,6 +1511,8 @@ fn run_lanes(
     mut lanes: Vec<SpacecraftLane>,
     max_threads: Option<usize>,
 ) -> LeibnizResult<Vec<LaneOutput>> {
+    validate_lane_clocks(&lanes)?;
+    validate_component_cadences(&lanes)?;
     validate_component_dependencies(&lanes)?;
     match max_threads {
         Some(1) => run_lanes_sequential(&mut lanes)?,
@@ -1580,6 +1582,77 @@ fn scheduler_phases(lanes: &[SpacecraftLane]) -> Vec<SimulationPhase> {
     phases.sort();
     phases.dedup();
     phases
+}
+
+fn validate_lane_clocks(lanes: &[SpacecraftLane]) -> LeibnizResult<()> {
+    let Some(first) = lanes.first() else {
+        return Ok(());
+    };
+    for lane in lanes.iter().skip(1) {
+        if lane.clock.control_dt_s != first.clock.control_dt_s
+            || lane.clock.control_tick_count != first.clock.control_tick_count
+            || lane.clock.samples_s.as_ref() != first.clock.samples_s.as_ref()
+        {
+            return Err(LeibnizError::validation(format!(
+                "simulation engine: object '{}' uses a different simulation clock than object '{}'; all spacecraft lanes must share one time grid",
+                lane.id.as_str(),
+                first.id.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_component_cadences(lanes: &[SpacecraftLane]) -> LeibnizResult<()> {
+    for lane in lanes {
+        for contract in lane.component_contracts() {
+            validate_component_cadence(lane.id.as_str(), &lane.clock, contract)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_component_cadence(
+    object_id: &str,
+    clock: &SimulationClock,
+    contract: &ComponentContract,
+) -> LeibnizResult<()> {
+    match contract.cadence() {
+        ComponentCadence::Finalize => Ok(()),
+        ComponentCadence::OutputSample => {
+            if clock.control_dt_s().is_some() {
+                return Err(LeibnizError::validation(format!(
+                    "simulation engine: component '{}' on object '{}' declares output-sample cadence, but the simulation clock has a control grid; control-grid simulations require component cadence to match the shared control tick",
+                    contract.id(),
+                    object_id
+                )));
+            }
+            Ok(())
+        }
+        ComponentCadence::ControlTick { dt_s, tick_count } => {
+            let Some(clock_dt_s) = clock.control_dt_s() else {
+                return Err(LeibnizError::validation(format!(
+                    "simulation engine: component '{}' on object '{}' declares control-tick cadence, but the simulation clock has no control grid",
+                    contract.id(),
+                    object_id
+                )));
+            };
+            if (dt_s - clock_dt_s).abs() <= CLOCK_ENDPOINT_TOL_S
+                && tick_count == clock.control_tick_count()
+            {
+                return Ok(());
+            }
+            Err(LeibnizError::validation(format!(
+                "simulation engine: component '{}' on object '{}' declares control grid [dt={}, ticks={}], but simulation clock control grid is [dt={}, ticks={}]",
+                contract.id(),
+                object_id,
+                dt_s,
+                tick_count,
+                clock_dt_s,
+                clock.control_tick_count()
+            )))
+        }
+    }
 }
 
 fn validate_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult<()> {
@@ -2210,6 +2283,55 @@ mod tests {
         }
     }
 
+    struct CadenceProbe {
+        contract: ComponentContract,
+    }
+
+    impl CadenceProbe {
+        fn new(id: &str, cadence: ComponentCadence) -> Self {
+            Self {
+                contract: ComponentContract::new(
+                    id,
+                    ComponentKind::Extension,
+                    SimulationPhase::Trace,
+                    cadence,
+                    Vec::new(),
+                    vec![StateChannel::Diagnostics],
+                ),
+            }
+        }
+    }
+
+    impl SimulationComponent for CadenceProbe {
+        fn contract(&self) -> &ComponentContract {
+            &self.contract
+        }
+
+        fn tick(
+            &mut self,
+            context: SimulationTickContext<'_>,
+            writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<bool> {
+            let tick = context.tick();
+            writes.put_component_state_sample(
+                StateChannel::Diagnostics,
+                self.contract.id().to_string(),
+                tick.index,
+                tick.time_s,
+                vec![tick.time_s],
+            );
+            Ok(true)
+        }
+
+        fn finalize(
+            &mut self,
+            _state: &ObjectStateStore,
+            _writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<()> {
+            Ok(())
+        }
+    }
+
     fn test_interval_trajectory(
         start_time_s: f64,
         end_time_s: f64,
@@ -2253,6 +2375,14 @@ mod tests {
         }
     }
 
+    fn output_sample_clock() -> SimulationClock {
+        SimulationClock {
+            samples_s: Arc::from(vec![0.0, 60.0, 120.0].into_boxed_slice()),
+            control_dt_s: None,
+            control_tick_count: 0,
+        }
+    }
+
     fn test_lane(
         index: usize,
         id: &str,
@@ -2266,10 +2396,19 @@ mod tests {
         id: &str,
         components: Vec<Box<dyn SimulationComponent>>,
     ) -> LeibnizResult<SpacecraftLane> {
+        test_lane_with_clock(index, id, barrier_clock(), components)
+    }
+
+    fn test_lane_with_clock(
+        index: usize,
+        id: &str,
+        clock: SimulationClock,
+        components: Vec<Box<dyn SimulationComponent>>,
+    ) -> LeibnizResult<SpacecraftLane> {
         Ok(SpacecraftLane {
             index,
             id: SimulatedObjectId::new(id)?,
-            clock: barrier_clock(),
+            clock,
             components,
             state: ObjectStateStore::default(),
         })
@@ -2335,6 +2474,139 @@ mod tests {
             message.contains("producer phase Trace must not run after reader phase Guidance"),
             "unexpected error: {message}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn run_lanes_rejects_spacecraft_lanes_with_different_clocks() -> LeibnizResult<()> {
+        let lane_a = test_lane(
+            0,
+            "a",
+            Box::new(CadenceProbe::new(
+                "probe-a",
+                ComponentCadence::ControlTick {
+                    dt_s: 1.0,
+                    tick_count: 2,
+                },
+            )),
+        )?;
+        let lane_b = test_lane_with_clock(
+            1,
+            "b",
+            SimulationClock {
+                samples_s: Arc::from(vec![0.0, 3.0].into_boxed_slice()),
+                control_dt_s: Some(1.0),
+                control_tick_count: 3,
+            },
+            vec![Box::new(CadenceProbe::new(
+                "probe-b",
+                ComponentCadence::ControlTick {
+                    dt_s: 1.0,
+                    tick_count: 3,
+                },
+            ))],
+        )?;
+
+        let err = run_lanes(vec![lane_a, lane_b], Some(2))
+            .err()
+            .expect("mixed lane clocks should fail validation");
+        let message = err.to_string();
+        assert!(
+            message.contains("object 'b' uses a different simulation clock than object 'a'"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("all spacecraft lanes must share one time grid"),
+            "unexpected error: {message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn run_lanes_rejects_control_tick_cadence_that_does_not_match_clock() -> LeibnizResult<()> {
+        let lane = test_lane(
+            0,
+            "source",
+            Box::new(CadenceProbe::new(
+                "wrong-grid",
+                ComponentCadence::ControlTick {
+                    dt_s: 0.5,
+                    tick_count: 4,
+                },
+            )),
+        )?;
+
+        let err = run_lanes(vec![lane], Some(1))
+            .err()
+            .expect("mismatched cadence should fail validation");
+        let message = err.to_string();
+        assert!(
+            message.contains("component 'wrong-grid' on object 'source' declares control grid"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("simulation clock control grid"),
+            "unexpected error: {message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn run_lanes_rejects_output_sample_cadence_on_control_grid() -> LeibnizResult<()> {
+        let lane = test_lane(
+            0,
+            "source",
+            Box::new(CadenceProbe::new(
+                "sample-only",
+                ComponentCadence::OutputSample,
+            )),
+        )?;
+
+        let err = run_lanes(vec![lane], Some(1))
+            .err()
+            .expect("output sample cadence on a control grid should fail validation");
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "component 'sample-only' on object 'source' declares output-sample cadence"
+            ),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("control-grid simulations require component cadence"),
+            "unexpected error: {message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn run_lanes_accepts_output_sample_cadence_on_output_grid() -> LeibnizResult<()> {
+        let outputs = run_lanes(
+            vec![test_lane_with_clock(
+                0,
+                "source",
+                output_sample_clock(),
+                vec![Box::new(CadenceProbe::new(
+                    "sample-only",
+                    ComponentCadence::OutputSample,
+                ))],
+            )?],
+            Some(1),
+        )?;
+
+        let source = outputs
+            .iter()
+            .find(|output| output.run.id().as_str() == "source")
+            .expect("source lane should produce output");
+        let samples = source
+            .run
+            .state()
+            .component_state_samples(StateChannel::Diagnostics, "sample-only");
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].sample_index, 0);
+        assert_eq!(samples[0].time_s, 0.0);
+        assert_eq!(samples[1].sample_index, 1);
+        assert_eq!(samples[1].time_s, 60.0);
         Ok(())
     }
 
