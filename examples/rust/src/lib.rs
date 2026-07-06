@@ -5,7 +5,26 @@
 //! SPICE kernels.  This is sufficient for analytical dynamics (two-body, CR3BP)
 //! and any computation that does not query planetary ephemerides.
 
-use native_core::{environment::spice::SpiceBackend, runtime::errors::LeibnizResult};
+use native_core::{
+    adcs::{AocsSimulationRequest, AocsSimulationResponse},
+    dynamics::propagation::{
+        DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
+    },
+    environment::spice::SpiceBackend,
+    mission::{
+        attitude::AttitudeSubsystem,
+        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+    },
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
+    simulation::{
+        AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig, SimulatedObjectId,
+        SimulatedSpacecraft, SimulationService, SimulationSpec, SpacecraftComponentSpec,
+    },
+};
 
 /// A SPICE backend that returns identity transforms and zero-state vectors.
 ///
@@ -58,4 +77,148 @@ impl SpiceBackend for NullSpice {
 /// [`Context`](native_core::runtime::context::Context).
 pub fn default_bodies() -> native_core::environment::bodies::BodyRegistry {
     native_core::environment::bodies::BodyRegistry::default_solar_system()
+}
+
+/// Run an ADCS request through the unified spacecraft simulation API.
+///
+/// The examples still assemble an [`AocsSimulationRequest`] because it is a
+/// compact way to describe the flight-software stack. Execution, however, is
+/// owned by [`SimulationService`]: this helper converts the request into a
+/// spacecraft object with one ADCS component and extracts that component's
+/// output from the unified per-object simulation result.
+pub fn run_adcs_request(request: AocsSimulationRequest) -> LeibnizResult<AocsSimulationResponse> {
+    let t_start_s = request.t_start_s;
+    let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
+    let options = PropagationOptions::new(
+        vec![t_start_s, t_end_s],
+        request.integrator,
+        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        DiagnosticsOptions::default(),
+    )?;
+    let spacecraft = spacecraft_from_adcs_request(&request)?;
+    let initial_state = initial_state_from_adcs_request(&request)?;
+    let component_config = adcs_component_config_from_request(&request)?;
+    let object = SimulatedSpacecraft::new(
+        SimulatedObjectId::new("adcs")?,
+        spacecraft,
+        initial_state,
+        vec![SpacecraftComponentSpec::adcs("adcs", component_config)?],
+    )?;
+    let spec = SimulationSpec::new(earth_two_body_scenario(t_start_s)?, vec![object], options)?;
+    let spice = NullSpice;
+    let bodies = default_bodies();
+    let ctx = Context::new(&spice, &bodies);
+    let run = SimulationService::run(spec, ctx)?;
+    run.spacecraft_by_id("adcs")
+        .and_then(|object| object.adcs())
+        .cloned()
+        .ok_or_else(|| LeibnizError::runtime("ADCS component produced no output"))
+}
+
+fn earth_two_body_scenario(
+    t_start_s: f64,
+) -> LeibnizResult<native_core::runtime::validation::Validated<ScenarioSpec>> {
+    ScenarioSpec::new(
+        DynamicsSpec::TwoBody,
+        "J2000",
+        Some(t_start_s),
+        Some(BodyId::new("earth")?),
+        vec![BodyId::new("earth")?],
+        Vec::new(),
+    )
+}
+
+fn spacecraft_from_adcs_request(request: &AocsSimulationRequest) -> LeibnizResult<Spacecraft> {
+    let actuators = request.rigid_body.actuators.as_ref();
+    let mut attitude = AttitudeSubsystem::new(request.rigid_body.mass_properties.clone());
+    if let Some(actuators) = actuators {
+        attitude = attitude
+            .with_reaction_wheels(actuators.reaction_wheels.clone())?
+            .with_cmgs(actuators.cmgs.clone())?
+            .with_magnetorquers(actuators.magnetorquers.clone())?;
+    }
+    attitude = attitude
+        .with_gyros(request.sensors.gyros.clone())?
+        .with_star_trackers(request.sensors.star_trackers.clone())?
+        .with_magnetometers(request.sensors.magnetometers.clone())?
+        .with_sun_sensors(request.sensors.sun_sensors.clone())?;
+    if let Some(orbit_knowledge) = request.sensors.orbit.clone() {
+        attitude = attitude.with_orbit_knowledge(orbit_knowledge)?;
+    }
+
+    let mass_kg = request
+        .coupled
+        .as_ref()
+        .and_then(|coupled| coupled.mass0_kg)
+        .unwrap_or(1.0);
+    let mut spacecraft = Spacecraft::new(PhysicalProperties::new(mass_kg, 0.0, 0.0, 0.0)?)?
+        .with_attitude(attitude)?;
+    if let Some(propulsion) = actuators.and_then(|actuators| actuators.rcs.clone()) {
+        spacecraft = spacecraft.with_propulsion(propulsion)?;
+    }
+    Ok(spacecraft)
+}
+
+fn initial_state_from_adcs_request(
+    request: &AocsSimulationRequest,
+) -> LeibnizResult<SpacecraftState> {
+    let translational_km = request
+        .coupled
+        .as_ref()
+        .map(|coupled| (coupled.r0_km, coupled.v0_km_s));
+    let mass_kg = request
+        .coupled
+        .as_ref()
+        .and_then(|coupled| coupled.mass0_kg);
+    SpacecraftState::rigid_body(
+        TimeTag::EphemerisTime(request.t_start_s),
+        FrameSpec::physical("J2000"),
+        request.rigid_body.layout,
+        translational_km,
+        mass_kg,
+        request.q0_bi,
+        request.omega0_b_rad_s,
+        request.wheel_momenta0_nms.clone(),
+        vec![0.0; request.rigid_body.layout.gimbal_count()],
+    )
+}
+
+fn adcs_component_config_from_request(
+    request: &AocsSimulationRequest,
+) -> LeibnizResult<AdcsComponentConfig> {
+    let truth = if let Some(coupled) = &request.coupled {
+        AdcsTruthConfig::Coupled {
+            mu_km3_s2: coupled.mu_km3_s2,
+        }
+    } else {
+        AdcsTruthConfig::AttitudeOnly {
+            reference_orbit: request.rigid_body.reference_orbit.clone().ok_or_else(|| {
+                LeibnizError::validation(
+                    "ADCS example helper requires reference_orbit for attitude-only truth",
+                )
+            })?,
+        }
+    };
+    Ok(AdcsSpacecraftConfig {
+        truth,
+        torques: request.rigid_body.torques.clone(),
+        control_dt_s: request.control_dt_s,
+        tick_count: request.tick_count,
+        estimator: request.estimator.clone(),
+        environment: request.environment.clone(),
+        truth_magnetic_field: request
+            .rigid_body
+            .actuators
+            .as_ref()
+            .and_then(|actuators| actuators.magnetic_field),
+        guidance: request.guidance.clone(),
+        controller: request.controller.clone(),
+        allocator: request.allocator.clone(),
+        integrator: request.integrator,
+        slew: request.slew.clone(),
+        cmg_allocator: request.cmg_allocator.clone(),
+        momentum_manager: request.momentum_manager.clone(),
+        seed: request.seed,
+    }
+    .into())
 }

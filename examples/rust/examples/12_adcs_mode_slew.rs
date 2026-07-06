@@ -21,11 +21,12 @@
 
 use std::{error::Error, fmt::Write as _, fs, path::Path};
 
+use leibniz_examples::run_adcs_request;
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationService, ControllerConfig,
-        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
-        SensorSuiteSpec, SlewConfig, WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
+        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec, SlewConfig,
+        WheelAllocatorConfig,
     },
     analysis::adcs::{
         AdcsTelemetryView, AgilityConfig, ModeTransitionRecord, PointingConfig, PointingReference,
@@ -131,7 +132,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     // 4. Run and assess the closed-loop timeline.
-    let response = AocsSimulationService::simulate(request)?;
+    let response = run_adcs_request(request)?;
     let telemetry = &response.telemetry;
     let pointing_config = PointingConfig {
         boresight_b: [0.0, 0.0, 1.0],
