@@ -23,7 +23,14 @@ import math
 
 import numpy as np
 
-from leibniz.api import RpoSimulation
+from leibniz.api import (
+    Context,
+    RpoComponentSpec,
+    Scenario,
+    Simulation,
+    Spacecraft,
+    SpacecraftState,
+)
 from leibniz.api.adcs import (
     AttitudeSubsystem,
     LvlhHold,
@@ -45,6 +52,8 @@ from leibniz.api.mission.rpo import (
 MU = 398600.4418          # km^3/s^2
 R_TARGET = 7000.0         # km (circular)
 CONTROL_DT_S = 2.0
+TICK_COUNT = 1800
+SEED = 7
 HOLD_POINT_LVLH_KM = [0.0, -0.25, 0.0]   # 250 m behind on the v-bar
 HOLD_HALF_EXTENTS_KM = [0.03, 0.03, 0.03]
 
@@ -102,7 +111,7 @@ phases = [
 ]
 
 sim = (
-    RpoSimulation()
+    RpoComponentSpec()
     .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
     .initial_state(
         r0_lvlh_km=[0.0, -2.0, 0.0],   # 2 km behind on the v-bar
@@ -126,7 +135,64 @@ sim = (
     .phases(phases)
 )
 
-result = sim.run(tick_count=1800, seed=7)
+target_r0_km = [R_TARGET, 0.0, 0.0]
+target_v0_km_s = [0.0, math.sqrt(MU / R_TARGET), 0.0]
+n_rad_s = math.sqrt(MU / R_TARGET**3)
+chaser_r0_km = [target_r0_km[0], target_r0_km[1] - 2.0, target_r0_km[2]]
+chaser_v0_km_s = [
+    target_v0_km_s[0] + 2.0 * n_rad_s,
+    target_v0_km_s[1],
+    target_v0_km_s[2],
+]
+
+simulation = Simulation(
+    Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth"),
+    ctx=Context.analytic(),
+)
+simulation.add_spacecraft(
+    Spacecraft("target", mass_kg=500.0),
+    SpacecraftState.translational(
+        target_r0_km + target_v0_km_s,
+        frame="J2000",
+        epoch=0.0,
+    ),
+)
+simulation.add_spacecraft(
+    Spacecraft(
+        "chaser",
+        mass_kg=500.0,
+        area_m2=10.0,
+        cd=2.2,
+        cr=1.2,
+        attitude=attitude,
+    ),
+    SpacecraftState.rigid_body(
+        position_km=chaser_r0_km,
+        velocity_km_s=chaser_v0_km_s,
+        q_bi=[1.0, 0.0, 0.0, 0.0],
+        omega_b_rad_s=[0.0, 0.0, 0.0],
+        frame="J2000",
+        epoch=0.0,
+        wheel_momenta_nms=[0.0, 0.0, 0.0],
+    ),
+    components=[
+        {
+            "type": "rpo",
+            "id": "rpo",
+            "spec": sim,
+            "spec_kwargs": {"seed": SEED, "target_object_id": "target"},
+        }
+    ],
+    propagate=False,
+)
+run = simulation.run(
+    time_span=(0.0, TICK_COUNT * CONTROL_DT_S),
+    num_points=TICK_COUNT + 1,
+)
+component = run["chaser"].component("rpo")
+if component is None:
+    raise RuntimeError("RPO component 'rpo' was not returned")
+result = component.payload
 
 # ---------------------------------------------------------------------------
 # 3. Range profile, burn ledger, delta-v, outcome

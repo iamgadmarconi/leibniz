@@ -9,7 +9,7 @@ import pytest
 import leibniz._native as _native
 from leibniz.api.runtime.context import Context
 from leibniz.api.adcs import (
-    AdcsSimulation,
+    AdcsComponentSpec,
     AttitudeSubsystem,
     InertialHold,
     LvlhHold,
@@ -26,7 +26,7 @@ from leibniz.api.mission.rpo import (
     ElapsedInPhase,
     HoldPoint,
     Phase,
-    RpoSimulation,
+    RpoComponentSpec,
     TargetLvlhHold,
 )
 from leibniz.api.mission.scenario import Scenario
@@ -93,10 +93,10 @@ def _ctx() -> Context:
     return Context()
 
 
-def _adcs_sim() -> AdcsSimulation:
+def _adcs_sim() -> AdcsComponentSpec:
     attitude = _adcs_attitude()
     return (
-        AdcsSimulation()
+        AdcsComponentSpec()
         .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
         .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0], omega0_b_rad_s=[0.01, -0.005, 0.02])
         .truth_coupled(
@@ -115,7 +115,32 @@ def _adcs_sim() -> AdcsSimulation:
     )
 
 
-def _rpo_sim() -> RpoSimulation:
+def _adcs_attitude_only_sim() -> AdcsComponentSpec:
+    attitude = _adcs_attitude()
+    return (
+        AdcsComponentSpec()
+        .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
+        .initial_state(
+            q0_bi=[1.0, 0.0, 0.0, 0.0],
+            omega0_b_rad_s=[0.01, -0.005, 0.02],
+        )
+        .truth_attitude_only(
+            mu_km3_s2=398600.4418,
+            r0_km=[7000.0, 0.0, 0.0],
+            v0_km_s=[0.0, 7.546053, 0.0],
+        )
+        .torques([{"type": "gravity_gradient", "mu_km3_s2": 398600.4418}])
+        .fsw(
+            control_dt_s=1.0,
+            estimator=PerfectNav(),
+            guidance=[TimelineEntry(0.0, InertialHold([1.0, 0.0, 0.0, 0.0]))],
+            controller=Pd([0.02, 0.02, 0.016], [0.4, 0.4, 0.32]),
+        )
+        .run_options(tick_count=2, seed=11)
+    )
+
+
+def _rpo_sim() -> RpoComponentSpec:
     attitude = AttitudeSubsystem(
         mass_properties=MassProperties(
             inertia_b_kg_m2=[
@@ -131,7 +156,7 @@ def _rpo_sim() -> RpoSimulation:
         ],
     )
     return (
-        RpoSimulation()
+        RpoComponentSpec()
         .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
         .initial_state(
             r0_lvlh_km=[0.0, -0.5, 0.0],
@@ -214,6 +239,14 @@ class TestSimulationSetup:
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         assert simulation.scenario is not None
         assert simulation.config is not None
+
+    def test_analytic_context_runs_two_body_simulation(self):
+        simulation = Simulation(_leo_scenario(), ctx=Context.analytic())
+        simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
+
+        run = simulation.run(time_span=(0.0, 60.0), num_points=3)
+
+        assert run["sat"].trajectory.n_points == 3
 
     def test_add_spacecraft(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
@@ -328,14 +361,60 @@ class TestSimulationSetup:
 
         adcs_spec = json.loads(captured_specs["adcs-sat"]["adcs"])
         adcs_run = adcs_spec["run"]
-        rpo_run = json.loads(captured_specs["rpo-sat"]["rpo"])["run"]
+        rpo_spec = json.loads(captured_specs["rpo-sat"]["rpo"])
+        rpo_run = rpo_spec["run"]
         assert "spacecraft" not in adcs_spec
         assert "initial_state" not in adcs_spec
         assert "t_start_s" not in adcs_run
         assert adcs_run["tick_count"] == 60
         assert adcs_run["seed"] == 11
-        assert rpo_run["t_start_s"] == 10.0
+        assert rpo_spec["target"]["object_id"] == "target"
+        assert "spacecraft" not in rpo_spec["chaser"]
+        assert "initial_state" not in rpo_spec["chaser"]
+        assert "t_start_s" not in rpo_run
         assert rpo_run["tick_count"] == 30
+
+    def test_spacecraft_can_disable_automatic_trajectory_component(self, monkeypatch):
+        captured_components: dict[str, list[str]] = {}
+
+        class FakeSimulationSpacecraft:
+            def __init__(
+                self,
+                spacecraft_id,
+                spacecraft,
+                state,
+                components,
+            ) -> None:
+                self.id = spacecraft_id
+                captured_components[spacecraft_id] = [
+                    component.component_type for component in components
+                ]
+
+        class FakeSimulationComponent:
+            def __init__(self, component_type, component_id=None, spec_json=None, maneuver_plan=None):
+                self.component_type = component_type
+                self.id = component_id
+                self.spec_json = spec_json
+                self.maneuver_plan = maneuver_plan
+
+        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+            return _dummy_native_simulation_run([item.id for item in spacecraft])
+
+        monkeypatch.setattr(_native, "SimulationComponent", FakeSimulationComponent)
+        monkeypatch.setattr(_native, "SimulationSpacecraft", FakeSimulationSpacecraft)
+        monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
+
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(
+            _leo_spacecraft("analysis-host"),
+            _leo_state(),
+            components=[{"type": "adcs", "spec": _adcs_sim()}],
+            propagate=False,
+        )
+
+        simulation.run(time_span=(0.0, 60.0), num_points=2)
+
+        assert captured_components["analysis-host"] == ["adcs"]
 
     def test_run_no_spacecraft_raises(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
@@ -449,6 +528,35 @@ class TestSimulationRun:
         assert "adcs" not in serialized
         assert serialized["components"]["body-loop"]["kind"] == "adcs"
         assert serialized["components"]["body-loop"]["payload"]["seed"] == 11
+
+    def test_attitude_only_adcs_runs_without_trajectory_component(self):
+        simulation = Simulation(_leo_scenario(), ctx=Context.analytic())
+        simulation.add_spacecraft(
+            _leo_adcs_spacecraft(),
+            SpacecraftState.rigid_body(
+                q_bi=[1.0, 0.0, 0.0, 0.0],
+                omega_b_rad_s=[0.01, -0.005, 0.02],
+                frame="J2000",
+                epoch=0.0,
+                wheel_momenta_nms=[0.0, 0.0, 0.0],
+            ),
+            components=[
+                {
+                    "type": "adcs",
+                    "id": "attitude-only",
+                    "spec": _adcs_attitude_only_sim(),
+                }
+            ],
+        )
+
+        run = simulation.run(time_span=(0.0, 2.0), num_points=3)
+
+        sat = run["sat"]
+        assert sat.trajectory is None
+        component = sat.component("attitude-only")
+        assert component is not None
+        assert component.kind == "adcs"
+        assert component.payload.times_s.shape == (3,)
 
     def test_run_exposes_generic_state_record_index(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())

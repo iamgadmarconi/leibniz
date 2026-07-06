@@ -22,7 +22,7 @@ import math
 
 import numpy as np
 
-from leibniz.api import AdcsSimulation
+from leibniz.api import AdcsComponentSpec
 from leibniz.api.adcs import (
     AttitudeSubsystem,
     LvlhHold,
@@ -63,9 +63,9 @@ attitude = AttitudeSubsystem(
 )
 
 
-def build_sim(kp) -> AdcsSimulation:
+def build_sim(kp) -> AdcsComponentSpec:
     return (
-        AdcsSimulation()
+        AdcsComponentSpec()
         .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
         .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0],
                        omega0_b_rad_s=[0.002, -0.001, 0.003])

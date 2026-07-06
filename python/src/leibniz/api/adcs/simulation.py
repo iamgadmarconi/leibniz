@@ -19,7 +19,7 @@ from .._time import tick_count_from_span
 from .hardware import AttitudeSubsystem, _quat, _vec3
 
 
-class AdcsSimulation:
+class AdcsComponentSpec:
     """Closed-loop AOCS component spec builder.
 
     Fluent builder over the frozen ADCS component JSON schema: every
@@ -31,7 +31,7 @@ class AdcsSimulation:
     Usage::
 
         sim = (
-            AdcsSimulation()
+            AdcsComponentSpec()
             .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2,
                         attitude=attitude)
             .initial_state(q0_bi=[1, 0, 0, 0], omega0_b_rad_s=[0.01, -0.005, 0.02])
@@ -65,7 +65,7 @@ class AdcsSimulation:
         cd: float,
         cr: float,
         attitude: AttitudeSubsystem,
-    ) -> AdcsSimulation:
+    ) -> AdcsComponentSpec:
         """Set the spacecraft block; the ADCS component spec requires the
         attitude subsystem."""
         self._spacecraft = {
@@ -82,7 +82,7 @@ class AdcsSimulation:
         q0_bi: Sequence[float],
         omega0_b_rad_s: Sequence[float],
         wheel_momenta0_nms: Sequence[float] | None = None,
-    ) -> AdcsSimulation:
+    ) -> AdcsComponentSpec:
         """Set the initial truth attitude state (scalar-first Hamilton
         quaternion; rad/s; wheel momenta N*m*s default to zeros)."""
         state: dict = {
@@ -99,7 +99,7 @@ class AdcsSimulation:
         mu_km3_s2: float,
         r0_km: Sequence[float],
         v0_km_s: Sequence[float],
-    ) -> AdcsSimulation:
+    ) -> AdcsComponentSpec:
         """Attitude-only truth: position/velocity sampled from an analytic
         Kepler reference orbit (mu km^3/s^2, r km, v km/s)."""
         self._truth = {
@@ -119,7 +119,7 @@ class AdcsSimulation:
         r0_km: Sequence[float],
         v0_km_s: Sequence[float],
         carry_mass: bool = False,
-    ) -> AdcsSimulation:
+    ) -> AdcsComponentSpec:
         """Coupled orbit+attitude truth: a two-body translational base
         wrapped by the rigid-body decorator. ``carry_mass`` adds a live
         mass state seeded from ``spacecraft.mass_kg`` (required for a
@@ -133,7 +133,7 @@ class AdcsSimulation:
         }
         return self
 
-    def torques(self, torques: list[dict]) -> AdcsSimulation:
+    def torques(self, torques: list[dict]) -> AdcsComponentSpec:
         """Set the environmental disturbance torque configurations (raw
         frozen-schema dicts, e.g.
         ``{"type": "gravity_gradient", "mu_km3_s2": 398600.4418}``)."""
@@ -147,7 +147,7 @@ class AdcsSimulation:
         *,
         model: str = "dipole",
         n_max: int = 13,
-    ) -> AdcsSimulation:
+    ) -> AdcsComponentSpec:
         """Set the TRUTH-side magnetic field the magnetorquers physically
         actuate against; required exactly when magnetorquers are declared.
 
@@ -183,7 +183,7 @@ class AdcsSimulation:
         sun: dict | None = None,
         magnetic_field: dict | None = None,
         eclipse: dict | None = None,
-    ) -> AdcsSimulation:
+    ) -> AdcsComponentSpec:
         """Set the FSW-side AOCS environment (what the flight software
         believes): ``sun`` is ``{"direction_i", "distance_km"}``,
         ``magnetic_field`` a raw field dict passed through untouched —
@@ -214,7 +214,7 @@ class AdcsSimulation:
         allocator=None,
         cmg_steering=None,
         momentum_manager=None,
-    ) -> AdcsSimulation:
+    ) -> AdcsComponentSpec:
         """Set the flight-software block. ``estimator``, ``controller``,
         ``slew``, ``allocator``, ``cmg_steering`` and ``momentum_manager``
         are the ``fsw`` dataclasses; ``guidance`` is a chronological list
@@ -242,7 +242,7 @@ class AdcsSimulation:
         seed: int,
         t_start_s: float = 0.0,
         integrator: dict | None = None,
-    ) -> AdcsSimulation:
+    ) -> AdcsComponentSpec:
         """Set the run controls. ``integrator`` is an optional raw
         integrator-config dict (method/rtol/atol/...); the default is the
         plan-frozen DOP853 configuration."""
@@ -289,7 +289,7 @@ class AdcsSimulation:
         ]
         if missing:
             raise ValueError(
-                "AdcsSimulation is missing required blocks: " + ", ".join(missing)
+                "AdcsComponentSpec is missing required blocks: " + ", ".join(missing)
             )
         spec: dict = {
             "spacecraft": self._spacecraft,

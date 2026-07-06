@@ -3,8 +3,8 @@
 ## Current Contract
 
 - `Simulation.run()` / `run_simulation()` are the Python execution surface for propagation-only, propagation plus maneuvers, ADCS, and RPO/guidance runs.
-- Each `SimulationRun` is keyed by spacecraft id. Per-spacecraft results carry trajectory, propagation event metadata, maneuver reports, diagnostics/cache metadata, ADCS telemetry, and RPO telemetry when those components are requested.
-- `AdcsSimulation` and `RpoSimulation` are spec builders only; they do not execute independent simulations.
+- Each `SimulationRun` is keyed by spacecraft id. Per-spacecraft results carry trajectory, propagation event metadata, maneuver reports, diagnostics/cache metadata, ADCS telemetry, and RPO telemetry when those lanes/components are requested. Component-only lanes do not force an extra trajectory.
+- `AdcsComponentSpec` and `RpoComponentSpec` are spec builders only; they do not execute independent simulations.
 - `CommsAnalyzer` remains an analysis layer over completed trajectory or network inputs. It does not define a second spacecraft simulation engine.
 
 ## Locked Tests

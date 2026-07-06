@@ -1,6 +1,12 @@
 use native_core::{
-    environment::{bodies::global_body_registry, spice::global_native_spice},
-    runtime::context::Context,
+    environment::{
+        bodies::global_body_registry,
+        spice::{SpiceBackend, global_native_spice},
+    },
+    runtime::{
+        context::Context,
+        errors::{LeibnizError, LeibnizResult},
+    },
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -23,6 +29,49 @@ pub struct PyContext {
     pub(crate) inner: Context<'static>,
 }
 
+#[derive(Clone, Copy)]
+struct AnalyticSpice;
+
+static ANALYTIC_SPICE: AnalyticSpice = AnalyticSpice;
+
+impl SpiceBackend for AnalyticSpice {
+    fn load_kernels(&self) -> LeibnizResult<()> {
+        Ok(())
+    }
+
+    fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+        Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+    }
+
+    fn pxform(&self, _from_frame: &str, _to_frame: &str, _et: f64) -> LeibnizResult<[[f64; 3]; 3]> {
+        Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    }
+
+    fn sxform(&self, _from_frame: &str, _to_frame: &str, _et: f64) -> LeibnizResult<[[f64; 6]; 6]> {
+        Ok([
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+
+    fn spkezr(
+        &self,
+        _target: &str,
+        _et: f64,
+        _frame: &str,
+        _abcorr: &str,
+        _observer: &str,
+    ) -> LeibnizResult<[f64; 6]> {
+        Err(LeibnizError::runtime(
+            "analytic context does not provide SPICE ephemeris states",
+        ))
+    }
+}
+
 #[pymethods]
 impl PyContext {
     #[new]
@@ -32,6 +81,15 @@ impl PyContext {
         Ok(Self {
             inner: Context::new(spice, bodies),
         })
+    }
+
+    /// Build a SPICE-free context for analytic dynamics and identity frame transforms.
+    #[staticmethod]
+    fn analytic() -> Self {
+        let bodies = global_body_registry();
+        Self {
+            inner: Context::new(&ANALYTIC_SPICE, bodies),
+        }
     }
 
     /// Load a single SPICE kernel file.

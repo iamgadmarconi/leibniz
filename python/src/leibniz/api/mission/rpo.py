@@ -505,10 +505,10 @@ class RpoResult:
         return dict(self._native.to_dict())
 
 
-# ── Simulation spec builder ─────────────────────────────────────────────────
+# ── Component spec builder ──────────────────────────────────────────────────
 
 
-class RpoSimulation:
+class RpoComponentSpec:
     """Closed-loop RPO component spec builder.
 
     Fluent builder over the frozen RPO component JSON schema
@@ -520,7 +520,7 @@ class RpoSimulation:
     Usage::
 
         rpo = (
-            RpoSimulation()
+            RpoComponentSpec()
             .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2,
                         attitude=attitude)
             .initial_state(r0_lvlh_km=[0.0, -2.0, 0.0],
@@ -558,7 +558,7 @@ class RpoSimulation:
         cd: float,
         cr: float,
         attitude: AttitudeSubsystem,
-    ) -> RpoSimulation:
+    ) -> RpoComponentSpec:
         """Set the chaser spacecraft block; the RPO component spec
         requires the attitude subsystem."""
         self._spacecraft = {
@@ -577,7 +577,7 @@ class RpoSimulation:
         q0_bi: Sequence[float],
         omega0_b_rad_s: Sequence[float],
         wheel_momenta0_nms: Sequence[float] | None = None,
-    ) -> RpoSimulation:
+    ) -> RpoComponentSpec:
         """Set the initial chaser state: translational RELATIVE to the
         target in target LVLH (km, km/s; frozen order ``[x, y, z, vx, vy,
         vz]``) plus the initial truth attitude (scalar-first Hamilton
@@ -593,7 +593,7 @@ class RpoSimulation:
         self._initial_state = state
         return self
 
-    def carry_mass(self, carry: bool = True) -> RpoSimulation:
+    def carry_mass(self, carry: bool = True) -> RpoComponentSpec:
         """Carry a live mass state on the coupled chaser truth, seeded
         from ``spacecraft.mass_kg`` (required for an RCS suite)."""
         self._carry_mass = bool(carry)
@@ -606,7 +606,7 @@ class RpoSimulation:
         v0_km_s: Sequence[float],
         attitude,
         port: DockingPort | None = None,
-    ) -> RpoSimulation:
+    ) -> RpoComponentSpec:
         """Set the target vehicle: two-body orbit (the frozen single-mu
         decision — this ONE ``mu_km3_s2`` drives the target truth, the
         chaser truth base, and the CW guidance model), a scripted attitude
@@ -623,7 +623,7 @@ class RpoSimulation:
         self._target = target
         return self
 
-    def torques(self, torques: list[dict]) -> RpoSimulation:
+    def torques(self, torques: list[dict]) -> RpoComponentSpec:
         """Set the chaser environmental disturbance torque configurations
         (raw frozen-schema dicts, e.g.
         ``{"type": "gravity_gradient", "mu_km3_s2": 398600.4418}``)."""
@@ -634,7 +634,7 @@ class RpoSimulation:
         self,
         epoch_decimal_year: float,
         gmst0_rad: float,
-    ) -> RpoSimulation:
+    ) -> RpoComponentSpec:
         """Set the TRUTH-side tilted-dipole magnetic field the chaser
         magnetorquers physically actuate against; required exactly when
         magnetorquers are declared."""
@@ -650,7 +650,7 @@ class RpoSimulation:
         sun: dict | None = None,
         magnetic_field: dict | None = None,
         eclipse: dict | None = None,
-    ) -> RpoSimulation:
+    ) -> RpoComponentSpec:
         """Set the FSW-side AOCS environment (what the chaser flight
         software believes); defaults to no sun, no field, no eclipse."""
         env: dict = {}
@@ -672,7 +672,7 @@ class RpoSimulation:
         slew=None,
         cmg_allocator=None,
         momentum_manager=None,
-    ) -> RpoSimulation:
+    ) -> RpoComponentSpec:
         """Set the chaser flight-software block.
 
         The block reuses ADCS component schema dataclasses except for the
@@ -697,13 +697,13 @@ class RpoSimulation:
         self._fsw = fsw
         return self
 
-    def phases(self, phases: Sequence[Phase]) -> RpoSimulation:
+    def phases(self, phases: Sequence[Phase]) -> RpoComponentSpec:
         """Set the declarative RPO phase sequence, in order (at least
         one :class:`Phase`)."""
         self._phases = [phase.to_dict() for phase in phases]
         return self
 
-    def abort(self, policy: AbortPolicy) -> RpoSimulation:
+    def abort(self, policy: AbortPolicy) -> RpoComponentSpec:
         """Set the run-level abort policy; the default is no delta-v
         budget and terminate-on-abort."""
         self._abort = policy.to_dict()
@@ -735,7 +735,7 @@ class RpoSimulation:
         ]
         if missing:
             raise ValueError(
-                "RpoSimulation is missing required blocks: " + ", ".join(missing)
+                "RpoComponentSpec is missing required blocks: " + ", ".join(missing)
             )
         if time_span is not None:
             if len(time_span) != 2:
@@ -748,7 +748,7 @@ class RpoSimulation:
                 label="RPO",
             )
         if tick_count is None:
-            raise ValueError("RpoSimulation.to_spec_dict requires tick_count or time_span")
+            raise ValueError("RpoComponentSpec.to_spec_dict requires tick_count or time_span")
         chaser: dict = {
             "spacecraft": self._spacecraft,
             "initial_state": self._initial_state,
@@ -776,3 +776,58 @@ class RpoSimulation:
         if self._abort is not None:
             spec["abort"] = self._abort
         return copy.deepcopy(spec)
+
+    def to_component_spec_dict(
+        self,
+        tick_count: int | None = None,
+        *,
+        time_span: tuple[float, float] | None = None,
+        t_start_s: float = 0.0,
+        seed: int = 0,
+        integrator: dict | None = None,
+        target_object_id: str = "target",
+    ) -> dict:
+        """Assemble the embedded RPO component spec consumed by
+        ``Simulation.add_component(..., "rpo", spec)``.
+
+        The parent simulation chaser object owns spacecraft hardware and
+        absolute initial state. The target is another object in the same
+        simulation, referenced by ``target_object_id``.
+        """
+        spec = self.to_spec_dict(
+            tick_count=tick_count,
+            time_span=time_span,
+            t_start_s=t_start_s,
+            seed=seed,
+            integrator=integrator,
+        )
+        target = copy.deepcopy(spec["target"])
+        component_target = {
+            "object_id": str(target_object_id),
+            "mu_km3_s2": target["mu_km3_s2"],
+            "attitude": target["attitude"],
+        }
+        port = target.get("port")
+        if isinstance(port, dict) and "name" in port:
+            component_target["docking_port_name"] = port["name"]
+
+        chaser = copy.deepcopy(spec["chaser"])
+        component_chaser = {
+            "torques": chaser["torques"],
+            "environment": chaser["environment"],
+            "fsw": chaser["fsw"],
+        }
+        if "truth_magnetic_field" in chaser:
+            component_chaser["truth_magnetic_field"] = chaser["truth_magnetic_field"]
+
+        run = copy.deepcopy(spec["run"])
+        run.pop("t_start_s", None)
+        component_spec = {
+            "target": component_target,
+            "chaser": component_chaser,
+            "phases": spec["phases"],
+            "run": run,
+        }
+        if "abort" in spec:
+            component_spec["abort"] = spec["abort"]
+        return copy.deepcopy(component_spec)

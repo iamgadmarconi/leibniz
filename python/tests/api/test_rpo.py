@@ -6,7 +6,7 @@ import math
 
 import pytest
 
-from leibniz.api import RpoResult, RpoSimulation
+from leibniz.api import RpoResult, RpoComponentSpec
 from leibniz.api.adcs import (
     AttitudeSubsystem,
     LvlhHold,
@@ -45,9 +45,9 @@ def build_attitude() -> AttitudeSubsystem:
     )
 
 
-def build_sim() -> RpoSimulation:
+def build_sim() -> RpoComponentSpec:
     return (
-        RpoSimulation()
+        RpoComponentSpec()
         .spacecraft(
             mass_kg=500.0,
             area_m2=10.0,
@@ -104,6 +104,24 @@ def test_time_span_materializes_run_block_for_unified_simulation() -> None:
     assert spec["run"]["seed"] == 12
 
 
+def test_component_spec_uses_object_target_and_parent_chaser_state() -> None:
+    spec = build_sim().to_component_spec_dict(
+        time_span=(10.0, 70.0),
+        seed=12,
+        target_object_id="target-sat",
+    )
+
+    assert set(spec) == {"target", "chaser", "phases", "run"}
+    assert spec["target"]["object_id"] == "target-sat"
+    assert "r0_km" not in spec["target"]
+    assert "v0_km_s" not in spec["target"]
+    assert "spacecraft" not in spec["chaser"]
+    assert "initial_state" not in spec["chaser"]
+    assert "t_start_s" not in spec["run"]
+    assert spec["run"]["tick_count"] == 30
+    assert spec["run"]["seed"] == 12
+
+
 def test_to_spec_dict_requires_tick_count_or_time_span() -> None:
     with pytest.raises(ValueError, match="tick_count or time_span"):
         build_sim().to_spec_dict()
@@ -111,11 +129,16 @@ def test_to_spec_dict_requires_tick_count_or_time_span() -> None:
 
 def test_missing_blocks_raise_value_error() -> None:
     with pytest.raises(ValueError, match="missing required blocks"):
-        RpoSimulation().to_spec_dict(tick_count=1)
+        RpoComponentSpec().to_spec_dict(tick_count=1)
 
 
 def test_direct_rpo_runner_python_export_is_absent() -> None:
-    assert not hasattr(RpoSimulation, "run")
+    import leibniz.api as api
+    import leibniz.api.mission.rpo as rpo_api
+
+    assert not hasattr(RpoComponentSpec, "run")
+    assert not hasattr(api, "RpoSimulation")
+    assert not hasattr(rpo_api, "RpoSimulation")
     assert RpoResult is not None
 
 

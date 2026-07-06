@@ -27,7 +27,7 @@ import math
 import matplotlib.pyplot as plt
 import numpy as np
 
-from leibniz.api import AdcsSimulation
+from leibniz.api import AdcsComponentSpec
 from leibniz.api.adcs import (
     AttitudeSubsystem,
     LvlhHold,
@@ -37,6 +37,8 @@ from leibniz.api.adcs import (
     ReactionWheel,
     TimelineEntry,
 )
+
+from _adcs_example_common import run_adcs_component
 
 # ---------------------------------------------------------------------------
 # 1. Attitude hardware: inertia tensor and a 3-wheel orthogonal cluster
@@ -79,9 +81,9 @@ KP = [0.02, 0.02, 0.016]  # N*m per rad
 KD = [0.4, 0.4, 0.32]     # N*m*s per rad
 
 
-def build_sim(coupled: bool) -> AdcsSimulation:
+def build_sim(coupled: bool) -> AdcsComponentSpec:
     sim = (
-        AdcsSimulation()
+        AdcsComponentSpec()
         .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
         .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0],
                        omega0_b_rad_s=[0.01, -0.005, 0.02])
@@ -99,7 +101,7 @@ def build_sim(coupled: bool) -> AdcsSimulation:
     return sim.truth_attitude_only(mu_km3_s2=MU, r0_km=R0_KM, v0_km_s=V0_KM_S)
 
 
-result = build_sim(coupled=True).run()
+result = run_adcs_component(build_sim(coupled=True), num_points=TICK_COUNT + 1)
 
 # ---------------------------------------------------------------------------
 # 3. Orbit history: analytic Kepler reconstruction + final_state cross-check
@@ -138,7 +140,10 @@ v_mismatch_km_s = float(np.linalg.norm(v_final_truth - v_final_kepler[0]))
 # 4. Validation: the attitude-only truth on the identical scenario must
 #    agree (its reference orbit is the same analytic two-body Kepler orbit)
 # ---------------------------------------------------------------------------
-result_attitude_only = build_sim(coupled=False).run()
+result_attitude_only = run_adcs_component(
+    build_sim(coupled=False),
+    num_points=TICK_COUNT + 1,
+)
 
 final_error_deg = math.degrees(result.pointing_error_rad[-1])
 final_error_attitude_only_deg = math.degrees(
