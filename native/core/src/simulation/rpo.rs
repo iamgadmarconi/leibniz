@@ -1,6 +1,6 @@
 //! RPO component configuration for the unified simulation API.
 
-use super::SimulatedObjectId;
+use super::{ComponentClockRequirement, SimulatedObjectId};
 use crate::{
     adcs::{
         AocsEnvironmentSpec, CmgSteeringConfig, ControllerConfig, EstimatorConfig,
@@ -383,16 +383,12 @@ impl RpoComponentConfig {
         Some(self.config.target.object_id())
     }
 
-    pub(crate) fn t_start_s(&self, simulation_start_s: f64) -> f64 {
-        simulation_start_s
-    }
-
-    pub(crate) fn control_dt_s(&self) -> f64 {
-        self.config.control_dt_s
-    }
-
-    pub(crate) fn tick_count(&self) -> usize {
-        self.config.tick_count
+    pub(crate) fn clock_requirement(&self, simulation_start_s: f64) -> ComponentClockRequirement {
+        ComponentClockRequirement::new(
+            simulation_start_s,
+            self.config.control_dt_s,
+            self.config.tick_count,
+        )
     }
 
     pub(crate) fn validate(&self) -> LeibnizResult<()> {

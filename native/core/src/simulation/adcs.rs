@@ -1,5 +1,6 @@
 //! ADCS component configuration for the unified simulation API.
 
+use super::ComponentClockRequirement;
 use crate::{
     adcs::{
         AocsEnvironmentSpec, AocsSimulationRequest, CmgSteeringConfig, ControllerConfig,
@@ -269,16 +270,12 @@ impl AdcsComponentConfig {
         Self { config }
     }
 
-    pub(crate) fn t_start_s(&self, simulation_start_s: f64) -> f64 {
-        simulation_start_s
-    }
-
-    pub(crate) fn control_dt_s(&self) -> f64 {
-        self.config.control_dt_s
-    }
-
-    pub(crate) fn tick_count(&self) -> usize {
-        self.config.tick_count
+    pub(crate) fn clock_requirement(&self, simulation_start_s: f64) -> ComponentClockRequirement {
+        ComponentClockRequirement::new(
+            simulation_start_s,
+            self.config.control_dt_s,
+            self.config.tick_count,
+        )
     }
 
     pub(crate) fn validate(&self) -> LeibnizResult<()> {
