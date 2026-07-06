@@ -761,6 +761,15 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_adcs() ->
             .n_points(),
         2
     );
+    assert_eq!(adcs_run.object_state_samples().len(), 61);
+    assert_eq!(adcs_run.object_state_samples()[0].time_s, 0.0);
+    assert_eq!(
+        adcs_run
+            .latest_object_state()
+            .expect("sat-adcs latest object state should be present")
+            .time(),
+        adcs_run.object_state_samples()[60].state.time()
+    );
     let adcs = adcs_run
         .adcs()
         .expect("mixed orbit+ADCS spacecraft should carry ADCS output");
@@ -795,6 +804,15 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
     assert!(
         rpo_run.trajectory().is_none(),
         "object-sourced RPO chaser should not need a duplicate trajectory component"
+    );
+    assert_eq!(rpo_run.object_state_samples().len(), 31);
+    assert_eq!(rpo_run.object_state_samples()[0].time_s, 0.0);
+    assert_eq!(
+        rpo_run
+            .latest_object_state()
+            .expect("sat-rpo latest object state should be present")
+            .time(),
+        rpo_run.object_state_samples()[30].state.time()
     );
     let rpo = rpo_run
         .rpo()
@@ -842,6 +860,13 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
             .is_some(),
         "target should still publish its trajectory from the same simulation spec"
     );
+    assert_eq!(
+        run.spacecraft_by_id("target")
+            .expect("target result should be present")
+            .object_state_samples()
+            .len(),
+        31
+    );
 
     let rpo_run = run
         .spacecraft_by_id("sat-rpo")
@@ -850,6 +875,7 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
         rpo_run.trajectory().is_none(),
         "canonical RPO chaser does not need a separate trajectory component"
     );
+    assert_eq!(rpo_run.object_state_samples().len(), 31);
     let rpo = rpo_run
         .rpo()
         .expect("object-sourced RPO spacecraft should carry RPO output");

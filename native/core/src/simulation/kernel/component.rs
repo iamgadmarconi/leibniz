@@ -73,6 +73,8 @@ pub enum SimulationPhase {
 /// Typed object-state channel advertised by component contracts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StateChannel {
+    /// Authoritative physical state for the simulated object.
+    ObjectState,
     /// Translational trajectory/state history.
     Trajectory,
     /// Maneuver execution metadata.
@@ -99,6 +101,7 @@ impl StateChannel {
     /// Stable serialized channel key.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ObjectState => "object_state",
             Self::Trajectory => "trajectory",
             Self::Maneuver => "maneuver",
             Self::Attitude => "attitude",

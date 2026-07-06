@@ -20,10 +20,11 @@ pub use comms::SimulationRunCommsAdapter;
 pub use engine::{SimulationClock, SimulationEngine, SpacecraftLane};
 pub use kernel::{
     ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ComponentState,
-    ComponentStateSample, ComponentStateValue, CrossObjectStateRead, ObjectStateSnapshot,
-    ObjectStateStore, SimulationComponent, SimulationPhase, SimulationStateSnapshot,
-    SimulationTick, SimulationTickContext, StateChannel, StateKey, StateProvenance, StateRecord,
-    StateUnitOfWork, StateValue, TrajectoryInterval, TrajectorySample,
+    ComponentStateSample, ComponentStateValue, CrossObjectStateRead, ObjectStateSample,
+    ObjectStateSnapshot, ObjectStateStore, SimulationComponent, SimulationPhase,
+    SimulationStateSnapshot, SimulationTick, SimulationTickContext, StateChannel, StateKey,
+    StateProvenance, StateRecord, StateUnitOfWork, StateValue, TrajectoryInterval,
+    TrajectorySample,
 };
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
 
@@ -353,6 +354,16 @@ impl SpacecraftRun {
     /// component was attached.
     pub fn trajectory(&self) -> Option<&Trajectory> {
         self.state.trajectory()
+    }
+
+    /// Latest authoritative object state published by the kernel.
+    pub fn latest_object_state(&self) -> Option<&SpacecraftState> {
+        self.state.latest_object_state()
+    }
+
+    /// Authoritative object-state history published by the kernel.
+    pub fn object_state_samples(&self) -> Vec<&ObjectStateSample> {
+        self.state.object_state_samples()
     }
 
     /// Propagation event for this object, when event detection was requested
@@ -872,6 +883,18 @@ mod tests {
             &adcs.telemetry.wheel_momentum_nms[..3],
             &[0.125, -0.25, 0.5]
         );
+        let object_state_samples = sat.object_state_samples();
+        assert_eq!(object_state_samples.len(), 61);
+        assert_eq!(object_state_samples[0].time_s, 0.0);
+        assert_eq!(object_state_samples[60].time_s, 60.0);
+        let latest_object_record = sat
+            .state()
+            .latest(&StateKey::object_state())
+            .expect("latest ADCS-owned object state should be present");
+        assert_eq!(
+            latest_object_record.provenance().component_id.as_str(),
+            "adcs"
+        );
         let samples = sat
             .state()
             .component_state_samples(StateChannel::Attitude, "adcs");
@@ -937,6 +960,44 @@ mod tests {
         let sat = run
             .spacecraft_by_id("sat-1")
             .expect("sat-1 result should be present");
+        let object_records = sat
+            .state()
+            .history(&StateKey::object_state())
+            .expect("object states should be written to the generic state store");
+        assert_eq!(object_records.len(), 2);
+        let initial_object_state = match object_records[0].value() {
+            StateValue::ObjectState(sample) => sample,
+            other => panic!("unexpected initial object state value: {other:?}"),
+        };
+        assert_eq!(initial_object_state.sample_index, 0);
+        assert_eq!(initial_object_state.time_s, 0.0);
+        assert_eq!(
+            object_records[0].provenance().component_id.as_str(),
+            "kernel"
+        );
+        assert_eq!(
+            object_records[0].provenance().phase,
+            SimulationPhase::Environment
+        );
+        assert_eq!(object_records[0].provenance().tick_index, None);
+        let final_object_state = match object_records[1].value() {
+            StateValue::ObjectState(sample) => sample,
+            other => panic!("unexpected final object state value: {other:?}"),
+        };
+        assert_eq!(final_object_state.sample_index, 1);
+        assert_eq!(final_object_state.time_s, 60.0);
+        assert_eq!(
+            object_records[1].provenance().component_id.as_str(),
+            "trajectory"
+        );
+        assert_eq!(sat.object_state_samples().len(), 2);
+        assert_eq!(
+            sat.latest_object_state()
+                .expect("latest object state should be present")
+                .time(),
+            final_object_state.state.time()
+        );
+
         let records = sat
             .state()
             .history(&StateKey::trajectory_sample())
@@ -1067,6 +1128,29 @@ mod tests {
             .history(&StateKey::trajectory_sample())
             .expect("trajectory samples should be published through the generic state store");
         assert_eq!(trajectory_records.len(), 61);
+        let object_state_samples = sat_1.object_state_samples();
+        assert_eq!(object_state_samples.len(), 61);
+        assert_eq!(object_state_samples[0].time_s, 0.0);
+        assert_eq!(object_state_samples[0].sample_index, 0);
+        assert_eq!(object_state_samples[1].time_s, 1.0);
+        assert_eq!(object_state_samples[1].sample_index, 1);
+        assert_eq!(object_state_samples[60].time_s, 60.0);
+        assert_eq!(object_state_samples[60].sample_index, 60);
+        assert_eq!(
+            sat_1
+                .latest_object_state()
+                .expect("latest object state should be present")
+                .time(),
+            object_state_samples[60].state.time()
+        );
+        let latest_object_record = sat_1
+            .state()
+            .latest(&StateKey::object_state())
+            .expect("latest object state record should be present");
+        assert_eq!(
+            latest_object_record.provenance().component_id.as_str(),
+            "trajectory"
+        );
         let last_tick_sample = match trajectory_records[59].value() {
             StateValue::TrajectorySample(sample) => sample,
             other => panic!("unexpected trajectory tick sample value: {other:?}"),
@@ -1123,6 +1207,10 @@ mod tests {
             .spacecraft_by_id("sat-adcs-only")
             .expect("sat-adcs-only result should be present");
         assert!(sat.trajectory().is_none());
+        let object_state_samples = sat.object_state_samples();
+        assert_eq!(object_state_samples.len(), 61);
+        assert_eq!(object_state_samples[0].time_s, 0.0);
+        assert_eq!(object_state_samples[60].time_s, 60.0);
         let adcs = sat
             .adcs()
             .expect("sat-adcs-only should include ADCS output");
