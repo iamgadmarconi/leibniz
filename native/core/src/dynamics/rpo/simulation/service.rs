@@ -198,8 +198,8 @@ const MIN_COMMAND_DV_KM_S: f64 = 1e-15;
 /// Prepared (compiled) closed-loop RPO simulation. Internal representation
 /// is owned by the rpo-simulation-service package.
 pub struct PreparedRpoSimulation {
-    /// Trajectory-backed target ephemeris over the full run span.
-    ephemeris: TrajectoryTargetEphemeris,
+    /// Target ephemeris over the full run span.
+    ephemeris: Box<dyn TargetEphemeris>,
     /// Concrete chaser truth dynamics (concrete so `set_command_source` is
     /// reachable between segments).
     dynamics: RigidBodyDynamics,
@@ -261,7 +261,7 @@ pub struct PreparedRpoSimulation {
 /// run-loop state so higher-level simulation schedulers can prepare RPO once
 /// and execute it through the same response contract.
 pub struct RpoLaneRuntime {
-    ephemeris: TrajectoryTargetEphemeris,
+    ephemeris: Box<dyn TargetEphemeris>,
     dynamics: RigidBodyDynamics,
     pipeline: FswPipeline,
     layout: RigidBodyLayout,
@@ -405,6 +405,7 @@ impl RpoComponentCompiler {
             TargetAttitudeSource::Scripted(mode.clone()),
             request.target.port.clone(),
         )?;
+        let ephemeris: Box<dyn TargetEphemeris> = Box::new(ephemeris);
 
         // (3) Chaser truth: the initial inertial state realizes the
         // requested LVLH offset (the exact inverse of the RelativeState
@@ -1048,7 +1049,7 @@ impl RpoLaneRuntime {
             match step_truth_segment_armed(
                 armed,
                 &self.dynamics,
-                &self.ephemeris,
+                self.ephemeris.as_ref(),
                 monitor_ref,
                 &mut self.state,
                 &mut self.pending_truths,
@@ -1418,7 +1419,7 @@ enum ArmedSegmentOutcome {
 fn step_truth_segment_armed(
     armed: Vec<(usize, PreparedSafetyCondition)>,
     dynamics: &RigidBodyDynamics,
-    ephemeris: &TrajectoryTargetEphemeris,
+    ephemeris: &dyn TargetEphemeris,
     monitor: &mut SafetyMonitor,
     state: &mut Vec<f64>,
     pending_truths: &mut Vec<AttitudeTruth>,
