@@ -12,7 +12,8 @@ use native_core::{
         rpo::{
             RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig, RpoExitRule,
             RpoPhaseSpec, RpoRunOutcome, RpoSimulationRequest, RpoTargetAttitudeConfig,
-            RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode, TranslationalGuidanceConfig,
+            RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode, TranslationalCommand,
+            TranslationalGuidanceConfig,
         },
     },
     environment::{bodies::BodyRegistry, spice::SpiceBackend},
@@ -775,6 +776,37 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_adcs() ->
         .expect("mixed orbit+ADCS spacecraft should carry ADCS output");
     assert_eq!(adcs.telemetry.len(), 61);
     assert_eq!(adcs.nav.times_s.len(), 60);
+    let adcs_commands = adcs_run.actuator_command_samples("adcs");
+    assert_eq!(adcs_commands.len(), 60);
+    assert_eq!(adcs_commands[0].component_id.as_str(), "adcs");
+    assert_eq!(adcs_commands[0].sample_index, 0);
+    assert_eq!(adcs_commands[0].time_s, 0.0);
+    assert_eq!(adcs_commands[0].commands.wheel_torques_nm.len(), 3);
+    assert_eq!(
+        adcs_run
+            .latest_actuator_command_sample("adcs")
+            .expect("latest ADCS actuator command should be present")
+            .time_s,
+        59.0
+    );
+    let adcs_command_records = adcs_run
+        .state()
+        .history(&native_core::simulation::StateKey::for_component(
+            StateChannel::Actuation,
+            "adcs",
+            "actuator_command",
+        ))
+        .expect("ADCS actuator commands should be in the generic state store");
+    assert_eq!(adcs_command_records.len(), 60);
+    assert_eq!(
+        adcs_command_records[0].provenance().component_id.as_str(),
+        "adcs"
+    );
+    assert_eq!(
+        adcs_command_records[0].provenance().phase,
+        native_core::simulation::SimulationPhase::Control
+    );
+    assert_eq!(adcs_command_records[0].provenance().tick_index, Some(0));
     Ok(())
 }
 
@@ -828,6 +860,48 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
     assert_eq!(rpo_state_samples.len(), 30);
     assert_eq!(rpo_state_samples[0].sample_index, 1);
     assert_eq!(rpo_state_samples[0].time_s, RPO_CONTROL_DT_S);
+    let rpo_translational_commands = rpo_run.translational_command_samples("rpo");
+    assert_eq!(rpo_translational_commands.len(), 30);
+    assert_eq!(rpo_translational_commands[0].component_id.as_str(), "rpo");
+    assert_eq!(rpo_translational_commands[0].sample_index, 0);
+    assert_eq!(rpo_translational_commands[0].time_s, 0.0);
+    assert!(matches!(
+        rpo_translational_commands[0].command,
+        TranslationalCommand::Coast
+            | TranslationalCommand::Impulse { .. }
+            | TranslationalCommand::VelocitySetpoint { .. }
+    ));
+    let rpo_actuator_commands = rpo_run.actuator_command_samples("rpo");
+    assert_eq!(rpo_actuator_commands.len(), 30);
+    assert_eq!(rpo_actuator_commands[0].component_id.as_str(), "rpo");
+    assert_eq!(rpo_actuator_commands[0].sample_index, 0);
+    assert_eq!(rpo_actuator_commands[0].time_s, 0.0);
+    assert_eq!(rpo_actuator_commands[0].commands.wheel_torques_nm.len(), 3);
+    assert_eq!(
+        rpo_run
+            .latest_translational_command_sample("rpo")
+            .expect("latest RPO translational command should be present")
+            .time_s,
+        58.0
+    );
+    let rpo_actuator_records = rpo_run
+        .state()
+        .history(&native_core::simulation::StateKey::for_component(
+            StateChannel::Actuation,
+            "rpo",
+            "actuator_command",
+        ))
+        .expect("RPO actuator commands should be in the generic state store");
+    assert_eq!(rpo_actuator_records.len(), 30);
+    assert_eq!(
+        rpo_actuator_records[0].provenance().component_id.as_str(),
+        "rpo"
+    );
+    assert_eq!(
+        rpo_actuator_records[0].provenance().phase,
+        native_core::simulation::SimulationPhase::Guidance
+    );
+    assert_eq!(rpo_actuator_records[0].provenance().tick_index, Some(0));
 
     let parallel_rpo = default_parallel
         .spacecraft_by_id("sat-rpo")

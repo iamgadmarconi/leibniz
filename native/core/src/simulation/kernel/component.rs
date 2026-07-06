@@ -79,6 +79,8 @@ pub enum StateChannel {
     Trajectory,
     /// Maneuver execution metadata.
     Maneuver,
+    /// Actuator or guidance commands visible to dynamics components.
+    Actuation,
     /// Attitude truth or ADCS telemetry.
     Attitude,
     /// Relative navigation/RPO telemetry.
@@ -104,6 +106,7 @@ impl StateChannel {
             Self::ObjectState => "object_state",
             Self::Trajectory => "trajectory",
             Self::Maneuver => "maneuver",
+            Self::Actuation => "actuation",
             Self::Attitude => "attitude",
             Self::RelativeMotion => "relative_motion",
             Self::Power => "power",
