@@ -902,6 +902,13 @@ impl ComponentTruthSource {
     }
 }
 
+fn object_state_reads_for_truth_source(truth_source: ComponentTruthSource) -> Vec<StateChannel> {
+    match truth_source {
+        ComponentTruthSource::InternalPropagation => Vec::new(),
+        ComponentTruthSource::ObjectState => vec![StateChannel::ObjectState],
+    }
+}
+
 impl AdcsComponent {
     fn prepare(
         component_id: String,
@@ -926,10 +933,7 @@ impl AdcsComponent {
         if truth_source.publishes_object_state() {
             writes.insert(0, StateChannel::ObjectState);
         }
-        let reads = match truth_source {
-            ComponentTruthSource::InternalPropagation => Vec::new(),
-            ComponentTruthSource::ObjectState => vec![StateChannel::ObjectState],
-        };
+        let reads = object_state_reads_for_truth_source(truth_source);
         Ok(Self {
             contract: ComponentContract::new(
                 component_id,
@@ -1080,10 +1084,7 @@ impl RpoComponent {
         if truth_source.publishes_object_state() {
             writes.insert(0, StateChannel::ObjectState);
         }
-        let mut reads = vec![StateChannel::Trajectory, StateChannel::Attitude];
-        if matches!(truth_source, ComponentTruthSource::ObjectState) {
-            reads.push(StateChannel::ObjectState);
-        }
+        let reads = object_state_reads_for_truth_source(truth_source);
         Ok(Self {
             contract: ComponentContract::new(
                 component_id,
@@ -1653,6 +1654,18 @@ mod tests {
         },
         environment::frames::Frame,
     };
+
+    #[test]
+    fn object_state_reads_for_truth_source_matches_authoritative_state_source() {
+        assert_eq!(
+            object_state_reads_for_truth_source(ComponentTruthSource::InternalPropagation),
+            Vec::<StateChannel>::new()
+        );
+        assert_eq!(
+            object_state_reads_for_truth_source(ComponentTruthSource::ObjectState),
+            vec![StateChannel::ObjectState]
+        );
+    }
 
     struct BarrierWriter {
         contract: ComponentContract,
