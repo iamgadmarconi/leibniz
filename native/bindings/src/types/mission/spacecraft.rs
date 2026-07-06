@@ -7,14 +7,18 @@
 //! non-dimensional, or Hamiltonian canonical), and time tag, so the vector's
 //! element order and units are unambiguous when crossing the Python boundary.
 
+use leibniz_config::{
+    dto::adcs::AttitudeSubsystemDto, translate::attitude_subsystem_dto_into_core,
+};
 use native_core::{
     mission::spacecraft::{
-        FrameSemantics as CoreFrameSemantics, FrameSpec as CoreFrameSpec, FuelTank as CoreFuelTank,
-        PayloadSpec as CorePayloadSpec, PhysicalProperties as CorePhysicalProperties,
-        PropulsionSystem as CorePropulsionSystem, Spacecraft as CoreSpacecraft,
-        SpacecraftState as CoreSpacecraftState, ThrusterSpec as CoreThrusterSpec, TimeTag,
+        self, FrameSemantics as CoreFrameSemantics, FrameSpec as CoreFrameSpec,
+        FuelTank as CoreFuelTank, PayloadSpec as CorePayloadSpec,
+        PhysicalProperties as CorePhysicalProperties, PropulsionSystem as CorePropulsionSystem,
+        Spacecraft as CoreSpacecraft, SpacecraftState as CoreSpacecraftState,
+        ThrusterSpec as CoreThrusterSpec, TimeTag,
     },
-    runtime::state_layout::StateLayout,
+    runtime::{rigid_body_layout::RigidBodyLayout, state_layout::StateLayout},
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -35,7 +39,17 @@ fn parse_state_layout_name(state_layout: &str) -> PyResult<StateLayout> {
             "state_layout 'arbitrary' is internal-only and is not accepted on the public Python/binding spacecraft-state API",
         )),
         other => Err(PyValueError::new_err(format!(
-            "state_layout must be one of translational6, translational_mass7, variational42, hamiltonian6; got '{other}'"
+            "state_layout must be one of translational6, translational_mass7, variational42, hamiltonian6; use PySpacecraftState.rigid_body(...) for rigid_body layouts; got '{other}'"
+        ))),
+    }
+}
+
+fn fixed_f64_array<const N: usize>(field: &str, values: Vec<f64>) -> PyResult<[f64; N]> {
+    match values.try_into() {
+        Ok(values) => Ok(values),
+        Err(values) => Err(PyValueError::new_err(format!(
+            "{field} must contain exactly {N} values, got {}",
+            values.len()
         ))),
     }
 }
@@ -58,9 +72,7 @@ fn public_state_layout_name(state_layout: StateLayout) -> PyResult<&'static str>
         StateLayout::TranslationalMass7 => Ok("translational_mass7"),
         StateLayout::Variational42 => Ok("variational42"),
         StateLayout::Hamiltonian6 => Ok("hamiltonian6"),
-        StateLayout::RigidBody(_) => Err(PyValueError::new_err(
-            "state_layout 'rigid_body' is not yet supported on the public Python/binding spacecraft-state API",
-        )),
+        StateLayout::RigidBody(_) => Ok("rigid_body"),
         StateLayout::Arbitrary => Err(PyValueError::new_err(
             "state_layout 'arbitrary' is internal-only and is not accepted on the public Python/binding spacecraft-state API",
         )),
@@ -260,13 +272,14 @@ pub struct PySpacecraftSpec {
     pub(crate) cd: f64,
     pub(crate) cr: f64,
     pub(crate) propulsion: Option<PyPropulsionSpec>,
+    pub(crate) attitude_json: Option<String>,
     pub(crate) payloads: Vec<String>,
 }
 
 #[pymethods]
 impl PySpacecraftSpec {
     #[new]
-    #[pyo3(signature = (name, mass_kg, area_m2, cd, cr, propulsion = None, payloads = None))]
+    #[pyo3(signature = (name, mass_kg, area_m2, cd, cr, propulsion = None, payloads = None, attitude_json = None))]
     fn new(
         name: String,
         mass_kg: f64,
@@ -275,8 +288,18 @@ impl PySpacecraftSpec {
         cr: f64,
         propulsion: Option<PyPropulsionSpec>,
         payloads: Option<Vec<String>>,
+        attitude_json: Option<String>,
     ) -> PyResult<Self> {
-        Self::from_parts(name, mass_kg, area_m2, cd, cr, propulsion, payloads)
+        Self::from_parts(
+            name,
+            mass_kg,
+            area_m2,
+            cd,
+            cr,
+            propulsion,
+            payloads,
+            attitude_json,
+        )
     }
 
     #[getter]
@@ -284,11 +307,17 @@ impl PySpacecraftSpec {
         self.payloads.clone()
     }
 
+    #[getter]
+    fn attitude_json(&self) -> Option<String> {
+        self.attitude_json.clone()
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "PySpacecraftSpec(name={}, has_propulsion={}, n_payloads={})",
+            "PySpacecraftSpec(name={}, has_propulsion={}, has_attitude={}, n_payloads={})",
             self.name,
             self.propulsion.is_some(),
+            self.attitude_json.is_some(),
             self.payloads.len()
         )
     }
@@ -303,6 +332,7 @@ impl PySpacecraftSpec {
         cr: f64,
         propulsion: Option<PyPropulsionSpec>,
         payloads: Option<Vec<String>>,
+        attitude_json: Option<String>,
     ) -> PyResult<Self> {
         Ok(Self {
             name,
@@ -311,6 +341,7 @@ impl PySpacecraftSpec {
             cd,
             cr,
             propulsion,
+            attitude_json,
             payloads: payloads.unwrap_or_default(),
         })
     }
@@ -322,6 +353,20 @@ impl PySpacecraftSpec {
         }
     }
 
+    pub(crate) fn to_core_attitude(
+        &self,
+    ) -> PyResult<Option<native_core::mission::attitude::AttitudeSubsystem>> {
+        let Some(attitude_json) = &self.attitude_json else {
+            return Ok(None);
+        };
+        let dto: AttitudeSubsystemDto = serde_json::from_str(attitude_json).map_err(|err| {
+            PyValueError::new_err(format!("parse error at /spacecraft/attitude: {err}"))
+        })?;
+        attitude_subsystem_dto_into_core(dto, "/spacecraft/attitude")
+            .map(Some)
+            .map_err(|err| PyValueError::new_err(err.to_string()))
+    }
+
     pub(crate) fn to_core(&self) -> PyResult<CoreSpacecraft> {
         let physical = CorePhysicalProperties::new(self.mass_kg, self.area_m2, self.cd, self.cr)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
@@ -330,6 +375,11 @@ impl PySpacecraftSpec {
         if let Some(propulsion) = self.to_core_propulsion()? {
             spacecraft = spacecraft
                 .with_propulsion(propulsion)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        }
+        if let Some(attitude) = self.to_core_attitude()? {
+            spacecraft = spacecraft
+                .with_attitude(attitude)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
         if !self.payloads.is_empty() {
@@ -385,6 +435,80 @@ impl PySpacecraftState {
             frame_semantics,
             time_tag,
         )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        q_bi,
+        omega_b_rad_s,
+        *,
+        epoch,
+        frame = "J2000",
+        coupled = false,
+        position_km = None,
+        velocity_km_s = None,
+        mass_kg = None,
+        wheel_momenta_nms = None,
+        gimbal_angles_rad = None
+    ))]
+    fn rigid_body(
+        q_bi: Vec<f64>,
+        omega_b_rad_s: Vec<f64>,
+        epoch: f64,
+        frame: &str,
+        coupled: bool,
+        position_km: Option<Vec<f64>>,
+        velocity_km_s: Option<Vec<f64>>,
+        mass_kg: Option<f64>,
+        wheel_momenta_nms: Option<Vec<f64>>,
+        gimbal_angles_rad: Option<Vec<f64>>,
+    ) -> PyResult<Self> {
+        let q_bi = fixed_f64_array::<4>("q_bi", q_bi)?;
+        let omega_b_rad_s = fixed_f64_array::<3>("omega_b_rad_s", omega_b_rad_s)?;
+        let wheel_momenta_nms = wheel_momenta_nms.unwrap_or_default();
+        let gimbal_angles_rad = gimbal_angles_rad.unwrap_or_default();
+        let wheel_count = u8::try_from(wheel_momenta_nms.len()).map_err(|_| {
+            PyValueError::new_err(format!(
+                "wheel_momenta_nms supports at most {} entries, got {}",
+                u8::MAX,
+                wheel_momenta_nms.len()
+            ))
+        })?;
+        let gimbal_count = u8::try_from(gimbal_angles_rad.len()).map_err(|_| {
+            PyValueError::new_err(format!(
+                "gimbal_angles_rad supports at most {} entries, got {}",
+                u8::MAX,
+                gimbal_angles_rad.len()
+            ))
+        })?;
+        let layout = RigidBodyLayout::new(coupled, mass_kg.is_some(), wheel_count, gimbal_count)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let translational_km = match (position_km, velocity_km_s) {
+            (Some(position), Some(velocity)) => Some((
+                fixed_f64_array::<3>("position_km", position)?,
+                fixed_f64_array::<3>("velocity_km_s", velocity)?,
+            )),
+            (None, None) => None,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "position_km and velocity_km_s must be provided together",
+                ));
+            }
+        };
+        let frame = CoreFrameSpec::physical(frame.to_string());
+        let inner = spacecraft::SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(epoch),
+            frame,
+            layout,
+            translational_km,
+            mass_kg,
+            q_bi,
+            omega_b_rad_s,
+            wheel_momenta_nms,
+            gimbal_angles_rad,
+        )
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self { inner })
     }
 
     fn __repr__(&self) -> String {
@@ -652,6 +776,7 @@ mod tests {
             1.3,
             Some(explicit_propulsion()),
             None,
+            None,
         )
         .expect("spacecraft should build");
 
@@ -686,6 +811,7 @@ mod tests {
                 thruster_tank_map: vec![1],
             }),
             None,
+            None,
         )
         .expect("spacecraft should build");
 
@@ -711,6 +837,7 @@ mod tests {
                 thruster_tank_map: Vec::new(),
             }),
             None,
+            None,
         )
         .expect("spacecraft should build");
 
@@ -731,6 +858,7 @@ mod tests {
             1.2,
             None,
             Some(vec!["camera".into(), "sar".into()]),
+            None,
         )
         .expect("spacecraft should build");
 

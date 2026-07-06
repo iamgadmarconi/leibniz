@@ -23,8 +23,8 @@ pub use kernel::{
     ComponentState, ComponentStateSample, ComponentStateValue, CrossObjectStateRead,
     ObjectStateSample, ObjectStateSnapshot, ObjectStateStore, SimulationComponent, SimulationPhase,
     SimulationStateSnapshot, SimulationTick, SimulationTickContext, StateChannel, StateKey,
-    StateProvenance, StateRecord, StateUnitOfWork, StateValue, TrajectoryInterval,
-    TrajectorySample, TranslationalCommandSample,
+    StateProvenance, StateRecord, StateRecordMetadata, StateUnitOfWork, StateValue,
+    TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
 };
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
 
@@ -364,6 +364,11 @@ impl SpacecraftRun {
     /// Authoritative object-state history published by the kernel.
     pub fn object_state_samples(&self) -> Vec<&ObjectStateSample> {
         self.state.object_state_samples()
+    }
+
+    /// Generic state-record metadata emitted by every component and kernel seed.
+    pub fn state_record_index(&self) -> Vec<StateRecordMetadata> {
+        self.state.record_index()
     }
 
     /// Latest actuator command sample emitted by one component.

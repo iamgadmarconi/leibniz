@@ -40,6 +40,7 @@ enum PublicStateLayout {
     TranslationalMass7,
     Variational42,
     Hamiltonian6,
+    RigidBody(StateLayout),
 }
 
 impl PublicStateLayout {
@@ -59,24 +60,15 @@ impl PublicStateLayout {
     }
 
     fn from_metadata(metadata: &TrajectoryMetadata) -> PyResult<Self> {
-        let dim = metadata.state_layout.expected_dim();
-        match (
-            dim,
-            metadata.supports_frame_conversion(),
-            metadata.is_variational(),
-        ) {
-            (Some(6), true, false) => Ok(Self::Translational6),
-            (Some(7), true, false) => Ok(Self::TranslationalMass7),
-            (Some(42), false, true) => Ok(Self::Variational42),
-            (Some(6), false, false) => Ok(Self::Hamiltonian6),
-            (None, _, _) => Err(pyo3::exceptions::PyValueError::new_err(
+        match metadata.state_layout {
+            StateLayout::Translational6 => Ok(Self::Translational6),
+            StateLayout::TranslationalMass7 => Ok(Self::TranslationalMass7),
+            StateLayout::Variational42 => Ok(Self::Variational42),
+            StateLayout::Hamiltonian6 => Ok(Self::Hamiltonian6),
+            StateLayout::RigidBody(layout) => Ok(Self::RigidBody(StateLayout::RigidBody(layout))),
+            StateLayout::Arbitrary => Err(pyo3::exceptions::PyValueError::new_err(
                 "state_layout 'arbitrary' is internal-only and is not accepted on the public Python trajectory API",
             )),
-            _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "unsupported trajectory metadata for public state layout: dim={dim:?}, supports_frame_conversion={}, is_variational={}",
-                metadata.supports_frame_conversion(),
-                metadata.is_variational()
-            ))),
         }
     }
 
@@ -86,6 +78,7 @@ impl PublicStateLayout {
             Self::TranslationalMass7 => StateLayout::TranslationalMass7,
             Self::Variational42 => StateLayout::Variational42,
             Self::Hamiltonian6 => StateLayout::Hamiltonian6,
+            Self::RigidBody(layout) => layout,
         }
     }
 
@@ -95,6 +88,7 @@ impl PublicStateLayout {
             Self::TranslationalMass7 => "translational_mass7",
             Self::Variational42 => "variational42",
             Self::Hamiltonian6 => "hamiltonian6",
+            Self::RigidBody(_) => "rigid_body",
         }
     }
 
@@ -126,6 +120,16 @@ impl PublicStateLayout {
             Self::Hamiltonian6 => Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "{projection} requires translational state semantics, got hamiltonian6"
             ))),
+            Self::RigidBody(StateLayout::RigidBody(layout)) => {
+                if layout.coupled() {
+                    Ok((0, 3))
+                } else {
+                    Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "{projection} requires translational state semantics, got attitude-only rigid_body"
+                    )))
+                }
+            }
+            Self::RigidBody(_) => unreachable!("RigidBody variant only stores rigid body layouts"),
         }
     }
 }

@@ -16,8 +16,8 @@ pub use component::{
 pub use state::{
     ActuatorCommandSample, ComponentOutput, ComponentState, ComponentStateSample,
     ComponentStateValue, ObjectStateSample, ObjectStateSnapshot, ObjectStateStore,
-    SimulationStateSnapshot, StateKey, StateProvenance, StateRecord, StateValue,
-    TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
+    SimulationStateSnapshot, StateKey, StateProvenance, StateRecord, StateRecordMetadata,
+    StateValue, TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
 };
 pub use trace::{NullTraceSink, TraceSample, TraceSink};
 pub use unit_of_work::StateUnitOfWork;

@@ -48,20 +48,8 @@ def _leo_scenario() -> Scenario:
     )
 
 
-def _leo_spacecraft(name: str = "sat") -> Spacecraft:
-    return Spacecraft(name, mass_kg=500.0)
-
-
-def _leo_state() -> SpacecraftState:
-    return SpacecraftState.translational(LEO_STATE, frame="J2000", epoch=0.0)
-
-
-def _ctx() -> Context:
-    return Context()
-
-
-def _adcs_sim() -> AdcsSimulation:
-    attitude = AttitudeSubsystem(
+def _adcs_attitude() -> AttitudeSubsystem:
+    return AttitudeSubsystem(
         mass_properties=MassProperties(
             inertia_b_kg_m2=[
                 [10.0, 0.0, 0.0],
@@ -75,11 +63,43 @@ def _adcs_sim() -> AdcsSimulation:
             ReactionWheel("rw-z", [0.0, 0.0, 1.0], 0.2, 50.0, 0.05),
         ],
     )
+
+
+def _leo_spacecraft(name: str = "sat") -> Spacecraft:
+    return Spacecraft(name, mass_kg=500.0)
+
+
+def _leo_adcs_spacecraft(name: str = "sat") -> Spacecraft:
+    return Spacecraft(name, mass_kg=500.0, attitude=_adcs_attitude())
+
+
+def _leo_state() -> SpacecraftState:
+    return SpacecraftState.translational(LEO_STATE, frame="J2000", epoch=0.0)
+
+
+def _leo_rigid_body_state() -> SpacecraftState:
+    return SpacecraftState.rigid_body(
+        q_bi=[1.0, 0.0, 0.0, 0.0],
+        omega_b_rad_s=[0.01, -0.005, 0.02],
+        frame="J2000",
+        epoch=0.0,
+        position_km=LEO_STATE[:3],
+        velocity_km_s=LEO_STATE[3:],
+        wheel_momenta_nms=[0.0, 0.0, 0.0],
+    )
+
+
+def _ctx() -> Context:
+    return Context()
+
+
+def _adcs_sim() -> AdcsSimulation:
+    attitude = _adcs_attitude()
     return (
         AdcsSimulation()
         .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
         .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0], omega0_b_rad_s=[0.01, -0.005, 0.02])
-        .truth_attitude_only(
+        .truth_coupled(
             mu_km3_s2=398600.4418,
             r0_km=[7000.0, 0.0, 0.0],
             v0_km_s=[0.0, 7.546053, 0.0],
@@ -308,9 +328,12 @@ class TestSimulationSetup:
 
         simulation.run(time_span=(10.0, 70.0), num_points=2)
 
-        adcs_run = json.loads(captured_specs["adcs-sat"]["adcs"])["run"]
+        adcs_spec = json.loads(captured_specs["adcs-sat"]["adcs"])
+        adcs_run = adcs_spec["run"]
         rpo_run = json.loads(captured_specs["rpo-sat"]["rpo"])["run"]
-        assert adcs_run["t_start_s"] == 10.0
+        assert "spacecraft" not in adcs_spec
+        assert "initial_state" not in adcs_spec
+        assert "t_start_s" not in adcs_run
         assert adcs_run["tick_count"] == 60
         assert adcs_run["seed"] == 11
         assert rpo_run["t_start_s"] == 10.0
@@ -404,8 +427,8 @@ class TestSimulationRun:
     def test_mixed_orbit_and_adcs_outputs_share_one_run(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         simulation.add_spacecraft(
-            _leo_spacecraft(),
-            _leo_state(),
+            _leo_adcs_spacecraft(),
+            _leo_rigid_body_state(),
             components=[{"type": "adcs", "id": "body-loop", "spec": _adcs_sim()}],
         )
 
@@ -420,6 +443,28 @@ class TestSimulationRun:
         assert sat.components["body-loop"].seed == sat.adcs.seed
         assert run.to_dict()["spacecraft"][0]["adcs"]["seed"] == 11
         assert run.to_dict()["spacecraft"][0]["components"]["body-loop"]["seed"] == 11
+
+    def test_run_exposes_generic_state_record_index(self):
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
+
+        run = simulation.run(time_span=(0, 60), num_points=2)
+
+        records = run["sat"].state_records
+        assert records
+        object_state_records = [
+            record
+            for record in records
+            if record.channel == "object_state" and record.quantity == "object_state"
+        ]
+        trajectory_records = [
+            record for record in records if record.channel == "trajectory"
+        ]
+        assert object_state_records[0].producer_component_id == "kernel"
+        assert object_state_records[0].producer_phase == "environment"
+        assert object_state_records[0].history_index == 0
+        assert trajectory_records
+        assert run["sat"].to_dict()["state_records"][0]["channel"]
 
 
 class TestSimulationWithBurns:

@@ -815,6 +815,7 @@ mod tests {
             1.3,
             Some(explicit_propulsion()),
             None,
+            None,
         )
         .expect("spacecraft should build");
 
@@ -863,6 +864,7 @@ mod tests {
                 thruster_tank_map: vec![1],
             }),
             None,
+            None,
         )
         .expect("spacecraft should build");
 
@@ -887,6 +889,7 @@ mod tests {
                 tanks: vec![tank("main-tank", 4.0)],
                 thruster_tank_map: Vec::new(),
             }),
+            None,
             None,
         )
         .expect("spacecraft should build");

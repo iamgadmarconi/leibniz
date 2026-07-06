@@ -20,6 +20,7 @@ use native_core::{
         },
     },
     mission::{
+        attitude::AttitudeSubsystem,
         scenario::{
             AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl,
             PerturbationSpec, ScenarioSpec, SphericalHarmonicsPerturbationDecl,
@@ -38,7 +39,7 @@ use native_core::{
 
 use crate::{
     dto::{
-        adcs::adcs_component_config_from_dto,
+        adcs::{AttitudeSubsystemDto, adcs_component_config_from_dto},
         analysis::AnalysisPropagationDto,
         cr3bp::Cr3bpSystemDto,
         maneuvers::{
@@ -96,6 +97,18 @@ pub fn spacecraft_into_core(dto: SpacecraftDto, path: &str) -> Result<Spacecraft
                 .map_err(|e| CliError::from(e).at(&attitude_path))
         }
     }
+}
+
+/// Lower an attitude subsystem DTO into the validated core spacecraft subsystem.
+///
+/// This keeps non-JSON bindings on the same DTO-to-core path as config-driven
+/// simulation specs, so attitude hardware has one transport schema and one
+/// validation route.
+pub fn attitude_subsystem_dto_into_core(
+    dto: AttitudeSubsystemDto,
+    path: &str,
+) -> Result<AttitudeSubsystem, CliError> {
+    crate::dto::adcs::attitude_subsystem_into_core(&dto, path)
 }
 
 // ── SpacecraftState ─────────────────────────────────────────────────────────

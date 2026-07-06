@@ -149,6 +149,7 @@ mod tests {
                 1.2,
                 None,
                 None,
+                None,
             )
             .expect("spacecraft should build"),
             state: PySpacecraftState::from_parts(

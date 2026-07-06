@@ -14,7 +14,7 @@ use native_core::{
     dynamics::{maneuvers::types::ManeuverPlan, rpo::RpoSimulationResponse},
     simulation::{
         SimulatedObjectId, SimulatedSpacecraft as CoreSimulatedSpacecraft,
-        SimulationRun as CoreSimulationRun, SpacecraftComponentSpec,
+        SimulationRun as CoreSimulationRun, SpacecraftComponentSpec, StateRecordMetadata,
     },
 };
 use pyo3::{
@@ -228,6 +228,106 @@ impl SimulationComponentOutput {
     }
 }
 
+#[pyclass(name = "SimulationStateRecord", frozen, skip_from_py_object)]
+#[derive(Debug, Clone)]
+pub struct SimulationStateRecord {
+    channel: String,
+    component_id: Option<String>,
+    quantity: String,
+    payload_type: String,
+    producer_component_id: String,
+    producer_phase: String,
+    tick_index: Option<usize>,
+    time_s: Option<f64>,
+    history_index: usize,
+}
+
+#[pymethods]
+impl SimulationStateRecord {
+    #[getter]
+    fn channel(&self) -> String {
+        self.channel.clone()
+    }
+
+    #[getter]
+    fn component_id(&self) -> Option<String> {
+        self.component_id.clone()
+    }
+
+    #[getter]
+    fn quantity(&self) -> String {
+        self.quantity.clone()
+    }
+
+    #[getter]
+    fn payload_type(&self) -> String {
+        self.payload_type.clone()
+    }
+
+    #[getter]
+    fn producer_component_id(&self) -> String {
+        self.producer_component_id.clone()
+    }
+
+    #[getter]
+    fn producer_phase(&self) -> String {
+        self.producer_phase.clone()
+    }
+
+    #[getter]
+    fn tick_index(&self) -> Option<usize> {
+        self.tick_index
+    }
+
+    #[getter]
+    fn time_s(&self) -> Option<f64> {
+        self.time_s
+    }
+
+    #[getter]
+    fn history_index(&self) -> usize {
+        self.history_index
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("channel", self.channel.clone())?;
+        d.set_item("component_id", self.component_id.clone())?;
+        d.set_item("quantity", self.quantity.clone())?;
+        d.set_item("payload_type", self.payload_type.clone())?;
+        d.set_item("producer_component_id", self.producer_component_id.clone())?;
+        d.set_item("producer_phase", self.producer_phase.clone())?;
+        d.set_item("tick_index", self.tick_index)?;
+        d.set_item("time_s", self.time_s)?;
+        d.set_item("history_index", self.history_index)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SimulationStateRecord(channel={}, quantity={}, component_id={:?})",
+            self.channel, self.quantity, self.component_id
+        )
+    }
+}
+
+impl SimulationStateRecord {
+    fn from_core(record: StateRecordMetadata) -> Self {
+        let provenance = record.provenance();
+        Self {
+            channel: record.channel().as_str().to_string(),
+            component_id: record.component_id().map(str::to_string),
+            quantity: record.quantity().to_string(),
+            payload_type: record.payload_type_name().to_string(),
+            producer_component_id: provenance.component_id.clone(),
+            producer_phase: provenance.phase.as_str().to_string(),
+            tick_index: provenance.tick_index,
+            time_s: provenance.time_s,
+            history_index: record.history_index(),
+        }
+    }
+}
+
 #[pyclass(name = "SpacecraftSimulationResult", frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct SpacecraftSimulationResult {
@@ -240,6 +340,7 @@ pub struct SpacecraftSimulationResult {
     pub(crate) egm_cache_stats: Option<PyCacheStats>,
     pub(crate) adcs: Option<PyAdcsResult>,
     pub(crate) rpo: Option<PyRpoResult>,
+    state_records: Vec<SimulationStateRecord>,
     components: BTreeMap<String, SimulationComponentOutput>,
 }
 
@@ -308,9 +409,15 @@ impl SpacecraftSimulationResult {
         Ok(components)
     }
 
+    #[getter]
+    fn state_records(&self) -> Vec<SimulationStateRecord> {
+        self.state_records.clone()
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         let components = PyDict::new(py);
+        let state_records = PyList::empty(py);
         d.set_item("id", self.id.clone())?;
         if let Some(trajectory) = &self.trajectory {
             let trajectory = Py::new(py, trajectory.clone())?;
@@ -361,6 +468,10 @@ impl SpacecraftSimulationResult {
             components.set_item(id, output.to_dict(py)?)?;
         }
         d.set_item("components", components)?;
+        for record in &self.state_records {
+            state_records.append(record.to_dict(py)?)?;
+        }
+        d.set_item("state_records", state_records)?;
         Ok(d)
     }
 
@@ -418,6 +529,11 @@ impl SpacecraftSimulationResult {
                 .cloned()
                 .map(PyProviderCacheStats::from_core),
             egm_cache_stats: run.egm_cache_stats().cloned().map(PyCacheStats::from_core),
+            state_records: run
+                .state_record_index()
+                .into_iter()
+                .map(SimulationStateRecord::from_core)
+                .collect(),
             adcs,
             rpo,
             components,
