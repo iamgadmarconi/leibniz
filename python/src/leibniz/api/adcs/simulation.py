@@ -3,7 +3,7 @@
 The unified :class:`leibniz.api.Simulation` facade owns execution. This
 module only builds the frozen ADCS component JSON spec
 (``native/config/src/dto/adcs.rs`` -- single source of truth) consumed by
-``Simulation.add_adcs()`` and executed by ``Simulation.run()`` /
+``Simulation.add_component(..., "adcs", spec)`` or a component list passed to
 ``run_simulation()``.
 
 FROZEN conventions: scalar-first Hamilton quaternion ``[qw, qx, qy, qz]``,
@@ -42,7 +42,7 @@ class AdcsSimulation:
                  guidance=[TimelineEntry(0.0, LvlhHold())], controller=pd)
             .run_options(tick_count=600, seed=42)
         )
-        simulation.add_adcs("sat-1", sim)
+        simulation.add_component("sat-1", "adcs", sim)
         result = simulation.run(time_span=(0.0, 600.0))
     """
 

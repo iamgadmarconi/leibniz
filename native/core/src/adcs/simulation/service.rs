@@ -1,7 +1,6 @@
-//! AOCS closed-loop simulation service (M4/M5/M6): mirrors the propagation
-//! service's validated-request + prepare/run split
-//! (`dynamics/propagation/service.rs`), wrapped in
-//! `run_observed("adcs.simulate", ...)`.
+//! AOCS closed-loop component runtime (M4/M5/M6): compiles a validated
+//! request into an engine-owned lane that advances on the unified simulation
+//! time grid.
 //!
 //! Truth modes (M6): attitude-only truth samples the reference orbit for
 //! position/velocity; coupled truth wraps a two-body translational base
@@ -38,6 +37,11 @@ use super::{
     request::{AocsSimulationRequest, EstimatorConfig},
     telemetry::AocsTelemetryRecorder,
 };
+#[cfg(test)]
+use crate::{
+    adcs::control::AttitudeController,
+    runtime::{observability::run_observed, validation::Validatable},
+};
 use crate::{
     adcs::{
         allocation::{
@@ -46,8 +50,8 @@ use crate::{
             WheelAllocatorConfig, WheelPseudoinverseAllocator,
         },
         control::{
-            AttitudeController, ControllerConfig, ControllerOutput, ControllerRegistry,
-            MomentumManager, MomentumManagerConfig,
+            ControllerConfig, ControllerOutput, ControllerRegistry, MomentumManager,
+            MomentumManagerConfig,
         },
         estimation::{AttitudeEstimator, AttitudeTruth, Mekf, PerfectNav},
         guidance::ModeManager,
@@ -77,11 +81,10 @@ use crate::{
     },
     runtime::{
         errors::{LeibnizError, LeibnizResult},
-        observability::run_observed,
         rigid_body_layout::RigidBodyLayout,
         state_layout::StateLayout,
         units::GravParam,
-        validation::{Validatable, Validated},
+        validation::Validated,
     },
 };
 
@@ -173,6 +176,7 @@ impl PreparedAocsSimulation {
     /// pairings (e.g. output-kind/actuator compatibility), and the
     /// pipeline still calls `reset()` on the replacement at every guidance
     /// mode transition.
+    #[cfg(test)]
     pub fn with_controller_override(mut self, controller: Box<dyn AttitudeController>) -> Self {
         self.pipeline.replace_controller(controller);
         self
@@ -182,10 +186,9 @@ impl PreparedAocsSimulation {
 /// Engine-owned execution state for one prepared AOCS component.
 ///
 /// The runtime owns the mutable truth, FSW pipeline, pending sensor truths,
-/// and telemetry recorders that used to live only inside
-/// [`AocsSimulationService::run`]. This gives the unified simulation engine a
-/// concrete lane component to execute while preserving the standalone ADCS
-/// service result contract.
+/// and telemetry recorders that the standalone ADCS runner used to own. This
+/// gives the unified simulation engine a concrete lane component to execute
+/// while preserving the frozen ADCS response contract.
 pub struct AocsLaneRuntime {
     dynamics: RigidBodyDynamics,
     pipeline: FswPipeline,
@@ -351,17 +354,19 @@ impl AocsLaneRuntime {
     }
 
     /// Run all remaining ticks and finish.
+    #[cfg(test)]
     pub fn run_to_response(mut self) -> LeibnizResult<AocsSimulationResponse> {
         while self.advance_next_tick()? {}
         self.finish()
     }
 }
 
-/// Closed-loop AOCS simulation orchestration boundary.
-pub struct AocsSimulationService;
+/// Crate-internal closed-loop AOCS component compiler.
+pub struct AocsComponentCompiler;
 
-impl AocsSimulationService {
+impl AocsComponentCompiler {
     /// Validate, prepare, and run a closed-loop simulation.
+    #[cfg(test)]
     pub fn simulate(request: AocsSimulationRequest) -> LeibnizResult<AocsSimulationResponse> {
         run_observed("adcs.simulate", || {
             let validated = request.validate()?;
@@ -379,6 +384,7 @@ impl AocsSimulationService {
     /// [`Self::simulate`]: injected-controller runs (e.g. Python-callback
     /// laws, typically the slowest runs) must show up in the service
     /// metrics exactly like built-in-controller runs.
+    #[cfg(test)]
     pub fn simulate_with_controller(
         request: AocsSimulationRequest,
         controller: Box<dyn AttitudeController>,
@@ -529,6 +535,7 @@ impl AocsSimulationService {
     /// control tick evaluated on the interior gyro sub-grid, the held
     /// command source swapped between segments, navigation telemetry
     /// recorded once per tick.
+    #[cfg(test)]
     pub fn run(prepared: PreparedAocsSimulation) -> LeibnizResult<AocsSimulationResponse> {
         AocsLaneRuntime::new(prepared)?.run_to_response()
     }
@@ -816,15 +823,14 @@ pub(crate) fn build_allocator_chain(
     ))
 }
 
-/// Assemble the FSW pipeline shared by the AOCS and RPO prepare paths
+/// Assemble the FSW pipeline shared by the AOCS and RPO component prepare paths
 /// (Finding 1): the compile-checked estimator (no wildcard arm — a new
 /// `EstimatorConfig` variant must not compile until it gets an arm), the
 /// registry-built controller, the momentum manager (staged between CONTROL
 /// and ALLOCATE by the pipeline), the sensor suite, and the environment,
 /// wired into `FswPipeline::new` with the pre-built `allocator` and the
-/// caller's `mode_manager` (an AOCS timeline manager under
-/// `AocsSimulationService`, a single-entry phase manager under
-/// `RpoSimulationService`).
+/// caller's `mode_manager` (an AOCS timeline manager for the ADCS component,
+/// a single-entry phase manager for the RPO component).
 ///
 /// Frozen per-sensor substream convention: the pipeline derives one stream
 /// per sensor, `substream(seed, "adcs.sensors.<name>")`. An empty suite
@@ -1032,7 +1038,7 @@ mod tests {
     fn simulate_smoke_run_produces_tick_plus_one_samples() {
         let tick_count = 3;
         let response =
-            AocsSimulationService::simulate(request(tick_count)).expect("smoke run succeeds");
+            AocsComponentCompiler::simulate(request(tick_count)).expect("smoke run succeeds");
         assert_eq!(response.telemetry.len(), tick_count + 1);
         assert_eq!(response.t_final_s, tick_count as f64);
         assert_eq!(response.seed, 42);
@@ -1080,7 +1086,7 @@ mod tests {
     fn perfect_nav_run_records_nav_rows_without_covariance_channels() {
         let tick_count = 3;
         let response =
-            AocsSimulationService::simulate(request(tick_count)).expect("smoke run succeeds");
+            AocsComponentCompiler::simulate(request(tick_count)).expect("smoke run succeeds");
         let nav = &response.nav;
         nav.validate().expect("nav telemetry validates");
         assert_eq!(
@@ -1156,7 +1162,7 @@ mod tests {
         let via_injected = metrics::with_local_recorder(&recorder, || {
             let controller = ControllerRegistry::build(&request(2).controller)
                 .expect("registry controller builds");
-            AocsSimulationService::simulate_with_controller(request(2), controller)
+            AocsComponentCompiler::simulate_with_controller(request(2), controller)
                 .expect("injected-controller run succeeds")
         });
 
@@ -1175,7 +1181,7 @@ mod tests {
         // Injecting the identical registry-built controller reproduces
         // simulate() bit-for-bit (the override seam changes observability
         // and construction, never physics).
-        let via_simulate = AocsSimulationService::simulate(request(2)).expect("simulate succeeds");
+        let via_simulate = AocsComponentCompiler::simulate(request(2)).expect("simulate succeeds");
         assert_eq!(
             via_simulate.final_state_flat.len(),
             via_injected.final_state_flat.len(),
@@ -1196,12 +1202,12 @@ mod tests {
 
     #[test]
     fn prepare_then_run_matches_simulate_bitwise() {
-        let via_simulate = AocsSimulationService::simulate(request(2)).expect("simulate succeeds");
+        let via_simulate = AocsComponentCompiler::simulate(request(2)).expect("simulate succeeds");
         let validated = request(2).validate().expect("request validates");
-        let prepared = AocsSimulationService::prepare(validated).expect("prepare succeeds");
-        let via_prepare = AocsSimulationService::run(prepared).expect("run succeeds");
+        let prepared = AocsComponentCompiler::prepare(validated).expect("prepare succeeds");
+        let via_prepare = AocsComponentCompiler::run(prepared).expect("run succeeds");
         let validated = request(2).validate().expect("request validates");
-        let prepared = AocsSimulationService::prepare(validated).expect("prepare succeeds");
+        let prepared = AocsComponentCompiler::prepare(validated).expect("prepare succeeds");
         let via_runtime = AocsLaneRuntime::new(prepared)
             .expect("runtime initializes")
             .run_to_response()

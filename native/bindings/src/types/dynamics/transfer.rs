@@ -15,7 +15,7 @@ use native_core::{
         MgaAlgorithmKind, MgaAlgorithmOptions, MgaFamilySearchOptions, MgaMissionMode,
         MgaTrajectoryModel,
     },
-    math::optimization::{de::DeOptions, mbh::MbhOptions, SqpOptions},
+    math::optimization::{SqpOptions, de::DeOptions, mbh::MbhOptions},
 };
 use numpy::PyArray2;
 use pyo3::{

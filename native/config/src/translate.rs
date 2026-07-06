@@ -28,13 +28,13 @@ use native_core::{
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{state_layout::StateLayout, validation::Validated},
-    simulation::{SimulatedObjectId, SimulatedSpacecraft, SimulationSpec},
+    simulation::{SimulatedObjectId, SimulatedSpacecraft, SimulationSpec, SpacecraftComponentSpec},
 };
 
 use crate::{
     dto::{
-        analysis::AnalysisPropagationDto,
         adcs::adcs_component_request_from_dto,
+        analysis::AnalysisPropagationDto,
         cr3bp::Cr3bpSystemDto,
         maneuvers::{
             BurnFrameDto, FiniteBurnDto, ImpulsiveBurnDto, ManeuverCommandDto, ManeuverPlanDto,
@@ -45,7 +45,9 @@ use crate::{
         },
         rpo::rpo_component_request_from_dto,
         scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
-        simulation::{SimulatedSpacecraftDto, SimulationDto, SimulationOptionsDto},
+        simulation::{
+            SimulatedSpacecraftDto, SimulationComponentDto, SimulationDto, SimulationOptionsDto,
+        },
         spacecraft::SpacecraftDto,
         state::{
             FrameSemanticsDto, SpacecraftStateDto, StateLayoutDto, StateVectorLayoutDto, TimeTagDto,
@@ -509,49 +511,67 @@ fn simulated_spacecraft_into_core(
     let spacecraft_dto = dto.spacecraft;
     let spacecraft = spacecraft_into_core(spacecraft_dto.clone(), &format!("{path}/spacecraft"))?;
     let initial_state = state_into_core(dto.initial_state, &format!("{path}/initial_state"))?;
-    let mut object = SimulatedSpacecraft::new(id, spacecraft, initial_state)
-        .map_err(|e| CliError::from(e).at(path))?;
-    if let Some(plan_dto) = dto.maneuvers {
-        let plan = maneuver_plan_into_core(plan_dto, &format!("{path}/maneuvers"))?;
-        object = object
-            .with_maneuver_plan(plan)
-            .map_err(|e| CliError::from(e).at(path))?;
+    let mut components = Vec::with_capacity(dto.components.len());
+    for (i, component) in dto.components.into_iter().enumerate() {
+        components.push(simulation_component_into_core(
+            component,
+            spacecraft_dto.clone(),
+            &format!("{path}/components/{i}"),
+            &format!("{path}/spacecraft"),
+        )?);
     }
-    if let Some(adcs_dto) = dto.adcs {
-        let component_path = format!("{path}/adcs");
-        let spacecraft_path = format!("{path}/spacecraft");
-        let request = adcs_component_request_from_dto(spacecraft_dto.clone(), adcs_dto)
-            .map_err(|e| {
+
+    SimulatedSpacecraft::new(id, spacecraft, initial_state, components)
+        .map_err(|e| CliError::from(e).at(path))
+}
+
+fn simulation_component_into_core(
+    dto: SimulationComponentDto,
+    spacecraft_dto: SpacecraftDto,
+    path: &str,
+    spacecraft_path: &str,
+) -> Result<SpacecraftComponentSpec, CliError> {
+    match dto {
+        SimulationComponentDto::Trajectory { id, maneuvers } => {
+            let plan = match maneuvers {
+                Some(plan_dto) => maneuver_plan_into_core(plan_dto, &format!("{path}/maneuvers"))?,
+                None => ManeuverPlan::default(),
+            };
+            SpacecraftComponentSpec::trajectory(
+                id.unwrap_or_else(|| "trajectory".to_string()),
+                plan,
+            )
+            .map_err(|e| CliError::from(e).at(path))
+        }
+        SimulationComponentDto::Adcs { id, spec } => {
+            let component_path = format!("{path}/spec");
+            let request = adcs_component_request_from_dto(spacecraft_dto, spec).map_err(|e| {
                 rebase_embedded_component_error(
                     e,
-                    &[("/spec/spacecraft", spacecraft_path.as_str())],
+                    &[("/spec/spacecraft", spacecraft_path)],
                     component_path.as_str(),
                 )
             })?;
-        object = object
-            .with_adcs(request)
-            .map_err(|e| CliError::from(e).at(component_path.as_str()))?;
-    }
-    if let Some(rpo_dto) = dto.rpo {
-        let component_path = format!("{path}/rpo");
-        let spacecraft_path = format!("{path}/spacecraft");
-        let chaser_path = format!("{path}/rpo/chaser");
-        let request = rpo_component_request_from_dto(spacecraft_dto, rpo_dto)
-            .map_err(|e| {
+            SpacecraftComponentSpec::adcs(id.unwrap_or_else(|| "adcs".to_string()), request)
+                .map_err(|e| CliError::from(e).at(path))
+        }
+        SimulationComponentDto::Rpo { id, spec } => {
+            let component_path = format!("{path}/spec");
+            let chaser_path = format!("{path}/spec/chaser");
+            let request = rpo_component_request_from_dto(spacecraft_dto, spec).map_err(|e| {
                 rebase_embedded_component_error(
                     e,
                     &[
-                        ("/spec/chaser/spacecraft", spacecraft_path.as_str()),
+                        ("/spec/chaser/spacecraft", spacecraft_path),
                         ("/spec/chaser", chaser_path.as_str()),
                     ],
                     component_path.as_str(),
                 )
             })?;
-        object = object
-            .with_rpo(request)
-            .map_err(|e| CliError::from(e).at(component_path.as_str()))?;
+            SpacecraftComponentSpec::rpo(id.unwrap_or_else(|| "rpo".to_string()), request)
+                .map_err(|e| CliError::from(e).at(path))
+        }
     }
-    Ok(object)
 }
 
 fn rebase_embedded_component_error(

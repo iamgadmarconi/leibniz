@@ -67,9 +67,8 @@ pub use sequencer::{
     SequencerStep,
 };
 pub use simulation::{
-    PreparedRpoSimulation, RpoChaserConfig, RpoLaneRuntime, RpoRunOutcome, RpoSimulationRequest,
-    RpoSimulationResponse, RpoSimulationService, RpoTargetAttitudeConfig, RpoTargetConfig,
-    RpoTelemetry,
+    RpoChaserConfig, RpoRunOutcome, RpoSimulationRequest, RpoSimulationResponse,
+    RpoTargetAttitudeConfig, RpoTargetConfig, RpoTelemetry,
 };
 pub use target_ephemeris::{
     RecordedAttitudeSource, ScriptedAttitudeMode, SunPositionFn, TargetAttitudeSource,

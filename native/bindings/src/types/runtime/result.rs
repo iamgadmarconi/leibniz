@@ -6,7 +6,7 @@
 //! carry ndarray state histories plus scalar metadata back to Python via
 //! getters and `to_dict`.
 
-use numpy::{ndarray::Array3, IntoPyArray, PyArray1, PyArray2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, ndarray::Array3};
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList},

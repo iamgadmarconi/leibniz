@@ -33,10 +33,10 @@
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
-        AttitudeGuidance, ControllerConfig, EstimatorConfig, GroundTargetTrack, GuidanceContext,
-        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, NavigationState, PdGains,
-        SensorSuiteSpec, WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AttitudeGuidance,
+        ControllerConfig, EstimatorConfig, GroundTargetTrack, GuidanceContext, GuidanceModeConfig,
+        ModeTimeline, ModeTimelineEntry, NavigationState, PdGains, SensorSuiteSpec,
+        WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     math::numerics::{
@@ -46,6 +46,9 @@ use native_core::{
     mission::attitude::{MassProperties, ReactionWheelSpec},
     runtime::rigid_body_layout::RigidBodyLayout,
 };
+
+mod simulation_component_harness;
+use simulation_component_harness::simulate_adcs;
 
 // ---------------------------------------------------------------------------
 // Shared fixture (the plan-frozen M4 spacecraft, MEO tracking geometry)
@@ -259,7 +262,7 @@ fn ground_target_request() -> AocsSimulationRequest {
 }
 
 fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
-    AocsSimulationService::simulate(request).expect("closed-loop simulation succeeds")
+    simulate_adcs(request).expect("closed-loop simulation succeeds")
 }
 
 /// Angle (rad) between the truth-attitude boresight direction in inertial

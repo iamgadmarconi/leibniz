@@ -2,7 +2,7 @@
 
 The facade emits EXACTLY the frozen JSON schema owned by
 ``native/config/src/dto/adcs.rs`` (single source of truth) for the
-unified ``Simulation.add_adcs()`` execution path.
+unified ``Simulation.add_component(..., "adcs", spec)`` execution path.
 
 FROZEN conventions: scalar-first Hamilton quaternion ``[qw, qx, qy, qz]``,
 body-to-inertial; SI rotational units.

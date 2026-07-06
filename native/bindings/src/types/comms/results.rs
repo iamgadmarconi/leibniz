@@ -14,9 +14,9 @@
 //!   an absent channel getter returns `None`, never an empty array.
 
 use native_core::comms::{
-    link::{LinkBudgetSamplePoint, LinkBudgetSeries},
     ContactResult, RejectedOpportunity as CoreRejectedOpportunity, Schedule, ScheduleMetrics,
     ScheduledContact as CoreScheduledContact, StationUtilization as CoreStationUtilization,
+    link::{LinkBudgetSamplePoint, LinkBudgetSeries},
 };
 use numpy::PyArray1;
 use pyo3::prelude::*;
@@ -824,8 +824,8 @@ impl CommsScheduleResult {
 mod tests {
     use native_core::{
         comms::{
-            link::{LinkBudget, LinkBudgetSamplePoint, LinkBudgetSeries, LinkSample},
             GainPattern as CoreGainPattern,
+            link::{LinkBudget, LinkBudgetSamplePoint, LinkBudgetSeries, LinkSample},
         },
         mission::comms::{AntennaSpec, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec},
     };

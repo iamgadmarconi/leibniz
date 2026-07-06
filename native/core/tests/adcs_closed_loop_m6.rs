@@ -22,10 +22,10 @@
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
-        BdotConfig, ControllerConfig, CoupledTruthConfig, EstimatorConfig, GuidanceModeConfig,
-        ModeTimeline, ModeTimelineEntry, MomentumManagerConfig, PdGains, SensorSuiteSpec,
-        SlewConfig, WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, BdotConfig,
+        ControllerConfig, CoupledTruthConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline,
+        ModeTimelineEntry, MomentumManagerConfig, PdGains, SensorSuiteSpec, SlewConfig,
+        WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     environment::magnetics::MagneticFieldConfig,
@@ -39,6 +39,9 @@ use native_core::{
     },
     runtime::rigid_body_layout::RigidBodyLayout,
 };
+
+mod simulation_component_harness;
+use simulation_component_harness::simulate_adcs;
 
 // ---------------------------------------------------------------------------
 // Shared fixtures (plan-frozen M6 scenarios)
@@ -202,7 +205,7 @@ fn base_request() -> AocsSimulationRequest {
 }
 
 fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
-    AocsSimulationService::simulate(request).expect("closed-loop run succeeds")
+    simulate_adcs(request).expect("closed-loop run succeeds")
 }
 
 // ---------------------------------------------------------------------------

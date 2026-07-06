@@ -16,10 +16,9 @@ use std::time::{Duration, Instant};
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
-        ControllerConfig, EstimatorConfig, GuidanceModeConfig, InitialAttitude, MekfConfig,
-        ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec, SunModelSpec,
-        WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
+        EstimatorConfig, GuidanceModeConfig, InitialAttitude, MekfConfig, ModeTimeline,
+        ModeTimelineEntry, PdGains, SensorSuiteSpec, SunModelSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     math::numerics::{
@@ -29,6 +28,9 @@ use native_core::{
     mission::attitude::{GyroSpec, MassProperties, ReactionWheelSpec, StarTrackerSpec},
     runtime::rigid_body_layout::RigidBodyLayout,
 };
+
+mod simulation_component_harness;
+use simulation_component_harness::simulate_adcs;
 
 // ---------------------------------------------------------------------------
 // Shared fixture (plan-frozen M5 closed-loop scenario)
@@ -183,7 +185,7 @@ fn perfect_nav_request(seed: u64, tick_count: usize) -> AocsSimulationRequest {
 }
 
 fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
-    AocsSimulationService::simulate(request).expect("closed-loop simulation succeeds")
+    simulate_adcs(request).expect("closed-loop simulation succeeds")
 }
 
 // ---------------------------------------------------------------------------
@@ -448,7 +450,7 @@ fn perf_smoke_segment_overhead() {
     request.sensors.star_trackers = vec![star_tracker_spec(1.0, 0.0)];
 
     let start = Instant::now();
-    let response = AocsSimulationService::simulate(request).expect("perf smoke run succeeds");
+    let response = simulate_adcs(request).expect("perf smoke run succeeds");
     let elapsed = start.elapsed();
 
     assert_eq!(response.nav.times_s.len(), tick_count);

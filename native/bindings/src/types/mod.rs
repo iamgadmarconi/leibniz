@@ -97,6 +97,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<runtime::result::TrajectoryQuantities>()?;
     m.add_class::<runtime::result::ModelInfo>()?;
     m.add_class::<runtime::result::ObjectiveRecipeInfo>()?;
+    m.add_class::<simulation::SimulationComponentSpec>()?;
     m.add_class::<simulation::SimulationSpacecraft>()?;
     m.add_class::<simulation::SpacecraftSimulationResult>()?;
     m.add_class::<simulation::SimulationRun>()?;

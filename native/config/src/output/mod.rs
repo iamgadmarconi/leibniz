@@ -23,7 +23,7 @@ use native_core::{
         trajectory::Trajectory,
     },
     environment::frames::{Frame, FrameOrigin},
-    simulation::SimulationRun,
+    simulation::{ComponentOutput, SimulationRun},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -48,8 +48,9 @@ pub struct SimulationResponseDto {
 pub struct SpacecraftRunDto {
     /// Stable spacecraft id from the request.
     pub id: String,
-    /// Propagated trajectory for this spacecraft.
-    pub trajectory: TrajectoryDto,
+    /// Propagated trajectory for this spacecraft, when a trajectory component ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trajectory: Option<TrajectoryDto>,
     /// Located/terminal event, when one fired.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<EventDto>,
@@ -293,7 +294,7 @@ fn trajectory_rows(spacecraft_id: Option<&str>, trajectory: &TrajectoryDto) -> V
 
 fn nested_component_output(
     spacecraft_id: &str,
-    component: &'static str,
+    component: &str,
     mut output: OperationOutput,
     rows: &mut Vec<Value>,
 ) -> Result<Value, CliError> {
@@ -313,6 +314,19 @@ fn nested_component_output(
     Ok(output.json)
 }
 
+fn build_component_output(
+    spacecraft_id: &str,
+    component_id: &str,
+    component: &ComponentOutput,
+    rows: &mut Vec<Value>,
+) -> Result<Value, CliError> {
+    let output = match component {
+        ComponentOutput::Adcs(response) => adcs::build_adcs_output(response.clone())?,
+        ComponentOutput::Rpo(response) => rpo::build_rpo_output(response.clone())?,
+    };
+    nested_component_output(spacecraft_id, component_id, output, rows)
+}
+
 /// Build the canonical `simulate` output from a unified core run.
 pub fn build_simulation_output(run: SimulationRun) -> Result<OperationOutput, CliError> {
     let mut rows = Vec::new();
@@ -320,29 +334,17 @@ pub fn build_simulation_output(run: SimulationRun) -> Result<OperationOutput, Cl
 
     for object in run.spacecraft() {
         let id = object.id().as_str().to_string();
-        let trajectory = trajectory_dto(object.trajectory())?;
-        rows.extend(trajectory_rows(Some(&id), &trajectory));
-        let adcs = object
-            .adcs()
-            .cloned()
-            .map(adcs::build_adcs_output)
-            .transpose()?
-            .map(|output| nested_component_output(&id, "adcs", output, &mut rows))
-            .transpose()?;
-        let rpo = object
-            .rpo()
-            .cloned()
-            .map(rpo::build_rpo_output)
-            .transpose()?
-            .map(|output| nested_component_output(&id, "rpo", output, &mut rows))
-            .transpose()?;
+        let trajectory = object.trajectory().map(trajectory_dto).transpose()?;
+        if let Some(trajectory) = &trajectory {
+            rows.extend(trajectory_rows(Some(&id), trajectory));
+        }
         let mut components = BTreeMap::new();
-        if let Some(adcs) = adcs.clone() {
-            components.insert("adcs".to_string(), adcs);
+        for (component_id, component) in object.components() {
+            let value = build_component_output(&id, component_id, component, &mut rows)?;
+            components.insert(component_id.clone(), value);
         }
-        if let Some(rpo) = rpo.clone() {
-            components.insert("rpo".to_string(), rpo);
-        }
+        let adcs = components.get("adcs").cloned();
+        let rpo = components.get("rpo").cloned();
         spacecraft.push(SpacecraftRunDto {
             id,
             trajectory,

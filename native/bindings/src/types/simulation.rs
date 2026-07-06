@@ -9,10 +9,11 @@ use leibniz_config::{
     error::CliError,
 };
 use native_core::{
+    dynamics::maneuvers::types::ManeuverPlan,
     runtime::validation::Validatable,
     simulation::{
         SimulatedObjectId, SimulatedSpacecraft as CoreSimulatedSpacecraft,
-        SimulationRun as CoreSimulationRun,
+        SimulationRun as CoreSimulationRun, SpacecraftComponentSpec,
     },
 };
 use pyo3::{
@@ -38,36 +39,136 @@ use crate::{
     },
 };
 
+#[pyclass(name = "SimulationComponent", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct SimulationComponentSpec {
+    pub(crate) component_type: String,
+    pub(crate) id: Option<String>,
+    pub(crate) spec_json: Option<String>,
+    pub(crate) maneuver_plan: Option<PyManeuverPlan>,
+}
+
+#[pymethods]
+impl SimulationComponentSpec {
+    #[new]
+    #[pyo3(signature = (component_type, id = None, spec_json = None, maneuver_plan = None))]
+    fn new(
+        component_type: String,
+        id: Option<String>,
+        spec_json: Option<String>,
+        maneuver_plan: Option<PyManeuverPlan>,
+    ) -> Self {
+        Self {
+            component_type,
+            id,
+            spec_json,
+            maneuver_plan,
+        }
+    }
+
+    #[getter]
+    fn component_type(&self) -> String {
+        self.component_type.clone()
+    }
+
+    #[getter]
+    fn id(&self) -> Option<String> {
+        self.id.clone()
+    }
+
+    #[getter]
+    fn spec_json(&self) -> Option<String> {
+        self.spec_json.clone()
+    }
+
+    #[getter]
+    fn maneuver_plan(&self) -> Option<PyManeuverPlan> {
+        self.maneuver_plan.clone()
+    }
+
+    fn __repr__(&self) -> String {
+        match &self.id {
+            Some(id) => format!(
+                "SimulationComponent(type={}, id={})",
+                self.component_type, id
+            ),
+            None => format!("SimulationComponent(type={})", self.component_type),
+        }
+    }
+}
+
+impl SimulationComponentSpec {
+    pub(crate) fn into_core(self) -> PyResult<SpacecraftComponentSpec> {
+        let component_type = self.component_type.trim().to_ascii_lowercase();
+        match component_type.as_str() {
+            "trajectory" => {
+                let plan = self
+                    .maneuver_plan
+                    .map(|plan| plan.core_plan().clone())
+                    .unwrap_or_else(ManeuverPlan::default);
+                SpacecraftComponentSpec::trajectory(
+                    self.id.unwrap_or_else(|| "trajectory".to_string()),
+                    plan,
+                )
+                .map_err(to_py_err)
+            }
+            "adcs" => {
+                let spec_json = self.spec_json.ok_or_else(|| {
+                    PyValueError::new_err("ADCS simulation component requires spec_json")
+                })?;
+                let request = adcs_request_from_json(&spec_json)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                SpacecraftComponentSpec::adcs(
+                    self.id.unwrap_or_else(|| "adcs".to_string()),
+                    request,
+                )
+                .map_err(to_py_err)
+            }
+            "rpo" => {
+                let spec_json = self.spec_json.ok_or_else(|| {
+                    PyValueError::new_err("RPO simulation component requires spec_json")
+                })?;
+                let request = rpo_request_from_json(&spec_json)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?
+                    .validate()
+                    .map(|validated| validated.into_inner())
+                    .map_err(|err| {
+                        PyValueError::new_err(CliError::from(err).at("/rpo").to_string())
+                    })?;
+                SpacecraftComponentSpec::rpo(self.id.unwrap_or_else(|| "rpo".to_string()), request)
+                    .map_err(to_py_err)
+            }
+            other => Err(PyValueError::new_err(format!(
+                "unknown simulation component type '{other}'"
+            ))),
+        }
+    }
+}
+
 #[pyclass(name = "SimulationSpacecraft", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct SimulationSpacecraft {
     pub(crate) id: String,
     pub(crate) spacecraft: PySpacecraftSpec,
     pub(crate) state: PySpacecraftState,
-    pub(crate) maneuver_plan: Option<PyManeuverPlan>,
-    pub(crate) adcs_spec_json: Option<String>,
-    pub(crate) rpo_spec_json: Option<String>,
+    pub(crate) components: Vec<SimulationComponentSpec>,
 }
 
 #[pymethods]
 impl SimulationSpacecraft {
     #[new]
-    #[pyo3(signature = (id, spacecraft, state, maneuver_plan = None, adcs_spec_json = None, rpo_spec_json = None))]
+    #[pyo3(signature = (id, spacecraft, state, components))]
     fn new(
         id: String,
         spacecraft: PySpacecraftSpec,
         state: PySpacecraftState,
-        maneuver_plan: Option<PyManeuverPlan>,
-        adcs_spec_json: Option<String>,
-        rpo_spec_json: Option<String>,
+        components: Vec<SimulationComponentSpec>,
     ) -> Self {
         Self {
             id,
             spacecraft,
             state,
-            maneuver_plan,
-            adcs_spec_json,
-            rpo_spec_json,
+            components,
         }
     }
 
@@ -87,18 +188,8 @@ impl SimulationSpacecraft {
     }
 
     #[getter]
-    fn maneuver_plan(&self) -> Option<PyManeuverPlan> {
-        self.maneuver_plan.clone()
-    }
-
-    #[getter]
-    fn has_adcs(&self) -> bool {
-        self.adcs_spec_json.is_some()
-    }
-
-    #[getter]
-    fn has_rpo(&self) -> bool {
-        self.rpo_spec_json.is_some()
+    fn components(&self) -> Vec<SimulationComponentSpec> {
+        self.components.clone()
     }
 
     fn __repr__(&self) -> String {
@@ -108,35 +199,19 @@ impl SimulationSpacecraft {
 
 impl SimulationSpacecraft {
     pub(crate) fn into_core(self) -> PyResult<CoreSimulatedSpacecraft> {
-        let mut object = CoreSimulatedSpacecraft::new(
+        let components = self
+            .components
+            .into_iter()
+            .map(SimulationComponentSpec::into_core)
+            .collect::<PyResult<Vec<_>>>()?;
+
+        CoreSimulatedSpacecraft::new(
             SimulatedObjectId::new(self.id).map_err(to_py_err)?,
             self.spacecraft.to_core()?,
             self.state.to_core()?,
+            components,
         )
-        .map_err(to_py_err)?;
-
-        if let Some(plan) = self.maneuver_plan {
-            object = object
-                .with_maneuver_plan(plan.core_plan().clone())
-                .map_err(to_py_err)?;
-        }
-
-        if let Some(spec_json) = self.adcs_spec_json {
-            let request = adcs_request_from_json(&spec_json)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?;
-            object = object.with_adcs(request).map_err(to_py_err)?;
-        }
-
-        if let Some(spec_json) = self.rpo_spec_json {
-            let request = rpo_request_from_json(&spec_json)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?
-                .validate()
-                .map(|validated| validated.into_inner())
-                .map_err(|err| PyValueError::new_err(CliError::from(err).at("/rpo").to_string()))?;
-            object = object.with_rpo(request).map_err(to_py_err)?;
-        }
-
-        Ok(object)
+        .map_err(to_py_err)
     }
 }
 
@@ -144,7 +219,7 @@ impl SimulationSpacecraft {
 #[derive(Debug, Clone)]
 pub struct SpacecraftSimulationResult {
     pub(crate) id: String,
-    pub(crate) trajectory: Trajectory,
+    pub(crate) trajectory: Option<Trajectory>,
     pub(crate) event: Option<PyEventOutcome>,
     pub(crate) maneuver_report: Option<ManeuverExecutionReport>,
     pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
@@ -162,8 +237,11 @@ impl SpacecraftSimulationResult {
     }
 
     #[getter]
-    fn trajectory(&self) -> Trajectory {
-        self.trajectory.clone()
+    fn trajectory(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.trajectory {
+            Some(trajectory) => Ok(Py::new(py, trajectory.clone())?.into_any()),
+            None => Ok(py.None()),
+        }
     }
 
     #[getter]
@@ -223,8 +301,12 @@ impl SpacecraftSimulationResult {
         let d = PyDict::new(py);
         let components = PyDict::new(py);
         d.set_item("id", self.id.clone())?;
-        let trajectory = Py::new(py, self.trajectory.clone())?;
-        d.set_item("trajectory", trajectory.bind(py).call_method0("to_dict")?)?;
+        if let Some(trajectory) = &self.trajectory {
+            let trajectory = Py::new(py, trajectory.clone())?;
+            d.set_item("trajectory", trajectory.bind(py).call_method0("to_dict")?)?;
+        } else {
+            d.set_item("trajectory", py.None())?;
+        }
         if let Some(event) = &self.event {
             d.set_item("event", event.to_dict(py)?)?;
         } else {
@@ -274,7 +356,10 @@ impl SpacecraftSimulationResult {
         format!(
             "SpacecraftSimulationResult(id={}, points={})",
             self.id,
-            self.trajectory.inner.n_points()
+            self.trajectory
+                .as_ref()
+                .map(|trajectory| trajectory.inner.n_points())
+                .unwrap_or(0)
         )
     }
 }
@@ -283,7 +368,11 @@ impl SpacecraftSimulationResult {
     fn from_core(run: &native_core::simulation::SpacecraftRun) -> PyResult<Self> {
         Ok(Self {
             id: run.id().as_str().to_string(),
-            trajectory: Trajectory::from_core(run.trajectory().clone())?,
+            trajectory: run
+                .trajectory()
+                .cloned()
+                .map(Trajectory::from_core)
+                .transpose()?,
             event: run.event().cloned().map(PyEventOutcome::from_core),
             maneuver_report: run
                 .maneuver_report()

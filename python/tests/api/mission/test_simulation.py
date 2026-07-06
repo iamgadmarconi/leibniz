@@ -237,7 +237,7 @@ class TestSimulationSetup:
         assert "sat" in rendered
         assert "two_body" in rendered
 
-    def test_add_rpo_materializes_spec_against_simulation_time_span(self, monkeypatch):
+    def test_add_component_materializes_spec_against_simulation_time_span(self, monkeypatch):
         class RpoSpec:
             def __init__(self) -> None:
                 self.kwargs = None
@@ -253,7 +253,7 @@ class TestSimulationSetup:
         spec = RpoSpec()
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
         simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
-        simulation.add_rpo("sat", spec, seed=12)
+        simulation.add_component("sat", "rpo", spec, spec_kwargs={"seed": 12})
         simulation.run(time_span=(0, 4), num_points=2)
 
         assert spec.kwargs["time_span"] == (0, 4)
@@ -271,25 +271,40 @@ class TestSimulationSetup:
                 spacecraft_id,
                 spacecraft,
                 state,
-                maneuver_plan=None,
-                adcs_spec_json=None,
-                rpo_spec_json=None,
+                components,
             ) -> None:
                 self.id = spacecraft_id
                 captured_specs[spacecraft_id] = {
-                    "adcs": adcs_spec_json,
-                    "rpo": rpo_spec_json,
+                    component.component_type: component.spec_json
+                    for component in components
+                    if component.component_type != "trajectory"
                 }
+
+        class FakeSimulationComponent:
+            def __init__(self, component_type, component_id=None, spec_json=None, maneuver_plan=None):
+                self.component_type = component_type
+                self.id = component_id
+                self.spec_json = spec_json
+                self.maneuver_plan = maneuver_plan
 
         def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
             return _dummy_native_simulation_run([item.id for item in spacecraft])
 
+        monkeypatch.setattr(_native, "SimulationComponent", FakeSimulationComponent)
         monkeypatch.setattr(_native, "SimulationSpacecraft", FakeSimulationSpacecraft)
         monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
 
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
-        simulation.add_spacecraft(_leo_spacecraft("adcs-sat"), _leo_state(), adcs=_adcs_sim())
-        simulation.add_spacecraft(_leo_spacecraft("rpo-sat"), _leo_state(), rpo=_rpo_sim())
+        simulation.add_spacecraft(
+            _leo_spacecraft("adcs-sat"),
+            _leo_state(),
+            components=[{"type": "adcs", "spec": _adcs_sim()}],
+        )
+        simulation.add_spacecraft(
+            _leo_spacecraft("rpo-sat"),
+            _leo_state(),
+            components=[{"type": "rpo", "spec": _rpo_sim()}],
+        )
 
         simulation.run(time_span=(10.0, 70.0), num_points=2)
 
@@ -388,7 +403,11 @@ class TestSimulationRun:
 
     def test_mixed_orbit_and_adcs_outputs_share_one_run(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())
-        simulation.add_spacecraft(_leo_spacecraft(), _leo_state(), adcs=_adcs_sim())
+        simulation.add_spacecraft(
+            _leo_spacecraft(),
+            _leo_state(),
+            components=[{"type": "adcs", "spec": _adcs_sim()}],
+        )
 
         run = simulation.run(time_span=(0, 60), num_points=2)
 

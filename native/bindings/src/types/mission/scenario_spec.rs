@@ -10,7 +10,7 @@ use native_core::{
     },
     runtime::validation::Validated,
 };
-use pyo3::{exceptions::PyValueError, prelude::*, FromPyObject};
+use pyo3::{FromPyObject, exceptions::PyValueError, prelude::*};
 
 use crate::types::dynamics::cr3bp::{PyCr3bpSystem, PyCr3bpSystemInput};
 #[cfg(test)]
@@ -439,7 +439,7 @@ fn extract_scenario_perturbations(
 #[cfg(test)]
 mod tests {
     use native_core::{
-        math::polynomial::{algebra::C64, ops, IndexTables, PolynomialSystem},
+        math::polynomial::{IndexTables, PolynomialSystem, algebra::C64, ops},
         mission::spacecraft::{
             FrameSpec as CoreFrameSpec, FuelTank as CoreFuelTank,
             PropulsionSystem as CorePropulsionSystem, SpacecraftState as CoreSpacecraftState,

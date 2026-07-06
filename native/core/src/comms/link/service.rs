@@ -1,7 +1,6 @@
 //! `LinkAnalysisService` (C1, plan APPLICATION layer): evaluate one
 //! unidirectional link at every sample instant of a propagated pass,
-//! mirroring the `AccessService` / `AocsSimulationService`
-//! validated-request idiom.
+//! mirroring the validated-request idiom used by the analysis services.
 //!
 //! Frozen conventions: time is TDB `et` seconds past J2000 (absolute `et`
 //! in this service; `Trajectory` sample times are relative to

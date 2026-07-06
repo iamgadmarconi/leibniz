@@ -35,13 +35,12 @@ use native_core::{
     },
     comms::{
         AcmConfig, ContactBatchItem, ContactBatchItemResult, ContactBatchService, ContactRequest,
-        ContactResult, ContactSamplePoint, ContactScheduler, ContactService,
-        CrosslinkSamplePoint, DopplerTrackableConstraint, GainPattern, GreedyPriorityScheduler,
-        GroundTerminalSpec, LinkAnalysisService, LinkBudgetRequest, LinkDirection, LinkEnd,
-        LinkSpec, MAX_CONTACT_BATCH_SIZE, ModemConfig, RejectedOpportunity,
-        RelayContactRequest, RelayContactResult, RelayContactService, RelayEndToEndSample,
-        RelayLegContact, RelayPath, Schedule, ScheduleMetrics, ScheduledContact, StationCapacity,
-        TrackingLimits,
+        ContactResult, ContactSamplePoint, ContactScheduler, ContactService, CrosslinkSamplePoint,
+        DopplerTrackableConstraint, GainPattern, GreedyPriorityScheduler, GroundTerminalSpec,
+        LinkAnalysisService, LinkBudgetRequest, LinkDirection, LinkEnd, LinkSpec,
+        MAX_CONTACT_BATCH_SIZE, ModemConfig, RejectedOpportunity, RelayContactRequest,
+        RelayContactResult, RelayContactService, RelayEndToEndSample, RelayLegContact, RelayPath,
+        Schedule, ScheduleMetrics, ScheduledContact, StationCapacity, TrackingLimits,
         link::{LinkBudgetSamplePoint, LinkBudgetSeries},
     },
     dynamics::{propagation::PropagationService, trajectory::Trajectory},
@@ -56,10 +55,7 @@ use native_core::{
         },
         scenario::{BodyId, ScenarioSpec},
     },
-    runtime::{
-        context::Context,
-        validation::Validated,
-    },
+    runtime::{context::Context, validation::Validated},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -990,8 +986,7 @@ fn relay_occluders_into_core(occluders: &[String]) -> Result<Vec<BodyId>, CliErr
                 .map_err(|e| CliError::from(e).at(&format!("/spec/relay/occluders/{i}")))
         })
         .collect::<Result<_, _>>()?;
-    OcclusionConstraint::new(&ids)
-        .map_err(|e| CliError::from(e).at("/spec/relay/occluders"))?;
+    OcclusionConstraint::new(&ids).map_err(|e| CliError::from(e).at("/spec/relay/occluders"))?;
     Ok(ids)
 }
 
@@ -1002,8 +997,7 @@ fn propagate_user_trajectory(
     dto: AnalysisPropagationDto,
     ctx: Context<'_>,
 ) -> Result<(Trajectory, Validated<ScenarioSpec>), CliError> {
-    let (request, scenario) =
-        analysis_propagation_into_core(dto, "/spec/relay/user_propagation")?;
+    let (request, scenario) = analysis_propagation_into_core(dto, "/spec/relay/user_propagation")?;
     let response = PropagationService::propagate(request, ctx).map_err(CliError::from)?;
     Ok((response.trajectory, Arc::unwrap_or_clone(scenario)))
 }

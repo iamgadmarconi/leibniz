@@ -53,7 +53,7 @@ pub struct TargetPortGeometry {
 
 /// Per-tick RPO target slot: the target vehicle state the RPO attitude
 /// modes (M9 `TargetPointing` / `PortAlignment`) point at. ALWAYS `None`
-/// under `simulate-adcs` — only the RPO simulation service populates it.
+/// for ADCS-only component runs; the RPO component lane populates it.
 ///
 /// FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 /// body-to-inertial; translational km, km/s; rotational SI (rad/s).
@@ -87,8 +87,8 @@ pub struct GuidanceContext<'a> {
     /// `AocsEnvironment::sun_direction_i`; `None` when no sun model is
     /// configured.
     pub sun_direction_i: Option<[f64; 3]>,
-    /// Per-tick RPO target slot (M9): populated ONLY by the RPO
-    /// simulation service; always `None` under `simulate-adcs`.
+    /// Per-tick RPO target slot (M9): populated ONLY by the RPO component
+    /// lane; always `None` for ADCS-only component runs.
     pub target: Option<&'a RpoGuidanceTarget>,
 }
 

@@ -63,7 +63,7 @@ mod tests {
             spacecraft::{PySpacecraftSpec, PySpacecraftState},
         },
         runtime::context::PyContext,
-        simulation::SimulationSpacecraft,
+        simulation::{SimulationComponentSpec, SimulationSpacecraft},
     };
 
     #[derive(Clone, Copy)]
@@ -160,9 +160,12 @@ mod tests {
                 "ephemeris_time",
             )
             .expect("state should build"),
-            maneuver_plan: None,
-            adcs_spec_json: None,
-            rpo_spec_json: None,
+            components: vec![SimulationComponentSpec {
+                component_type: "trajectory".to_string(),
+                id: Some("trajectory".to_string()),
+                spec_json: None,
+                maneuver_plan: None,
+            }],
         }
     }
 
