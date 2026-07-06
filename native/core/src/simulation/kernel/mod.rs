@@ -14,9 +14,9 @@ pub use component::{
     SimulationPhase, SimulationTick, SimulationTickContext, StateChannel,
 };
 pub use state::{
-    ComponentOutput, ComponentStateSample, ObjectStateSnapshot, ObjectStateStore,
-    SimulationStateSnapshot, StateKey, StateProvenance, StateRecord, StateValue,
-    TrajectoryInterval, TrajectorySample,
+    ComponentOutput, ComponentState, ComponentStateSample, ComponentStateValue,
+    ObjectStateSnapshot, ObjectStateStore, SimulationStateSnapshot, StateKey, StateProvenance,
+    StateRecord, StateValue, TrajectoryInterval, TrajectorySample,
 };
 pub use trace::{NullTraceSink, TraceSample, TraceSink};
 pub use unit_of_work::StateUnitOfWork;

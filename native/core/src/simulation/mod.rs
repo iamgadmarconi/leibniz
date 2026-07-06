@@ -19,11 +19,11 @@ pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig};
 pub use comms::SimulationRunCommsAdapter;
 pub use engine::{SimulationClock, SimulationEngine, SpacecraftLane};
 pub use kernel::{
-    ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ComponentStateSample,
-    CrossObjectStateRead, ObjectStateSnapshot, ObjectStateStore, SimulationComponent,
-    SimulationPhase, SimulationStateSnapshot, SimulationTick, SimulationTickContext, StateChannel,
-    StateKey, StateProvenance, StateRecord, StateUnitOfWork, StateValue, TrajectoryInterval,
-    TrajectorySample,
+    ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ComponentState,
+    ComponentStateSample, ComponentStateValue, CrossObjectStateRead, ObjectStateSnapshot,
+    ObjectStateStore, SimulationComponent, SimulationPhase, SimulationStateSnapshot,
+    SimulationTick, SimulationTickContext, StateChannel, StateKey, StateProvenance, StateRecord,
+    StateUnitOfWork, StateValue, TrajectoryInterval, TrajectorySample,
 };
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
 
@@ -940,8 +940,37 @@ mod tests {
             .state()
             .component_state_samples(StateChannel::Attitude, "adcs");
         assert_eq!(adcs_samples.len(), 60);
+        assert_eq!(adcs_samples[0].component_id.as_str(), "adcs");
         assert_eq!(adcs_samples[0].sample_index, 1);
         assert_eq!(adcs_samples[0].time_s, 1.0);
+        assert_eq!(adcs_samples[0].channel, StateChannel::Attitude);
+        assert!(
+            adcs_samples[0].numeric_vector_values().is_some(),
+            "ADCS component state should expose a numeric vector payload"
+        );
+        let adcs_state_records = sat_1
+            .state()
+            .history(&StateKey::for_component(
+                StateChannel::Attitude,
+                "adcs",
+                "state",
+            ))
+            .expect(
+                "ADCS state samples should be published through the generic component state store",
+            );
+        assert_eq!(adcs_state_records.len(), 60);
+        let first_adcs_state = match adcs_state_records[0].value() {
+            StateValue::ComponentState(state) => state,
+            other => panic!("unexpected ADCS component state value: {other:?}"),
+        };
+        assert_eq!(first_adcs_state.component_id.as_str(), "adcs");
+        assert_eq!(first_adcs_state.sample_index, 1);
+        assert_eq!(first_adcs_state.time_s, 1.0);
+        assert_eq!(
+            adcs_state_records[0].provenance().component_id.as_str(),
+            "adcs"
+        );
+        assert_eq!(adcs_state_records[0].provenance().tick_index, Some(0));
 
         let trajectory_records = sat_1
             .state()

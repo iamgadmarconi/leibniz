@@ -5,8 +5,8 @@ use std::sync::Arc;
 use super::{
     component::{ComponentContract, SimulationTick, StateChannel},
     state::{
-        ComponentOutput, ComponentStateSample, ObjectStateStore, StateKey, StateProvenance,
-        StateValue, TrajectoryInterval, TrajectorySample,
+        ComponentOutput, ComponentState, ObjectStateStore, StateKey, StateProvenance, StateValue,
+        TrajectoryInterval, TrajectorySample,
     },
 };
 use crate::{
@@ -99,7 +99,13 @@ impl StateUnitOfWork {
         );
     }
 
-    /// Stage one component-native vector state sample.
+    /// Stage one component-owned state sample.
+    pub fn put_component_state(&mut self, state: ComponentState) {
+        let key = StateKey::component_state(state.channel, state.component_id.clone());
+        self.put_channel(key, StateValue::ComponentState(state));
+    }
+
+    /// Stage one vector-valued component state sample.
     pub fn put_component_state_sample(
         &mut self,
         channel: StateChannel,
@@ -108,16 +114,13 @@ impl StateUnitOfWork {
         time_s: f64,
         values: Vec<f64>,
     ) {
-        let component_id = component_id.into();
-        self.put_channel(
-            StateKey::component_state_sample(channel, component_id),
-            StateValue::ComponentStateSample(ComponentStateSample {
-                channel,
-                sample_index,
-                time_s,
-                values,
-            }),
-        );
+        self.put_component_state(ComponentState::numeric_vector(
+            channel,
+            component_id,
+            sample_index,
+            time_s,
+            values,
+        ));
     }
 
     /// Stage a propagation event output.
