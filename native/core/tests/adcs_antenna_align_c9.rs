@@ -22,9 +22,9 @@
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
-        ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
-        PdGains, SensorSuiteSpec, WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
+        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
+        SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     math::numerics::{
@@ -34,6 +34,9 @@ use native_core::{
     mission::attitude::{MassProperties, ReactionWheelSpec},
     runtime::rigid_body_layout::RigidBodyLayout,
 };
+
+mod simulation_component_harness;
+use simulation_component_harness::run_adcs_component;
 
 // ---------------------------------------------------------------------------
 // Shared fixture (plan-frozen M4 closed-loop scenario, reused verbatim)
@@ -196,7 +199,7 @@ fn antenna_align_request() -> AocsSimulationRequest {
 }
 
 fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
-    AocsSimulationService::simulate(request).expect("closed-loop simulation succeeds")
+    run_adcs_component(request).expect("closed-loop simulation succeeds")
 }
 
 /// Angle (rad) between the truth-attitude boresight direction in inertial

@@ -1,15 +1,8 @@
-//! Closed-loop RPO simulation service (M9), owned by the
-//! rpo-simulation-service package; shapes frozen by the M9 scaffold.
-//!
-//! Mirrors `AocsSimulationService` (`adcs/simulation/service.rs` — the
-//! frozen skeleton this service extends): a validated
-//! [`RpoSimulationRequest`] compiles via [`RpoSimulationService::prepare`]
-//! into a [`PreparedRpoSimulation`], then [`RpoSimulationService::run`]
-//! drives one chaser truth segment per control tick, sampling the target
-//! ephemeris, running relative navigation, the phase sequencer, the
-//! translational guidance, the burn executor, and the chaser `FswPipeline`
-//! per tick. The whole entry point is wrapped in
-//! `run_observed("rpo.simulate", ...)`.
+//! Closed-loop RPO component runtime (M9). A validated
+//! [`RpoSimulationRequest`] is compiled into a [`PreparedRpoSimulation`], then
+//! the unified simulation engine advances one chaser truth segment per control
+//! tick, sampling the target ephemeris, running relative navigation, the phase
+//! sequencer, translational guidance, burn executor, and chaser `FswPipeline`.
 //!
 //! # FROZEN per-tick order (violations are defects; M10 additions in
 //! CAPITALIZED step labels)
@@ -174,7 +167,10 @@ use crate::{
         },
     },
     dynamics::{
-        attitude::{composition::build_coupled_rigid_body, rigid_body::RigidBodyDynamics, state},
+        attitude::{
+            ActuatorCommands, composition::build_coupled_rigid_body, rigid_body::RigidBodyDynamics,
+            state,
+        },
         dynamics::{ModelFactory, ModelSpec, context::UnitSystem, service::align_state_layout},
         integrators::{EventFn, IntegratorConfig},
         maneuvers::segment::propagate_segment,
@@ -189,13 +185,14 @@ use crate::{
     mission::spacecraft::DockingPort,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
-        observability::run_observed,
         rigid_body_layout::RigidBodyLayout,
         state_layout::StateLayout,
         units::GravParam,
-        validation::{Validatable, Validated},
+        validation::Validated,
     },
 };
+
+const RPO_AUTHORITATIVE_STATE_TIME_TOL_S: f64 = 1.0e-9;
 
 /// Minimum commanded burn magnitude, km/s (matches the burn executor's
 /// null-burn floor): `Impulse` and `VelocitySetpoint` corrections below
@@ -206,8 +203,8 @@ const MIN_COMMAND_DV_KM_S: f64 = 1e-15;
 /// Prepared (compiled) closed-loop RPO simulation. Internal representation
 /// is owned by the rpo-simulation-service package.
 pub struct PreparedRpoSimulation {
-    /// Trajectory-backed target ephemeris over the full run span.
-    ephemeris: TrajectoryTargetEphemeris,
+    /// Target ephemeris over the full run span.
+    ephemeris: Box<dyn TargetEphemeris>,
     /// Concrete chaser truth dynamics (concrete so `set_command_source` is
     /// reachable between segments).
     dynamics: RigidBodyDynamics,
@@ -263,6 +260,57 @@ pub struct PreparedRpoSimulation {
     seed: u64,
 }
 
+/// Reusable runtime for one prepared RPO lane.
+///
+/// The service owns validation and preparation; this type owns the mutable
+/// run-loop state so higher-level simulation schedulers can prepare RPO once
+/// and execute it through the same response contract.
+pub struct RpoLaneRuntime {
+    ephemeris: Box<dyn TargetEphemeris>,
+    dynamics: RigidBodyDynamics,
+    pipeline: FswPipeline,
+    layout: RigidBodyLayout,
+    sequencer: RpoSequencer,
+    executor: BurnExecutor,
+    navigation: Box<dyn RelativeNavigation>,
+    cw: CwModel,
+    guidance: Box<dyn TranslationalGuidance>,
+    slew: Option<SlewConfig>,
+    dv_budget_km_s: Option<f64>,
+    safety: SafetyConfig,
+    monitor: Option<SafetyMonitor>,
+    capture: Option<CaptureContext>,
+    planner: Option<RcsFiniteBurnPlanner>,
+    burn_model: RpoBurnModelConfig,
+    state: Vec<f64>,
+    state_time_s: f64,
+    t_start: f64,
+    dt: f64,
+    tick_count: usize,
+    interior_multiplicity: usize,
+    integrator: IntegratorConfig,
+    seed: u64,
+    event_options: EventOptions,
+    safety_event_options: EventOptions,
+    recorder: AocsTelemetryRecorder,
+    nav_recorder: NavTelemetryRecorder,
+    rpo_recorder: RpoTelemetryRecorder,
+    transitions: Vec<PhaseTransitionRecord>,
+    safety_events: Vec<SafetyEventRecord>,
+    pending_truths: Vec<AttitudeTruth>,
+    active_phase: usize,
+    active_phase_name: String,
+    phase_entry_t_s: f64,
+    early: Option<(f64, RpoRunOutcome)>,
+    forced_abort: Option<String>,
+    active_burn: Option<ActiveRcsBurn>,
+    prev_passive_margin: Option<f64>,
+    last_translational_command: Option<TranslationalCommand>,
+    last_resolved_delta_v_inertial_km_s: Option<[f64; 3]>,
+    last_actuator_commands: Option<ActuatorCommands>,
+    next_tick_index: usize,
+}
+
 /// Capture-detection context prepared from a docking configuration: the
 /// hold-time detector plus the CHASER port (from the docking config) and
 /// the REQUIRED target port (from the target config).
@@ -275,19 +323,10 @@ struct CaptureContext {
     target_port: DockingPort,
 }
 
-/// Closed-loop RPO simulation orchestration boundary.
-pub struct RpoSimulationService;
+/// Crate-internal closed-loop RPO component compiler.
+pub struct RpoComponentCompiler;
 
-impl RpoSimulationService {
-    /// Validate, prepare, and run a closed-loop RPO simulation.
-    pub fn simulate(request: RpoSimulationRequest) -> LeibnizResult<RpoSimulationResponse> {
-        run_observed("rpo.simulate", || {
-            let validated = request.validate()?;
-            let prepared = Self::prepare(validated)?;
-            Self::run(prepared)
-        })
-    }
-
+impl RpoComponentCompiler {
     /// Compile a validated request into a prepared simulation
     /// (target-first, frozen order: CW mean motion, target ephemeris,
     /// chaser truth, FSW pipeline, sequencer/executor/navigation, initial
@@ -375,13 +414,14 @@ impl RpoSimulationService {
             TargetAttitudeSource::Scripted(mode.clone()),
             request.target.port.clone(),
         )?;
+        let ephemeris: Box<dyn TargetEphemeris> = Box::new(ephemeris);
 
         // (3) Chaser truth: the initial inertial state realizes the
         // requested LVLH offset (the exact inverse of the RelativeState
         // frame construction: rows of C_LI are R, S, W in inertial axes and
         // the LVLH frame rotates at omega_I = r x v / |r|^2, so
         // dr_I = C_LI^T dr_L and dv_I = C_LI^T dv_L + omega_I x dr_I), then
-        // exactly the coupled arm of AocsSimulationService::prepare.
+        // exactly the coupled arm of the ADCS component compiler.
         let c_li = rsw_basis_from_rv(request.target.r0_km, request.target.v0_km_s);
         let dr_i = transpose_mul_mat3_vec3(&c_li, request.chaser.r0_lvlh_km);
         let omega_i = scale3(
@@ -406,7 +446,7 @@ impl RpoSimulationService {
         let dynamics = build_coupled_rigid_body(&request.chaser.rigid_body, base, None, None)?;
 
         // (4) FSW pipeline: identical assembly to
-        // AocsSimulationService::prepare via the shared adcs helpers
+        // the ADCS component compiler via the shared adcs helpers
         // (Finding 1) — the compile-checked estimator set, the suite-shaped
         // allocator chain, the momentum manager, the sensor suite, the
         // environment, and `FswPipeline::new` all live in
@@ -583,30 +623,31 @@ impl RpoSimulationService {
             seed: request.seed,
         })
     }
+}
 
-    /// Run a prepared simulation to completion (see the module docs for
-    /// the FROZEN per-tick order).
-    pub fn run(prepared: PreparedRpoSimulation) -> LeibnizResult<RpoSimulationResponse> {
+impl RpoLaneRuntime {
+    /// Create a reusable RPO lane runtime from a prepared simulation.
+    pub fn new(prepared: PreparedRpoSimulation) -> LeibnizResult<Self> {
         let PreparedRpoSimulation {
             ephemeris,
-            mut dynamics,
+            dynamics,
             mut pipeline,
             layout,
-            mut sequencer,
-            mut executor,
-            mut navigation,
+            sequencer,
+            executor,
+            navigation,
             cw,
-            mut guidance,
+            guidance,
             slew,
             dv_budget_km_s,
             safety,
-            mut monitor,
-            mut capture,
+            monitor,
+            capture,
             planner,
             burn_model,
             state0,
-            t_start_s: t_start,
-            control_dt_s: dt,
+            t_start_s,
+            control_dt_s,
             tick_count,
             interior_multiplicity,
             integrator,
@@ -615,510 +656,608 @@ impl RpoSimulationService {
 
         let interior_multiplicity = interior_multiplicity.max(1);
         let wheel_count = layout.wheel_count();
-        let event_options = EventOptions::default();
-        // FROZEN M10 in-segment safety-event arming: falling positive-safe
-        // margin, terminal, xtol 1e-9 s, gtol 1e-12.
-        let safety_event_options = EventOptions {
-            direction: -1,
-            terminal: true,
-            xtol: SAFETY_EVENT_XTOL_S,
-            gtol: SAFETY_EVENT_GTOL,
-        };
-
         let safety_condition_ids: Vec<String> = safety
             .conditions
             .iter()
             .enumerate()
             .map(|(index, condition)| condition.condition_id(index))
             .collect();
-        let mut recorder = AocsTelemetryRecorder::new(wheel_count, tick_count + 1);
-        let mut nav_recorder = NavTelemetryRecorder::new(tick_count);
-        let mut rpo_recorder = RpoTelemetryRecorder::new(tick_count + 1, safety_condition_ids);
-        let mut transitions: Vec<PhaseTransitionRecord> = Vec::new();
-        let mut safety_events: Vec<SafetyEventRecord> = Vec::new();
-        let mut state = state0;
+        pipeline.initialize(t_start_s)?;
+        let pending_truths = vec![decode_truth(layout, &state0, t_start_s, None)?];
+        let active_phase_name = sequencer.phases()[0].name.clone();
 
-        pipeline.initialize(t_start)?;
+        Ok(Self {
+            ephemeris,
+            dynamics,
+            pipeline,
+            layout,
+            sequencer,
+            executor,
+            navigation,
+            cw,
+            guidance,
+            slew,
+            dv_budget_km_s,
+            safety,
+            monitor,
+            capture,
+            planner,
+            burn_model,
+            state: state0,
+            state_time_s: t_start_s,
+            t_start: t_start_s,
+            dt: control_dt_s,
+            tick_count,
+            interior_multiplicity,
+            integrator,
+            seed,
+            event_options: EventOptions::default(),
+            safety_event_options: EventOptions {
+                direction: -1,
+                terminal: true,
+                xtol: SAFETY_EVENT_XTOL_S,
+                gtol: SAFETY_EVENT_GTOL,
+            },
+            recorder: AocsTelemetryRecorder::new(wheel_count, tick_count + 1),
+            nav_recorder: NavTelemetryRecorder::new(tick_count),
+            rpo_recorder: RpoTelemetryRecorder::new(tick_count + 1, safety_condition_ids),
+            transitions: Vec::new(),
+            safety_events: Vec::new(),
+            pending_truths,
+            active_phase: 0,
+            active_phase_name,
+            phase_entry_t_s: t_start_s,
+            early: None,
+            forced_abort: None,
+            active_burn: None,
+            prev_passive_margin: None,
+            last_translational_command: None,
+            last_resolved_delta_v_inertial_km_s: None,
+            last_actuator_commands: None,
+            next_tick_index: 0,
+        })
+    }
 
-        // Truth samples handed to the NEXT pipeline tick, exactly as the
-        // adcs loop: tick 0 sees the initial state; tick k > 0 sees the m
-        // sub-samples of segment k-1 plus the boundary truth at t_k.
-        let mut pending_truths = vec![decode_truth(layout, &state, t_start, None)?];
+    /// Replace the target ephemeris used by subsequent RPO tick/finalization
+    /// queries.
+    pub fn set_target_ephemeris(&mut self, ephemeris: Box<dyn TargetEphemeris>) {
+        self.ephemeris = ephemeris;
+    }
 
-        let mut active_phase = 0usize;
-        let mut active_phase_name = sequencer.phases()[0].name.clone();
-        let mut phase_entry_t_s = t_start;
-        // Early termination: (t_final, outcome) captured when the sequencer
-        // completes the sequence or aborts the run mid-span, capture
-        // latches, or a Terminate-policy safety condition fires.
-        let mut early: Option<(f64, RpoRunOutcome)> = None;
-        // Pending Abort-policy safety routing, consumed at step (d): set
-        // same-tick by (B4)/(C2), or for the NEXT tick by an in-segment
-        // armed event hit at step (h).
-        let mut forced_abort: Option<String> = None;
-        // Active RCS finite burn (RcsFinite model only; a new nonnull
-        // Impulse command REPLACES it — frozen preemption; a
-        // VelocitySetpoint correction DEFERS to it; a phase change,
-        // including the forced safety-abort routing, CANCELS it).
-        let mut active_burn: Option<ActiveRcsBurn> = None;
-        // Previous passive-abort screen margin (the trigger fires on the
-        // falling crossing to at or below zero, so an abort-phase retreat
-        // that stays predicted-unsafe does not re-trigger every tick).
-        let mut prev_passive_margin: Option<f64> = None;
+    /// Advance one control tick. Returns `false` when the runtime has no more
+    /// ticks to execute because it exhausted the span or latched an early
+    /// terminal outcome.
+    pub fn advance_next_tick(&mut self) -> LeibnizResult<bool> {
+        self.advance_next_tick_impl(None)
+    }
 
-        'ticks: for k in 0..tick_count {
-            // (a) Multiplicative tick time (determinism contract) and the
-            // PRE-burn boundary truth.
-            let t_k = t_start + k as f64 * dt;
-            let boundary = pending_truths.last().cloned().ok_or_else(|| {
-                // Unreachable: pending_truths is rebuilt non-empty below.
+    /// Advance one control tick using the authoritative object state published
+    /// by the simulation kernel instead of propagating a private chaser truth
+    /// segment.
+    pub(crate) fn advance_next_tick_from_authoritative_state(
+        &mut self,
+        state: &[f64],
+        time_s: f64,
+    ) -> LeibnizResult<bool> {
+        self.advance_next_tick_impl(Some((state, time_s)))
+    }
+
+    fn advance_next_tick_impl(
+        &mut self,
+        authoritative_state: Option<(&[f64], f64)>,
+    ) -> LeibnizResult<bool> {
+        if self.early.is_some() || self.next_tick_index >= self.tick_count {
+            return Ok(false);
+        }
+
+        // (a) Multiplicative tick time (determinism contract) and the
+        // PRE-burn boundary truth.
+        let k = self.next_tick_index;
+        let t_k = self.t_start + k as f64 * self.dt;
+        let use_authoritative_state = authoritative_state.is_some();
+        let boundary = match authoritative_state {
+            Some((state, time_s)) => {
+                if (time_s - t_k).abs() > RPO_AUTHORITATIVE_STATE_TIME_TOL_S {
+                    return Err(LeibnizError::runtime(format!(
+                        "rpo runtime expected authoritative object state at tick {k} time {t_k} s, got {time_s} s",
+                    )));
+                }
+                let boundary = decode_truth(self.layout, state, t_k, None)?;
+                self.pending_truths.clear();
+                self.pending_truths.push(boundary.clone());
+                self.state.clear();
+                self.state.extend_from_slice(state);
+                self.state_time_s = t_k;
+                boundary
+            }
+            None => self.pending_truths.last().cloned().ok_or_else(|| {
                 LeibnizError::validation(
                     "rpo simulation: no pending truth sample at a control tick",
                 )
-            })?;
+            })?,
+        };
 
-            // (b) Target sample at t_k.
-            let (target_r, target_v) = ephemeris.state_at(t_k)?;
-            let target_q = ephemeris.attitude_at(t_k)?;
-            let target_w = ephemeris.angular_rate_at(t_k)?;
+        // (b) Target sample at t_k.
+        let (target_r, target_v) = self.ephemeris.state_at(t_k)?;
+        let target_q = self.ephemeris.attitude_at(t_k)?;
+        let target_w = self.ephemeris.angular_rate_at(t_k)?;
 
-            // (B2) TRUTH relative state — safety and capture consume TRUTH,
-            // never the nav estimate (frozen; when nav is Truth this equals
-            // the estimate). Computed only when a consumer exists so the
-            // M9-default path stays byte-identical.
-            let rel_truth = if monitor.is_some() || capture.is_some() {
-                Some(RelativeState::compute(
-                    target_r,
-                    target_v,
-                    boundary.position_i_km,
-                    boundary.velocity_i_km_s,
-                    target_q,
-                    target_w,
-                    boundary.q_bi,
-                    boundary.omega_b_rad_s,
-                )?)
-            } else {
-                None
-            };
-
-            // (B3) Capture detection on the TRUTH port relative state. A
-            // mid-run port-geometry validation error (roll reference
-            // parallel to the approach axis) IS a run error. A capture
-            // breaks BEFORE the sequencer — capture beats a same-tick phase
-            // exit (frozen precedence).
-            let mut port_sample: Option<PortRelativeState> = None;
-            if let Some(context) = capture.as_mut() {
-                let port = PortRelativeState::compute(
-                    target_r,
-                    target_v,
-                    boundary.position_i_km,
-                    boundary.velocity_i_km_s,
-                    target_q,
-                    target_w,
-                    boundary.q_bi,
-                    boundary.omega_b_rad_s,
-                    &context.chaser_port,
-                    &context.target_port,
-                )?;
-                let capture_step = context.detector.step(t_k, &port)?;
-                port_sample = Some(port);
-                if capture_step.captured {
-                    early = Some((t_k, RpoRunOutcome::Captured { t_capture_s: t_k }));
-                    break 'ticks;
-                }
-            }
-
-            // (B4) Safety boundary step on the TRUTH relative state:
-            // per-condition margins for the flat telemetry channel, crossing
-            // events, Terminate/Abort dispatch.
-            let mut tick_margins: Option<Vec<f64>> = None;
-            if let Some(monitor) = monitor.as_mut() {
-                let rel_truth = rel_truth
-                    .as_ref()
-                    .expect("rel_truth is computed whenever a monitor exists");
-                let boundary_step = monitor.boundary_step(t_k, rel_truth);
-                safety_events.extend(boundary_step.events.iter().cloned());
-                if let Some(index) = boundary_step.terminate {
-                    let condition_id = monitor.condition_id(index);
-                    // Guarantee a violation record accompanies the outcome
-                    // even when the margin was already nonpositive at the
-                    // previous boundary (no fresh crossing this step).
-                    if !boundary_step
-                        .events
-                        .iter()
-                        .any(|event| event.condition_index == index)
-                    {
-                        safety_events.push(SafetyEventRecord {
-                            t_s: t_k,
-                            condition_index: index,
-                            condition_id: condition_id.clone(),
-                            margin: boundary_step.margins[index],
-                            policy: monitor.policy(index),
-                            kind: SafetyEventKind::BoundaryCrossing,
-                        });
-                    }
-                    early = Some((
-                        t_k,
-                        RpoRunOutcome::KozViolation {
-                            condition_id,
-                            t_violation_s: t_k,
-                        },
-                    ));
-                    break 'ticks;
-                }
-                if let Some(index) = boundary_step.abort
-                    && forced_abort.is_none()
-                {
-                    forced_abort = Some(monitor.condition_id(index));
-                }
-                tick_margins = Some(boundary_step.margins);
-            }
-
-            // (c) PRE-burn relative navigation estimate (frozen).
-            let rel = navigation.estimate(&boundary, target_r, target_v, target_q, target_w)?;
-
-            // (C2) Passive-abort screen: minimum CW-coast keep-out margin of
-            // the NAV ESTIMATE (the screen is FSW-side prediction — frozen),
-            // recorded every tick; the trigger fires on the falling crossing
-            // to at or below zero. A crossing ALWAYS records its
-            // PassiveAbortPredicted event and a Terminate policy ALWAYS
-            // stops the run — a boundary abort pending from (B4) on the
-            // same tick must not consume the crossing (the crossing latches
-            // into prev_passive_margin and would otherwise never re-fire).
-            // Only the Abort routing defers to an already-pending forced
-            // abort, which keeps its condition id.
-            let mut passive_margin_sample: Option<f64> = None;
-            if let (Some(config), Some(monitor_ref)) =
-                (safety.passive_abort.as_ref(), monitor.as_ref())
-            {
-                let margin = passive_abort_min_margin(&cw, &rel, monitor_ref, config)?;
-                passive_margin_sample = Some(margin);
-                let crossed = margin <= 0.0 && prev_passive_margin.is_none_or(|prev| prev > 0.0);
-                prev_passive_margin = Some(margin);
-                if crossed {
-                    safety_events.push(SafetyEventRecord {
-                        t_s: t_k,
-                        // The passive screen is not a declared condition:
-                        // its index is the one-past-the-end sentinel of the
-                        // conditions list, its frozen id 'passive_abort'.
-                        condition_index: safety.conditions.len(),
-                        condition_id: "passive_abort".to_string(),
-                        margin,
-                        policy: config.policy,
-                        kind: SafetyEventKind::PassiveAbortPredicted,
-                    });
-                    match config.policy {
-                        ViolationPolicy::Log => {}
-                        ViolationPolicy::Abort => {
-                            if forced_abort.is_none() {
-                                forced_abort = Some("passive_abort".to_string());
-                            }
-                        }
-                        ViolationPolicy::Terminate => {
-                            early = Some((
-                                t_k,
-                                RpoRunOutcome::KozViolation {
-                                    condition_id: "passive_abort".to_string(),
-                                    t_violation_s: t_k,
-                                },
-                            ));
-                            break 'ticks;
-                        }
-                    }
-                }
-            }
-
-            // (d) Sequencer step (budget abort first, then exit rules, then
-            // phase timeout — frozen inside RpoSequencer::step) — or the
-            // forced safety-abort routing INSTEAD (an abort-phase-resident
-            // breach terminates with the M9 Aborted outcome whose reason
-            // names the safety condition).
-            let step = match forced_abort.take() {
-                Some(condition_id) => sequencer.force_abort(t_k, condition_id)?,
-                None => sequencer.step(t_k, &rel, executor.total_dv_km_s())?,
-            };
-            if let Some(record) = &step.transition {
-                transitions.push(record.clone());
-            }
-            if step.complete {
-                early = Some((t_k, RpoRunOutcome::SequenceComplete));
-                break;
-            }
-            if step.aborted {
-                // The sequencer names the aborting trigger on the latching
-                // step (the budget trigger is one-shot, so the reason cannot
-                // be reconstructed from the ledger total alone).
-                let reason = match &step.abort_trigger {
-                    Some(ExitReason::DvBudgetExceeded) => {
-                        let total = executor.total_dv_km_s();
-                        let budget = dv_budget_km_s.unwrap_or(f64::NAN);
-                        format!(
-                            "delta-v budget {budget} km/s exceeded \
-                             (total commanded {total} km/s)",
-                        )
-                    }
-                    Some(ExitReason::SafetyViolation { condition_id }) => format!(
-                        "safety condition '{condition_id}' violated with no \
-                         abort routing available (already inside the abort \
-                         phase, or no abort phase declared)",
-                    ),
-                    _ => format!(
-                        "phase '{active_phase_name}' exceeded its max_duration_s \
-                         without an exit rule firing",
-                    ),
-                };
-                early = Some((t_k, RpoRunOutcome::Aborted { reason }));
-                break;
-            }
-            if step.phase_changed {
-                // A phase transition (INCLUDING the forced safety-abort
-                // routing) CANCELS any in-progress finite burn: the
-                // outgoing phase's plan must not keep thrusting through an
-                // abort response (e.g. into a keep-out zone under a Coast
-                // or HoldPoint abort posture) or into the next phase's
-                // guidance.
-                active_burn = None;
-                active_phase = step.phase_index;
-                phase_entry_t_s = t_k;
-                let phase = sequencer.phases()[active_phase].clone();
-                active_phase_name = phase.name.clone();
-                // Fresh translational guidance anchored at this tick's
-                // PRE-burn relative estimate.
-                let activation = PhaseActivation {
-                    t_activation_s: t_k,
-                    state_lvlh_at_activation: [
-                        rel.position_lvlh_km[0],
-                        rel.position_lvlh_km[1],
-                        rel.position_lvlh_km[2],
-                        rel.velocity_lvlh_km_s[0],
-                        rel.velocity_lvlh_km_s[1],
-                        rel.velocity_lvlh_km_s[2],
-                    ],
-                };
-                guidance = TranslationalGuidanceRegistry::build(
-                    &phase.translational,
-                    &cw,
-                    &activation,
-                    dt,
-                )?;
-                // Fresh single-entry attitude mode manager plus controller
-                // reset (cross-phase attitude transitions are not
-                // slew-wrapped in v1: a first activation never slews).
-                pipeline.replace_mode_manager(build_phase_mode_manager(
-                    t_k,
-                    &phase.attitude,
-                    slew.clone(),
-                )?);
-                pipeline.reset_controller();
-            }
-
-            // (e) Translational guidance command and burn execution.
-            // Impulsive model (M9, byte-identical): the impulse mutates the
-            // chaser flat-state velocity BEFORE the segment (tick-boundary,
-            // right-continuous — frozen). RcsFinite model (M10): the SAME
-            // commanded delta-v is planned through the TRUE boundary
-            // attitude and the live boundary mass; the flat state is NOT
-            // mutated (the truth dynamics realize the RCS forces).
-            let command = guidance.command(&TranslationalGuidanceContext {
-                t_s: t_k,
-                phase_elapsed_s: t_k - phase_entry_t_s,
-                control_dt_s: dt,
-                relative: &rel,
-            })?;
-            execute_translational_command(
-                command,
-                &burn_model,
-                planner.as_ref(),
-                &mut executor,
-                &mut active_burn,
-                &mut state,
-                &rel,
-                &boundary,
-                target_r,
-                target_v,
-                layout,
-                t_k,
-                dt,
-                active_phase,
-                &active_phase_name,
-            )?;
-
-            // (f) Guidance-target slot + one FSW tick on the PRE-burn
-            // pending truths (the attitude FSW never sees the instantaneous
-            // delta-v — documented in the module header).
-            pipeline.set_guidance_target(Some(guidance_target(
-                target_r,
-                target_v,
-                target_q,
-                target_w,
-                ephemeris.docking_port(),
-            )));
-            let mut tick_output = pipeline.tick(&pending_truths, dt)?;
-
-            // (F2) Active finite burn: its per-tick throttles OVERWRITE the
-            // FSW RCS throttles (REPLACE, frozen — a translational burn
-            // suppresses FSW RCS desaturation for its ticks).
-            if let Some(burn) = active_burn.as_mut() {
-                tick_output.allocation.commands.rcs_throttles = burn.throttles_for_next_tick();
-                burn.advance();
-            }
-            if active_burn.as_ref().is_some_and(|burn| !burn.active()) {
-                active_burn = None;
-            }
-
-            // (g) Recorders: adcs row from the boundary truth, nav row plus
-            // events, and the RPO row (PRE-burn estimate, active phase, any
-            // burn already pushed into the executor ledger above, plus the
-            // M10 port / passive-margin / safety-margin channels).
-            recorder.record_tick(
-                t_k,
-                boundary.q_bi,
-                boundary.omega_b_rad_s,
-                &boundary.wheel_momenta_nms,
-                &tick_output,
-            )?;
-            record_nav_tick(
-                &mut nav_recorder,
-                t_k,
-                &tick_output,
-                boundary.q_bi,
-                &pipeline,
-            )?;
-            nav_recorder.record_events(
-                std::mem::take(&mut tick_output.update_records),
-                std::mem::take(&mut tick_output.dropouts),
-            );
-            rpo_recorder.record(
-                t_k,
-                &rel,
-                active_phase,
+        // (B2) TRUTH relative state — safety and capture consume TRUTH,
+        // never the nav estimate (frozen; when nav is Truth this equals
+        // the estimate). Computed only when a consumer exists so the
+        // M9-default path stays byte-identical.
+        let rel_truth = if self.monitor.is_some() || self.capture.is_some() {
+            Some(RelativeState::compute(
                 target_r,
                 target_v,
                 boundary.position_i_km,
                 boundary.velocity_i_km_s,
-                RpoSampleExtras {
-                    port: port_sample.as_ref(),
-                    passive_abort_margin: passive_margin_sample,
-                    safety_margins: tick_margins.as_deref(),
-                },
-            );
+                target_q,
+                target_w,
+                boundary.q_bi,
+                boundary.omega_b_rad_s,
+            )?)
+        } else {
+            None
+        };
 
-            // (h) Held-command swap, truth segment from the POST-burn state
-            // on the interior gyro sub-grid — identical to the adcs loop
-            // when no safety condition is armed; the armed path adds the
-            // frozen in-segment event and the bisection fallback.
-            dynamics.set_command_source(Some(Arc::new(HeldCommands(
-                tick_output.allocation.commands.clone(),
-            ))))?;
-            let t_eval = build_segment_t_eval(t_start, dt, k, interior_multiplicity);
-            let armed = monitor
+        // (B3) Capture detection on the TRUTH port relative state. A
+        // mid-run port-geometry validation error (roll reference parallel
+        // to the approach axis) IS a run error. A capture breaks BEFORE the
+        // sequencer — capture beats a same-tick phase exit (frozen
+        // precedence).
+        let mut port_sample: Option<PortRelativeState> = None;
+        if let Some(context) = self.capture.as_mut() {
+            let port = PortRelativeState::compute(
+                target_r,
+                target_v,
+                boundary.position_i_km,
+                boundary.velocity_i_km_s,
+                target_q,
+                target_w,
+                boundary.q_bi,
+                boundary.omega_b_rad_s,
+                &context.chaser_port,
+                &context.target_port,
+            )?;
+            let capture_step = context.detector.step(t_k, &port)?;
+            port_sample = Some(port);
+            if capture_step.captured {
+                self.early = Some((t_k, RpoRunOutcome::Captured { t_capture_s: t_k }));
+                return Ok(false);
+            }
+        }
+
+        // (B4) Safety boundary step on the TRUTH relative state:
+        // per-condition margins for the flat telemetry channel, crossing
+        // events, Terminate/Abort dispatch.
+        let mut tick_margins: Option<Vec<f64>> = None;
+        if let Some(monitor) = self.monitor.as_mut() {
+            let rel_truth = rel_truth.as_ref().ok_or_else(|| {
+                LeibnizError::validation(
+                    "rpo simulation: safety monitor exists without a truth relative state",
+                )
+            })?;
+            let boundary_step = monitor.boundary_step(t_k, rel_truth);
+            self.safety_events
+                .extend(boundary_step.events.iter().cloned());
+            if let Some(index) = boundary_step.terminate {
+                let condition_id = monitor.condition_id(index);
+                if !boundary_step
+                    .events
+                    .iter()
+                    .any(|event| event.condition_index == index)
+                {
+                    self.safety_events.push(SafetyEventRecord {
+                        t_s: t_k,
+                        condition_index: index,
+                        condition_id: condition_id.clone(),
+                        margin: boundary_step.margins[index],
+                        policy: monitor.policy(index),
+                        kind: SafetyEventKind::BoundaryCrossing,
+                    });
+                }
+                self.early = Some((
+                    t_k,
+                    RpoRunOutcome::KozViolation {
+                        condition_id,
+                        t_violation_s: t_k,
+                    },
+                ));
+                return Ok(false);
+            }
+            if let Some(index) = boundary_step.abort
+                && self.forced_abort.is_none()
+            {
+                self.forced_abort = Some(monitor.condition_id(index));
+            }
+            tick_margins = Some(boundary_step.margins);
+        }
+
+        // (c) PRE-burn relative navigation estimate (frozen).
+        let rel = self
+            .navigation
+            .estimate(&boundary, target_r, target_v, target_q, target_w)?;
+
+        // (C2) Passive-abort screen: minimum CW-coast keep-out margin of
+        // the NAV ESTIMATE (the screen is FSW-side prediction — frozen),
+        // recorded every tick; the trigger fires on the falling crossing
+        // to at or below zero.
+        let mut passive_margin_sample: Option<f64> = None;
+        if let (Some(config), Some(monitor_ref)) =
+            (self.safety.passive_abort.as_ref(), self.monitor.as_ref())
+        {
+            let margin = passive_abort_min_margin(&self.cw, &rel, monitor_ref, config)?;
+            passive_margin_sample = Some(margin);
+            let crossed = margin <= 0.0 && self.prev_passive_margin.is_none_or(|prev| prev > 0.0);
+            self.prev_passive_margin = Some(margin);
+            if crossed {
+                self.safety_events.push(SafetyEventRecord {
+                    t_s: t_k,
+                    condition_index: self.safety.conditions.len(),
+                    condition_id: "passive_abort".to_string(),
+                    margin,
+                    policy: config.policy,
+                    kind: SafetyEventKind::PassiveAbortPredicted,
+                });
+                match config.policy {
+                    ViolationPolicy::Log => {}
+                    ViolationPolicy::Abort => {
+                        if self.forced_abort.is_none() {
+                            self.forced_abort = Some("passive_abort".to_string());
+                        }
+                    }
+                    ViolationPolicy::Terminate => {
+                        self.early = Some((
+                            t_k,
+                            RpoRunOutcome::KozViolation {
+                                condition_id: "passive_abort".to_string(),
+                                t_violation_s: t_k,
+                            },
+                        ));
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+
+        // (d) Sequencer step (budget abort first, then exit rules, then
+        // phase timeout — frozen inside RpoSequencer::step) — or the
+        // forced safety-abort routing INSTEAD.
+        let step = match self.forced_abort.take() {
+            Some(condition_id) => self.sequencer.force_abort(t_k, condition_id)?,
+            None => self
+                .sequencer
+                .step(t_k, &rel, self.executor.total_dv_km_s())?,
+        };
+        if let Some(record) = &step.transition {
+            self.transitions.push(record.clone());
+        }
+        if step.complete {
+            self.early = Some((t_k, RpoRunOutcome::SequenceComplete));
+            return Ok(false);
+        }
+        if step.aborted {
+            let reason = match &step.abort_trigger {
+                Some(ExitReason::DvBudgetExceeded) => {
+                    let total = self.executor.total_dv_km_s();
+                    let budget = self.dv_budget_km_s.unwrap_or(f64::NAN);
+                    format!(
+                        "delta-v budget {budget} km/s exceeded \
+                         (total commanded {total} km/s)",
+                    )
+                }
+                Some(ExitReason::SafetyViolation { condition_id }) => format!(
+                    "safety condition '{condition_id}' violated with no \
+                     abort routing available (already inside the abort \
+                     phase, or no abort phase declared)",
+                ),
+                _ => format!(
+                    "phase '{}' exceeded its max_duration_s \
+                     without an exit rule firing",
+                    self.active_phase_name
+                ),
+            };
+            self.early = Some((t_k, RpoRunOutcome::Aborted { reason }));
+            return Ok(false);
+        }
+        if step.phase_changed {
+            self.active_burn = None;
+            self.active_phase = step.phase_index;
+            self.phase_entry_t_s = t_k;
+            let phase = self.sequencer.phases()[self.active_phase].clone();
+            self.active_phase_name = phase.name.clone();
+            let activation = PhaseActivation {
+                t_activation_s: t_k,
+                state_lvlh_at_activation: [
+                    rel.position_lvlh_km[0],
+                    rel.position_lvlh_km[1],
+                    rel.position_lvlh_km[2],
+                    rel.velocity_lvlh_km_s[0],
+                    rel.velocity_lvlh_km_s[1],
+                    rel.velocity_lvlh_km_s[2],
+                ],
+            };
+            self.guidance = TranslationalGuidanceRegistry::build(
+                &phase.translational,
+                &self.cw,
+                &activation,
+                self.dt,
+            )?;
+            self.pipeline.replace_mode_manager(build_phase_mode_manager(
+                t_k,
+                &phase.attitude,
+                self.slew.clone(),
+            )?);
+            self.pipeline.reset_controller();
+        }
+
+        // (e) Translational guidance command and burn execution.
+        let command = self.guidance.command(&TranslationalGuidanceContext {
+            t_s: t_k,
+            phase_elapsed_s: t_k - self.phase_entry_t_s,
+            control_dt_s: self.dt,
+            relative: &rel,
+        })?;
+        let resolved_delta_v_inertial_km_s = execute_translational_command(
+            command,
+            !use_authoritative_state,
+            &self.burn_model,
+            self.planner.as_ref(),
+            &mut self.executor,
+            &mut self.active_burn,
+            &mut self.state,
+            &rel,
+            &boundary,
+            target_r,
+            target_v,
+            self.layout,
+            t_k,
+            self.dt,
+            self.active_phase,
+            &self.active_phase_name,
+        )?;
+        self.last_translational_command = Some(command);
+        self.last_resolved_delta_v_inertial_km_s = resolved_delta_v_inertial_km_s;
+
+        // (f) Guidance-target slot + one FSW tick on the PRE-burn pending
+        // truths (the attitude FSW never sees the instantaneous delta-v).
+        self.pipeline.set_guidance_target(Some(guidance_target(
+            target_r,
+            target_v,
+            target_q,
+            target_w,
+            self.ephemeris.docking_port(),
+        )));
+        let mut tick_output = self.pipeline.tick(&self.pending_truths, self.dt)?;
+
+        // (F2) Active finite burn throttles overwrite FSW RCS throttles.
+        if let Some(burn) = self.active_burn.as_mut() {
+            tick_output.allocation.commands.rcs_throttles = burn.throttles_for_next_tick();
+            burn.advance();
+        }
+        if self.active_burn.as_ref().is_some_and(|burn| !burn.active()) {
+            self.active_burn = None;
+        }
+        self.last_actuator_commands = Some(tick_output.allocation.commands.clone());
+
+        // (g) Recorders: adcs row from the boundary truth, nav row plus
+        // events, and the RPO row.
+        self.recorder.record_tick(
+            t_k,
+            boundary.q_bi,
+            boundary.omega_b_rad_s,
+            &boundary.wheel_momenta_nms,
+            &tick_output,
+        )?;
+        record_nav_tick(
+            &mut self.nav_recorder,
+            t_k,
+            &tick_output,
+            boundary.q_bi,
+            &self.pipeline,
+        )?;
+        self.nav_recorder.record_events(
+            std::mem::take(&mut tick_output.update_records),
+            std::mem::take(&mut tick_output.dropouts),
+        );
+        self.rpo_recorder.record(
+            t_k,
+            &rel,
+            self.active_phase,
+            target_r,
+            target_v,
+            boundary.position_i_km,
+            boundary.velocity_i_km_s,
+            RpoSampleExtras {
+                port: port_sample.as_ref(),
+                passive_abort_margin: passive_margin_sample,
+                safety_margins: tick_margins.as_deref(),
+            },
+        );
+
+        if use_authoritative_state {
+            self.pending_truths.clear();
+            self.pending_truths.push(boundary);
+        } else {
+            // (h) Held-command swap, truth segment from the POST-burn state on
+            // the interior gyro sub-grid.
+            self.dynamics
+                .set_command_source(Some(Arc::new(HeldCommands(
+                    tick_output.allocation.commands.clone(),
+                ))))?;
+            let t_eval = build_segment_t_eval(self.t_start, self.dt, k, self.interior_multiplicity);
+            let armed = self
+                .monitor
                 .as_ref()
                 .map(SafetyMonitor::armed_snapshot)
                 .unwrap_or_default();
             if armed.is_empty() {
-                // M9 event-free path via the shared event-free segment step
-                // (Finding 3, byte-identical to the adcs run loop).
                 let (next_truths, next_state) = step_event_free_segment(
-                    &dynamics,
-                    &state,
+                    &self.dynamics,
+                    &self.state,
                     &t_eval,
-                    integrator,
-                    &event_options,
-                    layout,
+                    self.integrator,
+                    &self.event_options,
+                    self.layout,
                     None,
                 )?;
-                pending_truths = next_truths;
-                state = next_state;
+                self.pending_truths = next_truths;
+                self.state = next_state;
+                self.state_time_s = self.t_start + (k + 1) as f64 * self.dt;
             } else {
-                // FROZEN M10 armed-event path (Finding 2, extracted to
-                // step_truth_segment_armed): minimum armed positive-safe
-                // margin as a falling terminal event, with the tick-boundary
-                // bisection fallback and the frozen stitching rule on an
-                // Abort-policy hit. A nonempty armed snapshot implies a
-                // monitor (armed derives from monitor.armed_snapshot()).
-                let monitor_ref = monitor.as_mut().ok_or_else(|| {
+                let monitor_ref = self.monitor.as_mut().ok_or_else(|| {
                     LeibnizError::validation(
                         "rpo simulation: armed safety conditions without a monitor",
                     )
                 })?;
                 match step_truth_segment_armed(
                     armed,
-                    &dynamics,
-                    &ephemeris,
+                    &self.dynamics,
+                    self.ephemeris.as_ref(),
                     monitor_ref,
-                    &mut state,
-                    &mut pending_truths,
-                    &mut forced_abort,
-                    &mut safety_events,
+                    &mut self.state,
+                    &mut self.pending_truths,
+                    &mut self.forced_abort,
+                    &mut self.safety_events,
                     &t_eval,
                     t_k,
-                    integrator,
-                    &event_options,
-                    &safety_event_options,
-                    layout,
+                    self.integrator,
+                    &self.event_options,
+                    &self.safety_event_options,
+                    self.layout,
                 )? {
-                    ArmedSegmentOutcome::Continue => {}
+                    ArmedSegmentOutcome::Continue => {
+                        self.state_time_s = self.t_start + (k + 1) as f64 * self.dt;
+                    }
                     ArmedSegmentOutcome::Terminate {
                         t_violation_s,
                         condition_id,
                     } => {
-                        early = Some((
+                        self.state_time_s = t_violation_s;
+                        self.early = Some((
                             t_violation_s,
                             RpoRunOutcome::KozViolation {
                                 condition_id,
                                 t_violation_s,
                             },
                         ));
-                        break 'ticks;
+                        return Ok(false);
                     }
                 }
             }
         }
 
+        self.next_tick_index += 1;
+        Ok(true)
+    }
+
+    /// Next tick index to be executed; after a successful advance this is the
+    /// number of completed ticks.
+    pub(crate) fn next_tick_index(&self) -> usize {
+        self.next_tick_index
+    }
+
+    /// Whether this runtime still needs another scheduler tick.
+    pub(crate) fn has_pending_tick(&self) -> bool {
+        self.early.is_none() && self.next_tick_index < self.tick_count
+    }
+
+    /// Current boundary time represented by the runtime state.
+    pub(crate) fn current_time_s(&self) -> f64 {
+        match self.early {
+            Some((t_s, _)) => t_s,
+            None => self.state_time_s,
+        }
+    }
+
+    /// Current component-native chaser truth state.
+    pub(crate) fn current_state_flat(&self) -> &[f64] {
+        &self.state
+    }
+
+    /// Last translational guidance command issued at the most recently completed tick.
+    pub(crate) fn last_translational_command(&self) -> Option<TranslationalCommand> {
+        self.last_translational_command
+    }
+
+    /// Resolved inertial impulse associated with the most recently completed
+    /// translational guidance tick.
+    pub(crate) fn last_resolved_delta_v_inertial_km_s(&self) -> Option<[f64; 3]> {
+        self.last_resolved_delta_v_inertial_km_s
+    }
+
+    /// Last actuator command set issued at the most recently completed tick.
+    pub(crate) fn last_actuator_commands(&self) -> Option<&ActuatorCommands> {
+        self.last_actuator_commands.as_ref()
+    }
+
+    /// Finish using the terminal object state produced by another kernel
+    /// component as the authoritative chaser truth state.
+    pub(crate) fn finish_from_authoritative_state(
+        mut self,
+        state: &[f64],
+        time_s: f64,
+    ) -> LeibnizResult<RpoSimulationResponse> {
+        if self.early.is_some() {
+            return self.finish();
+        }
+        let t_final_s = self.t_start + self.tick_count as f64 * self.dt;
+        if (time_s - t_final_s).abs() > RPO_AUTHORITATIVE_STATE_TIME_TOL_S {
+            return Err(LeibnizError::runtime(format!(
+                "rpo runtime expected terminal authoritative object state at {t_final_s} s, got {time_s} s",
+            )));
+        }
+        self.state.clear();
+        self.state.extend_from_slice(state);
+        self.state_time_s = t_final_s;
+        self.finish()
+    }
+
+    /// Finish after all ticks or after an early terminal outcome and emit the
+    /// frozen RPO response.
+    pub fn finish(mut self) -> LeibnizResult<RpoSimulationResponse> {
+        if self.early.is_none() && self.next_tick_index != self.tick_count {
+            return Err(LeibnizError::runtime(format!(
+                "rpo runtime finish called after {} of {} ticks",
+                self.next_tick_index, self.tick_count
+            )));
+        }
+
         // Terminal (loop exhausted, sequence complete, aborted, captured,
-        // or safety-terminated — see the outcome-precedence module docs:
-        // the Captured and KozViolation break paths set `early`): decode
-        // the terminal truth from the current state (on early termination
-        // that state IS the pre-burn boundary at t_k, or the refined event
-        // state at t_e on the armed-event Terminate path), re-sample the
-        // target, refresh the guidance-target slot, and record the terminal
-        // rows (fresh terminal reference; command channels ZOH-held). The
-        // terminal port / passive-margin / safety-margin channels are
-        // computed exactly the way the loop computes them.
-        let (t_final_s, outcome) = match early {
+        // or safety-terminated): decode the terminal truth from the current
+        // state, re-sample the target, refresh the guidance-target slot, and
+        // record the terminal rows.
+        let (t_final_s, outcome) = match self.early {
             Some((t_k, outcome)) => (t_k, outcome),
             None => (
-                t_start + tick_count as f64 * dt,
+                self.t_start + self.tick_count as f64 * self.dt,
                 RpoRunOutcome::SpanComplete,
             ),
         };
-        let terminal_truth = decode_truth(layout, &state, t_final_s, None)?;
-        let (target_r, target_v) = ephemeris.state_at(t_final_s)?;
-        let target_q = ephemeris.attitude_at(t_final_s)?;
-        let target_w = ephemeris.angular_rate_at(t_final_s)?;
+        let terminal_truth = decode_truth(self.layout, &self.state, t_final_s, None)?;
+        let (target_r, target_v) = self.ephemeris.state_at(t_final_s)?;
+        let target_q = self.ephemeris.attitude_at(t_final_s)?;
+        let target_w = self.ephemeris.angular_rate_at(t_final_s)?;
         let rel_final =
-            navigation.estimate(&terminal_truth, target_r, target_v, target_q, target_w)?;
-        pipeline.set_guidance_target(Some(guidance_target(
+            self.navigation
+                .estimate(&terminal_truth, target_r, target_v, target_q, target_w)?;
+        self.pipeline.set_guidance_target(Some(guidance_target(
             target_r,
             target_v,
             target_q,
             target_w,
-            ephemeris.docking_port(),
+            self.ephemeris.docking_port(),
         )));
-        let terminal_reference = pipeline.terminal_reference(&terminal_truth)?;
-        recorder.record_terminal(
+        let terminal_reference = self.pipeline.terminal_reference(&terminal_truth)?;
+        self.recorder.record_terminal(
             t_final_s,
             terminal_truth.q_bi,
             terminal_truth.omega_b_rad_s,
             &terminal_truth.wheel_momenta_nms,
             &terminal_reference,
         )?;
-        // Terminal M10 channels, computed as in the loop: the TRUTH port
-        // state (docking configured), the passive-abort screen on the NAV
-        // estimate (screen configured), and the TRUTH per-condition safety
-        // margins (conditions declared; pure evaluation — no monitor step,
-        // no events, no latching at the terminal row).
-        let terminal_port = match &capture {
+        let terminal_port = match &self.capture {
             Some(context) => Some(PortRelativeState::compute(
                 target_r,
                 target_v,
@@ -1133,13 +1272,14 @@ impl RpoSimulationService {
             )?),
             None => None,
         };
-        let terminal_passive_margin = match (safety.passive_abort.as_ref(), monitor.as_ref()) {
-            (Some(config), Some(monitor)) => {
-                Some(passive_abort_min_margin(&cw, &rel_final, monitor, config)?)
-            }
-            _ => None,
-        };
-        let terminal_margins: Option<Vec<f64>> = if monitor.is_some() {
+        let terminal_passive_margin =
+            match (self.safety.passive_abort.as_ref(), self.monitor.as_ref()) {
+                (Some(config), Some(monitor)) => Some(passive_abort_min_margin(
+                    &self.cw, &rel_final, monitor, config,
+                )?),
+                _ => None,
+            };
+        let terminal_margins: Option<Vec<f64>> = if self.monitor.is_some() {
             let rel_truth = RelativeState::compute(
                 target_r,
                 target_v,
@@ -1151,7 +1291,7 @@ impl RpoSimulationService {
                 terminal_truth.omega_b_rad_s,
             )?;
             Some(
-                safety
+                self.safety
                     .conditions
                     .iter()
                     .map(|condition| condition_margin(condition, &rel_truth))
@@ -1160,10 +1300,10 @@ impl RpoSimulationService {
         } else {
             None
         };
-        rpo_recorder.record(
+        self.rpo_recorder.record(
             t_final_s,
             &rel_final,
-            active_phase,
+            self.active_phase,
             target_r,
             target_v,
             terminal_truth.position_i_km,
@@ -1175,28 +1315,25 @@ impl RpoSimulationService {
             },
         );
 
-        let telemetry = rpo_recorder.finish()?;
-        let adcs = recorder.finish()?;
-        let nav = nav_recorder.finish()?;
-        let total_dv_km_s = executor.total_dv_km_s();
-        let burns = executor.into_records();
+        let telemetry = self.rpo_recorder.finish()?;
+        let adcs = self.recorder.finish()?;
+        let nav = self.nav_recorder.finish()?;
+        let total_dv_km_s = self.executor.total_dv_km_s();
+        let burns = self.executor.into_records();
 
         Ok(RpoSimulationResponse {
             telemetry,
             adcs,
             nav,
             burns,
-            transitions,
-            safety_events,
-            // The capture summary is present whenever docking was
-            // configured — captured or not (`captured` false with the last
-            // violated criterion id on a no-capture run).
-            capture: capture.map(|context| context.detector.summary()),
+            transitions: self.transitions,
+            safety_events: self.safety_events,
+            capture: self.capture.map(|context| context.detector.summary()),
             outcome,
             total_dv_km_s,
-            final_chaser_state_flat: state,
+            final_chaser_state_flat: self.state,
             t_final_s,
-            seed,
+            seed: self.seed,
         })
     }
 }
@@ -1213,6 +1350,7 @@ impl RpoSimulationService {
 #[allow(clippy::too_many_arguments)]
 fn execute_translational_command(
     command: TranslationalCommand,
+    mutate_impulsive_state: bool,
     burn_model: &RpoBurnModelConfig,
     planner: Option<&RcsFiniteBurnPlanner>,
     executor: &mut BurnExecutor,
@@ -1227,7 +1365,8 @@ fn execute_translational_command(
     dt: f64,
     active_phase: usize,
     active_phase_name: &str,
-) -> LeibnizResult<()> {
+) -> LeibnizResult<Option<[f64; 3]>> {
+    let mut resolved_delta_v_inertial_km_s = None;
     match burn_model {
         RpoBurnModelConfig::Impulsive => match command {
             TranslationalCommand::Coast => {}
@@ -1239,33 +1378,65 @@ fn execute_translational_command(
                 // destination at rest), and the burn executor rejects
                 // null burns.
                 if norm3(dv_lvlh_km_s) >= MIN_COMMAND_DV_KM_S {
-                    executor.execute(
-                        t_k,
-                        active_phase,
-                        active_phase_name,
-                        BurnKind::Impulse,
-                        dv_lvlh_km_s,
-                        target_r,
-                        target_v,
-                        layout,
-                        state,
-                    )?;
+                    let record = if mutate_impulsive_state {
+                        executor.execute(
+                            t_k,
+                            active_phase,
+                            active_phase_name,
+                            BurnKind::Impulse,
+                            dv_lvlh_km_s,
+                            target_r,
+                            target_v,
+                            layout,
+                            state,
+                        )?
+                    } else {
+                        let mut scratch = state.to_vec();
+                        executor.execute(
+                            t_k,
+                            active_phase,
+                            active_phase_name,
+                            BurnKind::Impulse,
+                            dv_lvlh_km_s,
+                            target_r,
+                            target_v,
+                            layout,
+                            &mut scratch,
+                        )?
+                    };
+                    resolved_delta_v_inertial_km_s = Some(record.dv_inertial_km_s);
                 }
             }
             TranslationalCommand::VelocitySetpoint { v_lvlh_km_s } => {
                 let dv = sub3(v_lvlh_km_s, rel.velocity_lvlh_km_s);
                 if norm3(dv) >= MIN_COMMAND_DV_KM_S {
-                    executor.execute(
-                        t_k,
-                        active_phase,
-                        active_phase_name,
-                        BurnKind::VelocityMatch,
-                        dv,
-                        target_r,
-                        target_v,
-                        layout,
-                        state,
-                    )?;
+                    let record = if mutate_impulsive_state {
+                        executor.execute(
+                            t_k,
+                            active_phase,
+                            active_phase_name,
+                            BurnKind::VelocityMatch,
+                            dv,
+                            target_r,
+                            target_v,
+                            layout,
+                            state,
+                        )?
+                    } else {
+                        let mut scratch = state.to_vec();
+                        executor.execute(
+                            t_k,
+                            active_phase,
+                            active_phase_name,
+                            BurnKind::VelocityMatch,
+                            dv,
+                            target_r,
+                            target_v,
+                            layout,
+                            &mut scratch,
+                        )?
+                    };
+                    resolved_delta_v_inertial_km_s = Some(record.dv_inertial_km_s);
                 }
             }
         },
@@ -1357,7 +1528,7 @@ fn execute_translational_command(
             }
         }
     }
-    Ok(())
+    Ok(resolved_delta_v_inertial_km_s)
 }
 
 /// Outcome of one armed truth-segment step.
@@ -1394,7 +1565,7 @@ enum ArmedSegmentOutcome {
 fn step_truth_segment_armed(
     armed: Vec<(usize, PreparedSafetyCondition)>,
     dynamics: &RigidBodyDynamics,
-    ephemeris: &TrajectoryTargetEphemeris,
+    ephemeris: &dyn TargetEphemeris,
     monitor: &mut SafetyMonitor,
     state: &mut Vec<f64>,
     pending_truths: &mut Vec<AttitudeTruth>,

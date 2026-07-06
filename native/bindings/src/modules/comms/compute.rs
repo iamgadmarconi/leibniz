@@ -1,6 +1,5 @@
-//! Comms compute pyfunctions (C10 + N4): the five python-facing entry
-//! points over the landed C0-C9 core comms surface and the N1-N4
-//! store-and-forward network simulation.
+//! Comms analysis pyfunctions: link budget, contacts, and constellation
+//! scheduling over trajectories produced by the unified simulation API.
 //!
 //! FROZEN conventions restated for every function here:
 //! - dB discipline: all chain math in core `comms/link/units.rs`;
@@ -11,25 +10,11 @@
 //!   ground; every selection is unidirectional;
 //! - Doppler sign: `f_rx = f_tx * (1 - range_rate/c)`, positive range
 //!   rate = opening;
-//! - throughput: `achieved_bits` integrates `rate * (1 - FER)` over
-//!   scheduled INTERSECT link-closed intervals, protocol overhead as a
-//!   single efficiency factor;
 //! - time spans are absolute TDB `et` seconds past J2000;
-//! - determinism: the scheduler and data-flow sim are fully
-//!   deterministic (bit-identical replay is a test invariant).
+//! - determinism: the scheduler is fully deterministic.
 //!
 //! Every compute clones its inputs, then runs the core service inside
 //! `py.detach` (GIL released) and maps `LeibnizError` via `to_py_err`.
-//!
-//! `simulate_comms_network` (N4) is the exception to the typed-DTO
-//! pattern: requests are marshaled as JSON strings through the SINGLE
-//! frozen transport schema (`leibniz_config::dto::comms::CommsNetworkDto`,
-//! dispatched via the `simulate-comms-network` operation runner) — never
-//! a parallel typed tree — so the CLI, Python, and the golden tests
-//! share exactly one network config schema and python-vs-CLI parity is
-//! bitwise by construction (the `assess_payload` precedent). serde stays
-//! confined to `leibniz-config` and this bindings crate; `native-core`
-//! never sees it.
 
 use std::sync::Arc;
 
@@ -40,7 +25,6 @@ use native_core::{
         ContactResult, ContactScheduler, ContactService, DopplerTrackableConstraint,
         GreedyPriorityScheduler, LinkAnalysisService, LinkBudgetRequest, LinkDirection, Schedule,
         ScheduleMetrics, StationCapacity,
-        simulation::{CommsSimulationRequest, CommsSimulationService, ContactSource},
     },
     environment::{bodies::global_body_registry, rf::RfPropagationConfig},
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -72,19 +56,15 @@ fn resolve_central_mu(explicit: Option<f64>, central_body: Option<&str>) -> PyRe
 }
 
 use crate::{
-    support::{json_ops::run_json_operation, py_errors::to_py_err, time_span::absolute_time_span},
+    support::{py_errors::to_py_err, time_span::absolute_time_span},
     types::{
         analysis::access::PyAccessConfig,
         comms::{
             modem::{Modem, TrackingLimits},
-            power::PowerSubsystem,
-            results::{
-                CommsContactsResult, CommsLinkBudgetResult, CommsScheduleResult,
-                CommsSimulationResult,
-            },
+            results::{CommsContactsResult, CommsLinkBudgetResult, CommsScheduleResult},
             specs::{
-                AttitudeTelemetry, CommsSubsystem, DataGeneration, GroundTerminal, LinkSelection,
-                Recorder, RfPropagation, ScheduleSpacecraft,
+                AttitudeTelemetry, CommsSubsystem, GroundTerminal, LinkSelection, RfPropagation,
+                ScheduleSpacecraft,
             },
         },
         dynamics::trajectory::Trajectory,
@@ -317,110 +297,6 @@ fn compute_comms_contacts(
         .collect())
 }
 
-/// Run the comms data-flow simulation (C6/C7/C8): recorder fill/drain
-/// over RF-feasible contact windows against ONE ground terminal, with
-/// optional power gating and schedule intervals.
-///
-/// FROZEN throughput convention: `achieved_bits` integrates
-/// `rate * (1 - FER)` over scheduled INTERSECT link-closed intervals;
-/// `overhead_efficiency` in (0, 1] scales the drained volume only (the
-/// RF-side Eb/N0 chain is unaffected). `margin_db = achieved - required`
-/// and the link closes iff `margin_db >= closure_threshold_db`; uplink =
-/// ground to space, downlink = space to ground; times are absolute TDB
-/// `et` seconds past J2000; `sim_step_s=None` marches on the contact
-/// sample grid; `schedule` intervals are absolute `(start_et_s,
-/// end_et_s)` tuples. Relay-fed sources are a documented v1 deferral on
-/// the python surface (the JSON operation carries them). Fully
-/// deterministic: bit-identical replay is a test invariant.
-#[pyfunction]
-#[pyo3(signature = (trajectory, ground_terminal, spacecraft_comms, link, recorder, generation, ctx, *, closure_threshold_db = 0.0, rf_propagation = None, modem = None, central_mu_km3_s2 = None, sim_step_s = None, overhead_efficiency = 1.0, power = None, schedule = None, attitude = None, time_span = None, sample_step_s = 10.0, config = None))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "frozen python signature: one keyword-only argument per optional model block"
-)]
-fn simulate_comms(
-    py: Python<'_>,
-    trajectory: &Trajectory,
-    ground_terminal: &GroundTerminal,
-    spacecraft_comms: &CommsSubsystem,
-    link: &LinkSelection,
-    recorder: &Recorder,
-    generation: &DataGeneration,
-    ctx: &PyContext,
-    closure_threshold_db: f64,
-    rf_propagation: Option<RfPropagation>,
-    modem: Option<Modem>,
-    central_mu_km3_s2: Option<f64>,
-    sim_step_s: Option<f64>,
-    overhead_efficiency: f64,
-    power: Option<PowerSubsystem>,
-    schedule: Option<Vec<(f64, f64)>>,
-    attitude: Option<AttitudeTelemetry>,
-    time_span: Option<(f64, f64)>,
-    sample_step_s: f64,
-    config: Option<PyAccessConfig>,
-) -> PyResult<CommsSimulationResult> {
-    let central_mu_km3_s2 = resolve_central_mu(
-        central_mu_km3_s2,
-        trajectory.inner.frame().origin.body_name(),
-    )?;
-    let trajectory = trajectory.inner.clone();
-    let terminal = ground_terminal.spec.clone();
-    let spacecraft_comms = spacecraft_comms.spec.clone();
-    let link = link.clone();
-    let recorder = recorder.spec;
-    let generation = generation.inner.clone();
-    let rf_propagation = rf_propagation.map_or(RfPropagationConfig::FreeSpaceOnly, |r| r.inner);
-    let modem = modem.map(|m| m.inner);
-    let power = power.map(|p| p.spec);
-    let attitude: Option<Arc<dyn AttitudeSource>> = attitude.map(|a| {
-        let source: Arc<dyn AttitudeSource> = a.source;
-        source
-    });
-    let access_config = config.map(|c| c.inner).unwrap_or_default();
-    let time_span = match time_span {
-        Some(span) => span,
-        None => absolute_time_span(&trajectory)?,
-    };
-    let ctx = ctx.inner;
-
-    let response = py
-        .detach(move || {
-            let contact = ContactRequest {
-                link: LinkBudgetRequest {
-                    trajectory,
-                    terminal,
-                    spacecraft_comms,
-                    direction: link.direction,
-                    transmitter: link.transmitter,
-                    receiver: link.receiver,
-                    bit_rate_bps: link.bit_rate_bps,
-                    required_ebn0_db: link.required_ebn0_db,
-                    time_span,
-                    sample_step_s,
-                    rf_propagation,
-                    central_mu_km3_s2,
-                    modem,
-                },
-                closure_threshold_db,
-                access_config,
-                attitude,
-            };
-            let request = CommsSimulationRequest {
-                source: ContactSource::Ground(contact),
-                generation,
-                recorder,
-                sim_step_s,
-                overhead_efficiency,
-                power,
-                schedule,
-            };
-            CommsSimulationService::simulate(request, ctx)
-        })
-        .map_err(to_py_err)?;
-    Ok(CommsSimulationResult::from_core(response))
-}
-
 /// Schedule a constellation's contact opportunities against per-station
 /// antenna capacity (the C8 greedy priority scheduler).
 ///
@@ -613,52 +489,10 @@ fn compute_comms_schedule(
     Ok(CommsScheduleResult::from_core(schedule, metrics))
 }
 
-/// Run one `simulate-comms-network` operation (N4) from a JSON spec
-/// string, returning the response as a compact JSON string.
-///
-/// `spec_json` is the frozen `simulate-comms-network` transport schema
-/// shared with the CLI (`leibniz_config::dto::comms::CommsNetworkDto`):
-/// nodes with per-destination INTEGER-BIT buffers and optional C7
-/// `power` blocks (spacecraft only — ground Tx is ungated by the FROZEN
-/// convention), directed edges each embedding exactly one C2
-/// ground-contact or C5 crosslink engine spec plus the N4 `duplex` flag
-/// and contention `priority`, C6 generation-profile demands, the
-/// routing `policy` (`greedy` | `min_cost_max_flow` |
-/// `contact_graph_routing`), an optional (Tx node x Rx antenna)
-/// `contention` block, and the ONE shared sim grid (`time_span_et_s` +
-/// `sample_step_s`).
-///
-/// FROZEN conventions restated: integer-bit conservation holds EXACTLY
-/// (`generated == delivered + in_transit_end + dropped` on zero initial
-/// fills — no float tolerance); uplink = ground to space, downlink =
-/// space to ground, crosslink = space to space;
-/// `margin_db = achieved - required` with closure iff
-/// `margin_db >= closure_threshold_db`; times are absolute TDB `et`
-/// seconds; fully deterministic (bit-identical replay is a test
-/// invariant). The caller's context supplies the REAL SPICE backend
-/// (station geometry needs body rotations); failures carry the
-/// `CliError` display — kind, JSON-pointer path, and message — mapped
-/// by kind exactly like the four typed siblings map `LeibnizError`
-/// through `to_py_err`: `Runtime` raises `RuntimeError`, everything
-/// else `ValueError` (the shared `support::json_ops` runner).
-#[pyfunction]
-fn simulate_comms_network(py: Python<'_>, spec_json: &str, ctx: &PyContext) -> PyResult<String> {
-    use leibniz_config::registry::Backend;
-
-    let ctx = ctx.inner;
-    // Pure-Rust run (no controller-callback path exists in the network
-    // op): parse + lower + propagate + march with the GIL released.
-    run_json_operation(py, spec_json, move |value| {
-        leibniz_config::operations::comms::run_simulate_comms_network(value, ctx, Backend::Full)
-    })
-}
-
-/// Register the five comms compute entry points on the extension module.
+/// Register the comms analysis entry points on the extension module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compute_comms_link_budget, m)?)?;
     m.add_function(wrap_pyfunction!(compute_comms_contacts, m)?)?;
-    m.add_function(wrap_pyfunction!(simulate_comms, m)?)?;
     m.add_function(wrap_pyfunction!(compute_comms_schedule, m)?)?;
-    m.add_function(wrap_pyfunction!(simulate_comms_network, m)?)?;
     Ok(())
 }

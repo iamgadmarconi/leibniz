@@ -195,8 +195,8 @@ class PayloadAssessment:
     def simulation(self, sim) -> PayloadAssessment:
         """Set the embedded closed-loop simulation: an
         :class:`~leibniz.api.adcs.AdcsSimulation` instance (its
-        :meth:`to_spec_dict` — the public frozen-spec assembler — is
-        stored) or a raw ``simulate-adcs`` spec dict."""
+        :meth:`to_spec_dict` result is stored) or a raw ADCS component
+        spec dict consumed by ``Simulation.run()`` / ``run_simulation()``."""
         if hasattr(sim, "to_spec_dict"):
             self._simulate = sim.to_spec_dict()
         elif isinstance(sim, dict):

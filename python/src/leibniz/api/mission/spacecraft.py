@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 import leibniz._native as _native
 
@@ -94,6 +96,43 @@ class SpacecraftState:
                 state_layout="translational_mass7",
                 frame_semantics="physical_cartesian",
                 time_tag="ephemeris_time",
+            )
+        )
+
+    @classmethod
+    def rigid_body(
+        cls,
+        *,
+        q_bi: list[float],
+        omega_b_rad_s: list[float],
+        frame: str = "J2000",
+        epoch: float,
+        position_km: list[float] | None = None,
+        velocity_km_s: list[float] | None = None,
+        mass_kg: float | None = None,
+        wheel_momenta_nms: list[float] | None = None,
+        gimbal_angles_rad: list[float] | None = None,
+        coupled: bool | None = None,
+    ) -> SpacecraftState:
+        has_translational = position_km is not None or velocity_km_s is not None
+        if coupled is None:
+            coupled = has_translational
+        return cls(
+            _native.PySpacecraftState.rigid_body(
+                list(q_bi),
+                list(omega_b_rad_s),
+                epoch=epoch,
+                frame=frame,
+                coupled=bool(coupled),
+                position_km=None if position_km is None else list(position_km),
+                velocity_km_s=None if velocity_km_s is None else list(velocity_km_s),
+                mass_kg=mass_kg,
+                wheel_momenta_nms=(
+                    None if wheel_momenta_nms is None else list(wheel_momenta_nms)
+                ),
+                gimbal_angles_rad=(
+                    None if gimbal_angles_rad is None else list(gimbal_angles_rad)
+                ),
             )
         )
 
@@ -249,6 +288,7 @@ class Spacecraft:
         cr: float = 1.2,
         color: Optional[str] = None,
         propulsion: Optional[PropulsionSpec] = None,
+        attitude: Optional[Any] = None,
     ) -> None:
         self._name = name
         self._mass_kg = mass_kg
@@ -258,6 +298,7 @@ class Spacecraft:
         self._color = color
         self._instruments: dict[str, Instrument] = {}
         self._propulsion = propulsion
+        self._attitude = attitude
 
     @property
     def name(self) -> str:
@@ -287,6 +328,10 @@ class Spacecraft:
     def instruments(self) -> dict[str, Instrument]:
         return dict(self._instruments)
 
+    @property
+    def attitude(self) -> object | None:
+        return self._attitude
+
     def to_native_spec(self) -> _native.PySpacecraftSpec:
         try:
             kwargs = dict(
@@ -300,6 +345,7 @@ class Spacecraft:
                     if self._propulsion is None
                     else self._propulsion.to_native()
                 ),
+                attitude_json=self._attitude_json(),
             )
             payload_names = list(self._instruments.keys())
             if payload_names:
@@ -307,6 +353,22 @@ class Spacecraft:
             return _native.PySpacecraftSpec(**kwargs)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
+
+    def _attitude_json(self) -> str | None:
+        if self._attitude is None:
+            return None
+        to_dict = getattr(self._attitude, "to_dict", None)
+        if callable(to_dict):
+            payload = to_dict()
+        elif isinstance(self._attitude, Mapping):
+            payload = dict(self._attitude)
+        else:
+            raise TypeError("spacecraft attitude must be a mapping or object with to_dict()")
+        return json.dumps(payload)
+
+    def with_attitude(self, attitude: object) -> Spacecraft:
+        self._attitude = attitude
+        return self
 
     def add_instrument(self, instrument: Instrument) -> Spacecraft:
         self._instruments[instrument.name] = instrument

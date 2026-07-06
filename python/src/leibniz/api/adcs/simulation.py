@@ -1,7 +1,10 @@
-"""Closed-loop ADCS simulation runner over ``leibniz._native`` (owned by
-the adcs-python-facade package). Thin wrapper: builds the frozen JSON spec
-(``native/config/src/dto/adcs.rs`` — single source of truth) and calls
-``leibniz._native.simulate_adcs`` / ``simulate_adcs_batch``.
+"""Closed-loop ADCS component spec builder.
+
+The unified :class:`leibniz.api.Simulation` facade owns execution. This
+module only builds the frozen ADCS component JSON spec
+(``native/config/src/dto/adcs.rs`` -- single source of truth) consumed by
+``Simulation.add_component(..., "adcs", spec)`` or a component list passed to
+``run_simulation()``.
 
 FROZEN conventions: scalar-first Hamilton quaternion ``[qw, qx, qy, qz]``,
 body-to-inertial; translational km, km/s; rotational SI units.
@@ -10,22 +13,20 @@ body-to-inertial; translational km, km/s; rotational SI units.
 from __future__ import annotations
 
 import copy
-import json
 from typing import Sequence
 
-import leibniz._native as _native
-
+from .._time import tick_count_from_span
 from .hardware import AttitudeSubsystem, _quat, _vec3
-from .results import AdcsResult
 
 
 class AdcsSimulation:
-    """Closed-loop AOCS simulation builder/runner.
+    """Closed-loop AOCS component spec builder.
 
-    Fluent builder over the frozen ``simulate-adcs`` JSON schema: every
+    Fluent builder over the frozen ADCS component JSON schema: every
     setter fills one block of the spec and returns ``self``. Call
-    :meth:`to_spec_dict` for the raw spec dict (validates through
-    ``leibniz validate``) or :meth:`run` to execute it.
+    :meth:`to_spec_dict` for the raw spec dict consumed by
+    :class:`leibniz.api.Simulation`; execution happens only through
+    ``Simulation.run()`` / ``run_simulation()``.
 
     Usage::
 
@@ -41,7 +42,8 @@ class AdcsSimulation:
                  guidance=[TimelineEntry(0.0, LvlhHold())], controller=pd)
             .run_options(tick_count=600, seed=42)
         )
-        result = sim.run()
+        simulation.add_component("sat-1", "adcs", sim)
+        result = simulation.run(time_span=(0.0, 600.0))
     """
 
     def __init__(self) -> None:
@@ -64,7 +66,7 @@ class AdcsSimulation:
         cr: float,
         attitude: AttitudeSubsystem,
     ) -> AdcsSimulation:
-        """Set the spacecraft block; ``simulate-adcs`` requires the
+        """Set the spacecraft block; the ADCS component spec requires the
         attitude subsystem."""
         self._spacecraft = {
             "mass_kg": float(mass_kg),
@@ -254,11 +256,26 @@ class AdcsSimulation:
         self._run = run
         return self
 
-    # ── Spec assembly and execution ───────────────────────────────────────
+    # ── Spec assembly ────────────────────────────────────────────────────
 
-    def to_spec_dict(self) -> dict:
-        """Assemble the frozen ``simulate-adcs`` spec dict (the envelope's
-        ``spec`` member; validates through ``leibniz validate``)."""
+    def to_spec_dict(
+        self,
+        *,
+        time_span: tuple[float, float] | None = None,
+        tick_count: int | None = None,
+        t_start_s: float | None = None,
+        seed: int | None = None,
+        integrator: dict | None = None,
+    ) -> dict:
+        """Assemble the frozen ADCS component spec dict consumed by
+        ``Simulation.run()`` / ``run_simulation()``."""
+        run = self._runtime_run_block(
+            time_span=time_span,
+            tick_count=tick_count,
+            t_start_s=t_start_s,
+            seed=seed,
+            integrator=integrator,
+        )
         missing = [
             name
             for name, value in (
@@ -266,7 +283,7 @@ class AdcsSimulation:
                 ("initial_state", self._initial_state),
                 ("truth", self._truth),
                 ("fsw", self._fsw),
-                ("run", self._run),
+                ("run", run),
             )
             if value is None
         ]
@@ -281,142 +298,97 @@ class AdcsSimulation:
             "torques": self._torques,
             "environment": self._environment,
             "fsw": self._fsw,
-            "run": self._run,
+            "run": run,
         }
         if self._truth_magnetic_field is not None:
             spec["truth_magnetic_field"] = self._truth_magnetic_field
         return copy.deepcopy(spec)
 
-    def run(self, controller=None) -> AdcsResult:
-        """Run the simulation via ``leibniz._native.simulate_adcs``.
+    def to_component_spec_dict(
+        self,
+        *,
+        time_span: tuple[float, float] | None = None,
+        tick_count: int | None = None,
+        t_start_s: float | None = None,
+        seed: int | None = None,
+        integrator: dict | None = None,
+    ) -> dict:
+        """Assemble the embedded ADCS component spec consumed by
+        ``Simulation.add_component(..., "adcs", spec)``.
 
-        ``controller`` (optional) is a Python control law implementing the
-        AttitudeController protocol: a ``control(inputs)`` method (or a
-        bare callable) returning a sequence of exactly 3 finite floats —
-        the commanded body torque, N*m — plus an optional ``reset()``
-        called on guidance mode transitions. ``inputs`` is the native
-        ``PyControlInputs`` snapshot with attributes ``t_s``, ``dt_s``,
-        ``q_est``, ``q_ref``, ``omega_est``, ``omega_ref``, ``alpha_ref``,
-        ``wheel_momenta``, ``b_field``. The spec must still declare a
-        valid built-in controller config (e.g. PD fallback gains); the
-        Python law replaces it at prepare time.
-
-        NOTE: Python controllers hold the GIL for the whole run (the
-        callback re-enters Python every control tick) and are therefore
-        disallowed in :func:`run_sweep`.
+        The parent simulation spacecraft owns hardware and initial state, and
+        the parent simulation clock owns start time. This projection therefore
+        omits ``spacecraft``/``initial_state`` and removes ``t_start_s`` from
+        the component run block.
         """
-        spec_json = json.dumps(self.to_spec_dict())
-        if controller is None:
-            native = _native.simulate_adcs(spec_json)
-        else:
-            native = _native.simulate_adcs(spec_json, controller)
-        return AdcsResult(native)
-
-
-class AdcsSweepError(ValueError):
-    """One or more :func:`run_sweep` items failed.
-
-    The sweep itself completed with per-item failure isolation (the core
-    batch contract): the completed results are NOT lost. ``results`` holds
-    one entry per input item, input order preserved — an
-    :class:`AdcsResult` for each item that completed and ``None`` at each
-    failed index — and ``errors`` holds ``(index, error)`` pairs where
-    ``error`` carries ``kind`` and ``message`` attributes.
-    """
-
-    def __init__(self, results: list, errors: list) -> None:
-        summary = "; ".join(f"item {index}: {error.message}" for index, error in errors)
-        super().__init__(
-            f"run_sweep: {len(errors)} of {len(results)} item(s) failed "
-            f"({summary}). The completed results were kept: see the "
-            "exception's .results (None at each failed index) and .errors "
-            "attributes."
+        spec = self.to_spec_dict(
+            time_span=time_span,
+            tick_count=tick_count,
+            t_start_s=t_start_s,
+            seed=seed,
+            integrator=integrator,
         )
-        self.results = results
-        self.errors = errors
+        truth = copy.deepcopy(spec["truth"])
+        if truth.get("type") == "coupled":
+            truth = {
+                "type": "coupled",
+                "mu_km3_s2": truth["mu_km3_s2"],
+            }
+        run = copy.deepcopy(spec["run"])
+        run.pop("t_start_s", None)
+        component_spec: dict = {
+            "truth": truth,
+            "torques": spec["torques"],
+            "environment": spec["environment"],
+            "fsw": spec["fsw"],
+            "run": run,
+        }
+        if "truth_magnetic_field" in spec:
+            component_spec["truth_magnetic_field"] = spec["truth_magnetic_field"]
+        return copy.deepcopy(component_spec)
 
-
-def run_sweep(
-    sims,
-    max_threads: int | None = None,
-    seeds: Sequence[int] | None = None,
-) -> list[AdcsResult]:
-    """Run a batch parameter sweep of closed-loop simulations via the
-    rayon-parallel ``leibniz._native.simulate_adcs_batch`` (pure Rust, GIL
-    released — Python callback controllers are disallowed here; use
-    :meth:`AdcsSimulation.run` for callback-driven runs).
-
-    Args:
-        sims: A list of :class:`AdcsSimulation` (or raw spec dicts), or a
-            single :class:`AdcsSimulation`/spec-dict template when
-            ``seeds`` is given (the template spec is cloned per seed).
-        max_threads: Rayon parallelism cap; ``None`` uses the default
-            pool, ``1`` runs sequentially (bit-identical either way).
-        seeds: Optional per-item master seeds. Must match ``len(sims)``
-            when ``sims`` is a list, or broadcast a single template into
-            ``len(seeds)`` items.
-
-    Returns:
-        One :class:`AdcsResult` per item, input order preserved.
-
-    Raises:
-        AdcsSweepError: When any item fails. Per-item failure isolation is
-            preserved end to end — the exception carries every completed
-            :class:`AdcsResult` (``.results``) plus the per-item errors
-            (``.errors``); nothing is discarded.
-    """
-
-    def spec_of(sim) -> dict:
-        if isinstance(sim, AdcsSimulation):
-            return sim.to_spec_dict()
-        if isinstance(sim, dict):
-            return copy.deepcopy(sim)
-        raise TypeError(
-            "run_sweep items must be AdcsSimulation instances or spec dicts, "
-            f"got {type(sim).__name__}"
-        )
-
-    if isinstance(sims, (AdcsSimulation, dict)):
-        if seeds is None:
-            specs = [spec_of(sims)]
-        else:
-            template = spec_of(sims)
-            specs = [copy.deepcopy(template) for _ in seeds]
-    else:
-        specs = [spec_of(sim) for sim in sims]
-        if seeds is not None and len(seeds) != len(specs):
-            if len(specs) == 1:
-                # Broadcast the single template spec across the seeds.
-                template = specs[0]
-                specs = [copy.deepcopy(template) for _ in seeds]
-            else:
+    def _runtime_run_block(
+        self,
+        *,
+        time_span: tuple[float, float] | None,
+        tick_count: int | None,
+        t_start_s: float | None,
+        seed: int | None,
+        integrator: dict | None,
+    ) -> dict | None:
+        run = copy.deepcopy(self._run)
+        if time_span is None and tick_count is None:
+            return run
+        if self._fsw is None:
+            return None
+        control_dt_s = float(self._fsw["control_dt_s"])
+        if time_span is not None:
+            if len(time_span) != 2:
+                raise ValueError("ADCS time_span must be a two-item tuple")
+            start_s = float(time_span[0])
+            end_s = float(time_span[1])
+            derived_ticks = tick_count_from_span(
+                start_s=start_s,
+                end_s=end_s,
+                control_dt_s=control_dt_s,
+                label="ADCS",
+            )
+            if tick_count is not None and int(tick_count) != derived_ticks:
                 raise ValueError(
-                    f"run_sweep: seeds length {len(seeds)} does not match "
-                    f"sims length {len(specs)}"
+                    "ADCS tick_count does not match time_span and control_dt_s"
                 )
+            tick_count = derived_ticks
+            if t_start_s is None:
+                t_start_s = start_s
+        if tick_count is None:
+            return run
 
-    if seeds is not None:
-        for index, (spec, seed) in enumerate(zip(specs, seeds)):
-            run_block = spec.get("run")
-            if not isinstance(run_block, dict):
-                raise ValueError(
-                    f"run_sweep: spec {index} has no 'run' block to set the "
-                    "per-item seed on — raw spec dicts used with seeds must "
-                    "include the 'run' block (t_start_s/tick_count/seed; "
-                    "see AdcsSimulation.run_options)"
-                )
-            run_block["seed"] = int(seed)
-
-    specs_json = [json.dumps(spec) for spec in specs]
-    items = _native.simulate_adcs_batch(specs_json, max_threads)
-    results = [
-        None if item.result is None else AdcsResult(item.result) for item in items
-    ]
-    errors = [
-        (index, item.error)
-        for index, item in enumerate(items)
-        if item.error is not None
-    ]
-    if errors:
-        raise AdcsSweepError(results, errors)
-    return results
+        if run is None:
+            run = {}
+        run["t_start_s"] = float(0.0 if t_start_s is None else t_start_s)
+        run["tick_count"] = int(tick_count)
+        run["seed"] = int(run.get("seed", 0) if seed is None else seed)
+        selected_integrator = run.get("integrator") if integrator is None else integrator
+        if selected_integrator is not None:
+            run["integrator"] = dict(selected_integrator)
+        return run

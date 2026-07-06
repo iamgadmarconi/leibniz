@@ -21,8 +21,15 @@ import math
 import numpy as np
 import pytest
 
-from leibniz.api import CommsAnalyzer, Context, Propagator, Scenario, Spacecraft, SpacecraftState
-from leibniz.api.dynamics.propagator import IntegratorConfig
+from leibniz.api import (
+    CommsAnalyzer,
+    Context,
+    IntegratorConfig,
+    Scenario,
+    Spacecraft,
+    SpacecraftState,
+    run_simulation,
+)
 from leibniz.api.mission.ground_stations import GroundStation
 from leibniz.api.comms.specs import (
     Antenna,
@@ -63,10 +70,15 @@ def leo_trajectory(ctx):
     state = SpacecraftState.translational(
         [r, 0.0, 0.0, 0.0, v * math.cos(inc), v * math.sin(inc)], epoch=0.0
     )
-    response = Propagator(config=IntegratorConfig(rtol=1e-10)).propagate(
-        scenario, spacecraft, state, time_span=(0.0, period), num_points=201, ctx=ctx
+    run = run_simulation(
+        scenario,
+        [(spacecraft, state)],
+        time_span=(0.0, period),
+        num_points=201,
+        ctx=ctx,
+        config=IntegratorConfig(rtol=1e-10),
     )
-    return response.trajectory
+    return run["chain-sat"].trajectory
 
 
 def _isotropic_antenna(name: str) -> Antenna:

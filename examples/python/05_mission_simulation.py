@@ -18,14 +18,13 @@ import math
 
 from leibniz.api import (
     Context,
-    Propagator,
+    IntegratorConfig,
     Scenario,
     Spacecraft,
     SpacecraftState,
     Simulation,
     Frames,
 )
-from leibniz.api.dynamics.propagator import IntegratorConfig
 
 ctx = Context()
 bodies = ctx.bodies()
@@ -79,7 +78,7 @@ print("=== Multi-Spacecraft Simulation ===")
 sim = Simulation(
     scenario,
     ctx=ctx,
-    propagator=Propagator(config=IntegratorConfig(rtol=1e-10, atol=1e-10)),
+    config=IntegratorConfig(rtol=1e-10, atol=1e-10),
 )
 sim.add_spacecraft(sat_a, state_a)
 sim.add_spacecraft(sat_b, state_b)

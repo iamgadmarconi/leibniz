@@ -17,25 +17,20 @@ import re
 import pytest
 
 import leibniz._native as _native
+import leibniz.api.comms.specs as comms_specs
 from leibniz.api.mission.ground_stations import GroundStation, get_ground_station
 from leibniz.api.comms.specs import (
     Acm,
     Antenna,
     AttitudeTelemetry,
-    Battery,
     CommsSubsystem,
-    DataGeneration,
     GainPattern,
     GroundTerminal,
     LinkSelection,
-    Loads,
     Modem,
-    PowerSubsystem,
     Receiver,
-    Recorder,
     RfPropagation,
     ScheduleSpacecraft,
-    SolarArray,
     TrackingLimits,
     Transmitter,
     Transponder,
@@ -111,37 +106,12 @@ def test_every_dataclass_to_native_constructs():
         "TrackingLimits": TrackingLimits(max_abs_doppler_hz=2.5e5).to_native(),
         "RfPropagation-fso": RfPropagation.free_space_only().to_native(),
         "RfPropagation-itu": RfPropagation.itu_analytic().to_native(),
-        "Recorder": Recorder(capacity_bits=2.0e9, initial_fill_bits=1.0e6).to_native(),
-        "DataGeneration-const": DataGeneration.constant_rate(2.0e6).to_native(),
-        "DataGeneration-duty": DataGeneration.duty_cycled(2.0e6, 600.0, 0.5).to_native(),
-        "DataGeneration-piecewise": DataGeneration.piecewise(
-            [(0.0, 1.0e6), (600.0, 0.0)]
-        ).to_native(),
-        "SolarArray-sun": SolarArray.sun_tracking(4.0, 0.3).to_native(),
-        "SolarArray-lvlh": SolarArray.body_fixed_lvlh(4.0, 0.3, (0.0, 0.0, 1.0)).to_native(),
-        "Battery": Battery(
-            capacity_wh=500.0,
-            depth_of_discharge_limit=0.7,
-            charge_efficiency=0.95,
-            discharge_efficiency=0.95,
-        ).to_native(),
-        "Loads": Loads(base_load_w=150.0, transmit_loads=(("x-tx", 200.0),)).to_native(),
         "AttitudeTelemetry": AttitudeTelemetry(
             times_s=[0.0, 10.0],
             q_bi=[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
             epoch_et_s=100.0,
         ).to_native(),
     }
-    lowered["PowerSubsystem"] = PowerSubsystem(
-        solar_array=SolarArray.sun_tracking(4.0, 0.3),
-        battery=Battery(
-            capacity_wh=500.0,
-            depth_of_discharge_limit=0.7,
-            charge_efficiency=0.95,
-            discharge_efficiency=0.95,
-        ),
-        loads=Loads(base_load_w=150.0),
-    ).to_native()
     for label, native in lowered.items():
         assert native is not None, f"{label}.to_native() returned None"
 
@@ -204,26 +174,35 @@ def test_invalid_rain_polarization_raises_listing_accepted_values():
         assert accepted in message, f"message should list '{accepted}': {message}"
 
 
-def test_rf_propagation_and_data_generation_validate_at_construction():
-    """MILESTONE KEY TEST (constructor delegation): the native
-    RfPropagation.itu_analytic and DataGeneration constructors delegate
-    to the core validators, so a bad field is rejected AT the DTO
-    boundary (with the core message) instead of surfacing later inside
-    analyzer.link_budget/simulate."""
+def test_rf_propagation_validates_at_construction():
+    """RfPropagation constructors delegate to the core validators."""
     with pytest.raises(ValueError, match="rain_rate_mm_h"):
         _native.RfPropagation.itu_analytic(7.5, -3.0, 0.01, 4.0, "circular")
-    with pytest.raises(ValueError, match="DutyCycled"):
-        _native.DataGeneration.duty_cycled(1.0e6, -5.0, 2.0)
-    with pytest.raises(ValueError, match="ConstantRate"):
-        _native.DataGeneration.constant_rate(-1.0)
-    with pytest.raises(ValueError, match="PiecewiseTimeline"):
-        _native.DataGeneration.piecewise([])
 
     # The api dataclasses surface the same core rejections when lowered.
     with pytest.raises(ValueError, match="rain_rate_mm_h"):
         RfPropagation.itu_analytic(rain_rate_mm_h=-3.0).to_native()
-    with pytest.raises(ValueError, match="DutyCycled"):
-        DataGeneration.duty_cycled(1.0e6, -5.0, 2.0).to_native()
+
+
+def test_retired_simulation_spec_classes_are_absent():
+    retired = (
+        "Battery",
+        "DataGeneration",
+        "DuplexSpec",
+        "Loads",
+        "NetworkBufferSpec",
+        "NetworkContentionSpec",
+        "NetworkDemandSpec",
+        "NetworkEdgeSpec",
+        "NetworkNodeSpec",
+        "NetworkReceiverSpec",
+        "PowerSubsystem",
+        "Recorder",
+        "SolarArray",
+    )
+    for name in retired:
+        assert not hasattr(comms_specs, name), name
+        assert not hasattr(_native, name), name
 
 
 def test_receiver_noise_exclusivity():

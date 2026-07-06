@@ -58,7 +58,6 @@ pub use sensors::{
     SunSensor, build_aocs_environment, build_sensor_suite,
 };
 pub use simulation::{
-    AdcsBatchItemResult, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
-    BatchAocsSimulationResponse, BatchAocsSimulationService, CoupledTruthConfig, EstimatorConfig,
-    MAX_ADCS_BATCH_SIZE, NavTelemetry, PreparedAocsSimulation,
+    AocsSimulationRequest, AocsSimulationResponse, CoupledTruthConfig, EstimatorConfig,
+    NavTelemetry,
 };

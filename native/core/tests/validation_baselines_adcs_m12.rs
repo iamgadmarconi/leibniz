@@ -8,7 +8,7 @@
 //!
 //! - `detumble_bdot.csv` — closed-loop B-dot magnetic detumble (the M6
 //!   milestone scenario plus a gravity-gradient truth torque), driven
-//!   through the `AocsSimulationService` public API, no `Context` needed;
+//!   through the unified ADCS component harness, no `Context` needed;
 //! - `gg_capture_libration.csv` — open-loop gravity-gradient capture /
 //!   libration of a GG-stable spacecraft, driven through the
 //!   `PropagationService` public API (mock-SPICE fixture pattern from
@@ -40,9 +40,8 @@ use std::{fs, path::PathBuf};
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationService, BdotConfig,
-        ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
-        SensorSuiteSpec, WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, BdotConfig, ControllerConfig, EstimatorConfig,
+        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, SensorSuiteSpec, WheelAllocatorConfig,
     },
     analysis::adcs::AdcsTelemetryView,
     dynamics::{
@@ -72,6 +71,9 @@ use native_core::{
         validation::Validated,
     },
 };
+
+mod simulation_component_harness;
+use simulation_component_harness::run_adcs_component;
 
 // ---------------------------------------------------------------------------
 // Frozen shared constants
@@ -195,7 +197,7 @@ fn assert_rows_match(file_name: &str, stored: &[Vec<f64>], fresh: &[Vec<f64>], t
 }
 
 // ---------------------------------------------------------------------------
-// SCENARIO A — detumble_bdot (closed loop, AocsSimulationService)
+// SCENARIO A — detumble_bdot (closed loop)
 //
 // Exactly the M6 milestone detumble fixture
 // (native/core/tests/adcs_closed_loop_m6.rs, fn detumble_request) PLUS one
@@ -370,8 +372,7 @@ fn detumble_header() -> Vec<String> {
 
 #[test]
 fn detumble_bdot_baseline_matches_stored_artifact() {
-    let response =
-        AocsSimulationService::simulate(detumble_request()).expect("closed-loop run succeeds");
+    let response = run_adcs_component(detumble_request()).expect("closed-loop run succeeds");
     let view = &response.telemetry;
     view.validate().expect("telemetry validates");
     assert_eq!(view.len(), DETUMBLE_TICKS + 1, "tick_count + 1 samples");

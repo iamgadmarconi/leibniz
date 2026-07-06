@@ -8,11 +8,11 @@
 //! the dependency direction is rpo -> adcs, never the reverse
 //! (`dynamics/rpo/attitude_modes.rs` re-exports them for the rpo-facing
 //! path). They consume only adcs-layer types — the per-tick RPO target
-//! slot ([`RpoGuidanceTarget`]) is an adcs seam that only the RPO
-//! simulation service populates.
+//! slot ([`RpoGuidanceTarget`]) is an adcs seam that only the RPO component
+//! lane populates.
 //!
 //! Both modes read that slot from the [`GuidanceContext`];
-//! `simulate-adcs` never populates it, so resolving either mode there
+//! ADCS-only component runs never populate it, so resolving either mode there
 //! fails with a validation error.
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
@@ -291,8 +291,8 @@ impl AttitudeGuidance for PortAlignment {
 }
 
 /// Require the per-tick RPO guidance target slot: both RPO modes fail
-/// explicitly when it is absent (the `simulate-adcs` path never populates
-/// it); they never silently return identity.
+/// explicitly when it is absent (ADCS-only component runs never populate it);
+/// they never silently return identity.
 fn require_target<'a>(
     target: Option<&'a RpoGuidanceTarget>,
     mode_id: &str,
@@ -300,8 +300,7 @@ fn require_target<'a>(
     target.ok_or_else(|| {
         LeibnizError::validation(format!(
             "{mode_id} guidance requires an RPO guidance target slot \
-             (ctx.target is None; only the RPO simulation service populates \
-             it — the simulate-adcs path never does)",
+             (ctx.target is None; only the RPO component lane populates it)",
         ))
     })
 }

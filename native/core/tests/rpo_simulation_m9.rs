@@ -15,9 +15,8 @@ use native_core::{
         rpo::{
             RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig, RpoExitRule,
             RpoPhaseSpec, RpoRunOutcome, RpoSimulationRequest, RpoSimulationResponse,
-            RpoSimulationService, RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConfig,
-            ScriptedAttitudeMode, TranslationalGuidanceConfig, glideslope_duration,
-            glideslope_range_at,
+            RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode,
+            TranslationalGuidanceConfig, glideslope_duration, glideslope_range_at,
         },
     },
     math::numerics::quaternion::{QUAT_IDENTITY, quat_rotate},
@@ -27,6 +26,9 @@ use native_core::{
     },
     runtime::{errors::LeibnizError, rigid_body_layout::RigidBodyLayout, validation::Validatable},
 };
+
+mod simulation_component_harness;
+use simulation_component_harness::run_rpo_component;
 
 const MU_KM3_S2: f64 = 398600.4418;
 const R_TARGET_KM: f64 = 7000.0;
@@ -216,8 +218,7 @@ fn validate_response(response: &RpoSimulationResponse) {
 fn vbar_approach_reaches_hold_box() {
     let tick_count = ticks_for(600.0);
     let span_end_s = tick_count as f64 * CONTROL_DT_S;
-    let response =
-        RpoSimulationService::simulate(vbar_request(tick_count)).expect("v-bar run succeeds");
+    let response = run_rpo_component(vbar_request(tick_count)).expect("v-bar run succeeds");
     validate_response(&response);
 
     // The sequence completes BEFORE the span end.
@@ -343,10 +344,8 @@ fn replay_is_bit_identical() {
     // A shortened v-bar span (several glideslope burns, nav rows, and the
     // full telemetry surface) run twice from the identical request.
     let tick_count = 250;
-    let first =
-        RpoSimulationService::simulate(vbar_request(tick_count)).expect("first run succeeds");
-    let second =
-        RpoSimulationService::simulate(vbar_request(tick_count)).expect("second run succeeds");
+    let first = run_rpo_component(vbar_request(tick_count)).expect("first run succeeds");
+    let second = run_rpo_component(vbar_request(tick_count)).expect("second run succeeds");
     validate_response(&first);
 
     // RPO telemetry, every f64 channel bit-for-bit.
@@ -457,6 +456,48 @@ fn replay_is_bit_identical() {
     }
 }
 
+#[test]
+fn unified_component_replay_matches_bitwise() {
+    let tick_count = 250;
+    let first = run_rpo_component(vbar_request(tick_count)).expect("first simulate succeeds");
+    let second = run_rpo_component(vbar_request(tick_count)).expect("second simulate succeeds");
+    validate_response(&first);
+    validate_response(&second);
+
+    assert_eq!(second.outcome, first.outcome);
+    assert_bits_eq(second.t_final_s, first.t_final_s, "component.t_final_s");
+    assert_bits_eq(
+        second.total_dv_km_s,
+        first.total_dv_km_s,
+        "component.total_dv_km_s",
+    );
+    assert_scalar_channel_bits(
+        &second.final_chaser_state_flat,
+        &first.final_chaser_state_flat,
+        "component.final_chaser_state_flat",
+    );
+    assert_scalar_channel_bits(
+        &second.telemetry.times_s,
+        &first.telemetry.times_s,
+        "component.rpo.times_s",
+    );
+    assert_scalar_channel_bits(
+        &second.telemetry.range_km,
+        &first.telemetry.range_km,
+        "component.rpo.range_km",
+    );
+    assert_scalar_channel_bits(
+        &second.adcs.times_s,
+        &first.adcs.times_s,
+        "component.adcs.times_s",
+    );
+    assert_scalar_channel_bits(
+        &second.nav.times_s,
+        &first.nav.times_s,
+        "component.nav.times_s",
+    );
+}
+
 // ---------------------------------------------------------------------
 // Truth nonlinearity over the first glideslope leg stays bounded.
 // ---------------------------------------------------------------------
@@ -476,7 +517,7 @@ fn truth_nonlinearity_is_bounded() {
     let arrival_s = (leg_s / CONTROL_DT_S).ceil() * CONTROL_DT_S;
     let tick_count = (arrival_s / CONTROL_DT_S) as usize + 10;
 
-    let response = RpoSimulationService::simulate(request(vec![approach_phase()], tick_count))
+    let response = run_rpo_component(request(vec![approach_phase()], tick_count))
         .expect("approach-only run succeeds");
     validate_response(&response);
     assert_eq!(response.outcome, RpoRunOutcome::SpanComplete);
@@ -528,7 +569,7 @@ fn abort_on_budget() {
         dv_budget_km_s: Some(1e-4),
         abort_phase_index: None,
     };
-    let response = RpoSimulationService::simulate(aborted_request).expect("aborted run succeeds");
+    let response = run_rpo_component(aborted_request).expect("aborted run succeeds");
     validate_response(&response);
 
     match &response.outcome {
@@ -644,11 +685,11 @@ fn port_alignment_phase_requires_target_port() {
 
 #[test]
 fn fsw_cadence_rules_apply_to_the_rpo_request() {
-    // The FROZEN M5 cadence rules (shared single home with the adcs
-    // request) must gate simulate-rpo too: a gyro whose sample rate is not
+    // The FROZEN M5 cadence rules (shared single home with the ADCS request)
+    // must gate the RPO component request too: a gyro whose sample rate is not
     // an integer multiple of the control rate would pass validate and then
-    // ALWAYS fail inside prepare (FswPipeline::new classify_cadence),
-    // breaking validate/run parity.
+    // ALWAYS fail inside prepare (FswPipeline::new classify_cadence), breaking
+    // validate/run parity.
     let mut bad_gyro = vbar_request(10);
     bad_gyro.chaser.sensors.gyros = vec![
         // 0.3 Hz * 2.0 s = 0.6: not an integer multiple of the control rate.
@@ -718,7 +759,7 @@ fn zero_delta_v_transfer_coasts_instead_of_erroring() {
         exit: Vec::new(),
         max_duration_s: None,
     };
-    let response = RpoSimulationService::simulate(request(vec![null_transfer], 10))
+    let response = run_rpo_component(request(vec![null_transfer], 10))
         .expect("a zero-delta-v transfer must coast, not error");
     validate_response(&response);
     assert_eq!(response.outcome, RpoRunOutcome::SpanComplete);
@@ -753,8 +794,8 @@ fn target_slot_reaches_guidance() {
         exit: Vec::new(),
         max_duration_s: None,
     };
-    let response = RpoSimulationService::simulate(request(vec![phase], 5))
-        .expect("target-pointing run succeeds");
+    let response =
+        run_rpo_component(request(vec![phase], 5)).expect("target-pointing run succeeds");
     validate_response(&response);
     assert_eq!(response.outcome, RpoRunOutcome::SpanComplete);
 

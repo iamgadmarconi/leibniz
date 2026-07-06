@@ -1,6 +1,8 @@
-"""Closed-loop RPO simulation facade (owned by the rpo-python-facade
-package). Thin wrapper: builds the frozen ``simulate-rpo`` JSON spec and
-calls ``leibniz._native.simulate_rpo``.
+"""Closed-loop RPO component spec facade.
+
+Thin wrapper: builds the frozen RPO component JSON spec for
+``Simulation.add_component(..., "rpo", spec)`` or a component list passed to
+``run_simulation()``.
 
 The frozen JSON schema home is ``native/config/src/dto/rpo.rs`` (the
 SINGLE source of truth shared by the CLI, the Python bindings, and the
@@ -21,12 +23,12 @@ frame rows R/S/W, relative order ``[x, y, z, vx, vy, vz]``.
 from __future__ import annotations
 
 import copy
-import json
 from dataclasses import dataclass
 from typing import Sequence
 
 import numpy as np
 
+from .._time import tick_count_from_span
 from ..adcs.hardware import AttitudeSubsystem, _quat, _vec3
 
 # ── Target attitude profiles ─────────────────────────────────────────────────
@@ -393,7 +395,7 @@ class AbortPolicy:
 
 class RpoResult:
     """Closed-loop RPO simulation result (wraps the native ``PyRpoResult``
-    returned by ``simulate_rpo``).
+    carried by unified ``SimulationRun`` nested RPO results).
 
     Float channels are NumPy arrays allocated on access; ``burns`` and
     ``phase_transitions`` are lists of plain dicts.
@@ -503,20 +505,21 @@ class RpoResult:
         return dict(self._native.to_dict())
 
 
-# ── Simulation builder/runner ────────────────────────────────────────────────
+# ── Simulation spec builder ─────────────────────────────────────────────────
 
 
 class RpoSimulation:
-    """Closed-loop RPO simulation builder/runner.
+    """Closed-loop RPO component spec builder.
 
-    Fluent builder over the frozen ``simulate-rpo`` JSON schema
+    Fluent builder over the frozen RPO component JSON schema
     (``native/config/src/dto/rpo.rs``): every setter fills one block of
     the spec and returns ``self``. Call :meth:`to_spec_dict` for the raw
-    spec dict or :meth:`run` to execute it.
+    spec dict consumed by :class:`leibniz.api.Simulation`; execution
+    happens only through ``Simulation.run()`` / ``run_simulation()``.
 
     Usage::
 
-        result = (
+        rpo = (
             RpoSimulation()
             .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2,
                         attitude=attitude)
@@ -529,8 +532,9 @@ class RpoSimulation:
             .fsw(control_dt_s=2.0, estimator=PerfectNav(), controller=pd)
             .phases([Phase("hold", HoldPoint([0, -0.5, 0], 600.0),
                            LvlhHold(), exit=[ElapsedInPhase(60.0)])])
-            .run(tick_count=40, seed=7)
         )
+        simulation.add_component("chaser", "rpo", rpo)
+        result = simulation.run(time_span=(0.0, 600.0))
     """
 
     def __init__(self) -> None:
@@ -555,8 +559,8 @@ class RpoSimulation:
         cr: float,
         attitude: AttitudeSubsystem,
     ) -> RpoSimulation:
-        """Set the chaser spacecraft block; ``simulate-rpo`` requires the
-        attitude subsystem."""
+        """Set the chaser spacecraft block; the RPO component spec
+        requires the attitude subsystem."""
         self._spacecraft = {
             "mass_kg": float(mass_kg),
             "area_m2": float(area_m2),
@@ -669,11 +673,14 @@ class RpoSimulation:
         cmg_allocator=None,
         momentum_manager=None,
     ) -> RpoSimulation:
-        """Set the chaser flight-software block (the ``simulate-adcs``
-        surface minus the guidance timeline — per-phase attitude modes
-        live on the phases). ``estimator``, ``controller``, ``allocator``,
-        ``slew``, ``cmg_allocator`` and ``momentum_manager`` are the
-        ``leibniz.api.adcs`` fsw dataclasses."""
+        """Set the chaser flight-software block.
+
+        The block reuses ADCS component schema dataclasses except for the
+        guidance timeline; per-phase attitude modes live on the RPO phases.
+        ``estimator``, ``controller``, ``allocator``, ``slew``,
+        ``cmg_allocator`` and ``momentum_manager`` are the
+        ``leibniz.api.adcs`` fsw dataclasses.
+        """
         fsw: dict = {
             "control_dt_s": float(control_dt_s),
             "estimator": estimator.to_dict(),
@@ -702,17 +709,19 @@ class RpoSimulation:
         self._abort = policy.to_dict()
         return self
 
-    # ── Spec assembly and execution ───────────────────────────────────────
+    # ── Spec assembly ────────────────────────────────────────────────────
 
     def to_spec_dict(
         self,
-        tick_count: int,
+        tick_count: int | None = None,
+        *,
+        time_span: tuple[float, float] | None = None,
         t_start_s: float = 0.0,
         seed: int = 0,
         integrator: dict | None = None,
     ) -> dict:
-        """Assemble the frozen ``simulate-rpo`` spec dict (the envelope's
-        ``spec`` member; validates through ``leibniz validate``)."""
+        """Assemble the frozen RPO component spec dict consumed by
+        ``Simulation.run()`` / ``run_simulation()``."""
         missing = [
             name
             for name, value in (
@@ -728,6 +737,18 @@ class RpoSimulation:
             raise ValueError(
                 "RpoSimulation is missing required blocks: " + ", ".join(missing)
             )
+        if time_span is not None:
+            if len(time_span) != 2:
+                raise ValueError("RPO time_span must be a two-item tuple")
+            t_start_s = float(time_span[0])
+            tick_count = tick_count_from_span(
+                start_s=t_start_s,
+                end_s=float(time_span[1]),
+                control_dt_s=float(self._fsw["control_dt_s"]),
+                label="RPO",
+            )
+        if tick_count is None:
+            raise ValueError("RpoSimulation.to_spec_dict requires tick_count or time_span")
         chaser: dict = {
             "spacecraft": self._spacecraft,
             "initial_state": self._initial_state,
@@ -755,26 +776,3 @@ class RpoSimulation:
         if self._abort is not None:
             spec["abort"] = self._abort
         return copy.deepcopy(spec)
-
-    def run(
-        self,
-        tick_count: int,
-        t_start_s: float = 0.0,
-        seed: int = 0,
-        integrator: dict | None = None,
-    ) -> RpoResult:
-        """Run the simulation via ``leibniz._native.simulate_rpo`` (pure
-        Rust, GIL released). ``integrator`` is an optional raw
-        integrator-config dict (method/rtol/atol/...); the default is the
-        plan-frozen DOP853 configuration."""
-        import leibniz._native as _native
-
-        spec_json = json.dumps(
-            self.to_spec_dict(
-                tick_count=tick_count,
-                t_start_s=t_start_s,
-                seed=seed,
-                integrator=integrator,
-            )
-        )
-        return RpoResult(_native.simulate_rpo(spec_json))

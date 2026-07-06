@@ -82,8 +82,8 @@ For iterative development on the Python bindings, rebuild in place with:
 
 ```python
 import math
-from leibniz.api import Context, Propagator, Scenario, Spacecraft, SpacecraftState
-from leibniz.api.dynamics.propagator import IntegratorConfig
+from leibniz.api import Context, Scenario, Simulation, Spacecraft, SpacecraftState
+from leibniz.api.mission.simulation import IntegratorConfig
 
 ctx = Context()
 earth = ctx.bodies().get("earth")
@@ -96,9 +96,14 @@ v0 = (earth.mu / r0) ** 0.5
 state = SpacecraftState.translational([r0, 0, 0, 0, v0, 0], frame="J2000", epoch=0.0)
 
 period = 2 * math.pi * math.sqrt(r0**3 / earth.mu)
-propagator = Propagator(config=IntegratorConfig(method="dop853", rtol=1e-12, atol=1e-12))
-result = propagator.propagate(scenario, spacecraft, state, time_span=(0, period), num_points=500, ctx=ctx)
-print(result.trajectory.n_points)
+simulation = Simulation(
+    scenario,
+    ctx=ctx,
+    config=IntegratorConfig(method="dop853", rtol=1e-12, atol=1e-12),
+)
+simulation.add_spacecraft(spacecraft, state)
+run = simulation.run(time_span=(0, period), num_points=500)
+print(run["demo-sat"].trajectory.n_points)
 ```
 
 The numbered scripts in `examples/python/` cover propagation, maneuvers, interplanetary transfers, CR3BP, constellations, coverage, ADCS, and RPO. Run them from that directory (they share a `_init_spice.py` helper):
@@ -124,8 +129,8 @@ The `leibniz` binary wraps the same engine with machine-first JSON I/O, designed
 cargo build -p leibniz-cli --bin leibniz
 
 ./target/debug/leibniz operations                # list the operation catalog
-./target/debug/leibniz example propagate > prop.json
-./target/debug/leibniz run prop.json             # {"ok":true,"operation":"propagate",...}
+./target/debug/leibniz example simulate > sim.json
+./target/debug/leibniz run sim.json              # {"ok":true,"operation":"simulate",...}
 ```
 
 See [`native/cli/README.md`](native/cli/README.md) for the envelope format, backends, and the full operation catalog.

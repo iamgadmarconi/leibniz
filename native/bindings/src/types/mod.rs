@@ -15,6 +15,7 @@ pub mod environment;
 pub mod mission;
 pub(crate) mod rpo;
 pub mod runtime;
+pub mod simulation;
 
 use pyo3::{prelude::*, types::PyModule};
 
@@ -96,6 +97,12 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<runtime::result::TrajectoryQuantities>()?;
     m.add_class::<runtime::result::ModelInfo>()?;
     m.add_class::<runtime::result::ObjectiveRecipeInfo>()?;
+    m.add_class::<simulation::SimulationComponentSpec>()?;
+    m.add_class::<simulation::SimulationSpacecraft>()?;
+    m.add_class::<simulation::SimulationComponentOutput>()?;
+    m.add_class::<simulation::SimulationStateRecord>()?;
+    m.add_class::<simulation::SpacecraftSimulationResult>()?;
+    m.add_class::<simulation::SimulationRun>()?;
     m.add_class::<dynamics::propagation_options::DiagnosticsConfig>()?;
     m.add_class::<dynamics::propagation_options::PyPropagationOptions>()?;
     m.add_class::<dynamics::propagation_request::PyPropagationRequest>()?;
@@ -153,23 +160,16 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<comms::specs::LinkSelection>()?;
     m.add_class::<comms::specs::RfPropagation>()?;
     m.add_class::<comms::specs::AttitudeTelemetry>()?;
-    m.add_class::<comms::specs::Recorder>()?;
-    m.add_class::<comms::specs::DataGeneration>()?;
     m.add_class::<comms::specs::ScheduleSpacecraft>()?;
     m.add_class::<comms::modem::TrackingLimits>()?;
     m.add_class::<comms::modem::Acm>()?;
     m.add_class::<comms::modem::Modem>()?;
-    m.add_class::<comms::power::SolarArray>()?;
-    m.add_class::<comms::power::Battery>()?;
-    m.add_class::<comms::power::Loads>()?;
-    m.add_class::<comms::power::PowerSubsystem>()?;
     m.add_class::<comms::results::CommsLinkBudgetResult>()?;
     m.add_class::<comms::results::CommsContactsResult>()?;
     m.add_class::<comms::results::ScheduledContact>()?;
     m.add_class::<comms::results::RejectedOpportunity>()?;
     m.add_class::<comms::results::StationUtilization>()?;
     m.add_class::<comms::results::CommsScheduleResult>()?;
-    m.add_class::<comms::results::CommsSimulationResult>()?;
     Ok(())
 }
 
@@ -232,18 +232,11 @@ mod tests {
             "LinkSelection",
             "RfPropagation",
             "AttitudeTelemetry",
-            "Recorder",
-            "DataGeneration",
             "ScheduleSpacecraft",
             // modem
             "TrackingLimits",
             "Acm",
             "Modem",
-            // power
-            "SolarArray",
-            "Battery",
-            "Loads",
-            "PowerSubsystem",
             // results
             "CommsLinkBudgetResult",
             "CommsContactsResult",
@@ -251,7 +244,6 @@ mod tests {
             "RejectedOpportunity",
             "StationUtilization",
             "CommsScheduleResult",
-            "CommsSimulationResult",
         ];
 
         Python::initialize();

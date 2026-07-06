@@ -674,7 +674,7 @@ impl Validatable for RpoSimulationRequest {
         // with the adcs request boundary (single home:
         // `adcs/simulation/request.rs::validate_fsw_cadence_rules`):
         // everything `FswPipeline::new` rejects at prepare must be
-        // rejected here too (validate/run parity for `simulate-rpo`).
+        // rejected here too (validate/run parity for the RPO component).
         crate::adcs::simulation::request::validate_fsw_cadence_rules(
             &self.chaser.sensors,
             &self.chaser.estimator,
