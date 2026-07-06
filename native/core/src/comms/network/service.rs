@@ -463,6 +463,9 @@ impl Validatable for CommsNetworkSimulationRequest {
     ///   the spacecraft trajectory; crosslink: the tx/rx end by
     ///   endpoint id) is central-body-centered
     ///   (`FrameOrigin::CentralBody` — the solar precompute reads it);
+    ///   every other incident spacecraft-side trajectory for that
+    ///   powered node matches it exactly, because the power march
+    ///   carries one node-level solar series;
     /// - (j) the optional contention block: at least one receiver;
     ///   every receiver names a registered node, at most once;
     ///   `min_contact_s`, when present, validates through the
@@ -623,8 +626,11 @@ impl Validatable for CommsNetworkSimulationRequest {
             //      transmitter name (the C6 rule (f4) generalized per
             //      edge), and the node trajectory feeding the solar
             //      precompute is read from the LOWEST-INDEX incident
-            //      edge's node-side embedded request (the C6 rule (f)
-            //      precedent — the central body is the occulting body).
+            //      edge's node-side embedded request. All other
+            //      incident node-side trajectories must match that
+            //      trajectory exactly; otherwise one node-level solar
+            //      series would gate transfers computed from a
+            //      different orbit.
             let binding = resolve_power_binding(
                 node.id.as_str(),
                 subsystem,
@@ -658,6 +664,30 @@ impl Validatable for CommsNetworkSimulationRequest {
                      (FrameOrigin::CentralBody) on edges[{e}], got frame origin \
                      {origin:?}"
                 )));
+            }
+            for (other_e, other_edge) in edges.iter().enumerate() {
+                if other_e == e || (other_edge.from != node.id && other_edge.to != node.id) {
+                    continue;
+                }
+                let other_trajectory = node_side_trajectory(other_edge, node.id.as_str(), other_e)?;
+                if !matches!(other_trajectory.frame().origin, FrameOrigin::CentralBody(_)) {
+                    return Err(LeibnizError::validation(format!(
+                        "network multihop simulation nodes[{i}].power needs every \
+                         incident node trajectory to be central-body-centered \
+                         (FrameOrigin::CentralBody); edges[{other_e}] has frame \
+                         origin {:?}",
+                        other_trajectory.frame().origin
+                    )));
+                }
+                if !same_power_trajectory(trajectory, other_trajectory) {
+                    return Err(LeibnizError::validation(format!(
+                        "network multihop simulation nodes[{i}].power requires all \
+                         incident spacecraft-side trajectories for node '{}' to \
+                         match the trajectory used for the node-level solar \
+                         precompute; edges[{other_e}] differs from edges[{e}]",
+                        node.id
+                    )));
+                }
             }
         }
 
@@ -1001,6 +1031,19 @@ fn node_side_trajectory<'a>(
             }
         }
     }
+}
+
+fn same_power_trajectory(reference: &Trajectory, candidate: &Trajectory) -> bool {
+    let reference_metadata = reference.metadata();
+    let candidate_metadata = candidate.metadata();
+    reference.dim() == candidate.dim()
+        && reference.frame() == candidate.frame()
+        && reference.units() == candidate.units()
+        && reference_metadata.epoch_et == candidate_metadata.epoch_et
+        && reference_metadata.state_layout == candidate_metadata.state_layout
+        && reference.times() == candidate.times()
+        && reference.states_flat() == candidate.states_flat()
+        && reference.derivatives_flat() == candidate.derivatives_flat()
 }
 
 /// The P3 [`RxAntennaCapacity`] of one contention receiver request
@@ -2570,6 +2613,26 @@ mod tests {
         expect_rejects(
             request,
             &["nodes[0].power", "central-body-centered", "edges[0]"],
+        );
+    }
+
+    #[test]
+    fn power_requires_consistent_incident_trajectories() {
+        // sc-b receives on the crosslink and transmits on the downlink.
+        // Those fixture edges intentionally embed different spacecraft
+        // trajectories. A powered node has one node-level solar series,
+        // so silently choosing the lower-index incident edge would gate
+        // the downlink from the wrong orbit.
+        let mut request = base_request();
+        request.nodes[1].power = Some(power_subsystem(vec![("sc-tx", 10.0)]));
+        expect_rejects(
+            request,
+            &[
+                "nodes[1].power",
+                "incident spacecraft-side trajectories",
+                "edges[1]",
+                "edges[0]",
+            ],
         );
     }
 
