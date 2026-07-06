@@ -682,14 +682,7 @@ impl SpacecraftLane {
             index: self.index,
             run: SpacecraftRun {
                 id: self.id,
-                state: self.state.clone(),
-                trajectory: self.state.take_trajectory(),
-                event: self.state.take_event(),
-                maneuver_report: self.state.take_maneuver_report(),
-                accel_diagnostics: self.state.take_accel_diagnostics(),
-                provider_cache_stats: self.state.take_provider_cache_stats(),
-                egm_cache_stats: self.state.take_egm_cache_stats(),
-                components: self.state.take_components(),
+                state: self.state,
             },
         })
     }

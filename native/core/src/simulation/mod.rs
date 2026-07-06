@@ -28,12 +28,8 @@ pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
 use crate::{
     adcs::AocsSimulationResponse,
     dynamics::{
-        dynamics::{
-            cache::CacheStats, perturbations::diagnostics::AccelDiagnostics,
-            providers::ProviderCacheStats,
-        },
         maneuvers::types::ManeuverPlan,
-        propagation::{ManeuverExecutionReport, PropagationOptions, service::EventOutcome},
+        propagation::{PropagationOptions, service::EventOutcome},
         rpo::RpoSimulationResponse,
         trajectory::Trajectory,
     },
@@ -344,13 +340,6 @@ impl Validatable for SimulationSpec {
 pub struct SpacecraftRun {
     id: SimulatedObjectId,
     state: ObjectStateStore,
-    trajectory: Option<Trajectory>,
-    event: Option<EventOutcome>,
-    maneuver_report: Option<ManeuverExecutionReport>,
-    accel_diagnostics: Option<AccelDiagnostics>,
-    provider_cache_stats: Option<ProviderCacheStats>,
-    egm_cache_stats: Option<CacheStats>,
-    components: BTreeMap<String, ComponentOutput>,
 }
 
 impl SpacecraftRun {
@@ -367,59 +356,59 @@ impl SpacecraftRun {
     /// Propagated state trajectory for this object, when a trajectory
     /// component was attached.
     pub fn trajectory(&self) -> Option<&Trajectory> {
-        self.trajectory.as_ref()
+        self.state.trajectory()
     }
 
     /// Propagation event for this object, when event detection was requested
     /// and a surface crossing was located.
     pub fn event(&self) -> Option<&EventOutcome> {
-        self.event.as_ref()
+        self.state.event()
     }
 
     /// Maneuver report for this object, when a plan was executed.
-    pub fn maneuver_report(&self) -> Option<&ManeuverExecutionReport> {
-        self.maneuver_report.as_ref()
+    pub fn maneuver_report(
+        &self,
+    ) -> Option<&crate::dynamics::propagation::ManeuverExecutionReport> {
+        self.state.maneuver_report()
     }
 
     /// Acceleration diagnostics for this object, when requested.
-    pub fn accel_diagnostics(&self) -> Option<&AccelDiagnostics> {
-        self.accel_diagnostics.as_ref()
+    pub fn accel_diagnostics(
+        &self,
+    ) -> Option<&crate::dynamics::dynamics::perturbations::diagnostics::AccelDiagnostics> {
+        self.state.accel_diagnostics()
     }
 
     /// Environment provider cache stats emitted by trajectory propagation.
-    pub fn provider_cache_stats(&self) -> Option<&ProviderCacheStats> {
-        self.provider_cache_stats.as_ref()
+    pub fn provider_cache_stats(
+        &self,
+    ) -> Option<&crate::dynamics::dynamics::providers::ProviderCacheStats> {
+        self.state.provider_cache_stats()
     }
 
     /// Gravity-coefficient cache stats emitted by trajectory propagation.
-    pub fn egm_cache_stats(&self) -> Option<&CacheStats> {
-        self.egm_cache_stats.as_ref()
+    pub fn egm_cache_stats(&self) -> Option<&crate::dynamics::dynamics::cache::CacheStats> {
+        self.state.egm_cache_stats()
     }
 
     /// ADCS/AOCS telemetry for this object, when requested.
     pub fn adcs(&self) -> Option<&AocsSimulationResponse> {
-        self.components.values().find_map(|output| match output {
-            ComponentOutput::Adcs(response) => Some(response),
-            _ => None,
-        })
+        self.state.adcs()
     }
 
     /// RPO/guidance telemetry for this object, when requested.
     pub fn rpo(&self) -> Option<&RpoSimulationResponse> {
-        self.components.values().find_map(|output| match output {
-            ComponentOutput::Rpo(response) => Some(response),
-            _ => None,
-        })
+        self.state.rpo()
     }
 
     /// Component outputs keyed by component id.
-    pub fn components(&self) -> &BTreeMap<String, ComponentOutput> {
-        &self.components
+    pub fn components(&self) -> BTreeMap<String, &ComponentOutput> {
+        self.state.components()
     }
 
     /// Lookup one component output by id.
     pub fn component(&self, id: &str) -> Option<&ComponentOutput> {
-        self.components.get(id)
+        self.state.component(id)
     }
 }
 

@@ -340,7 +340,7 @@ pub fn build_simulation_output(run: SimulationRun) -> Result<OperationOutput, Cl
         }
         let mut components = BTreeMap::new();
         for (component_id, component) in object.components() {
-            let value = build_component_output(&id, component_id, component, &mut rows)?;
+            let value = build_component_output(&id, &component_id, component, &mut rows)?;
             components.insert(component_id.clone(), value);
         }
         let adcs = components.get("adcs").cloned();
