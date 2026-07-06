@@ -33,6 +33,7 @@ use crate::runtime::errors::LeibnizResult;
 
 pub(crate) trait DynamicsModel: Send {
     fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
 
     fn name(&self) -> &'static str;
     fn dim(&self) -> usize;
@@ -75,6 +76,10 @@ impl<M> TimeReversal<M> {
 
 impl<M: DynamicsModel + 'static> DynamicsModel for TimeReversal<M> {
     fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
 
@@ -232,6 +237,10 @@ mod tests {
 
         impl DynamicsModel for TestModel {
             fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
                 self
             }
 

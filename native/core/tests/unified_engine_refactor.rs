@@ -165,6 +165,16 @@ fn adcs_spacecraft(
     speed_km_s: f64,
     tick_count: usize,
 ) -> LeibnizResult<SimulatedSpacecraft> {
+    adcs_spacecraft_with_omega(id, radius_km, speed_km_s, tick_count, [0.0; 3])
+}
+
+fn adcs_spacecraft_with_omega(
+    id: &str,
+    radius_km: f64,
+    speed_km_s: f64,
+    tick_count: usize,
+    omega0_b_rad_s: [f64; 3],
+) -> LeibnizResult<SimulatedSpacecraft> {
     let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
     let spacecraft = Spacecraft::new(physical)?.with_attitude(rpo_attitude_subsystem()?)?;
     let state = SpacecraftState::rigid_body(
@@ -174,7 +184,7 @@ fn adcs_spacecraft(
         Some(([radius_km, 0.0, 0.0], [0.0, speed_km_s, 0.0])),
         None,
         QUAT_IDENTITY,
-        [0.0; 3],
+        omega0_b_rad_s,
         vec![0.0; 3],
         Vec::new(),
     )?;
@@ -187,6 +197,20 @@ fn adcs_spacecraft(
             trajectory_component()?,
             SpacecraftComponentSpec::adcs("adcs", adcs_spacecraft_config(tick_count, 1.0)?.into())?,
         ],
+    )
+}
+
+fn commanded_adcs_trajectory_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![adcs_spacecraft_with_omega(
+            "sat-adcs",
+            6878.0,
+            7.61263,
+            60,
+            [0.01, -0.02, 0.03],
+        )?],
+        propagation_options()?,
     )
 }
 
@@ -807,6 +831,50 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_adcs() ->
         native_core::simulation::SimulationPhase::Control
     );
     assert_eq!(adcs_command_records[0].provenance().tick_index, Some(0));
+    Ok(())
+}
+
+#[test]
+fn trajectory_consumes_adcs_actuator_commands_on_the_shared_tick_path() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let run =
+        SimulationService::run_with_parallelism(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
+    let sat = run
+        .spacecraft_by_id("sat-adcs")
+        .expect("sat-adcs result should be addressable by id");
+    let commands = sat.actuator_command_samples("adcs");
+    assert_eq!(commands.len(), 60);
+    let first_command = &commands[0];
+    assert_eq!(first_command.sample_index, 0);
+    assert_eq!(first_command.time_s, 0.0);
+    assert!(
+        first_command
+            .commands
+            .wheel_torques_nm
+            .iter()
+            .any(|torque| torque.abs() > 1.0e-12),
+        "fixture must produce a nonzero first-tick actuator command"
+    );
+
+    let object_state_samples = sat.object_state_samples();
+    assert_eq!(object_state_samples[1].time_s, 1.0);
+    let wheel_momenta = object_state_samples[1].state.additional_state();
+    assert_eq!(wheel_momenta.len(), 3);
+    for (axis, (&momentum, &torque)) in wheel_momenta
+        .iter()
+        .zip(&first_command.commands.wheel_torques_nm)
+        .enumerate()
+    {
+        assert!(
+            (momentum - torque).abs() <= 1.0e-8,
+            "axis {axis} wheel momentum after the first 1 s interval should equal \
+             the held ADCS command integrated by trajectory dynamics: got {momentum}, command {torque}"
+        );
+    }
+
     Ok(())
 }
 

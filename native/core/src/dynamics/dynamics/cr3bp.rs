@@ -305,6 +305,10 @@ impl DynamicsModel for Cr3bpVariational {
         self
     }
 
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         "cr3bp_variational"
     }
@@ -452,6 +456,10 @@ impl TypedDynamics for Cr3bp {
 
 impl DynamicsModel for Cr3bp {
     fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
 
