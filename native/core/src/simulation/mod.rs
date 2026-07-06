@@ -1030,10 +1030,9 @@ mod tests {
             .history(&StateKey::object_state())
             .expect("object states should be written to the generic state store");
         assert_eq!(object_records.len(), 2);
-        let initial_object_state = match object_records[0].value() {
-            StateValue::ObjectState(sample) => sample,
-            other => panic!("unexpected initial object state value: {other:?}"),
-        };
+        let initial_object_state = object_records[0]
+            .payload::<ObjectStateSample>()
+            .expect("initial object state should carry an ObjectStateSample payload");
         assert_eq!(initial_object_state.sample_index, 0);
         assert_eq!(initial_object_state.time_s, 0.0);
         assert_eq!(
@@ -1045,10 +1044,9 @@ mod tests {
             SimulationPhase::Environment
         );
         assert_eq!(object_records[0].provenance().tick_index, None);
-        let final_object_state = match object_records[1].value() {
-            StateValue::ObjectState(sample) => sample,
-            other => panic!("unexpected final object state value: {other:?}"),
-        };
+        let final_object_state = object_records[1]
+            .payload::<ObjectStateSample>()
+            .expect("final object state should carry an ObjectStateSample payload");
         assert_eq!(final_object_state.sample_index, 1);
         assert_eq!(final_object_state.time_s, 60.0);
         assert_eq!(
@@ -1069,10 +1067,9 @@ mod tests {
             .expect("trajectory samples should be written to the generic state store");
         assert_eq!(records.len(), 2);
 
-        let first = match records[0].value() {
-            StateValue::TrajectorySample(sample) => sample,
-            other => panic!("unexpected first trajectory sample value: {other:?}"),
-        };
+        let first = records[0]
+            .payload::<TrajectorySample>()
+            .expect("first trajectory record should carry a TrajectorySample payload");
         assert_eq!(first.sample_index, 0);
         assert_eq!(first.time_s, 0.0);
         assert_eq!(records[0].provenance().component_id.as_str(), "trajectory");
@@ -1080,10 +1077,9 @@ mod tests {
         assert_eq!(records[0].provenance().tick_index, Some(0));
         assert_eq!(records[0].provenance().time_s, Some(0.0));
 
-        let final_sample = match records[1].value() {
-            StateValue::TrajectorySample(sample) => sample,
-            other => panic!("unexpected final trajectory sample value: {other:?}"),
-        };
+        let final_sample = records[1]
+            .payload::<TrajectorySample>()
+            .expect("final trajectory record should carry a TrajectorySample payload");
         assert_eq!(final_sample.sample_index, 1);
         assert_eq!(final_sample.time_s, 60.0);
         assert_eq!(records[1].provenance().tick_index, None);
@@ -1092,10 +1088,9 @@ mod tests {
             .history(&StateKey::trajectory_interval())
             .expect("trajectory intervals should be written to the generic state store");
         assert_eq!(interval_records.len(), 1);
-        let interval = match interval_records[0].value() {
-            StateValue::TrajectoryInterval(interval) => interval,
-            other => panic!("unexpected trajectory interval value: {other:?}"),
-        };
+        let interval = interval_records[0]
+            .payload::<TrajectoryInterval>()
+            .expect("trajectory interval record should carry a TrajectoryInterval payload");
         assert_eq!(interval.interval_index, 0);
         assert_eq!(interval.start_time_s, 0.0);
         assert_eq!(interval.end_time_s, 60.0);
@@ -1157,10 +1152,9 @@ mod tests {
                 "component_output",
             ))
             .expect("ADCS output should be stored under the generic component output key");
-        let adcs_output_state = match adcs_output_record.value() {
-            StateValue::ComponentState(state) => state,
-            other => panic!("unexpected ADCS output record value: {other:?}"),
-        };
+        let adcs_output_state = adcs_output_record
+            .payload::<ComponentState>()
+            .expect("ADCS output record should carry a ComponentState payload");
         let stored_adcs_output = adcs_output_state
             .payload::<ComponentOutput>()
             .expect("component output record should carry a ComponentOutput payload");
@@ -1196,10 +1190,9 @@ mod tests {
                 "ADCS state samples should be published through the generic component state store",
             );
         assert_eq!(adcs_state_records.len(), 60);
-        let first_adcs_state = match adcs_state_records[0].value() {
-            StateValue::ComponentState(state) => state,
-            other => panic!("unexpected ADCS component state value: {other:?}"),
-        };
+        let first_adcs_state = adcs_state_records[0]
+            .payload::<ComponentState>()
+            .expect("ADCS state record should carry a ComponentState payload");
         assert_eq!(first_adcs_state.component_id.as_str(), "adcs");
         assert_eq!(first_adcs_state.sample_index, 0);
         assert_eq!(first_adcs_state.time_s, 0.0);
@@ -1237,17 +1230,15 @@ mod tests {
             latest_object_record.provenance().component_id.as_str(),
             "trajectory"
         );
-        let last_tick_sample = match trajectory_records[59].value() {
-            StateValue::TrajectorySample(sample) => sample,
-            other => panic!("unexpected trajectory tick sample value: {other:?}"),
-        };
+        let last_tick_sample = trajectory_records[59]
+            .payload::<TrajectorySample>()
+            .expect("trajectory tick record should carry a TrajectorySample payload");
         assert_eq!(last_tick_sample.sample_index, 59);
         assert_eq!(last_tick_sample.time_s, 59.0);
         assert_eq!(trajectory_records[59].provenance().tick_index, Some(58));
-        let final_sample = match trajectory_records[60].value() {
-            StateValue::TrajectorySample(sample) => sample,
-            other => panic!("unexpected final trajectory sample value: {other:?}"),
-        };
+        let final_sample = trajectory_records[60]
+            .payload::<TrajectorySample>()
+            .expect("final trajectory record should carry a TrajectorySample payload");
         assert_eq!(final_sample.sample_index, 60);
         assert_eq!(final_sample.time_s, 60.0);
         assert_eq!(trajectory_records[60].provenance().tick_index, Some(59));
@@ -1257,18 +1248,16 @@ mod tests {
             .history(&StateKey::trajectory_interval())
             .expect("trajectory intervals should be published through the generic state store");
         assert_eq!(interval_records.len(), 60);
-        let first_interval = match interval_records[0].value() {
-            StateValue::TrajectoryInterval(interval) => interval,
-            other => panic!("unexpected first trajectory interval value: {other:?}"),
-        };
+        let first_interval = interval_records[0]
+            .payload::<TrajectoryInterval>()
+            .expect("first interval record should carry a TrajectoryInterval payload");
         assert_eq!(first_interval.interval_index, 0);
         assert_eq!(first_interval.start_time_s, 0.0);
         assert_eq!(first_interval.end_time_s, 1.0);
         assert_eq!(interval_records[0].provenance().tick_index, Some(0));
-        let final_interval = match interval_records[59].value() {
-            StateValue::TrajectoryInterval(interval) => interval,
-            other => panic!("unexpected final trajectory interval value: {other:?}"),
-        };
+        let final_interval = interval_records[59]
+            .payload::<TrajectoryInterval>()
+            .expect("final interval record should carry a TrajectoryInterval payload");
         assert_eq!(final_interval.interval_index, 59);
         assert_eq!(final_interval.start_time_s, 59.0);
         assert_eq!(final_interval.end_time_s, 60.0);
