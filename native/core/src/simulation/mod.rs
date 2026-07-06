@@ -414,6 +414,22 @@ impl SpacecraftRun {
     }
 }
 
+impl ObjectStateStore {
+    /// Recorded ADCS/AOCS telemetry, when an ADCS component produced one.
+    pub fn adcs(&self) -> Option<&AocsSimulationResponse> {
+        self.components()
+            .into_values()
+            .find_map(ComponentOutput::payload::<AocsSimulationResponse>)
+    }
+
+    /// Recorded RPO/guidance telemetry, when an RPO component produced one.
+    pub fn rpo(&self) -> Option<&RpoSimulationResponse> {
+        self.components()
+            .into_values()
+            .find_map(ComponentOutput::payload::<RpoSimulationResponse>)
+    }
+}
+
 /// Unified result of one simulation execution.
 #[derive(Debug, Clone)]
 pub struct SimulationRun {
@@ -928,14 +944,21 @@ mod tests {
                 .n_points(),
             2
         );
+        let components = sat_1.state().components();
+        let adcs_output = components
+            .get("adcs")
+            .expect("ADCS output should be visible through the generic state snapshot");
+        assert_eq!(adcs_output.component_id(), "adcs");
+        assert_eq!(adcs_output.kind(), ComponentKind::Adcs);
+        assert_eq!(adcs_output.channel(), StateChannel::Attitude);
+        assert!(
+            adcs_output.payload::<AocsSimulationResponse>().is_some(),
+            "ADCS component output should carry an AOCS payload, got {}",
+            adcs_output.payload_type_name()
+        );
         let adcs = sat_1.adcs().expect("sat-1 should include ADCS output");
         assert_eq!(adcs.telemetry.len(), 61);
         assert_eq!(adcs.nav.times_s.len(), 60);
-        let components = sat_1.state().components();
-        assert!(
-            matches!(components.get("adcs"), Some(ComponentOutput::Adcs(_))),
-            "ADCS output should be visible through the generic state snapshot"
-        );
         let adcs_samples = sat_1
             .state()
             .component_state_samples(StateChannel::Attitude, "adcs");

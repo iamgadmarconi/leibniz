@@ -11,10 +11,11 @@ use leibniz_config::{
     error::CliError,
 };
 use native_core::{
-    dynamics::maneuvers::types::ManeuverPlan,
+    adcs::AocsSimulationResponse,
+    dynamics::{maneuvers::types::ManeuverPlan, rpo::RpoSimulationResponse},
     runtime::validation::Validatable,
     simulation::{
-        ComponentOutput, SimulatedObjectId, SimulatedSpacecraft as CoreSimulatedSpacecraft,
+        SimulatedObjectId, SimulatedSpacecraft as CoreSimulatedSpacecraft,
         SimulationRun as CoreSimulationRun, SpacecraftComponentSpec,
     },
 };
@@ -391,21 +392,18 @@ impl SpacecraftSimulationResult {
         let mut adcs = None;
         let mut rpo = None;
         for (id, output) in run.components() {
-            match output {
-                ComponentOutput::Adcs(response) => {
-                    let result = PyAdcsResult::from_response(response.clone());
-                    if adcs.is_none() {
-                        adcs = Some(result.clone());
-                    }
-                    components.insert(id.clone(), SimulationComponentOutput::Adcs(result));
+            if let Some(response) = output.payload::<AocsSimulationResponse>() {
+                let result = PyAdcsResult::from_response(response.clone());
+                if adcs.is_none() {
+                    adcs = Some(result.clone());
                 }
-                ComponentOutput::Rpo(response) => {
-                    let result = PyRpoResult::from_response(response.clone());
-                    if rpo.is_none() {
-                        rpo = Some(result.clone());
-                    }
-                    components.insert(id.clone(), SimulationComponentOutput::Rpo(result));
+                components.insert(id.clone(), SimulationComponentOutput::Adcs(result));
+            } else if let Some(response) = output.payload::<RpoSimulationResponse>() {
+                let result = PyRpoResult::from_response(response.clone());
+                if rpo.is_none() {
+                    rpo = Some(result.clone());
                 }
+                components.insert(id.clone(), SimulationComponentOutput::Rpo(result));
             }
         }
 
