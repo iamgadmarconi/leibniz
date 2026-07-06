@@ -288,6 +288,59 @@ impl TrajectoryCommandBindings {
     }
 }
 
+#[derive(Debug, Clone)]
+enum ObjectTruthAuthority {
+    Trajectory,
+    InternalComponent { component_id: String },
+}
+
+impl ObjectTruthAuthority {
+    fn has_trajectory_component(&self) -> bool {
+        matches!(self, Self::Trajectory)
+    }
+
+    fn component_truth_source(&self, component_id: &str) -> ComponentTruthSource {
+        match self {
+            Self::Trajectory => ComponentTruthSource::ObjectState,
+            Self::InternalComponent {
+                component_id: authority,
+            } if authority == component_id => ComponentTruthSource::InternalPropagation,
+            Self::InternalComponent { .. } => ComponentTruthSource::ObjectState,
+        }
+    }
+}
+
+fn object_truth_authority(
+    spacecraft_id: &SimulatedObjectId,
+    component_specs: &[SpacecraftComponentSpec],
+) -> LeibnizResult<ObjectTruthAuthority> {
+    if component_specs
+        .iter()
+        .any(|component| component.kind() == ComponentKind::Trajectory)
+    {
+        return Ok(ObjectTruthAuthority::Trajectory);
+    }
+    let internal_sources = component_specs
+        .iter()
+        .filter(|component| matches!(component.kind(), ComponentKind::Adcs | ComponentKind::Rpo))
+        .map(|component| component.id().to_string())
+        .collect::<Vec<_>>();
+    match internal_sources.as_slice() {
+        [component_id] => Ok(ObjectTruthAuthority::InternalComponent {
+            component_id: component_id.clone(),
+        }),
+        [] => Err(LeibnizError::validation(format!(
+            "simulation spacecraft '{}' has no object-state authority; attach a trajectory, ADCS, or RPO component",
+            spacecraft_id.as_str()
+        ))),
+        _ => Err(LeibnizError::validation(format!(
+            "simulation spacecraft '{}' has multiple internal object-state authorities {:?}; attach a trajectory component or split truth ownership explicitly",
+            spacecraft_id.as_str(),
+            internal_sources
+        ))),
+    }
+}
+
 fn trajectory_command_bindings(
     spacecraft_id: &SimulatedObjectId,
     component_specs: &[SpacecraftComponentSpec],
@@ -1151,9 +1204,8 @@ impl SpacecraftLane {
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
         let (id, spacecraft, initial_state, component_specs) = object.into_parts();
-        let has_trajectory_component = component_specs
-            .iter()
-            .any(|component| component.kind() == ComponentKind::Trajectory);
+        let truth_authority = object_truth_authority(&id, &component_specs)?;
+        let has_trajectory_component = truth_authority.has_trajectory_component();
         let trajectory_command_bindings =
             trajectory_command_bindings(&id, &component_specs, has_trajectory_component)?;
         let mut components: Vec<Box<dyn SimulationComponent>> = Vec::new();
@@ -1174,11 +1226,8 @@ impl SpacecraftLane {
                     )?));
                 }
                 SpacecraftComponentConfig::Adcs(config) => {
-                    let truth_source = if has_trajectory_component {
-                        ComponentTruthSource::ObjectState
-                    } else {
-                        ComponentTruthSource::InternalPropagation
-                    };
+                    let truth_source =
+                        truth_authority.component_truth_source(component_id.as_str());
                     components.push(Box::new(AdcsComponent::prepare(
                         component_id,
                         config,
@@ -1189,11 +1238,8 @@ impl SpacecraftLane {
                     )?));
                 }
                 SpacecraftComponentConfig::Rpo(config) => {
-                    let truth_source = if has_trajectory_component {
-                        ComponentTruthSource::ObjectState
-                    } else {
-                        ComponentTruthSource::InternalPropagation
-                    };
+                    let truth_source =
+                        truth_authority.component_truth_source(component_id.as_str());
                     components.push(Box::new(RpoComponent::prepare(
                         component_id,
                         config,

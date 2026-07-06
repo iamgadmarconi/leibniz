@@ -833,6 +833,42 @@ mod tests {
         .expect("simulated spacecraft should validate")
     }
 
+    fn spacecraft_with_two_internal_adcs(id: &str, tick_count: usize) -> SimulatedSpacecraft {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let attitude = AttitudeSubsystem::new(adcs_mass_properties())
+            .with_reaction_wheels(adcs_reaction_wheels())
+            .expect("attitude subsystem should validate");
+        let spacecraft = Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(attitude)
+            .expect("spacecraft attitude should validate");
+        let state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            RigidBodyLayout::new(false, false, 3, 0).expect("layout should validate"),
+            None,
+            None,
+            QUAT_IDENTITY,
+            [0.0; 3],
+            vec![0.125, -0.25, 0.5],
+            Vec::new(),
+        )
+        .expect("rigid-body state should validate");
+        SimulatedSpacecraft::new(
+            SimulatedObjectId::new(id).expect("id should validate"),
+            spacecraft,
+            state,
+            vec![
+                SpacecraftComponentSpec::adcs("adcs-a", adcs_spacecraft_config(tick_count).into())
+                    .expect("first ADCS component should validate"),
+                SpacecraftComponentSpec::adcs("adcs-b", adcs_spacecraft_config(tick_count).into())
+                    .expect("second ADCS component should validate"),
+            ],
+        )
+        .expect("simulated spacecraft should validate")
+    }
+
     fn spacecraft_with_canonical_trajectory_and_adcs(
         id: &str,
         tick_count: usize,
@@ -1245,6 +1281,31 @@ mod tests {
             .expect("sat-adcs-only should include ADCS output");
         assert_eq!(adcs.telemetry.len(), 61);
         assert_eq!(adcs.nav.times_s.len(), 60);
+    }
+
+    #[test]
+    fn simulation_service_rejects_multiple_internal_object_state_authorities() {
+        let spec = SimulationSpec::new(
+            earth_two_body_scenario(),
+            vec![spacecraft_with_two_internal_adcs("sat-double-adcs", 60)],
+            options(),
+        )
+        .expect("simulation spec should validate before lane authority resolution");
+
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let err = SimulationService::run(spec, ctx)
+            .expect_err("multiple internal truth owners must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("multiple internal object-state authorities"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("adcs-a") && msg.contains("adcs-b"),
+            "error should name both internal truth owners: {msg}"
+        );
     }
 
     #[test]
