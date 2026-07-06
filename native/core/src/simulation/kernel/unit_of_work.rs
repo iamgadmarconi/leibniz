@@ -44,6 +44,30 @@ impl StateWrite {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_rejects_mismatched_key_and_value_channels() {
+        let mut writes = StateUnitOfWork::new();
+        writes.put_channel(
+            StateKey::trajectory(),
+            StateValue::new(StateChannel::Diagnostics, vec![1.0, 2.0, 3.0]),
+        );
+
+        let mut state = ObjectStateStore::default();
+        let err = writes
+            .commit(&mut state)
+            .expect_err("mismatched state channel should fail");
+
+        assert!(
+            err.to_string().contains("did not match value channel"),
+            "unexpected error: {err}"
+        );
+    }
+}
+
 /// Staged writes emitted by components during a scheduler tick or finalize step.
 #[derive(Debug, Default)]
 pub struct StateUnitOfWork {
@@ -63,7 +87,10 @@ impl StateUnitOfWork {
 
     /// Stage a trajectory output.
     pub fn put_trajectory(&mut self, trajectory: Trajectory) {
-        self.put_channel(StateKey::trajectory(), StateValue::Trajectory(trajectory));
+        self.put_channel(
+            StateKey::trajectory(),
+            StateValue::new(StateChannel::Trajectory, trajectory),
+        );
     }
 
     /// Stage one authoritative object-state sample.
@@ -75,11 +102,14 @@ impl StateUnitOfWork {
     ) {
         self.put_channel(
             StateKey::object_state(),
-            StateValue::ObjectState(ObjectStateSample {
-                sample_index,
-                time_s,
-                state,
-            }),
+            StateValue::new(
+                StateChannel::ObjectState,
+                ObjectStateSample {
+                    sample_index,
+                    time_s,
+                    state,
+                },
+            ),
         );
     }
 
@@ -92,11 +122,14 @@ impl StateUnitOfWork {
     ) {
         self.put_channel(
             StateKey::trajectory_sample(),
-            StateValue::TrajectorySample(TrajectorySample {
-                sample_index,
-                time_s,
-                state,
-            }),
+            StateValue::new(
+                StateChannel::Trajectory,
+                TrajectorySample {
+                    sample_index,
+                    time_s,
+                    state,
+                },
+            ),
         );
     }
 
@@ -110,19 +143,23 @@ impl StateUnitOfWork {
     ) {
         self.put_channel(
             StateKey::trajectory_interval(),
-            StateValue::TrajectoryInterval(TrajectoryInterval {
-                interval_index,
-                start_time_s,
-                end_time_s,
-                trajectory,
-            }),
+            StateValue::new(
+                StateChannel::Trajectory,
+                TrajectoryInterval {
+                    interval_index,
+                    start_time_s,
+                    end_time_s,
+                    trajectory,
+                },
+            ),
         );
     }
 
     /// Stage one component-owned state sample.
     pub fn put_component_state(&mut self, state: ComponentState) {
-        let key = StateKey::component_state(state.channel, state.component_id.clone());
-        self.put_channel(key, StateValue::ComponentState(state));
+        let channel = state.channel;
+        let key = StateKey::component_state(channel, state.component_id.clone());
+        self.put_channel(key, StateValue::new(channel, state));
     }
 
     /// Stage one vector-valued component state sample.
@@ -154,12 +191,15 @@ impl StateUnitOfWork {
         let component_id = component_id.into();
         self.put_channel(
             StateKey::actuator_command(component_id.clone()),
-            StateValue::ActuatorCommand(ActuatorCommandSample {
-                component_id,
-                sample_index,
-                time_s,
-                commands,
-            }),
+            StateValue::new(
+                StateChannel::Actuation,
+                ActuatorCommandSample {
+                    component_id,
+                    sample_index,
+                    time_s,
+                    commands,
+                },
+            ),
         );
     }
 
@@ -175,20 +215,26 @@ impl StateUnitOfWork {
         let component_id = component_id.into();
         self.put_channel(
             StateKey::translational_command(component_id.clone()),
-            StateValue::TranslationalCommand(TranslationalCommandSample {
-                component_id,
-                sample_index,
-                time_s,
-                command,
-                resolved_delta_v_inertial_km_s,
-            }),
+            StateValue::new(
+                StateChannel::Actuation,
+                TranslationalCommandSample {
+                    component_id,
+                    sample_index,
+                    time_s,
+                    command,
+                    resolved_delta_v_inertial_km_s,
+                },
+            ),
         );
     }
 
     /// Stage a propagation event output.
     pub fn put_event(&mut self, event: Option<EventOutcome>) {
         if let Some(event) = event {
-            self.put_channel(StateKey::event(), StateValue::Event(event));
+            self.put_channel(
+                StateKey::event(),
+                StateValue::new(StateChannel::Events, event),
+            );
         }
     }
 
@@ -197,7 +243,7 @@ impl StateUnitOfWork {
         if let Some(report) = report {
             self.put_channel(
                 StateKey::maneuver_report(),
-                StateValue::ManeuverReport(report),
+                StateValue::new(StateChannel::Maneuver, report),
             );
         }
     }
@@ -207,7 +253,7 @@ impl StateUnitOfWork {
         if let Some(diagnostics) = diagnostics {
             self.put_channel(
                 StateKey::accel_diagnostics(),
-                StateValue::AccelDiagnostics(diagnostics),
+                StateValue::new(StateChannel::Diagnostics, diagnostics),
             );
         }
     }
@@ -216,7 +262,7 @@ impl StateUnitOfWork {
     pub fn put_provider_cache_stats(&mut self, stats: ProviderCacheStats) {
         self.put_channel(
             StateKey::provider_cache_stats(),
-            StateValue::ProviderCacheStats(stats),
+            StateValue::new(StateChannel::Diagnostics, stats),
         );
     }
 
@@ -224,7 +270,7 @@ impl StateUnitOfWork {
     pub fn put_egm_cache_stats(&mut self, stats: CacheStats) {
         self.put_channel(
             StateKey::egm_cache_stats(),
-            StateValue::EgmCacheStats(stats),
+            StateValue::new(StateChannel::Diagnostics, stats),
         );
     }
 
@@ -234,7 +280,7 @@ impl StateUnitOfWork {
         let component_id = output.component_id().to_string();
         self.put_channel(
             StateKey::component_output(channel, component_id),
-            StateValue::ComponentState(ComponentState::from_component_output(output)),
+            StateValue::new(channel, ComponentState::from_component_output(output)),
         );
     }
 
@@ -279,6 +325,13 @@ impl StateUnitOfWork {
         provenance: StateProvenance,
     ) -> LeibnizResult<()> {
         for write in self.writes {
+            if write.key.channel() != write.value.channel() {
+                return Err(LeibnizError::runtime(format!(
+                    "state write key channel '{}' did not match value channel '{}'",
+                    write.key.channel().as_str(),
+                    write.value.channel().as_str()
+                )));
+            }
             state.set_channel(write.key, write.value, provenance.clone());
         }
         Ok(())

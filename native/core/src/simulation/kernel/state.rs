@@ -31,12 +31,12 @@ const EGM_CACHE_STATS_QUANTITY: &str = "egm_cache_stats";
 const COMPONENT_OUTPUT_QUANTITY: &str = "component_output";
 const COMPONENT_STATE_QUANTITY: &str = "state";
 
-trait ErasedComponentPayload: Any + Send + Sync + fmt::Debug {
+trait ErasedPayload: Any + Send + Sync + fmt::Debug {
     fn as_any(&self) -> &dyn Any;
     fn type_name(&self) -> &'static str;
 }
 
-impl<T> ErasedComponentPayload for T
+impl<T> ErasedPayload for T
 where
     T: Any + Send + Sync + fmt::Debug,
 {
@@ -55,7 +55,7 @@ pub struct ComponentOutput {
     component_id: String,
     kind: ComponentKind,
     channel: StateChannel,
-    payload: Arc<dyn ErasedComponentPayload>,
+    payload: Arc<dyn ErasedPayload>,
 }
 
 impl ComponentOutput {
@@ -293,7 +293,7 @@ pub struct TranslationalCommandSample {
 /// Component-owned state payload published during kernel execution.
 #[derive(Clone)]
 pub struct ComponentStateValue {
-    payload: Arc<dyn ErasedComponentPayload>,
+    payload: Arc<dyn ErasedPayload>,
 }
 
 impl ComponentStateValue {
@@ -430,51 +430,51 @@ impl ComponentState {
 /// Compatibility alias for vector-valued component state samples.
 pub type ComponentStateSample = ComponentState;
 
-/// Typed value stored in a simulation state channel.
-#[derive(Debug, Clone)]
-pub enum StateValue {
-    /// Full propagated trajectory.
-    Trajectory(Trajectory),
-    /// Authoritative per-object physical state sample.
-    ObjectState(ObjectStateSample),
-    /// Per-sample trajectory state.
-    TrajectorySample(TrajectorySample),
-    /// Per-tick integrated trajectory interval.
-    TrajectoryInterval(TrajectoryInterval),
-    /// Component-native state sample.
-    ComponentState(ComponentState),
-    /// Actuator commands issued by a component.
-    ActuatorCommand(ActuatorCommandSample),
-    /// Translational guidance command issued by a component.
-    TranslationalCommand(TranslationalCommandSample),
-    /// Located propagation event.
-    Event(EventOutcome),
-    /// Maneuver execution report.
-    ManeuverReport(ManeuverExecutionReport),
-    /// Acceleration diagnostics.
-    AccelDiagnostics(AccelDiagnostics),
-    /// Environment provider cache stats.
-    ProviderCacheStats(ProviderCacheStats),
-    /// EGM cache stats.
-    EgmCacheStats(CacheStats),
+/// Typed payload stored in a simulation state channel.
+#[derive(Clone)]
+pub struct StateValue {
+    channel: StateChannel,
+    payload: Arc<dyn ErasedPayload>,
 }
 
 impl StateValue {
-    /// State channel represented by this value.
-    pub fn channel(&self) -> StateChannel {
-        match self {
-            Self::ObjectState(_) => StateChannel::ObjectState,
-            Self::Trajectory(_) | Self::TrajectorySample(_) | Self::TrajectoryInterval(_) => {
-                StateChannel::Trajectory
-            }
-            Self::ComponentState(state) => state.channel,
-            Self::ActuatorCommand(_) | Self::TranslationalCommand(_) => StateChannel::Actuation,
-            Self::Event(_) => StateChannel::Events,
-            Self::ManeuverReport(_) => StateChannel::Maneuver,
-            Self::AccelDiagnostics(_) | Self::ProviderCacheStats(_) | Self::EgmCacheStats(_) => {
-                StateChannel::Diagnostics
-            }
+    /// Build a generic state-channel value over a typed payload.
+    pub fn new<T>(channel: StateChannel, payload: T) -> Self
+    where
+        T: Any + Send + Sync + fmt::Debug,
+    {
+        Self {
+            channel,
+            payload: Arc::new(payload),
         }
+    }
+
+    /// State channel represented by this value envelope.
+    pub fn channel(&self) -> StateChannel {
+        self.channel
+    }
+
+    /// Concrete Rust payload type name.
+    pub fn payload_type_name(&self) -> &'static str {
+        self.payload.as_ref().type_name()
+    }
+
+    /// Borrow the state payload as a concrete type, when it matches.
+    pub fn payload<T>(&self) -> Option<&T>
+    where
+        T: Any,
+    {
+        self.payload.as_ref().as_any().downcast_ref::<T>()
+    }
+}
+
+impl fmt::Debug for StateValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateValue")
+            .field("channel", &self.channel)
+            .field("payload_type", &self.payload_type_name())
+            .field("payload", &self.payload)
+            .finish()
     }
 }
 
@@ -513,6 +513,14 @@ impl StateRecord {
     /// Borrow the typed value.
     pub fn value(&self) -> &StateValue {
         &self.value
+    }
+
+    /// Borrow the stored payload as a concrete type, when it matches.
+    pub fn payload<T>(&self) -> Option<&T>
+    where
+        T: Any,
+    {
+        self.value.payload::<T>()
     }
 
     /// Borrow write provenance.
@@ -554,19 +562,13 @@ impl ObjectStateStore {
     /// Recorded translational trajectory, when a trajectory component exists.
     pub fn trajectory(&self) -> Option<&Trajectory> {
         self.latest(&StateKey::trajectory())
-            .and_then(|record| match record.value() {
-                StateValue::Trajectory(trajectory) => Some(trajectory),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<Trajectory>)
     }
 
     /// Latest authoritative physical state for this simulated object.
     pub fn latest_object_state_sample(&self) -> Option<&ObjectStateSample> {
         self.latest(&StateKey::object_state())
-            .and_then(|record| match record.value() {
-                StateValue::ObjectState(sample) => Some(sample),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<ObjectStateSample>)
     }
 
     /// Latest typed spacecraft state for this simulated object.
@@ -580,29 +582,20 @@ impl ObjectStateStore {
         self.history(&StateKey::object_state())
             .unwrap_or(&[])
             .iter()
-            .filter_map(|record| match record.value() {
-                StateValue::ObjectState(sample) => Some(sample),
-                _ => None,
-            })
+            .filter_map(StateRecord::payload::<ObjectStateSample>)
             .collect()
     }
 
     /// Latest sampled trajectory state published by the trajectory component.
     pub fn latest_trajectory_sample(&self) -> Option<&TrajectorySample> {
         self.latest(&StateKey::trajectory_sample())
-            .and_then(|record| match record.value() {
-                StateValue::TrajectorySample(sample) => Some(sample),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<TrajectorySample>)
     }
 
     /// Latest integrated trajectory interval published by the trajectory component.
     pub fn latest_trajectory_interval(&self) -> Option<&TrajectoryInterval> {
         self.latest(&StateKey::trajectory_interval())
-            .and_then(|record| match record.value() {
-                StateValue::TrajectoryInterval(interval) => Some(interval),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<TrajectoryInterval>)
     }
 
     /// Recorded trajectory sample history.
@@ -610,10 +603,7 @@ impl ObjectStateStore {
         self.history(&StateKey::trajectory_sample())
             .unwrap_or(&[])
             .iter()
-            .filter_map(|record| match record.value() {
-                StateValue::TrajectorySample(sample) => Some(sample),
-                _ => None,
-            })
+            .filter_map(StateRecord::payload::<TrajectorySample>)
             .collect()
     }
 
@@ -622,10 +612,7 @@ impl ObjectStateStore {
         self.history(&StateKey::trajectory_interval())
             .unwrap_or(&[])
             .iter()
-            .filter_map(|record| match record.value() {
-                StateValue::TrajectoryInterval(interval) => Some(interval),
-                _ => None,
-            })
+            .filter_map(StateRecord::payload::<TrajectoryInterval>)
             .collect()
     }
 
@@ -647,10 +634,7 @@ impl ObjectStateStore {
         self.history(&StateKey::component_state(channel, component_id))
             .unwrap_or(&[])
             .iter()
-            .filter_map(|record| match record.value() {
-                StateValue::ComponentState(state) => Some(state),
-                _ => None,
-            })
+            .filter_map(StateRecord::payload::<ComponentState>)
             .collect()
     }
 
@@ -660,10 +644,7 @@ impl ObjectStateStore {
         component_id: &str,
     ) -> Option<&ActuatorCommandSample> {
         self.latest(&StateKey::actuator_command(component_id))
-            .and_then(|record| match record.value() {
-                StateValue::ActuatorCommand(sample) => Some(sample),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<ActuatorCommandSample>)
     }
 
     /// Recorded actuator command history for one component.
@@ -671,10 +652,7 @@ impl ObjectStateStore {
         self.history(&StateKey::actuator_command(component_id))
             .unwrap_or(&[])
             .iter()
-            .filter_map(|record| match record.value() {
-                StateValue::ActuatorCommand(sample) => Some(sample),
-                _ => None,
-            })
+            .filter_map(StateRecord::payload::<ActuatorCommandSample>)
             .collect()
     }
 
@@ -684,10 +662,7 @@ impl ObjectStateStore {
         component_id: &str,
     ) -> Option<&TranslationalCommandSample> {
         self.latest(&StateKey::translational_command(component_id))
-            .and_then(|record| match record.value() {
-                StateValue::TranslationalCommand(sample) => Some(sample),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<TranslationalCommandSample>)
     }
 
     /// Recorded translational guidance command history for one component.
@@ -698,56 +673,38 @@ impl ObjectStateStore {
         self.history(&StateKey::translational_command(component_id))
             .unwrap_or(&[])
             .iter()
-            .filter_map(|record| match record.value() {
-                StateValue::TranslationalCommand(sample) => Some(sample),
-                _ => None,
-            })
+            .filter_map(StateRecord::payload::<TranslationalCommandSample>)
             .collect()
     }
 
     /// Recorded maneuver execution report.
     pub fn maneuver_report(&self) -> Option<&ManeuverExecutionReport> {
         self.latest(&StateKey::maneuver_report())
-            .and_then(|record| match record.value() {
-                StateValue::ManeuverReport(report) => Some(report),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<ManeuverExecutionReport>)
     }
 
     /// Located propagation event, when event detection was requested.
     pub fn event(&self) -> Option<&EventOutcome> {
         self.latest(&StateKey::event())
-            .and_then(|record| match record.value() {
-                StateValue::Event(event) => Some(event),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<EventOutcome>)
     }
 
     /// Recorded acceleration diagnostics.
     pub fn accel_diagnostics(&self) -> Option<&AccelDiagnostics> {
         self.latest(&StateKey::accel_diagnostics())
-            .and_then(|record| match record.value() {
-                StateValue::AccelDiagnostics(diagnostics) => Some(diagnostics),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<AccelDiagnostics>)
     }
 
     /// Provider cache stats from the trajectory component.
     pub fn provider_cache_stats(&self) -> Option<&ProviderCacheStats> {
         self.latest(&StateKey::provider_cache_stats())
-            .and_then(|record| match record.value() {
-                StateValue::ProviderCacheStats(stats) => Some(stats),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<ProviderCacheStats>)
     }
 
     /// EGM cache stats from the trajectory component.
     pub fn egm_cache_stats(&self) -> Option<&CacheStats> {
         self.latest(&StateKey::egm_cache_stats())
-            .and_then(|record| match record.value() {
-                StateValue::EgmCacheStats(stats) => Some(stats),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<CacheStats>)
     }
 
     /// Recorded component outputs keyed by component id.
@@ -758,12 +715,10 @@ impl ObjectStateStore {
                 if key.quantity() != COMPONENT_OUTPUT_QUANTITY {
                     return None;
                 }
-                match record.value() {
-                    StateValue::ComponentState(state) => state
-                        .payload::<ComponentOutput>()
-                        .map(|output| (output.component_id().to_string(), output)),
-                    _ => None,
-                }
+                record
+                    .payload::<ComponentState>()
+                    .and_then(ComponentState::payload::<ComponentOutput>)
+                    .map(|output| (output.component_id().to_string(), output))
             })
             .collect()
     }
@@ -776,10 +731,9 @@ impl ObjectStateStore {
             {
                 return None;
             }
-            match record.value() {
-                StateValue::ComponentState(state) => state.payload::<ComponentOutput>(),
-                _ => None,
-            }
+            record
+                .payload::<ComponentState>()
+                .and_then(ComponentState::payload::<ComponentOutput>)
         })
     }
 
@@ -810,10 +764,7 @@ impl ObjectStateSnapshot {
     /// Latest authoritative object state in this barrier snapshot.
     pub fn latest_object_state_sample(&self) -> Option<&ObjectStateSample> {
         self.latest(&StateKey::object_state())
-            .and_then(|record| match record.value() {
-                StateValue::ObjectState(sample) => Some(sample),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<ObjectStateSample>)
     }
 
     /// Latest typed spacecraft state in this barrier snapshot.
@@ -825,19 +776,13 @@ impl ObjectStateSnapshot {
     /// Latest sampled trajectory state in this barrier snapshot.
     pub fn latest_trajectory_sample(&self) -> Option<&TrajectorySample> {
         self.latest(&StateKey::trajectory_sample())
-            .and_then(|record| match record.value() {
-                StateValue::TrajectorySample(sample) => Some(sample),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<TrajectorySample>)
     }
 
     /// Latest integrated trajectory interval in this barrier snapshot.
     pub fn latest_trajectory_interval(&self) -> Option<&TrajectoryInterval> {
         self.latest(&StateKey::trajectory_interval())
-            .and_then(|record| match record.value() {
-                StateValue::TrajectoryInterval(interval) => Some(interval),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<TrajectoryInterval>)
     }
 
     /// Latest component-owned state in this barrier snapshot.
@@ -847,10 +792,7 @@ impl ObjectStateSnapshot {
         component_id: &str,
     ) -> Option<&ComponentState> {
         self.latest(&StateKey::component_state(channel, component_id))
-            .and_then(|record| match record.value() {
-                StateValue::ComponentState(state) => Some(state),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<ComponentState>)
     }
 
     /// Latest vector-valued component state sample in this barrier snapshot.
@@ -868,10 +810,7 @@ impl ObjectStateSnapshot {
         component_id: &str,
     ) -> Option<&ActuatorCommandSample> {
         self.latest(&StateKey::actuator_command(component_id))
-            .and_then(|record| match record.value() {
-                StateValue::ActuatorCommand(sample) => Some(sample),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<ActuatorCommandSample>)
     }
 
     /// Latest translational guidance command sample in this barrier snapshot.
@@ -880,19 +819,13 @@ impl ObjectStateSnapshot {
         component_id: &str,
     ) -> Option<&TranslationalCommandSample> {
         self.latest(&StateKey::translational_command(component_id))
-            .and_then(|record| match record.value() {
-                StateValue::TranslationalCommand(sample) => Some(sample),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<TranslationalCommandSample>)
     }
 
     /// Latest full trajectory in this barrier snapshot, when already finalized.
     pub fn trajectory(&self) -> Option<&Trajectory> {
         self.latest(&StateKey::trajectory())
-            .and_then(|record| match record.value() {
-                StateValue::Trajectory(trajectory) => Some(trajectory),
-                _ => None,
-            })
+            .and_then(StateRecord::payload::<Trajectory>)
     }
 }
 
@@ -963,5 +896,26 @@ mod tests {
             state.payload::<Vec<f64>>().map(Vec::as_slice),
             Some(&[1.0, 2.0][..])
         );
+    }
+
+    #[test]
+    fn state_value_accepts_typed_payloads_without_quantity_variants() {
+        let value = StateValue::new(
+            StateChannel::Diagnostics,
+            SensorState {
+                sample_count: 5,
+                healthy: false,
+            },
+        );
+
+        assert_eq!(value.channel(), StateChannel::Diagnostics);
+        assert_eq!(
+            value.payload::<SensorState>(),
+            Some(&SensorState {
+                sample_count: 5,
+                healthy: false,
+            })
+        );
+        assert!(value.payload_type_name().contains("SensorState"));
     }
 }
