@@ -41,6 +41,19 @@ const RPO_TARGET_RADIUS_KM: f64 = 7000.0;
 const RPO_CONTROL_DT_S: f64 = 2.0;
 const RPO_SEED: u64 = 7;
 
+fn norm3(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn velocity_from_state(state: &SpacecraftState) -> [f64; 3] {
+    let vector = state.to_state_vector();
+    [vector[3], vector[4], vector[5]]
+}
+
 #[derive(Clone, Copy)]
 struct NoOpSpice;
 
@@ -383,6 +396,19 @@ fn rpo_phase() -> RpoPhaseSpec {
     }
 }
 
+fn rpo_offset_hold_phase() -> RpoPhaseSpec {
+    RpoPhaseSpec {
+        name: "offset-hold".to_string(),
+        translational: TranslationalGuidanceConfig::HoldPoint {
+            position_lvlh_km: [0.0, -0.25, 0.0],
+            correction_period_s: 400.0,
+        },
+        attitude: GuidanceModeConfig::LvlhHold,
+        exit: vec![RpoExitRule::ElapsedInPhase { duration_s: 60.0 }],
+        max_duration_s: None,
+    }
+}
+
 fn rpo_coast_phase() -> RpoPhaseSpec {
     RpoPhaseSpec {
         name: "coast".to_string(),
@@ -589,6 +615,8 @@ fn mixed_chaser_trajectory_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>
 }
 
 fn mixed_chaser_trajectory_rpo_impulsive_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    let mut rpo_config = spacecraft_sourced_rpo_config("target", 30)?;
+    rpo_config.phases = vec![rpo_offset_hold_phase()];
     SimulationSpec::new(
         earth_two_body_scenario()?,
         vec![
@@ -598,11 +626,7 @@ fn mixed_chaser_trajectory_rpo_impulsive_spec() -> LeibnizResult<Validated<Simul
                 (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
                 vec![trajectory_component()?],
             )?,
-            spacecraft_sourced_rpo_chaser_with_config(
-                "sat-rpo",
-                spacecraft_sourced_rpo_config("target", 30)?,
-                true,
-            )?,
+            spacecraft_sourced_rpo_chaser_with_config("sat-rpo", rpo_config, true)?,
         ],
         propagation_options()?,
     )
@@ -1191,23 +1215,62 @@ fn mixed_rpo_uses_authoritative_object_state_without_private_truth_propagation()
 }
 
 #[test]
-fn mixed_rpo_rejects_private_impulsive_truth_in_trajectory_lane() -> LeibnizResult<()> {
+fn mixed_rpo_impulsive_commands_are_realized_by_trajectory_lane() -> LeibnizResult<()> {
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
-    let ctx = context(&spice, &bodies);
-
-    let err = match SimulationService::run_with_parallelism(
+    let impulsive = SimulationService::run_with_parallelism(
         mixed_chaser_trajectory_rpo_impulsive_spec()?,
-        ctx,
+        context(&spice, &bodies),
         Some(1),
-    ) {
-        Ok(_) => panic!("mixed trajectory/RPO with private impulsive burn realization should fail"),
-        Err(err) => err,
-    };
-    let msg = err.to_string();
+    )?;
+    let coast = SimulationService::run_with_parallelism(
+        mixed_chaser_trajectory_rpo_spec()?,
+        context(&spice, &bodies),
+        Some(1),
+    )?;
+
+    let impulsive_run = impulsive
+        .spacecraft_by_id("sat-rpo")
+        .expect("sat-rpo result should be addressable by id");
+    let commands = impulsive_run.translational_command_samples("rpo");
+    let resolved_delta_v = commands
+        .iter()
+        .find_map(|sample| sample.resolved_delta_v_inertial_km_s)
+        .expect("impulsive RPO should publish at least one resolved inertial delta-v");
     assert!(
-        msg.contains("private impulsive burn realization"),
-        "unexpected error: {msg}"
+        norm3(resolved_delta_v) > 1.0e-12,
+        "resolved impulse should be non-zero, got {resolved_delta_v:?}"
+    );
+
+    let rpo = impulsive_run
+        .rpo()
+        .expect("sat-rpo should include RPO output");
+    assert!(
+        rpo.burns
+            .iter()
+            .any(|burn| burn.dv_inertial_km_s == resolved_delta_v),
+        "RPO burn ledger should match the resolved trajectory command"
+    );
+    let terminal_object_state = impulsive_run
+        .object_state_samples()
+        .last()
+        .expect("impulsive run should publish terminal object state")
+        .state
+        .to_state_vector();
+    assert_eq!(
+        rpo.final_chaser_state_flat, terminal_object_state,
+        "RPO final response should still use the trajectory-produced terminal truth state"
+    );
+
+    let coast_run = coast
+        .spacecraft_by_id("sat-rpo")
+        .expect("sat-rpo coast result should be addressable by id");
+    let impulsive_v1 = velocity_from_state(&impulsive_run.object_state_samples()[1].state);
+    let coast_v1 = velocity_from_state(&coast_run.object_state_samples()[1].state);
+    let delta_v1 = norm3(sub3(impulsive_v1, coast_v1));
+    assert!(
+        delta_v1 > 1.0e-8,
+        "trajectory velocity should diverge from coast after live impulse, got {delta_v1}"
     );
     Ok(())
 }

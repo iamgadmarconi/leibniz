@@ -12,7 +12,7 @@ use crate::{
         rpo::{
             RelativeNavConfig, RelativeState, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
             RpoDockingConfig, RpoPhaseSpec, RpoSimulationRequest, RpoTargetAttitudeConfig,
-            RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode, TranslationalGuidanceConfig,
+            RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode,
         },
     },
     environment::magnetics::MagneticFieldConfig,
@@ -393,15 +393,6 @@ impl RpoComponentConfig {
 
     pub(crate) fn tick_count(&self) -> usize {
         self.config.tick_count
-    }
-
-    pub(crate) fn shared_trajectory_compatible(&self) -> bool {
-        matches!(self.config.burn_model, RpoBurnModelConfig::RcsFinite { .. })
-            || self
-                .config
-                .phases
-                .iter()
-                .all(|phase| matches!(phase.translational, TranslationalGuidanceConfig::Coast))
     }
 
     pub(crate) fn validate(&self) -> LeibnizResult<()> {

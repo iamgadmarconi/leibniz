@@ -306,6 +306,7 @@ pub struct RpoLaneRuntime {
     active_burn: Option<ActiveRcsBurn>,
     prev_passive_margin: Option<f64>,
     last_translational_command: Option<TranslationalCommand>,
+    last_resolved_delta_v_inertial_km_s: Option<[f64; 3]>,
     last_actuator_commands: Option<ActuatorCommands>,
     next_tick_index: usize,
 }
@@ -711,6 +712,7 @@ impl RpoLaneRuntime {
             active_burn: None,
             prev_passive_margin: None,
             last_translational_command: None,
+            last_resolved_delta_v_inertial_km_s: None,
             last_actuator_commands: None,
             next_tick_index: 0,
         })
@@ -997,11 +999,9 @@ impl RpoLaneRuntime {
             control_dt_s: self.dt,
             relative: &rel,
         })?;
-        let state_before_translational_command = (use_authoritative_state
-            && matches!(self.burn_model, RpoBurnModelConfig::Impulsive))
-        .then(|| self.state.clone());
-        execute_translational_command(
+        let resolved_delta_v_inertial_km_s = execute_translational_command(
             command,
+            !use_authoritative_state,
             &self.burn_model,
             self.planner.as_ref(),
             &mut self.executor,
@@ -1017,14 +1017,8 @@ impl RpoLaneRuntime {
             self.active_phase,
             &self.active_phase_name,
         )?;
-        if let Some(state_before_translational_command) = state_before_translational_command
-            && self.state != state_before_translational_command
-        {
-            return Err(LeibnizError::runtime(
-                "authoritative-state RPO cannot mutate private chaser truth with an impulsive burn; use Coast guidance, RcsFinite burns, or add trajectory-side live impulse handling",
-            ));
-        }
         self.last_translational_command = Some(command);
+        self.last_resolved_delta_v_inertial_km_s = resolved_delta_v_inertial_km_s;
 
         // (f) Guidance-target slot + one FSW tick on the PRE-burn pending
         // truths (the attitude FSW never sees the instantaneous delta-v).
@@ -1185,6 +1179,12 @@ impl RpoLaneRuntime {
     /// Last translational guidance command issued at the most recently completed tick.
     pub(crate) fn last_translational_command(&self) -> Option<TranslationalCommand> {
         self.last_translational_command
+    }
+
+    /// Resolved inertial impulse associated with the most recently completed
+    /// translational guidance tick.
+    pub(crate) fn last_resolved_delta_v_inertial_km_s(&self) -> Option<[f64; 3]> {
+        self.last_resolved_delta_v_inertial_km_s
     }
 
     /// Last actuator command set issued at the most recently completed tick.
@@ -1350,6 +1350,7 @@ impl RpoLaneRuntime {
 #[allow(clippy::too_many_arguments)]
 fn execute_translational_command(
     command: TranslationalCommand,
+    mutate_impulsive_state: bool,
     burn_model: &RpoBurnModelConfig,
     planner: Option<&RcsFiniteBurnPlanner>,
     executor: &mut BurnExecutor,
@@ -1364,7 +1365,8 @@ fn execute_translational_command(
     dt: f64,
     active_phase: usize,
     active_phase_name: &str,
-) -> LeibnizResult<()> {
+) -> LeibnizResult<Option<[f64; 3]>> {
+    let mut resolved_delta_v_inertial_km_s = None;
     match burn_model {
         RpoBurnModelConfig::Impulsive => match command {
             TranslationalCommand::Coast => {}
@@ -1376,33 +1378,65 @@ fn execute_translational_command(
                 // destination at rest), and the burn executor rejects
                 // null burns.
                 if norm3(dv_lvlh_km_s) >= MIN_COMMAND_DV_KM_S {
-                    executor.execute(
-                        t_k,
-                        active_phase,
-                        active_phase_name,
-                        BurnKind::Impulse,
-                        dv_lvlh_km_s,
-                        target_r,
-                        target_v,
-                        layout,
-                        state,
-                    )?;
+                    let record = if mutate_impulsive_state {
+                        executor.execute(
+                            t_k,
+                            active_phase,
+                            active_phase_name,
+                            BurnKind::Impulse,
+                            dv_lvlh_km_s,
+                            target_r,
+                            target_v,
+                            layout,
+                            state,
+                        )?
+                    } else {
+                        let mut scratch = state.to_vec();
+                        executor.execute(
+                            t_k,
+                            active_phase,
+                            active_phase_name,
+                            BurnKind::Impulse,
+                            dv_lvlh_km_s,
+                            target_r,
+                            target_v,
+                            layout,
+                            &mut scratch,
+                        )?
+                    };
+                    resolved_delta_v_inertial_km_s = Some(record.dv_inertial_km_s);
                 }
             }
             TranslationalCommand::VelocitySetpoint { v_lvlh_km_s } => {
                 let dv = sub3(v_lvlh_km_s, rel.velocity_lvlh_km_s);
                 if norm3(dv) >= MIN_COMMAND_DV_KM_S {
-                    executor.execute(
-                        t_k,
-                        active_phase,
-                        active_phase_name,
-                        BurnKind::VelocityMatch,
-                        dv,
-                        target_r,
-                        target_v,
-                        layout,
-                        state,
-                    )?;
+                    let record = if mutate_impulsive_state {
+                        executor.execute(
+                            t_k,
+                            active_phase,
+                            active_phase_name,
+                            BurnKind::VelocityMatch,
+                            dv,
+                            target_r,
+                            target_v,
+                            layout,
+                            state,
+                        )?
+                    } else {
+                        let mut scratch = state.to_vec();
+                        executor.execute(
+                            t_k,
+                            active_phase,
+                            active_phase_name,
+                            BurnKind::VelocityMatch,
+                            dv,
+                            target_r,
+                            target_v,
+                            layout,
+                            &mut scratch,
+                        )?
+                    };
+                    resolved_delta_v_inertial_km_s = Some(record.dv_inertial_km_s);
                 }
             }
         },
@@ -1494,7 +1528,7 @@ fn execute_translational_command(
             }
         }
     }
-    Ok(())
+    Ok(resolved_delta_v_inertial_km_s)
 }
 
 /// Outcome of one armed truth-segment step.

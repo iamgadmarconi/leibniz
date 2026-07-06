@@ -284,6 +284,10 @@ pub struct TranslationalCommandSample {
     pub time_s: f64,
     /// Canonical RPO translational guidance command payload.
     pub command: TranslationalCommand,
+    /// Resolved instantaneous inertial delta-v for trajectory realization,
+    /// when this command is intended to mutate the authoritative translational
+    /// state at the command boundary.
+    pub resolved_delta_v_inertial_km_s: Option<[f64; 3]>,
 }
 
 /// Component-owned state payload published during kernel execution.
