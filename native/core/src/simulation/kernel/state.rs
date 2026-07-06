@@ -26,12 +26,12 @@ const EGM_CACHE_STATS_QUANTITY: &str = "egm_cache_stats";
 const COMPONENT_OUTPUT_QUANTITY: &str = "component_output";
 const COMPONENT_STATE_QUANTITY: &str = "state";
 
-trait ErasedComponentOutput: Any + Send + Sync + fmt::Debug {
+trait ErasedComponentPayload: Any + Send + Sync + fmt::Debug {
     fn as_any(&self) -> &dyn Any;
     fn type_name(&self) -> &'static str;
 }
 
-impl<T> ErasedComponentOutput for T
+impl<T> ErasedComponentPayload for T
 where
     T: Any + Send + Sync + fmt::Debug,
 {
@@ -50,7 +50,7 @@ pub struct ComponentOutput {
     component_id: String,
     kind: ComponentKind,
     channel: StateChannel,
-    payload: Arc<dyn ErasedComponentOutput>,
+    payload: Arc<dyn ErasedComponentPayload>,
 }
 
 impl ComponentOutput {
@@ -225,18 +225,52 @@ pub struct TrajectoryInterval {
 }
 
 /// Component-owned state payload published during kernel execution.
-#[derive(Debug, Clone)]
-pub enum ComponentStateValue {
-    /// Numeric state vector for dynamics/control components.
-    NumericVector(Vec<f64>),
+#[derive(Clone)]
+pub struct ComponentStateValue {
+    payload: Arc<dyn ErasedComponentPayload>,
 }
 
 impl ComponentStateValue {
+    /// Build a generic component state value over a typed payload.
+    pub fn new<T>(payload: T) -> Self
+    where
+        T: Any + Send + Sync + fmt::Debug,
+    {
+        Self {
+            payload: Arc::new(payload),
+        }
+    }
+
+    /// Build a vector-valued component state payload.
+    pub fn from_numeric_vector(values: Vec<f64>) -> Self {
+        Self::new(values)
+    }
+
+    /// Concrete Rust payload type name.
+    pub fn payload_type_name(&self) -> &'static str {
+        self.payload.as_ref().type_name()
+    }
+
+    /// Borrow the component-state payload as a concrete type, when it matches.
+    pub fn payload<T>(&self) -> Option<&T>
+    where
+        T: Any,
+    {
+        self.payload.as_ref().as_any().downcast_ref::<T>()
+    }
+
     /// Borrow the numeric vector payload, when this component state is vector-valued.
     pub fn numeric_vector(&self) -> Option<&[f64]> {
-        match self {
-            Self::NumericVector(values) => Some(values),
-        }
+        self.payload::<Vec<f64>>().map(Vec::as_slice)
+    }
+}
+
+impl fmt::Debug for ComponentStateValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ComponentStateValue")
+            .field("payload_type", &self.payload_type_name())
+            .field("payload", &self.payload)
+            .finish()
     }
 }
 
@@ -269,8 +303,41 @@ impl ComponentState {
             component_id: component_id.into(),
             sample_index,
             time_s,
-            value: ComponentStateValue::NumericVector(values),
+            value: ComponentStateValue::from_numeric_vector(values),
         }
+    }
+
+    /// Build a component-state sample over an arbitrary typed payload.
+    pub fn new<T>(
+        channel: StateChannel,
+        component_id: impl Into<String>,
+        sample_index: usize,
+        time_s: f64,
+        value: T,
+    ) -> Self
+    where
+        T: Any + Send + Sync + fmt::Debug,
+    {
+        Self {
+            channel,
+            component_id: component_id.into(),
+            sample_index,
+            time_s,
+            value: ComponentStateValue::new(value),
+        }
+    }
+
+    /// Concrete Rust payload type name for this component state sample.
+    pub fn payload_type_name(&self) -> &'static str {
+        self.value.payload_type_name()
+    }
+
+    /// Borrow the component-state payload as a concrete type, when it matches.
+    pub fn payload<T>(&self) -> Option<&T>
+    where
+        T: Any,
+    {
+        self.value.payload::<T>()
     }
 
     /// Borrow the numeric vector payload, when this component state is vector-valued.
@@ -635,5 +702,55 @@ impl SimulationStateSnapshot {
     /// Iterate object ids present in this barrier snapshot.
     pub fn object_ids(&self) -> impl Iterator<Item = &str> {
         self.objects.keys().map(String::as_str)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct SensorState {
+        sample_count: usize,
+        healthy: bool,
+    }
+
+    #[test]
+    fn component_state_accepts_typed_payloads() {
+        let state = ComponentState::new(
+            StateChannel::Diagnostics,
+            "sensor",
+            7,
+            12.5,
+            SensorState {
+                sample_count: 3,
+                healthy: true,
+            },
+        );
+
+        assert_eq!(state.component_id, "sensor");
+        assert_eq!(state.sample_index, 7);
+        assert_eq!(state.time_s, 12.5);
+        assert_eq!(state.numeric_vector_values(), None);
+        assert_eq!(
+            state.payload::<SensorState>(),
+            Some(&SensorState {
+                sample_count: 3,
+                healthy: true,
+            })
+        );
+        assert!(state.payload_type_name().contains("SensorState"));
+    }
+
+    #[test]
+    fn vector_component_state_still_round_trips_through_generic_payload() {
+        let state =
+            ComponentState::numeric_vector(StateChannel::Attitude, "adcs", 1, 2.0, vec![1.0, 2.0]);
+
+        assert_eq!(state.numeric_vector_values(), Some(&[1.0, 2.0][..]));
+        assert_eq!(
+            state.payload::<Vec<f64>>().map(Vec::as_slice),
+            Some(&[1.0, 2.0][..])
+        );
     }
 }
