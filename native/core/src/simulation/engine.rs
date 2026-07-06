@@ -5,12 +5,12 @@
 //! the public [`SimulationRun`](super::SimulationRun) is assembled from those
 //! stores after all lanes complete.
 
-use std::{sync::Arc, time::Instant};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use rayon::prelude::*;
 
 use super::{
-    AdcsComponentConfig, SimulatedObjectId, SimulationRun, SimulationSpec,
+    AdcsComponentConfig, RpoComponentConfig, SimulatedObjectId, SimulationRun, SimulationSpec,
     SpacecraftComponentConfig, SpacecraftRun,
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ObjectStateStore,
@@ -25,10 +25,7 @@ use crate::{
             PreparedPropagation, PropagationOptions, PropagationRequest, PropagationResponse,
             PropagationService,
         },
-        rpo::{
-            RpoSimulationRequest,
-            simulation::{RpoComponentCompiler, RpoLaneRuntime},
-        },
+        rpo::simulation::{RpoComponentCompiler, RpoLaneRuntime},
     },
     mission::{
         scenario::ScenarioSpec,
@@ -80,13 +77,13 @@ impl SimulationClock {
                             &samples_s,
                         )?;
                     }
-                    SpacecraftComponentConfig::Rpo(request) => {
+                    SpacecraftComponentConfig::Rpo(config) => {
                         record_component_clock(
                             &mut control_grid,
                             component.id(),
-                            request.t_start_s,
-                            request.control_dt_s,
-                            request.tick_count,
+                            config.t_start_s(samples_s[0]),
+                            config.control_dt_s(),
+                            config.tick_count(),
                             &samples_s,
                         )?;
                     }
@@ -480,9 +477,18 @@ struct RpoComponent {
 impl RpoComponent {
     fn prepare(
         component_id: String,
-        request: RpoSimulationRequest,
+        config: RpoComponentConfig,
+        spacecraft: &Spacecraft,
+        initial_state: &SpacecraftState,
+        catalog: &ObjectSourceCatalog,
         clock: &SimulationClock,
     ) -> LeibnizResult<Self> {
+        let target = config
+            .target_object_id()
+            .and_then(|id| catalog.get(id.as_str()))
+            .map(|target| (&target.spacecraft, &target.initial_state));
+        let request =
+            config.compile_request(spacecraft, initial_state, target, clock.t_start_s())?;
         let control_dt_s = request.control_dt_s;
         let tick_count = request.tick_count;
         clock.require_component_grid("RPO", request.t_start_s, control_dt_s, tick_count)?;
@@ -564,6 +570,39 @@ pub struct SpacecraftLane {
     state: ObjectStateStore,
 }
 
+#[derive(Debug, Clone)]
+struct ObjectSourceSnapshot {
+    spacecraft: Spacecraft,
+    initial_state: SpacecraftState,
+}
+
+#[derive(Debug, Clone)]
+struct ObjectSourceCatalog {
+    objects: BTreeMap<String, ObjectSourceSnapshot>,
+}
+
+impl ObjectSourceCatalog {
+    fn new(spacecraft: &[super::SimulatedSpacecraft]) -> Self {
+        let objects = spacecraft
+            .iter()
+            .map(|object| {
+                (
+                    object.id().as_str().to_string(),
+                    ObjectSourceSnapshot {
+                        spacecraft: object.spacecraft().clone(),
+                        initial_state: object.initial_state().clone(),
+                    },
+                )
+            })
+            .collect();
+        Self { objects }
+    }
+
+    fn get(&self, id: &str) -> Option<&ObjectSourceSnapshot> {
+        self.objects.get(id)
+    }
+}
+
 impl SpacecraftLane {
     fn from_object(
         index: usize,
@@ -571,6 +610,7 @@ impl SpacecraftLane {
         scenario: Arc<Validated<ScenarioSpec>>,
         options: PropagationOptions,
         clock: &SimulationClock,
+        catalog: &ObjectSourceCatalog,
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
         let (id, spacecraft, initial_state, component_specs) = object.into_parts();
@@ -599,10 +639,13 @@ impl SpacecraftLane {
                         clock,
                     )?));
                 }
-                SpacecraftComponentConfig::Rpo(request) => {
+                SpacecraftComponentConfig::Rpo(config) => {
                     components.push(Box::new(RpoComponent::prepare(
                         component_id,
-                        request,
+                        config,
+                        &spacecraft,
+                        &initial_state,
+                        catalog,
                         clock,
                     )?));
                 }
@@ -677,6 +720,7 @@ impl SimulationEngine {
             let started = Instant::now();
             let (scenario, spacecraft, options) = spec.into_inner().into_parts();
             let clock = SimulationClock::from_options_and_spacecraft(&options, &spacecraft)?;
+            let catalog = ObjectSourceCatalog::new(&spacecraft);
             let lanes = spacecraft
                 .into_iter()
                 .enumerate()
@@ -687,6 +731,7 @@ impl SimulationEngine {
                         scenario.clone(),
                         options.clone(),
                         &clock,
+                        &catalog,
                         ctx,
                     )
                 })
