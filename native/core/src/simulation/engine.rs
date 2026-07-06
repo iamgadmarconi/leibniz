@@ -10,17 +10,15 @@ use std::{sync::Arc, time::Instant};
 use rayon::prelude::*;
 
 use super::{
-    SimulatedObjectId, SimulationRun, SimulationSpec, SpacecraftComponentConfig, SpacecraftRun,
+    AdcsComponentConfig, SimulatedObjectId, SimulationRun, SimulationSpec,
+    SpacecraftComponentConfig, SpacecraftRun,
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ObjectStateStore,
         SimulationComponent, SimulationPhase, SimulationTick, StateChannel, StateUnitOfWork,
     },
 };
 use crate::{
-    adcs::{
-        AocsSimulationRequest,
-        simulation::{AocsComponentCompiler, AocsLaneRuntime},
-    },
+    adcs::simulation::{AocsComponentCompiler, AocsLaneRuntime},
     dynamics::{
         maneuvers::types::ManeuverPlan,
         propagation::{
@@ -72,13 +70,13 @@ impl SimulationClock {
         for object in spacecraft {
             for component in object.components() {
                 match component.config() {
-                    SpacecraftComponentConfig::Adcs(request) => {
+                    SpacecraftComponentConfig::Adcs(config) => {
                         record_component_clock(
                             &mut control_grid,
                             component.id(),
-                            request.t_start_s,
-                            request.control_dt_s,
-                            request.tick_count,
+                            config.t_start_s(samples_s[0]),
+                            config.control_dt_s(),
+                            config.tick_count(),
                             &samples_s,
                         )?;
                     }
@@ -401,9 +399,12 @@ struct AdcsComponent {
 impl AdcsComponent {
     fn prepare(
         component_id: String,
-        request: AocsSimulationRequest,
+        config: AdcsComponentConfig,
+        spacecraft: &Spacecraft,
+        initial_state: &SpacecraftState,
         clock: &SimulationClock,
     ) -> LeibnizResult<Self> {
+        let request = config.compile_request(spacecraft, initial_state, clock.t_start_s())?;
         let control_dt_s = request.control_dt_s;
         let tick_count = request.tick_count;
         clock.require_component_grid("ADCS", request.t_start_s, control_dt_s, tick_count)?;
@@ -589,10 +590,12 @@ impl SpacecraftLane {
                         ctx,
                     )?));
                 }
-                SpacecraftComponentConfig::Adcs(request) => {
+                SpacecraftComponentConfig::Adcs(config) => {
                     components.push(Box::new(AdcsComponent::prepare(
                         component_id,
-                        request,
+                        config,
+                        &spacecraft,
+                        &initial_state,
                         clock,
                     )?));
                 }
