@@ -16,16 +16,14 @@ init_spice()
 
 import math
 
-from leibniz.api import Context, Propagator, Scenario, Spacecraft, SpacecraftState
+from leibniz.api import Context, IntegratorConfig, Scenario, Spacecraft, SpacecraftState, run_simulation
 from leibniz.api.dynamics.elements import CartesianElements, to_keplerian
-from leibniz.api.dynamics.propagator import IntegratorConfig
 
 ctx = Context()
 earth = ctx.bodies().get("earth")
 R = earth.radius_km
 mu = earth.mu
 
-propagator = Propagator(config=IntegratorConfig(rtol=1e-12, atol=1e-12))
 T_DAYS = 7
 T_SEC = T_DAYS * 86400
 N_PTS = 3000
@@ -35,8 +33,14 @@ def propagate_and_convert(scenario, state_vec, label):
     """Propagate and return times (days) + Keplerian element arrays."""
     sc = Spacecraft(label, mass_kg=1000, area_m2=20, cd=2.2, cr=1.2)
     st = SpacecraftState.translational(state_vec, epoch=0.0)
-    res = propagator.propagate(scenario, sc, st, time_span=(0, T_SEC), num_points=N_PTS, ctx=ctx)
-    traj = res.trajectory
+    traj = run_simulation(
+        scenario,
+        [(sc, st)],
+        time_span=(0, T_SEC),
+        num_points=N_PTS,
+        ctx=ctx,
+        config=IntegratorConfig(rtol=1e-12, atol=1e-12),
+    )[label].trajectory
     t_days = np.array(traj.times) / 86400.0
     sma, ecc, inc, raan = [], [], [], []
     for s in traj.states:
@@ -202,8 +206,15 @@ for scen, label, color in [
 ]:
     sc = Spacecraft(label, mass_kg=1000, area_m2=20, cd=2.2, cr=1.2)
     st = SpacecraftState.translational(state_leo, epoch=0.0)
-    res = propagator.propagate(scen, sc, st, time_span=(0, 86400), num_points=1000, ctx=ctx)
-    pos = np.array([s[:3] for s in res.trajectory.states])
+    traj = run_simulation(
+        scen,
+        [(sc, st)],
+        time_span=(0, 86400),
+        num_points=1000,
+        ctx=ctx,
+        config=IntegratorConfig(rtol=1e-12, atol=1e-12),
+    )[label].trajectory
+    pos = np.array([s[:3] for s in traj.states])
     ax3.plot(pos[:, 0], pos[:, 1], pos[:, 2], color=color, lw=0.6, label=label, alpha=0.8)
 
 ax3.set_xlabel("X (km)")

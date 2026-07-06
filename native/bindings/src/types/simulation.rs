@@ -31,7 +31,10 @@ use crate::{
             spacecraft::{PySpacecraftSpec, PySpacecraftState},
         },
         rpo::result::PyRpoResult,
-        runtime::result::ManeuverExecutionReport,
+        runtime::result::{
+            AccelerationDiagnostics, ManeuverExecutionReport, PyCacheStats, PyEventOutcome,
+            PyProviderCacheStats,
+        },
     },
 };
 
@@ -142,7 +145,11 @@ impl SimulationSpacecraft {
 pub struct SpacecraftSimulationResult {
     pub(crate) id: String,
     pub(crate) trajectory: Trajectory,
+    pub(crate) event: Option<PyEventOutcome>,
     pub(crate) maneuver_report: Option<ManeuverExecutionReport>,
+    pub(crate) accel_diagnostics: Option<AccelerationDiagnostics>,
+    pub(crate) provider_cache_stats: Option<PyProviderCacheStats>,
+    pub(crate) egm_cache_stats: Option<PyCacheStats>,
     pub(crate) adcs: Option<PyAdcsResult>,
     pub(crate) rpo: Option<PyRpoResult>,
 }
@@ -160,8 +167,28 @@ impl SpacecraftSimulationResult {
     }
 
     #[getter]
+    fn event(&self) -> Option<PyEventOutcome> {
+        self.event.clone()
+    }
+
+    #[getter]
     fn maneuver_report(&self) -> Option<ManeuverExecutionReport> {
         self.maneuver_report.clone()
+    }
+
+    #[getter]
+    fn accel_diagnostics(&self) -> Option<AccelerationDiagnostics> {
+        self.accel_diagnostics.clone()
+    }
+
+    #[getter]
+    fn provider_cache_stats(&self) -> Option<PyProviderCacheStats> {
+        self.provider_cache_stats.clone()
+    }
+
+    #[getter]
+    fn egm_cache_stats(&self) -> Option<PyCacheStats> {
+        self.egm_cache_stats
     }
 
     #[getter]
@@ -180,28 +207,66 @@ impl SpacecraftSimulationResult {
         }
     }
 
+    #[getter]
+    fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let components = PyDict::new(py);
+        if let Some(adcs) = &self.adcs {
+            components.set_item("adcs", Py::new(py, adcs.clone())?)?;
+        }
+        if let Some(rpo) = &self.rpo {
+            components.set_item("rpo", Py::new(py, rpo.clone())?)?;
+        }
+        Ok(components)
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
+        let components = PyDict::new(py);
         d.set_item("id", self.id.clone())?;
         let trajectory = Py::new(py, self.trajectory.clone())?;
         d.set_item("trajectory", trajectory.bind(py).call_method0("to_dict")?)?;
+        if let Some(event) = &self.event {
+            d.set_item("event", event.to_dict(py)?)?;
+        } else {
+            d.set_item("event", py.None())?;
+        }
         if let Some(report) = &self.maneuver_report {
             d.set_item("maneuver_report", report.to_dict(py)?)?;
         } else {
             d.set_item("maneuver_report", py.None())?;
         }
+        if let Some(diag) = &self.accel_diagnostics {
+            d.set_item("accel_diagnostics", diag.to_dict(py)?)?;
+        } else {
+            d.set_item("accel_diagnostics", py.None())?;
+        }
+        if let Some(stats) = &self.provider_cache_stats {
+            d.set_item("provider_cache_stats", stats.to_dict(py)?)?;
+        } else {
+            d.set_item("provider_cache_stats", py.None())?;
+        }
+        if let Some(stats) = &self.egm_cache_stats {
+            d.set_item("egm_cache_stats", stats.to_dict(py)?)?;
+        } else {
+            d.set_item("egm_cache_stats", py.None())?;
+        }
         if let Some(adcs) = &self.adcs {
             let adcs = Py::new(py, adcs.clone())?;
-            d.set_item("adcs", adcs.bind(py).call_method0("to_dict")?)?;
+            let value = adcs.bind(py).call_method0("to_dict")?;
+            d.set_item("adcs", &value)?;
+            components.set_item("adcs", value)?;
         } else {
             d.set_item("adcs", py.None())?;
         }
         if let Some(rpo) = &self.rpo {
             let rpo = Py::new(py, rpo.clone())?;
-            d.set_item("rpo", rpo.bind(py).call_method0("to_dict")?)?;
+            let value = rpo.bind(py).call_method0("to_dict")?;
+            d.set_item("rpo", &value)?;
+            components.set_item("rpo", value)?;
         } else {
             d.set_item("rpo", py.None())?;
         }
+        d.set_item("components", components)?;
         Ok(d)
     }
 
@@ -219,10 +284,20 @@ impl SpacecraftSimulationResult {
         Ok(Self {
             id: run.id().as_str().to_string(),
             trajectory: Trajectory::from_core(run.trajectory().clone())?,
+            event: run.event().cloned().map(PyEventOutcome::from_core),
             maneuver_report: run
                 .maneuver_report()
                 .cloned()
                 .map(ManeuverExecutionReport::from_core),
+            accel_diagnostics: run
+                .accel_diagnostics()
+                .cloned()
+                .map(AccelerationDiagnostics::from_core),
+            provider_cache_stats: run
+                .provider_cache_stats()
+                .cloned()
+                .map(PyProviderCacheStats::from_core),
+            egm_cache_stats: run.egm_cache_stats().cloned().map(PyCacheStats::from_core),
             adcs: run.adcs().cloned().map(PyAdcsResult::from_response),
             rpo: run.rpo().cloned().map(PyRpoResult::from_response),
         })

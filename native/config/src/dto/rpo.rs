@@ -1,7 +1,7 @@
-//! The single FROZEN RPO transport schema (owned by the
-//! rpo-config-transport package): every JSON `simulate-rpo` spec — CLI,
-//! Python bindings, and golden tests alike — is lowered through this
-//! module and nowhere else.
+//! The single RPO component transport schema. RPO no longer has a public
+//! standalone simulation operation; JSON RPO component blocks embedded under
+//! unified `simulate.spacecraft[]` entries and Python builder specs are
+//! lowered through this module and nowhere else.
 //!
 //! House rules (mirroring `dto/adcs.rs`): DTOs derive `Deserialize` with
 //! `deny_unknown_fields`, do only string/shape parsing, and delegate ALL
@@ -19,7 +19,7 @@
 //!   no attitude-only arm — the initial chaser state is RELATIVE to the
 //!   target in target LVLH and the truth base derives from the frozen
 //!   single-mu decision (`target.mu_km3_s2`).
-//! - The FSW block reuses the `simulate-adcs` sub-DTOs but has NO guidance
+//! - The FSW block reuses the ADCS component sub-DTOs but has NO guidance
 //!   timeline: per-phase attitude modes come from `phases[i].attitude`.
 
 use native_core::{
@@ -56,8 +56,7 @@ use crate::{
 
 // ── Top-level spec ───────────────────────────────────────────────────────────
 
-/// Top-level mirror DTO for the `simulate-rpo` operation spec (FROZEN
-/// JSON schema).
+/// Full RPO mirror DTO used by the RPO component builder.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -87,7 +86,7 @@ pub struct RpoSimulationDto {
     /// behavior exactly).
     #[serde(default)]
     pub burn_model: Option<BurnModelDto>,
-    /// Run controls (span, integrator, seed) — REUSED `simulate-adcs`
+    /// Run controls (span, integrator, seed) — reused ADCS component
     /// shape (`dto/adcs.rs::RunDto`).
     pub run: RunDto,
 }
@@ -211,24 +210,24 @@ pub struct DockingPortDto {
 
 /// Chaser vehicle configuration: spacecraft (with the required `attitude`
 /// subsystem), initial state relative to the target, disturbance torques,
-/// and the FSW stack (REUSED `simulate-adcs` shapes).
+/// and the FSW stack (reused ADCS component shapes).
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RpoChaserDto {
-    /// Spacecraft description; `simulate-rpo` REQUIRES the `attitude`
+    /// Spacecraft description; the RPO component requires the `attitude`
     /// subsystem block to be present.
     pub spacecraft: SpacecraftDto,
     /// Initial chaser state relative to the target plus attitude.
     pub initial_state: ChaserInitialStateDto,
     /// Carry a live mass state on the coupled truth: sets the layout's
     /// `has_mass` and seeds `mass0_kg = spacecraft.mass_kg` (the ONLY mass
-    /// source in this schema, mirroring the `simulate-adcs` `carry_mass`
+    /// source in this schema, mirroring the ADCS component `carry_mass`
     /// rule); required for an RCS suite (mass flow coupling).
     #[serde(default)]
     pub carry_mass: bool,
-    /// Environmental disturbance torque configurations (REUSED
-    /// `simulate-adcs` shape).
+    /// Environmental disturbance torque configurations (reused ADCS
+    /// component shape).
     #[serde(default)]
     pub torques: Vec<TorqueConfigDto>,
     /// TRUTH-side magnetic field the magnetorquers physically actuate
@@ -239,7 +238,7 @@ pub struct RpoChaserDto {
     /// defaults to no sun, no field, no eclipse.
     #[serde(default)]
     pub environment: Option<EnvironmentDto>,
-    /// Flight-software configuration (REUSED `simulate-adcs` sub-shapes;
+    /// Flight-software configuration (reused ADCS component sub-shapes;
     /// NO guidance timeline — the RPO sequencer drives per-phase attitude
     /// modes from `phases[i].attitude`).
     pub fsw: RpoFswDto,
@@ -305,7 +304,7 @@ pub struct ChaserInitialStateDto {
     pub wheel_momenta0_nms: Option<Vec<f64>>,
 }
 
-/// Chaser flight-software configuration: the `simulate-adcs` FSW surface
+/// Chaser flight-software configuration: the ADCS component FSW surface
 /// minus the guidance timeline (per-phase attitude modes live on the
 /// phases) — mirrors `RpoChaserConfig` field-for-field.
 #[derive(Debug, Clone, Deserialize)]
@@ -327,7 +326,7 @@ pub struct RpoFswDto {
     pub slew: Option<SlewDto>,
     /// CMG steering allocator (selects the CMG cluster as the primary
     /// torque actuator). Canonical field name shared with the
-    /// `simulate-adcs` FSW surface (mirrors the core `CmgSteeringConfig`).
+    /// ADCS component FSW surface (mirrors the core `CmgSteeringConfig`).
     #[serde(default)]
     pub cmg_steering: Option<CmgSteeringDto>,
     /// Wheel momentum manager (MTQ/RCS desaturation).
@@ -347,7 +346,7 @@ pub struct RpoPhaseDto {
     /// Translational guidance active during the phase.
     pub translational: TranslationalGuidanceDto,
     /// Attitude guidance mode active during the phase (REUSED
-    /// `simulate-adcs` shape, `dto/adcs.rs::GuidanceModeDto`, including
+    /// ADCS component shape, `dto/adcs.rs::GuidanceModeDto`, including
     /// the M9 `target_pointing` / `port_alignment` variants).
     pub attitude: GuidanceModeDto,
     /// Exit rules; the phase exits when ANY rule is satisfied. Empty means
@@ -893,10 +892,10 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
 
     // ── Chaser spacecraft / attitude hardware ──
     // The spacecraft's physical properties lower through the core validated
-    // constructor exactly as propagate and simulate-adcs do; the constructed
-    // value is discarded (carry_mass reads mass_kg below), but the
-    // validation GATE must be consistent across every operation sharing the
-    // one `SpacecraftDto`.
+    // constructor exactly as unified simulation spacecraft lowering does; the
+    // constructed value is discarded (carry_mass reads mass_kg below), but the
+    // validation GATE must be consistent across every component sharing the one
+    // `SpacecraftDto`.
     PhysicalProperties::new(
         dto.chaser.spacecraft.mass_kg,
         dto.chaser.spacecraft.area_m2,
@@ -906,7 +905,7 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
     .map_err(|e| CliError::from(e).at("/spec/chaser/spacecraft"))?;
     let attitude = dto.chaser.spacecraft.attitude.as_ref().ok_or_else(|| {
         CliError::validation(
-            "simulate-rpo requires chaser.spacecraft.attitude (mass properties \
+            "RPO component requires chaser.spacecraft.attitude (mass properties \
              plus actuator/sensor hardware specs)",
         )
         .at("/spec/chaser/spacecraft")
@@ -925,7 +924,7 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
     let wheel_count = subsystem.reaction_wheels().len();
     let gimbal_count = subsystem.cmgs().len();
     let (wheel_count_u8, gimbal_count_u8) =
-        wheel_gimbal_u8_guard(wheel_count, gimbal_count, "simulate-rpo", attitude_path)?;
+        wheel_gimbal_u8_guard(wheel_count, gimbal_count, "RPO component", attitude_path)?;
 
     // The chaser truth is ALWAYS coupled orbit+attitude 6DOF; carry_mass
     // seeds the live mass state from `spacecraft.mass_kg` (the ONLY mass
@@ -939,7 +938,7 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
 
     // Truth-side magnetic field pairing surfaced at the field's own path
     // (the actuator-suite validation enforces the same rule with a
-    // suite-relative message). Shared with `simulate-adcs`.
+    // suite-relative message). Shared with the ADCS component.
     let truth_magnetic_field = magnetorquer_field_pairing_check(
         !subsystem.magnetorquers().is_empty(),
         dto.chaser.truth_magnetic_field.as_ref(),
@@ -972,7 +971,7 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
     // ── FSW stack ──
     // RPO has NO guidance timeline (per-phase modes drive attitude); the
     // rest of the FSW surface lowers through the shared helper, the SAME
-    // path `simulate-adcs` takes.
+    // path the ADCS component takes.
     let fsw = &dto.chaser.fsw;
     let (estimator, controller, allocator, slew, cmg_allocator, momentum_manager) =
         fsw_common_into_core(
@@ -1259,8 +1258,15 @@ mod tests {
 
     /// The canonical example spec (the envelope's `spec` member).
     fn example_spec() -> Value {
-        let envelope = crate::operations::rpo::example();
-        envelope["spec"].clone()
+        crate::operations::rpo::example()
+    }
+
+    fn validate_rpo_request_spec(spec: Value) -> Result<(), crate::error::CliError> {
+        let request = rpo_request_from_value(spec)?;
+        request
+            .validate()
+            .map(|_| ())
+            .map_err(|e| crate::error::CliError::from(e).at("/spec"))
     }
 
     #[test]
@@ -1712,10 +1718,9 @@ mod tests {
     }
 
     /// Validate/run parity: an Abort-policy safety condition without a
-    /// declared abort phase fails the registry validate path (the core
-    /// cross-field rule surfaces through the operation's validate).
+    /// declared abort phase fails the request validation path.
     #[test]
-    fn abort_policy_condition_without_abort_phase_fails_registry_validate() {
+    fn abort_policy_condition_without_abort_phase_fails_request_validate() {
         let mut spec = example_spec();
         spec["safety"] = json!({
             "conditions": [{
@@ -1728,7 +1733,7 @@ mod tests {
             spec.get("abort").is_none(),
             "the example must not declare an abort block for this test",
         );
-        let err = crate::registry::validate("simulate-rpo", spec)
+        let err = validate_rpo_request_spec(spec)
             .expect_err("Abort-policy condition without abort_phase_index rejected");
         assert_eq!(err.kind, ErrorKind::Validation);
         assert!(

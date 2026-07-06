@@ -59,7 +59,7 @@ Every run — whether via `run` or a domain subcommand — is an
 ```json
 {
   "schema_version": "1",
-  "operation": "propagate",
+  "operation": "simulate",
   "spec": { "...operation-specific..." },
   "output": { "include": null, "trajectory_format": null }
 }
@@ -72,7 +72,7 @@ Every run — whether via `run` or a domain subcommand — is an
 - `output` — optional output shaping (`include` field allow-list;
   `trajectory_format` hint). Defaults to no shaping.
 
-The domain subcommands (`propagate`, `transfer`, `cr3bp`, …) read a bare
+The domain subcommands (`simulate`, `transfer`, `cr3bp`, …) read a bare
 **spec** file and construct the envelope for you with the right `operation`
 name. The `run` subcommand reads a **full envelope**.
 
@@ -81,7 +81,7 @@ name. The `run` subcommand reads a **full envelope**.
 Successful results carry `"ok": true` plus the result payload, e.g.:
 
 ```json
-{ "ok": true, "operation": "propagate", "trajectory": { "...": "..." } }
+{ "ok": true, "operation": "simulate", "spacecraft": [{ "...": "..." }] }
 ```
 
 Streaming operations (porkchop grids, ground tracks, family continuation, …)
@@ -129,7 +129,7 @@ Each reads a spec file path, or `-` for stdin.
 | Command | Operation(s) |
 | --- | --- |
 | `leibniz run <file\|->` | Any operation (reads a full envelope). |
-| `leibniz propagate <file>` | `propagate` |
+| `leibniz simulate <file>` | `simulate` |
 | `leibniz transfer <file>` | `transfer-*`, selected by the spec's `type` field (`lambert`, `porkchop`, `flyby`, `tisserand`, `mga_enumeration`, `mga_named`, `mga_propagation`, `manifold`). |
 | `leibniz cr3bp <sub> <file>` | `cr3bp-<sub>` (e.g. `cr3bp libration-points`, `cr3bp manifold`). |
 | `leibniz access <file>` | `access` |
@@ -188,7 +188,7 @@ an appropriate backend).
 
 | Operation | Domain | Needs SPICE |
 | --- | --- | --- |
-| `propagate` | propagation | no |
+| `simulate` | simulation | no |
 | `transfer-lambert` | transfer | no |
 | `transfer-porkchop` | transfer | yes |
 | `transfer-mga-enumeration` | transfer | no |
@@ -224,16 +224,16 @@ the catalog and return a structured `unsupported` error from `run`/`validate`:
 
 - **Finite burns.** Maneuver plans support **impulsive** burns as plain data.
   Finite burns carry an `Arc<dyn GuidanceLaw>` that is not serializable; the
-  `propagate` handler rejects finite-burn specs as `unsupported` in v1.
-  Impulsive burns are always supported.
+  unified `simulate` transport rejects finite-burn specs as `unsupported` in
+  v1. Impulsive burns are always supported.
 
 ## Examples
 
 ```sh
-# Discover, then run a two-body LEO propagation on the analytic backend.
-leibniz example propagate > prop.json
-leibniz validate prop.json          # {"ok":true,"valid":true}
-leibniz run prop.json               # {"ok":true,"operation":"propagate","trajectory":{...}}
+# Discover, then run a two-body LEO simulation on the analytic backend.
+leibniz example simulate > sim.json
+leibniz validate sim.json           # {"ok":true,"valid":true}
+leibniz run sim.json                # {"ok":true,"operation":"simulate","spacecraft":[...]}
 
 # Solve a Lambert transfer from a bare spec via the domain subcommand.
 leibniz example transfer-lambert | jq .spec > lambert.json

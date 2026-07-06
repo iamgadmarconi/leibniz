@@ -14,8 +14,8 @@ import numpy as np
 
 class AdcsResult:
     """Closed-loop AOCS simulation result (wraps the native
-    ``PyAdcsResult`` returned by ``simulate_adcs``, and carried on each
-    successful ``simulate_adcs_batch`` item's ``result``).
+    ``PyAdcsResult`` carried by unified ``SimulationRun`` nested ADCS
+    results).
 
     Array properties allocate NumPy arrays on access via the binding
     getters. Per-wheel channels are ``n x wheel_count`` matrices; optional

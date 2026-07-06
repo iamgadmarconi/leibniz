@@ -2,7 +2,7 @@
 //!
 //! Subcommands either run a JSON [`OperationEnvelope`](leibniz_config::OperationEnvelope)
 //! directly (`run`) or build one with a fixed operation name from a spec file
-//! (`simulate`, `propagate`, `transfer`, `cr3bp`, …). Output goes to stdout as pure machine
+//! (`simulate`, `transfer`, `cr3bp`, …). Output goes to stdout as pure machine
 //! JSON; a human summary and logs go to stderr. On any error the error envelope
 //! is printed to stdout and the process exits with the mapped exit code.
 
@@ -67,21 +67,6 @@ enum Command {
         /// Spec JSON path, or `-` for stdin.
         file: String,
     },
-    /// Propagate a spacecraft state (operation `propagate`).
-    Propagate {
-        /// Spec JSON path, or `-` for stdin.
-        file: String,
-    },
-    /// Run a simulate-adcs operation from a JSON spec file
-    Adcs {
-        /// Spec JSON path, or `-` for stdin.
-        file: String,
-    },
-    /// Run a simulate-rpo operation from a JSON spec file
-    Rpo {
-        /// Spec JSON path, or `-` for stdin.
-        file: String,
-    },
     /// Run an assess-payload operation from a JSON spec file
     Assess {
         /// Spec JSON path, or `-` for stdin.
@@ -111,10 +96,9 @@ enum Command {
         /// Spec JSON path, or `-` for stdin.
         file: String,
     },
-    /// Run a comms operation (`comms-<sub>`, e.g. `link-budget`;
-    /// `simulate` maps to `simulate-comms`).
+    /// Run a comms analysis operation (`comms-<sub>`, e.g. `link-budget`).
     Comms {
-        /// Sub-operation (e.g. `link-budget`, `contacts`, `simulate`).
+        /// Sub-operation (e.g. `link-budget`, `contacts`, `schedule`).
         sub: String,
         /// Spec JSON path, or `-` for stdin.
         file: String,
@@ -258,18 +242,6 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let env = envelope_from_spec("simulate".to_string(), file)?;
             run_envelope(cli, env, format)
         }
-        Command::Propagate { file } => {
-            let env = envelope_from_spec("propagate".to_string(), file)?;
-            run_envelope(cli, env, format)
-        }
-        Command::Adcs { file } => {
-            let env = envelope_from_spec("simulate-adcs".to_string(), file)?;
-            run_envelope(cli, env, format)
-        }
-        Command::Rpo { file } => {
-            let env = envelope_from_spec("simulate-rpo".to_string(), file)?;
-            run_envelope(cli, env, format)
-        }
         Command::Assess { file } => {
             let env = envelope_from_spec("assess-payload".to_string(), file)?;
             run_envelope(cli, env, format)
@@ -307,14 +279,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             run_envelope(cli, env, format)
         }
         Command::Comms { sub, file } => {
-            // `simulate` -> simulate-comms (the catalog name is not
-            // comms-prefixed, mirroring the coverage `ground-track` case);
-            // everything else maps to comms-<sub>.
-            let operation = if sub == "simulate" {
-                "simulate-comms".to_string()
-            } else {
-                format!("comms-{sub}")
-            };
+            let operation = format!("comms-{sub}");
             let env = envelope_from_spec(operation, file)?;
             run_envelope(cli, env, format)
         }

@@ -85,7 +85,8 @@ fn transition_dict<'py>(
     Ok(entry)
 }
 
-/// Closed-loop RPO simulation result (returned by `simulate_rpo`).
+/// Closed-loop RPO simulation result carried by unified simulation
+/// per-spacecraft outputs.
 #[pyclass(frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub(crate) struct PyRpoResult {

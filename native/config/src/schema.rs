@@ -143,8 +143,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn propagate_schema_is_draft_2020_12_object() {
-        let schema = schema_for(Some("propagate")).expect("propagate schema");
+    fn simulate_schema_is_draft_2020_12_object() {
+        let schema = schema_for(Some("simulate")).expect("simulate schema");
         let obj = schema.as_object().expect("schema is an object");
         assert_eq!(obj["$schema"], DRAFT_2020_12);
         assert_eq!(obj["type"], "object");
@@ -154,11 +154,15 @@ mod tests {
             "legacy key must be renamed"
         );
         assert!(obj.contains_key("$defs"), "expected $defs map");
-        // The top-level spec requires the four core sections.
+        // The top-level spec requires the unified simulation sections.
         let props = obj["properties"].as_object().expect("properties");
-        for key in ["spacecraft", "initial_state", "scenario", "options"] {
+        for key in ["spacecraft", "scenario", "options"] {
             assert!(props.contains_key(key), "missing property {key}");
         }
+        assert!(
+            !props.contains_key("initial_state"),
+            "unified simulate schema must not expose the old scalar propagate state root"
+        );
     }
 
     #[test]
@@ -254,7 +258,7 @@ mod tests {
     fn refs_point_at_defs() {
         // Ensure `$ref`s use the `#/$defs/` path so they resolve against the
         // renamed map.
-        let schema = schema_for(Some("propagate")).expect("propagate schema");
+        let schema = schema_for(Some("simulate")).expect("simulate schema");
         let text = serde_json::to_string(&schema).unwrap();
         assert!(!text.contains("#/definitions/"), "no legacy ref paths");
     }

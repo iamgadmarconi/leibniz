@@ -157,23 +157,16 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<comms::specs::LinkSelection>()?;
     m.add_class::<comms::specs::RfPropagation>()?;
     m.add_class::<comms::specs::AttitudeTelemetry>()?;
-    m.add_class::<comms::specs::Recorder>()?;
-    m.add_class::<comms::specs::DataGeneration>()?;
     m.add_class::<comms::specs::ScheduleSpacecraft>()?;
     m.add_class::<comms::modem::TrackingLimits>()?;
     m.add_class::<comms::modem::Acm>()?;
     m.add_class::<comms::modem::Modem>()?;
-    m.add_class::<comms::power::SolarArray>()?;
-    m.add_class::<comms::power::Battery>()?;
-    m.add_class::<comms::power::Loads>()?;
-    m.add_class::<comms::power::PowerSubsystem>()?;
     m.add_class::<comms::results::CommsLinkBudgetResult>()?;
     m.add_class::<comms::results::CommsContactsResult>()?;
     m.add_class::<comms::results::ScheduledContact>()?;
     m.add_class::<comms::results::RejectedOpportunity>()?;
     m.add_class::<comms::results::StationUtilization>()?;
     m.add_class::<comms::results::CommsScheduleResult>()?;
-    m.add_class::<comms::results::CommsSimulationResult>()?;
     Ok(())
 }
 
@@ -236,18 +229,11 @@ mod tests {
             "LinkSelection",
             "RfPropagation",
             "AttitudeTelemetry",
-            "Recorder",
-            "DataGeneration",
             "ScheduleSpacecraft",
             // modem
             "TrackingLimits",
             "Acm",
             "Modem",
-            // power
-            "SolarArray",
-            "Battery",
-            "Loads",
-            "PowerSubsystem",
             // results
             "CommsLinkBudgetResult",
             "CommsContactsResult",
@@ -255,7 +241,6 @@ mod tests {
             "RejectedOpportunity",
             "StationUtilization",
             "CommsScheduleResult",
-            "CommsSimulationResult",
         ];
 
         Python::initialize();

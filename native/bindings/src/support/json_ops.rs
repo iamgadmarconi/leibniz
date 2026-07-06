@@ -1,6 +1,5 @@
 //! SINGLE HOME for the JSON-string operation runner behind the
-//! JSON-marshaled pyfunctions (`assess_payload`,
-//! `simulate_comms_network`): parse the spec string, dispatch the
+//! JSON-marshaled pyfunctions (`assess_payload`): parse the spec string, dispatch the
 //! `leibniz-config` operation runner with the GIL released, and
 //! serialize the output envelope back to a compact JSON string.
 //!

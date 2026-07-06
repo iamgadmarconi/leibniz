@@ -14,10 +14,9 @@
 //!   an absent channel getter returns `None`, never an empty array.
 
 use native_core::comms::{
+    link::{LinkBudgetSamplePoint, LinkBudgetSeries},
     ContactResult, RejectedOpportunity as CoreRejectedOpportunity, Schedule, ScheduleMetrics,
     ScheduledContact as CoreScheduledContact, StationUtilization as CoreStationUtilization,
-    link::{LinkBudgetSamplePoint, LinkBudgetSeries},
-    simulation::CommsSimulationResponse,
 };
 use numpy::PyArray1;
 use pyo3::prelude::*;
@@ -821,236 +820,19 @@ impl CommsScheduleResult {
     }
 }
 
-/// Data-flow simulation result (wraps
-/// `native_core::comms::simulation::CommsSimulationResponse`).
-///
-/// FROZEN conventions: times are absolute TDB `et` seconds past J2000;
-/// volumes bits, rates bit/s; `margin_db = achieved - required`; the
-/// throughput convention integrates `rate * (1 - FER)` over scheduled
-/// INTERSECT link-closed intervals with protocol overhead as a single
-/// efficiency factor. The C7 power channels (`battery_wh`,
-/// `solar_input_w`, `load_w`, `transmit_gated`) follow the core
-/// empty-means-absent convention: `None` when the run carried no power
-/// subsystem.
-#[pyclass(frozen, skip_from_py_object)]
-#[derive(Debug, Clone)]
-pub struct CommsSimulationResult {
-    pub(crate) inner: CommsSimulationResponse,
-}
-
-impl CommsSimulationResult {
-    /// Wrap the core response.
-    pub(crate) fn from_core(inner: CommsSimulationResponse) -> Self {
-        Self { inner }
-    }
-}
-
-#[pymethods]
-impl CommsSimulationResult {
-    /// Sample times, absolute TDB `et` seconds past J2000 (numpy).
-    ///
-    /// Named `times_et_s` like the sibling `CommsLinkBudgetResult` /
-    /// `CommsContactsResult` time channels: the `_et_s` suffix marks an
-    /// ABSOLUTE TDB epoch (a bare `_s` suffix means sim-relative seconds
-    /// elsewhere on this surface, e.g. `DataGeneration.piecewise` steps).
-    /// The core telemetry field keeps its internal `times_s` name.
-    #[getter]
-    fn times_et_s<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        f64_array(py, self.inner.telemetry.times_s.clone())
-    }
-
-    /// Recorder capacity, bits (scalar run-context field).
-    #[getter]
-    fn capacity_bits(&self) -> f64 {
-        self.inner.telemetry.capacity_bits
-    }
-
-    /// Recorder fill at each sample, bits (numpy).
-    #[getter]
-    fn recorder_fill_bits<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        f64_array(py, self.inner.telemetry.recorder_fill_bits.clone())
-    }
-
-    /// Generation rate at each sample, bit/s (numpy).
-    #[getter]
-    fn generation_rate_bps<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        f64_array(py, self.inner.telemetry.generation_rate_bps.clone())
-    }
-
-    /// Downlink (drain) rate at each sample, bit/s (numpy).
-    #[getter]
-    fn downlink_rate_bps<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        f64_array(py, self.inner.telemetry.downlink_rate_bps.clone())
-    }
-
-    /// Link margin at each sample, dB (FROZEN sign:
-    /// `margin_db = achieved - required`) (numpy).
-    #[getter]
-    fn margin_db<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        f64_array(py, self.inner.telemetry.margin_db.clone())
-    }
-
-    /// Drain-gate flag at each sample: window membership on the refined
-    /// contact windows, composed with the C8 schedule gate when a
-    /// schedule was present (numpy bool).
-    #[getter]
-    fn link_closed<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<bool>> {
-        bool_array(py, self.inner.telemetry.link_closed.clone())
-    }
-
-    /// Running total of generated volume, bits (numpy).
-    #[getter]
-    fn cumulative_generated_bits<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        f64_array(py, self.inner.telemetry.cumulative_generated_bits.clone())
-    }
-
-    /// Running total of downlinked volume, bits (numpy).
-    #[getter]
-    fn cumulative_downlinked_bits<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        f64_array(py, self.inner.telemetry.cumulative_downlinked_bits.clone())
-    }
-
-    /// Running total of dropped (overflow) volume, bits (numpy).
-    #[getter]
-    fn cumulative_dropped_bits<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        f64_array(py, self.inner.telemetry.cumulative_dropped_bits.clone())
-    }
-
-    /// Battery energy at each sample, Wh (numpy); `None` when the run
-    /// carried no power subsystem (empty-means-absent).
-    #[getter]
-    fn battery_wh<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
-        let channel = &self.inner.telemetry.battery_wh;
-        if channel.is_empty() {
-            return None;
-        }
-        Some(f64_array(py, channel.clone()))
-    }
-
-    /// Solar input at each sample, W (numpy); `None` when the run
-    /// carried no power subsystem.
-    #[getter]
-    fn solar_input_w<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
-        let channel = &self.inner.telemetry.solar_input_w;
-        if channel.is_empty() {
-            return None;
-        }
-        Some(f64_array(py, channel.clone()))
-    }
-
-    /// Total electrical load at each sample, W (numpy); `None` when the
-    /// run carried no power subsystem.
-    #[getter]
-    fn load_w<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
-        let channel = &self.inner.telemetry.load_w;
-        if channel.is_empty() {
-            return None;
-        }
-        Some(f64_array(py, channel.clone()))
-    }
-
-    /// Whether the transmit gate BLOCKED the drain at each sample
-    /// (numpy bool); `None` when the run carried no power subsystem.
-    #[getter]
-    fn transmit_gated<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<bool>>> {
-        let channel = &self.inner.telemetry.transmit_gated;
-        if channel.is_empty() {
-            return None;
-        }
-        Some(bool_array(py, channel.clone()))
-    }
-
-    /// Grid-quantized maximal runs of power-gated samples as
-    /// `(start_et_s, end_et_s)` tuples (absolute TDB `et` seconds; empty
-    /// when absent or no gating occurred).
-    #[getter]
-    fn transmit_gate_events(&self) -> Vec<(f64, f64)> {
-        self.inner
-            .telemetry
-            .transmit_gate_events
-            .iter()
-            .map(|e| (e.start_et_s, e.end_et_s))
-            .collect()
-    }
-
-    /// RF-feasible contact windows from the underlying search (list of
-    /// the existing `AccessWindow` class; always the RAW windows, even
-    /// when a schedule gate was present).
-    #[getter]
-    fn windows(&self) -> Vec<PyAccessWindow> {
-        self.inner
-            .windows
-            .iter()
-            .cloned()
-            .map(PyAccessWindow::from_core)
-            .collect()
-    }
-
-    /// Total generated volume, bits.
-    #[getter]
-    fn total_generated_bits(&self) -> f64 {
-        self.inner.summary.total_generated_bits
-    }
-
-    /// Total downlinked volume, bits.
-    #[getter]
-    fn total_downlinked_bits(&self) -> f64 {
-        self.inner.summary.total_downlinked_bits
-    }
-
-    /// Total dropped (overflow) volume, bits.
-    #[getter]
-    fn total_dropped_bits(&self) -> f64 {
-        self.inner.summary.total_dropped_bits
-    }
-
-    /// Peak recorder fill, bits.
-    #[getter]
-    fn peak_fill_bits(&self) -> f64 {
-        self.inner.summary.peak_fill_bits
-    }
-
-    /// Recorder fill at the final sample, bits.
-    #[getter]
-    fn final_fill_bits(&self) -> f64 {
-        self.inner.summary.final_fill_bits
-    }
-
-    /// Number of RF-feasible contact windows in the run.
-    #[getter]
-    fn pass_count(&self) -> usize {
-        self.inner.summary.pass_count
-    }
-
-    /// Number of samples in the marched series.
-    #[getter]
-    fn sample_count(&self) -> usize {
-        self.inner.summary.sample_count
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "CommsSimulationResult(samples={}, passes={})",
-            self.inner.summary.sample_count, self.inner.summary.pass_count
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use native_core::{
-        analysis::comms::{CommsTelemetry, FlowDirection},
         comms::{
-            GainPattern as CoreGainPattern,
             link::{LinkBudget, LinkBudgetSamplePoint, LinkBudgetSeries, LinkSample},
-            simulation::{CommsSimulationResponse, CommsSimulationSummary},
+            GainPattern as CoreGainPattern,
         },
         mission::comms::{AntennaSpec, Polarization, ReceiverNoise, ReceiverSpec, TransmitterSpec},
     };
     use numpy::PyArrayMethods;
     use pyo3::prelude::*;
 
-    use super::{CommsLinkBudgetResult, CommsSimulationResult};
+    use super::CommsLinkBudgetResult;
 
     /// Assert two f64 slices are bitwise identical, element by element.
     fn assert_bits_eq(actual: &[f64], expected: &[f64], channel: &str) {
@@ -1357,107 +1139,5 @@ mod tests {
         assert!(result.min_margin_db().is_none());
         assert!(result.max_margin_db().is_none());
         assert_eq!(result.visible_sample_count(), 0);
-    }
-
-    /// Build a minimal valid `CommsSimulationResponse` with the C7 power
-    /// group either absent (empty channels) or present.
-    fn simulation_response(with_power: bool) -> CommsSimulationResponse {
-        let n = 3;
-        let telemetry = CommsTelemetry {
-            times_s: vec![0.0, 10.0, 20.0],
-            capacity_bits: 1.0e9,
-            direction: FlowDirection::Downlink,
-            recorder_fill_bits: vec![0.0, 1.0e6, 2.0e6],
-            generation_rate_bps: vec![1.0e5; n],
-            downlink_rate_bps: vec![0.0, 5.0e5, 5.0e5],
-            margin_db: vec![-1.0, 2.0, 3.0],
-            link_closed: vec![false, true, true],
-            cumulative_generated_bits: vec![0.0, 1.0e6, 2.0e6],
-            cumulative_downlinked_bits: vec![0.0, 0.0, 1.0e6],
-            cumulative_dropped_bits: vec![0.0; n],
-            battery_wh: if with_power {
-                vec![100.0, 99.0, 98.0]
-            } else {
-                Vec::new()
-            },
-            solar_input_w: if with_power {
-                vec![0.0, 50.0, 60.0]
-            } else {
-                Vec::new()
-            },
-            load_w: if with_power {
-                vec![10.0, 30.0, 30.0]
-            } else {
-                Vec::new()
-            },
-            transmit_gated: if with_power {
-                vec![false, false, true]
-            } else {
-                Vec::new()
-            },
-            transmit_gate_events: Vec::new(),
-        };
-        CommsSimulationResponse {
-            telemetry,
-            windows: Vec::new(),
-            summary: CommsSimulationSummary {
-                total_generated_bits: 2.0e6,
-                total_downlinked_bits: 1.0e6,
-                total_dropped_bits: 0.0,
-                peak_fill_bits: 2.0e6,
-                final_fill_bits: 2.0e6,
-                pass_count: 1,
-                sample_count: n,
-            },
-        }
-    }
-
-    /// MILESTONE KEY TEST (empty-means-absent): power channels EMPTY
-    /// return `None`; present channels return numpy arrays.
-    #[test]
-    fn simulation_result_power_channels_none_when_absent() {
-        Python::initialize();
-        Python::attach(|py| {
-            let absent = CommsSimulationResult::from_core(simulation_response(false));
-            assert!(absent.battery_wh(py).is_none());
-            assert!(absent.solar_input_w(py).is_none());
-            assert!(absent.load_w(py).is_none());
-            assert!(absent.transmit_gated(py).is_none());
-            assert!(absent.transmit_gate_events().is_empty());
-
-            let present = CommsSimulationResult::from_core(simulation_response(true));
-            let battery = present.battery_wh(py).expect("power group present");
-            let battery = battery.readonly();
-            assert_bits_eq(
-                battery.as_slice().expect("contiguous"),
-                &[100.0, 99.0, 98.0],
-                "battery_wh",
-            );
-            assert!(present.solar_input_w(py).is_some());
-            assert!(present.load_w(py).is_some());
-            let gated = present.transmit_gated(py).expect("power group present");
-            let gated = gated.readonly();
-            assert_eq!(gated.as_slice().expect("contiguous"), &[false, false, true]);
-
-            // Required channels and summary scalars round-trip. FROZEN
-            // python name: the absolute-TDB time channel is `times_et_s`
-            // (matching the sibling result classes; the core telemetry
-            // field keeps its internal `times_s` name).
-            let times = present.times_et_s(py);
-            let times = times.readonly();
-            assert_bits_eq(
-                times.as_slice().expect("contiguous"),
-                &[0.0, 10.0, 20.0],
-                "times_et_s",
-            );
-            assert_eq!(present.capacity_bits(), 1.0e9);
-            assert_eq!(present.pass_count(), 1);
-            assert_eq!(present.sample_count(), 3);
-            assert_eq!(present.total_generated_bits(), 2.0e6);
-            assert_eq!(present.total_downlinked_bits(), 1.0e6);
-            assert_eq!(present.total_dropped_bits(), 0.0);
-            assert_eq!(present.peak_fill_bits(), 2.0e6);
-            assert_eq!(present.final_fill_bits(), 2.0e6);
-        });
     }
 }

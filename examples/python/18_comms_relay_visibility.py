@@ -17,9 +17,15 @@ from _init_spice import init_spice
 
 init_spice()
 
-from leibniz.api import Context, Propagator, Scenario, Spacecraft, SpacecraftState
+from leibniz.api import (
+    Context,
+    IntegratorConfig,
+    Scenario,
+    Spacecraft,
+    SpacecraftState,
+    run_simulation,
+)
 from leibniz.api.analysis.coverage import CoverageAnalyzer
-from leibniz.api.dynamics.propagator import IntegratorConfig
 
 
 def circular_state(radius_km: float, phase_rad: float, mu: float, *, epoch: float = 0.0):
@@ -135,9 +141,18 @@ scenario = (
     .set_two_body(body="earth")
 )
 
-propagator = Propagator(config=IntegratorConfig(rtol=1e-10, atol=1e-10))
 analyzer = CoverageAnalyzer(body_radius_km=earth.radius_km)
-spacecraft = Spacecraft("relay", mass_kg=500.0, area_m2=10.0)
+
+
+def propagate_relay(spacecraft_id: str, state: SpacecraftState, duration_s: float, n_points: int):
+    return run_simulation(
+        scenario,
+        [(Spacecraft(spacecraft_id, mass_kg=500.0, area_m2=10.0), state)],
+        time_span=(0.0, duration_s),
+        num_points=n_points,
+        ctx=ctx,
+        config=IntegratorConfig(rtol=1e-10, atol=1e-10),
+    )[spacecraft_id].trajectory
 
 print("=== Inter-Satellite Relay Visibility ===")
 print(f"  Earth radius: {earth.radius_km:.1f} km")
@@ -153,22 +168,8 @@ n_points = 200
 state_a = circular_state(radius_high, 0.0, earth.mu)
 state_b = circular_state(radius_high, math.pi / 2.0, earth.mu)
 
-traj_a = propagator.propagate(
-    scenario,
-    spacecraft,
-    state_a,
-    time_span=(0.0, duration),
-    num_points=n_points,
-    ctx=ctx,
-).trajectory
-traj_b = propagator.propagate(
-    scenario,
-    spacecraft,
-    state_b,
-    time_span=(0.0, duration),
-    num_points=n_points,
-    ctx=ctx,
-).trajectory
+traj_a = propagate_relay("relay-a-high", state_a, duration, n_points)
+traj_b = propagate_relay("relay-b-high", state_b, duration, n_points)
 
 print("\n  Case 1: MEO relay pair (12,000 km, 90 deg separation)")
 print(f"    Orbit period: {period_high / 60:.1f} min, samples: {n_points}")
@@ -194,22 +195,8 @@ duration = period_low
 state_a = circular_state(radius_low, 0.0, earth.mu)
 state_b = circular_state(radius_low, math.pi, earth.mu)
 
-traj_a = propagator.propagate(
-    scenario,
-    spacecraft,
-    state_a,
-    time_span=(0.0, duration),
-    num_points=n_points,
-    ctx=ctx,
-).trajectory
-traj_b = propagator.propagate(
-    scenario,
-    spacecraft,
-    state_b,
-    time_span=(0.0, duration),
-    num_points=n_points,
-    ctx=ctx,
-).trajectory
+traj_a = propagate_relay("relay-a-low", state_a, duration, n_points)
+traj_b = propagate_relay("relay-b-low", state_b, duration, n_points)
 
 print("\n  Case 2: Low relay pair (7,000 km, 180 deg separation)")
 print(f"    Orbit period: {period_low / 60:.1f} min, samples: {n_points}")

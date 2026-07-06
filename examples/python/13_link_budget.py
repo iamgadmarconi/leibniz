@@ -29,8 +29,15 @@ import math
 
 import numpy as np
 
-from leibniz.api import CommsAnalyzer, Context, Propagator, Scenario, Spacecraft, SpacecraftState
-from leibniz.api.dynamics.propagator import IntegratorConfig
+from leibniz.api import (
+    CommsAnalyzer,
+    Context,
+    IntegratorConfig,
+    Scenario,
+    Spacecraft,
+    SpacecraftState,
+    run_simulation,
+)
 from leibniz.api.mission.ground_stations import get_ground_station
 from leibniz.api.comms.specs import (
     Acm,
@@ -66,10 +73,14 @@ state = SpacecraftState.translational(
     [r, 0.0, 0.0, 0.0, v * math.cos(inc), v * math.sin(inc)],
     epoch=0.0,
 )
-result = Propagator(config=IntegratorConfig(rtol=1e-10)).propagate(
-    scenario, spacecraft, state, time_span=(0.0, 2.0 * period), num_points=401, ctx=ctx,
-)
-traj = result.trajectory
+traj = run_simulation(
+    scenario,
+    [(spacecraft, state)],
+    time_span=(0.0, 2.0 * period),
+    num_points=401,
+    ctx=ctx,
+    config=IntegratorConfig(rtol=1e-10),
+)["comm-sat"].trajectory
 print(f"  Orbit: {ALT_KM:.0f} km / {INC_DEG:.1f} deg, period={period / 60:.1f} min")
 print(f"  Propagated: {traj.n_points} points over {2.0 * period / 3600:.2f} hours")
 

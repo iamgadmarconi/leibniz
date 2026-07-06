@@ -38,8 +38,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from leibniz.api import CommsAnalyzer, Context, Propagator, Scenario, Spacecraft, SpacecraftState
-from leibniz.api.dynamics.propagator import IntegratorConfig
+from leibniz.api import (
+    CommsAnalyzer,
+    Context,
+    IntegratorConfig,
+    Scenario,
+    Spacecraft,
+    SpacecraftState,
+    run_simulation,
+)
 from leibniz.api.mission.ground_stations import get_ground_station
 from leibniz.api.comms.specs import (
     Acm,
@@ -123,14 +130,14 @@ def golden_case(ctx):
     state = SpacecraftState.translational(
         [r, 0.0, 0.0, 0.0, v * math.cos(inc), v * math.sin(inc)], epoch=EPOCH_ET_S
     )
-    trajectory = (
-        Propagator(config=IntegratorConfig(rtol=INTEGRATOR_RTOL))
-        .propagate(
-            scenario, spacecraft, state,
-            time_span=(0.0, 2.0 * period), num_points=NUM_POINTS, ctx=ctx,
-        )
-        .trajectory
-    )
+    trajectory = run_simulation(
+        scenario,
+        [(spacecraft, state)],
+        time_span=(0.0, 2.0 * period),
+        num_points=NUM_POINTS,
+        ctx=ctx,
+        config=IntegratorConfig(rtol=INTEGRATOR_RTOL),
+    )["comm-sat"].trajectory
 
     station = get_ground_station(STATION_KEY)
     terminal = terminal_from_catalog(station, frequency_hz=FREQUENCY_HZ)

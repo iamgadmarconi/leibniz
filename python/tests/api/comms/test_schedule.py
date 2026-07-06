@@ -17,8 +17,15 @@ from collections import defaultdict
 
 import pytest
 
-from leibniz.api import CommsAnalyzer, Context, Propagator, Scenario, Spacecraft, SpacecraftState
-from leibniz.api.dynamics.propagator import IntegratorConfig
+from leibniz.api import (
+    CommsAnalyzer,
+    Context,
+    IntegratorConfig,
+    Scenario,
+    Spacecraft,
+    SpacecraftState,
+    run_simulation,
+)
 from leibniz.api.mission.ground_stations import get_ground_station
 from leibniz.api.comms.specs import (
     Antenna,
@@ -55,7 +62,6 @@ def contention_case(ctx):
     inc = math.radians(51.6)
     period = 2.0 * math.pi * math.sqrt(r**3 / earth.mu)
     scenario = Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
-    propagator = Propagator(config=IntegratorConfig(rtol=1e-10))
 
     def circular_state(raan_deg, arg_lat_deg):
         raan, u = math.radians(raan_deg), math.radians(arg_lat_deg)
@@ -74,9 +80,14 @@ def contention_case(ctx):
     def trajectory(sat_id, raan_deg, arg_lat_deg):
         sc = Spacecraft(sat_id, mass_kg=250, area_m2=4)
         state = SpacecraftState.translational(circular_state(raan_deg, arg_lat_deg), epoch=0.0)
-        return propagator.propagate(
-            scenario, sc, state, time_span=(0.0, 2.0 * period), num_points=401, ctx=ctx
-        ).trajectory
+        return run_simulation(
+            scenario,
+            [(sc, state)],
+            time_span=(0.0, 2.0 * period),
+            num_points=401,
+            ctx=ctx,
+            config=IntegratorConfig(rtol=1e-10),
+        )[sat_id].trajectory
 
     comms = CommsSubsystem(
         antennas=(
@@ -202,11 +213,14 @@ def schedule_entry(ctx):
     scenario = Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
     sc = Spacecraft("factory-sat", mass_kg=250, area_m2=4)
     state = SpacecraftState.translational([r, 0.0, 0.0, 0.0, v, 0.0], epoch=0.0)
-    trajectory = (
-        Propagator(config=IntegratorConfig(rtol=1e-10))
-        .propagate(scenario, sc, state, time_span=(0.0, period), num_points=61, ctx=ctx)
-        .trajectory
-    )
+    trajectory = run_simulation(
+        scenario,
+        [(sc, state)],
+        time_span=(0.0, period),
+        num_points=61,
+        ctx=ctx,
+        config=IntegratorConfig(rtol=1e-10),
+    )["factory-sat"].trajectory
     comms = CommsSubsystem(
         antennas=(
             Antenna(

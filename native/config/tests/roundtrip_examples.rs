@@ -84,3 +84,38 @@ fn unimplemented_ops_report_unsupported() {
         }
     }
 }
+
+#[test]
+fn retired_simulation_ops_are_not_registry_surfaces() {
+    let advertised: Vec<&str> = operations().iter().map(|info| info.operation).collect();
+
+    for op in [
+        "propagate",
+        "simulate-adcs",
+        "simulate-rpo",
+        "simulate-comms",
+        "simulate-comms-network",
+    ] {
+        assert!(
+            !advertised.contains(&op),
+            "retired operation '{op}' must not be advertised"
+        );
+        assert!(
+            registry::example(op).is_none(),
+            "retired operation '{op}' must not ship an example envelope"
+        );
+
+        let err = registry::validate(op, serde_json::Value::Null)
+            .expect_err("retired operation must be rejected");
+        assert_eq!(
+            err.kind,
+            leibniz_config::ErrorKind::Unsupported,
+            "retired operation '{op}' should be reported as unsupported"
+        );
+        assert!(
+            err.message.contains("unknown operation"),
+            "retired operation '{op}' should be absent, got message: {}",
+            err.message
+        );
+    }
+}

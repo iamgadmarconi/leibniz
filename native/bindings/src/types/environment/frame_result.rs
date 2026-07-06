@@ -1,7 +1,7 @@
 use native_core::analysis::coverage::{groundtrack::GroundTrack, terminator::Terminator};
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArray3,
     ndarray::{Array2, Array3},
+    IntoPyArray, PyArray1, PyArray2, PyArray3,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
