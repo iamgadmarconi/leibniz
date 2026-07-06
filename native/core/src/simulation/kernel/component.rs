@@ -113,6 +113,33 @@ impl StateChannel {
     }
 }
 
+/// Kernel-visible read dependency on another simulation object's state.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CrossObjectStateRead {
+    object_id: String,
+    channel: StateChannel,
+}
+
+impl CrossObjectStateRead {
+    /// Build a cross-object state read dependency.
+    pub fn new(object_id: impl Into<String>, channel: StateChannel) -> Self {
+        Self {
+            object_id: object_id.into(),
+            channel,
+        }
+    }
+
+    /// Source object id read by the component.
+    pub fn object_id(&self) -> &str {
+        &self.object_id
+    }
+
+    /// Source state channel read by the component.
+    pub fn channel(&self) -> StateChannel {
+        self.channel
+    }
+}
+
 /// Execution metadata declared by every kernel component.
 #[derive(Debug, Clone)]
 pub struct ComponentContract {
@@ -121,6 +148,7 @@ pub struct ComponentContract {
     phase: SimulationPhase,
     cadence: ComponentCadence,
     reads: Vec<StateChannel>,
+    cross_object_reads: Vec<CrossObjectStateRead>,
     writes: Vec<StateChannel>,
 }
 
@@ -140,8 +168,15 @@ impl ComponentContract {
             phase,
             cadence,
             reads,
+            cross_object_reads: Vec::new(),
             writes,
         }
+    }
+
+    /// Attach cross-object read dependencies to this component contract.
+    pub fn with_cross_object_reads(mut self, reads: Vec<CrossObjectStateRead>) -> Self {
+        self.cross_object_reads = reads;
+        self
     }
 
     /// Stable component id within one object lane.
@@ -167,6 +202,11 @@ impl ComponentContract {
     /// State channels read by the component.
     pub fn reads(&self) -> &[StateChannel] {
         &self.reads
+    }
+
+    /// State channels read from other simulation objects.
+    pub fn cross_object_reads(&self) -> &[CrossObjectStateRead] {
+        &self.cross_object_reads
     }
 
     /// State channels written by the component.

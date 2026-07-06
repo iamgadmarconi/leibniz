@@ -10,8 +10,8 @@ pub mod trace;
 pub mod unit_of_work;
 
 pub use component::{
-    ComponentCadence, ComponentContract, ComponentKind, SimulationComponent, SimulationPhase,
-    SimulationTick, SimulationTickContext, StateChannel,
+    ComponentCadence, ComponentContract, ComponentKind, CrossObjectStateRead, SimulationComponent,
+    SimulationPhase, SimulationTick, SimulationTickContext, StateChannel,
 };
 pub use state::{
     ComponentOutput, ComponentStateSample, ObjectStateSnapshot, ObjectStateStore,

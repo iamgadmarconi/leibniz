@@ -492,6 +492,26 @@ fn spacecraft_sourced_rpo_spec_with_target_plan(
     )
 }
 
+fn spacecraft_sourced_rpo_spec_without_target_trajectory_writer()
+-> LeibnizResult<Validated<SimulationSpec>> {
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            simulated_spacecraft_with_components(
+                "target",
+                RPO_TARGET_RADIUS_KM,
+                (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
+                vec![SpacecraftComponentSpec::rpo(
+                    "target-rpo",
+                    rpo_request(30)?,
+                )?],
+            )?,
+            spacecraft_sourced_rpo_chaser("sat-rpo", "target", 30)?,
+        ],
+        propagation_options()?,
+    )
+}
+
 fn mismatched_adcs_span_spec() -> LeibnizResult<Validated<SimulationSpec>> {
     SimulationSpec::new(
         earth_two_body_scenario()?,
@@ -607,6 +627,35 @@ fn run_with_parallelism_rejects_components_that_do_not_share_one_control_grid() 
         err.to_string()
             .contains("must match simulation control grid"),
         "error should name the control-grid mismatch: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn run_with_parallelism_rejects_object_sourced_rpo_target_without_trajectory_writer()
+-> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let result = SimulationService::run_with_parallelism(
+        spacecraft_sourced_rpo_spec_without_target_trajectory_writer()?,
+        ctx,
+        Some(1),
+    );
+    let Err(err) = result else {
+        panic!("object-sourced RPO should require its target trajectory dependency");
+    };
+
+    assert!(
+        err.to_string()
+            .contains("reads channel 'trajectory' from object 'target'"),
+        "error should name the target trajectory dependency: {err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("no component declaring a write to that channel"),
+        "error should name the missing target trajectory writer: {err}"
     );
     Ok(())
 }

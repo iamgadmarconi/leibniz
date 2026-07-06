@@ -13,9 +13,9 @@ use super::{
     AdcsComponentConfig, RpoComponentConfig, SimulatedObjectId, SimulationRun, SimulationSpec,
     SpacecraftComponentConfig, SpacecraftRun,
     kernel::{
-        ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ObjectStateStore,
-        SimulationComponent, SimulationPhase, SimulationStateSnapshot, SimulationTick,
-        SimulationTickContext, StateChannel, StateUnitOfWork,
+        ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, CrossObjectStateRead,
+        ObjectStateStore, SimulationComponent, SimulationPhase, SimulationStateSnapshot,
+        SimulationTick, SimulationTickContext, StateChannel, StateUnitOfWork,
     },
 };
 use crate::{
@@ -505,6 +505,10 @@ impl RpoComponent {
         let validated = request.validate()?;
         let prepared = RpoComponentCompiler::prepare(validated)?;
         let runtime = RpoLaneRuntime::new(prepared)?;
+        let cross_object_reads = target_object_id
+            .iter()
+            .map(|id| CrossObjectStateRead::new(id.clone(), StateChannel::Trajectory))
+            .collect();
         Ok(Self {
             contract: ComponentContract::new(
                 component_id,
@@ -521,7 +525,8 @@ impl RpoComponent {
                     StateChannel::Events,
                     StateChannel::Diagnostics,
                 ],
-            ),
+            )
+            .with_cross_object_reads(cross_object_reads),
             runtime: Some(runtime),
             target_object_id,
             target_attitude,
@@ -744,6 +749,10 @@ impl SpacecraftLane {
             .map(|component| component.contract().phase())
     }
 
+    fn component_contracts(&self) -> impl Iterator<Item = &ComponentContract> {
+        self.components.iter().map(|component| component.contract())
+    }
+
     fn run_phase(
         &mut self,
         tick: SimulationTick,
@@ -849,6 +858,7 @@ fn run_lanes(
     mut lanes: Vec<SpacecraftLane>,
     max_threads: Option<usize>,
 ) -> LeibnizResult<Vec<LaneOutput>> {
+    validate_cross_object_dependencies(&lanes)?;
     match max_threads {
         Some(1) => run_lanes_sequential(&mut lanes)?,
         Some(n) => {
@@ -917,6 +927,53 @@ fn scheduler_phases(lanes: &[SpacecraftLane]) -> Vec<SimulationPhase> {
     phases.sort();
     phases.dedup();
     phases
+}
+
+fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult<()> {
+    for lane in lanes {
+        for contract in lane.component_contracts() {
+            for dependency in contract.cross_object_reads() {
+                let producer_lane = lanes
+                    .iter()
+                    .find(|candidate| candidate.id.as_str() == dependency.object_id())
+                    .ok_or_else(|| {
+                        LeibnizError::validation(format!(
+                            "simulation engine: component '{}' on object '{}' reads channel '{}' from missing object '{}'",
+                            contract.id(),
+                            lane.id.as_str(),
+                            dependency.channel().as_str(),
+                            dependency.object_id()
+                        ))
+                    })?;
+                let earliest_writer_phase = producer_lane
+                    .component_contracts()
+                    .filter(|producer| producer.writes().contains(&dependency.channel()))
+                    .map(ComponentContract::phase)
+                    .min();
+                let Some(earliest_writer_phase) = earliest_writer_phase else {
+                    return Err(LeibnizError::validation(format!(
+                        "simulation engine: component '{}' on object '{}' reads channel '{}' from object '{}', but that object has no component declaring a write to that channel",
+                        contract.id(),
+                        lane.id.as_str(),
+                        dependency.channel().as_str(),
+                        dependency.object_id()
+                    )));
+                };
+                if earliest_writer_phase >= contract.phase() {
+                    return Err(LeibnizError::validation(format!(
+                        "simulation engine: component '{}' on object '{}' reads channel '{}' from object '{}', but producer phase {:?} must run before reader phase {:?} for same-tick cross-object coupling",
+                        contract.id(),
+                        lane.id.as_str(),
+                        dependency.channel().as_str(),
+                        dependency.object_id(),
+                        earliest_writer_phase,
+                        contract.phase()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn snapshot_lanes(lanes: &[SpacecraftLane]) -> SimulationStateSnapshot {
