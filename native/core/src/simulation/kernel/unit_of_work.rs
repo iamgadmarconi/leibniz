@@ -167,14 +167,9 @@ impl StateUnitOfWork {
     }
 
     /// Stage a component output under its stable component id.
-    pub fn put_component_output(
-        &mut self,
-        component_id: impl Into<String>,
-        output: ComponentOutput,
-    ) {
-        let component_id = component_id.into();
+    pub fn put_component_output(&mut self, output: ComponentOutput) {
         self.put_channel(
-            StateKey::component_output(component_id, &output),
+            StateKey::component_output(output.channel(), output.component_id().to_string()),
             StateValue::ComponentOutput(output),
         );
     }

@@ -458,10 +458,12 @@ impl SimulationComponent for AdcsComponent {
             LeibnizError::runtime("ADCS component was executed more than once in one lane")
         })?;
         let response = runtime.finish()?;
-        writes.put_component_output(
+        writes.put_component_output(ComponentOutput::new(
             self.contract.id().to_string(),
-            ComponentOutput::Adcs(response),
-        );
+            ComponentKind::Adcs,
+            StateChannel::Attitude,
+            response,
+        ));
         Ok(())
     }
 }
@@ -628,10 +630,12 @@ impl SimulationComponent for RpoComponent {
             LeibnizError::runtime("RPO component was executed more than once in one lane")
         })?;
         let response = runtime.finish()?;
-        writes.put_component_output(
+        writes.put_component_output(ComponentOutput::new(
             self.contract.id().to_string(),
-            ComponentOutput::Rpo(response),
-        );
+            ComponentKind::Rpo,
+            StateChannel::RelativeMotion,
+            response,
+        ));
         Ok(())
     }
 }

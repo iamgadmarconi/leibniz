@@ -14,12 +14,14 @@ pub mod rpo;
 use std::collections::BTreeMap;
 
 use native_core::{
+    adcs::AocsSimulationResponse,
     dynamics::{
         dynamics::perturbations::AccelDiagnostics,
         propagation::{
             EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
             ManeuverOutcomeStatus,
         },
+        rpo::RpoSimulationResponse,
         trajectory::Trajectory,
     },
     environment::frames::{Frame, FrameOrigin},
@@ -320,9 +322,16 @@ fn build_component_output(
     component: &ComponentOutput,
     rows: &mut Vec<Value>,
 ) -> Result<Value, CliError> {
-    let output = match component {
-        ComponentOutput::Adcs(response) => adcs::build_adcs_output(response.clone())?,
-        ComponentOutput::Rpo(response) => rpo::build_rpo_output(response.clone())?,
+    let output = if let Some(response) = component.payload::<AocsSimulationResponse>() {
+        adcs::build_adcs_output(response.clone())?
+    } else if let Some(response) = component.payload::<RpoSimulationResponse>() {
+        rpo::build_rpo_output(response.clone())?
+    } else {
+        return Err(CliError::runtime(format!(
+            "component '{}' produced unsupported simulation output payload '{}'",
+            component_id,
+            component.payload_type_name()
+        )));
     };
     nested_component_output(spacecraft_id, component_id, output, rows)
 }

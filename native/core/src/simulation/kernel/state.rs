@@ -1,17 +1,15 @@
 //! Typed per-object state store for simulation kernel lanes.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{any::Any, collections::BTreeMap, fmt, sync::Arc};
 
 use super::component::{ComponentKind, SimulationPhase, StateChannel};
 use crate::{
-    adcs::AocsSimulationResponse,
     dynamics::{
         dynamics::{
             cache::CacheStats, perturbations::diagnostics::AccelDiagnostics,
             providers::ProviderCacheStats,
         },
         propagation::{ManeuverExecutionReport, service::EventOutcome},
-        rpo::RpoSimulationResponse,
         trajectory::Trajectory,
     },
     mission::spacecraft::SpacecraftState,
@@ -28,22 +26,90 @@ const EGM_CACHE_STATS_QUANTITY: &str = "egm_cache_stats";
 const COMPONENT_OUTPUT_QUANTITY: &str = "component_output";
 const COMPONENT_STATE_QUANTITY: &str = "state";
 
-/// Domain output produced by one component.
-#[derive(Debug, Clone)]
-pub enum ComponentOutput {
-    /// ADCS/AOCS telemetry and final state.
-    Adcs(AocsSimulationResponse),
-    /// RPO/guidance telemetry and outcome.
-    Rpo(RpoSimulationResponse),
+trait ErasedComponentOutput: Any + Send + Sync + fmt::Debug {
+    fn as_any(&self) -> &dyn Any;
+    fn type_name(&self) -> &'static str;
+}
+
+impl<T> ErasedComponentOutput for T
+where
+    T: Any + Send + Sync + fmt::Debug,
+{
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn type_name(&self) -> &'static str {
+        std::any::type_name::<T>()
+    }
+}
+
+/// Final payload produced by one simulation component.
+#[derive(Clone)]
+pub struct ComponentOutput {
+    component_id: String,
+    kind: ComponentKind,
+    channel: StateChannel,
+    payload: Arc<dyn ErasedComponentOutput>,
 }
 
 impl ComponentOutput {
+    /// Build a generic component output over a typed payload.
+    pub fn new<T>(
+        component_id: impl Into<String>,
+        kind: ComponentKind,
+        channel: StateChannel,
+        payload: T,
+    ) -> Self
+    where
+        T: Any + Send + Sync + fmt::Debug,
+    {
+        Self {
+            component_id: component_id.into(),
+            kind,
+            channel,
+            payload: Arc::new(payload),
+        }
+    }
+
+    /// Stable component id that produced this output.
+    pub fn component_id(&self) -> &str {
+        &self.component_id
+    }
+
     /// Component family represented by this output.
     pub fn kind(&self) -> ComponentKind {
-        match self {
-            Self::Adcs(_) => ComponentKind::Adcs,
-            Self::Rpo(_) => ComponentKind::Rpo,
-        }
+        self.kind
+    }
+
+    /// State channel represented by this output.
+    pub fn channel(&self) -> StateChannel {
+        self.channel
+    }
+
+    /// Concrete Rust payload type name.
+    pub fn payload_type_name(&self) -> &'static str {
+        self.payload.as_ref().type_name()
+    }
+
+    /// Borrow the output payload as a concrete type, when it matches.
+    pub fn payload<T>(&self) -> Option<&T>
+    where
+        T: Any,
+    {
+        self.payload.as_ref().as_any().downcast_ref::<T>()
+    }
+}
+
+impl fmt::Debug for ComponentOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ComponentOutput")
+            .field("component_id", &self.component_id)
+            .field("kind", &self.kind)
+            .field("channel", &self.channel)
+            .field("payload_type", &self.payload_type_name())
+            .field("payload", &self.payload)
+            .finish()
     }
 }
 
@@ -125,18 +191,7 @@ impl StateKey {
         Self::new(StateChannel::Diagnostics, EGM_CACHE_STATS_QUANTITY)
     }
 
-    pub(crate) fn component_output(
-        component_id: impl Into<String>,
-        output: &ComponentOutput,
-    ) -> Self {
-        let channel = match output.kind() {
-            ComponentKind::Adcs => StateChannel::Attitude,
-            ComponentKind::Rpo => StateChannel::RelativeMotion,
-            ComponentKind::Trajectory => StateChannel::Trajectory,
-            ComponentKind::CommsTerminal => StateChannel::Comms,
-            ComponentKind::Trace => StateChannel::Trace,
-            ComponentKind::Extension => StateChannel::Diagnostics,
-        };
+    pub(crate) fn component_output(channel: StateChannel, component_id: impl Into<String>) -> Self {
         Self::for_component(channel, component_id, COMPONENT_OUTPUT_QUANTITY)
     }
 
@@ -265,14 +320,7 @@ impl StateValue {
             Self::AccelDiagnostics(_) | Self::ProviderCacheStats(_) | Self::EgmCacheStats(_) => {
                 StateChannel::Diagnostics
             }
-            Self::ComponentOutput(output) => match output.kind() {
-                ComponentKind::Adcs => StateChannel::Attitude,
-                ComponentKind::Rpo => StateChannel::RelativeMotion,
-                ComponentKind::Trajectory => StateChannel::Trajectory,
-                ComponentKind::CommsTerminal => StateChannel::Comms,
-                ComponentKind::Trace => StateChannel::Trace,
-                ComponentKind::Extension => StateChannel::Diagnostics,
-            },
+            Self::ComponentOutput(output) => output.channel(),
         }
     }
 }
@@ -474,10 +522,10 @@ impl ObjectStateStore {
     /// Recorded component outputs keyed by component id.
     pub fn components(&self) -> BTreeMap<String, &ComponentOutput> {
         self.latest
-            .iter()
-            .filter_map(|(key, record)| match record.value() {
+            .values()
+            .filter_map(|record| match record.value() {
                 StateValue::ComponentOutput(output) => {
-                    key.component_id().map(|id| (id.to_string(), output))
+                    Some((output.component_id().to_string(), output))
                 }
                 _ => None,
             })
@@ -486,34 +534,12 @@ impl ObjectStateStore {
 
     /// Lookup one recorded component output by component id.
     pub fn component(&self, component_id: &str) -> Option<&ComponentOutput> {
-        self.latest.iter().find_map(|(key, record)| {
-            if key.component_id() == Some(component_id) {
-                match record.value() {
-                    StateValue::ComponentOutput(output) => Some(output),
-                    _ => None,
+        self.latest
+            .values()
+            .find_map(|record| match record.value() {
+                StateValue::ComponentOutput(output) if output.component_id() == component_id => {
+                    Some(output)
                 }
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Recorded ADCS telemetry.
-    pub fn adcs(&self) -> Option<&AocsSimulationResponse> {
-        self.latest
-            .values()
-            .find_map(|record| match record.value() {
-                StateValue::ComponentOutput(ComponentOutput::Adcs(response)) => Some(response),
-                _ => None,
-            })
-    }
-
-    /// Recorded RPO telemetry.
-    pub fn rpo(&self) -> Option<&RpoSimulationResponse> {
-        self.latest
-            .values()
-            .find_map(|record| match record.value() {
-                StateValue::ComponentOutput(ComponentOutput::Rpo(response)) => Some(response),
                 _ => None,
             })
     }
