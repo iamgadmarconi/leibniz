@@ -3,7 +3,7 @@
 //! Demonstrates:
 //!   - Building repeated `AocsSimulationRequest` values for a gain sweep
 //!   - Comparing three quaternion-feedback PD gain scales plus one LQR design
-//!   - Running separate `AocsSimulationService::simulate` calls
+//!   - Running each case through the unified spacecraft `SimulationService`
 //!   - Assessing pointing with `analysis::adcs`
 //!   - Writing a pure-std SVG plot overlaying pointing error histories
 //!
@@ -18,11 +18,12 @@
 
 use std::{error::Error, fmt::Write as _, fs};
 
+use leibniz_examples::run_adcs_request;
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationService, ControllerConfig,
-        EstimatorConfig, GuidanceModeConfig, LqrConfig, ModeTimeline, ModeTimelineEntry, PdGains,
-        SensorSuiteSpec, WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
+        GuidanceModeConfig, LqrConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec,
+        WheelAllocatorConfig,
     },
     analysis::adcs::{
         PointingConfig, PointingReference, PointingSample, assess_pointing, pointing_error_series,
@@ -73,7 +74,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             controller,
         } = case;
         let request = simulation_request(controller)?;
-        let response = AocsSimulationService::simulate(request)?;
+        let response = run_adcs_request(request)?;
         let pointing = assess_pointing(&response.telemetry, &pointing_config)?;
         let samples = pointing_error_series(&response.telemetry, &pointing_config)?;
         let final_error_rad = samples
