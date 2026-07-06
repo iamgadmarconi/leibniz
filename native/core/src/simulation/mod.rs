@@ -25,8 +25,8 @@ pub use kernel::{
     ComponentState, ComponentStateSample, ComponentStateValue, CrossObjectStateRead,
     ObjectStateSample, ObjectStateSnapshot, ObjectStateStore, SimulationComponent, SimulationPhase,
     SimulationStateSnapshot, SimulationTick, SimulationTickContext, StateChannel, StateKey,
-    StateProvenance, StateRecord, StateRecordMetadata, StateUnitOfWork, StateValue,
-    TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
+    StateProvenance, StateReadDependency, StateReadTiming, StateRecord, StateRecordMetadata,
+    StateUnitOfWork, StateValue, TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
 };
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
 

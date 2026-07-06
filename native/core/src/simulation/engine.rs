@@ -17,7 +17,7 @@ use super::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, CrossObjectStateRead,
         ObjectStateSample, ObjectStateSnapshot, ObjectStateStore, SimulationComponent,
         SimulationPhase, SimulationStateSnapshot, SimulationTick, SimulationTickContext,
-        StateChannel, StateUnitOfWork,
+        StateChannel, StateReadTiming, StateUnitOfWork,
     },
 };
 use crate::{
@@ -402,21 +402,25 @@ impl TrajectoryComponent {
         } else {
             Vec::new()
         };
+        let mut contract = ComponentContract::new(
+            component_id,
+            ComponentKind::Trajectory,
+            phase,
+            cadence,
+            reads,
+            vec![
+                StateChannel::ObjectState,
+                StateChannel::Trajectory,
+                StateChannel::Maneuver,
+                StateChannel::Events,
+                StateChannel::Diagnostics,
+            ],
+        );
+        if has_live_inputs {
+            contract = contract.with_same_tick_reads(vec![StateChannel::Actuation]);
+        }
         Ok(Self {
-            contract: ComponentContract::new(
-                component_id,
-                ComponentKind::Trajectory,
-                phase,
-                cadence,
-                reads,
-                vec![
-                    StateChannel::ObjectState,
-                    StateChannel::Trajectory,
-                    StateChannel::Maneuver,
-                    StateChannel::Events,
-                    StateChannel::Diagnostics,
-                ],
-            ),
+            contract,
             runtime: Some(runtime),
             control_dt_s: clock.control_dt_s(),
             command_bindings,
@@ -1051,7 +1055,7 @@ impl RpoComponent {
         let runtime = RpoLaneRuntime::new(prepared)?;
         let cross_object_reads = target_object_id
             .iter()
-            .map(|id| CrossObjectStateRead::new(id.clone(), StateChannel::Trajectory))
+            .map(|id| CrossObjectStateRead::new_same_tick(id.clone(), StateChannel::Trajectory))
             .collect();
         let mut writes = vec![
             StateChannel::Actuation,
@@ -1731,11 +1735,14 @@ fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizRes
                 });
 
         for contract in lane.component_contracts() {
-            for channel in contract.reads() {
-                if is_kernel_seeded_channel(*channel) {
+            for dependency in contract.read_dependencies() {
+                let channel = dependency.channel();
+                if is_kernel_seeded_channel(channel)
+                    && dependency.timing() == StateReadTiming::LatestAvailable
+                {
                     continue;
                 }
-                let Some(earliest_writer_phase) = earliest_writer_phases.get(channel).copied()
+                let Some(earliest_writer_phase) = earliest_writer_phases.get(&channel).copied()
                 else {
                     return Err(LeibnizError::validation(format!(
                         "simulation engine: component '{}' on object '{}' reads local channel '{}', but no component declares a write to that channel",
@@ -1747,6 +1754,18 @@ fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizRes
                 if earliest_writer_phase > contract.phase() {
                     return Err(LeibnizError::validation(format!(
                         "simulation engine: component '{}' on object '{}' reads local channel '{}', but producer phase {:?} must not run after reader phase {:?}",
+                        contract.id(),
+                        lane.id.as_str(),
+                        channel.as_str(),
+                        earliest_writer_phase,
+                        contract.phase()
+                    )));
+                }
+                if dependency.timing() == StateReadTiming::SameTick
+                    && earliest_writer_phase >= contract.phase()
+                {
+                    return Err(LeibnizError::validation(format!(
+                        "simulation engine: component '{}' on object '{}' requires same-tick local channel '{}', but producer phase {:?} must run before reader phase {:?}",
                         contract.id(),
                         lane.id.as_str(),
                         channel.as_str(),
@@ -1797,6 +1816,19 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                 if earliest_writer_phase > contract.phase() {
                     return Err(LeibnizError::validation(format!(
                         "simulation engine: component '{}' on object '{}' reads channel '{}' from object '{}', but producer phase {:?} must not run after reader phase {:?}",
+                        contract.id(),
+                        lane.id.as_str(),
+                        dependency.channel().as_str(),
+                        dependency.object_id(),
+                        earliest_writer_phase,
+                        contract.phase()
+                    )));
+                }
+                if dependency.timing() == StateReadTiming::SameTick
+                    && earliest_writer_phase >= contract.phase()
+                {
+                    return Err(LeibnizError::validation(format!(
+                        "simulation engine: component '{}' on object '{}' requires same-tick channel '{}' from object '{}', but producer phase {:?} must run before reader phase {:?}",
                         contract.id(),
                         lane.id.as_str(),
                         dependency.channel().as_str(),
@@ -1915,6 +1947,20 @@ mod tests {
         }
 
         fn new_at_phase(phase: SimulationPhase) -> Self {
+            Self::with_cross_object_read(
+                CrossObjectStateRead::new("source", StateChannel::Diagnostics),
+                phase,
+            )
+        }
+
+        fn new_same_tick_at_phase(phase: SimulationPhase) -> Self {
+            Self::with_cross_object_read(
+                CrossObjectStateRead::new_same_tick("source", StateChannel::Diagnostics),
+                phase,
+            )
+        }
+
+        fn with_cross_object_read(read: CrossObjectStateRead, phase: SimulationPhase) -> Self {
             Self {
                 contract: ComponentContract::new(
                     "reader",
@@ -1927,10 +1973,7 @@ mod tests {
                     Vec::new(),
                     vec![StateChannel::Diagnostics],
                 )
-                .with_cross_object_reads(vec![CrossObjectStateRead::new(
-                    "source",
-                    StateChannel::Diagnostics,
-                )]),
+                .with_cross_object_reads(vec![read]),
             }
         }
     }
@@ -2077,6 +2120,79 @@ mod tests {
         }
     }
 
+    struct LocalPhaseReader {
+        contract: ComponentContract,
+    }
+
+    impl LocalPhaseReader {
+        fn new() -> Self {
+            Self {
+                contract: ComponentContract::new(
+                    "local-phase-reader",
+                    ComponentKind::Extension,
+                    SimulationPhase::Guidance,
+                    ComponentCadence::ControlTick {
+                        dt_s: 1.0,
+                        tick_count: 2,
+                    },
+                    Vec::new(),
+                    vec![StateChannel::Diagnostics],
+                )
+                .with_same_tick_reads(vec![StateChannel::Diagnostics]),
+            }
+        }
+    }
+
+    impl SimulationComponent for LocalPhaseReader {
+        fn contract(&self) -> &ComponentContract {
+            &self.contract
+        }
+
+        fn tick(
+            &mut self,
+            context: SimulationTickContext<'_>,
+            writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<bool> {
+            let tick = context.tick();
+            let sample = context
+                .local_state()
+                .latest_component_state_sample(StateChannel::Diagnostics, "writer")
+                .ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "same-lane phase barrier snapshot should contain source write at tick {}",
+                        tick.index
+                    ))
+                })?;
+            if sample.sample_index != tick.index || sample.time_s != tick.time_s {
+                return Err(LeibnizError::runtime(format!(
+                    "expected same-tick local sample, got index={} time={}",
+                    sample.sample_index, sample.time_s
+                )));
+            }
+            writes.put_component_state_sample(
+                StateChannel::Diagnostics,
+                self.contract.id().to_string(),
+                tick.index,
+                tick.time_s,
+                sample
+                    .numeric_vector_values()
+                    .ok_or_else(|| {
+                        LeibnizError::runtime("expected local phase state to be numeric vector")
+                    })?
+                    .to_vec(),
+            );
+            Ok(true)
+        }
+
+        fn finalize(
+            &mut self,
+            _state: &ObjectStateStore,
+            _writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<()> {
+            Ok(())
+        }
+    }
+
     struct PhaseReader {
         contract: ComponentContract,
     }
@@ -2095,10 +2211,9 @@ mod tests {
                     Vec::new(),
                     vec![StateChannel::Diagnostics],
                 )
-                .with_cross_object_reads(vec![CrossObjectStateRead::new(
-                    "source",
-                    StateChannel::Diagnostics,
-                )]),
+                .with_cross_object_reads(vec![
+                    CrossObjectStateRead::new_same_tick("source", StateChannel::Diagnostics),
+                ]),
             }
         }
     }
@@ -2225,10 +2340,9 @@ mod tests {
                     Vec::new(),
                     vec![StateChannel::Diagnostics],
                 )
-                .with_cross_object_reads(vec![CrossObjectStateRead::new(
-                    "source",
-                    StateChannel::Trajectory,
-                )]),
+                .with_cross_object_reads(vec![
+                    CrossObjectStateRead::new_same_tick("source", StateChannel::Trajectory),
+                ]),
             }
         }
     }
@@ -2309,6 +2423,28 @@ mod tests {
                     reads,
                     writes,
                 ),
+            }
+        }
+
+        fn new_same_tick(
+            id: &str,
+            phase: SimulationPhase,
+            reads: Vec<StateChannel>,
+            writes: Vec<StateChannel>,
+        ) -> Self {
+            Self {
+                contract: ComponentContract::new(
+                    id,
+                    ComponentKind::Extension,
+                    phase,
+                    ComponentCadence::ControlTick {
+                        dt_s: 1.0,
+                        tick_count: 2,
+                    },
+                    Vec::new(),
+                    writes,
+                )
+                .with_same_tick_reads(reads),
             }
         }
     }
@@ -2530,6 +2666,75 @@ mod tests {
     }
 
     #[test]
+    fn run_lanes_rejects_same_tick_local_read_when_producer_phase_is_same() -> LeibnizResult<()> {
+        let lane = test_lane_with_components(
+            0,
+            "source",
+            vec![
+                Box::new(BarrierWriter::new_at_phase(SimulationPhase::Guidance)),
+                Box::new(LocalDependencyProbe::new_same_tick(
+                    "guidance-reader",
+                    SimulationPhase::Guidance,
+                    vec![StateChannel::Diagnostics],
+                    vec![StateChannel::Events],
+                )),
+            ],
+        )?;
+
+        let err = run_lanes(vec![lane], Some(1))
+            .err()
+            .expect("same-phase same-tick local dependency should fail validation");
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "component 'guidance-reader' on object 'source' requires same-tick local channel 'diagnostics'"
+            ),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("producer phase Guidance must run before reader phase Guidance"),
+            "unexpected error: {message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn run_lanes_rejects_same_tick_cross_object_read_when_producer_phase_is_same()
+    -> LeibnizResult<()> {
+        let err = run_lanes(
+            vec![
+                test_lane(
+                    0,
+                    "source",
+                    Box::new(BarrierWriter::new_at_phase(SimulationPhase::Guidance)),
+                )?,
+                test_lane(
+                    1,
+                    "observer",
+                    Box::new(BarrierReader::new_same_tick_at_phase(
+                        SimulationPhase::Guidance,
+                    )),
+                )?,
+            ],
+            Some(2),
+        )
+        .err()
+        .expect("same-phase same-tick cross-object dependency should fail validation");
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "component 'reader' on object 'observer' requires same-tick channel 'diagnostics' from object 'source'"
+            ),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("producer phase Guidance must run before reader phase Guidance"),
+            "unexpected error: {message}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn run_lanes_rejects_spacecraft_lanes_with_different_clocks() -> LeibnizResult<()> {
         let lane_a = test_lane(
             0,
@@ -2713,6 +2918,38 @@ mod tests {
         assert_eq!(samples[0].sample_index, 1);
         assert_eq!(samples[0].time_s, 1.0);
         assert_eq!(samples[0].numeric_vector_values(), Some(&[0.0][..]));
+        Ok(())
+    }
+
+    #[test]
+    fn run_lanes_exposes_same_tick_writes_after_same_lane_phase_barriers() -> LeibnizResult<()> {
+        let outputs = run_lanes(
+            vec![test_lane_with_components(
+                0,
+                "source",
+                vec![
+                    Box::new(BarrierWriter::new_at_phase(SimulationPhase::Trajectory)),
+                    Box::new(LocalPhaseReader::new()),
+                ],
+            )?],
+            Some(1),
+        )?;
+
+        let source = outputs
+            .iter()
+            .find(|output| output.run.id().as_str() == "source")
+            .expect("source lane should produce output");
+        let samples = source
+            .run
+            .state()
+            .component_state_samples(StateChannel::Diagnostics, "local-phase-reader");
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].sample_index, 0);
+        assert_eq!(samples[0].time_s, 0.0);
+        assert_eq!(samples[0].numeric_vector_values(), Some(&[0.0][..]));
+        assert_eq!(samples[1].sample_index, 1);
+        assert_eq!(samples[1].time_s, 1.0);
+        assert_eq!(samples[1].numeric_vector_values(), Some(&[1.0][..]));
         Ok(())
     }
 
