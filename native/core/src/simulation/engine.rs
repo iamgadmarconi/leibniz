@@ -25,6 +25,7 @@ use crate::{
         maneuvers::types::ManeuverPlan,
         propagation::{
             PropagationLaneRuntime, PropagationOptions, PropagationRequest, PropagationService,
+            PropagationTickSample,
         },
         rpo::{
             RpoTargetAttitudeConfig, TargetAttitudeSource, TrajectoryTargetEphemeris,
@@ -391,25 +392,7 @@ impl SimulationComponent for TrajectoryComponent {
         })?;
         let tick = context.tick();
         if let Some(sample) = runtime.advance_to(tick.time_s)? {
-            if let Some(interval) = sample.interval {
-                writes.put_trajectory_interval(
-                    interval.interval_index,
-                    interval.start_time_s,
-                    interval.end_time_s,
-                    interval.trajectory,
-                );
-            }
-            let publish_object_state =
-                should_publish_object_state(context.local_state(), sample.time_s);
-            let sample_state = sample.state;
-            if publish_object_state {
-                writes.put_object_state_sample(
-                    sample.sample_index,
-                    sample.time_s,
-                    sample_state.clone(),
-                );
-            }
-            writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample_state);
+            stage_trajectory_sample(context.local_state(), writes, sample);
         }
         if let Some(dt_s) = self.control_dt_s {
             if let Some(source) = &self.actuator_command_source {
@@ -446,6 +429,9 @@ impl SimulationComponent for TrajectoryComponent {
                     interval.trajectory,
                 );
             }
+            if let Some(sample) = runtime.advance_to(interval_end_s)? {
+                stage_trajectory_sample(context.local_state(), writes, sample);
+            }
         }
         Ok(true)
     }
@@ -459,24 +445,7 @@ impl SimulationComponent for TrajectoryComponent {
             LeibnizError::runtime("trajectory component was finalized more than once")
         })?;
         if let Some(sample) = runtime.advance_to_end()? {
-            if let Some(interval) = sample.interval {
-                writes.put_trajectory_interval(
-                    interval.interval_index,
-                    interval.start_time_s,
-                    interval.end_time_s,
-                    interval.trajectory,
-                );
-            }
-            let publish_object_state = should_publish_object_state(state, sample.time_s);
-            let sample_state = sample.state;
-            if publish_object_state {
-                writes.put_object_state_sample(
-                    sample.sample_index,
-                    sample.time_s,
-                    sample_state.clone(),
-                );
-            }
-            writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample_state);
+            stage_trajectory_sample(state, writes, sample);
         }
         let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("trajectory component did not materialize a runtime")
@@ -490,6 +459,27 @@ impl SimulationComponent for TrajectoryComponent {
         writes.put_egm_cache_stats(response.egm_cache_stats);
         Ok(())
     }
+}
+
+fn stage_trajectory_sample(
+    state: &ObjectStateStore,
+    writes: &mut StateUnitOfWork,
+    sample: PropagationTickSample,
+) {
+    if let Some(interval) = sample.interval {
+        writes.put_trajectory_interval(
+            interval.interval_index,
+            interval.start_time_s,
+            interval.end_time_s,
+            interval.trajectory,
+        );
+    }
+    let publish_object_state = should_publish_object_state(state, sample.time_s);
+    let sample_state = sample.state;
+    if publish_object_state {
+        writes.put_object_state_sample(sample.sample_index, sample.time_s, sample_state.clone());
+    }
+    writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample_state);
 }
 
 fn should_publish_object_state(state: &ObjectStateStore, time_s: f64) -> bool {
@@ -523,7 +513,19 @@ struct AdcsComponent {
     contract: ComponentContract,
     runtime: Option<AocsLaneRuntime>,
     state_template: SpacecraftState,
-    publish_object_state: bool,
+    truth_source: AdcsTruthSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdcsTruthSource {
+    InternalPropagation,
+    ObjectState,
+}
+
+impl AdcsTruthSource {
+    fn publishes_object_state(self) -> bool {
+        matches!(self, Self::InternalPropagation)
+    }
 }
 
 impl AdcsComponent {
@@ -533,7 +535,7 @@ impl AdcsComponent {
         spacecraft: &Spacecraft,
         initial_state: &SpacecraftState,
         clock: &SimulationClock,
-        publish_object_state: bool,
+        truth_source: AdcsTruthSource,
     ) -> LeibnizResult<Self> {
         let request = config.compile_request(spacecraft, initial_state, clock.t_start_s())?;
         let control_dt_s = request.control_dt_s;
@@ -547,9 +549,13 @@ impl AdcsComponent {
             StateChannel::Attitude,
             StateChannel::Diagnostics,
         ];
-        if publish_object_state {
+        if truth_source.publishes_object_state() {
             writes.insert(0, StateChannel::ObjectState);
         }
+        let reads = match truth_source {
+            AdcsTruthSource::InternalPropagation => Vec::new(),
+            AdcsTruthSource::ObjectState => vec![StateChannel::ObjectState],
+        };
         Ok(Self {
             contract: ComponentContract::new(
                 component_id,
@@ -559,12 +565,12 @@ impl AdcsComponent {
                     dt_s: control_dt_s,
                     tick_count,
                 },
-                vec![StateChannel::Trajectory],
+                reads,
                 writes,
             ),
             runtime: Some(runtime),
             state_template: initial_state.clone(),
-            publish_object_state,
+            truth_source,
         })
     }
 }
@@ -582,9 +588,37 @@ impl SimulationComponent for AdcsComponent {
         let runtime = self.runtime.as_mut().ok_or_else(|| {
             LeibnizError::runtime("ADCS component was executed after it was finalized")
         })?;
-        let advanced = runtime.advance_next_tick()?;
+        let tick = context.tick();
+        let authoritative_state = match self.truth_source {
+            AdcsTruthSource::InternalPropagation => None,
+            AdcsTruthSource::ObjectState => {
+                let sample = context.local_state().latest_object_state_sample().ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "ADCS component '{}' requires authoritative object state at tick {} (t={} s)",
+                        self.contract.id(),
+                        tick.index,
+                        tick.time_s
+                    ))
+                })?;
+                if (sample.time_s - tick.time_s).abs() > CLOCK_ENDPOINT_TOL_S {
+                    return Err(LeibnizError::runtime(format!(
+                        "ADCS component '{}' authoritative object state is stale at tick {}: state time {} s, tick time {} s",
+                        self.contract.id(),
+                        tick.index,
+                        sample.time_s,
+                        tick.time_s
+                    )));
+                }
+                Some(sample.state.to_state_vector())
+            }
+        };
+        let advanced = match authoritative_state.as_deref() {
+            Some(state) => {
+                runtime.advance_next_tick_from_authoritative_state(state, tick.time_s)?
+            }
+            None => runtime.advance_next_tick()?,
+        };
         if advanced {
-            let tick = context.tick();
             let actuator_commands = runtime.last_actuator_commands().cloned().ok_or_else(|| {
                 LeibnizError::runtime(format!(
                     "ADCS component '{}' advanced tick {} without publishing actuator commands",
@@ -598,7 +632,7 @@ impl SimulationComponent for AdcsComponent {
                 tick.time_s,
                 actuator_commands,
             );
-            if self.publish_object_state {
+            if self.truth_source.publishes_object_state() {
                 let object_state = component_object_state(
                     &self.state_template,
                     runtime.current_time_s(),
@@ -610,12 +644,20 @@ impl SimulationComponent for AdcsComponent {
                     object_state,
                 );
             }
+            let (state_index, state_time_s, state_flat) = match authoritative_state {
+                Some(state) => (tick.index, tick.time_s, state),
+                None => (
+                    runtime.next_tick_index(),
+                    runtime.current_time_s(),
+                    runtime.current_state_flat().to_vec(),
+                ),
+            };
             writes.put_component_state_sample(
                 StateChannel::Attitude,
                 self.contract.id().to_string(),
-                runtime.next_tick_index(),
-                runtime.current_time_s(),
-                runtime.current_state_flat().to_vec(),
+                state_index,
+                state_time_s,
+                state_flat,
             );
         }
         Ok(advanced)
@@ -629,7 +671,8 @@ impl SimulationComponent for AdcsComponent {
         let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("ADCS component was executed more than once in one lane")
         })?;
-        if self.publish_object_state && should_publish_object_state(state, runtime.current_time_s())
+        if self.truth_source.publishes_object_state()
+            && should_publish_object_state(state, runtime.current_time_s())
         {
             let object_state = component_object_state(
                 &self.state_template,
@@ -642,7 +685,21 @@ impl SimulationComponent for AdcsComponent {
                 object_state,
             );
         }
-        let response = runtime.finish()?;
+        let response = match self.truth_source {
+            AdcsTruthSource::InternalPropagation => runtime.finish()?,
+            AdcsTruthSource::ObjectState => {
+                let sample = state.latest_object_state_sample().ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "ADCS component '{}' requires terminal authoritative object state during finalization",
+                        self.contract.id()
+                    ))
+                })?;
+                runtime.finish_from_authoritative_state(
+                    &sample.state.to_state_vector(),
+                    sample.time_s,
+                )?
+            }
+        };
         writes.put_component_output(ComponentOutput::new(
             self.contract.id().to_string(),
             ComponentKind::Adcs,
@@ -988,13 +1045,18 @@ impl SpacecraftLane {
                     )?));
                 }
                 SpacecraftComponentConfig::Adcs(config) => {
+                    let truth_source = if has_trajectory_component {
+                        AdcsTruthSource::ObjectState
+                    } else {
+                        AdcsTruthSource::InternalPropagation
+                    };
                     components.push(Box::new(AdcsComponent::prepare(
                         component_id,
                         config,
                         &spacecraft,
                         &initial_state,
                         clock,
-                        !has_trajectory_component,
+                        truth_source,
                     )?));
                 }
                 SpacecraftComponentConfig::Rpo(config) => {

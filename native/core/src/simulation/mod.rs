@@ -1121,8 +1121,8 @@ mod tests {
             .component_state_samples(StateChannel::Attitude, "adcs");
         assert_eq!(adcs_samples.len(), 60);
         assert_eq!(adcs_samples[0].component_id.as_str(), "adcs");
-        assert_eq!(adcs_samples[0].sample_index, 1);
-        assert_eq!(adcs_samples[0].time_s, 1.0);
+        assert_eq!(adcs_samples[0].sample_index, 0);
+        assert_eq!(adcs_samples[0].time_s, 0.0);
         assert_eq!(adcs_samples[0].channel, StateChannel::Attitude);
         assert!(
             adcs_samples[0].numeric_vector_values().is_some(),
@@ -1144,8 +1144,8 @@ mod tests {
             other => panic!("unexpected ADCS component state value: {other:?}"),
         };
         assert_eq!(first_adcs_state.component_id.as_str(), "adcs");
-        assert_eq!(first_adcs_state.sample_index, 1);
-        assert_eq!(first_adcs_state.time_s, 1.0);
+        assert_eq!(first_adcs_state.sample_index, 0);
+        assert_eq!(first_adcs_state.time_s, 0.0);
         assert_eq!(
             adcs_state_records[0].provenance().component_id.as_str(),
             "adcs"
@@ -1186,14 +1186,14 @@ mod tests {
         };
         assert_eq!(last_tick_sample.sample_index, 59);
         assert_eq!(last_tick_sample.time_s, 59.0);
-        assert_eq!(trajectory_records[59].provenance().tick_index, Some(59));
+        assert_eq!(trajectory_records[59].provenance().tick_index, Some(58));
         let final_sample = match trajectory_records[60].value() {
             StateValue::TrajectorySample(sample) => sample,
             other => panic!("unexpected final trajectory sample value: {other:?}"),
         };
         assert_eq!(final_sample.sample_index, 60);
         assert_eq!(final_sample.time_s, 60.0);
-        assert_eq!(trajectory_records[60].provenance().tick_index, None);
+        assert_eq!(trajectory_records[60].provenance().tick_index, Some(59));
 
         let interval_records = sat_1
             .state()
