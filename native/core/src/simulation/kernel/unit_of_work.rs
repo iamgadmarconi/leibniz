@@ -5,8 +5,8 @@ use std::sync::Arc;
 use super::{
     component::{ComponentContract, SimulationTick, StateChannel},
     state::{
-        ComponentOutput, ComponentState, ObjectStateStore, StateKey, StateProvenance, StateValue,
-        TrajectoryInterval, TrajectorySample,
+        ComponentOutput, ComponentState, ObjectStateSample, ObjectStateStore, StateKey,
+        StateProvenance, StateValue, TrajectoryInterval, TrajectorySample,
     },
 };
 use crate::{
@@ -61,6 +61,23 @@ impl StateUnitOfWork {
     /// Stage a trajectory output.
     pub fn put_trajectory(&mut self, trajectory: Trajectory) {
         self.put_channel(StateKey::trajectory(), StateValue::Trajectory(trajectory));
+    }
+
+    /// Stage one authoritative object-state sample.
+    pub fn put_object_state_sample(
+        &mut self,
+        sample_index: usize,
+        time_s: f64,
+        state: SpacecraftState,
+    ) {
+        self.put_channel(
+            StateKey::object_state(),
+            StateValue::ObjectState(ObjectStateSample {
+                sample_index,
+                time_s,
+                state,
+            }),
+        );
     }
 
     /// Stage one trajectory sample.

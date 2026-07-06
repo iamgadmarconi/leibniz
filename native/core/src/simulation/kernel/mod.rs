@@ -14,7 +14,7 @@ pub use component::{
     SimulationPhase, SimulationTick, SimulationTickContext, StateChannel,
 };
 pub use state::{
-    ComponentOutput, ComponentState, ComponentStateSample, ComponentStateValue,
+    ComponentOutput, ComponentState, ComponentStateSample, ComponentStateValue, ObjectStateSample,
     ObjectStateSnapshot, ObjectStateStore, SimulationStateSnapshot, StateKey, StateProvenance,
     StateRecord, StateValue, TrajectoryInterval, TrajectorySample,
 };

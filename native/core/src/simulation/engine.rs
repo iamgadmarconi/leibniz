@@ -33,7 +33,7 @@ use crate::{
     },
     mission::{
         scenario::ScenarioSpec,
-        spacecraft::{DockingPort, Spacecraft, SpacecraftState},
+        spacecraft::{DockingPort, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{
         context::Context,
@@ -309,6 +309,7 @@ impl TrajectoryComponent {
                 cadence,
                 Vec::new(),
                 vec![
+                    StateChannel::ObjectState,
                     StateChannel::Trajectory,
                     StateChannel::Maneuver,
                     StateChannel::Events,
@@ -385,7 +386,17 @@ impl SimulationComponent for TrajectoryComponent {
                     interval.trajectory,
                 );
             }
-            writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample.state);
+            let publish_object_state =
+                should_publish_object_state(context.local_state(), sample.time_s);
+            let sample_state = sample.state;
+            if publish_object_state {
+                writes.put_object_state_sample(
+                    sample.sample_index,
+                    sample.time_s,
+                    sample_state.clone(),
+                );
+            }
+            writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample_state);
         }
         if let Some(dt_s) = self.control_dt_s {
             let interval_end_s = (tick.time_s + dt_s).min(runtime.t_end_s());
@@ -403,7 +414,7 @@ impl SimulationComponent for TrajectoryComponent {
 
     fn finalize(
         &mut self,
-        _state: &ObjectStateStore,
+        state: &ObjectStateStore,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<()> {
         let runtime = self.runtime.as_mut().ok_or_else(|| {
@@ -418,7 +429,16 @@ impl SimulationComponent for TrajectoryComponent {
                     interval.trajectory,
                 );
             }
-            writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample.state);
+            let publish_object_state = should_publish_object_state(state, sample.time_s);
+            let sample_state = sample.state;
+            if publish_object_state {
+                writes.put_object_state_sample(
+                    sample.sample_index,
+                    sample.time_s,
+                    sample_state.clone(),
+                );
+            }
+            writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample_state);
         }
         let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("trajectory component did not materialize a runtime")
@@ -434,9 +454,38 @@ impl SimulationComponent for TrajectoryComponent {
     }
 }
 
+fn should_publish_object_state(state: &ObjectStateStore, time_s: f64) -> bool {
+    state
+        .latest_object_state_sample()
+        .is_none_or(|sample| (sample.time_s - time_s).abs() > CLOCK_ENDPOINT_TOL_S)
+}
+
+fn component_object_state(
+    template: &SpacecraftState,
+    time_s: f64,
+    state_flat: &[f64],
+) -> LeibnizResult<SpacecraftState> {
+    SpacecraftState::from_state_vector(
+        time_tag_like(template.time(), time_s),
+        template.frame().clone(),
+        template.state_layout(),
+        state_flat.to_vec(),
+    )
+}
+
+fn time_tag_like(template: &TimeTag, value: f64) -> TimeTag {
+    match template {
+        TimeTag::EphemerisTime(_) => TimeTag::EphemerisTime(value),
+        TimeTag::RelativeSeconds(_) => TimeTag::RelativeSeconds(value),
+        TimeTag::Nondimensional(_) => TimeTag::Nondimensional(value),
+    }
+}
+
 struct AdcsComponent {
     contract: ComponentContract,
     runtime: Option<AocsLaneRuntime>,
+    state_template: SpacecraftState,
+    publish_object_state: bool,
 }
 
 impl AdcsComponent {
@@ -446,6 +495,7 @@ impl AdcsComponent {
         spacecraft: &Spacecraft,
         initial_state: &SpacecraftState,
         clock: &SimulationClock,
+        publish_object_state: bool,
     ) -> LeibnizResult<Self> {
         let request = config.compile_request(spacecraft, initial_state, clock.t_start_s())?;
         let control_dt_s = request.control_dt_s;
@@ -454,6 +504,10 @@ impl AdcsComponent {
         let validated = request.validate()?;
         let prepared = AocsComponentCompiler::prepare(validated)?;
         let runtime = AocsLaneRuntime::new(prepared)?;
+        let mut writes = vec![StateChannel::Attitude, StateChannel::Diagnostics];
+        if publish_object_state {
+            writes.insert(0, StateChannel::ObjectState);
+        }
         Ok(Self {
             contract: ComponentContract::new(
                 component_id,
@@ -464,9 +518,11 @@ impl AdcsComponent {
                     tick_count,
                 },
                 vec![StateChannel::Trajectory],
-                vec![StateChannel::Attitude, StateChannel::Diagnostics],
+                writes,
             ),
             runtime: Some(runtime),
+            state_template: initial_state.clone(),
+            publish_object_state,
         })
     }
 }
@@ -486,6 +542,18 @@ impl SimulationComponent for AdcsComponent {
         })?;
         let advanced = runtime.advance_next_tick()?;
         if advanced {
+            if self.publish_object_state {
+                let object_state = component_object_state(
+                    &self.state_template,
+                    runtime.current_time_s(),
+                    runtime.current_state_flat(),
+                )?;
+                writes.put_object_state_sample(
+                    runtime.next_tick_index(),
+                    runtime.current_time_s(),
+                    object_state,
+                );
+            }
             writes.put_component_state_sample(
                 StateChannel::Attitude,
                 self.contract.id().to_string(),
@@ -499,12 +567,25 @@ impl SimulationComponent for AdcsComponent {
 
     fn finalize(
         &mut self,
-        _state: &ObjectStateStore,
+        state: &ObjectStateStore,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<()> {
         let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("ADCS component was executed more than once in one lane")
         })?;
+        if self.publish_object_state && should_publish_object_state(state, runtime.current_time_s())
+        {
+            let object_state = component_object_state(
+                &self.state_template,
+                runtime.current_time_s(),
+                runtime.current_state_flat(),
+            )?;
+            writes.put_object_state_sample(
+                runtime.next_tick_index(),
+                runtime.current_time_s(),
+                object_state,
+            );
+        }
         let response = runtime.finish()?;
         writes.put_component_output(ComponentOutput::new(
             self.contract.id().to_string(),
@@ -522,6 +603,8 @@ struct RpoComponent {
     target_object_id: Option<String>,
     target_attitude: Option<TargetAttitudeSource>,
     target_port: Option<DockingPort>,
+    state_template: SpacecraftState,
+    publish_object_state: bool,
 }
 
 impl RpoComponent {
@@ -532,6 +615,7 @@ impl RpoComponent {
         initial_state: &SpacecraftState,
         catalog: &ObjectSourceCatalog,
         clock: &SimulationClock,
+        publish_object_state: bool,
     ) -> LeibnizResult<Self> {
         let target = config
             .target_object_id()
@@ -559,6 +643,15 @@ impl RpoComponent {
             .iter()
             .map(|id| CrossObjectStateRead::new(id.clone(), StateChannel::Trajectory))
             .collect();
+        let mut writes = vec![
+            StateChannel::RelativeMotion,
+            StateChannel::Maneuver,
+            StateChannel::Events,
+            StateChannel::Diagnostics,
+        ];
+        if publish_object_state {
+            writes.insert(0, StateChannel::ObjectState);
+        }
         Ok(Self {
             contract: ComponentContract::new(
                 component_id,
@@ -569,18 +662,15 @@ impl RpoComponent {
                     tick_count,
                 },
                 vec![StateChannel::Trajectory, StateChannel::Attitude],
-                vec![
-                    StateChannel::RelativeMotion,
-                    StateChannel::Maneuver,
-                    StateChannel::Events,
-                    StateChannel::Diagnostics,
-                ],
+                writes,
             )
             .with_cross_object_reads(cross_object_reads),
             runtime: Some(runtime),
             target_object_id,
             target_attitude,
             target_port,
+            state_template: initial_state.clone(),
+            publish_object_state,
         })
     }
 
@@ -658,6 +748,18 @@ impl SimulationComponent for RpoComponent {
         }
         let advanced = runtime.advance_next_tick()?;
         if advanced {
+            if self.publish_object_state {
+                let object_state = component_object_state(
+                    &self.state_template,
+                    runtime.current_time_s(),
+                    runtime.current_state_flat(),
+                )?;
+                writes.put_object_state_sample(
+                    runtime.next_tick_index(),
+                    runtime.current_time_s(),
+                    object_state,
+                );
+            }
             writes.put_component_state_sample(
                 StateChannel::RelativeMotion,
                 self.contract.id().to_string(),
@@ -671,12 +773,25 @@ impl SimulationComponent for RpoComponent {
 
     fn finalize(
         &mut self,
-        _state: &ObjectStateStore,
+        state: &ObjectStateStore,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<()> {
         let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("RPO component was executed more than once in one lane")
         })?;
+        if self.publish_object_state && should_publish_object_state(state, runtime.current_time_s())
+        {
+            let object_state = component_object_state(
+                &self.state_template,
+                runtime.current_time_s(),
+                runtime.current_state_flat(),
+            )?;
+            writes.put_object_state_sample(
+                runtime.next_tick_index(),
+                runtime.current_time_s(),
+                object_state,
+            );
+        }
         let response = runtime.finish()?;
         writes.put_component_output(ComponentOutput::new(
             self.contract.id().to_string(),
@@ -748,6 +863,9 @@ impl SpacecraftLane {
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
         let (id, spacecraft, initial_state, component_specs) = object.into_parts();
+        let has_trajectory_component = component_specs
+            .iter()
+            .any(|component| component.kind() == ComponentKind::Trajectory);
         let mut components: Vec<Box<dyn SimulationComponent>> = Vec::new();
         for component_spec in component_specs {
             let (component_id, config) = component_spec.into_parts();
@@ -771,6 +889,7 @@ impl SpacecraftLane {
                         &spacecraft,
                         &initial_state,
                         clock,
+                        !has_trajectory_component,
                     )?));
                 }
                 SpacecraftComponentConfig::Rpo(config) => {
@@ -781,17 +900,23 @@ impl SpacecraftLane {
                         &initial_state,
                         catalog,
                         clock,
+                        !has_trajectory_component,
                     )?));
                 }
             }
         }
         components.sort_by_key(|component| component.contract().phase());
+        let mut state = ObjectStateStore::default();
+        let mut source_writes = StateUnitOfWork::new();
+        source_writes.put_object_state_sample(0, clock.t_start_s(), initial_state.clone());
+        source_writes.commit(&mut state)?;
+
         Ok(Self {
             index,
             id,
             clock: clock.clone(),
             components,
-            state: ObjectStateStore::default(),
+            state,
         })
     }
 

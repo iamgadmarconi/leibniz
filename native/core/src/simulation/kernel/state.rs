@@ -16,6 +16,7 @@ use crate::{
 };
 
 const TRAJECTORY_QUANTITY: &str = "trajectory";
+const OBJECT_STATE_QUANTITY: &str = "object_state";
 const TRAJECTORY_SAMPLE_QUANTITY: &str = "sample";
 const TRAJECTORY_INTERVAL_QUANTITY: &str = "interval";
 const EVENT_QUANTITY: &str = "event";
@@ -163,6 +164,10 @@ impl StateKey {
         Self::new(StateChannel::Trajectory, TRAJECTORY_QUANTITY)
     }
 
+    pub(crate) fn object_state() -> Self {
+        Self::new(StateChannel::ObjectState, OBJECT_STATE_QUANTITY)
+    }
+
     pub(crate) fn trajectory_sample() -> Self {
         Self::new(StateChannel::Trajectory, TRAJECTORY_SAMPLE_QUANTITY)
     }
@@ -198,6 +203,17 @@ impl StateKey {
     pub(crate) fn component_state(channel: StateChannel, component_id: impl Into<String>) -> Self {
         Self::for_component(channel, component_id, COMPONENT_STATE_QUANTITY)
     }
+}
+
+/// One authoritative physical-state sample for a simulated object.
+#[derive(Debug, Clone)]
+pub struct ObjectStateSample {
+    /// Index in the object-state history.
+    pub sample_index: usize,
+    /// Sample time, seconds.
+    pub time_s: f64,
+    /// Typed spacecraft state at this sample.
+    pub state: SpacecraftState,
 }
 
 /// One sampled trajectory state published during kernel execution.
@@ -354,6 +370,8 @@ pub type ComponentStateSample = ComponentState;
 pub enum StateValue {
     /// Full propagated trajectory.
     Trajectory(Trajectory),
+    /// Authoritative per-object physical state sample.
+    ObjectState(ObjectStateSample),
     /// Per-sample trajectory state.
     TrajectorySample(TrajectorySample),
     /// Per-tick integrated trajectory interval.
@@ -378,6 +396,7 @@ impl StateValue {
     /// State channel represented by this value.
     pub fn channel(&self) -> StateChannel {
         match self {
+            Self::ObjectState(_) => StateChannel::ObjectState,
             Self::Trajectory(_) | Self::TrajectorySample(_) | Self::TrajectoryInterval(_) => {
                 StateChannel::Trajectory
             }
@@ -472,6 +491,33 @@ impl ObjectStateStore {
                 StateValue::Trajectory(trajectory) => Some(trajectory),
                 _ => None,
             })
+    }
+
+    /// Latest authoritative physical state for this simulated object.
+    pub fn latest_object_state_sample(&self) -> Option<&ObjectStateSample> {
+        self.latest(&StateKey::object_state())
+            .and_then(|record| match record.value() {
+                StateValue::ObjectState(sample) => Some(sample),
+                _ => None,
+            })
+    }
+
+    /// Latest typed spacecraft state for this simulated object.
+    pub fn latest_object_state(&self) -> Option<&SpacecraftState> {
+        self.latest_object_state_sample()
+            .map(|sample| &sample.state)
+    }
+
+    /// Authoritative physical-state history for this simulated object.
+    pub fn object_state_samples(&self) -> Vec<&ObjectStateSample> {
+        self.history(&StateKey::object_state())
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|record| match record.value() {
+                StateValue::ObjectState(sample) => Some(sample),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Latest sampled trajectory state published by the trajectory component.
@@ -633,6 +679,21 @@ impl ObjectStateSnapshot {
     /// Borrow the latest record for a state key in this barrier snapshot.
     pub fn latest(&self, key: &StateKey) -> Option<&StateRecord> {
         self.latest.get(key)
+    }
+
+    /// Latest authoritative object state in this barrier snapshot.
+    pub fn latest_object_state_sample(&self) -> Option<&ObjectStateSample> {
+        self.latest(&StateKey::object_state())
+            .and_then(|record| match record.value() {
+                StateValue::ObjectState(sample) => Some(sample),
+                _ => None,
+            })
+    }
+
+    /// Latest typed spacecraft state in this barrier snapshot.
+    pub fn latest_object_state(&self) -> Option<&SpacecraftState> {
+        self.latest_object_state_sample()
+            .map(|sample| &sample.state)
     }
 
     /// Latest sampled trajectory state in this barrier snapshot.
