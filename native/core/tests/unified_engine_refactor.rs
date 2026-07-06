@@ -30,9 +30,9 @@ use native_core::{
         validation::Validated,
     },
     simulation::{
-        AdcsSpacecraftConfig, AdcsTruthConfig, RpoSpacecraftConfig, RpoTargetSource,
-        SimulatedObjectId, SimulatedSpacecraft, SimulationRun, SimulationService, SimulationSpec,
-        SpacecraftComponentSpec, StateChannel,
+        AdcsSpacecraftConfig, AdcsTruthConfig, ComponentObjectStateRole, RpoSpacecraftConfig,
+        RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft, SimulationRun, SimulationService,
+        SimulationSpec, SpacecraftComponentSpec, StateChannel,
     },
 };
 
@@ -779,6 +779,33 @@ fn assert_ordered_ids_and_trajectories_match(left: &SimulationRun, right: &Simul
         );
         assert_eq!(left_trajectory.dim(), right_trajectory.dim());
     }
+}
+
+#[test]
+fn component_specs_expose_generic_authority_and_command_capabilities() -> LeibnizResult<()> {
+    let trajectory = SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())?;
+    let adcs = SpacecraftComponentSpec::adcs("adcs", adcs_spacecraft_config(2, 1.0)?.into())?;
+    let rpo =
+        SpacecraftComponentSpec::rpo("rpo", spacecraft_sourced_rpo_config("target", 2)?.into())?;
+
+    assert_eq!(
+        trajectory.object_state_role(),
+        ComponentObjectStateRole::Primary
+    );
+    assert_eq!(
+        adcs.object_state_role(),
+        ComponentObjectStateRole::InternalFallback
+    );
+    assert_eq!(
+        rpo.object_state_role(),
+        ComponentObjectStateRole::InternalFallback
+    );
+    assert!(!trajectory.command_outputs().publishes_actuator());
+    assert!(adcs.command_outputs().publishes_actuator());
+    assert!(!adcs.command_outputs().publishes_translational());
+    assert!(rpo.command_outputs().publishes_actuator());
+    assert!(rpo.command_outputs().publishes_translational());
+    Ok(())
 }
 
 #[test]

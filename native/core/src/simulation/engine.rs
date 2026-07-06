@@ -10,9 +10,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 use rayon::prelude::*;
 
 use super::{
-    AdcsComponentConfig, ComponentClockRequirement, RpoComponentConfig, SimulatedObjectId,
-    SimulationRun, SimulationSpec, SpacecraftComponentConfig, SpacecraftComponentSpec,
-    SpacecraftRun,
+    AdcsComponentConfig, ComponentClockRequirement, ComponentObjectStateRole, RpoComponentConfig,
+    SimulatedObjectId, SimulationRun, SimulationSpec, SpacecraftComponentConfig,
+    SpacecraftComponentSpec, SpacecraftRun,
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, CrossObjectStateRead,
         ObjectStateSample, ObjectStateSnapshot, ObjectStateStore, SimulationComponent,
@@ -292,13 +292,15 @@ fn object_truth_authority(
 ) -> LeibnizResult<ObjectTruthAuthority> {
     if component_specs
         .iter()
-        .any(|component| component.kind() == ComponentKind::Trajectory)
+        .any(|component| component.object_state_role() == ComponentObjectStateRole::Primary)
     {
         return Ok(ObjectTruthAuthority::Trajectory);
     }
     let internal_sources = component_specs
         .iter()
-        .filter(|component| matches!(component.kind(), ComponentKind::Adcs | ComponentKind::Rpo))
+        .filter(|component| {
+            component.object_state_role() == ComponentObjectStateRole::InternalFallback
+        })
         .map(|component| component.id().to_string())
         .collect::<Vec<_>>();
     match internal_sources.as_slice() {
@@ -306,7 +308,7 @@ fn object_truth_authority(
             component_id: component_id.clone(),
         }),
         [] => Err(LeibnizError::validation(format!(
-            "simulation spacecraft '{}' has no object-state authority; attach a trajectory, ADCS, or RPO component",
+            "simulation spacecraft '{}' has no object-state authority; attach a primary or internal-fallback object-state component",
             spacecraft_id.as_str()
         ))),
         _ => Err(LeibnizError::validation(format!(
@@ -327,12 +329,12 @@ fn trajectory_command_bindings(
     }
     let actuator_sources = component_specs
         .iter()
-        .filter(|component| matches!(component.kind(), ComponentKind::Adcs | ComponentKind::Rpo))
+        .filter(|component| component.command_outputs().publishes_actuator())
         .map(|component| component.id().to_string())
         .collect::<Vec<_>>();
     let translational_sources = component_specs
         .iter()
-        .filter(|component| component.kind() == ComponentKind::Rpo)
+        .filter(|component| component.command_outputs().publishes_translational())
         .map(|component| component.id().to_string())
         .collect::<Vec<_>>();
     let translational_source =
