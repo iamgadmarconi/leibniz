@@ -23,8 +23,8 @@
 //! (absolute `et` second intervals) restricts the drain to scheduled
 //! INTERSECT link-closed intervals — the frozen throughput convention
 //! `achieved_bits` = integral of `rate * (1 - FER)` over scheduled
-//! INTERSECT link-closed intervals — so `simulate-comms` can consume
-//! `comms-schedule` output. With a schedule present the telemetry
+//! INTERSECT link-closed intervals — so the comms data-flow service can
+//! consume `comms-schedule` output. With a schedule present the telemetry
 //! `link_closed` channel carries the DRAIN-ELIGIBILITY gate (scheduled
 //! AND RF-closed): the schedule enters ONLY through those flags —
 //! [`DataFlowSim`] itself is unchanged and keeps gating on them. The

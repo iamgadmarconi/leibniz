@@ -135,9 +135,9 @@ impl ActuatorCommandSource for HeldCommands {
     }
 }
 
-/// Prepared (compiled) closed-loop simulation. Internal representation is
-/// owned by the adcs-simulation package.
-pub struct PreparedAocsSimulation {
+/// Prepared (compiled) closed-loop ADCS component run. Internal representation
+/// is owned by the ADCS component kernel.
+pub struct PreparedAocsComponentRun {
     /// Concrete truth dynamics (concrete so `set_command_source` is
     /// reachable between segments).
     dynamics: RigidBodyDynamics,
@@ -169,7 +169,7 @@ pub struct PreparedAocsSimulation {
     seed: u64,
 }
 
-impl PreparedAocsSimulation {
+impl PreparedAocsComponentRun {
     /// Replace the registry-built control law with `controller` AFTER
     /// `prepare` — the bindings-injection seam (M7): used by
     /// `native-python` to swap in Python-callback controllers. The
@@ -187,9 +187,9 @@ impl PreparedAocsSimulation {
 /// Engine-owned execution state for one prepared AOCS component.
 ///
 /// The runtime owns the mutable truth, FSW pipeline, pending sensor truths,
-/// and telemetry recorders that the standalone ADCS runner used to own. This
-/// gives the unified simulation engine a concrete lane component to execute
-/// while preserving the frozen ADCS response contract.
+/// and telemetry recorders for this component. This gives the unified
+/// simulation engine a concrete lane component to execute while preserving the
+/// frozen ADCS response contract.
 pub struct AocsLaneRuntime {
     dynamics: RigidBodyDynamics,
     pipeline: FswPipeline,
@@ -212,9 +212,9 @@ pub struct AocsLaneRuntime {
 }
 
 impl AocsLaneRuntime {
-    /// Initialize the runtime from a prepared AOCS simulation.
-    pub fn new(prepared: PreparedAocsSimulation) -> LeibnizResult<Self> {
-        let PreparedAocsSimulation {
+    /// Initialize the runtime from a prepared AOCS component run.
+    pub fn new(prepared: PreparedAocsComponentRun) -> LeibnizResult<Self> {
+        let PreparedAocsComponentRun {
             dynamics,
             mut pipeline,
             layout,
@@ -480,7 +480,7 @@ impl AocsComponentCompiler {
     /// Test helper: validate, prepare, and run a request with the
     /// registry-built control law replaced by `controller` at prepare time
     /// (the bindings-injection seam, M7 — see
-    /// [`PreparedAocsSimulation::with_controller_override`]).
+    /// [`PreparedAocsComponentRun::with_controller_override`]).
     ///
     /// Wrapped in the SAME `adcs.simulate` observability span as
     /// [`Self::run_request_for_test`]: injected-controller runs must show up
@@ -497,10 +497,10 @@ impl AocsComponentCompiler {
         })
     }
 
-    /// Compile a validated request into a prepared simulation.
+    /// Compile a validated request into a prepared ADCS component run.
     pub fn prepare(
         validated: Validated<AocsSimulationRequest>,
-    ) -> LeibnizResult<PreparedAocsSimulation> {
+    ) -> LeibnizResult<PreparedAocsComponentRun> {
         let request = validated.into_inner();
         let layout = request.rigid_body.layout;
 
@@ -617,7 +617,7 @@ impl AocsComponentCompiler {
             .unwrap_or(1)
             .max(1);
 
-        Ok(PreparedAocsSimulation {
+        Ok(PreparedAocsComponentRun {
             dynamics,
             pipeline,
             layout,
@@ -638,7 +638,7 @@ impl AocsComponentCompiler {
     /// recorded once per tick.
     #[cfg(test)]
     pub fn run_prepared_for_test(
-        prepared: PreparedAocsSimulation,
+        prepared: PreparedAocsComponentRun,
     ) -> LeibnizResult<AocsSimulationResponse> {
         AocsLaneRuntime::new(prepared)?.run_to_response()
     }

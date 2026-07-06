@@ -1,8 +1,9 @@
 //! Closed-loop RPO component runtime (M9). A validated
-//! [`RpoSimulationRequest`] is compiled into a [`PreparedRpoSimulation`], then
-//! the unified simulation engine advances one chaser truth segment per control
-//! tick, sampling the target ephemeris, running relative navigation, the phase
-//! sequencer, translational guidance, burn executor, and chaser `FswPipeline`.
+//! [`RpoSimulationRequest`] is a component-kernel request compiled into a
+//! [`PreparedRpoComponentRun`], then the unified simulation engine advances one
+//! chaser truth segment per control tick, sampling the target ephemeris,
+//! running relative navigation, the phase sequencer, translational guidance,
+//! burn executor, and chaser `FswPipeline`.
 //!
 //! # FROZEN per-tick order (violations are defects; M10 additions in
 //! CAPITALIZED step labels)
@@ -200,9 +201,9 @@ const RPO_AUTHORITATIVE_STATE_TIME_TOL_S: f64 = 1.0e-9;
 /// burns; a numerically-zero command must coast, not error the run).
 const MIN_COMMAND_DV_KM_S: f64 = 1e-15;
 
-/// Prepared (compiled) closed-loop RPO simulation. Internal representation
-/// is owned by the rpo-simulation-service package.
-pub struct PreparedRpoSimulation {
+/// Prepared (compiled) closed-loop RPO component run. Internal representation
+/// is owned by the RPO component kernel.
+pub struct PreparedRpoComponentRun {
     /// Target ephemeris over the full run span.
     ephemeris: Box<dyn TargetEphemeris>,
     /// Concrete chaser truth dynamics (concrete so `set_command_source` is
@@ -327,13 +328,13 @@ struct CaptureContext {
 pub struct RpoComponentCompiler;
 
 impl RpoComponentCompiler {
-    /// Compile a validated request into a prepared simulation
+    /// Compile a validated request into a prepared RPO component run
     /// (target-first, frozen order: CW mean motion, target ephemeris,
     /// chaser truth, FSW pipeline, sequencer/executor/navigation, initial
     /// state).
     pub fn prepare(
         validated: Validated<RpoSimulationRequest>,
-    ) -> LeibnizResult<PreparedRpoSimulation> {
+    ) -> LeibnizResult<PreparedRpoComponentRun> {
         let request = validated.into_inner();
         let mu = request.target.mu_km3_s2;
         let layout = request.chaser.rigid_body.layout;
@@ -597,7 +598,7 @@ impl RpoComponentCompiler {
             .unwrap_or(1)
             .max(1);
 
-        Ok(PreparedRpoSimulation {
+        Ok(PreparedRpoComponentRun {
             ephemeris,
             dynamics,
             pipeline,
@@ -626,9 +627,9 @@ impl RpoComponentCompiler {
 }
 
 impl RpoLaneRuntime {
-    /// Create a reusable RPO lane runtime from a prepared simulation.
-    pub fn new(prepared: PreparedRpoSimulation) -> LeibnizResult<Self> {
-        let PreparedRpoSimulation {
+    /// Create a reusable RPO lane runtime from a prepared component run.
+    pub fn new(prepared: PreparedRpoComponentRun) -> LeibnizResult<Self> {
+        let PreparedRpoComponentRun {
             ephemeris,
             dynamics,
             mut pipeline,

@@ -182,8 +182,8 @@ impl RpoTargetConfig {
 }
 
 /// Chaser vehicle configuration: the coupled 6DOF truth spec plus the FSW
-/// stack (mirrors the `AocsSimulationRequest` FSW surface) and the initial
-/// state RELATIVE to the target in target LVLH.
+/// stack (mirrors the ADCS component-run request FSW surface) and the
+/// initial state RELATIVE to the target in target LVLH.
 #[derive(Debug, Clone)]
 pub struct RpoChaserConfig {
     /// Rigid-body truth dynamics spec: a COUPLED layout (`reference_orbit`
@@ -474,7 +474,11 @@ impl RpoChaserConfig {
     }
 }
 
-/// Validated executable input for one closed-loop RPO simulation.
+/// Validated executable input for one closed-loop RPO component run.
+///
+/// `RpoSimulationRequest` is retained as the public Rust compatibility name,
+/// but it no longer denotes a separate public simulation engine. DTO lowering
+/// and the unified simulation API compile it into an RPO component lane.
 #[derive(Debug, Clone)]
 pub struct RpoSimulationRequest {
     /// Target vehicle configuration.
@@ -511,7 +515,7 @@ pub struct RpoSimulationRequest {
 
 impl RpoSimulationRequest {
     /// Default truth-segment integrator configuration: the plan-frozen
-    /// DOP853 values mirrored from `AocsSimulationRequest::default_integrator`.
+    /// DOP853 values mirrored from the ADCS component-run request defaults.
     pub fn default_integrator() -> IntegratorConfig {
         IntegratorConfig {
             method: IntegratorMethod::Dop853,

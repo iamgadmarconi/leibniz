@@ -8,8 +8,8 @@
 //! required and parallel to `times_s`; the C7 power group is OPTIONAL
 //! (empty means absent — the `AdcsTelemetryView` convention). The `pub`
 //! fields below are the frozen data contract consumed by the metrics in
-//! [`crate::analysis::comms::metrics`] and by the simulate-comms
-//! transport rows.
+//! [`crate::analysis::comms::metrics`] and by historical data-flow
+//! transport rows retained as regression artifacts.
 
 use crate::runtime::errors::{LeibnizError, LeibnizResult};
 

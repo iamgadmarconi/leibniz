@@ -1,4 +1,8 @@
-//! AOCS closed-loop simulation request (M4/M5/M6).
+//! AOCS component-kernel request (M4/M5/M6).
+//!
+//! `AocsSimulationRequest` is retained as the public Rust compatibility name,
+//! but it no longer denotes a separate public simulation engine. DTO lowering
+//! and the unified simulation API compile it into an ADCS component lane.
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; translational km, km/s; rotational SI units (rad,
@@ -45,7 +49,7 @@ const MAX_INTERIOR_MULTIPLICITY: f64 = 100.0;
 /// `1..=1_000_000`).
 const MAX_SENSOR_DIVISOR: f64 = 1_000_000.0;
 
-/// Validated executable input for one closed-loop AOCS simulation.
+/// Validated executable input for one closed-loop ADCS component run.
 #[derive(Debug, Clone)]
 pub struct AocsSimulationRequest {
     /// Rigid-body truth dynamics spec (attitude-only layout).
