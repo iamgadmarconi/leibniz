@@ -4,6 +4,8 @@
 //! result can carry propagation, maneuver, ADCS, and RPO/guidance payloads;
 //! comms stays an analysis layer over the completed trajectory.
 
+use std::collections::BTreeMap;
+
 use leibniz_config::{
     dto::{adcs::adcs_request_from_json, rpo::rpo_request_from_json},
     error::CliError,
@@ -12,7 +14,7 @@ use native_core::{
     dynamics::maneuvers::types::ManeuverPlan,
     runtime::validation::Validatable,
     simulation::{
-        SimulatedObjectId, SimulatedSpacecraft as CoreSimulatedSpacecraft,
+        ComponentOutput, SimulatedObjectId, SimulatedSpacecraft as CoreSimulatedSpacecraft,
         SimulationRun as CoreSimulationRun, SpacecraftComponentSpec,
     },
 };
@@ -215,6 +217,26 @@ impl SimulationSpacecraft {
     }
 }
 
+#[derive(Debug, Clone)]
+enum SimulationComponentOutput {
+    Adcs(PyAdcsResult),
+    Rpo(PyRpoResult),
+}
+
+impl SimulationComponentOutput {
+    fn to_py(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self {
+            Self::Adcs(result) => Ok(Py::new(py, result.clone())?.into_any()),
+            Self::Rpo(result) => Ok(Py::new(py, result.clone())?.into_any()),
+        }
+    }
+
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let output = self.to_py(py)?;
+        Ok(output.bind(py).call_method0("to_dict")?.unbind())
+    }
+}
+
 #[pyclass(name = "SpacecraftSimulationResult", frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct SpacecraftSimulationResult {
@@ -227,6 +249,7 @@ pub struct SpacecraftSimulationResult {
     pub(crate) egm_cache_stats: Option<PyCacheStats>,
     pub(crate) adcs: Option<PyAdcsResult>,
     pub(crate) rpo: Option<PyRpoResult>,
+    components: BTreeMap<String, SimulationComponentOutput>,
 }
 
 #[pymethods]
@@ -288,11 +311,8 @@ impl SpacecraftSimulationResult {
     #[getter]
     fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let components = PyDict::new(py);
-        if let Some(adcs) = &self.adcs {
-            components.set_item("adcs", Py::new(py, adcs.clone())?)?;
-        }
-        if let Some(rpo) = &self.rpo {
-            components.set_item("rpo", Py::new(py, rpo.clone())?)?;
+        for (id, output) in &self.components {
+            components.set_item(id, output.to_py(py)?)?;
         }
         Ok(components)
     }
@@ -336,7 +356,6 @@ impl SpacecraftSimulationResult {
             let adcs = Py::new(py, adcs.clone())?;
             let value = adcs.bind(py).call_method0("to_dict")?;
             d.set_item("adcs", &value)?;
-            components.set_item("adcs", value)?;
         } else {
             d.set_item("adcs", py.None())?;
         }
@@ -344,9 +363,11 @@ impl SpacecraftSimulationResult {
             let rpo = Py::new(py, rpo.clone())?;
             let value = rpo.bind(py).call_method0("to_dict")?;
             d.set_item("rpo", &value)?;
-            components.set_item("rpo", value)?;
         } else {
             d.set_item("rpo", py.None())?;
+        }
+        for (id, output) in &self.components {
+            components.set_item(id, output.to_dict(py)?)?;
         }
         d.set_item("components", components)?;
         Ok(d)
@@ -366,6 +387,28 @@ impl SpacecraftSimulationResult {
 
 impl SpacecraftSimulationResult {
     fn from_core(run: &native_core::simulation::SpacecraftRun) -> PyResult<Self> {
+        let mut components = BTreeMap::new();
+        let mut adcs = None;
+        let mut rpo = None;
+        for (id, output) in run.components() {
+            match output {
+                ComponentOutput::Adcs(response) => {
+                    let result = PyAdcsResult::from_response(response.clone());
+                    if adcs.is_none() {
+                        adcs = Some(result.clone());
+                    }
+                    components.insert(id.clone(), SimulationComponentOutput::Adcs(result));
+                }
+                ComponentOutput::Rpo(response) => {
+                    let result = PyRpoResult::from_response(response.clone());
+                    if rpo.is_none() {
+                        rpo = Some(result.clone());
+                    }
+                    components.insert(id.clone(), SimulationComponentOutput::Rpo(result));
+                }
+            }
+        }
+
         Ok(Self {
             id: run.id().as_str().to_string(),
             trajectory: run
@@ -387,8 +430,9 @@ impl SpacecraftSimulationResult {
                 .cloned()
                 .map(PyProviderCacheStats::from_core),
             egm_cache_stats: run.egm_cache_stats().cloned().map(PyCacheStats::from_core),
-            adcs: run.adcs().cloned().map(PyAdcsResult::from_response),
-            rpo: run.rpo().cloned().map(PyRpoResult::from_response),
+            adcs,
+            rpo,
+            components,
         })
     }
 }
