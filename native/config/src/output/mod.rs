@@ -327,24 +327,67 @@ fn nested_component_output(
     Ok(output.json)
 }
 
+type ComponentOutputRenderer =
+    fn(&str, &str, &ComponentOutput, &mut Vec<Value>) -> Option<Result<Value, CliError>>;
+
+const COMPONENT_OUTPUT_RENDERERS: &[ComponentOutputRenderer] =
+    &[render_adcs_component_output, render_rpo_component_output];
+
+fn render_adcs_component_output(
+    spacecraft_id: &str,
+    component_id: &str,
+    component: &ComponentOutput,
+    rows: &mut Vec<Value>,
+) -> Option<Result<Value, CliError>> {
+    component
+        .payload::<AocsSimulationResponse>()
+        .map(|response| {
+            adcs::build_adcs_output(response.clone()).and_then(|output| {
+                nested_component_output(spacecraft_id, component_id, output, rows)
+            })
+        })
+}
+
+fn render_rpo_component_output(
+    spacecraft_id: &str,
+    component_id: &str,
+    component: &ComponentOutput,
+    rows: &mut Vec<Value>,
+) -> Option<Result<Value, CliError>> {
+    component
+        .payload::<RpoSimulationResponse>()
+        .map(|response| {
+            rpo::build_rpo_output(response.clone()).and_then(|output| {
+                nested_component_output(spacecraft_id, component_id, output, rows)
+            })
+        })
+}
+
+fn render_component_payload(
+    spacecraft_id: &str,
+    component_id: &str,
+    component: &ComponentOutput,
+    rows: &mut Vec<Value>,
+) -> Result<Value, CliError> {
+    for renderer in COMPONENT_OUTPUT_RENDERERS {
+        if let Some(payload) = renderer(spacecraft_id, component_id, component, rows) {
+            return payload;
+        }
+    }
+    Err(CliError::runtime(format!(
+        "component '{}' produced unsupported simulation output payload '{}'",
+        component_id,
+        component.payload_type_name()
+    )))
+}
+
 fn build_component_output(
     spacecraft_id: &str,
     component_id: &str,
     component: &ComponentOutput,
     rows: &mut Vec<Value>,
 ) -> Result<Value, CliError> {
-    let payload = if let Some(response) = component.payload::<AocsSimulationResponse>() {
-        adcs::build_adcs_output(response.clone())?
-    } else if let Some(response) = component.payload::<RpoSimulationResponse>() {
-        rpo::build_rpo_output(response.clone())?
-    } else {
-        return Err(CliError::runtime(format!(
-            "component '{}' produced unsupported simulation output payload '{}'",
-            component_id,
-            component.payload_type_name()
-        )));
-    };
-    let payload = nested_component_output(spacecraft_id, component_id, payload, rows)?;
+    let payload = render_component_payload(spacecraft_id, component_id, component, rows)?;
     serde_json::to_value(ComponentOutputDto {
         id: component.component_id().to_string(),
         kind: component.kind().as_str(),
