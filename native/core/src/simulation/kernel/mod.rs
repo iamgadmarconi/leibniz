@@ -11,8 +11,11 @@ pub mod unit_of_work;
 
 pub use component::{
     ComponentCadence, ComponentContract, ComponentKind, SimulationComponent, SimulationPhase,
-    StateChannel,
+    SimulationTick, StateChannel,
 };
-pub use state::{ComponentOutput, ObjectStateStore};
+pub use state::{
+    ComponentOutput, ComponentStateSample, ObjectStateStore, StateKey, StateProvenance,
+    StateRecord, StateValue, TrajectorySample,
+};
 pub use trace::{NullTraceSink, TraceSample, TraceSink};
 pub use unit_of_work::StateUnitOfWork;

@@ -317,6 +317,22 @@ impl AocsLaneRuntime {
         Ok(true)
     }
 
+    /// Next tick index to be executed; after a successful advance this is the
+    /// number of completed ticks.
+    pub(crate) fn next_tick_index(&self) -> usize {
+        self.next_tick_index
+    }
+
+    /// Current boundary time represented by the runtime state.
+    pub(crate) fn current_time_s(&self) -> f64 {
+        self.t_start_s + self.next_tick_index as f64 * self.control_dt_s
+    }
+
+    /// Current component-native truth state.
+    pub(crate) fn current_state_flat(&self) -> &[f64] {
+        &self.state
+    }
+
     /// Finish after all ticks and emit the frozen ADCS response.
     pub fn finish(mut self) -> LeibnizResult<AocsSimulationResponse> {
         if self.next_tick_index != self.tick_count {

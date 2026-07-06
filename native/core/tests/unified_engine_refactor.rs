@@ -30,7 +30,7 @@ use native_core::{
     },
     simulation::{
         SimulatedObjectId, SimulatedSpacecraft, SimulationRun, SimulationService, SimulationSpec,
-        SpacecraftComponentSpec,
+        SpacecraftComponentSpec, StateChannel,
     },
 };
 
@@ -556,6 +556,12 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
     assert_eq!(rpo.telemetry.len(), 31);
     assert_eq!(rpo.telemetry.times_s.first().copied(), Some(0.0));
     assert_eq!(rpo.telemetry.times_s.last().copied(), Some(60.0));
+    let rpo_state_samples = rpo_run
+        .state()
+        .component_state_samples(StateChannel::RelativeMotion, "rpo");
+    assert_eq!(rpo_state_samples.len(), 30);
+    assert_eq!(rpo_state_samples[0].sample_index, 1);
+    assert_eq!(rpo_state_samples[0].time_s, RPO_CONTROL_DT_S);
 
     let parallel_rpo = default_parallel
         .spacecraft_by_id("sat-rpo")

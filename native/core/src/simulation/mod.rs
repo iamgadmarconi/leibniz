@@ -16,8 +16,9 @@ pub mod kernel;
 pub use comms::SimulationRunCommsAdapter;
 pub use engine::{SimulationClock, SimulationEngine, SpacecraftLane};
 pub use kernel::{
-    ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ObjectStateStore,
-    SimulationComponent, SimulationPhase, StateChannel, StateUnitOfWork,
+    ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ComponentStateSample,
+    ObjectStateStore, SimulationComponent, SimulationPhase, SimulationTick, StateChannel, StateKey,
+    StateProvenance, StateRecord, StateUnitOfWork, StateValue, TrajectorySample,
 };
 
 use crate::{
@@ -332,6 +333,7 @@ impl Validatable for SimulationSpec {
 #[derive(Debug, Clone)]
 pub struct SpacecraftRun {
     id: SimulatedObjectId,
+    state: ObjectStateStore,
     trajectory: Option<Trajectory>,
     event: Option<EventOutcome>,
     maneuver_report: Option<ManeuverExecutionReport>,
@@ -345,6 +347,11 @@ impl SpacecraftRun {
     /// Stable object id.
     pub fn id(&self) -> &SimulatedObjectId {
         &self.id
+    }
+
+    /// Generic per-object state-channel snapshot emitted by the kernel.
+    pub fn state(&self) -> &ObjectStateStore {
+        &self.state
     }
 
     /// Propagated state trajectory for this object, when a trajectory
@@ -712,6 +719,51 @@ mod tests {
     }
 
     #[test]
+    fn simulation_run_exposes_generic_trajectory_state_channels_with_provenance() {
+        let spec = SimulationSpec::new(
+            earth_two_body_scenario(),
+            vec![spacecraft("sat-1")],
+            options(),
+        )
+        .expect("simulation spec should validate");
+
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let run = SimulationService::run(spec, ctx).expect("simulation should run");
+
+        let sat = run
+            .spacecraft_by_id("sat-1")
+            .expect("sat-1 result should be present");
+        let records = sat
+            .state()
+            .history(&StateKey::trajectory_sample())
+            .expect("trajectory samples should be written to the generic state store");
+        assert_eq!(records.len(), 2);
+
+        let first = match records[0].value() {
+            StateValue::TrajectorySample(sample) => sample,
+            other => panic!("unexpected first trajectory sample value: {other:?}"),
+        };
+        assert_eq!(first.sample_index, 0);
+        assert_eq!(first.time_s, 0.0);
+        assert_eq!(records[0].provenance().component_id.as_str(), "trajectory");
+        assert_eq!(records[0].provenance().phase, SimulationPhase::Trajectory);
+        assert_eq!(records[0].provenance().tick_index, Some(0));
+        assert_eq!(records[0].provenance().time_s, Some(0.0));
+
+        let final_sample = match records[1].value() {
+            StateValue::TrajectorySample(sample) => sample,
+            other => panic!("unexpected final trajectory sample value: {other:?}"),
+        };
+        assert_eq!(final_sample.sample_index, 1);
+        assert_eq!(final_sample.time_s, 60.0);
+        assert_eq!(records[1].provenance().tick_index, None);
+        assert!(sat.state().trajectory().is_some());
+        assert!(sat.trajectory().is_some());
+    }
+
+    #[test]
     fn simulation_service_returns_propagation_and_adcs_outputs_under_one_object_id() {
         let spec = SimulationSpec::new(
             earth_two_body_scenario(),
@@ -746,6 +798,17 @@ mod tests {
         let adcs = sat_1.adcs().expect("sat-1 should include ADCS output");
         assert_eq!(adcs.telemetry.len(), 61);
         assert_eq!(adcs.nav.times_s.len(), 60);
+        let components = sat_1.state().components();
+        assert!(
+            matches!(components.get("adcs"), Some(ComponentOutput::Adcs(_))),
+            "ADCS output should be visible through the generic state snapshot"
+        );
+        let adcs_samples = sat_1
+            .state()
+            .component_state_samples(StateChannel::Attitude, "adcs");
+        assert_eq!(adcs_samples.len(), 60);
+        assert_eq!(adcs_samples[0].sample_index, 1);
+        assert_eq!(adcs_samples[0].time_s, 1.0);
     }
 
     #[test]

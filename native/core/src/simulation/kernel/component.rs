@@ -92,6 +92,24 @@ pub enum StateChannel {
     Trace,
 }
 
+impl StateChannel {
+    /// Stable serialized channel key.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trajectory => "trajectory",
+            Self::Maneuver => "maneuver",
+            Self::Attitude => "attitude",
+            Self::RelativeMotion => "relative_motion",
+            Self::Power => "power",
+            Self::Comms => "comms",
+            Self::Payload => "payload",
+            Self::Events => "events",
+            Self::Diagnostics => "diagnostics",
+            Self::Trace => "trace",
+        }
+    }
+}
+
 /// Execution metadata declared by every kernel component.
 #[derive(Debug, Clone)]
 pub struct ComponentContract {
@@ -165,6 +183,15 @@ pub enum ComponentCadence {
     OutputSample,
 }
 
+/// One scheduler tick in the shared kernel time authority.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimulationTick {
+    /// Zero-based kernel tick index.
+    pub index: usize,
+    /// Time at the start of this tick, seconds in the run's simulation timebase.
+    pub time_s: f64,
+}
+
 /// Executable simulation component.
 pub trait SimulationComponent: Send {
     /// Static scheduler contract for this component.
@@ -173,6 +200,7 @@ pub trait SimulationComponent: Send {
     /// Advance one kernel control tick and stage any state updates.
     fn tick(
         &mut self,
+        _tick: SimulationTick,
         _state: &ObjectStateStore,
         _writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<bool> {

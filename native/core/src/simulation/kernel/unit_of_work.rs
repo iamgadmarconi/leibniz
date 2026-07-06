@@ -1,6 +1,12 @@
 //! Staged per-phase state writes for deterministic component execution.
 
-use super::state::{ComponentOutput, ObjectStateStore};
+use super::{
+    component::{ComponentContract, SimulationTick, StateChannel},
+    state::{
+        ComponentOutput, ComponentStateSample, ObjectStateStore, StateKey, StateProvenance,
+        StateValue, TrajectorySample,
+    },
+};
 use crate::{
     dynamics::{
         dynamics::{
@@ -10,19 +16,33 @@ use crate::{
         propagation::{ManeuverExecutionReport, service::EventOutcome},
         trajectory::Trajectory,
     },
-    runtime::errors::LeibnizResult,
+    mission::spacecraft::SpacecraftState,
+    runtime::errors::{LeibnizError, LeibnizResult},
 };
+
+/// Staged write emitted by a component during a scheduler tick or finalize step.
+#[derive(Debug)]
+pub struct StateWrite {
+    key: StateKey,
+    value: StateValue,
+}
+
+impl StateWrite {
+    /// State key being written.
+    pub fn key(&self) -> &StateKey {
+        &self.key
+    }
+
+    /// Typed state value being written.
+    pub fn value(&self) -> &StateValue {
+        &self.value
+    }
+}
 
 /// Staged writes emitted by components during a scheduler tick or finalize step.
 #[derive(Debug, Default)]
 pub struct StateUnitOfWork {
-    trajectory: Option<Trajectory>,
-    event: Option<Option<EventOutcome>>,
-    maneuver_report: Option<Option<ManeuverExecutionReport>>,
-    accel_diagnostics: Option<Option<AccelDiagnostics>>,
-    provider_cache_stats: Option<ProviderCacheStats>,
-    egm_cache_stats: Option<CacheStats>,
-    component_outputs: Vec<(String, ComponentOutput)>,
+    writes: Vec<StateWrite>,
 }
 
 impl StateUnitOfWork {
@@ -31,34 +51,95 @@ impl StateUnitOfWork {
         Self::default()
     }
 
+    /// Stage an arbitrary state-channel value.
+    pub fn put_channel(&mut self, key: StateKey, value: StateValue) {
+        self.writes.push(StateWrite { key, value });
+    }
+
     /// Stage a trajectory output.
     pub fn put_trajectory(&mut self, trajectory: Trajectory) {
-        self.trajectory = Some(trajectory);
+        self.put_channel(StateKey::trajectory(), StateValue::Trajectory(trajectory));
+    }
+
+    /// Stage one trajectory sample.
+    pub fn put_trajectory_sample(
+        &mut self,
+        sample_index: usize,
+        time_s: f64,
+        state: SpacecraftState,
+    ) {
+        self.put_channel(
+            StateKey::trajectory_sample(),
+            StateValue::TrajectorySample(TrajectorySample {
+                sample_index,
+                time_s,
+                state,
+            }),
+        );
+    }
+
+    /// Stage one component-native vector state sample.
+    pub fn put_component_state_sample(
+        &mut self,
+        channel: StateChannel,
+        component_id: impl Into<String>,
+        sample_index: usize,
+        time_s: f64,
+        values: Vec<f64>,
+    ) {
+        let component_id = component_id.into();
+        self.put_channel(
+            StateKey::component_state_sample(channel, component_id),
+            StateValue::ComponentStateSample(ComponentStateSample {
+                channel,
+                sample_index,
+                time_s,
+                values,
+            }),
+        );
     }
 
     /// Stage a propagation event output.
     pub fn put_event(&mut self, event: Option<EventOutcome>) {
-        self.event = Some(event);
+        if let Some(event) = event {
+            self.put_channel(StateKey::event(), StateValue::Event(event));
+        }
     }
 
     /// Stage a maneuver report output.
     pub fn put_maneuver_report(&mut self, report: Option<ManeuverExecutionReport>) {
-        self.maneuver_report = Some(report);
+        if let Some(report) = report {
+            self.put_channel(
+                StateKey::maneuver_report(),
+                StateValue::ManeuverReport(report),
+            );
+        }
     }
 
     /// Stage acceleration diagnostics.
     pub fn put_accel_diagnostics(&mut self, diagnostics: Option<AccelDiagnostics>) {
-        self.accel_diagnostics = Some(diagnostics);
+        if let Some(diagnostics) = diagnostics {
+            self.put_channel(
+                StateKey::accel_diagnostics(),
+                StateValue::AccelDiagnostics(diagnostics),
+            );
+        }
     }
 
     /// Stage provider cache stats.
     pub fn put_provider_cache_stats(&mut self, stats: ProviderCacheStats) {
-        self.provider_cache_stats = Some(stats);
+        self.put_channel(
+            StateKey::provider_cache_stats(),
+            StateValue::ProviderCacheStats(stats),
+        );
     }
 
     /// Stage EGM cache stats.
     pub fn put_egm_cache_stats(&mut self, stats: CacheStats) {
-        self.egm_cache_stats = Some(stats);
+        self.put_channel(
+            StateKey::egm_cache_stats(),
+            StateValue::EgmCacheStats(stats),
+        );
     }
 
     /// Stage a component output under its stable component id.
@@ -67,31 +148,55 @@ impl StateUnitOfWork {
         component_id: impl Into<String>,
         output: ComponentOutput,
     ) {
-        self.component_outputs.push((component_id.into(), output));
+        let component_id = component_id.into();
+        self.put_channel(
+            StateKey::component_output(component_id, &output),
+            StateValue::ComponentOutput(output),
+        );
     }
 
-    /// Commit staged writes atomically into the object state store.
+    /// Borrow staged writes before commit.
+    pub fn writes(&self) -> &[StateWrite] {
+        &self.writes
+    }
+
+    /// Commit staged writes using generic kernel provenance.
     pub fn commit(self, state: &mut ObjectStateStore) -> LeibnizResult<()> {
-        if let Some(trajectory) = self.trajectory {
-            state.set_trajectory(trajectory);
+        self.commit_with_provenance(state, StateProvenance::system())
+    }
+
+    /// Commit staged writes attributed to a component tick.
+    pub fn commit_from_component(
+        self,
+        state: &mut ObjectStateStore,
+        contract: &ComponentContract,
+        tick: Option<SimulationTick>,
+    ) -> LeibnizResult<()> {
+        for write in &self.writes {
+            if !contract.writes().contains(&write.key.channel()) {
+                return Err(LeibnizError::runtime(format!(
+                    "component '{}' attempted to write undeclared state channel '{}'",
+                    contract.id(),
+                    write.key.channel().as_str()
+                )));
+            }
         }
-        if let Some(event) = self.event {
-            state.set_event(event);
-        }
-        if let Some(report) = self.maneuver_report {
-            state.set_maneuver_report(report);
-        }
-        if let Some(diagnostics) = self.accel_diagnostics {
-            state.set_accel_diagnostics(diagnostics);
-        }
-        if let Some(stats) = self.provider_cache_stats {
-            state.set_provider_cache_stats(stats);
-        }
-        if let Some(stats) = self.egm_cache_stats {
-            state.set_egm_cache_stats(stats);
-        }
-        for (id, output) in self.component_outputs {
-            state.set_component_output(id, output);
+        let provenance = StateProvenance {
+            component_id: contract.id().to_string(),
+            phase: contract.phase(),
+            tick_index: tick.map(|tick| tick.index),
+            time_s: tick.map(|tick| tick.time_s),
+        };
+        self.commit_with_provenance(state, provenance)
+    }
+
+    fn commit_with_provenance(
+        self,
+        state: &mut ObjectStateStore,
+        provenance: StateProvenance,
+    ) -> LeibnizResult<()> {
+        for write in self.writes {
+            state.set_channel(write.key, write.value, provenance.clone());
         }
         Ok(())
     }

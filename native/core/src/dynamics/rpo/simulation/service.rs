@@ -1082,6 +1082,25 @@ impl RpoLaneRuntime {
         Ok(true)
     }
 
+    /// Next tick index to be executed; after a successful advance this is the
+    /// number of completed ticks.
+    pub(crate) fn next_tick_index(&self) -> usize {
+        self.next_tick_index
+    }
+
+    /// Current boundary time represented by the runtime state.
+    pub(crate) fn current_time_s(&self) -> f64 {
+        match self.early {
+            Some((t_s, _)) => t_s,
+            None => self.t_start + self.next_tick_index as f64 * self.dt,
+        }
+    }
+
+    /// Current component-native chaser truth state.
+    pub(crate) fn current_state_flat(&self) -> &[f64] {
+        &self.state
+    }
+
     /// Finish after all ticks or after an early terminal outcome and emit the
     /// frozen RPO response.
     pub fn finish(mut self) -> LeibnizResult<RpoSimulationResponse> {
