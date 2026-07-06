@@ -446,6 +446,14 @@ impl SpacecraftRun {
     pub fn component(&self, id: &str) -> Option<&ComponentOutput> {
         self.state.component(id)
     }
+
+    /// Borrow one component output payload by component id and concrete type.
+    pub fn component_payload<T>(&self, id: &str) -> Option<&T>
+    where
+        T: std::any::Any,
+    {
+        self.state.component_payload(id)
+    }
 }
 
 impl ObjectStateStore {
@@ -461,6 +469,14 @@ impl ObjectStateStore {
         self.components()
             .into_values()
             .find_map(ComponentOutput::payload::<RpoSimulationResponse>)
+    }
+
+    /// Borrow one component output payload by component id and concrete type.
+    pub fn component_payload<T>(&self, id: &str) -> Option<&T>
+    where
+        T: std::any::Any,
+    {
+        self.component(id).and_then(ComponentOutput::payload::<T>)
     }
 }
 
@@ -484,13 +500,15 @@ impl SimulationRun {
     }
 }
 
+const DEFAULT_SPACECRAFT_LANE_PARALLELISM: Option<usize> = None;
+
 /// Unified simulation orchestration service.
 pub struct SimulationService;
 
 impl SimulationService {
-    /// Run a validated simulation spec.
+    /// Run a validated simulation spec on the default parallel spacecraft-lane scheduler.
     pub fn run(spec: Validated<SimulationSpec>, ctx: Context<'_>) -> LeibnizResult<SimulationRun> {
-        SimulationEngine::run_with_parallelism(spec, ctx, Some(1))
+        Self::run_with_parallelism(spec, ctx, DEFAULT_SPACECRAFT_LANE_PARALLELISM)
     }
 
     /// Run a validated simulation spec with parallel spacecraft lanes.
@@ -1009,6 +1027,15 @@ mod tests {
     }
 
     #[test]
+    fn simulation_service_run_uses_parallel_lane_scheduler_by_default() {
+        assert_eq!(
+            DEFAULT_SPACECRAFT_LANE_PARALLELISM, None,
+            "SimulationService::run should use the default parallel lane scheduler; \
+             callers can still request deterministic sequential execution through run_with_parallelism(..., Some(1))"
+        );
+    }
+
+    #[test]
     fn simulation_run_exposes_generic_trajectory_state_channels_with_provenance() {
         let spec = SimulationSpec::new(
             earth_two_body_scenario(),
@@ -1165,6 +1192,16 @@ mod tests {
                 .is_some()
         );
         let adcs = sat_1.adcs().expect("sat-1 should include ADCS output");
+        let adcs_via_generic = sat_1
+            .component_payload::<AocsSimulationResponse>("adcs")
+            .expect("ADCS output should be available through generic component payload lookup");
+        assert_eq!(adcs_via_generic.telemetry.len(), adcs.telemetry.len());
+        assert!(
+            sat_1
+                .state()
+                .component_payload::<AocsSimulationResponse>("missing")
+                .is_none()
+        );
         assert_eq!(adcs.telemetry.len(), 61);
         assert_eq!(adcs.nav.times_s.len(), 60);
         let adcs_samples = sat_1

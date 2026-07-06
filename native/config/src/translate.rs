@@ -30,7 +30,10 @@ use native_core::{
     runtime::{
         rigid_body_layout::RigidBodyLayout, state_layout::StateLayout, validation::Validated,
     },
-    simulation::{SimulatedObjectId, SimulatedSpacecraft, SimulationSpec, SpacecraftComponentSpec},
+    simulation::{
+        ComponentKind, SimulatedObjectId, SimulatedSpacecraft, SimulationSpec,
+        SpacecraftComponentSpec,
+    },
 };
 
 use crate::{
@@ -547,9 +550,29 @@ fn simulated_spacecraft_into_core(
             &format!("{path}/components/{i}"),
         )?);
     }
+    validate_component_parent_spacecraft(&spacecraft, &components, &format!("{path}/spacecraft"))?;
 
     SimulatedSpacecraft::new(id, spacecraft, initial_state, components)
         .map_err(|e| CliError::from(e).at(path))
+}
+
+fn validate_component_parent_spacecraft(
+    spacecraft: &Spacecraft,
+    components: &[SpacecraftComponentSpec],
+    spacecraft_path: &str,
+) -> Result<(), CliError> {
+    if components
+        .iter()
+        .any(|component| matches!(component.kind(), ComponentKind::Adcs | ComponentKind::Rpo))
+        && spacecraft.attitude().is_none()
+    {
+        return Err(CliError::validation(
+            "embedded ADCS/RPO components require parent spacecraft.attitude \
+             hardware because component specs no longer carry private spacecraft models",
+        )
+        .at(spacecraft_path));
+    }
+    Ok(())
 }
 
 fn simulation_component_into_core(
