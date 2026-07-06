@@ -21,8 +21,14 @@ from _init_spice import init_spice
 init_spice()
 
 import leibniz._native as _native
-from leibniz.api import Context, Propagator, Scenario, Spacecraft, SpacecraftState
-from leibniz.api.dynamics.propagator import IntegratorConfig
+from leibniz.api import (
+    Context,
+    IntegratorConfig,
+    Scenario,
+    Spacecraft,
+    SpacecraftState,
+    run_simulation,
+)
 from leibniz.api.mission.ground_stations import get_ground_station
 
 # ---------------------------------------------------------------------------
@@ -54,15 +60,14 @@ state = SpacecraftState.translational(
 
 period_s = 2.0 * math.pi * math.sqrt(r**3 / earth.mu)
 duration_s = period_s * 2.0
-result = Propagator(config=IntegratorConfig(rtol=1e-10)).propagate(
+traj = run_simulation(
     scenario,
-    spacecraft,
-    state,
+    [(spacecraft, state)],
     time_span=(0.0, duration_s),
     num_points=1200,
     ctx=ctx,
-)
-traj = result.trajectory
+    config=IntegratorConfig(rtol=1e-10),
+)["comms-sat"].trajectory
 print(f"  Orbit: {alt_km:.0f} km SSO, period={period_s / 60.0:.1f} min")
 print(f"  Propagated: {traj.n_points} points over {duration_s / 3600.0:.2f} h")
 

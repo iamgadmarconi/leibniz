@@ -20,9 +20,16 @@ import math
 import matplotlib.pyplot as plt
 import numpy as np
 
-from leibniz.api import Context, Frames, Propagator, Scenario, Spacecraft, SpacecraftState
+from leibniz.api import (
+    Context,
+    Frames,
+    IntegratorConfig,
+    Scenario,
+    Spacecraft,
+    SpacecraftState,
+    run_simulation,
+)
 from leibniz.api.analysis.coverage import CoverageAnalyzer
-from leibniz.api.dynamics.propagator import IntegratorConfig
 from leibniz.api.mission.ground_stations import get_ground_station
 
 # ---------------------------------------------------------------------------
@@ -56,15 +63,14 @@ state = SpacecraftState.translational(
 period_s = 2 * math.pi * math.sqrt(r_km**3 / earth.mu)
 span_s = period_s * 3
 
-result = Propagator(config=IntegratorConfig(rtol=1e-10)).propagate(
+traj = run_simulation(
     scenario,
-    spacecraft,
-    state,
+    [(spacecraft, state)],
     time_span=(0.0, span_s),
     num_points=1500,
     ctx=ctx,
-)
-traj = result.trajectory
+    config=IntegratorConfig(rtol=1e-10),
+)["comms-sat"].trajectory
 print(f"  Orbit: {alt_km:.0f} km SSO, period={period_s / 60.0:.1f} min")
 print(f"  Propagated: {traj.n_points} points over {span_s / 3600.0:.1f} hours")
 

@@ -78,8 +78,8 @@ impl SpiceBackend for NullSpice {
 /// the response envelope as a compact JSON string.
 ///
 /// `spec_json` is the frozen `assess-payload` transport schema shared with
-/// the CLI (`leibniz_config::dto::assess`): an embedded `simulate-adcs`
-/// spec under `simulate`, the `payload` under assessment, and the `metrics`
+/// the CLI (`leibniz_config::dto::assess`): an embedded ADCS component spec
+/// under `simulate`, the `payload` under assessment, and the `metrics`
 /// selections.
 ///
 /// Failures carry the `CliError` display — kind, JSON-pointer path

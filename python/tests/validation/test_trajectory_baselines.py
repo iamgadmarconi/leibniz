@@ -11,8 +11,8 @@ from types import ModuleType
 import numpy as np
 import pytest
 
-from leibniz.api.dynamics.propagator import IntegratorConfig, Propagator
 from leibniz.api.mission.scenario import Scenario
+from leibniz.api.mission.simulation import IntegratorConfig, run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 from leibniz.api.runtime.context import Context
 
@@ -112,27 +112,31 @@ def _generate_leibniz_propagation(generator: dict) -> list[list[float]]:
         )
     else:
         raise AssertionError(f"unknown state_layout: {state_layout}")
-    result = Propagator(
-        IntegratorConfig(
+    spacecraft_id = spacecraft.get("name", "validation-baseline")
+    result = run_simulation(
+        scenario,
+        [
+            (
+                Spacecraft(
+                    spacecraft_id,
+                    mass_kg=spacecraft.get("mass_kg", 500.0),
+                    area_m2=spacecraft.get("area_m2", 10.0),
+                    cd=spacecraft.get("cd", 2.2),
+                    cr=spacecraft.get("cr", 1.2),
+                ),
+                state,
+            )
+        ],
+        time_span=(times[0], times[-1]),
+        num_points=len(times),
+        ctx=ctx,
+        config=IntegratorConfig(
             method=integrator.get("method", "dop853"),
             rtol=integrator.get("rtol", 1.0e-12),
             atol=integrator.get("atol", 1.0e-12),
             max_step=integrator.get("max_step", 1.0e300),
-        )
-    ).propagate(
-        scenario,
-        Spacecraft(
-            spacecraft.get("name", "validation-baseline"),
-            mass_kg=spacecraft.get("mass_kg", 500.0),
-            area_m2=spacecraft.get("area_m2", 10.0),
-            cd=spacecraft.get("cd", 2.2),
-            cr=spacecraft.get("cr", 1.2),
         ),
-        state,
-        time_span=(times[0], times[-1]),
-        num_points=len(times),
-        ctx=ctx,
-    )
+    )[spacecraft_id]
 
     trajectory_times = np.asarray(result.trajectory.times, dtype=np.float64)
     trajectory_states = np.asarray(result.trajectory.states, dtype=np.float64)

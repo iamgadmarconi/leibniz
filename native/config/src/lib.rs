@@ -86,9 +86,9 @@ mod tests {
     #[test]
     fn envelope_defaults_spec_and_output() {
         let env: OperationEnvelope =
-            serde_json::from_str(r#"{"schema_version":"1","operation":"propagate"}"#).unwrap();
+            serde_json::from_str(r#"{"schema_version":"1","operation":"simulate"}"#).unwrap();
         assert_eq!(env.schema_version, "1");
-        assert_eq!(env.operation, "propagate");
+        assert_eq!(env.operation, "simulate");
         assert!(env.spec.is_null());
         assert!(env.output.include.is_none());
         assert!(env.output.trajectory_format.is_none());
@@ -97,7 +97,7 @@ mod tests {
     #[test]
     fn envelope_roundtrips_spec() {
         let env: OperationEnvelope = serde_json::from_str(
-            r#"{"schema_version":"1","operation":"propagate","spec":{"k":1},"output":{"include":["trajectory"]}}"#,
+            r#"{"schema_version":"1","operation":"simulate","spec":{"k":1},"output":{"include":["trajectory"]}}"#,
         )
         .unwrap();
         assert_eq!(env.spec["k"], 1);

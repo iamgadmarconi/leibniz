@@ -10,7 +10,10 @@ use serde::Deserialize;
 use crate::dto::{
     adcs::AdcsComponentDto,
     maneuvers::ManeuverPlanDto,
-    options::{IntegratorConfigDto, OutputSamplingDto, PropagationOptionsDto, TEvalDto},
+    options::{
+        DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, OutputSamplingDto,
+        PropagationOptionsDto, TEvalDto,
+    },
     rpo::RpoComponentDto,
     scenario::ScenarioSpecDto,
     spacecraft::SpacecraftDto,
@@ -54,10 +57,9 @@ pub struct SimulatedSpacecraftDto {
 
 /// Options accepted by the unified `simulate` operation.
 ///
-/// This intentionally excludes propagation event and acceleration-diagnostic
-/// options until the core [`native_core::simulation::SimulationRun`] exposes
-/// per-spacecraft event/diagnostic telemetry. Unknown fields remain parse
-/// errors rather than being accepted and ignored.
+/// Carries the shared propagation clock plus optional per-spacecraft
+/// propagation telemetry controls. Unknown fields remain parse errors rather
+/// than being accepted and ignored.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -66,6 +68,12 @@ pub struct SimulationOptionsDto {
     pub t_eval_s: TEvalDto,
     /// Integrator configuration.
     pub integrator: IntegratorConfigDto,
+    /// Optional terminal/locating event.
+    #[serde(default)]
+    pub event: Option<EventConfigDto>,
+    /// Optional acceleration diagnostics.
+    #[serde(default)]
+    pub diagnostics: Option<DiagnosticsOptionsDto>,
     /// Optional output sampling mode override.
     #[serde(default)]
     pub output_sampling: Option<OutputSamplingDto>,
@@ -76,8 +84,8 @@ impl SimulationOptionsDto {
         PropagationOptionsDto {
             t_eval_s: self.t_eval_s,
             integrator: self.integrator,
-            event: None,
-            diagnostics: None,
+            event: self.event,
+            diagnostics: self.diagnostics,
             output_sampling: self.output_sampling,
         }
     }

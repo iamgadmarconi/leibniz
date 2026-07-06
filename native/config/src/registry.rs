@@ -60,23 +60,6 @@ pub struct OperationInfo {
 // referenced directly in the catalog; the adapters below bridge the ones whose
 // signatures differ (no `operation` name, no `Context`, …).
 
-fn run_propagate(
-    _operation: &str,
-    spec: Value,
-    ctx: Context<'_>,
-    backend: Backend,
-) -> Result<OperationOutput, CliError> {
-    crate::operations::propagate::run(spec, ctx, backend)
-}
-
-fn validate_propagate(_operation: &str, spec: Value) -> Result<(), CliError> {
-    crate::operations::propagate::validate(spec)
-}
-
-fn example_propagate(_operation: &str) -> Option<Value> {
-    Some(crate::operations::propagate::example())
-}
-
 fn run_simulate(
     _operation: &str,
     spec: Value,
@@ -94,23 +77,6 @@ fn example_simulate(_operation: &str) -> Option<Value> {
     Some(crate::operations::simulate::example())
 }
 
-fn run_adcs(
-    _operation: &str,
-    spec: Value,
-    ctx: Context<'_>,
-    backend: Backend,
-) -> Result<OperationOutput, CliError> {
-    crate::operations::adcs::run(spec, ctx, backend)
-}
-
-fn validate_adcs(_operation: &str, spec: Value) -> Result<(), CliError> {
-    crate::operations::adcs::validate(spec)
-}
-
-fn example_adcs(_operation: &str) -> Option<Value> {
-    Some(crate::operations::adcs::example())
-}
-
 fn run_assess(
     _operation: &str,
     spec: Value,
@@ -126,23 +92,6 @@ fn validate_assess(_operation: &str, spec: Value) -> Result<(), CliError> {
 
 fn example_assess(_operation: &str) -> Option<Value> {
     Some(crate::operations::assess::example())
-}
-
-fn run_rpo(
-    _operation: &str,
-    spec: Value,
-    ctx: Context<'_>,
-    backend: Backend,
-) -> Result<OperationOutput, CliError> {
-    crate::operations::rpo::run(spec, ctx, backend)
-}
-
-fn validate_rpo(_operation: &str, spec: Value) -> Result<(), CliError> {
-    crate::operations::rpo::validate(spec)
-}
-
-fn example_rpo(_operation: &str) -> Option<Value> {
-    Some(crate::operations::rpo::example())
 }
 
 fn run_unimplemented_transfer(
@@ -186,19 +135,6 @@ pub fn operations() -> &'static [OperationInfo] {
     };
 
     static OPS: &[OperationInfo] = &[
-        // Propagation
-        OperationInfo {
-            operation: "propagate",
-            domain: "propagation",
-            summary: "Propagate a scalar spacecraft config through the unified simulation service",
-            needs_spice: false,
-            implemented: true,
-            run: run_propagate,
-            validate: validate_propagate,
-            example: example_propagate,
-            #[cfg(feature = "schema")]
-            schema: schema_of::<crate::dto::PropagationDto>,
-        },
         OperationInfo {
             operation: "simulate",
             domain: "simulation",
@@ -210,32 +146,6 @@ pub fn operations() -> &'static [OperationInfo] {
             example: example_simulate,
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::SimulationDto>,
-        },
-        // ADCS
-        OperationInfo {
-            operation: "simulate-adcs",
-            domain: "adcs",
-            summary: "Closed-loop AOCS attitude simulation (truth dynamics + FSW pipeline) from a JSON spec",
-            needs_spice: false,
-            implemented: true,
-            run: run_adcs,
-            validate: validate_adcs,
-            example: example_adcs,
-            #[cfg(feature = "schema")]
-            schema: schema_of::<crate::dto::adcs::AdcsSimulationDto>,
-        },
-        // RPO
-        OperationInfo {
-            operation: "simulate-rpo",
-            domain: "rpo",
-            summary: "Closed-loop RPO simulation (target ephemeris + chaser 6DOF FSW + translational guidance) from a JSON spec",
-            needs_spice: false,
-            implemented: true,
-            run: run_rpo,
-            validate: validate_rpo,
-            example: example_rpo,
-            #[cfg(feature = "schema")]
-            schema: schema_of::<crate::dto::rpo::RpoSimulationDto>,
         },
         // Payload assessment
         OperationInfo {
@@ -545,19 +455,6 @@ pub fn operations() -> &'static [OperationInfo] {
             schema: schema_of::<crate::dto::comms::CommsContactsDto>,
         },
         OperationInfo {
-            operation: "simulate-comms",
-            domain: "comms",
-            summary: "Simulate onboard data generation, recorder fill/drain, and downlinked \
-                      volume over RF-feasible contacts (v1: ideal pointing, no power gating)",
-            needs_spice: true,
-            implemented: true,
-            run: comms::run,
-            validate: comms::validate,
-            example: comms::example,
-            #[cfg(feature = "schema")]
-            schema: schema_of::<crate::dto::comms::SimulateCommsDto>,
-        },
-        OperationInfo {
             operation: "comms-schedule",
             domain: "comms",
             summary: "Compute pairwise RF contact opportunities for a constellation over \
@@ -570,21 +467,6 @@ pub fn operations() -> &'static [OperationInfo] {
             example: comms::example,
             #[cfg(feature = "schema")]
             schema: schema_of::<crate::dto::comms::CommsScheduleDto>,
-        },
-        OperationInfo {
-            operation: "simulate-comms-network",
-            domain: "comms",
-            summary: "Simulate a multi-node store-and-forward comms network (uplink, \
-                      downlink, and inter-satellite links; per-destination integer-bit \
-                      buffers; greedy/max-flow/CGR routing; FDD/TDD duplex, power gating, \
-                      and Tx-to-Rx antenna contention).",
-            needs_spice: true,
-            implemented: true,
-            run: comms::run,
-            validate: comms::validate,
-            example: comms::example,
-            #[cfg(feature = "schema")]
-            schema: schema_of::<crate::dto::comms::CommsNetworkDto>,
         },
         // Planning / discovery
         OperationInfo {
@@ -705,14 +587,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_is_nonempty_and_propagate_is_implemented() {
+    fn catalog_is_nonempty_and_simulate_is_implemented() {
         let ops = operations();
         assert!(!ops.is_empty());
-        let propagate = ops
+        let simulate = ops
             .iter()
-            .find(|o| o.operation == "propagate")
-            .expect("propagate must be in the catalog");
-        assert!(propagate.implemented, "propagate should be implemented");
+            .find(|o| o.operation == "simulate")
+            .expect("simulate must be in the catalog");
+        assert!(simulate.implemented, "simulate should be implemented");
+        assert!(
+            ops.iter().all(|o| o.operation != "propagate"),
+            "legacy scalar propagate must not be in the catalog"
+        );
     }
 
     #[test]
@@ -729,7 +615,6 @@ mod tests {
     fn catalog_contains_expected_entries() {
         let names: Vec<&str> = operations().iter().map(|o| o.operation).collect();
         for expected in [
-            "propagate",
             "simulate",
             "transfer-lambert",
             "cr3bp-libration-points",

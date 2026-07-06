@@ -2,22 +2,129 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Iterator, Optional, Sequence
 
 import numpy as np
 import leibniz._native as _native
-
-from ...core.errors import NativeError
-from ..dynamics.propagator import (
-    AccelerationDiagnosticsConfig,
-    EventConfig,
-    IntegratorConfig,
+from leibniz._native import (
+    DiagnosticsConfig as NativeDiagnosticsConfig,
+    Integrator as NativeIntegrator,
     PyPropagationOptions,
 )
+
+from ...core.errors import NativeError
 from ..runtime.context import Context
 from .planner import Planner
 from .scenario import Scenario
 from .spacecraft import Spacecraft, SpacecraftState
+
+if not hasattr(_native, "MAX_INTEGRATOR_STEPS"):
+    setattr(_native, "MAX_INTEGRATOR_STEPS", 10_000_000)
+if not hasattr(_native, "MAX_ACCEL_DIAGNOSTIC_POINTS"):
+    setattr(_native, "MAX_ACCEL_DIAGNOSTIC_POINTS", 50_000)
+
+_MAX_INTEGRATOR_STEPS = _native.MAX_INTEGRATOR_STEPS
+_MAX_DIAGNOSTIC_POINTS = _native.MAX_ACCEL_DIAGNOSTIC_POINTS
+
+
+@dataclass
+class IntegratorConfig:
+    method: str = "dop853"
+    rtol: float = 1e-12
+    atol: float = 1e-12
+    max_step: float = 1e300
+    min_step: float = 1e-15
+    max_steps: int = 10_000_000
+    order: int = 4
+
+    def __post_init__(self) -> None:
+        if self.rtol <= 0:
+            raise ValueError(f"rtol must be positive, got {self.rtol}")
+        if self.atol <= 0:
+            raise ValueError(f"atol must be positive, got {self.atol}")
+        if self.max_step <= 0:
+            raise ValueError(f"max_step must be positive, got {self.max_step}")
+        if not 1 <= self.max_steps <= _MAX_INTEGRATOR_STEPS:
+            raise ValueError(
+                f"max_steps must be between 1 and {_MAX_INTEGRATOR_STEPS}, got {self.max_steps}"
+            )
+        if self.order not in (4, 5, 6, 7, 8):
+            raise ValueError(f"order must be 4, 5, 6, 7, or 8, got {self.order}")
+
+    def to_native(self, *, max_steps: int | None = None) -> NativeIntegrator:
+        native_max_steps = self.max_steps if max_steps is None else max_steps
+        return NativeIntegrator(
+            method=self.method,
+            rtol=self.rtol,
+            atol=self.atol,
+            max_step=self.max_step,
+            min_step=self.min_step,
+            max_steps=native_max_steps,
+            order=self.order,
+        )
+
+
+@dataclass
+class AccelerationDiagnosticsConfig:
+    """Configuration for acceleration diagnostics output."""
+
+    enabled: bool = False
+    max_points: int = 4000
+
+    def __post_init__(self) -> None:
+        if self.max_points < 1:
+            raise ValueError(f"max_points must be >= 1, got {self.max_points}")
+        if self.max_points > _MAX_DIAGNOSTIC_POINTS:
+            raise ValueError(
+                f"max_points {self.max_points} exceeds native buffer limit of {_MAX_DIAGNOSTIC_POINTS}"
+            )
+
+    def to_native(self) -> NativeDiagnosticsConfig:
+        return NativeDiagnosticsConfig(enabled=self.enabled, max_points=self.max_points)
+
+
+@dataclass
+class EventConfig:
+    """Configuration for native propagation event detection."""
+
+    event_type: str
+    event_component: int = 0
+    event_value: float = 0.0
+    direction: int = 0
+    terminal: bool = True
+    xtol: float = 1e-12
+    gtol: float = 1e-12
+
+    def __post_init__(self) -> None:
+        event_type = self.event_type.strip().lower()
+        if event_type not in {"plane_crossing", "sphere_crossing"}:
+            raise ValueError(
+                "event_type must be 'plane_crossing' or 'sphere_crossing', "
+                f"got {self.event_type!r}"
+            )
+        if self.event_component < 0:
+            raise ValueError(f"event_component must be >= 0, got {self.event_component}")
+        if not np.isfinite(self.event_value):
+            raise ValueError(f"event_value must be finite, got {self.event_value}")
+        if self.direction not in (-1, 0, 1):
+            raise ValueError(f"direction must be -1, 0, or 1, got {self.direction}")
+        if not np.isfinite(self.xtol) or self.xtol <= 0:
+            raise ValueError(f"xtol must be finite and positive, got {self.xtol}")
+        if not np.isfinite(self.gtol) or self.gtol <= 0:
+            raise ValueError(f"gtol must be finite and positive, got {self.gtol}")
+        self.event_type = event_type
+
+    def to_native_kwargs(self) -> dict[str, object]:
+        return {
+            "event_type": self.event_type,
+            "event_component": self.event_component,
+            "event_value": self.event_value,
+            "direction": self.direction,
+            "terminal": self.terminal,
+            "xtol": self.xtol,
+            "gtol": self.gtol,
+        }
 
 
 class SpacecraftSimulationResult:
@@ -35,8 +142,24 @@ class SpacecraftSimulationResult:
         return self._native_result.trajectory
 
     @property
+    def event(self):
+        return self._native_result.event
+
+    @property
     def maneuver_report(self):
         return self._native_result.maneuver_report
+
+    @property
+    def accel_diagnostics(self):
+        return self._native_result.accel_diagnostics
+
+    @property
+    def provider_cache_stats(self):
+        return self._native_result.provider_cache_stats
+
+    @property
+    def egm_cache_stats(self):
+        return self._native_result.egm_cache_stats
 
     @property
     def adcs(self):
@@ -46,8 +169,25 @@ class SpacecraftSimulationResult:
     def rpo(self):
         return self._native_result.rpo
 
+    @property
+    def components(self) -> dict[str, object]:
+        components = getattr(self._native_result, "components", None)
+        if components is not None:
+            return dict(components)
+        result: dict[str, object] = {}
+        if self.adcs is not None:
+            result["adcs"] = self.adcs
+        if self.rpo is not None:
+            result["rpo"] = self.rpo
+        return result
+
     def to_dict(self) -> dict:
-        return self._native_result.to_dict()
+        data = self._native_result.to_dict()
+        data.setdefault("components", {
+            key: value.to_dict() if hasattr(value, "to_dict") else value
+            for key, value in self.components.items()
+        })
+        return data
 
     def __repr__(self) -> str:
         return repr(self._native_result)
@@ -78,7 +218,21 @@ class SimulationRun(Mapping[str, SpacecraftSimulationResult]):
             raise KeyError(f"spacecraft '{spacecraft_id}' not in simulation run") from exc
 
     def to_dict(self) -> dict:
-        return self._native_run.to_dict()
+        data = self._native_run.to_dict()
+        spacecraft = data.get("spacecraft") if isinstance(data, Mapping) else None
+        if isinstance(spacecraft, list):
+            for item in spacecraft:
+                if not isinstance(item, dict) or "components" in item:
+                    continue
+                spacecraft_id = item.get("id")
+                if spacecraft_id not in self._spacecraft:
+                    continue
+                result = self._spacecraft[spacecraft_id]
+                item["components"] = {
+                    key: value.to_dict() if hasattr(value, "to_dict") else value
+                    for key, value in result.components.items()
+                }
+        return data
 
     def __getitem__(self, spacecraft_id: str) -> SpacecraftSimulationResult:
         return self._spacecraft[spacecraft_id]

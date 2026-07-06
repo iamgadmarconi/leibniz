@@ -397,7 +397,9 @@ class TestSimulationRun:
         assert sat.adcs is not None
         assert sat.adcs.seed == 11
         assert sat.adcs.times_s.shape == (61,)
+        assert sat.components["adcs"].seed == sat.adcs.seed
         assert run.to_dict()["spacecraft"][0]["adcs"]["seed"] == 11
+        assert run.to_dict()["spacecraft"][0]["components"]["adcs"]["seed"] == 11
 
 
 class TestSimulationWithBurns:

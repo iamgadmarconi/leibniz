@@ -4,9 +4,9 @@
 //! to the core payload-assessment service, and shape the response via
 //! `output/assess.rs`.
 //!
-//! Like `simulate-adcs`, NO backend-capability gap check is needed: the truth
-//! orbit and target ephemeris are analytic, so the registry entry declares
-//! `needs_spice: false`.
+//! Like the embedded ADCS component, NO backend-capability gap check is needed:
+//! the truth orbit and target ephemeris are analytic, so the registry entry
+//! declares `needs_spice: false`.
 //!
 //! # FROZEN op convention: the access epoch axis IS simulation time
 //!
@@ -184,7 +184,7 @@ pub fn validate(spec: Value) -> Result<(), CliError> {
 }
 
 /// Canonical example envelope for `assess-payload`: the canonical
-/// `simulate-adcs` spec embedded under `simulate` (single source), a
+/// ADCS component spec embedded under `simulate` (single source), a
 /// circular-FOV camera payload with an accuracy+stability pointing
 /// requirement, and the pointing/budgets/achieved-access metrics selected.
 pub fn example() -> Value {
@@ -192,7 +192,7 @@ pub fn example() -> Value {
         "schema_version": "1",
         "operation": "assess-payload",
         "spec": {
-            "simulate": crate::operations::adcs::example()["spec"].clone(),
+            "simulate": crate::operations::adcs::example(),
             "payload": {
                 "name": "camera",
                 "boresight_b": [1.0, 0.0, 0.0],

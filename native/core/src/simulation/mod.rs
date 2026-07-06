@@ -17,8 +17,12 @@ pub use engine::{
 use crate::{
     adcs::{AocsSimulationRequest, AocsSimulationResponse},
     dynamics::{
+        dynamics::{
+            cache::CacheStats, perturbations::diagnostics::AccelDiagnostics,
+            providers::ProviderCacheStats,
+        },
         maneuvers::types::ManeuverPlan,
-        propagation::{ManeuverExecutionReport, PropagationOptions},
+        propagation::{ManeuverExecutionReport, PropagationOptions, service::EventOutcome},
         rpo::{RpoSimulationRequest, RpoSimulationResponse},
         trajectory::Trajectory,
     },
@@ -252,7 +256,11 @@ impl Validatable for SimulationSpec {
 pub struct SpacecraftRun {
     id: SimulatedObjectId,
     trajectory: Trajectory,
+    event: Option<EventOutcome>,
     maneuver_report: Option<ManeuverExecutionReport>,
+    accel_diagnostics: Option<AccelDiagnostics>,
+    provider_cache_stats: Option<ProviderCacheStats>,
+    egm_cache_stats: Option<CacheStats>,
     adcs: Option<AocsSimulationResponse>,
     rpo: Option<RpoSimulationResponse>,
 }
@@ -268,9 +276,30 @@ impl SpacecraftRun {
         &self.trajectory
     }
 
+    /// Propagation event for this object, when event detection was requested
+    /// and a surface crossing was located.
+    pub fn event(&self) -> Option<&EventOutcome> {
+        self.event.as_ref()
+    }
+
     /// Maneuver report for this object, when a plan was executed.
     pub fn maneuver_report(&self) -> Option<&ManeuverExecutionReport> {
         self.maneuver_report.as_ref()
+    }
+
+    /// Acceleration diagnostics for this object, when requested.
+    pub fn accel_diagnostics(&self) -> Option<&AccelDiagnostics> {
+        self.accel_diagnostics.as_ref()
+    }
+
+    /// Environment provider cache stats emitted by trajectory propagation.
+    pub fn provider_cache_stats(&self) -> Option<&ProviderCacheStats> {
+        self.provider_cache_stats.as_ref()
+    }
+
+    /// Gravity-coefficient cache stats emitted by trajectory propagation.
+    pub fn egm_cache_stats(&self) -> Option<&CacheStats> {
+        self.egm_cache_stats.as_ref()
     }
 
     /// ADCS/AOCS telemetry for this object, when requested.

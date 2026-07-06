@@ -14,11 +14,11 @@ from leibniz.api.dynamics.elements import (
     to_cartesian,
     to_keplerian,
 )
-from leibniz.api.dynamics.propagator import IntegratorConfig, Propagator
 from leibniz.api.environment.frames import Frames
 from leibniz.api.mission.ground_stations import GroundStation
 from leibniz.api.mission.planner import Planner
 from leibniz.api.mission.scenario import Scenario
+from leibniz.api.mission.simulation import IntegratorConfig, run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 from leibniz.api.runtime.context import Context
 
@@ -56,16 +56,15 @@ def _propagate_final_state(
     num_points: int = 80,
     max_step: float = 120.0,
 ):
-    result = Propagator(
-        IntegratorConfig(method="dop853", rtol=1.0e-10, atol=1.0e-10, max_step=max_step)
-    ).propagate(
+    sc = spacecraft or _spacecraft()
+    result = run_simulation(
         scenario,
-        spacecraft or _spacecraft(),
-        SpacecraftState.translational(state_vector, frame="J2000", epoch=0.0),
+        [(sc, SpacecraftState.translational(state_vector, frame="J2000", epoch=0.0))],
         time_span=(0.0, span_s),
         num_points=num_points,
         ctx=ctx,
-    )
+        config=IntegratorConfig(method="dop853", rtol=1.0e-10, atol=1.0e-10, max_step=max_step),
+    )[sc.name]
     return np.asarray(result.trajectory.states, dtype=np.float64)[-1, :6], result
 
 
@@ -310,17 +309,15 @@ def test_impulsive_maneuver_epoch_delta_v_changes_along_track_state():
         num_points=2,
         max_step=60.0,
     )
-    burned_result = Propagator(
-        IntegratorConfig(method="dop853", rtol=1.0e-10, atol=1.0e-10, max_step=60.0)
-    ).propagate(
+    burned_result = run_simulation(
         scenario,
-        _spacecraft(),
-        SpacecraftState.translational(state, frame="J2000", epoch=0.0),
+        [(_spacecraft(), SpacecraftState.translational(state, frame="J2000", epoch=0.0))],
         time_span=(0.0, 10.0),
         num_points=2,
         ctx=ctx,
-        maneuver_plan=burn_plan,
-    )
+        config=IntegratorConfig(method="dop853", rtol=1.0e-10, atol=1.0e-10, max_step=60.0),
+        maneuver_plans={"validation-sat": burn_plan},
+    )["validation-sat"]
     burned = np.asarray(burned_result.trajectory.states, dtype=np.float64)[-1, :6]
 
     assert burned_result.maneuver_report.executed_delta_v_mps == pytest.approx(10.0, abs=1.0e-12)

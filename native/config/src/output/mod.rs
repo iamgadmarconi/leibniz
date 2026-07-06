@@ -3,20 +3,22 @@
 //! `native-core` result types carry no serde derives, so we mirror them here by
 //! reading their public getters/fields. The trajectory is reshaped into rows of
 //! length `dim()` via `state_at_index`, alongside the times and frame/metadata
-//! mirrors. `propagate` uses the single-spacecraft view, while `simulate` keeps
-//! the unified per-spacecraft result shape. The same per-sample rows are
-//! surfaced through `OperationOutput.rows` for ndjson emission.
+//! mirrors. The unified `simulate` response keeps the per-spacecraft result
+//! shape. The same per-sample rows are surfaced through `OperationOutput.rows`
+//! for ndjson emission.
 
 pub mod adcs;
 pub mod assess;
 pub mod rpo;
+
+use std::collections::BTreeMap;
 
 use native_core::{
     dynamics::{
         dynamics::perturbations::AccelDiagnostics,
         propagation::{
             EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
-            ManeuverOutcomeStatus, PropagationResponse,
+            ManeuverOutcomeStatus,
         },
         trajectory::Trajectory,
     },
@@ -27,26 +29,6 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{error::CliError, registry::OperationOutput};
-
-/// Top-level success envelope for `propagate`.
-#[derive(Debug, Serialize)]
-pub struct ResponseDto {
-    /// Always `true` on success (per the IO contract).
-    pub ok: bool,
-    /// The operation that produced this response.
-    pub operation: &'static str,
-    /// Reshaped trajectory.
-    pub trajectory: TrajectoryDto,
-    /// Located/terminal event, when one fired.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub event: Option<EventDto>,
-    /// Maneuver execution report, when a plan was applied.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub maneuver_report: Option<ManeuverReportDto>,
-    /// Per-term acceleration diagnostics, when requested.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub accel_diagnostics: Option<AccelDiagnosticsDto>,
-}
 
 /// Top-level success envelope for unified `simulate`.
 #[derive(Debug, Serialize)]
@@ -68,15 +50,24 @@ pub struct SpacecraftRunDto {
     pub id: String,
     /// Propagated trajectory for this spacecraft.
     pub trajectory: TrajectoryDto,
+    /// Located/terminal event, when one fired.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event: Option<EventDto>,
     /// Maneuver execution report, when a plan was executed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maneuver_report: Option<ManeuverReportDto>,
+    /// Per-term acceleration diagnostics, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accel_diagnostics: Option<AccelDiagnosticsDto>,
     /// ADCS/AOCS component telemetry, when this object included ADCS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adcs: Option<Value>,
     /// RPO/guidance component telemetry, when this object included RPO.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rpo: Option<Value>,
+    /// Component telemetry keyed by component id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub components: BTreeMap<String, Value>,
 }
 
 /// Mirror of a [`Trajectory`]: times, per-sample state rows, frame and metadata.
@@ -287,43 +278,6 @@ fn accel_diagnostics_dto(diag: &AccelDiagnostics) -> AccelDiagnosticsDto {
     }
 }
 
-/// Build an [`OperationOutput`] from a [`PropagationResponse`].
-///
-/// The full object goes in `OperationOutput.json`; per-sample trajectory rows
-/// (each `{i, t, state}`) populate `OperationOutput.rows` for ndjson output.
-pub fn build_propagation_output(
-    response: PropagationResponse,
-) -> Result<OperationOutput, CliError> {
-    let trajectory = trajectory_dto(&response.trajectory)?;
-
-    // Per-sample rows for ndjson: index, time, and the state vector.
-    let rows: Vec<Value> = trajectory
-        .times
-        .iter()
-        .zip(trajectory.states.iter())
-        .enumerate()
-        .map(|(i, (t, state))| json!({ "i": i, "t": t, "state": state }))
-        .collect();
-
-    let dto = ResponseDto {
-        ok: true,
-        operation: "propagate",
-        trajectory,
-        event: response.event.as_ref().map(event_dto),
-        maneuver_report: response.maneuver_report.as_ref().map(maneuver_report_dto),
-        accel_diagnostics: response
-            .accel_diagnostics
-            .as_ref()
-            .map(accel_diagnostics_dto),
-    };
-
-    let json = serde_json::to_value(&dto).map_err(CliError::from)?;
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
-    })
-}
-
 fn trajectory_rows(spacecraft_id: Option<&str>, trajectory: &TrajectoryDto) -> Vec<Value> {
     trajectory
         .times
@@ -382,12 +336,22 @@ pub fn build_simulation_output(run: SimulationRun) -> Result<OperationOutput, Cl
             .transpose()?
             .map(|output| nested_component_output(&id, "rpo", output, &mut rows))
             .transpose()?;
+        let mut components = BTreeMap::new();
+        if let Some(adcs) = adcs.clone() {
+            components.insert("adcs".to_string(), adcs);
+        }
+        if let Some(rpo) = rpo.clone() {
+            components.insert("rpo".to_string(), rpo);
+        }
         spacecraft.push(SpacecraftRunDto {
             id,
             trajectory,
+            event: object.event().map(event_dto),
             maneuver_report: object.maneuver_report().map(maneuver_report_dto),
+            accel_diagnostics: object.accel_diagnostics().map(accel_diagnostics_dto),
             adcs,
             rpo,
+            components,
         });
     }
 
@@ -396,36 +360,6 @@ pub fn build_simulation_output(run: SimulationRun) -> Result<OperationOutput, Cl
         operation: "simulate",
         spacecraft_count: spacecraft.len(),
         spacecraft,
-    };
-    let json = serde_json::to_value(&dto).map_err(CliError::from)?;
-    Ok(OperationOutput {
-        json,
-        rows: Some(rows),
-    })
-}
-
-/// Build the existing single-spacecraft `propagate` output shape from a
-/// unified core simulation run.
-pub fn build_propagation_output_from_simulation(
-    run: SimulationRun,
-) -> Result<OperationOutput, CliError> {
-    let [object] = run.spacecraft() else {
-        return Err(CliError::runtime(format!(
-            "propagate expected exactly one spacecraft result, got {}",
-            run.spacecraft().len()
-        ))
-        .at("/result/spacecraft"));
-    };
-
-    let trajectory = trajectory_dto(object.trajectory())?;
-    let rows = trajectory_rows(None, &trajectory);
-    let dto = ResponseDto {
-        ok: true,
-        operation: "propagate",
-        trajectory,
-        event: None,
-        maneuver_report: object.maneuver_report().map(maneuver_report_dto),
-        accel_diagnostics: None,
     };
     let json = serde_json::to_value(&dto).map_err(CliError::from)?;
     Ok(OperationOutput {

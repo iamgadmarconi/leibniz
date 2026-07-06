@@ -10,7 +10,7 @@ use native_core::dynamics::maneuvers::{
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::types::dynamics::burn::{
-    PyBurnTrigger, PyEventTrigger, PyImpulsiveBurn, parse_frame, parse_frame_origin,
+    parse_frame, parse_frame_origin, PyBurnTrigger, PyEventTrigger, PyImpulsiveBurn,
 };
 
 #[pyclass(name = "PyManeuverCommand", from_py_object)]

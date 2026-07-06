@@ -1,13 +1,11 @@
-//! Serializable response DTOs for the `simulate-rpo` operation (owned by
-//! the rpo-config-transport package).
+//! Serializable response DTOs for the RPO component nested under `simulate`.
 //!
-//! Mirrors the house pattern of `output/adcs.rs` (`build_adcs_output`):
-//! read the core response's public fields into serde DTOs and surface
-//! per-sample rows through `OperationOutput.rows` for ndjson emission.
-//! The chaser attitude telemetry summary reuses the frozen adcs
-//! `TelemetryDto` shape (empty-equals-absent convention preserved); the
-//! RPO relative-motion telemetry becomes the ndjson rows, one per sample,
-//! with the delta-v keys added on burn samples.
+//! Reads the core response's public fields into serde DTOs and surfaces
+//! per-sample rows through `OperationOutput.rows` for ndjson emission. The
+//! chaser attitude telemetry summary reuses the ADCS `TelemetryDto` shape
+//! (empty-equals-absent convention preserved); the RPO relative-motion telemetry
+//! becomes the ndjson rows, one per sample, with the delta-v keys added on burn
+//! samples.
 
 use native_core::dynamics::rpo::{
     BurnKind, ExitReason, RpoRunOutcome, RpoSimulationResponse, SafetyEventKind, ViolationPolicy,
@@ -18,10 +16,10 @@ use serde_json::{Value, json};
 use crate::{error::CliError, registry::OperationOutput};
 
 /// Chaser attitude telemetry channels (frozen `AdcsTelemetryView` SoA
-/// contract, `analysis/adcs/telemetry.rs`; the SAME shape as the
-/// `simulate-adcs` telemetry body). Per-wheel flat channels are
-/// sample-major (`[sample * wheel_count + wheel]`); optional channels
-/// follow the frozen empty-equals-absent convention.
+/// contract, `analysis/adcs/telemetry.rs`; the same shape as the ADCS component
+/// telemetry body). Per-wheel flat channels are sample-major
+/// (`[sample * wheel_count + wheel]`); optional channels follow the frozen
+/// empty-equals-absent convention.
 #[derive(Debug, Serialize)]
 struct TelemetryDto {
     /// Sample times, seconds.
@@ -159,13 +157,9 @@ struct NavSummaryDto {
     dropout_count: usize,
 }
 
-/// Full `simulate-rpo` response body.
+/// Full RPO component response body.
 #[derive(Debug, Serialize)]
 struct RpoResponseDto {
-    /// Always `true` on success.
-    ok: bool,
-    /// Operation name (`"simulate-rpo"`).
-    operation: &'static str,
     /// Master determinism seed the run used.
     seed: u64,
     /// Final simulation time, seconds.
@@ -221,8 +215,8 @@ fn exit_reason_json(reason: &ExitReason) -> Value {
     }
 }
 
-/// Shape a core RPO simulation response into the operation output (JSON
-/// body plus per-sample ndjson rows).
+/// Shape a core RPO component response into a nested output (JSON body plus
+/// per-sample ndjson rows).
 ///
 /// The ndjson rows carry one object per RPO telemetry sample with the
 /// frozen keys (`i`, `t_s`, `position_lvlh_km`, `velocity_lvlh_km_s`,
@@ -241,7 +235,7 @@ pub fn build_rpo_output(response: RpoSimulationResponse) -> Result<OperationOutp
     let telemetry = &response.telemetry;
     if telemetry.is_empty() {
         return Err(CliError::runtime(
-            "simulate-rpo produced no telemetry samples (the recorder \
+            "RPO component produced no telemetry samples (the recorder \
              guarantees at least the terminal sample)",
         ));
     }
@@ -303,7 +297,7 @@ pub fn build_rpo_output(response: RpoSimulationResponse) -> Result<OperationOutp
                 .get(start..start + safety_condition_count)
                 .ok_or_else(|| {
                     CliError::runtime(format!(
-                        "simulate-rpo telemetry safety_margins_flat is shorter \
+                        "RPO component telemetry safety_margins_flat is shorter \
                          than sample {i} times {safety_condition_count} \
                          conditions (validated telemetry cannot reach this)",
                     ))
@@ -364,8 +358,6 @@ pub fn build_rpo_output(response: RpoSimulationResponse) -> Result<OperationOutp
 
     let adcs = &response.adcs;
     let dto = RpoResponseDto {
-        ok: true,
-        operation: "simulate-rpo",
         seed: response.seed,
         t_final_s: response.t_final_s,
         outcome,

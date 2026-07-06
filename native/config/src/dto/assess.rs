@@ -32,14 +32,13 @@ use crate::{
 // ── Top-level spec ───────────────────────────────────────────────────────────
 
 /// Top-level mirror DTO for the `assess-payload` operation spec (FROZEN JSON
-/// schema): an embedded closed-loop `simulate-adcs` spec, the payload under
+/// schema): an embedded closed-loop ADCS component spec, the payload under
 /// assessment, and the metric selections.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AssessPayloadDto {
-    /// Embedded closed-loop AOCS simulation spec (the full frozen
-    /// `simulate-adcs` schema).
+    /// Embedded closed-loop AOCS component spec.
     pub simulate: AdcsSimulationDto,
     /// Payload under assessment.
     pub payload: PayloadDto,
@@ -284,7 +283,7 @@ pub struct LoweredAccess {
     pub brent_tol_s: Option<f64>,
 }
 
-/// Re-path an error produced by the embedded `simulate-adcs` lowering under
+/// Re-path an error produced by the embedded ADCS component lowering under
 /// `/spec/simulate` (the embedded lowering emits `/spec/...` pointers for the
 /// standalone operation; here that subtree lives under `simulate`).
 fn repath_under_simulate(error: CliError) -> CliError {
@@ -307,8 +306,8 @@ fn repath_under_simulate(error: CliError) -> CliError {
 /// axis for rectangular FOVs, a pointing accuracy strictly below the FOV
 /// half-angles, and no coupled-truth RCS desaturation).
 pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, CliError> {
-    // Embedded simulate spec through the single frozen `simulate-adcs`
-    // lowering (dto/adcs.rs), sub-paths rebased under /spec/simulate.
+    // Embedded ADCS component spec through the shared lowering (dto/adcs.rs),
+    // sub-paths rebased under /spec/simulate.
     let simulate = adcs_request_from_dto(dto.simulate).map_err(repath_under_simulate)?;
 
     // Payload through the core validated builders.

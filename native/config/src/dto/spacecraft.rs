@@ -7,9 +7,9 @@ use crate::dto::adcs::AttitudeSubsystemDto;
 /// Mirror of [`native_core::mission::spacecraft::PhysicalProperties`] wrapped in
 /// a [`native_core::mission::spacecraft::Spacecraft`].
 ///
-/// Propulsion and payload subsystems are not exposed by the v1 propagate DTO;
-/// impulsive maneuvers do not require them. Finite burns (which do) are
-/// reported as unsupported by the translator.
+/// Propulsion and payload subsystems are not exposed by the v1 unified
+/// simulation DTO; impulsive maneuvers do not require them. Finite burns
+/// (which do) are reported as unsupported by the translator.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -23,8 +23,7 @@ pub struct SpacecraftDto {
     /// Radiation-pressure coefficient (non-negative).
     pub cr: f64,
     /// Optional attitude subsystem (mass properties plus actuator/sensor
-    /// hardware). Additive: propagate accepts (and dynamically ignores) it;
-    /// `simulate-adcs` REQUIRES it.
+    /// hardware). Required by ADCS/RPO components.
     #[serde(default)]
     pub attitude: Option<AttitudeSubsystemDto>,
 }

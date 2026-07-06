@@ -1,7 +1,7 @@
-//! The single FROZEN ADCS transport schema (owned by the
-//! adcs-config-transport package): every JSON `simulate-adcs` spec — CLI,
-//! Python bindings, and golden tests alike — is lowered through this
-//! module and nowhere else.
+//! The single ADCS component transport schema. ADCS no longer has a public
+//! standalone simulation operation; JSON ADCS component blocks embedded under
+//! unified `simulate.spacecraft[]` entries and Python builder specs are
+//! lowered through this module and nowhere else.
 //!
 //! House rules: DTOs derive `Deserialize` with `deny_unknown_fields`, do
 //! only string/shape parsing, and delegate ALL structural validation to
@@ -49,13 +49,12 @@ use crate::{
 
 // ── Top-level spec ───────────────────────────────────────────────────────────
 
-/// Top-level mirror DTO for the `simulate-adcs` operation spec (FROZEN
-/// JSON schema).
+/// Full ADCS mirror DTO used by the ADCS component builder.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AdcsSimulationDto {
-    /// Spacecraft description; `simulate-adcs` REQUIRES the `attitude`
+    /// Spacecraft description; the ADCS component requires the `attitude`
     /// subsystem block to be present.
     pub spacecraft: SpacecraftDto,
     /// Initial truth attitude state.
@@ -407,9 +406,8 @@ pub enum GuidanceModeDto {
     /// Rate-damping detumble reference (for the B-dot controller).
     Detumble,
     /// RPO mode (M9): point `boresight_b` at the target's center of mass.
-    /// Meaningful only under `simulate-rpo` — a `simulate-adcs` run
-    /// configuring it fails at guidance resolve because no target slot
-    /// exists.
+    /// Meaningful only under the RPO component; a standalone ADCS component
+    /// configuring it fails at guidance resolve because no target slot exists.
     TargetPointing {
         /// Body-frame boresight direction.
         boresight_b: [f64; 3],
@@ -417,9 +415,9 @@ pub enum GuidanceModeDto {
         secondary_b: [f64; 3],
     },
     /// RPO mode (M9): align the chaser docking axis with the target
-    /// docking port. Meaningful only under `simulate-rpo` — a
-    /// `simulate-adcs` run configuring it fails at guidance resolve
-    /// because no target slot exists.
+    /// docking port. Meaningful only under the RPO component; a standalone
+    /// ADCS component configuring it fails at guidance resolve because no
+    /// target slot exists.
     PortAlignment {
         /// Chaser body docking-axis boresight (unit).
         chaser_boresight_b: [f64; 3],
@@ -1312,8 +1310,8 @@ pub(crate) fn controller_into_core(
     Ok(config)
 }
 
-/// The common FSW-block lowering shared by `simulate-adcs`
-/// ([`adcs_request_from_dto`]) and `simulate-rpo`
+/// The common FSW-block lowering shared by the ADCS component
+/// ([`adcs_request_from_dto`]) and RPO component
 /// (`rpo::rpo_request_from_dto`): everything on the FSW surface EXCEPT the
 /// guidance timeline (which is ADCS-only — RPO drives per-phase attitude
 /// modes off the phases).
@@ -1448,8 +1446,7 @@ pub(crate) fn sensor_suite_into_core(
 
 /// Enforce the shared reaction-wheel / CMG `u8` count ceiling
 /// (`RigidBodyLayout` stores counts as `u8`) and return the validated
-/// counts. `op` names the operation in the message (`simulate-adcs` /
-/// `simulate-rpo`); failures pin to `path`.
+/// counts. `op` names the component in the message; failures pin to `path`.
 pub(crate) fn wheel_gimbal_u8_guard(
     wheel_count: usize,
     gimbal_count: usize,
@@ -1481,13 +1478,12 @@ pub(crate) fn wheel_gimbal_u8_guard(
 /// re-validates internally).
 pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationRequest, CliError> {
     // The spacecraft's physical properties lower through the core validated
-    // constructor exactly as the propagate operation does
-    // (`translate.rs::spacecraft_into_core`): the DTO house rule delegates
-    // ALL structural validation to core constructors. The constructed value
-    // is discarded — attitude-only truth reads none of these fields, and
-    // coupled carry_mass reads mass_kg through `CoupledTruthConfig` below —
-    // but the validation GATE must be consistent across every operation
-    // sharing the one `SpacecraftDto`.
+    // constructor exactly as the unified simulation spacecraft lowering does:
+    // the DTO house rule delegates ALL structural validation to core
+    // constructors. The constructed value is discarded — attitude-only truth
+    // reads none of these fields, and coupled carry_mass reads mass_kg through
+    // `CoupledTruthConfig` below — but the validation GATE must be consistent
+    // across every component sharing the one `SpacecraftDto`.
     PhysicalProperties::new(
         dto.spacecraft.mass_kg,
         dto.spacecraft.area_m2,
@@ -1497,7 +1493,7 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
     .map_err(|e| CliError::from(e).at("/spec/spacecraft"))?;
     let attitude = dto.spacecraft.attitude.as_ref().ok_or_else(|| {
         CliError::validation(
-            "simulate-adcs requires spacecraft.attitude (mass properties plus \
+            "ADCS component requires spacecraft.attitude (mass properties plus \
              actuator/sensor hardware specs)",
         )
         .at("/spec/spacecraft")
@@ -1518,7 +1514,7 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
     let wheel_count = reaction_wheels.len();
     let gimbal_count = cmgs.len();
     let (wheel_count_u8, gimbal_count_u8) =
-        wheel_gimbal_u8_guard(wheel_count, gimbal_count, "simulate-adcs", attitude_path)?;
+        wheel_gimbal_u8_guard(wheel_count, gimbal_count, "ADCS component", attitude_path)?;
 
     // Truth mode: attitude-only (reference orbit) or coupled two-body base.
     // Under coupled truth with carry_mass, `spacecraft.mass_kg` is the ONLY
@@ -1585,11 +1581,11 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
 
     // Sensor suite (hardware specs already validated by their `new`
     // constructors above; suite-level rules re-run in the core request
-    // validation). Shared with `simulate-rpo`.
+    // validation). Shared with the RPO component.
     let sensors = sensor_suite_into_core(attitude, attitude_path)?;
 
     // FSW stack. Guidance is ADCS-only; the rest of the FSW surface lowers
-    // through the shared helper (`simulate-rpo` takes the SAME path).
+    // through the shared helper (the RPO component takes the SAME path).
     let guidance = guidance_into_core(&dto.fsw.guidance, "/spec/fsw/guidance")?;
     let (estimator, controller, allocator, slew, cmg_allocator, momentum_manager) =
         fsw_common_into_core(
@@ -1602,8 +1598,8 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
             "/spec/fsw",
         )?;
 
-    // Run controls: REUSE the shared integrator DTO exactly as propagate
-    // does, defaulting to the plan-frozen DOP853 configuration.
+    // Run controls: reuse the shared integrator DTO, defaulting to the
+    // plan-frozen DOP853 configuration.
     let integrator = match dto.run.integrator {
         Some(integrator) => {
             crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
@@ -1663,7 +1659,7 @@ pub fn adcs_component_request_from_dto(
     adcs_request_from_dto(dto.into_simulation_dto(spacecraft))
 }
 
-/// Lower a raw JSON `simulate-adcs` spec into a core simulation request.
+/// Lower a raw JSON ADCS component spec into a core simulation request.
 ///
 /// FROZEN signature — `native-python` compiles against it.
 pub fn adcs_request_from_value(
@@ -1674,7 +1670,7 @@ pub fn adcs_request_from_value(
     adcs_request_from_dto(dto)
 }
 
-/// Lower a JSON string `simulate-adcs` spec into a core simulation request.
+/// Lower a JSON string ADCS component spec into a core simulation request.
 ///
 /// FROZEN signature — `native-python` compiles against it.
 pub fn adcs_request_from_json(
@@ -1694,8 +1690,15 @@ mod tests {
 
     /// The canonical example spec (the envelope's `spec` member).
     fn example_spec() -> Value {
-        let envelope = crate::operations::adcs::example();
-        envelope["spec"].clone()
+        crate::operations::adcs::example()
+    }
+
+    fn validate_adcs_request_spec(spec: Value) -> Result<(), crate::error::CliError> {
+        let request = adcs_request_from_value(spec)?;
+        request
+            .validate()
+            .map(|_| ())
+            .map_err(|e| crate::error::CliError::from(e).at("/spec"))
     }
 
     #[test]
@@ -1882,9 +1885,8 @@ mod tests {
     }
 
     /// The required spacecraft physical fields (mass_kg/area_m2/cd/cr)
-    /// must pass the SAME core gate (`PhysicalProperties::new`) as the
-    /// propagate operation — a spec accepted by simulate-adcs must not be
-    /// rejected by propagate for the byte-identical spacecraft block.
+    /// must pass the SAME core gate (`PhysicalProperties::new`) as unified
+    /// simulation spacecraft lowering.
     #[test]
     fn spacecraft_physical_properties_are_gated_by_the_core_constructor() {
         let cases = [
@@ -2003,16 +2005,15 @@ mod tests {
     }
 
     #[test]
-    fn igrf_truth_field_spec_passes_registry_validation() {
-        crate::registry::validate("simulate-adcs", example_spec_with_igrf_truth_field(Some(8)))
+    fn igrf_truth_field_spec_passes_request_validation() {
+        validate_adcs_request_spec(example_spec_with_igrf_truth_field(Some(8)))
             .expect("a full spec with an igrf truth field and a magnetorquer suite validates");
     }
 
     #[test]
     fn igrf_truth_field_with_n_max_zero_fails_naming_n_max() {
-        let err =
-            crate::registry::validate("simulate-adcs", example_spec_with_igrf_truth_field(Some(0)))
-                .expect_err("n_max 0 must be rejected by the core validate arm");
+        let err = validate_adcs_request_spec(example_spec_with_igrf_truth_field(Some(0)))
+            .expect_err("n_max 0 must be rejected by the core validate arm");
         assert_eq!(err.kind, ErrorKind::Validation);
         assert!(
             err.message.contains("n_max"),
@@ -2026,7 +2027,7 @@ mod tests {
         for epoch in [1899.0, 2031.0] {
             let mut spec = example_spec_with_igrf_truth_field(None);
             spec["truth_magnetic_field"]["epoch_decimal_year"] = json!(epoch);
-            let err = crate::registry::validate("simulate-adcs", spec)
+            let err = validate_adcs_request_spec(spec)
                 .expect_err("an epoch outside [1900, 2030] must be rejected by core");
             assert_eq!(err.kind, ErrorKind::Validation);
             assert!(
@@ -2039,18 +2040,8 @@ mod tests {
 
     #[test]
     fn spacecraft_dto_regression_attitude_block_is_additive() {
-        // Existing propagate example (no attitude block) still validates.
-        let propagate = crate::operations::propagate::example();
-        crate::registry::validate("propagate", propagate["spec"].clone())
-            .expect("propagate example without attitude still validates");
-
-        // A propagate spec WITH an attitude block validates and lowers with
-        // Spacecraft::attitude() Some.
-        let mut spec = propagate["spec"].clone();
+        let mut spec = example_spec();
         spec["spacecraft"]["attitude"] = example_spec()["spacecraft"]["attitude"].clone();
-        crate::registry::validate("propagate", spec.clone())
-            .expect("propagate spec with an attitude block validates");
-
         let spacecraft_dto: crate::dto::spacecraft::SpacecraftDto =
             serde_json::from_value(spec["spacecraft"].clone()).expect("spacecraft deserializes");
         let spacecraft = crate::translate::spacecraft_into_core(spacecraft_dto, "/spec/spacecraft")

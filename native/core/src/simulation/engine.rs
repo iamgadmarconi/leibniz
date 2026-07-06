@@ -13,9 +13,11 @@ use super::{SimulatedObjectId, SimulationRun, SimulationSpec, SpacecraftRun};
 use crate::{
     adcs::{AocsLaneRuntime, AocsSimulationRequest, AocsSimulationService},
     dynamics::{
+        dynamics::{cache::CacheStats, perturbations::diagnostics::AccelDiagnostics, providers::ProviderCacheStats},
         maneuvers::types::ManeuverPlan,
         propagation::{
-            PreparedPropagation, PropagationOptions, PropagationRequest, PropagationService,
+            service::EventOutcome, PreparedPropagation, PropagationOptions, PropagationRequest,
+            PropagationService,
         },
         rpo::{RpoLaneRuntime, RpoSimulationRequest, RpoSimulationService},
         trajectory::Trajectory,
@@ -228,7 +230,11 @@ fn validate_output_samples_on_control_grid(
 #[derive(Debug, Default)]
 pub struct ObjectStateStore {
     trajectory: Option<Trajectory>,
+    event: Option<EventOutcome>,
     maneuver_report: Option<crate::dynamics::propagation::ManeuverExecutionReport>,
+    accel_diagnostics: Option<AccelDiagnostics>,
+    provider_cache_stats: Option<ProviderCacheStats>,
+    egm_cache_stats: Option<CacheStats>,
     adcs: Option<crate::adcs::AocsSimulationResponse>,
     rpo: Option<crate::dynamics::rpo::RpoSimulationResponse>,
 }
@@ -244,6 +250,26 @@ impl ObjectStateStore {
         &self,
     ) -> Option<&crate::dynamics::propagation::ManeuverExecutionReport> {
         self.maneuver_report.as_ref()
+    }
+
+    /// Located propagation event, when the trajectory component hit one.
+    pub fn event(&self) -> Option<&EventOutcome> {
+        self.event.as_ref()
+    }
+
+    /// Recorded acceleration diagnostics.
+    pub fn accel_diagnostics(&self) -> Option<&AccelDiagnostics> {
+        self.accel_diagnostics.as_ref()
+    }
+
+    /// Provider cache stats from the trajectory component.
+    pub fn provider_cache_stats(&self) -> Option<&ProviderCacheStats> {
+        self.provider_cache_stats.as_ref()
+    }
+
+    /// EGM cache stats from the trajectory component.
+    pub fn egm_cache_stats(&self) -> Option<&CacheStats> {
+        self.egm_cache_stats.as_ref()
     }
 
     /// Recorded ADCS telemetry.
@@ -299,7 +325,11 @@ impl SimulationComponent for TrajectoryComponent {
         })?;
         let response = PropagationService::run(prepared)?;
         state.trajectory = Some(response.trajectory);
+        state.event = response.event;
         state.maneuver_report = response.maneuver_report;
+        state.accel_diagnostics = response.accel_diagnostics;
+        state.provider_cache_stats = Some(response.provider_cache_stats);
+        state.egm_cache_stats = Some(response.egm_cache_stats);
         Ok(())
     }
 }
@@ -445,7 +475,11 @@ impl SpacecraftLane {
             run: SpacecraftRun {
                 id: self.id,
                 trajectory,
+                event: self.state.event,
                 maneuver_report: self.state.maneuver_report,
+                accel_diagnostics: self.state.accel_diagnostics,
+                provider_cache_stats: self.state.provider_cache_stats,
+                egm_cache_stats: self.state.egm_cache_stats,
                 adcs: self.state.adcs,
                 rpo: self.state.rpo,
             },

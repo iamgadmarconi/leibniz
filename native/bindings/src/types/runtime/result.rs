@@ -6,7 +6,7 @@
 //! carry ndarray state histories plus scalar metadata back to Python via
 //! getters and `to_dict`.
 
-use numpy::{IntoPyArray, PyArray1, PyArray2, ndarray::Array3};
+use numpy::{ndarray::Array3, IntoPyArray, PyArray1, PyArray2};
 use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
@@ -79,7 +79,7 @@ impl ManeuverOutcome {
         self.message.clone()
     }
 
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("command_index", self.command_index)?;
         d.set_item("kind", self.kind.clone())?;
@@ -215,7 +215,7 @@ impl PyEventOutcome {
         self.value
     }
 
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("time", self.time)?;
         d.set_item("state", self.state(py))?;
@@ -226,7 +226,9 @@ impl PyEventOutcome {
 }
 
 impl PyEventOutcome {
-    fn from_core(event: native_core::dynamics::propagation::service::EventOutcome) -> Self {
+    pub(crate) fn from_core(
+        event: native_core::dynamics::propagation::service::EventOutcome,
+    ) -> Self {
         Self {
             time: event.time,
             state: event.state,
@@ -300,7 +302,7 @@ impl PyCacheStats {
     // `to_dict` mirrors the Python-facing API name; the borrow is required by
     // the pymethods receiver even though the stats struct is `Copy`.
     #[expect(clippy::wrong_self_convention)]
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("hits", self.hits)?;
         d.set_item("misses", self.misses)?;
@@ -314,7 +316,7 @@ impl PyCacheStats {
 }
 
 impl PyCacheStats {
-    fn from_core(stats: native_core::dynamics::dynamics::cache::CacheStats) -> Self {
+    pub(crate) fn from_core(stats: native_core::dynamics::dynamics::cache::CacheStats) -> Self {
         Self {
             hits: stats.hits,
             misses: stats.misses,
@@ -349,7 +351,7 @@ impl PyProviderCacheStats {
         self.rotation
     }
 
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         if let Some(stats) = self.sun {
             d.set_item("sun", stats.to_dict(py)?)?;
@@ -365,7 +367,9 @@ impl PyProviderCacheStats {
 }
 
 impl PyProviderCacheStats {
-    fn from_core(stats: native_core::dynamics::dynamics::providers::ProviderCacheStats) -> Self {
+    pub(crate) fn from_core(
+        stats: native_core::dynamics::dynamics::providers::ProviderCacheStats,
+    ) -> Self {
         Self {
             sun: stats.sun.map(PyCacheStats::from_core),
             central_body: stats.central_body.map(PyCacheStats::from_core),
@@ -503,7 +507,7 @@ impl AccelerationDiagnostics {
         PyArray1::from_vec(py, self.values_flat.clone())
     }
 
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    pub(crate) fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("units", "model_acceleration_units")?;
         d.set_item("sample_source", "internal_accepted_steps")?;

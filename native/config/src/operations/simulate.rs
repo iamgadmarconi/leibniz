@@ -181,7 +181,7 @@ mod tests {
         let mut spec = example_spec();
         let initial_state = spec["spacecraft"][0]["initial_state"].clone();
 
-        let mut adcs = crate::operations::adcs::example()["spec"].clone();
+        let mut adcs = crate::operations::adcs::example();
         let adcs_spacecraft = adcs
             .as_object_mut()
             .expect("adcs spec is object")
@@ -190,7 +190,7 @@ mod tests {
         adcs["fsw"]["control_dt_s"] = json!(2.0);
         adcs["run"]["tick_count"] = json!(3);
 
-        let mut rpo = crate::operations::rpo::example()["spec"].clone();
+        let mut rpo = crate::operations::rpo::example();
         let rpo_spacecraft = rpo["chaser"]
             .as_object_mut()
             .expect("rpo chaser is object")
@@ -305,6 +305,8 @@ mod tests {
         assert!(output.json["spacecraft"][0]["rpo"].is_null());
         assert!(output.json["spacecraft"][1]["adcs"].is_null());
         assert!(output.json["spacecraft"][1]["rpo"].is_object());
+        assert!(output.json["spacecraft"][0]["components"]["adcs"].is_object());
+        assert!(output.json["spacecraft"][1]["components"]["rpo"].is_object());
         assert_eq!(
             output.json["spacecraft"][0]["adcs"]["tick_count"],
             json!(3)

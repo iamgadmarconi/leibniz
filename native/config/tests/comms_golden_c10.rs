@@ -9,11 +9,10 @@
 //! (native/core/tests/comms_golden_c10.rs) — a circular equatorial LEO
 //! over an equatorial X-band terminal with the DVB-S2 modem ladder,
 //! threshold-hysteresis ACM, and the itu_analytic atmosphere — defined
-//! as op envelopes for `comms-contacts`, `simulate-comms`, and
-//! `comms-schedule` with a two-body `AnalysisPropagationDto`
-//! propagation, dispatched through the pub run entry points
-//! (`run_comms_contacts`, `run_simulate_comms`, and the `run`
-//! dispatcher for `comms-schedule`).
+//! as op envelopes for `comms-contacts` and `comms-schedule` with a
+//! two-body `AnalysisPropagationDto` propagation, dispatched through the
+//! pub run entry points (`run_comms_contacts` and the `run` dispatcher
+//! for `comms-schedule`).
 //!
 //! GOLDEN BASELINE: `validation/baselines/comms_c10_golden.json`
 //! (committed artifact). Every produced `OperationOutput` top-level
@@ -53,7 +52,7 @@ use serde_json::{Value, json};
 
 /// Fabricated sun placement, km: order 1 au on the +x axis, so the
 /// far (-x) arc of the equatorial orbit is eclipsed (cylindrical
-/// shadow) — the simulate-comms power block sees real battery dynamics.
+/// shadow).
 const SUN_POS_KM: [f64; 3] = [1.496e8, 0.0, 0.0];
 
 /// Identity frames plus the fabricated sun ephemeris: ECEF equals J2000
@@ -282,47 +281,6 @@ fn comms_contacts_spec() -> Value {
     })
 }
 
-/// `simulate-comms` spec: the same pass draining a 6e8 bit recorder
-/// (half full) under explicit schedule intervals, a 0.96 overhead
-/// efficiency, and the C7 power block.
-fn simulate_comms_spec() -> Value {
-    json!({
-        "propagation": propagation_block(SAT_A_THETA0_RAD),
-        "ground_terminal": ground_terminal_block(),
-        "spacecraft_comms": spacecraft_comms_block(),
-        "link": link_block(),
-        "rf_propagation": rf_propagation_block(),
-        "modem": modem_block(),
-        "central_mu_km3_s2": MU_KM3_S2,
-        "closure_threshold_db": 0.0,
-        "generation": { "type": "constant_rate", "rate_bps": 5.0e5 },
-        "recorder": { "capacity_bits": 6.0e8, "initial_fill_bits": 3.0e8 },
-        "power": {
-            "solar_array": {
-                "area_m2": 2.0,
-                "cell_efficiency": 0.25,
-                "pointing": { "type": "sun_tracking" }
-            },
-            "battery": {
-                "capacity_wh": 200.0,
-                "depth_of_discharge_limit": 0.6,
-                "charge_efficiency": 1.0,
-                "discharge_efficiency": 1.0
-            },
-            "loads": {
-                "base_load_w": 300.0,
-                "transmit_loads": [
-                    { "transmitter": "sc-tx", "transmit_load_w": 500.0 }
-                ]
-            }
-        },
-        "time_span_et_s": [0.0, 5400.0],
-        "sample_step_s": 60.0,
-        "overhead_efficiency": 0.96,
-        "schedule": [[120.0, 300.0], [420.0, 5400.0]]
-    })
-}
-
 /// `comms-schedule` spec: sat-a (priority 2.0) and the staggered sat-b
 /// (priority 1.0) contending for the single-antenna terminal.
 fn comms_schedule_spec() -> Value {
@@ -365,7 +323,6 @@ fn dispatch(operation: &str, spec: Value) -> OperationOutput {
     let ctx = Context::new(&spice, &bodies);
     match operation {
         "comms-contacts" => comms::run_comms_contacts(spec, ctx, Backend::Full),
-        "simulate-comms" => comms::run_simulate_comms(spec, ctx, Backend::Full),
         // comms-schedule routes through the pub dispatcher.
         other => comms::run(other, spec, ctx, Backend::Full),
     }
@@ -532,7 +489,7 @@ fn assert_op_matches(out: &OperationOutput, stored: &Value, op: &str) {
 // MILESTONE KEY TEST
 // ---------------------------------------------------------------------------
 
-/// MILESTONE KEY TEST: the three comms op envelopes dispatch through
+/// MILESTONE KEY TEST: the two comms op envelopes dispatch through
 /// the pub run entry points and (i) replay canonical-string identically
 /// across two dispatches (deterministic by construction — no RNG), and
 /// (ii) match the committed golden baseline
@@ -542,9 +499,8 @@ fn assert_op_matches(out: &OperationOutput, stored: &Value, op: &str) {
 #[test]
 fn config_ops_golden_matches_committed_baseline() {
     type SpecFn = fn() -> Value;
-    let ops: [(&str, SpecFn); 3] = [
+    let ops: [(&str, SpecFn); 2] = [
         ("comms-contacts", comms_contacts_spec),
-        ("simulate-comms", simulate_comms_spec),
         ("comms-schedule", comms_schedule_spec),
     ];
 
@@ -574,12 +530,8 @@ fn config_ops_golden_matches_committed_baseline() {
                     comms-schedule case adds a second spacecraft at phase -0.47 rad) \
                     over an equatorial X-band terminal (10 deg mask, 60 dBi ground / \
                     40 dBi spacecraft Gaussian chains), DVB-S2 4-rung modem ladder \
-                    under threshold-hysteresis ACM, itu_analytic atmosphere, and — \
-                    for simulate-comms — a 6e8 bit recorder, constant 5e5 bit/s \
-                    generation, explicit schedule intervals, 0.96 overhead \
-                    efficiency, and a sun-tracking power subsystem under a \
-                    fabricated fixed sun at [1.496e8, 0, 0] km (identity Earth \
-                    rotation; ECEF equals J2000).",
+                    under threshold-hysteresis ACM, itu_analytic atmosphere, and an \
+                    identity Earth rotation mock (ECEF equals J2000).",
                 "generated": "2026-07-03",
                 "generator": "native/config/tests/comms_golden_c10.rs \
                     (LEIBNIZ_REGEN_GOLDEN=1)",
@@ -601,7 +553,6 @@ fn config_ops_golden_matches_committed_baseline() {
                         state (see the test file header); BodyRegistry::default_solar_system",
                     "envelopes": {
                         "comms-contacts": { "schema_version": "1", "operation": "comms-contacts", "spec": comms_contacts_spec() },
-                        "simulate-comms": { "schema_version": "1", "operation": "simulate-comms", "spec": simulate_comms_spec() },
                         "comms-schedule": { "schema_version": "1", "operation": "comms-schedule", "spec": comms_schedule_spec() }
                     }
                 }
@@ -639,14 +590,13 @@ fn config_ops_golden_matches_committed_baseline() {
         assert_op_matches(out, stored, op);
     }
 
-    // Cross-surface sanity: the three ops agree on the case geometry —
-    // one RF-feasible pass for sat-a, a scheduled sat-a contact, and a
-    // rejected sat-b opportunity (ids exact).
+    // Cross-surface sanity: the two ops agree on the case geometry —
+    // one RF-feasible contact surface for sat-a, a scheduled sat-a
+    // contact, and a rejected sat-b opportunity (ids exact).
     let contacts = &outputs[0].1;
     assert_eq!(contacts.json["operation"], json!("comms-contacts"));
-    let simulate = &outputs[1].1;
-    assert_eq!(simulate.json["pass_count"], json!(1));
-    let schedule = &outputs[2].1;
+    assert_eq!(contacts.json["contact_count"], json!(1));
+    let schedule = &outputs[1].1;
     assert_eq!(schedule.json["scheduled_count"], json!(1));
     assert_eq!(schedule.json["rejected_count"], json!(1));
     let schedule_rows = schedule.rows.as_deref().expect("schedule rows");

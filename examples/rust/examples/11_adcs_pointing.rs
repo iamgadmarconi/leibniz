@@ -8,12 +8,10 @@
 //!   - Assessing the pointing performance with `analysis::adcs`
 //!
 //! The scenario mirrors `examples/python/11_adcs_pointing.py` (identical
-//! numbers). It deliberately differs from the canonical `simulate-adcs`
-//! config example (`native/config/src/operations/adcs.rs`, the source of
-//! the committed golden fixture `simulate_adcs_golden.json`): that example
-//! uses identity inertial-hold guidance with `tick_count` 60, while this
-//! one demonstrates an LVLH hold over `tick_count` 600 — do NOT expect the
-//! trajectories to match the golden fixture.
+//! numbers). It deliberately differs from the canonical ADCS component
+//! fixture in `native/config/src/operations/adcs.rs`: that fixture uses
+//! identity inertial-hold guidance with `tick_count` 60, while this one
+//! demonstrates an LVLH hold over `tick_count` 600.
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; SI rotational units (rad, rad/s, N*m, N*m*s).

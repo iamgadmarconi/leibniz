@@ -166,7 +166,7 @@ mod tests {
 
     fn meta() -> EmitMeta<'static> {
         EmitMeta {
-            operation: "propagate",
+            operation: "simulate",
             backend: Backend::AnalyticOnly,
         }
     }
@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn ndjson_frames_rows_with_meta_header_and_summary_footer() {
         let out = OperationOutput {
-            json: json!({ "ok": true, "operation": "propagate" }),
+            json: json!({ "ok": true, "operation": "simulate" }),
             rows: Some(vec![
                 json!({ "i": 0, "t": 0.0 }),
                 json!({ "i": 1, "t": 1.0 }),
@@ -187,7 +187,7 @@ mod tests {
 
         let header: Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(header["kind"], "meta");
-        assert_eq!(header["operation"], "propagate");
+        assert_eq!(header["operation"], "simulate");
         assert_eq!(header["backend"], "analytic");
         assert_eq!(header["row_count"], 2);
         assert_eq!(header["ok"], true);

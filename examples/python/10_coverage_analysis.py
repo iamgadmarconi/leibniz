@@ -15,8 +15,15 @@ init_spice()
 
 import math
 
-from leibniz.api import Context, Propagator, Scenario, Spacecraft, SpacecraftState, Frames
-from leibniz.api.dynamics.propagator import IntegratorConfig
+from leibniz.api import (
+    Context,
+    Frames,
+    IntegratorConfig,
+    Scenario,
+    Spacecraft,
+    SpacecraftState,
+    run_simulation,
+)
 from leibniz.api.mission.instruments.instrument import Instrument
 from leibniz.api.analysis.coverage import CoverageAnalyzer
 from leibniz.api.mission.ground_stations import get_ground_station
@@ -51,10 +58,14 @@ state = SpacecraftState.translational(
 )
 
 period = 2 * math.pi * math.sqrt(r**3 / earth.mu)
-result = Propagator(config=IntegratorConfig(rtol=1e-10)).propagate(
-    scenario, spacecraft, state, time_span=(0, period * 3), num_points=1500, ctx=ctx,
-)
-traj = result.trajectory
+traj = run_simulation(
+    scenario,
+    [(spacecraft, state)],
+    time_span=(0, period * 3),
+    num_points=1500,
+    ctx=ctx,
+    config=IntegratorConfig(rtol=1e-10),
+)["obs-sat"].trajectory
 print(f"  Orbit: {alt:.0f} km SSO, period={period / 60:.1f} min")
 print(f"  Propagated: {traj.n_points} points over {traj.times[-1] / 3600:.1f} hours")
 

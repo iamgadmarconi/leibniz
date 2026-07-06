@@ -14,12 +14,10 @@ from leibniz.api import CommsAnalyzer, Context, Scenario, Simulation, Spacecraft
 from leibniz.api.comms.specs import (
     Antenna,
     CommsSubsystem,
-    DataGeneration,
     GainPattern,
     GroundTerminal,
     LinkSelection,
     Receiver,
-    Recorder,
     Transmitter,
 )
 from leibniz.api.mission.ground_stations import GroundStation
@@ -135,14 +133,6 @@ def _downlink() -> LinkSelection:
     )
 
 
-def _patch_comms_lowering(monkeypatch):
-    def dummy_native(self):
-        return SimpleNamespace()
-
-    for cls in (GroundTerminal, CommsSubsystem, LinkSelection, Recorder, DataGeneration):
-        monkeypatch.setattr(cls, "to_native", dummy_native)
-
-
 def test_simulation_run_returns_outputs_keyed_by_spacecraft_id(monkeypatch):
     def fake_run_simulation(
         scenario,
@@ -174,57 +164,11 @@ def test_simulation_run_returns_outputs_keyed_by_spacecraft_id(monkeypatch):
     assert outputs["sat-b"].trajectory.n_points == 4
 
 
-def test_comms_analysis_consumes_simulation_run_output(monkeypatch):
-    def fake_run_simulation(
-        scenario,
-        spacecraft,
-        time_span,
-        num_points=1000,
-        *,
-        ctx,
-        config=None,
-        diagnostics=None,
-        event=None,
-        maneuver_plans=None,
-        adcs=None,
-        rpo=None,
-        max_threads=None,
-    ):
-        return _simulation_run(spacecraft, num_points=num_points)
-
-    captured = {}
-    expected_sim = SimpleNamespace(sample_count=0, total_downlinked_bits=0.0)
-
-    def fake_simulate_comms(trajectory, *args, **kwargs):
-        captured["trajectory"] = trajectory
-        captured["time_span"] = kwargs["time_span"]
-        return expected_sim
-
-    monkeypatch.setattr(simulation_api, "run_simulation", fake_run_simulation)
-    monkeypatch.setattr(_native, "simulate_comms", fake_simulate_comms, raising=False)
-    _patch_comms_lowering(monkeypatch)
-
-    ctx = _ctx()
-    simulation = Simulation(_leo_scenario(), ctx=ctx)
-    simulation.add_spacecraft(Spacecraft("comms-sat", mass_kg=500.0), _leo_state())
-    outputs = simulation.run(time_span=(0.0, 60.0), num_points=3)
-    trajectory = outputs["comms-sat"].trajectory
-
-    result = CommsAnalyzer().simulate(
-        trajectory,
-        _ground_terminal(),
-        _spacecraft_comms(),
-        _downlink(),
-        Recorder(capacity_bits=1.0e9, initial_fill_bits=0.0),
-        DataGeneration.constant_rate(1000.0),
-        ctx=ctx,
-        time_span=(0.0, 60.0),
-        sample_step_s=30.0,
-    )
-
-    assert result is expected_sim
-    assert captured["trajectory"] is trajectory
-    assert captured["time_span"] == (0.0, 60.0)
+def test_comms_simulation_surfaces_are_retired():
+    assert not hasattr(CommsAnalyzer, "simulate")
+    assert not hasattr(CommsAnalyzer, "simulate_network")
+    assert not hasattr(_native, "simulate_comms")
+    assert not hasattr(_native, "simulate_comms_network")
 
 
 def test_python_facade_has_mixed_propagation_adcs_hook():
