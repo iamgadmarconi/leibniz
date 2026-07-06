@@ -22,7 +22,8 @@ pub use kernel::{
     ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ComponentStateSample,
     ObjectStateSnapshot, ObjectStateStore, SimulationComponent, SimulationPhase,
     SimulationStateSnapshot, SimulationTick, SimulationTickContext, StateChannel, StateKey,
-    StateProvenance, StateRecord, StateUnitOfWork, StateValue, TrajectorySample,
+    StateProvenance, StateRecord, StateUnitOfWork, StateValue, TrajectoryInterval,
+    TrajectorySample,
 };
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
 
@@ -869,6 +870,28 @@ mod tests {
         assert_eq!(final_sample.sample_index, 1);
         assert_eq!(final_sample.time_s, 60.0);
         assert_eq!(records[1].provenance().tick_index, None);
+        let interval_records = sat
+            .state()
+            .history(&StateKey::trajectory_interval())
+            .expect("trajectory intervals should be written to the generic state store");
+        assert_eq!(interval_records.len(), 1);
+        let interval = match interval_records[0].value() {
+            StateValue::TrajectoryInterval(interval) => interval,
+            other => panic!("unexpected trajectory interval value: {other:?}"),
+        };
+        assert_eq!(interval.interval_index, 0);
+        assert_eq!(interval.start_time_s, 0.0);
+        assert_eq!(interval.end_time_s, 60.0);
+        assert!(interval.trajectory.n_points() >= 2);
+        assert_eq!(
+            interval_records[0].provenance().component_id.as_str(),
+            "trajectory"
+        );
+        assert_eq!(
+            interval_records[0].provenance().phase,
+            SimulationPhase::Trajectory
+        );
+        assert_eq!(interval_records[0].provenance().tick_index, None);
         assert!(sat.state().trajectory().is_some());
         assert!(sat.trajectory().is_some());
     }
@@ -939,6 +962,28 @@ mod tests {
         assert_eq!(final_sample.sample_index, 60);
         assert_eq!(final_sample.time_s, 60.0);
         assert_eq!(trajectory_records[60].provenance().tick_index, None);
+
+        let interval_records = sat_1
+            .state()
+            .history(&StateKey::trajectory_interval())
+            .expect("trajectory intervals should be published through the generic state store");
+        assert_eq!(interval_records.len(), 60);
+        let first_interval = match interval_records[0].value() {
+            StateValue::TrajectoryInterval(interval) => interval,
+            other => panic!("unexpected first trajectory interval value: {other:?}"),
+        };
+        assert_eq!(first_interval.interval_index, 0);
+        assert_eq!(first_interval.start_time_s, 0.0);
+        assert_eq!(first_interval.end_time_s, 1.0);
+        assert_eq!(interval_records[0].provenance().tick_index, Some(0));
+        let final_interval = match interval_records[59].value() {
+            StateValue::TrajectoryInterval(interval) => interval,
+            other => panic!("unexpected final trajectory interval value: {other:?}"),
+        };
+        assert_eq!(final_interval.interval_index, 59);
+        assert_eq!(final_interval.start_time_s, 59.0);
+        assert_eq!(final_interval.end_time_s, 60.0);
+        assert_eq!(interval_records[59].provenance().tick_index, Some(59));
     }
 
     #[test]

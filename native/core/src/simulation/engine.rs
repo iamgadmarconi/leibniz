@@ -25,11 +25,14 @@ use crate::{
         propagation::{
             PropagationLaneRuntime, PropagationOptions, PropagationRequest, PropagationService,
         },
-        rpo::simulation::{RpoComponentCompiler, RpoLaneRuntime},
+        rpo::{
+            RpoTargetAttitudeConfig, TargetAttitudeSource, TrajectoryTargetEphemeris,
+            simulation::{RpoComponentCompiler, RpoLaneRuntime},
+        },
     },
     mission::{
         scenario::ScenarioSpec,
-        spacecraft::{Spacecraft, SpacecraftState},
+        spacecraft::{DockingPort, Spacecraft, SpacecraftState},
     },
     runtime::{
         context::Context,
@@ -266,6 +269,7 @@ fn validate_output_samples_on_control_grid(
 struct TrajectoryComponent {
     contract: ComponentContract,
     runtime: Option<PropagationLaneRuntime>,
+    control_dt_s: Option<f64>,
 }
 
 impl TrajectoryComponent {
@@ -305,6 +309,7 @@ impl TrajectoryComponent {
                 ],
             ),
             runtime: Some(runtime),
+            control_dt_s: clock.control_dt_s(),
         })
     }
 }
@@ -324,7 +329,26 @@ impl SimulationComponent for TrajectoryComponent {
         })?;
         let tick = context.tick();
         if let Some(sample) = runtime.advance_to(tick.time_s)? {
+            if let Some(interval) = sample.interval {
+                writes.put_trajectory_interval(
+                    interval.interval_index,
+                    interval.start_time_s,
+                    interval.end_time_s,
+                    interval.trajectory,
+                );
+            }
             writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample.state);
+        }
+        if let Some(dt_s) = self.control_dt_s {
+            let interval_end_s = (tick.time_s + dt_s).min(runtime.t_end_s());
+            if let Some(interval) = runtime.advance_interval_to(interval_end_s)? {
+                writes.put_trajectory_interval(
+                    interval.interval_index,
+                    interval.start_time_s,
+                    interval.end_time_s,
+                    interval.trajectory,
+                );
+            }
         }
         Ok(true)
     }
@@ -338,6 +362,14 @@ impl SimulationComponent for TrajectoryComponent {
             LeibnizError::runtime("trajectory component was finalized more than once")
         })?;
         if let Some(sample) = runtime.advance_to_end()? {
+            if let Some(interval) = sample.interval {
+                writes.put_trajectory_interval(
+                    interval.interval_index,
+                    interval.start_time_s,
+                    interval.end_time_s,
+                    interval.trajectory,
+                );
+            }
             writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample.state);
         }
         let runtime = self.runtime.take().ok_or_else(|| {
@@ -437,6 +469,9 @@ impl SimulationComponent for AdcsComponent {
 struct RpoComponent {
     contract: ComponentContract,
     runtime: Option<RpoLaneRuntime>,
+    target_object_id: Option<String>,
+    target_attitude: Option<TargetAttitudeSource>,
+    target_port: Option<DockingPort>,
 }
 
 impl RpoComponent {
@@ -454,6 +489,16 @@ impl RpoComponent {
             .map(|target| (&target.spacecraft, &target.initial_state));
         let request =
             config.compile_request(spacecraft, initial_state, target, clock.t_start_s())?;
+        let target_object_id = config.target_object_id().map(|id| id.as_str().to_string());
+        let (target_attitude, target_port) = if target_object_id.is_some() {
+            let RpoTargetAttitudeConfig::Scripted(mode) = &request.target.attitude;
+            (
+                Some(TargetAttitudeSource::Scripted(mode.clone())),
+                request.target.port.clone(),
+            )
+        } else {
+            (None, None)
+        };
         let control_dt_s = request.control_dt_s;
         let tick_count = request.tick_count;
         clock.require_component_grid("RPO", request.t_start_s, control_dt_s, tick_count)?;
@@ -478,7 +523,64 @@ impl RpoComponent {
                 ],
             ),
             runtime: Some(runtime),
+            target_object_id,
+            target_attitude,
+            target_port,
         })
+    }
+
+    fn target_ephemeris_from_context(
+        &self,
+        context: SimulationTickContext<'_>,
+    ) -> LeibnizResult<Option<Box<dyn crate::dynamics::rpo::TargetEphemeris>>> {
+        let Some(target_object_id) = &self.target_object_id else {
+            return Ok(None);
+        };
+        let target_state = context
+            .simulation_state()
+            .object_state(target_object_id.as_str())
+            .ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "RPO component '{}' target object '{}' was absent from the simulation snapshot",
+                    self.contract.id(),
+                    target_object_id
+                ))
+            })?;
+        let interval = target_state.latest_trajectory_interval().ok_or_else(|| {
+            let tick = context.tick();
+            LeibnizError::runtime(format!(
+                "RPO component '{}' requires target object '{}' trajectory interval at tick {} (t={} s)",
+                self.contract.id(),
+                target_object_id,
+                tick.index,
+                tick.time_s
+            ))
+        })?;
+        let tick = context.tick();
+        if tick.time_s < interval.start_time_s - CLOCK_ENDPOINT_TOL_S
+            || tick.time_s > interval.end_time_s + CLOCK_ENDPOINT_TOL_S
+        {
+            return Err(LeibnizError::runtime(format!(
+                "RPO component '{}' target interval [{}, {}] s does not cover tick {} at {} s",
+                self.contract.id(),
+                interval.start_time_s,
+                interval.end_time_s,
+                tick.index,
+                tick.time_s
+            )));
+        }
+        let attitude = self.target_attitude.clone().ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "RPO component '{}' has a target object but no target attitude source",
+                self.contract.id()
+            ))
+        })?;
+        let ephemeris = TrajectoryTargetEphemeris::new(
+            Arc::clone(&interval.trajectory),
+            attitude,
+            self.target_port.clone(),
+        )?;
+        Ok(Some(Box::new(ephemeris)))
     }
 }
 
@@ -489,12 +591,16 @@ impl SimulationComponent for RpoComponent {
 
     fn tick(
         &mut self,
-        _context: SimulationTickContext<'_>,
+        context: SimulationTickContext<'_>,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<bool> {
+        let target_ephemeris = self.target_ephemeris_from_context(context)?;
         let runtime = self.runtime.as_mut().ok_or_else(|| {
             LeibnizError::runtime("RPO component was executed after it was finalized")
         })?;
+        if let Some(target_ephemeris) = target_ephemeris {
+            runtime.set_target_ephemeris(target_ephemeris);
+        }
         let advanced = runtime.advance_next_tick()?;
         if advanced {
             writes.put_component_state_sample(
@@ -831,6 +937,13 @@ fn collect_lane_results(results: Vec<LeibnizResult<()>>) -> LeibnizResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        dynamics::{
+            dynamics::context::{StateLayout, UnitSystem},
+            trajectory::{Trajectory, TrajectoryMetadata},
+        },
+        environment::frames::Frame,
+    };
 
     struct BarrierWriter {
         contract: ComponentContract,
@@ -1040,6 +1153,167 @@ mod tests {
         }
     }
 
+    struct IntervalWriter {
+        contract: ComponentContract,
+    }
+
+    impl IntervalWriter {
+        fn new() -> Self {
+            Self {
+                contract: ComponentContract::new(
+                    "interval-writer",
+                    ComponentKind::Trajectory,
+                    SimulationPhase::Trajectory,
+                    ComponentCadence::ControlTick {
+                        dt_s: 1.0,
+                        tick_count: 2,
+                    },
+                    Vec::new(),
+                    vec![StateChannel::Trajectory],
+                ),
+            }
+        }
+    }
+
+    impl SimulationComponent for IntervalWriter {
+        fn contract(&self) -> &ComponentContract {
+            &self.contract
+        }
+
+        fn tick(
+            &mut self,
+            context: SimulationTickContext<'_>,
+            writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<bool> {
+            let tick = context.tick();
+            writes.put_trajectory_interval(
+                tick.index,
+                tick.time_s,
+                tick.time_s + 1.0,
+                test_interval_trajectory(tick.time_s, tick.time_s + 1.0)?,
+            );
+            Ok(true)
+        }
+
+        fn finalize(
+            &mut self,
+            _state: &ObjectStateStore,
+            _writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<()> {
+            Ok(())
+        }
+    }
+
+    struct IntervalReader {
+        contract: ComponentContract,
+    }
+
+    impl IntervalReader {
+        fn new() -> Self {
+            Self {
+                contract: ComponentContract::new(
+                    "interval-reader",
+                    ComponentKind::Extension,
+                    SimulationPhase::Guidance,
+                    ComponentCadence::ControlTick {
+                        dt_s: 1.0,
+                        tick_count: 2,
+                    },
+                    vec![StateChannel::Trajectory],
+                    vec![StateChannel::Diagnostics],
+                ),
+            }
+        }
+    }
+
+    impl SimulationComponent for IntervalReader {
+        fn contract(&self) -> &ComponentContract {
+            &self.contract
+        }
+
+        fn tick(
+            &mut self,
+            context: SimulationTickContext<'_>,
+            writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<bool> {
+            let tick = context.tick();
+            let interval = context
+                .simulation_state()
+                .object_state("source")
+                .and_then(|state| state.latest_trajectory_interval())
+                .ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "phase barrier snapshot should contain source trajectory interval at tick {}",
+                        tick.index
+                    ))
+                })?;
+            if interval.interval_index != tick.index
+                || interval.start_time_s != tick.time_s
+                || interval.end_time_s != tick.time_s + 1.0
+            {
+                return Err(LeibnizError::runtime(format!(
+                    "expected same-tick interval [{}, {}], got index={} [{}, {}]",
+                    tick.time_s,
+                    tick.time_s + 1.0,
+                    interval.interval_index,
+                    interval.start_time_s,
+                    interval.end_time_s
+                )));
+            }
+            writes.put_component_state_sample(
+                StateChannel::Diagnostics,
+                self.contract.id().to_string(),
+                tick.index,
+                tick.time_s,
+                vec![interval.trajectory.n_points() as f64],
+            );
+            Ok(true)
+        }
+
+        fn finalize(
+            &mut self,
+            _state: &ObjectStateStore,
+            _writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<()> {
+            Ok(())
+        }
+    }
+
+    fn test_interval_trajectory(
+        start_time_s: f64,
+        end_time_s: f64,
+    ) -> LeibnizResult<Arc<Trajectory>> {
+        let states = vec![
+            start_time_s,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            end_time_s,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+        ];
+        let derivatives = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        Ok(Arc::new(Trajectory::new(
+            vec![start_time_s, end_time_s],
+            states,
+            6,
+            Frame::body_j2000("earth"),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: None,
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 0,
+                rejected_steps: 0,
+            },
+            Some(derivatives),
+        )?))
+    }
+
     fn barrier_clock() -> SimulationClock {
         SimulationClock {
             samples_s: Arc::from(vec![0.0, 2.0].into_boxed_slice()),
@@ -1116,6 +1390,35 @@ mod tests {
         assert_eq!(samples[1].sample_index, 1);
         assert_eq!(samples[1].time_s, 1.0);
         assert_eq!(samples[1].values, vec![1.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn run_lanes_exposes_same_tick_trajectory_intervals_after_global_phase_barriers()
+    -> LeibnizResult<()> {
+        let outputs = run_lanes(
+            vec![
+                test_lane(0, "source", Box::new(IntervalWriter::new()))?,
+                test_lane(1, "observer", Box::new(IntervalReader::new()))?,
+            ],
+            Some(2),
+        )?;
+
+        let observer = outputs
+            .iter()
+            .find(|output| output.run.id().as_str() == "observer")
+            .expect("observer lane should produce output");
+        let samples = observer
+            .run
+            .state()
+            .component_state_samples(StateChannel::Diagnostics, "interval-reader");
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].sample_index, 0);
+        assert_eq!(samples[0].time_s, 0.0);
+        assert_eq!(samples[0].values, vec![2.0]);
+        assert_eq!(samples[1].sample_index, 1);
+        assert_eq!(samples[1].time_s, 1.0);
+        assert_eq!(samples[1].values, vec![2.0]);
         Ok(())
     }
 }

@@ -158,6 +158,23 @@ pub struct PropagationTickSample {
     pub time_s: f64,
     /// Typed spacecraft state materialized at `time_s`.
     pub state: SpacecraftState,
+    /// Integrated trajectory interval that ended at this sample, when this
+    /// sample advanced from a previous propagation time.
+    pub interval: Option<PropagationTickInterval>,
+}
+
+/// One propagation trajectory interval emitted by an incremental simulation
+/// lane.
+#[derive(Debug, Clone)]
+pub struct PropagationTickInterval {
+    /// Monotonic interval index assigned by the lane runtime.
+    pub interval_index: usize,
+    /// Inclusive interval start time, seconds.
+    pub start_time_s: f64,
+    /// Inclusive interval end time, seconds.
+    pub end_time_s: f64,
+    /// Canonical trajectory segment over `[start_time_s, end_time_s]`.
+    pub trajectory: Arc<Trajectory>,
 }
 
 // ── Internal command types ──────────────────────────────────────────────────
@@ -480,6 +497,7 @@ pub struct PropagationLaneRuntime {
     mode: PropagationLaneRuntimeMode,
     next_sample_index: usize,
     last_sample_time_s: Option<f64>,
+    pending_sample: Option<PropagationTickSample>,
 }
 
 enum PropagationLaneRuntimeMode {
@@ -504,6 +522,7 @@ impl PropagationLaneRuntime {
             mode,
             next_sample_index: 0,
             last_sample_time_s: None,
+            pending_sample: None,
         }
     }
 
@@ -520,24 +539,98 @@ impl PropagationLaneRuntime {
     /// Repeated calls for the same time are idempotent and return `Ok(None)`.
     pub fn advance_to(&mut self, time_s: f64) -> LeibnizResult<Option<PropagationTickSample>> {
         if self
+            .pending_sample
+            .as_ref()
+            .is_some_and(|pending| (time_s - pending.time_s).abs() <= 1.0e-12)
+        {
+            let sample = self.pending_sample.take().ok_or_else(|| {
+                crate::runtime::errors::LeibnizError::runtime(
+                    "pending propagation sample disappeared before emission",
+                )
+            })?;
+            self.next_sample_index = sample.sample_index + 1;
+            self.last_sample_time_s = Some(sample.time_s);
+            return Ok(Some(sample));
+        }
+        if let Some(pending) = &self.pending_sample
+            && time_s > pending.time_s + 1.0e-12
+        {
+            return Err(crate::runtime::errors::LeibnizError::runtime(format!(
+                "propagation lane cannot advance to {time_s} s before emitting pending sample at {} s",
+                pending.time_s
+            )));
+        }
+        if self
             .last_sample_time_s
             .is_some_and(|previous| (time_s - previous).abs() <= 1.0e-12)
         {
             return Ok(None);
         }
+        if let Some(pending) = &self.pending_sample {
+            return Err(crate::runtime::errors::LeibnizError::runtime(format!(
+                "propagation lane cannot sample {time_s} s while pending sample at {} s is un-emitted",
+                pending.time_s
+            )));
+        }
 
         let state = match &mut self.mode {
-            PropagationLaneRuntimeMode::Incremental(runtime) => runtime.advance_to(time_s)?,
-            PropagationLaneRuntimeMode::Batch(runtime) => runtime.state_at(time_s)?,
+            PropagationLaneRuntimeMode::Incremental(runtime) => {
+                runtime.advance_to(time_s, self.next_sample_index.saturating_sub(1))?
+            }
+            PropagationLaneRuntimeMode::Batch(runtime) => {
+                runtime.advance_to(time_s, self.last_sample_time_s, self.next_sample_index)?
+            }
         };
         let sample = PropagationTickSample {
             sample_index: self.next_sample_index,
             time_s,
-            state,
+            state: state.state,
+            interval: state.interval,
         };
         self.next_sample_index += 1;
         self.last_sample_time_s = Some(time_s);
         Ok(Some(sample))
+    }
+
+    /// Advance propagation to a future interval boundary without emitting the
+    /// boundary sample yet. The future sample is buffered for the next
+    /// `advance_to` call at the same time.
+    pub fn advance_interval_to(
+        &mut self,
+        end_time_s: f64,
+    ) -> LeibnizResult<Option<PropagationTickInterval>> {
+        if let Some(pending) = &self.pending_sample {
+            if (end_time_s - pending.time_s).abs() <= 1.0e-12 {
+                return Ok(None);
+            }
+            return Err(crate::runtime::errors::LeibnizError::runtime(format!(
+                "propagation lane cannot stage interval ending at {end_time_s} s while pending sample at {} s is un-emitted",
+                pending.time_s
+            )));
+        }
+        let Some(previous_time_s) = self.last_sample_time_s else {
+            return Ok(None);
+        };
+        if end_time_s <= previous_time_s + 1.0e-12 {
+            return Ok(None);
+        }
+
+        let state = match &mut self.mode {
+            PropagationLaneRuntimeMode::Incremental(runtime) => {
+                runtime.advance_to(end_time_s, self.next_sample_index.saturating_sub(1))?
+            }
+            PropagationLaneRuntimeMode::Batch(runtime) => {
+                runtime.advance_to(end_time_s, Some(previous_time_s), self.next_sample_index)?
+            }
+        };
+        let interval = state.interval;
+        self.pending_sample = Some(PropagationTickSample {
+            sample_index: self.next_sample_index,
+            time_s: end_time_s,
+            state: state.state,
+            interval: None,
+        });
+        Ok(interval)
     }
 
     /// Advance to the terminal time and return the terminal sample if it has
@@ -553,6 +646,11 @@ impl PropagationLaneRuntime {
             PropagationLaneRuntimeMode::Batch(runtime) => runtime.finish(),
         }
     }
+}
+
+struct PropagationStep {
+    state: SpacecraftState,
+    interval: Option<PropagationTickInterval>,
 }
 
 struct IncrementalPropagationLane {
@@ -626,7 +724,7 @@ impl IncrementalPropagationLane {
         self.t_end_s
     }
 
-    fn advance_to(&mut self, time_s: f64) -> LeibnizResult<SpacecraftState> {
+    fn advance_to(&mut self, time_s: f64, interval_index: usize) -> LeibnizResult<PropagationStep> {
         if time_s < self.t_start_s - 1.0e-12 || time_s > self.t_end_s + 1.0e-12 {
             return Err(crate::runtime::errors::LeibnizError::validation(format!(
                 "propagation lane sample time {time_s} s is outside [{}, {}] s",
@@ -634,8 +732,9 @@ impl IncrementalPropagationLane {
             )));
         }
 
+        let mut interval = None;
         if !self.stopped && time_s > self.current_time_s + 1.0e-12 {
-            let (state, arrived_time, terminal_hit) = coast_to(
+            let outcome = coast_to(
                 self.dynamics.model.as_ref(),
                 &self.current_state,
                 self.current_time_s,
@@ -647,17 +746,23 @@ impl IncrementalPropagationLane {
                 &mut self.builder,
                 &mut self.next_segment_index,
             )?;
-            self.current_state = state;
-            self.current_time_s = arrived_time;
-            self.stopped = terminal_hit;
+            if let Some(result) = outcome.result.clone() {
+                interval = Some(self.interval_from_result(interval_index, result)?);
+            }
+            self.current_state = outcome.final_state;
+            self.current_time_s = outcome.arrived_time;
+            self.stopped = outcome.terminal_hit;
         }
 
-        self.materialize_state_at(time_s)
+        Ok(PropagationStep {
+            state: self.materialize_state_at(time_s)?,
+            interval,
+        })
     }
 
     fn finish(mut self) -> LeibnizResult<PropagationResponse> {
         if !self.stopped && self.current_time_s < self.t_end_s - 1.0e-12 {
-            let (state, arrived_time, terminal_hit) = coast_to(
+            let outcome = coast_to(
                 self.dynamics.model.as_ref(),
                 &self.current_state,
                 self.current_time_s,
@@ -669,9 +774,9 @@ impl IncrementalPropagationLane {
                 &mut self.builder,
                 &mut self.next_segment_index,
             )?;
-            self.current_state = state;
-            self.current_time_s = arrived_time;
-            self.stopped = terminal_hit;
+            self.current_state = outcome.final_state;
+            self.current_time_s = outcome.arrived_time;
+            self.stopped = outcome.terminal_hit;
         }
 
         finalize_response_from_builder(
@@ -704,6 +809,46 @@ impl IncrementalPropagationLane {
             None,
         )?;
         trajectory.typed_state_at_index(0)
+    }
+
+    fn interval_from_result(
+        &self,
+        interval_index: usize,
+        result: crate::dynamics::integrators::IntegrationResult,
+    ) -> LeibnizResult<PropagationTickInterval> {
+        let start_time_s = result.times.first().copied().ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::validation(
+                "propagation interval requires at least one time sample",
+            )
+        })?;
+        let end_time_s = result.times.last().copied().ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::validation(
+                "propagation interval requires at least one time sample",
+            )
+        })?;
+        let ctx = self.dynamics.model.context();
+        let metadata = TrajectoryMetadata {
+            epoch_et: self.epoch_et,
+            state_layout: ctx.state_layout,
+            accepted_steps: result.accepted_steps,
+            rejected_steps: result.rejected_steps,
+        };
+        let frame = super::response::build_frame_from_context(&ctx, self.origin.clone());
+        let trajectory = Trajectory::new(
+            result.times,
+            result.states_flat,
+            result.dim,
+            frame,
+            ctx.units,
+            metadata,
+            Some(result.derivatives_flat),
+        )?;
+        Ok(PropagationTickInterval {
+            interval_index,
+            start_time_s,
+            end_time_s,
+            trajectory: Arc::new(trajectory),
+        })
     }
 }
 
@@ -739,17 +884,49 @@ impl BatchPropagationLane {
         Ok(())
     }
 
-    fn state_at(&mut self, time_s: f64) -> LeibnizResult<SpacecraftState> {
+    fn advance_to(
+        &mut self,
+        time_s: f64,
+        previous_time_s: Option<f64>,
+        next_sample_index: usize,
+    ) -> LeibnizResult<PropagationStep> {
         self.ensure_response()?;
-        self.response
-            .as_ref()
-            .ok_or_else(|| {
-                crate::runtime::errors::LeibnizError::runtime(
-                    "batch propagation response was not materialized",
-                )
-            })?
-            .trajectory
-            .state_at(time_s)
+        let response = self.response.as_ref().ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::runtime(
+                "batch propagation response was not materialized",
+            )
+        })?;
+        let state = response.trajectory.state_at(time_s)?;
+        let interval = previous_time_s
+            .filter(|previous| time_s > *previous + 1.0e-12)
+            .map(|previous| {
+                self.interval_from_trajectory(next_sample_index.saturating_sub(1), previous, time_s)
+            })
+            .transpose()?;
+        Ok(PropagationStep { state, interval })
+    }
+
+    fn interval_from_trajectory(
+        &self,
+        interval_index: usize,
+        start_time_s: f64,
+        end_time_s: f64,
+    ) -> LeibnizResult<PropagationTickInterval> {
+        let response = self.response.as_ref().ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::runtime(
+                "batch propagation response was not materialized",
+            )
+        })?;
+        let trajectory = match response.trajectory.window(start_time_s, end_time_s) {
+            Ok(trajectory) if trajectory.n_points() >= 2 => trajectory,
+            Ok(_) | Err(_) => response.trajectory.sample_at(&[start_time_s, end_time_s])?,
+        };
+        Ok(PropagationTickInterval {
+            interval_index,
+            start_time_s,
+            end_time_s,
+            trajectory: Arc::new(trajectory),
+        })
     }
 
     fn finish(mut self) -> LeibnizResult<PropagationResponse> {
@@ -952,7 +1129,7 @@ fn resolve_command_start<'a>(
                 });
                 return Ok(None);
             }
-            let (state, time, stopped) = coast_to(
+            let outcome = coast_to(
                 coast_dynamics,
                 current_state,
                 *current_time,
@@ -964,9 +1141,9 @@ fn resolve_command_start<'a>(
                 builder,
                 next_segment_index,
             )?;
-            *current_state = state;
-            *current_time = time;
-            if stopped {
+            *current_state = outcome.final_state;
+            *current_time = outcome.arrived_time;
+            if outcome.terminal_hit {
                 *terminal_hit = true;
                 command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
                     message: Some("propagation stopped at a terminal event before the maneuver command could execute".into()),
@@ -991,7 +1168,7 @@ fn resolve_command_start<'a>(
                 return Ok(None);
             }
             // Coast to search window start
-            let (state, time, stopped) = coast_to(
+            let outcome = coast_to(
                 coast_dynamics,
                 current_state,
                 *current_time,
@@ -1003,9 +1180,9 @@ fn resolve_command_start<'a>(
                 builder,
                 next_segment_index,
             )?;
-            *current_state = state;
-            *current_time = time;
-            if stopped {
+            *current_state = outcome.final_state;
+            *current_time = outcome.arrived_time;
+            if outcome.terminal_hit {
                 *terminal_hit = true;
                 command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
                     message: Some("propagation stopped at a terminal event before the maneuver command could execute".into()),
@@ -1040,7 +1217,7 @@ fn resolve_command_start<'a>(
                 return Ok(None);
             }
             // Coast to the offset time
-            let (state, time, stopped) = coast_to(
+            let outcome = coast_to(
                 coast_dynamics,
                 current_state,
                 *current_time,
@@ -1052,9 +1229,9 @@ fn resolve_command_start<'a>(
                 builder,
                 next_segment_index,
             )?;
-            *current_state = state;
-            *current_time = time;
-            if stopped {
+            *current_state = outcome.final_state;
+            *current_time = outcome.arrived_time;
+            if outcome.terminal_hit {
                 *terminal_hit = true;
                 command_outcomes[ci] = Some(PreparedCommandOutcome::Skipped {
                     message: Some("propagation stopped at a terminal event before the maneuver command could execute".into()),
@@ -1088,7 +1265,14 @@ fn stitch_for_diagnostics(
 /// dispatcher's built-in integrator event detection. Records the resulting
 /// segment into the builder.
 ///
-/// Returns `(final_state, arrived_time, terminal_hit)`.
+/// Returns the final state, arrival metadata, and the recorded segment result.
+struct CoastToResult {
+    final_state: Vec<f64>,
+    arrived_time: f64,
+    terminal_hit: bool,
+    result: Option<crate::dynamics::integrators::IntegrationResult>,
+}
+
 fn coast_to(
     coast_dynamics: &dyn crate::dynamics::dynamics::DynamicsModel,
     current_state: &[f64],
@@ -1100,9 +1284,14 @@ fn coast_to(
     dispatcher: &EventDispatcher,
     builder: &mut ResponseBuilder,
     next_segment_index: &mut usize,
-) -> LeibnizResult<(Vec<f64>, f64, bool)> {
+) -> LeibnizResult<CoastToResult> {
     if target_time - current_time <= 1.0e-14 {
-        return Ok((current_state.to_vec(), current_time, false));
+        return Ok(CoastToResult {
+            final_state: current_state.to_vec(),
+            arrived_time: current_time,
+            terminal_hit: false,
+            result: None,
+        });
     }
     let segment_t_eval = segment_output_grid(requested_t_eval, current_time, target_time, steps);
     let mut event_fn = dispatcher.build_event_fn(coast_dynamics.dim())?;
@@ -1217,13 +1406,18 @@ fn coast_to(
     };
 
     builder.push_segment(IntegrationSegment {
-        result,
+        result: result.clone(),
         segment_index: *next_segment_index,
         is_burn_segment: false,
     });
     *next_segment_index += 1;
 
-    Ok((final_state, arrived_time, terminal_hit))
+    Ok(CoastToResult {
+        final_state,
+        arrived_time,
+        terminal_hit,
+        result: Some(result),
+    })
 }
 
 // ── Rigid-body ZOH coast segmentation ───────────────────────────────────────
@@ -1316,10 +1510,10 @@ fn coast_rigid_body_segments(
             &mut next_segment_index,
         );
         schedule.end_segment_hold();
-        let (state, time, terminal_hit) = coast_result?;
-        current_state = state;
-        current_time = time;
-        if terminal_hit {
+        let outcome = coast_result?;
+        current_state = outcome.final_state;
+        current_time = outcome.arrived_time;
+        if outcome.terminal_hit {
             break;
         }
         if segment + 1 < segment_count {
@@ -2171,7 +2365,7 @@ mod tests {
 
         let mut builder = super::ResponseBuilder::new();
         let mut next_segment_index = 0usize;
-        let (_final_state, _arrived, terminal_hit) = super::coast_to(
+        let outcome = super::coast_to(
             &model,
             &current_state,
             0.0,
@@ -2185,7 +2379,10 @@ mod tests {
         )
         .expect("coast should succeed");
 
-        assert!(!terminal_hit, "non-terminal event must not stop the coast");
+        assert!(
+            !outcome.terminal_hit,
+            "non-terminal event must not stop the coast"
+        );
         let events = builder.events();
         assert_eq!(events.len(), 1, "one plane crossing should be recorded");
         match &events[0].action_taken {

@@ -1,10 +1,12 @@
 //! Staged per-phase state writes for deterministic component execution.
 
+use std::sync::Arc;
+
 use super::{
     component::{ComponentContract, SimulationTick, StateChannel},
     state::{
         ComponentOutput, ComponentStateSample, ObjectStateStore, StateKey, StateProvenance,
-        StateValue, TrajectorySample,
+        StateValue, TrajectoryInterval, TrajectorySample,
     },
 };
 use crate::{
@@ -74,6 +76,25 @@ impl StateUnitOfWork {
                 sample_index,
                 time_s,
                 state,
+            }),
+        );
+    }
+
+    /// Stage one integrated trajectory interval.
+    pub fn put_trajectory_interval(
+        &mut self,
+        interval_index: usize,
+        start_time_s: f64,
+        end_time_s: f64,
+        trajectory: Arc<Trajectory>,
+    ) {
+        self.put_channel(
+            StateKey::trajectory_interval(),
+            StateValue::TrajectoryInterval(TrajectoryInterval {
+                interval_index,
+                start_time_s,
+                end_time_s,
+                trajectory,
             }),
         );
     }

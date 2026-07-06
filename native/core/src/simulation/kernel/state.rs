@@ -1,6 +1,6 @@
 //! Typed per-object state store for simulation kernel lanes.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::component::{ComponentKind, SimulationPhase, StateChannel};
 use crate::{
@@ -19,6 +19,7 @@ use crate::{
 
 const TRAJECTORY_QUANTITY: &str = "trajectory";
 const TRAJECTORY_SAMPLE_QUANTITY: &str = "sample";
+const TRAJECTORY_INTERVAL_QUANTITY: &str = "interval";
 const EVENT_QUANTITY: &str = "event";
 const MANEUVER_REPORT_QUANTITY: &str = "maneuver_report";
 const ACCEL_DIAGNOSTICS_QUANTITY: &str = "accel_diagnostics";
@@ -100,6 +101,10 @@ impl StateKey {
         Self::new(StateChannel::Trajectory, TRAJECTORY_SAMPLE_QUANTITY)
     }
 
+    pub(crate) fn trajectory_interval() -> Self {
+        Self::new(StateChannel::Trajectory, TRAJECTORY_INTERVAL_QUANTITY)
+    }
+
     pub(crate) fn event() -> Self {
         Self::new(StateChannel::Events, EVENT_QUANTITY)
     }
@@ -154,6 +159,19 @@ pub struct TrajectorySample {
     pub state: SpacecraftState,
 }
 
+/// One integrated trajectory interval published during kernel execution.
+#[derive(Debug, Clone)]
+pub struct TrajectoryInterval {
+    /// Index in the trajectory interval history.
+    pub interval_index: usize,
+    /// Inclusive interval start time, seconds.
+    pub start_time_s: f64,
+    /// Inclusive interval end time, seconds.
+    pub end_time_s: f64,
+    /// Canonical trajectory segment over `[start_time_s, end_time_s]`.
+    pub trajectory: Arc<Trajectory>,
+}
+
 /// One component-owned vector state sample published during kernel execution.
 #[derive(Debug, Clone)]
 pub struct ComponentStateSample {
@@ -174,6 +192,8 @@ pub enum StateValue {
     Trajectory(Trajectory),
     /// Per-sample trajectory state.
     TrajectorySample(TrajectorySample),
+    /// Per-tick integrated trajectory interval.
+    TrajectoryInterval(TrajectoryInterval),
     /// Per-tick component-native state sample.
     ComponentStateSample(ComponentStateSample),
     /// Located propagation event.
@@ -194,7 +214,9 @@ impl StateValue {
     /// State channel represented by this value.
     pub fn channel(&self) -> StateChannel {
         match self {
-            Self::Trajectory(_) | Self::TrajectorySample(_) => StateChannel::Trajectory,
+            Self::Trajectory(_) | Self::TrajectorySample(_) | Self::TrajectoryInterval(_) => {
+                StateChannel::Trajectory
+            }
             Self::ComponentStateSample(sample) => sample.channel,
             Self::Event(_) => StateChannel::Events,
             Self::ManeuverReport(_) => StateChannel::Maneuver,
@@ -304,6 +326,15 @@ impl ObjectStateStore {
             })
     }
 
+    /// Latest integrated trajectory interval published by the trajectory component.
+    pub fn latest_trajectory_interval(&self) -> Option<&TrajectoryInterval> {
+        self.latest(&StateKey::trajectory_interval())
+            .and_then(|record| match record.value() {
+                StateValue::TrajectoryInterval(interval) => Some(interval),
+                _ => None,
+            })
+    }
+
     /// Recorded trajectory sample history.
     pub fn trajectory_samples(&self) -> Vec<&TrajectorySample> {
         self.history(&StateKey::trajectory_sample())
@@ -311,6 +342,18 @@ impl ObjectStateStore {
             .iter()
             .filter_map(|record| match record.value() {
                 StateValue::TrajectorySample(sample) => Some(sample),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Recorded trajectory interval history.
+    pub fn trajectory_intervals(&self) -> Vec<&TrajectoryInterval> {
+        self.history(&StateKey::trajectory_interval())
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|record| match record.value() {
+                StateValue::TrajectoryInterval(interval) => Some(interval),
                 _ => None,
             })
             .collect()
@@ -453,6 +496,15 @@ impl ObjectStateSnapshot {
         self.latest(&StateKey::trajectory_sample())
             .and_then(|record| match record.value() {
                 StateValue::TrajectorySample(sample) => Some(sample),
+                _ => None,
+            })
+    }
+
+    /// Latest integrated trajectory interval in this barrier snapshot.
+    pub fn latest_trajectory_interval(&self) -> Option<&TrajectoryInterval> {
+        self.latest(&StateKey::trajectory_interval())
+            .and_then(|record| match record.value() {
+                StateValue::TrajectoryInterval(interval) => Some(interval),
                 _ => None,
             })
     }
