@@ -247,6 +247,7 @@ fn simulation_run_returns_outputs_lookup_by_spacecraft_id() -> LeibnizResult<()>
 
     let run = run_unified_spec(spec)?;
 
+    assert_eq!(run.time_grid_s(), &[0.0, 60.0]);
     assert_eq!(run.spacecraft().len(), 2);
     assert_eq!(
         run.spacecraft_by_id("sat-a")

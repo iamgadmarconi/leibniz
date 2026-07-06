@@ -41,6 +41,8 @@ pub struct SimulationResponseDto {
     pub operation: &'static str,
     /// Number of spacecraft results in this run.
     pub spacecraft_count: usize,
+    /// Canonical observable time grid shared by every spacecraft result.
+    pub time_grid_s: Vec<f64>,
     /// Per-spacecraft telemetry, in request order.
     pub spacecraft: Vec<SpacecraftRunDto>,
 }
@@ -370,6 +372,7 @@ pub fn build_simulation_output(run: SimulationRun) -> Result<OperationOutput, Cl
         ok: true,
         operation: "simulate",
         spacecraft_count: spacecraft.len(),
+        time_grid_s: run.time_grid_s().to_vec(),
         spacecraft,
     };
     let json = serde_json::to_value(&dto).map_err(CliError::from)?;

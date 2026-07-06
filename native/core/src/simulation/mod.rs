@@ -483,10 +483,16 @@ impl ObjectStateStore {
 /// Unified result of one simulation execution.
 #[derive(Debug, Clone)]
 pub struct SimulationRun {
+    time_grid_s: Arc<[f64]>,
     spacecraft: Vec<SpacecraftRun>,
 }
 
 impl SimulationRun {
+    /// Canonical observable time grid shared by every object lane.
+    pub fn time_grid_s(&self) -> &[f64] {
+        &self.time_grid_s
+    }
+
     /// Per-spacecraft results in request order.
     pub fn spacecraft(&self) -> &[SpacecraftRun] {
         &self.spacecraft
@@ -1013,6 +1019,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let run = SimulationService::run(spec, ctx).expect("orbit-only simulation should run");
 
+        assert_eq!(run.time_grid_s(), &[0.0, 60.0]);
         assert_eq!(run.spacecraft().len(), 2);
         let sat_1 = run
             .spacecraft_by_id("sat-1")
@@ -1049,6 +1056,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let run = SimulationService::run(spec, ctx).expect("simulation should run");
 
+        assert_eq!(run.time_grid_s(), &[0.0, 60.0]);
         let sat = run
             .spacecraft_by_id("sat-1")
             .expect("sat-1 result should be present");
@@ -1149,6 +1157,7 @@ mod tests {
         let ctx = Context::new(&spice, &bodies);
         let run = SimulationService::run(spec, ctx).expect("mixed simulation should run");
 
+        assert_eq!(run.time_grid_s(), &[0.0, 60.0]);
         let sat_1 = run
             .spacecraft_by_id("sat-1")
             .expect("sat-1 result should be present");
