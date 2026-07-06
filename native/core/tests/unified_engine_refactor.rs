@@ -879,6 +879,49 @@ fn trajectory_consumes_adcs_actuator_commands_on_the_shared_tick_path() -> Leibn
 }
 
 #[test]
+fn mixed_adcs_uses_authoritative_object_state_without_private_truth_propagation()
+-> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let run =
+        SimulationService::run_with_parallelism(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
+    let sat = run
+        .spacecraft_by_id("sat-adcs")
+        .expect("sat-adcs result should be addressable by id");
+    let object_state_samples = sat.object_state_samples();
+    let adcs_states = sat
+        .state()
+        .component_state_samples(StateChannel::Attitude, "adcs");
+    assert_eq!(object_state_samples.len(), 61);
+    assert_eq!(adcs_states.len(), 60);
+
+    for &sample_index in &[0_usize, 1, 59] {
+        let adcs_state = adcs_states[sample_index];
+        let object_state = object_state_samples[sample_index];
+        assert_eq!(adcs_state.sample_index, sample_index);
+        assert_eq!(adcs_state.time_s, sample_index as f64);
+        assert_eq!(object_state.time_s, sample_index as f64);
+        let object_state_vector = object_state.state.to_state_vector();
+        assert_eq!(
+            adcs_state.numeric_vector_values(),
+            Some(object_state_vector.as_slice()),
+            "ADCS component state at tick {sample_index} should be the authoritative lane object state"
+        );
+    }
+
+    let final_object_state = object_state_samples[60].state.to_state_vector();
+    let adcs = sat.adcs().expect("sat-adcs should include ADCS output");
+    assert_eq!(
+        adcs.final_state_flat, final_object_state,
+        "ADCS final response should use the trajectory-produced terminal object state"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> LeibnizResult<()> {
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();

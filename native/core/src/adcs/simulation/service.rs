@@ -93,6 +93,7 @@ use crate::{
 type NavMat6 = SMatrix<f64, 6, 6>;
 /// 6-vector for the NEES error stack.
 type NavVec6 = SVector<f64, 6>;
+const AUTHORITATIVE_STATE_TIME_TOL_S: f64 = 1.0e-9;
 
 /// Closed-loop simulation response.
 #[derive(Debug, Clone)]
@@ -195,6 +196,7 @@ pub struct AocsLaneRuntime {
     layout: RigidBodyLayout,
     reference_orbit: Option<ReferenceOrbit>,
     state: Vec<f64>,
+    state_time_s: f64,
     t_start_s: f64,
     control_dt_s: f64,
     tick_count: usize,
@@ -242,6 +244,7 @@ impl AocsLaneRuntime {
             layout,
             reference_orbit,
             state: state0,
+            state_time_s: t_start_s,
             t_start_s,
             control_dt_s,
             tick_count,
@@ -317,6 +320,60 @@ impl AocsLaneRuntime {
         self.pending_truths = next_truths;
         self.state = next_state;
         self.next_tick_index += 1;
+        self.state_time_s = self.t_start_s + self.next_tick_index as f64 * self.control_dt_s;
+        Ok(true)
+    }
+
+    /// Advance one control tick using the authoritative object state published
+    /// by the simulation kernel instead of propagating a private truth segment.
+    pub(crate) fn advance_next_tick_from_authoritative_state(
+        &mut self,
+        state: &[f64],
+        time_s: f64,
+    ) -> LeibnizResult<bool> {
+        if self.next_tick_index >= self.tick_count {
+            return Ok(false);
+        }
+
+        let k = self.next_tick_index;
+        let t_k = self.t_start_s + k as f64 * self.control_dt_s;
+        if (time_s - t_k).abs() > AUTHORITATIVE_STATE_TIME_TOL_S {
+            return Err(LeibnizError::runtime(format!(
+                "aocs runtime expected authoritative object state at tick {k} time {t_k} s, got {time_s} s",
+            )));
+        }
+        let boundary = decode_truth(self.layout, state, t_k, self.reference_orbit.as_ref())?;
+        self.pending_truths.clear();
+        self.pending_truths.push(boundary.clone());
+
+        let mut tick_output = self
+            .pipeline
+            .tick(&self.pending_truths, self.control_dt_s)?;
+        self.recorder.record_tick(
+            t_k,
+            boundary.q_bi,
+            boundary.omega_b_rad_s,
+            &boundary.wheel_momenta_nms,
+            &tick_output,
+        )?;
+
+        record_nav_tick(
+            &mut self.nav_recorder,
+            t_k,
+            &tick_output,
+            boundary.q_bi,
+            &self.pipeline,
+        )?;
+        self.nav_recorder.record_events(
+            std::mem::take(&mut tick_output.update_records),
+            std::mem::take(&mut tick_output.dropouts),
+        );
+
+        self.last_actuator_commands = Some(tick_output.allocation.commands.clone());
+        self.state.clear();
+        self.state.extend_from_slice(state);
+        self.state_time_s = t_k;
+        self.next_tick_index += 1;
         Ok(true)
     }
 
@@ -328,7 +385,7 @@ impl AocsLaneRuntime {
 
     /// Current boundary time represented by the runtime state.
     pub(crate) fn current_time_s(&self) -> f64 {
-        self.t_start_s + self.next_tick_index as f64 * self.control_dt_s
+        self.state_time_s
     }
 
     /// Current component-native truth state.
@@ -375,6 +432,25 @@ impl AocsLaneRuntime {
             seed: self.seed,
             nav,
         })
+    }
+
+    /// Finish using the terminal object state produced by another kernel
+    /// component as the authoritative truth state.
+    pub(crate) fn finish_from_authoritative_state(
+        mut self,
+        state: &[f64],
+        time_s: f64,
+    ) -> LeibnizResult<AocsSimulationResponse> {
+        let t_final_s = self.t_start_s + self.tick_count as f64 * self.control_dt_s;
+        if (time_s - t_final_s).abs() > AUTHORITATIVE_STATE_TIME_TOL_S {
+            return Err(LeibnizError::runtime(format!(
+                "aocs runtime expected terminal authoritative object state at {t_final_s} s, got {time_s} s",
+            )));
+        }
+        self.state.clear();
+        self.state.extend_from_slice(state);
+        self.state_time_s = t_final_s;
+        self.finish()
     }
 
     /// Run all remaining ticks and finish.
