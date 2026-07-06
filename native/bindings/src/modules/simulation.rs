@@ -223,7 +223,14 @@ mod tests {
             assert_eq!(run.spacecraft.len(), 1);
             let sat = &run.spacecraft[0];
             assert_eq!(sat.id, "sat-1");
-            assert_eq!(sat.trajectory.inner.n_points(), 2);
+            assert_eq!(
+                sat.trajectory
+                    .as_ref()
+                    .expect("trajectory component should produce a trajectory")
+                    .inner
+                    .n_points(),
+                2
+            );
         });
     }
 

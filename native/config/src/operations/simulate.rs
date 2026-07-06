@@ -185,30 +185,82 @@ mod tests {
 
     fn mixed_component_spec() -> Value {
         let mut spec = example_spec();
-        let initial_state = spec["spacecraft"][0]["initial_state"].clone();
+        let translational_initial_state = spec["spacecraft"][0]["initial_state"].clone();
+        let rigid_body_initial_state =
+            |position_km: [f64; 3], velocity_kms: [f64; 3], angular_rate_rad_s: [f64; 3]| {
+                json!({
+                    "time": { "type": "ephemeris_time", "epoch_et_s": 0.0 },
+                    "frame": { "name": "J2000", "semantics": "physical_cartesian" },
+                    "layout": {
+                        "type": "rigid_body",
+                        "coupled": true,
+                        "has_mass": false,
+                        "wheel_count": 3,
+                        "gimbal_count": 0,
+                        "translational_km": {
+                            "position_km": position_km,
+                            "velocity_kms": velocity_kms
+                        },
+                        "attitude_q_bi": [1.0, 0.0, 0.0, 0.0],
+                        "angular_rate_rad_s": angular_rate_rad_s,
+                        "wheel_momenta_nms": [0.0, 0.0, 0.0],
+                        "gimbal_angles_rad": []
+                    }
+                })
+            };
 
         let mut adcs = crate::operations::adcs::example();
+        {
+            let adcs_object = adcs.as_object_mut().expect("adcs spec is object");
+            adcs_object
+                .remove("initial_state")
+                .expect("adcs example has initial_state");
+            adcs_object
+                .get_mut("run")
+                .and_then(Value::as_object_mut)
+                .expect("adcs run is object")
+                .remove("t_start_s");
+        }
         let adcs_spacecraft = adcs
             .as_object_mut()
             .expect("adcs spec is object")
             .remove("spacecraft")
             .expect("adcs example has spacecraft");
+        adcs["truth"] = json!({ "type": "coupled", "mu_km3_s2": 398600.4418 });
         adcs["fsw"]["control_dt_s"] = json!(2.0);
         adcs["run"]["tick_count"] = json!(3);
 
         let mut rpo = crate::operations::rpo::example();
+        rpo["target"] = json!({
+            "object_id": "rpo-target",
+            "mu_km3_s2": 398600.4418,
+            "attitude": { "type": "lvlh_hold" }
+        });
         let rpo_spacecraft = rpo["chaser"]
             .as_object_mut()
             .expect("rpo chaser is object")
             .remove("spacecraft")
             .expect("rpo example chaser has spacecraft");
+        rpo["chaser"]
+            .as_object_mut()
+            .expect("rpo chaser is object")
+            .remove("initial_state")
+            .expect("rpo example chaser has initial_state");
+        rpo["run"]
+            .as_object_mut()
+            .expect("rpo run is object")
+            .remove("t_start_s");
         rpo["run"]["tick_count"] = json!(3);
 
         spec["spacecraft"] = json!([
             {
                 "id": "adcs-sat",
                 "spacecraft": adcs_spacecraft,
-                "initial_state": initial_state.clone(),
+                "initial_state": rigid_body_initial_state(
+                    [7000.0, 0.0, 0.0],
+                    [0.0, 7.546053, 0.0],
+                    [0.01, -0.005, 0.02]
+                ),
                 "components": [
                     { "type": "trajectory" },
                     { "type": "adcs", "spec": adcs }
@@ -217,10 +269,22 @@ mod tests {
             {
                 "id": "rpo-chaser",
                 "spacecraft": rpo_spacecraft,
-                "initial_state": initial_state,
+                "initial_state": rigid_body_initial_state(
+                    [7000.0, -0.5, 0.0],
+                    [0.0, 7.546053, 0.0],
+                    [0.0, 0.0, 0.0]
+                ),
                 "components": [
                     { "type": "trajectory" },
                     { "type": "rpo", "spec": rpo }
+                ]
+            },
+            {
+                "id": "rpo-target",
+                "spacecraft": adcs_spacecraft.clone(),
+                "initial_state": translational_initial_state,
+                "components": [
+                    { "type": "trajectory" }
                 ]
             }
         ]);
@@ -278,8 +342,7 @@ mod tests {
     #[test]
     fn embedded_adcs_component_errors_keep_component_paths() {
         let mut spec = mixed_component_spec();
-        spec["spacecraft"][0]["components"][1]["spec"]["truth"]["reference_orbit"]["r0_km"] =
-            json!([0.0, 0.0, 0.0]);
+        spec["spacecraft"][0]["components"][1]["spec"]["truth"]["mu_km3_s2"] = json!(0.0);
 
         let err = validate(spec).expect_err("bad embedded ADCS truth should fail");
         assert_eq!(
@@ -315,11 +378,13 @@ mod tests {
 
         assert_eq!(output.json["ok"], true);
         assert_eq!(output.json["operation"], "simulate");
-        assert_eq!(output.json["spacecraft_count"], 2);
+        assert_eq!(output.json["spacecraft_count"], 3);
         assert!(output.json["spacecraft"][0]["adcs"].is_object());
         assert!(output.json["spacecraft"][0]["rpo"].is_null());
         assert!(output.json["spacecraft"][1]["adcs"].is_null());
         assert!(output.json["spacecraft"][1]["rpo"].is_object());
+        assert!(output.json["spacecraft"][2]["adcs"].is_null());
+        assert!(output.json["spacecraft"][2]["rpo"].is_null());
         assert!(output.json["spacecraft"][0]["components"]["adcs"].is_object());
         assert!(output.json["spacecraft"][1]["components"]["rpo"].is_object());
         assert_eq!(output.json["spacecraft"][0]["adcs"]["tick_count"], json!(3));
