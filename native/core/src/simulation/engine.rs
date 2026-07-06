@@ -14,8 +14,9 @@ use super::{
     SpacecraftComponentConfig, SpacecraftComponentSpec, SpacecraftRun,
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, CrossObjectStateRead,
-        ObjectStateStore, SimulationComponent, SimulationPhase, SimulationStateSnapshot,
-        SimulationTick, SimulationTickContext, StateChannel, StateUnitOfWork,
+        ObjectStateSample, ObjectStateSnapshot, ObjectStateStore, SimulationComponent,
+        SimulationPhase, SimulationStateSnapshot, SimulationTick, SimulationTickContext,
+        StateChannel, StateUnitOfWork,
     },
 };
 use crate::{
@@ -599,7 +600,7 @@ impl SimulationComponent for TrajectoryComponent {
 }
 
 fn stage_trajectory_sample(
-    state: &ObjectStateStore,
+    state: &impl ObjectStateRead,
     writes: &mut StateUnitOfWork,
     sample: PropagationTickSample,
 ) {
@@ -619,7 +620,23 @@ fn stage_trajectory_sample(
     writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample_state);
 }
 
-fn should_publish_object_state(state: &ObjectStateStore, time_s: f64) -> bool {
+trait ObjectStateRead {
+    fn latest_object_state_sample(&self) -> Option<&ObjectStateSample>;
+}
+
+impl ObjectStateRead for ObjectStateStore {
+    fn latest_object_state_sample(&self) -> Option<&ObjectStateSample> {
+        ObjectStateStore::latest_object_state_sample(self)
+    }
+}
+
+impl ObjectStateRead for ObjectStateSnapshot {
+    fn latest_object_state_sample(&self) -> Option<&ObjectStateSample> {
+        ObjectStateSnapshot::latest_object_state_sample(self)
+    }
+}
+
+fn should_publish_object_state(state: &impl ObjectStateRead, time_s: f64) -> bool {
     state
         .latest_object_state_sample()
         .is_none_or(|sample| (sample.time_s - time_s).abs() > CLOCK_ENDPOINT_TOL_S)
@@ -1383,12 +1400,20 @@ impl SpacecraftLane {
         phase: SimulationPhase,
         simulation_state: &SimulationStateSnapshot,
     ) -> LeibnizResult<()> {
+        let local_state = simulation_state
+            .object_state(self.id.as_str())
+            .ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "simulation engine: phase snapshot was missing local object '{}'",
+                    self.id.as_str()
+                ))
+            })?;
         for component in &mut self.components {
             if component.contract().phase() != phase {
                 continue;
             }
             let mut writes = StateUnitOfWork::new();
-            let context = SimulationTickContext::new(tick, &self.state, simulation_state);
+            let context = SimulationTickContext::new(tick, local_state, simulation_state);
             component.tick(context, &mut writes)?;
             writes.commit_from_component(&mut self.state, component.contract(), Some(tick))?;
         }
@@ -1772,6 +1797,87 @@ mod tests {
         }
     }
 
+    struct LocalBarrierReader {
+        contract: ComponentContract,
+    }
+
+    impl LocalBarrierReader {
+        fn new() -> Self {
+            Self {
+                contract: ComponentContract::new(
+                    "local-reader",
+                    ComponentKind::Extension,
+                    SimulationPhase::Trace,
+                    ComponentCadence::ControlTick {
+                        dt_s: 1.0,
+                        tick_count: 2,
+                    },
+                    vec![StateChannel::Diagnostics],
+                    vec![StateChannel::Diagnostics],
+                ),
+            }
+        }
+    }
+
+    impl SimulationComponent for LocalBarrierReader {
+        fn contract(&self) -> &ComponentContract {
+            &self.contract
+        }
+
+        fn tick(
+            &mut self,
+            context: SimulationTickContext<'_>,
+            writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<bool> {
+            let tick = context.tick();
+            let source_sample = context
+                .local_state()
+                .latest_component_state_sample(StateChannel::Diagnostics, "writer");
+
+            if tick.index == 0 {
+                if source_sample.is_some() {
+                    return Err(LeibnizError::runtime(
+                        "same-lane phase snapshot should not contain same-tick writes",
+                    ));
+                }
+                return Ok(false);
+            }
+
+            let sample = source_sample.ok_or_else(|| {
+                LeibnizError::runtime(
+                    "tick-1 local phase snapshot should contain local tick-0 write",
+                )
+            })?;
+            if sample.sample_index != 0 || sample.time_s != 0.0 {
+                return Err(LeibnizError::runtime(format!(
+                    "expected local tick-0 sample in tick-1 snapshot, got index={} time={}",
+                    sample.sample_index, sample.time_s
+                )));
+            }
+            writes.put_component_state_sample(
+                StateChannel::Diagnostics,
+                self.contract.id().to_string(),
+                tick.index,
+                tick.time_s,
+                sample
+                    .numeric_vector_values()
+                    .ok_or_else(|| {
+                        LeibnizError::runtime("expected local writer state to be numeric vector")
+                    })?
+                    .to_vec(),
+            );
+            Ok(true)
+        }
+
+        fn finalize(
+            &mut self,
+            _state: &ObjectStateStore,
+            _writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<()> {
+            Ok(())
+        }
+    }
+
     struct PhaseReader {
         contract: ComponentContract,
     }
@@ -2021,11 +2127,19 @@ mod tests {
         id: &str,
         component: Box<dyn SimulationComponent>,
     ) -> LeibnizResult<SpacecraftLane> {
+        test_lane_with_components(index, id, vec![component])
+    }
+
+    fn test_lane_with_components(
+        index: usize,
+        id: &str,
+        components: Vec<Box<dyn SimulationComponent>>,
+    ) -> LeibnizResult<SpacecraftLane> {
         Ok(SpacecraftLane {
             index,
             id: SimulatedObjectId::new(id)?,
             clock: barrier_clock(),
-            components: vec![component],
+            components,
             state: ObjectStateStore::default(),
         })
     }
@@ -2048,6 +2162,35 @@ mod tests {
             .run
             .state()
             .component_state_samples(StateChannel::Diagnostics, "reader");
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].sample_index, 1);
+        assert_eq!(samples[0].time_s, 1.0);
+        assert_eq!(samples[0].numeric_vector_values(), Some(&[0.0][..]));
+        Ok(())
+    }
+
+    #[test]
+    fn run_lanes_uses_phase_barrier_for_same_lane_component_reads() -> LeibnizResult<()> {
+        let outputs = run_lanes(
+            vec![test_lane_with_components(
+                0,
+                "source",
+                vec![
+                    Box::new(BarrierWriter::new()),
+                    Box::new(LocalBarrierReader::new()),
+                ],
+            )?],
+            Some(1),
+        )?;
+
+        let source = outputs
+            .iter()
+            .find(|output| output.run.id().as_str() == "source")
+            .expect("source lane should produce output");
+        let samples = source
+            .run
+            .state()
+            .component_state_samples(StateChannel::Diagnostics, "local-reader");
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].sample_index, 1);
         assert_eq!(samples[0].time_s, 1.0);

@@ -5,7 +5,7 @@
 //! and cross-domain coupling does not become hidden service-to-service calls.
 
 use super::{
-    state::{ObjectStateStore, SimulationStateSnapshot},
+    state::{ObjectStateSnapshot, ObjectStateStore, SimulationStateSnapshot},
     unit_of_work::StateUnitOfWork,
 };
 use crate::runtime::errors::LeibnizResult;
@@ -245,14 +245,14 @@ pub struct SimulationTick {
 #[derive(Debug, Clone, Copy)]
 pub struct SimulationTickContext<'a> {
     tick: SimulationTick,
-    local_state: &'a ObjectStateStore,
+    local_state: &'a ObjectStateSnapshot,
     simulation_state: &'a SimulationStateSnapshot,
 }
 
 impl<'a> SimulationTickContext<'a> {
     pub(crate) fn new(
         tick: SimulationTick,
-        local_state: &'a ObjectStateStore,
+        local_state: &'a ObjectStateSnapshot,
         simulation_state: &'a SimulationStateSnapshot,
     ) -> Self {
         Self {
@@ -267,12 +267,12 @@ impl<'a> SimulationTickContext<'a> {
         self.tick
     }
 
-    /// Local object state as of the current in-lane phase.
-    pub fn local_state(self) -> &'a ObjectStateStore {
+    /// Local object state captured at the current phase barrier.
+    pub fn local_state(self) -> &'a ObjectStateSnapshot {
         self.local_state
     }
 
-    /// Simulation-wide latest-value snapshot captured at the tick barrier.
+    /// Simulation-wide latest-value snapshot captured at the current phase barrier.
     pub fn simulation_state(self) -> &'a SimulationStateSnapshot {
         self.simulation_state
     }
