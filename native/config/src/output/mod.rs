@@ -71,6 +71,12 @@ pub struct SpacecraftRunDto {
     /// Maneuver execution report, when a plan was executed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maneuver_report: Option<ManeuverReportDto>,
+    /// ADCS/AOCS component telemetry, when this object included ADCS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adcs: Option<Value>,
+    /// RPO/guidance component telemetry, when this object included RPO.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rpo: Option<Value>,
 }
 
 /// Mirror of a [`Trajectory`]: times, per-sample state rows, frame and metadata.
@@ -331,6 +337,28 @@ fn trajectory_rows(spacecraft_id: Option<&str>, trajectory: &TrajectoryDto) -> V
         .collect()
 }
 
+fn nested_component_output(
+    spacecraft_id: &str,
+    component: &'static str,
+    mut output: OperationOutput,
+    rows: &mut Vec<Value>,
+) -> Result<Value, CliError> {
+    if let Some(component_rows) = output.rows.take() {
+        for mut row in component_rows {
+            if let Value::Object(fields) = &mut row {
+                fields.insert("spacecraft_id".into(), json!(spacecraft_id));
+                fields.insert("component".into(), json!(component));
+            }
+            rows.push(row);
+        }
+    }
+    if let Value::Object(fields) = &mut output.json {
+        fields.remove("ok");
+        fields.remove("operation");
+    }
+    Ok(output.json)
+}
+
 /// Build the canonical `simulate` output from a unified core run.
 pub fn build_simulation_output(run: SimulationRun) -> Result<OperationOutput, CliError> {
     let mut rows = Vec::new();
@@ -340,10 +368,26 @@ pub fn build_simulation_output(run: SimulationRun) -> Result<OperationOutput, Cl
         let id = object.id().as_str().to_string();
         let trajectory = trajectory_dto(object.trajectory())?;
         rows.extend(trajectory_rows(Some(&id), &trajectory));
+        let adcs = object
+            .adcs()
+            .cloned()
+            .map(adcs::build_adcs_output)
+            .transpose()?
+            .map(|output| nested_component_output(&id, "adcs", output, &mut rows))
+            .transpose()?;
+        let rpo = object
+            .rpo()
+            .cloned()
+            .map(rpo::build_rpo_output)
+            .transpose()?
+            .map(|output| nested_component_output(&id, "rpo", output, &mut rows))
+            .transpose()?;
         spacecraft.push(SpacecraftRunDto {
             id,
             trajectory,
             maneuver_report: object.maneuver_report().map(maneuver_report_dto),
+            adcs,
+            rpo,
         });
     }
 

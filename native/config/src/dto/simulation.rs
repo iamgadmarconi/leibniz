@@ -8,8 +8,10 @@
 use serde::Deserialize;
 
 use crate::dto::{
+    adcs::AdcsComponentDto,
     maneuvers::ManeuverPlanDto,
     options::{IntegratorConfigDto, OutputSamplingDto, PropagationOptionsDto, TEvalDto},
+    rpo::RpoComponentDto,
     scenario::ScenarioSpecDto,
     spacecraft::SpacecraftDto,
     state::SpacecraftStateDto,
@@ -42,6 +44,12 @@ pub struct SimulatedSpacecraftDto {
     /// Optional maneuver plan applied during this spacecraft's propagation.
     #[serde(default)]
     pub maneuvers: Option<ManeuverPlanDto>,
+    /// Optional ADCS/AOCS component executed in this spacecraft lane.
+    #[serde(default)]
+    pub adcs: Option<AdcsComponentDto>,
+    /// Optional RPO/guidance component executed in this spacecraft lane.
+    #[serde(default)]
+    pub rpo: Option<RpoComponentDto>,
 }
 
 /// Options accepted by the unified `simulate` operation.

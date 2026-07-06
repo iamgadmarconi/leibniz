@@ -92,6 +92,55 @@ pub struct RpoSimulationDto {
     pub run: RunDto,
 }
 
+/// RPO component block embedded under one unified `simulate.spacecraft[]`
+/// chaser object. The chaser spacecraft hardware model comes from the
+/// parent object; target, relative state, guidance, safety, and run controls
+/// remain RPO-local.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RpoComponentDto {
+    /// Target vehicle: two-body orbit, scripted attitude, optional port.
+    pub target: RpoTargetDto,
+    /// Chaser vehicle state and FSW stack, excluding spacecraft hardware.
+    pub chaser: RpoChaserComponentDto,
+    /// Declarative RPO phases, in order (at least one).
+    pub phases: Vec<RpoPhaseDto>,
+    /// Run-level abort policy; defaults to no budget and terminate-on-abort.
+    #[serde(default)]
+    pub abort: Option<RpoAbortDto>,
+    /// Relative navigation configuration; defaults to truth passthrough.
+    #[serde(default)]
+    pub navigation: Option<RpoNavigationDto>,
+    /// M10 safety block.
+    #[serde(default)]
+    pub safety: Option<SafetyDto>,
+    /// M10 docking capture block.
+    #[serde(default)]
+    pub docking: Option<DockingDto>,
+    /// M10 burn realization model; absent means impulsive.
+    #[serde(default)]
+    pub burn_model: Option<BurnModelDto>,
+    /// Run controls (span, integrator, seed).
+    pub run: RunDto,
+}
+
+impl RpoComponentDto {
+    fn into_simulation_dto(self, spacecraft: SpacecraftDto) -> RpoSimulationDto {
+        RpoSimulationDto {
+            target: self.target,
+            chaser: self.chaser.into_chaser_dto(spacecraft),
+            phases: self.phases,
+            abort: self.abort,
+            navigation: self.navigation,
+            safety: self.safety,
+            docking: self.docking,
+            burn_model: self.burn_model,
+            run: self.run,
+        }
+    }
+}
+
 // ── Target ───────────────────────────────────────────────────────────────────
 
 /// Target vehicle configuration.
@@ -194,6 +243,45 @@ pub struct RpoChaserDto {
     /// NO guidance timeline — the RPO sequencer drives per-phase attitude
     /// modes from `phases[i].attitude`).
     pub fsw: RpoFswDto,
+}
+
+/// Chaser block embedded in unified `simulate`: the spacecraft hardware is
+/// inherited from the parent object.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RpoChaserComponentDto {
+    /// Initial chaser state relative to the target plus attitude.
+    pub initial_state: ChaserInitialStateDto,
+    /// Carry a live mass state on the coupled truth.
+    #[serde(default)]
+    pub carry_mass: bool,
+    /// Environmental disturbance torque configurations.
+    #[serde(default)]
+    pub torques: Vec<TorqueConfigDto>,
+    /// TRUTH-side magnetic field the magnetorquers physically actuate
+    /// against; required exactly when magnetorquers are declared.
+    #[serde(default)]
+    pub truth_magnetic_field: Option<MagneticFieldDto>,
+    /// FSW-side AOCS environment.
+    #[serde(default)]
+    pub environment: Option<EnvironmentDto>,
+    /// Flight-software configuration.
+    pub fsw: RpoFswDto,
+}
+
+impl RpoChaserComponentDto {
+    fn into_chaser_dto(self, spacecraft: SpacecraftDto) -> RpoChaserDto {
+        RpoChaserDto {
+            spacecraft,
+            initial_state: self.initial_state,
+            carry_mass: self.carry_mass,
+            torques: self.torques,
+            truth_magnetic_field: self.truth_magnetic_field,
+            environment: self.environment,
+            fsw: self.fsw,
+        }
+    }
 }
 
 /// Initial chaser state: translational RELATIVE to the target in target
@@ -1101,6 +1189,15 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
         integrator,
         seed: dto.run.seed,
     })
+}
+
+/// Lower an embedded RPO component using the parent simulation object's
+/// spacecraft model as the chaser spacecraft source.
+pub fn rpo_component_request_from_dto(
+    spacecraft: SpacecraftDto,
+    dto: RpoComponentDto,
+) -> Result<RpoSimulationRequest, CliError> {
+    rpo_request_from_dto(dto.into_simulation_dto(spacecraft))
 }
 
 /// Best-effort localization of a whole-spec parse failure onto one of the
