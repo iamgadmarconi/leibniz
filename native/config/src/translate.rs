@@ -27,7 +27,9 @@ use native_core::{
         },
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
-    runtime::{state_layout::StateLayout, validation::Validated},
+    runtime::{
+        rigid_body_layout::RigidBodyLayout, state_layout::StateLayout, validation::Validated,
+    },
     simulation::{SimulatedObjectId, SimulatedSpacecraft, SimulationSpec, SpacecraftComponentSpec},
 };
 
@@ -134,6 +136,34 @@ pub fn state_into_core(dto: SpacecraftStateDto, path: &str) -> Result<Spacecraft
             mass_kg,
         } => SpacecraftState::translational_mass(time, frame, position_km, velocity_kms, mass_kg),
         StateLayoutDto::Hamiltonian { q, p } => SpacecraftState::hamiltonian(time, frame, q, p),
+        StateLayoutDto::RigidBody {
+            coupled,
+            has_mass,
+            wheel_count,
+            gimbal_count,
+            translational_km,
+            mass_kg,
+            attitude_q_bi,
+            angular_rate_rad_s,
+            wheel_momenta_nms,
+            gimbal_angles_rad,
+        } => {
+            let layout = RigidBodyLayout::new(coupled, has_mass, wheel_count, gimbal_count)
+                .map_err(|e| CliError::from(e).at(&format!("{path}/layout")))?;
+            let translational_km =
+                translational_km.map(|state| (state.position_km, state.velocity_kms));
+            SpacecraftState::rigid_body(
+                time,
+                frame,
+                layout,
+                translational_km,
+                mass_kg,
+                attitude_q_bi,
+                angular_rate_rad_s,
+                wheel_momenta_nms,
+                gimbal_angles_rad,
+            )
+        }
         StateLayoutDto::StateVector {
             layout,
             state_vector,
@@ -652,4 +682,91 @@ pub fn analysis_propagation_into_core(
             .map_err(|e| CliError::from(e).at(base_path))?;
 
     Ok((request, scenario))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dto::state::{FrameSpecDto, RigidBodyTranslationalDto};
+
+    fn j2000_frame() -> FrameSpecDto {
+        FrameSpecDto {
+            name: "J2000".to_string(),
+            semantics: FrameSemanticsDto::PhysicalCartesian,
+        }
+    }
+
+    #[test]
+    fn rigid_body_state_dto_lowers_to_spacecraft_state() {
+        let state = state_into_core(
+            SpacecraftStateDto {
+                time: TimeTagDto::EphemerisTime { epoch_et_s: 42.0 },
+                frame: j2000_frame(),
+                layout: StateLayoutDto::RigidBody {
+                    coupled: true,
+                    has_mass: true,
+                    wheel_count: 2,
+                    gimbal_count: 1,
+                    translational_km: Some(RigidBodyTranslationalDto {
+                        position_km: [7000.0, 1.0, 2.0],
+                        velocity_kms: [0.0, 7.5, 0.1],
+                    }),
+                    mass_kg: Some(120.0),
+                    attitude_q_bi: [1.0, 0.0, 0.0, 0.0],
+                    angular_rate_rad_s: [0.01, 0.02, 0.03],
+                    wheel_momenta_nms: vec![0.1, -0.2],
+                    gimbal_angles_rad: vec![0.0],
+                },
+            },
+            "/state",
+        )
+        .expect("rigid body state should lower");
+
+        let StateLayout::RigidBody(layout) = state.state_layout() else {
+            panic!("expected rigid body state layout");
+        };
+        assert!(layout.coupled());
+        assert!(layout.has_mass());
+        assert_eq!(layout.wheel_count(), 2);
+        assert_eq!(layout.gimbal_count(), 1);
+        assert_eq!(state.mass_kg(), Some(120.0));
+        assert_eq!(
+            state.translational_components().unwrap(),
+            ([7000.0, 1.0, 2.0], [0.0, 7.5, 0.1])
+        );
+        assert_eq!(state.attitude(), Some([1.0, 0.0, 0.0, 0.0]));
+        assert_eq!(state.angular_rate(), Some([0.01, 0.02, 0.03]));
+        assert_eq!(state.additional_state(), &[0.1, -0.2, 0.0]);
+    }
+
+    #[test]
+    fn coupled_rigid_body_state_requires_translational_block() {
+        let err = state_into_core(
+            SpacecraftStateDto {
+                time: TimeTagDto::EphemerisTime { epoch_et_s: 0.0 },
+                frame: j2000_frame(),
+                layout: StateLayoutDto::RigidBody {
+                    coupled: true,
+                    has_mass: false,
+                    wheel_count: 0,
+                    gimbal_count: 0,
+                    translational_km: None,
+                    mass_kg: None,
+                    attitude_q_bi: [1.0, 0.0, 0.0, 0.0],
+                    angular_rate_rad_s: [0.0; 3],
+                    wheel_momenta_nms: Vec::new(),
+                    gimbal_angles_rad: Vec::new(),
+                },
+            },
+            "/state",
+        )
+        .expect_err("coupled rigid body state requires translational_km");
+
+        assert_eq!(err.path.as_deref(), Some("/state"));
+        assert!(
+            err.to_string()
+                .contains("coupled RigidBody layouts require translational_km"),
+            "unexpected error: {err}"
+        );
+    }
 }

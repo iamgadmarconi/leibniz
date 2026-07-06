@@ -84,6 +84,35 @@ pub enum StateLayoutDto {
     },
     /// Hamiltonian canonical q/p (6 elements).
     Hamiltonian { q: [f64; 3], p: [f64; 3] },
+    /// Rigid-body state used by attitude, ADCS, and coupled RPO components.
+    RigidBody {
+        /// Whether the rigid-body layout carries translational position and
+        /// velocity before the attitude state.
+        coupled: bool,
+        /// Whether the rigid-body layout carries a mass state after the
+        /// translational block.
+        has_mass: bool,
+        /// Number of reaction-wheel momentum states.
+        wheel_count: u8,
+        /// Number of CMG gimbal-angle states.
+        gimbal_count: u8,
+        /// Translational state, required exactly when `coupled` is true.
+        #[serde(default)]
+        translational_km: Option<RigidBodyTranslationalDto>,
+        /// Mass state, required exactly when `has_mass` is true.
+        #[serde(default)]
+        mass_kg: Option<f64>,
+        /// Initial body-to-inertial quaternion, scalar-first Hamilton.
+        attitude_q_bi: [f64; 4],
+        /// Initial body angular rate, rad/s.
+        angular_rate_rad_s: [f64; 3],
+        /// Initial wheel momentum states, N*m*s.
+        #[serde(default)]
+        wheel_momenta_nms: Vec<f64>,
+        /// Initial CMG gimbal angles, rad.
+        #[serde(default)]
+        gimbal_angles_rad: Vec<f64>,
+    },
     /// A flat state vector decoded against an explicit core
     /// [`StateLayout`](native_core::runtime::state_layout::StateLayout). The
     /// vector length must match the layout's expected dimension; the mismatch is
@@ -95,6 +124,17 @@ pub enum StateLayoutDto {
         /// Flat state vector.
         state_vector: Vec<f64>,
     },
+}
+
+/// Translational block for a coupled rigid-body state.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RigidBodyTranslationalDto {
+    /// Position in the inertial frame, km.
+    pub position_km: [f64; 3],
+    /// Velocity in the inertial frame, km/s.
+    pub velocity_kms: [f64; 3],
 }
 
 /// Selector for the core [`StateLayout`](native_core::runtime::state_layout::StateLayout)
