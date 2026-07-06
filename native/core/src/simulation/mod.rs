@@ -6,7 +6,9 @@
 //! engine module, which builds object lanes over one shared simulation clock.
 
 use std::{
+    any::Any,
     collections::{BTreeMap, HashSet},
+    fmt,
     sync::Arc,
 };
 
@@ -165,83 +167,6 @@ impl SimulatedSpacecraft {
     }
 }
 
-/// Executable component configuration attached to one spacecraft lane.
-#[derive(Debug, Clone)]
-pub struct SpacecraftComponentSpec {
-    id: String,
-    config: SpacecraftComponentConfig,
-}
-
-impl SpacecraftComponentSpec {
-    /// Build a trajectory component with an optional maneuver plan.
-    pub fn trajectory(id: impl Into<String>, maneuver_plan: ManeuverPlan) -> LeibnizResult<Self> {
-        Self::new(id, SpacecraftComponentConfig::Trajectory { maneuver_plan })
-    }
-
-    /// Build an ADCS component.
-    pub fn adcs(id: impl Into<String>, config: AdcsComponentConfig) -> LeibnizResult<Self> {
-        Self::new(id, SpacecraftComponentConfig::Adcs(config))
-    }
-
-    /// Build an RPO/guidance component.
-    pub fn rpo(id: impl Into<String>, config: RpoComponentConfig) -> LeibnizResult<Self> {
-        Self::new(id, SpacecraftComponentConfig::Rpo(config))
-    }
-
-    /// Build a component from a validated config payload.
-    pub fn new(id: impl Into<String>, config: SpacecraftComponentConfig) -> LeibnizResult<Self> {
-        let component = Self {
-            id: id.into().trim().to_string(),
-            config,
-        };
-        component.validate()?;
-        Ok(component)
-    }
-
-    /// Stable component id within its spacecraft lane.
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// Component family.
-    pub fn kind(&self) -> ComponentKind {
-        self.config.kind()
-    }
-
-    /// Component payload.
-    pub fn config(&self) -> &SpacecraftComponentConfig {
-        &self.config
-    }
-
-    /// Shared-clock requirement declared by this component, when it is tick-driven.
-    pub fn clock_requirement(&self, simulation_start_s: f64) -> Option<ComponentClockRequirement> {
-        self.config.clock_requirement(simulation_start_s)
-    }
-
-    /// Object-state authority role declared by this component.
-    pub fn object_state_role(&self) -> ComponentObjectStateRole {
-        self.config.object_state_role()
-    }
-
-    /// Command outputs declared by this component.
-    pub fn command_outputs(&self) -> ComponentCommandOutputs {
-        self.config.command_outputs()
-    }
-
-    fn into_parts(self) -> (String, SpacecraftComponentConfig) {
-        (self.id, self.config)
-    }
-
-    fn validate(&self) -> LeibnizResult<()> {
-        if self.id.is_empty() {
-            return Err(LeibnizError::validation(
-                "simulation component id must be non-empty",
-            ));
-        }
-        self.config.validate()
-    }
-}
-
 /// Component role for producing authoritative object state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComponentObjectStateRole {
@@ -332,59 +257,162 @@ impl ComponentClockRequirement {
     }
 }
 
-/// Domain payload for one executable spacecraft component.
-#[derive(Debug, Clone)]
-pub enum SpacecraftComponentConfig {
-    /// Translational propagation component.
-    Trajectory { maneuver_plan: ManeuverPlan },
-    /// ADCS/AOCS component.
-    Adcs(AdcsComponentConfig),
-    /// RPO/guidance component.
-    Rpo(RpoComponentConfig),
-}
+/// Erased executable component blueprint attached to one spacecraft lane.
+pub trait SpacecraftComponentBlueprint: fmt::Debug + Send + Sync {
+    /// Expose this blueprint for runtime factory downcasting.
+    fn as_any(&self) -> &dyn Any;
 
-impl SpacecraftComponentConfig {
-    /// Component family.
-    pub fn kind(&self) -> ComponentKind {
-        match self {
-            Self::Trajectory { .. } => ComponentKind::Trajectory,
-            Self::Adcs(_) => ComponentKind::Adcs,
-            Self::Rpo(_) => ComponentKind::Rpo,
-        }
+    /// Concrete Rust blueprint type name.
+    fn blueprint_type_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
     }
+
+    /// Component family.
+    fn kind(&self) -> ComponentKind;
 
     /// Shared-clock requirement declared by this component config, when it is tick-driven.
-    pub fn clock_requirement(&self, simulation_start_s: f64) -> Option<ComponentClockRequirement> {
-        match self {
-            Self::Trajectory { .. } => None,
-            Self::Adcs(config) => Some(config.clock_requirement(simulation_start_s)),
-            Self::Rpo(config) => Some(config.clock_requirement(simulation_start_s)),
-        }
-    }
+    fn clock_requirement(&self, simulation_start_s: f64) -> Option<ComponentClockRequirement>;
 
     /// Object-state authority role declared by this component config.
-    pub fn object_state_role(&self) -> ComponentObjectStateRole {
-        match self {
-            Self::Trajectory { .. } => ComponentObjectStateRole::Primary,
-            Self::Adcs(_) | Self::Rpo(_) => ComponentObjectStateRole::InternalFallback,
-        }
-    }
+    fn object_state_role(&self) -> ComponentObjectStateRole;
 
     /// Command outputs declared by this component config.
-    pub fn command_outputs(&self) -> ComponentCommandOutputs {
-        match self {
-            Self::Trajectory { .. } => ComponentCommandOutputs::none(),
-            Self::Adcs(_) => ComponentCommandOutputs::actuator_only(),
-            Self::Rpo(_) => ComponentCommandOutputs::actuator_and_translational(),
-        }
+    fn command_outputs(&self) -> ComponentCommandOutputs;
+
+    /// Validate the domain payload represented by this component config.
+    fn validate(&self) -> LeibnizResult<()>;
+}
+
+impl dyn SpacecraftComponentBlueprint + '_ {
+    pub(crate) fn downcast_ref<T>(&self) -> Option<&T>
+    where
+        T: SpacecraftComponentBlueprint + 'static,
+    {
+        self.as_any().downcast_ref::<T>()
+    }
+}
+
+/// Trajectory component configuration accepted by the unified simulation API.
+#[derive(Debug, Clone)]
+pub struct TrajectoryComponentConfig {
+    maneuver_plan: ManeuverPlan,
+}
+
+impl TrajectoryComponentConfig {
+    /// Build a trajectory component config.
+    pub fn new(maneuver_plan: ManeuverPlan) -> Self {
+        Self { maneuver_plan }
+    }
+
+    /// Maneuver plan executed by the trajectory runtime.
+    pub fn maneuver_plan(&self) -> &ManeuverPlan {
+        &self.maneuver_plan
+    }
+}
+
+impl SpacecraftComponentBlueprint for TrajectoryComponentConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn kind(&self) -> ComponentKind {
+        ComponentKind::Trajectory
+    }
+
+    fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
+        None
+    }
+
+    fn object_state_role(&self) -> ComponentObjectStateRole {
+        ComponentObjectStateRole::Primary
+    }
+
+    fn command_outputs(&self) -> ComponentCommandOutputs {
+        ComponentCommandOutputs::none()
     }
 
     fn validate(&self) -> LeibnizResult<()> {
-        match self {
-            Self::Trajectory { maneuver_plan } => maneuver_plan.clone().validate().map(|_| ()),
-            Self::Adcs(config) => config.validate(),
-            Self::Rpo(config) => config.validate(),
+        self.maneuver_plan.clone().validate().map(|_| ())
+    }
+}
+
+/// Executable component configuration attached to one spacecraft lane.
+#[derive(Debug, Clone)]
+pub struct SpacecraftComponentSpec {
+    id: String,
+    blueprint: Arc<dyn SpacecraftComponentBlueprint>,
+}
+
+impl SpacecraftComponentSpec {
+    /// Build a trajectory component with an optional maneuver plan.
+    pub fn trajectory(id: impl Into<String>, maneuver_plan: ManeuverPlan) -> LeibnizResult<Self> {
+        Self::new(id, TrajectoryComponentConfig::new(maneuver_plan))
+    }
+
+    /// Build an ADCS component.
+    pub fn adcs(id: impl Into<String>, config: AdcsComponentConfig) -> LeibnizResult<Self> {
+        Self::new(id, config)
+    }
+
+    /// Build an RPO/guidance component.
+    pub fn rpo(id: impl Into<String>, config: RpoComponentConfig) -> LeibnizResult<Self> {
+        Self::new(id, config)
+    }
+
+    /// Build a component from a validated config payload.
+    pub fn new<C>(id: impl Into<String>, config: C) -> LeibnizResult<Self>
+    where
+        C: SpacecraftComponentBlueprint + 'static,
+    {
+        let component = Self {
+            id: id.into().trim().to_string(),
+            blueprint: Arc::new(config),
+        };
+        component.validate()?;
+        Ok(component)
+    }
+
+    /// Stable component id within its spacecraft lane.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Component family.
+    pub fn kind(&self) -> ComponentKind {
+        self.blueprint.kind()
+    }
+
+    /// Component blueprint.
+    pub fn blueprint(&self) -> &dyn SpacecraftComponentBlueprint {
+        self.blueprint.as_ref()
+    }
+
+    /// Shared-clock requirement declared by this component, when it is tick-driven.
+    pub fn clock_requirement(&self, simulation_start_s: f64) -> Option<ComponentClockRequirement> {
+        self.blueprint.clock_requirement(simulation_start_s)
+    }
+
+    /// Object-state authority role declared by this component.
+    pub fn object_state_role(&self) -> ComponentObjectStateRole {
+        self.blueprint.object_state_role()
+    }
+
+    /// Command outputs declared by this component.
+    pub fn command_outputs(&self) -> ComponentCommandOutputs {
+        self.blueprint.command_outputs()
+    }
+
+    fn into_parts(self) -> (String, Arc<dyn SpacecraftComponentBlueprint>) {
+        (self.id, self.blueprint)
+    }
+
+    fn validate(&self) -> LeibnizResult<()> {
+        if self.id.is_empty() {
+            return Err(LeibnizError::validation(
+                "simulation component id must be non-empty",
+            ));
         }
+        self.blueprint.validate()
     }
 }
 
@@ -785,6 +813,35 @@ mod tests {
         )
     }
 
+    #[derive(Debug, Clone)]
+    struct UnregisteredInternalComponentConfig;
+
+    impl SpacecraftComponentBlueprint for UnregisteredInternalComponentConfig {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn kind(&self) -> ComponentKind {
+            ComponentKind::Extension
+        }
+
+        fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
+            None
+        }
+
+        fn object_state_role(&self) -> ComponentObjectStateRole {
+            ComponentObjectStateRole::InternalFallback
+        }
+
+        fn command_outputs(&self) -> ComponentCommandOutputs {
+            ComponentCommandOutputs::none()
+        }
+
+        fn validate(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+    }
+
     fn adcs_mass_properties() -> MassProperties {
         MassProperties::new(
             [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
@@ -1019,6 +1076,35 @@ mod tests {
         assert_eq!(clock.tick_count(), 60);
         assert_eq!(clock.t_final_s(), 72.5);
         assert_eq!(trajectory.clock_requirement(12.5), None);
+    }
+
+    #[test]
+    fn simulation_service_rejects_unregistered_component_blueprints() {
+        let component =
+            SpacecraftComponentSpec::new("extension", UnregisteredInternalComponentConfig)
+                .expect("extension component should validate");
+        let spec = SimulationSpec::new(
+            earth_two_body_scenario(),
+            vec![spacecraft_with_components("sat-extension", vec![component])],
+            options(),
+        )
+        .expect("simulation spec should validate");
+
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let err = SimulationService::run(spec, ctx)
+            .expect_err("unregistered component blueprints must fail loudly");
+        let msg = err.to_string();
+
+        assert!(
+            msg.contains("no registered runtime factory"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("kind 'extension'"),
+            "error should include the generic component kind: {msg}"
+        );
     }
 
     fn spacecraft_with_canonical_trajectory_and_adcs(

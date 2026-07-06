@@ -1,6 +1,11 @@
 //! RPO component configuration for the unified simulation API.
 
-use super::{ComponentClockRequirement, SimulatedObjectId};
+use std::any::Any;
+
+use super::{
+    ComponentClockRequirement, ComponentCommandOutputs, ComponentObjectStateRole,
+    SimulatedObjectId, SpacecraftComponentBlueprint, kernel::ComponentKind,
+};
 use crate::{
     adcs::{
         AocsEnvironmentSpec, CmgSteeringConfig, ControllerConfig, EstimatorConfig,
@@ -408,6 +413,35 @@ impl RpoComponentConfig {
             target,
             simulation_start_s,
         )
+    }
+}
+
+impl SpacecraftComponentBlueprint for RpoComponentConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn kind(&self) -> ComponentKind {
+        ComponentKind::Rpo
+    }
+
+    fn clock_requirement(&self, simulation_start_s: f64) -> Option<ComponentClockRequirement> {
+        Some(RpoComponentConfig::clock_requirement(
+            self,
+            simulation_start_s,
+        ))
+    }
+
+    fn object_state_role(&self) -> ComponentObjectStateRole {
+        ComponentObjectStateRole::InternalFallback
+    }
+
+    fn command_outputs(&self) -> ComponentCommandOutputs {
+        ComponentCommandOutputs::actuator_and_translational()
+    }
+
+    fn validate(&self) -> LeibnizResult<()> {
+        RpoComponentConfig::validate(self)
     }
 }
 
