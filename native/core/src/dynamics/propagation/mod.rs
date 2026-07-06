@@ -21,7 +21,8 @@ pub use request::{
 };
 pub use service::{
     EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
-    ManeuverOutcomeStatus, PreparedPropagation, PropagationResponse, PropagationService,
+    ManeuverOutcomeStatus, PreparedPropagation, PropagationLaneRuntime, PropagationResponse,
+    PropagationService, PropagationTickSample,
 };
 pub(crate) use shared_context::SharedPropagationContext;
 
