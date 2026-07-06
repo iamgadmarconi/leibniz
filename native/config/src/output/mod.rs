@@ -25,7 +25,7 @@ use native_core::{
         trajectory::Trajectory,
     },
     environment::frames::{Frame, FrameOrigin},
-    simulation::{ComponentOutput, SimulationRun},
+    simulation::{ComponentKind, ComponentOutput, SimulationRun},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -350,12 +350,31 @@ pub fn build_simulation_output(run: SimulationRun) -> Result<OperationOutput, Cl
             rows.extend(trajectory_rows(Some(&id), trajectory));
         }
         let mut components = BTreeMap::new();
+        let mut adcs_projection = None;
+        let mut adcs_projection_count = 0_usize;
+        let mut rpo_projection = None;
+        let mut rpo_projection_count = 0_usize;
         for (component_id, component) in object.components() {
             let value = build_component_output(&id, &component_id, component, &mut rows)?;
+            match component.kind() {
+                ComponentKind::Adcs => {
+                    adcs_projection_count += 1;
+                    adcs_projection.get_or_insert_with(|| value.clone());
+                }
+                ComponentKind::Rpo => {
+                    rpo_projection_count += 1;
+                    rpo_projection.get_or_insert_with(|| value.clone());
+                }
+                _ => {}
+            }
             components.insert(component_id.clone(), value);
         }
-        let adcs = components.get("adcs").cloned();
-        let rpo = components.get("rpo").cloned();
+        let adcs = (adcs_projection_count == 1)
+            .then_some(adcs_projection)
+            .flatten();
+        let rpo = (rpo_projection_count == 1)
+            .then_some(rpo_projection)
+            .flatten();
         spacecraft.push(SpacecraftRunDto {
             id,
             trajectory,

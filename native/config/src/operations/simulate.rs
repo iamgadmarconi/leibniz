@@ -410,4 +410,28 @@ mod tests {
             "RPO component rows should be labeled by spacecraft"
         );
     }
+
+    #[test]
+    fn run_derives_adcs_projection_from_component_kind_not_component_id() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let mut spec = mixed_component_spec();
+        spec["spacecraft"][0]["components"][1]["id"] = json!("body-loop");
+
+        let output = run(spec, ctx, Backend::AnalyticOnly)
+            .expect("custom-id ADCS component simulate run should succeed");
+
+        assert!(output.json["spacecraft"][0]["adcs"].is_object());
+        assert!(output.json["spacecraft"][0]["components"]["body-loop"].is_object());
+        assert!(output.json["spacecraft"][0]["components"]["adcs"].is_null());
+
+        let rows = output.rows.expect("simulate emits mixed rows");
+        assert!(
+            rows.iter().any(|row| {
+                row["spacecraft_id"] == "adcs-sat" && row["component"] == "body-loop"
+            }),
+            "ADCS component rows should preserve the caller-provided component id"
+        );
+    }
 }
