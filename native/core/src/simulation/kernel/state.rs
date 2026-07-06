@@ -263,6 +263,18 @@ pub struct ObjectStateStore {
     history: BTreeMap<StateKey, Vec<StateRecord>>,
 }
 
+/// Read-only latest-value snapshot for one object at a scheduler barrier.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectStateSnapshot {
+    latest: BTreeMap<StateKey, StateRecord>,
+}
+
+/// Read-only latest-value snapshot for every object at one scheduler barrier.
+#[derive(Debug, Clone, Default)]
+pub struct SimulationStateSnapshot {
+    objects: BTreeMap<String, ObjectStateSnapshot>,
+}
+
 impl ObjectStateStore {
     /// Borrow the latest record for a state key.
     pub fn latest(&self, key: &StateKey) -> Option<&StateRecord> {
@@ -412,6 +424,12 @@ impl ObjectStateStore {
             })
     }
 
+    pub(crate) fn snapshot_latest(&self) -> ObjectStateSnapshot {
+        ObjectStateSnapshot {
+            latest: self.latest.clone(),
+        }
+    }
+
     pub(crate) fn set_channel(
         &mut self,
         key: StateKey,
@@ -421,5 +439,63 @@ impl ObjectStateStore {
         let record = StateRecord { value, provenance };
         self.latest.insert(key.clone(), record.clone());
         self.history.entry(key).or_default().push(record);
+    }
+}
+
+impl ObjectStateSnapshot {
+    /// Borrow the latest record for a state key in this barrier snapshot.
+    pub fn latest(&self, key: &StateKey) -> Option<&StateRecord> {
+        self.latest.get(key)
+    }
+
+    /// Latest sampled trajectory state in this barrier snapshot.
+    pub fn latest_trajectory_sample(&self) -> Option<&TrajectorySample> {
+        self.latest(&StateKey::trajectory_sample())
+            .and_then(|record| match record.value() {
+                StateValue::TrajectorySample(sample) => Some(sample),
+                _ => None,
+            })
+    }
+
+    /// Latest component-native state sample in this barrier snapshot.
+    pub fn latest_component_state_sample(
+        &self,
+        channel: StateChannel,
+        component_id: &str,
+    ) -> Option<&ComponentStateSample> {
+        self.latest(&StateKey::component_state_sample(channel, component_id))
+            .and_then(|record| match record.value() {
+                StateValue::ComponentStateSample(sample) => Some(sample),
+                _ => None,
+            })
+    }
+
+    /// Latest full trajectory in this barrier snapshot, when already finalized.
+    pub fn trajectory(&self) -> Option<&Trajectory> {
+        self.latest(&StateKey::trajectory())
+            .and_then(|record| match record.value() {
+                StateValue::Trajectory(trajectory) => Some(trajectory),
+                _ => None,
+            })
+    }
+}
+
+impl SimulationStateSnapshot {
+    pub(crate) fn from_objects(
+        objects: impl IntoIterator<Item = (String, ObjectStateSnapshot)>,
+    ) -> Self {
+        Self {
+            objects: objects.into_iter().collect(),
+        }
+    }
+
+    /// Borrow one object's latest-value snapshot by simulation object id.
+    pub fn object_state(&self, object_id: &str) -> Option<&ObjectStateSnapshot> {
+        self.objects.get(object_id)
+    }
+
+    /// Iterate object ids present in this barrier snapshot.
+    pub fn object_ids(&self) -> impl Iterator<Item = &str> {
+        self.objects.keys().map(String::as_str)
     }
 }

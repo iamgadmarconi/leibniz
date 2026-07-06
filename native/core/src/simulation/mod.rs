@@ -20,7 +20,8 @@ pub use comms::SimulationRunCommsAdapter;
 pub use engine::{SimulationClock, SimulationEngine, SpacecraftLane};
 pub use kernel::{
     ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ComponentStateSample,
-    ObjectStateStore, SimulationComponent, SimulationPhase, SimulationTick, StateChannel, StateKey,
+    ObjectStateSnapshot, ObjectStateStore, SimulationComponent, SimulationPhase,
+    SimulationStateSnapshot, SimulationTick, SimulationTickContext, StateChannel, StateKey,
     StateProvenance, StateRecord, StateUnitOfWork, StateValue, TrajectorySample,
 };
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};

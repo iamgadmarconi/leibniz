@@ -14,7 +14,8 @@ use super::{
     SpacecraftComponentConfig, SpacecraftRun,
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ObjectStateStore,
-        SimulationComponent, SimulationPhase, SimulationTick, StateChannel, StateUnitOfWork,
+        SimulationComponent, SimulationPhase, SimulationStateSnapshot, SimulationTick,
+        SimulationTickContext, StateChannel, StateUnitOfWork,
     },
 };
 use crate::{
@@ -315,13 +316,13 @@ impl SimulationComponent for TrajectoryComponent {
 
     fn tick(
         &mut self,
-        tick: SimulationTick,
-        _state: &ObjectStateStore,
+        context: SimulationTickContext<'_>,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<bool> {
         let runtime = self.runtime.as_mut().ok_or_else(|| {
             LeibnizError::runtime("trajectory component was executed after it was finalized")
         })?;
+        let tick = context.tick();
         if let Some(sample) = runtime.advance_to(tick.time_s)? {
             writes.put_trajectory_sample(sample.sample_index, sample.time_s, sample.state);
         }
@@ -397,8 +398,7 @@ impl SimulationComponent for AdcsComponent {
 
     fn tick(
         &mut self,
-        _tick: SimulationTick,
-        _state: &ObjectStateStore,
+        _context: SimulationTickContext<'_>,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<bool> {
         let runtime = self.runtime.as_mut().ok_or_else(|| {
@@ -489,8 +489,7 @@ impl SimulationComponent for RpoComponent {
 
     fn tick(
         &mut self,
-        _tick: SimulationTick,
-        _state: &ObjectStateStore,
+        _context: SimulationTickContext<'_>,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<bool> {
         let runtime = self.runtime.as_mut().ok_or_else(|| {
@@ -569,6 +568,13 @@ impl ObjectSourceCatalog {
 }
 
 impl SpacecraftLane {
+    fn simulation_tick(&self, index: usize) -> LeibnizResult<SimulationTick> {
+        Ok(SimulationTick {
+            index,
+            time_s: self.clock.tick_time_s(index)?,
+        })
+    }
+
     fn from_object(
         index: usize,
         object: super::SimulatedSpacecraft,
@@ -626,30 +632,37 @@ impl SpacecraftLane {
         })
     }
 
-    fn run(mut self) -> LeibnizResult<LaneOutput> {
-        for index in 0..self.clock.execution_tick_count() {
-            let tick = SimulationTick {
-                index,
-                time_s: self.clock.tick_time_s(index)?,
-            };
-            for component in &mut self.components {
-                let mut writes = StateUnitOfWork::new();
-                component.tick(tick, &self.state, &mut writes)?;
-                writes.commit_from_component(&mut self.state, component.contract(), Some(tick))?;
-            }
+    fn run_tick(
+        &mut self,
+        tick: SimulationTick,
+        simulation_state: &SimulationStateSnapshot,
+    ) -> LeibnizResult<()> {
+        for component in &mut self.components {
+            let mut writes = StateUnitOfWork::new();
+            let context = SimulationTickContext::new(tick, &self.state, simulation_state);
+            component.tick(context, &mut writes)?;
+            writes.commit_from_component(&mut self.state, component.contract(), Some(tick))?;
         }
+        Ok(())
+    }
+
+    fn finalize_components(&mut self) -> LeibnizResult<()> {
         for component in &mut self.components {
             let mut writes = StateUnitOfWork::new();
             component.finalize(&self.state, &mut writes)?;
             writes.commit_from_component(&mut self.state, component.contract(), None)?;
         }
-        Ok(LaneOutput {
+        Ok(())
+    }
+
+    fn into_output(self) -> LaneOutput {
+        LaneOutput {
             index: self.index,
             run: SpacecraftRun {
                 id: self.id,
                 state: self.state,
             },
-        })
+        }
     }
 }
 
@@ -717,31 +730,256 @@ impl SimulationEngine {
 }
 
 fn run_lanes(
-    lanes: Vec<SpacecraftLane>,
+    mut lanes: Vec<SpacecraftLane>,
     max_threads: Option<usize>,
 ) -> LeibnizResult<Vec<LaneOutput>> {
-    let outputs: Vec<LeibnizResult<LaneOutput>> = match max_threads {
-        Some(1) => lanes
-            .into_iter()
-            .map(SpacecraftLane::run)
-            .collect::<Vec<_>>(),
+    match max_threads {
+        Some(1) => run_lanes_sequential(&mut lanes)?,
         Some(n) => {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(n)
                 .build()
                 .map_err(|e| LeibnizError::Runtime(format!("failed to create thread pool: {e}")))?;
-            pool.install(|| {
-                lanes
-                    .into_par_iter()
-                    .map(SpacecraftLane::run)
-                    .collect::<Vec<_>>()
-            })
+            pool.install(|| run_lanes_parallel(&mut lanes))?;
         }
-        None => lanes
-            .into_par_iter()
-            .map(SpacecraftLane::run)
-            .collect::<Vec<_>>(),
+        None => run_lanes_parallel(&mut lanes)?,
     };
 
-    outputs.into_iter().collect()
+    Ok(lanes.into_iter().map(SpacecraftLane::into_output).collect())
+}
+
+fn run_lanes_sequential(lanes: &mut [SpacecraftLane]) -> LeibnizResult<()> {
+    let tick_count = lanes
+        .first()
+        .map(|lane| lane.clock.execution_tick_count())
+        .unwrap_or(0);
+    for index in 0..tick_count {
+        let tick = lanes[0].simulation_tick(index)?;
+        let snapshot = snapshot_lanes(lanes);
+        for lane in lanes.iter_mut() {
+            lane.run_tick(tick, &snapshot)?;
+        }
+    }
+    for lane in lanes.iter_mut() {
+        lane.finalize_components()?;
+    }
+    Ok(())
+}
+
+fn run_lanes_parallel(lanes: &mut [SpacecraftLane]) -> LeibnizResult<()> {
+    let tick_count = lanes
+        .first()
+        .map(|lane| lane.clock.execution_tick_count())
+        .unwrap_or(0);
+    for index in 0..tick_count {
+        let tick = lanes[0].simulation_tick(index)?;
+        let snapshot = snapshot_lanes(lanes);
+        let results = lanes
+            .par_iter_mut()
+            .map(|lane| lane.run_tick(tick, &snapshot))
+            .collect::<Vec<_>>();
+        collect_lane_results(results)?;
+    }
+    let results = lanes
+        .par_iter_mut()
+        .map(SpacecraftLane::finalize_components)
+        .collect::<Vec<_>>();
+    collect_lane_results(results)
+}
+
+fn snapshot_lanes(lanes: &[SpacecraftLane]) -> SimulationStateSnapshot {
+    SimulationStateSnapshot::from_objects(
+        lanes
+            .iter()
+            .map(|lane| (lane.id.as_str().to_string(), lane.state.snapshot_latest())),
+    )
+}
+
+fn collect_lane_results(results: Vec<LeibnizResult<()>>) -> LeibnizResult<()> {
+    for result in results {
+        result?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BarrierWriter {
+        contract: ComponentContract,
+    }
+
+    impl BarrierWriter {
+        fn new() -> Self {
+            Self {
+                contract: ComponentContract::new(
+                    "writer",
+                    ComponentKind::Extension,
+                    SimulationPhase::Trace,
+                    ComponentCadence::ControlTick {
+                        dt_s: 1.0,
+                        tick_count: 2,
+                    },
+                    Vec::new(),
+                    vec![StateChannel::Diagnostics],
+                ),
+            }
+        }
+    }
+
+    impl SimulationComponent for BarrierWriter {
+        fn contract(&self) -> &ComponentContract {
+            &self.contract
+        }
+
+        fn tick(
+            &mut self,
+            context: SimulationTickContext<'_>,
+            writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<bool> {
+            let tick = context.tick();
+            writes.put_component_state_sample(
+                StateChannel::Diagnostics,
+                self.contract.id().to_string(),
+                tick.index,
+                tick.time_s,
+                vec![tick.index as f64],
+            );
+            Ok(true)
+        }
+
+        fn finalize(
+            &mut self,
+            _state: &ObjectStateStore,
+            _writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<()> {
+            Ok(())
+        }
+    }
+
+    struct BarrierReader {
+        contract: ComponentContract,
+    }
+
+    impl BarrierReader {
+        fn new() -> Self {
+            Self {
+                contract: ComponentContract::new(
+                    "reader",
+                    ComponentKind::Extension,
+                    SimulationPhase::Trace,
+                    ComponentCadence::ControlTick {
+                        dt_s: 1.0,
+                        tick_count: 2,
+                    },
+                    vec![StateChannel::Diagnostics],
+                    vec![StateChannel::Diagnostics],
+                ),
+            }
+        }
+    }
+
+    impl SimulationComponent for BarrierReader {
+        fn contract(&self) -> &ComponentContract {
+            &self.contract
+        }
+
+        fn tick(
+            &mut self,
+            context: SimulationTickContext<'_>,
+            writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<bool> {
+            let tick = context.tick();
+            let source_sample =
+                context
+                    .simulation_state()
+                    .object_state("source")
+                    .and_then(|state| {
+                        state.latest_component_state_sample(StateChannel::Diagnostics, "writer")
+                    });
+
+            if tick.index == 0 {
+                if source_sample.is_some() {
+                    return Err(LeibnizError::runtime(
+                        "tick-0 barrier snapshot should not contain same-tick writes",
+                    ));
+                }
+                return Ok(false);
+            }
+
+            let sample = source_sample.ok_or_else(|| {
+                LeibnizError::runtime("tick-1 barrier snapshot should contain source tick-0 write")
+            })?;
+            if sample.sample_index != 0 || sample.time_s != 0.0 {
+                return Err(LeibnizError::runtime(format!(
+                    "expected source tick-0 sample in tick-1 snapshot, got index={} time={}",
+                    sample.sample_index, sample.time_s
+                )));
+            }
+            writes.put_component_state_sample(
+                StateChannel::Diagnostics,
+                self.contract.id().to_string(),
+                tick.index,
+                tick.time_s,
+                sample.values.clone(),
+            );
+            Ok(true)
+        }
+
+        fn finalize(
+            &mut self,
+            _state: &ObjectStateStore,
+            _writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<()> {
+            Ok(())
+        }
+    }
+
+    fn barrier_clock() -> SimulationClock {
+        SimulationClock {
+            samples_s: Arc::from(vec![0.0, 2.0].into_boxed_slice()),
+            control_dt_s: Some(1.0),
+            control_tick_count: 2,
+        }
+    }
+
+    fn test_lane(
+        index: usize,
+        id: &str,
+        component: Box<dyn SimulationComponent>,
+    ) -> LeibnizResult<SpacecraftLane> {
+        Ok(SpacecraftLane {
+            index,
+            id: SimulatedObjectId::new(id)?,
+            clock: barrier_clock(),
+            components: vec![component],
+            state: ObjectStateStore::default(),
+        })
+    }
+
+    #[test]
+    fn run_lanes_uses_global_tick_barriers_between_parallel_lane_steps() -> LeibnizResult<()> {
+        let outputs = run_lanes(
+            vec![
+                test_lane(0, "source", Box::new(BarrierWriter::new()))?,
+                test_lane(1, "observer", Box::new(BarrierReader::new()))?,
+            ],
+            Some(2),
+        )?;
+
+        let observer = outputs
+            .iter()
+            .find(|output| output.run.id().as_str() == "observer")
+            .expect("observer lane should produce output");
+        let samples = observer
+            .run
+            .state()
+            .component_state_samples(StateChannel::Diagnostics, "reader");
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].sample_index, 1);
+        assert_eq!(samples[0].time_s, 1.0);
+        assert_eq!(samples[0].values, vec![0.0]);
+        Ok(())
+    }
 }
