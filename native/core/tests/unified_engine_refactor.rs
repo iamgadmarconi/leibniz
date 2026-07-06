@@ -342,6 +342,17 @@ fn assert_ordered_ids_and_trajectories_match(left: &SimulationRun, right: &Simul
     }
 }
 
+fn assert_vec3_close(actual: [f64; 3], expected: [f64; 3], label: &str) {
+    for axis in 0..3 {
+        assert!(
+            (actual[axis] - expected[axis]).abs() < 1.0e-9,
+            "{label}[{axis}] mismatch: actual {}, expected {}",
+            actual[axis],
+            expected[axis]
+        );
+    }
+}
+
 #[test]
 fn run_with_parallelism_keeps_ordered_ids_and_trajectories_for_independent_spacecraft()
 -> LeibnizResult<()> {
@@ -448,7 +459,6 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
     let rpo_run = sequential
         .spacecraft_by_id("sat-rpo")
         .expect("sat-rpo result should be addressable by id");
-    assert_eq!(rpo_run.trajectory().n_points(), 2);
     let rpo = rpo_run
         .rpo()
         .expect("mixed orbit+RPO spacecraft should carry RPO output");
@@ -457,6 +467,24 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
     assert_eq!(rpo.telemetry.len(), 31);
     assert_eq!(rpo.telemetry.times_s.first().copied(), Some(0.0));
     assert_eq!(rpo.telemetry.times_s.last().copied(), Some(60.0));
+    assert_eq!(
+        rpo_run.trajectory().times(),
+        rpo.telemetry.times_s.as_slice()
+    );
+    assert_eq!(rpo_run.trajectory().n_points(), rpo.telemetry.len());
+    for sample in 0..rpo.telemetry.len() {
+        let state = rpo_run.trajectory().state_at_index(sample)?;
+        assert_vec3_close(
+            [state[0], state[1], state[2]],
+            rpo.telemetry.chaser_r_i_km[sample],
+            "chaser position",
+        );
+        assert_vec3_close(
+            [state[3], state[4], state[5]],
+            rpo.telemetry.chaser_v_i_km_s[sample],
+            "chaser velocity",
+        );
+    }
 
     let parallel_rpo = default_parallel
         .spacecraft_by_id("sat-rpo")

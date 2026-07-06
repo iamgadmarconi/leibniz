@@ -13,13 +13,15 @@ use super::{SimulatedObjectId, SimulationRun, SimulationSpec, SpacecraftRun};
 use crate::{
     adcs::{AocsLaneRuntime, AocsSimulationRequest, AocsSimulationService},
     dynamics::{
+        dynamics::context::{StateLayout, UnitSystem},
         maneuvers::types::ManeuverPlan,
         propagation::{
             PreparedPropagation, PropagationOptions, PropagationRequest, PropagationService,
         },
         rpo::{RpoLaneRuntime, RpoSimulationRequest, RpoSimulationService},
-        trajectory::Trajectory,
+        trajectory::{Trajectory, TrajectoryMetadata},
     },
+    environment::frames::Frame,
     mission::{
         scenario::ScenarioSpec,
         spacecraft::{Spacecraft, SpacecraftState},
@@ -205,9 +207,43 @@ impl SimulationComponent for RpoComponent {
             LeibnizError::runtime("RPO component was executed more than once in one lane")
         })?;
         let response = runtime.run_to_response()?;
+        let trajectory = rpo_chaser_trajectory(&response)?;
+        // An RPO-attached spacecraft's canonical trajectory is the chaser truth,
+        // not the independent propagation seed used to initialize the lane.
+        state.trajectory = Some(trajectory);
         state.rpo = Some(response);
         Ok(())
     }
+}
+
+fn rpo_chaser_trajectory(
+    response: &crate::dynamics::rpo::RpoSimulationResponse,
+) -> LeibnizResult<Trajectory> {
+    let telemetry = &response.telemetry;
+    let mut states_flat = Vec::with_capacity(telemetry.times_s.len() * 6);
+    for (position, velocity) in telemetry
+        .chaser_r_i_km
+        .iter()
+        .zip(telemetry.chaser_v_i_km_s.iter())
+    {
+        states_flat.extend_from_slice(position);
+        states_flat.extend_from_slice(velocity);
+    }
+
+    Trajectory::new(
+        telemetry.times_s.clone(),
+        states_flat,
+        6,
+        Frame::body_j2000("earth"),
+        UnitSystem::DimensionalKm,
+        TrajectoryMetadata {
+            epoch_et: None,
+            state_layout: StateLayout::Translational6,
+            accepted_steps: 0,
+            rejected_steps: 0,
+        },
+        None,
+    )
 }
 
 /// One independently schedulable spacecraft execution lane.
