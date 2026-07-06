@@ -167,7 +167,10 @@ use crate::{
         },
     },
     dynamics::{
-        attitude::{composition::build_coupled_rigid_body, rigid_body::RigidBodyDynamics, state},
+        attitude::{
+            ActuatorCommands, composition::build_coupled_rigid_body, rigid_body::RigidBodyDynamics,
+            state,
+        },
         dynamics::{ModelFactory, ModelSpec, context::UnitSystem, service::align_state_layout},
         integrators::{EventFn, IntegratorConfig},
         maneuvers::segment::propagate_segment,
@@ -299,6 +302,8 @@ pub struct RpoLaneRuntime {
     forced_abort: Option<String>,
     active_burn: Option<ActiveRcsBurn>,
     prev_passive_margin: Option<f64>,
+    last_translational_command: Option<TranslationalCommand>,
+    last_actuator_commands: Option<ActuatorCommands>,
     next_tick_index: usize,
 }
 
@@ -701,6 +706,8 @@ impl RpoLaneRuntime {
             forced_abort: None,
             active_burn: None,
             prev_passive_margin: None,
+            last_translational_command: None,
+            last_actuator_commands: None,
             next_tick_index: 0,
         })
     }
@@ -966,6 +973,7 @@ impl RpoLaneRuntime {
             self.active_phase,
             &self.active_phase_name,
         )?;
+        self.last_translational_command = Some(command);
 
         // (f) Guidance-target slot + one FSW tick on the PRE-burn pending
         // truths (the attitude FSW never sees the instantaneous delta-v).
@@ -986,6 +994,7 @@ impl RpoLaneRuntime {
         if self.active_burn.as_ref().is_some_and(|burn| !burn.active()) {
             self.active_burn = None;
         }
+        self.last_actuator_commands = Some(tick_output.allocation.commands.clone());
 
         // (g) Recorders: adcs row from the boundary truth, nav row plus
         // events, and the RPO row.
@@ -1106,6 +1115,16 @@ impl RpoLaneRuntime {
     /// Current component-native chaser truth state.
     pub(crate) fn current_state_flat(&self) -> &[f64] {
         &self.state
+    }
+
+    /// Last translational guidance command issued at the most recently completed tick.
+    pub(crate) fn last_translational_command(&self) -> Option<TranslationalCommand> {
+        self.last_translational_command
+    }
+
+    /// Last actuator command set issued at the most recently completed tick.
+    pub(crate) fn last_actuator_commands(&self) -> Option<&ActuatorCommands> {
+        self.last_actuator_commands.as_ref()
     }
 
     /// Finish after all ticks or after an early terminal outcome and emit the

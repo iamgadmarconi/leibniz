@@ -5,17 +5,20 @@ use std::sync::Arc;
 use super::{
     component::{ComponentContract, SimulationTick, StateChannel},
     state::{
-        ComponentOutput, ComponentState, ObjectStateSample, ObjectStateStore, StateKey,
-        StateProvenance, StateValue, TrajectoryInterval, TrajectorySample,
+        ActuatorCommandSample, ComponentOutput, ComponentState, ObjectStateSample,
+        ObjectStateStore, StateKey, StateProvenance, StateValue, TrajectoryInterval,
+        TrajectorySample, TranslationalCommandSample,
     },
 };
 use crate::{
     dynamics::{
+        attitude::ActuatorCommands,
         dynamics::{
             cache::CacheStats, perturbations::diagnostics::AccelDiagnostics,
             providers::ProviderCacheStats,
         },
         propagation::{ManeuverExecutionReport, service::EventOutcome},
+        rpo::TranslationalCommand,
         trajectory::Trajectory,
     },
     mission::spacecraft::SpacecraftState,
@@ -138,6 +141,46 @@ impl StateUnitOfWork {
             time_s,
             values,
         ));
+    }
+
+    /// Stage one actuator command sample.
+    pub fn put_actuator_command_sample(
+        &mut self,
+        component_id: impl Into<String>,
+        sample_index: usize,
+        time_s: f64,
+        commands: ActuatorCommands,
+    ) {
+        let component_id = component_id.into();
+        self.put_channel(
+            StateKey::actuator_command(component_id.clone()),
+            StateValue::ActuatorCommand(ActuatorCommandSample {
+                component_id,
+                sample_index,
+                time_s,
+                commands,
+            }),
+        );
+    }
+
+    /// Stage one translational guidance command sample.
+    pub fn put_translational_command_sample(
+        &mut self,
+        component_id: impl Into<String>,
+        sample_index: usize,
+        time_s: f64,
+        command: TranslationalCommand,
+    ) {
+        let component_id = component_id.into();
+        self.put_channel(
+            StateKey::translational_command(component_id.clone()),
+            StateValue::TranslationalCommand(TranslationalCommandSample {
+                component_id,
+                sample_index,
+                time_s,
+                command,
+            }),
+        );
     }
 
     /// Stage a propagation event output.

@@ -5,11 +5,13 @@ use std::{any::Any, collections::BTreeMap, fmt, sync::Arc};
 use super::component::{ComponentKind, SimulationPhase, StateChannel};
 use crate::{
     dynamics::{
+        attitude::ActuatorCommands,
         dynamics::{
             cache::CacheStats, perturbations::diagnostics::AccelDiagnostics,
             providers::ProviderCacheStats,
         },
         propagation::{ManeuverExecutionReport, service::EventOutcome},
+        rpo::TranslationalCommand,
         trajectory::Trajectory,
     },
     mission::spacecraft::SpacecraftState,
@@ -21,6 +23,8 @@ const TRAJECTORY_SAMPLE_QUANTITY: &str = "sample";
 const TRAJECTORY_INTERVAL_QUANTITY: &str = "interval";
 const EVENT_QUANTITY: &str = "event";
 const MANEUVER_REPORT_QUANTITY: &str = "maneuver_report";
+const ACTUATOR_COMMAND_QUANTITY: &str = "actuator_command";
+const TRANSLATIONAL_COMMAND_QUANTITY: &str = "translational_command";
 const ACCEL_DIAGNOSTICS_QUANTITY: &str = "accel_diagnostics";
 const PROVIDER_CACHE_STATS_QUANTITY: &str = "provider_cache_stats";
 const EGM_CACHE_STATS_QUANTITY: &str = "egm_cache_stats";
@@ -184,6 +188,22 @@ impl StateKey {
         Self::new(StateChannel::Maneuver, MANEUVER_REPORT_QUANTITY)
     }
 
+    pub(crate) fn actuator_command(component_id: impl Into<String>) -> Self {
+        Self::for_component(
+            StateChannel::Actuation,
+            component_id,
+            ACTUATOR_COMMAND_QUANTITY,
+        )
+    }
+
+    pub(crate) fn translational_command(component_id: impl Into<String>) -> Self {
+        Self::for_component(
+            StateChannel::Actuation,
+            component_id,
+            TRANSLATIONAL_COMMAND_QUANTITY,
+        )
+    }
+
     pub(crate) fn accel_diagnostics() -> Self {
         Self::new(StateChannel::Diagnostics, ACCEL_DIAGNOSTICS_QUANTITY)
     }
@@ -238,6 +258,32 @@ pub struct TrajectoryInterval {
     pub end_time_s: f64,
     /// Canonical trajectory segment over `[start_time_s, end_time_s]`.
     pub trajectory: Arc<Trajectory>,
+}
+
+/// One actuator command set issued by a component during kernel execution.
+#[derive(Debug, Clone)]
+pub struct ActuatorCommandSample {
+    /// Component id that produced this command set.
+    pub component_id: String,
+    /// Index in the component's command history.
+    pub sample_index: usize,
+    /// Command issue time, seconds.
+    pub time_s: f64,
+    /// Canonical dynamics actuator command payload.
+    pub commands: ActuatorCommands,
+}
+
+/// One translational guidance command issued by a component during kernel execution.
+#[derive(Debug, Clone)]
+pub struct TranslationalCommandSample {
+    /// Component id that produced this command.
+    pub component_id: String,
+    /// Index in the component's command history.
+    pub sample_index: usize,
+    /// Command issue time, seconds.
+    pub time_s: f64,
+    /// Canonical RPO translational guidance command payload.
+    pub command: TranslationalCommand,
 }
 
 /// Component-owned state payload published during kernel execution.
@@ -378,6 +424,10 @@ pub enum StateValue {
     TrajectoryInterval(TrajectoryInterval),
     /// Component-native state sample.
     ComponentState(ComponentState),
+    /// Actuator commands issued by a component.
+    ActuatorCommand(ActuatorCommandSample),
+    /// Translational guidance command issued by a component.
+    TranslationalCommand(TranslationalCommandSample),
     /// Located propagation event.
     Event(EventOutcome),
     /// Maneuver execution report.
@@ -401,6 +451,7 @@ impl StateValue {
                 StateChannel::Trajectory
             }
             Self::ComponentState(state) => state.channel,
+            Self::ActuatorCommand(_) | Self::TranslationalCommand(_) => StateChannel::Actuation,
             Self::Event(_) => StateChannel::Events,
             Self::ManeuverReport(_) => StateChannel::Maneuver,
             Self::AccelDiagnostics(_) | Self::ProviderCacheStats(_) | Self::EgmCacheStats(_) => {
@@ -587,6 +638,57 @@ impl ObjectStateStore {
             .collect()
     }
 
+    /// Latest actuator command sample emitted by one component.
+    pub fn latest_actuator_command_sample(
+        &self,
+        component_id: &str,
+    ) -> Option<&ActuatorCommandSample> {
+        self.latest(&StateKey::actuator_command(component_id))
+            .and_then(|record| match record.value() {
+                StateValue::ActuatorCommand(sample) => Some(sample),
+                _ => None,
+            })
+    }
+
+    /// Recorded actuator command history for one component.
+    pub fn actuator_command_samples(&self, component_id: &str) -> Vec<&ActuatorCommandSample> {
+        self.history(&StateKey::actuator_command(component_id))
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|record| match record.value() {
+                StateValue::ActuatorCommand(sample) => Some(sample),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Latest translational guidance command sample emitted by one component.
+    pub fn latest_translational_command_sample(
+        &self,
+        component_id: &str,
+    ) -> Option<&TranslationalCommandSample> {
+        self.latest(&StateKey::translational_command(component_id))
+            .and_then(|record| match record.value() {
+                StateValue::TranslationalCommand(sample) => Some(sample),
+                _ => None,
+            })
+    }
+
+    /// Recorded translational guidance command history for one component.
+    pub fn translational_command_samples(
+        &self,
+        component_id: &str,
+    ) -> Vec<&TranslationalCommandSample> {
+        self.history(&StateKey::translational_command(component_id))
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|record| match record.value() {
+                StateValue::TranslationalCommand(sample) => Some(sample),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Recorded maneuver execution report.
     pub fn maneuver_report(&self) -> Option<&ManeuverExecutionReport> {
         self.latest(&StateKey::maneuver_report())
@@ -734,6 +836,30 @@ impl ObjectStateSnapshot {
         component_id: &str,
     ) -> Option<&ComponentStateSample> {
         self.latest_component_state(channel, component_id)
+    }
+
+    /// Latest actuator command sample in this barrier snapshot.
+    pub fn latest_actuator_command_sample(
+        &self,
+        component_id: &str,
+    ) -> Option<&ActuatorCommandSample> {
+        self.latest(&StateKey::actuator_command(component_id))
+            .and_then(|record| match record.value() {
+                StateValue::ActuatorCommand(sample) => Some(sample),
+                _ => None,
+            })
+    }
+
+    /// Latest translational guidance command sample in this barrier snapshot.
+    pub fn latest_translational_command_sample(
+        &self,
+        component_id: &str,
+    ) -> Option<&TranslationalCommandSample> {
+        self.latest(&StateKey::translational_command(component_id))
+            .and_then(|record| match record.value() {
+                StateValue::TranslationalCommand(sample) => Some(sample),
+                _ => None,
+            })
     }
 
     /// Latest full trajectory in this barrier snapshot, when already finalized.

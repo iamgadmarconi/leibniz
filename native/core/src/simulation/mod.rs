@@ -19,12 +19,12 @@ pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig};
 pub use comms::SimulationRunCommsAdapter;
 pub use engine::{SimulationClock, SimulationEngine, SpacecraftLane};
 pub use kernel::{
-    ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ComponentState,
-    ComponentStateSample, ComponentStateValue, CrossObjectStateRead, ObjectStateSample,
-    ObjectStateSnapshot, ObjectStateStore, SimulationComponent, SimulationPhase,
+    ActuatorCommandSample, ComponentCadence, ComponentContract, ComponentKind, ComponentOutput,
+    ComponentState, ComponentStateSample, ComponentStateValue, CrossObjectStateRead,
+    ObjectStateSample, ObjectStateSnapshot, ObjectStateStore, SimulationComponent, SimulationPhase,
     SimulationStateSnapshot, SimulationTick, SimulationTickContext, StateChannel, StateKey,
     StateProvenance, StateRecord, StateUnitOfWork, StateValue, TrajectoryInterval,
-    TrajectorySample,
+    TrajectorySample, TranslationalCommandSample,
 };
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
 
@@ -364,6 +364,35 @@ impl SpacecraftRun {
     /// Authoritative object-state history published by the kernel.
     pub fn object_state_samples(&self) -> Vec<&ObjectStateSample> {
         self.state.object_state_samples()
+    }
+
+    /// Latest actuator command sample emitted by one component.
+    pub fn latest_actuator_command_sample(
+        &self,
+        component_id: &str,
+    ) -> Option<&ActuatorCommandSample> {
+        self.state.latest_actuator_command_sample(component_id)
+    }
+
+    /// Actuator command history emitted by one component.
+    pub fn actuator_command_samples(&self, component_id: &str) -> Vec<&ActuatorCommandSample> {
+        self.state.actuator_command_samples(component_id)
+    }
+
+    /// Latest translational guidance command sample emitted by one component.
+    pub fn latest_translational_command_sample(
+        &self,
+        component_id: &str,
+    ) -> Option<&TranslationalCommandSample> {
+        self.state.latest_translational_command_sample(component_id)
+    }
+
+    /// Translational guidance command history emitted by one component.
+    pub fn translational_command_samples(
+        &self,
+        component_id: &str,
+    ) -> Vec<&TranslationalCommandSample> {
+        self.state.translational_command_samples(component_id)
     }
 
     /// Propagation event for this object, when event detection was requested

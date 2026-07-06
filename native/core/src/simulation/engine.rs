@@ -504,7 +504,11 @@ impl AdcsComponent {
         let validated = request.validate()?;
         let prepared = AocsComponentCompiler::prepare(validated)?;
         let runtime = AocsLaneRuntime::new(prepared)?;
-        let mut writes = vec![StateChannel::Attitude, StateChannel::Diagnostics];
+        let mut writes = vec![
+            StateChannel::Actuation,
+            StateChannel::Attitude,
+            StateChannel::Diagnostics,
+        ];
         if publish_object_state {
             writes.insert(0, StateChannel::ObjectState);
         }
@@ -534,7 +538,7 @@ impl SimulationComponent for AdcsComponent {
 
     fn tick(
         &mut self,
-        _context: SimulationTickContext<'_>,
+        context: SimulationTickContext<'_>,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<bool> {
         let runtime = self.runtime.as_mut().ok_or_else(|| {
@@ -542,6 +546,20 @@ impl SimulationComponent for AdcsComponent {
         })?;
         let advanced = runtime.advance_next_tick()?;
         if advanced {
+            let tick = context.tick();
+            let actuator_commands = runtime.last_actuator_commands().cloned().ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "ADCS component '{}' advanced tick {} without publishing actuator commands",
+                    self.contract.id(),
+                    tick.index
+                ))
+            })?;
+            writes.put_actuator_command_sample(
+                self.contract.id().to_string(),
+                tick.index,
+                tick.time_s,
+                actuator_commands,
+            );
             if self.publish_object_state {
                 let object_state = component_object_state(
                     &self.state_template,
@@ -644,6 +662,7 @@ impl RpoComponent {
             .map(|id| CrossObjectStateRead::new(id.clone(), StateChannel::Trajectory))
             .collect();
         let mut writes = vec![
+            StateChannel::Actuation,
             StateChannel::RelativeMotion,
             StateChannel::Maneuver,
             StateChannel::Events,
@@ -748,6 +767,34 @@ impl SimulationComponent for RpoComponent {
         }
         let advanced = runtime.advance_next_tick()?;
         if advanced {
+            let tick = context.tick();
+            let translational_command =
+                runtime.last_translational_command().ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "RPO component '{}' advanced tick {} without publishing a translational command",
+                        self.contract.id(),
+                        tick.index
+                    ))
+                })?;
+            let actuator_commands = runtime.last_actuator_commands().cloned().ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "RPO component '{}' advanced tick {} without publishing actuator commands",
+                    self.contract.id(),
+                    tick.index
+                ))
+            })?;
+            writes.put_translational_command_sample(
+                self.contract.id().to_string(),
+                tick.index,
+                tick.time_s,
+                translational_command,
+            );
+            writes.put_actuator_command_sample(
+                self.contract.id().to_string(),
+                tick.index,
+                tick.time_s,
+                actuator_commands,
+            );
             if self.publish_object_state {
                 let object_state = component_object_state(
                     &self.state_template,

@@ -204,6 +204,7 @@ pub struct AocsLaneRuntime {
     recorder: AocsTelemetryRecorder,
     nav_recorder: NavTelemetryRecorder,
     pending_truths: Vec<AttitudeTruth>,
+    last_actuator_commands: Option<ActuatorCommands>,
     next_tick_index: usize,
     event_options: EventOptions,
 }
@@ -250,6 +251,7 @@ impl AocsLaneRuntime {
             recorder: AocsTelemetryRecorder::new(wheel_count, tick_count + 1),
             nav_recorder: NavTelemetryRecorder::new(tick_count),
             pending_truths,
+            last_actuator_commands: None,
             next_tick_index: 0,
             event_options: EventOptions::default(),
         })
@@ -295,6 +297,7 @@ impl AocsLaneRuntime {
             .set_command_source(Some(Arc::new(HeldCommands(
                 tick_output.allocation.commands.clone(),
             ))))?;
+        self.last_actuator_commands = Some(tick_output.allocation.commands.clone());
 
         let t_eval = build_segment_t_eval(
             self.t_start_s,
@@ -331,6 +334,11 @@ impl AocsLaneRuntime {
     /// Current component-native truth state.
     pub(crate) fn current_state_flat(&self) -> &[f64] {
         &self.state
+    }
+
+    /// Last actuator command set issued at the most recently completed tick.
+    pub(crate) fn last_actuator_commands(&self) -> Option<&ActuatorCommands> {
+        self.last_actuator_commands.as_ref()
     }
 
     /// Finish after all ticks and emit the frozen ADCS response.
