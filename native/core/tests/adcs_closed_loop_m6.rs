@@ -41,7 +41,7 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::simulate_adcs;
+use simulation_component_harness::run_adcs_component;
 
 // ---------------------------------------------------------------------------
 // Shared fixtures (plan-frozen M6 scenarios)
@@ -205,7 +205,7 @@ fn base_request() -> AocsSimulationRequest {
 }
 
 fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
-    simulate_adcs(request).expect("closed-loop run succeeds")
+    run_adcs_component(request).expect("closed-loop run succeeds")
 }
 
 // ---------------------------------------------------------------------------

@@ -365,34 +365,35 @@ impl AocsLaneRuntime {
 pub struct AocsComponentCompiler;
 
 impl AocsComponentCompiler {
-    /// Validate, prepare, and run a closed-loop simulation.
+    /// Test helper: validate, prepare, and run a request through the lane runtime.
     #[cfg(test)]
-    pub fn simulate(request: AocsSimulationRequest) -> LeibnizResult<AocsSimulationResponse> {
+    pub fn run_request_for_test(
+        request: AocsSimulationRequest,
+    ) -> LeibnizResult<AocsSimulationResponse> {
         run_observed("adcs.simulate", || {
             let validated = request.validate()?;
             let prepared = Self::prepare(validated)?;
-            Self::run(prepared)
+            Self::run_prepared_for_test(prepared)
         })
     }
 
-    /// Validate, prepare, and run a closed-loop simulation with the
+    /// Test helper: validate, prepare, and run a request with the
     /// registry-built control law replaced by `controller` at prepare time
     /// (the bindings-injection seam, M7 — see
     /// [`PreparedAocsSimulation::with_controller_override`]).
     ///
     /// Wrapped in the SAME `adcs.simulate` observability span as
-    /// [`Self::simulate`]: injected-controller runs (e.g. Python-callback
-    /// laws, typically the slowest runs) must show up in the service
-    /// metrics exactly like built-in-controller runs.
+    /// [`Self::run_request_for_test`]: injected-controller runs must show up
+    /// in the test metrics exactly like built-in-controller runs.
     #[cfg(test)]
-    pub fn simulate_with_controller(
+    pub fn run_request_with_controller_for_test(
         request: AocsSimulationRequest,
         controller: Box<dyn AttitudeController>,
     ) -> LeibnizResult<AocsSimulationResponse> {
         run_observed("adcs.simulate", || {
             let validated = request.validate()?;
             let prepared = Self::prepare(validated)?.with_controller_override(controller);
-            Self::run(prepared)
+            Self::run_prepared_for_test(prepared)
         })
     }
 
@@ -531,12 +532,14 @@ impl AocsComponentCompiler {
         })
     }
 
-    /// Run a prepared simulation to completion: one truth segment per
+    /// Test helper: run a prepared component to completion, one truth segment per
     /// control tick evaluated on the interior gyro sub-grid, the held
     /// command source swapped between segments, navigation telemetry
     /// recorded once per tick.
     #[cfg(test)]
-    pub fn run(prepared: PreparedAocsSimulation) -> LeibnizResult<AocsSimulationResponse> {
+    pub fn run_prepared_for_test(
+        prepared: PreparedAocsSimulation,
+    ) -> LeibnizResult<AocsSimulationResponse> {
         AocsLaneRuntime::new(prepared)?.run_to_response()
     }
 }
@@ -1035,10 +1038,10 @@ mod tests {
     }
 
     #[test]
-    fn simulate_smoke_run_produces_tick_plus_one_samples() {
+    fn request_helper_smoke_run_produces_tick_plus_one_samples() {
         let tick_count = 3;
-        let response =
-            AocsComponentCompiler::simulate(request(tick_count)).expect("smoke run succeeds");
+        let response = AocsComponentCompiler::run_request_for_test(request(tick_count))
+            .expect("smoke run succeeds");
         assert_eq!(response.telemetry.len(), tick_count + 1);
         assert_eq!(response.t_final_s, tick_count as f64);
         assert_eq!(response.seed, 42);
@@ -1085,8 +1088,8 @@ mod tests {
     #[test]
     fn perfect_nav_run_records_nav_rows_without_covariance_channels() {
         let tick_count = 3;
-        let response =
-            AocsComponentCompiler::simulate(request(tick_count)).expect("smoke run succeeds");
+        let response = AocsComponentCompiler::run_request_for_test(request(tick_count))
+            .expect("smoke run succeeds");
         let nav = &response.nav;
         nav.validate().expect("nav telemetry validates");
         assert_eq!(
@@ -1114,13 +1117,12 @@ mod tests {
         }
     }
 
-    /// The injected-controller entry point (`simulate_with_controller`,
-    /// the bindings seam for e.g. Python-callback laws) must run inside
-    /// the SAME `adcs.simulate` observability span as `simulate` — the
-    /// callback-driven runs are exactly the ones operational metrics must
-    /// not under-count.
+    /// The injected-controller test path must run inside the SAME
+    /// `adcs.simulate` observability span as the default request helper.
+    /// Callback-driven runs are exactly the ones operational metrics must not
+    /// under-count.
     #[test]
-    fn simulate_with_controller_is_observed_as_adcs_simulate() {
+    fn run_request_with_controller_is_observed_as_adcs_component() {
         use std::sync::{Arc, Mutex};
 
         use metrics::{
@@ -1162,7 +1164,7 @@ mod tests {
         let via_injected = metrics::with_local_recorder(&recorder, || {
             let controller = ControllerRegistry::build(&request(2).controller)
                 .expect("registry controller builds");
-            AocsComponentCompiler::simulate_with_controller(request(2), controller)
+            AocsComponentCompiler::run_request_with_controller_for_test(request(2), controller)
                 .expect("injected-controller run succeeds")
         });
 
@@ -1174,19 +1176,20 @@ mod tests {
                         .labels()
                         .any(|label| label.key() == "service" && label.value() == "adcs.simulate")
             }),
-            "simulate_with_controller must record the adcs.simulate service \
+            "run_request_with_controller_for_test must record the adcs.simulate service \
              call metric; recorded counter keys: {keys:?}",
         );
 
         // Injecting the identical registry-built controller reproduces
-        // simulate() bit-for-bit (the override seam changes observability
+        // request helper bit-for-bit (the override seam changes observability
         // and construction, never physics).
-        let via_simulate = AocsComponentCompiler::simulate(request(2)).expect("simulate succeeds");
+        let via_request = AocsComponentCompiler::run_request_for_test(request(2))
+            .expect("request helper succeeds");
         assert_eq!(
-            via_simulate.final_state_flat.len(),
+            via_request.final_state_flat.len(),
             via_injected.final_state_flat.len(),
         );
-        for (i, (a, b)) in via_simulate
+        for (i, (a, b)) in via_request
             .final_state_flat
             .iter()
             .zip(&via_injected.final_state_flat)
@@ -1201,11 +1204,13 @@ mod tests {
     }
 
     #[test]
-    fn prepare_then_run_matches_simulate_bitwise() {
-        let via_simulate = AocsComponentCompiler::simulate(request(2)).expect("simulate succeeds");
+    fn prepare_then_runtime_matches_request_helper_bitwise() {
+        let via_request = AocsComponentCompiler::run_request_for_test(request(2))
+            .expect("request helper succeeds");
         let validated = request(2).validate().expect("request validates");
         let prepared = AocsComponentCompiler::prepare(validated).expect("prepare succeeds");
-        let via_prepare = AocsComponentCompiler::run(prepared).expect("run succeeds");
+        let via_prepare =
+            AocsComponentCompiler::run_prepared_for_test(prepared).expect("run succeeds");
         let validated = request(2).validate().expect("request validates");
         let prepared = AocsComponentCompiler::prepare(validated).expect("prepare succeeds");
         let via_runtime = AocsLaneRuntime::new(prepared)
@@ -1214,10 +1219,10 @@ mod tests {
             .expect("runtime run succeeds");
 
         assert_eq!(
-            via_simulate.final_state_flat.len(),
+            via_request.final_state_flat.len(),
             via_prepare.final_state_flat.len()
         );
-        for (i, (a, b)) in via_simulate
+        for (i, (a, b)) in via_request
             .final_state_flat
             .iter()
             .zip(&via_prepare.final_state_flat)
@@ -1229,7 +1234,7 @@ mod tests {
                 "final_state_flat[{i}] must be bit-identical across entry points",
             );
         }
-        for (i, (a, b)) in via_simulate
+        for (i, (a, b)) in via_request
             .final_state_flat
             .iter()
             .zip(&via_runtime.final_state_flat)

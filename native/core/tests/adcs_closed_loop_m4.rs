@@ -26,7 +26,7 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::simulate_adcs;
+use simulation_component_harness::run_adcs_component;
 
 // ---------------------------------------------------------------------------
 // Shared fixture (plan-frozen M4 closed-loop scenario)
@@ -168,7 +168,7 @@ fn rest_to_rest_request() -> AocsSimulationRequest {
 }
 
 fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
-    simulate_adcs(request).expect("closed-loop simulation succeeds")
+    run_adcs_component(request).expect("closed-loop simulation succeeds")
 }
 
 /// Pointing error angle (rad) of `q` relative to `q_ref`.

@@ -106,7 +106,7 @@ fn options(
     )
 }
 
-pub fn simulate_adcs(request: AocsSimulationRequest) -> LeibnizResult<AocsSimulationResponse> {
+pub fn run_adcs_component(request: AocsSimulationRequest) -> LeibnizResult<AocsSimulationResponse> {
     let t_start_s = request.t_start_s;
     let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
     let options = options(t_start_s, t_end_s, request.integrator.clone())?;
@@ -126,7 +126,7 @@ pub fn simulate_adcs(request: AocsSimulationRequest) -> LeibnizResult<AocsSimula
         .ok_or_else(|| LeibnizError::runtime("ADCS component produced no output"))
 }
 
-pub fn simulate_rpo(request: RpoSimulationRequest) -> LeibnizResult<RpoSimulationResponse> {
+pub fn run_rpo_component(request: RpoSimulationRequest) -> LeibnizResult<RpoSimulationResponse> {
     let t_start_s = request.t_start_s;
     let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
     let options = options(t_start_s, t_end_s, request.integrator.clone())?;

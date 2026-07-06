@@ -155,8 +155,6 @@ use super::{
     request::{RpoSimulationRequest, RpoTargetAttitudeConfig},
     telemetry::{RpoRunOutcome, RpoSampleExtras, RpoSimulationResponse, RpoTelemetryRecorder},
 };
-#[cfg(test)]
-use crate::runtime::{observability::run_observed, validation::Validatable};
 use crate::{
     adcs::{
         FswPipeline, GuidanceModeConfig, ModeManager, ModeTimeline, ModeTimelineEntry,
@@ -320,16 +318,6 @@ struct CaptureContext {
 pub struct RpoComponentCompiler;
 
 impl RpoComponentCompiler {
-    /// Validate, prepare, and run a closed-loop RPO simulation.
-    #[cfg(test)]
-    pub fn simulate(request: RpoSimulationRequest) -> LeibnizResult<RpoSimulationResponse> {
-        run_observed("rpo.simulate", || {
-            let validated = request.validate()?;
-            let prepared = Self::prepare(validated)?;
-            Self::run(prepared)
-        })
-    }
-
     /// Compile a validated request into a prepared simulation
     /// (target-first, frozen order: CW mean motion, target ephemeris,
     /// chaser truth, FSW pipeline, sequencer/executor/navigation, initial
@@ -624,11 +612,6 @@ impl RpoComponentCompiler {
             integrator: request.integrator,
             seed: request.seed,
         })
-    }
-
-    #[cfg(test)]
-    pub fn run(prepared: PreparedRpoSimulation) -> LeibnizResult<RpoSimulationResponse> {
-        RpoLaneRuntime::new(prepared)?.run_to_response()
     }
 }
 
@@ -1220,13 +1203,6 @@ impl RpoLaneRuntime {
             t_final_s,
             seed: self.seed,
         })
-    }
-
-    /// Run all remaining ticks and finish.
-    #[cfg(test)]
-    pub fn run_to_response(mut self) -> LeibnizResult<RpoSimulationResponse> {
-        while self.advance_next_tick()? {}
-        self.finish()
     }
 }
 
