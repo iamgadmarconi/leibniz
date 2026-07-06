@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import pytest
 
@@ -124,3 +125,73 @@ def test_direct_rpo_runner_native_export_is_absent() -> None:
 
     assert not hasattr(_native, "simulate_rpo")
     assert hasattr(_native, "PyRpoResult")
+
+
+def test_rpo_result_facade_exposes_m10_native_payload() -> None:
+    native = SimpleNamespace(
+        times_s=[0.0, 2.0],
+        position_lvlh_km=[[0.0, -0.5, 0.0], [0.0, -0.1, 0.0]],
+        velocity_lvlh_km_s=[[0.0, 0.0, 0.0], [0.0, 0.01, 0.0]],
+        range_km=[0.5, 0.1],
+        range_rate_km_s=[0.0, -0.01],
+        phase_index=[0, 0],
+        q_true_bi=[[1.0, 0.0, 0.0, 0.0]],
+        q_ref_bi=[[1.0, 0.0, 0.0, 0.0]],
+        outcome="captured",
+        outcome_reason=None,
+        abort_reason=None,
+        t_capture_s=2.0,
+        t_violation_s=None,
+        total_dv_km_s=0.001,
+        seed=42,
+        t_final_s=2.0,
+        target_r_i_km=[[7000.0, 0.0, 0.0]],
+        target_v_i_km_s=[[0.0, 7.5, 0.0]],
+        chaser_r_i_km=[[7000.0, -0.5, 0.0]],
+        chaser_v_i_km_s=[[0.0, 7.5, 0.0]],
+        port_axial_offset_m=[0.5, 0.1],
+        port_lateral_offset_m=[0.02, 0.01],
+        port_closing_rate_m_s=[0.0, 0.2],
+        port_misalignment_rad=[0.01, 0.005],
+        port_roll_error_rad=[0.02, 0.01],
+        passive_abort_margin=[1.0, 0.4],
+        safety_condition_ids=["koz[0]"],
+        safety_margins_flat=[0.2, -0.1],
+        final_chaser_state_flat=[1.0, 2.0, 3.0],
+        burns=[
+            {
+                "kind": "rcs_finite",
+                "duration_s": 12.5,
+                "dv_mag_km_s": 0.001,
+            }
+        ],
+        phase_transitions=[],
+        safety_events=[
+            {
+                "condition_id": "koz[0]",
+                "policy": "terminate",
+                "kind": "boundary_crossing",
+            }
+        ],
+        capture={"captured": True, "t_capture_s": 2.0},
+        attitude_telemetry={"omega_true_b_rad_s": [[0.0, 0.0, 0.0]]},
+        nav={"q_est_bi": [[1.0, 0.0, 0.0, 0.0]]},
+        to_dict=lambda: {
+            "outcome": "captured",
+            "t_capture_s": 2.0,
+            "safety_events": [{"condition_id": "koz[0]"}],
+        },
+    )
+
+    result = RpoResult(native)
+
+    assert result.outcome == "captured"
+    assert result.t_capture_s == 2.0
+    assert result.burns[0]["duration_s"] == 12.5
+    assert result.safety_events[0]["policy"] == "terminate"
+    assert result.capture["captured"] is True
+    assert result.port_axial_offset_m.tolist() == [0.5, 0.1]
+    assert result.safety_condition_ids == ["koz[0]"]
+    assert result.attitude_telemetry["omega_true_b_rad_s"] == [[0.0, 0.0, 0.0]]
+    assert result.nav["q_est_bi"] == [[1.0, 0.0, 0.0, 0.0]]
+    assert result.to_dict()["safety_events"][0]["condition_id"] == "koz[0]"
