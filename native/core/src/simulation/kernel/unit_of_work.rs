@@ -170,6 +170,7 @@ impl StateUnitOfWork {
         sample_index: usize,
         time_s: f64,
         command: TranslationalCommand,
+        resolved_delta_v_inertial_km_s: Option<[f64; 3]>,
     ) {
         let component_id = component_id.into();
         self.put_channel(
@@ -179,6 +180,7 @@ impl StateUnitOfWork {
                 sample_index,
                 time_s,
                 command,
+                resolved_delta_v_inertial_km_s,
             }),
         );
     }

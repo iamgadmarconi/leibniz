@@ -544,6 +544,32 @@ impl PropagationLaneRuntime {
         }
     }
 
+    /// Apply an instantaneous inertial delta-v to the current propagation
+    /// state at a tick boundary before advancing the next interval.
+    pub fn apply_inertial_delta_v(
+        &mut self,
+        time_s: f64,
+        delta_v_km_s: [f64; 3],
+    ) -> LeibnizResult<()> {
+        if let Some(pending) = &self.pending_sample {
+            return Err(crate::runtime::errors::LeibnizError::runtime(format!(
+                "propagation lane cannot apply a live impulse at {time_s} s while pending sample at {} s is un-emitted",
+                pending.time_s
+            )));
+        }
+        match &mut self.mode {
+            PropagationLaneRuntimeMode::Incremental(runtime) => {
+                runtime.apply_inertial_delta_v(time_s, delta_v_km_s)
+            }
+            PropagationLaneRuntimeMode::Batch(_) => {
+                Err(crate::runtime::errors::LeibnizError::runtime(
+                    "batch propagation lanes cannot accept live translational impulses; \
+                 command-coupled simulation requires an incremental trajectory lane",
+                ))
+            }
+        }
+    }
+
     /// Runtime end time, seconds.
     pub fn t_end_s(&self) -> f64 {
         match &self.mode {
@@ -827,6 +853,29 @@ impl IncrementalPropagationLane {
                 )
             })?;
         rigid_body.set_command_source(Some(Arc::new(PropagationHeldCommands(commands))))
+    }
+
+    fn apply_inertial_delta_v(&mut self, time_s: f64, delta_v_km_s: [f64; 3]) -> LeibnizResult<()> {
+        require_all_finite(&delta_v_km_s, "live translational impulse delta-v")?;
+        if (time_s - self.current_time_s).abs() > 1.0e-12 {
+            return Err(crate::runtime::errors::LeibnizError::runtime(format!(
+                "propagation lane cannot apply live impulse at {time_s} s while current state is at {} s",
+                self.current_time_s
+            )));
+        }
+        if self.stopped {
+            return Err(crate::runtime::errors::LeibnizError::runtime(
+                "propagation lane cannot apply live impulse after a terminal propagation event",
+            ));
+        }
+        if self.current_state.len() < 6 {
+            return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                "live translational impulse requires at least 6 state entries, got {}",
+                self.current_state.len()
+            )));
+        }
+        apply_dv(&mut self.current_state, &delta_v_km_s);
+        Ok(())
     }
 
     fn coast_incremental_to(&mut self, target_time_s: f64) -> LeibnizResult<CoastToResult> {

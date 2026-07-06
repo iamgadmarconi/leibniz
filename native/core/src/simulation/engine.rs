@@ -419,6 +419,24 @@ impl SimulationComponent for TrajectoryComponent {
                     )));
                 }
                 runtime.set_held_attitude_commands(command.commands.clone())?;
+                if let Some(command) = context
+                    .local_state()
+                    .latest_translational_command_sample(source)
+                {
+                    if (command.time_s - tick.time_s).abs() > CLOCK_ENDPOINT_TOL_S {
+                        return Err(LeibnizError::runtime(format!(
+                            "trajectory component '{}' translational command from '{}' is stale at tick {}: command time {} s, tick time {} s",
+                            self.contract.id(),
+                            source,
+                            tick.index,
+                            command.time_s,
+                            tick.time_s
+                        )));
+                    }
+                    if let Some(delta_v_km_s) = command.resolved_delta_v_inertial_km_s {
+                        runtime.apply_inertial_delta_v(tick.time_s, delta_v_km_s)?;
+                    }
+                }
             }
             let interval_end_s = (tick.time_s + dt_s).min(runtime.t_end_s());
             if let Some(interval) = runtime.advance_interval_to(interval_end_s)? {
@@ -921,6 +939,7 @@ impl SimulationComponent for RpoComponent {
                 tick.index,
                 tick.time_s,
                 translational_command,
+                runtime.last_resolved_delta_v_inertial_km_s(),
             );
             writes.put_actuator_command_sample(
                 self.contract.id().to_string(),
@@ -1122,13 +1141,6 @@ impl SpacecraftLane {
                 }
                 SpacecraftComponentConfig::Rpo(config) => {
                     let truth_source = if has_trajectory_component {
-                        if !config.shared_trajectory_compatible() {
-                            return Err(LeibnizError::validation(format!(
-                                "simulation spacecraft '{}' has trajectory and RPO components, but RPO component '{}' uses private impulsive burn realization; mixed trajectory/RPO requires Coast translational guidance, RcsFinite burns, or trajectory-side live impulse support",
-                                id.as_str(),
-                                component_id
-                            )));
-                        }
                         ComponentTruthSource::ObjectState
                     } else {
                         ComponentTruthSource::InternalPropagation
