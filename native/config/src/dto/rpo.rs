@@ -29,7 +29,7 @@ use native_core::{
         rpo::{
             CaptureCriteria, KeepOutZoneShape, NoisyRangeBearingConfig, PassiveAbortConfig,
             RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
-            RpoDockingConfig, RpoExitRule, RpoPhaseSpec, RpoSimulationRequest,
+            RpoComponentRunRequest, RpoDockingConfig, RpoExitRule, RpoPhaseSpec,
             RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConditionSpec, SafetyConfig,
             ScriptedAttitudeMode, TranslationalGuidanceConfig, ViolationPolicy,
         },
@@ -62,7 +62,7 @@ use crate::{
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct RpoSimulationDto {
+pub struct RpoComponentDto {
     /// Target vehicle: two-body orbit, scripted attitude, optional port.
     pub target: RpoTargetDto,
     /// Chaser vehicle: spacecraft + initial relative state + FSW stack.
@@ -100,7 +100,7 @@ pub struct RpoSimulationDto {
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct RpoComponentDto {
+pub struct EmbeddedRpoComponentDto {
     /// Target object resolved from the same unified simulation spec.
     pub target: RpoComponentTargetDto,
     /// Chaser vehicle state and FSW stack, excluding spacecraft hardware.
@@ -837,13 +837,13 @@ fn exit_rule_into_core(dto: &ExitRuleDto) -> RpoExitRule {
 
 // ── Lowering entry points ────────────────────────────────────────────────────
 
-/// Lower a deserialized [`RpoSimulationDto`] into a core
-/// [`RpoSimulationRequest`].
+/// Lower a deserialized [`RpoComponentDto`] into a core
+/// [`RpoComponentRunRequest`].
 ///
 /// Lowering only: the request's own `Validatable::validate` runs in the
 /// operation's validate/run paths; the unified simulation engine revalidates
 /// the RPO component request while preparing its lane.
-pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationRequest, CliError> {
+pub fn rpo_request_from_dto(dto: RpoComponentDto) -> Result<RpoComponentRunRequest, CliError> {
     // ── Target ──
     let attitude =
         RpoTargetAttitudeConfig::Scripted(target_attitude_into_core(&dto.target.attitude));
@@ -1155,10 +1155,10 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
         Some(integrator) => {
             crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
         }
-        None => RpoSimulationRequest::default_integrator(),
+        None => RpoComponentRunRequest::default_integrator(),
     };
 
-    Ok(RpoSimulationRequest {
+    Ok(RpoComponentRunRequest {
         target,
         chaser,
         phases,
@@ -1178,7 +1178,9 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
 /// Lower an embedded RPO component into the spacecraft-derived core component
 /// config. Target/chaser spacecraft models and initial states come from the
 /// unified simulation object catalog.
-pub fn rpo_component_config_from_dto(dto: RpoComponentDto) -> Result<RpoComponentConfig, CliError> {
+pub fn rpo_component_config_from_dto(
+    dto: EmbeddedRpoComponentDto,
+) -> Result<RpoComponentConfig, CliError> {
     let object_id = SimulatedObjectId::new(dto.target.object_id)
         .map_err(|e| CliError::from(e).at("/spec/target/object_id"))?;
     if !dto.target.mu_km3_s2.is_finite() || dto.target.mu_km3_s2 <= 0.0 {
@@ -1375,7 +1377,7 @@ pub fn rpo_component_config_from_dto(dto: RpoComponentDto) -> Result<RpoComponen
         Some(integrator) => {
             crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
         }
-        None => RpoSimulationRequest::default_integrator(),
+        None => RpoComponentRunRequest::default_integrator(),
     };
 
     Ok(RpoComponentConfig::from_spacecraft(RpoSpacecraftConfig {
@@ -1410,7 +1412,7 @@ pub fn rpo_component_config_from_dto(dto: RpoComponentDto) -> Result<RpoComponen
 /// Lower a JSON value RPO component spec into a spacecraft-derived core
 /// component config.
 pub fn rpo_component_config_from_value(spec: Value) -> Result<RpoComponentConfig, CliError> {
-    let dto: RpoComponentDto =
+    let dto: EmbeddedRpoComponentDto =
         serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
     rpo_component_config_from_dto(dto)
 }
@@ -1457,16 +1459,16 @@ fn localize_spec_parse_error(spec: &Value, err: serde_json::Error) -> CliError {
 /// Deserialize a JSON `spec` value and lower it into a core request.
 ///
 /// FROZEN signature — `native-python` compiles against it.
-pub fn rpo_request_from_value(spec: Value) -> Result<RpoSimulationRequest, CliError> {
+pub fn rpo_request_from_value(spec: Value) -> Result<RpoComponentRunRequest, CliError> {
     let dto =
-        RpoSimulationDto::deserialize(&spec).map_err(|e| localize_spec_parse_error(&spec, e))?;
+        RpoComponentDto::deserialize(&spec).map_err(|e| localize_spec_parse_error(&spec, e))?;
     rpo_request_from_dto(dto)
 }
 
 /// Deserialize a JSON `spec` string and lower it into a core request.
 ///
 /// FROZEN signature — `native-python` compiles against it.
-pub fn rpo_request_from_json(spec_json: &str) -> Result<RpoSimulationRequest, CliError> {
+pub fn rpo_request_from_json(spec_json: &str) -> Result<RpoComponentRunRequest, CliError> {
     let spec: Value = serde_json::from_str(spec_json).map_err(|e| CliError::from(e).at("/spec"))?;
     rpo_request_from_value(spec)
 }
@@ -1494,7 +1496,7 @@ mod tests {
 
     #[test]
     fn example_spec_deserializes_and_lowers_with_frozen_defaults() {
-        let dto: RpoSimulationDto =
+        let dto: RpoComponentDto =
             serde_json::from_value(example_spec()).expect("example spec deserializes");
         let request = rpo_request_from_dto(dto).expect("example spec lowers");
 
@@ -1515,8 +1517,8 @@ mod tests {
         assert!(matches!(request.navigation, RelativeNavConfig::Truth));
         assert_eq!(request.abort, RpoAbortPolicy::default());
 
-        // Integrator defaults equal RpoSimulationRequest::default_integrator.
-        let defaults = RpoSimulationRequest::default_integrator();
+        // Integrator defaults equal RpoComponentRunRequest::default_integrator.
+        let defaults = RpoComponentRunRequest::default_integrator();
         assert_eq!(request.integrator.rtol, defaults.rtol);
         assert_eq!(request.integrator.atol, defaults.atol);
 
@@ -1705,7 +1707,7 @@ mod tests {
             .as_object_mut()
             .expect("spacecraft object")
             .remove("attitude");
-        let dto: RpoSimulationDto =
+        let dto: RpoComponentDto =
             serde_json::from_value(spec).expect("spec without attitude still deserializes");
         let err = rpo_request_from_dto(dto).expect_err("missing attitude must be rejected");
         assert_eq!(err.kind, ErrorKind::Validation);
@@ -1725,7 +1727,7 @@ mod tests {
         let mut spec = example_spec();
         spec.as_object_mut().expect("spec object").remove("safety");
         assert!(spec.get("docking").is_none() && spec.get("burn_model").is_none());
-        let dto: RpoSimulationDto =
+        let dto: RpoComponentDto =
             serde_json::from_value(spec).expect("M9-shaped spec still deserializes");
         let request = rpo_request_from_dto(dto).expect("M9-shaped spec still lowers");
         assert_eq!(request.safety.conditions, Vec::new());
@@ -1740,7 +1742,7 @@ mod tests {
     /// the exact core safety values.
     #[test]
     fn example_safety_block_lowers_into_the_log_koz_condition() {
-        let dto: RpoSimulationDto =
+        let dto: RpoComponentDto =
             serde_json::from_value(example_spec()).expect("example spec deserializes");
         let request = rpo_request_from_dto(dto).expect("example spec lowers");
         assert_eq!(
@@ -1970,7 +1972,7 @@ mod tests {
     fn carry_mass_seeds_the_live_mass_state_from_the_spacecraft_mass() {
         let mut spec = example_spec();
         spec["chaser"]["carry_mass"] = json!(true);
-        let dto: RpoSimulationDto = serde_json::from_value(spec).expect("deserializes");
+        let dto: RpoComponentDto = serde_json::from_value(spec).expect("deserializes");
         let request = rpo_request_from_dto(dto).expect("carry_mass spec lowers");
         assert!(request.chaser.rigid_body.layout.has_mass());
         assert_eq!(request.chaser.mass0_kg, Some(500.0));

@@ -1,6 +1,6 @@
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
+        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig,
         EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
         SensorSuiteSpec, WheelAllocatorConfig,
     },
@@ -10,10 +10,10 @@ use native_core::{
         maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
         rpo::{
-            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig, RpoExitRule,
-            RpoPhaseSpec, RpoRunOutcome, RpoSimulationRequest, RpoSimulationResponse,
-            RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode,
-            TranslationalCommand, TranslationalGuidanceConfig,
+            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
+            RpoComponentRunRequest, RpoComponentRunResponse, RpoExitRule, RpoPhaseSpec,
+            RpoRunOutcome, RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConfig,
+            ScriptedAttitudeMode, TranslationalCommand, TranslationalGuidanceConfig,
         },
     },
     environment::{bodies::BodyRegistry, spice::SpiceBackend},
@@ -249,7 +249,7 @@ fn independent_spacecraft_spec() -> LeibnizResult<Validated<SimulationSpec>> {
     )
 }
 
-fn adcs_request(tick_count: usize) -> LeibnizResult<AocsSimulationRequest> {
+fn adcs_request(tick_count: usize) -> LeibnizResult<AocsComponentRunRequest> {
     let mass_properties = MassProperties::new(
         [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
         [0.0; 3],
@@ -260,7 +260,7 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsSimulationRequest> {
         ReactionWheelSpec::new("rw-z", [0.0, 0.0, 1.0], 0.2, 50.0, 0.05)?,
     ];
 
-    Ok(AocsSimulationRequest {
+    Ok(AocsComponentRunRequest {
         rigid_body: RigidBodySpec {
             mass_properties,
             layout: RigidBodyLayout::new(false, false, 3, 0)?,
@@ -302,7 +302,7 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsSimulationRequest> {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -419,8 +419,8 @@ fn rpo_coast_phase() -> RpoPhaseSpec {
     }
 }
 
-fn rpo_request(tick_count: usize) -> LeibnizResult<RpoSimulationRequest> {
-    Ok(RpoSimulationRequest {
+fn rpo_request(tick_count: usize) -> LeibnizResult<RpoComponentRunRequest> {
+    Ok(RpoComponentRunRequest {
         target: rpo_target(),
         chaser: rpo_chaser()?,
         phases: vec![rpo_phase()],
@@ -432,7 +432,7 @@ fn rpo_request(tick_count: usize) -> LeibnizResult<RpoSimulationRequest> {
         t_start_s: 0.0,
         control_dt_s: RPO_CONTROL_DT_S,
         tick_count,
-        integrator: RpoSimulationRequest::default_integrator(),
+        integrator: RpoComponentRunRequest::default_integrator(),
         seed: RPO_SEED,
     })
 }
@@ -480,7 +480,7 @@ fn adcs_spacecraft_config(
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -512,7 +512,7 @@ fn spacecraft_sourced_rpo_config(
         burn_model: RpoBurnModelConfig::Impulsive,
         control_dt_s: RPO_CONTROL_DT_S,
         tick_count,
-        integrator: RpoSimulationRequest::default_integrator(),
+        integrator: RpoComponentRunRequest::default_integrator(),
         estimator: EstimatorConfig::PerfectNav,
         environment: AocsEnvironmentSpec::default(),
         truth_magnetic_field: None,
@@ -952,7 +952,7 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_adcs() ->
         adcs_run.object_state_samples()[60].state.time()
     );
     let adcs = adcs_run
-        .component_payload::<AocsSimulationResponse>("adcs")
+        .component_payload::<AocsComponentRunResponse>("adcs")
         .expect("mixed orbit+ADCS spacecraft should carry ADCS output");
     assert_eq!(adcs.telemetry.len(), 61);
     assert_eq!(adcs.nav.times_s.len(), 60);
@@ -1069,7 +1069,7 @@ fn mixed_adcs_uses_authoritative_object_state_without_private_truth_propagation(
 
     let final_object_state = object_state_samples[60].state.to_state_vector();
     let adcs = sat
-        .component_payload::<AocsSimulationResponse>("adcs")
+        .component_payload::<AocsComponentRunResponse>("adcs")
         .expect("sat-adcs should include ADCS output");
     assert_eq!(
         adcs.final_state_flat, final_object_state,
@@ -1116,7 +1116,7 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
         rpo_run.object_state_samples()[30].state.time()
     );
     let rpo = rpo_run
-        .component_payload::<RpoSimulationResponse>("rpo")
+        .component_payload::<RpoComponentRunResponse>("rpo")
         .expect("mixed orbit+RPO spacecraft should carry RPO output");
     assert_eq!(rpo.seed, RPO_SEED);
     assert_eq!(rpo.outcome, RpoRunOutcome::SpanComplete);
@@ -1174,7 +1174,7 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
 
     let parallel_rpo = default_parallel
         .spacecraft_by_id("sat-rpo")
-        .and_then(|spacecraft| spacecraft.component_payload::<RpoSimulationResponse>("rpo"))
+        .and_then(|spacecraft| spacecraft.component_payload::<RpoComponentRunResponse>("rpo"))
         .expect("parallel lane result should carry RPO output");
     assert_eq!(parallel_rpo.telemetry.times_s, rpo.telemetry.times_s);
     assert_eq!(parallel_rpo.outcome, rpo.outcome);
@@ -1220,7 +1220,7 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
     );
     assert_eq!(rpo_run.object_state_samples().len(), 31);
     let rpo = rpo_run
-        .component_payload::<RpoSimulationResponse>("rpo")
+        .component_payload::<RpoComponentRunResponse>("rpo")
         .expect("object-sourced RPO spacecraft should carry RPO output");
     assert_eq!(rpo.seed, RPO_SEED);
     assert_eq!(rpo.outcome, RpoRunOutcome::SpanComplete);
@@ -1283,7 +1283,7 @@ fn mixed_rpo_uses_authoritative_object_state_without_private_truth_propagation()
 
     let final_object_state = object_state_samples[30].state.to_state_vector();
     let rpo = rpo_run
-        .component_payload::<RpoSimulationResponse>("rpo")
+        .component_payload::<RpoComponentRunResponse>("rpo")
         .expect("sat-rpo should include RPO output");
     assert_eq!(
         rpo.final_chaser_state_flat, final_object_state,
@@ -1322,7 +1322,7 @@ fn mixed_rpo_impulsive_commands_are_realized_by_trajectory_lane() -> LeibnizResu
     );
 
     let rpo = impulsive_run
-        .component_payload::<RpoSimulationResponse>("rpo")
+        .component_payload::<RpoComponentRunResponse>("rpo")
         .expect("sat-rpo should include RPO output");
     assert!(
         rpo.burns
@@ -1402,11 +1402,11 @@ fn spacecraft_sourced_rpo_consumes_target_trajectory_intervals_at_runtime() -> L
 
     let nominal_rpo = nominal
         .spacecraft_by_id("sat-rpo")
-        .and_then(|spacecraft| spacecraft.component_payload::<RpoSimulationResponse>("rpo"))
+        .and_then(|spacecraft| spacecraft.component_payload::<RpoComponentRunResponse>("rpo"))
         .expect("nominal RPO output should be present");
     let maneuvered_rpo = maneuvered
         .spacecraft_by_id("sat-rpo")
-        .and_then(|spacecraft| spacecraft.component_payload::<RpoSimulationResponse>("rpo"))
+        .and_then(|spacecraft| spacecraft.component_payload::<RpoComponentRunResponse>("rpo"))
         .expect("maneuvered RPO output should be present");
     assert_eq!(
         maneuvered_rpo.telemetry.times_s,

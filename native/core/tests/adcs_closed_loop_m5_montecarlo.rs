@@ -35,7 +35,7 @@ use std::sync::OnceLock;
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
+        AocsComponentRunRequest, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
         GuidanceModeConfig, InitialAttitude, MekfConfig, ModeTimeline, ModeTimelineEntry,
         NavTelemetry, PdGains, SensorSuiteSpec, WheelAllocatorConfig,
     },
@@ -115,8 +115,8 @@ fn q0_bi() -> Quat {
     quat_from_axis_angle(rotation_vector, norm3(rotation_vector)).expect("q0 builds")
 }
 
-fn m5_request(seed: u64) -> AocsSimulationRequest {
-    AocsSimulationRequest {
+fn m5_request(seed: u64) -> AocsComponentRunRequest {
+    AocsComponentRunRequest {
         rigid_body: rigid_body(),
         q0_bi: q0_bi(),
         omega0_b_rad_s: [0.0; 3],
@@ -169,7 +169,7 @@ fn m5_request(seed: u64) -> AocsSimulationRequest {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,

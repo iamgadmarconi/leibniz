@@ -3,9 +3,9 @@
 //! OWNER: P3-network-sim-service. This file compiles as a separate
 //! crate: only `pub` items of native-core are reachable, so it guards
 //! the re-export wiring of the N1 sim layer (`NetworkChannelRequest`,
-//! `NetworkSimulationRequest`, `NetworkSimulationResponse`,
-//! `NetworkSimulationSummary`, `DirectedFlowTotals`,
-//! `DirectedChannelReport`, `NetworkSimulationService`) and its
+//! `NetworkDataFlowRequest`, `NetworkDataFlowResponse`,
+//! `NetworkDataFlowSummary`, `DirectedFlowTotals`,
+//! `DirectedChannelReport`, `NetworkDataFlowService`) and its
 //! composition with the landed C2 contact engine (real Context/SPICE
 //! fixtures following the `comms_dataflow_c6.rs` patterns).
 //!
@@ -47,8 +47,7 @@ use native_core::{
         ContactRequest, GainPattern, GroundTerminalSpec, LinkBudgetRequest, LinkDirection,
         network::{
             BufferCapacity, BufferSpec, DirectedChannelReport, Duplex, NetworkChannelRequest,
-            NetworkSimulationRequest, NetworkSimulationResponse, NetworkSimulationService,
-            bits_per_step,
+            NetworkDataFlowRequest, NetworkDataFlowResponse, NetworkDataFlowService, bits_per_step,
         },
         simulation::profile::DataGenerationProfile,
     },
@@ -369,8 +368,8 @@ fn request(
     downlink: Option<NetworkChannelRequest>,
     uplink: Option<NetworkChannelRequest>,
     duplex: Duplex,
-) -> NetworkSimulationRequest {
-    NetworkSimulationRequest {
+) -> NetworkDataFlowRequest {
+    NetworkDataFlowRequest {
         downlink,
         uplink,
         duplex,
@@ -379,11 +378,11 @@ fn request(
     }
 }
 
-fn simulate(request: NetworkSimulationRequest) -> NetworkSimulationResponse {
+fn simulate(request: NetworkDataFlowRequest) -> NetworkDataFlowResponse {
     let spice = IdentitySpice;
     let bodies = BodyRegistry::new();
     let ctx = Context::new(&spice, &bodies);
-    NetworkSimulationService::simulate(request, ctx).expect("simulate should succeed")
+    NetworkDataFlowService::simulate(request, ctx).expect("simulate should succeed")
 }
 
 /// Whether `t` lies inside any window, BOTH endpoints inclusive (the
@@ -772,7 +771,7 @@ fn schedule_gates_each_direction_independently() {
 /// single direction, and wrong per-slot link directions.
 #[test]
 fn validation_rejections_name_the_field() {
-    fn expect_rejects(request: NetworkSimulationRequest, needles: &[&str]) {
+    fn expect_rejects(request: NetworkDataFlowRequest, needles: &[&str]) {
         let err = request
             .validate()
             .expect_err("request should be rejected")

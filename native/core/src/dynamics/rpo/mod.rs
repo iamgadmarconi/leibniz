@@ -67,7 +67,7 @@ pub use sequencer::{
     SequencerStep,
 };
 pub use simulation::{
-    RpoChaserConfig, RpoRunOutcome, RpoSimulationRequest, RpoSimulationResponse,
+    RpoChaserConfig, RpoComponentRunRequest, RpoComponentRunResponse, RpoRunOutcome,
     RpoTargetAttitudeConfig, RpoTargetConfig, RpoTelemetry,
 };
 pub use target_ephemeris::{

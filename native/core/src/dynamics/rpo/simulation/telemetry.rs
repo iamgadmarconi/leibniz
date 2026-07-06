@@ -1,4 +1,4 @@
-//! RPO simulation telemetry and response types (M9, extended M10), owned
+//! RPO component-run telemetry and response types (M9, extended M10), owned
 //! by the rpo-simulation-service package; shapes frozen by the M9/M10
 //! scaffolds.
 //!
@@ -381,9 +381,9 @@ pub enum RpoRunOutcome {
     },
 }
 
-/// Closed-loop RPO simulation response.
+/// Closed-loop RPO component-run response.
 #[derive(Debug, Clone)]
-pub struct RpoSimulationResponse {
+pub struct RpoComponentRunResponse {
     /// Recorded RPO relative-motion telemetry.
     pub telemetry: RpoTelemetry,
     /// Chaser FSW telemetry (frozen SoA contract, `analysis/adcs`).

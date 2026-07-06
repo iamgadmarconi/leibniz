@@ -2,7 +2,7 @@
 //!
 //! Demonstrates:
 //!   - Building the attitude hardware specs (inertia + 3 reaction wheels)
-//!   - Assembling an `AocsSimulationRequest` (LVLH hold, PD control,
+//!   - Assembling an `AocsComponentRunRequest` (LVLH hold, PD control,
 //!     gravity-gradient torque over an analytic Kepler reference orbit)
 //!   - Running it through the unified spacecraft `SimulationService`
 //!   - Assessing the pointing performance with `analysis::adcs`
@@ -21,7 +21,7 @@
 use leibniz_examples::run_adcs_request;
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
+        AocsEnvironmentSpec, AocsComponentRunRequest, ControllerConfig, EstimatorConfig,
         GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec,
         WheelAllocatorConfig,
     },
@@ -82,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     };
 
-    let request = AocsSimulationRequest {
+    let request = AocsComponentRunRequest {
         rigid_body,
         q0_bi: [1.0, 0.0, 0.0, 0.0],
         omega0_b_rad_s: [0.01, -0.005, 0.02],
@@ -98,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,

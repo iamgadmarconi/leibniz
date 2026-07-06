@@ -1,4 +1,4 @@
-//! N3 multi-hop comms-network simulation public-API integration tests
+//! N3 multi-hop comms-network data-flow public-API integration tests
 //! — the milestone's CROSS-POLICY oracles.
 //!
 //! OWNER: P6-network-service-and-cross-policy-tests. This file compiles
@@ -6,9 +6,9 @@
 //! so it guards the re-export wiring of the N3 service layer
 //! (`RoutingPolicyKind`, `NetworkEdgeContactRequest`,
 //! `NetworkEdgeRequest`, `NetworkNodeRequest`, `NetworkDemandRequest`,
-//! `CommsNetworkSimulationRequest`, `CommsNetworkSimulationResponse`,
-//! `CommsNetworkSimulationSummary`, `NetworkEdgeReport`,
-//! `CommsNetworkSimulationService` via `native_core::comms::network`)
+//! `CommsNetworkDataFlowRequest`, `CommsNetworkDataFlowResponse`,
+//! `CommsNetworkDataFlowSummary`, `NetworkEdgeReport`,
+//! `CommsNetworkDataFlowService` via `native_core::comms::network`)
 //! and its composition with the landed C2/C5 contact engines, the C8
 //! schedule gate, the P1 topology lowering, the P2 netflow march, and
 //! all THREE P3-P5 routing policies.
@@ -30,7 +30,7 @@
 //!    transfer EXACTLY at the free space (never one bit beyond), under
 //!    all three policies;
 //! 5. full-response bit-identical replay per policy (`==` on
-//!    `CommsNetworkSimulationResponse`).
+//!    `CommsNetworkDataFlowResponse`).
 //!
 //! Fixtures: STATIC hover trajectories under an `IdentitySpice` stub
 //! (identity rotations, so ECEF equals J2000 and a constant J2000
@@ -55,10 +55,10 @@ use native_core::{
         LinkSpec,
         crosslink::CrosslinkContactRequest,
         network::{
-            BufferCapacity, BufferSpec, CommsNetworkSimulationRequest,
-            CommsNetworkSimulationResponse, CommsNetworkSimulationService, DeliveryLatency, Duplex,
-            NetworkDemandRequest, NetworkEdgeContactRequest, NetworkEdgeRequest,
-            NetworkNodeRequest, NodeKind, RoutingPolicyKind,
+            BufferCapacity, BufferSpec, CommsNetworkDataFlowRequest, CommsNetworkDataFlowResponse,
+            CommsNetworkDataFlowService, DeliveryLatency, Duplex, NetworkDemandRequest,
+            NetworkEdgeContactRequest, NetworkEdgeRequest, NetworkNodeRequest, NodeKind,
+            RoutingPolicyKind,
         },
         simulation::profile::DataGenerationProfile,
     },
@@ -424,11 +424,8 @@ fn demand_a_to_gs() -> NetworkDemandRequest {
 /// samples 50..=59 (disjoint, sequential), so A's traffic MUST
 /// store-and-forward through B. `b_gs_capacity_bits` sizes B's relay
 /// recorder (huge for the ample net, small for backpressure).
-fn line_request(
-    policy: RoutingPolicyKind,
-    b_gs_capacity_bits: u64,
-) -> CommsNetworkSimulationRequest {
-    CommsNetworkSimulationRequest {
+fn line_request(policy: RoutingPolicyKind, b_gs_capacity_bits: u64) -> CommsNetworkDataFlowRequest {
+    CommsNetworkDataFlowRequest {
         nodes: vec![
             spacecraft_node("sat-a", finite_buffer(1 << 30)),
             spacecraft_node("sat-b", finite_buffer(b_gs_capacity_bits)),
@@ -464,8 +461,8 @@ fn line_request(
 /// ascending edge index, full amount fits the first edge's capacity)
 /// parks ALL of A's traffic behind B's 24_000 bit/step trickle while
 /// C's 60_000_000 bit/step downlink idles; max-flow routes via C.
-fn diamond_request(policy: RoutingPolicyKind) -> CommsNetworkSimulationRequest {
-    CommsNetworkSimulationRequest {
+fn diamond_request(policy: RoutingPolicyKind) -> CommsNetworkDataFlowRequest {
+    CommsNetworkDataFlowRequest {
         nodes: vec![
             spacecraft_node("sat-a", finite_buffer(1 << 30)),
             spacecraft_node("sat-b", finite_buffer(1 << 30)),
@@ -525,12 +522,12 @@ fn hover_fixture_is_feasible_over_the_whole_span() {
     }
 }
 
-fn simulate(request: CommsNetworkSimulationRequest) -> CommsNetworkSimulationResponse {
+fn simulate(request: CommsNetworkDataFlowRequest) -> CommsNetworkDataFlowResponse {
     let spice = IdentitySpice;
     let bodies = BodyRegistry::new();
     let ctx = Context::new(&spice, &bodies);
     let validated = request.validate().expect("request should validate");
-    CommsNetworkSimulationService::simulate(validated, ctx).expect("simulate should succeed")
+    CommsNetworkDataFlowService::simulate(validated, ctx).expect("simulate should succeed")
 }
 
 // ---------------------------------------------------------------------------
@@ -551,7 +548,7 @@ fn in_any_window(windows: &[AccessWindow], t: f64) -> bool {
 /// `generated == delivered + in_transit_end + dropped`, plus the
 /// shared-grid scalars and the zero-drop per-destination rows of these
 /// no-overflow fixtures.
-fn assert_exact_conservation(response: &CommsNetworkSimulationResponse, label: &str) {
+fn assert_exact_conservation(response: &CommsNetworkDataFlowResponse, label: &str) {
     let summary = &response.summary;
     assert_eq!(
         summary.generated_bits,
@@ -580,10 +577,7 @@ fn assert_exact_conservation(response: &CommsNetworkSimulationResponse, label: &
 
 /// The single delivery-latency row of these one-demand fixtures
 /// (destination `gs`).
-fn latency_row<'a>(
-    response: &'a CommsNetworkSimulationResponse,
-    label: &str,
-) -> &'a DeliveryLatency {
+fn latency_row<'a>(response: &'a CommsNetworkDataFlowResponse, label: &str) -> &'a DeliveryLatency {
     assert_eq!(
         response.latency.len(),
         1,
@@ -600,7 +594,7 @@ fn latency_row<'a>(
 
 /// Fill series of one `(node, destination)` buffer.
 fn fill_series<'a>(
-    response: &'a CommsNetworkSimulationResponse,
+    response: &'a CommsNetworkDataFlowResponse,
     node: &str,
     destination: &str,
     label: &str,

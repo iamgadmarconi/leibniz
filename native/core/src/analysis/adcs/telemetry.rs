@@ -93,7 +93,7 @@ pub struct DesatEventRecord {
     pub delta_momentum_nms: f64,
 }
 
-/// Structure-of-arrays telemetry view of one ADCS simulation run.
+/// Structure-of-arrays telemetry view of one ADCS component run.
 ///
 /// Sample channels are parallel to `times_s`. Optional channels use the
 /// convention: empty `Vec` == channel absent (applies to `omega_ref_b_rad_s`,

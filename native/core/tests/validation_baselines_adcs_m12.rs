@@ -40,8 +40,9 @@ use std::{fs, path::PathBuf};
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, BdotConfig, ControllerConfig, EstimatorConfig,
-        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, SensorSuiteSpec, WheelAllocatorConfig,
+        AocsComponentRunRequest, AocsEnvironmentSpec, BdotConfig, ControllerConfig,
+        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, SensorSuiteSpec,
+        WheelAllocatorConfig,
     },
     analysis::adcs::AdcsTelemetryView,
     dynamics::{
@@ -286,9 +287,9 @@ fn inclined_kepler() -> ReferenceOrbit {
 
 /// The frozen scenario-A request: the M6 detumble fixture plus the
 /// gravity-gradient truth torque.
-fn detumble_request() -> AocsSimulationRequest {
+fn detumble_request() -> AocsComponentRunRequest {
     let axis = 1.0 / 3.0_f64.sqrt();
-    AocsSimulationRequest {
+    AocsComponentRunRequest {
         rigid_body: RigidBodySpec {
             mass_properties: detumble_mass_properties(),
             layout: RigidBodyLayout::new(false, false, 3, 0).expect("layout builds"),
@@ -324,7 +325,7 @@ fn detumble_request() -> AocsSimulationRequest {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,

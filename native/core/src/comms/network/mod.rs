@@ -4,7 +4,7 @@
 //! per-destination integer-bit buffers (`node`), directed channels
 //! derived from the C1–C4 throughput chain (`channel`), the
 //! deterministic 2-node integer-bit flow march (`flow`), and the 2-node
-//! network simulation application service (`sim`).
+//! network data-flow application service (`sim`).
 //!
 //! Layering: `node`/`channel`/`flow` are the pure DOMAIN core (no
 //! `Context`, no RNG); `sim` is the APPLICATION service composing them
@@ -21,7 +21,7 @@
 //! grid), the caller-labeled pair flow march (`flow::PairFlowSim` —
 //! the N1 march semantics with labeled slots; `flow::TwoNodeFlowSim`
 //! becomes a thin bit-identical wrapper), and the 2-spacecraft ISL
-//! application service (`isl::IslSimulationService`, caller-named
+//! application service (`isl::IslDataFlowService`, caller-named
 //! nodes, slot labels `"a_to_b"` / `"b_to_a"`).
 //!
 //! The N3 layer (store-and-forward network + routing) generalizes the
@@ -37,7 +37,7 @@
 //! per-destination min-cost/max-flow over the time-expanded graph, and
 //! Contact Graph Routing over the scheduled contact plan (`routing`) —
 //! and the multi-hop application service
-//! (`service::CommsNetworkSimulationService`,
+//! (`service::CommsNetworkDataFlowService`,
 //! `"comms.network.multihop.simulate"`). ONE-HOP-PER-STEP rule: bits
 //! received during step `i` are forwardable at `i + 1` (matching the
 //! max-flow time-expanded arcs `(u, i) -> (v, i + 1)`); bits generated
@@ -123,8 +123,8 @@ pub use graph::{
     reverse_edge_index, validate_duplexes,
 };
 pub use isl::{
-    IslChannelRequest, IslDirectionReport, IslSimulationRequest, IslSimulationResponse,
-    IslSimulationService, IslSimulationSummary,
+    IslChannelRequest, IslDataFlowRequest, IslDataFlowResponse, IslDataFlowService,
+    IslDataFlowSummary, IslDirectionReport,
 };
 pub use link::{LinkEnd, LinkSpec};
 pub use netflow::{
@@ -139,14 +139,14 @@ pub use routing::{
     MinCostMaxFlowPolicy, RoutingPolicy, RoutingProblem,
 };
 pub use service::{
-    CommsNetworkSimulationRequest, CommsNetworkSimulationResponse, CommsNetworkSimulationService,
-    CommsNetworkSimulationSummary, NetworkContentionRequest, NetworkDemandRequest,
+    CommsNetworkDataFlowRequest, CommsNetworkDataFlowResponse, CommsNetworkDataFlowService,
+    CommsNetworkDataFlowSummary, NetworkContentionRequest, NetworkDemandRequest,
     NetworkEdgeContactRequest, NetworkEdgeReport, NetworkEdgeRequest, NetworkNodePowerReport,
     NetworkNodeRequest, NetworkReceiverRequest, NetworkScheduleReport, RoutingPolicyKind,
 };
 pub use sim::{
     DirectedChannelReport, DirectedFlowTotals, GROUND_NODE_ID, NetworkChannelRequest,
-    NetworkSimulationRequest, NetworkSimulationResponse, NetworkSimulationService,
-    NetworkSimulationSummary, SPACECRAFT_NODE_ID,
+    NetworkDataFlowRequest, NetworkDataFlowResponse, NetworkDataFlowService,
+    NetworkDataFlowSummary, SPACECRAFT_NODE_ID,
 };
 pub use terminal::{GroundTerminalSpec, MAX_ANTENNA_COUNT};

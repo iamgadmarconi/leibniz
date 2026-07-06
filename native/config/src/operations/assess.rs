@@ -1,6 +1,6 @@
 //! The `assess-payload` operation (owned by the assess-config-transport
 //! package): deserialize the envelope `spec` through the single frozen schema
-//! in `dto/assess.rs`, run the embedded closed-loop AOCS simulation, fan out
+//! in `dto/assess.rs`, run the embedded closed-loop AOCS component, fan out
 //! to the core payload-assessment service, and shape the response via
 //! `output/assess.rs`.
 //!
@@ -17,7 +17,7 @@
 //! window epoch in the output is a simulation-relative second.
 
 use native_core::{
-    adcs::{AocsSimulationRequest, AocsSimulationResponse},
+    adcs::{AocsComponentRunRequest, AocsComponentRunResponse},
     analysis::{
         access::{AccessConfig, StateProvider},
         adcs::{
@@ -51,7 +51,7 @@ use crate::{
 
 /// Truth orbit the observer provider samples — `(orbit, epoch0_s)` where
 /// `epoch0_s` anchors the orbit's internal clock on the simulation-seconds
-/// axis — reconstructed from the lowered simulation request BEFORE the
+/// axis — reconstructed from the lowered component-run request BEFORE the
 /// request moves into the service.
 ///
 /// - Attitude-only truth: the declared `rigid_body.reference_orbit` clone,
@@ -80,7 +80,7 @@ fn observer_orbit(lowered: &AssessLowered) -> Option<(ReferenceOrbit, f64)> {
     })
 }
 
-fn spacecraft_from_adcs_request(request: &AocsSimulationRequest) -> LeibnizResult<Spacecraft> {
+fn spacecraft_from_adcs_request(request: &AocsComponentRunRequest) -> LeibnizResult<Spacecraft> {
     let actuators = request.rigid_body.actuators.as_ref();
     let mut attitude = AttitudeSubsystem::new(request.rigid_body.mass_properties.clone());
     if let Some(actuators) = actuators {
@@ -112,7 +112,7 @@ fn spacecraft_from_adcs_request(request: &AocsSimulationRequest) -> LeibnizResul
 }
 
 fn initial_state_from_adcs_request(
-    request: &AocsSimulationRequest,
+    request: &AocsComponentRunRequest,
 ) -> LeibnizResult<SpacecraftState> {
     let translational_km = request
         .coupled
@@ -136,7 +136,7 @@ fn initial_state_from_adcs_request(
 }
 
 fn adcs_component_config_from_request(
-    request: &AocsSimulationRequest,
+    request: &AocsComponentRunRequest,
 ) -> LeibnizResult<AdcsComponentConfig> {
     let truth = if let Some(coupled) = &request.coupled {
         AdcsTruthConfig::Coupled {
@@ -176,9 +176,9 @@ fn adcs_component_config_from_request(
 }
 
 fn run_embedded_adcs_component(
-    request: AocsSimulationRequest,
+    request: AocsComponentRunRequest,
     ctx: Context<'_>,
-) -> LeibnizResult<AocsSimulationResponse> {
+) -> LeibnizResult<AocsComponentRunResponse> {
     let t_start_s = request.t_start_s;
     let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
     let options = PropagationOptions::new(
@@ -207,7 +207,7 @@ fn run_embedded_adcs_component(
     let spec = SimulationSpec::new(scenario, vec![object], options)?;
     let run = SimulationService::run(spec, ctx)?;
     run.spacecraft_by_id("assessed-spacecraft")
-        .and_then(|object| object.component_payload::<AocsSimulationResponse>("adcs"))
+        .and_then(|object| object.component_payload::<AocsComponentRunResponse>("adcs"))
         .cloned()
         .ok_or_else(|| {
             native_core::runtime::errors::LeibnizError::runtime(
@@ -319,7 +319,7 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
 /// identical deserialize+lower chain (which enforces the metric
 /// prerequisites — pointing requires a boresight; access requires boresight
 /// plus FOV, the statically checkable access preconditions, and no
-/// coupled-truth RCS desaturation), plus the core `AocsSimulationRequest`
+/// coupled-truth RCS desaturation), plus the core `AocsComponentRunRequest`
 /// validation gate, result discarded.
 pub fn validate(spec: Value) -> Result<(), CliError> {
     let dto = assess_dto_from_value(spec)?;

@@ -292,7 +292,7 @@ impl RigidBodyDynamics {
         })
     }
 
-    /// M4 closed-loop seam: the ADCS simulation service swaps a fresh held
+    /// M4 closed-loop seam: the ADCS component service swaps a fresh held
     /// command source between integration segments; the exclusive `&mut self`
     /// borrow statically guarantees no swap can happen while a
     /// `propagate_segment` call on this model is in flight. The same

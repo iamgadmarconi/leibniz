@@ -128,7 +128,7 @@ pub trait TorqueAllocator: Send {
 /// 2 h . u_null = -2 k |(I - P) h|^2 <= 0`. The closed loop applies it
 /// DISCRETELY (ZOH over one control tick `dt`), mapping the null-space
 /// momentum to `(1 - k*dt) h` per tick, which bleeds only for `k*dt < 2`;
-/// unstable pairings are rejected by `AocsSimulationRequest::validate`.
+/// unstable pairings are rejected by `AocsComponentRunRequest::validate`.
 #[derive(Debug)]
 pub struct WheelPseudoinverseAllocator {
     /// Unit wheel spin axes in the body frame; `axes_b[i]` is column `i` of

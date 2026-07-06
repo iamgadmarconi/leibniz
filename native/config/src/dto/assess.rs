@@ -14,7 +14,7 @@
 //! rotational units SI (rad, rad/s, N*m, N*m*s, kg*m^2).
 
 use native_core::{
-    adcs::AocsSimulationRequest,
+    adcs::AocsComponentRunRequest,
     analysis::adcs::{AgilityConfig, PointingReference, WheelBudgetConfig, WheelPowerParams},
     mission::{
         fov::FovGeometry,
@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    dto::adcs::{AdcsSimulationDto, adcs_request_from_dto},
+    dto::adcs::{AdcsComponentDto, adcs_request_from_dto},
     error::CliError,
 };
 
@@ -39,7 +39,7 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub struct AssessPayloadDto {
     /// Embedded ADCS component-run spec.
-    pub simulate: AdcsSimulationDto,
+    pub simulate: AdcsComponentDto,
     /// Payload under assessment.
     pub payload: PayloadDto,
     /// Metric selections; omitted sections skip the corresponding metric.
@@ -252,7 +252,7 @@ pub fn assess_dto_from_value(spec: Value) -> Result<AssessPayloadDto, CliError> 
 /// core metric configs.
 pub struct AssessLowered {
     /// Embedded ADCS component-kernel request.
-    pub simulate: AocsSimulationRequest,
+    pub simulate: AocsComponentRunRequest,
     /// Payload under assessment.
     pub payload: PayloadSpec,
     /// Pointing metric selection: `Some(reference)` iff `metrics.pointing`

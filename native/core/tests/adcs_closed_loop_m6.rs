@@ -22,7 +22,7 @@
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, BdotConfig,
+        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, BdotConfig,
         ControllerConfig, CoupledTruthConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline,
         ModeTimelineEntry, MomentumManagerConfig, PdGains, SensorSuiteSpec, SlewConfig,
         WheelAllocatorConfig,
@@ -172,8 +172,8 @@ fn soft_pd_controller() -> ControllerConfig {
 
 /// Request skeleton shared by every scenario: attitude-only 3-wheel layout,
 /// rest initial state, PerfectNav, no sensors, inertial-hold guidance.
-fn base_request() -> AocsSimulationRequest {
-    AocsSimulationRequest {
+fn base_request() -> AocsComponentRunRequest {
+    AocsComponentRunRequest {
         rigid_body: RigidBodySpec {
             mass_properties: mass_properties(),
             layout: RigidBodyLayout::new(false, false, 3, 0).expect("layout builds"),
@@ -195,7 +195,7 @@ fn base_request() -> AocsSimulationRequest {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -204,7 +204,7 @@ fn base_request() -> AocsSimulationRequest {
     }
 }
 
-fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
+fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
     run_adcs_component(request).expect("closed-loop run succeeds")
 }
 
@@ -240,7 +240,7 @@ const DETUMBLE_GAIN: f64 = 8.0e6;
 /// field; the FSW environment carries the SAME dipole config; B-dot
 /// controller; PerfectNav; single Detumble guidance entry; |omega0| =
 /// 0.087266 rad/s (5 deg/s) about unit([1, 1, 1]); dt = 5 s.
-fn detumble_request() -> AocsSimulationRequest {
+fn detumble_request() -> AocsComponentRunRequest {
     let axis = 1.0 / 3.0_f64.sqrt();
     let omega0 = 0.087266;
     let mut request = base_request();
@@ -350,7 +350,7 @@ fn bdot_detumble_reaches_the_frozen_rate_bound() {
 const COUPLED_MASS0_KG: f64 = 500.0;
 const COUPLED_TICKS: usize = 200;
 
-fn coupled_request() -> AocsSimulationRequest {
+fn coupled_request() -> AocsComponentRunRequest {
     let mut request = base_request();
     request.rigid_body.layout = RigidBodyLayout::new(true, true, 3, 0).expect("layout builds");
     request.rigid_body.reference_orbit = None;
@@ -445,7 +445,7 @@ fn slew_target() -> Quat {
     quat_from_axis_angle([0.0, 1.0, 0.0], 60.0_f64.to_radians()).expect("target quat builds")
 }
 
-fn slew_request() -> AocsSimulationRequest {
+fn slew_request() -> AocsComponentRunRequest {
     let mut request = base_request();
     request.tick_count = SLEW_TICKS;
     request.guidance = timeline(vec![
@@ -518,7 +518,7 @@ const DESAT_MTQ_MAX_DIPOLE: f64 = 100.0;
 /// leaves margin for the tilt geometry.
 const B_UPPER_BOUND_T: f64 = 6.0e-5;
 
-fn desat_request() -> AocsSimulationRequest {
+fn desat_request() -> AocsComponentRunRequest {
     let mut request = base_request();
     request.rigid_body.reference_orbit = Some(inclined_kepler());
     request.rigid_body.actuators = Some(suite_with_mtqs(DESAT_MTQ_MAX_DIPOLE));
@@ -641,7 +641,10 @@ fn assert_scalar_channel_bits(name: &str, a: &[f64], b: &[f64]) {
     }
 }
 
-fn assert_responses_bit_identical(first: &AocsSimulationResponse, second: &AocsSimulationResponse) {
+fn assert_responses_bit_identical(
+    first: &AocsComponentRunResponse,
+    second: &AocsComponentRunResponse,
+) {
     let (va, vb) = (&first.telemetry, &second.telemetry);
     assert_scalar_channel_bits("times_s", &va.times_s, &vb.times_s);
     assert_quat_channel_bits("q_true_bi", &va.q_true_bi, &vb.q_true_bi);

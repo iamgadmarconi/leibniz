@@ -723,9 +723,9 @@ mod tests {
     use super::*;
     use crate::{
         adcs::{
-            AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
-            EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
-            SensorSuiteSpec, WheelAllocatorConfig,
+            AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec,
+            ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
+            PdGains, SensorSuiteSpec, WheelAllocatorConfig,
         },
         dynamics::{
             attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
@@ -940,7 +940,7 @@ mod tests {
             .collect()
     }
 
-    fn adcs_request(tick_count: usize) -> AocsSimulationRequest {
+    fn adcs_request(tick_count: usize) -> AocsComponentRunRequest {
         let actuators = ActuatorSuiteSpec {
             reaction_wheels: adcs_reaction_wheels(),
             magnetorquers: Vec::new(),
@@ -948,7 +948,7 @@ mod tests {
             rcs: None,
             cmgs: Vec::new(),
         };
-        AocsSimulationRequest {
+        AocsComponentRunRequest {
             rigid_body: RigidBodySpec {
                 mass_properties: adcs_mass_properties(),
                 layout: RigidBodyLayout::new(false, false, 3, 0)
@@ -986,7 +986,7 @@ mod tests {
             allocator: WheelAllocatorConfig {
                 null_space_unload_per_s: 0.0,
             },
-            integrator: AocsSimulationRequest::default_integrator(),
+            integrator: AocsComponentRunRequest::default_integrator(),
             slew: None,
             cmg_allocator: None,
             momentum_manager: None,
@@ -1026,7 +1026,7 @@ mod tests {
             allocator: WheelAllocatorConfig {
                 null_space_unload_per_s: 0.0,
             },
-            integrator: AocsSimulationRequest::default_integrator(),
+            integrator: AocsComponentRunRequest::default_integrator(),
             slew: None,
             cmg_allocator: None,
             momentum_manager: None,
@@ -1061,7 +1061,7 @@ mod tests {
             allocator: WheelAllocatorConfig {
                 null_space_unload_per_s: 0.0,
             },
-            integrator: AocsSimulationRequest::default_integrator(),
+            integrator: AocsComponentRunRequest::default_integrator(),
             slew: None,
             cmg_allocator: None,
             momentum_manager: None,
@@ -1298,14 +1298,14 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("canonical ADCS simulation should run");
+        let run = SimulationService::run(spec, ctx).expect("canonical ADCS component should run");
 
         let sat = run
             .spacecraft_by_id("sat-1")
             .expect("sat-1 result should be present");
         assert!(sat.trajectory().is_none());
         let adcs = sat
-            .component_payload::<AocsSimulationResponse>("adcs")
+            .component_payload::<AocsComponentRunResponse>("adcs")
             .expect("sat-1 should include ADCS output");
         assert_eq!(adcs.telemetry.times_s.len(), 61);
         assert_eq!(adcs.telemetry.wheel_count, 3);
@@ -1517,7 +1517,7 @@ mod tests {
         assert_eq!(adcs_output.kind(), ComponentKind::Adcs);
         assert_eq!(adcs_output.channel(), StateChannel::Attitude);
         assert!(
-            adcs_output.payload::<AocsSimulationResponse>().is_some(),
+            adcs_output.payload::<AocsComponentRunResponse>().is_some(),
             "ADCS component output should carry an AOCS payload, got {}",
             adcs_output.payload_type_name()
         );
@@ -1538,16 +1538,16 @@ mod tests {
         assert_eq!(stored_adcs_output.component_id(), "adcs");
         assert!(
             stored_adcs_output
-                .payload::<AocsSimulationResponse>()
+                .payload::<AocsComponentRunResponse>()
                 .is_some()
         );
         let adcs_via_generic = sat_1
-            .component_payload::<AocsSimulationResponse>("adcs")
+            .component_payload::<AocsComponentRunResponse>("adcs")
             .expect("ADCS output should be available through generic component payload lookup");
         assert!(
             sat_1
                 .state()
-                .component_payload::<AocsSimulationResponse>("missing")
+                .component_payload::<AocsComponentRunResponse>("missing")
                 .is_none()
         );
         assert_eq!(adcs_via_generic.telemetry.len(), 61);
@@ -1672,7 +1672,7 @@ mod tests {
         assert_eq!(object_state_samples[0].time_s, 0.0);
         assert_eq!(object_state_samples[60].time_s, 60.0);
         let adcs = sat
-            .component_payload::<AocsSimulationResponse>("adcs")
+            .component_payload::<AocsComponentRunResponse>("adcs")
             .expect("sat-adcs-only should include ADCS output");
         assert_eq!(adcs.telemetry.len(), 61);
         assert_eq!(adcs.nav.times_s.len(), 60);

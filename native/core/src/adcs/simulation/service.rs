@@ -34,7 +34,7 @@ use nalgebra::{Cholesky, SMatrix, SVector};
 
 use super::{
     nav_telemetry::{NavCovarianceRow, NavTelemetry, NavTelemetryRecorder},
-    request::{AocsSimulationRequest, EstimatorConfig},
+    request::{AocsComponentRunRequest, EstimatorConfig},
     telemetry::AocsTelemetryRecorder,
 };
 #[cfg(test)]
@@ -95,9 +95,9 @@ type NavMat6 = SMatrix<f64, 6, 6>;
 type NavVec6 = SVector<f64, 6>;
 const AUTHORITATIVE_STATE_TIME_TOL_S: f64 = 1.0e-9;
 
-/// Closed-loop simulation response.
+/// Closed-loop ADCS component-run response.
 #[derive(Debug, Clone)]
-pub struct AocsSimulationResponse {
+pub struct AocsComponentRunResponse {
     /// Recorded telemetry (frozen SoA contract, `analysis/adcs` — the
     /// frozen FSW-analysis seam).
     pub telemetry: AdcsTelemetryView,
@@ -399,7 +399,7 @@ impl AocsLaneRuntime {
     }
 
     /// Finish after all ticks and emit the frozen ADCS response.
-    pub fn finish(mut self) -> LeibnizResult<AocsSimulationResponse> {
+    pub fn finish(mut self) -> LeibnizResult<AocsComponentRunResponse> {
         if self.next_tick_index != self.tick_count {
             return Err(LeibnizError::runtime(format!(
                 "aocs runtime finish called after {} of {} ticks",
@@ -425,7 +425,7 @@ impl AocsLaneRuntime {
         let telemetry = self.recorder.finish()?;
         let nav = self.nav_recorder.finish()?;
 
-        Ok(AocsSimulationResponse {
+        Ok(AocsComponentRunResponse {
             telemetry,
             final_state_flat: self.state,
             t_final_s,
@@ -440,7 +440,7 @@ impl AocsLaneRuntime {
         mut self,
         state: &[f64],
         time_s: f64,
-    ) -> LeibnizResult<AocsSimulationResponse> {
+    ) -> LeibnizResult<AocsComponentRunResponse> {
         let t_final_s = self.t_start_s + self.tick_count as f64 * self.control_dt_s;
         if (time_s - t_final_s).abs() > AUTHORITATIVE_STATE_TIME_TOL_S {
             return Err(LeibnizError::runtime(format!(
@@ -455,7 +455,7 @@ impl AocsLaneRuntime {
 
     /// Run all remaining ticks and finish.
     #[cfg(test)]
-    pub fn run_to_response(mut self) -> LeibnizResult<AocsSimulationResponse> {
+    pub fn run_to_response(mut self) -> LeibnizResult<AocsComponentRunResponse> {
         while self.advance_next_tick()? {}
         self.finish()
     }
@@ -468,8 +468,8 @@ impl AocsComponentCompiler {
     /// Test helper: validate, prepare, and run a request through the lane runtime.
     #[cfg(test)]
     pub fn run_request_for_test(
-        request: AocsSimulationRequest,
-    ) -> LeibnizResult<AocsSimulationResponse> {
+        request: AocsComponentRunRequest,
+    ) -> LeibnizResult<AocsComponentRunResponse> {
         run_observed("adcs.simulate", || {
             let validated = request.validate()?;
             let prepared = Self::prepare(validated)?;
@@ -487,9 +487,9 @@ impl AocsComponentCompiler {
     /// in the test metrics exactly like built-in-controller runs.
     #[cfg(test)]
     pub fn run_request_with_controller_for_test(
-        request: AocsSimulationRequest,
+        request: AocsComponentRunRequest,
         controller: Box<dyn AttitudeController>,
-    ) -> LeibnizResult<AocsSimulationResponse> {
+    ) -> LeibnizResult<AocsComponentRunResponse> {
         run_observed("adcs.simulate", || {
             let validated = request.validate()?;
             let prepared = Self::prepare(validated)?.with_controller_override(controller);
@@ -499,7 +499,7 @@ impl AocsComponentCompiler {
 
     /// Compile a validated request into a prepared ADCS component run.
     pub fn prepare(
-        validated: Validated<AocsSimulationRequest>,
+        validated: Validated<AocsComponentRunRequest>,
     ) -> LeibnizResult<PreparedAocsComponentRun> {
         let request = validated.into_inner();
         let layout = request.rigid_body.layout;
@@ -639,7 +639,7 @@ impl AocsComponentCompiler {
     #[cfg(test)]
     pub fn run_prepared_for_test(
         prepared: PreparedAocsComponentRun,
-    ) -> LeibnizResult<AocsSimulationResponse> {
+    ) -> LeibnizResult<AocsComponentRunResponse> {
         AocsLaneRuntime::new(prepared)?.run_to_response()
     }
 }
@@ -1048,7 +1048,7 @@ mod tests {
 
     const MU_EARTH_KM3_S2: f64 = 398600.4418;
 
-    fn request(tick_count: usize) -> AocsSimulationRequest {
+    fn request(tick_count: usize) -> AocsComponentRunRequest {
         let mass_properties = MassProperties::new(
             [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
             [0.0; 3],
@@ -1069,7 +1069,7 @@ mod tests {
             rcs: None,
             cmgs: Vec::new(),
         };
-        AocsSimulationRequest {
+        AocsComponentRunRequest {
             rigid_body: RigidBodySpec {
                 mass_properties,
                 layout: RigidBodyLayout::new(false, false, 3, 0).expect("layout builds"),
@@ -1106,7 +1106,7 @@ mod tests {
             allocator: WheelAllocatorConfig {
                 null_space_unload_per_s: 0.0,
             },
-            integrator: AocsSimulationRequest::default_integrator(),
+            integrator: AocsComponentRunRequest::default_integrator(),
             slew: None,
             cmg_allocator: None,
             momentum_manager: None,

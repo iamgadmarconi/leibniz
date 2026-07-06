@@ -58,6 +58,6 @@ pub use sensors::{
     SunSensor, build_aocs_environment, build_sensor_suite,
 };
 pub use simulation::{
-    AocsSimulationRequest, AocsSimulationResponse, CoupledTruthConfig, EstimatorConfig,
+    AocsComponentRunRequest, AocsComponentRunResponse, CoupledTruthConfig, EstimatorConfig,
     NavTelemetry,
 };

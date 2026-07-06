@@ -1,8 +1,8 @@
 //! AOCS component-kernel request (M4/M5/M6).
 //!
-//! `AocsSimulationRequest` is retained as the public Rust compatibility name,
-//! but it no longer denotes a separate public simulation engine. DTO lowering
-//! and the unified simulation API compile it into an ADCS component lane.
+//! `AocsComponentRunRequest` is the public Rust request for the ADCS component
+//! kernel. DTO lowering and the unified simulation API compile it into an ADCS
+//! component lane.
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; translational km, km/s; rotational SI units (rad,
@@ -51,7 +51,7 @@ const MAX_SENSOR_DIVISOR: f64 = 1_000_000.0;
 
 /// Validated executable input for one closed-loop ADCS component run.
 #[derive(Debug, Clone)]
-pub struct AocsSimulationRequest {
+pub struct AocsComponentRunRequest {
     /// Rigid-body truth dynamics spec (attitude-only layout).
     pub rigid_body: RigidBodySpec,
     /// Initial body-to-inertial quaternion, scalar-first Hamilton.
@@ -156,7 +156,7 @@ impl CoupledTruthConfig {
     }
 }
 
-impl AocsSimulationRequest {
+impl AocsComponentRunRequest {
     /// Default truth-segment integrator configuration: the plan-frozen
     /// DOP853 values mirrored from `tests/attitude_actuators_m3.rs`.
     pub fn default_integrator() -> IntegratorConfig {
@@ -207,7 +207,7 @@ impl EstimatorConfig {
 ///   magnetometer pair with the paired environment fields).
 ///
 /// `label` names the owning request in the error messages ("aocs
-/// simulation request" / "rpo simulation request"). Enforcing these at
+/// simulation request" / "rpo component-run request"). Enforcing these at
 /// BOTH request boundaries keeps validate/run parity: everything the FSW
 /// pipeline assembly rejects at prepare is rejected at validate.
 pub(crate) fn validate_fsw_cadence_rules(
@@ -332,7 +332,7 @@ pub(crate) fn validate_fsw_cadence_rules(
     Ok(())
 }
 
-impl Validatable for AocsSimulationRequest {
+impl Validatable for AocsComponentRunRequest {
     fn validate(self) -> LeibnizResult<Validated<Self>> {
         // Structural spec validation first: layout/suite wheel- and
         // CMG-count agreement and the coupled-xor-reference-orbit rule are
@@ -345,14 +345,14 @@ impl Validatable for AocsSimulationRequest {
         match (&self.coupled, self.rigid_body.layout.coupled()) {
             (None, true) => {
                 return Err(LeibnizError::validation(
-                    "aocs simulation request: a coupled rigid_body.layout \
+                    "aocs component-run request: a coupled rigid_body.layout \
                      requires a coupled truth config (request.coupled) — the \
                      translational base needs mu and an initial r0/v0 state",
                 ));
             }
             (Some(_), false) => {
                 return Err(LeibnizError::validation(
-                    "aocs simulation request: request.coupled requires a \
+                    "aocs component-run request: request.coupled requires a \
                      coupled rigid_body.layout — attitude-only truth samples \
                      the reference orbit instead",
                 ));
@@ -363,7 +363,7 @@ impl Validatable for AocsSimulationRequest {
             coupled.validate()?;
             if coupled.mass0_kg.is_some() != self.rigid_body.layout.has_mass() {
                 return Err(LeibnizError::validation(format!(
-                    "aocs simulation request: coupled.mass0_kg must be Some \
+                    "aocs component-run request: coupled.mass0_kg must be Some \
                      exactly when the layout carries a mass state (layout \
                      has_mass = {}, mass0_kg = {:?})",
                     self.rigid_body.layout.has_mass(),
@@ -374,7 +374,7 @@ impl Validatable for AocsSimulationRequest {
 
         let Some(actuators) = self.rigid_body.actuators.as_ref() else {
             return Err(LeibnizError::validation(
-                "aocs simulation request: rigid_body.actuators must declare an \
+                "aocs component-run request: rigid_body.actuators must declare an \
                  actuator suite (three-axis closed-loop control needs at least \
                  3 reaction wheels, or at least 3 CMGs with cmg_allocator)",
             ));
@@ -387,7 +387,7 @@ impl Validatable for AocsSimulationRequest {
             let gimbal_count = self.rigid_body.layout.gimbal_count();
             if gimbal_count < 3 {
                 return Err(LeibnizError::validation(format!(
-                    "aocs simulation request: cmg_allocator requires a layout \
+                    "aocs component-run request: cmg_allocator requires a layout \
                      with at least 3 gimbal states backed by a matching CMG \
                      suite (got gimbal_count {gimbal_count}); wheel-only \
                      layouts use the wheel pseudoinverse primary \
@@ -398,7 +398,7 @@ impl Validatable for AocsSimulationRequest {
             let wheel_count = actuators.reaction_wheels.len();
             if wheel_count < 3 {
                 return Err(LeibnizError::validation(format!(
-                    "aocs simulation request: rigid_body.actuators must declare at \
+                    "aocs component-run request: rigid_body.actuators must declare at \
                      least 3 reaction wheels for three-axis closed-loop control \
                      (got {wheel_count})",
                 )));
@@ -414,7 +414,7 @@ impl Validatable for AocsSimulationRequest {
         let mtq_count = actuators.magnetorquers.len();
         if mtq_count > 0 && mtq_count < 3 {
             return Err(LeibnizError::validation(format!(
-                "aocs simulation request: rigid_body.actuators.magnetorquers \
+                "aocs component-run request: rigid_body.actuators.magnetorquers \
                  declares {mtq_count} magnetorquer(s), but three-axis dipole \
                  allocation needs at least 3 devices spanning three axes — \
                  declare at least 3 magnetorquers or none",
@@ -428,7 +428,7 @@ impl Validatable for AocsSimulationRequest {
             && !self.rigid_body.layout.has_mass()
         {
             return Err(LeibnizError::validation(
-                "aocs simulation request: an RCS suite under coupled truth \
+                "aocs component-run request: an RCS suite under coupled truth \
                  requires has_mass == true on the rigid-body layout (the live \
                  mass state divides the RCS force and integrates the mass \
                  flow)",
@@ -438,7 +438,7 @@ impl Validatable for AocsSimulationRequest {
         for torque in &self.rigid_body.torques {
             if matches!(torque, TorqueModelConfig::Srp { .. }) {
                 return Err(LeibnizError::validation(
-                    "aocs simulation request: rigid_body.torques must not contain \
+                    "aocs component-run request: rigid_body.torques must not contain \
                      the Srp variant — SRP torque needs a resolved environment, \
                      and that plumbing is deferred to a later \
                      environment-resolution milestone (GravityGradient, \
@@ -449,33 +449,33 @@ impl Validatable for AocsSimulationRequest {
 
         if !self.q0_bi.iter().all(|component| component.is_finite()) {
             return Err(LeibnizError::validation(
-                "aocs simulation request: q0_bi components must be finite",
+                "aocs component-run request: q0_bi components must be finite",
             ));
         }
         if (quat_norm(self.q0_bi) - 1.0).abs() > UNIT_QUAT_TOL {
             return Err(LeibnizError::validation(format!(
-                "aocs simulation request: q0_bi must have unit norm within \
+                "aocs component-run request: q0_bi must have unit norm within \
                  {UNIT_QUAT_TOL:e} (got norm {})",
                 quat_norm(self.q0_bi),
             )));
         }
         if !is_finite_vec3(self.omega0_b_rad_s) {
             return Err(LeibnizError::validation(
-                "aocs simulation request: omega0_b_rad_s components must be finite",
+                "aocs component-run request: omega0_b_rad_s components must be finite",
             ));
         }
 
         let layout_wheel_count = self.rigid_body.layout.wheel_count();
         if self.wheel_momenta0_nms.len() != layout_wheel_count {
             return Err(LeibnizError::validation(format!(
-                "aocs simulation request: wheel_momenta0_nms length {} does not \
+                "aocs component-run request: wheel_momenta0_nms length {} does not \
                  match the layout wheel count {layout_wheel_count}",
                 self.wheel_momenta0_nms.len(),
             )));
         }
         require_all_finite(
             &self.wheel_momenta0_nms,
-            "aocs simulation request wheel_momenta0_nms",
+            "aocs component-run request wheel_momenta0_nms",
         )?;
         // Initial wheel momenta must respect each wheel's momentum limit:
         // the truth dynamics zeroes motor torque commanded into a saturated
@@ -492,7 +492,7 @@ impl Validatable for AocsSimulationRequest {
         {
             if momentum.abs() > wheel.max_momentum_nms() {
                 return Err(LeibnizError::validation(format!(
-                    "aocs simulation request: wheel_momenta0_nms[{index}] = \
+                    "aocs component-run request: wheel_momenta0_nms[{index}] = \
                      {momentum} N*m*s exceeds the max_momentum_nms {} of \
                      wheel '{}' — the wheel would be saturated from tick 0 \
                      (truth applies zero motor torque while telemetry \
@@ -503,17 +503,17 @@ impl Validatable for AocsSimulationRequest {
             }
         }
 
-        require_finite(self.t_start_s, "aocs simulation request t_start_s")?;
-        require_positive_finite(self.control_dt_s, "aocs simulation request control_dt_s")?;
+        require_finite(self.t_start_s, "aocs component-run request t_start_s")?;
+        require_positive_finite(self.control_dt_s, "aocs component-run request control_dt_s")?;
 
         if self.tick_count < 1 {
             return Err(LeibnizError::validation(
-                "aocs simulation request: tick_count must be at least 1",
+                "aocs component-run request: tick_count must be at least 1",
             ));
         }
         if self.tick_count > MAX_ZOH_COMMAND_TICKS {
             return Err(LeibnizError::validation(format!(
-                "aocs simulation request: tick_count {} exceeds the supported \
+                "aocs component-run request: tick_count {} exceeds the supported \
                  limit of {MAX_ZOH_COMMAND_TICKS} (every tick becomes one truth \
                  integration segment)",
                 self.tick_count,
@@ -532,7 +532,7 @@ impl Validatable for AocsSimulationRequest {
         let t_end_s = self.t_start_s + self.tick_count as f64 * self.control_dt_s;
         if !t_end_s.is_finite() {
             return Err(LeibnizError::validation(format!(
-                "aocs simulation request: t_start_s + tick_count * \
+                "aocs component-run request: t_start_s + tick_count * \
                  control_dt_s overflows f64 (t_start_s {}, control_dt_s {}, \
                  tick_count {})",
                 self.t_start_s, self.control_dt_s, self.tick_count,
@@ -542,7 +542,7 @@ impl Validatable for AocsSimulationRequest {
         let min_resolvable_dt_s = 4.0 * f64::EPSILON * grid_scale;
         if self.control_dt_s <= min_resolvable_dt_s {
             return Err(LeibnizError::validation(format!(
-                "aocs simulation request: control_dt_s = {} s is at or below \
+                "aocs component-run request: control_dt_s = {} s is at or below \
                  the f64 time-grid resolution for this epoch (grid times \
                  reach |t| = {grid_scale} s, requiring control_dt_s > \
                  {min_resolvable_dt_s:e} s): consecutive control-tick times \
@@ -553,7 +553,7 @@ impl Validatable for AocsSimulationRequest {
 
         if self.guidance.first_start_s() > self.t_start_s {
             return Err(LeibnizError::validation(format!(
-                "aocs simulation request: guidance timeline first start {} s is \
+                "aocs component-run request: guidance timeline first start {} s is \
                  after t_start_s {} s — a guidance mode must be active at every \
                  control tick",
                 self.guidance.first_start_s(),
@@ -573,14 +573,14 @@ impl Validatable for AocsSimulationRequest {
             &self.estimator,
             &self.environment,
             self.control_dt_s,
-            "aocs simulation request",
+            "aocs component-run request",
         )?;
 
         // Sensor/environment pairings: the FSW sensor models read their
         // reference vectors from the environment facade.
         if !self.sensors.magnetometers.is_empty() && self.environment.magnetic_field.is_none() {
             return Err(LeibnizError::validation(
-                "aocs simulation request: the sensor suite declares \
+                "aocs component-run request: the sensor suite declares \
                  magnetometer(s) but environment.magnetic_field is None — \
                  the magnetometer model needs the environment's reference \
                  field",
@@ -588,7 +588,7 @@ impl Validatable for AocsSimulationRequest {
         }
         if !self.sensors.sun_sensors.is_empty() && self.environment.sun.is_none() {
             return Err(LeibnizError::validation(
-                "aocs simulation request: the sensor suite declares sun \
+                "aocs component-run request: the sensor suite declares sun \
                  sensor(s) but environment.sun is None — the sun sensor \
                  model needs the environment's sun direction",
             ));
@@ -609,7 +609,7 @@ impl Validatable for AocsSimulationRequest {
             momentum_manager.validate()?;
             if actuators.reaction_wheels.is_empty() {
                 return Err(LeibnizError::validation(
-                    "aocs simulation request: momentum_manager requires a \
+                    "aocs component-run request: momentum_manager requires a \
                      non-empty reaction-wheel suite (there is no wheel \
                      momentum to manage)",
                 ));
@@ -620,7 +620,7 @@ impl Validatable for AocsSimulationRequest {
             let rcs_authority = momentum_manager.rcs.is_some() && actuators.rcs.is_some();
             if !(mtq_authority || rcs_authority) {
                 return Err(LeibnizError::validation(
-                    "aocs simulation request: momentum_manager has no \
+                    "aocs component-run request: momentum_manager has no \
                      desaturation authority — declare either the MTQ path \
                      (k_mtq_per_s > 0, magnetorquers in the actuator suite, \
                      AND environment.magnetic_field) or the RCS path (an rcs \
@@ -635,7 +635,7 @@ impl Validatable for AocsSimulationRequest {
             // (which prepare() builds only from suite magnetorquers).
             if momentum_manager.k_mtq_per_s > 0.0 && actuators.magnetorquers.is_empty() {
                 return Err(LeibnizError::validation(format!(
-                    "aocs simulation request: momentum_manager.k_mtq_per_s = \
+                    "aocs component-run request: momentum_manager.k_mtq_per_s = \
                      {} is above 0 but the actuator suite declares no \
                      magnetorquers — the staged desaturation dipole would \
                      have no MTQ allocator to realize it (set k_mtq_per_s \
@@ -655,7 +655,7 @@ impl Validatable for AocsSimulationRequest {
                 match actuators.rcs.as_ref() {
                     None => {
                         return Err(LeibnizError::validation(
-                            "aocs simulation request: momentum_manager.rcs is \
+                            "aocs component-run request: momentum_manager.rcs is \
                              configured but rigid_body.actuators.rcs is None \
                              — the staged RCS desaturation torque needs an \
                              RCS suite to allocate onto",
@@ -665,7 +665,7 @@ impl Validatable for AocsSimulationRequest {
                         let thruster_count = system.thrusters().len();
                         if thruster_count < 3 {
                             return Err(LeibnizError::validation(format!(
-                                "aocs simulation request: momentum_manager.rcs \
+                                "aocs component-run request: momentum_manager.rcs \
                                  requires at least 3 RCS thrusters for \
                                  three-axis torque allocation \
                                  (rigid_body.actuators.rcs declares \
@@ -684,14 +684,14 @@ impl Validatable for AocsSimulationRequest {
         if matches!(self.controller, ControllerConfig::Bdot { .. }) {
             if self.environment.magnetic_field.is_none() {
                 return Err(LeibnizError::validation(
-                    "aocs simulation request: ControllerConfig::Bdot requires \
+                    "aocs component-run request: ControllerConfig::Bdot requires \
                      environment.magnetic_field — the pipeline derives the \
                      controller's b_field_b_t from the AOCS environment",
                 ));
             }
             if actuators.magnetorquers.is_empty() {
                 return Err(LeibnizError::validation(
-                    "aocs simulation request: ControllerConfig::Bdot requires \
+                    "aocs component-run request: ControllerConfig::Bdot requires \
                      at least one magnetorquer in the actuator suite (its \
                      dipole command must be realizable)",
                 ));
@@ -711,7 +711,7 @@ impl Validatable for AocsSimulationRequest {
             && actuators.magnetorquers.is_empty()
         {
             return Err(LeibnizError::validation(
-                "aocs simulation request: a Scripted controller with output \
+                "aocs component-run request: a Scripted controller with output \
                  Dipole requires at least one magnetorquer in the actuator \
                  suite (its dipole command must be realizable by an MTQ \
                  allocator)",
@@ -728,7 +728,7 @@ impl Validatable for AocsSimulationRequest {
                 .any(|entry| matches!(entry.mode, GuidanceModeConfig::SunPointing { .. }))
         {
             return Err(LeibnizError::validation(
-                "aocs simulation request: the guidance timeline contains a \
+                "aocs component-run request: the guidance timeline contains a \
                  SunPointing mode but environment.sun is None — sun-pointing \
                  guidance needs the environment's sun direction",
             ));
@@ -747,7 +747,7 @@ impl Validatable for AocsSimulationRequest {
         let unload_per_tick = self.allocator.null_space_unload_per_s * self.control_dt_s;
         if unload_per_tick >= 2.0 {
             return Err(LeibnizError::validation(format!(
-                "aocs simulation request: null_space_unload_per_s ({} 1/s) \
+                "aocs component-run request: null_space_unload_per_s ({} 1/s) \
                  times control_dt_s ({} s) is {unload_per_tick}, but the \
                  discrete null-space momentum update (1 - k*dt) h bleeds \
                  momentum only for k*dt < 2 — at or above 2 the unload term \
@@ -767,7 +767,7 @@ impl Validatable for AocsSimulationRequest {
             let leak_per_tick = config.integral_leak_per_s * self.control_dt_s;
             if leak_per_tick >= 2.0 {
                 return Err(LeibnizError::validation(format!(
-                    "aocs simulation request: the scripted controller's \
+                    "aocs component-run request: the scripted controller's \
                      integral_leak_per_s ({} 1/s) times control_dt_s ({} s) \
                      is {leak_per_tick}, but the discrete integral update \
                      (1 - leak*dt) i + e*dt bleeds the stored integral only \
@@ -869,8 +869,8 @@ mod tests {
         .expect("timeline builds")
     }
 
-    fn base_request() -> AocsSimulationRequest {
-        AocsSimulationRequest {
+    fn base_request() -> AocsComponentRunRequest {
+        AocsComponentRunRequest {
             rigid_body: rigid_body(3),
             q0_bi: QUAT_IDENTITY,
             omega0_b_rad_s: [0.0; 3],
@@ -891,7 +891,7 @@ mod tests {
             allocator: WheelAllocatorConfig {
                 null_space_unload_per_s: 0.0,
             },
-            integrator: AocsSimulationRequest::default_integrator(),
+            integrator: AocsComponentRunRequest::default_integrator(),
             slew: None,
             cmg_allocator: None,
             momentum_manager: None,
@@ -902,7 +902,7 @@ mod tests {
 
     /// Assert the request is rejected with a validation error whose message
     /// contains every needle.
-    fn expect_validation_containing(request: AocsSimulationRequest, needles: &[&str]) {
+    fn expect_validation_containing(request: AocsComponentRunRequest, needles: &[&str]) {
         let err = match request.validate() {
             Ok(_) => panic!("request must be rejected"),
             Err(err) => err,
@@ -936,7 +936,7 @@ mod tests {
     }
 
     /// Base request reshaped onto a coupled layout (no reference orbit).
-    fn coupled_request(has_mass: bool, mass0_kg: Option<f64>) -> AocsSimulationRequest {
+    fn coupled_request(has_mass: bool, mass0_kg: Option<f64>) -> AocsComponentRunRequest {
         let mut request = base_request();
         request.rigid_body.layout =
             RigidBodyLayout::new(true, has_mass, 3, 0).expect("coupled layout builds");

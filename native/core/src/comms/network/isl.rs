@@ -1,4 +1,4 @@
-//! `IslSimulationService` (N2, application layer): the 2-spacecraft ISL
+//! `IslDataFlowService` (N2, application layer): the 2-spacecraft ISL
 //! point-to-point simulation — a directed crosslink channel between two
 //! caller-named spacecraft nodes. Bridges the C5
 //! `CrosslinkContactService` per present direction (whose windows
@@ -120,11 +120,11 @@ pub struct IslChannelRequest {
 
 /// Validated-input request for one 2-spacecraft ISL simulation (at
 /// least one direction present; the validation rules are FROZEN on
-/// [`IslSimulationRequest::validate`]).
+/// [`IslDataFlowRequest::validate`]).
 ///
 /// SCAFFOLD-FROZEN N2 shape (owner: P3-isl-sim-service).
 #[derive(Debug, Clone)]
-pub struct IslSimulationRequest {
+pub struct IslDataFlowRequest {
     /// Caller-chosen id of spacecraft node A (non-empty; distinct from
     /// `node_b`).
     pub node_a: String,
@@ -148,7 +148,7 @@ pub struct IslSimulationRequest {
     pub overhead_efficiency: f64,
 }
 
-impl Validatable for IslSimulationRequest {
+impl Validatable for IslDataFlowRequest {
     /// Validate the request (every rejection names the field,
     /// `LeibnizError::validation`).
     ///
@@ -279,7 +279,7 @@ impl Validatable for IslSimulationRequest {
 }
 
 /// Per-slot validation (rule (d) of
-/// [`IslSimulationRequest::validate`]): the embedded crosslink request
+/// [`IslDataFlowRequest::validate`]): the embedded crosslink request
 /// at its own `Validatable` boundary, the generation profile, both
 /// buffer specs (defense in depth — the fields are public), and the C6
 /// schedule rule (g) verbatim, every rejection naming `<slot>.<field>`.
@@ -360,7 +360,7 @@ pub struct IslDirectionReport {
 ///
 /// SCAFFOLD-FROZEN N2 shape (owner: P3-isl-sim-service).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IslSimulationSummary {
+pub struct IslDataFlowSummary {
     /// A-to-B totals, when that direction was present.
     pub a_to_b: Option<DirectedFlowTotals>,
     /// B-to-A totals, when that direction was present.
@@ -374,7 +374,7 @@ pub struct IslSimulationSummary {
 ///
 /// SCAFFOLD-FROZEN N2 shape (owner: P3-isl-sim-service).
 #[derive(Debug, Clone, PartialEq)]
-pub struct IslSimulationResponse {
+pub struct IslDataFlowResponse {
     /// Shared sim grid times, absolute TDB `et` seconds
     /// (`start + i * dt` as the PRODUCT).
     pub times_s: Vec<f64>,
@@ -383,7 +383,7 @@ pub struct IslSimulationResponse {
     /// B-to-A report, when that direction was present.
     pub b_to_a: Option<IslDirectionReport>,
     /// Scalar summary of the run.
-    pub summary: IslSimulationSummary,
+    pub summary: IslDataFlowSummary,
 }
 
 /// Per-direction data prepared BEFORE the flow march: the RAW C5
@@ -422,7 +422,7 @@ impl PreparedDirection {
 }
 
 /// Lower one direction onto the shared grid (steps 2-5 of
-/// [`IslSimulationService::simulate`]): run the C5 crosslink engine,
+/// [`IslDataFlowService::simulate`]): run the C5 crosslink engine,
 /// check the grid contract, compose the C8 schedule gate windows, build
 /// the [`DirectedChannel`] via `channel_from_crosslink` (capacity from
 /// the existing C5/C4 chain — never reimplemented), and take the
@@ -502,7 +502,7 @@ fn prepare_direction(
 
 /// Assemble one direction's report and totals from its prepared data
 /// and marched series (step 7 of
-/// [`IslSimulationService::simulate`]): totals read the LAST
+/// [`IslDataFlowService::simulate`]): totals read the LAST
 /// state-at-sample entries (exact integer bits), `pass_count` counts
 /// the RAW windows.
 fn assemble_direction(
@@ -539,9 +539,9 @@ fn assemble_direction(
 /// Application service: per-direction C5 crosslink contact search,
 /// directed-channel lowering, then ONE integer-bit labeled pair flow
 /// march.
-pub struct IslSimulationService;
+pub struct IslDataFlowService;
 
-impl IslSimulationService {
+impl IslDataFlowService {
     /// Run one 2-spacecraft ISL simulation over the requested crosslink
     /// contacts, wrapped in `run_observed("comms.network.isl.simulate")`.
     ///
@@ -586,9 +586,9 @@ impl IslSimulationService {
     /// grid-contract violations, channel-lowering errors, and
     /// flow-march errors all propagate loudly.
     pub fn simulate(
-        request: IslSimulationRequest,
+        request: IslDataFlowRequest,
         ctx: Context<'_>,
-    ) -> LeibnizResult<IslSimulationResponse> {
+    ) -> LeibnizResult<IslDataFlowResponse> {
         run_observed("comms.network.isl.simulate", || {
             // (1) Validate and destructure; derive the shared sim grid
             //     scalars (the single-home grid-snap counter, never
@@ -596,7 +596,7 @@ impl IslSimulationService {
             //     and rule (e) makes the grid scalars identical when
             //     both are present, so either crosslink is the
             //     reference.
-            let IslSimulationRequest {
+            let IslDataFlowRequest {
                 node_a,
                 node_b,
                 a_to_b,
@@ -710,11 +710,11 @@ impl IslSimulationService {
             // frozen grid rule — never repeated addition).
             let times_s = (0..n).map(|i| start + i as f64 * dt).collect();
 
-            Ok(IslSimulationResponse {
+            Ok(IslDataFlowResponse {
                 times_s,
                 a_to_b: a_to_b_report,
                 b_to_a: b_to_a_report,
-                summary: IslSimulationSummary {
+                summary: IslDataFlowSummary {
                     a_to_b: a_to_b_totals,
                     b_to_a: b_to_a_totals,
                     sample_count: n,
@@ -899,8 +899,8 @@ mod tests {
         channel(true)
     }
 
-    fn both_request() -> IslSimulationRequest {
-        IslSimulationRequest {
+    fn both_request() -> IslDataFlowRequest {
+        IslDataFlowRequest {
             node_a: "sat-a".to_string(),
             node_b: "sat-b".to_string(),
             a_to_b: Some(a_to_b_channel()),
@@ -911,7 +911,7 @@ mod tests {
         }
     }
 
-    fn expect_rejects(request: IslSimulationRequest, needles: &[&str]) {
+    fn expect_rejects(request: IslDataFlowRequest, needles: &[&str]) {
         let err = request
             .validate()
             .expect_err("request should be rejected")
@@ -938,7 +938,7 @@ mod tests {
         // Both directions under half-duplex (share endpoints included;
         // downlink_share is read as the a_to_b share).
         for share in [0.0, 0.5, 1.0] {
-            let request = IslSimulationRequest {
+            let request = IslDataFlowRequest {
                 duplex: Duplex::HalfDuplex {
                     downlink_share: share,
                 },
@@ -950,13 +950,13 @@ mod tests {
         }
 
         // Single-direction FDD runs, either slot.
-        IslSimulationRequest {
+        IslDataFlowRequest {
             b_to_a: None,
             ..both_request()
         }
         .validate()
         .expect("a_to_b-only should validate");
-        IslSimulationRequest {
+        IslDataFlowRequest {
             a_to_b: None,
             ..both_request()
         }
@@ -967,7 +967,7 @@ mod tests {
         // (an empty schedule means the drain gate is never open).
         let mut b_to_a = b_to_a_channel();
         b_to_a.schedule = Some(Vec::new());
-        IslSimulationRequest {
+        IslDataFlowRequest {
             b_to_a: Some(b_to_a),
             sim_step_s: Some(15.0),
             ..both_request()
@@ -983,7 +983,7 @@ mod tests {
     #[test]
     fn at_least_one_direction_required() {
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 a_to_b: None,
                 b_to_a: None,
                 ..both_request()
@@ -999,7 +999,7 @@ mod tests {
             (None, Some(b_to_a_channel())),
         ] {
             expect_rejects(
-                IslSimulationRequest {
+                IslDataFlowRequest {
                     a_to_b,
                     b_to_a,
                     duplex: Duplex::HalfDuplex {
@@ -1016,7 +1016,7 @@ mod tests {
     fn duplex_share_rejections() {
         for share in [f64::NAN, -0.1, 1.1] {
             expect_rejects(
-                IslSimulationRequest {
+                IslDataFlowRequest {
                     duplex: Duplex::HalfDuplex {
                         downlink_share: share,
                     },
@@ -1031,14 +1031,14 @@ mod tests {
     fn node_id_rejections() {
         // Empty ids reject naming the slot.
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 node_a: String::new(),
                 ..both_request()
             },
             &["node_a", "non-empty"],
         );
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 node_b: String::new(),
                 ..both_request()
             },
@@ -1047,7 +1047,7 @@ mod tests {
 
         // Identical ids reject naming BOTH fields and the value.
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 node_a: "relay".to_string(),
                 node_b: "relay".to_string(),
                 ..both_request()
@@ -1063,7 +1063,7 @@ mod tests {
         let mut b_to_a = b_to_a_channel();
         b_to_a.crosslink.time_span = (0.0, 3000.0);
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 b_to_a: Some(b_to_a),
                 ..both_request()
             },
@@ -1074,7 +1074,7 @@ mod tests {
         let mut b_to_a = b_to_a_channel();
         b_to_a.crosslink.sample_step_s = 60.0;
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 b_to_a: Some(b_to_a),
                 ..both_request()
             },
@@ -1086,7 +1086,7 @@ mod tests {
     fn overhead_efficiency_rejections() {
         for value in [0.0, -0.5, 1.0 + 1e-9, f64::NAN, f64::INFINITY] {
             expect_rejects(
-                IslSimulationRequest {
+                IslDataFlowRequest {
                     overhead_efficiency: value,
                     ..both_request()
                 },
@@ -1099,7 +1099,7 @@ mod tests {
     fn sim_step_rejections() {
         for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             expect_rejects(
-                IslSimulationRequest {
+                IslDataFlowRequest {
                     sim_step_s: Some(value),
                     ..both_request()
                 },
@@ -1109,7 +1109,7 @@ mod tests {
         // The MAX_DATA_FLOW_SAMPLES cap over the shared span (6000 s at
         // 1 us is 6e9 samples).
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 sim_step_s: Some(1.0e-6),
                 ..both_request()
             },
@@ -1123,7 +1123,7 @@ mod tests {
         let mut b_to_a = b_to_a_channel();
         b_to_a.schedule = Some(vec![(0.0, 100.0), (f64::NAN, 200.0)]);
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 b_to_a: Some(b_to_a),
                 ..both_request()
             },
@@ -1134,7 +1134,7 @@ mod tests {
         let mut a_to_b = a_to_b_channel();
         a_to_b.schedule = Some(vec![(300.0, 300.0)]);
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 a_to_b: Some(a_to_b),
                 ..both_request()
             },
@@ -1148,7 +1148,7 @@ mod tests {
         let mut a_to_b = a_to_b_channel();
         a_to_b.generation = DataGenerationProfile::ConstantRate { rate_bps: -1.0 };
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 a_to_b: Some(a_to_b),
                 ..both_request()
             },
@@ -1163,7 +1163,7 @@ mod tests {
             initial_fill_bits: 20,
         };
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 b_to_a: Some(b_to_a),
                 ..both_request()
             },
@@ -1178,7 +1178,7 @@ mod tests {
         let mut a_to_b = a_to_b_channel();
         a_to_b.crosslink.closure_threshold_db = f64::NAN;
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 a_to_b: Some(a_to_b),
                 b_to_a: None,
                 ..both_request()
@@ -1191,7 +1191,7 @@ mod tests {
         let mut b_to_a = b_to_a_channel();
         b_to_a.crosslink.time_span = (0.0, 7000.0);
         expect_rejects(
-            IslSimulationRequest {
+            IslDataFlowRequest {
                 a_to_b: None,
                 b_to_a: Some(b_to_a),
                 ..both_request()

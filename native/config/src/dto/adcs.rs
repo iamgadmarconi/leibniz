@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, BdotConfig, CmgSteeringConfig,
+        AocsComponentRunRequest, AocsEnvironmentSpec, BdotConfig, CmgSteeringConfig,
         ControllerConfig, CoupledTruthConfig, EclipseSpec, EstimatorConfig, GuidanceModeConfig,
         InitialAttitude, LqrConfig, MekfConfig, ModeTimeline, ModeTimelineEntry,
         MomentumManagerConfig, PdGains, PidGains, RcsDesatConfig, ScriptedControllerConfig,
@@ -54,7 +54,7 @@ use crate::{
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct AdcsSimulationDto {
+pub struct AdcsComponentDto {
     /// Spacecraft description; the ADCS component requires the `attitude`
     /// subsystem block to be present.
     pub spacecraft: SpacecraftDto,
@@ -82,7 +82,7 @@ pub struct AdcsSimulationDto {
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct AdcsComponentDto {
+pub struct EmbeddedAdcsComponentDto {
     /// Truth-dynamics mode (attitude-only reference orbit or coupled
     /// orbit+attitude).
     pub truth: AdcsComponentTruthDto,
@@ -590,7 +590,7 @@ pub struct RunDto {
     /// Number of control ticks to run.
     pub tick_count: usize,
     /// Truth-segment integrator configuration; defaults to
-    /// `AocsSimulationRequest::default_integrator()` (dop853, rtol 1e-10,
+    /// `AocsComponentRunRequest::default_integrator()` (dop853, rtol 1e-10,
     /// atol 1e-12).
     #[serde(default)]
     pub integrator: Option<IntegratorConfigDto>,
@@ -1519,7 +1519,7 @@ pub(crate) fn optional_magnetic_field_into_core(
 /// component config. The parent simulation object's spacecraft and
 /// initial_state are the only hardware/state source.
 pub fn adcs_component_config_from_dto(
-    dto: AdcsComponentDto,
+    dto: EmbeddedAdcsComponentDto,
 ) -> Result<AdcsComponentConfig, CliError> {
     let truth = match &dto.truth {
         AdcsComponentTruthDto::AttitudeOnly { reference_orbit } => {
@@ -1568,7 +1568,7 @@ pub fn adcs_component_config_from_dto(
         Some(integrator) => {
             crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
         }
-        None => AocsSimulationRequest::default_integrator(),
+        None => AocsComponentRunRequest::default_integrator(),
     };
 
     Ok(AdcsComponentConfig::from_spacecraft(AdcsSpacecraftConfig {
@@ -1590,13 +1590,13 @@ pub fn adcs_component_config_from_dto(
     }))
 }
 
-/// Build a validated [`AocsSimulationRequest`] from an
-/// [`AdcsSimulationDto`].
+/// Build a validated [`AocsComponentRunRequest`] from an
+/// [`AdcsComponentDto`].
 ///
 /// Lowering only: the request's own `Validatable::validate` runs in the
 /// operation's validate/run paths; the unified simulation engine revalidates
 /// the ADCS component request while preparing its lane.
-pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationRequest, CliError> {
+pub fn adcs_request_from_dto(dto: AdcsComponentDto) -> Result<AocsComponentRunRequest, CliError> {
     // The spacecraft's physical properties lower through the core validated
     // constructor exactly as the unified simulation spacecraft lowering does:
     // the DTO house rule delegates ALL structural validation to core
@@ -1724,7 +1724,7 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
         Some(integrator) => {
             crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
         }
-        None => AocsSimulationRequest::default_integrator(),
+        None => AocsComponentRunRequest::default_integrator(),
     };
 
     let wheel_momenta0_nms = dto
@@ -1747,7 +1747,7 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
         }),
     };
 
-    Ok(AocsSimulationRequest {
+    Ok(AocsComponentRunRequest {
         rigid_body,
         q0_bi: dto.initial_state.q0_bi,
         omega0_b_rad_s: dto.initial_state.omega0_b_rad_s,
@@ -1775,8 +1775,8 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
 /// FROZEN signature — `native-python` compiles against it.
 pub fn adcs_request_from_value(
     spec: Value,
-) -> Result<native_core::adcs::AocsSimulationRequest, CliError> {
-    let dto: AdcsSimulationDto =
+) -> Result<native_core::adcs::AocsComponentRunRequest, CliError> {
+    let dto: AdcsComponentDto =
         serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
     adcs_request_from_dto(dto)
 }
@@ -1786,7 +1786,7 @@ pub fn adcs_request_from_value(
 /// FROZEN signature — `native-python` compiles against it.
 pub fn adcs_request_from_json(
     spec: &str,
-) -> Result<native_core::adcs::AocsSimulationRequest, CliError> {
+) -> Result<native_core::adcs::AocsComponentRunRequest, CliError> {
     let value: Value = serde_json::from_str(spec)?;
     adcs_request_from_value(value)
 }
@@ -1794,7 +1794,7 @@ pub fn adcs_request_from_json(
 /// Lower a JSON value ADCS component spec into a spacecraft-derived core
 /// component config.
 pub fn adcs_component_config_from_value(spec: Value) -> Result<AdcsComponentConfig, CliError> {
-    let dto: AdcsComponentDto =
+    let dto: EmbeddedAdcsComponentDto =
         serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
     adcs_component_config_from_dto(dto)
 }
@@ -1829,7 +1829,7 @@ mod tests {
 
     #[test]
     fn example_spec_deserializes_and_lowers_with_frozen_defaults() {
-        let dto: AdcsSimulationDto =
+        let dto: AdcsComponentDto =
             serde_json::from_value(example_spec()).expect("example spec deserializes");
         let request = adcs_request_from_dto(dto).expect("example spec lowers");
 
@@ -1855,8 +1855,8 @@ mod tests {
         assert_eq!(request.t_start_s, 0.0);
         assert_eq!(request.control_dt_s, 1.0);
 
-        // Integrator defaults equal AocsSimulationRequest::default_integrator.
-        let defaults = AocsSimulationRequest::default_integrator();
+        // Integrator defaults equal AocsComponentRunRequest::default_integrator.
+        let defaults = AocsComponentRunRequest::default_integrator();
         assert_eq!(request.integrator.method, IntegratorMethod::Dop853);
         assert_eq!(request.integrator.rtol, 1.0e-10);
         assert_eq!(request.integrator.atol, 1.0e-12);
@@ -1876,7 +1876,7 @@ mod tests {
         let mut spec = example_spec();
         spec["unexpected_key"] = json!(1.0);
         assert!(
-            serde_json::from_value::<AdcsSimulationDto>(spec).is_err(),
+            serde_json::from_value::<AdcsComponentDto>(spec).is_err(),
             "unknown top-level key must be rejected",
         );
 
@@ -1884,7 +1884,7 @@ mod tests {
         let mut spec = example_spec();
         spec["initial_state"]["bogus"] = json!(true);
         assert!(
-            serde_json::from_value::<AdcsSimulationDto>(spec).is_err(),
+            serde_json::from_value::<AdcsComponentDto>(spec).is_err(),
             "unknown nested initial_state key must be rejected",
         );
 
@@ -1892,7 +1892,7 @@ mod tests {
         let mut spec = example_spec();
         spec["spacecraft"]["attitude"]["surprise"] = json!([]);
         assert!(
-            serde_json::from_value::<AdcsSimulationDto>(spec).is_err(),
+            serde_json::from_value::<AdcsComponentDto>(spec).is_err(),
             "unknown nested attitude key must be rejected",
         );
     }
@@ -1904,7 +1904,7 @@ mod tests {
             .as_object_mut()
             .expect("spacecraft object")
             .remove("attitude");
-        let dto: AdcsSimulationDto =
+        let dto: AdcsComponentDto =
             serde_json::from_value(spec).expect("spec without attitude still deserializes");
         let err = adcs_request_from_dto(dto).expect_err("missing attitude must be rejected");
         assert_eq!(err.kind, ErrorKind::Validation);
@@ -1920,7 +1920,7 @@ mod tests {
     fn bad_initial_quaternion_surfaces_core_unit_norm_validation() {
         let mut spec = example_spec();
         spec["initial_state"]["q0_bi"] = json!([2.0, 0.0, 0.0, 0.0]);
-        let dto: AdcsSimulationDto = serde_json::from_value(spec).expect("deserializes");
+        let dto: AdcsComponentDto = serde_json::from_value(spec).expect("deserializes");
         // Lowering succeeds (shape-only); the core request validation gate
         // rejects the non-unit quaternion.
         let request = adcs_request_from_dto(dto).expect("lowering is shape-only");
@@ -1946,7 +1946,7 @@ mod tests {
             "tau_z": "0.0",
             "output": "body_torque"
         });
-        let dto: AdcsSimulationDto = serde_json::from_value(spec).expect("deserializes");
+        let dto: AdcsComponentDto = serde_json::from_value(spec).expect("deserializes");
         let err = adcs_request_from_dto(dto).expect_err("unparsable expression must be rejected");
         assert_eq!(err.kind, ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec/fsw/controller"));
@@ -1965,7 +1965,7 @@ mod tests {
             { "name": "mtq-y", "axis_b": [0.0, 1.0, 0.0], "max_dipole_a_m2": 20.0 },
             { "name": "mtq-z", "axis_b": [0.0, 0.0, 1.0], "max_dipole_a_m2": 20.0 }
         ]);
-        let dto: AdcsSimulationDto = serde_json::from_value(spec).expect("deserializes");
+        let dto: AdcsComponentDto = serde_json::from_value(spec).expect("deserializes");
         let err = adcs_request_from_dto(dto).expect_err("mtqs without truth field rejected");
         assert_eq!(err.kind, ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec/truth_magnetic_field"));
@@ -1998,7 +1998,7 @@ mod tests {
             ],
             "thruster_tank_map": [0, 0, 0]
         });
-        let dto: AdcsSimulationDto = serde_json::from_value(spec).expect("deserializes");
+        let dto: AdcsComponentDto = serde_json::from_value(spec).expect("deserializes");
         let request = adcs_request_from_dto(dto).expect("lowering is shape-only");
         let err = request
             .validate()
@@ -2024,7 +2024,7 @@ mod tests {
         for (field, value, needle) in cases {
             let mut spec = example_spec();
             spec["spacecraft"][field] = value;
-            let dto: AdcsSimulationDto = serde_json::from_value(spec).expect("deserializes");
+            let dto: AdcsComponentDto = serde_json::from_value(spec).expect("deserializes");
             let err = adcs_request_from_dto(dto)
                 .expect_err("an invalid spacecraft physical field must be rejected");
             assert_eq!(

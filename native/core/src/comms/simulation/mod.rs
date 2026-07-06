@@ -2,7 +2,7 @@
 //! fill/drain march over RF contacts; deterministic, no RNG; time TDB
 //! `et` seconds.
 //!
-//! N1 PER-DIRECTION SEMANTICS: `CommsSimulationService` routes on the
+//! N1 PER-DIRECTION SEMANTICS: `CommsDataFlowService` routes on the
 //! source direction — DOWNLINK ground and RELAY sources run the C6
 //! recorder-drain march below (`flow`/`power`/`profile`,
 //! character-for-character the pre-N1 path — bit-identical
@@ -23,6 +23,6 @@ pub use flow::{DataFlowInput, DataFlowOutput, DataFlowSim, MAX_DATA_FLOW_SAMPLES
 pub use power::{PowerFlowInput, SECONDS_PER_HOUR, SOLAR_CONSTANT_W_M2};
 pub use profile::DataGenerationProfile;
 pub use service::{
-    CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService,
-    CommsSimulationSummary, ContactSource,
+    CommsDataFlowRequest, CommsDataFlowResponse, CommsDataFlowService, CommsDataFlowSummary,
+    ContactSource,
 };

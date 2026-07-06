@@ -394,7 +394,7 @@ class AbortPolicy:
 
 
 class RpoResult:
-    """Closed-loop RPO simulation result (wraps the native ``PyRpoResult``
+    """Closed-loop RPO component result (wraps the native ``PyRpoResult``
     carried by unified ``SimulationRun`` nested RPO results).
 
     Float channels are NumPy arrays allocated on access; ``burns`` and

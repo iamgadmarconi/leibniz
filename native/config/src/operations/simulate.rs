@@ -400,7 +400,7 @@ mod tests {
             adcs_component["payload_type"]
                 .as_str()
                 .unwrap()
-                .contains("AocsSimulationResponse")
+                .contains("AocsComponentRunResponse")
         );
         assert_eq!(adcs_component["payload"]["tick_count"], json!(3));
         assert_eq!(rpo_component["id"], json!("rpo"));

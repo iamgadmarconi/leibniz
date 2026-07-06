@@ -10,8 +10,8 @@ use leibniz_config::dto::{
     adcs::adcs_component_config_from_json, rpo::rpo_component_config_from_json,
 };
 use native_core::{
-    adcs::AocsSimulationResponse,
-    dynamics::{maneuvers::types::ManeuverPlan, rpo::RpoSimulationResponse},
+    adcs::AocsComponentRunResponse,
+    dynamics::{maneuvers::types::ManeuverPlan, rpo::RpoComponentRunResponse},
     simulation::{
         ComponentOutput, SimulatedObjectId, SimulatedSpacecraft as CoreSimulatedSpacecraft,
         SimulationRun as CoreSimulationRun, SpacecraftComponentSpec, StateRecordMetadata,
@@ -114,18 +114,18 @@ impl SimulationComponentSpec {
                 .map_err(to_py_err)
             }
             "adcs" => {
-                let spec_json = self.spec_json.ok_or_else(|| {
-                    PyValueError::new_err("ADCS simulation component requires spec_json")
-                })?;
+                let spec_json = self
+                    .spec_json
+                    .ok_or_else(|| PyValueError::new_err("ADCS component requires spec_json"))?;
                 let config = adcs_component_config_from_json(&spec_json)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?;
                 SpacecraftComponentSpec::adcs(self.id.unwrap_or_else(|| "adcs".to_string()), config)
                     .map_err(to_py_err)
             }
             "rpo" => {
-                let spec_json = self.spec_json.ok_or_else(|| {
-                    PyValueError::new_err("RPO simulation component requires spec_json")
-                })?;
+                let spec_json = self
+                    .spec_json
+                    .ok_or_else(|| PyValueError::new_err("RPO component requires spec_json"))?;
                 let config = rpo_component_config_from_json(&spec_json)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?;
                 SpacecraftComponentSpec::rpo(self.id.unwrap_or_else(|| "rpo".to_string()), config)
@@ -234,13 +234,15 @@ const COMPONENT_PAYLOAD_CONVERTERS: &[ComponentPayloadConverter] =
     &[convert_adcs_payload, convert_rpo_payload];
 
 fn convert_adcs_payload(output: &ComponentOutput) -> Option<SimulationComponentPayload> {
-    output.payload::<AocsSimulationResponse>().map(|response| {
-        SimulationComponentPayload::Adcs(PyAdcsResult::from_response(response.clone()))
-    })
+    output
+        .payload::<AocsComponentRunResponse>()
+        .map(|response| {
+            SimulationComponentPayload::Adcs(PyAdcsResult::from_response(response.clone()))
+        })
 }
 
 fn convert_rpo_payload(output: &ComponentOutput) -> Option<SimulationComponentPayload> {
-    output.payload::<RpoSimulationResponse>().map(|response| {
+    output.payload::<RpoComponentRunResponse>().map(|response| {
         SimulationComponentPayload::Rpo(PyRpoResult::from_response(response.clone()))
     })
 }

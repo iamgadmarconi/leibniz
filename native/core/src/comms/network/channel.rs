@@ -545,7 +545,7 @@ pub fn channel_from_crosslink(
 
 /// Per-sim-sample `(margin_db, occluded)` report columns of one C5
 /// [`CrosslinkContactResult`] on the shared sim grid — consumed by the
-/// N2 `IslSimulationService` for its per-direction report.
+/// N2 `IslDataFlowService` for its per-direction report.
 ///
 /// Uses the SAME source-index mapping as the channel lowerings (the C6
 /// steps 5a/5b rule): `j = i` on the default grid (`grid.step_s ==
@@ -585,7 +585,7 @@ pub fn crosslink_columns(
 /// Per-sim-sample margin report column of one C2 [`ContactResult`] on
 /// the shared sim grid — the contact counterpart of
 /// [`crosslink_columns`], consumed by the N1
-/// `NetworkSimulationService` per-direction report.
+/// `NetworkDataFlowService` per-direction report.
 ///
 /// Uses the SAME source-index mapping as the channel lowerings (the C6
 /// steps 5a/5b rule): `j = i` on the default grid

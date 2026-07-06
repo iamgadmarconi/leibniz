@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, CmgSteeringConfig, ControllerConfig,
+        AocsComponentRunRequest, AocsEnvironmentSpec, CmgSteeringConfig, ControllerConfig,
         CoupledTruthConfig, EstimatorConfig, ModeTimeline, MomentumManagerConfig, SensorSuiteSpec,
         SlewConfig, WheelAllocatorConfig,
     },
@@ -127,7 +127,7 @@ impl AdcsSpacecraftConfig {
         spacecraft: &Spacecraft,
         initial_state: &SpacecraftState,
         simulation_start_s: f64,
-    ) -> LeibnizResult<AocsSimulationRequest> {
+    ) -> LeibnizResult<AocsComponentRunRequest> {
         self.validate()?;
         validate_adcs_state_time(initial_state.time(), simulation_start_s)?;
         let attitude = spacecraft.attitude().ok_or_else(|| {
@@ -232,7 +232,7 @@ impl AdcsSpacecraftConfig {
             }
         };
 
-        Ok(AocsSimulationRequest {
+        Ok(AocsComponentRunRequest {
             rigid_body: RigidBodySpec {
                 mass_properties: attitude.mass_properties().clone(),
                 layout,
@@ -292,7 +292,7 @@ impl AdcsComponentConfig {
         spacecraft: &Spacecraft,
         initial_state: &SpacecraftState,
         simulation_start_s: f64,
-    ) -> LeibnizResult<AocsSimulationRequest> {
+    ) -> LeibnizResult<AocsComponentRunRequest> {
         self.config
             .compile_request(spacecraft, initial_state, simulation_start_s)
     }

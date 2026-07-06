@@ -9,7 +9,7 @@
 //!
 //! # FROZEN FSW-to-analysis seam
 //!
-//! `AocsSimulationResponse.telemetry` (`adcs/simulation/service.rs`) already
+//! `AocsComponentRunResponse.telemetry` (`adcs/simulation/service.rs`) already
 //! IS the [`AdcsTelemetryView`] SoA contract — the plan's "telemetry adapter"
 //! is satisfied by that field; no conversion layer exists or is needed.
 //! Analysis must never import concrete FSW types: the dependency direction is
