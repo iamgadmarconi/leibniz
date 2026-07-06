@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::component::ComponentKind;
+use super::component::{ComponentKind, SimulationPhase, StateChannel};
 use crate::{
     adcs::AocsSimulationResponse,
     dynamics::{
@@ -14,7 +14,18 @@ use crate::{
         rpo::RpoSimulationResponse,
         trajectory::Trajectory,
     },
+    mission::spacecraft::SpacecraftState,
 };
+
+const TRAJECTORY_QUANTITY: &str = "trajectory";
+const TRAJECTORY_SAMPLE_QUANTITY: &str = "sample";
+const EVENT_QUANTITY: &str = "event";
+const MANEUVER_REPORT_QUANTITY: &str = "maneuver_report";
+const ACCEL_DIAGNOSTICS_QUANTITY: &str = "accel_diagnostics";
+const PROVIDER_CACHE_STATS_QUANTITY: &str = "provider_cache_stats";
+const EGM_CACHE_STATS_QUANTITY: &str = "egm_cache_stats";
+const COMPONENT_OUTPUT_QUANTITY: &str = "component_output";
+const COMPONENT_STATE_SAMPLE_QUANTITY: &str = "state_sample";
 
 /// Domain output produced by one component.
 #[derive(Debug, Clone)]
@@ -35,127 +46,443 @@ impl ComponentOutput {
     }
 }
 
+/// Stable address for one state channel value inside a spacecraft lane.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StateKey {
+    channel: StateChannel,
+    component_id: Option<String>,
+    quantity: String,
+}
+
+impl StateKey {
+    /// Build a state key for a channel-level quantity.
+    pub fn new(channel: StateChannel, quantity: impl Into<String>) -> Self {
+        Self {
+            channel,
+            component_id: None,
+            quantity: quantity.into(),
+        }
+    }
+
+    /// Build a state key owned by a specific component.
+    pub fn for_component(
+        channel: StateChannel,
+        component_id: impl Into<String>,
+        quantity: impl Into<String>,
+    ) -> Self {
+        Self {
+            channel,
+            component_id: Some(component_id.into()),
+            quantity: quantity.into(),
+        }
+    }
+
+    /// The channel this key belongs to.
+    pub fn channel(&self) -> StateChannel {
+        self.channel
+    }
+
+    /// Optional component owner for this key.
+    pub fn component_id(&self) -> Option<&str> {
+        self.component_id.as_deref()
+    }
+
+    /// Quantity name within the channel.
+    pub fn quantity(&self) -> &str {
+        &self.quantity
+    }
+
+    pub(crate) fn trajectory() -> Self {
+        Self::new(StateChannel::Trajectory, TRAJECTORY_QUANTITY)
+    }
+
+    pub(crate) fn trajectory_sample() -> Self {
+        Self::new(StateChannel::Trajectory, TRAJECTORY_SAMPLE_QUANTITY)
+    }
+
+    pub(crate) fn event() -> Self {
+        Self::new(StateChannel::Events, EVENT_QUANTITY)
+    }
+
+    pub(crate) fn maneuver_report() -> Self {
+        Self::new(StateChannel::Maneuver, MANEUVER_REPORT_QUANTITY)
+    }
+
+    pub(crate) fn accel_diagnostics() -> Self {
+        Self::new(StateChannel::Diagnostics, ACCEL_DIAGNOSTICS_QUANTITY)
+    }
+
+    pub(crate) fn provider_cache_stats() -> Self {
+        Self::new(StateChannel::Diagnostics, PROVIDER_CACHE_STATS_QUANTITY)
+    }
+
+    pub(crate) fn egm_cache_stats() -> Self {
+        Self::new(StateChannel::Diagnostics, EGM_CACHE_STATS_QUANTITY)
+    }
+
+    pub(crate) fn component_output(
+        component_id: impl Into<String>,
+        output: &ComponentOutput,
+    ) -> Self {
+        let channel = match output.kind() {
+            ComponentKind::Adcs => StateChannel::Attitude,
+            ComponentKind::Rpo => StateChannel::RelativeMotion,
+            ComponentKind::Trajectory => StateChannel::Trajectory,
+            ComponentKind::CommsTerminal => StateChannel::Comms,
+            ComponentKind::Trace => StateChannel::Trace,
+            ComponentKind::Extension => StateChannel::Diagnostics,
+        };
+        Self::for_component(channel, component_id, COMPONENT_OUTPUT_QUANTITY)
+    }
+
+    pub(crate) fn component_state_sample(
+        channel: StateChannel,
+        component_id: impl Into<String>,
+    ) -> Self {
+        Self::for_component(channel, component_id, COMPONENT_STATE_SAMPLE_QUANTITY)
+    }
+}
+
+/// One sampled trajectory state published during kernel execution.
+#[derive(Debug, Clone)]
+pub struct TrajectorySample {
+    /// Index in the trajectory/output history.
+    pub sample_index: usize,
+    /// Sample time, seconds.
+    pub time_s: f64,
+    /// Typed spacecraft state at this sample.
+    pub state: SpacecraftState,
+}
+
+/// One component-owned vector state sample published during kernel execution.
+#[derive(Debug, Clone)]
+pub struct ComponentStateSample {
+    /// Channel represented by this component sample.
+    pub channel: StateChannel,
+    /// Index in the component's execution history.
+    pub sample_index: usize,
+    /// Sample time, seconds.
+    pub time_s: f64,
+    /// Component-native state vector.
+    pub values: Vec<f64>,
+}
+
+/// Typed value stored in a simulation state channel.
+#[derive(Debug, Clone)]
+pub enum StateValue {
+    /// Full propagated trajectory.
+    Trajectory(Trajectory),
+    /// Per-sample trajectory state.
+    TrajectorySample(TrajectorySample),
+    /// Per-tick component-native state sample.
+    ComponentStateSample(ComponentStateSample),
+    /// Located propagation event.
+    Event(EventOutcome),
+    /// Maneuver execution report.
+    ManeuverReport(ManeuverExecutionReport),
+    /// Acceleration diagnostics.
+    AccelDiagnostics(AccelDiagnostics),
+    /// Environment provider cache stats.
+    ProviderCacheStats(ProviderCacheStats),
+    /// EGM cache stats.
+    EgmCacheStats(CacheStats),
+    /// Frozen component output projected from a domain component.
+    ComponentOutput(ComponentOutput),
+}
+
+impl StateValue {
+    /// State channel represented by this value.
+    pub fn channel(&self) -> StateChannel {
+        match self {
+            Self::Trajectory(_) | Self::TrajectorySample(_) => StateChannel::Trajectory,
+            Self::ComponentStateSample(sample) => sample.channel,
+            Self::Event(_) => StateChannel::Events,
+            Self::ManeuverReport(_) => StateChannel::Maneuver,
+            Self::AccelDiagnostics(_) | Self::ProviderCacheStats(_) | Self::EgmCacheStats(_) => {
+                StateChannel::Diagnostics
+            }
+            Self::ComponentOutput(output) => match output.kind() {
+                ComponentKind::Adcs => StateChannel::Attitude,
+                ComponentKind::Rpo => StateChannel::RelativeMotion,
+                ComponentKind::Trajectory => StateChannel::Trajectory,
+                ComponentKind::CommsTerminal => StateChannel::Comms,
+                ComponentKind::Trace => StateChannel::Trace,
+                ComponentKind::Extension => StateChannel::Diagnostics,
+            },
+        }
+    }
+}
+
+/// Provenance attached to one state-channel write.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateProvenance {
+    /// Component id that produced the value.
+    pub component_id: String,
+    /// Scheduler phase in which the value was produced.
+    pub phase: SimulationPhase,
+    /// Kernel tick index, when produced during a tick.
+    pub tick_index: Option<usize>,
+    /// Kernel time, when known.
+    pub time_s: Option<f64>,
+}
+
+impl StateProvenance {
+    pub(crate) fn system() -> Self {
+        Self {
+            component_id: "kernel".to_string(),
+            phase: SimulationPhase::Environment,
+            tick_index: None,
+            time_s: None,
+        }
+    }
+}
+
+/// Stored state value plus write provenance.
+#[derive(Debug, Clone)]
+pub struct StateRecord {
+    value: StateValue,
+    provenance: StateProvenance,
+}
+
+impl StateRecord {
+    /// Borrow the typed value.
+    pub fn value(&self) -> &StateValue {
+        &self.value
+    }
+
+    /// Borrow write provenance.
+    pub fn provenance(&self) -> &StateProvenance {
+        &self.provenance
+    }
+}
+
 /// Per-object state accumulated by simulation components.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ObjectStateStore {
-    trajectory: Option<Trajectory>,
-    event: Option<EventOutcome>,
-    maneuver_report: Option<ManeuverExecutionReport>,
-    accel_diagnostics: Option<AccelDiagnostics>,
-    provider_cache_stats: Option<ProviderCacheStats>,
-    egm_cache_stats: Option<CacheStats>,
-    components: BTreeMap<String, ComponentOutput>,
+    latest: BTreeMap<StateKey, StateRecord>,
+    history: BTreeMap<StateKey, Vec<StateRecord>>,
 }
 
 impl ObjectStateStore {
+    /// Borrow the latest record for a state key.
+    pub fn latest(&self, key: &StateKey) -> Option<&StateRecord> {
+        self.latest.get(key)
+    }
+
+    /// Borrow every record written for a state key, in commit order.
+    pub fn history(&self, key: &StateKey) -> Option<&[StateRecord]> {
+        self.history.get(key).map(Vec::as_slice)
+    }
+
     /// Recorded translational trajectory, when a trajectory component exists.
     pub fn trajectory(&self) -> Option<&Trajectory> {
-        self.trajectory.as_ref()
+        self.latest(&StateKey::trajectory())
+            .and_then(|record| match record.value() {
+                StateValue::Trajectory(trajectory) => Some(trajectory),
+                _ => None,
+            })
+    }
+
+    /// Latest sampled trajectory state published by the trajectory component.
+    pub fn latest_trajectory_sample(&self) -> Option<&TrajectorySample> {
+        self.latest(&StateKey::trajectory_sample())
+            .and_then(|record| match record.value() {
+                StateValue::TrajectorySample(sample) => Some(sample),
+                _ => None,
+            })
+    }
+
+    /// Recorded trajectory sample history.
+    pub fn trajectory_samples(&self) -> Vec<&TrajectorySample> {
+        self.history(&StateKey::trajectory_sample())
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|record| match record.value() {
+                StateValue::TrajectorySample(sample) => Some(sample),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Recorded component-native state sample history.
+    pub fn component_state_samples(
+        &self,
+        channel: StateChannel,
+        component_id: &str,
+    ) -> Vec<&ComponentStateSample> {
+        self.history(&StateKey::component_state_sample(channel, component_id))
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|record| match record.value() {
+                StateValue::ComponentStateSample(sample) => Some(sample),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Recorded maneuver execution report.
     pub fn maneuver_report(&self) -> Option<&ManeuverExecutionReport> {
-        self.maneuver_report.as_ref()
+        self.latest(&StateKey::maneuver_report())
+            .and_then(|record| match record.value() {
+                StateValue::ManeuverReport(report) => Some(report),
+                _ => None,
+            })
     }
 
     /// Located propagation event, when event detection was requested.
     pub fn event(&self) -> Option<&EventOutcome> {
-        self.event.as_ref()
+        self.latest(&StateKey::event())
+            .and_then(|record| match record.value() {
+                StateValue::Event(event) => Some(event),
+                _ => None,
+            })
     }
 
     /// Recorded acceleration diagnostics.
     pub fn accel_diagnostics(&self) -> Option<&AccelDiagnostics> {
-        self.accel_diagnostics.as_ref()
+        self.latest(&StateKey::accel_diagnostics())
+            .and_then(|record| match record.value() {
+                StateValue::AccelDiagnostics(diagnostics) => Some(diagnostics),
+                _ => None,
+            })
     }
 
     /// Provider cache stats from the trajectory component.
     pub fn provider_cache_stats(&self) -> Option<&ProviderCacheStats> {
-        self.provider_cache_stats.as_ref()
+        self.latest(&StateKey::provider_cache_stats())
+            .and_then(|record| match record.value() {
+                StateValue::ProviderCacheStats(stats) => Some(stats),
+                _ => None,
+            })
     }
 
     /// EGM cache stats from the trajectory component.
     pub fn egm_cache_stats(&self) -> Option<&CacheStats> {
-        self.egm_cache_stats.as_ref()
+        self.latest(&StateKey::egm_cache_stats())
+            .and_then(|record| match record.value() {
+                StateValue::EgmCacheStats(stats) => Some(stats),
+                _ => None,
+            })
     }
 
     /// Recorded component outputs keyed by component id.
-    pub fn components(&self) -> &BTreeMap<String, ComponentOutput> {
-        &self.components
+    pub fn components(&self) -> BTreeMap<String, &ComponentOutput> {
+        self.latest
+            .iter()
+            .filter_map(|(key, record)| match record.value() {
+                StateValue::ComponentOutput(output) => {
+                    key.component_id().map(|id| (id.to_string(), output))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Recorded ADCS telemetry.
     pub fn adcs(&self) -> Option<&AocsSimulationResponse> {
-        self.components.values().find_map(|output| match output {
-            ComponentOutput::Adcs(response) => Some(response),
-            _ => None,
-        })
+        self.latest
+            .values()
+            .find_map(|record| match record.value() {
+                StateValue::ComponentOutput(ComponentOutput::Adcs(response)) => Some(response),
+                _ => None,
+            })
     }
 
     /// Recorded RPO telemetry.
     pub fn rpo(&self) -> Option<&RpoSimulationResponse> {
-        self.components.values().find_map(|output| match output {
-            ComponentOutput::Rpo(response) => Some(response),
-            _ => None,
-        })
+        self.latest
+            .values()
+            .find_map(|record| match record.value() {
+                StateValue::ComponentOutput(ComponentOutput::Rpo(response)) => Some(response),
+                _ => None,
+            })
     }
 
-    pub(crate) fn set_trajectory(&mut self, trajectory: Trajectory) {
-        self.trajectory = Some(trajectory);
-    }
-
-    pub(crate) fn set_event(&mut self, event: Option<EventOutcome>) {
-        self.event = event;
-    }
-
-    pub(crate) fn set_maneuver_report(&mut self, report: Option<ManeuverExecutionReport>) {
-        self.maneuver_report = report;
-    }
-
-    pub(crate) fn set_accel_diagnostics(&mut self, diagnostics: Option<AccelDiagnostics>) {
-        self.accel_diagnostics = diagnostics;
-    }
-
-    pub(crate) fn set_provider_cache_stats(&mut self, stats: ProviderCacheStats) {
-        self.provider_cache_stats = Some(stats);
-    }
-
-    pub(crate) fn set_egm_cache_stats(&mut self, stats: CacheStats) {
-        self.egm_cache_stats = Some(stats);
-    }
-
-    pub(crate) fn set_component_output(
+    pub(crate) fn set_channel(
         &mut self,
-        component_id: impl Into<String>,
-        output: ComponentOutput,
+        key: StateKey,
+        value: StateValue,
+        provenance: StateProvenance,
     ) {
-        self.components.insert(component_id.into(), output);
+        let record = StateRecord { value, provenance };
+        self.latest.insert(key.clone(), record.clone());
+        self.history.entry(key).or_default().push(record);
     }
 
     pub(crate) fn take_trajectory(&mut self) -> Option<Trajectory> {
-        self.trajectory.take()
+        self.take_value(&StateKey::trajectory())
+            .and_then(|value| match value {
+                StateValue::Trajectory(trajectory) => Some(trajectory),
+                _ => None,
+            })
     }
 
     pub(crate) fn take_event(&mut self) -> Option<EventOutcome> {
-        self.event.take()
+        self.take_value(&StateKey::event())
+            .and_then(|value| match value {
+                StateValue::Event(event) => Some(event),
+                _ => None,
+            })
     }
 
     pub(crate) fn take_maneuver_report(&mut self) -> Option<ManeuverExecutionReport> {
-        self.maneuver_report.take()
+        self.take_value(&StateKey::maneuver_report())
+            .and_then(|value| match value {
+                StateValue::ManeuverReport(report) => Some(report),
+                _ => None,
+            })
     }
 
     pub(crate) fn take_accel_diagnostics(&mut self) -> Option<AccelDiagnostics> {
-        self.accel_diagnostics.take()
+        self.take_value(&StateKey::accel_diagnostics())
+            .and_then(|value| match value {
+                StateValue::AccelDiagnostics(diagnostics) => Some(diagnostics),
+                _ => None,
+            })
     }
 
     pub(crate) fn take_provider_cache_stats(&mut self) -> Option<ProviderCacheStats> {
-        self.provider_cache_stats.take()
+        self.take_value(&StateKey::provider_cache_stats())
+            .and_then(|value| match value {
+                StateValue::ProviderCacheStats(stats) => Some(stats),
+                _ => None,
+            })
     }
 
     pub(crate) fn take_egm_cache_stats(&mut self) -> Option<CacheStats> {
-        self.egm_cache_stats.take()
+        self.take_value(&StateKey::egm_cache_stats())
+            .and_then(|value| match value {
+                StateValue::EgmCacheStats(stats) => Some(stats),
+                _ => None,
+            })
     }
 
     pub(crate) fn take_components(&mut self) -> BTreeMap<String, ComponentOutput> {
-        std::mem::take(&mut self.components)
+        let mut components = BTreeMap::new();
+        let mut retained = BTreeMap::new();
+        for (key, record) in std::mem::take(&mut self.latest) {
+            match record.value {
+                StateValue::ComponentOutput(output) => {
+                    if let Some(component_id) = key.component_id {
+                        components.insert(component_id, output);
+                    }
+                }
+                value => {
+                    retained.insert(
+                        key,
+                        StateRecord {
+                            value,
+                            provenance: record.provenance,
+                        },
+                    );
+                }
+            }
+        }
+        self.latest = retained;
+        components
+    }
+
+    fn take_value(&mut self, key: &StateKey) -> Option<StateValue> {
+        self.latest.remove(key).map(|record| record.value)
     }
 }

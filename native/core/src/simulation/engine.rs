@@ -13,7 +13,7 @@ use super::{
     SimulatedObjectId, SimulationRun, SimulationSpec, SpacecraftComponentConfig, SpacecraftRun,
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ObjectStateStore,
-        SimulationComponent, SimulationPhase, StateChannel, StateUnitOfWork,
+        SimulationComponent, SimulationPhase, SimulationTick, StateChannel, StateUnitOfWork,
     },
 };
 use crate::{
@@ -24,7 +24,8 @@ use crate::{
     dynamics::{
         maneuvers::types::ManeuverPlan,
         propagation::{
-            PreparedPropagation, PropagationOptions, PropagationRequest, PropagationService,
+            PreparedPropagation, PropagationOptions, PropagationRequest, PropagationResponse,
+            PropagationService,
         },
         rpo::{
             RpoSimulationRequest,
@@ -132,6 +133,33 @@ impl SimulationClock {
     /// Shared control tick count for executable components.
     pub fn control_tick_count(&self) -> usize {
         self.control_tick_count
+    }
+
+    /// Shared control tick length, when a control-grid component exists.
+    pub fn control_dt_s(&self) -> Option<f64> {
+        self.control_dt_s
+    }
+
+    /// Number of kernel ticks used to drive lane components.
+    pub fn execution_tick_count(&self) -> usize {
+        match self.control_dt_s {
+            Some(_) => self.control_tick_count,
+            None => self.interval_count(),
+        }
+    }
+
+    /// Kernel tick start time in seconds.
+    pub fn tick_time_s(&self, index: usize) -> LeibnizResult<f64> {
+        if index >= self.execution_tick_count() {
+            return Err(LeibnizError::validation(format!(
+                "simulation clock tick index {index} is out of range for {} execution ticks",
+                self.execution_tick_count()
+            )));
+        }
+        Ok(match self.control_dt_s {
+            Some(dt_s) => self.t_start_s() + index as f64 * dt_s,
+            None => self.samples_s[index],
+        })
     }
 
     fn require_component_grid(
@@ -243,6 +271,8 @@ fn validate_output_samples_on_control_grid(
 struct TrajectoryComponent {
     contract: ComponentContract,
     prepared: Option<PreparedPropagation<'static>>,
+    response: Option<PropagationResponse>,
+    published_samples: usize,
 }
 
 impl TrajectoryComponent {
@@ -253,17 +283,25 @@ impl TrajectoryComponent {
         scenario: Arc<Validated<ScenarioSpec>>,
         options: PropagationOptions,
         maneuver_plan: ManeuverPlan,
+        clock: &SimulationClock,
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
         let request = PropagationRequest::new_shared(spacecraft, initial_state, scenario, options)?
             .with_plan(maneuver_plan);
         let prepared = PropagationService::prepare_with_context(request, ctx)?;
+        let cadence = match clock.control_dt_s() {
+            Some(dt_s) => ComponentCadence::ControlTick {
+                dt_s,
+                tick_count: clock.control_tick_count(),
+            },
+            None => ComponentCadence::OutputSample,
+        };
         Ok(Self {
             contract: ComponentContract::new(
                 component_id,
                 ComponentKind::Trajectory,
                 SimulationPhase::Trajectory,
-                ComponentCadence::Finalize,
+                cadence,
                 Vec::new(),
                 vec![
                     StateChannel::Trajectory,
@@ -273,7 +311,45 @@ impl TrajectoryComponent {
                 ],
             ),
             prepared: Some(prepared),
+            response: None,
+            published_samples: 0,
         })
+    }
+
+    fn ensure_response(&mut self) -> LeibnizResult<()> {
+        if self.response.is_none() {
+            let prepared = self.prepared.take().ok_or_else(|| {
+                LeibnizError::runtime(
+                    "trajectory component was executed more than once in one lane",
+                )
+            })?;
+            self.response = Some(PropagationService::run(prepared)?);
+        }
+        Ok(())
+    }
+
+    fn publish_samples_through(
+        &mut self,
+        through_time_s: f64,
+        writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<()> {
+        self.ensure_response()?;
+        let response = self
+            .response
+            .as_ref()
+            .ok_or_else(|| LeibnizError::runtime("trajectory response was not materialized"))?;
+        let trajectory = &response.trajectory;
+        while self.published_samples < trajectory.n_points() {
+            let sample_index = self.published_samples;
+            let sample_time_s = trajectory.times()[sample_index];
+            if sample_time_s > through_time_s + CLOCK_ENDPOINT_TOL_S {
+                break;
+            }
+            let state = trajectory.typed_state_at_index(sample_index)?;
+            writes.put_trajectory_sample(sample_index, sample_time_s, state);
+            self.published_samples += 1;
+        }
+        Ok(())
     }
 }
 
@@ -282,15 +358,31 @@ impl SimulationComponent for TrajectoryComponent {
         &self.contract
     }
 
+    fn tick(
+        &mut self,
+        tick: SimulationTick,
+        _state: &ObjectStateStore,
+        writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<bool> {
+        self.publish_samples_through(tick.time_s, writes)?;
+        Ok(true)
+    }
+
     fn finalize(
         &mut self,
         _state: &ObjectStateStore,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<()> {
-        let prepared = self.prepared.take().ok_or_else(|| {
-            LeibnizError::runtime("trajectory component was executed more than once in one lane")
+        self.ensure_response()?;
+        let t_end_s = self
+            .response
+            .as_ref()
+            .and_then(|response| response.trajectory.times().last().copied())
+            .ok_or_else(|| LeibnizError::runtime("trajectory response has no samples"))?;
+        self.publish_samples_through(t_end_s, writes)?;
+        let response = self.response.take().ok_or_else(|| {
+            LeibnizError::runtime("trajectory component did not materialize a response")
         })?;
-        let response = PropagationService::run(prepared)?;
         writes.put_trajectory(response.trajectory);
         writes.put_event(response.event);
         writes.put_maneuver_report(response.maneuver_report);
@@ -342,13 +434,24 @@ impl SimulationComponent for AdcsComponent {
 
     fn tick(
         &mut self,
+        _tick: SimulationTick,
         _state: &ObjectStateStore,
-        _writes: &mut StateUnitOfWork,
+        writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<bool> {
         let runtime = self.runtime.as_mut().ok_or_else(|| {
             LeibnizError::runtime("ADCS component was executed after it was finalized")
         })?;
-        runtime.advance_next_tick()
+        let advanced = runtime.advance_next_tick()?;
+        if advanced {
+            writes.put_component_state_sample(
+                StateChannel::Attitude,
+                self.contract.id().to_string(),
+                runtime.next_tick_index(),
+                runtime.current_time_s(),
+                runtime.current_state_flat().to_vec(),
+            );
+        }
+        Ok(advanced)
     }
 
     fn finalize(
@@ -414,13 +517,24 @@ impl SimulationComponent for RpoComponent {
 
     fn tick(
         &mut self,
+        _tick: SimulationTick,
         _state: &ObjectStateStore,
-        _writes: &mut StateUnitOfWork,
+        writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<bool> {
         let runtime = self.runtime.as_mut().ok_or_else(|| {
             LeibnizError::runtime("RPO component was executed after it was finalized")
         })?;
-        runtime.advance_next_tick()
+        let advanced = runtime.advance_next_tick()?;
+        if advanced {
+            writes.put_component_state_sample(
+                StateChannel::RelativeMotion,
+                self.contract.id().to_string(),
+                runtime.next_tick_index(),
+                runtime.current_time_s(),
+                runtime.current_state_flat().to_vec(),
+            );
+        }
+        Ok(advanced)
     }
 
     fn finalize(
@@ -444,7 +558,7 @@ impl SimulationComponent for RpoComponent {
 pub struct SpacecraftLane {
     index: usize,
     id: SimulatedObjectId,
-    control_tick_count: usize,
+    clock: SimulationClock,
     components: Vec<Box<dyn SimulationComponent>>,
     state: ObjectStateStore,
 }
@@ -471,6 +585,7 @@ impl SpacecraftLane {
                         scenario.clone(),
                         options.clone(),
                         maneuver_plan,
+                        clock,
                         ctx,
                     )?));
                 }
@@ -494,29 +609,34 @@ impl SpacecraftLane {
         Ok(Self {
             index,
             id,
-            control_tick_count: clock.control_tick_count(),
+            clock: clock.clone(),
             components,
             state: ObjectStateStore::default(),
         })
     }
 
     fn run(mut self) -> LeibnizResult<LaneOutput> {
-        for _ in 0..self.control_tick_count {
+        for index in 0..self.clock.execution_tick_count() {
+            let tick = SimulationTick {
+                index,
+                time_s: self.clock.tick_time_s(index)?,
+            };
             for component in &mut self.components {
                 let mut writes = StateUnitOfWork::new();
-                component.tick(&self.state, &mut writes)?;
-                writes.commit(&mut self.state)?;
+                component.tick(tick, &self.state, &mut writes)?;
+                writes.commit_from_component(&mut self.state, component.contract(), Some(tick))?;
             }
         }
         for component in &mut self.components {
             let mut writes = StateUnitOfWork::new();
             component.finalize(&self.state, &mut writes)?;
-            writes.commit(&mut self.state)?;
+            writes.commit_from_component(&mut self.state, component.contract(), None)?;
         }
         Ok(LaneOutput {
             index: self.index,
             run: SpacecraftRun {
                 id: self.id,
+                state: self.state.clone(),
                 trajectory: self.state.take_trajectory(),
                 event: self.state.take_event(),
                 maneuver_report: self.state.take_maneuver_report(),
