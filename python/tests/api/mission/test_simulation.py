@@ -406,7 +406,7 @@ class TestSimulationRun:
         simulation.add_spacecraft(
             _leo_spacecraft(),
             _leo_state(),
-            components=[{"type": "adcs", "spec": _adcs_sim()}],
+            components=[{"type": "adcs", "id": "body-loop", "spec": _adcs_sim()}],
         )
 
         run = simulation.run(time_span=(0, 60), num_points=2)
@@ -416,9 +416,10 @@ class TestSimulationRun:
         assert sat.adcs is not None
         assert sat.adcs.seed == 11
         assert sat.adcs.times_s.shape == (61,)
-        assert sat.components["adcs"].seed == sat.adcs.seed
+        assert "adcs" not in sat.components
+        assert sat.components["body-loop"].seed == sat.adcs.seed
         assert run.to_dict()["spacecraft"][0]["adcs"]["seed"] == 11
-        assert run.to_dict()["spacecraft"][0]["components"]["adcs"]["seed"] == 11
+        assert run.to_dict()["spacecraft"][0]["components"]["body-loop"]["seed"] == 11
 
 
 class TestSimulationWithBurns:
