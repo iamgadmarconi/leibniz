@@ -1,4 +1,4 @@
-"""Closed-loop ADCS simulation spec facade.
+"""Closed-loop ADCS component spec facade.
 
 The facade emits EXACTLY the frozen JSON schema owned by
 ``native/config/src/dto/adcs.rs`` (single source of truth) for the
@@ -47,11 +47,11 @@ from .hardware import (
     SunSensor,
 )
 from .results import AdcsResult
-from .simulation import AdcsSimulation
+from .simulation import AdcsComponentSpec
 
 __all__ = [
     "AdcsResult",
-    "AdcsSimulation",
+    "AdcsComponentSpec",
     "Allocator",
     "AttitudeSubsystem",
     "Bdot",

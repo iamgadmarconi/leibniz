@@ -19,7 +19,7 @@ import math
 import matplotlib.pyplot as plt
 import numpy as np
 
-from leibniz.api import AdcsSimulation
+from leibniz.api import AdcsComponentSpec
 from leibniz.api.adcs import (
     AttitudeSubsystem,
     Bdot,
@@ -31,6 +31,8 @@ from leibniz.api.adcs import (
     ReactionWheel,
     TimelineEntry,
 )
+
+from _adcs_example_common import run_adcs_component
 
 # ---------------------------------------------------------------------------
 # 1. Attitude hardware: inertia, request-required wheels, MTQs, and a magnetometer
@@ -79,8 +81,8 @@ dipole_field = {
     "gmst0_rad": GMST0_RAD,
 }
 
-result = (
-    AdcsSimulation()
+sim = (
+    AdcsComponentSpec()
     .spacecraft(mass_kg=120.0, area_m2=1.5, cd=2.2, cr=1.2, attitude=attitude)
     .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0],
                    omega0_b_rad_s=omega0_b_rad_s)
@@ -106,8 +108,8 @@ result = (
         controller=Bdot(gain_a_m2_s_per_t=8.0e6, filter_time_constant_s=20.0),
     )
     .run_options(tick_count=3300, seed=42)
-    .run()
 )
+result = run_adcs_component(sim)
 
 # ---------------------------------------------------------------------------
 # 3. Summary metrics

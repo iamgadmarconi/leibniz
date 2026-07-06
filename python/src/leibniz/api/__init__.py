@@ -1,4 +1,4 @@
-from .adcs import AdcsResult, AdcsSimulation
+from .adcs import AdcsResult, AdcsComponentSpec
 from .runtime.context import Context
 from .comms.analyzer import CommsAnalyzer
 from .dynamics.transfers import Transfer, lambert_from_trajectories
@@ -25,7 +25,7 @@ from .mission.planner import (
     ManeuverPlan,
     Planner,
 )
-from .mission.rpo import RpoResult, RpoSimulation
+from .mission.rpo import RpoResult, RpoComponentSpec
 
 __all__ = [
     "AccelerationDiagnosticsConfig",
@@ -57,9 +57,9 @@ __all__ = [
     "EventTrigger",
     "ImpulsiveBurn",
     "KeplerianElements",
-    "AdcsSimulation",
+    "AdcsComponentSpec",
     "AdcsResult",
-    "RpoSimulation",
+    "RpoComponentSpec",
     "RpoResult",
     "CommsAnalyzer",
 ]

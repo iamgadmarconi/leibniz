@@ -1,6 +1,6 @@
-from .rpo import RpoResult, RpoSimulation
+from .rpo import RpoComponentSpec, RpoResult
 
 __all__ = [
     "RpoResult",
-    "RpoSimulation",
+    "RpoComponentSpec",
 ]

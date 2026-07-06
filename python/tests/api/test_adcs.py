@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from leibniz.api import AdcsResult, AdcsSimulation
+from leibniz.api import AdcsResult, AdcsComponentSpec
 from leibniz.api import adcs as adcs_api
 from leibniz.api.adcs import (
     AttitudeSubsystem,
@@ -31,7 +31,7 @@ KD = [0.4, 0.4, 0.32]
 MU = 398600.4418
 
 
-def build_sim(seed: int = SEED) -> AdcsSimulation:
+def build_sim(seed: int = SEED) -> AdcsComponentSpec:
     attitude = AttitudeSubsystem(
         mass_properties=MassProperties(
             inertia_b_kg_m2=[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
@@ -43,7 +43,7 @@ def build_sim(seed: int = SEED) -> AdcsSimulation:
         ],
     )
     return (
-        AdcsSimulation()
+        AdcsComponentSpec()
         .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
         .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0], omega0_b_rad_s=[0.01, -0.005, 0.02])
         .truth_attitude_only(
@@ -89,7 +89,7 @@ def test_time_span_materializes_run_block_for_unified_simulation() -> None:
 
 def test_missing_blocks_raise_value_error() -> None:
     with pytest.raises(ValueError, match="missing required blocks"):
-        AdcsSimulation().to_spec_dict()
+        AdcsComponentSpec().to_spec_dict()
 
 
 def test_truth_magnetic_field_igrf_emits_the_igrf_dict() -> None:
@@ -102,15 +102,17 @@ def test_truth_magnetic_field_igrf_emits_the_igrf_dict() -> None:
 
 def test_truth_magnetic_field_unknown_model_raises_value_error() -> None:
     with pytest.raises(ValueError, match="dipole.*igrf|igrf.*dipole"):
-        AdcsSimulation().truth_magnetic_field(IGRF_EPOCH, 0.0, model="nonsense")
+        AdcsComponentSpec().truth_magnetic_field(IGRF_EPOCH, 0.0, model="nonsense")
 
 
 def test_direct_adcs_runner_python_exports_are_absent() -> None:
     import leibniz.api as api
 
-    assert not hasattr(AdcsSimulation, "run")
+    assert not hasattr(AdcsComponentSpec, "run")
+    assert not hasattr(adcs_api, "AdcsSimulation")
     assert not hasattr(adcs_api, "run_sweep")
     assert not hasattr(adcs_api, "AdcsSweepError")
+    assert not hasattr(api, "AdcsSimulation")
     assert not hasattr(api, "run_sweep")
     assert not hasattr(api, "AdcsSweepError")
     assert AdcsResult is adcs_api.AdcsResult
@@ -136,7 +138,7 @@ IGRF_FIELD_DICT = {
 }
 
 
-def build_bdot_sim(field_model: str = "igrf") -> AdcsSimulation:
+def build_bdot_sim(field_model: str = "igrf") -> AdcsComponentSpec:
     attitude = AttitudeSubsystem(
         mass_properties=MassProperties(
             inertia_b_kg_m2=[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
@@ -160,7 +162,7 @@ def build_bdot_sim(field_model: str = "igrf") -> AdcsSimulation:
             "gmst0_rad": 0.0,
         }
     return (
-        AdcsSimulation()
+        AdcsComponentSpec()
         .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
         .initial_state(
             q0_bi=[1.0, 0.0, 0.0, 0.0], omega0_b_rad_s=[0.05, -0.03, 0.04]

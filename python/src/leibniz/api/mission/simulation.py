@@ -139,6 +139,7 @@ class SpacecraftSimulationResult:
 
     @property
     def trajectory(self):
+        """Propagated trajectory, or ``None`` for component-only lanes."""
         return self._native_result.trajectory
 
     @property
@@ -375,6 +376,48 @@ def _normalize_component_inputs(components: Sequence[object] | None) -> list[Map
     return normalized
 
 
+def _state_supports_trajectory(state: SpacecraftState) -> bool:
+    if state.state_layout != "rigid_body":
+        return True
+    state_dict = state.native.to_dict()
+    return "position" in state_dict and "velocity" in state_dict
+
+
+def _native_components_for_spacecraft(
+    *,
+    spacecraft_id: str,
+    state: SpacecraftState,
+    time_span: tuple[float, float],
+    maneuver_plan: object | None,
+    components: Sequence[object] | None,
+    propagate: bool,
+) -> list[object]:
+    native_components = [
+        _native_simulation_component(
+            component,
+            time_span=time_span,
+            spacecraft_id=spacecraft_id,
+        )
+        for component in _normalize_component_inputs(components)
+    ]
+    if not propagate or not _state_supports_trajectory(state):
+        if maneuver_plan is not None:
+            raise ValueError(
+                f"spacecraft '{spacecraft_id}' does not have an active trajectory lane; "
+                "maneuver plans require an active propagated trajectory lane"
+            )
+        return native_components
+    return [
+        _native.SimulationComponent(
+            "trajectory",
+            "trajectory",
+            None,
+            _native_maneuver_plan(maneuver_plan),
+        ),
+        *native_components,
+    ]
+
+
 def run_simulation(
     scenario: Scenario,
     spacecraft: Sequence[
@@ -389,35 +432,27 @@ def run_simulation(
     event: EventConfig | None = None,
     maneuver_plans: Mapping[str, object] | None = None,
     components: Mapping[str, Sequence[object]] | None = None,
+    propagate: Mapping[str, bool] | None = None,
     max_threads: int | None = None,
 ) -> SimulationRun:
     """Run the unified spacecraft-centric simulation API."""
     normalized = _normalize_spacecraft_inputs(spacecraft)
     maneuver_plans = maneuver_plans or {}
     components = components or {}
+    propagate = propagate or {}
     objects = [
         _native.SimulationSpacecraft(
             spacecraft_id,
             sc.to_native_spec(),
             state.to_native_state(),
-            [
-                _native.SimulationComponent(
-                    "trajectory",
-                    "trajectory",
-                    None,
-                    _native_maneuver_plan(maneuver_plans.get(spacecraft_id)),
-                ),
-                *[
-                    _native_simulation_component(
-                        component,
-                        time_span=time_span,
-                        spacecraft_id=spacecraft_id,
-                    )
-                    for component in _normalize_component_inputs(
-                        components.get(spacecraft_id)
-                    )
-                ],
-            ],
+            _native_components_for_spacecraft(
+                spacecraft_id=spacecraft_id,
+                state=state,
+                time_span=time_span,
+                maneuver_plan=maneuver_plans.get(spacecraft_id),
+                components=components.get(spacecraft_id),
+                propagate=propagate.get(spacecraft_id, True),
+            ),
         )
         for spacecraft_id, sc, state in normalized
     ]
@@ -442,8 +477,10 @@ class Simulation:
     """Top-level simulation orchestrator.
 
     Composes a Scenario and one or more Spacecraft objects, then returns a
-    unified per-spacecraft result. Each spacecraft result carries the orbit
-    trajectory plus any requested maneuver, ADCS, or RPO/guidance outputs.
+    unified per-spacecraft result. Spacecraft with an active propagation lane
+    carry an orbit trajectory plus any requested maneuver, ADCS, or
+    RPO/guidance outputs; component-only lanes return their component outputs
+    without forcing an extra trajectory.
 
     Usage::
 
@@ -476,6 +513,7 @@ class Simulation:
         self._states: dict[str, SpacecraftState] = {}
         self._planners: dict[str, Planner] = {}
         self._components: dict[str, list[Mapping[str, object]]] = {}
+        self._propagate: dict[str, bool] = {}
 
     @property
     def scenario(self) -> Scenario:
@@ -504,7 +542,14 @@ class Simulation:
         planner: Optional[Planner] = None,
         *,
         components: Sequence[Mapping[str, object]] | None = None,
+        propagate: bool = True,
     ) -> "Simulation":
+        """Add a spacecraft object to the run.
+
+        Set ``propagate=False`` for component-only objects whose state is
+        supplied to components but should not create an automatic trajectory
+        lane.
+        """
         if sc.name in self._spacecraft:
             raise ValueError(f"Spacecraft '{sc.name}' already in simulation.")
         self._spacecraft[sc.name] = sc
@@ -512,6 +557,7 @@ class Simulation:
         if planner is not None:
             self._planners[sc.name] = planner
         self._components[sc.name] = list(components or [])
+        self._propagate[sc.name] = bool(propagate)
         return self
 
     def add_spacecraft_many(
@@ -586,6 +632,7 @@ class Simulation:
                     if planner.has_burns
                 },
                 components=self._components,
+                propagate=self._propagate,
                 max_threads=max_threads,
             )
         except Exception as exc:

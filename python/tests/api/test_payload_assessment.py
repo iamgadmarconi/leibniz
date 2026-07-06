@@ -21,7 +21,7 @@ from leibniz.api.adcs import (
     ReactionWheel,
     TimelineEntry,
 )
-from leibniz.api.adcs.simulation import AdcsSimulation
+from leibniz.api.adcs.simulation import AdcsComponentSpec
 from leibniz.api.analysis.adcs import (
     CircularFov,
     Payload,
@@ -38,7 +38,7 @@ KD = [0.4, 0.4, 0.32]
 MU = 398600.4418
 
 
-def build_sim(kp=None) -> AdcsSimulation:
+def build_sim(kp=None) -> AdcsComponentSpec:
     """The small canonical sim of test_adcs: 3 wheels, PerfectNav, Pd,
     InertialHold, 20 ticks, seed 7."""
     attitude = AttitudeSubsystem(
@@ -52,7 +52,7 @@ def build_sim(kp=None) -> AdcsSimulation:
         ],
     )
     return (
-        AdcsSimulation()
+        AdcsComponentSpec()
         .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
         .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0], omega0_b_rad_s=[0.01, -0.005, 0.02])
         .truth_attitude_only(

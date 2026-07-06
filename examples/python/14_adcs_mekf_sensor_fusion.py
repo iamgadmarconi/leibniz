@@ -20,7 +20,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from leibniz.api.adcs import (
-    AdcsSimulation,
+    AdcsComponentSpec,
     AttitudeSubsystem,
     Gyro,
     LvlhHold,
@@ -31,6 +31,8 @@ from leibniz.api.adcs import (
     StarTracker,
     TimelineEntry,
 )
+
+from _adcs_example_common import run_adcs_component
 
 # ---------------------------------------------------------------------------
 # 1. Helpers: scalar-first Hamilton quaternion utilities for local metrics
@@ -141,7 +143,7 @@ attitude = AttitudeSubsystem(
 # ---------------------------------------------------------------------------
 
 sim = (
-    AdcsSimulation()
+    AdcsComponentSpec()
     .spacecraft(mass_kg=520.0, area_m2=11.0, cd=2.2, cr=1.2, attitude=attitude)
     .initial_state(q0_bi=Q0_TRUE_BI,
                    omega0_b_rad_s=[0.006, -0.004, 0.010],
@@ -166,7 +168,7 @@ sim = (
     .run_options(tick_count=TICK_COUNT, seed=SEED)
 )
 
-result = sim.run()
+result = run_adcs_component(sim)
 
 # ---------------------------------------------------------------------------
 # 4. Navigation and pointing summary metrics

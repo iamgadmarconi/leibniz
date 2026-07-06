@@ -1,11 +1,11 @@
-"""ADCS detumble gain sweep - Python controller through native wheels.
+"""ADCS detumble gain sweep - native PD controller tuning.
 
 Demonstrates:
   - A tumbling rigid body with a non-spherical inertia tensor
-  - A custom Python rate-damping controller, tau_cmd_b = -K @ omega_est
+  - Comparing soft, nominal, aggressive, and coupled PD gain cases
   - Native reaction-wheel allocation/actuation with finite torque and
     momentum limits
-  - Comparing soft, nominal, aggressive, and coupled gain matrices
+  - Running each case through the unified Simulation.run surface
 
 No SPICE initialization is needed: the truth attitude is propagated against
 an analytic Kepler reference orbit.
@@ -21,7 +21,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from leibniz.api.adcs import (
-    AdcsSimulation,
+    AdcsComponentSpec,
     AttitudeSubsystem,
     InertialHold,
     MassProperties,
@@ -30,6 +30,8 @@ from leibniz.api.adcs import (
     ReactionWheel,
     TimelineEntry,
 )
+
+from _adcs_example_common import run_adcs_component
 
 # ---------------------------------------------------------------------------
 # 1. Shared simulation setup
@@ -56,7 +58,8 @@ WHEEL_MOMENTA0_NMS = [0.0, 0.0, 0.0]
 class GainCase:
     label: str
     color: str
-    k_nms_per_rad: np.ndarray
+    kp_nm_per_rad: list[float]
+    kd_nms_per_rad: list[float]
 
 
 @dataclass
@@ -73,44 +76,30 @@ class CaseResult:
     effort_values: np.ndarray | None
 
 
-class RateDampingController:
-    """Python callback controller returning a commanded body torque."""
-
-    def __init__(self, k_nms_per_rad):
-        self.k_nms_per_rad = np.asarray(k_nms_per_rad, dtype=float)
-
-    def control(self, inputs):
-        omega_est = np.asarray(inputs.omega_est, dtype=float)
-        tau_cmd_b = -self.k_nms_per_rad @ omega_est
-        return tau_cmd_b.tolist()
-
-
 GAIN_CASES = [
     GainCase(
         "soft diagonal",
         "tab:blue",
-        np.diag([0.025, 0.022, 0.018]),
+        [0.008, 0.008, 0.006],
+        [0.060, 0.052, 0.044],
     ),
     GainCase(
         "nominal diagonal",
         "tab:green",
-        np.diag([0.075, 0.065, 0.055]),
+        [0.020, 0.020, 0.016],
+        [0.140, 0.125, 0.105],
     ),
     GainCase(
         "aggressive diagonal",
         "tab:red",
-        np.diag([0.180, 0.160, 0.140]),
+        [0.050, 0.045, 0.036],
+        [0.320, 0.285, 0.240],
     ),
     GainCase(
-        "coupled full",
+        "axis-balanced",
         "tab:purple",
-        np.array(
-            [
-                [0.080, 0.012, -0.006],
-                [0.012, 0.070, 0.010],
-                [-0.006, 0.010, 0.060],
-            ]
-        ),
+        [0.024, 0.021, 0.014],
+        [0.180, 0.150, 0.090],
     ),
 ]
 
@@ -129,10 +118,10 @@ def make_attitude_subsystem():
     )
 
 
-def build_simulation():
+def build_simulation(controller):
     speed_km_s = math.sqrt(MU / ORBIT_RADIUS_KM)
     return (
-        AdcsSimulation()
+        AdcsComponentSpec()
         .spacecraft(
             mass_kg=180.0,
             area_m2=2.5,
@@ -155,9 +144,7 @@ def build_simulation():
             control_dt_s=CONTROL_DT_S,
             estimator=PerfectNav(),
             guidance=[TimelineEntry(0.0, InertialHold(Q0_BI))],
-            # Required fallback: the Python callback replaces this at prepare time.
-            controller=Pd(kp_nm_per_rad=[0.02, 0.02, 0.016],
-                          kd_nms_per_rad=[0.4, 0.4, 0.32]),
+            controller=controller,
         )
         .run_options(tick_count=TICK_COUNT, seed=SEED)
     )
@@ -242,11 +229,14 @@ def format_optional(value, fmt):
 
 case_results = []
 for gain_case in GAIN_CASES:
-    controller = RateDampingController(gain_case.k_nms_per_rad)
-    sim_result = build_simulation().run(controller=controller)
+    controller = Pd(
+        kp_nm_per_rad=gain_case.kp_nm_per_rad,
+        kd_nms_per_rad=gain_case.kd_nms_per_rad,
+    )
+    sim_result = run_adcs_component(build_simulation(controller))
     case_results.append(summarize_case(gain_case, sim_result))
 
-print("=== ADCS detumble gain sweep: Python K-matrix controller ===\n")
+print("=== ADCS detumble gain sweep: native PD controller ===\n")
 print(f"Settling threshold: {SETTLING_THRESHOLD_DEG_S:.3f} deg/s\n")
 print(
     "{:<20} {:>16} {:>15} {:>19} {:>24}".format(

@@ -165,7 +165,7 @@ class PayloadAssessment:
     AOCS simulation plus the pointing/agility/budget/achieved-access metric
     selections.
 
-    Fluent builder mirroring :class:`leibniz.api.adcs.AdcsSimulation`:
+    Fluent builder mirroring :class:`leibniz.api.adcs.AdcsComponentSpec`:
     every setter fills one block of the frozen schema
     (``native/config/src/dto/assess.rs``) and returns ``self``.
 
@@ -173,7 +173,7 @@ class PayloadAssessment:
 
         report = (
             PayloadAssessment()
-            .simulation(sim)                     # AdcsSimulation or spec dict
+            .simulation(sim)                     # AdcsComponentSpec or spec dict
             .payload(Payload("camera", boresight_b=[1, 0, 0],
                              fov=CircularFov(0.35),
                              pointing=PointingRequirement(0.02)))
@@ -194,7 +194,7 @@ class PayloadAssessment:
 
     def simulation(self, sim) -> PayloadAssessment:
         """Set the embedded closed-loop simulation: an
-        :class:`~leibniz.api.adcs.AdcsSimulation` instance (its
+        :class:`~leibniz.api.adcs.AdcsComponentSpec` instance (its
         :meth:`to_spec_dict` result is stored) or a raw ADCS component
         spec dict consumed by ``Simulation.run()`` / ``run_simulation()``."""
         if hasattr(sim, "to_spec_dict"):
@@ -203,7 +203,7 @@ class PayloadAssessment:
             self._simulate = copy.deepcopy(sim)
         else:
             raise TypeError(
-                "simulation() takes an AdcsSimulation or a raw spec dict, "
+                "simulation() takes an AdcsComponentSpec or a raw spec dict, "
                 f"got {type(sim).__name__}"
             )
         return self
