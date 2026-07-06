@@ -4,7 +4,10 @@
 //! declare the state channels they read and write so scheduling stays explicit
 //! and cross-domain coupling does not become hidden service-to-service calls.
 
-use super::{state::ObjectStateStore, unit_of_work::StateUnitOfWork};
+use super::{
+    state::{ObjectStateStore, SimulationStateSnapshot},
+    unit_of_work::StateUnitOfWork,
+};
 use crate::runtime::errors::LeibnizResult;
 
 /// Stable component family understood by the kernel scheduler.
@@ -192,6 +195,43 @@ pub struct SimulationTick {
     pub time_s: f64,
 }
 
+/// Read context visible to a component during one scheduler tick.
+#[derive(Debug, Clone, Copy)]
+pub struct SimulationTickContext<'a> {
+    tick: SimulationTick,
+    local_state: &'a ObjectStateStore,
+    simulation_state: &'a SimulationStateSnapshot,
+}
+
+impl<'a> SimulationTickContext<'a> {
+    pub(crate) fn new(
+        tick: SimulationTick,
+        local_state: &'a ObjectStateStore,
+        simulation_state: &'a SimulationStateSnapshot,
+    ) -> Self {
+        Self {
+            tick,
+            local_state,
+            simulation_state,
+        }
+    }
+
+    /// Current shared scheduler tick.
+    pub fn tick(self) -> SimulationTick {
+        self.tick
+    }
+
+    /// Local object state as of the current in-lane phase.
+    pub fn local_state(self) -> &'a ObjectStateStore {
+        self.local_state
+    }
+
+    /// Simulation-wide latest-value snapshot captured at the tick barrier.
+    pub fn simulation_state(self) -> &'a SimulationStateSnapshot {
+        self.simulation_state
+    }
+}
+
 /// Executable simulation component.
 pub trait SimulationComponent: Send {
     /// Static scheduler contract for this component.
@@ -200,8 +240,7 @@ pub trait SimulationComponent: Send {
     /// Advance one kernel control tick and stage any state updates.
     fn tick(
         &mut self,
-        _tick: SimulationTick,
-        _state: &ObjectStateStore,
+        _context: SimulationTickContext<'_>,
         _writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<bool> {
         Ok(false)
