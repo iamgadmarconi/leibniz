@@ -13,7 +13,10 @@ use super::{
 };
 use crate::{
     dynamics::{
-        attitude::{ActuatorCommandSource, RigidBodySpec, ZohCommandSchedule},
+        attitude::{
+            ActuatorCommandSource, ActuatorCommands, RigidBodySpec, ZohCommandSchedule,
+            rigid_body::RigidBodyDynamics,
+        },
         dynamics::{
             DynamicsRequest, ManeuverForceSpec, ModelSpec, PreparedDynamics, PropagationDynamics,
             cache::CacheStats,
@@ -526,6 +529,21 @@ impl PropagationLaneRuntime {
         }
     }
 
+    /// Set a held actuator command source for the next incremental propagation interval.
+    pub fn set_held_attitude_commands(&mut self, commands: ActuatorCommands) -> LeibnizResult<()> {
+        match &mut self.mode {
+            PropagationLaneRuntimeMode::Incremental(runtime) => {
+                runtime.set_held_attitude_commands(commands)
+            }
+            PropagationLaneRuntimeMode::Batch(_) => {
+                Err(crate::runtime::errors::LeibnizError::runtime(
+                    "batch propagation lanes cannot accept live actuator commands; \
+                 command-coupled simulation requires an incremental rigid-body lane",
+                ))
+            }
+        }
+    }
+
     /// Runtime end time, seconds.
     pub fn t_end_s(&self) -> f64 {
         match &self.mode {
@@ -667,6 +685,8 @@ struct IncrementalPropagationLane {
     origin: PreparedFrameOrigin,
     dispatcher: EventDispatcher,
     builder: ResponseBuilder,
+    attitude_commands: Option<Arc<ZohCommandSchedule>>,
+    rigid_body_layout: Option<RigidBodyLayout>,
     next_segment_index: usize,
     steps_per_segment: usize,
     stopped: bool,
@@ -675,8 +695,6 @@ struct IncrementalPropagationLane {
 impl IncrementalPropagationLane {
     fn supports(prepared: &PreparedPropagation<'_>) -> bool {
         prepared.execution_plan.is_empty()
-            && prepared.attitude_commands.is_none()
-            && prepared.rigid_body_layout.is_none()
     }
 
     fn new(prepared: PreparedPropagation<'static>) -> Self {
@@ -692,8 +710,8 @@ impl IncrementalPropagationLane {
             execution_plan: _,
             epoch_et,
             origin,
-            attitude_commands: _,
-            rigid_body_layout: _,
+            attitude_commands,
+            rigid_body_layout,
         } = prepared;
         let t_start_s = t_eval[0];
         let t_end_s = t_eval[t_eval.len() - 1];
@@ -714,6 +732,8 @@ impl IncrementalPropagationLane {
             origin,
             dispatcher,
             builder: ResponseBuilder::new(),
+            attitude_commands,
+            rigid_body_layout,
             next_segment_index: 0,
             steps_per_segment,
             stopped: false,
@@ -734,18 +754,7 @@ impl IncrementalPropagationLane {
 
         let mut interval = None;
         if !self.stopped && time_s > self.current_time_s + 1.0e-12 {
-            let outcome = coast_to(
-                self.dynamics.model.as_ref(),
-                &self.current_state,
-                self.current_time_s,
-                time_s,
-                &self.requested_t_eval,
-                self.integrator,
-                self.steps_per_segment,
-                &self.dispatcher,
-                &mut self.builder,
-                &mut self.next_segment_index,
-            )?;
+            let outcome = self.coast_incremental_to(time_s)?;
             if let Some(result) = outcome.result.clone() {
                 interval = Some(self.interval_from_result(interval_index, result)?);
             }
@@ -762,18 +771,7 @@ impl IncrementalPropagationLane {
 
     fn finish(mut self) -> LeibnizResult<PropagationResponse> {
         if !self.stopped && self.current_time_s < self.t_end_s - 1.0e-12 {
-            let outcome = coast_to(
-                self.dynamics.model.as_ref(),
-                &self.current_state,
-                self.current_time_s,
-                self.t_end_s,
-                &self.requested_t_eval,
-                self.integrator,
-                self.steps_per_segment,
-                &self.dispatcher,
-                &mut self.builder,
-                &mut self.next_segment_index,
-            )?;
+            let outcome = self.coast_incremental_to(self.t_end_s)?;
             self.current_state = outcome.final_state;
             self.current_time_s = outcome.arrived_time;
             self.stopped = outcome.terminal_hit;
@@ -809,6 +807,104 @@ impl IncrementalPropagationLane {
             None,
         )?;
         trajectory.typed_state_at_index(0)
+    }
+
+    fn set_held_attitude_commands(&mut self, commands: ActuatorCommands) -> LeibnizResult<()> {
+        if self.rigid_body_layout.is_none() {
+            return Err(crate::runtime::errors::LeibnizError::runtime(
+                "live actuator commands require a rigid-body propagation lane",
+            ));
+        }
+        let rigid_body = self
+            .dynamics
+            .model
+            .as_mut()
+            .as_any_mut()
+            .downcast_mut::<RigidBodyDynamics>()
+            .ok_or_else(|| {
+                crate::runtime::errors::LeibnizError::runtime(
+                    "rigid-body propagation lane did not expose a mutable rigid-body model",
+                )
+            })?;
+        rigid_body.set_command_source(Some(Arc::new(PropagationHeldCommands(commands))))
+    }
+
+    fn coast_incremental_to(&mut self, target_time_s: f64) -> LeibnizResult<CoastToResult> {
+        if let (Some(layout), Some(schedule)) =
+            (self.rigid_body_layout, self.attitude_commands.clone())
+        {
+            self.coast_rigid_body_incremental_to(target_time_s, layout, &schedule)
+        } else {
+            coast_to(
+                self.dynamics.model.as_ref(),
+                &self.current_state,
+                self.current_time_s,
+                target_time_s,
+                &self.requested_t_eval,
+                self.integrator,
+                self.steps_per_segment,
+                &self.dispatcher,
+                &mut self.builder,
+                &mut self.next_segment_index,
+            )
+        }
+    }
+
+    fn coast_rigid_body_incremental_to(
+        &mut self,
+        target_time_s: f64,
+        layout: RigidBodyLayout,
+        schedule: &ZohCommandSchedule,
+    ) -> LeibnizResult<CoastToResult> {
+        let mut targets: Vec<f64> = schedule
+            .discontinuity_times()
+            .iter()
+            .copied()
+            .filter(|&tick| tick > self.current_time_s && tick < target_time_s)
+            .collect();
+        targets.push(target_time_s);
+
+        let mut final_outcome = None;
+        let segment_count = targets.len();
+        for (segment, target) in targets.into_iter().enumerate() {
+            let segment_steps = segment_steps_for_span(
+                self.current_time_s,
+                target,
+                self.t_start_s,
+                self.t_end_s,
+                self.requested_t_eval.len(),
+                self.steps_per_segment,
+            );
+            schedule.begin_segment_hold(self.current_time_s);
+            let coast_result = coast_to(
+                self.dynamics.model.as_ref(),
+                &self.current_state,
+                self.current_time_s,
+                target,
+                &self.requested_t_eval,
+                self.integrator,
+                segment_steps,
+                &self.dispatcher,
+                &mut self.builder,
+                &mut self.next_segment_index,
+            );
+            schedule.end_segment_hold();
+            let outcome = coast_result?;
+            self.current_state = outcome.final_state.clone();
+            self.current_time_s = outcome.arrived_time;
+            if outcome.terminal_hit {
+                return Ok(outcome);
+            }
+            final_outcome = Some(outcome);
+            if segment + 1 < segment_count {
+                renormalize_rigid_body_handoff(&mut self.current_state, layout)?;
+            }
+        }
+        final_outcome.ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::runtime(
+                "rigid-body incremental coast produced no segment",
+            )
+        })
     }
 
     fn interval_from_result(
@@ -1422,6 +1518,36 @@ fn coast_to(
 
 // ── Rigid-body ZOH coast segmentation ───────────────────────────────────────
 
+struct PropagationHeldCommands(ActuatorCommands);
+
+impl ActuatorCommandSource for PropagationHeldCommands {
+    fn commands_at(&self, _t: f64) -> Option<&ActuatorCommands> {
+        Some(&self.0)
+    }
+
+    fn discontinuity_times(&self) -> &[f64] {
+        &[]
+    }
+}
+
+fn segment_steps_for_span(
+    start_time_s: f64,
+    end_time_s: f64,
+    span_start_s: f64,
+    span_end_s: f64,
+    requested_grid_len: usize,
+    steps_cap: usize,
+) -> usize {
+    let span = span_end_s - span_start_s;
+    let steps_cap = steps_cap.max(2);
+    if span > 0.0 {
+        (((end_time_s - start_time_s) / span) * requested_grid_len as f64).ceil() as usize
+    } else {
+        steps_cap
+    }
+    .clamp(2, steps_cap)
+}
+
 /// Coast a rigid-body propagation across the full span, splitting the
 /// integration at every ZOH command discontinuity strictly inside the open
 /// interval `(t_start, t_end)` so adaptive integrators never step across a
@@ -1474,9 +1600,7 @@ fn coast_rigid_body_segments(
         .collect();
     targets.push(t_end);
 
-    let span = t_end - t_start;
     let grid_len = requested_t_eval.len();
-    let steps_cap = steps.max(2);
 
     let mut current_state = y0;
     let mut current_time = t_start;
@@ -1486,12 +1610,8 @@ fn coast_rigid_body_segments(
         // Densification floor proportional to this segment's share of the
         // requested grid (at least the 2 segment endpoints, capped at the
         // full-grid floor the maneuver path uses).
-        let segment_steps = if span > 0.0 {
-            (((target - current_time) / span) * grid_len as f64).ceil() as usize
-        } else {
-            steps_cap
-        }
-        .clamp(2, steps_cap);
+        let segment_steps =
+            segment_steps_for_span(current_time, target, t_start, t_end, grid_len, steps);
         // Per-segment ZOH hold: resolve the command ONCE at the segment
         // start and hold it for every stage evaluation over the CLOSED
         // segment (exact ZOH; cleared before the error propagates or the
@@ -2300,6 +2420,9 @@ mod tests {
 
     impl crate::dynamics::dynamics::DynamicsModel for LinearDriftModel {
         fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
         }
         fn name(&self) -> &'static str {

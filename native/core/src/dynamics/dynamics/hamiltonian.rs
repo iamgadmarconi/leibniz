@@ -179,6 +179,10 @@ impl DynamicsModel for HamiltonianModel {
         self
     }
 
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         MODEL_NAME
     }

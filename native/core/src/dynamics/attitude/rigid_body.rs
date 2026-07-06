@@ -331,6 +331,10 @@ impl DynamicsModel for RigidBodyDynamics {
         self
     }
 
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         "rigid_body"
     }
@@ -1390,6 +1394,10 @@ mod tests {
             self
         }
 
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+
         fn name(&self) -> &'static str {
             "mass_augmented_stub"
         }
@@ -1785,6 +1793,10 @@ mod tests {
 
     impl DynamicsModel for TwoBodyMassBase {
         fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
         }
 

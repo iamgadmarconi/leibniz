@@ -101,6 +101,10 @@ impl DynamicsModel for TwoBody {
         self
     }
 
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         "two_body"
     }
