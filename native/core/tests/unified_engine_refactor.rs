@@ -323,6 +323,17 @@ fn mismatched_adcs_span_spec() -> LeibnizResult<Validated<SimulationSpec>> {
     )
 }
 
+fn mismatched_component_control_grid_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            simulated_spacecraft("sat-adcs", 6878.0, 7.61263)?.with_adcs(adcs_request(60)?)?,
+            simulated_spacecraft("sat-rpo", 7078.0, 7.50421)?.with_rpo(rpo_request(30)?)?,
+        ],
+        propagation_options()?,
+    )
+}
+
 fn assert_ordered_ids_and_trajectories_match(left: &SimulationRun, right: &SimulationRun) {
     let left_runs = left.spacecraft();
     let right_runs = right.spacecraft();
@@ -392,6 +403,30 @@ fn run_with_parallelism_rejects_component_span_that_does_not_match_clock() -> Le
     assert!(
         err.to_string().contains("must match simulation clock span"),
         "error should name the clock-span mismatch: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn run_with_parallelism_rejects_components_that_do_not_share_one_control_grid() -> LeibnizResult<()>
+{
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let result = SimulationService::run_with_parallelism(
+        mismatched_component_control_grid_spec()?,
+        ctx,
+        Some(1),
+    );
+    let Err(err) = result else {
+        panic!("mixed ADCS/RPO component cadences should be rejected");
+    };
+
+    assert!(
+        err.to_string()
+            .contains("must match simulation control grid"),
+        "error should name the control-grid mismatch: {err}"
     );
     Ok(())
 }

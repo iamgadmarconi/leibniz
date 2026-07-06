@@ -177,6 +177,45 @@ mod tests {
         example()["spec"].clone()
     }
 
+    fn mixed_component_spec() -> Value {
+        let mut spec = example_spec();
+        let initial_state = spec["spacecraft"][0]["initial_state"].clone();
+
+        let mut adcs = crate::operations::adcs::example()["spec"].clone();
+        let adcs_spacecraft = adcs
+            .as_object_mut()
+            .expect("adcs spec is object")
+            .remove("spacecraft")
+            .expect("adcs example has spacecraft");
+        adcs["fsw"]["control_dt_s"] = json!(2.0);
+        adcs["run"]["tick_count"] = json!(3);
+
+        let mut rpo = crate::operations::rpo::example()["spec"].clone();
+        let rpo_spacecraft = rpo["chaser"]
+            .as_object_mut()
+            .expect("rpo chaser is object")
+            .remove("spacecraft")
+            .expect("rpo example chaser has spacecraft");
+        rpo["run"]["tick_count"] = json!(3);
+
+        spec["spacecraft"] = json!([
+            {
+                "id": "adcs-sat",
+                "spacecraft": adcs_spacecraft,
+                "initial_state": initial_state.clone(),
+                "adcs": adcs
+            },
+            {
+                "id": "rpo-chaser",
+                "spacecraft": rpo_spacecraft,
+                "initial_state": initial_state,
+                "rpo": rpo
+            }
+        ]);
+        spec["options"]["t_eval_s"] = json!([0.0, 6.0]);
+        spec
+    }
+
     #[test]
     fn validate_accepts_unified_example_spec() {
         validate(example_spec()).expect("unified example spec should validate");
@@ -219,5 +258,74 @@ mod tests {
         });
 
         validate(spec).expect("per-spacecraft maneuver plan should validate");
+    }
+
+    #[test]
+    fn embedded_adcs_component_errors_keep_component_paths() {
+        let mut spec = mixed_component_spec();
+        spec["spacecraft"][0]["adcs"]["truth"]["reference_orbit"]["r0_km"] =
+            json!([0.0, 0.0, 0.0]);
+
+        let err = validate(spec).expect_err("bad embedded ADCS truth should fail");
+        assert_eq!(
+            err.path.as_deref(),
+            Some("/spec/spacecraft/0/adcs/truth"),
+            "embedded component path should be rebased: {err}"
+        );
+    }
+
+    #[test]
+    fn embedded_adcs_spacecraft_errors_point_at_parent_spacecraft() {
+        let mut spec = mixed_component_spec();
+        spec["spacecraft"][0]["spacecraft"]
+            .as_object_mut()
+            .expect("spacecraft is object")
+            .remove("attitude");
+
+        let err = validate(spec).expect_err("embedded ADCS needs parent attitude hardware");
+        assert_eq!(
+            err.path.as_deref(),
+            Some("/spec/spacecraft/0/spacecraft"),
+            "inherited hardware path should point at the parent spacecraft: {err}"
+        );
+    }
+
+    #[test]
+    fn run_emits_adcs_and_rpo_component_outputs_on_unified_spacecraft_results() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let output = run(mixed_component_spec(), ctx, Backend::AnalyticOnly)
+            .expect("mixed component simulate run should succeed");
+
+        assert_eq!(output.json["ok"], true);
+        assert_eq!(output.json["operation"], "simulate");
+        assert_eq!(output.json["spacecraft_count"], 2);
+        assert!(output.json["spacecraft"][0]["adcs"].is_object());
+        assert!(output.json["spacecraft"][0]["rpo"].is_null());
+        assert!(output.json["spacecraft"][1]["adcs"].is_null());
+        assert!(output.json["spacecraft"][1]["rpo"].is_object());
+        assert_eq!(
+            output.json["spacecraft"][0]["adcs"]["tick_count"],
+            json!(3)
+        );
+        assert_eq!(
+            output.json["spacecraft"][1]["rpo"]["outcome"],
+            json!("span_complete")
+        );
+
+        let rows = output.rows.expect("simulate emits mixed rows");
+        assert!(
+            rows.iter().any(|row| {
+                row["spacecraft_id"] == "adcs-sat" && row["component"] == "adcs"
+            }),
+            "ADCS component rows should be labeled by spacecraft"
+        );
+        assert!(
+            rows.iter().any(|row| {
+                row["spacecraft_id"] == "rpo-chaser" && row["component"] == "rpo"
+            }),
+            "RPO component rows should be labeled by spacecraft"
+        );
     }
 }

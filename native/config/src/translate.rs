@@ -35,6 +35,7 @@ use crate::{
     dto::{
         PropagationDto,
         analysis::AnalysisPropagationDto,
+        adcs::adcs_component_request_from_dto,
         cr3bp::Cr3bpSystemDto,
         maneuvers::{
             BurnFrameDto, FiniteBurnDto, ImpulsiveBurnDto, ManeuverCommandDto, ManeuverPlanDto,
@@ -43,6 +44,7 @@ use crate::{
             DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, OutputSamplingDto,
             PropagationOptionsDto, TEvalDto,
         },
+        rpo::rpo_component_request_from_dto,
         scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
         simulation::{SimulatedSpacecraftDto, SimulationDto, SimulationOptionsDto},
         spacecraft::SpacecraftDto,
@@ -531,7 +533,8 @@ fn simulated_spacecraft_into_core(
 ) -> Result<SimulatedSpacecraft, CliError> {
     let id =
         SimulatedObjectId::new(dto.id).map_err(|e| CliError::from(e).at(&format!("{path}/id")))?;
-    let spacecraft = spacecraft_into_core(dto.spacecraft, &format!("{path}/spacecraft"))?;
+    let spacecraft_dto = dto.spacecraft;
+    let spacecraft = spacecraft_into_core(spacecraft_dto.clone(), &format!("{path}/spacecraft"))?;
     let initial_state = state_into_core(dto.initial_state, &format!("{path}/initial_state"))?;
     let mut object = SimulatedSpacecraft::new(id, spacecraft, initial_state)
         .map_err(|e| CliError::from(e).at(path))?;
@@ -541,7 +544,75 @@ fn simulated_spacecraft_into_core(
             .with_maneuver_plan(plan)
             .map_err(|e| CliError::from(e).at(path))?;
     }
+    if let Some(adcs_dto) = dto.adcs {
+        let component_path = format!("{path}/adcs");
+        let spacecraft_path = format!("{path}/spacecraft");
+        let request = adcs_component_request_from_dto(spacecraft_dto.clone(), adcs_dto)
+            .map_err(|e| {
+                rebase_embedded_component_error(
+                    e,
+                    &[("/spec/spacecraft", spacecraft_path.as_str())],
+                    component_path.as_str(),
+                )
+            })?;
+        object = object
+            .with_adcs(request)
+            .map_err(|e| CliError::from(e).at(component_path.as_str()))?;
+    }
+    if let Some(rpo_dto) = dto.rpo {
+        let component_path = format!("{path}/rpo");
+        let spacecraft_path = format!("{path}/spacecraft");
+        let chaser_path = format!("{path}/rpo/chaser");
+        let request = rpo_component_request_from_dto(spacecraft_dto, rpo_dto)
+            .map_err(|e| {
+                rebase_embedded_component_error(
+                    e,
+                    &[
+                        ("/spec/chaser/spacecraft", spacecraft_path.as_str()),
+                        ("/spec/chaser", chaser_path.as_str()),
+                    ],
+                    component_path.as_str(),
+                )
+            })?;
+        object = object
+            .with_rpo(request)
+            .map_err(|e| CliError::from(e).at(component_path.as_str()))?;
+    }
     Ok(object)
+}
+
+fn rebase_embedded_component_error(
+    mut err: CliError,
+    explicit_mappings: &[(&str, &str)],
+    component_path: &str,
+) -> CliError {
+    let Some(original) = err.path.clone() else {
+        return err.at(component_path);
+    };
+
+    for (legacy_prefix, embedded_prefix) in explicit_mappings {
+        if original == *legacy_prefix {
+            err.path = Some((*embedded_prefix).to_string());
+            return err;
+        }
+        let legacy_prefix_with_slash = format!("{legacy_prefix}/");
+        if let Some(suffix) = original.strip_prefix(&legacy_prefix_with_slash) {
+            err.path = Some(format!("{embedded_prefix}/{suffix}"));
+            return err;
+        }
+    }
+
+    if original == "/spec" {
+        err.path = Some(component_path.to_string());
+        return err;
+    }
+    if let Some(suffix) = original.strip_prefix("/spec/") {
+        err.path = Some(format!("{component_path}/{suffix}"));
+        return err;
+    }
+
+    err.path = Some(component_path.to_string());
+    err
 }
 
 /// Build a validated [`SimulationSpec`] from the unified [`SimulationDto`].

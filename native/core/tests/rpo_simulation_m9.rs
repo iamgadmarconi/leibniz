@@ -466,10 +466,13 @@ fn prepared_runtime_matches_simulate_bitwise() {
         .validate()
         .expect("request validates");
     let prepared = RpoSimulationService::prepare(validated).expect("prepare succeeds");
-    let via_runtime = RpoLaneRuntime::new(prepared)
-        .expect("runtime initializes")
-        .run_to_response()
-        .expect("runtime run succeeds");
+    let mut runtime = RpoLaneRuntime::new(prepared).expect("runtime initializes");
+    let mut advanced_ticks = 0usize;
+    while runtime.advance_next_tick().expect("runtime tick advances") {
+        advanced_ticks += 1;
+    }
+    assert_eq!(advanced_ticks, tick_count);
+    let via_runtime = runtime.finish().expect("runtime finish succeeds");
     validate_response(&via_simulate);
     validate_response(&via_runtime);
 

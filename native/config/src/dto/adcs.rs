@@ -77,6 +77,46 @@ pub struct AdcsSimulationDto {
     pub run: RunDto,
 }
 
+/// ADCS component block embedded under one unified `simulate.spacecraft[]`
+/// object. The spacecraft hardware model comes from the parent object.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AdcsComponentDto {
+    /// Initial truth attitude state.
+    pub initial_state: InitialStateDto,
+    /// Truth-dynamics mode (attitude-only reference orbit or coupled
+    /// orbit+attitude).
+    pub truth: TruthDto,
+    /// Environmental disturbance torque configurations.
+    pub torques: Vec<TorqueConfigDto>,
+    /// TRUTH-side magnetic field the magnetorquers physically actuate
+    /// against; required exactly when magnetorquers are declared.
+    #[serde(default)]
+    pub truth_magnetic_field: Option<MagneticFieldDto>,
+    /// FSW-side AOCS environment.
+    pub environment: EnvironmentDto,
+    /// Flight-software configuration.
+    pub fsw: FswConfigDto,
+    /// Run controls (span, integrator, seed).
+    pub run: RunDto,
+}
+
+impl AdcsComponentDto {
+    fn into_simulation_dto(self, spacecraft: SpacecraftDto) -> AdcsSimulationDto {
+        AdcsSimulationDto {
+            spacecraft,
+            initial_state: self.initial_state,
+            truth: self.truth,
+            torques: self.torques,
+            truth_magnetic_field: self.truth_magnetic_field,
+            environment: self.environment,
+            fsw: self.fsw,
+            run: self.run,
+        }
+    }
+}
+
 /// Initial truth attitude state.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1612,6 +1652,15 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
         coupled,
         seed: dto.run.seed,
     })
+}
+
+/// Lower an embedded ADCS component using the parent simulation object's
+/// spacecraft model as the only spacecraft source.
+pub fn adcs_component_request_from_dto(
+    spacecraft: SpacecraftDto,
+    dto: AdcsComponentDto,
+) -> Result<AocsSimulationRequest, CliError> {
+    adcs_request_from_dto(dto.into_simulation_dto(spacecraft))
 }
 
 /// Lower a raw JSON `simulate-adcs` spec into a core simulation request.
