@@ -646,6 +646,226 @@ fn time_tag_like(template: &TimeTag, value: f64) -> TimeTag {
     }
 }
 
+trait ObjectStateDrivenRuntime {
+    type Output;
+
+    fn advance_next_tick(&mut self) -> LeibnizResult<bool>;
+    fn advance_next_tick_from_authoritative_state(
+        &mut self,
+        state: &[f64],
+        time_s: f64,
+    ) -> LeibnizResult<bool>;
+    fn current_time_s(&self) -> f64;
+    fn current_state_flat(&self) -> &[f64];
+    fn next_tick_index(&self) -> usize;
+    fn finish(self) -> LeibnizResult<Self::Output>;
+    fn finish_from_authoritative_state(
+        self,
+        state: &[f64],
+        time_s: f64,
+    ) -> LeibnizResult<Self::Output>;
+}
+
+impl ObjectStateDrivenRuntime for AocsLaneRuntime {
+    type Output = crate::adcs::AocsSimulationResponse;
+
+    fn advance_next_tick(&mut self) -> LeibnizResult<bool> {
+        AocsLaneRuntime::advance_next_tick(self)
+    }
+
+    fn advance_next_tick_from_authoritative_state(
+        &mut self,
+        state: &[f64],
+        time_s: f64,
+    ) -> LeibnizResult<bool> {
+        AocsLaneRuntime::advance_next_tick_from_authoritative_state(self, state, time_s)
+    }
+
+    fn current_time_s(&self) -> f64 {
+        AocsLaneRuntime::current_time_s(self)
+    }
+
+    fn current_state_flat(&self) -> &[f64] {
+        AocsLaneRuntime::current_state_flat(self)
+    }
+
+    fn next_tick_index(&self) -> usize {
+        AocsLaneRuntime::next_tick_index(self)
+    }
+
+    fn finish(self) -> LeibnizResult<Self::Output> {
+        AocsLaneRuntime::finish(self)
+    }
+
+    fn finish_from_authoritative_state(
+        self,
+        state: &[f64],
+        time_s: f64,
+    ) -> LeibnizResult<Self::Output> {
+        AocsLaneRuntime::finish_from_authoritative_state(self, state, time_s)
+    }
+}
+
+impl ObjectStateDrivenRuntime for RpoLaneRuntime {
+    type Output = crate::dynamics::rpo::RpoSimulationResponse;
+
+    fn advance_next_tick(&mut self) -> LeibnizResult<bool> {
+        RpoLaneRuntime::advance_next_tick(self)
+    }
+
+    fn advance_next_tick_from_authoritative_state(
+        &mut self,
+        state: &[f64],
+        time_s: f64,
+    ) -> LeibnizResult<bool> {
+        RpoLaneRuntime::advance_next_tick_from_authoritative_state(self, state, time_s)
+    }
+
+    fn current_time_s(&self) -> f64 {
+        RpoLaneRuntime::current_time_s(self)
+    }
+
+    fn current_state_flat(&self) -> &[f64] {
+        RpoLaneRuntime::current_state_flat(self)
+    }
+
+    fn next_tick_index(&self) -> usize {
+        RpoLaneRuntime::next_tick_index(self)
+    }
+
+    fn finish(self) -> LeibnizResult<Self::Output> {
+        RpoLaneRuntime::finish(self)
+    }
+
+    fn finish_from_authoritative_state(
+        self,
+        state: &[f64],
+        time_s: f64,
+    ) -> LeibnizResult<Self::Output> {
+        RpoLaneRuntime::finish_from_authoritative_state(self, state, time_s)
+    }
+}
+
+struct RuntimeStateSample {
+    sample_index: usize,
+    time_s: f64,
+    state_flat: Vec<f64>,
+}
+
+fn advance_object_state_driven_runtime<R>(
+    runtime: &mut R,
+    contract: &ComponentContract,
+    component_label: &str,
+    truth_source: ComponentTruthSource,
+    state_template: &SpacecraftState,
+    context: SimulationTickContext<'_>,
+    writes: &mut StateUnitOfWork,
+) -> LeibnizResult<Option<RuntimeStateSample>>
+where
+    R: ObjectStateDrivenRuntime,
+{
+    let tick = context.tick();
+    let authoritative_state = match truth_source {
+        ComponentTruthSource::InternalPropagation => None,
+        ComponentTruthSource::ObjectState => {
+            let sample = context.local_state().latest_object_state_sample().ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "{component_label} component '{}' requires authoritative object state at tick {} (t={} s)",
+                    contract.id(),
+                    tick.index,
+                    tick.time_s
+                ))
+            })?;
+            if (sample.time_s - tick.time_s).abs() > CLOCK_ENDPOINT_TOL_S {
+                return Err(LeibnizError::runtime(format!(
+                    "{component_label} component '{}' authoritative object state is stale at tick {}: state time {} s, tick time {} s",
+                    contract.id(),
+                    tick.index,
+                    sample.time_s,
+                    tick.time_s
+                )));
+            }
+            Some(sample.state.to_state_vector())
+        }
+    };
+
+    let advanced = match authoritative_state.as_deref() {
+        Some(state) => runtime.advance_next_tick_from_authoritative_state(state, tick.time_s)?,
+        None => runtime.advance_next_tick()?,
+    };
+    if !advanced {
+        return Ok(None);
+    }
+
+    if truth_source.publishes_object_state() {
+        let object_state = component_object_state(
+            state_template,
+            runtime.current_time_s(),
+            runtime.current_state_flat(),
+        )?;
+        writes.put_object_state_sample(
+            runtime.next_tick_index(),
+            runtime.current_time_s(),
+            object_state,
+        );
+    }
+
+    let sample = match authoritative_state {
+        Some(state_flat) => RuntimeStateSample {
+            sample_index: tick.index,
+            time_s: tick.time_s,
+            state_flat,
+        },
+        None => RuntimeStateSample {
+            sample_index: runtime.next_tick_index(),
+            time_s: runtime.current_time_s(),
+            state_flat: runtime.current_state_flat().to_vec(),
+        },
+    };
+    Ok(Some(sample))
+}
+
+fn finish_object_state_driven_runtime<R>(
+    runtime: R,
+    contract: &ComponentContract,
+    component_label: &str,
+    truth_source: ComponentTruthSource,
+    state_template: &SpacecraftState,
+    state: &ObjectStateStore,
+    writes: &mut StateUnitOfWork,
+) -> LeibnizResult<R::Output>
+where
+    R: ObjectStateDrivenRuntime,
+{
+    if truth_source.publishes_object_state()
+        && should_publish_object_state(state, runtime.current_time_s())
+    {
+        let object_state = component_object_state(
+            state_template,
+            runtime.current_time_s(),
+            runtime.current_state_flat(),
+        )?;
+        writes.put_object_state_sample(
+            runtime.next_tick_index(),
+            runtime.current_time_s(),
+            object_state,
+        );
+    }
+
+    match truth_source {
+        ComponentTruthSource::InternalPropagation => runtime.finish(),
+        ComponentTruthSource::ObjectState => {
+            let sample = state.latest_object_state_sample().ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "{component_label} component '{}' requires terminal authoritative object state during finalization",
+                    contract.id()
+                ))
+            })?;
+            runtime.finish_from_authoritative_state(&sample.state.to_state_vector(), sample.time_s)
+        }
+    }
+}
+
 struct AdcsComponent {
     contract: ComponentContract,
     runtime: Option<AocsLaneRuntime>,
@@ -725,76 +945,36 @@ impl SimulationComponent for AdcsComponent {
         let runtime = self.runtime.as_mut().ok_or_else(|| {
             LeibnizError::runtime("ADCS component was executed after it was finalized")
         })?;
-        let tick = context.tick();
-        let authoritative_state = match self.truth_source {
-            ComponentTruthSource::InternalPropagation => None,
-            ComponentTruthSource::ObjectState => {
-                let sample = context.local_state().latest_object_state_sample().ok_or_else(|| {
-                    LeibnizError::runtime(format!(
-                        "ADCS component '{}' requires authoritative object state at tick {} (t={} s)",
-                        self.contract.id(),
-                        tick.index,
-                        tick.time_s
-                    ))
-                })?;
-                if (sample.time_s - tick.time_s).abs() > CLOCK_ENDPOINT_TOL_S {
-                    return Err(LeibnizError::runtime(format!(
-                        "ADCS component '{}' authoritative object state is stale at tick {}: state time {} s, tick time {} s",
-                        self.contract.id(),
-                        tick.index,
-                        sample.time_s,
-                        tick.time_s
-                    )));
-                }
-                Some(sample.state.to_state_vector())
-            }
-        };
-        let advanced = match authoritative_state.as_deref() {
-            Some(state) => {
-                runtime.advance_next_tick_from_authoritative_state(state, tick.time_s)?
-            }
-            None => runtime.advance_next_tick()?,
-        };
-        if advanced {
+        let state_sample = advance_object_state_driven_runtime(
+            runtime,
+            &self.contract,
+            "ADCS",
+            self.truth_source,
+            &self.state_template,
+            context,
+            writes,
+        )?;
+        let advanced = state_sample.is_some();
+        if let Some(sample) = state_sample {
             let actuator_commands = runtime.last_actuator_commands().cloned().ok_or_else(|| {
                 LeibnizError::runtime(format!(
                     "ADCS component '{}' advanced tick {} without publishing actuator commands",
                     self.contract.id(),
-                    tick.index
+                    context.tick().index
                 ))
             })?;
             writes.put_actuator_command_sample(
                 self.contract.id().to_string(),
-                tick.index,
-                tick.time_s,
+                context.tick().index,
+                context.tick().time_s,
                 actuator_commands,
             );
-            if self.truth_source.publishes_object_state() {
-                let object_state = component_object_state(
-                    &self.state_template,
-                    runtime.current_time_s(),
-                    runtime.current_state_flat(),
-                )?;
-                writes.put_object_state_sample(
-                    runtime.next_tick_index(),
-                    runtime.current_time_s(),
-                    object_state,
-                );
-            }
-            let (state_index, state_time_s, state_flat) = match authoritative_state {
-                Some(state) => (tick.index, tick.time_s, state),
-                None => (
-                    runtime.next_tick_index(),
-                    runtime.current_time_s(),
-                    runtime.current_state_flat().to_vec(),
-                ),
-            };
             writes.put_component_state_sample(
                 StateChannel::Attitude,
                 self.contract.id().to_string(),
-                state_index,
-                state_time_s,
-                state_flat,
+                sample.sample_index,
+                sample.time_s,
+                sample.state_flat,
             );
         }
         Ok(advanced)
@@ -808,35 +988,15 @@ impl SimulationComponent for AdcsComponent {
         let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("ADCS component was executed more than once in one lane")
         })?;
-        if self.truth_source.publishes_object_state()
-            && should_publish_object_state(state, runtime.current_time_s())
-        {
-            let object_state = component_object_state(
-                &self.state_template,
-                runtime.current_time_s(),
-                runtime.current_state_flat(),
-            )?;
-            writes.put_object_state_sample(
-                runtime.next_tick_index(),
-                runtime.current_time_s(),
-                object_state,
-            );
-        }
-        let response = match self.truth_source {
-            ComponentTruthSource::InternalPropagation => runtime.finish()?,
-            ComponentTruthSource::ObjectState => {
-                let sample = state.latest_object_state_sample().ok_or_else(|| {
-                    LeibnizError::runtime(format!(
-                        "ADCS component '{}' requires terminal authoritative object state during finalization",
-                        self.contract.id()
-                    ))
-                })?;
-                runtime.finish_from_authoritative_state(
-                    &sample.state.to_state_vector(),
-                    sample.time_s,
-                )?
-            }
-        };
+        let response = finish_object_state_driven_runtime(
+            runtime,
+            &self.contract,
+            "ADCS",
+            self.truth_source,
+            &self.state_template,
+            state,
+            writes,
+        )?;
         writes.put_component_output(ComponentOutput::new(
             self.contract.id().to_string(),
             ComponentKind::Adcs,
@@ -1007,91 +1167,51 @@ impl SimulationComponent for RpoComponent {
         if let Some(target_ephemeris) = target_ephemeris {
             runtime.set_target_ephemeris(target_ephemeris);
         }
-        let tick = context.tick();
-        let authoritative_state = match self.truth_source {
-            ComponentTruthSource::InternalPropagation => None,
-            ComponentTruthSource::ObjectState => {
-                let sample = context.local_state().latest_object_state_sample().ok_or_else(|| {
-                    LeibnizError::runtime(format!(
-                        "RPO component '{}' requires authoritative object state at tick {} (t={} s)",
-                        self.contract.id(),
-                        tick.index,
-                        tick.time_s
-                    ))
-                })?;
-                if (sample.time_s - tick.time_s).abs() > CLOCK_ENDPOINT_TOL_S {
-                    return Err(LeibnizError::runtime(format!(
-                        "RPO component '{}' authoritative object state is stale at tick {}: state time {} s, tick time {} s",
-                        self.contract.id(),
-                        tick.index,
-                        sample.time_s,
-                        tick.time_s
-                    )));
-                }
-                Some(sample.state.to_state_vector())
-            }
-        };
-        let advanced = match authoritative_state.as_deref() {
-            Some(state) => {
-                runtime.advance_next_tick_from_authoritative_state(state, tick.time_s)?
-            }
-            None => runtime.advance_next_tick()?,
-        };
-        if advanced {
+        let state_sample = advance_object_state_driven_runtime(
+            runtime,
+            &self.contract,
+            "RPO",
+            self.truth_source,
+            &self.state_template,
+            context,
+            writes,
+        )?;
+        let advanced = state_sample.is_some();
+        if let Some(sample) = state_sample {
             let translational_command =
                 runtime.last_translational_command().ok_or_else(|| {
                     LeibnizError::runtime(format!(
                         "RPO component '{}' advanced tick {} without publishing a translational command",
                         self.contract.id(),
-                        tick.index
+                        context.tick().index
                     ))
                 })?;
             let actuator_commands = runtime.last_actuator_commands().cloned().ok_or_else(|| {
                 LeibnizError::runtime(format!(
                     "RPO component '{}' advanced tick {} without publishing actuator commands",
                     self.contract.id(),
-                    tick.index
+                    context.tick().index
                 ))
             })?;
             writes.put_translational_command_sample(
                 self.contract.id().to_string(),
-                tick.index,
-                tick.time_s,
+                context.tick().index,
+                context.tick().time_s,
                 translational_command,
                 runtime.last_resolved_delta_v_inertial_km_s(),
             );
             writes.put_actuator_command_sample(
                 self.contract.id().to_string(),
-                tick.index,
-                tick.time_s,
+                context.tick().index,
+                context.tick().time_s,
                 actuator_commands,
             );
-            if self.truth_source.publishes_object_state() {
-                let object_state = component_object_state(
-                    &self.state_template,
-                    runtime.current_time_s(),
-                    runtime.current_state_flat(),
-                )?;
-                writes.put_object_state_sample(
-                    runtime.next_tick_index(),
-                    runtime.current_time_s(),
-                    object_state,
-                );
-            }
-            let (state_index, state_time_s, state_flat) = match authoritative_state {
-                Some(state) => (tick.index, tick.time_s, state),
-                None => (
-                    runtime.next_tick_index(),
-                    runtime.current_time_s(),
-                    runtime.current_state_flat().to_vec(),
-                ),
-            };
             writes.put_component_state_sample(
                 StateChannel::RelativeMotion,
                 self.contract.id().to_string(),
-                state_index,
-                state_time_s,
-                state_flat,
+                sample.sample_index,
+                sample.time_s,
+                sample.state_flat,
             );
         }
         Ok(advanced)
@@ -1105,35 +1225,15 @@ impl SimulationComponent for RpoComponent {
         let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("RPO component was executed more than once in one lane")
         })?;
-        if self.truth_source.publishes_object_state()
-            && should_publish_object_state(state, runtime.current_time_s())
-        {
-            let object_state = component_object_state(
-                &self.state_template,
-                runtime.current_time_s(),
-                runtime.current_state_flat(),
-            )?;
-            writes.put_object_state_sample(
-                runtime.next_tick_index(),
-                runtime.current_time_s(),
-                object_state,
-            );
-        }
-        let response = match self.truth_source {
-            ComponentTruthSource::InternalPropagation => runtime.finish()?,
-            ComponentTruthSource::ObjectState => {
-                let sample = state.latest_object_state_sample().ok_or_else(|| {
-                    LeibnizError::runtime(format!(
-                        "RPO component '{}' requires terminal authoritative object state during finalization",
-                        self.contract.id()
-                    ))
-                })?;
-                runtime.finish_from_authoritative_state(
-                    &sample.state.to_state_vector(),
-                    sample.time_s,
-                )?
-            }
-        };
+        let response = finish_object_state_driven_runtime(
+            runtime,
+            &self.contract,
+            "RPO",
+            self.truth_source,
+            &self.state_template,
+            state,
+            writes,
+        )?;
         writes.put_component_output(ComponentOutput::new(
             self.contract.id().to_string(),
             ComponentKind::Rpo,
