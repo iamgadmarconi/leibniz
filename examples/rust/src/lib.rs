@@ -110,7 +110,7 @@ pub fn run_adcs_request(request: AocsComponentRunRequest) -> LeibnizResult<AocsC
     let ctx = Context::new(&spice, &bodies);
     let run = SimulationService::run(spec, ctx)?;
     run.spacecraft_by_id("adcs")
-        .and_then(|object| object.adcs())
+        .and_then(|object| object.component_payload::<AocsComponentRunResponse>("adcs"))
         .cloned()
         .ok_or_else(|| LeibnizError::runtime("ADCS component produced no output"))
 }
