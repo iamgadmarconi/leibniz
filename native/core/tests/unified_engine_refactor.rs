@@ -110,6 +110,31 @@ fn propagation_options() -> LeibnizResult<PropagationOptions> {
     )
 }
 
+fn terminal_event_options() -> LeibnizResult<PropagationOptions> {
+    PropagationOptions::new(
+        vec![0.0, 60.0],
+        IntegratorConfig {
+            method: IntegratorMethod::Dop853,
+            order: 8,
+            rtol: 1.0e-9,
+            atol: 1.0e-9,
+            max_step: 60.0,
+            min_step: 1.0e-6,
+            max_steps: 100_000,
+        },
+        NativeEventConfig::from_parts(
+            Some("plane_crossing"),
+            0,
+            0.0,
+            EventOptions {
+                terminal: true,
+                ..EventOptions::default()
+            },
+        ),
+        DiagnosticsOptions::default(),
+    )
+}
+
 fn simulated_spacecraft(
     id: &str,
     radius_km: f64,
@@ -209,6 +234,14 @@ fn mixed_orbit_adcs_spec() -> LeibnizResult<Validated<SimulationSpec>> {
             simulated_spacecraft("sat-adcs", 6878.0, 7.61263)?.with_adcs(adcs_request(60)?)?,
         ],
         propagation_options()?,
+    )
+}
+
+fn mixed_adcs_terminal_event_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![simulated_spacecraft("sat-adcs", 6878.0, 7.61263)?.with_adcs(adcs_request(60)?)?],
+        terminal_event_options()?,
     )
 }
 
@@ -427,6 +460,26 @@ fn run_with_parallelism_rejects_components_that_do_not_share_one_control_grid() 
         err.to_string()
             .contains("must match simulation control grid"),
         "error should name the control-grid mismatch: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn run_with_parallelism_rejects_terminal_events_with_tick_driven_components() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let result =
+        SimulationService::run_with_parallelism(mixed_adcs_terminal_event_spec()?, ctx, Some(1));
+    let Err(err) = result else {
+        panic!("terminal events with ADCS/RPO components should be rejected");
+    };
+
+    assert!(
+        err.to_string()
+            .contains("terminal propagation events cannot be combined"),
+        "error should name the terminal-event/component mismatch: {err}"
     );
     Ok(())
 }

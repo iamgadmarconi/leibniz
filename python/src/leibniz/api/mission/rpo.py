@@ -691,7 +691,7 @@ class RpoSimulation:
         if slew is not None:
             fsw["slew"] = slew.to_dict()
         if cmg_allocator is not None:
-            fsw["cmg_allocator"] = cmg_allocator.to_dict()
+            fsw["cmg_steering"] = cmg_allocator.to_dict()
         if momentum_manager is not None:
             fsw["momentum_manager"] = momentum_manager.to_dict()
         self._fsw = fsw

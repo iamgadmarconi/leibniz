@@ -13,11 +13,14 @@ use super::{SimulatedObjectId, SimulationRun, SimulationSpec, SpacecraftRun};
 use crate::{
     adcs::{AocsLaneRuntime, AocsSimulationRequest, AocsSimulationService},
     dynamics::{
-        dynamics::{cache::CacheStats, perturbations::diagnostics::AccelDiagnostics, providers::ProviderCacheStats},
+        dynamics::{
+            cache::CacheStats, perturbations::diagnostics::AccelDiagnostics,
+            providers::ProviderCacheStats,
+        },
         maneuvers::types::ManeuverPlan,
         propagation::{
-            service::EventOutcome, PreparedPropagation, PropagationOptions, PropagationRequest,
-            PropagationService,
+            PreparedPropagation, PropagationOptions, PropagationRequest, PropagationService,
+            service::EventOutcome,
         },
         rpo::{RpoLaneRuntime, RpoSimulationRequest, RpoSimulationService},
         trajectory::Trajectory,
@@ -80,6 +83,11 @@ impl SimulationClock {
                     &samples_s,
                 )?;
             }
+        }
+        if control_grid.is_some() && terminal_event_requested(options) {
+            return Err(LeibnizError::validation(
+                "terminal propagation events cannot be combined with ADCS/RPO tick-driven components in one unified simulation run",
+            ));
         }
         let (control_dt_s, control_tick_count) = match control_grid {
             Some(grid) => {
@@ -149,6 +157,10 @@ impl SimulationClock {
             self.t_end_s()
         )))
     }
+}
+
+fn terminal_event_requested(options: &PropagationOptions) -> bool {
+    options.event.event_type.is_some() && options.event.options.terminal
 }
 
 #[derive(Debug, Clone, Copy)]

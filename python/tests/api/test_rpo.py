@@ -9,6 +9,7 @@ import pytest
 from leibniz.api import RpoResult, RpoSimulation
 from leibniz.api.adcs import (
     AttitudeSubsystem,
+    CmgSteering,
     LvlhHold,
     MassProperties,
     Pd,
@@ -102,6 +103,22 @@ def test_time_span_materializes_run_block_for_unified_simulation() -> None:
     assert spec["run"]["t_start_s"] == 10.0
     assert spec["run"]["tick_count"] == 30
     assert spec["run"]["seed"] == 12
+
+
+def test_fsw_cmg_steering_uses_native_field_name() -> None:
+    spec = (
+        build_sim()
+        .fsw(
+            control_dt_s=CONTROL_DT_S,
+            estimator=PerfectNav(),
+            controller=Pd(KP, KD),
+            cmg_allocator=CmgSteering(lambda0_n2m2s2=0.1, singularity_measure_scale=2.0),
+        )
+        .to_spec_dict(tick_count=TICK_COUNT)
+    )
+
+    assert "cmg_steering" in spec["chaser"]["fsw"]
+    assert "cmg_allocator" not in spec["chaser"]["fsw"]
 
 
 def test_to_spec_dict_requires_tick_count_or_time_span() -> None:

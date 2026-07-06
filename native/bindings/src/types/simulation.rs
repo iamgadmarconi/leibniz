@@ -20,6 +20,7 @@ use pyo3::{
     prelude::*,
     types::{PyDict, PyList},
 };
+use serde_json::Value;
 
 use crate::{
     support::py_errors::to_py_err,
@@ -122,12 +123,14 @@ impl SimulationSpacecraft {
         }
 
         if let Some(spec_json) = self.adcs_spec_json {
+            validate_embedded_spacecraft_matches_parent("ADCS", &spec_json, &self.spacecraft)?;
             let request = adcs_request_from_json(&spec_json)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
             object = object.with_adcs(request).map_err(to_py_err)?;
         }
 
         if let Some(spec_json) = self.rpo_spec_json {
+            validate_embedded_spacecraft_matches_parent("RPO", &spec_json, &self.spacecraft)?;
             let request = rpo_request_from_json(&spec_json)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?
                 .validate()
@@ -138,6 +141,49 @@ impl SimulationSpacecraft {
 
         Ok(object)
     }
+}
+
+fn validate_embedded_spacecraft_matches_parent(
+    component: &str,
+    spec_json: &str,
+    parent: &PySpacecraftSpec,
+) -> PyResult<()> {
+    let spec: Value =
+        serde_json::from_str(spec_json).map_err(|err| PyValueError::new_err(err.to_string()))?;
+    if let Some(message) = embedded_spacecraft_mismatch(component, &spec, parent) {
+        return Err(PyValueError::new_err(message));
+    }
+    Ok(())
+}
+
+fn embedded_spacecraft_mismatch(
+    component: &str,
+    spec: &Value,
+    parent: &PySpacecraftSpec,
+) -> Option<String> {
+    let spacecraft = match component {
+        "ADCS" => spec.get("spacecraft"),
+        "RPO" => spec
+            .get("chaser")
+            .and_then(|chaser| chaser.get("spacecraft")),
+        _ => None,
+    }?;
+    for (field, parent_value) in [
+        ("mass_kg", parent.mass_kg),
+        ("area_m2", parent.area_m2),
+        ("cd", parent.cd),
+        ("cr", parent.cr),
+    ] {
+        let Some(embedded_value) = spacecraft.get(field).and_then(Value::as_f64) else {
+            continue;
+        };
+        if (embedded_value - parent_value).abs() > 1.0e-12 {
+            return Some(format!(
+                "{component} embedded spacecraft {field} ({embedded_value}) must match parent simulation spacecraft {field} ({parent_value})"
+            ));
+        }
+    }
+    None
 }
 
 #[pyclass(name = "SpacecraftSimulationResult", frozen, skip_from_py_object)]
@@ -355,5 +401,63 @@ impl SimulationRun {
             .map(SpacecraftSimulationResult::from_core)
             .collect::<PyResult<Vec<_>>>()?;
         Ok(Self { spacecraft })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parent_spacecraft() -> PySpacecraftSpec {
+        PySpacecraftSpec::from_parts("sat".to_string(), 500.0, 10.0, 2.2, 1.2, None, None)
+            .expect("parent spacecraft spec should construct")
+    }
+
+    #[test]
+    fn adcs_embedded_spacecraft_mismatch_is_rejected() {
+        let spec = serde_json::json!({
+            "spacecraft": {
+                "mass_kg": 800.0,
+                "area_m2": 10.0,
+                "cd": 2.2,
+                "cr": 1.2
+            }
+        });
+
+        let mismatch = embedded_spacecraft_mismatch("ADCS", &spec, &parent_spacecraft())
+            .expect("ADCS mass mismatch should be detected");
+
+        assert!(mismatch.contains("ADCS embedded spacecraft mass_kg"));
+        assert!(mismatch.contains("parent simulation spacecraft mass_kg"));
+    }
+
+    #[test]
+    fn rpo_embedded_chaser_spacecraft_mismatch_is_rejected() {
+        let spec = serde_json::json!({
+            "chaser": {
+                "spacecraft": {
+                    "mass_kg": 500.0,
+                    "area_m2": 12.0,
+                    "cd": 2.2,
+                    "cr": 1.2
+                }
+            }
+        });
+
+        let mismatch = embedded_spacecraft_mismatch("RPO", &spec, &parent_spacecraft())
+            .expect("RPO area mismatch should be detected");
+
+        assert!(mismatch.contains("RPO embedded spacecraft area_m2"));
+        assert!(mismatch.contains("parent simulation spacecraft area_m2"));
+    }
+
+    #[test]
+    fn component_without_embedded_spacecraft_has_no_mismatch() {
+        let spec = serde_json::json!({
+            "initial_state": {},
+            "run": {}
+        });
+
+        assert!(embedded_spacecraft_mismatch("ADCS", &spec, &parent_spacecraft()).is_none());
     }
 }
