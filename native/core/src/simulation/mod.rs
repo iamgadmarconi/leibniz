@@ -10,9 +10,11 @@ use std::{
     sync::Arc,
 };
 
+pub mod adcs;
 pub mod comms;
 pub mod engine;
 pub mod kernel;
+pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig};
 pub use comms::SimulationRunCommsAdapter;
 pub use engine::{SimulationClock, SimulationEngine, SpacecraftLane};
 pub use kernel::{
@@ -22,7 +24,7 @@ pub use kernel::{
 };
 
 use crate::{
-    adcs::{AocsSimulationRequest, AocsSimulationResponse},
+    adcs::AocsSimulationResponse,
     dynamics::{
         dynamics::{
             cache::CacheStats, perturbations::diagnostics::AccelDiagnostics,
@@ -178,8 +180,11 @@ impl SpacecraftComponentSpec {
     }
 
     /// Build an ADCS component.
-    pub fn adcs(id: impl Into<String>, request: AocsSimulationRequest) -> LeibnizResult<Self> {
-        Self::new(id, SpacecraftComponentConfig::Adcs(request))
+    pub fn adcs(
+        id: impl Into<String>,
+        config: impl Into<AdcsComponentConfig>,
+    ) -> LeibnizResult<Self> {
+        Self::new(id, SpacecraftComponentConfig::Adcs(config.into()))
     }
 
     /// Build an RPO/guidance component.
@@ -232,7 +237,7 @@ pub enum SpacecraftComponentConfig {
     /// Translational propagation component.
     Trajectory { maneuver_plan: ManeuverPlan },
     /// ADCS/AOCS component.
-    Adcs(AocsSimulationRequest),
+    Adcs(AdcsComponentConfig),
     /// RPO/guidance component.
     Rpo(RpoSimulationRequest),
 }
@@ -250,7 +255,7 @@ impl SpacecraftComponentConfig {
     fn validate(&self) -> LeibnizResult<()> {
         match self {
             Self::Trajectory { maneuver_plan } => maneuver_plan.clone().validate().map(|_| ()),
-            Self::Adcs(request) => request.clone().validate().map(|_| ()),
+            Self::Adcs(config) => config.validate(),
             Self::Rpo(request) => request.clone().validate().map(|_| ()),
         }
     }
@@ -460,8 +465,9 @@ mod tests {
     use super::*;
     use crate::{
         adcs::{
-            AocsEnvironmentSpec, ControllerConfig, EstimatorConfig, GuidanceModeConfig,
-            ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec, WheelAllocatorConfig,
+            AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
+            GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec,
+            WheelAllocatorConfig,
         },
         dynamics::{
             attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
@@ -474,7 +480,7 @@ mod tests {
         environment::{bodies::BodyRegistry, spice::SpiceBackend},
         math::numerics::quaternion::QUAT_IDENTITY,
         mission::{
-            attitude::{MassProperties, ReactionWheelSpec},
+            attitude::{AttitudeSubsystem, MassProperties, ReactionWheelSpec},
             scenario::{BodyId, DynamicsSpec, ScenarioSpec},
             spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         },
@@ -599,22 +605,28 @@ mod tests {
         )
     }
 
-    fn adcs_request(tick_count: usize) -> AocsSimulationRequest {
-        let mass_properties = MassProperties::new(
+    fn adcs_mass_properties() -> MassProperties {
+        MassProperties::new(
             [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
             [0.0; 3],
         )
-        .expect("mass properties should validate");
-        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        .expect("mass properties should validate")
+    }
+
+    fn adcs_reaction_wheels() -> Vec<ReactionWheelSpec> {
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            .iter()
+            .enumerate()
+            .map(|(index, &axis)| {
+                ReactionWheelSpec::new(format!("rw-{index}"), axis, 0.2, 50.0, 0.05)
+                    .expect("reaction wheel should validate")
+            })
+            .collect()
+    }
+
+    fn adcs_request(tick_count: usize) -> AocsSimulationRequest {
         let actuators = ActuatorSuiteSpec {
-            reaction_wheels: axes
-                .iter()
-                .enumerate()
-                .map(|(index, &axis)| {
-                    ReactionWheelSpec::new(format!("rw-{index}"), axis, 0.2, 50.0, 0.05)
-                        .expect("reaction wheel should validate")
-                })
-                .collect(),
+            reaction_wheels: adcs_reaction_wheels(),
             magnetorquers: Vec::new(),
             magnetic_field: None,
             rcs: None,
@@ -622,7 +634,7 @@ mod tests {
         };
         AocsSimulationRequest {
             rigid_body: RigidBodySpec {
-                mass_properties,
+                mass_properties: adcs_mass_properties(),
                 layout: RigidBodyLayout::new(false, false, 3, 0)
                     .expect("rigid-body layout should validate"),
                 torques: Vec::new(),
@@ -667,6 +679,78 @@ mod tests {
         }
     }
 
+    fn adcs_spacecraft_config(tick_count: usize) -> AdcsSpacecraftConfig {
+        AdcsSpacecraftConfig {
+            truth: AdcsTruthConfig::AttitudeOnly {
+                reference_orbit: ReferenceOrbit::Kepler {
+                    mu_km3_s2: 398600.4418,
+                    r0_km: [7000.0, 0.0, 0.0],
+                    v0_km_s: [0.0, (398600.4418_f64 / 7000.0).sqrt(), 0.0],
+                },
+            },
+            torques: Vec::new(),
+            control_dt_s: 1.0,
+            tick_count,
+            estimator: EstimatorConfig::PerfectNav,
+            environment: AocsEnvironmentSpec::default(),
+            guidance: ModeTimeline::new(vec![ModeTimelineEntry {
+                start_s: 0.0,
+                mode: GuidanceModeConfig::InertialHold {
+                    q_ri: QUAT_IDENTITY,
+                },
+            }])
+            .expect("mode timeline should validate"),
+            controller: ControllerConfig::QuaternionFeedbackPd {
+                gains: PdGains {
+                    kp_nm_per_rad: [0.0995, 0.0995, 0.0795],
+                    kd_nms_per_rad: [1.99, 1.99, 1.59],
+                },
+            },
+            allocator: WheelAllocatorConfig {
+                null_space_unload_per_s: 0.0,
+            },
+            integrator: AocsSimulationRequest::default_integrator(),
+            slew: None,
+            cmg_allocator: None,
+            momentum_manager: None,
+            seed: 42,
+        }
+    }
+
+    fn spacecraft_with_canonical_adcs(id: &str, tick_count: usize) -> SimulatedSpacecraft {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let attitude = AttitudeSubsystem::new(adcs_mass_properties())
+            .with_reaction_wheels(adcs_reaction_wheels())
+            .expect("attitude subsystem should validate");
+        let spacecraft = Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(attitude)
+            .expect("spacecraft attitude should validate");
+        let state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            RigidBodyLayout::new(false, false, 3, 0).expect("layout should validate"),
+            None,
+            None,
+            QUAT_IDENTITY,
+            [0.0; 3],
+            vec![0.125, -0.25, 0.5],
+            Vec::new(),
+        )
+        .expect("rigid-body state should validate");
+        SimulatedSpacecraft::new(
+            SimulatedObjectId::new(id).expect("id should validate"),
+            spacecraft,
+            state,
+            vec![
+                SpacecraftComponentSpec::adcs("adcs", adcs_spacecraft_config(tick_count))
+                    .expect("ADCS component should validate"),
+            ],
+        )
+        .expect("simulated spacecraft should validate")
+    }
+
     fn maneuver_plan() -> ManeuverPlan {
         ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
             10.0,
@@ -674,6 +758,37 @@ mod tests {
         ))])
         .expect("maneuver plan should validate")
         .into_inner()
+    }
+
+    #[test]
+    fn adcs_component_can_compile_from_canonical_spacecraft_model() {
+        let spec = SimulationSpec::new(
+            earth_two_body_scenario(),
+            vec![spacecraft_with_canonical_adcs("sat-1", 60)],
+            options(),
+        )
+        .expect("simulation spec should validate");
+
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let run = SimulationService::run(spec, ctx).expect("canonical ADCS simulation should run");
+
+        let sat = run
+            .spacecraft_by_id("sat-1")
+            .expect("sat-1 result should be present");
+        assert!(sat.trajectory().is_none());
+        let adcs = sat.adcs().expect("sat-1 should include ADCS output");
+        assert_eq!(adcs.telemetry.times_s.len(), 61);
+        assert_eq!(adcs.telemetry.wheel_count, 3);
+        assert_eq!(
+            &adcs.telemetry.wheel_momentum_nms[..3],
+            &[0.125, -0.25, 0.5]
+        );
+        let samples = sat
+            .state()
+            .component_state_samples(StateChannel::Attitude, "adcs");
+        assert_eq!(samples.len(), 60);
     }
 
     #[test]
