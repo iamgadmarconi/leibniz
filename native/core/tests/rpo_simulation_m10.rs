@@ -1,4 +1,4 @@
-//! M10 closed-loop RPO simulation integration tests (owned by the
+//! M10 closed-loop RPO component-run integration tests (owned by the
 //! rpo-m10-service-integration package): safety arming (terminate epoch
 //! refinement, abort routing that exits the keep-out zone, passive-abort
 //! screening), port-to-port capture (end-to-end and the hold-time
@@ -16,8 +16,8 @@ use native_core::{
         rpo::{
             CaptureCriteria, ExitReason, KeepOutZoneShape, NoisyRangeBearingConfig,
             PassiveAbortConfig, RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig,
-            RpoChaserConfig, RpoDockingConfig, RpoExitRule, RpoPhaseSpec, RpoRunOutcome,
-            RpoSimulationRequest, RpoSimulationResponse, RpoTargetAttitudeConfig, RpoTargetConfig,
+            RpoChaserConfig, RpoComponentRunRequest, RpoComponentRunResponse, RpoDockingConfig,
+            RpoExitRule, RpoPhaseSpec, RpoRunOutcome, RpoTargetAttitudeConfig, RpoTargetConfig,
             SafetyConditionSpec, SafetyConfig, SafetyEventKind, ScriptedAttitudeMode,
             TranslationalGuidanceConfig, ViolationPolicy, glideslope_duration,
         },
@@ -263,8 +263,8 @@ fn koz_sphere(policy: ViolationPolicy) -> SafetyConditionSpec {
     }
 }
 
-fn request(phases: Vec<RpoPhaseSpec>, tick_count: usize) -> RpoSimulationRequest {
-    RpoSimulationRequest {
+fn request(phases: Vec<RpoPhaseSpec>, tick_count: usize) -> RpoComponentRunRequest {
+    RpoComponentRunRequest {
         target: circular_target(),
         chaser: chaser(),
         phases,
@@ -276,7 +276,7 @@ fn request(phases: Vec<RpoPhaseSpec>, tick_count: usize) -> RpoSimulationRequest
         t_start_s: 0.0,
         control_dt_s: CONTROL_DT_S,
         tick_count,
-        integrator: RpoSimulationRequest::default_integrator(),
+        integrator: RpoComponentRunRequest::default_integrator(),
         seed: SEED,
     }
 }
@@ -289,7 +289,7 @@ fn approach_ticks(margin_s: f64) -> usize {
     ((duration_s + margin_s) / CONTROL_DT_S).ceil() as usize
 }
 
-fn validate_response(response: &RpoSimulationResponse) {
+fn validate_response(response: &RpoComponentRunResponse) {
     response
         .telemetry
         .validate()
@@ -577,7 +577,7 @@ fn passive_abort_screen_prevents_the_koz_entry() {
 /// target LVLH-held body), chaser port boresight toward the target (+y),
 /// both roll references on +z. At the epoch the LVLH frame coincides with
 /// inertial axes, so the identity chaser attitude is port-aligned.
-fn docking_request(tick_count: usize, criteria: CaptureCriteria) -> RpoSimulationRequest {
+fn docking_request(tick_count: usize, criteria: CaptureCriteria) -> RpoComponentRunRequest {
     let mut docking_request = request(
         vec![RpoPhaseSpec {
             name: "final-hold".to_string(),
@@ -714,7 +714,7 @@ fn unachievable_relative_rate_prevents_capture() {
 fn dispersion_request(
     omega0_b_rad_s: [f64; 3],
     burn_model: RpoBurnModelConfig,
-) -> RpoSimulationRequest {
+) -> RpoComponentRunRequest {
     let mut dispersion_request = request(
         vec![RpoPhaseSpec {
             name: "hop".to_string(),
@@ -745,7 +745,7 @@ fn attitude_error_corrupts_rcs_finite_burns() {
         max_burn_ticks: 10_000,
         direction_tolerance_rad: 0.5,
     };
-    let run = |omega0: [f64; 3], model: RpoBurnModelConfig| -> RpoSimulationResponse {
+    let run = |omega0: [f64; 3], model: RpoBurnModelConfig| -> RpoComponentRunResponse {
         let response =
             run_rpo_component(dispersion_request(omega0, model)).expect("dispersion run succeeds");
         validate_response(&response);

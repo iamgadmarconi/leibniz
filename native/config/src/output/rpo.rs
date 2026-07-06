@@ -8,7 +8,7 @@
 //! samples.
 
 use native_core::dynamics::rpo::{
-    BurnKind, ExitReason, RpoRunOutcome, RpoSimulationResponse, SafetyEventKind, ViolationPolicy,
+    BurnKind, ExitReason, RpoComponentRunResponse, RpoRunOutcome, SafetyEventKind, ViolationPolicy,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -231,7 +231,7 @@ fn exit_reason_json(reason: &ExitReason) -> Value {
 /// declared every row carries `safety_margins` (positive-safe, one entry
 /// per condition in the JSON body's `safety_condition_ids` order — the
 /// continuously recorded corridor / KOZ / rate-envelope margin channels).
-pub fn build_rpo_output(response: RpoSimulationResponse) -> Result<OperationOutput, CliError> {
+pub fn build_rpo_output(response: RpoComponentRunResponse) -> Result<OperationOutput, CliError> {
     let telemetry = &response.telemetry;
     if telemetry.is_empty() {
         return Err(CliError::runtime(
@@ -493,7 +493,7 @@ mod tests {
             policy: ViolationPolicy::Log,
             kind: SafetyEventKind::RangeCrossing,
         };
-        let response = RpoSimulationResponse {
+        let response = RpoComponentRunResponse {
             telemetry,
             adcs: AdcsTelemetryView::default(),
             nav: Default::default(),
@@ -606,7 +606,7 @@ mod tests {
             chaser_v_i_km_s: vec![[0.0, 7.5, 0.0]],
             ..Default::default()
         };
-        let response = RpoSimulationResponse {
+        let response = RpoComponentRunResponse {
             telemetry,
             adcs: AdcsTelemetryView::default(),
             nav: Default::default(),

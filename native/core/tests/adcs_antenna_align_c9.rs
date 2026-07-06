@@ -22,7 +22,7 @@
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
+        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig,
         EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
         SensorSuiteSpec, WheelAllocatorConfig,
     },
@@ -139,8 +139,8 @@ fn request(
     omega0_b_rad_s: [f64; 3],
     control_dt_s: f64,
     tick_count: usize,
-) -> AocsSimulationRequest {
-    AocsSimulationRequest {
+) -> AocsComponentRunRequest {
+    AocsComponentRunRequest {
         rigid_body: rigid_body(),
         q0_bi,
         omega0_b_rad_s,
@@ -156,7 +156,7 @@ fn request(
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -194,11 +194,11 @@ fn antenna_align_timeline() -> ModeTimeline {
 /// Key-test request: identity initial attitude, at rest, zero wheel
 /// momenta, dt 1 s, 300 ticks, seed 42, single AntennaAlign mode from
 /// t = 0.
-fn antenna_align_request() -> AocsSimulationRequest {
+fn antenna_align_request() -> AocsComponentRunRequest {
     request(antenna_align_timeline(), QUAT_IDENTITY, [0.0; 3], 1.0, 300)
 }
 
-fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
+fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
     run_adcs_component(request).expect("closed-loop simulation succeeds")
 }
 

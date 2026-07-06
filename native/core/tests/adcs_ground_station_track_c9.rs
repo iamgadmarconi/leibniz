@@ -33,7 +33,7 @@
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AttitudeGuidance,
+        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, AttitudeGuidance,
         ControllerConfig, EstimatorConfig, GroundTargetTrack, GuidanceContext, GuidanceModeConfig,
         ModeTimeline, ModeTimelineEntry, NavigationState, PdGains, SensorSuiteSpec,
         WheelAllocatorConfig,
@@ -230,13 +230,13 @@ fn reference_q_at_t0() -> Quat {
 /// Key-test request: perfectly pointed reference at t = 0 composed with a
 /// 10-degree body-frame offset (the M4 envelope), at rest, dt 1 s,
 /// 600 ticks, seed 42, single GroundTargetTrack mode from t = 0.
-fn ground_target_request() -> AocsSimulationRequest {
+fn ground_target_request() -> AocsComponentRunRequest {
     // 10-degree offset about body x (perpendicular to the +z boresight,
     // so the initial boresight error is exactly 10 degrees regardless of
     // the reference roll).
     let q_offset = quat_from_axis_angle([1.0, 0.0, 0.0], THETA0_RAD).expect("offset quat");
     let q0_bi = quat_mul(reference_q_at_t0(), q_offset);
-    AocsSimulationRequest {
+    AocsComponentRunRequest {
         rigid_body: rigid_body(),
         q0_bi,
         omega0_b_rad_s: [0.0; 3],
@@ -252,7 +252,7 @@ fn ground_target_request() -> AocsSimulationRequest {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -261,7 +261,7 @@ fn ground_target_request() -> AocsSimulationRequest {
     }
 }
 
-fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
+fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
     run_adcs_component(request).expect("closed-loop simulation succeeds")
 }
 

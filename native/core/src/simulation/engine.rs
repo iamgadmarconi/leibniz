@@ -665,7 +665,7 @@ trait ObjectStateDrivenRuntime {
 }
 
 impl ObjectStateDrivenRuntime for AocsLaneRuntime {
-    type Output = crate::adcs::AocsSimulationResponse;
+    type Output = crate::adcs::AocsComponentRunResponse;
 
     fn advance_next_tick(&mut self) -> LeibnizResult<bool> {
         AocsLaneRuntime::advance_next_tick(self)
@@ -705,7 +705,7 @@ impl ObjectStateDrivenRuntime for AocsLaneRuntime {
 }
 
 impl ObjectStateDrivenRuntime for RpoLaneRuntime {
-    type Output = crate::dynamics::rpo::RpoSimulationResponse;
+    type Output = crate::dynamics::rpo::RpoComponentRunResponse;
 
     fn advance_next_tick(&mut self) -> LeibnizResult<bool> {
         RpoLaneRuntime::advance_next_tick(self)

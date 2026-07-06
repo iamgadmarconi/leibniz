@@ -1,12 +1,12 @@
-//! N1 per-direction `CommsSimulationService` public-API integration
+//! N1 per-direction `CommsDataFlowService` public-API integration
 //! tests.
 //!
 //! OWNER: P4-c6-per-direction-semantics. This file compiles as a
 //! separate crate: only `pub` items of native-core are reachable, so it
-//! guards the per-direction routing of `CommsSimulationService` (the
+//! guards the per-direction routing of `CommsDataFlowService` (the
 //! (a2) downlink-only guard removed; uplink ground sources lowered into
-//! `NetworkSimulationService`) against the `CommsTelemetry` /
-//! `CommsSimulationSummary` / response shapes (unchanged except the N1
+//! `NetworkDataFlowService`) against the `CommsTelemetry` /
+//! `CommsDataFlowSummary` / response shapes (unchanged except the N1
 //! `FlowDirection` marker fixing the fill-channel semantics).
 //! The bit-identical downlink/relay regression lock is the untouched
 //! `comms_dataflow_c6.rs` / `comms_power_c7.rs` /
@@ -48,7 +48,7 @@ use native_core::{
         coverage::GroundStationSpec,
     },
     comms::{
-        CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService, ContactRequest,
+        CommsDataFlowRequest, CommsDataFlowResponse, CommsDataFlowService, ContactRequest,
         ContactSource, DataGenerationProfile, GainPattern, GroundTerminalSpec, LinkBudgetRequest,
         LinkDirection, network::bits_per_step,
     },
@@ -292,8 +292,8 @@ fn contact_request(direction: LinkDirection) -> ContactRequest {
 fn uplink_request(
     recorder: RecorderSpec,
     schedule: Option<Vec<(f64, f64)>>,
-) -> CommsSimulationRequest {
-    CommsSimulationRequest {
+) -> CommsDataFlowRequest {
+    CommsDataFlowRequest {
         source: ContactSource::Ground(contact_request(LinkDirection::Uplink)),
         generation: DataGenerationProfile::ConstantRate {
             rate_bps: UPLINK_GEN_RATE_BPS,
@@ -306,11 +306,11 @@ fn uplink_request(
     }
 }
 
-fn simulate(request: CommsSimulationRequest) -> CommsSimulationResponse {
+fn simulate(request: CommsDataFlowRequest) -> CommsDataFlowResponse {
     let spice = IdentitySpice;
     let bodies = BodyRegistry::new();
     let ctx = Context::new(&spice, &bodies);
-    CommsSimulationService::simulate(request, ctx).expect("simulate should succeed")
+    CommsDataFlowService::simulate(request, ctx).expect("simulate should succeed")
 }
 
 /// Whether `t` lies inside any window, BOTH endpoints inclusive (the
@@ -549,7 +549,7 @@ fn uplink_direction_marker_gates_the_latency_metric() {
     );
 
     // The downlink path stays marked Downlink and keeps the metric.
-    let response = simulate(CommsSimulationRequest {
+    let response = simulate(CommsDataFlowRequest {
         source: ContactSource::Ground(contact_request(LinkDirection::Downlink)),
         generation: DataGenerationProfile::ConstantRate { rate_bps: 1000.0 },
         recorder: RecorderSpec::new(1.0e12, 1.0e11).expect("recorder should build"),
@@ -664,7 +664,7 @@ fn downlink_reproduces_the_documented_c6_closed_forms() {
     const CAPACITY_BITS: f64 = 1.0e12;
     const INITIAL_FILL_BITS: f64 = 1.0e11;
 
-    let response = simulate(CommsSimulationRequest {
+    let response = simulate(CommsDataFlowRequest {
         source: ContactSource::Ground(contact_request(LinkDirection::Downlink)),
         generation: DataGenerationProfile::ConstantRate {
             rate_bps: GEN_RATE_BPS,
@@ -909,7 +909,7 @@ fn non_whole_bit_recorder_on_uplink_rejects() {
     );
 
     // The SAME fractional recorder on DOWNLINK stays valid.
-    let request = CommsSimulationRequest {
+    let request = CommsDataFlowRequest {
         source: ContactSource::Ground(contact_request(LinkDirection::Downlink)),
         generation: DataGenerationProfile::ConstantRate { rate_bps: 1000.0 },
         recorder: RecorderSpec::new(1.0e9 + 0.5, 0.0).expect("fractional recorder should build"),
@@ -943,7 +943,7 @@ fn uplink_replays_bit_identically() {
     let first = simulate(make());
     let second = simulate(make());
 
-    let channels = |r: &CommsSimulationResponse| {
+    let channels = |r: &CommsDataFlowResponse| {
         [
             r.telemetry.times_s.clone(),
             r.telemetry.recorder_fill_bits.clone(),
@@ -1010,7 +1010,7 @@ fn uplink_replays_bit_identically() {
         );
     }
 
-    let summary_bits = |r: &CommsSimulationResponse| {
+    let summary_bits = |r: &CommsDataFlowResponse| {
         (
             [
                 r.summary.total_generated_bits,

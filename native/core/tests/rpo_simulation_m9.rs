@@ -1,4 +1,4 @@
-//! M9 closed-loop RPO simulation tests (owned by the
+//! M9 closed-loop RPO component-run tests (owned by the
 //! rpo-simulation-service package): end-to-end v-bar approach into the
 //! hold box, bit-identical deterministic replay, truth-vs-CW nonlinearity
 //! bound over the first glideslope leg, delta-v budget abort, request
@@ -13,10 +13,11 @@ use native_core::{
     dynamics::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
         rpo::{
-            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig, RpoExitRule,
-            RpoPhaseSpec, RpoRunOutcome, RpoSimulationRequest, RpoSimulationResponse,
-            RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode,
-            TranslationalGuidanceConfig, glideslope_duration, glideslope_range_at,
+            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
+            RpoComponentRunRequest, RpoComponentRunResponse, RpoExitRule, RpoPhaseSpec,
+            RpoRunOutcome, RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConfig,
+            ScriptedAttitudeMode, TranslationalGuidanceConfig, glideslope_duration,
+            glideslope_range_at,
         },
     },
     math::numerics::quaternion::{QUAT_IDENTITY, quat_rotate},
@@ -177,8 +178,8 @@ fn ticks_for(margin_s: f64) -> usize {
     ((duration_s + margin_s) / CONTROL_DT_S).ceil() as usize
 }
 
-fn request(phases: Vec<RpoPhaseSpec>, tick_count: usize) -> RpoSimulationRequest {
-    RpoSimulationRequest {
+fn request(phases: Vec<RpoPhaseSpec>, tick_count: usize) -> RpoComponentRunRequest {
+    RpoComponentRunRequest {
         target: circular_target(),
         chaser: chaser(),
         phases,
@@ -192,16 +193,16 @@ fn request(phases: Vec<RpoPhaseSpec>, tick_count: usize) -> RpoSimulationRequest
         t_start_s: 0.0,
         control_dt_s: CONTROL_DT_S,
         tick_count,
-        integrator: RpoSimulationRequest::default_integrator(),
+        integrator: RpoComponentRunRequest::default_integrator(),
         seed: SEED,
     }
 }
 
-fn vbar_request(tick_count: usize) -> RpoSimulationRequest {
+fn vbar_request(tick_count: usize) -> RpoComponentRunRequest {
     request(vec![approach_phase(), hold_phase()], tick_count)
 }
 
-fn validate_response(response: &RpoSimulationResponse) {
+fn validate_response(response: &RpoComponentRunResponse) {
     response
         .telemetry
         .validate()

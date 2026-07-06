@@ -16,7 +16,7 @@ use crate::{
         integrators::IntegratorConfig,
         rpo::{
             RelativeNavConfig, RelativeState, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
-            RpoDockingConfig, RpoPhaseSpec, RpoSimulationRequest, RpoTargetAttitudeConfig,
+            RpoComponentRunRequest, RpoDockingConfig, RpoPhaseSpec, RpoTargetAttitudeConfig,
             RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode,
         },
     },
@@ -175,7 +175,7 @@ impl RpoSpacecraftConfig {
         chaser_initial_state: &SpacecraftState,
         target: Option<(&Spacecraft, &SpacecraftState)>,
         simulation_start_s: f64,
-    ) -> LeibnizResult<RpoSimulationRequest> {
+    ) -> LeibnizResult<RpoComponentRunRequest> {
         self.validate()?;
         validate_rpo_state_time("chaser", chaser_initial_state.time(), simulation_start_s)?;
         let (target_spacecraft, target_initial_state) = target.ok_or_else(|| {
@@ -189,7 +189,7 @@ impl RpoSpacecraftConfig {
         let chaser_config =
             self.compile_chaser(chaser_spacecraft, chaser_initial_state, &target_config)?;
 
-        Ok(RpoSimulationRequest {
+        Ok(RpoComponentRunRequest {
             target: target_config,
             chaser: chaser_config,
             phases: self.phases.clone(),
@@ -406,7 +406,7 @@ impl RpoComponentConfig {
         chaser_initial_state: &SpacecraftState,
         target: Option<(&Spacecraft, &SpacecraftState)>,
         simulation_start_s: f64,
-    ) -> LeibnizResult<RpoSimulationRequest> {
+    ) -> LeibnizResult<RpoComponentRunRequest> {
         self.config.compile_request(
             chaser_spacecraft,
             chaser_initial_state,

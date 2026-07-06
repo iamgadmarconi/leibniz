@@ -2,7 +2,7 @@
 
 Demonstrates:
   - Building an attitude subsystem (inertia + 3 reaction wheels)
-  - Running the closed-loop AOCS simulation (LVLH hold, PD control)
+  - Running the closed-loop AOCS component (LVLH hold, PD control)
   - Inspecting pointing error, wheel momentum, and mode transitions
   - The scripted-controller tier reproducing the native PD bit-for-bit
   - Comparing gain cases through repeated unified Simulation.run calls

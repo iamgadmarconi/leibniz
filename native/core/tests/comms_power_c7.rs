@@ -5,7 +5,7 @@
 //! guards the re-export wiring of the C7 packages (the `mission/power`
 //! spec home, the `comms/simulation/power` evaluation home, the
 //! power-extended `DataFlowSim` march, the power-aware
-//! `CommsSimulationService`, and the `analysis::comms` telemetry power
+//! `CommsDataFlowService`, and the `analysis::comms` telemetry power
 //! group) and their composition with the landed C2/C6 machinery.
 //!
 //! FROZEN conventions under test:
@@ -47,7 +47,7 @@ use native_core::{
         coverage::GroundStationSpec,
     },
     comms::{
-        CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService, ContactRequest,
+        CommsDataFlowRequest, CommsDataFlowResponse, CommsDataFlowService, ContactRequest,
         ContactSource, DataFlowSim, DataGenerationProfile, GainPattern, GroundTerminalSpec,
         LinkBudgetRequest, LinkDirection,
         simulation::{
@@ -359,8 +359,8 @@ fn simulation_request(
     trajectory: Trajectory,
     time_span: (f64, f64),
     power: Option<PowerSubsystem>,
-) -> CommsSimulationRequest {
-    CommsSimulationRequest {
+) -> CommsDataFlowRequest {
+    CommsDataFlowRequest {
         source: ContactSource::Ground(contact_request(trajectory, time_span)),
         generation: DataGenerationProfile::ConstantRate { rate_bps: 1000.0 },
         recorder: big_recorder(),
@@ -397,7 +397,7 @@ fn energy_balance_battery() -> BatterySpec {
 /// ZERO transmit load keyed to `sc-tx` (rule f4 satisfied; the load is
 /// the base load at every step, transmitting or not, so the battery
 /// trajectory is a pure lit/dark piecewise-linear closed form).
-fn energy_balance_request() -> CommsSimulationRequest {
+fn energy_balance_request() -> CommsDataFlowRequest {
     simulation_request(
         crossing_trajectory(),
         CROSSING_SPAN,
@@ -420,7 +420,7 @@ fn eclipse_trajectory() -> Trajectory {
 /// 96 Wh, headroom 32 Wh), unit efficiencies — with the 225 W transmit
 /// load over 64 s steps (4 Wh each, dyadic-exact) exactly
 /// `k = 32 / 4 = 8` in-window steps transmit before the gate closes.
-fn gated_request() -> CommsSimulationRequest {
+fn gated_request() -> CommsDataFlowRequest {
     let battery = BatterySpec::new(128.0, 0.25, 1.0, 1.0).expect("battery should build");
     simulation_request(
         eclipse_trajectory(),
@@ -430,7 +430,7 @@ fn gated_request() -> CommsSimulationRequest {
 }
 
 /// The same request with `power: None` (the C6 shape).
-fn ungated_request() -> CommsSimulationRequest {
+fn ungated_request() -> CommsDataFlowRequest {
     simulation_request(eclipse_trajectory(), ECLIPSE_SPAN, None)
 }
 
@@ -440,22 +440,22 @@ fn ungated_request() -> CommsSimulationRequest {
 
 /// Simulate under the sun-capable stub and the default solar-system
 /// registry (earth and sun present).
-fn simulate_with_sun(request: CommsSimulationRequest) -> CommsSimulationResponse {
+fn simulate_with_sun(request: CommsDataFlowRequest) -> CommsDataFlowResponse {
     let spice = SunSpice {
         sun_pos_km: SUN_POS_KM,
     };
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    CommsSimulationService::simulate(request, ctx).expect("simulate should succeed")
+    CommsDataFlowService::simulate(request, ctx).expect("simulate should succeed")
 }
 
 /// Simulate under the plain C6 environment (no sun ephemeris, EMPTY
 /// body registry) — only valid for power-None requests.
-fn simulate_c6_baseline(request: CommsSimulationRequest) -> CommsSimulationResponse {
+fn simulate_c6_baseline(request: CommsDataFlowRequest) -> CommsDataFlowResponse {
     let spice = IdentitySpice;
     let bodies = BodyRegistry::new();
     let ctx = Context::new(&spice, &bodies);
-    CommsSimulationService::simulate(request, ctx).expect("simulate should succeed")
+    CommsDataFlowService::simulate(request, ctx).expect("simulate should succeed")
 }
 
 /// The earth radius read from the default registry (never hardcoded).
@@ -491,7 +491,7 @@ fn assert_rel(got: f64, expected: f64, tol: f64, what: &str) {
 // ---------------------------------------------------------------------------
 
 /// MILESTONE KEY TEST (plan oracle: energy balance closed form over a
-/// synthetic orbit, 1e-6 RELATIVE): a full `CommsSimulationService` run
+/// synthetic orbit, 1e-6 RELATIVE): a full `CommsDataFlowService` run
 /// over the eclipse-crossing flyby (rectangular lit/dark/lit solar
 /// profile with closed-form shadow-cylinder crossing epochs
 /// `t = (8000 ∓ R)/20` s, R the REGISTRY earth radius). The `battery_wh`
@@ -1279,7 +1279,7 @@ fn determinism_bit_identical_replay() {
     }
 
     // Summary bit-identical.
-    let summary_bits = |r: &CommsSimulationResponse| {
+    let summary_bits = |r: &CommsDataFlowResponse| {
         (
             [
                 r.summary.total_generated_bits,
@@ -1405,5 +1405,5 @@ fn c7_reexports_reachable() {
 
     // The windows type used across the response surface stays the
     // analysis access one (compile-time check).
-    let _: fn(&CommsSimulationResponse) -> &Vec<AccessWindow> = |r| &r.windows;
+    let _: fn(&CommsDataFlowResponse) -> &Vec<AccessWindow> = |r| &r.windows;
 }

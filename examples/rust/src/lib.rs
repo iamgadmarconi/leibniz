@@ -6,7 +6,7 @@
 //! and any computation that does not query planetary ephemerides.
 
 use native_core::{
-    adcs::{AocsSimulationRequest, AocsSimulationResponse},
+    adcs::{AocsComponentRunRequest, AocsComponentRunResponse},
     dynamics::propagation::{
         DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
     },
@@ -81,12 +81,12 @@ pub fn default_bodies() -> native_core::environment::bodies::BodyRegistry {
 
 /// Run an ADCS request through the unified spacecraft simulation API.
 ///
-/// The examples still assemble an [`AocsSimulationRequest`] because it is a
+/// The examples still assemble an [`AocsComponentRunRequest`] because it is a
 /// compact way to describe the flight-software stack. Execution, however, is
 /// owned by [`SimulationService`]: this helper converts the request into a
 /// spacecraft object with one ADCS component and extracts that component's
 /// output from the unified per-object simulation result.
-pub fn run_adcs_request(request: AocsSimulationRequest) -> LeibnizResult<AocsSimulationResponse> {
+pub fn run_adcs_request(request: AocsComponentRunRequest) -> LeibnizResult<AocsComponentRunResponse> {
     let t_start_s = request.t_start_s;
     let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
     let options = PropagationOptions::new(
@@ -128,7 +128,7 @@ fn earth_two_body_scenario(
     )
 }
 
-fn spacecraft_from_adcs_request(request: &AocsSimulationRequest) -> LeibnizResult<Spacecraft> {
+fn spacecraft_from_adcs_request(request: &AocsComponentRunRequest) -> LeibnizResult<Spacecraft> {
     let actuators = request.rigid_body.actuators.as_ref();
     let mut attitude = AttitudeSubsystem::new(request.rigid_body.mass_properties.clone());
     if let Some(actuators) = actuators {
@@ -160,7 +160,7 @@ fn spacecraft_from_adcs_request(request: &AocsSimulationRequest) -> LeibnizResul
 }
 
 fn initial_state_from_adcs_request(
-    request: &AocsSimulationRequest,
+    request: &AocsComponentRunRequest,
 ) -> LeibnizResult<SpacecraftState> {
     let translational_km = request
         .coupled
@@ -184,7 +184,7 @@ fn initial_state_from_adcs_request(
 }
 
 fn adcs_component_config_from_request(
-    request: &AocsSimulationRequest,
+    request: &AocsComponentRunRequest,
 ) -> LeibnizResult<AdcsComponentConfig> {
     let truth = if let Some(coupled) = &request.coupled {
         AdcsTruthConfig::Coupled {

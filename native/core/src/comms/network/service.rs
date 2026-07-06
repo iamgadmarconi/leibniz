@@ -1,4 +1,4 @@
-//! `CommsNetworkSimulationService` (N3, APPLICATION layer, core-only —
+//! `CommsNetworkDataFlowService` (N3, APPLICATION layer, core-only —
 //! the transport DTO/CLI/PyO3 surface is N4: no serde, no PyO3 here):
 //! the multi-hop network data-flow service composing the C2/C5 contact
 //! engines + C8 schedule gating + the P1 topology lowering + the P2
@@ -276,12 +276,12 @@ pub struct NetworkContentionRequest {
     pub min_contact_s: Option<f64>,
 }
 
-/// Validated-input request for one multi-hop comms network simulation.
+/// Validated-input request for one multi-hop comms network data-flow.
 ///
 /// SCAFFOLD-FROZEN N3 shape (owner:
 /// P6-network-service-and-cross-policy-tests).
 #[derive(Debug, Clone)]
-pub struct CommsNetworkSimulationRequest {
+pub struct CommsNetworkDataFlowRequest {
     /// Network nodes (2..=`MAX_NETWORK_NODES`, distinct ids).
     pub nodes: Vec<NetworkNodeRequest>,
     /// Directed edges (1..=`MAX_NETWORK_EDGES`).
@@ -318,7 +318,7 @@ fn edge_grid_scalars(contact: &NetworkEdgeContactRequest) -> ((f64, f64), f64) {
 }
 
 /// Per-edge validation (rule (d) of
-/// [`CommsNetworkSimulationRequest::validate`]): the endpoint ids build
+/// [`CommsNetworkDataFlowRequest::validate`]): the endpoint ids build
 /// valid `NodeId`s (registration and the FROZEN direction-vs-kind rule
 /// live at topology build), the embedded contact/crosslink request at
 /// its OWN `Validatable` boundary (a Ground edge's `link.direction` is
@@ -413,7 +413,7 @@ fn validate_edge_request(
     })
 }
 
-impl Validatable for CommsNetworkSimulationRequest {
+impl Validatable for CommsNetworkDataFlowRequest {
     /// Validate the request (every rejection names the field,
     /// `LeibnizError::validation`).
     ///
@@ -728,7 +728,7 @@ impl Validatable for CommsNetworkSimulationRequest {
     }
 }
 
-/// Per-edge report of one network simulation: identity, RAW windows,
+/// Per-edge report of one network data-flow run: identity, RAW windows,
 /// lowered capacity columns, and the march's transfer series.
 ///
 /// SCAFFOLD-FROZEN N3 shape (owner:
@@ -797,7 +797,7 @@ pub struct NetworkScheduleReport {
     pub strategy_id: String,
 }
 
-/// Scalar summary of one network simulation: per-destination dropped
+/// Scalar summary of one network data-flow run: per-destination dropped
 /// bits plus the EXACT conservation totals (the per-destination
 /// delivered/latency totals are the response's `latency` rows — the
 /// P2 [`DeliveryLatency`] type re-used, never duplicated here).
@@ -805,7 +805,7 @@ pub struct NetworkScheduleReport {
 /// SCAFFOLD-FROZEN N3 shape (owner:
 /// P6-network-service-and-cross-policy-tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommsNetworkSimulationSummary {
+pub struct CommsNetworkDataFlowSummary {
     /// Per-destination dropped bits (drop-new overflow), deterministic
     /// destination order.
     pub dropped_bits_by_destination: Vec<(NodeId, u64)>,
@@ -822,13 +822,13 @@ pub struct CommsNetworkSimulationSummary {
     pub sample_count: usize,
 }
 
-/// Full response of one multi-hop network simulation (`PartialEq` —
+/// Full response of one multi-hop network data-flow run (`PartialEq` —
 /// the bit-identical replay invariant is asserted with `==`).
 ///
 /// SCAFFOLD-FROZEN N3 shape (owner:
 /// P6-network-service-and-cross-policy-tests).
 #[derive(Debug, Clone, PartialEq)]
-pub struct CommsNetworkSimulationResponse {
+pub struct CommsNetworkDataFlowResponse {
     /// Shared sim grid times, absolute TDB `et` seconds
     /// (`start + i * dt` as the PRODUCT).
     pub times_s: Vec<f64>,
@@ -850,7 +850,7 @@ pub struct CommsNetworkSimulationResponse {
     pub schedule: Option<NetworkScheduleReport>,
     /// Scalar summary (per-destination drops + the EXACT conservation
     /// totals).
-    pub summary: CommsNetworkSimulationSummary,
+    pub summary: CommsNetworkDataFlowSummary,
 }
 
 /// Per-edge data prepared BEFORE the contention pass and the topology
@@ -1034,7 +1034,7 @@ fn rate_sample_view<S>(
 }
 
 /// Prepare one edge (steps 2-4a of
-/// [`CommsNetworkSimulationService::simulate`]): run the C2 contact /
+/// [`CommsNetworkDataFlowService::simulate`]): run the C2 contact /
 /// C5 crosslink engine (capacity ONLY from the C1-C5 chain — never
 /// reimplemented), check the grid contract, compose the manual C8
 /// schedule gate windows, and extract the generic `(t_et_s, rate_bps)`
@@ -1151,7 +1151,7 @@ fn prepare_edge(
 
 /// Lower one prepared edge into its [`DirectedChannel`] with the FINAL
 /// composed gate windows (step 4c of
-/// [`CommsNetworkSimulationService::simulate`]): `None` gate = the RAW
+/// [`CommsNetworkDataFlowService::simulate`]): `None` gate = the RAW
 /// windows (the schedule-free path — bit-identical to N3), `Some` = the
 /// manual-schedule / contention intersection. Returns the channel plus
 /// the RAW report windows.
@@ -1212,7 +1212,7 @@ struct PoweredNodePlan {
 }
 
 /// Capture the powered-node plans from the validated request (step 1b
-/// of [`CommsNetworkSimulationService::simulate`]) — trajectory and
+/// of [`CommsNetworkDataFlowService::simulate`]) — trajectory and
 /// subsystem clones taken BEFORE the edge requests move into the
 /// engines.
 fn powered_node_plans(
@@ -1266,7 +1266,7 @@ fn powered_node_plans(
 }
 
 /// Assemble the P2 power input from the powered-node plans (step 5b of
-/// [`CommsNetworkSimulationService::simulate`]) — the C6 step (2c)
+/// [`CommsNetworkDataFlowService::simulate`]) — the C6 step (2c)
 /// precedent generalized per node: per plan, hoist the central-body and
 /// sun registry lookups ONCE, then walk the shared grid (`t_i = start +
 /// i * dt` as the PRODUCT) sampling the spacecraft state through
@@ -1347,7 +1347,7 @@ fn build_power_input(
 }
 
 /// Run the (Tx node x Rx antenna) contention pass (step 4b of
-/// [`CommsNetworkSimulationService::simulate`]): build one
+/// [`CommsNetworkDataFlowService::simulate`]): build one
 /// [`TxRxOpportunity`] per (contended edge, COMPOSED gate window — the
 /// manual C8 schedule intersection when present, else the RAW
 /// RF-feasible windows; an opportunity must never cover time the
@@ -1466,10 +1466,10 @@ fn apply_contention(
 /// shared grid, P1 topology build with duplex-aware capacities, the
 /// per-node solar precompute feeding the P2 power gate, then ONE P2
 /// netflow march under the requested routing policy.
-pub struct CommsNetworkSimulationService;
+pub struct CommsNetworkDataFlowService;
 
-impl CommsNetworkSimulationService {
-    /// Run one multi-hop comms network simulation, wrapped in
+impl CommsNetworkDataFlowService {
+    /// Run one multi-hop comms network data-flow, wrapped in
     /// `run_observed("comms.network.multihop.simulate")`
     /// (SCAFFOLD-FROZEN signature, owner:
     /// P6-network-service-and-cross-policy-tests).
@@ -1524,14 +1524,14 @@ impl CommsNetworkSimulationService {
     /// registry, provider/SPICE state failures), and march/policy
     /// errors all propagate loudly.
     pub fn simulate(
-        request: Validated<CommsNetworkSimulationRequest>,
+        request: Validated<CommsNetworkDataFlowRequest>,
         ctx: Context<'_>,
-    ) -> LeibnizResult<CommsNetworkSimulationResponse> {
+    ) -> LeibnizResult<CommsNetworkDataFlowResponse> {
         run_observed("comms.network.multihop.simulate", || {
             // (1) Destructure the validated request; derive the shared
             //     sim grid scalars (the single-home grid-snap counter,
             //     never re-derived).
-            let CommsNetworkSimulationRequest {
+            let CommsNetworkDataFlowRequest {
                 nodes,
                 edges,
                 demands,
@@ -1819,14 +1819,14 @@ impl CommsNetworkSimulationService {
             // frozen grid rule — never repeated addition).
             let times_s = (0..n).map(|i| start + i as f64 * dt).collect();
 
-            Ok(CommsNetworkSimulationResponse {
+            Ok(CommsNetworkDataFlowResponse {
                 times_s,
                 edges: reports,
                 buffer_series,
                 latency,
                 power,
                 schedule,
-                summary: CommsNetworkSimulationSummary {
+                summary: CommsNetworkDataFlowSummary {
                     dropped_bits_by_destination,
                     generated_bits: totals.generated_bits,
                     delivered_bits: totals.delivered_bits,
@@ -2139,8 +2139,8 @@ mod tests {
 
     /// The 3-node line fixture: sc-a -ISL-> sc-b -downlink-> gs with a
     /// single sc-a to gs demand.
-    fn base_request() -> CommsNetworkSimulationRequest {
-        CommsNetworkSimulationRequest {
+    fn base_request() -> CommsNetworkDataFlowRequest {
+        CommsNetworkDataFlowRequest {
             nodes: vec![
                 node(
                     "sc-a",
@@ -2167,7 +2167,7 @@ mod tests {
         }
     }
 
-    fn expect_rejects(request: CommsNetworkSimulationRequest, needles: &[&str]) {
+    fn expect_rejects(request: CommsNetworkDataFlowRequest, needles: &[&str]) {
         let err = request
             .validate()
             .expect_err("request should be rejected")
@@ -2193,7 +2193,7 @@ mod tests {
             RoutingPolicyKind::MinCostMaxFlow,
             RoutingPolicyKind::ContactGraphRouting,
         ] {
-            let validated = CommsNetworkSimulationRequest {
+            let validated = CommsNetworkDataFlowRequest {
                 policy,
                 ..base_request()
             }
@@ -2228,7 +2228,7 @@ mod tests {
     #[test]
     fn at_least_one_demand_required() {
         expect_rejects(
-            CommsNetworkSimulationRequest {
+            CommsNetworkDataFlowRequest {
                 demands: Vec::new(),
                 ..base_request()
             },
@@ -2239,7 +2239,7 @@ mod tests {
     #[test]
     fn at_least_one_edge_required() {
         expect_rejects(
-            CommsNetworkSimulationRequest {
+            CommsNetworkDataFlowRequest {
                 edges: Vec::new(),
                 ..base_request()
             },
@@ -2370,7 +2370,7 @@ mod tests {
     fn overhead_efficiency_rejections() {
         for value in [0.0, -0.5, 1.0 + 1e-9, f64::NAN, f64::INFINITY] {
             expect_rejects(
-                CommsNetworkSimulationRequest {
+                CommsNetworkDataFlowRequest {
                     overhead_efficiency: value,
                     ..base_request()
                 },
@@ -2383,7 +2383,7 @@ mod tests {
     fn sim_step_rejections() {
         for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             expect_rejects(
-                CommsNetworkSimulationRequest {
+                CommsNetworkDataFlowRequest {
                     sim_step_s: Some(value),
                     ..base_request()
                 },
@@ -2393,7 +2393,7 @@ mod tests {
         // The MAX_DATA_FLOW_SAMPLES cap over the shared span (1200 s at
         // 1 us is 1.2e9 samples).
         expect_rejects(
-            CommsNetworkSimulationRequest {
+            CommsNetworkDataFlowRequest {
                 sim_step_s: Some(1.0e-6),
                 ..base_request()
             },

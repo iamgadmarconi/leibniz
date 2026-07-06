@@ -11,7 +11,7 @@
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AttitudeController,
+        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, AttitudeController,
         AttitudeReference, ControlInputs, ControllerConfig, ControllerOutput, ControllerRegistry,
         EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, NavigationState,
         PdGains, SCRIPTED_INPUT_DIM, ScriptedController, ScriptedControllerConfig,
@@ -112,8 +112,8 @@ fn inertial_hold_timeline() -> ModeTimeline {
 
 /// Attitude-only closed-loop fixture: identical for the PD and the
 /// scripted runs except the controller configuration.
-fn closed_loop_request(controller: ControllerConfig) -> AocsSimulationRequest {
-    AocsSimulationRequest {
+fn closed_loop_request(controller: ControllerConfig) -> AocsComponentRunRequest {
+    AocsComponentRunRequest {
         rigid_body: rigid_body(),
         q0_bi: QUAT_IDENTITY,
         omega0_b_rad_s: [0.01, -0.005, 0.02],
@@ -129,7 +129,7 @@ fn closed_loop_request(controller: ControllerConfig) -> AocsSimulationRequest {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -202,7 +202,7 @@ fn body_torque(output: &ControllerOutput) -> [f64; 3] {
     }
 }
 
-fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
+fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
     run_adcs_component(request).expect("closed-loop simulation succeeds")
 }
 

@@ -10,7 +10,7 @@ mod service;
 pub mod telemetry;
 
 pub use request::{
-    RpoChaserConfig, RpoSimulationRequest, RpoTargetAttitudeConfig, RpoTargetConfig,
+    RpoChaserConfig, RpoComponentRunRequest, RpoTargetAttitudeConfig, RpoTargetConfig,
 };
 pub(crate) use service::{RpoComponentCompiler, RpoLaneRuntime};
-pub use telemetry::{RpoRunOutcome, RpoSimulationResponse, RpoTelemetry};
+pub use telemetry::{RpoComponentRunResponse, RpoRunOutcome, RpoTelemetry};

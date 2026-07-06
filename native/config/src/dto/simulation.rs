@@ -8,13 +8,13 @@
 use serde::Deserialize;
 
 use crate::dto::{
-    adcs::AdcsComponentDto,
+    adcs::EmbeddedAdcsComponentDto,
     maneuvers::ManeuverPlanDto,
     options::{
         DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, OutputSamplingDto,
         PropagationOptionsDto, TEvalDto,
     },
-    rpo::RpoComponentDto,
+    rpo::EmbeddedRpoComponentDto,
     scenario::ScenarioSpecDto,
     spacecraft::SpacecraftDto,
     state::SpacecraftStateDto,
@@ -68,7 +68,7 @@ pub enum SimulationComponentDto {
         #[serde(default)]
         id: Option<String>,
         /// ADCS component payload.
-        spec: AdcsComponentDto,
+        spec: EmbeddedAdcsComponentDto,
     },
     /// RPO/guidance component.
     Rpo {
@@ -76,7 +76,7 @@ pub enum SimulationComponentDto {
         #[serde(default)]
         id: Option<String>,
         /// RPO component payload.
-        spec: RpoComponentDto,
+        spec: EmbeddedRpoComponentDto,
     },
 }
 

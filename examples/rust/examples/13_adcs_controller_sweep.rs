@@ -1,7 +1,7 @@
 //! ADCS Controller Sweep - compare closed-loop pointing across controller gains.
 //!
 //! Demonstrates:
-//!   - Building repeated `AocsSimulationRequest` values for a gain sweep
+//!   - Building repeated `AocsComponentRunRequest` values for a gain sweep
 //!   - Comparing three quaternion-feedback PD gain scales plus one LQR design
 //!   - Running each case through the unified spacecraft `SimulationService`
 //!   - Assessing pointing with `analysis::adcs`
@@ -21,7 +21,7 @@ use std::{error::Error, fmt::Write as _, fs};
 use leibniz_examples::run_adcs_request;
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
+        AocsEnvironmentSpec, AocsComponentRunRequest, ControllerConfig, EstimatorConfig,
         GuidanceModeConfig, LqrConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec,
         WheelAllocatorConfig,
     },
@@ -150,7 +150,7 @@ fn pd_controller(scale: f64) -> ControllerConfig {
 
 fn simulation_request(
     controller: ControllerConfig,
-) -> Result<AocsSimulationRequest, Box<dyn Error>> {
+) -> Result<AocsComponentRunRequest, Box<dyn Error>> {
     let mass_properties = MassProperties::new(
         [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
         [0.0, 0.0, 0.0],
@@ -185,7 +185,7 @@ fn simulation_request(
         mode: GuidanceModeConfig::LvlhHold,
     }])?;
 
-    Ok(AocsSimulationRequest {
+    Ok(AocsComponentRunRequest {
         rigid_body,
         q0_bi: [1.0, 0.0, 0.0, 0.0],
         omega0_b_rad_s: [0.01, -0.005, 0.02],
@@ -201,7 +201,7 @@ fn simulation_request(
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,

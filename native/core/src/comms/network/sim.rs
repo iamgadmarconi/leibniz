@@ -1,5 +1,5 @@
-//! `NetworkSimulationService` (N1, application layer): the 2-node
-//! (1 spacecraft, 1 ground station) directed network simulation — the
+//! `NetworkDataFlowService` (N1, application layer): the 2-node
+//! (1 spacecraft, 1 ground station) directed network data-flow — the
 //! abstraction N2 (ISL point-to-point) and N3 (store-and-forward
 //! routing) extend. Bridges the C2 `ContactService` per present
 //! direction into [`DirectedChannel`](super::channel::DirectedChannel)
@@ -88,7 +88,7 @@ pub const SPACECRAFT_NODE_ID: &str = "spacecraft";
 /// FROZEN N1 node id of the ground-station endpoint (node G).
 pub const GROUND_NODE_ID: &str = "ground";
 
-/// One direction of the network simulation request: the C2 contact
+/// One direction of the network data-flow request: the C2 contact
 /// search (whose `link.direction` names the direction), the generation
 /// profile at the source node, the two endpoint buffer specs, and an
 /// optional C8 drain-eligibility schedule.
@@ -115,11 +115,11 @@ pub struct NetworkChannelRequest {
     pub schedule: Option<Vec<(f64, f64)>>,
 }
 
-/// Validated-input request for one 2-node network simulation (at least
+/// Validated-input request for one 2-node network data-flow (at least
 /// one direction present; the validation rules are FROZEN in the module
 /// header).
 #[derive(Debug, Clone)]
-pub struct NetworkSimulationRequest {
+pub struct NetworkDataFlowRequest {
     /// Downlink direction (spacecraft to ground), when present.
     pub downlink: Option<NetworkChannelRequest>,
     /// Uplink direction (ground to spacecraft), when present.
@@ -136,7 +136,7 @@ pub struct NetworkSimulationRequest {
     pub overhead_efficiency: f64,
 }
 
-impl Validatable for NetworkSimulationRequest {
+impl Validatable for NetworkDataFlowRequest {
     /// Validate the request (every rejection names the field,
     /// `LeibnizError::validation`).
     ///
@@ -177,7 +177,7 @@ impl Validatable for NetworkSimulationRequest {
         // (a) At least one direction present.
         if downlink.is_none() && uplink.is_none() {
             return Err(LeibnizError::validation(
-                "network simulation request must carry at least one direction \
+                "network data-flow request must carry at least one direction \
                  (downlink and uplink are both None)",
             ));
         }
@@ -188,7 +188,7 @@ impl Validatable for NetworkSimulationRequest {
         duplex.validate()?;
         if duplex.requires_both_directions() && (downlink.is_none() || uplink.is_none()) {
             return Err(LeibnizError::validation(
-                "network simulation duplex HalfDuplex requires BOTH directions \
+                "network data-flow duplex HalfDuplex requires BOTH directions \
                  present (window time is shared between them); use Fdd for a \
                  single-direction run",
             ));
@@ -209,7 +209,7 @@ impl Validatable for NetworkSimulationRequest {
         //     responsibility in N1, per the module header).
         if let (Some(down), Some(up)) = (&downlink, &uplink) {
             validate_shared_grid_scalars(
-                "network simulation",
+                "network data-flow",
                 "downlink",
                 "uplink",
                 (down.contact.link.time_span, down.contact.link.sample_step_s),
@@ -218,14 +218,14 @@ impl Validatable for NetworkSimulationRequest {
         }
 
         // (e) Overhead efficiency: the single-home C6 rule (e).
-        validate_overhead_efficiency("network simulation", overhead_efficiency)?;
+        validate_overhead_efficiency("network data-flow", overhead_efficiency)?;
 
         // (f) Explicit march step: the single-home C6 rule (d) with
         //     the MAX_DATA_FLOW_SAMPLES cap over the shared span (rule
         //     (a) guarantees a present direction; rule (d) makes the
         //     spans identical when both are present).
         validate_sim_step(
-            "network simulation",
+            "network data-flow",
             sim_step_s,
             downlink
                 .as_ref()
@@ -244,7 +244,7 @@ impl Validatable for NetworkSimulationRequest {
 }
 
 /// Per-direction validation (rule (c) of
-/// [`NetworkSimulationRequest::validate`]): the embedded contact at its
+/// [`NetworkDataFlowRequest::validate`]): the embedded contact at its
 /// own `Validatable` boundary, the slot's link direction, the
 /// generation profile, both buffer specs (defense in depth — the fields
 /// are public), and the C6 schedule rule (g) verbatim, every rejection
@@ -270,7 +270,7 @@ fn validate_channel_request(
     //      match the slot it occupies.
     if contact.link.direction != expected {
         return Err(LeibnizError::validation(format!(
-            "network simulation {slot}.contact.link.direction must be {} \
+            "network data-flow {slot}.contact.link.direction must be {} \
              (the direction is read from the embedded contact), got {}",
             expected.as_str(),
             contact.link.direction.as_str(),
@@ -287,7 +287,7 @@ fn validate_channel_request(
 
     // (c5) The optional C8 schedule: the single-home C6 rule (g) (an
     //      EMPTY vec is valid — zero scheduled contact time).
-    validate_schedule_intervals(schedule.as_deref(), &format!("network simulation {slot}"))?;
+    validate_schedule_intervals(schedule.as_deref(), &format!("network data-flow {slot}"))?;
 
     Ok(NetworkChannelRequest {
         contact,
@@ -298,7 +298,7 @@ fn validate_channel_request(
     })
 }
 
-/// Per-direction report of one network simulation: the RAW RF-feasible
+/// Per-direction report of one network data-flow run: the RAW RF-feasible
 /// windows, the per-sample margin / drain-eligibility / rate channels,
 /// and the integer-bit flow series.
 #[derive(Debug, Clone, PartialEq)]
@@ -337,10 +337,10 @@ pub struct DirectedFlowTotals {
     pub pass_count: usize,
 }
 
-/// Scalar summary of one 2-node network simulation: per-direction
+/// Scalar summary of one 2-node network data-flow: per-direction
 /// integer-bit totals plus the shared grid sample count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NetworkSimulationSummary {
+pub struct NetworkDataFlowSummary {
     /// Downlink totals, when that direction was present.
     pub downlink: Option<DirectedFlowTotals>,
     /// Uplink totals, when that direction was present.
@@ -349,10 +349,10 @@ pub struct NetworkSimulationSummary {
     pub sample_count: usize,
 }
 
-/// Full response of one 2-node network simulation (`PartialEq` — the
+/// Full response of one 2-node network data-flow (`PartialEq` — the
 /// bit-identical replay invariant is asserted with `==`).
 #[derive(Debug, Clone, PartialEq)]
-pub struct NetworkSimulationResponse {
+pub struct NetworkDataFlowResponse {
     /// Shared sim grid times, absolute TDB `et` seconds
     /// (`start + i * dt` as the PRODUCT).
     pub times_s: Vec<f64>,
@@ -361,7 +361,7 @@ pub struct NetworkSimulationResponse {
     /// Uplink report, when that direction was present.
     pub uplink: Option<DirectedChannelReport>,
     /// Scalar summary of the run.
-    pub summary: NetworkSimulationSummary,
+    pub summary: NetworkDataFlowSummary,
 }
 
 /// Per-direction data prepared BEFORE the flow march: the RAW response
@@ -397,7 +397,7 @@ impl PreparedDirection {
 }
 
 /// Lower one direction onto the shared grid (steps 2-4 of
-/// [`NetworkSimulationService::simulate`]): run the C2 contact engine,
+/// [`NetworkDataFlowService::simulate`]): run the C2 contact engine,
 /// check the grid contract, compose the C8 schedule gate windows, build
 /// the [`DirectedChannel`] via `channel_from_contact` (capacity from
 /// the existing C1-C4 chain — never reimplemented), and evaluate the
@@ -432,7 +432,7 @@ fn prepare_direction(
     // (3) Defensive series-length grid check (the single-home C6
     //     step-4 contract).
     check_series_grid(
-        "comms network simulation",
+        "comms network data-flow",
         slot,
         "contact",
         result.series.len(),
@@ -478,7 +478,7 @@ fn prepare_direction(
 
 /// Assemble one direction's report and totals from its prepared data
 /// and marched series (step 6 of
-/// [`NetworkSimulationService::simulate`]): totals read the LAST
+/// [`NetworkDataFlowService::simulate`]): totals read the LAST
 /// state-at-sample entries (exact integer bits), `pass_count` counts
 /// the RAW windows.
 fn assemble_direction(
@@ -490,7 +490,7 @@ fn assemble_direction(
     // Defensive: every flow channel parallel to the shared grid (the
     // single-home six-channel re-validation; the LAST-entry reads
     // below must never panic).
-    check_flow_series_lengths("comms network simulation", slot, &series, sample_count)?;
+    check_flow_series_lengths("comms network data-flow", slot, &series, sample_count)?;
 
     let last = sample_count - 1;
     let totals = DirectedFlowTotals {
@@ -513,10 +513,10 @@ fn assemble_direction(
 
 /// Application service: per-direction contact search, directed-channel
 /// lowering, then ONE integer-bit 2-node flow march.
-pub struct NetworkSimulationService;
+pub struct NetworkDataFlowService;
 
-impl NetworkSimulationService {
-    /// Run one 2-node network simulation over the requested contacts,
+impl NetworkDataFlowService {
+    /// Run one 2-node network data-flow over the requested contacts,
     /// wrapped in `run_observed("comms.network.simulate")`.
     ///
     /// Steps (FROZEN — the module header restates the semantics):
@@ -535,7 +535,7 @@ impl NetworkSimulationService {
     ///    with both directions (spacecraft S / ground G roles per the
     ///    module header);
     /// 6. assemble the per-direction [`DirectedChannelReport`]s and the
-    ///    [`NetworkSimulationSummary`] (`pass_count` = RAW window count
+    ///    [`NetworkDataFlowSummary`] (`pass_count` = RAW window count
     ///    per direction).
     ///
     /// # Errors
@@ -544,16 +544,16 @@ impl NetworkSimulationService {
     /// violations, channel-lowering errors, and flow-march errors all
     /// propagate loudly.
     pub fn simulate(
-        request: NetworkSimulationRequest,
+        request: NetworkDataFlowRequest,
         ctx: Context<'_>,
-    ) -> LeibnizResult<NetworkSimulationResponse> {
+    ) -> LeibnizResult<NetworkDataFlowResponse> {
         run_observed("comms.network.simulate", || {
             // (1) Validate and destructure; derive the shared sim grid
             //     scalars (the single-home grid-snap counter, never
             //     re-derived). Rule (a) guarantees a present direction
             //     and rule (d) makes the grid scalars identical when
             //     both are present, so either contact is the reference.
-            let NetworkSimulationRequest {
+            let NetworkDataFlowRequest {
                 downlink,
                 uplink,
                 duplex,
@@ -562,7 +562,7 @@ impl NetworkSimulationService {
             } = request.validate()?.into_inner();
             let reference = downlink.as_ref().or(uplink.as_ref()).ok_or_else(|| {
                 LeibnizError::runtime(
-                    "comms network simulation: a request with no direction escaped \
+                    "comms network data-flow: a request with no direction escaped \
                      validation",
                 )
             })?;
@@ -635,7 +635,7 @@ impl NetworkSimulationService {
                 (None, None) => None,
                 _ => {
                     return Err(LeibnizError::runtime(
-                        "comms network simulation: the flow march downlink output \
+                        "comms network data-flow: the flow march downlink output \
                          diverged from the requested directions",
                     ));
                 }
@@ -647,7 +647,7 @@ impl NetworkSimulationService {
                 (None, None) => None,
                 _ => {
                     return Err(LeibnizError::runtime(
-                        "comms network simulation: the flow march uplink output \
+                        "comms network data-flow: the flow march uplink output \
                          diverged from the requested directions",
                     ));
                 }
@@ -659,11 +659,11 @@ impl NetworkSimulationService {
             // frozen grid rule — never repeated addition).
             let times_s = (0..n).map(|i| start + i as f64 * dt).collect();
 
-            Ok(NetworkSimulationResponse {
+            Ok(NetworkDataFlowResponse {
                 times_s,
                 downlink: downlink_report,
                 uplink: uplink_report,
-                summary: NetworkSimulationSummary {
+                summary: NetworkDataFlowSummary {
                     downlink: downlink_totals,
                     uplink: uplink_totals,
                     sample_count: n,
@@ -870,8 +870,8 @@ mod tests {
         }
     }
 
-    fn both_request() -> NetworkSimulationRequest {
-        NetworkSimulationRequest {
+    fn both_request() -> NetworkDataFlowRequest {
+        NetworkDataFlowRequest {
             downlink: Some(downlink_channel()),
             uplink: Some(uplink_channel()),
             duplex: Duplex::Fdd,
@@ -880,7 +880,7 @@ mod tests {
         }
     }
 
-    fn expect_rejects(request: NetworkSimulationRequest, needles: &[&str]) {
+    fn expect_rejects(request: NetworkDataFlowRequest, needles: &[&str]) {
         let err = request
             .validate()
             .expect_err("request should be rejected")
@@ -906,7 +906,7 @@ mod tests {
 
         // Both directions under half-duplex (share endpoints included).
         for share in [0.0, 0.5, 1.0] {
-            let request = NetworkSimulationRequest {
+            let request = NetworkDataFlowRequest {
                 duplex: Duplex::HalfDuplex {
                     downlink_share: share,
                 },
@@ -918,13 +918,13 @@ mod tests {
         }
 
         // Single-direction FDD runs, either slot.
-        NetworkSimulationRequest {
+        NetworkDataFlowRequest {
             uplink: None,
             ..both_request()
         }
         .validate()
         .expect("downlink-only should validate");
-        NetworkSimulationRequest {
+        NetworkDataFlowRequest {
             downlink: None,
             ..both_request()
         }
@@ -934,7 +934,7 @@ mod tests {
         // An explicit sim step and an EMPTY schedule are both valid.
         let mut uplink = uplink_channel();
         uplink.schedule = Some(Vec::new());
-        NetworkSimulationRequest {
+        NetworkDataFlowRequest {
             uplink: Some(uplink),
             sim_step_s: Some(30.0),
             ..both_request()
@@ -950,7 +950,7 @@ mod tests {
     #[test]
     fn at_least_one_direction_required() {
         expect_rejects(
-            NetworkSimulationRequest {
+            NetworkDataFlowRequest {
                 downlink: None,
                 uplink: None,
                 ..both_request()
@@ -966,7 +966,7 @@ mod tests {
             (None, Some(uplink_channel())),
         ] {
             expect_rejects(
-                NetworkSimulationRequest {
+                NetworkDataFlowRequest {
                     downlink,
                     uplink,
                     duplex: Duplex::HalfDuplex {
@@ -983,7 +983,7 @@ mod tests {
     fn duplex_share_rejections() {
         for share in [f64::NAN, -0.1, 1.1] {
             expect_rejects(
-                NetworkSimulationRequest {
+                NetworkDataFlowRequest {
                     duplex: Duplex::HalfDuplex {
                         downlink_share: share,
                     },
@@ -1000,7 +1000,7 @@ mod tests {
         let mut wrong_down = downlink_channel();
         wrong_down.contact = contact(LinkDirection::Uplink);
         expect_rejects(
-            NetworkSimulationRequest {
+            NetworkDataFlowRequest {
                 downlink: Some(wrong_down),
                 uplink: None,
                 ..both_request()
@@ -1012,7 +1012,7 @@ mod tests {
         let mut wrong_up = uplink_channel();
         wrong_up.contact = contact(LinkDirection::Downlink);
         expect_rejects(
-            NetworkSimulationRequest {
+            NetworkDataFlowRequest {
                 downlink: None,
                 uplink: Some(wrong_up),
                 ..both_request()
@@ -1028,7 +1028,7 @@ mod tests {
         let mut uplink = uplink_channel();
         uplink.contact.link.time_span = (0.0, 600.0);
         expect_rejects(
-            NetworkSimulationRequest {
+            NetworkDataFlowRequest {
                 uplink: Some(uplink),
                 ..both_request()
             },
@@ -1039,7 +1039,7 @@ mod tests {
         let mut uplink = uplink_channel();
         uplink.contact.link.sample_step_s = 30.0;
         expect_rejects(
-            NetworkSimulationRequest {
+            NetworkDataFlowRequest {
                 uplink: Some(uplink),
                 ..both_request()
             },
@@ -1051,7 +1051,7 @@ mod tests {
     fn overhead_efficiency_rejections() {
         for value in [0.0, -0.5, 1.0 + 1e-9, f64::NAN, f64::INFINITY] {
             expect_rejects(
-                NetworkSimulationRequest {
+                NetworkDataFlowRequest {
                     overhead_efficiency: value,
                     ..both_request()
                 },
@@ -1064,7 +1064,7 @@ mod tests {
     fn sim_step_rejections() {
         for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             expect_rejects(
-                NetworkSimulationRequest {
+                NetworkDataFlowRequest {
                     sim_step_s: Some(value),
                     ..both_request()
                 },
@@ -1074,7 +1074,7 @@ mod tests {
         // The MAX_DATA_FLOW_SAMPLES cap over the shared span (1200 s at
         // 1 us is 1.2e9 samples).
         expect_rejects(
-            NetworkSimulationRequest {
+            NetworkDataFlowRequest {
                 sim_step_s: Some(1.0e-6),
                 ..both_request()
             },
@@ -1088,7 +1088,7 @@ mod tests {
         let mut uplink = uplink_channel();
         uplink.schedule = Some(vec![(0.0, 100.0), (f64::NAN, 200.0)]);
         expect_rejects(
-            NetworkSimulationRequest {
+            NetworkDataFlowRequest {
                 uplink: Some(uplink),
                 ..both_request()
             },
@@ -1099,7 +1099,7 @@ mod tests {
         let mut downlink = downlink_channel();
         downlink.schedule = Some(vec![(300.0, 300.0)]);
         expect_rejects(
-            NetworkSimulationRequest {
+            NetworkDataFlowRequest {
                 downlink: Some(downlink),
                 ..both_request()
             },
@@ -1113,7 +1113,7 @@ mod tests {
         let mut downlink = downlink_channel();
         downlink.generation = DataGenerationProfile::ConstantRate { rate_bps: -1.0 };
         expect_rejects(
-            NetworkSimulationRequest {
+            NetworkDataFlowRequest {
                 downlink: Some(downlink),
                 ..both_request()
             },
@@ -1128,7 +1128,7 @@ mod tests {
             initial_fill_bits: 20,
         };
         expect_rejects(
-            NetworkSimulationRequest {
+            NetworkDataFlowRequest {
                 uplink: Some(uplink),
                 ..both_request()
             },
@@ -1143,7 +1143,7 @@ mod tests {
         let mut downlink = downlink_channel();
         downlink.contact.closure_threshold_db = f64::NAN;
         expect_rejects(
-            NetworkSimulationRequest {
+            NetworkDataFlowRequest {
                 downlink: Some(downlink),
                 uplink: None,
                 ..both_request()

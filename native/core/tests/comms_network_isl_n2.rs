@@ -3,9 +3,9 @@
 //! OWNER: P4-n2-integration-tests. This file compiles as a separate
 //! crate: only `pub` items of native-core are reachable, so it guards
 //! the re-export wiring of the N2 ISL layer (`IslChannelRequest`,
-//! `IslSimulationRequest`, `IslSimulationResponse`,
-//! `IslSimulationSummary`, `IslDirectionReport`,
-//! `IslSimulationService` via `native_core::comms::network`) and its
+//! `IslDataFlowRequest`, `IslDataFlowResponse`,
+//! `IslDataFlowSummary`, `IslDirectionReport`,
+//! `IslDataFlowService` via `native_core::comms::network`) and its
 //! composition with the landed C5 crosslink engine.
 //!
 //! ORACLES (the P4 contract; all exact `==` unless stated):
@@ -30,7 +30,7 @@
 //! 4. bidirectional A-to-B and B-to-A under `Fdd`: both directions'
 //!    conservation exact, the A-to-B report BIT-IDENTICAL whether or
 //!    not B-to-A marches alongside, and full-response bit-identical
-//!    replay (`==` on `IslSimulationResponse` across two simulate
+//!    replay (`==` on `IslDataFlowResponse` across two simulate
 //!    calls);
 //! 5. `HalfDuplex` share on the shared ISL window: per-step transfer
 //!    `== bits_per_step(rate, dt * share)` for A-to-B and
@@ -68,9 +68,9 @@ use native_core::{
         GainPattern, GroundTerminalSpec, LinkEnd, LinkSpec,
         crosslink::{CrosslinkContactRequest, CrosslinkContactService},
         network::{
-            BufferCapacity, BufferSpec, Duplex, IslChannelRequest, IslDirectionReport,
-            IslSimulationRequest, IslSimulationResponse, IslSimulationService,
-            IslSimulationSummary, bits_per_step,
+            BufferCapacity, BufferSpec, Duplex, IslChannelRequest, IslDataFlowRequest,
+            IslDataFlowResponse, IslDataFlowService, IslDataFlowSummary, IslDirectionReport,
+            bits_per_step,
         },
         simulation::profile::DataGenerationProfile,
     },
@@ -400,8 +400,8 @@ fn isl_request(
     a_to_b: Option<IslChannelRequest>,
     b_to_a: Option<IslChannelRequest>,
     duplex: Duplex,
-) -> IslSimulationRequest {
-    IslSimulationRequest {
+) -> IslDataFlowRequest {
+    IslDataFlowRequest {
         node_a: "sat-a".to_string(),
         node_b: "sat-b".to_string(),
         a_to_b,
@@ -412,18 +412,18 @@ fn isl_request(
     }
 }
 
-fn simulate_with_identity_spice(request: IslSimulationRequest) -> IslSimulationResponse {
+fn simulate_with_identity_spice(request: IslDataFlowRequest) -> IslDataFlowResponse {
     let spice = IdentitySpice;
     let bodies = BodyRegistry::new();
     let ctx = Context::new(&spice, &bodies);
-    IslSimulationService::simulate(request, ctx).expect("simulate should succeed")
+    IslDataFlowService::simulate(request, ctx).expect("simulate should succeed")
 }
 
-fn simulate_with_null_spice(request: IslSimulationRequest) -> IslSimulationResponse {
+fn simulate_with_null_spice(request: IslDataFlowRequest) -> IslDataFlowResponse {
     let spice = NullSpice;
     let bodies = BodyRegistry::new();
     let ctx = Context::new(&spice, &bodies);
-    IslSimulationService::simulate(request, ctx).expect("simulate should succeed")
+    IslDataFlowService::simulate(request, ctx).expect("simulate should succeed")
 }
 
 // ---------------------------------------------------------------------------
@@ -573,7 +573,7 @@ fn a_to_b_only_conservation_exact_at_every_sample() {
     let report = response.a_to_b.as_ref().expect("a_to_b report");
     let n = response.times_s.len();
     assert_eq!(n, N_SAMPLES, "the shared single-home grid count");
-    let summary: IslSimulationSummary = response.summary;
+    let summary: IslDataFlowSummary = response.summary;
     assert_eq!(summary.sample_count, n);
 
     // Grid times: start + i * dt as the PRODUCT, bit-exact.
@@ -1196,7 +1196,7 @@ fn schedule_gates_a_to_b_while_windows_stay_raw() {
 /// the embedded crosslink boundary.
 #[test]
 fn validation_rejections_name_the_field() {
-    fn expect_rejects(request: IslSimulationRequest, needles: &[&str]) {
+    fn expect_rejects(request: IslDataFlowRequest, needles: &[&str]) {
         let err = request
             .validate()
             .expect_err("request should be rejected")

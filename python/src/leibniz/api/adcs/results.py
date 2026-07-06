@@ -1,4 +1,4 @@
-"""ADCS simulation result wrapper (owned by the adcs-python-facade
+"""ADCS component result wrapper (owned by the adcs-python-facade
 package). Thin numpy passthrough over the ``PyAdcsResult`` binding getters;
 optional channels follow the frozen empty-equals-absent convention and
 surface as ``None``.
@@ -13,7 +13,7 @@ import numpy as np
 
 
 class AdcsResult:
-    """Closed-loop AOCS simulation result (wraps the native
+    """Closed-loop AOCS component result (wraps the native
     ``PyAdcsResult`` carried by unified ``SimulationRun`` nested ADCS
     results).
 

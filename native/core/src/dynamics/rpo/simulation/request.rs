@@ -1,4 +1,4 @@
-//! Closed-loop RPO simulation request (M9), owned by the
+//! Closed-loop RPO component-run request (M9), owned by the
 //! rpo-simulation-service package; shapes frozen by the M9 scaffold.
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
@@ -161,7 +161,7 @@ impl RpoTargetConfig {
         // `rpo/relative.rs` guards at the request boundary).
         if norm3(self.r0_km) <= MIN_TARGET_RADIUS_KM {
             return Err(LeibnizError::validation(format!(
-                "rpo simulation request: target r0_km norm {} km is at or \
+                "rpo component-run request: target r0_km norm {} km is at or \
                  below {MIN_TARGET_RADIUS_KM} km; the target RSW/LVLH frame \
                  is undefined",
                 norm3(self.r0_km),
@@ -169,7 +169,7 @@ impl RpoTargetConfig {
         }
         if norm3(cross3(self.r0_km, self.v0_km_s)) <= MIN_TARGET_ANGULAR_MOMENTUM {
             return Err(LeibnizError::validation(
-                "rpo simulation request: target r0_km and v0_km_s are \
+                "rpo component-run request: target r0_km and v0_km_s are \
                  parallel; the target RSW/LVLH frame is undefined",
             ));
         }
@@ -223,7 +223,7 @@ pub struct RpoChaserConfig {
 
 impl RpoChaserConfig {
     /// Structural validation of the chaser configuration, mirroring the
-    /// `AocsSimulationRequest` pairing rules for the coupled truth arm:
+    /// `AocsComponentRunRequest` pairing rules for the coupled truth arm:
     /// coupled layout required (attitude-only rejected), the mass slot
     /// pairs with `has_mass`, an actuator suite with the primary-actuator
     /// minimums, unit initial quaternion, suite-shaped finite wheel
@@ -239,14 +239,14 @@ impl RpoChaserConfig {
         // which an attitude-only layout does not carry.
         if !self.rigid_body.layout.coupled() {
             return Err(LeibnizError::validation(
-                "rpo simulation request: chaser.rigid_body.layout must be a \
+                "rpo component-run request: chaser.rigid_body.layout must be a \
                  coupled orbit+attitude layout — attitude-only layouts carry \
                  no translational block for the impulsive burns to act on",
             ));
         }
         if self.mass0_kg.is_some() != self.rigid_body.layout.has_mass() {
             return Err(LeibnizError::validation(format!(
-                "rpo simulation request: chaser.mass0_kg must be Some exactly \
+                "rpo component-run request: chaser.mass0_kg must be Some exactly \
                  when the layout carries a mass state (layout has_mass = {}, \
                  mass0_kg = {:?})",
                 self.rigid_body.layout.has_mass(),
@@ -254,35 +254,35 @@ impl RpoChaserConfig {
             )));
         }
         if let Some(mass0_kg) = self.mass0_kg {
-            require_positive_finite(mass0_kg, "rpo simulation request chaser.mass0_kg")?;
+            require_positive_finite(mass0_kg, "rpo component-run request chaser.mass0_kg")?;
         }
 
         if !is_finite_vec3(self.r0_lvlh_km) {
             return Err(LeibnizError::validation(
-                "rpo simulation request: chaser.r0_lvlh_km components must be finite",
+                "rpo component-run request: chaser.r0_lvlh_km components must be finite",
             ));
         }
         if !is_finite_vec3(self.v0_lvlh_km_s) {
             return Err(LeibnizError::validation(
-                "rpo simulation request: chaser.v0_lvlh_km_s components must be finite",
+                "rpo component-run request: chaser.v0_lvlh_km_s components must be finite",
             ));
         }
 
         if !self.q0_bi.iter().all(|component| component.is_finite()) {
             return Err(LeibnizError::validation(
-                "rpo simulation request: chaser.q0_bi components must be finite",
+                "rpo component-run request: chaser.q0_bi components must be finite",
             ));
         }
-        require_unit_quat(self.q0_bi, "rpo simulation request chaser.q0_bi")?;
+        require_unit_quat(self.q0_bi, "rpo component-run request chaser.q0_bi")?;
         if !is_finite_vec3(self.omega0_b_rad_s) {
             return Err(LeibnizError::validation(
-                "rpo simulation request: chaser.omega0_b_rad_s components must be finite",
+                "rpo component-run request: chaser.omega0_b_rad_s components must be finite",
             ));
         }
 
         let Some(actuators) = self.rigid_body.actuators.as_ref() else {
             return Err(LeibnizError::validation(
-                "rpo simulation request: chaser.rigid_body.actuators must \
+                "rpo component-run request: chaser.rigid_body.actuators must \
                  declare an actuator suite (three-axis closed-loop control \
                  needs at least 3 reaction wheels, or at least 3 CMGs with \
                  cmg_allocator)",
@@ -297,7 +297,7 @@ impl RpoChaserConfig {
             let gimbal_count = self.rigid_body.layout.gimbal_count();
             if gimbal_count < 3 {
                 return Err(LeibnizError::validation(format!(
-                    "rpo simulation request: chaser.cmg_allocator requires a \
+                    "rpo component-run request: chaser.cmg_allocator requires a \
                      layout with at least 3 gimbal states backed by a matching \
                      CMG suite (got gimbal_count {gimbal_count})",
                 )));
@@ -306,7 +306,7 @@ impl RpoChaserConfig {
             let wheel_count = actuators.reaction_wheels.len();
             if wheel_count < 3 {
                 return Err(LeibnizError::validation(format!(
-                    "rpo simulation request: chaser.rigid_body.actuators must \
+                    "rpo component-run request: chaser.rigid_body.actuators must \
                      declare at least 3 reaction wheels for three-axis \
                      closed-loop control (got {wheel_count})",
                 )));
@@ -316,7 +316,7 @@ impl RpoChaserConfig {
         let mtq_count = actuators.magnetorquers.len();
         if mtq_count > 0 && mtq_count < 3 {
             return Err(LeibnizError::validation(format!(
-                "rpo simulation request: \
+                "rpo component-run request: \
                  chaser.rigid_body.actuators.magnetorquers declares \
                  {mtq_count} magnetorquer(s), but three-axis dipole allocation \
                  needs at least 3 devices — declare at least 3 or none",
@@ -326,7 +326,7 @@ impl RpoChaserConfig {
         // and integrates the mass flow.
         if actuators.rcs.is_some() && !self.rigid_body.layout.has_mass() {
             return Err(LeibnizError::validation(
-                "rpo simulation request: an RCS suite under coupled truth \
+                "rpo component-run request: an RCS suite under coupled truth \
                  requires has_mass == true on the chaser rigid-body layout",
             ));
         }
@@ -335,7 +335,7 @@ impl RpoChaserConfig {
         for torque in &self.rigid_body.torques {
             if matches!(torque, TorqueModelConfig::Srp { .. }) {
                 return Err(LeibnizError::validation(
-                    "rpo simulation request: chaser.rigid_body.torques must \
+                    "rpo component-run request: chaser.rigid_body.torques must \
                      not contain the Srp variant — SRP torque needs a resolved \
                      environment, and that plumbing is deferred to a later \
                      environment-resolution milestone",
@@ -346,14 +346,14 @@ impl RpoChaserConfig {
         let layout_wheel_count = self.rigid_body.layout.wheel_count();
         if self.wheel_momenta0_nms.len() != layout_wheel_count {
             return Err(LeibnizError::validation(format!(
-                "rpo simulation request: chaser.wheel_momenta0_nms length {} \
+                "rpo component-run request: chaser.wheel_momenta0_nms length {} \
                  does not match the layout wheel count {layout_wheel_count}",
                 self.wheel_momenta0_nms.len(),
             )));
         }
         require_all_finite(
             &self.wheel_momenta0_nms,
-            "rpo simulation request chaser.wheel_momenta0_nms",
+            "rpo component-run request chaser.wheel_momenta0_nms",
         )?;
         // Initial wheel momenta must respect each wheel's momentum limit
         // (same telemetry-divergence rationale as the adcs request).
@@ -365,7 +365,7 @@ impl RpoChaserConfig {
         {
             if momentum.abs() > wheel.max_momentum_nms() {
                 return Err(LeibnizError::validation(format!(
-                    "rpo simulation request: chaser.wheel_momenta0_nms[{index}] \
+                    "rpo component-run request: chaser.wheel_momenta0_nms[{index}] \
                      = {momentum} N*m*s exceeds the max_momentum_nms {} of \
                      wheel '{}'",
                     wheel.max_momentum_nms(),
@@ -386,7 +386,7 @@ impl RpoChaserConfig {
         // MEKF wiring: the MEKF propagates by gyro measurements.
         if matches!(self.estimator, EstimatorConfig::Mekf(_)) && self.sensors.gyros.is_empty() {
             return Err(LeibnizError::validation(
-                "rpo simulation request: EstimatorConfig::Mekf requires at \
+                "rpo component-run request: EstimatorConfig::Mekf requires at \
                  least one gyro in the chaser sensor suite",
             ));
         }
@@ -394,13 +394,13 @@ impl RpoChaserConfig {
         // vectors from the FSW environment facade).
         if !self.sensors.magnetometers.is_empty() && self.environment.magnetic_field.is_none() {
             return Err(LeibnizError::validation(
-                "rpo simulation request: the chaser sensor suite declares \
+                "rpo component-run request: the chaser sensor suite declares \
                  magnetometer(s) but environment.magnetic_field is None",
             ));
         }
         if !self.sensors.sun_sensors.is_empty() && self.environment.sun.is_none() {
             return Err(LeibnizError::validation(
-                "rpo simulation request: the chaser sensor suite declares sun \
+                "rpo component-run request: the chaser sensor suite declares sun \
                  sensor(s) but environment.sun is None",
             ));
         }
@@ -408,13 +408,13 @@ impl RpoChaserConfig {
         if matches!(self.controller, ControllerConfig::Bdot { .. }) {
             if self.environment.magnetic_field.is_none() {
                 return Err(LeibnizError::validation(
-                    "rpo simulation request: ControllerConfig::Bdot requires \
+                    "rpo component-run request: ControllerConfig::Bdot requires \
                      chaser.environment.magnetic_field",
                 ));
             }
             if actuators.magnetorquers.is_empty() {
                 return Err(LeibnizError::validation(
-                    "rpo simulation request: ControllerConfig::Bdot requires \
+                    "rpo component-run request: ControllerConfig::Bdot requires \
                      at least one magnetorquer in the chaser actuator suite",
                 ));
             }
@@ -425,7 +425,7 @@ impl RpoChaserConfig {
             momentum_manager.validate()?;
             if actuators.reaction_wheels.is_empty() {
                 return Err(LeibnizError::validation(
-                    "rpo simulation request: chaser.momentum_manager requires \
+                    "rpo component-run request: chaser.momentum_manager requires \
                      a non-empty reaction-wheel suite",
                 ));
             }
@@ -435,7 +435,7 @@ impl RpoChaserConfig {
             let rcs_authority = momentum_manager.rcs.is_some() && actuators.rcs.is_some();
             if !(mtq_authority || rcs_authority) {
                 return Err(LeibnizError::validation(
-                    "rpo simulation request: chaser.momentum_manager has no \
+                    "rpo component-run request: chaser.momentum_manager has no \
                      desaturation authority — declare the MTQ path \
                      (k_mtq_per_s > 0, suite magnetorquers, AND \
                      environment.magnetic_field) or the RCS path (an rcs \
@@ -444,7 +444,7 @@ impl RpoChaserConfig {
             }
             if momentum_manager.k_mtq_per_s > 0.0 && actuators.magnetorquers.is_empty() {
                 return Err(LeibnizError::validation(
-                    "rpo simulation request: chaser.momentum_manager.k_mtq_per_s \
+                    "rpo component-run request: chaser.momentum_manager.k_mtq_per_s \
                      is above 0 but the actuator suite declares no magnetorquers",
                 ));
             }
@@ -452,7 +452,7 @@ impl RpoChaserConfig {
                 match actuators.rcs.as_ref() {
                     None => {
                         return Err(LeibnizError::validation(
-                            "rpo simulation request: \
+                            "rpo component-run request: \
                              chaser.momentum_manager.rcs is configured but \
                              chaser.rigid_body.actuators.rcs is None",
                         ));
@@ -461,7 +461,7 @@ impl RpoChaserConfig {
                         let thruster_count = system.thrusters().len();
                         if thruster_count < 3 {
                             return Err(LeibnizError::validation(format!(
-                                "rpo simulation request: \
+                                "rpo component-run request: \
                                  chaser.momentum_manager.rcs requires at least \
                                  3 RCS thrusters (got {thruster_count})",
                             )));
@@ -476,11 +476,11 @@ impl RpoChaserConfig {
 
 /// Validated executable input for one closed-loop RPO component run.
 ///
-/// `RpoSimulationRequest` is retained as the public Rust compatibility name,
-/// but it no longer denotes a separate public simulation engine. DTO lowering
-/// and the unified simulation API compile it into an RPO component lane.
+/// `RpoComponentRunRequest` is the public Rust request for the RPO component
+/// kernel. DTO lowering and the unified simulation API compile it into an RPO
+/// component lane.
 #[derive(Debug, Clone)]
-pub struct RpoSimulationRequest {
+pub struct RpoComponentRunRequest {
     /// Target vehicle configuration.
     pub target: RpoTargetConfig,
     /// Chaser vehicle configuration (coupled 6DOF truth + FSW stack).
@@ -513,7 +513,7 @@ pub struct RpoSimulationRequest {
     pub seed: u64,
 }
 
-impl RpoSimulationRequest {
+impl RpoComponentRunRequest {
     /// Default truth-segment integrator configuration: the plan-frozen
     /// DOP853 values mirrored from the ADCS component-run request defaults.
     pub fn default_integrator() -> IntegratorConfig {
@@ -529,7 +529,7 @@ impl RpoSimulationRequest {
     }
 }
 
-impl Validatable for RpoSimulationRequest {
+impl Validatable for RpoComponentRunRequest {
     fn validate(self) -> LeibnizResult<Validated<Self>> {
         self.target.validate()?;
         self.chaser.validate()?;
@@ -553,7 +553,7 @@ impl Validatable for RpoSimulationRequest {
             for (index, condition) in self.safety.conditions.iter().enumerate() {
                 if condition.policy() == ViolationPolicy::Abort {
                     return Err(LeibnizError::validation(format!(
-                        "rpo simulation request: safety condition '{}' declares \
+                        "rpo component-run request: safety condition '{}' declares \
                          the Abort violation policy but abort.abort_phase_index \
                          is None — the Abort response IS the declared abort \
                          phase, so declare one (or use the Terminate/Log \
@@ -566,7 +566,7 @@ impl Validatable for RpoSimulationRequest {
                 && passive_abort.policy == ViolationPolicy::Abort
             {
                 return Err(LeibnizError::validation(
-                    "rpo simulation request: safety.passive_abort declares the \
+                    "rpo component-run request: safety.passive_abort declares the \
                      Abort violation policy but abort.abort_phase_index is None \
                      — the Abort response IS the declared abort phase, so \
                      declare one (or use the Terminate/Log policy)",
@@ -579,7 +579,7 @@ impl Validatable for RpoSimulationRequest {
             docking.validate()?;
             if self.target.port.is_none() {
                 return Err(LeibnizError::validation(
-                    "rpo simulation request: docking is configured but \
+                    "rpo component-run request: docking is configured but \
                      target.port is None — port-to-port capture detection \
                      needs both the chaser and the target docking-port \
                      geometry",
@@ -599,7 +599,7 @@ impl Validatable for RpoSimulationRequest {
                 .is_some_and(|actuators| actuators.rcs.is_some())
         {
             return Err(LeibnizError::validation(
-                "rpo simulation request: burn_model RcsFinite requires \
+                "rpo component-run request: burn_model RcsFinite requires \
                  chaser.rigid_body.actuators.rcs — the finite burn realizes \
                  the commanded delta-v through the RCS thruster suite",
             ));
@@ -614,7 +614,7 @@ impl Validatable for RpoSimulationRequest {
                 .any(|phase| matches!(phase.attitude, GuidanceModeConfig::SunPointing { .. }))
         {
             return Err(LeibnizError::validation(
-                "rpo simulation request: a phase declares SunPointing attitude \
+                "rpo component-run request: a phase declares SunPointing attitude \
                  guidance but chaser.environment.sun is None",
             ));
         }
@@ -629,23 +629,23 @@ impl Validatable for RpoSimulationRequest {
             })
         {
             return Err(LeibnizError::validation(format!(
-                "rpo simulation request: phase {index} ('{}') declares \
+                "rpo component-run request: phase {index} ('{}') declares \
                  PortAlignment attitude guidance but target.port is None — \
                  port alignment needs the target docking-port geometry",
                 self.phases[index].name,
             )));
         }
 
-        require_finite(self.t_start_s, "rpo simulation request t_start_s")?;
-        require_positive_finite(self.control_dt_s, "rpo simulation request control_dt_s")?;
+        require_finite(self.t_start_s, "rpo component-run request t_start_s")?;
+        require_positive_finite(self.control_dt_s, "rpo component-run request control_dt_s")?;
         if self.tick_count < 1 {
             return Err(LeibnizError::validation(
-                "rpo simulation request: tick_count must be at least 1",
+                "rpo component-run request: tick_count must be at least 1",
             ));
         }
         if self.tick_count > MAX_ZOH_COMMAND_TICKS {
             return Err(LeibnizError::validation(format!(
-                "rpo simulation request: tick_count {} exceeds the supported \
+                "rpo component-run request: tick_count {} exceeds the supported \
                  limit of {MAX_ZOH_COMMAND_TICKS} (every tick becomes one \
                  truth integration segment)",
                 self.tick_count,
@@ -657,7 +657,7 @@ impl Validatable for RpoSimulationRequest {
         let t_end_s = self.t_start_s + self.tick_count as f64 * self.control_dt_s;
         if !t_end_s.is_finite() {
             return Err(LeibnizError::validation(format!(
-                "rpo simulation request: t_start_s + tick_count * control_dt_s \
+                "rpo component-run request: t_start_s + tick_count * control_dt_s \
                  overflows f64 (t_start_s {}, control_dt_s {}, tick_count {})",
                 self.t_start_s, self.control_dt_s, self.tick_count,
             )));
@@ -666,7 +666,7 @@ impl Validatable for RpoSimulationRequest {
         let min_resolvable_dt_s = 4.0 * f64::EPSILON * grid_scale;
         if self.control_dt_s <= min_resolvable_dt_s {
             return Err(LeibnizError::validation(format!(
-                "rpo simulation request: control_dt_s = {} s is at or below \
+                "rpo component-run request: control_dt_s = {} s is at or below \
                  the f64 time-grid resolution for this epoch (grid times reach \
                  |t| = {grid_scale} s, requiring control_dt_s > \
                  {min_resolvable_dt_s:e} s)",
@@ -684,7 +684,7 @@ impl Validatable for RpoSimulationRequest {
             &self.chaser.estimator,
             &self.chaser.environment,
             self.control_dt_s,
-            "rpo simulation request",
+            "rpo component-run request",
         )?;
 
         // Mid-course transfer timing: the mid-course burn fires at the
@@ -703,7 +703,7 @@ impl Validatable for RpoSimulationRequest {
                 let fire_s = (0.5 * transfer_time_s / self.control_dt_s).ceil() * self.control_dt_s;
                 if *transfer_time_s - fire_s <= 0.0 {
                     return Err(LeibnizError::validation(format!(
-                        "rpo simulation request: phase {index} ('{}') declares \
+                        "rpo component-run request: phase {index} ('{}') declares \
                          TransferToHold with midcourse_correction, but the \
                          mid-course burn fires at the first control tick at or \
                          after transfer_time_s / 2 = {} s, which is t = \
@@ -725,7 +725,7 @@ impl Validatable for RpoSimulationRequest {
         let unload_per_tick = self.chaser.allocator.null_space_unload_per_s * self.control_dt_s;
         if unload_per_tick >= 2.0 {
             return Err(LeibnizError::validation(format!(
-                "rpo simulation request: chaser.allocator.null_space_unload_per_s \
+                "rpo component-run request: chaser.allocator.null_space_unload_per_s \
                  ({} 1/s) times control_dt_s ({} s) is {unload_per_tick}, but \
                  the discrete null-space momentum update (1 - k*dt) h bleeds \
                  momentum only for k*dt < 2",
@@ -741,7 +741,7 @@ impl Validatable for RpoSimulationRequest {
         let inv_sma = 2.0 / radius_km - speed_sq / self.target.mu_km3_s2;
         if !inv_sma.is_finite() || inv_sma <= 0.0 {
             return Err(LeibnizError::validation(format!(
-                "rpo simulation request: the target orbit is not elliptical \
+                "rpo component-run request: the target orbit is not elliptical \
                  (vis-viva 2/r - v^2/mu = {inv_sma} 1/km must be positive \
                  finite) — the CW guidance model needs a well-defined mean \
                  motion",

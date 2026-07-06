@@ -59,6 +59,6 @@ pub use scheduling::{
     TxRxRejectionReason, TxRxSchedule, TxRxScheduledContact, opportunities_from_windows,
 };
 pub use simulation::{
-    CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService,
-    CommsSimulationSummary, ContactSource, DataFlowSim, DataGenerationProfile, PowerFlowInput,
+    CommsDataFlowRequest, CommsDataFlowResponse, CommsDataFlowService, CommsDataFlowSummary,
+    ContactSource, DataFlowSim, DataGenerationProfile, PowerFlowInput,
 };

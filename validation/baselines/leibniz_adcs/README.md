@@ -96,7 +96,7 @@ external comparison.
 | Guidance | single timeline entry: start_s = 0.0, mode = Detumble |
 | Controller | B-dot, gain = 8.0e6 A*m^2*s/T, derivative low-pass filter time constant = 20.0 s |
 | Allocator | wheel allocator, null_space_unload_per_s = 0.0 |
-| Integrator | `AocsSimulationRequest::default_integrator()` (DOP853, rtol 1e-10, atol 1e-12) |
+| Integrator | `AocsComponentRunRequest::default_integrator()` (DOP853, rtol 1e-10, atol 1e-12) |
 | Slew / CMG / momentum manager / coupled | all None |
 | Seed | 42 |
 

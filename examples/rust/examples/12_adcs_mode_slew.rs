@@ -24,7 +24,7 @@ use std::{error::Error, fmt::Write as _, fs, path::Path};
 use leibniz_examples::run_adcs_request;
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
+        AocsEnvironmentSpec, AocsComponentRunRequest, ControllerConfig, EstimatorConfig,
         GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec, SlewConfig,
         WheelAllocatorConfig,
     },
@@ -104,7 +104,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
     };
 
-    let request = AocsSimulationRequest {
+    let request = AocsComponentRunRequest {
         rigid_body,
         q0_bi: [1.0, 0.0, 0.0, 0.0],
         omega0_b_rad_s: [0.002, -0.001, 0.0015],
@@ -120,7 +120,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: Some(SlewConfig {
             max_rate_rad_s: 0.025,
             max_accel_rad_s2: 0.0015,

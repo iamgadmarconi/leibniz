@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
+        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig,
         EstimatorConfig, GuidanceModeConfig, InitialAttitude, MekfConfig, ModeTimeline,
         ModeTimelineEntry, PdGains, SensorSuiteSpec, SunModelSpec, WheelAllocatorConfig,
     },
@@ -144,8 +144,8 @@ fn m5_request(
     tick_count: usize,
     sun_exclusion_rad: f64,
     environment: AocsEnvironmentSpec,
-) -> AocsSimulationRequest {
-    AocsSimulationRequest {
+) -> AocsComponentRunRequest {
+    AocsComponentRunRequest {
         rigid_body: rigid_body(),
         q0_bi: q0_bi(),
         omega0_b_rad_s: [0.0; 3],
@@ -165,7 +165,7 @@ fn m5_request(
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -175,8 +175,8 @@ fn m5_request(
 }
 
 /// PerfectNav variant: empty sensor suite, null environment.
-fn perfect_nav_request(seed: u64, tick_count: usize) -> AocsSimulationRequest {
-    AocsSimulationRequest {
+fn perfect_nav_request(seed: u64, tick_count: usize) -> AocsComponentRunRequest {
+    AocsComponentRunRequest {
         estimator: EstimatorConfig::PerfectNav,
         sensors: SensorSuiteSpec::default(),
         seed,
@@ -184,7 +184,7 @@ fn perfect_nav_request(seed: u64, tick_count: usize) -> AocsSimulationRequest {
     }
 }
 
-fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
+fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
     run_adcs_component(request).expect("closed-loop simulation succeeds")
 }
 
@@ -219,7 +219,7 @@ fn assert_bits_eq_arrays<const N: usize>(name: &str, a: &[[f64; N]], b: &[[f64; 
 }
 
 /// Assert every main telemetry channel of two responses is bit-identical.
-fn assert_telemetry_bit_identical(a: &AocsSimulationResponse, b: &AocsSimulationResponse) {
+fn assert_telemetry_bit_identical(a: &AocsComponentRunResponse, b: &AocsComponentRunResponse) {
     let (ta, tb) = (&a.telemetry, &b.telemetry);
     assert_bits_eq_scalar("times_s", &ta.times_s, &tb.times_s);
     assert_bits_eq_arrays("q_true_bi", &ta.q_true_bi, &tb.q_true_bi);
@@ -251,7 +251,7 @@ fn assert_telemetry_bit_identical(a: &AocsSimulationResponse, b: &AocsSimulation
 
 /// Assert every navigation telemetry channel of two responses is
 /// bit-identical, including update records and dropouts field-by-field.
-fn assert_nav_bit_identical(a: &AocsSimulationResponse, b: &AocsSimulationResponse) {
+fn assert_nav_bit_identical(a: &AocsComponentRunResponse, b: &AocsComponentRunResponse) {
     let (na, nb) = (&a.nav, &b.nav);
     assert_bits_eq_scalar("nav.times_s", &na.times_s, &nb.times_s);
     assert_bits_eq_arrays("nav.q_est_bi", &na.q_est_bi, &nb.q_est_bi);

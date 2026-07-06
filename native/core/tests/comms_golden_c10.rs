@@ -3,7 +3,7 @@
 //! OWNER: c10-rust-examples-golden. This file compiles as a separate
 //! crate: only `pub` items of native-core are reachable, so it also
 //! guards the re-export wiring of the C2/C6/C7/C8 service surfaces
-//! (`ContactService`, `CommsSimulationService`, `ContactBatchService`,
+//! (`ContactService`, `CommsDataFlowService`, `ContactBatchService`,
 //! `GreedyPriorityScheduler`).
 //!
 //! FROZEN conventions under test:
@@ -55,7 +55,7 @@ use native_core::{
         coverage::GroundStationSpec,
     },
     comms::{
-        AcmConfig, CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService,
+        AcmConfig, CommsDataFlowRequest, CommsDataFlowResponse, CommsDataFlowService,
         ContactBatchItem, ContactBatchItemResult, ContactBatchService, ContactRequest,
         ContactResult, ContactSamplePoint, ContactScheduler, ContactService, ContactSource,
         DataGenerationProfile, GainPattern, GreedyPriorityScheduler, GroundTerminalSpec,
@@ -421,8 +421,8 @@ fn power_subsystem() -> PowerSubsystem {
 
 /// Case (b) simulation request: recorder, constant-rate generation,
 /// explicit schedule intervals, and the power subsystem.
-fn simulation_request() -> CommsSimulationRequest {
-    CommsSimulationRequest {
+fn simulation_request() -> CommsDataFlowRequest {
+    CommsDataFlowRequest {
         source: ContactSource::Ground(contact_request(SAT_A_THETA0_RAD)),
         generation: DataGenerationProfile::ConstantRate {
             rate_bps: GENERATION_RATE_BPS,
@@ -444,13 +444,13 @@ fn compute_contacts() -> ContactResult {
         .expect("contact compute should succeed")
 }
 
-fn simulate() -> CommsSimulationResponse {
+fn simulate() -> CommsDataFlowResponse {
     let spice = SunSpice {
         sun_pos_km: SUN_POS_KM,
     };
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    CommsSimulationService::simulate(simulation_request(), ctx).expect("simulate should succeed")
+    CommsDataFlowService::simulate(simulation_request(), ctx).expect("simulate should succeed")
 }
 
 /// Case (c): the two staggered spacecraft against the single-antenna
@@ -564,7 +564,7 @@ fn assert_series_bit_identical(a: &[ContactSamplePoint], b: &[ContactSamplePoint
 
 /// Every telemetry channel, windows, and summary of two simulation
 /// responses, bit-identically.
-fn assert_responses_bit_identical(a: &CommsSimulationResponse, b: &CommsSimulationResponse) {
+fn assert_responses_bit_identical(a: &CommsDataFlowResponse, b: &CommsDataFlowResponse) {
     let channels = [
         (&a.telemetry.times_s, &b.telemetry.times_s, "times_s"),
         (
@@ -809,7 +809,7 @@ fn golden_contacts_bit_identical_replay_and_pinned_values() {
 // ---------------------------------------------------------------------------
 
 /// MILESTONE KEY TEST: (i) DETERMINISTIC REPLAY — two in-process
-/// `CommsSimulationService::simulate` runs (recorder, constant-rate
+/// `CommsDataFlowService::simulate` runs (recorder, constant-rate
 /// generation, explicit schedule intervals, power subsystem under
 /// `SunSpice`) replay every telemetry channel, window, and summary
 /// field bit-identically (`to_bits` tolerance 0; deterministic by

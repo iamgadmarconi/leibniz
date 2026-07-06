@@ -151,7 +151,7 @@ pub fn operations() -> &'static [OperationInfo] {
         OperationInfo {
             operation: "assess-payload",
             domain: "adcs",
-            summary: "Payload pointing/agility/budget/achieved-access assessment over an embedded closed-loop AOCS simulation",
+            summary: "Payload pointing/agility/budget/achieved-access assessment over an embedded closed-loop AOCS component",
             needs_spice: false,
             implemented: true,
             run: run_assess,

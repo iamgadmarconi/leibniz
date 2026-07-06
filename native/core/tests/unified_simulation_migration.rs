@@ -1,6 +1,6 @@
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
+        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig,
         EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
         SensorSuiteSpec, WheelAllocatorConfig,
     },
@@ -119,7 +119,7 @@ fn simulated_spacecraft(id: &str) -> LeibnizResult<SimulatedSpacecraft> {
     )
 }
 
-fn adcs_request(tick_count: usize) -> LeibnizResult<AocsSimulationRequest> {
+fn adcs_request(tick_count: usize) -> LeibnizResult<AocsComponentRunRequest> {
     let mass_properties = MassProperties::new(
         [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
         [0.0; 3],
@@ -130,7 +130,7 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsSimulationRequest> {
         ReactionWheelSpec::new("rw-z", [0.0, 0.0, 1.0], 0.2, 50.0, 0.05)?,
     ];
 
-    Ok(AocsSimulationRequest {
+    Ok(AocsComponentRunRequest {
         rigid_body: RigidBodySpec {
             mass_properties,
             layout: RigidBodyLayout::new(false, false, 3, 0)?,
@@ -172,7 +172,7 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsSimulationRequest> {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -217,7 +217,7 @@ fn adcs_spacecraft_config(tick_count: usize) -> LeibnizResult<AdcsSpacecraftConf
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -303,7 +303,7 @@ fn mixed_propagation_and_adcs_outputs_share_one_simulation_service() -> LeibnizR
         2
     );
     let adcs = spacecraft_run
-        .component_payload::<AocsSimulationResponse>("adcs")
+        .component_payload::<AocsComponentRunResponse>("adcs")
         .expect("mixed propagation+ADCS run should carry ADCS output");
     assert_eq!(adcs.telemetry.len(), 61);
     assert_eq!(adcs.nav.times_s.len(), 60);

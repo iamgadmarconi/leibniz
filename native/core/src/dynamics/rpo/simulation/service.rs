@@ -1,5 +1,5 @@
 //! Closed-loop RPO component runtime (M9). A validated
-//! [`RpoSimulationRequest`] is a component-kernel request compiled into a
+//! [`RpoComponentRunRequest`] is a component-kernel request compiled into a
 //! [`PreparedRpoComponentRun`], then the unified simulation engine advances one
 //! chaser truth segment per control tick, sampling the target ephemeris,
 //! running relative navigation, the phase sequencer, translational guidance,
@@ -153,8 +153,8 @@ use super::{
         sequencer::{ExitReason, PhaseTransitionRecord, RpoSequencer},
         target_ephemeris::{TargetAttitudeSource, TargetEphemeris, TrajectoryTargetEphemeris},
     },
-    request::{RpoSimulationRequest, RpoTargetAttitudeConfig},
-    telemetry::{RpoRunOutcome, RpoSampleExtras, RpoSimulationResponse, RpoTelemetryRecorder},
+    request::{RpoComponentRunRequest, RpoTargetAttitudeConfig},
+    telemetry::{RpoComponentRunResponse, RpoRunOutcome, RpoSampleExtras, RpoTelemetryRecorder},
 };
 use crate::{
     adcs::{
@@ -333,7 +333,7 @@ impl RpoComponentCompiler {
     /// chaser truth, FSW pipeline, sequencer/executor/navigation, initial
     /// state).
     pub fn prepare(
-        validated: Validated<RpoSimulationRequest>,
+        validated: Validated<RpoComponentRunRequest>,
     ) -> LeibnizResult<PreparedRpoComponentRun> {
         let request = validated.into_inner();
         let mu = request.target.mu_km3_s2;
@@ -1199,7 +1199,7 @@ impl RpoLaneRuntime {
         mut self,
         state: &[f64],
         time_s: f64,
-    ) -> LeibnizResult<RpoSimulationResponse> {
+    ) -> LeibnizResult<RpoComponentRunResponse> {
         if self.early.is_some() {
             return self.finish();
         }
@@ -1217,7 +1217,7 @@ impl RpoLaneRuntime {
 
     /// Finish after all ticks or after an early terminal outcome and emit the
     /// frozen RPO response.
-    pub fn finish(mut self) -> LeibnizResult<RpoSimulationResponse> {
+    pub fn finish(mut self) -> LeibnizResult<RpoComponentRunResponse> {
         if self.early.is_none() && self.next_tick_index != self.tick_count {
             return Err(LeibnizError::runtime(format!(
                 "rpo runtime finish called after {} of {} ticks",
@@ -1322,7 +1322,7 @@ impl RpoLaneRuntime {
         let total_dv_km_s = self.executor.total_dv_km_s();
         let burns = self.executor.into_records();
 
-        Ok(RpoSimulationResponse {
+        Ok(RpoComponentRunResponse {
             telemetry,
             adcs,
             nav,

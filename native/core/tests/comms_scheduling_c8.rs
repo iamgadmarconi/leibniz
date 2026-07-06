@@ -6,7 +6,7 @@
 //! guards the re-export wiring of the C8 packages (the
 //! `comms/scheduling` module family — opportunity, scheduler, metrics,
 //! batch — plus the `GroundTerminalSpec` capacity surface and the
-//! `CommsSimulationRequest.schedule` drain gate) and their composition
+//! `CommsDataFlowRequest.schedule` drain gate) and their composition
 //! with the landed C2/C4/C6 machinery.
 //!
 //! FROZEN conventions under test:
@@ -58,7 +58,7 @@ use native_core::{
         coverage::GroundStationSpec,
     },
     comms::{
-        AcmConfig, CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService,
+        AcmConfig, CommsDataFlowRequest, CommsDataFlowResponse, CommsDataFlowService,
         ContactBatchItem, ContactBatchItemResult, ContactBatchService, ContactOpportunity,
         ContactRequest, ContactScheduler, ContactService, ContactSource, DataGenerationProfile,
         GainPattern, GreedyPriorityScheduler, GroundTerminalSpec, LinkBudgetRequest, LinkDirection,
@@ -336,8 +336,8 @@ fn contention_items() -> Vec<ContactBatchItem> {
 /// the march runs on the 64 s contact sample grid): zero generation and
 /// a huge pre-filled recorder, so the gated drain rate is exactly the
 /// modem-absent fallback `BIT_RATE_BPS` at every draining step.
-fn simulation_request(schedule: Option<Vec<(f64, f64)>>) -> CommsSimulationRequest {
-    CommsSimulationRequest {
+fn simulation_request(schedule: Option<Vec<(f64, f64)>>) -> CommsDataFlowRequest {
+    CommsDataFlowRequest {
         source: ContactSource::Ground(contact_request(SAT_A_Y0_KM, false)),
         generation: DataGenerationProfile::ConstantRate { rate_bps: 0.0 },
         recorder: RecorderSpec::new(FILL_BITS, FILL_BITS).expect("recorder should build"),
@@ -348,11 +348,11 @@ fn simulation_request(schedule: Option<Vec<(f64, f64)>>) -> CommsSimulationReque
     }
 }
 
-fn simulate(schedule: Option<Vec<(f64, f64)>>) -> CommsSimulationResponse {
+fn simulate(schedule: Option<Vec<(f64, f64)>>) -> CommsDataFlowResponse {
     let spice = IdentitySpice;
     let bodies = BodyRegistry::new();
     let ctx = Context::new(&spice, &bodies);
-    CommsSimulationService::simulate(simulation_request(schedule), ctx)
+    CommsDataFlowService::simulate(simulation_request(schedule), ctx)
         .expect("simulate should succeed")
 }
 
@@ -420,8 +420,8 @@ fn assert_opportunities_bit_identical(a: &[ContactOpportunity], b: &[ContactOppo
 /// Assert two simulation responses are fully bit-identical: every f64
 /// telemetry channel (`to_bits` tolerance 0), every bool channel, the
 /// windows, and the summary.
-fn assert_responses_bit_identical(a: &CommsSimulationResponse, b: &CommsSimulationResponse) {
-    let channels = |r: &CommsSimulationResponse| {
+fn assert_responses_bit_identical(a: &CommsDataFlowResponse, b: &CommsDataFlowResponse) {
+    let channels = |r: &CommsDataFlowResponse| {
         [
             ("times_s", r.telemetry.times_s.clone()),
             ("recorder_fill_bits", r.telemetry.recorder_fill_bits.clone()),
@@ -1126,7 +1126,7 @@ fn utilization_arithmetic_closed_form() {
 /// membership, arithmetic mean, `f64::max` fold, modem-absent
 /// fallback); the greedy schedule places sat-a whole and rejects sat-b
 /// (real contention); feeding the winner's scheduled contact epochs
-/// into `CommsSimulationRequest.schedule` is (a) bit-identical to
+/// into `CommsDataFlowRequest.schedule` is (a) bit-identical to
 /// `schedule: None` across every telemetry channel and summary field
 /// (the winner's untrimmed contact IS the RF window; a full-span
 /// schedule likewise), and (b) a dyadic sub-interval schedule drains
@@ -1404,7 +1404,7 @@ fn batch_isolation_and_order_public() {
 /// (`native_core::comms::scheduling::...`) and the curated comms root
 /// re-export (`native_core::comms::...`), with identity coercions
 /// proving the paths name the SAME items; the `GroundTerminalSpec`
-/// capacity getters/builders and `CommsSimulationRequest.schedule` are
+/// capacity getters/builders and `CommsDataFlowRequest.schedule` are
 /// reachable; `MAX_CONTACT_BATCH_SIZE` equals 1000 at every path.
 #[test]
 fn c8_reexports_reachable() {
@@ -1513,9 +1513,9 @@ fn c8_reexports_reachable() {
     assert_eq!(capacity.antenna_count, 2);
     capacity.validate().expect("terminal-derived capacity");
 
-    // CommsSimulationRequest.schedule is a pub field, and the request
+    // CommsDataFlowRequest.schedule is a pub field, and the request
     // type is the same item at the comms root and the deep path.
-    let _: fn(comms::CommsSimulationRequest) -> comms::simulation::service::CommsSimulationRequest =
+    let _: fn(comms::CommsDataFlowRequest) -> comms::simulation::service::CommsDataFlowRequest =
         |x| x;
     let request = simulation_request(Some(vec![(0.0, 1.0)]));
     assert_eq!(request.schedule, Some(vec![(0.0, 1.0)]));

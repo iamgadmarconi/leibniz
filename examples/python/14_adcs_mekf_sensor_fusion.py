@@ -1,7 +1,7 @@
 """ADCS MEKF Sensor Fusion — noisy navigation in closed-loop pointing.
 
 Demonstrates:
-  - A closed-loop reaction-wheel ADCS simulation with analytic Kepler truth
+  - A closed-loop reaction-wheel ADCS component with analytic Kepler truth
   - Noisy gyro + star-tracker measurements feeding the MEKF estimator
   - PD control driven by estimated attitude/rate rather than perfect truth
   - Navigation-quality telemetry: attitude-error states, covariance, NEES,

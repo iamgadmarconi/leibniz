@@ -14,14 +14,14 @@ pub mod rpo;
 use std::collections::BTreeMap;
 
 use native_core::{
-    adcs::AocsSimulationResponse,
+    adcs::AocsComponentRunResponse,
     dynamics::{
         dynamics::perturbations::AccelDiagnostics,
         propagation::{
             EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
             ManeuverOutcomeStatus,
         },
-        rpo::RpoSimulationResponse,
+        rpo::RpoComponentRunResponse,
         trajectory::Trajectory,
     },
     environment::frames::{Frame, FrameOrigin},
@@ -340,7 +340,7 @@ fn render_adcs_component_output(
     rows: &mut Vec<Value>,
 ) -> Option<Result<Value, CliError>> {
     component
-        .payload::<AocsSimulationResponse>()
+        .payload::<AocsComponentRunResponse>()
         .map(|response| {
             adcs::build_adcs_output(response.clone()).and_then(|output| {
                 nested_component_output(spacecraft_id, component_id, output, rows)
@@ -355,7 +355,7 @@ fn render_rpo_component_output(
     rows: &mut Vec<Value>,
 ) -> Option<Result<Value, CliError>> {
     component
-        .payload::<RpoSimulationResponse>()
+        .payload::<RpoComponentRunResponse>()
         .map(|response| {
             rpo::build_rpo_output(response.clone()).and_then(|output| {
                 nested_component_output(spacecraft_id, component_id, output, rows)

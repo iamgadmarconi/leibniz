@@ -1,7 +1,7 @@
-//! `#[pyclass]` wrapper for closed-loop RPO simulation results (M9, owned
+//! `#[pyclass]` wrapper for closed-loop RPO component-run results (M9, owned
 //! by the rpo-python-facade package).
 //!
-//! [`PyRpoResult`] wraps `native_core::dynamics::rpo::RpoSimulationResponse`
+//! [`PyRpoResult`] wraps `native_core::dynamics::rpo::RpoComponentRunResponse`
 //! and exposes the frozen RPO relative-motion telemetry, the embedded
 //! chaser FSW attitude channels, the executed-burn ledger, and the phase
 //! transitions to Python. Getters return plain Python lists (floats,
@@ -14,7 +14,7 @@
 //! relative order `[x, y, z, vx, vy, vz]`.
 
 use native_core::dynamics::rpo::{
-    BurnKind, BurnRecord, ExitReason, PhaseTransitionRecord, RpoRunOutcome, RpoSimulationResponse,
+    BurnKind, BurnRecord, ExitReason, PhaseTransitionRecord, RpoComponentRunResponse, RpoRunOutcome,
 };
 use pyo3::{
     prelude::*,
@@ -85,18 +85,18 @@ fn transition_dict<'py>(
     Ok(entry)
 }
 
-/// Closed-loop RPO simulation result carried by unified simulation
+/// Closed-loop RPO component-run result carried by unified simulation
 /// per-spacecraft outputs.
 #[pyclass(frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub(crate) struct PyRpoResult {
     /// Wrapped core response.
-    pub(crate) inner: RpoSimulationResponse,
+    pub(crate) inner: RpoComponentRunResponse,
 }
 
 impl PyRpoResult {
-    /// Wrap a core simulation response.
-    pub(crate) fn from_response(inner: RpoSimulationResponse) -> Self {
+    /// Wrap a core component-run response.
+    pub(crate) fn from_response(inner: RpoComponentRunResponse) -> Self {
         Self { inner }
     }
 }

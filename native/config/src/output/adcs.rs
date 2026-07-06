@@ -6,7 +6,7 @@
 //! channel is serialized as an empty array in the JSON body and omitted from the
 //! ndjson rows.
 
-use native_core::adcs::AocsSimulationResponse;
+use native_core::adcs::AocsComponentRunResponse;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -112,7 +112,7 @@ struct AdcsResponseDto {
 /// it is present (frozen empty-equals-absent convention). Per-wheel
 /// momentum and torque rows carry `wheel_count` values sliced from the
 /// sample-major flat channels.
-pub fn build_adcs_output(response: AocsSimulationResponse) -> Result<OperationOutput, CliError> {
+pub fn build_adcs_output(response: AocsComponentRunResponse) -> Result<OperationOutput, CliError> {
     let telemetry = &response.telemetry;
     let wheel_count = telemetry.wheel_count;
 

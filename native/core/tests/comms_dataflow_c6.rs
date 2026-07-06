@@ -2,7 +2,7 @@
 //!
 //! OWNER: c6-simulation-service. This file compiles as a separate crate:
 //! only `pub` items of native-core are reachable, so it guards the
-//! re-export wiring of the C6 packages (the `CommsSimulationService`
+//! re-export wiring of the C6 packages (the `CommsDataFlowService`
 //! family with `ContactSource` / `DataGenerationProfile` /
 //! `RecorderSpec`, the `DataFlowSim` march core, and the
 //! `analysis::comms` telemetry + metrics home) and their composition
@@ -44,7 +44,7 @@ use native_core::{
         coverage::GroundStationSpec,
     },
     comms::{
-        CommsSimulationRequest, CommsSimulationResponse, CommsSimulationService, ContactRequest,
+        CommsDataFlowRequest, CommsDataFlowResponse, CommsDataFlowService, ContactRequest,
         ContactSource, DataGenerationProfile, GainPattern, GroundTerminalSpec, LinkBudgetRequest,
         LinkDirection,
     },
@@ -287,8 +287,8 @@ fn leo_contact_request() -> ContactRequest {
 fn simulation_request(
     generation: DataGenerationProfile,
     recorder: RecorderSpec,
-) -> CommsSimulationRequest {
-    CommsSimulationRequest {
+) -> CommsDataFlowRequest {
+    CommsDataFlowRequest {
         source: ContactSource::Ground(leo_contact_request()),
         generation,
         recorder,
@@ -299,11 +299,11 @@ fn simulation_request(
     }
 }
 
-fn simulate(request: CommsSimulationRequest) -> CommsSimulationResponse {
+fn simulate(request: CommsDataFlowRequest) -> CommsDataFlowResponse {
     let spice = IdentitySpice;
     let bodies = BodyRegistry::new();
     let ctx = Context::new(&spice, &bodies);
-    CommsSimulationService::simulate(request, ctx).expect("simulate should succeed")
+    CommsDataFlowService::simulate(request, ctx).expect("simulate should succeed")
 }
 
 /// Whether `t` lies inside any window, BOTH endpoints inclusive (the
@@ -319,7 +319,7 @@ fn in_any_window(windows: &[AccessWindow], t: f64) -> bool {
 /// passes (average generation 1e5 bit/s over the ~5300 s inter-pass gap
 /// is ~5.3e8 bits against a 3e8 bit recorder) and to fully drain during
 /// passes (scheduled drain 2e6 bit/s).
-fn duty_cycled_request() -> CommsSimulationRequest {
+fn duty_cycled_request() -> CommsDataFlowRequest {
     simulation_request(
         DataGenerationProfile::DutyCycled {
             rate_bps: 2.0e5,
@@ -628,7 +628,7 @@ fn simulation_replays_bit_identically_via_public_api() {
     let first = simulate(duty_cycled_request());
     let second = simulate(duty_cycled_request());
 
-    let channels = |r: &CommsSimulationResponse| {
+    let channels = |r: &CommsDataFlowResponse| {
         [
             r.telemetry.times_s.clone(),
             r.telemetry.recorder_fill_bits.clone(),
@@ -744,17 +744,16 @@ fn c6_reexports_reachable_at_module_roots() {
     use native_core::{analysis, comms};
 
     // simulation/service.rs family: comms root vs deep module path.
-    let _: fn(comms::CommsSimulationRequest) -> comms::simulation::service::CommsSimulationRequest =
+    let _: fn(comms::CommsDataFlowRequest) -> comms::simulation::service::CommsDataFlowRequest =
         |x| x;
-    let _: fn(
-        comms::CommsSimulationResponse,
-    ) -> comms::simulation::service::CommsSimulationResponse = |x| x;
-    let _: fn(comms::CommsSimulationSummary) -> comms::simulation::service::CommsSimulationSummary =
+    let _: fn(comms::CommsDataFlowResponse) -> comms::simulation::service::CommsDataFlowResponse =
+        |x| x;
+    let _: fn(comms::CommsDataFlowSummary) -> comms::simulation::service::CommsDataFlowSummary =
         |x| x;
     let _: fn(comms::ContactSource) -> comms::simulation::service::ContactSource = |x| x;
-    let _ = comms::CommsSimulationService;
-    let _ = comms::simulation::CommsSimulationService;
-    let _ = comms::simulation::service::CommsSimulationService;
+    let _ = comms::CommsDataFlowService;
+    let _ = comms::simulation::CommsDataFlowService;
+    let _ = comms::simulation::service::CommsDataFlowService;
 
     // simulation/profile.rs + simulation/flow.rs: the profile and march
     // core at the comms root, the flow input/output at the simulation

@@ -10,7 +10,7 @@ use crate::{
     comms::{
         contacts::ContactRequest,
         network::link::LinkEnd,
-        simulation::{CommsSimulationRequest, ContactSource},
+        simulation::{CommsDataFlowRequest, ContactSource},
     },
     dynamics::trajectory::Trajectory,
     mission::comms::CommsSubsystem,
@@ -69,12 +69,12 @@ impl<'run> SimulationRunCommsAdapter<'run> {
         Ok(request)
     }
 
-    /// Fill a ground-source comms simulation request from a spacecraft id.
+    /// Fill a ground-source comms data-flow request from a spacecraft id.
     pub fn with_ground_source_trajectory(
         &self,
         spacecraft_id: &str,
-        mut request: CommsSimulationRequest,
-    ) -> LeibnizResult<CommsSimulationRequest> {
+        mut request: CommsDataFlowRequest,
+    ) -> LeibnizResult<CommsDataFlowRequest> {
         let trajectory = self.trajectory(spacecraft_id)?.clone();
         match &mut request.source {
             ContactSource::Ground(contact) => {
@@ -117,7 +117,7 @@ mod tests {
             contacts::ContactService,
             link::{budget::LinkDirection, pattern::GainPattern, service::LinkBudgetRequest},
             network::terminal::GroundTerminalSpec,
-            simulation::CommsSimulationService,
+            simulation::CommsDataFlowService,
         },
         dynamics::{
             integrators::{IntegratorConfig, IntegratorMethod},
@@ -421,7 +421,7 @@ mod tests {
         let bodies = BodyRegistry::default_solar_system();
         let ctx = context(&spice, &bodies);
         let run = run_unified_simulation(ctx);
-        let request = CommsSimulationRequest {
+        let request = CommsDataFlowRequest {
             source: ContactSource::Ground(placeholder_contact_request()),
             generation: crate::comms::simulation::DataGenerationProfile::ConstantRate {
                 rate_bps: 1000.0,
@@ -438,8 +438,8 @@ mod tests {
             .with_ground_source_trajectory(SPACECRAFT_ID, request)
             .expect("comms request should resolve the spacecraft trajectory");
 
-        let response = CommsSimulationService::simulate(request, context(&spice, &bodies))
-            .expect("comms simulation should consume the unified-run trajectory");
+        let response = CommsDataFlowService::simulate(request, context(&spice, &bodies))
+            .expect("comms data-flow should consume the unified-run trajectory");
 
         assert_eq!(response.summary.sample_count, 3);
     }

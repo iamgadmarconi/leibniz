@@ -1,4 +1,4 @@
-//! `CommsSimulationService` (C6, application layer): bridges the C2
+//! `CommsDataFlowService` (C6, application layer): bridges the C2
 //! `ContactService` / C5 `RelayContactService` into the recorder
 //! fill/drain march ([`DataFlowSim`]) and assembles the analysis-layer
 //! [`CommsTelemetry`].
@@ -45,13 +45,13 @@
 //! character-for-character (the bit-identical regression lock: the
 //! untouched c6/c7/c8/golden suites). An UPLINK ground source lowers
 //! into the integer-bit 2-node network engine
-//! (`NetworkSimulationService`, `comms/network/sim.rs`): FDD, the
+//! (`NetworkDataFlowService`, `comms/network/sim.rs`): FDD, the
 //! ground queue [`BufferCapacity::Infinite`] with fill `0`, the
 //! spacecraft store from [`buffer_spec_from_recorder`] (whole bits at
 //! most `2^53` — validation rule (a2'), the integer-engine boundary:
 //! rejected loudly, never rounded), the C8 schedule passed through
 //! per-direction. The response maps back into the UNCHANGED
-//! [`CommsTelemetry`] / [`CommsSimulationSummary`] shapes:
+//! [`CommsTelemetry`] / [`CommsDataFlowSummary`] shapes:
 //! `recorder_fill_bits` carries the spacecraft UPLINK store fill;
 //! `downlink_rate_bps` is the frozen C6 telemetry id whose semantics
 //! generalize to the achieved TRANSFER RATE ACROSS THE REQUESTED LINK
@@ -65,7 +65,7 @@
 //! stays until N4 (no DTO changes in N1).
 //!
 //! FROZEN service choices (each documented at its step inside
-//! [`CommsSimulationService::simulate`]):
+//! [`CommsDataFlowService::simulate`]):
 //! - `sim_step_s = None` selects the FROZEN default march grid: the
 //!   source's own contact sample grid, with INDEX-identical series
 //!   lookup (`j = i`, no float math — the grids share the single-home
@@ -112,8 +112,8 @@ use crate::{
             flow::DirectedFlowSeries,
             node::{BufferCapacity, BufferSpec, buffer_spec_from_recorder},
             sim::{
-                DirectedChannelReport, NetworkChannelRequest, NetworkSimulationRequest,
-                NetworkSimulationService,
+                DirectedChannelReport, NetworkChannelRequest, NetworkDataFlowRequest,
+                NetworkDataFlowService,
             },
         },
         relay::{RelayContactRequest, RelayContactService, RelayEndToEndSample},
@@ -194,7 +194,7 @@ impl ContactSource {
 
 /// Validated-input request for one comms data-flow simulation.
 #[derive(Debug, Clone)]
-pub struct CommsSimulationRequest {
+pub struct CommsDataFlowRequest {
     /// The contact search supplying windows and per-sample drain rates.
     pub source: ContactSource,
     /// Onboard data-generation profile (times relative to sim start).
@@ -230,7 +230,7 @@ pub struct CommsSimulationRequest {
 
 /// Scalar summary of one comms data-flow simulation.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CommsSimulationSummary {
+pub struct CommsDataFlowSummary {
     /// Total generated volume, bits.
     pub total_generated_bits: f64,
     /// Total downlinked volume, bits.
@@ -250,7 +250,7 @@ pub struct CommsSimulationSummary {
 /// Full response of one comms data-flow simulation: the telemetry SoA,
 /// the contact windows, and the scalar summary.
 #[derive(Debug, Clone)]
-pub struct CommsSimulationResponse {
+pub struct CommsDataFlowResponse {
     /// Per-sample telemetry SoA (analysis-layer frozen C6 contract).
     pub telemetry: CommsTelemetry,
     /// RF-feasible contact windows from the underlying search (the C5
@@ -260,10 +260,10 @@ pub struct CommsSimulationResponse {
     /// carries the scheduled INTERSECT closed drain-eligibility gate).
     pub windows: Vec<AccessWindow>,
     /// Scalar summary of the run.
-    pub summary: CommsSimulationSummary,
+    pub summary: CommsDataFlowSummary,
 }
 
-impl Validatable for CommsSimulationRequest {
+impl Validatable for CommsDataFlowRequest {
     /// Validate the request: the embedded contact-source request (at ITS
     /// OWN `Validatable` boundary), the generation profile, the recorder
     /// spec, and the optional explicit march step.
@@ -357,14 +357,14 @@ impl Validatable for CommsSimulationRequest {
         if let Some(dt) = sim_step_s {
             if !dt.is_finite() || dt <= 0.0 {
                 return Err(LeibnizError::validation(format!(
-                    "comms simulation sim_step_s must be finite and > 0, got {dt}"
+                    "comms data-flow sim_step_s must be finite and > 0, got {dt}"
                 )));
             }
             let (start, end) = source.time_span();
             let count = sample_count(start, end, dt);
             if count > MAX_DATA_FLOW_SAMPLES as f64 {
                 return Err(LeibnizError::validation(format!(
-                    "comms simulation sim_step_s = {dt} yields {count} samples over the source \
+                    "comms data-flow sim_step_s = {dt} yields {count} samples over the source \
                      time span ({start}, {end}), exceeding the supported limit \
                      MAX_DATA_FLOW_SAMPLES = {MAX_DATA_FLOW_SAMPLES}"
                 )));
@@ -378,7 +378,7 @@ impl Validatable for CommsSimulationRequest {
             || overhead_efficiency > 1.0
         {
             return Err(LeibnizError::validation(format!(
-                "comms simulation overhead_efficiency must be finite, > 0, and <= 1, \
+                "comms data-flow overhead_efficiency must be finite, > 0, and <= 1, \
                  got {overhead_efficiency}"
             )));
         }
@@ -396,7 +396,7 @@ impl Validatable for CommsSimulationRequest {
                 ContactSource::Ground(contact) => contact,
                 ContactSource::Relay(_) => {
                     return Err(LeibnizError::validation(
-                        "comms simulation power gating v1 supports ground downlink \
+                        "comms data-flow power gating v1 supports ground downlink \
                          sources only, got a Relay source with a power block \
                          (relay-fed power gating is a documented deferral, matching \
                          the C5 no-modem-on-relay precedent)",
@@ -406,7 +406,7 @@ impl Validatable for CommsSimulationRequest {
             // (f3) The spacecraft transmits: downlink only in v1.
             if contact.link.direction != LinkDirection::Downlink {
                 return Err(LeibnizError::validation(format!(
-                    "comms simulation power gating requires link.direction = downlink \
+                    "comms data-flow power gating requires link.direction = downlink \
                      (the spacecraft transmits; an uplink-driven power gate is \
                      meaningless in v1), got {}",
                     contact.link.direction.as_str(),
@@ -419,7 +419,7 @@ impl Validatable for CommsSimulationRequest {
                 .is_none()
             {
                 return Err(LeibnizError::validation(format!(
-                    "comms simulation power loads carry no transmit load entry for \
+                    "comms data-flow power loads carry no transmit load entry for \
                      transmitter '{}': the mission/power.rs LoadSpec must key it",
                     contact.link.transmitter,
                 )));
@@ -435,13 +435,13 @@ impl Validatable for CommsSimulationRequest {
             for (index, &(start_et, end_et)) in intervals.iter().enumerate() {
                 if !start_et.is_finite() || !end_et.is_finite() {
                     return Err(LeibnizError::validation(format!(
-                        "comms simulation schedule[{index}] endpoints must be finite, \
+                        "comms data-flow schedule[{index}] endpoints must be finite, \
                          got ({start_et}, {end_et})"
                     )));
                 }
                 if start_et >= end_et {
                     return Err(LeibnizError::validation(format!(
-                        "comms simulation schedule[{index}] start must be strictly \
+                        "comms data-flow schedule[{index}] start must be strictly \
                          before end, got ({start_et}, {end_et})"
                     )));
                 }
@@ -509,9 +509,9 @@ impl SourceSeries {
 
 /// Application service: contact search, then data-flow march, then
 /// telemetry assembly.
-pub struct CommsSimulationService;
+pub struct CommsDataFlowService;
 
-impl CommsSimulationService {
+impl CommsDataFlowService {
     /// Run one comms data-flow simulation over the requested contacts.
     ///
     /// Steps (FROZEN choices restated inline):
@@ -581,12 +581,12 @@ impl CommsSimulationService {
     /// engine errors, march input errors, and telemetry-shape errors all
     /// propagate loudly.
     pub fn simulate(
-        request: CommsSimulationRequest,
+        request: CommsDataFlowRequest,
         ctx: Context<'_>,
-    ) -> LeibnizResult<CommsSimulationResponse> {
+    ) -> LeibnizResult<CommsDataFlowResponse> {
         run_observed("comms.simulate", || {
             // (1) Validate and destructure.
-            let CommsSimulationRequest {
+            let CommsDataFlowRequest {
                 source,
                 generation,
                 recorder,
@@ -639,7 +639,7 @@ impl CommsSimulationService {
                 Some(subsystem) => {
                     let ContactSource::Ground(contact) = &source else {
                         return Err(LeibnizError::runtime(
-                            "comms simulation: a relay source with a power block \
+                            "comms data-flow: a relay source with a power block \
                              escaped request validation",
                         ));
                     };
@@ -649,7 +649,7 @@ impl CommsSimulationService {
                     let origin = &trajectory.frame().origin;
                     let FrameOrigin::CentralBody(central_name) = origin else {
                         return Err(LeibnizError::validation(format!(
-                            "comms simulation power evaluation needs a \
+                            "comms data-flow power evaluation needs a \
                              central-body-centered trajectory \
                              (FrameOrigin::CentralBody), got frame origin {origin:?}"
                         )));
@@ -657,13 +657,13 @@ impl CommsSimulationService {
                     // Both body lookups hoisted out of the sample loop.
                     let central = ctx.bodies().get(central_name).ok_or_else(|| {
                         LeibnizError::validation(format!(
-                            "comms simulation power evaluation: central body \
+                            "comms data-flow power evaluation: central body \
                              '{central_name}' is not in the body registry"
                         ))
                     })?;
                     let sun = ctx.bodies().get("sun").ok_or_else(|| {
                         LeibnizError::validation(
-                            "comms simulation power evaluation needs 'sun' in the \
+                            "comms data-flow power evaluation needs 'sun' in the \
                              body registry",
                         )
                     })?;
@@ -695,7 +695,7 @@ impl CommsSimulationService {
                         .transmit_load_w(&contact.link.transmitter)
                         .ok_or_else(|| {
                             LeibnizError::runtime(format!(
-                                "comms simulation: transmitter '{}' lost its transmit \
+                                "comms data-flow: transmitter '{}' lost its transmit \
                                  load entry after request validation",
                                 contact.link.transmitter,
                             ))
@@ -731,13 +731,13 @@ impl CommsSimulationService {
             let series_len = series.len();
             if series_len == 0 {
                 return Err(LeibnizError::runtime(
-                    "comms simulation: the contact engine returned an empty series; the \
+                    "comms data-flow: the contact engine returned an empty series; the \
                      deterministic sample grid contract was violated",
                 ));
             }
             if sim_step_s.is_none() && series_len != n {
                 return Err(LeibnizError::runtime(format!(
-                    "comms simulation: source series length {series_len} differs from the \
+                    "comms data-flow: source series length {series_len} differs from the \
                      derived grid count {n}; the shared deterministic sample grid contract was \
                      violated"
                 )));
@@ -864,7 +864,7 @@ impl CommsSimulationService {
             let summary = summarize(&telemetry, windows.len());
 
             // (9) Response.
-            Ok(CommsSimulationResponse {
+            Ok(CommsDataFlowResponse {
                 telemetry,
                 windows,
                 summary,
@@ -874,7 +874,7 @@ impl CommsSimulationService {
 
     /// Lower one UPLINK ground request into the integer-bit 2-node
     /// network engine and map the result back into the
-    /// [`CommsTelemetry`] / [`CommsSimulationSummary`] shapes (the N1
+    /// [`CommsTelemetry`] / [`CommsDataFlowSummary`] shapes (the N1
     /// per-direction routing target — see the module header), with
     /// `telemetry.direction = FlowDirection::Uplink` marking the
     /// inverted fill semantics for consumers.
@@ -934,7 +934,7 @@ impl CommsSimulationService {
         overhead_efficiency: f64,
         schedule: Option<Vec<(f64, f64)>>,
         ctx: Context<'_>,
-    ) -> LeibnizResult<CommsSimulationResponse> {
+    ) -> LeibnizResult<CommsDataFlowResponse> {
         // Grid step read BEFORE the contact moves into the engine
         // (dt = sim_step_s.unwrap_or(source_step) — the shared frozen
         // grid rule; the network service derives the same grid).
@@ -943,7 +943,7 @@ impl CommsSimulationService {
         // this bridge; re-run defensively for the value (never rounds).
         let destination_store = buffer_spec_from_recorder(&recorder)?;
 
-        let network_request = NetworkSimulationRequest {
+        let network_request = NetworkDataFlowRequest {
             downlink: None,
             uplink: Some(NetworkChannelRequest {
                 contact,
@@ -958,11 +958,11 @@ impl CommsSimulationService {
             sim_step_s,
             overhead_efficiency,
         };
-        let response = NetworkSimulationService::simulate(network_request, ctx)?;
+        let response = NetworkDataFlowService::simulate(network_request, ctx)?;
 
         let Some(report) = response.uplink else {
             return Err(LeibnizError::runtime(
-                "comms simulation: the network engine returned no uplink report for an \
+                "comms data-flow: the network engine returned no uplink report for an \
                  uplink request; the N1 lowering contract was violated",
             ));
         };
@@ -986,7 +986,7 @@ impl CommsSimulationService {
         let n = times_s.len();
         if n == 0 {
             return Err(LeibnizError::runtime(
-                "comms simulation: the network engine returned an empty grid; the \
+                "comms data-flow: the network engine returned an empty grid; the \
                  deterministic sample grid contract was violated",
             ));
         }
@@ -1047,7 +1047,7 @@ impl CommsSimulationService {
         // window count.
         let summary = summarize(&telemetry, windows.len());
 
-        Ok(CommsSimulationResponse {
+        Ok(CommsDataFlowResponse {
             telemetry,
             windows,
             summary,
@@ -1062,10 +1062,10 @@ impl CommsSimulationService {
 /// the telemetry first), `pass_count` = the RAW window count, and
 /// `sample_count` = the shared grid length (`telemetry.times_s` —
 /// validated non-empty and parallel to every channel).
-fn summarize(telemetry: &CommsTelemetry, pass_count: usize) -> CommsSimulationSummary {
+fn summarize(telemetry: &CommsTelemetry, pass_count: usize) -> CommsDataFlowSummary {
     let n = telemetry.times_s.len();
     let last = n - 1;
-    CommsSimulationSummary {
+    CommsDataFlowSummary {
         total_generated_bits: telemetry.cumulative_generated_bits[last],
         total_downlinked_bits: telemetry.cumulative_downlinked_bits[last],
         total_dropped_bits: telemetry.cumulative_dropped_bits[last],
@@ -1095,7 +1095,7 @@ fn exact_bits_channel(name: &str, bits: &[u64]) -> LeibnizResult<Vec<f64>> {
         .map(|(index, &value)| {
             if value > bound {
                 return Err(LeibnizError::runtime(format!(
-                    "comms simulation: {name}[{index}] = {value} bits exceeds 2^53 \
+                    "comms data-flow: {name}[{index}] = {value} bits exceeds 2^53 \
                      ({bound} bits), the f64 exact-integer bound of the frozen \
                      CommsTelemetry contract — the integer-to-float mapping never rounds"
                 )));
@@ -1383,11 +1383,8 @@ mod tests {
         RecorderSpec::new(1.0e12, 1.0e11).expect("recorder should build")
     }
 
-    fn ground_request(
-        modem: Option<ModemConfig>,
-        sim_step_s: Option<f64>,
-    ) -> CommsSimulationRequest {
-        CommsSimulationRequest {
+    fn ground_request(modem: Option<ModemConfig>, sim_step_s: Option<f64>) -> CommsDataFlowRequest {
+        CommsDataFlowRequest {
             source: ContactSource::Ground(ground_contact_request(modem)),
             generation: DataGenerationProfile::ConstantRate { rate_bps: 1000.0 },
             recorder: big_recorder(),
@@ -1401,7 +1398,7 @@ mod tests {
     /// The ground fixture re-pointed UPLINK (ground transmitter to
     /// spacecraft receiver) so the embedded contact request validates
     /// on its own and the N1 per-direction rules are attributable.
-    fn uplink_ground_request() -> CommsSimulationRequest {
+    fn uplink_ground_request() -> CommsDataFlowRequest {
         let mut request = ground_request(None, None);
         let ContactSource::Ground(contact) = &mut request.source else {
             panic!("fixture should be a ground source");
@@ -1559,8 +1556,8 @@ mod tests {
         }
     }
 
-    fn relay_request() -> CommsSimulationRequest {
-        CommsSimulationRequest {
+    fn relay_request() -> CommsDataFlowRequest {
+        CommsDataFlowRequest {
             source: ContactSource::Relay(relay_contact_request()),
             generation: DataGenerationProfile::ConstantRate { rate_bps: 1000.0 },
             recorder: big_recorder(),
@@ -1652,7 +1649,7 @@ mod tests {
     fn powered_ground_request(
         capacity_wh: f64,
         depth_of_discharge_limit: f64,
-    ) -> CommsSimulationRequest {
+    ) -> CommsDataFlowRequest {
         let mut request = ground_request(None, None);
         request.power = Some(power_subsystem(capacity_wh, depth_of_discharge_limit));
         request
@@ -1661,25 +1658,25 @@ mod tests {
     // ----- Shared helpers ----------------------------------------------
 
     fn simulate_with_identity_spice(
-        request: CommsSimulationRequest,
-    ) -> LeibnizResult<CommsSimulationResponse> {
+        request: CommsDataFlowRequest,
+    ) -> LeibnizResult<CommsDataFlowResponse> {
         let spice = IdentitySpice;
         let bodies = BodyRegistry::new();
         let ctx = Context::new(&spice, &bodies);
-        CommsSimulationService::simulate(request, ctx)
+        CommsDataFlowService::simulate(request, ctx)
     }
 
     /// Simulate under the sun-capable stub and the default solar-system
     /// registry (earth and sun present; the earth radius is read from
     /// the registry, never hardcoded).
     fn simulate_with_sun(
-        request: CommsSimulationRequest,
+        request: CommsDataFlowRequest,
         sun_pos_km: [f64; 3],
-    ) -> LeibnizResult<CommsSimulationResponse> {
+    ) -> LeibnizResult<CommsDataFlowResponse> {
         let spice = SunSpice { sun_pos_km };
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        CommsSimulationService::simulate(request, ctx)
+        CommsDataFlowService::simulate(request, ctx)
     }
 
     /// Whether `t` lies inside any window (both endpoints inclusive —
@@ -1690,7 +1687,7 @@ mod tests {
             .any(|w| t >= w.start_epoch_et && t <= w.end_epoch_et)
     }
 
-    fn expect_rejects(request: CommsSimulationRequest, needles: &[&str]) {
+    fn expect_rejects(request: CommsDataFlowRequest, needles: &[&str]) {
         let err = request
             .validate()
             .map(|_| ())
@@ -2069,7 +2066,7 @@ mod tests {
             attitude: None,
         };
 
-        let response = simulate_with_identity_spice(CommsSimulationRequest {
+        let response = simulate_with_identity_spice(CommsDataFlowRequest {
             source: ContactSource::Ground(contact_request()),
             generation: DataGenerationProfile::ConstantRate { rate_bps: 1000.0 },
             recorder: big_recorder(),
@@ -2333,7 +2330,7 @@ mod tests {
             assert_eq!(a.duration_s.to_bits(), b.duration_s.to_bits());
         }
 
-        let summary_bits = |s: &CommsSimulationSummary| {
+        let summary_bits = |s: &CommsDataFlowSummary| {
             (
                 [
                     s.total_generated_bits,
@@ -2443,7 +2440,7 @@ mod tests {
         };
         let mut contact = ground_contact_request(None);
         contact.link.trajectory = crossing_trajectory();
-        let request = CommsSimulationRequest {
+        let request = CommsDataFlowRequest {
             source: ContactSource::Ground(contact),
             generation: DataGenerationProfile::ConstantRate { rate_bps: 1000.0 },
             recorder: big_recorder(),
@@ -2804,7 +2801,7 @@ mod tests {
     // -----------------------------------------------------------------
 
     /// The C6 ground fixture with a schedule attached.
-    fn scheduled_ground_request(schedule: Option<Vec<(f64, f64)>>) -> CommsSimulationRequest {
+    fn scheduled_ground_request(schedule: Option<Vec<(f64, f64)>>) -> CommsDataFlowRequest {
         let mut request = ground_request(None, None);
         request.schedule = schedule;
         request
@@ -2813,7 +2810,7 @@ mod tests {
     /// Assert two responses are fully bit-identical: every f64 telemetry
     /// channel (`to_bits` tolerance 0), every bool channel, the gate
     /// events, the windows, and the summary.
-    fn assert_responses_bit_identical(a: &CommsSimulationResponse, b: &CommsSimulationResponse) {
+    fn assert_responses_bit_identical(a: &CommsDataFlowResponse, b: &CommsDataFlowResponse) {
         let channels = |t: &CommsTelemetry| {
             [
                 ("times_s", t.times_s.clone()),
@@ -2878,7 +2875,7 @@ mod tests {
             );
         }
 
-        let summary_bits = |s: &CommsSimulationSummary| {
+        let summary_bits = |s: &CommsDataFlowSummary| {
             (
                 [
                     s.total_generated_bits,

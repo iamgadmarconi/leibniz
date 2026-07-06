@@ -1,4 +1,4 @@
-"""Retirement tests for the old comms network simulation facade."""
+"""Retirement tests for the old comms network data-flow facade."""
 
 import leibniz._native as _native
 from leibniz.api import CommsAnalyzer

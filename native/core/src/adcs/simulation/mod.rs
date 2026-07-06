@@ -2,7 +2,7 @@
 //! M6 with sensors/estimation, guidance/slew, controllers, momentum
 //! management, and CMG/RCS truth actuators).
 //!
-//! Architecture: a validated [`AocsSimulationRequest`] is a component-kernel
+//! Architecture: a validated [`AocsComponentRunRequest`] is a component-kernel
 //! request compiled into a prepared ADCS component run (concrete
 //! `RigidBodyDynamics` truth + assembled `FswPipeline`). The unified
 //! simulation engine owns the lane runtime, drives one truth integration
@@ -25,12 +25,12 @@ mod service;
 pub(crate) mod telemetry;
 
 pub use nav_telemetry::NavTelemetry;
-// Crate-internal seams raised for the RPO simulation service (M9): the
+// Crate-internal seams raised for the RPO component service (M9): the
 // RPO run loop reuses the adcs truth-decode / segment-grid / telemetry
 // internals instead of re-implementing them.
 pub(crate) use nav_telemetry::NavTelemetryRecorder;
-pub use request::{AocsSimulationRequest, CoupledTruthConfig, EstimatorConfig};
-pub use service::AocsSimulationResponse;
+pub use request::{AocsComponentRunRequest, CoupledTruthConfig, EstimatorConfig};
+pub use service::AocsComponentRunResponse;
 pub(crate) use service::{
     AocsComponentCompiler, AocsLaneRuntime, HeldCommands, build_allocator_chain,
     build_fsw_pipeline, build_segment_t_eval, decode_truth, record_nav_tick,

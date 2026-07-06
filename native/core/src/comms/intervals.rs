@@ -117,9 +117,9 @@ pub(crate) fn interval_window(start_et: f64, end_et: f64) -> AccessWindow {
 }
 
 /// FROZEN C8 schedule gate windows (the C6 step 5-pre rule) — THE
-/// single home every sim service (C8 `CommsSimulationService`, N1
-/// `NetworkSimulationService`, N2 `IslSimulationService`, N3/N4
-/// `CommsNetworkSimulationService`) delegates to, never re-inlines.
+/// single home every sim service (C8 `CommsDataFlowService`, N1
+/// `NetworkDataFlowService`, N2 `IslDataFlowService`, N3/N4
+/// `CommsNetworkDataFlowService`) delegates to, never re-inlines.
 ///
 /// `None` schedule means the gate is the RAW response windows — the
 /// schedule-free code path, bit-identical (callers keep using the raw

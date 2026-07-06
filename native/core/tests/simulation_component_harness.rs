@@ -1,9 +1,9 @@
 use native_core::{
-    adcs::{AocsSimulationRequest, AocsSimulationResponse},
+    adcs::{AocsComponentRunRequest, AocsComponentRunResponse},
     dynamics::{
         maneuvers::types::ManeuverPlan,
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
-        rpo::{RpoSimulationRequest, RpoSimulationResponse},
+        rpo::{RpoComponentRunRequest, RpoComponentRunResponse},
     },
     environment::{bodies::BodyRegistry, spice::SpiceBackend},
     math::numerics::math::{add3, cross3, norm3, normalize3, scale3, transpose_mul_mat3_vec3},
@@ -93,7 +93,7 @@ fn lane_object(
     )
 }
 
-fn spacecraft_from_adcs_request(request: &AocsSimulationRequest) -> LeibnizResult<Spacecraft> {
+fn spacecraft_from_adcs_request(request: &AocsComponentRunRequest) -> LeibnizResult<Spacecraft> {
     let actuators = request.rigid_body.actuators.as_ref();
     let mut attitude = AttitudeSubsystem::new(request.rigid_body.mass_properties.clone());
     if let Some(actuators) = actuators {
@@ -125,7 +125,7 @@ fn spacecraft_from_adcs_request(request: &AocsSimulationRequest) -> LeibnizResul
 }
 
 fn initial_state_from_adcs_request(
-    request: &AocsSimulationRequest,
+    request: &AocsComponentRunRequest,
 ) -> LeibnizResult<SpacecraftState> {
     let translational_km = request
         .coupled
@@ -149,7 +149,7 @@ fn initial_state_from_adcs_request(
 }
 
 fn adcs_component_config_from_request(
-    request: &AocsSimulationRequest,
+    request: &AocsComponentRunRequest,
 ) -> LeibnizResult<AdcsComponentConfig> {
     let truth = if let Some(coupled) = &request.coupled {
         AdcsTruthConfig::Coupled {
@@ -188,7 +188,7 @@ fn adcs_component_config_from_request(
     .into())
 }
 
-fn spacecraft_from_rpo_chaser(request: &RpoSimulationRequest) -> LeibnizResult<Spacecraft> {
+fn spacecraft_from_rpo_chaser(request: &RpoComponentRunRequest) -> LeibnizResult<Spacecraft> {
     let actuators = request.chaser.rigid_body.actuators.as_ref();
     let mut attitude = AttitudeSubsystem::new(request.chaser.rigid_body.mass_properties.clone());
     if let Some(actuators) = actuators {
@@ -229,7 +229,7 @@ fn rsw_basis_from_rv(r: [f64; 3], v: [f64; 3]) -> LeibnizResult<[[f64; 3]; 3]> {
 }
 
 fn chaser_inertial_state_from_rpo_request(
-    request: &RpoSimulationRequest,
+    request: &RpoComponentRunRequest,
 ) -> LeibnizResult<([f64; 3], [f64; 3])> {
     let c_li = rsw_basis_from_rv(request.target.r0_km, request.target.v0_km_s)?;
     let dr_i = transpose_mul_mat3_vec3(&c_li, request.chaser.r0_lvlh_km);
@@ -249,7 +249,7 @@ fn chaser_inertial_state_from_rpo_request(
 }
 
 fn chaser_initial_state_from_rpo_request(
-    request: &RpoSimulationRequest,
+    request: &RpoComponentRunRequest,
 ) -> LeibnizResult<SpacecraftState> {
     let (position, velocity) = chaser_inertial_state_from_rpo_request(request)?;
     SpacecraftState::rigid_body(
@@ -266,7 +266,7 @@ fn chaser_initial_state_from_rpo_request(
 }
 
 fn target_object_from_rpo_request(
-    request: &RpoSimulationRequest,
+    request: &RpoComponentRunRequest,
 ) -> LeibnizResult<SimulatedSpacecraft> {
     let mut spacecraft = Spacecraft::new(PhysicalProperties::new(1.0, 0.0, 0.0, 0.0)?)?;
     if let Some(port) = request.target.port.clone() {
@@ -290,7 +290,7 @@ fn target_object_from_rpo_request(
 }
 
 fn rpo_component_config_from_request(
-    request: &RpoSimulationRequest,
+    request: &RpoComponentRunRequest,
 ) -> LeibnizResult<RpoComponentConfig> {
     Ok(RpoSpacecraftConfig {
         target: RpoTargetSource::Object {
@@ -344,7 +344,9 @@ fn options(
     )
 }
 
-pub fn run_adcs_component(request: AocsSimulationRequest) -> LeibnizResult<AocsSimulationResponse> {
+pub fn run_adcs_component(
+    request: AocsComponentRunRequest,
+) -> LeibnizResult<AocsComponentRunResponse> {
     let t_start_s = request.t_start_s;
     let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
     let options = options(t_start_s, t_end_s, request.integrator.clone())?;
@@ -364,12 +366,14 @@ pub fn run_adcs_component(request: AocsSimulationRequest) -> LeibnizResult<AocsS
     let ctx = Context::new(&spice, &bodies);
     let run = SimulationService::run(spec, ctx)?;
     run.spacecraft_by_id("adcs")
-        .and_then(|object| object.component_payload::<AocsSimulationResponse>("adcs"))
+        .and_then(|object| object.component_payload::<AocsComponentRunResponse>("adcs"))
         .cloned()
         .ok_or_else(|| LeibnizError::runtime("ADCS component produced no output"))
 }
 
-pub fn run_rpo_component(request: RpoSimulationRequest) -> LeibnizResult<RpoSimulationResponse> {
+pub fn run_rpo_component(
+    request: RpoComponentRunRequest,
+) -> LeibnizResult<RpoComponentRunResponse> {
     let t_start_s = request.t_start_s;
     let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
     let options = options(t_start_s, t_end_s, request.integrator.clone())?;
@@ -390,7 +394,7 @@ pub fn run_rpo_component(request: RpoSimulationRequest) -> LeibnizResult<RpoSimu
     let ctx = Context::new(&spice, &bodies);
     let run = SimulationService::run(spec, ctx)?;
     run.spacecraft_by_id("rpo")
-        .and_then(|object| object.component_payload::<RpoSimulationResponse>("rpo"))
+        .and_then(|object| object.component_payload::<RpoComponentRunResponse>("rpo"))
         .cloned()
         .ok_or_else(|| LeibnizError::runtime("RPO component produced no output"))
 }

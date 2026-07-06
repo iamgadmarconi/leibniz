@@ -1,6 +1,6 @@
 //! N4 comms-network service public-API integration tests — the
 //! milestone's DUPLEX + POWER + CONTENTION oracles, end-to-end through
-//! `CommsNetworkSimulationService`.
+//! `CommsNetworkDataFlowService`.
 //!
 //! OWNER: P4-network-service-integration. This file compiles as a
 //! separate crate: only `pub` items of native-core are reachable, so it
@@ -55,11 +55,10 @@ use native_core::{
         LinkSpec, TxRxRejectionReason,
         crosslink::CrosslinkContactRequest,
         network::{
-            BufferCapacity, BufferSpec, CommsNetworkSimulationRequest,
-            CommsNetworkSimulationResponse, CommsNetworkSimulationService, Duplex,
-            NetworkContentionRequest, NetworkDemandRequest, NetworkEdgeContactRequest,
-            NetworkEdgeRequest, NetworkNodeRequest, NetworkReceiverRequest, NodeKind,
-            RoutingPolicyKind,
+            BufferCapacity, BufferSpec, CommsNetworkDataFlowRequest, CommsNetworkDataFlowResponse,
+            CommsNetworkDataFlowService, Duplex, NetworkContentionRequest, NetworkDemandRequest,
+            NetworkEdgeContactRequest, NetworkEdgeRequest, NetworkNodeRequest,
+            NetworkReceiverRequest, NodeKind, RoutingPolicyKind,
         },
         simulation::profile::DataGenerationProfile,
     },
@@ -462,14 +461,14 @@ fn power_subsystem() -> PowerSubsystem {
     .expect("power subsystem should build")
 }
 
-fn simulate(request: CommsNetworkSimulationRequest) -> CommsNetworkSimulationResponse {
+fn simulate(request: CommsNetworkDataFlowRequest) -> CommsNetworkDataFlowResponse {
     let spice = SunHoverSpice {
         sun_pos_km: SUN_ECLIPSE_POS_KM,
     };
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
     let validated = request.validate().expect("request should validate");
-    CommsNetworkSimulationService::simulate(validated, ctx).expect("simulate should succeed")
+    CommsNetworkDataFlowService::simulate(validated, ctx).expect("simulate should succeed")
 }
 
 // ---------------------------------------------------------------------------
@@ -479,7 +478,7 @@ fn simulate(request: CommsNetworkSimulationRequest) -> CommsNetworkSimulationRes
 /// The EXACT network conservation identity (u64 `==`, no tolerance;
 /// every fixture starts with zero initial fills) plus the shared-grid
 /// scalars and the frozen final-sample rule.
-fn assert_exact_conservation(response: &CommsNetworkSimulationResponse, label: &str) {
+fn assert_exact_conservation(response: &CommsNetworkDataFlowResponse, label: &str) {
     let summary = &response.summary;
     assert_eq!(
         summary.generated_bits,
@@ -516,8 +515,8 @@ fn in_any_window(windows: &[AccessWindow], t: f64) -> bool {
 
 /// The 2-node bidirectional net (downlink sc-to-gs + uplink gs-to-sc)
 /// with per-direction demands.
-fn fdd_request() -> CommsNetworkSimulationRequest {
-    CommsNetworkSimulationRequest {
+fn fdd_request() -> CommsNetworkDataFlowRequest {
+    CommsNetworkDataFlowRequest {
         nodes: vec![
             node(
                 "sat",
@@ -641,7 +640,7 @@ fn fdd_moves_both_directions_independently_with_exact_conservation() {
 /// demands both ways, the uplink manually scheduled over samples
 /// 0..=49 only (t in [0, 2970]) — so steps 0..=49 are BOTH-closed
 /// (time-shared) and steps 50..=99 are downlink-only (full step).
-fn tdd_request() -> CommsNetworkSimulationRequest {
+fn tdd_request() -> CommsNetworkDataFlowRequest {
     let mut request = fdd_request();
     request.edges[0].duplex = Duplex::HalfDuplex {
         downlink_share: 0.75,
@@ -742,7 +741,7 @@ fn half_duplex_without_reverse_edge_rejects_at_topology_build() {
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
     let validated = request.validate().expect("request should validate");
-    let err = CommsNetworkSimulationService::simulate(validated, ctx)
+    let err = CommsNetworkDataFlowService::simulate(validated, ctx)
         .expect_err("an unpaired HalfDuplex edge should be rejected")
         .to_string();
     for needle in ["edges[0]", "HalfDuplex", "no reverse edge"] {
@@ -759,8 +758,8 @@ fn half_duplex_without_reverse_edge_rejects_at_topology_build() {
 
 /// The saturated 2-node downlink net; `powered` attaches the dyadic C7
 /// subsystem to the spacecraft.
-fn power_request(powered: bool) -> CommsNetworkSimulationRequest {
-    CommsNetworkSimulationRequest {
+fn power_request(powered: bool) -> CommsNetworkDataFlowRequest {
+    CommsNetworkDataFlowRequest {
         nodes: vec![
             node(
                 "sat",
@@ -881,8 +880,8 @@ fn power_gated_vs_ungated_delivered_delta_matches_closed_form() {
 /// uplink (priority 1.0) both target sat-b, which owns ONE antenna —
 /// the frozen greedy pass grants the ISL the whole span and rejects
 /// the uplink `no_free_antenna`. The downlink contends alone at gs.
-fn contention_request() -> CommsNetworkSimulationRequest {
-    CommsNetworkSimulationRequest {
+fn contention_request() -> CommsNetworkDataFlowRequest {
+    CommsNetworkDataFlowRequest {
         nodes: vec![
             node(
                 "sat-a",
@@ -1065,8 +1064,8 @@ fn contention_isl_antenna_bottleneck_rejects_lower_priority_and_never_overlaps()
 /// Two PARALLEL FDD downlink edges sat -> gs (identical RF windows,
 /// priorities 2.0 / 1.0) contending for gs's SINGLE antenna: the
 /// greedy pass places the priority-2.0 sibling and rejects the other.
-fn parallel_edge_contention_request() -> CommsNetworkSimulationRequest {
-    CommsNetworkSimulationRequest {
+fn parallel_edge_contention_request() -> CommsNetworkDataFlowRequest {
+    CommsNetworkDataFlowRequest {
         nodes: vec![
             node(
                 "sat",
@@ -1247,8 +1246,8 @@ fn contention_blacked_out_edge_books_no_antenna_time() {
 /// and one saturating sat-a-to-gs demand. Every layer binds: the ISL
 /// step capacity halves (30M bits), the battery funds exactly 8 ISL
 /// transmit steps, and both surviving edges hold scheduled contacts.
-fn composed_request() -> CommsNetworkSimulationRequest {
-    CommsNetworkSimulationRequest {
+fn composed_request() -> CommsNetworkDataFlowRequest {
+    CommsNetworkDataFlowRequest {
         nodes: vec![
             node(
                 "sat-a",
@@ -1470,8 +1469,8 @@ fn n4_responses_replay_bit_identically() {
 /// The N3 line oracle net verbatim (`sat-a -ISL-> sat-b -downlink->
 /// gs`, ISL scheduled to samples 10..=19, downlink to 50..=59) with
 /// every N4 field at its neutral default.
-fn n3_line_request(policy: RoutingPolicyKind) -> CommsNetworkSimulationRequest {
-    CommsNetworkSimulationRequest {
+fn n3_line_request(policy: RoutingPolicyKind) -> CommsNetworkDataFlowRequest {
+    CommsNetworkDataFlowRequest {
         nodes: vec![
             node(
                 "sat-a",

@@ -1,6 +1,6 @@
-//! `#[pyclass]` wrapper for closed-loop AOCS simulation results.
+//! `#[pyclass]` wrapper for closed-loop AOCS component results.
 //!
-//! [`PyAdcsResult`] wraps `native_core::adcs::AocsSimulationResponse` and
+//! [`PyAdcsResult`] wraps `native_core::adcs::AocsComponentRunResponse` and
 //! exposes the frozen SoA telemetry (`analysis/adcs`), navigation telemetry
 //! (`adcs/simulation/nav_telemetry.rs`), and event records to Python.
 //! Array getters allocate NumPy arrays on access; optional channels follow
@@ -13,7 +13,7 @@
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; rotational SI units (rad, rad/s, N*m, N*m*s).
 
-use native_core::adcs::AocsSimulationResponse;
+use native_core::adcs::AocsComponentRunResponse;
 use numpy::{PyArray1, PyArray2};
 use pyo3::{
     exceptions::PyValueError,
@@ -78,17 +78,17 @@ fn wheel_channel<'py>(
         .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
-/// Closed-loop AOCS simulation result carried by unified simulation
+/// Closed-loop AOCS component result carried by unified simulation
 /// per-spacecraft outputs.
 #[pyclass(skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyAdcsResult {
-    pub(crate) inner: AocsSimulationResponse,
+    pub(crate) inner: AocsComponentRunResponse,
 }
 
 impl PyAdcsResult {
-    /// Wrap a core simulation response.
-    pub(crate) fn from_response(inner: AocsSimulationResponse) -> Self {
+    /// Wrap a core component-run response.
+    pub(crate) fn from_response(inner: AocsComponentRunResponse) -> Self {
         Self { inner }
     }
 }

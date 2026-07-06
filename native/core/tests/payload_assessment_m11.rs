@@ -9,13 +9,13 @@
 //! (rad, rad/s, N*m); epochs ET seconds past J2000, telemetry times seconds
 //! relative to `epoch0_et`; determinism (identical requests give
 //! bit-identical assessments); the FSW-to-analysis seam is
-//! `AocsSimulationResponse.telemetry`, consumed directly with no adapter.
+//! `AocsComponentRunResponse.telemetry`, consumed directly with no adapter.
 
 use std::f64::consts::PI;
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
+        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig,
         EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
         SensorSuiteSpec, WheelAllocatorConfig,
     },
@@ -190,8 +190,8 @@ fn two_hold_timeline() -> ModeTimeline {
 
 /// Canonical small closed-loop request: 120 ticks at control_dt 1.0 s,
 /// PerfectNav, quaternion-feedback PD, fixed seed.
-fn closed_loop_request() -> AocsSimulationRequest {
-    AocsSimulationRequest {
+fn closed_loop_request() -> AocsComponentRunRequest {
+    AocsComponentRunRequest {
         rigid_body: rigid_body(),
         q0_bi: QUAT_IDENTITY,
         omega0_b_rad_s: [0.0; 3],
@@ -207,7 +207,7 @@ fn closed_loop_request() -> AocsSimulationRequest {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsSimulationRequest::default_integrator(),
+        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -216,7 +216,7 @@ fn closed_loop_request() -> AocsSimulationRequest {
     }
 }
 
-fn simulate() -> AocsSimulationResponse {
+fn simulate() -> AocsComponentRunResponse {
     run_adcs_component(closed_loop_request()).expect("closed-loop sim succeeds")
 }
 
