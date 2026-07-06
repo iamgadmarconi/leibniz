@@ -1126,7 +1126,12 @@ mod tests {
                 self.contract.id().to_string(),
                 tick.index,
                 tick.time_s,
-                sample.values.clone(),
+                sample
+                    .numeric_vector_values()
+                    .ok_or_else(|| {
+                        LeibnizError::runtime("expected source writer state to be numeric vector")
+                    })?
+                    .to_vec(),
             );
             Ok(true)
         }
@@ -1196,7 +1201,12 @@ mod tests {
                 self.contract.id().to_string(),
                 tick.index,
                 tick.time_s,
-                sample.values.clone(),
+                sample
+                    .numeric_vector_values()
+                    .ok_or_else(|| {
+                        LeibnizError::runtime("expected phase writer state to be numeric vector")
+                    })?
+                    .to_vec(),
             );
             Ok(true)
         }
@@ -1414,7 +1424,7 @@ mod tests {
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].sample_index, 1);
         assert_eq!(samples[0].time_s, 1.0);
-        assert_eq!(samples[0].values, vec![0.0]);
+        assert_eq!(samples[0].numeric_vector_values(), Some(&[0.0][..]));
         Ok(())
     }
 
@@ -1443,10 +1453,10 @@ mod tests {
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].sample_index, 0);
         assert_eq!(samples[0].time_s, 0.0);
-        assert_eq!(samples[0].values, vec![0.0]);
+        assert_eq!(samples[0].numeric_vector_values(), Some(&[0.0][..]));
         assert_eq!(samples[1].sample_index, 1);
         assert_eq!(samples[1].time_s, 1.0);
-        assert_eq!(samples[1].values, vec![1.0]);
+        assert_eq!(samples[1].numeric_vector_values(), Some(&[1.0][..]));
         Ok(())
     }
 
@@ -1472,10 +1482,10 @@ mod tests {
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].sample_index, 0);
         assert_eq!(samples[0].time_s, 0.0);
-        assert_eq!(samples[0].values, vec![2.0]);
+        assert_eq!(samples[0].numeric_vector_values(), Some(&[2.0][..]));
         assert_eq!(samples[1].sample_index, 1);
         assert_eq!(samples[1].time_s, 1.0);
-        assert_eq!(samples[1].values, vec![2.0]);
+        assert_eq!(samples[1].numeric_vector_values(), Some(&[2.0][..]));
         Ok(())
     }
 }

@@ -26,7 +26,7 @@ const ACCEL_DIAGNOSTICS_QUANTITY: &str = "accel_diagnostics";
 const PROVIDER_CACHE_STATS_QUANTITY: &str = "provider_cache_stats";
 const EGM_CACHE_STATS_QUANTITY: &str = "egm_cache_stats";
 const COMPONENT_OUTPUT_QUANTITY: &str = "component_output";
-const COMPONENT_STATE_SAMPLE_QUANTITY: &str = "state_sample";
+const COMPONENT_STATE_QUANTITY: &str = "state";
 
 /// Domain output produced by one component.
 #[derive(Debug, Clone)]
@@ -140,11 +140,8 @@ impl StateKey {
         Self::for_component(channel, component_id, COMPONENT_OUTPUT_QUANTITY)
     }
 
-    pub(crate) fn component_state_sample(
-        channel: StateChannel,
-        component_id: impl Into<String>,
-    ) -> Self {
-        Self::for_component(channel, component_id, COMPONENT_STATE_SAMPLE_QUANTITY)
+    pub(crate) fn component_state(channel: StateChannel, component_id: impl Into<String>) -> Self {
+        Self::for_component(channel, component_id, COMPONENT_STATE_QUANTITY)
     }
 }
 
@@ -172,18 +169,63 @@ pub struct TrajectoryInterval {
     pub trajectory: Arc<Trajectory>,
 }
 
-/// One component-owned vector state sample published during kernel execution.
+/// Component-owned state payload published during kernel execution.
 #[derive(Debug, Clone)]
-pub struct ComponentStateSample {
+pub enum ComponentStateValue {
+    /// Numeric state vector for dynamics/control components.
+    NumericVector(Vec<f64>),
+}
+
+impl ComponentStateValue {
+    /// Borrow the numeric vector payload, when this component state is vector-valued.
+    pub fn numeric_vector(&self) -> Option<&[f64]> {
+        match self {
+            Self::NumericVector(values) => Some(values),
+        }
+    }
+}
+
+/// One component-owned state sample published during kernel execution.
+#[derive(Debug, Clone)]
+pub struct ComponentState {
     /// Channel represented by this component sample.
     pub channel: StateChannel,
+    /// Component id that owns this state.
+    pub component_id: String,
     /// Index in the component's execution history.
     pub sample_index: usize,
     /// Sample time, seconds.
     pub time_s: f64,
-    /// Component-native state vector.
-    pub values: Vec<f64>,
+    /// Component-native state payload.
+    pub value: ComponentStateValue,
 }
+
+impl ComponentState {
+    /// Build a numeric vector component-state sample.
+    pub fn numeric_vector(
+        channel: StateChannel,
+        component_id: impl Into<String>,
+        sample_index: usize,
+        time_s: f64,
+        values: Vec<f64>,
+    ) -> Self {
+        Self {
+            channel,
+            component_id: component_id.into(),
+            sample_index,
+            time_s,
+            value: ComponentStateValue::NumericVector(values),
+        }
+    }
+
+    /// Borrow the numeric vector payload, when this component state is vector-valued.
+    pub fn numeric_vector_values(&self) -> Option<&[f64]> {
+        self.value.numeric_vector()
+    }
+}
+
+/// Compatibility alias for vector-valued component state samples.
+pub type ComponentStateSample = ComponentState;
 
 /// Typed value stored in a simulation state channel.
 #[derive(Debug, Clone)]
@@ -194,8 +236,8 @@ pub enum StateValue {
     TrajectorySample(TrajectorySample),
     /// Per-tick integrated trajectory interval.
     TrajectoryInterval(TrajectoryInterval),
-    /// Per-tick component-native state sample.
-    ComponentStateSample(ComponentStateSample),
+    /// Component-native state sample.
+    ComponentState(ComponentState),
     /// Located propagation event.
     Event(EventOutcome),
     /// Maneuver execution report.
@@ -217,7 +259,7 @@ impl StateValue {
             Self::Trajectory(_) | Self::TrajectorySample(_) | Self::TrajectoryInterval(_) => {
                 StateChannel::Trajectory
             }
-            Self::ComponentStateSample(sample) => sample.channel,
+            Self::ComponentState(state) => state.channel,
             Self::Event(_) => StateChannel::Events,
             Self::ManeuverReport(_) => StateChannel::Maneuver,
             Self::AccelDiagnostics(_) | Self::ProviderCacheStats(_) | Self::EgmCacheStats(_) => {
@@ -365,11 +407,20 @@ impl ObjectStateStore {
         channel: StateChannel,
         component_id: &str,
     ) -> Vec<&ComponentStateSample> {
-        self.history(&StateKey::component_state_sample(channel, component_id))
+        self.component_states(channel, component_id)
+    }
+
+    /// Recorded component-owned state history.
+    pub fn component_states(
+        &self,
+        channel: StateChannel,
+        component_id: &str,
+    ) -> Vec<&ComponentState> {
+        self.history(&StateKey::component_state(channel, component_id))
             .unwrap_or(&[])
             .iter()
             .filter_map(|record| match record.value() {
-                StateValue::ComponentStateSample(sample) => Some(sample),
+                StateValue::ComponentState(state) => Some(state),
                 _ => None,
             })
             .collect()
@@ -509,17 +560,26 @@ impl ObjectStateSnapshot {
             })
     }
 
-    /// Latest component-native state sample in this barrier snapshot.
+    /// Latest component-owned state in this barrier snapshot.
+    pub fn latest_component_state(
+        &self,
+        channel: StateChannel,
+        component_id: &str,
+    ) -> Option<&ComponentState> {
+        self.latest(&StateKey::component_state(channel, component_id))
+            .and_then(|record| match record.value() {
+                StateValue::ComponentState(state) => Some(state),
+                _ => None,
+            })
+    }
+
+    /// Latest vector-valued component state sample in this barrier snapshot.
     pub fn latest_component_state_sample(
         &self,
         channel: StateChannel,
         component_id: &str,
     ) -> Option<&ComponentStateSample> {
-        self.latest(&StateKey::component_state_sample(channel, component_id))
-            .and_then(|record| match record.value() {
-                StateValue::ComponentStateSample(sample) => Some(sample),
-                _ => None,
-            })
+        self.latest_component_state(channel, component_id)
     }
 
     /// Latest full trajectory in this barrier snapshot, when already finalized.
