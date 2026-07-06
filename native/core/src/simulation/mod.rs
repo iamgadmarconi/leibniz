@@ -147,6 +147,7 @@ impl SimulatedSpacecraft {
                 self.id.as_str()
             )));
         }
+        validate_planned_trajectory_has_no_live_command_sources(&self.id, &self.components)?;
         Ok(())
     }
 
@@ -279,6 +280,12 @@ pub trait SpacecraftComponentBlueprint: fmt::Debug + Send + Sync {
     /// Command outputs declared by this component config.
     fn command_outputs(&self) -> ComponentCommandOutputs;
 
+    /// Whether this component executes a preplanned trajectory that cannot
+    /// consume live trajectory-realization commands.
+    fn has_planned_trajectory(&self) -> bool {
+        false
+    }
+
     /// Validate the domain payload represented by this component config.
     fn validate(&self) -> LeibnizResult<()>;
 }
@@ -329,6 +336,10 @@ impl SpacecraftComponentBlueprint for TrajectoryComponentConfig {
 
     fn command_outputs(&self) -> ComponentCommandOutputs {
         ComponentCommandOutputs::none()
+    }
+
+    fn has_planned_trajectory(&self) -> bool {
+        !self.maneuver_plan.is_empty()
     }
 
     fn validate(&self) -> LeibnizResult<()> {
@@ -402,6 +413,10 @@ impl SpacecraftComponentSpec {
         self.blueprint.command_outputs()
     }
 
+    fn has_planned_trajectory(&self) -> bool {
+        self.blueprint.has_planned_trajectory()
+    }
+
     fn into_parts(self) -> (String, Arc<dyn SpacecraftComponentBlueprint>) {
         (self.id, self.blueprint)
     }
@@ -414,6 +429,41 @@ impl SpacecraftComponentSpec {
         }
         self.blueprint.validate()
     }
+}
+
+fn validate_planned_trajectory_has_no_live_command_sources(
+    spacecraft_id: &SimulatedObjectId,
+    components: &[SpacecraftComponentSpec],
+) -> LeibnizResult<()> {
+    let Some(trajectory_id) = components
+        .iter()
+        .find(|component| component.has_planned_trajectory())
+        .map(|component| component.id())
+    else {
+        return Ok(());
+    };
+
+    let command_sources = components
+        .iter()
+        .filter_map(|component| {
+            let outputs = component.command_outputs();
+            if outputs.publishes_actuator() || outputs.publishes_translational() {
+                Some(component.id().to_string())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    if command_sources.is_empty() {
+        return Ok(());
+    }
+
+    Err(LeibnizError::validation(format!(
+        "simulation spacecraft '{}' trajectory component '{}' has a maneuver plan and live command sources {:?}; planned trajectory lanes cannot consume live actuator or translational commands",
+        spacecraft_id.as_str(),
+        trajectory_id,
+        command_sources
+    )))
 }
 
 /// Root simulation request over one scenario and one or more spacecraft.
@@ -842,6 +892,35 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Clone)]
+    struct LiveCommandComponentConfig;
+
+    impl SpacecraftComponentBlueprint for LiveCommandComponentConfig {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn kind(&self) -> ComponentKind {
+            ComponentKind::Extension
+        }
+
+        fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
+            None
+        }
+
+        fn object_state_role(&self) -> ComponentObjectStateRole {
+            ComponentObjectStateRole::None
+        }
+
+        fn command_outputs(&self) -> ComponentCommandOutputs {
+            ComponentCommandOutputs::actuator_and_translational()
+        }
+
+        fn validate(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+    }
+
     fn adcs_mass_properties() -> MassProperties {
         MassProperties::new(
             [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
@@ -1159,6 +1238,52 @@ mod tests {
         ))])
         .expect("maneuver plan should validate")
         .into_inner()
+    }
+
+    #[test]
+    fn simulated_spacecraft_rejects_planned_trajectory_with_live_command_source() {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let spacecraft = Spacecraft::new(physical).expect("spacecraft should validate");
+        let state = SpacecraftState::translational(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            [6678.0, 0.0, 0.0],
+            [0.0, 7.72585, 0.0],
+        )
+        .expect("initial state should validate");
+        let components = vec![
+            SpacecraftComponentSpec::trajectory("trajectory", maneuver_plan())
+                .expect("trajectory component should validate"),
+            SpacecraftComponentSpec::new("rpo-like", LiveCommandComponentConfig)
+                .expect("live command component should validate"),
+        ];
+
+        let err = SimulatedSpacecraft::new(
+            SimulatedObjectId::new("sat-rpo").expect("id should validate"),
+            spacecraft,
+            state,
+            components,
+        )
+        .expect_err("planned trajectory lanes must reject live command sources");
+        let msg = err.to_string();
+
+        assert!(
+            msg.contains("sat-rpo"),
+            "error should include spacecraft id: {msg}"
+        );
+        assert!(
+            msg.contains("trajectory"),
+            "error should include trajectory component id: {msg}"
+        );
+        assert!(
+            msg.contains("maneuver plan"),
+            "error should identify the planned trajectory: {msg}"
+        );
+        assert!(
+            msg.contains("live command sources [\"rpo-like\"]"),
+            "error should include live command source ids: {msg}"
+        );
     }
 
     #[test]
