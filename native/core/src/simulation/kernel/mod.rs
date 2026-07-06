@@ -11,7 +11,8 @@ pub mod unit_of_work;
 
 pub use component::{
     ComponentCadence, ComponentContract, ComponentKind, CrossObjectStateRead, SimulationComponent,
-    SimulationPhase, SimulationTick, SimulationTickContext, StateChannel,
+    SimulationPhase, SimulationTick, SimulationTickContext, StateChannel, StateReadDependency,
+    StateReadTiming,
 };
 pub use state::{
     ActuatorCommandSample, ComponentOutput, ComponentState, ComponentStateSample,

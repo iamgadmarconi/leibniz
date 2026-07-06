@@ -139,11 +139,56 @@ impl StateChannel {
     }
 }
 
+/// Time boundary a component requires when reading a state channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StateReadTiming {
+    /// Read the newest state committed before the component phase begins.
+    LatestAvailable,
+    /// Read a state value produced earlier in the current scheduler tick.
+    SameTick,
+}
+
+/// Kernel-visible local state read dependency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StateReadDependency {
+    channel: StateChannel,
+    timing: StateReadTiming,
+}
+
+impl StateReadDependency {
+    /// Build a latest-available read dependency.
+    pub fn new(channel: StateChannel) -> Self {
+        Self {
+            channel,
+            timing: StateReadTiming::LatestAvailable,
+        }
+    }
+
+    /// Build a same-tick read dependency.
+    pub fn same_tick(channel: StateChannel) -> Self {
+        Self {
+            channel,
+            timing: StateReadTiming::SameTick,
+        }
+    }
+
+    /// State channel read by the component.
+    pub fn channel(self) -> StateChannel {
+        self.channel
+    }
+
+    /// Required read timing boundary.
+    pub fn timing(self) -> StateReadTiming {
+        self.timing
+    }
+}
+
 /// Kernel-visible read dependency on another simulation object's state.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CrossObjectStateRead {
     object_id: String,
     channel: StateChannel,
+    timing: StateReadTiming,
 }
 
 impl CrossObjectStateRead {
@@ -152,6 +197,16 @@ impl CrossObjectStateRead {
         Self {
             object_id: object_id.into(),
             channel,
+            timing: StateReadTiming::LatestAvailable,
+        }
+    }
+
+    /// Build a cross-object dependency that requires a same-tick producer.
+    pub fn new_same_tick(object_id: impl Into<String>, channel: StateChannel) -> Self {
+        Self {
+            object_id: object_id.into(),
+            channel,
+            timing: StateReadTiming::SameTick,
         }
     }
 
@@ -164,6 +219,11 @@ impl CrossObjectStateRead {
     pub fn channel(&self) -> StateChannel {
         self.channel
     }
+
+    /// Required read timing boundary.
+    pub fn timing(&self) -> StateReadTiming {
+        self.timing
+    }
 }
 
 /// Execution metadata declared by every kernel component.
@@ -174,6 +234,7 @@ pub struct ComponentContract {
     phase: SimulationPhase,
     cadence: ComponentCadence,
     reads: Vec<StateChannel>,
+    read_dependencies: Vec<StateReadDependency>,
     cross_object_reads: Vec<CrossObjectStateRead>,
     writes: Vec<StateChannel>,
 }
@@ -188,15 +249,41 @@ impl ComponentContract {
         reads: Vec<StateChannel>,
         writes: Vec<StateChannel>,
     ) -> Self {
+        let read_dependencies = reads
+            .iter()
+            .copied()
+            .map(StateReadDependency::new)
+            .collect();
         Self {
             id: id.into(),
             kind,
             phase,
             cadence,
             reads,
+            read_dependencies,
             cross_object_reads: Vec::new(),
             writes,
         }
+    }
+
+    /// Require same-tick state for the listed local channels.
+    pub fn with_same_tick_reads(mut self, reads: Vec<StateChannel>) -> Self {
+        for channel in reads {
+            if !self.reads.contains(&channel) {
+                self.reads.push(channel);
+            }
+            if let Some(dependency) = self
+                .read_dependencies
+                .iter_mut()
+                .find(|dependency| dependency.channel == channel)
+            {
+                dependency.timing = StateReadTiming::SameTick;
+            } else {
+                self.read_dependencies
+                    .push(StateReadDependency::same_tick(channel));
+            }
+        }
+        self
     }
 
     /// Attach cross-object read dependencies to this component contract.
@@ -228,6 +315,11 @@ impl ComponentContract {
     /// State channels read by the component.
     pub fn reads(&self) -> &[StateChannel] {
         &self.reads
+    }
+
+    /// Local state read dependencies declared by the component.
+    pub fn read_dependencies(&self) -> &[StateReadDependency] {
+        &self.read_dependencies
     }
 
     /// State channels read from other simulation objects.
