@@ -1511,7 +1511,7 @@ fn run_lanes(
     mut lanes: Vec<SpacecraftLane>,
     max_threads: Option<usize>,
 ) -> LeibnizResult<Vec<LaneOutput>> {
-    validate_cross_object_dependencies(&lanes)?;
+    validate_component_dependencies(&lanes)?;
     match max_threads {
         Some(1) => run_lanes_sequential(&mut lanes)?,
         Some(n) => {
@@ -1582,6 +1582,63 @@ fn scheduler_phases(lanes: &[SpacecraftLane]) -> Vec<SimulationPhase> {
     phases
 }
 
+fn validate_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult<()> {
+    validate_local_component_dependencies(lanes)?;
+    validate_cross_object_dependencies(lanes)
+}
+
+fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult<()> {
+    for lane in lanes {
+        let earliest_writer_phases =
+            lane.component_contracts()
+                .fold(BTreeMap::new(), |mut phases, contract| {
+                    for channel in contract.writes() {
+                        phases
+                            .entry(*channel)
+                            .and_modify(|phase| {
+                                if contract.phase() < *phase {
+                                    *phase = contract.phase();
+                                }
+                            })
+                            .or_insert_with(|| contract.phase());
+                    }
+                    phases
+                });
+
+        for contract in lane.component_contracts() {
+            for channel in contract.reads() {
+                if is_kernel_seeded_channel(*channel) {
+                    continue;
+                }
+                let Some(earliest_writer_phase) = earliest_writer_phases.get(channel).copied()
+                else {
+                    return Err(LeibnizError::validation(format!(
+                        "simulation engine: component '{}' on object '{}' reads local channel '{}', but no component declares a write to that channel",
+                        contract.id(),
+                        lane.id.as_str(),
+                        channel.as_str()
+                    )));
+                };
+                if earliest_writer_phase > contract.phase() {
+                    return Err(LeibnizError::validation(format!(
+                        "simulation engine: component '{}' on object '{}' reads local channel '{}', but producer phase {:?} must not run after reader phase {:?}",
+                        contract.id(),
+                        lane.id.as_str(),
+                        channel.as_str(),
+                        earliest_writer_phase,
+                        contract.phase()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_kernel_seeded_channel(channel: StateChannel) -> bool {
+    matches!(channel, StateChannel::ObjectState)
+}
+
 fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult<()> {
     for lane in lanes {
         for contract in lane.component_contracts() {
@@ -1612,9 +1669,9 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                         dependency.object_id()
                     )));
                 };
-                if earliest_writer_phase >= contract.phase() {
+                if earliest_writer_phase > contract.phase() {
                     return Err(LeibnizError::validation(format!(
-                        "simulation engine: component '{}' on object '{}' reads channel '{}' from object '{}', but producer phase {:?} must run before reader phase {:?} for same-tick cross-object coupling",
+                        "simulation engine: component '{}' on object '{}' reads channel '{}' from object '{}', but producer phase {:?} must not run after reader phase {:?}",
                         contract.id(),
                         lane.id.as_str(),
                         dependency.channel().as_str(),
@@ -1742,9 +1799,13 @@ mod tests {
                         dt_s: 1.0,
                         tick_count: 2,
                     },
+                    Vec::new(),
                     vec![StateChannel::Diagnostics],
-                    vec![StateChannel::Diagnostics],
-                ),
+                )
+                .with_cross_object_reads(vec![CrossObjectStateRead::new(
+                    "source",
+                    StateChannel::Diagnostics,
+                )]),
             }
         }
     }
@@ -1906,9 +1967,13 @@ mod tests {
                         dt_s: 1.0,
                         tick_count: 2,
                     },
+                    Vec::new(),
                     vec![StateChannel::Diagnostics],
-                    vec![StateChannel::Diagnostics],
-                ),
+                )
+                .with_cross_object_reads(vec![CrossObjectStateRead::new(
+                    "source",
+                    StateChannel::Diagnostics,
+                )]),
             }
         }
     }
@@ -2032,9 +2097,13 @@ mod tests {
                         dt_s: 1.0,
                         tick_count: 2,
                     },
-                    vec![StateChannel::Trajectory],
+                    Vec::new(),
                     vec![StateChannel::Diagnostics],
-                ),
+                )
+                .with_cross_object_reads(vec![CrossObjectStateRead::new(
+                    "source",
+                    StateChannel::Trajectory,
+                )]),
             }
         }
     }
@@ -2081,6 +2150,55 @@ mod tests {
                 vec![interval.trajectory.n_points() as f64],
             );
             Ok(true)
+        }
+
+        fn finalize(
+            &mut self,
+            _state: &ObjectStateStore,
+            _writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<()> {
+            Ok(())
+        }
+    }
+
+    struct LocalDependencyProbe {
+        contract: ComponentContract,
+    }
+
+    impl LocalDependencyProbe {
+        fn new(
+            id: &str,
+            phase: SimulationPhase,
+            reads: Vec<StateChannel>,
+            writes: Vec<StateChannel>,
+        ) -> Self {
+            Self {
+                contract: ComponentContract::new(
+                    id,
+                    ComponentKind::Extension,
+                    phase,
+                    ComponentCadence::ControlTick {
+                        dt_s: 1.0,
+                        tick_count: 2,
+                    },
+                    reads,
+                    writes,
+                ),
+            }
+        }
+    }
+
+    impl SimulationComponent for LocalDependencyProbe {
+        fn contract(&self) -> &ComponentContract {
+            &self.contract
+        }
+
+        fn tick(
+            &mut self,
+            _context: SimulationTickContext<'_>,
+            _writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<bool> {
+            Ok(false)
         }
 
         fn finalize(
@@ -2155,6 +2273,69 @@ mod tests {
             components,
             state: ObjectStateStore::default(),
         })
+    }
+
+    #[test]
+    fn run_lanes_rejects_local_read_without_declared_producer() -> LeibnizResult<()> {
+        let lane = test_lane(
+            0,
+            "source",
+            Box::new(LocalDependencyProbe::new(
+                "payload-reader",
+                SimulationPhase::Payload,
+                vec![StateChannel::Payload],
+                vec![StateChannel::Diagnostics],
+            )),
+        )?;
+
+        let err = run_lanes(vec![lane], Some(1))
+            .err()
+            .expect("missing local producer should fail validation");
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "component 'payload-reader' on object 'source' reads local channel 'payload'"
+            ),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("no component declares a write"),
+            "unexpected error: {message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn run_lanes_rejects_local_read_when_producer_phase_is_later() -> LeibnizResult<()> {
+        let lane = test_lane_with_components(
+            0,
+            "source",
+            vec![
+                Box::new(LocalDependencyProbe::new(
+                    "guidance-reader",
+                    SimulationPhase::Guidance,
+                    vec![StateChannel::Diagnostics],
+                    vec![StateChannel::Events],
+                )),
+                Box::new(BarrierWriter::new_at_phase(SimulationPhase::Trace)),
+            ],
+        )?;
+
+        let err = run_lanes(vec![lane], Some(1))
+            .err()
+            .expect("late local producer should fail validation");
+        let message = err.to_string();
+        assert!(
+            message.contains(
+                "component 'guidance-reader' on object 'source' reads local channel 'diagnostics'"
+            ),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("producer phase Trace must not run after reader phase Guidance"),
+            "unexpected error: {message}"
+        );
+        Ok(())
     }
 
     #[test]
