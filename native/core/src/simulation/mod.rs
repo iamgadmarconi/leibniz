@@ -213,6 +213,11 @@ impl SpacecraftComponentSpec {
         &self.config
     }
 
+    /// Shared-clock requirement declared by this component, when it is tick-driven.
+    pub fn clock_requirement(&self, simulation_start_s: f64) -> Option<ComponentClockRequirement> {
+        self.config.clock_requirement(simulation_start_s)
+    }
+
     fn into_parts(self) -> (String, SpacecraftComponentConfig) {
         (self.id, self.config)
     }
@@ -224,6 +229,45 @@ impl SpacecraftComponentSpec {
             ));
         }
         self.config.validate()
+    }
+}
+
+/// Time-grid requirement declared by one executable component.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComponentClockRequirement {
+    t_start_s: f64,
+    dt_s: f64,
+    tick_count: usize,
+}
+
+impl ComponentClockRequirement {
+    /// Build a component clock requirement.
+    pub fn new(t_start_s: f64, dt_s: f64, tick_count: usize) -> Self {
+        Self {
+            t_start_s,
+            dt_s,
+            tick_count,
+        }
+    }
+
+    /// First component tick time, seconds.
+    pub fn t_start_s(self) -> f64 {
+        self.t_start_s
+    }
+
+    /// Component tick length, seconds.
+    pub fn dt_s(self) -> f64 {
+        self.dt_s
+    }
+
+    /// Number of component control ticks.
+    pub fn tick_count(self) -> usize {
+        self.tick_count
+    }
+
+    /// End time implied by this component clock.
+    pub fn t_final_s(self) -> f64 {
+        self.t_start_s + self.tick_count as f64 * self.dt_s
     }
 }
 
@@ -245,6 +289,15 @@ impl SpacecraftComponentConfig {
             Self::Trajectory { .. } => ComponentKind::Trajectory,
             Self::Adcs(_) => ComponentKind::Adcs,
             Self::Rpo(_) => ComponentKind::Rpo,
+        }
+    }
+
+    /// Shared-clock requirement declared by this component config, when it is tick-driven.
+    pub fn clock_requirement(&self, simulation_start_s: f64) -> Option<ComponentClockRequirement> {
+        match self {
+            Self::Trajectory { .. } => None,
+            Self::Adcs(config) => Some(config.clock_requirement(simulation_start_s)),
+            Self::Rpo(config) => Some(config.clock_requirement(simulation_start_s)),
         }
     }
 
@@ -870,6 +923,24 @@ mod tests {
             ],
         )
         .expect("simulated spacecraft should validate")
+    }
+
+    #[test]
+    fn component_specs_expose_generic_clock_requirements() {
+        let adcs = SpacecraftComponentSpec::adcs("body-loop", adcs_spacecraft_config(60).into())
+            .expect("ADCS component should validate");
+        let trajectory = SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
+            .expect("trajectory component should validate");
+
+        let clock = adcs
+            .clock_requirement(12.5)
+            .expect("ADCS should declare a control-grid clock requirement");
+
+        assert_eq!(clock.t_start_s(), 12.5);
+        assert_eq!(clock.dt_s(), 1.0);
+        assert_eq!(clock.tick_count(), 60);
+        assert_eq!(clock.t_final_s(), 72.5);
+        assert_eq!(trajectory.clock_requirement(12.5), None);
     }
 
     fn spacecraft_with_canonical_trajectory_and_adcs(

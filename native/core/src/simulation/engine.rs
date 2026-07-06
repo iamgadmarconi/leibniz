@@ -10,8 +10,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 use rayon::prelude::*;
 
 use super::{
-    AdcsComponentConfig, RpoComponentConfig, SimulatedObjectId, SimulationRun, SimulationSpec,
-    SpacecraftComponentConfig, SpacecraftComponentSpec, SpacecraftRun,
+    AdcsComponentConfig, ComponentClockRequirement, RpoComponentConfig, SimulatedObjectId,
+    SimulationRun, SimulationSpec, SpacecraftComponentConfig, SpacecraftComponentSpec,
+    SpacecraftRun,
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, CrossObjectStateRead,
         ObjectStateSample, ObjectStateSnapshot, ObjectStateStore, SimulationComponent,
@@ -70,38 +71,23 @@ impl SimulationClock {
     ) -> LeibnizResult<Self> {
         crate::dynamics::propagation::validate_t_eval(&options.t_eval)?;
         let samples_s: Arc<[f64]> = Arc::from(options.t_eval.clone().into_boxed_slice());
-        let mut control_grid: Option<ComponentClock> = None;
+        let mut control_grid: Option<ComponentClockRequirement> = None;
         for object in spacecraft {
             for component in object.components() {
-                match component.config() {
-                    SpacecraftComponentConfig::Adcs(config) => {
-                        record_component_clock(
-                            &mut control_grid,
-                            component.id(),
-                            config.t_start_s(samples_s[0]),
-                            config.control_dt_s(),
-                            config.tick_count(),
-                            &samples_s,
-                        )?;
-                    }
-                    SpacecraftComponentConfig::Rpo(config) => {
-                        record_component_clock(
-                            &mut control_grid,
-                            component.id(),
-                            config.t_start_s(samples_s[0]),
-                            config.control_dt_s(),
-                            config.tick_count(),
-                            &samples_s,
-                        )?;
-                    }
-                    SpacecraftComponentConfig::Trajectory { .. } => {}
+                if let Some(requirement) = component.clock_requirement(samples_s[0]) {
+                    record_component_clock(
+                        &mut control_grid,
+                        component.id(),
+                        requirement,
+                        &samples_s,
+                    )?;
                 }
             }
         }
         let (control_dt_s, control_tick_count) = match control_grid {
             Some(grid) => {
                 validate_output_samples_on_control_grid(&samples_s, grid)?;
-                (Some(grid.dt_s), grid.tick_count)
+                (Some(grid.dt_s()), grid.tick_count())
             }
             None => (None, 0),
         };
@@ -167,16 +153,17 @@ impl SimulationClock {
     fn require_component_grid(
         &self,
         component: &str,
-        t_start_s: f64,
-        control_dt_s: f64,
-        tick_count: usize,
+        requirement: ComponentClockRequirement,
     ) -> LeibnizResult<()> {
         let Some(clock_dt_s) = self.control_dt_s else {
             return Err(LeibnizError::validation(format!(
                 "{component} component cannot attach to a simulation clock without a control grid",
             )));
         };
-        let t_final_s = t_start_s + tick_count as f64 * control_dt_s;
+        let t_start_s = requirement.t_start_s();
+        let control_dt_s = requirement.dt_s();
+        let tick_count = requirement.tick_count();
+        let t_final_s = requirement.t_final_s();
         if (t_start_s - self.t_start_s()).abs() <= CLOCK_ENDPOINT_TOL_S
             && (t_final_s - self.t_end_s()).abs() <= CLOCK_ENDPOINT_TOL_S
             && (control_dt_s - clock_dt_s).abs() <= CLOCK_ENDPOINT_TOL_S
@@ -195,22 +182,14 @@ impl SimulationClock {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ComponentClock {
-    t_start_s: f64,
-    dt_s: f64,
-    tick_count: usize,
-}
-
 fn record_component_clock(
-    clock: &mut Option<ComponentClock>,
+    clock: &mut Option<ComponentClockRequirement>,
     component: &str,
-    t_start_s: f64,
-    control_dt_s: f64,
-    tick_count: usize,
+    requirement: ComponentClockRequirement,
     samples_s: &[f64],
 ) -> LeibnizResult<()> {
-    let t_final_s = t_start_s + tick_count as f64 * control_dt_s;
+    let t_start_s = requirement.t_start_s();
+    let t_final_s = requirement.t_final_s();
     let output_start_s = samples_s[0];
     let output_end_s = samples_s[samples_s.len() - 1];
     if (t_start_s - output_start_s).abs() > CLOCK_ENDPOINT_TOL_S
@@ -221,25 +200,21 @@ fn record_component_clock(
         )));
     }
 
-    let candidate = ComponentClock {
-        t_start_s,
-        dt_s: control_dt_s,
-        tick_count,
-    };
+    let candidate = requirement;
     match clock {
         Some(existing)
-            if (existing.t_start_s - candidate.t_start_s).abs() > CLOCK_ENDPOINT_TOL_S
-                || (existing.dt_s - candidate.dt_s).abs() > CLOCK_ENDPOINT_TOL_S
-                || existing.tick_count != candidate.tick_count =>
+            if (existing.t_start_s() - candidate.t_start_s()).abs() > CLOCK_ENDPOINT_TOL_S
+                || (existing.dt_s() - candidate.dt_s()).abs() > CLOCK_ENDPOINT_TOL_S
+                || existing.tick_count() != candidate.tick_count() =>
         {
             Err(LeibnizError::validation(format!(
                 "{component} component grid [start={}, dt={}, ticks={}] must match simulation control grid [start={}, dt={}, ticks={}]",
-                candidate.t_start_s,
-                candidate.dt_s,
-                candidate.tick_count,
-                existing.t_start_s,
-                existing.dt_s,
-                existing.tick_count
+                candidate.t_start_s(),
+                candidate.dt_s(),
+                candidate.tick_count(),
+                existing.t_start_s(),
+                existing.dt_s(),
+                existing.tick_count()
             )))
         }
         Some(_) => Ok(()),
@@ -252,18 +227,18 @@ fn record_component_clock(
 
 fn validate_output_samples_on_control_grid(
     samples_s: &[f64],
-    control: ComponentClock,
+    control: ComponentClockRequirement,
 ) -> LeibnizResult<()> {
     for &sample_s in samples_s {
-        let tick = (sample_s - control.t_start_s) / control.dt_s;
+        let tick = (sample_s - control.t_start_s()) / control.dt_s();
         let nearest = tick.round();
         if nearest < 0.0
-            || nearest > control.tick_count as f64
+            || nearest > control.tick_count() as f64
             || (tick - nearest).abs() > CLOCK_ENDPOINT_TOL_S
         {
             return Err(LeibnizError::validation(format!(
                 "simulation output sample {sample_s} s must land on the shared control grid dt={} s",
-                control.dt_s
+                control.dt_s()
             )));
         }
     }
@@ -918,10 +893,11 @@ impl AdcsComponent {
         clock: &SimulationClock,
         truth_source: ComponentTruthSource,
     ) -> LeibnizResult<Self> {
+        let requirement = config.clock_requirement(clock.t_start_s());
         let request = config.compile_request(spacecraft, initial_state, clock.t_start_s())?;
-        let control_dt_s = request.control_dt_s;
-        let tick_count = request.tick_count;
-        clock.require_component_grid("ADCS", request.t_start_s, control_dt_s, tick_count)?;
+        clock.require_component_grid("ADCS", requirement)?;
+        let control_dt_s = requirement.dt_s();
+        let tick_count = requirement.tick_count();
         let validated = request.validate()?;
         let prepared = AocsComponentCompiler::prepare(validated)?;
         let runtime = AocsLaneRuntime::new(prepared)?;
@@ -1048,6 +1024,7 @@ impl RpoComponent {
         clock: &SimulationClock,
         truth_source: ComponentTruthSource,
     ) -> LeibnizResult<Self> {
+        let requirement = config.clock_requirement(clock.t_start_s());
         let target = config
             .target_object_id()
             .and_then(|id| catalog.get(id.as_str()))
@@ -1064,9 +1041,9 @@ impl RpoComponent {
         } else {
             (None, None)
         };
-        let control_dt_s = request.control_dt_s;
-        let tick_count = request.tick_count;
-        clock.require_component_grid("RPO", request.t_start_s, control_dt_s, tick_count)?;
+        clock.require_component_grid("RPO", requirement)?;
+        let control_dt_s = requirement.dt_s();
+        let tick_count = requirement.tick_count();
         let validated = request.validate()?;
         let prepared = RpoComponentCompiler::prepare(validated)?;
         let runtime = RpoLaneRuntime::new(prepared)?;
