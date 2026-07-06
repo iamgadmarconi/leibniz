@@ -28,7 +28,7 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::simulate_rpo;
+use simulation_component_harness::run_rpo_component;
 
 const MU_KM3_S2: f64 = 398600.4418;
 const R_TARGET_KM: f64 = 7000.0;
@@ -218,7 +218,7 @@ fn validate_response(response: &RpoSimulationResponse) {
 fn vbar_approach_reaches_hold_box() {
     let tick_count = ticks_for(600.0);
     let span_end_s = tick_count as f64 * CONTROL_DT_S;
-    let response = simulate_rpo(vbar_request(tick_count)).expect("v-bar run succeeds");
+    let response = run_rpo_component(vbar_request(tick_count)).expect("v-bar run succeeds");
     validate_response(&response);
 
     // The sequence completes BEFORE the span end.
@@ -344,8 +344,8 @@ fn replay_is_bit_identical() {
     // A shortened v-bar span (several glideslope burns, nav rows, and the
     // full telemetry surface) run twice from the identical request.
     let tick_count = 250;
-    let first = simulate_rpo(vbar_request(tick_count)).expect("first run succeeds");
-    let second = simulate_rpo(vbar_request(tick_count)).expect("second run succeeds");
+    let first = run_rpo_component(vbar_request(tick_count)).expect("first run succeeds");
+    let second = run_rpo_component(vbar_request(tick_count)).expect("second run succeeds");
     validate_response(&first);
 
     // RPO telemetry, every f64 channel bit-for-bit.
@@ -459,8 +459,8 @@ fn replay_is_bit_identical() {
 #[test]
 fn unified_component_replay_matches_bitwise() {
     let tick_count = 250;
-    let first = simulate_rpo(vbar_request(tick_count)).expect("first simulate succeeds");
-    let second = simulate_rpo(vbar_request(tick_count)).expect("second simulate succeeds");
+    let first = run_rpo_component(vbar_request(tick_count)).expect("first simulate succeeds");
+    let second = run_rpo_component(vbar_request(tick_count)).expect("second simulate succeeds");
     validate_response(&first);
     validate_response(&second);
 
@@ -517,7 +517,7 @@ fn truth_nonlinearity_is_bounded() {
     let arrival_s = (leg_s / CONTROL_DT_S).ceil() * CONTROL_DT_S;
     let tick_count = (arrival_s / CONTROL_DT_S) as usize + 10;
 
-    let response = simulate_rpo(request(vec![approach_phase()], tick_count))
+    let response = run_rpo_component(request(vec![approach_phase()], tick_count))
         .expect("approach-only run succeeds");
     validate_response(&response);
     assert_eq!(response.outcome, RpoRunOutcome::SpanComplete);
@@ -569,7 +569,7 @@ fn abort_on_budget() {
         dv_budget_km_s: Some(1e-4),
         abort_phase_index: None,
     };
-    let response = simulate_rpo(aborted_request).expect("aborted run succeeds");
+    let response = run_rpo_component(aborted_request).expect("aborted run succeeds");
     validate_response(&response);
 
     match &response.outcome {
@@ -759,7 +759,7 @@ fn zero_delta_v_transfer_coasts_instead_of_erroring() {
         exit: Vec::new(),
         max_duration_s: None,
     };
-    let response = simulate_rpo(request(vec![null_transfer], 10))
+    let response = run_rpo_component(request(vec![null_transfer], 10))
         .expect("a zero-delta-v transfer must coast, not error");
     validate_response(&response);
     assert_eq!(response.outcome, RpoRunOutcome::SpanComplete);
@@ -794,7 +794,8 @@ fn target_slot_reaches_guidance() {
         exit: Vec::new(),
         max_duration_s: None,
     };
-    let response = simulate_rpo(request(vec![phase], 5)).expect("target-pointing run succeeds");
+    let response =
+        run_rpo_component(request(vec![phase], 5)).expect("target-pointing run succeeds");
     validate_response(&response);
     assert_eq!(response.outcome, RpoRunOutcome::SpanComplete);
 

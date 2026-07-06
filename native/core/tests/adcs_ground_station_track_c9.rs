@@ -48,7 +48,7 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::simulate_adcs;
+use simulation_component_harness::run_adcs_component;
 
 // ---------------------------------------------------------------------------
 // Shared fixture (the plan-frozen M4 spacecraft, MEO tracking geometry)
@@ -262,7 +262,7 @@ fn ground_target_request() -> AocsSimulationRequest {
 }
 
 fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
-    simulate_adcs(request).expect("closed-loop simulation succeeds")
+    run_adcs_component(request).expect("closed-loop simulation succeeds")
 }
 
 /// Angle (rad) between the truth-attitude boresight direction in inertial

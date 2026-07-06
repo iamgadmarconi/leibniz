@@ -41,7 +41,7 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::simulate_adcs;
+use simulation_component_harness::run_adcs_component;
 
 // ---------------------------------------------------------------------------
 // Mock SPICE backend + context (established integration-test idiom)
@@ -217,7 +217,7 @@ fn closed_loop_request() -> AocsSimulationRequest {
 }
 
 fn simulate() -> AocsSimulationResponse {
-    simulate_adcs(closed_loop_request()).expect("closed-loop sim succeeds")
+    run_adcs_component(closed_loop_request()).expect("closed-loop sim succeeds")
 }
 
 /// Payload with boresight [1,0,0], circular FOV 0.35 rad, pointing accuracy
