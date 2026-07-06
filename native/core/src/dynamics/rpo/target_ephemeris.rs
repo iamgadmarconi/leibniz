@@ -341,11 +341,12 @@ pub struct TrajectoryTargetEphemeris {
 impl TrajectoryTargetEphemeris {
     /// Build a trajectory-backed target ephemeris.
     ///
-    /// The trajectory must be `Translational6` or `TranslationalMass7`, in
-    /// dimensional km/km/s, expressed in J2000-equivalent inertial axes
-    /// (mirrors the `ReferenceOrbit::Sampled` requirements). The attitude
-    /// source and docking port are validated; a `Recorded` attitude span
-    /// must cover the trajectory span.
+    /// The trajectory must expose translational position/velocity components
+    /// (`Translational6`, `TranslationalMass7`, or a coupled rigid-body
+    /// layout), in dimensional km/km/s, expressed in J2000-equivalent
+    /// inertial axes (mirrors the `ReferenceOrbit::Sampled` requirements).
+    /// The attitude source and docking port are validated; a `Recorded`
+    /// attitude span must cover the trajectory span.
     pub fn new(
         trajectory: Arc<Trajectory>,
         attitude: TargetAttitudeSource,
@@ -353,10 +354,12 @@ impl TrajectoryTargetEphemeris {
     ) -> LeibnizResult<Self> {
         match trajectory.metadata().state_layout {
             StateLayout::Translational6 | StateLayout::TranslationalMass7 => {}
+            StateLayout::RigidBody(layout) if layout.coupled() => {}
             other => {
                 return Err(LeibnizError::validation(format!(
-                    "target ephemeris trajectories require a Translational6 or \
-                     TranslationalMass7 trajectory state layout (got {other:?})",
+                    "target ephemeris trajectories require a Translational6, \
+                     TranslationalMass7, or coupled RigidBody trajectory state \
+                     layout (got {other:?})",
                 )));
             }
         }
@@ -693,7 +696,7 @@ mod tests {
     use super::*;
     use crate::{
         dynamics::trajectory::TrajectoryMetadata, environment::frames::Frame,
-        math::numerics::quaternion::QUAT_IDENTITY,
+        math::numerics::quaternion::QUAT_IDENTITY, runtime::rigid_body_layout::RigidBodyLayout,
     };
 
     const MU_EARTH_KM3_S2: f64 = 398600.4418;
@@ -741,6 +744,41 @@ mod tests {
         )
     }
 
+    fn circular_rigid_body_trajectory(step_s: f64, duration_s: f64) -> Arc<Trajectory> {
+        let layout = RigidBodyLayout::new(true, false, 0, 0).expect("layout builds");
+        let n_points = (duration_s / step_s).round() as usize + 1;
+        let times: Vec<f64> = (0..n_points).map(|i| i as f64 * step_s).collect();
+        let mut states = Vec::with_capacity(layout.dim() * n_points);
+        let mut derivs = Vec::with_capacity(layout.dim() * n_points);
+        for &t in &times {
+            let (r, v, a) = circular_state(t);
+            states.extend_from_slice(&r);
+            states.extend_from_slice(&v);
+            states.extend_from_slice(&QUAT_IDENTITY);
+            states.extend_from_slice(&[0.0, 0.0, 0.0]);
+            derivs.extend_from_slice(&v);
+            derivs.extend_from_slice(&a);
+            derivs.extend_from_slice(&[0.0; 7]);
+        }
+        Arc::new(
+            Trajectory::new(
+                times,
+                states,
+                layout.dim(),
+                Frame::body_j2000("earth"),
+                UnitSystem::DimensionalKm,
+                TrajectoryMetadata {
+                    epoch_et: None,
+                    state_layout: StateLayout::RigidBody(layout),
+                    accepted_steps: 0,
+                    rejected_steps: 0,
+                },
+                Some(derivs),
+            )
+            .expect("rigid-body test trajectory builds"),
+        )
+    }
+
     fn lvlh_ephemeris() -> TrajectoryTargetEphemeris {
         TrajectoryTargetEphemeris::new(
             circular_trajectory(60.0, 3600.0),
@@ -748,6 +786,31 @@ mod tests {
             None,
         )
         .expect("LVLH ephemeris builds")
+    }
+
+    #[test]
+    fn coupled_rigid_body_trajectory_can_back_target_ephemeris() {
+        let ephemeris = TrajectoryTargetEphemeris::new(
+            circular_rigid_body_trajectory(60.0, 600.0),
+            TargetAttitudeSource::Scripted(ScriptedAttitudeMode::LvlhHold),
+            None,
+        )
+        .expect("coupled rigid-body trajectory should expose translational state");
+
+        let (r, v) = ephemeris
+            .state_at(120.0)
+            .expect("rigid-body ephemeris samples translational prefix");
+        let (expected_r, expected_v, _) = circular_state(120.0);
+        for index in 0..3 {
+            assert!(
+                (r[index] - expected_r[index]).abs() < 1.0e-9,
+                "position component {index}"
+            );
+            assert!(
+                (v[index] - expected_v[index]).abs() < 1.0e-12,
+                "velocity component {index}"
+            );
+        }
     }
 
     #[test]
