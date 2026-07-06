@@ -208,9 +208,9 @@ pub struct FswPipeline {
     tick_index: u64,
     /// Per-tick RPO target slot (M9): threaded into the guidance context
     /// as `target: self.guidance_target.as_ref()`. Set ONLY by the RPO
-    /// simulation service via [`FswPipeline::set_guidance_target`];
-    /// always `None` under `simulate-adcs` (behavior with the slot unused
-    /// is bit-identical — pure field threading).
+    /// component lane via [`FswPipeline::set_guidance_target`]; always
+    /// `None` in ADCS-only component runs (behavior with the slot unused is
+    /// bit-identical — pure field threading).
     guidance_target: Option<RpoGuidanceTarget>,
 }
 
@@ -332,13 +332,14 @@ impl FswPipeline {
     /// with_controller_override` swaps in e.g. a Python-callback controller
     /// AFTER the registry built the declared law. The pipeline still calls
     /// `reset()` on the replacement at every guidance mode transition.
+    #[cfg(test)]
     pub(crate) fn replace_controller(&mut self, controller: Box<dyn AttitudeController>) {
         self.controller = controller;
     }
 
     /// Set (or clear) the per-tick RPO target slot threaded into the
-    /// guidance context (M9). Called ONLY by the RPO simulation service
-    /// before each tick; `simulate-adcs` never calls it, so the slot stays
+    /// guidance context (M9). Called ONLY by the RPO component lane before
+    /// each tick; ADCS-only component runs never call it, so the slot stays
     /// `None` there.
     pub(crate) fn set_guidance_target(&mut self, target: Option<RpoGuidanceTarget>) {
         self.guidance_target = target;

@@ -1,15 +1,8 @@
-//! Closed-loop RPO simulation service (M9), owned by the
-//! rpo-simulation-service package; shapes frozen by the M9 scaffold.
-//!
-//! Mirrors `AocsSimulationService` (`adcs/simulation/service.rs` — the
-//! frozen skeleton this service extends): a validated
-//! [`RpoSimulationRequest`] compiles via [`RpoSimulationService::prepare`]
-//! into a [`PreparedRpoSimulation`], then [`RpoSimulationService::run`]
-//! drives one chaser truth segment per control tick, sampling the target
-//! ephemeris, running relative navigation, the phase sequencer, the
-//! translational guidance, the burn executor, and the chaser `FswPipeline`
-//! per tick. The whole entry point is wrapped in
-//! `run_observed("rpo.simulate", ...)`.
+//! Closed-loop RPO component runtime (M9). A validated
+//! [`RpoSimulationRequest`] is compiled into a [`PreparedRpoSimulation`], then
+//! the unified simulation engine advances one chaser truth segment per control
+//! tick, sampling the target ephemeris, running relative navigation, the phase
+//! sequencer, translational guidance, burn executor, and chaser `FswPipeline`.
 //!
 //! # FROZEN per-tick order (violations are defects; M10 additions in
 //! CAPITALIZED step labels)
@@ -162,6 +155,8 @@ use super::{
     request::{RpoSimulationRequest, RpoTargetAttitudeConfig},
     telemetry::{RpoRunOutcome, RpoSampleExtras, RpoSimulationResponse, RpoTelemetryRecorder},
 };
+#[cfg(test)]
+use crate::runtime::{observability::run_observed, validation::Validatable};
 use crate::{
     adcs::{
         FswPipeline, GuidanceModeConfig, ModeManager, ModeTimeline, ModeTimelineEntry,
@@ -189,11 +184,10 @@ use crate::{
     mission::spacecraft::DockingPort,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
-        observability::run_observed,
         rigid_body_layout::RigidBodyLayout,
         state_layout::StateLayout,
         units::GravParam,
-        validation::{Validatable, Validated},
+        validation::Validated,
     },
 };
 
@@ -322,11 +316,12 @@ struct CaptureContext {
     target_port: DockingPort,
 }
 
-/// Closed-loop RPO simulation orchestration boundary.
-pub struct RpoSimulationService;
+/// Crate-internal closed-loop RPO component compiler.
+pub struct RpoComponentCompiler;
 
-impl RpoSimulationService {
+impl RpoComponentCompiler {
     /// Validate, prepare, and run a closed-loop RPO simulation.
+    #[cfg(test)]
     pub fn simulate(request: RpoSimulationRequest) -> LeibnizResult<RpoSimulationResponse> {
         run_observed("rpo.simulate", || {
             let validated = request.validate()?;
@@ -428,7 +423,7 @@ impl RpoSimulationService {
         // frame construction: rows of C_LI are R, S, W in inertial axes and
         // the LVLH frame rotates at omega_I = r x v / |r|^2, so
         // dr_I = C_LI^T dr_L and dv_I = C_LI^T dv_L + omega_I x dr_I), then
-        // exactly the coupled arm of AocsSimulationService::prepare.
+        // exactly the coupled arm of the ADCS component compiler.
         let c_li = rsw_basis_from_rv(request.target.r0_km, request.target.v0_km_s);
         let dr_i = transpose_mul_mat3_vec3(&c_li, request.chaser.r0_lvlh_km);
         let omega_i = scale3(
@@ -453,7 +448,7 @@ impl RpoSimulationService {
         let dynamics = build_coupled_rigid_body(&request.chaser.rigid_body, base, None, None)?;
 
         // (4) FSW pipeline: identical assembly to
-        // AocsSimulationService::prepare via the shared adcs helpers
+        // the ADCS component compiler via the shared adcs helpers
         // (Finding 1) — the compile-checked estimator set, the suite-shaped
         // allocator chain, the momentum manager, the sensor suite, the
         // environment, and `FswPipeline::new` all live in
@@ -631,6 +626,7 @@ impl RpoSimulationService {
         })
     }
 
+    #[cfg(test)]
     pub fn run(prepared: PreparedRpoSimulation) -> LeibnizResult<RpoSimulationResponse> {
         RpoLaneRuntime::new(prepared)?.run_to_response()
     }
@@ -1227,6 +1223,7 @@ impl RpoLaneRuntime {
     }
 
     /// Run all remaining ticks and finish.
+    #[cfg(test)]
     pub fn run_to_response(mut self) -> LeibnizResult<RpoSimulationResponse> {
         while self.advance_next_tick()? {}
         self.finish()

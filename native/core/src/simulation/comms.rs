@@ -41,7 +41,13 @@ impl<'run> SimulationRunCommsAdapter<'run> {
 
     /// Lookup the canonical trajectory for a spacecraft id.
     pub fn trajectory(&self, spacecraft_id: &str) -> LeibnizResult<&'run Trajectory> {
-        Ok(self.spacecraft_run(spacecraft_id)?.trajectory())
+        self.spacecraft_run(spacecraft_id)?
+            .trajectory()
+            .ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "simulation result '{spacecraft_id}' has no trajectory output; attach a trajectory component before running comms analysis"
+                ))
+            })
     }
 
     /// Lookup the canonical trajectory as an access/comms [`StateProvider`].
@@ -115,6 +121,7 @@ mod tests {
         },
         dynamics::{
             integrators::{IntegratorConfig, IntegratorMethod},
+            maneuvers::types::ManeuverPlan,
             propagation::{
                 DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
             },
@@ -129,7 +136,10 @@ mod tests {
             spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         },
         runtime::context::Context,
-        simulation::{SimulatedObjectId, SimulatedSpacecraft, SimulationService, SimulationSpec},
+        simulation::{
+            SimulatedObjectId, SimulatedSpacecraft, SimulationService, SimulationSpec,
+            SpacecraftComponentSpec,
+        },
     };
 
     #[derive(Clone, Copy)]
@@ -244,6 +254,10 @@ mod tests {
             SimulatedObjectId::new(id).expect("id should validate"),
             spacecraft_model(),
             initial_state(position_km, velocity_km_s),
+            vec![
+                SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
+                    .expect("trajectory component should validate"),
+            ],
         )
         .expect("simulated spacecraft should validate")
     }
@@ -358,6 +372,7 @@ mod tests {
             .spacecraft_by_id("placeholder")
             .expect("placeholder should exist")
             .trajectory()
+            .expect("placeholder trajectory should exist")
             .clone()
     }
 

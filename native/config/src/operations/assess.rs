@@ -17,7 +17,7 @@
 //! window epoch in the output is a simulation-relative second.
 
 use native_core::{
-    adcs::AocsSimulationService,
+    adcs::{AocsSimulationRequest, AocsSimulationResponse},
     analysis::{
         access::{AccessConfig, StateProvider},
         adcs::{
@@ -25,8 +25,19 @@ use native_core::{
             PayloadAssessmentService, ReferenceOrbitProvider,
         },
     },
-    dynamics::attitude::ReferenceOrbit,
-    runtime::{context::Context, validation::Validatable},
+    dynamics::{
+        attitude::ReferenceOrbit,
+        propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
+    },
+    mission::{
+        scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+        spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+    },
+    runtime::{context::Context, errors::LeibnizResult, validation::Validatable},
+    simulation::{
+        SimulatedObjectId, SimulatedSpacecraft, SimulationService, SimulationSpec,
+        SpacecraftComponentSpec,
+    },
 };
 use serde_json::{Value, json};
 
@@ -68,6 +79,51 @@ fn observer_orbit(lowered: &AssessLowered) -> Option<(ReferenceOrbit, f64)> {
     })
 }
 
+fn run_embedded_adcs_component(
+    request: AocsSimulationRequest,
+    ctx: Context<'_>,
+) -> LeibnizResult<AocsSimulationResponse> {
+    let t_start_s = request.t_start_s;
+    let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
+    let options = PropagationOptions::new(
+        vec![t_start_s, t_end_s],
+        request.integrator,
+        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        DiagnosticsOptions::default(),
+    )?;
+    let scenario = ScenarioSpec::new(
+        DynamicsSpec::TwoBody,
+        "J2000",
+        Some(t_start_s),
+        Some(BodyId::new("earth")?),
+        vec![BodyId::new("earth")?],
+        Vec::new(),
+    )?;
+    let spacecraft = Spacecraft::new(PhysicalProperties::new(1.0, 0.0, 0.0, 0.0)?)?;
+    let initial_state = SpacecraftState::translational(
+        TimeTag::EphemerisTime(t_start_s),
+        FrameSpec::physical("J2000"),
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+    )?;
+    let object = SimulatedSpacecraft::new(
+        SimulatedObjectId::new("assessed-spacecraft")?,
+        spacecraft,
+        initial_state,
+        vec![SpacecraftComponentSpec::adcs("adcs", request)?],
+    )?;
+    let spec = SimulationSpec::new(scenario, vec![object], options)?;
+    let run = SimulationService::run(spec, ctx)?;
+    run.spacecraft_by_id("assessed-spacecraft")
+        .and_then(|object| object.adcs())
+        .cloned()
+        .ok_or_else(|| {
+            native_core::runtime::errors::LeibnizError::runtime(
+                "assess-payload embedded ADCS component produced no ADCS output",
+            )
+        })
+}
+
 /// Run an `assess-payload` operation: lower the spec through the frozen
 /// schema, run the embedded simulation (which re-validates the request
 /// internally), and assess the payload metrics.
@@ -91,7 +147,7 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
         access,
     } = lowered;
 
-    let response = AocsSimulationService::simulate(simulate)
+    let response = run_embedded_adcs_component(simulate, ctx)
         .map_err(|e| CliError::from(e).at("/spec/simulate"))?;
 
     let access = match access {

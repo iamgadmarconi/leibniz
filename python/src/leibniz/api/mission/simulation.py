@@ -320,24 +320,41 @@ def _simulation_spec_json(
     )
 
 
-def _materialize_component_specs(
-    specs: Mapping[str, object],
+def _native_simulation_component(
+    component: Mapping[str, object],
     *,
     time_span: tuple[float, float],
-    label_prefix: str,
-    per_object_kwargs: Mapping[str, Mapping[str, object]] | None = None,
-) -> dict[str, str]:
-    materialized: dict[str, str] = {}
-    per_object_kwargs = per_object_kwargs or {}
-    for spacecraft_id, spec in specs.items():
-        spec_kwargs = {"time_span": time_span}
-        spec_kwargs.update(per_object_kwargs.get(spacecraft_id, {}))
-        materialized[spacecraft_id] = _simulation_spec_json(
-            spec,
-            label=f"{label_prefix} for {spacecraft_id}",
-            spec_kwargs=spec_kwargs,
-        )
-    return materialized
+    spacecraft_id: str,
+) -> object:
+    component_type = str(component.get("type", "")).strip().lower()
+    if not component_type:
+        raise ValueError("simulation component requires a non-empty 'type'")
+    component_id = component.get("id")
+    spec = component.get("spec")
+    spec_kwargs = {"time_span": time_span}
+    extra_kwargs = component.get("spec_kwargs")
+    if isinstance(extra_kwargs, Mapping):
+        spec_kwargs.update(extra_kwargs)
+    spec_json = _simulation_spec_json(
+        spec,
+        label=f"{component_type} component for {spacecraft_id}",
+        spec_kwargs=spec_kwargs,
+    )
+    return _native.SimulationComponent(
+        component_type,
+        None if component_id is None else str(component_id),
+        spec_json,
+        _native_maneuver_plan(component.get("maneuver_plan")),
+    )
+
+
+def _normalize_component_inputs(components: Sequence[object] | None) -> list[Mapping[str, object]]:
+    normalized: list[Mapping[str, object]] = []
+    for component in components or []:
+        if not isinstance(component, Mapping):
+            raise TypeError("simulation components must be mapping objects")
+        normalized.append(component)
+    return normalized
 
 
 def run_simulation(
@@ -353,32 +370,36 @@ def run_simulation(
     diagnostics: AccelerationDiagnosticsConfig | None = None,
     event: EventConfig | None = None,
     maneuver_plans: Mapping[str, object] | None = None,
-    adcs: Mapping[str, object] | None = None,
-    rpo: Mapping[str, object] | None = None,
+    components: Mapping[str, Sequence[object]] | None = None,
     max_threads: int | None = None,
 ) -> SimulationRun:
     """Run the unified spacecraft-centric simulation API."""
     normalized = _normalize_spacecraft_inputs(spacecraft)
     maneuver_plans = maneuver_plans or {}
-    adcs = adcs or {}
-    rpo = rpo or {}
-    component_spec_kwargs = {"time_span": time_span}
+    components = components or {}
     objects = [
         _native.SimulationSpacecraft(
             spacecraft_id,
             sc.to_native_spec(),
             state.to_native_state(),
-            _native_maneuver_plan(maneuver_plans.get(spacecraft_id)),
-            _simulation_spec_json(
-                adcs.get(spacecraft_id),
-                label=f"ADCS spec for {spacecraft_id}",
-                spec_kwargs=component_spec_kwargs,
-            ),
-            _simulation_spec_json(
-                rpo.get(spacecraft_id),
-                label=f"RPO spec for {spacecraft_id}",
-                spec_kwargs=component_spec_kwargs,
-            ),
+            [
+                _native.SimulationComponent(
+                    "trajectory",
+                    "trajectory",
+                    None,
+                    _native_maneuver_plan(maneuver_plans.get(spacecraft_id)),
+                ),
+                *[
+                    _native_simulation_component(
+                        component,
+                        time_span=time_span,
+                        spacecraft_id=spacecraft_id,
+                    )
+                    for component in _normalize_component_inputs(
+                        components.get(spacecraft_id)
+                    )
+                ],
+            ],
         )
         for spacecraft_id, sc, state in normalized
     ]
@@ -436,9 +457,7 @@ class Simulation:
         self._spacecraft: dict[str, Spacecraft] = {}
         self._states: dict[str, SpacecraftState] = {}
         self._planners: dict[str, Planner] = {}
-        self._adcs_specs: dict[str, object] = {}
-        self._rpo_specs: dict[str, object] = {}
-        self._rpo_run_options: dict[str, dict[str, object]] = {}
+        self._components: dict[str, list[Mapping[str, object]]] = {}
 
     @property
     def scenario(self) -> Scenario:
@@ -466,8 +485,7 @@ class Simulation:
         state: SpacecraftState,
         planner: Optional[Planner] = None,
         *,
-        adcs: object | None = None,
-        rpo: object | None = None,
+        components: Sequence[Mapping[str, object]] | None = None,
     ) -> "Simulation":
         if sc.name in self._spacecraft:
             raise ValueError(f"Spacecraft '{sc.name}' already in simulation.")
@@ -475,10 +493,7 @@ class Simulation:
         self._states[sc.name] = state
         if planner is not None:
             self._planners[sc.name] = planner
-        if adcs is not None:
-            self._adcs_specs[sc.name] = adcs
-        if rpo is not None:
-            self._rpo_specs[sc.name] = rpo
+        self._components[sc.name] = list(components or [])
         return self
 
     def add_spacecraft_many(
@@ -495,27 +510,23 @@ class Simulation:
         self._planners[spacecraft_name] = planner
         return self
 
-    def add_adcs(self, spacecraft_name: str, spec: object) -> "Simulation":
-        if spacecraft_name not in self._spacecraft:
-            raise ValueError(f"Spacecraft '{spacecraft_name}' not in simulation.")
-        self._adcs_specs[spacecraft_name] = spec
-        return self
-
-    def add_rpo(
+    def add_component(
         self,
         spacecraft_name: str,
+        component_type: str,
         spec: object,
         *,
-        seed: int = 0,
-        integrator: dict | None = None,
+        component_id: str | None = None,
+        spec_kwargs: Mapping[str, object] | None = None,
     ) -> "Simulation":
         if spacecraft_name not in self._spacecraft:
             raise ValueError(f"Spacecraft '{spacecraft_name}' not in simulation.")
-        self._rpo_specs[spacecraft_name] = spec
-        self._rpo_run_options[spacecraft_name] = {
-            "seed": seed,
-            "integrator": integrator,
-        }
+        self._components.setdefault(spacecraft_name, []).append({
+            "type": component_type,
+            "id": component_id,
+            "spec": spec,
+            "spec_kwargs": dict(spec_kwargs or {}),
+        })
         return self
 
     def get_spacecraft(self, name: str) -> Spacecraft:
@@ -542,17 +553,6 @@ class Simulation:
 
         names = list(self._spacecraft.keys())
         try:
-            adcs_specs = _materialize_component_specs(
-                self._adcs_specs,
-                time_span=time_span,
-                label_prefix="ADCS spec",
-            )
-            rpo_specs = _materialize_component_specs(
-                self._rpo_specs,
-                time_span=time_span,
-                label_prefix="RPO spec",
-                per_object_kwargs=self._rpo_run_options,
-            )
             return run_simulation(
                 self._scenario,
                 [(name, self._spacecraft[name], self._states[name]) for name in names],
@@ -567,8 +567,7 @@ class Simulation:
                     for name, planner in self._planners.items()
                     if planner.has_burns
                 },
-                adcs=adcs_specs,
-                rpo=rpo_specs,
+                components=self._components,
                 max_threads=max_threads,
             )
         except Exception as exc:

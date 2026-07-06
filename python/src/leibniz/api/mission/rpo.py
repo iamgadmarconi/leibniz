@@ -1,7 +1,7 @@
 """Closed-loop RPO component spec facade.
 
 Thin wrapper: builds the frozen RPO component JSON spec for
-``Simulation.add_rpo()``, executed only through ``Simulation.run()`` /
+``Simulation.add_component(..., "rpo", spec)`` or a component list passed to
 ``run_simulation()``.
 
 The frozen JSON schema home is ``native/config/src/dto/rpo.rs`` (the
@@ -533,7 +533,7 @@ class RpoSimulation:
             .phases([Phase("hold", HoldPoint([0, -0.5, 0], 600.0),
                            LvlhHold(), exit=[ElapsedInPhase(60.0)])])
         )
-        simulation.add_rpo("chaser", rpo)
+        simulation.add_component("chaser", "rpo", rpo)
         result = simulation.run(time_span=(0.0, 600.0))
     """
 

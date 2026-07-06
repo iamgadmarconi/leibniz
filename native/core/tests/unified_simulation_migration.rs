@@ -7,6 +7,7 @@ use native_core::{
     dynamics::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
         integrators::{IntegratorConfig, IntegratorMethod},
+        maneuvers::types::ManeuverPlan,
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
     },
     environment::{bodies::BodyRegistry, spice::SpiceBackend},
@@ -21,7 +22,10 @@ use native_core::{
         errors::{LeibnizError, LeibnizResult},
         rigid_body_layout::RigidBodyLayout,
     },
-    simulation::{SimulatedObjectId, SimulatedSpacecraft, SimulationService, SimulationSpec},
+    simulation::{
+        SimulatedObjectId, SimulatedSpacecraft, SimulationService, SimulationSpec,
+        SpacecraftComponentSpec,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -104,7 +108,15 @@ fn simulated_spacecraft(id: &str) -> LeibnizResult<SimulatedSpacecraft> {
         [0.0, 7.72585, 0.0],
     )?;
 
-    SimulatedSpacecraft::new(SimulatedObjectId::new(id)?, spacecraft, state)
+    SimulatedSpacecraft::new(
+        SimulatedObjectId::new(id)?,
+        spacecraft,
+        state,
+        vec![SpacecraftComponentSpec::trajectory(
+            "trajectory",
+            ManeuverPlan::default(),
+        )?],
+    )
 }
 
 fn adcs_request(tick_count: usize) -> LeibnizResult<AocsSimulationRequest> {
@@ -196,6 +208,7 @@ fn simulation_run_returns_outputs_lookup_by_spacecraft_id() -> LeibnizResult<()>
         run.spacecraft_by_id("sat-a")
             .expect("sat-a output should be keyed by id")
             .trajectory()
+            .expect("sat-a should include trajectory output")
             .n_points(),
         2
     );
@@ -207,7 +220,23 @@ fn simulation_run_returns_outputs_lookup_by_spacecraft_id() -> LeibnizResult<()>
 fn mixed_propagation_and_adcs_outputs_share_one_simulation_service() -> LeibnizResult<()> {
     let spec = SimulationSpec::new(
         earth_two_body_scenario()?,
-        vec![simulated_spacecraft("sat-adcs")?.with_adcs(adcs_request(60)?)?],
+        vec![SimulatedSpacecraft::new(
+            SimulatedObjectId::new("sat-adcs")?,
+            {
+                let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
+                Spacecraft::new(physical)?
+            },
+            SpacecraftState::translational(
+                TimeTag::EphemerisTime(0.0),
+                FrameSpec::physical("J2000"),
+                [6678.0, 0.0, 0.0],
+                [0.0, 7.72585, 0.0],
+            )?,
+            vec![
+                SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())?,
+                SpacecraftComponentSpec::adcs("adcs", adcs_request(60)?)?,
+            ],
+        )?],
         propagation_options()?,
     )?;
 
@@ -216,7 +245,13 @@ fn mixed_propagation_and_adcs_outputs_share_one_simulation_service() -> LeibnizR
         .spacecraft_by_id("sat-adcs")
         .expect("sat-adcs output should be keyed by id");
 
-    assert_eq!(spacecraft_run.trajectory().n_points(), 2);
+    assert_eq!(
+        spacecraft_run
+            .trajectory()
+            .expect("sat-adcs should include trajectory output")
+            .n_points(),
+        2
+    );
     let adcs = spacecraft_run
         .adcs()
         .expect("mixed propagation+ADCS run should carry ADCS output");

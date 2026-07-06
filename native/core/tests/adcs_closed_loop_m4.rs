@@ -13,9 +13,9 @@
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
-        ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
-        PdGains, SensorSuiteSpec, WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
+        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
+        SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     math::numerics::quaternion::{
@@ -24,6 +24,9 @@ use native_core::{
     mission::attitude::{MassProperties, ReactionWheelSpec},
     runtime::rigid_body_layout::RigidBodyLayout,
 };
+
+mod simulation_component_harness;
+use simulation_component_harness::simulate_adcs;
 
 // ---------------------------------------------------------------------------
 // Shared fixture (plan-frozen M4 closed-loop scenario)
@@ -165,7 +168,7 @@ fn rest_to_rest_request() -> AocsSimulationRequest {
 }
 
 fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
-    AocsSimulationService::simulate(request).expect("closed-loop simulation succeeds")
+    simulate_adcs(request).expect("closed-loop simulation succeeds")
 }
 
 /// Pointing error angle (rad) of `q` relative to `q_ref`.

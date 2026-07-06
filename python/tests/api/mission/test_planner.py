@@ -462,7 +462,10 @@ class TestPlannerToSimulation:
 
         assert hasattr(result["sat"], "trajectory")
         assert len(calls["spacecraft"]) == 1
-        assert isinstance(calls["spacecraft"][0].maneuver_plan, _native.PyManeuverPlan)
+        assert isinstance(
+            calls["spacecraft"][0].components[0].maneuver_plan,
+            _native.PyManeuverPlan,
+        )
 
     def test_add_command_accepts_native_canonical_command_objects(self):
         planner = Planner()

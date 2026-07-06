@@ -7,6 +7,7 @@ use native_core::{
     dynamics::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
         integrators::{IntegratorConfig, IntegratorMethod},
+        maneuvers::types::ManeuverPlan,
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
         rpo::{
             RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig, RpoExitRule,
@@ -29,6 +30,7 @@ use native_core::{
     },
     simulation::{
         SimulatedObjectId, SimulatedSpacecraft, SimulationRun, SimulationService, SimulationSpec,
+        SpacecraftComponentSpec,
     },
 };
 
@@ -115,6 +117,15 @@ fn simulated_spacecraft(
     radius_km: f64,
     speed_km_s: f64,
 ) -> LeibnizResult<SimulatedSpacecraft> {
+    simulated_spacecraft_with_components(id, radius_km, speed_km_s, vec![trajectory_component()?])
+}
+
+fn simulated_spacecraft_with_components(
+    id: &str,
+    radius_km: f64,
+    speed_km_s: f64,
+    components: Vec<SpacecraftComponentSpec>,
+) -> LeibnizResult<SimulatedSpacecraft> {
     let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
     let spacecraft = Spacecraft::new(physical)?;
     let state = SpacecraftState::translational(
@@ -124,7 +135,45 @@ fn simulated_spacecraft(
         [0.0, speed_km_s, 0.0],
     )?;
 
-    SimulatedSpacecraft::new(SimulatedObjectId::new(id)?, spacecraft, state)
+    SimulatedSpacecraft::new(SimulatedObjectId::new(id)?, spacecraft, state, components)
+}
+
+fn trajectory_component() -> LeibnizResult<SpacecraftComponentSpec> {
+    SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
+}
+
+fn adcs_spacecraft(
+    id: &str,
+    radius_km: f64,
+    speed_km_s: f64,
+    tick_count: usize,
+) -> LeibnizResult<SimulatedSpacecraft> {
+    simulated_spacecraft_with_components(
+        id,
+        radius_km,
+        speed_km_s,
+        vec![
+            trajectory_component()?,
+            SpacecraftComponentSpec::adcs("adcs", adcs_request(tick_count)?)?,
+        ],
+    )
+}
+
+fn rpo_spacecraft(
+    id: &str,
+    radius_km: f64,
+    speed_km_s: f64,
+    tick_count: usize,
+) -> LeibnizResult<SimulatedSpacecraft> {
+    simulated_spacecraft_with_components(
+        id,
+        radius_km,
+        speed_km_s,
+        vec![
+            trajectory_component()?,
+            SpacecraftComponentSpec::rpo("rpo", rpo_request(tick_count)?)?,
+        ],
+    )
 }
 
 fn independent_spacecraft_spec() -> LeibnizResult<Validated<SimulationSpec>> {
@@ -206,7 +255,7 @@ fn mixed_orbit_adcs_spec() -> LeibnizResult<Validated<SimulationSpec>> {
         earth_two_body_scenario()?,
         vec![
             simulated_spacecraft("sat-orbit", 6678.0, 7.72585)?,
-            simulated_spacecraft("sat-adcs", 6878.0, 7.61263)?.with_adcs(adcs_request(60)?)?,
+            adcs_spacecraft("sat-adcs", 6878.0, 7.61263, 60)?,
         ],
         propagation_options()?,
     )
@@ -309,7 +358,7 @@ fn mixed_orbit_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
         earth_two_body_scenario()?,
         vec![
             simulated_spacecraft("sat-orbit", 6678.0, 7.72585)?,
-            simulated_spacecraft("sat-rpo", 6878.0, 7.61263)?.with_rpo(rpo_request(30)?)?,
+            rpo_spacecraft("sat-rpo", 6878.0, 7.61263, 30)?,
         ],
         propagation_options()?,
     )
@@ -318,7 +367,7 @@ fn mixed_orbit_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
 fn mismatched_adcs_span_spec() -> LeibnizResult<Validated<SimulationSpec>> {
     SimulationSpec::new(
         earth_two_body_scenario()?,
-        vec![simulated_spacecraft("sat-adcs", 6878.0, 7.61263)?.with_adcs(adcs_request(2)?)?],
+        vec![adcs_spacecraft("sat-adcs", 6878.0, 7.61263, 2)?],
         propagation_options()?,
     )
 }
@@ -327,8 +376,8 @@ fn mismatched_component_control_grid_spec() -> LeibnizResult<Validated<Simulatio
     SimulationSpec::new(
         earth_two_body_scenario()?,
         vec![
-            simulated_spacecraft("sat-adcs", 6878.0, 7.61263)?.with_adcs(adcs_request(60)?)?,
-            simulated_spacecraft("sat-rpo", 7078.0, 7.50421)?.with_rpo(rpo_request(30)?)?,
+            adcs_spacecraft("sat-adcs", 6878.0, 7.61263, 60)?,
+            rpo_spacecraft("sat-rpo", 7078.0, 7.50421, 30)?,
         ],
         propagation_options()?,
     )
@@ -341,15 +390,18 @@ fn assert_ordered_ids_and_trajectories_match(left: &SimulationRun, right: &Simul
 
     for (left_run, right_run) in left_runs.iter().zip(right_runs) {
         assert_eq!(left_run.id().as_str(), right_run.id().as_str());
+        let left_trajectory = left_run
+            .trajectory()
+            .expect("left run should include trajectory output");
+        let right_trajectory = right_run
+            .trajectory()
+            .expect("right run should include trajectory output");
+        assert_eq!(left_trajectory.times(), right_trajectory.times());
         assert_eq!(
-            left_run.trajectory().times(),
-            right_run.trajectory().times()
+            left_trajectory.states_flat(),
+            right_trajectory.states_flat()
         );
-        assert_eq!(
-            left_run.trajectory().states_flat(),
-            right_run.trajectory().states_flat()
-        );
-        assert_eq!(left_run.trajectory().dim(), right_run.trajectory().dim());
+        assert_eq!(left_trajectory.dim(), right_trajectory.dim());
     }
 }
 
@@ -451,7 +503,13 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_adcs() ->
     let adcs_run = run
         .spacecraft_by_id("sat-adcs")
         .expect("sat-adcs result should be addressable by id");
-    assert_eq!(adcs_run.trajectory().n_points(), 2);
+    assert_eq!(
+        adcs_run
+            .trajectory()
+            .expect("sat-adcs should include trajectory output")
+            .n_points(),
+        2
+    );
     let adcs = adcs_run
         .adcs()
         .expect("mixed orbit+ADCS spacecraft should carry ADCS output");
@@ -483,7 +541,13 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
     let rpo_run = sequential
         .spacecraft_by_id("sat-rpo")
         .expect("sat-rpo result should be addressable by id");
-    assert_eq!(rpo_run.trajectory().n_points(), 2);
+    assert_eq!(
+        rpo_run
+            .trajectory()
+            .expect("sat-rpo should include trajectory output")
+            .n_points(),
+        2
+    );
     let rpo = rpo_run
         .rpo()
         .expect("mixed orbit+RPO spacecraft should carry RPO output");

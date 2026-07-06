@@ -1,0 +1,188 @@
+//! Component contracts for the spacecraft-centered simulation kernel.
+//!
+//! Components are the only executable domain units inside the kernel. They
+//! declare the state channels they read and write so scheduling stays explicit
+//! and cross-domain coupling does not become hidden service-to-service calls.
+
+use super::{state::ObjectStateStore, unit_of_work::StateUnitOfWork};
+use crate::runtime::errors::LeibnizResult;
+
+/// Stable component family understood by the kernel scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ComponentKind {
+    /// Translational state propagation and maneuver execution.
+    Trajectory,
+    /// Closed-loop attitude determination and control.
+    Adcs,
+    /// Rendezvous/proximity guidance and relative navigation.
+    Rpo,
+    /// Stateful communication terminal behavior.
+    CommsTerminal,
+    /// Post-run or sampled visualization trace producer.
+    Trace,
+    /// Domain extension not modeled by a built-in kind.
+    Extension,
+}
+
+impl ComponentKind {
+    /// Stable serialized component key.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trajectory => "trajectory",
+            Self::Adcs => "adcs",
+            Self::Rpo => "rpo",
+            Self::CommsTerminal => "comms_terminal",
+            Self::Trace => "trace",
+            Self::Extension => "extension",
+        }
+    }
+}
+
+/// Scheduler phase used for deterministic in-lane ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SimulationPhase {
+    /// Environment and shared ephemeris updates.
+    Environment,
+    /// Translational dynamics and maneuver propagation.
+    Trajectory,
+    /// Attitude truth dynamics.
+    AttitudeTruth,
+    /// Sensor measurement generation.
+    Sensor,
+    /// Navigation or attitude estimation.
+    Estimation,
+    /// Guidance law updates.
+    Guidance,
+    /// Controller update.
+    Control,
+    /// Actuator realization.
+    Actuation,
+    /// Power accounting.
+    Power,
+    /// Payload state updates.
+    Payload,
+    /// Communication terminal state updates.
+    CommsTerminal,
+    /// Trace capture.
+    Trace,
+}
+
+/// Typed object-state channel advertised by component contracts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StateChannel {
+    /// Translational trajectory/state history.
+    Trajectory,
+    /// Maneuver execution metadata.
+    Maneuver,
+    /// Attitude truth or ADCS telemetry.
+    Attitude,
+    /// Relative navigation/RPO telemetry.
+    RelativeMotion,
+    /// Power state.
+    Power,
+    /// Communication terminal state.
+    Comms,
+    /// Payload state.
+    Payload,
+    /// Events emitted during execution.
+    Events,
+    /// Diagnostics and execution metadata.
+    Diagnostics,
+    /// Visualization trace records.
+    Trace,
+}
+
+/// Execution metadata declared by every kernel component.
+#[derive(Debug, Clone)]
+pub struct ComponentContract {
+    id: String,
+    kind: ComponentKind,
+    phase: SimulationPhase,
+    cadence: ComponentCadence,
+    reads: Vec<StateChannel>,
+    writes: Vec<StateChannel>,
+}
+
+impl ComponentContract {
+    /// Build a component contract.
+    pub fn new(
+        id: impl Into<String>,
+        kind: ComponentKind,
+        phase: SimulationPhase,
+        cadence: ComponentCadence,
+        reads: Vec<StateChannel>,
+        writes: Vec<StateChannel>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            phase,
+            cadence,
+            reads,
+            writes,
+        }
+    }
+
+    /// Stable component id within one object lane.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Component family.
+    pub fn kind(&self) -> ComponentKind {
+        self.kind
+    }
+
+    /// Scheduler phase.
+    pub fn phase(&self) -> SimulationPhase {
+        self.phase
+    }
+
+    /// Component cadence declaration.
+    pub fn cadence(&self) -> ComponentCadence {
+        self.cadence
+    }
+
+    /// State channels read by the component.
+    pub fn reads(&self) -> &[StateChannel] {
+        &self.reads
+    }
+
+    /// State channels written by the component.
+    pub fn writes(&self) -> &[StateChannel] {
+        &self.writes
+    }
+}
+
+/// Component cadence relative to the simulation time authority.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ComponentCadence {
+    /// Component materializes during finalization.
+    Finalize,
+    /// Component runs once per kernel control tick.
+    ControlTick { dt_s: f64, tick_count: usize },
+    /// Component observes output samples only.
+    OutputSample,
+}
+
+/// Executable simulation component.
+pub trait SimulationComponent: Send {
+    /// Static scheduler contract for this component.
+    fn contract(&self) -> &ComponentContract;
+
+    /// Advance one kernel control tick and stage any state updates.
+    fn tick(
+        &mut self,
+        _state: &ObjectStateStore,
+        _writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<bool> {
+        Ok(false)
+    }
+
+    /// Finalize this component and stage final state/output writes.
+    fn finalize(
+        &mut self,
+        state: &ObjectStateStore,
+        writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<()>;
+}

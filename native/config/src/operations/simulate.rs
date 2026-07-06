@@ -82,7 +82,10 @@ pub fn example() -> Value {
                             "position_km": [6678.0, 0.0, 0.0],
                             "velocity_kms": [0.0, 7.72585, 0.0]
                         }
-                    }
+                    },
+                    "components": [
+                        { "type": "trajectory" }
+                    ]
                 },
                 {
                     "id": "target",
@@ -100,7 +103,10 @@ pub fn example() -> Value {
                             "position_km": [6878.0, 0.0, 0.0],
                             "velocity_kms": [0.0, 7.61268, 0.0]
                         }
-                    }
+                    },
+                    "components": [
+                        { "type": "trajectory" }
+                    ]
                 }
             ],
             "options": {
@@ -203,13 +209,19 @@ mod tests {
                 "id": "adcs-sat",
                 "spacecraft": adcs_spacecraft,
                 "initial_state": initial_state.clone(),
-                "adcs": adcs
+                "components": [
+                    { "type": "trajectory" },
+                    { "type": "adcs", "spec": adcs }
+                ]
             },
             {
                 "id": "rpo-chaser",
                 "spacecraft": rpo_spacecraft,
                 "initial_state": initial_state,
-                "rpo": rpo
+                "components": [
+                    { "type": "trajectory" },
+                    { "type": "rpo", "spec": rpo }
+                ]
             }
         ]);
         spec["options"]["t_eval_s"] = json!([0.0, 6.0]);
@@ -251,10 +263,13 @@ mod tests {
     #[test]
     fn validate_accepts_per_spacecraft_maneuver_plan() {
         let mut spec = example_spec();
-        spec["spacecraft"][0]["maneuvers"] = json!({
-            "commands": [
-                { "type": "impulsive", "epoch_s": 100.0, "delta_v_kms": [0.0, 0.01, 0.0] }
-            ]
+        spec["spacecraft"][0]["components"][0] = json!({
+            "type": "trajectory",
+            "maneuvers": {
+                "commands": [
+                    { "type": "impulsive", "epoch_s": 100.0, "delta_v_kms": [0.0, 0.01, 0.0] }
+                ]
+            }
         });
 
         validate(spec).expect("per-spacecraft maneuver plan should validate");
@@ -263,13 +278,13 @@ mod tests {
     #[test]
     fn embedded_adcs_component_errors_keep_component_paths() {
         let mut spec = mixed_component_spec();
-        spec["spacecraft"][0]["adcs"]["truth"]["reference_orbit"]["r0_km"] =
+        spec["spacecraft"][0]["components"][1]["spec"]["truth"]["reference_orbit"]["r0_km"] =
             json!([0.0, 0.0, 0.0]);
 
         let err = validate(spec).expect_err("bad embedded ADCS truth should fail");
         assert_eq!(
             err.path.as_deref(),
-            Some("/spec/spacecraft/0/adcs/truth"),
+            Some("/spec/spacecraft/0/components/1/spec/truth"),
             "embedded component path should be rebased: {err}"
         );
     }
@@ -307,10 +322,7 @@ mod tests {
         assert!(output.json["spacecraft"][1]["rpo"].is_object());
         assert!(output.json["spacecraft"][0]["components"]["adcs"].is_object());
         assert!(output.json["spacecraft"][1]["components"]["rpo"].is_object());
-        assert_eq!(
-            output.json["spacecraft"][0]["adcs"]["tick_count"],
-            json!(3)
-        );
+        assert_eq!(output.json["spacecraft"][0]["adcs"]["tick_count"], json!(3));
         assert_eq!(
             output.json["spacecraft"][1]["rpo"]["outcome"],
             json!("span_complete")
@@ -318,15 +330,13 @@ mod tests {
 
         let rows = output.rows.expect("simulate emits mixed rows");
         assert!(
-            rows.iter().any(|row| {
-                row["spacecraft_id"] == "adcs-sat" && row["component"] == "adcs"
-            }),
+            rows.iter()
+                .any(|row| { row["spacecraft_id"] == "adcs-sat" && row["component"] == "adcs" }),
             "ADCS component rows should be labeled by spacecraft"
         );
         assert!(
-            rows.iter().any(|row| {
-                row["spacecraft_id"] == "rpo-chaser" && row["component"] == "rpo"
-            }),
+            rows.iter()
+                .any(|row| { row["spacecraft_id"] == "rpo-chaser" && row["component"] == "rpo" }),
             "RPO component rows should be labeled by spacecraft"
         );
     }

@@ -856,8 +856,8 @@ fn exit_rule_into_core(dto: &ExitRuleDto) -> RpoExitRule {
 /// [`RpoSimulationRequest`].
 ///
 /// Lowering only: the request's own `Validatable::validate` runs in the
-/// operation's validate/run paths (`RpoSimulationService::simulate`
-/// re-validates internally).
+/// operation's validate/run paths; the unified simulation engine revalidates
+/// the RPO component request while preparing its lane.
 pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationRequest, CliError> {
     // ── Target ──
     let attitude =

@@ -280,16 +280,16 @@ pub enum GuidanceModeConfig {
     Detumble,
     /// RPO mode (M9): point `boresight_b` at the target's center of mass,
     /// `secondary_b` resolving roll. Requires the [`GuidanceContext`]
-    /// target slot; `simulate-adcs` never populates it, so resolving this
-    /// mode there fails at guidance resolve.
+    /// target slot; ADCS-only component runs never populate it, so resolving
+    /// this mode there fails at guidance resolve.
     TargetPointing {
         boresight_b: [f64; 3],
         secondary_b: [f64; 3],
     },
     /// RPO mode (M9): align the chaser docking axis with the target
-    /// docking port. Requires the [`GuidanceContext`] target slot;
-    /// `simulate-adcs` never populates it, so resolving this mode there
-    /// fails at guidance resolve.
+    /// docking port. Requires the [`GuidanceContext`] target slot; ADCS-only
+    /// component runs never populate it, so resolving this mode there fails at
+    /// guidance resolve.
     PortAlignment {
         chaser_boresight_b: [f64; 3],
         chaser_reference_b: [f64; 3],

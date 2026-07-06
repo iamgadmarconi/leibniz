@@ -145,8 +145,7 @@ def test_simulation_run_returns_outputs_keyed_by_spacecraft_id(monkeypatch):
         diagnostics=None,
         event=None,
         maneuver_plans=None,
-        adcs=None,
-        rpo=None,
+        components=None,
         max_threads=None,
     ):
         return _simulation_run(spacecraft, num_points=num_points)
@@ -171,5 +170,5 @@ def test_comms_simulation_surfaces_are_retired():
     assert not hasattr(_native, "simulate_comms_network")
 
 
-def test_python_facade_has_mixed_propagation_adcs_hook():
-    assert hasattr(Simulation, "add_adcs")
+def test_python_facade_has_component_hook():
+    assert hasattr(Simulation, "add_component")

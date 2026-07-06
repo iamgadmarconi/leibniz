@@ -5,13 +5,19 @@
 //! [`SimulationRun`] with per-object telemetry. Execution is owned by the
 //! engine module, which builds object lanes over one shared simulation clock.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 pub mod comms;
 pub mod engine;
+pub mod kernel;
 pub use comms::SimulationRunCommsAdapter;
-pub use engine::{
-    ObjectStateStore, SimulationClock, SimulationComponent, SimulationEngine, SpacecraftLane,
+pub use engine::{SimulationClock, SimulationEngine, SpacecraftLane};
+pub use kernel::{
+    ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ObjectStateStore,
+    SimulationComponent, SimulationPhase, StateChannel, StateUnitOfWork,
 };
 
 use crate::{
@@ -66,9 +72,7 @@ pub struct SimulatedSpacecraft {
     id: SimulatedObjectId,
     spacecraft: Spacecraft,
     initial_state: SpacecraftState,
-    maneuver_plan: ManeuverPlan,
-    adcs: Option<AocsSimulationRequest>,
-    rpo: Option<RpoSimulationRequest>,
+    components: Vec<SpacecraftComponentSpec>,
 }
 
 impl SimulatedSpacecraft {
@@ -77,41 +81,16 @@ impl SimulatedSpacecraft {
         id: SimulatedObjectId,
         spacecraft: Spacecraft,
         initial_state: SpacecraftState,
+        components: Vec<SpacecraftComponentSpec>,
     ) -> LeibnizResult<Self> {
         let object = Self {
             id,
             spacecraft,
             initial_state,
-            maneuver_plan: ManeuverPlan::default(),
-            adcs: None,
-            rpo: None,
+            components,
         };
         object.validate()?;
         Ok(object)
-    }
-
-    /// Attach an executable maneuver plan to this spacecraft's propagation.
-    pub fn with_maneuver_plan(mut self, maneuver_plan: ManeuverPlan) -> LeibnizResult<Self> {
-        maneuver_plan.clone().validate()?;
-        self.maneuver_plan = maneuver_plan;
-        self.validate()?;
-        Ok(self)
-    }
-
-    /// Attach a closed-loop ADCS/AOCS simulation to this spacecraft.
-    pub fn with_adcs(mut self, request: AocsSimulationRequest) -> LeibnizResult<Self> {
-        request.clone().validate()?;
-        self.adcs = Some(request);
-        self.validate()?;
-        Ok(self)
-    }
-
-    /// Attach a closed-loop RPO/guidance simulation to this spacecraft.
-    pub fn with_rpo(mut self, request: RpoSimulationRequest) -> LeibnizResult<Self> {
-        request.clone().validate()?;
-        self.rpo = Some(request);
-        self.validate()?;
-        Ok(self)
     }
 
     /// Stable object id.
@@ -129,30 +108,40 @@ impl SimulatedSpacecraft {
         &self.initial_state
     }
 
-    /// Maneuver plan executed during propagation for this spacecraft.
-    pub fn maneuver_plan(&self) -> &ManeuverPlan {
-        &self.maneuver_plan
-    }
-
-    /// ADCS/AOCS subsystem request, when this object includes attitude simulation.
-    pub fn adcs(&self) -> Option<&AocsSimulationRequest> {
-        self.adcs.as_ref()
-    }
-
-    /// RPO/guidance subsystem request, when this object includes RPO simulation.
-    pub fn rpo(&self) -> Option<&RpoSimulationRequest> {
-        self.rpo.as_ref()
+    /// Components attached to this spacecraft lane.
+    pub fn components(&self) -> &[SpacecraftComponentSpec] {
+        &self.components
     }
 
     fn validate(&self) -> LeibnizResult<()> {
         self.spacecraft.validate()?;
         self.initial_state.validate()?;
-        self.maneuver_plan.clone().validate()?;
-        if let Some(adcs) = &self.adcs {
-            adcs.clone().validate()?;
+        if self.components.is_empty() {
+            return Err(LeibnizError::validation(format!(
+                "simulation spacecraft '{}' requires at least one component",
+                self.id.as_str()
+            )));
         }
-        if let Some(rpo) = &self.rpo {
-            rpo.clone().validate()?;
+        let mut ids = HashSet::with_capacity(self.components.len());
+        let mut trajectory_count = 0_usize;
+        for component in &self.components {
+            component.validate()?;
+            if !ids.insert(component.id()) {
+                return Err(LeibnizError::validation(format!(
+                    "simulation spacecraft '{}' has duplicate component id '{}'",
+                    self.id.as_str(),
+                    component.id()
+                )));
+            }
+            if component.kind() == ComponentKind::Trajectory {
+                trajectory_count += 1;
+            }
+        }
+        if trajectory_count > 1 {
+            return Err(LeibnizError::validation(format!(
+                "simulation spacecraft '{}' accepts at most one trajectory component, got {trajectory_count}",
+                self.id.as_str()
+            )));
         }
         Ok(())
     }
@@ -163,18 +152,106 @@ impl SimulatedSpacecraft {
         SimulatedObjectId,
         Spacecraft,
         SpacecraftState,
-        ManeuverPlan,
-        Option<AocsSimulationRequest>,
-        Option<RpoSimulationRequest>,
+        Vec<SpacecraftComponentSpec>,
     ) {
         (
             self.id,
             self.spacecraft,
             self.initial_state,
-            self.maneuver_plan,
-            self.adcs,
-            self.rpo,
+            self.components,
         )
+    }
+}
+
+/// Executable component configuration attached to one spacecraft lane.
+#[derive(Debug, Clone)]
+pub struct SpacecraftComponentSpec {
+    id: String,
+    config: SpacecraftComponentConfig,
+}
+
+impl SpacecraftComponentSpec {
+    /// Build a trajectory component with an optional maneuver plan.
+    pub fn trajectory(id: impl Into<String>, maneuver_plan: ManeuverPlan) -> LeibnizResult<Self> {
+        Self::new(id, SpacecraftComponentConfig::Trajectory { maneuver_plan })
+    }
+
+    /// Build an ADCS component.
+    pub fn adcs(id: impl Into<String>, request: AocsSimulationRequest) -> LeibnizResult<Self> {
+        Self::new(id, SpacecraftComponentConfig::Adcs(request))
+    }
+
+    /// Build an RPO/guidance component.
+    pub fn rpo(id: impl Into<String>, request: RpoSimulationRequest) -> LeibnizResult<Self> {
+        Self::new(id, SpacecraftComponentConfig::Rpo(request))
+    }
+
+    /// Build a component from a validated config payload.
+    pub fn new(id: impl Into<String>, config: SpacecraftComponentConfig) -> LeibnizResult<Self> {
+        let component = Self {
+            id: id.into().trim().to_string(),
+            config,
+        };
+        component.validate()?;
+        Ok(component)
+    }
+
+    /// Stable component id within its spacecraft lane.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Component family.
+    pub fn kind(&self) -> ComponentKind {
+        self.config.kind()
+    }
+
+    /// Component payload.
+    pub fn config(&self) -> &SpacecraftComponentConfig {
+        &self.config
+    }
+
+    fn into_parts(self) -> (String, SpacecraftComponentConfig) {
+        (self.id, self.config)
+    }
+
+    fn validate(&self) -> LeibnizResult<()> {
+        if self.id.is_empty() {
+            return Err(LeibnizError::validation(
+                "simulation component id must be non-empty",
+            ));
+        }
+        self.config.validate()
+    }
+}
+
+/// Domain payload for one executable spacecraft component.
+#[derive(Debug, Clone)]
+pub enum SpacecraftComponentConfig {
+    /// Translational propagation component.
+    Trajectory { maneuver_plan: ManeuverPlan },
+    /// ADCS/AOCS component.
+    Adcs(AocsSimulationRequest),
+    /// RPO/guidance component.
+    Rpo(RpoSimulationRequest),
+}
+
+impl SpacecraftComponentConfig {
+    /// Component family.
+    pub fn kind(&self) -> ComponentKind {
+        match self {
+            Self::Trajectory { .. } => ComponentKind::Trajectory,
+            Self::Adcs(_) => ComponentKind::Adcs,
+            Self::Rpo(_) => ComponentKind::Rpo,
+        }
+    }
+
+    fn validate(&self) -> LeibnizResult<()> {
+        match self {
+            Self::Trajectory { maneuver_plan } => maneuver_plan.clone().validate().map(|_| ()),
+            Self::Adcs(request) => request.clone().validate().map(|_| ()),
+            Self::Rpo(request) => request.clone().validate().map(|_| ()),
+        }
     }
 }
 
@@ -255,14 +332,13 @@ impl Validatable for SimulationSpec {
 #[derive(Debug, Clone)]
 pub struct SpacecraftRun {
     id: SimulatedObjectId,
-    trajectory: Trajectory,
+    trajectory: Option<Trajectory>,
     event: Option<EventOutcome>,
     maneuver_report: Option<ManeuverExecutionReport>,
     accel_diagnostics: Option<AccelDiagnostics>,
     provider_cache_stats: Option<ProviderCacheStats>,
     egm_cache_stats: Option<CacheStats>,
-    adcs: Option<AocsSimulationResponse>,
-    rpo: Option<RpoSimulationResponse>,
+    components: BTreeMap<String, ComponentOutput>,
 }
 
 impl SpacecraftRun {
@@ -271,9 +347,10 @@ impl SpacecraftRun {
         &self.id
     }
 
-    /// Propagated state trajectory for this object.
-    pub fn trajectory(&self) -> &Trajectory {
-        &self.trajectory
+    /// Propagated state trajectory for this object, when a trajectory
+    /// component was attached.
+    pub fn trajectory(&self) -> Option<&Trajectory> {
+        self.trajectory.as_ref()
     }
 
     /// Propagation event for this object, when event detection was requested
@@ -304,12 +381,28 @@ impl SpacecraftRun {
 
     /// ADCS/AOCS telemetry for this object, when requested.
     pub fn adcs(&self) -> Option<&AocsSimulationResponse> {
-        self.adcs.as_ref()
+        self.components.values().find_map(|output| match output {
+            ComponentOutput::Adcs(response) => Some(response),
+            _ => None,
+        })
     }
 
     /// RPO/guidance telemetry for this object, when requested.
     pub fn rpo(&self) -> Option<&RpoSimulationResponse> {
-        self.rpo.as_ref()
+        self.components.values().find_map(|output| match output {
+            ComponentOutput::Rpo(response) => Some(response),
+            _ => None,
+        })
+    }
+
+    /// Component outputs keyed by component id.
+    pub fn components(&self) -> &BTreeMap<String, ComponentOutput> {
+        &self.components
+    }
+
+    /// Lookup one component output by id.
+    pub fn component(&self, id: &str) -> Option<&ComponentOutput> {
+        self.components.get(id)
     }
 }
 
@@ -466,7 +559,10 @@ mod tests {
         .expect("options should validate")
     }
 
-    fn spacecraft(id: &str) -> SimulatedSpacecraft {
+    fn spacecraft_with_components(
+        id: &str,
+        components: Vec<SpacecraftComponentSpec>,
+    ) -> SimulatedSpacecraft {
         let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
             .expect("physical properties should validate");
         let spacecraft = Spacecraft::new(physical).expect("spacecraft should validate");
@@ -481,8 +577,19 @@ mod tests {
             SimulatedObjectId::new(id).expect("id should validate"),
             spacecraft,
             state,
+            components,
         )
         .expect("simulated spacecraft should validate")
+    }
+
+    fn spacecraft(id: &str) -> SimulatedSpacecraft {
+        spacecraft_with_components(
+            id,
+            vec![
+                SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
+                    .expect("trajectory component should validate"),
+            ],
+        )
     }
 
     fn adcs_request(tick_count: usize) -> AocsSimulationRequest {
@@ -595,18 +702,28 @@ mod tests {
         let sat_1 = run
             .spacecraft_by_id("sat-1")
             .expect("sat-1 result should be present");
-        assert_eq!(sat_1.trajectory().n_points(), 2);
+        assert_eq!(
+            sat_1
+                .trajectory()
+                .expect("sat-1 should include trajectory output")
+                .n_points(),
+            2
+        );
     }
 
     #[test]
     fn simulation_service_returns_propagation_and_adcs_outputs_under_one_object_id() {
         let spec = SimulationSpec::new(
             earth_two_body_scenario(),
-            vec![
-                spacecraft("sat-1")
-                    .with_adcs(adcs_request(60))
-                    .expect("adcs request should attach"),
-            ],
+            vec![spacecraft_with_components(
+                "sat-1",
+                vec![
+                    SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
+                        .expect("trajectory component should validate"),
+                    SpacecraftComponentSpec::adcs("adcs", adcs_request(60))
+                        .expect("adcs component should validate"),
+                ],
+            )],
             options(),
         )
         .expect("simulation spec should validate");
@@ -619,8 +736,45 @@ mod tests {
         let sat_1 = run
             .spacecraft_by_id("sat-1")
             .expect("sat-1 result should be present");
-        assert_eq!(sat_1.trajectory().n_points(), 2);
+        assert_eq!(
+            sat_1
+                .trajectory()
+                .expect("sat-1 should include trajectory output")
+                .n_points(),
+            2
+        );
         let adcs = sat_1.adcs().expect("sat-1 should include ADCS output");
+        assert_eq!(adcs.telemetry.len(), 61);
+        assert_eq!(adcs.nav.times_s.len(), 60);
+    }
+
+    #[test]
+    fn simulation_service_returns_component_outputs_without_forcing_trajectory() {
+        let spec = SimulationSpec::new(
+            earth_two_body_scenario(),
+            vec![spacecraft_with_components(
+                "sat-adcs-only",
+                vec![
+                    SpacecraftComponentSpec::adcs("adcs", adcs_request(60))
+                        .expect("adcs component should validate"),
+                ],
+            )],
+            options(),
+        )
+        .expect("simulation spec should validate");
+
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let run = SimulationService::run(spec, ctx).expect("adcs-only simulation should run");
+
+        let sat = run
+            .spacecraft_by_id("sat-adcs-only")
+            .expect("sat-adcs-only result should be present");
+        assert!(sat.trajectory().is_none());
+        let adcs = sat
+            .adcs()
+            .expect("sat-adcs-only should include ADCS output");
         assert_eq!(adcs.telemetry.len(), 61);
         assert_eq!(adcs.nav.times_s.len(), 60);
     }
@@ -629,11 +783,13 @@ mod tests {
     fn simulation_service_executes_per_spacecraft_maneuver_plan() {
         let spec = SimulationSpec::new(
             earth_two_body_scenario(),
-            vec![
-                spacecraft("sat-burn")
-                    .with_maneuver_plan(maneuver_plan())
-                    .expect("maneuver plan should attach"),
-            ],
+            vec![spacecraft_with_components(
+                "sat-burn",
+                vec![
+                    SpacecraftComponentSpec::trajectory("trajectory", maneuver_plan())
+                        .expect("trajectory component should validate"),
+                ],
+            )],
             options(),
         )
         .expect("simulation spec should validate");
@@ -649,7 +805,12 @@ mod tests {
         let report = sat
             .maneuver_report()
             .expect("maneuver report should be attached to spacecraft result");
-        assert_eq!(sat.trajectory().n_points(), 2);
+        assert_eq!(
+            sat.trajectory()
+                .expect("sat-burn should include trajectory output")
+                .n_points(),
+            2
+        );
         assert_eq!(report.outcomes.len(), 1);
         assert!(report.executed_delta_v_mps > 0.0);
     }

@@ -1474,8 +1474,8 @@ pub(crate) fn wheel_gimbal_u8_guard(
 /// [`AdcsSimulationDto`].
 ///
 /// Lowering only: the request's own `Validatable::validate` runs in the
-/// operation's validate/run paths (`AocsSimulationService::simulate`
-/// re-validates internally).
+/// operation's validate/run paths; the unified simulation engine revalidates
+/// the ADCS component request while preparing its lane.
 pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationRequest, CliError> {
     // The spacecraft's physical properties lower through the core validated
     // constructor exactly as the unified simulation spacecraft lowering does:

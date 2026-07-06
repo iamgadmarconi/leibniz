@@ -44,15 +44,40 @@ pub struct SimulatedSpacecraftDto {
     pub spacecraft: SpacecraftDto,
     /// Initial state for this spacecraft.
     pub initial_state: SpacecraftStateDto,
-    /// Optional maneuver plan applied during this spacecraft's propagation.
-    #[serde(default)]
-    pub maneuvers: Option<ManeuverPlanDto>,
-    /// Optional ADCS/AOCS component executed in this spacecraft lane.
-    #[serde(default)]
-    pub adcs: Option<AdcsComponentDto>,
-    /// Optional RPO/guidance component executed in this spacecraft lane.
-    #[serde(default)]
-    pub rpo: Option<RpoComponentDto>,
+    /// Executable components attached to this spacecraft lane.
+    pub components: Vec<SimulationComponentDto>,
+}
+
+/// Executable component entry inside a spacecraft lane.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SimulationComponentDto {
+    /// Translational propagation component.
+    Trajectory {
+        /// Stable component id; defaults to `trajectory` when omitted.
+        #[serde(default)]
+        id: Option<String>,
+        /// Optional maneuver plan applied by this trajectory component.
+        #[serde(default)]
+        maneuvers: Option<ManeuverPlanDto>,
+    },
+    /// ADCS/AOCS component.
+    Adcs {
+        /// Stable component id; defaults to `adcs` when omitted.
+        #[serde(default)]
+        id: Option<String>,
+        /// ADCS component payload.
+        spec: AdcsComponentDto,
+    },
+    /// RPO/guidance component.
+    Rpo {
+        /// Stable component id; defaults to `rpo` when omitted.
+        #[serde(default)]
+        id: Option<String>,
+        /// RPO component payload.
+        spec: RpoComponentDto,
+    },
 }
 
 /// Options accepted by the unified `simulate` operation.

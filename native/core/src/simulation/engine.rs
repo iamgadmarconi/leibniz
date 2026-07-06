@@ -9,18 +9,27 @@ use std::{sync::Arc, time::Instant};
 
 use rayon::prelude::*;
 
-use super::{SimulatedObjectId, SimulationRun, SimulationSpec, SpacecraftRun};
+use super::{
+    SimulatedObjectId, SimulationRun, SimulationSpec, SpacecraftComponentConfig, SpacecraftRun,
+    kernel::{
+        ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ObjectStateStore,
+        SimulationComponent, SimulationPhase, StateChannel, StateUnitOfWork,
+    },
+};
 use crate::{
-    adcs::{AocsLaneRuntime, AocsSimulationRequest, AocsSimulationService},
+    adcs::{
+        AocsSimulationRequest,
+        simulation::{AocsComponentCompiler, AocsLaneRuntime},
+    },
     dynamics::{
-        dynamics::{cache::CacheStats, perturbations::diagnostics::AccelDiagnostics, providers::ProviderCacheStats},
         maneuvers::types::ManeuverPlan,
         propagation::{
-            service::EventOutcome, PreparedPropagation, PropagationOptions, PropagationRequest,
-            PropagationService,
+            PreparedPropagation, PropagationOptions, PropagationRequest, PropagationService,
         },
-        rpo::{RpoLaneRuntime, RpoSimulationRequest, RpoSimulationService},
-        trajectory::Trajectory,
+        rpo::{
+            RpoSimulationRequest,
+            simulation::{RpoComponentCompiler, RpoLaneRuntime},
+        },
     },
     mission::{
         scenario::ScenarioSpec,
@@ -60,25 +69,30 @@ impl SimulationClock {
         let samples_s: Arc<[f64]> = Arc::from(options.t_eval.clone().into_boxed_slice());
         let mut control_grid: Option<ComponentClock> = None;
         for object in spacecraft {
-            if let Some(request) = object.adcs() {
-                record_component_clock(
-                    &mut control_grid,
-                    "ADCS",
-                    request.t_start_s,
-                    request.control_dt_s,
-                    request.tick_count,
-                    &samples_s,
-                )?;
-            }
-            if let Some(request) = object.rpo() {
-                record_component_clock(
-                    &mut control_grid,
-                    "RPO",
-                    request.t_start_s,
-                    request.control_dt_s,
-                    request.tick_count,
-                    &samples_s,
-                )?;
+            for component in object.components() {
+                match component.config() {
+                    SpacecraftComponentConfig::Adcs(request) => {
+                        record_component_clock(
+                            &mut control_grid,
+                            component.id(),
+                            request.t_start_s,
+                            request.control_dt_s,
+                            request.tick_count,
+                            &samples_s,
+                        )?;
+                    }
+                    SpacecraftComponentConfig::Rpo(request) => {
+                        record_component_clock(
+                            &mut control_grid,
+                            component.id(),
+                            request.t_start_s,
+                            request.control_dt_s,
+                            request.tick_count,
+                            &samples_s,
+                        )?;
+                    }
+                    SpacecraftComponentConfig::Trajectory { .. } => {}
+                }
             }
         }
         let (control_dt_s, control_tick_count) = match control_grid {
@@ -226,82 +240,14 @@ fn validate_output_samples_on_control_grid(
     Ok(())
 }
 
-/// Per-object state accumulated by simulation components.
-#[derive(Debug, Default)]
-pub struct ObjectStateStore {
-    trajectory: Option<Trajectory>,
-    event: Option<EventOutcome>,
-    maneuver_report: Option<crate::dynamics::propagation::ManeuverExecutionReport>,
-    accel_diagnostics: Option<AccelDiagnostics>,
-    provider_cache_stats: Option<ProviderCacheStats>,
-    egm_cache_stats: Option<CacheStats>,
-    adcs: Option<crate::adcs::AocsSimulationResponse>,
-    rpo: Option<crate::dynamics::rpo::RpoSimulationResponse>,
-}
-
-impl ObjectStateStore {
-    /// Recorded translational trajectory, when a trajectory component exists.
-    pub fn trajectory(&self) -> Option<&Trajectory> {
-        self.trajectory.as_ref()
-    }
-
-    /// Recorded maneuver execution report.
-    pub fn maneuver_report(
-        &self,
-    ) -> Option<&crate::dynamics::propagation::ManeuverExecutionReport> {
-        self.maneuver_report.as_ref()
-    }
-
-    /// Located propagation event, when the trajectory component hit one.
-    pub fn event(&self) -> Option<&EventOutcome> {
-        self.event.as_ref()
-    }
-
-    /// Recorded acceleration diagnostics.
-    pub fn accel_diagnostics(&self) -> Option<&AccelDiagnostics> {
-        self.accel_diagnostics.as_ref()
-    }
-
-    /// Provider cache stats from the trajectory component.
-    pub fn provider_cache_stats(&self) -> Option<&ProviderCacheStats> {
-        self.provider_cache_stats.as_ref()
-    }
-
-    /// EGM cache stats from the trajectory component.
-    pub fn egm_cache_stats(&self) -> Option<&CacheStats> {
-        self.egm_cache_stats.as_ref()
-    }
-
-    /// Recorded ADCS telemetry.
-    pub fn adcs(&self) -> Option<&crate::adcs::AocsSimulationResponse> {
-        self.adcs.as_ref()
-    }
-
-    /// Recorded RPO telemetry.
-    pub fn rpo(&self) -> Option<&crate::dynamics::rpo::RpoSimulationResponse> {
-        self.rpo.as_ref()
-    }
-}
-
-/// Component that contributes prepared state or telemetry to a simulation
-/// object lane.
-pub trait SimulationComponent: Send {
-    /// Advance one shared engine control tick. Components that do not own a
-    /// tick runtime may no-op here and materialize in `finish`.
-    fn advance_next_tick(&mut self, _state: &mut ObjectStateStore) -> LeibnizResult<bool> {
-        Ok(false)
-    }
-
-    /// Finalize this component and write outputs into `state`.
-    fn finish(&mut self, state: &mut ObjectStateStore) -> LeibnizResult<()>;
-}
-
 struct TrajectoryComponent {
+    contract: ComponentContract,
     prepared: Option<PreparedPropagation<'static>>,
 }
 
 impl TrajectoryComponent {
     fn prepare(
+        component_id: String,
         spacecraft: Spacecraft,
         initial_state: SpacecraftState,
         scenario: Arc<Validated<ScenarioSpec>>,
@@ -313,101 +259,183 @@ impl TrajectoryComponent {
             .with_plan(maneuver_plan);
         let prepared = PropagationService::prepare_with_context(request, ctx)?;
         Ok(Self {
+            contract: ComponentContract::new(
+                component_id,
+                ComponentKind::Trajectory,
+                SimulationPhase::Trajectory,
+                ComponentCadence::Finalize,
+                Vec::new(),
+                vec![
+                    StateChannel::Trajectory,
+                    StateChannel::Maneuver,
+                    StateChannel::Events,
+                    StateChannel::Diagnostics,
+                ],
+            ),
             prepared: Some(prepared),
         })
     }
 }
 
 impl SimulationComponent for TrajectoryComponent {
-    fn finish(&mut self, state: &mut ObjectStateStore) -> LeibnizResult<()> {
+    fn contract(&self) -> &ComponentContract {
+        &self.contract
+    }
+
+    fn finalize(
+        &mut self,
+        _state: &ObjectStateStore,
+        writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<()> {
         let prepared = self.prepared.take().ok_or_else(|| {
             LeibnizError::runtime("trajectory component was executed more than once in one lane")
         })?;
         let response = PropagationService::run(prepared)?;
-        state.trajectory = Some(response.trajectory);
-        state.event = response.event;
-        state.maneuver_report = response.maneuver_report;
-        state.accel_diagnostics = response.accel_diagnostics;
-        state.provider_cache_stats = Some(response.provider_cache_stats);
-        state.egm_cache_stats = Some(response.egm_cache_stats);
+        writes.put_trajectory(response.trajectory);
+        writes.put_event(response.event);
+        writes.put_maneuver_report(response.maneuver_report);
+        writes.put_accel_diagnostics(response.accel_diagnostics);
+        writes.put_provider_cache_stats(response.provider_cache_stats);
+        writes.put_egm_cache_stats(response.egm_cache_stats);
         Ok(())
     }
 }
 
 struct AdcsComponent {
+    contract: ComponentContract,
     runtime: Option<AocsLaneRuntime>,
 }
 
 impl AdcsComponent {
-    fn prepare(request: AocsSimulationRequest, clock: &SimulationClock) -> LeibnizResult<Self> {
-        clock.require_component_grid(
-            "ADCS",
-            request.t_start_s,
-            request.control_dt_s,
-            request.tick_count,
-        )?;
+    fn prepare(
+        component_id: String,
+        request: AocsSimulationRequest,
+        clock: &SimulationClock,
+    ) -> LeibnizResult<Self> {
+        let control_dt_s = request.control_dt_s;
+        let tick_count = request.tick_count;
+        clock.require_component_grid("ADCS", request.t_start_s, control_dt_s, tick_count)?;
         let validated = request.validate()?;
-        let prepared = AocsSimulationService::prepare(validated)?;
+        let prepared = AocsComponentCompiler::prepare(validated)?;
         let runtime = AocsLaneRuntime::new(prepared)?;
         Ok(Self {
+            contract: ComponentContract::new(
+                component_id,
+                ComponentKind::Adcs,
+                SimulationPhase::Control,
+                ComponentCadence::ControlTick {
+                    dt_s: control_dt_s,
+                    tick_count,
+                },
+                vec![StateChannel::Trajectory],
+                vec![StateChannel::Attitude, StateChannel::Diagnostics],
+            ),
             runtime: Some(runtime),
         })
     }
 }
 
 impl SimulationComponent for AdcsComponent {
-    fn advance_next_tick(&mut self, _state: &mut ObjectStateStore) -> LeibnizResult<bool> {
+    fn contract(&self) -> &ComponentContract {
+        &self.contract
+    }
+
+    fn tick(
+        &mut self,
+        _state: &ObjectStateStore,
+        _writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<bool> {
         let runtime = self.runtime.as_mut().ok_or_else(|| {
             LeibnizError::runtime("ADCS component was executed after it was finalized")
         })?;
         runtime.advance_next_tick()
     }
 
-    fn finish(&mut self, state: &mut ObjectStateStore) -> LeibnizResult<()> {
+    fn finalize(
+        &mut self,
+        _state: &ObjectStateStore,
+        writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<()> {
         let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("ADCS component was executed more than once in one lane")
         })?;
         let response = runtime.finish()?;
-        state.adcs = Some(response);
+        writes.put_component_output(
+            self.contract.id().to_string(),
+            ComponentOutput::Adcs(response),
+        );
         Ok(())
     }
 }
 
 struct RpoComponent {
+    contract: ComponentContract,
     runtime: Option<RpoLaneRuntime>,
 }
 
 impl RpoComponent {
-    fn prepare(request: RpoSimulationRequest, clock: &SimulationClock) -> LeibnizResult<Self> {
-        clock.require_component_grid(
-            "RPO",
-            request.t_start_s,
-            request.control_dt_s,
-            request.tick_count,
-        )?;
+    fn prepare(
+        component_id: String,
+        request: RpoSimulationRequest,
+        clock: &SimulationClock,
+    ) -> LeibnizResult<Self> {
+        let control_dt_s = request.control_dt_s;
+        let tick_count = request.tick_count;
+        clock.require_component_grid("RPO", request.t_start_s, control_dt_s, tick_count)?;
         let validated = request.validate()?;
-        let prepared = RpoSimulationService::prepare(validated)?;
+        let prepared = RpoComponentCompiler::prepare(validated)?;
         let runtime = RpoLaneRuntime::new(prepared)?;
         Ok(Self {
+            contract: ComponentContract::new(
+                component_id,
+                ComponentKind::Rpo,
+                SimulationPhase::Guidance,
+                ComponentCadence::ControlTick {
+                    dt_s: control_dt_s,
+                    tick_count,
+                },
+                vec![StateChannel::Trajectory, StateChannel::Attitude],
+                vec![
+                    StateChannel::RelativeMotion,
+                    StateChannel::Maneuver,
+                    StateChannel::Events,
+                    StateChannel::Diagnostics,
+                ],
+            ),
             runtime: Some(runtime),
         })
     }
 }
 
 impl SimulationComponent for RpoComponent {
-    fn advance_next_tick(&mut self, _state: &mut ObjectStateStore) -> LeibnizResult<bool> {
+    fn contract(&self) -> &ComponentContract {
+        &self.contract
+    }
+
+    fn tick(
+        &mut self,
+        _state: &ObjectStateStore,
+        _writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<bool> {
         let runtime = self.runtime.as_mut().ok_or_else(|| {
             LeibnizError::runtime("RPO component was executed after it was finalized")
         })?;
         runtime.advance_next_tick()
     }
 
-    fn finish(&mut self, state: &mut ObjectStateStore) -> LeibnizResult<()> {
+    fn finalize(
+        &mut self,
+        _state: &ObjectStateStore,
+        writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<()> {
         let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("RPO component was executed more than once in one lane")
         })?;
         let response = runtime.finish()?;
-        state.rpo = Some(response);
+        writes.put_component_output(
+            self.contract.id().to_string(),
+            ComponentOutput::Rpo(response),
+        );
         Ok(())
     }
 }
@@ -430,22 +458,39 @@ impl SpacecraftLane {
         clock: &SimulationClock,
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
-        let (id, spacecraft, initial_state, maneuver_plan, adcs, rpo) = object.into_parts();
+        let (id, spacecraft, initial_state, component_specs) = object.into_parts();
         let mut components: Vec<Box<dyn SimulationComponent>> = Vec::new();
-        components.push(Box::new(TrajectoryComponent::prepare(
-            spacecraft,
-            initial_state,
-            scenario,
-            options,
-            maneuver_plan,
-            ctx,
-        )?));
-        if let Some(request) = adcs {
-            components.push(Box::new(AdcsComponent::prepare(request, clock)?));
+        for component_spec in component_specs {
+            let (component_id, config) = component_spec.into_parts();
+            match config {
+                SpacecraftComponentConfig::Trajectory { maneuver_plan } => {
+                    components.push(Box::new(TrajectoryComponent::prepare(
+                        component_id,
+                        spacecraft.clone(),
+                        initial_state.clone(),
+                        scenario.clone(),
+                        options.clone(),
+                        maneuver_plan,
+                        ctx,
+                    )?));
+                }
+                SpacecraftComponentConfig::Adcs(request) => {
+                    components.push(Box::new(AdcsComponent::prepare(
+                        component_id,
+                        request,
+                        clock,
+                    )?));
+                }
+                SpacecraftComponentConfig::Rpo(request) => {
+                    components.push(Box::new(RpoComponent::prepare(
+                        component_id,
+                        request,
+                        clock,
+                    )?));
+                }
+            }
         }
-        if let Some(request) = rpo {
-            components.push(Box::new(RpoComponent::prepare(request, clock)?));
-        }
+        components.sort_by_key(|component| component.contract().phase());
         Ok(Self {
             index,
             id,
@@ -458,30 +503,27 @@ impl SpacecraftLane {
     fn run(mut self) -> LeibnizResult<LaneOutput> {
         for _ in 0..self.control_tick_count {
             for component in &mut self.components {
-                component.advance_next_tick(&mut self.state)?;
+                let mut writes = StateUnitOfWork::new();
+                component.tick(&self.state, &mut writes)?;
+                writes.commit(&mut self.state)?;
             }
         }
         for component in &mut self.components {
-            component.finish(&mut self.state)?;
+            let mut writes = StateUnitOfWork::new();
+            component.finalize(&self.state, &mut writes)?;
+            writes.commit(&mut self.state)?;
         }
-        let trajectory = self.state.trajectory.ok_or_else(|| {
-            LeibnizError::runtime(format!(
-                "simulation lane '{}' completed without a trajectory state",
-                self.id.as_str()
-            ))
-        })?;
         Ok(LaneOutput {
             index: self.index,
             run: SpacecraftRun {
                 id: self.id,
-                trajectory,
-                event: self.state.event,
-                maneuver_report: self.state.maneuver_report,
-                accel_diagnostics: self.state.accel_diagnostics,
-                provider_cache_stats: self.state.provider_cache_stats,
-                egm_cache_stats: self.state.egm_cache_stats,
-                adcs: self.state.adcs,
-                rpo: self.state.rpo,
+                trajectory: self.state.take_trajectory(),
+                event: self.state.take_event(),
+                maneuver_report: self.state.take_maneuver_report(),
+                accel_diagnostics: self.state.take_accel_diagnostics(),
+                provider_cache_stats: self.state.take_provider_cache_stats(),
+                egm_cache_stats: self.state.take_egm_cache_stats(),
+                components: self.state.take_components(),
             },
         })
     }

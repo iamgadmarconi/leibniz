@@ -109,7 +109,7 @@ mod tests {
     use numpy::{PyArray1, PyArray2, PyArrayMethods};
     use pyo3::{prelude::*, types::PyModule};
 
-    use super::{register, resample_trajectory, EXPECTED_EXPORTS, REMOVED_LEGACY_EXPORT_PARTS};
+    use super::{EXPECTED_EXPORTS, REMOVED_LEGACY_EXPORT_PARTS, register, resample_trajectory};
     use crate::types::{
         dynamics::{
             propagation_options::PyPropagationOptions, propagation_request::PyPropagationRequest,

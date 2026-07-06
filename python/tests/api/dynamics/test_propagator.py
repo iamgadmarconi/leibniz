@@ -424,7 +424,10 @@ class TestSimulationPropagation:
 
         assert run["sat-1"].trajectory.n_points == 2
         assert len(calls["spacecraft"]) == 1
-        assert isinstance(calls["spacecraft"][0].maneuver_plan, _native.PyManeuverPlan)
+        assert isinstance(
+            calls["spacecraft"][0].components[0].maneuver_plan,
+            _native.PyManeuverPlan,
+        )
 
     def test_simulation_failure_preserves_native_error_type(self, monkeypatch):
         monkeypatch.setattr(

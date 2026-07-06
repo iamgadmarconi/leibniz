@@ -540,8 +540,8 @@ mod tests {
     use pyo3::prelude::*;
 
     use super::{
-        parse_direction, parse_polarization, parse_rain_polarization, Antenna, GainPattern,
-        Receiver, RfPropagation,
+        Antenna, GainPattern, Receiver, RfPropagation, parse_direction, parse_polarization,
+        parse_rain_polarization,
     };
 
     /// Render a `PyErr` message (requires an attached interpreter).
