@@ -513,16 +513,16 @@ struct AdcsComponent {
     contract: ComponentContract,
     runtime: Option<AocsLaneRuntime>,
     state_template: SpacecraftState,
-    truth_source: AdcsTruthSource,
+    truth_source: ComponentTruthSource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AdcsTruthSource {
+enum ComponentTruthSource {
     InternalPropagation,
     ObjectState,
 }
 
-impl AdcsTruthSource {
+impl ComponentTruthSource {
     fn publishes_object_state(self) -> bool {
         matches!(self, Self::InternalPropagation)
     }
@@ -535,7 +535,7 @@ impl AdcsComponent {
         spacecraft: &Spacecraft,
         initial_state: &SpacecraftState,
         clock: &SimulationClock,
-        truth_source: AdcsTruthSource,
+        truth_source: ComponentTruthSource,
     ) -> LeibnizResult<Self> {
         let request = config.compile_request(spacecraft, initial_state, clock.t_start_s())?;
         let control_dt_s = request.control_dt_s;
@@ -553,8 +553,8 @@ impl AdcsComponent {
             writes.insert(0, StateChannel::ObjectState);
         }
         let reads = match truth_source {
-            AdcsTruthSource::InternalPropagation => Vec::new(),
-            AdcsTruthSource::ObjectState => vec![StateChannel::ObjectState],
+            ComponentTruthSource::InternalPropagation => Vec::new(),
+            ComponentTruthSource::ObjectState => vec![StateChannel::ObjectState],
         };
         Ok(Self {
             contract: ComponentContract::new(
@@ -590,8 +590,8 @@ impl SimulationComponent for AdcsComponent {
         })?;
         let tick = context.tick();
         let authoritative_state = match self.truth_source {
-            AdcsTruthSource::InternalPropagation => None,
-            AdcsTruthSource::ObjectState => {
+            ComponentTruthSource::InternalPropagation => None,
+            ComponentTruthSource::ObjectState => {
                 let sample = context.local_state().latest_object_state_sample().ok_or_else(|| {
                     LeibnizError::runtime(format!(
                         "ADCS component '{}' requires authoritative object state at tick {} (t={} s)",
@@ -686,8 +686,8 @@ impl SimulationComponent for AdcsComponent {
             );
         }
         let response = match self.truth_source {
-            AdcsTruthSource::InternalPropagation => runtime.finish()?,
-            AdcsTruthSource::ObjectState => {
+            ComponentTruthSource::InternalPropagation => runtime.finish()?,
+            ComponentTruthSource::ObjectState => {
                 let sample = state.latest_object_state_sample().ok_or_else(|| {
                     LeibnizError::runtime(format!(
                         "ADCS component '{}' requires terminal authoritative object state during finalization",
@@ -717,7 +717,7 @@ struct RpoComponent {
     target_attitude: Option<TargetAttitudeSource>,
     target_port: Option<DockingPort>,
     state_template: SpacecraftState,
-    publish_object_state: bool,
+    truth_source: ComponentTruthSource,
 }
 
 impl RpoComponent {
@@ -728,7 +728,7 @@ impl RpoComponent {
         initial_state: &SpacecraftState,
         catalog: &ObjectSourceCatalog,
         clock: &SimulationClock,
-        publish_object_state: bool,
+        truth_source: ComponentTruthSource,
     ) -> LeibnizResult<Self> {
         let target = config
             .target_object_id()
@@ -763,8 +763,12 @@ impl RpoComponent {
             StateChannel::Events,
             StateChannel::Diagnostics,
         ];
-        if publish_object_state {
+        if truth_source.publishes_object_state() {
             writes.insert(0, StateChannel::ObjectState);
+        }
+        let mut reads = vec![StateChannel::Trajectory, StateChannel::Attitude];
+        if matches!(truth_source, ComponentTruthSource::ObjectState) {
+            reads.push(StateChannel::ObjectState);
         }
         Ok(Self {
             contract: ComponentContract::new(
@@ -775,7 +779,7 @@ impl RpoComponent {
                     dt_s: control_dt_s,
                     tick_count,
                 },
-                vec![StateChannel::Trajectory, StateChannel::Attitude],
+                reads,
                 writes,
             )
             .with_cross_object_reads(cross_object_reads),
@@ -784,7 +788,7 @@ impl RpoComponent {
             target_attitude,
             target_port,
             state_template: initial_state.clone(),
-            publish_object_state,
+            truth_source,
         })
     }
 
@@ -853,6 +857,12 @@ impl SimulationComponent for RpoComponent {
         context: SimulationTickContext<'_>,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<bool> {
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            LeibnizError::runtime("RPO component was executed after it was finalized")
+        })?;
+        if !runtime.has_pending_tick() {
+            return Ok(false);
+        }
         let target_ephemeris = self.target_ephemeris_from_context(context)?;
         let runtime = self.runtime.as_mut().ok_or_else(|| {
             LeibnizError::runtime("RPO component was executed after it was finalized")
@@ -860,9 +870,37 @@ impl SimulationComponent for RpoComponent {
         if let Some(target_ephemeris) = target_ephemeris {
             runtime.set_target_ephemeris(target_ephemeris);
         }
-        let advanced = runtime.advance_next_tick()?;
+        let tick = context.tick();
+        let authoritative_state = match self.truth_source {
+            ComponentTruthSource::InternalPropagation => None,
+            ComponentTruthSource::ObjectState => {
+                let sample = context.local_state().latest_object_state_sample().ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "RPO component '{}' requires authoritative object state at tick {} (t={} s)",
+                        self.contract.id(),
+                        tick.index,
+                        tick.time_s
+                    ))
+                })?;
+                if (sample.time_s - tick.time_s).abs() > CLOCK_ENDPOINT_TOL_S {
+                    return Err(LeibnizError::runtime(format!(
+                        "RPO component '{}' authoritative object state is stale at tick {}: state time {} s, tick time {} s",
+                        self.contract.id(),
+                        tick.index,
+                        sample.time_s,
+                        tick.time_s
+                    )));
+                }
+                Some(sample.state.to_state_vector())
+            }
+        };
+        let advanced = match authoritative_state.as_deref() {
+            Some(state) => {
+                runtime.advance_next_tick_from_authoritative_state(state, tick.time_s)?
+            }
+            None => runtime.advance_next_tick()?,
+        };
         if advanced {
-            let tick = context.tick();
             let translational_command =
                 runtime.last_translational_command().ok_or_else(|| {
                     LeibnizError::runtime(format!(
@@ -890,7 +928,7 @@ impl SimulationComponent for RpoComponent {
                 tick.time_s,
                 actuator_commands,
             );
-            if self.publish_object_state {
+            if self.truth_source.publishes_object_state() {
                 let object_state = component_object_state(
                     &self.state_template,
                     runtime.current_time_s(),
@@ -902,12 +940,20 @@ impl SimulationComponent for RpoComponent {
                     object_state,
                 );
             }
+            let (state_index, state_time_s, state_flat) = match authoritative_state {
+                Some(state) => (tick.index, tick.time_s, state),
+                None => (
+                    runtime.next_tick_index(),
+                    runtime.current_time_s(),
+                    runtime.current_state_flat().to_vec(),
+                ),
+            };
             writes.put_component_state_sample(
                 StateChannel::RelativeMotion,
                 self.contract.id().to_string(),
-                runtime.next_tick_index(),
-                runtime.current_time_s(),
-                runtime.current_state_flat().to_vec(),
+                state_index,
+                state_time_s,
+                state_flat,
             );
         }
         Ok(advanced)
@@ -921,7 +967,8 @@ impl SimulationComponent for RpoComponent {
         let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("RPO component was executed more than once in one lane")
         })?;
-        if self.publish_object_state && should_publish_object_state(state, runtime.current_time_s())
+        if self.truth_source.publishes_object_state()
+            && should_publish_object_state(state, runtime.current_time_s())
         {
             let object_state = component_object_state(
                 &self.state_template,
@@ -934,7 +981,21 @@ impl SimulationComponent for RpoComponent {
                 object_state,
             );
         }
-        let response = runtime.finish()?;
+        let response = match self.truth_source {
+            ComponentTruthSource::InternalPropagation => runtime.finish()?,
+            ComponentTruthSource::ObjectState => {
+                let sample = state.latest_object_state_sample().ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "RPO component '{}' requires terminal authoritative object state during finalization",
+                        self.contract.id()
+                    ))
+                })?;
+                runtime.finish_from_authoritative_state(
+                    &sample.state.to_state_vector(),
+                    sample.time_s,
+                )?
+            }
+        };
         writes.put_component_output(ComponentOutput::new(
             self.contract.id().to_string(),
             ComponentKind::Rpo,
@@ -1046,9 +1107,9 @@ impl SpacecraftLane {
                 }
                 SpacecraftComponentConfig::Adcs(config) => {
                     let truth_source = if has_trajectory_component {
-                        AdcsTruthSource::ObjectState
+                        ComponentTruthSource::ObjectState
                     } else {
-                        AdcsTruthSource::InternalPropagation
+                        ComponentTruthSource::InternalPropagation
                     };
                     components.push(Box::new(AdcsComponent::prepare(
                         component_id,
@@ -1060,6 +1121,18 @@ impl SpacecraftLane {
                     )?));
                 }
                 SpacecraftComponentConfig::Rpo(config) => {
+                    let truth_source = if has_trajectory_component {
+                        if !config.shared_trajectory_compatible() {
+                            return Err(LeibnizError::validation(format!(
+                                "simulation spacecraft '{}' has trajectory and RPO components, but RPO component '{}' uses private impulsive burn realization; mixed trajectory/RPO requires Coast translational guidance, RcsFinite burns, or trajectory-side live impulse support",
+                                id.as_str(),
+                                component_id
+                            )));
+                        }
+                        ComponentTruthSource::ObjectState
+                    } else {
+                        ComponentTruthSource::InternalPropagation
+                    };
                     components.push(Box::new(RpoComponent::prepare(
                         component_id,
                         config,
@@ -1067,7 +1140,7 @@ impl SpacecraftLane {
                         &initial_state,
                         catalog,
                         clock,
-                        !has_trajectory_component,
+                        truth_source,
                     )?));
                 }
             }

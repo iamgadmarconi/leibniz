@@ -192,6 +192,8 @@ use crate::{
     },
 };
 
+const RPO_AUTHORITATIVE_STATE_TIME_TOL_S: f64 = 1.0e-9;
+
 /// Minimum commanded burn magnitude, km/s (matches the burn executor's
 /// null-burn floor): `Impulse` and `VelocitySetpoint` corrections below
 /// this are skipped instead of executed (the burn executor rejects null
@@ -281,6 +283,7 @@ pub struct RpoLaneRuntime {
     planner: Option<RcsFiniteBurnPlanner>,
     burn_model: RpoBurnModelConfig,
     state: Vec<f64>,
+    state_time_s: f64,
     t_start: f64,
     dt: f64,
     tick_count: usize,
@@ -680,6 +683,7 @@ impl RpoLaneRuntime {
             planner,
             burn_model,
             state: state0,
+            state_time_s: t_start_s,
             t_start: t_start_s,
             dt: control_dt_s,
             tick_count,
@@ -722,6 +726,24 @@ impl RpoLaneRuntime {
     /// ticks to execute because it exhausted the span or latched an early
     /// terminal outcome.
     pub fn advance_next_tick(&mut self) -> LeibnizResult<bool> {
+        self.advance_next_tick_impl(None)
+    }
+
+    /// Advance one control tick using the authoritative object state published
+    /// by the simulation kernel instead of propagating a private chaser truth
+    /// segment.
+    pub(crate) fn advance_next_tick_from_authoritative_state(
+        &mut self,
+        state: &[f64],
+        time_s: f64,
+    ) -> LeibnizResult<bool> {
+        self.advance_next_tick_impl(Some((state, time_s)))
+    }
+
+    fn advance_next_tick_impl(
+        &mut self,
+        authoritative_state: Option<(&[f64], f64)>,
+    ) -> LeibnizResult<bool> {
         if self.early.is_some() || self.next_tick_index >= self.tick_count {
             return Ok(false);
         }
@@ -730,9 +752,28 @@ impl RpoLaneRuntime {
         // PRE-burn boundary truth.
         let k = self.next_tick_index;
         let t_k = self.t_start + k as f64 * self.dt;
-        let boundary = self.pending_truths.last().cloned().ok_or_else(|| {
-            LeibnizError::validation("rpo simulation: no pending truth sample at a control tick")
-        })?;
+        let use_authoritative_state = authoritative_state.is_some();
+        let boundary = match authoritative_state {
+            Some((state, time_s)) => {
+                if (time_s - t_k).abs() > RPO_AUTHORITATIVE_STATE_TIME_TOL_S {
+                    return Err(LeibnizError::runtime(format!(
+                        "rpo runtime expected authoritative object state at tick {k} time {t_k} s, got {time_s} s",
+                    )));
+                }
+                let boundary = decode_truth(self.layout, state, t_k, None)?;
+                self.pending_truths.clear();
+                self.pending_truths.push(boundary.clone());
+                self.state.clear();
+                self.state.extend_from_slice(state);
+                self.state_time_s = t_k;
+                boundary
+            }
+            None => self.pending_truths.last().cloned().ok_or_else(|| {
+                LeibnizError::validation(
+                    "rpo simulation: no pending truth sample at a control tick",
+                )
+            })?,
+        };
 
         // (b) Target sample at t_k.
         let (target_r, target_v) = self.ephemeris.state_at(t_k)?;
@@ -956,6 +997,9 @@ impl RpoLaneRuntime {
             control_dt_s: self.dt,
             relative: &rel,
         })?;
+        let state_before_translational_command = (use_authoritative_state
+            && matches!(self.burn_model, RpoBurnModelConfig::Impulsive))
+        .then(|| self.state.clone());
         execute_translational_command(
             command,
             &self.burn_model,
@@ -973,6 +1017,13 @@ impl RpoLaneRuntime {
             self.active_phase,
             &self.active_phase_name,
         )?;
+        if let Some(state_before_translational_command) = state_before_translational_command
+            && self.state != state_before_translational_command
+        {
+            return Err(LeibnizError::runtime(
+                "authoritative-state RPO cannot mutate private chaser truth with an impulsive burn; use Coast guidance, RcsFinite burns, or add trajectory-side live impulse handling",
+            ));
+        }
         self.last_translational_command = Some(command);
 
         // (f) Guidance-target slot + one FSW tick on the PRE-burn pending
@@ -1031,65 +1082,74 @@ impl RpoLaneRuntime {
             },
         );
 
-        // (h) Held-command swap, truth segment from the POST-burn state on
-        // the interior gyro sub-grid.
-        self.dynamics
-            .set_command_source(Some(Arc::new(HeldCommands(
-                tick_output.allocation.commands.clone(),
-            ))))?;
-        let t_eval = build_segment_t_eval(self.t_start, self.dt, k, self.interior_multiplicity);
-        let armed = self
-            .monitor
-            .as_ref()
-            .map(SafetyMonitor::armed_snapshot)
-            .unwrap_or_default();
-        if armed.is_empty() {
-            let (next_truths, next_state) = step_event_free_segment(
-                &self.dynamics,
-                &self.state,
-                &t_eval,
-                self.integrator,
-                &self.event_options,
-                self.layout,
-                None,
-            )?;
-            self.pending_truths = next_truths;
-            self.state = next_state;
+        if use_authoritative_state {
+            self.pending_truths.clear();
+            self.pending_truths.push(boundary);
         } else {
-            let monitor_ref = self.monitor.as_mut().ok_or_else(|| {
-                LeibnizError::validation(
-                    "rpo simulation: armed safety conditions without a monitor",
-                )
-            })?;
-            match step_truth_segment_armed(
-                armed,
-                &self.dynamics,
-                self.ephemeris.as_ref(),
-                monitor_ref,
-                &mut self.state,
-                &mut self.pending_truths,
-                &mut self.forced_abort,
-                &mut self.safety_events,
-                &t_eval,
-                t_k,
-                self.integrator,
-                &self.event_options,
-                &self.safety_event_options,
-                self.layout,
-            )? {
-                ArmedSegmentOutcome::Continue => {}
-                ArmedSegmentOutcome::Terminate {
-                    t_violation_s,
-                    condition_id,
-                } => {
-                    self.early = Some((
+            // (h) Held-command swap, truth segment from the POST-burn state on
+            // the interior gyro sub-grid.
+            self.dynamics
+                .set_command_source(Some(Arc::new(HeldCommands(
+                    tick_output.allocation.commands.clone(),
+                ))))?;
+            let t_eval = build_segment_t_eval(self.t_start, self.dt, k, self.interior_multiplicity);
+            let armed = self
+                .monitor
+                .as_ref()
+                .map(SafetyMonitor::armed_snapshot)
+                .unwrap_or_default();
+            if armed.is_empty() {
+                let (next_truths, next_state) = step_event_free_segment(
+                    &self.dynamics,
+                    &self.state,
+                    &t_eval,
+                    self.integrator,
+                    &self.event_options,
+                    self.layout,
+                    None,
+                )?;
+                self.pending_truths = next_truths;
+                self.state = next_state;
+                self.state_time_s = self.t_start + (k + 1) as f64 * self.dt;
+            } else {
+                let monitor_ref = self.monitor.as_mut().ok_or_else(|| {
+                    LeibnizError::validation(
+                        "rpo simulation: armed safety conditions without a monitor",
+                    )
+                })?;
+                match step_truth_segment_armed(
+                    armed,
+                    &self.dynamics,
+                    self.ephemeris.as_ref(),
+                    monitor_ref,
+                    &mut self.state,
+                    &mut self.pending_truths,
+                    &mut self.forced_abort,
+                    &mut self.safety_events,
+                    &t_eval,
+                    t_k,
+                    self.integrator,
+                    &self.event_options,
+                    &self.safety_event_options,
+                    self.layout,
+                )? {
+                    ArmedSegmentOutcome::Continue => {
+                        self.state_time_s = self.t_start + (k + 1) as f64 * self.dt;
+                    }
+                    ArmedSegmentOutcome::Terminate {
                         t_violation_s,
-                        RpoRunOutcome::KozViolation {
-                            condition_id,
+                        condition_id,
+                    } => {
+                        self.state_time_s = t_violation_s;
+                        self.early = Some((
                             t_violation_s,
-                        },
-                    ));
-                    return Ok(false);
+                            RpoRunOutcome::KozViolation {
+                                condition_id,
+                                t_violation_s,
+                            },
+                        ));
+                        return Ok(false);
+                    }
                 }
             }
         }
@@ -1104,11 +1164,16 @@ impl RpoLaneRuntime {
         self.next_tick_index
     }
 
+    /// Whether this runtime still needs another scheduler tick.
+    pub(crate) fn has_pending_tick(&self) -> bool {
+        self.early.is_none() && self.next_tick_index < self.tick_count
+    }
+
     /// Current boundary time represented by the runtime state.
     pub(crate) fn current_time_s(&self) -> f64 {
         match self.early {
             Some((t_s, _)) => t_s,
-            None => self.t_start + self.next_tick_index as f64 * self.dt,
+            None => self.state_time_s,
         }
     }
 
@@ -1125,6 +1190,28 @@ impl RpoLaneRuntime {
     /// Last actuator command set issued at the most recently completed tick.
     pub(crate) fn last_actuator_commands(&self) -> Option<&ActuatorCommands> {
         self.last_actuator_commands.as_ref()
+    }
+
+    /// Finish using the terminal object state produced by another kernel
+    /// component as the authoritative chaser truth state.
+    pub(crate) fn finish_from_authoritative_state(
+        mut self,
+        state: &[f64],
+        time_s: f64,
+    ) -> LeibnizResult<RpoSimulationResponse> {
+        if self.early.is_some() {
+            return self.finish();
+        }
+        let t_final_s = self.t_start + self.tick_count as f64 * self.dt;
+        if (time_s - t_final_s).abs() > RPO_AUTHORITATIVE_STATE_TIME_TOL_S {
+            return Err(LeibnizError::runtime(format!(
+                "rpo runtime expected terminal authoritative object state at {t_final_s} s, got {time_s} s",
+            )));
+        }
+        self.state.clear();
+        self.state.extend_from_slice(state);
+        self.state_time_s = t_final_s;
+        self.finish()
     }
 
     /// Finish after all ticks or after an early terminal outcome and emit the
