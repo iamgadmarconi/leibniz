@@ -157,13 +157,17 @@ class Payload:
         return out
 
 
-# ── Assessment builder / runner ──────────────────────────────────────────────
+# ── Assessment builder ───────────────────────────────────────────────────────
 
 
 class PayloadAssessment:
-    """Driver for the ``assess-payload`` operation: an embedded closed-loop
-    AOCS simulation plus the pointing/agility/budget/achieved-access metric
-    selections.
+    """Builder for the ``assess-payload`` analysis operation.
+
+    The public Python surface takes an ADCS component input via
+    :meth:`adcs_component` and evaluates payload pointing/agility/budget/
+    achieved-access metrics via :meth:`assess`. Simulation execution remains
+    owned by ``Simulation.run()`` / ``run_simulation()``; the frozen native
+    transport still names this component block ``simulate`` for compatibility.
 
     Fluent builder mirroring :class:`leibniz.api.adcs.AdcsComponentSpec`:
     every setter fills one block of the frozen schema
@@ -173,7 +177,7 @@ class PayloadAssessment:
 
         report = (
             PayloadAssessment()
-            .simulation(sim)                     # AdcsComponentSpec or spec dict
+            .adcs_component(component)           # AdcsComponentSpec or spec dict
             .payload(Payload("camera", boresight_b=[1, 0, 0],
                              fov=CircularFov(0.35),
                              pointing=PointingRequirement(0.02)))
@@ -181,30 +185,32 @@ class PayloadAssessment:
             .budgets()
             .access(KeplerTarget(398600.4418, [6800, 0, 0],
                                  [0, 7.66, 0]), sample_step_s=10.0)
-            .run()
+            .assess()
         )
     """
 
     def __init__(self) -> None:
-        self._simulate: dict | None = None
+        self._adcs_component: dict | None = None
         self._payload: dict | None = None
         self._metrics: dict = {}
 
     # ── Builder setters ───────────────────────────────────────────────────
 
-    def simulation(self, sim) -> PayloadAssessment:
-        """Set the embedded closed-loop simulation: an
-        :class:`~leibniz.api.adcs.AdcsComponentSpec` instance (its
-        :meth:`to_spec_dict` result is stored) or a raw ADCS component
-        spec dict consumed by ``Simulation.run()`` / ``run_simulation()``."""
-        if hasattr(sim, "to_spec_dict"):
-            self._simulate = sim.to_spec_dict()
-        elif isinstance(sim, dict):
-            self._simulate = copy.deepcopy(sim)
+    def adcs_component(self, component) -> PayloadAssessment:
+        """Set the ADCS component input for payload assessment.
+
+        ``component`` may be a :class:`~leibniz.api.adcs.AdcsComponentSpec`
+        instance (its :meth:`to_spec_dict` result is stored) or the raw ADCS
+        component spec dict used by the unified simulation component path.
+        """
+        if hasattr(component, "to_spec_dict"):
+            self._adcs_component = component.to_spec_dict()
+        elif isinstance(component, dict):
+            self._adcs_component = copy.deepcopy(component)
         else:
             raise TypeError(
-                "simulation() takes an AdcsComponentSpec or a raw spec dict, "
-                f"got {type(sim).__name__}"
+                "adcs_component() takes an AdcsComponentSpec or a raw ADCS "
+                f"component spec dict, got {type(component).__name__}"
             )
         return self
 
@@ -242,7 +248,7 @@ class PayloadAssessment:
 
     def budgets(self, power: dict | None = None) -> PayloadAssessment:
         """Select the wheel budget metric. Per-wheel limits derive from the
-        hardware declared in the embedded simulate spec (single source of
+        hardware declared in the ADCS component input (single source of
         truth). ``power`` is an optional ``{"efficiency", "idle_w"}``
         dict enabling the power model."""
         block: dict = {}
@@ -266,7 +272,8 @@ class PayloadAssessment:
         :class:`KeplerTarget`/:class:`FixedTarget` or a raw
         ``{"type": "kepler", ...}`` / ``{"type": "fixed", "state": ...}``
         dict). ``time_span_s`` is an optional ``[start_s, end_s]`` span in
-        relative simulation seconds (default: the full simulation span)."""
+        relative seconds on the component time axis (default: the full
+        component span)."""
         block: dict = {
             "target": _block(target, "access target"),
             "sample_step_s": float(sample_step_s),
@@ -288,11 +295,15 @@ class PayloadAssessment:
     def to_spec_dict(self) -> dict:
         """Assemble the frozen ``assess-payload`` spec dict
         ``{simulate, payload, metrics}`` (the envelope's ``spec`` member;
-        validates through ``leibniz validate``)."""
+        validates through ``leibniz validate``).
+
+        The Python API calls the input an ADCS component, but the serialized
+        key remains ``simulate`` because that is the frozen native/CLI schema.
+        """
         missing = [
             name
             for name, value in (
-                ("simulation", self._simulate),
+                ("adcs_component", self._adcs_component),
                 ("payload", self._payload),
             )
             if value is None
@@ -303,15 +314,15 @@ class PayloadAssessment:
             )
         return copy.deepcopy(
             {
-                "simulate": self._simulate,
+                "simulate": self._adcs_component,
                 "payload": self._payload,
                 "metrics": self._metrics,
             }
         )
 
-    def run(self) -> PayloadAssessmentReport:
-        """Run the assessment via ``leibniz._native.assess_payload`` (pure
-        Rust, GIL released) and wrap the JSON response envelope."""
+    def assess(self) -> PayloadAssessmentReport:
+        """Evaluate the assessment via ``leibniz._native.assess_payload``
+        (pure Rust, GIL released) and wrap the JSON response envelope."""
         result = _native.assess_payload(json.dumps(self.to_spec_dict()))
         return PayloadAssessmentReport(json.loads(result))
 

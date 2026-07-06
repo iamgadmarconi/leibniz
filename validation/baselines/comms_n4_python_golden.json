@@ -1,5 +1,5 @@
 {
-  "description": "N4 python-side golden baseline: the canonical simulate-comms-network example scenario (3-node line sc-a -ISL-> sc-b -downlink-> gs-eq with the half-duplex ISL pair, the C7 power block on sc-b, and the Tx-to-Rx contention block) run through CommsAnalyzer.simulate_network over et 0..5400 s at 60 s. Regenerate ONLY after an intended behavior change via LEIBNIZ_REGEN_GOLDEN=1 (see python/tests/api/comms/test_network.py).",
+  "description": "N4 python-side historical golden baseline for the retired comms network simulation facade: the canonical 3-node line sc-a -ISL-> sc-b -downlink-> gs-eq with the half-duplex ISL pair, the C7 power block on sc-b, and the Tx-to-Rx contention block was originally run through the retired CommsAnalyzer.simulate_network surface over et 0..5400 s at 60 s. Current python/tests/api/comms/test_network.py asserts that CommsAnalyzer.simulate_network and _native.simulate_comms_network are absent; keep this artifact only as legacy reference data. Regenerate ONLY if intentionally reviving or replacing the network surface via LEIBNIZ_REGEN_GOLDEN=1.",
   "determinism": "The case uses no stochastic model - the network pipeline is deterministic by construction; back-to-back in-process runs are asserted bitwise-identical in test_network.py.",
   "status": "pending-external-comparison",
   "spec": {

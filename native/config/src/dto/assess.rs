@@ -38,7 +38,7 @@ use crate::{
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AssessPayloadDto {
-    /// Embedded closed-loop AOCS component spec.
+    /// Embedded ADCS component-run spec.
     pub simulate: AdcsSimulationDto,
     /// Payload under assessment.
     pub payload: PayloadDto,
@@ -248,10 +248,10 @@ pub fn assess_dto_from_value(spec: Value) -> Result<AssessPayloadDto, CliError> 
     serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))
 }
 
-/// Lowered `assess-payload` inputs: the embedded simulation request plus the
+/// Lowered `assess-payload` inputs: the embedded component-run request plus the
 /// core metric configs.
 pub struct AssessLowered {
-    /// Embedded closed-loop AOCS simulation request.
+    /// Embedded ADCS component-kernel request.
     pub simulate: AocsSimulationRequest,
     /// Payload under assessment.
     pub payload: PayloadSpec,
@@ -284,8 +284,8 @@ pub struct LoweredAccess {
 }
 
 /// Re-path an error produced by the embedded ADCS component lowering under
-/// `/spec/simulate` (the embedded lowering emits `/spec/...` pointers for the
-/// standalone operation; here that subtree lives under `simulate`).
+/// `/spec/simulate` (the embedded lowering emits `/spec/...` pointers for a
+/// top-level ADCS component spec; here that subtree lives under `simulate`).
 fn repath_under_simulate(error: CliError) -> CliError {
     let rebased = match error.path.as_deref().and_then(|p| p.strip_prefix("/spec")) {
         Some(rest) => format!("/spec/simulate{rest}"),

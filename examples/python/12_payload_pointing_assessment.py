@@ -1,17 +1,18 @@
 """Payload Pointing Assessment — pointing, budgets, and achieved access.
 
 Demonstrates:
-  - Building the example-11-style closed-loop LVLH-hold simulation
+  - Building the example-11-style LVLH-hold ADCS component configuration
   - Declaring a payload (boresight, circular FOV, pointing requirement)
-  - Running the assess-payload operation: pointing statistics, requirement
+  - Assessing payload performance: pointing statistics, requirement
     verdicts with margins, wheel budgets, and three-tier achieved access
     (geometric / achieved / within-budget) against a Kepler target
   - Comparing controller tunings with compare_reports
 
 No SPICE initialization is needed: the truth orbit and the access target
 are analytic Kepler references (assess-payload is SPICE-free by
-construction). The run is seeded and deterministic; the assertions at the
-bottom make this example double as a smoke test (nonzero exit on failure).
+construction). The component configuration is seeded and deterministic; the
+assertions at the bottom make this example double as a smoke test (nonzero
+exit on failure).
 
 FROZEN conventions: scalar-first Hamilton quaternion [qw, qx, qy, qz],
 body-to-inertial; SI rotational units (rad, rad/s, N*m, N*m*s); the access
@@ -42,7 +43,7 @@ from leibniz.api.analysis.adcs import (
 )
 
 # ---------------------------------------------------------------------------
-# 1. Closed-loop simulation: LEO LVLH hold with a 3-wheel cluster (example 11)
+# 1. ADCS component: LEO LVLH hold with a 3-wheel cluster (example 11)
 # ---------------------------------------------------------------------------
 MU = 398600.4418          # km^3/s^2
 KP = [0.02, 0.02, 0.016]  # N*m per rad
@@ -117,12 +118,12 @@ target = KeplerTarget(
 def assess(kp):
     return (
         PayloadAssessment()
-        .simulation(build_sim(kp))
+        .adcs_component(build_sim(kp))
         .payload(payload)
         .pointing()
         .budgets(power={"efficiency": 0.85, "idle_w": 1.0})
         .access(target, sample_step_s=5.0)
-        .run()
+        .assess()
     )
 
 

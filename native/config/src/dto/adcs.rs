@@ -425,8 +425,8 @@ pub enum GuidanceModeDto {
     /// Rate-damping detumble reference (for the B-dot controller).
     Detumble,
     /// RPO mode (M9): point `boresight_b` at the target's center of mass.
-    /// Meaningful only under the RPO component; a standalone ADCS component
-    /// configuring it fails at guidance resolve because no target slot exists.
+    /// Meaningful only under the RPO component; an ADCS component without RPO
+    /// target context fails at guidance resolve because no target slot exists.
     TargetPointing {
         /// Body-frame boresight direction.
         boresight_b: [f64; 3],
@@ -434,9 +434,9 @@ pub enum GuidanceModeDto {
         secondary_b: [f64; 3],
     },
     /// RPO mode (M9): align the chaser docking axis with the target
-    /// docking port. Meaningful only under the RPO component; a standalone
-    /// ADCS component configuring it fails at guidance resolve because no
-    /// target slot exists.
+    /// docking port. Meaningful only under the RPO component; an ADCS
+    /// component without RPO target context fails at guidance resolve because
+    /// no target slot exists.
     PortAlignment {
         /// Chaser body docking-axis boresight (unit).
         chaser_boresight_b: [f64; 3],
@@ -1770,7 +1770,7 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
     })
 }
 
-/// Lower a raw JSON ADCS component spec into a core simulation request.
+/// Lower a raw JSON ADCS component spec into a core component-kernel request.
 ///
 /// FROZEN signature — `native-python` compiles against it.
 pub fn adcs_request_from_value(
@@ -1781,7 +1781,7 @@ pub fn adcs_request_from_value(
     adcs_request_from_dto(dto)
 }
 
-/// Lower a JSON string ADCS component spec into a core simulation request.
+/// Lower a JSON string ADCS component spec into a core component-kernel request.
 ///
 /// FROZEN signature — `native-python` compiles against it.
 pub fn adcs_request_from_json(

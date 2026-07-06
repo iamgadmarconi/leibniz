@@ -1,8 +1,8 @@
 //! `CommsNetworkSimulationService` (N3, APPLICATION layer, core-only —
 //! the transport DTO/CLI/PyO3 surface is N4: no serde, no PyO3 here):
-//! the multi-hop `simulate-comms-network` operation composing the
-//! C2/C5 contact engines + C8 schedule gating + the P1 topology
-//! lowering + the P2 netflow march behind one
+//! the multi-hop network data-flow service composing the C2/C5 contact
+//! engines + C8 schedule gating + the P1 topology lowering + the P2
+//! netflow march behind one
 //! `run_observed("comms.network.multihop.simulate")` seam.
 //!
 //! FROZEN N3 semantic decisions (implementers MUST NOT diverge):

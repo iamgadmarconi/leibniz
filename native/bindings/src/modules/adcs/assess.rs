@@ -10,8 +10,8 @@
 //!
 //! # Why a null SPICE backend is sound here
 //!
-//! `assess-payload` is SPICE-free BY CONSTRUCTION: the embedded closed-loop
-//! simulation's truth orbit is an analytic Kepler reference (or a coupled
+//! `assess-payload` is SPICE-free BY CONSTRUCTION: the ADCS component
+//! input's truth orbit is an analytic Kepler reference (or a coupled
 //! two-body base), and the achieved-access targets are analytic Kepler
 //! orbits or fixed inertial states — the operation consults no ephemeris,
 //! no frame rotations, and no time conversions (the registry entry declares
@@ -19,9 +19,9 @@
 //! `native/cli/src/runtime.rs`) therefore satisfies the `Context` plumbing
 //! without ever being exercised.
 //!
-//! GIL INVARIANT (the frozen rule of `modules/adcs/simulate.rs`): the whole
-//! run is pure Rust — there is no controller-callback path in the assess
-//! op — so the body executes inside `py.detach` (GIL released).
+//! GIL INVARIANT: the whole run is pure Rust — there is no
+//! controller-callback path in the assess op — so the body executes inside
+//! `py.detach` (GIL released).
 
 use leibniz_config::registry::Backend;
 use native_core::{
@@ -79,8 +79,8 @@ impl SpiceBackend for NullSpice {
 ///
 /// `spec_json` is the frozen `assess-payload` transport schema shared with
 /// the CLI (`leibniz_config::dto::assess`): an embedded ADCS component spec
-/// under `simulate`, the `payload` under assessment, and the `metrics`
-/// selections.
+/// under the legacy `simulate` key, the `payload` under assessment, and
+/// the `metrics` selections.
 ///
 /// Failures carry the `CliError` display — kind, JSON-pointer path
 /// (when located), and message — mapped by kind through the shared
@@ -88,8 +88,9 @@ impl SpiceBackend for NullSpice {
 /// everything else `ValueError` — the `to_py_err` policy).
 #[pyfunction]
 pub(crate) fn assess_payload(py: Python<'_>, spec_json: &str) -> PyResult<String> {
-    // Pure-Rust run (no controller path exists for assess): execute the
-    // whole parse + simulate + assess pipeline with the GIL released.
+    // Pure-Rust execution (no controller path exists for assess): execute
+    // the whole parse + component-evaluation + assess pipeline with the GIL
+    // released.
     run_json_operation(py, spec_json, |value| {
         // Local borrows only: the null backend and registry live for the
         // duration of the run (the CLI `Runtime` pattern, inlined).

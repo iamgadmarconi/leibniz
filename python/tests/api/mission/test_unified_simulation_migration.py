@@ -145,8 +145,10 @@ def test_simulation_run_returns_outputs_keyed_by_spacecraft_id(monkeypatch):
         event=None,
         maneuver_plans=None,
         components=None,
+        propagate=None,
         max_threads=None,
     ):
+        assert propagate == {"sat-a": True, "sat-b": True}
         return _simulation_run(spacecraft, num_points=num_points)
 
     monkeypatch.setattr(simulation_api, "run_simulation", fake_run_simulation)

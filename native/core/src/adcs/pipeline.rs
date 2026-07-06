@@ -328,7 +328,7 @@ impl FswPipeline {
     }
 
     /// Replace the assembled control law with `controller` — the
-    /// bindings-injection seam (M7): `PreparedAocsSimulation::
+    /// bindings-injection seam (M7): `PreparedAocsComponentRun::
     /// with_controller_override` swaps in e.g. a Python-callback controller
     /// AFTER the registry built the declared law. The pipeline still calls
     /// `reset()` on the replacement at every guidance mode transition.

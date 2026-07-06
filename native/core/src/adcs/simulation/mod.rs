@@ -2,13 +2,13 @@
 //! M6 with sensors/estimation, guidance/slew, controllers, momentum
 //! management, and CMG/RCS truth actuators).
 //!
-//! Architecture: a validated [`AocsSimulationRequest`] compiles into a
-//! [`PreparedAocsSimulation`] (concrete attitude-only `RigidBodyDynamics`
-//! truth + assembled `FswPipeline`). The unified simulation engine owns the
-//! lane runtime, drives one truth integration segment per control tick via
-//! `propagate_segment`, swaps a constant held command source between segments
-//! (the exact ZOH), and renormalizes the quaternion block at every segment
-//! handoff.
+//! Architecture: a validated [`AocsSimulationRequest`] is a component-kernel
+//! request compiled into a prepared ADCS component run (concrete
+//! `RigidBodyDynamics` truth + assembled `FswPipeline`). The unified
+//! simulation engine owns the lane runtime, drives one truth integration
+//! segment per control tick via `propagate_segment`, swaps a constant held
+//! command source between segments (the exact ZOH), and renormalizes the
+//! quaternion block at every segment handoff.
 //!
 //! FROZEN tick order (see `adcs/pipeline.rs`): sense -> estimate -> guide
 //! -> control -> allocate.

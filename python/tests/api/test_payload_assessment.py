@@ -84,7 +84,7 @@ def build_payload() -> Payload:
 def build_assessment(kp=None) -> PayloadAssessment:
     return (
         PayloadAssessment()
-        .simulation(build_sim(kp=kp))
+        .adcs_component(build_sim(kp=kp))
         .payload(build_payload())
         .pointing()
         .budgets()
@@ -93,7 +93,7 @@ def build_assessment(kp=None) -> PayloadAssessment:
 
 @pytest.fixture(scope="module")
 def report() -> PayloadAssessmentReport:
-    return build_assessment().run()
+    return build_assessment().assess()
 
 
 # ── 1. Report shapes and frozen keys ─────────────────────────────────────────
@@ -140,7 +140,7 @@ def test_report_shapes_and_frozen_keys(report: PayloadAssessmentReport) -> None:
 
 
 def test_seeded_reports_are_exactly_equal(report: PayloadAssessmentReport) -> None:
-    other = build_assessment().run()
+    other = build_assessment().assess()
     assert report.to_dict() == other.to_dict()
 
 
@@ -154,7 +154,7 @@ def test_access_tier_arrays_and_efficiency_bounds() -> None:
             target={"type": "fixed", "state": [6378.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
             sample_step_s=2.0,
         )
-        .run()
+        .assess()
     )
     geometric = result.geometric_windows
     assert isinstance(geometric, np.ndarray)
@@ -174,7 +174,7 @@ def test_access_tier_arrays_and_efficiency_bounds() -> None:
 def test_compare_reports_rows_sorted_with_frozen_keys(
     report: PayloadAssessmentReport,
 ) -> None:
-    soft = build_assessment(kp=[0.5 * k for k in KP]).run()
+    soft = build_assessment(kp=[0.5 * k for k in KP]).assess()
     rows = compare_reports({"b-soft": soft, "a-nominal": report})
     assert [row["label"] for row in rows] == ["a-nominal", "b-soft"]
     frozen_keys = {
@@ -205,22 +205,38 @@ def test_compare_reports_rows_sorted_with_frozen_keys(
 
 def test_pointing_requirement_without_boresight_raises_value_error() -> None:
     payload = Payload("camera", pointing=PointingRequirement(accuracy_rad=0.05))
-    assessment = PayloadAssessment().simulation(build_sim()).payload(payload)
+    assessment = PayloadAssessment().adcs_component(build_sim()).payload(payload)
     with pytest.raises(ValueError, match=r"/spec/(metrics|payload)"):
-        assessment.run()
+        assessment.assess()
 
 
 def test_unknown_spec_key_rejected_by_deny_unknown_fields() -> None:
     assessment = build_assessment()
     spec = assessment.to_spec_dict()
     spec["payload"]["not_a_field"] = 1
-    bad = PayloadAssessment().simulation(spec["simulate"]).payload(spec["payload"])
+    bad = PayloadAssessment().adcs_component(spec["simulate"]).payload(spec["payload"])
     with pytest.raises(ValueError, match="unknown field"):
-        bad.run()
+        bad.assess()
 
 
 def test_missing_blocks_raise_value_error_naming_them() -> None:
-    with pytest.raises(ValueError, match="simulation, payload"):
+    with pytest.raises(ValueError, match="adcs_component, payload"):
         PayloadAssessment().to_spec_dict()
     with pytest.raises(ValueError, match="payload"):
-        PayloadAssessment().simulation(build_sim()).to_spec_dict()
+        PayloadAssessment().adcs_component(build_sim()).to_spec_dict()
+
+
+def test_adcs_component_surface_preserves_frozen_transport_key() -> None:
+    spec = (
+        PayloadAssessment()
+        .adcs_component(build_sim())
+        .payload(build_payload())
+        .to_spec_dict()
+    )
+    assert set(spec) == {"simulate", "payload", "metrics"}
+    assert spec["simulate"]["run"]["tick_count"] == TICK_COUNT
+
+
+def test_legacy_assessment_simulation_surface_is_absent() -> None:
+    assert not hasattr(PayloadAssessment, "simulation")
+    assert not hasattr(PayloadAssessment, "run")

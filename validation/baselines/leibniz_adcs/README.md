@@ -33,8 +33,9 @@ component (rad/s), per time (s), and per pitch angle (rad).
 
 ## Determinism / seed
 
-Scenario A is a closed-loop `AocsSimulationService` run with master seed
-**42**; all RNG substreams derive from it via the seeded substream scheme in
+Scenario A is a closed-loop ADCS component run, now executed through the
+unified spacecraft simulation path, with master seed **42**; all RNG
+substreams derive from it via the seeded substream scheme in
 `native/core/src/math/rng.rs` (with `PerfectNav` and the default empty
 sensor suite no random draws affect the trajectory). Scenario B is fully
 deterministic open-loop propagation (no RNG). Same-environment reruns are
@@ -71,8 +72,8 @@ precession/nutation/polar motion); output tesla.
 
 ## Scenario A — `detumble_bdot.csv`
 
-Closed-loop B-dot magnetic detumble, driven through the public
-`AocsSimulationService::simulate` API. Exactly the M6 milestone detumble
+Closed-loop B-dot magnetic detumble, driven as an ADCS component run under
+the unified simulation architecture. Exactly the M6 milestone detumble
 scenario (`native/core/tests/adcs_closed_loop_m6.rs`) **plus one delta**: a
 gravity-gradient truth torque so the environment is physically complete for
 external comparison.
