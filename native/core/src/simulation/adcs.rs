@@ -1,6 +1,11 @@
 //! ADCS component configuration for the unified simulation API.
 
-use super::ComponentClockRequirement;
+use std::any::Any;
+
+use super::{
+    ComponentClockRequirement, ComponentCommandOutputs, ComponentObjectStateRole,
+    SpacecraftComponentBlueprint, kernel::ComponentKind,
+};
 use crate::{
     adcs::{
         AocsEnvironmentSpec, AocsSimulationRequest, CmgSteeringConfig, ControllerConfig,
@@ -290,6 +295,35 @@ impl AdcsComponentConfig {
     ) -> LeibnizResult<AocsSimulationRequest> {
         self.config
             .compile_request(spacecraft, initial_state, simulation_start_s)
+    }
+}
+
+impl SpacecraftComponentBlueprint for AdcsComponentConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn kind(&self) -> ComponentKind {
+        ComponentKind::Adcs
+    }
+
+    fn clock_requirement(&self, simulation_start_s: f64) -> Option<ComponentClockRequirement> {
+        Some(AdcsComponentConfig::clock_requirement(
+            self,
+            simulation_start_s,
+        ))
+    }
+
+    fn object_state_role(&self) -> ComponentObjectStateRole {
+        ComponentObjectStateRole::InternalFallback
+    }
+
+    fn command_outputs(&self) -> ComponentCommandOutputs {
+        ComponentCommandOutputs::actuator_only()
+    }
+
+    fn validate(&self) -> LeibnizResult<()> {
+        AdcsComponentConfig::validate(self)
     }
 }
 

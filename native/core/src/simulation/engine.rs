@@ -11,8 +11,8 @@ use rayon::prelude::*;
 
 use super::{
     AdcsComponentConfig, ComponentClockRequirement, ComponentObjectStateRole, RpoComponentConfig,
-    SimulatedObjectId, SimulationRun, SimulationSpec, SpacecraftComponentConfig,
-    SpacecraftComponentSpec, SpacecraftRun,
+    SimulatedObjectId, SimulationRun, SimulationSpec, SpacecraftComponentBlueprint,
+    SpacecraftComponentSpec, SpacecraftRun, TrajectoryComponentConfig,
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, CrossObjectStateRead,
         ObjectStateSample, ObjectStateSnapshot, ObjectStateStore, SimulationComponent,
@@ -1283,6 +1283,104 @@ impl ObjectSourceCatalog {
     }
 }
 
+struct ComponentBuildRequest<'a, 'ctx> {
+    component_id: &'a str,
+    blueprint: &'a dyn SpacecraftComponentBlueprint,
+    spacecraft: &'a Spacecraft,
+    initial_state: &'a SpacecraftState,
+    scenario: &'a Arc<Validated<ScenarioSpec>>,
+    options: &'a PropagationOptions,
+    catalog: &'a ObjectSourceCatalog,
+    clock: &'a SimulationClock,
+    ctx: Context<'ctx>,
+    truth_source: ComponentTruthSource,
+    trajectory_command_bindings: &'a TrajectoryCommandBindings,
+}
+
+type ComponentRuntimeFactory =
+    for<'a, 'ctx> fn(
+        &ComponentBuildRequest<'a, 'ctx>,
+    ) -> Option<LeibnizResult<Box<dyn SimulationComponent>>>;
+
+const COMPONENT_RUNTIME_FACTORIES: &[ComponentRuntimeFactory] = &[
+    build_trajectory_component_runtime,
+    build_adcs_component_runtime,
+    build_rpo_component_runtime,
+];
+
+fn build_trajectory_component_runtime(
+    request: &ComponentBuildRequest<'_, '_>,
+) -> Option<LeibnizResult<Box<dyn SimulationComponent>>> {
+    let config = request
+        .blueprint
+        .downcast_ref::<TrajectoryComponentConfig>()?;
+    Some(
+        TrajectoryComponent::prepare(
+            request.component_id.to_string(),
+            request.spacecraft.clone(),
+            request.initial_state.clone(),
+            Arc::clone(request.scenario),
+            request.options.clone(),
+            config.maneuver_plan().clone(),
+            request.clock,
+            request.trajectory_command_bindings.clone(),
+            request.ctx,
+        )
+        .map(|component| Box::new(component) as Box<dyn SimulationComponent>),
+    )
+}
+
+fn build_adcs_component_runtime(
+    request: &ComponentBuildRequest<'_, '_>,
+) -> Option<LeibnizResult<Box<dyn SimulationComponent>>> {
+    let config = request.blueprint.downcast_ref::<AdcsComponentConfig>()?;
+    Some(
+        AdcsComponent::prepare(
+            request.component_id.to_string(),
+            config.clone(),
+            request.spacecraft,
+            request.initial_state,
+            request.clock,
+            request.truth_source,
+        )
+        .map(|component| Box::new(component) as Box<dyn SimulationComponent>),
+    )
+}
+
+fn build_rpo_component_runtime(
+    request: &ComponentBuildRequest<'_, '_>,
+) -> Option<LeibnizResult<Box<dyn SimulationComponent>>> {
+    let config = request.blueprint.downcast_ref::<RpoComponentConfig>()?;
+    Some(
+        RpoComponent::prepare(
+            request.component_id.to_string(),
+            config.clone(),
+            request.spacecraft,
+            request.initial_state,
+            request.catalog,
+            request.clock,
+            request.truth_source,
+        )
+        .map(|component| Box::new(component) as Box<dyn SimulationComponent>),
+    )
+}
+
+fn build_component_runtime(
+    request: &ComponentBuildRequest<'_, '_>,
+) -> LeibnizResult<Box<dyn SimulationComponent>> {
+    for factory in COMPONENT_RUNTIME_FACTORIES {
+        if let Some(component) = factory(request) {
+            return component;
+        }
+    }
+    Err(LeibnizError::validation(format!(
+        "simulation component '{}' kind '{}' has no registered runtime factory for blueprint '{}'",
+        request.component_id,
+        request.blueprint.kind().as_str(),
+        request.blueprint.blueprint_type_name()
+    )))
+}
+
 impl SpacecraftLane {
     fn simulation_tick(&self, index: usize) -> LeibnizResult<SimulationTick> {
         Ok(SimulationTick {
@@ -1307,47 +1405,22 @@ impl SpacecraftLane {
             trajectory_command_bindings(&id, &component_specs, has_trajectory_component)?;
         let mut components: Vec<Box<dyn SimulationComponent>> = Vec::new();
         for component_spec in component_specs {
-            let (component_id, config) = component_spec.into_parts();
-            match config {
-                SpacecraftComponentConfig::Trajectory { maneuver_plan } => {
-                    components.push(Box::new(TrajectoryComponent::prepare(
-                        component_id,
-                        spacecraft.clone(),
-                        initial_state.clone(),
-                        scenario.clone(),
-                        options.clone(),
-                        maneuver_plan,
-                        clock,
-                        trajectory_command_bindings.clone(),
-                        ctx,
-                    )?));
-                }
-                SpacecraftComponentConfig::Adcs(config) => {
-                    let truth_source =
-                        truth_authority.component_truth_source(component_id.as_str());
-                    components.push(Box::new(AdcsComponent::prepare(
-                        component_id,
-                        config,
-                        &spacecraft,
-                        &initial_state,
-                        clock,
-                        truth_source,
-                    )?));
-                }
-                SpacecraftComponentConfig::Rpo(config) => {
-                    let truth_source =
-                        truth_authority.component_truth_source(component_id.as_str());
-                    components.push(Box::new(RpoComponent::prepare(
-                        component_id,
-                        config,
-                        &spacecraft,
-                        &initial_state,
-                        catalog,
-                        clock,
-                        truth_source,
-                    )?));
-                }
-            }
+            let (component_id, blueprint) = component_spec.into_parts();
+            let truth_source = truth_authority.component_truth_source(component_id.as_str());
+            let request = ComponentBuildRequest {
+                component_id: component_id.as_str(),
+                blueprint: blueprint.as_ref(),
+                spacecraft: &spacecraft,
+                initial_state: &initial_state,
+                scenario: &scenario,
+                options: &options,
+                catalog,
+                clock,
+                ctx,
+                truth_source,
+                trajectory_command_bindings: &trajectory_command_bindings,
+            };
+            components.push(build_component_runtime(&request)?);
         }
         components.sort_by_key(|component| component.contract().phase());
         let mut state = ObjectStateStore::default();
