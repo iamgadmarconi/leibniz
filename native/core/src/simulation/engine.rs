@@ -632,12 +632,22 @@ impl SpacecraftLane {
         })
     }
 
-    fn run_tick(
+    fn component_phases(&self) -> impl Iterator<Item = SimulationPhase> + '_ {
+        self.components
+            .iter()
+            .map(|component| component.contract().phase())
+    }
+
+    fn run_phase(
         &mut self,
         tick: SimulationTick,
+        phase: SimulationPhase,
         simulation_state: &SimulationStateSnapshot,
     ) -> LeibnizResult<()> {
         for component in &mut self.components {
+            if component.contract().phase() != phase {
+                continue;
+            }
             let mut writes = StateUnitOfWork::new();
             let context = SimulationTickContext::new(tick, &self.state, simulation_state);
             component.tick(context, &mut writes)?;
@@ -753,11 +763,14 @@ fn run_lanes_sequential(lanes: &mut [SpacecraftLane]) -> LeibnizResult<()> {
         .first()
         .map(|lane| lane.clock.execution_tick_count())
         .unwrap_or(0);
+    let phases = scheduler_phases(lanes);
     for index in 0..tick_count {
         let tick = lanes[0].simulation_tick(index)?;
-        let snapshot = snapshot_lanes(lanes);
-        for lane in lanes.iter_mut() {
-            lane.run_tick(tick, &snapshot)?;
+        for phase in &phases {
+            let snapshot = snapshot_lanes(lanes);
+            for lane in lanes.iter_mut() {
+                lane.run_phase(tick, *phase, &snapshot)?;
+            }
         }
     }
     for lane in lanes.iter_mut() {
@@ -771,20 +784,33 @@ fn run_lanes_parallel(lanes: &mut [SpacecraftLane]) -> LeibnizResult<()> {
         .first()
         .map(|lane| lane.clock.execution_tick_count())
         .unwrap_or(0);
+    let phases = scheduler_phases(lanes);
     for index in 0..tick_count {
         let tick = lanes[0].simulation_tick(index)?;
-        let snapshot = snapshot_lanes(lanes);
-        let results = lanes
-            .par_iter_mut()
-            .map(|lane| lane.run_tick(tick, &snapshot))
-            .collect::<Vec<_>>();
-        collect_lane_results(results)?;
+        for phase in &phases {
+            let snapshot = snapshot_lanes(lanes);
+            let results = lanes
+                .par_iter_mut()
+                .map(|lane| lane.run_phase(tick, *phase, &snapshot))
+                .collect::<Vec<_>>();
+            collect_lane_results(results)?;
+        }
     }
     let results = lanes
         .par_iter_mut()
         .map(SpacecraftLane::finalize_components)
         .collect::<Vec<_>>();
     collect_lane_results(results)
+}
+
+fn scheduler_phases(lanes: &[SpacecraftLane]) -> Vec<SimulationPhase> {
+    let mut phases = lanes
+        .iter()
+        .flat_map(SpacecraftLane::component_phases)
+        .collect::<Vec<_>>();
+    phases.sort();
+    phases.dedup();
+    phases
 }
 
 fn snapshot_lanes(lanes: &[SpacecraftLane]) -> SimulationStateSnapshot {
@@ -812,11 +838,15 @@ mod tests {
 
     impl BarrierWriter {
         fn new() -> Self {
+            Self::new_at_phase(SimulationPhase::Trace)
+        }
+
+        fn new_at_phase(phase: SimulationPhase) -> Self {
             Self {
                 contract: ComponentContract::new(
                     "writer",
                     ComponentKind::Extension,
-                    SimulationPhase::Trace,
+                    phase,
                     ComponentCadence::ControlTick {
                         dt_s: 1.0,
                         tick_count: 2,
@@ -864,11 +894,15 @@ mod tests {
 
     impl BarrierReader {
         fn new() -> Self {
+            Self::new_at_phase(SimulationPhase::Trace)
+        }
+
+        fn new_at_phase(phase: SimulationPhase) -> Self {
             Self {
                 contract: ComponentContract::new(
                     "reader",
                     ComponentKind::Extension,
-                    SimulationPhase::Trace,
+                    phase,
                     ComponentCadence::ControlTick {
                         dt_s: 1.0,
                         tick_count: 2,
@@ -936,6 +970,76 @@ mod tests {
         }
     }
 
+    struct PhaseReader {
+        contract: ComponentContract,
+    }
+
+    impl PhaseReader {
+        fn new() -> Self {
+            Self {
+                contract: ComponentContract::new(
+                    "phase-reader",
+                    ComponentKind::Extension,
+                    SimulationPhase::Guidance,
+                    ComponentCadence::ControlTick {
+                        dt_s: 1.0,
+                        tick_count: 2,
+                    },
+                    vec![StateChannel::Diagnostics],
+                    vec![StateChannel::Diagnostics],
+                ),
+            }
+        }
+    }
+
+    impl SimulationComponent for PhaseReader {
+        fn contract(&self) -> &ComponentContract {
+            &self.contract
+        }
+
+        fn tick(
+            &mut self,
+            context: SimulationTickContext<'_>,
+            writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<bool> {
+            let tick = context.tick();
+            let sample = context
+                .simulation_state()
+                .object_state("source")
+                .and_then(|state| {
+                    state.latest_component_state_sample(StateChannel::Diagnostics, "writer")
+                })
+                .ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "phase barrier snapshot should contain source write at tick {}",
+                        tick.index
+                    ))
+                })?;
+            if sample.sample_index != tick.index || sample.time_s != tick.time_s {
+                return Err(LeibnizError::runtime(format!(
+                    "expected same-tick source sample, got index={} time={}",
+                    sample.sample_index, sample.time_s
+                )));
+            }
+            writes.put_component_state_sample(
+                StateChannel::Diagnostics,
+                self.contract.id().to_string(),
+                tick.index,
+                tick.time_s,
+                sample.values.clone(),
+            );
+            Ok(true)
+        }
+
+        fn finalize(
+            &mut self,
+            _state: &ObjectStateStore,
+            _writes: &mut StateUnitOfWork,
+        ) -> LeibnizResult<()> {
+            Ok(())
+        }
+    }
+
     fn barrier_clock() -> SimulationClock {
         SimulationClock {
             samples_s: Arc::from(vec![0.0, 2.0].into_boxed_slice()),
@@ -980,6 +1084,38 @@ mod tests {
         assert_eq!(samples[0].sample_index, 1);
         assert_eq!(samples[0].time_s, 1.0);
         assert_eq!(samples[0].values, vec![0.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn run_lanes_exposes_same_tick_writes_after_global_phase_barriers() -> LeibnizResult<()> {
+        let outputs = run_lanes(
+            vec![
+                test_lane(
+                    0,
+                    "source",
+                    Box::new(BarrierWriter::new_at_phase(SimulationPhase::Trajectory)),
+                )?,
+                test_lane(1, "observer", Box::new(PhaseReader::new()))?,
+            ],
+            Some(2),
+        )?;
+
+        let observer = outputs
+            .iter()
+            .find(|output| output.run.id().as_str() == "observer")
+            .expect("observer lane should produce output");
+        let samples = observer
+            .run
+            .state()
+            .component_state_samples(StateChannel::Diagnostics, "phase-reader");
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].sample_index, 0);
+        assert_eq!(samples[0].time_s, 0.0);
+        assert_eq!(samples[0].values, vec![0.0]);
+        assert_eq!(samples[1].sample_index, 1);
+        assert_eq!(samples[1].time_s, 1.0);
+        assert_eq!(samples[1].values, vec![1.0]);
         Ok(())
     }
 }
