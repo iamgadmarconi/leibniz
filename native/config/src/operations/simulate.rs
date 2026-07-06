@@ -340,4 +340,37 @@ mod tests {
             "RPO component rows should be labeled by spacecraft"
         );
     }
+
+    #[test]
+    fn run_emits_adcs_and_rpo_aliases_for_custom_component_ids() {
+        let spice = NullSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let mut spec = mixed_component_spec();
+        spec["spacecraft"][0]["components"][1]["id"] = json!("aocs");
+        spec["spacecraft"][1]["components"][1]["id"] = json!("guidance");
+
+        let output =
+            run(spec, ctx, Backend::AnalyticOnly).expect("custom component ids should run");
+
+        assert!(output.json["spacecraft"][0]["adcs"].is_object());
+        assert!(output.json["spacecraft"][0]["components"]["aocs"].is_object());
+        assert!(output.json["spacecraft"][0]["components"]["adcs"].is_null());
+        assert!(output.json["spacecraft"][1]["rpo"].is_object());
+        assert!(output.json["spacecraft"][1]["components"]["guidance"].is_object());
+        assert!(output.json["spacecraft"][1]["components"]["rpo"].is_null());
+
+        let rows = output.rows.expect("simulate emits mixed rows");
+        assert!(
+            rows.iter()
+                .any(|row| { row["spacecraft_id"] == "adcs-sat" && row["component"] == "aocs" }),
+            "ADCS component rows should keep the custom component id"
+        );
+        assert!(
+            rows.iter().any(|row| {
+                row["spacecraft_id"] == "rpo-chaser" && row["component"] == "guidance"
+            }),
+            "RPO component rows should keep the custom component id"
+        );
+    }
 }

@@ -339,12 +339,17 @@ pub fn build_simulation_output(run: SimulationRun) -> Result<OperationOutput, Cl
             rows.extend(trajectory_rows(Some(&id), trajectory));
         }
         let mut components = BTreeMap::new();
+        let mut adcs = None;
+        let mut rpo = None;
         for (component_id, component) in object.components() {
             let value = build_component_output(&id, component_id, component, &mut rows)?;
+            match component {
+                ComponentOutput::Adcs(_) if adcs.is_none() => adcs = Some(value.clone()),
+                ComponentOutput::Rpo(_) if rpo.is_none() => rpo = Some(value.clone()),
+                _ => {}
+            }
             components.insert(component_id.clone(), value);
         }
-        let adcs = components.get("adcs").cloned();
-        let rpo = components.get("rpo").cloned();
         spacecraft.push(SpacecraftRunDto {
             id,
             trajectory,
