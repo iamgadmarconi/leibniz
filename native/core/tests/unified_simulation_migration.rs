@@ -13,7 +13,7 @@ use native_core::{
     environment::{bodies::BodyRegistry, spice::SpiceBackend},
     math::numerics::quaternion::QUAT_IDENTITY,
     mission::{
-        attitude::{MassProperties, ReactionWheelSpec},
+        attitude::{AttitudeSubsystem, MassProperties, ReactionWheelSpec},
         scenario::{BodyId, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
@@ -23,8 +23,8 @@ use native_core::{
         rigid_body_layout::RigidBodyLayout,
     },
     simulation::{
-        SimulatedObjectId, SimulatedSpacecraft, SimulationService, SimulationSpec,
-        SpacecraftComponentSpec,
+        AdcsSpacecraftConfig, AdcsTruthConfig, SimulatedObjectId, SimulatedSpacecraft,
+        SimulationService, SimulationSpec, SpacecraftComponentSpec,
     },
 };
 
@@ -181,6 +181,50 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsSimulationRequest> {
     })
 }
 
+fn adcs_attitude_subsystem() -> LeibnizResult<AttitudeSubsystem> {
+    let request = adcs_request(1)?;
+    let actuators = request
+        .rigid_body
+        .actuators
+        .expect("test ADCS request should declare actuators");
+    AttitudeSubsystem::new(request.rigid_body.mass_properties)
+        .with_reaction_wheels(actuators.reaction_wheels)
+}
+
+fn adcs_spacecraft_config(tick_count: usize) -> LeibnizResult<AdcsSpacecraftConfig> {
+    Ok(AdcsSpacecraftConfig {
+        truth: AdcsTruthConfig::Coupled {
+            mu_km3_s2: 398600.4418,
+        },
+        torques: Vec::new(),
+        control_dt_s: 1.0,
+        tick_count,
+        estimator: EstimatorConfig::PerfectNav,
+        environment: AocsEnvironmentSpec::default(),
+        truth_magnetic_field: None,
+        guidance: ModeTimeline::new(vec![ModeTimelineEntry {
+            start_s: 0.0,
+            mode: GuidanceModeConfig::InertialHold {
+                q_ri: QUAT_IDENTITY,
+            },
+        }])?,
+        controller: ControllerConfig::QuaternionFeedbackPd {
+            gains: PdGains {
+                kp_nm_per_rad: [0.0995, 0.0995, 0.0795],
+                kd_nms_per_rad: [1.99, 1.99, 1.59],
+            },
+        },
+        allocator: WheelAllocatorConfig {
+            null_space_unload_per_s: 0.0,
+        },
+        integrator: AocsSimulationRequest::default_integrator(),
+        slew: None,
+        cmg_allocator: None,
+        momentum_manager: None,
+        seed: 42,
+    })
+}
+
 fn run_unified_spec(
     spec: native_core::runtime::validation::Validated<SimulationSpec>,
 ) -> LeibnizResult<native_core::simulation::SimulationRun> {
@@ -224,17 +268,22 @@ fn mixed_propagation_and_adcs_outputs_share_one_simulation_service() -> LeibnizR
             SimulatedObjectId::new("sat-adcs")?,
             {
                 let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
-                Spacecraft::new(physical)?
+                Spacecraft::new(physical)?.with_attitude(adcs_attitude_subsystem()?)?
             },
-            SpacecraftState::translational(
+            SpacecraftState::rigid_body(
                 TimeTag::EphemerisTime(0.0),
                 FrameSpec::physical("J2000"),
-                [6678.0, 0.0, 0.0],
-                [0.0, 7.72585, 0.0],
+                RigidBodyLayout::new(true, false, 3, 0)?,
+                Some(([6678.0, 0.0, 0.0], [0.0, 7.72585, 0.0])),
+                None,
+                QUAT_IDENTITY,
+                [0.0; 3],
+                vec![0.0; 3],
+                Vec::new(),
             )?,
             vec![
                 SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())?,
-                SpacecraftComponentSpec::adcs("adcs", adcs_request(60)?)?,
+                SpacecraftComponentSpec::adcs("adcs", adcs_spacecraft_config(60)?.into())?,
             ],
         )?],
         propagation_options()?,

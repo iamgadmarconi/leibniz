@@ -29,8 +29,9 @@ use native_core::{
         validation::Validated,
     },
     simulation::{
-        RpoSpacecraftConfig, RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft,
-        SimulationRun, SimulationService, SimulationSpec, SpacecraftComponentSpec, StateChannel,
+        AdcsSpacecraftConfig, AdcsTruthConfig, RpoSpacecraftConfig, RpoTargetSource,
+        SimulatedObjectId, SimulatedSpacecraft, SimulationRun, SimulationService, SimulationSpec,
+        SpacecraftComponentSpec, StateChannel,
     },
 };
 
@@ -163,13 +164,27 @@ fn adcs_spacecraft(
     speed_km_s: f64,
     tick_count: usize,
 ) -> LeibnizResult<SimulatedSpacecraft> {
-    simulated_spacecraft_with_components(
-        id,
-        radius_km,
-        speed_km_s,
+    let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
+    let spacecraft = Spacecraft::new(physical)?.with_attitude(rpo_attitude_subsystem()?)?;
+    let state = SpacecraftState::rigid_body(
+        TimeTag::EphemerisTime(0.0),
+        FrameSpec::physical("J2000"),
+        RigidBodyLayout::new(true, false, 3, 0)?,
+        Some(([radius_km, 0.0, 0.0], [0.0, speed_km_s, 0.0])),
+        None,
+        QUAT_IDENTITY,
+        [0.0; 3],
+        vec![0.0; 3],
+        Vec::new(),
+    )?;
+
+    SimulatedSpacecraft::new(
+        SimulatedObjectId::new(id)?,
+        spacecraft,
+        state,
         vec![
             trajectory_component()?,
-            SpacecraftComponentSpec::adcs("adcs", adcs_request(tick_count)?)?,
+            SpacecraftComponentSpec::adcs("adcs", adcs_spacecraft_config(tick_count, 1.0)?.into())?,
         ],
     )
 }
@@ -180,15 +195,8 @@ fn rpo_spacecraft(
     speed_km_s: f64,
     tick_count: usize,
 ) -> LeibnizResult<SimulatedSpacecraft> {
-    simulated_spacecraft_with_components(
-        id,
-        radius_km,
-        speed_km_s,
-        vec![
-            trajectory_component()?,
-            SpacecraftComponentSpec::rpo("rpo", rpo_request(tick_count)?)?,
-        ],
-    )
+    let _ = (radius_km, speed_km_s);
+    spacecraft_sourced_rpo_chaser(id, "target", tick_count)
 }
 
 fn independent_spacecraft_spec() -> LeibnizResult<Validated<SimulationSpec>> {
@@ -382,6 +390,43 @@ fn rpo_attitude_subsystem() -> LeibnizResult<AttitudeSubsystem> {
     AttitudeSubsystem::new(mass_properties).with_reaction_wheels(reaction_wheels)
 }
 
+fn adcs_spacecraft_config(
+    tick_count: usize,
+    control_dt_s: f64,
+) -> LeibnizResult<AdcsSpacecraftConfig> {
+    Ok(AdcsSpacecraftConfig {
+        truth: AdcsTruthConfig::Coupled {
+            mu_km3_s2: MU_EARTH_KM3_S2,
+        },
+        torques: Vec::new(),
+        control_dt_s,
+        tick_count,
+        estimator: EstimatorConfig::PerfectNav,
+        environment: AocsEnvironmentSpec::default(),
+        truth_magnetic_field: None,
+        guidance: ModeTimeline::new(vec![ModeTimelineEntry {
+            start_s: 0.0,
+            mode: GuidanceModeConfig::InertialHold {
+                q_ri: QUAT_IDENTITY,
+            },
+        }])?,
+        controller: ControllerConfig::QuaternionFeedbackPd {
+            gains: PdGains {
+                kp_nm_per_rad: [0.0995, 0.0995, 0.0795],
+                kd_nms_per_rad: [1.99, 1.99, 1.59],
+            },
+        },
+        allocator: WheelAllocatorConfig {
+            null_space_unload_per_s: 0.0,
+        },
+        integrator: AocsSimulationRequest::default_integrator(),
+        slew: None,
+        cmg_allocator: None,
+        momentum_manager: None,
+        seed: 42,
+    })
+}
+
 fn spacecraft_sourced_rpo_config(
     target_id: &str,
     tick_count: usize,
@@ -409,6 +454,7 @@ fn spacecraft_sourced_rpo_config(
         integrator: RpoSimulationRequest::default_integrator(),
         estimator: EstimatorConfig::PerfectNav,
         environment: AocsEnvironmentSpec::default(),
+        truth_magnetic_field: None,
         controller: ControllerConfig::QuaternionFeedbackPd {
             gains: PdGains {
                 kp_nm_per_rad: [0.02, 0.02, 0.016],
@@ -454,7 +500,7 @@ fn spacecraft_sourced_rpo_chaser(
         state,
         vec![SpacecraftComponentSpec::rpo(
             "rpo",
-            spacecraft_sourced_rpo_config(target_id, tick_count)?,
+            spacecraft_sourced_rpo_config(target_id, tick_count)?.into(),
         )?],
     )
 }
@@ -464,6 +510,12 @@ fn mixed_orbit_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
         earth_two_body_scenario()?,
         vec![
             simulated_spacecraft("sat-orbit", 6678.0, 7.72585)?,
+            simulated_spacecraft_with_components(
+                "target",
+                RPO_TARGET_RADIUS_KM,
+                (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
+                vec![trajectory_component()?],
+            )?,
             rpo_spacecraft("sat-rpo", 6878.0, 7.61263, 30)?,
         ],
         propagation_options()?,
@@ -494,16 +546,32 @@ fn spacecraft_sourced_rpo_spec_with_target_plan(
 
 fn spacecraft_sourced_rpo_spec_without_target_trajectory_writer()
 -> LeibnizResult<Validated<SimulationSpec>> {
+    let target_spacecraft = Spacecraft::new(PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?)?
+        .with_attitude(rpo_attitude_subsystem()?)?;
+    let target_state = SpacecraftState::rigid_body(
+        TimeTag::EphemerisTime(0.0),
+        FrameSpec::physical("J2000"),
+        RigidBodyLayout::new(true, false, 3, 0)?,
+        Some((
+            [RPO_TARGET_RADIUS_KM, 0.0, 0.0],
+            [0.0, (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(), 0.0],
+        )),
+        None,
+        QUAT_IDENTITY,
+        [0.0; 3],
+        vec![0.0; 3],
+        Vec::new(),
+    )?;
     SimulationSpec::new(
         earth_two_body_scenario()?,
         vec![
-            simulated_spacecraft_with_components(
-                "target",
-                RPO_TARGET_RADIUS_KM,
-                (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
-                vec![SpacecraftComponentSpec::rpo(
-                    "target-rpo",
-                    rpo_request(30)?,
+            SimulatedSpacecraft::new(
+                SimulatedObjectId::new("target")?,
+                target_spacecraft,
+                target_state,
+                vec![SpacecraftComponentSpec::adcs(
+                    "target-adcs",
+                    adcs_spacecraft_config(30, RPO_CONTROL_DT_S)?.into(),
                 )?],
             )?,
             spacecraft_sourced_rpo_chaser("sat-rpo", "target", 30)?,
@@ -525,6 +593,12 @@ fn mismatched_component_control_grid_spec() -> LeibnizResult<Validated<Simulatio
         earth_two_body_scenario()?,
         vec![
             adcs_spacecraft("sat-adcs", 6878.0, 7.61263, 60)?,
+            simulated_spacecraft_with_components(
+                "target",
+                RPO_TARGET_RADIUS_KM,
+                (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
+                vec![trajectory_component()?],
+            )?,
             rpo_spacecraft("sat-rpo", 7078.0, 7.50421, 30)?,
         ],
         propagation_options()?,
@@ -712,18 +786,15 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
             .iter()
             .map(|spacecraft| spacecraft.id().as_str())
             .collect::<Vec<_>>(),
-        vec!["sat-orbit", "sat-rpo"]
+        vec!["sat-orbit", "target", "sat-rpo"]
     );
 
     let rpo_run = sequential
         .spacecraft_by_id("sat-rpo")
         .expect("sat-rpo result should be addressable by id");
-    assert_eq!(
-        rpo_run
-            .trajectory()
-            .expect("sat-rpo should include trajectory output")
-            .n_points(),
-        2
+    assert!(
+        rpo_run.trajectory().is_none(),
+        "object-sourced RPO chaser should not need a duplicate trajectory component"
     );
     let rpo = rpo_run
         .rpo()

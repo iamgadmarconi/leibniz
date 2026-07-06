@@ -35,7 +35,7 @@ use native_core::{
 
 use crate::{
     dto::{
-        adcs::adcs_component_request_from_dto,
+        adcs::adcs_component_config_from_dto,
         analysis::AnalysisPropagationDto,
         cr3bp::Cr3bpSystemDto,
         maneuvers::{
@@ -45,7 +45,7 @@ use crate::{
             DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, OutputSamplingDto,
             PropagationOptionsDto, TEvalDto,
         },
-        rpo::rpo_component_request_from_dto,
+        rpo::rpo_component_config_from_dto,
         scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
         simulation::{
             SimulatedSpacecraftDto, SimulationComponentDto, SimulationDto, SimulationOptionsDto,
@@ -538,16 +538,13 @@ fn simulated_spacecraft_into_core(
 ) -> Result<SimulatedSpacecraft, CliError> {
     let id =
         SimulatedObjectId::new(dto.id).map_err(|e| CliError::from(e).at(&format!("{path}/id")))?;
-    let spacecraft_dto = dto.spacecraft;
-    let spacecraft = spacecraft_into_core(spacecraft_dto.clone(), &format!("{path}/spacecraft"))?;
+    let spacecraft = spacecraft_into_core(dto.spacecraft, &format!("{path}/spacecraft"))?;
     let initial_state = state_into_core(dto.initial_state, &format!("{path}/initial_state"))?;
     let mut components = Vec::with_capacity(dto.components.len());
     for (i, component) in dto.components.into_iter().enumerate() {
         components.push(simulation_component_into_core(
             component,
-            spacecraft_dto.clone(),
             &format!("{path}/components/{i}"),
-            &format!("{path}/spacecraft"),
         )?);
     }
 
@@ -557,9 +554,7 @@ fn simulated_spacecraft_into_core(
 
 fn simulation_component_into_core(
     dto: SimulationComponentDto,
-    spacecraft_dto: SpacecraftDto,
     path: &str,
-    spacecraft_path: &str,
 ) -> Result<SpacecraftComponentSpec, CliError> {
     match dto {
         SimulationComponentDto::Trajectory { id, maneuvers } => {
@@ -575,66 +570,30 @@ fn simulation_component_into_core(
         }
         SimulationComponentDto::Adcs { id, spec } => {
             let component_path = format!("{path}/spec");
-            let request = adcs_component_request_from_dto(spacecraft_dto, spec).map_err(|e| {
-                rebase_embedded_component_error(
-                    e,
-                    &[("/spec/spacecraft", spacecraft_path)],
-                    component_path.as_str(),
-                )
-            })?;
-            SpacecraftComponentSpec::adcs(id.unwrap_or_else(|| "adcs".to_string()), request)
+            let config = adcs_component_config_from_dto(spec)
+                .map_err(|e| rebase_component_error(e, component_path.as_str()))?;
+            SpacecraftComponentSpec::adcs(id.unwrap_or_else(|| "adcs".to_string()), config)
                 .map_err(|e| CliError::from(e).at(path))
         }
         SimulationComponentDto::Rpo { id, spec } => {
             let component_path = format!("{path}/spec");
-            let chaser_path = format!("{path}/spec/chaser");
-            let request = rpo_component_request_from_dto(spacecraft_dto, spec).map_err(|e| {
-                rebase_embedded_component_error(
-                    e,
-                    &[
-                        ("/spec/chaser/spacecraft", spacecraft_path),
-                        ("/spec/chaser", chaser_path.as_str()),
-                    ],
-                    component_path.as_str(),
-                )
-            })?;
-            SpacecraftComponentSpec::rpo(id.unwrap_or_else(|| "rpo".to_string()), request)
+            let config = rpo_component_config_from_dto(spec)
+                .map_err(|e| rebase_component_error(e, component_path.as_str()))?;
+            SpacecraftComponentSpec::rpo(id.unwrap_or_else(|| "rpo".to_string()), config)
                 .map_err(|e| CliError::from(e).at(path))
         }
     }
 }
 
-fn rebase_embedded_component_error(
-    mut err: CliError,
-    explicit_mappings: &[(&str, &str)],
-    component_path: &str,
-) -> CliError {
+fn rebase_component_error(mut err: CliError, component_path: &str) -> CliError {
     let Some(original) = err.path.clone() else {
         return err.at(component_path);
     };
-
-    for (legacy_prefix, embedded_prefix) in explicit_mappings {
-        if original == *legacy_prefix {
-            err.path = Some((*embedded_prefix).to_string());
-            return err;
-        }
-        let legacy_prefix_with_slash = format!("{legacy_prefix}/");
-        if let Some(suffix) = original.strip_prefix(&legacy_prefix_with_slash) {
-            err.path = Some(format!("{embedded_prefix}/{suffix}"));
-            return err;
-        }
-    }
-
     if original == "/spec" {
         err.path = Some(component_path.to_string());
-        return err;
-    }
-    if let Some(suffix) = original.strip_prefix("/spec/") {
+    } else if let Some(suffix) = original.strip_prefix("/spec/") {
         err.path = Some(format!("{component_path}/{suffix}"));
-        return err;
     }
-
-    err.path = Some(component_path.to_string());
     err
 }
 

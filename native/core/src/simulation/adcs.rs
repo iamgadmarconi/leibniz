@@ -10,11 +10,11 @@ use crate::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
         integrators::IntegratorConfig,
     },
+    environment::magnetics::MagneticFieldConfig,
     mission::spacecraft::{Spacecraft, SpacecraftState, TimeTag},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         state_layout::StateLayout,
-        validation::Validatable,
     },
 };
 
@@ -61,6 +61,8 @@ pub struct AdcsSpacecraftConfig {
     pub estimator: EstimatorConfig,
     /// AOCS environment model.
     pub environment: AocsEnvironmentSpec,
+    /// Truth-side magnetic field physically seen by magnetorquers.
+    pub truth_magnetic_field: Option<MagneticFieldConfig>,
     /// Guidance mode timeline.
     pub guidance: ModeTimeline,
     /// Controller configuration.
@@ -97,6 +99,9 @@ impl AdcsSpacecraftConfig {
         }
         self.estimator.validate()?;
         self.environment.validate()?;
+        if let Some(field) = &self.truth_magnetic_field {
+            field.validate()?;
+        }
         self.controller.validate()?;
         self.allocator.validate()?;
         if let Some(slew) = &self.slew {
@@ -177,10 +182,17 @@ impl AdcsSpacecraftConfig {
             ));
         }
 
-        let magnetic_field = if attitude.magnetorquers().is_empty() {
-            None
-        } else {
-            self.environment.magnetic_field.clone()
+        let magnetic_field = match (
+            attitude.magnetorquers().is_empty(),
+            self.truth_magnetic_field,
+        ) {
+            (true, None) => None,
+            (true, Some(_)) => {
+                return Err(LeibnizError::validation(
+                    "ADCS truth_magnetic_field requires spacecraft.attitude.magnetorquers",
+                ));
+            }
+            (false, field) => field,
         };
         let actuators = ActuatorSuiteSpec {
             reaction_wheels: attitude.reaction_wheels().to_vec(),
@@ -247,61 +259,30 @@ impl AdcsSpacecraftConfig {
 /// ADCS component configuration accepted by the unified simulation API.
 #[derive(Debug, Clone)]
 pub struct AdcsComponentConfig {
-    source: AdcsComponentSource,
-}
-
-#[derive(Debug, Clone)]
-enum AdcsComponentSource {
-    Spacecraft(AdcsSpacecraftConfig),
-    FrozenRequest(Box<AocsSimulationRequest>),
+    config: AdcsSpacecraftConfig,
 }
 
 impl AdcsComponentConfig {
     /// Build an ADCS config whose hardware and initial truth state come from
     /// the modeled spacecraft object.
     pub fn from_spacecraft(config: AdcsSpacecraftConfig) -> Self {
-        Self {
-            source: AdcsComponentSource::Spacecraft(config),
-        }
-    }
-
-    /// Bridge a frozen standalone ADCS request into the unified component
-    /// config. This preserves existing callers while keeping the simulation
-    /// component boundary typed as a component config instead of a request.
-    pub fn from_frozen_request(request: AocsSimulationRequest) -> Self {
-        Self {
-            source: AdcsComponentSource::FrozenRequest(Box::new(request)),
-        }
+        Self { config }
     }
 
     pub(crate) fn t_start_s(&self, simulation_start_s: f64) -> f64 {
-        match &self.source {
-            AdcsComponentSource::Spacecraft(_) => simulation_start_s,
-            AdcsComponentSource::FrozenRequest(request) => request.t_start_s,
-        }
+        simulation_start_s
     }
 
     pub(crate) fn control_dt_s(&self) -> f64 {
-        match &self.source {
-            AdcsComponentSource::Spacecraft(config) => config.control_dt_s,
-            AdcsComponentSource::FrozenRequest(request) => request.control_dt_s,
-        }
+        self.config.control_dt_s
     }
 
     pub(crate) fn tick_count(&self) -> usize {
-        match &self.source {
-            AdcsComponentSource::Spacecraft(config) => config.tick_count,
-            AdcsComponentSource::FrozenRequest(request) => request.tick_count,
-        }
+        self.config.tick_count
     }
 
     pub(crate) fn validate(&self) -> LeibnizResult<()> {
-        match &self.source {
-            AdcsComponentSource::Spacecraft(config) => config.validate(),
-            AdcsComponentSource::FrozenRequest(request) => {
-                request.as_ref().clone().validate().map(|_| ())
-            }
-        }
+        self.config.validate()
     }
 
     pub(crate) fn compile_request(
@@ -310,18 +291,8 @@ impl AdcsComponentConfig {
         initial_state: &SpacecraftState,
         simulation_start_s: f64,
     ) -> LeibnizResult<AocsSimulationRequest> {
-        match &self.source {
-            AdcsComponentSource::FrozenRequest(request) => Ok(request.as_ref().clone()),
-            AdcsComponentSource::Spacecraft(config) => {
-                config.compile_request(spacecraft, initial_state, simulation_start_s)
-            }
-        }
-    }
-}
-
-impl From<AocsSimulationRequest> for AdcsComponentConfig {
-    fn from(request: AocsSimulationRequest) -> Self {
-        Self::from_frozen_request(request)
+        self.config
+            .compile_request(spacecraft, initial_state, simulation_start_s)
     }
 }
 

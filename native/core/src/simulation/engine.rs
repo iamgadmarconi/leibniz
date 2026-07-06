@@ -21,6 +21,7 @@ use super::{
 use crate::{
     adcs::simulation::{AocsComponentCompiler, AocsLaneRuntime},
     dynamics::{
+        attitude::{ActuatorSuiteSpec, RigidBodySpec},
         maneuvers::types::ManeuverPlan,
         propagation::{
             PropagationLaneRuntime, PropagationOptions, PropagationRequest, PropagationService,
@@ -38,6 +39,7 @@ use crate::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
         observability::run_observed,
+        state_layout::StateLayout,
         validation::{Validatable, Validated},
     },
 };
@@ -283,8 +285,13 @@ impl TrajectoryComponent {
         clock: &SimulationClock,
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
-        let request = PropagationRequest::new_shared(spacecraft, initial_state, scenario, options)?
-            .with_plan(maneuver_plan);
+        let rigid_body = trajectory_rigid_body_spec(&spacecraft, &initial_state)?;
+        let mut request =
+            PropagationRequest::new_shared(spacecraft, initial_state, scenario, options)?;
+        if let Some(rigid_body) = rigid_body {
+            request = request.with_rigid_body(rigid_body);
+        }
+        let request = request.with_plan(maneuver_plan);
         let prepared = PropagationService::prepare_with_context(request, ctx)?;
         let runtime = PropagationLaneRuntime::new(prepared);
         let cadence = match clock.control_dt_s() {
@@ -312,6 +319,47 @@ impl TrajectoryComponent {
             control_dt_s: clock.control_dt_s(),
         })
     }
+}
+
+fn trajectory_rigid_body_spec(
+    spacecraft: &Spacecraft,
+    initial_state: &SpacecraftState,
+) -> LeibnizResult<Option<RigidBodySpec>> {
+    let StateLayout::RigidBody(layout) = initial_state.state_layout() else {
+        return Ok(None);
+    };
+    if !layout.coupled() {
+        return Err(LeibnizError::validation(
+            "trajectory components require coupled rigid-body initial states; \
+             attitude-only rigid-body states do not carry translational dynamics",
+        ));
+    }
+    let attitude = spacecraft.attitude().ok_or_else(|| {
+        LeibnizError::validation(
+            "trajectory rigid-body propagation requires spacecraft.attitude \
+             mass properties and actuator hardware",
+        )
+    })?;
+    if !attitude.magnetorquers().is_empty() {
+        return Err(LeibnizError::validation(
+            "trajectory rigid-body propagation with magnetorquers requires a magnetic-field \
+             model, which is not yet part of trajectory component config",
+        ));
+    }
+
+    Ok(Some(RigidBodySpec {
+        mass_properties: attitude.mass_properties().clone(),
+        layout,
+        torques: Vec::new(),
+        reference_orbit: None,
+        actuators: Some(ActuatorSuiteSpec {
+            reaction_wheels: attitude.reaction_wheels().to_vec(),
+            magnetorquers: Vec::new(),
+            magnetic_field: None,
+            cmgs: attitude.cmgs().to_vec(),
+            rcs: spacecraft.propulsion().cloned(),
+        }),
+    }))
 }
 
 impl SimulationComponent for TrajectoryComponent {

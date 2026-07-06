@@ -38,6 +38,7 @@ use native_core::{
         spacecraft::{FuelTank, PhysicalProperties, PropulsionSystem, ThrusterSpec},
     },
     runtime::rigid_body_layout::RigidBodyLayout,
+    simulation::{AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -82,11 +83,9 @@ pub struct AdcsSimulationDto {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AdcsComponentDto {
-    /// Initial truth attitude state.
-    pub initial_state: InitialStateDto,
     /// Truth-dynamics mode (attitude-only reference orbit or coupled
     /// orbit+attitude).
-    pub truth: TruthDto,
+    pub truth: AdcsComponentTruthDto,
     /// Environmental disturbance torque configurations.
     pub torques: Vec<TorqueConfigDto>,
     /// TRUTH-side magnetic field the magnetorquers physically actuate
@@ -97,23 +96,43 @@ pub struct AdcsComponentDto {
     pub environment: EnvironmentDto,
     /// Flight-software configuration.
     pub fsw: FswConfigDto,
-    /// Run controls (span, integrator, seed).
-    pub run: RunDto,
+    /// Run controls. Start time comes from the parent simulation clock.
+    pub run: ComponentRunDto,
 }
 
-impl AdcsComponentDto {
-    fn into_simulation_dto(self, spacecraft: SpacecraftDto) -> AdcsSimulationDto {
-        AdcsSimulationDto {
-            spacecraft,
-            initial_state: self.initial_state,
-            truth: self.truth,
-            torques: self.torques,
-            truth_magnetic_field: self.truth_magnetic_field,
-            environment: self.environment,
-            fsw: self.fsw,
-            run: self.run,
-        }
-    }
+/// ADCS truth mode for embedded unified-simulation components. Object-owned
+/// state supplies attitude, wheel/gimbal states, optional mass, and coupled
+/// translational state.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdcsComponentTruthDto {
+    /// Attitude-only truth samples translational context from a reference orbit.
+    AttitudeOnly {
+        /// Reference orbit sampled by environmental torque models and sensors.
+        reference_orbit: ReferenceOrbitDto,
+    },
+    /// Coupled 6DOF truth gets r/v/mass from the parent object initial state.
+    Coupled {
+        /// Central-body gravitational parameter, km^3/s^2.
+        mu_km3_s2: f64,
+    },
+}
+
+/// Run controls for embedded ADCS/RPO components. The parent simulation object
+/// and clock own the start time.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ComponentRunDto {
+    /// Number of control ticks to run.
+    pub tick_count: usize,
+    /// Truth-segment integrator configuration; defaults to the domain
+    /// component's request default.
+    #[serde(default)]
+    pub integrator: Option<IntegratorConfigDto>,
+    /// Master determinism seed (all RNG substreams derive from it).
+    pub seed: u64,
 }
 
 /// Initial truth attitude state.
@@ -1470,6 +1489,107 @@ pub(crate) fn wheel_gimbal_u8_guard(
     Ok((wheel_count as u8, gimbal_count as u8))
 }
 
+fn reference_orbit_into_core(dto: &ReferenceOrbitDto) -> ReferenceOrbit {
+    match dto {
+        ReferenceOrbitDto::Kepler {
+            mu_km3_s2,
+            r0_km,
+            v0_km_s,
+        } => ReferenceOrbit::Kepler {
+            mu_km3_s2: *mu_km3_s2,
+            r0_km: *r0_km,
+            v0_km_s: *v0_km_s,
+        },
+    }
+}
+
+pub(crate) fn optional_magnetic_field_into_core(
+    dto: Option<&MagneticFieldDto>,
+    path: &str,
+) -> Result<Option<MagneticFieldConfig>, CliError> {
+    dto.map(|field| {
+        let config = magnetic_field_into_core(field);
+        config.validate().map_err(|e| CliError::from(e).at(path))?;
+        Ok(config)
+    })
+    .transpose()
+}
+
+/// Lower an embedded ADCS component into the spacecraft-derived core
+/// component config. The parent simulation object's spacecraft and
+/// initial_state are the only hardware/state source.
+pub fn adcs_component_config_from_dto(
+    dto: AdcsComponentDto,
+) -> Result<AdcsComponentConfig, CliError> {
+    let truth = match &dto.truth {
+        AdcsComponentTruthDto::AttitudeOnly { reference_orbit } => {
+            let reference_orbit = reference_orbit_into_core(reference_orbit);
+            reference_orbit
+                .validate()
+                .map_err(|e| CliError::from(e).at("/spec/truth"))?;
+            AdcsTruthConfig::AttitudeOnly { reference_orbit }
+        }
+        AdcsComponentTruthDto::Coupled { mu_km3_s2 } => {
+            if !mu_km3_s2.is_finite() || *mu_km3_s2 <= 0.0 {
+                return Err(CliError::validation(
+                    "ADCS coupled truth mu_km3_s2 must be finite and positive",
+                )
+                .at("/spec/truth"));
+            }
+            let truth = AdcsTruthConfig::Coupled {
+                mu_km3_s2: *mu_km3_s2,
+            };
+            truth
+        }
+    };
+
+    let mut torques = Vec::with_capacity(dto.torques.len());
+    for (index, torque) in dto.torques.iter().enumerate() {
+        torques.push(torque_into_core(torque, &format!("/spec/torques/{index}"))?);
+    }
+
+    let environment = environment_into_core(&dto.environment, "/spec/environment")?;
+    let truth_magnetic_field = optional_magnetic_field_into_core(
+        dto.truth_magnetic_field.as_ref(),
+        "/spec/truth_magnetic_field",
+    )?;
+    let guidance = guidance_into_core(&dto.fsw.guidance, "/spec/fsw/guidance")?;
+    let (estimator, controller, allocator, slew, cmg_allocator, momentum_manager) =
+        fsw_common_into_core(
+            &dto.fsw.estimator,
+            &dto.fsw.controller,
+            dto.fsw.allocator.as_ref(),
+            dto.fsw.slew.as_ref(),
+            dto.fsw.cmg_steering.as_ref(),
+            dto.fsw.momentum_manager.as_ref(),
+            "/spec/fsw",
+        )?;
+    let integrator = match dto.run.integrator {
+        Some(integrator) => {
+            crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
+        }
+        None => AocsSimulationRequest::default_integrator(),
+    };
+
+    Ok(AdcsComponentConfig::from_spacecraft(AdcsSpacecraftConfig {
+        truth,
+        torques,
+        control_dt_s: dto.fsw.control_dt_s,
+        tick_count: dto.run.tick_count,
+        estimator,
+        environment,
+        truth_magnetic_field,
+        guidance,
+        controller,
+        allocator,
+        integrator,
+        slew,
+        cmg_allocator,
+        momentum_manager,
+        seed: dto.run.seed,
+    }))
+}
+
 /// Build a validated [`AocsSimulationRequest`] from an
 /// [`AdcsSimulationDto`].
 ///
@@ -1650,15 +1770,6 @@ pub fn adcs_request_from_dto(dto: AdcsSimulationDto) -> Result<AocsSimulationReq
     })
 }
 
-/// Lower an embedded ADCS component using the parent simulation object's
-/// spacecraft model as the only spacecraft source.
-pub fn adcs_component_request_from_dto(
-    spacecraft: SpacecraftDto,
-    dto: AdcsComponentDto,
-) -> Result<AocsSimulationRequest, CliError> {
-    adcs_request_from_dto(dto.into_simulation_dto(spacecraft))
-}
-
 /// Lower a raw JSON ADCS component spec into a core simulation request.
 ///
 /// FROZEN signature — `native-python` compiles against it.
@@ -1678,6 +1789,21 @@ pub fn adcs_request_from_json(
 ) -> Result<native_core::adcs::AocsSimulationRequest, CliError> {
     let value: Value = serde_json::from_str(spec)?;
     adcs_request_from_value(value)
+}
+
+/// Lower a JSON value ADCS component spec into a spacecraft-derived core
+/// component config.
+pub fn adcs_component_config_from_value(spec: Value) -> Result<AdcsComponentConfig, CliError> {
+    let dto: AdcsComponentDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    adcs_component_config_from_dto(dto)
+}
+
+/// Lower a JSON string ADCS component spec into a spacecraft-derived core
+/// component config.
+pub fn adcs_component_config_from_json(spec: &str) -> Result<AdcsComponentConfig, CliError> {
+    let value: Value = serde_json::from_str(spec)?;
+    adcs_component_config_from_value(value)
 }
 
 #[cfg(test)]

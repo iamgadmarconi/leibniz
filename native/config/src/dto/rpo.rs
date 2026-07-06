@@ -36,6 +36,7 @@ use native_core::{
     },
     mission::spacecraft::{DockingPort, PhysicalProperties},
     runtime::rigid_body_layout::RigidBodyLayout,
+    simulation::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource, SimulatedObjectId},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -43,11 +44,12 @@ use serde_json::Value;
 use crate::{
     dto::{
         adcs::{
-            AllocatorDto, CmgSteeringDto, ControllerDto, EnvironmentDto, EstimatorDto,
-            GuidanceModeDto, MagneticFieldDto, MomentumManagerDto, RunDto, SlewDto,
+            AllocatorDto, CmgSteeringDto, ComponentRunDto, ControllerDto, EnvironmentDto,
+            EstimatorDto, GuidanceModeDto, MagneticFieldDto, MomentumManagerDto, RunDto, SlewDto,
             TorqueConfigDto, attitude_subsystem_into_core, environment_into_core,
             fsw_common_into_core, guidance_mode_into_core, magnetorquer_field_pairing_check,
-            rcs_into_core, sensor_suite_into_core, torque_into_core, wheel_gimbal_u8_guard,
+            optional_magnetic_field_into_core, rcs_into_core, sensor_suite_into_core,
+            torque_into_core, wheel_gimbal_u8_guard,
         },
         spacecraft::SpacecraftDto,
     },
@@ -99,8 +101,8 @@ pub struct RpoSimulationDto {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RpoComponentDto {
-    /// Target vehicle: two-body orbit, scripted attitude, optional port.
-    pub target: RpoTargetDto,
+    /// Target object resolved from the same unified simulation spec.
+    pub target: RpoComponentTargetDto,
     /// Chaser vehicle state and FSW stack, excluding spacecraft hardware.
     pub chaser: RpoChaserComponentDto,
     /// Declarative RPO phases, in order (at least one).
@@ -120,27 +122,29 @@ pub struct RpoComponentDto {
     /// M10 burn realization model; absent means impulsive.
     #[serde(default)]
     pub burn_model: Option<BurnModelDto>,
-    /// Run controls (span, integrator, seed).
-    pub run: RunDto,
-}
-
-impl RpoComponentDto {
-    fn into_simulation_dto(self, spacecraft: SpacecraftDto) -> RpoSimulationDto {
-        RpoSimulationDto {
-            target: self.target,
-            chaser: self.chaser.into_chaser_dto(spacecraft),
-            phases: self.phases,
-            abort: self.abort,
-            navigation: self.navigation,
-            safety: self.safety,
-            docking: self.docking,
-            burn_model: self.burn_model,
-            run: self.run,
-        }
-    }
+    /// Run controls. Start time comes from the parent simulation clock.
+    pub run: ComponentRunDto,
 }
 
 // ── Target ───────────────────────────────────────────────────────────────────
+
+/// Target reference for an embedded unified-simulation RPO component.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RpoComponentTargetDto {
+    /// Simulation object id for the target spacecraft.
+    pub object_id: String,
+    /// Central-body gravitational parameter, km^3/s^2.
+    pub mu_km3_s2: f64,
+    /// Optional scripted target attitude. When absent, the target object state
+    /// drives the default attitude source.
+    #[serde(default)]
+    pub attitude: Option<TargetAttitudeDto>,
+    /// Optional target docking-port name sourced from the target object model.
+    #[serde(default)]
+    pub docking_port_name: Option<String>,
+}
 
 /// Target vehicle configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -250,11 +254,6 @@ pub struct RpoChaserDto {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RpoChaserComponentDto {
-    /// Initial chaser state relative to the target plus attitude.
-    pub initial_state: ChaserInitialStateDto,
-    /// Carry a live mass state on the coupled truth.
-    #[serde(default)]
-    pub carry_mass: bool,
     /// Environmental disturbance torque configurations.
     #[serde(default)]
     pub torques: Vec<TorqueConfigDto>,
@@ -267,20 +266,6 @@ pub struct RpoChaserComponentDto {
     pub environment: Option<EnvironmentDto>,
     /// Flight-software configuration.
     pub fsw: RpoFswDto,
-}
-
-impl RpoChaserComponentDto {
-    fn into_chaser_dto(self, spacecraft: SpacecraftDto) -> RpoChaserDto {
-        RpoChaserDto {
-            spacecraft,
-            initial_state: self.initial_state,
-            carry_mass: self.carry_mass,
-            torques: self.torques,
-            truth_magnetic_field: self.truth_magnetic_field,
-            environment: self.environment,
-            fsw: self.fsw,
-        }
-    }
 }
 
 /// Initial chaser state: translational RELATIVE to the target in target
@@ -1190,13 +1175,251 @@ pub fn rpo_request_from_dto(dto: RpoSimulationDto) -> Result<RpoSimulationReques
     })
 }
 
-/// Lower an embedded RPO component using the parent simulation object's
-/// spacecraft model as the chaser spacecraft source.
-pub fn rpo_component_request_from_dto(
-    spacecraft: SpacecraftDto,
-    dto: RpoComponentDto,
-) -> Result<RpoSimulationRequest, CliError> {
-    rpo_request_from_dto(dto.into_simulation_dto(spacecraft))
+/// Lower an embedded RPO component into the spacecraft-derived core component
+/// config. Target/chaser spacecraft models and initial states come from the
+/// unified simulation object catalog.
+pub fn rpo_component_config_from_dto(dto: RpoComponentDto) -> Result<RpoComponentConfig, CliError> {
+    let object_id = SimulatedObjectId::new(dto.target.object_id)
+        .map_err(|e| CliError::from(e).at("/spec/target/object_id"))?;
+    if !dto.target.mu_km3_s2.is_finite() || dto.target.mu_km3_s2 <= 0.0 {
+        return Err(
+            CliError::validation("RPO target mu_km3_s2 must be finite and positive")
+                .at("/spec/target/mu_km3_s2"),
+        );
+    }
+    let attitude = dto
+        .target
+        .attitude
+        .as_ref()
+        .map(|attitude| {
+            let config = RpoTargetAttitudeConfig::Scripted(target_attitude_into_core(attitude));
+            config
+                .validate()
+                .map_err(|e| CliError::from(e).at("/spec/target/attitude"))?;
+            Ok::<_, CliError>(config)
+        })
+        .transpose()?;
+
+    let mut torques = Vec::with_capacity(dto.chaser.torques.len());
+    for (index, torque) in dto.chaser.torques.iter().enumerate() {
+        torques.push(torque_into_core(
+            torque,
+            &format!("/spec/chaser/torques/{index}"),
+        )?);
+    }
+
+    let environment = match &dto.chaser.environment {
+        Some(environment) => environment_into_core(environment, "/spec/chaser/environment")?,
+        None => AocsEnvironmentSpec {
+            sun: None,
+            magnetic_field: None,
+            eclipse: None,
+        },
+    };
+    let truth_magnetic_field = optional_magnetic_field_into_core(
+        dto.chaser.truth_magnetic_field.as_ref(),
+        "/spec/chaser/truth_magnetic_field",
+    )?;
+
+    let fsw = &dto.chaser.fsw;
+    let (estimator, controller, allocator, slew, cmg_allocator, momentum_manager) =
+        fsw_common_into_core(
+            &fsw.estimator,
+            &fsw.controller,
+            fsw.allocator.as_ref(),
+            fsw.slew.as_ref(),
+            fsw.cmg_steering.as_ref(),
+            fsw.momentum_manager.as_ref(),
+            "/spec/chaser/fsw",
+        )?;
+
+    let mut phases = Vec::with_capacity(dto.phases.len());
+    for (index, phase) in dto.phases.iter().enumerate() {
+        let translational = translational_into_core(&phase.translational);
+        translational
+            .validate()
+            .map_err(|e| CliError::from(e).at(&format!("/spec/phases/{index}/translational")))?;
+        let mode = guidance_mode_into_core(&phase.attitude);
+        mode.validate()
+            .map_err(|e| CliError::from(e).at(&format!("/spec/phases/{index}/attitude")))?;
+        let mut exit = Vec::with_capacity(phase.exit.len());
+        for (rule_index, rule) in phase.exit.iter().enumerate() {
+            let rule = exit_rule_into_core(rule);
+            rule.validate().map_err(|e| {
+                CliError::from(e).at(&format!("/spec/phases/{index}/exit/{rule_index}"))
+            })?;
+            exit.push(rule);
+        }
+        phases.push(RpoPhaseSpec {
+            name: phase.name.clone(),
+            translational,
+            attitude: mode,
+            exit,
+            max_duration_s: phase.max_duration_s,
+        });
+    }
+
+    let abort = dto
+        .abort
+        .as_ref()
+        .map(|abort| RpoAbortPolicy {
+            dv_budget_km_s: abort.dv_budget_km_s,
+            abort_phase_index: abort.abort_phase_index,
+        })
+        .unwrap_or_default();
+    let navigation = match &dto.navigation {
+        None | Some(RpoNavigationDto::Truth) => RelativeNavConfig::Truth,
+        Some(RpoNavigationDto::NoisyRangeBearing {
+            sigma_range_km,
+            sigma_range_rate_km_s,
+            sigma_bearing_rad,
+            bias_range_km,
+            bias_range_rate_km_s,
+            max_range_km,
+        }) => {
+            let config = RelativeNavConfig::NoisyRangeBearing(NoisyRangeBearingConfig {
+                sigma_range_km: *sigma_range_km,
+                sigma_range_rate_km_s: *sigma_range_rate_km_s,
+                sigma_bearing_rad: *sigma_bearing_rad,
+                bias_range_km: *bias_range_km,
+                bias_range_rate_km_s: *bias_range_rate_km_s,
+                max_range_km: *max_range_km,
+            });
+            config
+                .validate()
+                .map_err(|e| CliError::from(e).at("/spec/navigation"))?;
+            config
+        }
+    };
+    let safety = match &dto.safety {
+        None => SafetyConfig::default(),
+        Some(safety) => {
+            let mut conditions = Vec::with_capacity(safety.conditions.len());
+            for (index, condition) in safety.conditions.iter().enumerate() {
+                let spec = safety_condition_into_core(condition);
+                spec.validate().map_err(|e| {
+                    CliError::from(e).at(&format!("/spec/safety/conditions/{index}"))
+                })?;
+                conditions.push(spec);
+            }
+            let passive_abort = match &safety.passive_abort {
+                None => None,
+                Some(passive_abort) => {
+                    let config = PassiveAbortConfig {
+                        horizon_s: passive_abort.horizon_s,
+                        sample_count: passive_abort.sample_count,
+                        policy: policy_into_core(passive_abort.policy),
+                    };
+                    config
+                        .validate()
+                        .map_err(|e| CliError::from(e).at("/spec/safety/passive_abort"))?;
+                    Some(config)
+                }
+            };
+            let config = SafetyConfig {
+                conditions,
+                passive_abort,
+            };
+            config
+                .validate()
+                .map_err(|e| CliError::from(e).at("/spec/safety"))?;
+            config
+        }
+    };
+    let docking = match &dto.docking {
+        None => None,
+        Some(docking) => {
+            let chaser_port = DockingPort::new(
+                docking.chaser_port.name.clone(),
+                docking.chaser_port.position_b_m,
+                docking.chaser_port.boresight_b,
+                docking.chaser_port.reference_b,
+            )
+            .map_err(|e| CliError::from(e).at("/spec/docking"))?;
+            let criteria = CaptureCriteria {
+                max_axial_offset_m: docking.criteria.max_axial_offset_m,
+                max_lateral_offset_m: docking.criteria.max_lateral_offset_m,
+                min_closing_rate_m_s: docking.criteria.min_closing_rate_m_s,
+                max_closing_rate_m_s: docking.criteria.max_closing_rate_m_s,
+                max_misalignment_rad: docking.criteria.max_misalignment_rad,
+                max_roll_error_rad: docking.criteria.max_roll_error_rad,
+                max_relative_rate_rad_s: docking.criteria.max_relative_rate_rad_s,
+                hold_time_s: docking.criteria.hold_time_s,
+            };
+            criteria
+                .validate()
+                .map_err(|e| CliError::from(e).at("/spec/docking/criteria"))?;
+            Some(RpoDockingConfig {
+                chaser_port,
+                criteria,
+            })
+        }
+    };
+    let burn_model = match &dto.burn_model {
+        None | Some(BurnModelDto::Impulsive) => RpoBurnModelConfig::Impulsive,
+        Some(BurnModelDto::RcsFinite {
+            max_burn_ticks,
+            direction_tolerance_rad,
+        }) => {
+            let config = RpoBurnModelConfig::RcsFinite {
+                max_burn_ticks: *max_burn_ticks,
+                direction_tolerance_rad: *direction_tolerance_rad,
+            };
+            config
+                .validate()
+                .map_err(|e| CliError::from(e).at("/spec/burn_model"))?;
+            config
+        }
+    };
+    let integrator = match dto.run.integrator {
+        Some(integrator) => {
+            crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
+        }
+        None => RpoSimulationRequest::default_integrator(),
+    };
+
+    Ok(RpoComponentConfig::from_spacecraft(RpoSpacecraftConfig {
+        target: RpoTargetSource::Object {
+            object_id,
+            mu_km3_s2: dto.target.mu_km3_s2,
+            attitude,
+            docking_port_name: dto.target.docking_port_name,
+        },
+        torques,
+        phases,
+        abort,
+        navigation,
+        safety,
+        docking,
+        burn_model,
+        control_dt_s: fsw.control_dt_s,
+        tick_count: dto.run.tick_count,
+        integrator,
+        estimator,
+        environment,
+        truth_magnetic_field,
+        controller,
+        allocator,
+        slew,
+        cmg_allocator,
+        momentum_manager,
+        seed: dto.run.seed,
+    }))
+}
+
+/// Lower a JSON value RPO component spec into a spacecraft-derived core
+/// component config.
+pub fn rpo_component_config_from_value(spec: Value) -> Result<RpoComponentConfig, CliError> {
+    let dto: RpoComponentDto =
+        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
+    rpo_component_config_from_dto(dto)
+}
+
+/// Lower a JSON string RPO component spec into a spacecraft-derived core
+/// component config.
+pub fn rpo_component_config_from_json(spec_json: &str) -> Result<RpoComponentConfig, CliError> {
+    let spec: Value = serde_json::from_str(spec_json).map_err(|e| CliError::from(e).at("/spec"))?;
+    rpo_component_config_from_value(spec)
 }
 
 /// Best-effort localization of a whole-spec parse failure onto one of the
