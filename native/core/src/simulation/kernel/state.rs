@@ -356,6 +356,21 @@ pub struct ComponentState {
 }
 
 impl ComponentState {
+    /// Build a component-output envelope.
+    ///
+    /// Component outputs are final result payloads stored through the generic
+    /// component-state value path; the state key and record provenance identify
+    /// this as a final output rather than a per-tick component state sample.
+    pub fn from_component_output(output: ComponentOutput) -> Self {
+        Self {
+            channel: output.channel(),
+            component_id: output.component_id().to_string(),
+            sample_index: 0,
+            time_s: f64::NAN,
+            value: ComponentStateValue::new(output),
+        }
+    }
+
     /// Build a numeric vector component-state sample.
     pub fn numeric_vector(
         channel: StateChannel,
@@ -442,8 +457,6 @@ pub enum StateValue {
     ProviderCacheStats(ProviderCacheStats),
     /// EGM cache stats.
     EgmCacheStats(CacheStats),
-    /// Frozen component output projected from a domain component.
-    ComponentOutput(ComponentOutput),
 }
 
 impl StateValue {
@@ -461,7 +474,6 @@ impl StateValue {
             Self::AccelDiagnostics(_) | Self::ProviderCacheStats(_) | Self::EgmCacheStats(_) => {
                 StateChannel::Diagnostics
             }
-            Self::ComponentOutput(output) => output.channel(),
         }
     }
 }
@@ -741,26 +753,34 @@ impl ObjectStateStore {
     /// Recorded component outputs keyed by component id.
     pub fn components(&self) -> BTreeMap<String, &ComponentOutput> {
         self.latest
-            .values()
-            .filter_map(|record| match record.value() {
-                StateValue::ComponentOutput(output) => {
-                    Some((output.component_id().to_string(), output))
+            .iter()
+            .filter_map(|(key, record)| {
+                if key.quantity() != COMPONENT_OUTPUT_QUANTITY {
+                    return None;
                 }
-                _ => None,
+                match record.value() {
+                    StateValue::ComponentState(state) => state
+                        .payload::<ComponentOutput>()
+                        .map(|output| (output.component_id().to_string(), output)),
+                    _ => None,
+                }
             })
             .collect()
     }
 
     /// Lookup one recorded component output by component id.
     pub fn component(&self, component_id: &str) -> Option<&ComponentOutput> {
-        self.latest
-            .values()
-            .find_map(|record| match record.value() {
-                StateValue::ComponentOutput(output) if output.component_id() == component_id => {
-                    Some(output)
-                }
+        self.latest.iter().find_map(|(key, record)| {
+            if key.quantity() != COMPONENT_OUTPUT_QUANTITY
+                || key.component_id() != Some(component_id)
+            {
+                return None;
+            }
+            match record.value() {
+                StateValue::ComponentState(state) => state.payload::<ComponentOutput>(),
                 _ => None,
-            })
+            }
+        })
     }
 
     pub(crate) fn snapshot_latest(&self) -> ObjectStateSnapshot {

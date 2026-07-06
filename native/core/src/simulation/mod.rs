@@ -1149,6 +1149,27 @@ mod tests {
             "ADCS component output should carry an AOCS payload, got {}",
             adcs_output.payload_type_name()
         );
+        let adcs_output_record = sat_1
+            .state()
+            .latest(&StateKey::for_component(
+                StateChannel::Attitude,
+                "adcs",
+                "component_output",
+            ))
+            .expect("ADCS output should be stored under the generic component output key");
+        let adcs_output_state = match adcs_output_record.value() {
+            StateValue::ComponentState(state) => state,
+            other => panic!("unexpected ADCS output record value: {other:?}"),
+        };
+        let stored_adcs_output = adcs_output_state
+            .payload::<ComponentOutput>()
+            .expect("component output record should carry a ComponentOutput payload");
+        assert_eq!(stored_adcs_output.component_id(), "adcs");
+        assert!(
+            stored_adcs_output
+                .payload::<AocsSimulationResponse>()
+                .is_some()
+        );
         let adcs = sat_1.adcs().expect("sat-1 should include ADCS output");
         assert_eq!(adcs.telemetry.len(), 61);
         assert_eq!(adcs.nav.times_s.len(), 60);
