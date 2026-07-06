@@ -7,7 +7,7 @@ use native_core::{
     dynamics::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
         integrators::{IntegratorConfig, IntegratorMethod},
-        maneuvers::types::ManeuverPlan,
+        maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
         rpo::{
             RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig, RpoExitRule,
@@ -140,6 +140,21 @@ fn simulated_spacecraft_with_components(
 
 fn trajectory_component() -> LeibnizResult<SpacecraftComponentSpec> {
     SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
+}
+
+fn trajectory_component_with_plan(
+    maneuver_plan: ManeuverPlan,
+) -> LeibnizResult<SpacecraftComponentSpec> {
+    SpacecraftComponentSpec::trajectory("trajectory", maneuver_plan)
+}
+
+fn target_impulse_plan() -> ManeuverPlan {
+    ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+        1.0,
+        [0.0, 0.01, 0.0],
+    ))])
+    .expect("target impulse maneuver should validate")
+    .into_inner()
 }
 
 fn adcs_spacecraft(
@@ -456,13 +471,20 @@ fn mixed_orbit_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
 }
 
 fn spacecraft_sourced_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    spacecraft_sourced_rpo_spec_with_target_plan(ManeuverPlan::default())
+}
+
+fn spacecraft_sourced_rpo_spec_with_target_plan(
+    target_plan: ManeuverPlan,
+) -> LeibnizResult<Validated<SimulationSpec>> {
     SimulationSpec::new(
         earth_two_body_scenario()?,
         vec![
-            simulated_spacecraft(
+            simulated_spacecraft_with_components(
                 "target",
                 RPO_TARGET_RADIUS_KM,
                 (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
+                vec![trajectory_component_with_plan(target_plan)?],
             )?,
             spacecraft_sourced_rpo_chaser("sat-rpo", "target", 30)?,
         ],
@@ -730,5 +752,66 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
     assert_eq!(rpo_state_samples.len(), 30);
     assert_eq!(rpo_state_samples[0].sample_index, 1);
     assert_eq!(rpo_state_samples[0].time_s, RPO_CONTROL_DT_S);
+    Ok(())
+}
+
+#[test]
+fn spacecraft_sourced_rpo_consumes_target_trajectory_intervals_at_runtime() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let nominal =
+        SimulationService::run_with_parallelism(spacecraft_sourced_rpo_spec()?, ctx, Some(1))?;
+    let maneuvered = SimulationService::run_with_parallelism(
+        spacecraft_sourced_rpo_spec_with_target_plan(target_impulse_plan())?,
+        ctx,
+        Some(1),
+    )?;
+
+    let target = maneuvered
+        .spacecraft_by_id("target")
+        .expect("target result should be present");
+    let target_intervals = target.state().trajectory_intervals();
+    assert_eq!(target_intervals.len(), 30);
+    assert_eq!(target_intervals[0].start_time_s, 0.0);
+    assert_eq!(target_intervals[0].end_time_s, RPO_CONTROL_DT_S);
+
+    let nominal_rpo = nominal
+        .spacecraft_by_id("sat-rpo")
+        .and_then(|spacecraft| spacecraft.rpo())
+        .expect("nominal RPO output should be present");
+    let maneuvered_rpo = maneuvered
+        .spacecraft_by_id("sat-rpo")
+        .and_then(|spacecraft| spacecraft.rpo())
+        .expect("maneuvered RPO output should be present");
+    assert_eq!(
+        maneuvered_rpo.telemetry.times_s,
+        nominal_rpo.telemetry.times_s
+    );
+
+    let position_delta = maneuvered_rpo.telemetry.rel_position_lvlh_km[1]
+        .iter()
+        .zip(nominal_rpo.telemetry.rel_position_lvlh_km[1].iter())
+        .map(|(left, right)| {
+            let delta = *left - *right;
+            delta * delta
+        })
+        .sum::<f64>()
+        .sqrt();
+    let velocity_delta = maneuvered_rpo.telemetry.rel_velocity_lvlh_km_s[1]
+        .iter()
+        .zip(nominal_rpo.telemetry.rel_velocity_lvlh_km_s[1].iter())
+        .map(|(left, right)| {
+            let delta = *left - *right;
+            delta * delta
+        })
+        .sum::<f64>()
+        .sqrt();
+
+    assert!(
+        position_delta > 1.0e-4 || velocity_delta > 1.0e-4,
+        "RPO telemetry must reflect the maneuvered target lane; position_delta={position_delta}, velocity_delta={velocity_delta}",
+    );
     Ok(())
 }

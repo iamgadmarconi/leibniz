@@ -705,6 +705,12 @@ impl RpoLaneRuntime {
         })
     }
 
+    /// Replace the target ephemeris used by subsequent RPO tick/finalization
+    /// queries.
+    pub fn set_target_ephemeris(&mut self, ephemeris: Box<dyn TargetEphemeris>) {
+        self.ephemeris = ephemeris;
+    }
+
     /// Advance one control tick. Returns `false` when the runtime has no more
     /// ticks to execute because it exhausted the span or latched an early
     /// terminal outcome.
