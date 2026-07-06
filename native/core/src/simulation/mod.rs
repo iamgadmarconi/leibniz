@@ -14,6 +14,7 @@ pub mod adcs;
 pub mod comms;
 pub mod engine;
 pub mod kernel;
+pub mod rpo;
 pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig};
 pub use comms::SimulationRunCommsAdapter;
 pub use engine::{SimulationClock, SimulationEngine, SpacecraftLane};
@@ -22,6 +23,7 @@ pub use kernel::{
     ObjectStateStore, SimulationComponent, SimulationPhase, SimulationTick, StateChannel, StateKey,
     StateProvenance, StateRecord, StateUnitOfWork, StateValue, TrajectorySample,
 };
+pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
 
 use crate::{
     adcs::AocsSimulationResponse,
@@ -32,7 +34,7 @@ use crate::{
         },
         maneuvers::types::ManeuverPlan,
         propagation::{ManeuverExecutionReport, PropagationOptions, service::EventOutcome},
-        rpo::{RpoSimulationRequest, RpoSimulationResponse},
+        rpo::RpoSimulationResponse,
         trajectory::Trajectory,
     },
     mission::{
@@ -188,8 +190,11 @@ impl SpacecraftComponentSpec {
     }
 
     /// Build an RPO/guidance component.
-    pub fn rpo(id: impl Into<String>, request: RpoSimulationRequest) -> LeibnizResult<Self> {
-        Self::new(id, SpacecraftComponentConfig::Rpo(request))
+    pub fn rpo(
+        id: impl Into<String>,
+        config: impl Into<RpoComponentConfig>,
+    ) -> LeibnizResult<Self> {
+        Self::new(id, SpacecraftComponentConfig::Rpo(config.into()))
     }
 
     /// Build a component from a validated config payload.
@@ -239,7 +244,7 @@ pub enum SpacecraftComponentConfig {
     /// ADCS/AOCS component.
     Adcs(AdcsComponentConfig),
     /// RPO/guidance component.
-    Rpo(RpoSimulationRequest),
+    Rpo(RpoComponentConfig),
 }
 
 impl SpacecraftComponentConfig {
@@ -256,7 +261,7 @@ impl SpacecraftComponentConfig {
         match self {
             Self::Trajectory { maneuver_plan } => maneuver_plan.clone().validate().map(|_| ()),
             Self::Adcs(config) => config.validate(),
-            Self::Rpo(request) => request.clone().validate().map(|_| ()),
+            Self::Rpo(config) => config.validate(),
         }
     }
 }
