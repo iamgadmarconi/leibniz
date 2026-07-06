@@ -632,6 +632,54 @@ fn mixed_chaser_trajectory_rpo_impulsive_spec() -> LeibnizResult<Validated<Simul
     )
 }
 
+fn mixed_chaser_trajectory_two_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
+    let spacecraft = Spacecraft::new(physical)?.with_attitude(rpo_attitude_subsystem()?)?;
+    let target_speed_km_s = (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt();
+    let mean_motion_rad_s = target_speed_km_s / RPO_TARGET_RADIUS_KM;
+    let chaser_position_km = [RPO_TARGET_RADIUS_KM, -0.5, 0.0];
+    let chaser_velocity_km_s = [0.5 * mean_motion_rad_s, target_speed_km_s, 0.0];
+    let state = SpacecraftState::rigid_body(
+        TimeTag::EphemerisTime(0.0),
+        FrameSpec::physical("J2000"),
+        RigidBodyLayout::new(true, false, 3, 0)?,
+        Some((chaser_position_km, chaser_velocity_km_s)),
+        None,
+        QUAT_IDENTITY,
+        [0.0; 3],
+        vec![0.0; 3],
+        Vec::new(),
+    )?;
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            simulated_spacecraft_with_components(
+                "target",
+                RPO_TARGET_RADIUS_KM,
+                target_speed_km_s,
+                vec![trajectory_component()?],
+            )?,
+            SimulatedSpacecraft::new(
+                SimulatedObjectId::new("sat-rpo")?,
+                spacecraft,
+                state,
+                vec![
+                    trajectory_component()?,
+                    SpacecraftComponentSpec::rpo(
+                        "rpo-a",
+                        spacecraft_sourced_rpo_config("target", 30)?.into(),
+                    )?,
+                    SpacecraftComponentSpec::rpo(
+                        "rpo-b",
+                        spacecraft_sourced_rpo_config("target", 30)?.into(),
+                    )?,
+                ],
+            )?,
+        ],
+        propagation_options()?,
+    )
+}
+
 fn spacecraft_sourced_rpo_spec_with_target_plan(
     target_plan: ManeuverPlan,
 ) -> LeibnizResult<Validated<SimulationSpec>> {
@@ -1271,6 +1319,30 @@ fn mixed_rpo_impulsive_commands_are_realized_by_trajectory_lane() -> LeibnizResu
     assert!(
         delta_v1 > 1.0e-8,
         "trajectory velocity should diverge from coast after live impulse, got {delta_v1}"
+    );
+    Ok(())
+}
+
+#[test]
+fn trajectory_requires_explicit_translational_command_arbitration() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let err = match SimulationService::run_with_parallelism(
+        mixed_chaser_trajectory_two_rpo_spec()?,
+        context(&spice, &bodies),
+        Some(1),
+    ) {
+        Ok(_) => panic!("two RPO command producers should require explicit arbitration"),
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("multiple translational command sources"),
+        "unexpected error: {msg}"
+    );
+    assert!(
+        msg.contains("rpo-a") && msg.contains("rpo-b"),
+        "error should name both translational command producers: {msg}"
     );
     Ok(())
 }

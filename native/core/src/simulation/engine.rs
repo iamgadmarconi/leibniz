@@ -11,7 +11,7 @@ use rayon::prelude::*;
 
 use super::{
     AdcsComponentConfig, RpoComponentConfig, SimulatedObjectId, SimulationRun, SimulationSpec,
-    SpacecraftComponentConfig, SpacecraftRun,
+    SpacecraftComponentConfig, SpacecraftComponentSpec, SpacecraftRun,
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, CrossObjectStateRead,
         ObjectStateStore, SimulationComponent, SimulationPhase, SimulationStateSnapshot,
@@ -273,7 +273,63 @@ struct TrajectoryComponent {
     contract: ComponentContract,
     runtime: Option<PropagationLaneRuntime>,
     control_dt_s: Option<f64>,
-    actuator_command_source: Option<String>,
+    command_bindings: TrajectoryCommandBindings,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TrajectoryCommandBindings {
+    actuator_source: Option<String>,
+    translational_source: Option<String>,
+}
+
+impl TrajectoryCommandBindings {
+    fn has_live_inputs(&self) -> bool {
+        self.actuator_source.is_some() || self.translational_source.is_some()
+    }
+}
+
+fn trajectory_command_bindings(
+    spacecraft_id: &SimulatedObjectId,
+    component_specs: &[SpacecraftComponentSpec],
+    has_trajectory_component: bool,
+) -> LeibnizResult<TrajectoryCommandBindings> {
+    if !has_trajectory_component {
+        return Ok(TrajectoryCommandBindings::default());
+    }
+    let actuator_sources = component_specs
+        .iter()
+        .filter(|component| matches!(component.kind(), ComponentKind::Adcs | ComponentKind::Rpo))
+        .map(|component| component.id().to_string())
+        .collect::<Vec<_>>();
+    let translational_sources = component_specs
+        .iter()
+        .filter(|component| component.kind() == ComponentKind::Rpo)
+        .map(|component| component.id().to_string())
+        .collect::<Vec<_>>();
+    let translational_source =
+        unique_trajectory_command_source(spacecraft_id, "translational", translational_sources)?;
+    let actuator_source =
+        unique_trajectory_command_source(spacecraft_id, "actuator", actuator_sources)?;
+    Ok(TrajectoryCommandBindings {
+        actuator_source,
+        translational_source,
+    })
+}
+
+fn unique_trajectory_command_source(
+    spacecraft_id: &SimulatedObjectId,
+    command_role: &str,
+    sources: Vec<String>,
+) -> LeibnizResult<Option<String>> {
+    match sources.as_slice() {
+        [source] => Ok(Some(source.clone())),
+        [] => Ok(None),
+        _ => Err(LeibnizError::validation(format!(
+            "simulation spacecraft '{}' has a trajectory component and multiple {command_role} command sources {:?}; command arbitration must be explicit",
+            spacecraft_id.as_str(),
+            sources
+        ))),
+    }
 }
 
 impl TrajectoryComponent {
@@ -285,7 +341,7 @@ impl TrajectoryComponent {
         options: PropagationOptions,
         maneuver_plan: ManeuverPlan,
         clock: &SimulationClock,
-        actuator_command_source: Option<String>,
+        command_bindings: TrajectoryCommandBindings,
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
         let rigid_body = trajectory_rigid_body_spec(&spacecraft, &initial_state)?;
@@ -304,12 +360,13 @@ impl TrajectoryComponent {
             },
             None => ComponentCadence::OutputSample,
         };
-        let phase = if actuator_command_source.is_some() {
+        let has_live_inputs = command_bindings.has_live_inputs();
+        let phase = if has_live_inputs {
             SimulationPhase::Actuation
         } else {
             SimulationPhase::Trajectory
         };
-        let reads = if actuator_command_source.is_some() {
+        let reads = if has_live_inputs {
             vec![StateChannel::Actuation]
         } else {
             Vec::new()
@@ -331,7 +388,7 @@ impl TrajectoryComponent {
             ),
             runtime: Some(runtime),
             control_dt_s: clock.control_dt_s(),
-            actuator_command_source,
+            command_bindings,
         })
     }
 }
@@ -395,7 +452,7 @@ impl SimulationComponent for TrajectoryComponent {
             stage_trajectory_sample(context.local_state(), writes, sample);
         }
         if let Some(dt_s) = self.control_dt_s {
-            if let Some(source) = &self.actuator_command_source {
+            if let Some(source) = &self.command_bindings.actuator_source {
                 let command = context
                     .local_state()
                     .latest_actuator_command_sample(source)
@@ -419,23 +476,32 @@ impl SimulationComponent for TrajectoryComponent {
                     )));
                 }
                 runtime.set_held_attitude_commands(command.commands.clone())?;
-                if let Some(command) = context
+            }
+            if let Some(source) = &self.command_bindings.translational_source {
+                let command = context
                     .local_state()
                     .latest_translational_command_sample(source)
-                {
-                    if (command.time_s - tick.time_s).abs() > CLOCK_ENDPOINT_TOL_S {
-                        return Err(LeibnizError::runtime(format!(
-                            "trajectory component '{}' translational command from '{}' is stale at tick {}: command time {} s, tick time {} s",
+                    .ok_or_else(|| {
+                        LeibnizError::runtime(format!(
+                            "trajectory component '{}' requires translational command sample from '{}' at tick {} (t={} s)",
                             self.contract.id(),
                             source,
                             tick.index,
-                            command.time_s,
                             tick.time_s
-                        )));
-                    }
-                    if let Some(delta_v_km_s) = command.resolved_delta_v_inertial_km_s {
-                        runtime.apply_inertial_delta_v(tick.time_s, delta_v_km_s)?;
-                    }
+                        ))
+                    })?;
+                if (command.time_s - tick.time_s).abs() > CLOCK_ENDPOINT_TOL_S {
+                    return Err(LeibnizError::runtime(format!(
+                        "trajectory component '{}' translational command from '{}' is stale at tick {}: command time {} s, tick time {} s",
+                        self.contract.id(),
+                        source,
+                        tick.index,
+                        command.time_s,
+                        tick.time_s
+                    )));
+                }
+                if let Some(delta_v_km_s) = command.resolved_delta_v_inertial_km_s {
+                    runtime.apply_inertial_delta_v(tick.time_s, delta_v_km_s)?;
                 }
             }
             let interval_end_s = (tick.time_s + dt_s).min(runtime.t_end_s());
@@ -1088,25 +1154,8 @@ impl SpacecraftLane {
         let has_trajectory_component = component_specs
             .iter()
             .any(|component| component.kind() == ComponentKind::Trajectory);
-        let actuator_command_sources = component_specs
-            .iter()
-            .filter(|component| {
-                matches!(component.kind(), ComponentKind::Adcs | ComponentKind::Rpo)
-            })
-            .map(|component| component.id().to_string())
-            .collect::<Vec<_>>();
-        let trajectory_actuator_command_source = match actuator_command_sources.as_slice() {
-            [source] => Some(source.clone()),
-            [] => None,
-            sources if has_trajectory_component => {
-                return Err(LeibnizError::validation(format!(
-                    "simulation spacecraft '{}' has a trajectory component and multiple actuation command sources {:?}; command arbitration must be explicit",
-                    id.as_str(),
-                    sources
-                )));
-            }
-            _ => None,
-        };
+        let trajectory_command_bindings =
+            trajectory_command_bindings(&id, &component_specs, has_trajectory_component)?;
         let mut components: Vec<Box<dyn SimulationComponent>> = Vec::new();
         for component_spec in component_specs {
             let (component_id, config) = component_spec.into_parts();
@@ -1120,7 +1169,7 @@ impl SpacecraftLane {
                         options.clone(),
                         maneuver_plan,
                         clock,
-                        trajectory_actuator_command_source.clone(),
+                        trajectory_command_bindings.clone(),
                         ctx,
                     )?));
                 }
