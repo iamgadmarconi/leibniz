@@ -26,5 +26,6 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     modules::adcs::register(m)?;
     modules::comms::compute::register(m)?;
     modules::rpo::register(m)?;
+    modules::simulation::register(m)?;
     Ok(())
 }

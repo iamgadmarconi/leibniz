@@ -1,12 +1,9 @@
-//! Serializable response DTOs for the `simulate-adcs` operation (owned by
-//! the adcs-config-transport package).
+//! Serializable response DTOs for the ADCS component nested under `simulate`.
 //!
-//! Mirrors the house pattern of `output/mod.rs`
-//! (`build_propagation_output`): read the core response's public fields
-//! into serde DTOs and surface per-sample rows through
-//! `OperationOutput.rows` for ndjson emission. Optional telemetry channels
-//! follow the frozen empty-equals-absent convention: an empty channel is
-//! serialized as an empty array in the JSON body and OMITTED from the
+//! Reads the core response's public fields into serde DTOs and surfaces
+//! per-sample rows through `OperationOutput.rows` for ndjson emission. Optional
+//! telemetry channels follow the frozen empty-equals-absent convention: an empty
+//! channel is serialized as an empty array in the JSON body and omitted from the
 //! ndjson rows.
 
 use native_core::adcs::AocsSimulationResponse;
@@ -86,13 +83,9 @@ struct NavDto {
     dropout_count: usize,
 }
 
-/// Full `simulate-adcs` response body.
+/// Full ADCS component response body.
 #[derive(Debug, Serialize)]
 struct AdcsResponseDto {
-    /// Always `true` on success.
-    ok: bool,
-    /// Operation name (`"simulate-adcs"`).
-    operation: &'static str,
     /// Master determinism seed the run used.
     seed: u64,
     /// Final simulation time, seconds.
@@ -111,7 +104,7 @@ struct AdcsResponseDto {
     nav: NavDto,
 }
 
-/// Shape a closed-loop AOCS simulation response into an operation output.
+/// Shape a closed-loop AOCS component response into a nested output.
 ///
 /// The JSON body carries the full telemetry SoA; the ndjson rows carry one
 /// object per telemetry sample with the required channels (`i`, `t`,
@@ -157,8 +150,6 @@ pub fn build_adcs_output(response: AocsSimulationResponse) -> Result<OperationOu
     }
 
     let dto = AdcsResponseDto {
-        ok: true,
-        operation: "simulate-adcs",
         seed: response.seed,
         t_final_s: response.t_final_s,
         final_state_flat: response.final_state_flat.clone(),

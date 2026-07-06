@@ -3,7 +3,7 @@
 Demonstrates:
   - Planning impulsive burns at orbital events (periapsis, apoapsis)
   - Using objectives to target specific orbital elements
-  - Executing a maneuver plan through the propagator
+  - Executing a maneuver plan through the unified simulation API
   - Inspecting the planning result and maneuver report
 """
 
@@ -18,7 +18,7 @@ import math
 
 from leibniz.api import (
     Context,
-    Propagator,
+    IntegratorConfig,
     Scenario,
     Spacecraft,
     SpacecraftState,
@@ -28,9 +28,9 @@ from leibniz.api import (
     set_apoapsis,
     set_periapsis,
     constraints,
+    run_simulation,
 )
 from leibniz.api.dynamics.elements import CartesianElements, to_keplerian
-from leibniz.api.dynamics.propagator import IntegratorConfig
 
 ctx = Context()
 bodies = ctx.bodies()
@@ -44,10 +44,6 @@ scenario = (
     Scenario(epoch=0.0)
     .add_body("earth", central=True)
     .set_two_body(body="earth")
-)
-
-propagator = Propagator(
-    config=IntegratorConfig(method="dop853", rtol=1e-12, atol=1e-12)
 )
 
 # ---------------------------------------------------------------------------
@@ -89,15 +85,15 @@ import math
 
 period_transfer = 2 * math.pi * math.sqrt(((r0 + R_earth + 800) / 2) ** 3 / earth.mu)
 
-prop_result = propagator.propagate(
+prop_result = run_simulation(
     scenario,
-    spacecraft,
-    state,
+    [(spacecraft, state)],
     time_span=(0, period_transfer * 2),
     num_points=1000,
     ctx=ctx,
-    maneuver_plan=result.plan,
-)
+    config=IntegratorConfig(method="dop853", rtol=1e-12, atol=1e-12),
+    maneuver_plans={"sat": result.plan},
+)["sat"]
 
 traj = prop_result.trajectory
 final = CartesianElements.from_list(traj.states[-1][:6])
@@ -146,10 +142,14 @@ for i, step in enumerate(result2.steps):
 # 6. Also propagate the initial orbit (no maneuver) for comparison
 # ---------------------------------------------------------------------------
 period0 = 2 * math.pi * math.sqrt(r0**3 / earth.mu)
-ref_result = propagator.propagate(
-    scenario, spacecraft, state, time_span=(0, period_transfer * 2),
-    num_points=1000, ctx=ctx,
-)
+ref_result = run_simulation(
+    scenario,
+    [(spacecraft, state)],
+    time_span=(0, period_transfer * 2),
+    num_points=1000,
+    ctx=ctx,
+    config=IntegratorConfig(method="dop853", rtol=1e-12, atol=1e-12),
+)["sat"]
 
 # ---------------------------------------------------------------------------
 # 7. Plot: Before vs after maneuver (2D x-y)

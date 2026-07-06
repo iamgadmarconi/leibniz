@@ -15,9 +15,9 @@ use std::f64::consts::PI;
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
-        ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
-        PdGains, SensorSuiteSpec, WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, ControllerConfig,
+        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
+        SensorSuiteSpec, WheelAllocatorConfig,
     },
     analysis::{
         access::AccessConfig,
@@ -39,6 +39,9 @@ use native_core::{
     },
     runtime::{context::Context, errors::LeibnizResult, rigid_body_layout::RigidBodyLayout},
 };
+
+mod simulation_component_harness;
+use simulation_component_harness::run_adcs_component;
 
 // ---------------------------------------------------------------------------
 // Mock SPICE backend + context (established integration-test idiom)
@@ -214,7 +217,7 @@ fn closed_loop_request() -> AocsSimulationRequest {
 }
 
 fn simulate() -> AocsSimulationResponse {
-    AocsSimulationService::simulate(closed_loop_request()).expect("closed-loop sim succeeds")
+    run_adcs_component(closed_loop_request()).expect("closed-loop sim succeeds")
 }
 
 /// Payload with boresight [1,0,0], circular FOV 0.35 rad, pointing accuracy

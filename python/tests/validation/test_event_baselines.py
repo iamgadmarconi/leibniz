@@ -8,8 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from leibniz.api.dynamics.propagator import EventConfig, IntegratorConfig, Propagator
 from leibniz.api.mission.scenario import Scenario
+from leibniz.api.mission.simulation import EventConfig, IntegratorConfig, run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 from leibniz.api.runtime.context import Context
 
@@ -51,25 +51,29 @@ def _generate_leibniz_two_body_event(generator: dict) -> dict:
         frame=generator.get("frame", "J2000"),
         epoch=start_s,
     )
-    result = Propagator(
-        IntegratorConfig(
+    spacecraft_id = spacecraft.get("name", "validation-event")
+    result = run_simulation(
+        scenario,
+        [
+            (
+                Spacecraft(
+                    spacecraft_id,
+                    mass_kg=spacecraft.get("mass_kg", 500.0),
+                ),
+                state,
+            )
+        ],
+        time_span=(start_s, end_s),
+        num_points=num_points,
+        ctx=ctx,
+        config=IntegratorConfig(
             method=integrator.get("method", "dop853"),
             rtol=integrator.get("rtol", 1.0e-12),
             atol=integrator.get("atol", 1.0e-12),
             max_step=integrator.get("max_step", 1.0e300),
-        )
-    ).propagate(
-        scenario,
-        Spacecraft(
-            spacecraft.get("name", "validation-event"),
-            mass_kg=spacecraft.get("mass_kg", 500.0),
         ),
-        state,
-        time_span=(start_s, end_s),
-        num_points=num_points,
-        ctx=ctx,
         event=EventConfig(**generator["event"]),
-    )
+    )[spacecraft_id]
 
     assert result.event is not None, "expected event detector to terminate propagation"
     event_state = np.asarray(result.event.state, dtype=np.float64)

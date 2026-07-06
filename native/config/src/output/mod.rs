@@ -1,49 +1,87 @@
-//! Serializable response DTOs built from a [`PropagationResponse`].
+//! Serializable response DTOs for config operation results.
 //!
 //! `native-core` result types carry no serde derives, so we mirror them here by
 //! reading their public getters/fields. The trajectory is reshaped into rows of
 //! length `dim()` via `state_at_index`, alongside the times and frame/metadata
-//! mirrors. The same per-sample rows are surfaced through `OperationOutput.rows`
+//! mirrors. The unified `simulate` response keeps the per-spacecraft result
+//! shape. The same per-sample rows are surfaced through `OperationOutput.rows`
 //! for ndjson emission.
 
 pub mod adcs;
 pub mod assess;
 pub mod rpo;
 
+use std::collections::BTreeMap;
+
 use native_core::{
+    adcs::AocsSimulationResponse,
     dynamics::{
         dynamics::perturbations::AccelDiagnostics,
         propagation::{
             EventOutcome, ManeuverExecutionReport, ManeuverOutcome, ManeuverOutcomeKind,
-            ManeuverOutcomeStatus, PropagationResponse,
+            ManeuverOutcomeStatus,
         },
+        rpo::RpoSimulationResponse,
         trajectory::Trajectory,
     },
     environment::frames::{Frame, FrameOrigin},
+    simulation::{ComponentOutput, SimulationRun},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{error::CliError, registry::OperationOutput};
 
-/// Top-level success envelope for `propagate`.
+/// Top-level success envelope for unified `simulate`.
 #[derive(Debug, Serialize)]
-pub struct ResponseDto {
-    /// Always `true` on success (per the IO contract).
+pub struct SimulationResponseDto {
+    /// Always `true` on success.
     pub ok: bool,
     /// The operation that produced this response.
     pub operation: &'static str,
-    /// Reshaped trajectory.
-    pub trajectory: TrajectoryDto,
+    /// Number of spacecraft results in this run.
+    pub spacecraft_count: usize,
+    /// Canonical observable time grid shared by every spacecraft result.
+    pub time_grid_s: Vec<f64>,
+    /// Per-spacecraft telemetry, in request order.
+    pub spacecraft: Vec<SpacecraftRunDto>,
+}
+
+/// Per-spacecraft simulation output.
+#[derive(Debug, Serialize)]
+pub struct SpacecraftRunDto {
+    /// Stable spacecraft id from the request.
+    pub id: String,
+    /// Propagated trajectory for this spacecraft, when a trajectory component ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trajectory: Option<TrajectoryDto>,
     /// Located/terminal event, when one fired.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<EventDto>,
-    /// Maneuver execution report, when a plan was applied.
+    /// Maneuver execution report, when a plan was executed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maneuver_report: Option<ManeuverReportDto>,
     /// Per-term acceleration diagnostics, when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accel_diagnostics: Option<AccelDiagnosticsDto>,
+    /// Component telemetry keyed by component id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub components: BTreeMap<String, Value>,
+}
+
+/// Generic component output envelope keyed by component id.
+#[derive(Debug, Serialize)]
+pub struct ComponentOutputDto {
+    /// Stable component id from the request.
+    pub id: String,
+    /// Stable component family.
+    pub kind: &'static str,
+    /// Primary state channel written by this output.
+    pub channel: &'static str,
+    /// Rust payload type stored by the kernel.
+    pub payload_type: String,
+    /// Component-native serialized output payload.
+    pub payload: Value,
 }
 
 /// Mirror of a [`Trajectory`]: times, per-sample state rows, frame and metadata.
@@ -254,36 +292,145 @@ fn accel_diagnostics_dto(diag: &AccelDiagnostics) -> AccelDiagnosticsDto {
     }
 }
 
-/// Build an [`OperationOutput`] from a [`PropagationResponse`].
-///
-/// The full object goes in `OperationOutput.json`; per-sample trajectory rows
-/// (each `{i, t, state}`) populate `OperationOutput.rows` for ndjson output.
-pub fn build_propagation_output(
-    response: PropagationResponse,
-) -> Result<OperationOutput, CliError> {
-    let trajectory = trajectory_dto(&response.trajectory)?;
-
-    // Per-sample rows for ndjson: index, time, and the state vector.
-    let rows: Vec<Value> = trajectory
+fn trajectory_rows(spacecraft_id: Option<&str>, trajectory: &TrajectoryDto) -> Vec<Value> {
+    trajectory
         .times
         .iter()
         .zip(trajectory.states.iter())
         .enumerate()
-        .map(|(i, (t, state))| json!({ "i": i, "t": t, "state": state }))
-        .collect();
+        .map(|(i, (t, state))| match spacecraft_id {
+            Some(id) => json!({ "spacecraft_id": id, "i": i, "t": t, "state": state }),
+            None => json!({ "i": i, "t": t, "state": state }),
+        })
+        .collect()
+}
 
-    let dto = ResponseDto {
+fn nested_component_output(
+    spacecraft_id: &str,
+    component: &str,
+    mut output: OperationOutput,
+    rows: &mut Vec<Value>,
+) -> Result<Value, CliError> {
+    if let Some(component_rows) = output.rows.take() {
+        for mut row in component_rows {
+            if let Value::Object(fields) = &mut row {
+                fields.insert("spacecraft_id".into(), json!(spacecraft_id));
+                fields.insert("component".into(), json!(component));
+            }
+            rows.push(row);
+        }
+    }
+    if let Value::Object(fields) = &mut output.json {
+        fields.remove("ok");
+        fields.remove("operation");
+    }
+    Ok(output.json)
+}
+
+type ComponentOutputRenderer =
+    fn(&str, &str, &ComponentOutput, &mut Vec<Value>) -> Option<Result<Value, CliError>>;
+
+const COMPONENT_OUTPUT_RENDERERS: &[ComponentOutputRenderer] =
+    &[render_adcs_component_output, render_rpo_component_output];
+
+fn render_adcs_component_output(
+    spacecraft_id: &str,
+    component_id: &str,
+    component: &ComponentOutput,
+    rows: &mut Vec<Value>,
+) -> Option<Result<Value, CliError>> {
+    component
+        .payload::<AocsSimulationResponse>()
+        .map(|response| {
+            adcs::build_adcs_output(response.clone()).and_then(|output| {
+                nested_component_output(spacecraft_id, component_id, output, rows)
+            })
+        })
+}
+
+fn render_rpo_component_output(
+    spacecraft_id: &str,
+    component_id: &str,
+    component: &ComponentOutput,
+    rows: &mut Vec<Value>,
+) -> Option<Result<Value, CliError>> {
+    component
+        .payload::<RpoSimulationResponse>()
+        .map(|response| {
+            rpo::build_rpo_output(response.clone()).and_then(|output| {
+                nested_component_output(spacecraft_id, component_id, output, rows)
+            })
+        })
+}
+
+fn render_component_payload(
+    spacecraft_id: &str,
+    component_id: &str,
+    component: &ComponentOutput,
+    rows: &mut Vec<Value>,
+) -> Result<Value, CliError> {
+    for renderer in COMPONENT_OUTPUT_RENDERERS {
+        if let Some(payload) = renderer(spacecraft_id, component_id, component, rows) {
+            return payload;
+        }
+    }
+    Err(CliError::runtime(format!(
+        "component '{}' produced unsupported simulation output payload '{}'",
+        component_id,
+        component.payload_type_name()
+    )))
+}
+
+fn build_component_output(
+    spacecraft_id: &str,
+    component_id: &str,
+    component: &ComponentOutput,
+    rows: &mut Vec<Value>,
+) -> Result<Value, CliError> {
+    let payload = render_component_payload(spacecraft_id, component_id, component, rows)?;
+    serde_json::to_value(ComponentOutputDto {
+        id: component.component_id().to_string(),
+        kind: component.kind().as_str(),
+        channel: component.channel().as_str(),
+        payload_type: component.payload_type_name().to_string(),
+        payload,
+    })
+    .map_err(CliError::from)
+}
+
+/// Build the canonical `simulate` output from a unified core run.
+pub fn build_simulation_output(run: SimulationRun) -> Result<OperationOutput, CliError> {
+    let mut rows = Vec::new();
+    let mut spacecraft = Vec::with_capacity(run.spacecraft().len());
+
+    for object in run.spacecraft() {
+        let id = object.id().as_str().to_string();
+        let trajectory = object.trajectory().map(trajectory_dto).transpose()?;
+        if let Some(trajectory) = &trajectory {
+            rows.extend(trajectory_rows(Some(&id), trajectory));
+        }
+        let mut components = BTreeMap::new();
+        for (component_id, component) in object.components() {
+            let value = build_component_output(&id, &component_id, component, &mut rows)?;
+            components.insert(component_id.clone(), value);
+        }
+        spacecraft.push(SpacecraftRunDto {
+            id,
+            trajectory,
+            event: object.event().map(event_dto),
+            maneuver_report: object.maneuver_report().map(maneuver_report_dto),
+            accel_diagnostics: object.accel_diagnostics().map(accel_diagnostics_dto),
+            components,
+        });
+    }
+
+    let dto = SimulationResponseDto {
         ok: true,
-        operation: "propagate",
-        trajectory,
-        event: response.event.as_ref().map(event_dto),
-        maneuver_report: response.maneuver_report.as_ref().map(maneuver_report_dto),
-        accel_diagnostics: response
-            .accel_diagnostics
-            .as_ref()
-            .map(accel_diagnostics_dto),
+        operation: "simulate",
+        spacecraft_count: spacecraft.len(),
+        time_grid_s: run.time_grid_s().to_vec(),
+        spacecraft,
     };
-
     let json = serde_json::to_value(&dto).map_err(CliError::from)?;
     Ok(OperationOutput {
         json,

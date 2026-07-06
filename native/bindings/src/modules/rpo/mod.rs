@@ -1,25 +1,20 @@
-//! Python-native surface for the closed-loop RPO simulation (M9, owned by
-//! the rpo-python-facade package; shapes frozen by the M9 scaffold).
+//! Python-native surface for RPO result DTOs.
 //! Requests are marshaled as JSON strings through the single frozen
 //! transport schema (`leibniz_config::dto::rpo`), never a parallel
-//! typed-wrapper tree; results are typed pyclasses (`crate::types::rpo`).
-
-mod simulate;
+//! typed-wrapper tree; unified simulation owns RPO execution.
 
 use pyo3::{prelude::*, types::PyModule};
 
 use crate::types::rpo::result::PyRpoResult;
 
-/// Register the RPO compute entry points and result DTOs on the extension
-/// module.
+/// Register the RPO result DTOs on the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(simulate::simulate_rpo, m)?)?;
     m.add_class::<PyRpoResult>()?;
     Ok(())
 }
 
 #[cfg(test)]
-const EXPECTED_EXPORTS: &[&str] = &["simulate_rpo", "PyRpoResult"];
+const EXPECTED_EXPORTS: &[&str] = &["PyRpoResult"];
 
 #[cfg(test)]
 mod tests {
@@ -51,6 +46,10 @@ mod tests {
             assert!(
                 m.getattr("nonexistent_function_xyz").is_err(),
                 "module should not have random attribute"
+            );
+            assert!(
+                m.getattr("simulate_rpo").is_err(),
+                "direct RPO runner export must stay retired"
             );
         });
     }

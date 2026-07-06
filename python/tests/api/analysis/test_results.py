@@ -5,8 +5,8 @@ import pytest
 
 import leibniz._native as _native
 from leibniz.api.runtime.context import Context
-from leibniz.api.dynamics.propagator import Propagator
 from leibniz.api.mission.scenario import Scenario
+from leibniz.api.mission.simulation import run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 
 
@@ -46,15 +46,14 @@ def leo_trajectory() -> _native.Trajectory:
         .set_two_body(body="earth")
     )
     spacecraft = Spacecraft("sat", mass_kg=500.0)
-    result = Propagator().propagate(
+    run = run_simulation(
         scenario,
-        spacecraft,
-        _leo_state(),
+        [(spacecraft, _leo_state())],
         time_span=(0, ONE_ORBIT),
         num_points=500,
         ctx=_ctx(),
     )
-    return result.trajectory
+    return run["sat"].trajectory
 
 
 class TestTrajectoryProperties:

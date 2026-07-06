@@ -163,6 +163,10 @@ impl DynamicsModel for CompatibleDynamics {
         self
     }
 
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &'static str {
         "compatible"
     }
@@ -300,6 +304,10 @@ mod tests {
 
     impl DynamicsModel for DummyBase {
         fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
         }
 

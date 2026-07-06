@@ -7,8 +7,8 @@ import pytest
 
 from leibniz.api.dynamics.cr3bp import CR3BP
 from leibniz.api.dynamics.elements import KeplerianElements, to_cartesian, to_keplerian
-from leibniz.api.dynamics.propagator import IntegratorConfig, Propagator
 from leibniz.api.mission.scenario import Scenario
+from leibniz.api.mission.simulation import IntegratorConfig, run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 from leibniz.api.runtime.context import Context
 
@@ -54,16 +54,14 @@ def test_orekit_style_two_body_one_period_closure_through_public_api():
         epoch=0.0,
     )
 
-    result = Propagator(
-        IntegratorConfig(method="dop853", rtol=1.0e-12, atol=1.0e-12, max_step=120.0)
-    ).propagate(
+    result = run_simulation(
         _earth_two_body_scenario(),
-        Spacecraft("validation-sat", mass_kg=500.0),
-        state,
+        [(Spacecraft("validation-sat", mass_kg=500.0), state)],
         time_span=(0.0, period_s),
         num_points=240,
         ctx=ctx,
-    )
+        config=IntegratorConfig(method="dop853", rtol=1.0e-12, atol=1.0e-12, max_step=120.0),
+    )["validation-sat"]
 
     states = np.asarray(result.trajectory.states)
     position_error = np.linalg.norm(states[-1, :3] - states[0, :3])
@@ -82,16 +80,14 @@ def test_hamiltonian_oscillator_public_api_closed_form_matches_solution():
         time_tag="relative_seconds",
     )
 
-    result = Propagator(
-        IntegratorConfig(method="dop853", rtol=1.0e-12, atol=1.0e-12, max_step=0.1)
-    ).propagate(
+    result = run_simulation(
         scenario,
-        Spacecraft("canonical-sat", mass_kg=500.0),
-        state,
+        [(Spacecraft("canonical-sat", mass_kg=500.0), state)],
         time_span=(0.0, math.pi / 2.0),
         num_points=80,
         ctx=_ctx(),
-    )
+        config=IntegratorConfig(method="dop853", rtol=1.0e-12, atol=1.0e-12, max_step=0.1),
+    )["canonical-sat"]
 
     final = result.trajectory.state_at(math.pi / 2.0)
     assert final.q[0] == pytest.approx(0.0, abs=1.0e-10)

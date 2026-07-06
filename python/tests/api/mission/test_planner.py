@@ -1,4 +1,4 @@
-"""Tests for Planner plan/report separation and planner-to-propagator handoff."""
+"""Tests for Planner plan/report separation and planner-to-simulation handoff."""
 
 from types import SimpleNamespace
 
@@ -22,8 +22,8 @@ from leibniz.api.mission.planner import (
     ManeuverPlan,
     Planner,
 )
-from leibniz.api.dynamics.propagator import Propagator
 from leibniz.api.mission.scenario import Scenario
+from leibniz.api.mission.simulation import Simulation, run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 
 
@@ -128,7 +128,7 @@ def _dummy_native_plan_result_with_scalar_step():
     return result
 
 
-def _dummy_native_batch_result():
+def _dummy_native_simulation_run(ids: list[str]):
     trajectory = _native.Trajectory(
         np.array([0.0, 1.0], dtype=np.float64),
         np.array(
@@ -142,19 +142,23 @@ def _dummy_native_batch_result():
         epoch_et=0.0,
         state_layout="translational6",
     )
-    native_response = SimpleNamespace(
-        trajectory=trajectory,
-        event=None,
-        accel_diagnostics=None,
-        maneuver_report=None,
-        provider_cache_stats=SimpleNamespace(sun=None, central_body=None, rotation=None),
-        egm_cache_stats=SimpleNamespace(hits=0, misses=0, evictions=0, entries=0),
-    )
     return SimpleNamespace(
-        results=[SimpleNamespace(response=native_response, error=None)],
-        wall_time_ms=0.0,
-        success_count=1,
-        failure_count=0,
+        spacecraft=[
+            SimpleNamespace(
+                id=spacecraft_id,
+                trajectory=trajectory,
+                maneuver_report=None,
+                components={},
+                to_dict=lambda spacecraft_id=spacecraft_id: {
+                    "id": spacecraft_id,
+                    "trajectory": trajectory.to_dict(),
+                    "maneuver_report": None,
+                    "components": {},
+                },
+            )
+            for spacecraft_id in ids
+        ],
+        to_dict=lambda: {"spacecraft": []},
     )
 
 
@@ -437,33 +441,29 @@ class TestPlannerSolve:
             planner.add_command(command.native)
 
 
-class TestPlannerToPropagator:
-    def test_planner_plan_flows_to_propagator_without_burn_conversion(self, monkeypatch):
+class TestPlannerToSimulation:
+    def test_planner_plan_flows_to_spacecraft_lane_without_burn_conversion(self, monkeypatch):
         calls: dict[str, object] = {}
 
-        def fake_propagate_typed(request, ctx):
-            calls["request"] = request
-            return _dummy_native_batch_result().results[0].response
+        def fake_run_simulation(scenario, spacecraft, options, ctx, max_threads=None):
+            calls["spacecraft"] = spacecraft
+            return _dummy_native_simulation_run([item.id for item in spacecraft])
 
-        monkeypatch.setattr(_native, "propagate_typed", fake_propagate_typed)
+        monkeypatch.setattr(_native, "run_simulation", fake_run_simulation)
 
         planner = Planner()
         planner.add_impulsive_burn(0.0, 0.1, 0.0, frame="vnb", epoch=3000.0)
-        prop = Propagator()
         ctx = _ctx()
-        result = prop.propagate(
-            _leo_scenario(),
-            _leo_spacecraft(),
-            _leo_state(),
-            time_span=(0.0, 1.0),
-            num_points=2,
-            ctx=ctx,
-            maneuver_plan=planner.maneuver_plan,
-        )
+        simulation = Simulation(_leo_scenario(), ctx=ctx)
+        simulation.add_spacecraft(_leo_spacecraft(), _leo_state(), planner=planner)
+        result = simulation.run(time_span=(0.0, 1.0), num_points=2)
 
-        assert hasattr(result, "trajectory")
-        assert isinstance(calls["request"], _native.PyPropagationRequest)
-        assert isinstance(calls["request"].maneuver_plan, _native.PyManeuverPlan)
+        assert hasattr(result["sat"], "trajectory")
+        assert len(calls["spacecraft"]) == 1
+        assert isinstance(
+            calls["spacecraft"][0].components[0].maneuver_plan,
+            _native.PyManeuverPlan,
+        )
 
     def test_add_command_accepts_native_canonical_command_objects(self):
         planner = Planner()
@@ -481,7 +481,7 @@ class TestPlannerToPropagator:
         assert planner.commands[0].kind == "finite"
         assert planner.has_burns is True
 
-    def test_same_scenario_typed_spec_is_used_for_planning_and_propagation(self, monkeypatch):
+    def test_same_scenario_typed_spec_is_used_for_planning_and_simulation(self, monkeypatch):
         original_to_native_spec = Scenario.to_native_spec
         scenario_specs: list[_native.PyScenarioSpec] = []
 
@@ -496,7 +496,13 @@ class TestPlannerToPropagator:
             "plan_objective",
             lambda *args, **kwargs: _dummy_native_plan_result(),
         )
-        monkeypatch.setattr(_native, "propagate_batch_typed", lambda *args, **kwargs: _dummy_native_batch_result())
+        monkeypatch.setattr(
+            _native,
+            "run_simulation",
+            lambda scenario, spacecraft, options, ctx, max_threads=None: _dummy_native_simulation_run(
+                [item.id for item in spacecraft]
+            ),
+        )
         monkeypatch.setattr(
             Spacecraft,
             "to_native_spec",
@@ -516,14 +522,13 @@ class TestPlannerToPropagator:
         planner = Planner().add_objective(circularize())
 
         plan_result = planner.solve(scenario, spacecraft, state, ctx=ctx)
-        Propagator().propagate(
+        run_simulation(
             scenario,
-            spacecraft,
-            state,
+            [(spacecraft, state)],
             time_span=(0.0, 1.0),
             num_points=2,
             ctx=ctx,
-            maneuver_plan=plan_result.plan,
+            maneuver_plans={"sat": plan_result.plan},
         )
 
         assert len(scenario_specs) == 2

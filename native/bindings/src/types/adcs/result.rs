@@ -21,7 +21,7 @@ use pyo3::{
     types::{PyDict, PyList},
 };
 
-use crate::{support::py_arrays::flat_to_pyarray2, types::runtime::result::LeibnizErrorInfo};
+use crate::support::py_arrays::flat_to_pyarray2;
 
 /// Reshape a sample-major flat per-wheel channel into one row per sample
 /// (`cols = wheel_count` entries each). Returns `None` when `cols` is zero
@@ -78,9 +78,8 @@ fn wheel_channel<'py>(
         .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
-/// Closed-loop AOCS simulation result (returned by `simulate_adcs`;
-/// `simulate_adcs_batch` carries one on each successful
-/// [`PyAdcsBatchItem`]).
+/// Closed-loop AOCS simulation result carried by unified simulation
+/// per-spacecraft outputs.
 #[pyclass(skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyAdcsResult {
@@ -291,71 +290,35 @@ impl PyAdcsResult {
         }
         Ok(list)
     }
-}
 
-/// One item of a `simulate_adcs_batch` sweep: exactly one of `result`
-/// (the completed simulation) or `error` (the captured per-item failure)
-/// is set.
-///
-/// Mirrors the frozen `BatchPropagationService` binding precedent
-/// (`types/runtime/result.rs::BatchItemResult`): the core batch captures
-/// per-item failures in a per-item result enum, never propagating them
-/// across items, so the binding must surface per-item response/error
-/// records instead of raising — one bad seed in a Monte Carlo sweep must
-/// never discard the other completed results.
-#[pyclass(frozen, skip_from_py_object)]
-#[derive(Debug, Clone)]
-pub struct PyAdcsBatchItem {
-    pub(crate) result: Option<PyAdcsResult>,
-    pub(crate) error: Option<LeibnizErrorInfo>,
-}
-
-#[pymethods]
-impl PyAdcsBatchItem {
-    /// The completed simulation result; `None` when the item failed.
-    #[getter]
-    fn result(&self) -> Option<PyAdcsResult> {
-        self.result.clone()
-    }
-
-    /// The captured per-item failure (kind + message); `None` on success.
-    #[getter]
-    fn error(&self) -> Option<LeibnizErrorInfo> {
-        self.error.clone()
-    }
-
-    fn is_ok(&self) -> bool {
-        self.result.is_some()
-    }
-
-    fn is_err(&self) -> bool {
-        self.error.is_some()
-    }
-
-    fn __repr__(&self) -> String {
-        match (&self.result, &self.error) {
-            (Some(_), None) => "PyAdcsBatchItem(ok)".to_string(),
-            (None, Some(error)) => {
-                format!("PyAdcsBatchItem(err={}): {}", error.kind, error.message)
-            }
-            _ => "PyAdcsBatchItem(empty)".to_string(),
-        }
-    }
-}
-
-impl PyAdcsBatchItem {
-    /// Wrap one core batch item result.
-    pub(crate) fn from_core(item: native_core::adcs::AdcsBatchItemResult) -> Self {
-        match item {
-            native_core::adcs::AdcsBatchItemResult::Ok(response) => Self {
-                result: Some(PyAdcsResult::from_response(response)),
-                error: None,
-            },
-            native_core::adcs::AdcsBatchItemResult::Err(error) => Self {
-                result: None,
-                error: Some(LeibnizErrorInfo::from_core(error)),
-            },
-        }
+    /// The full result payload as one dict. Array channels keep the same
+    /// NumPy representation as the individual getters.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("times_s", self.times_s(py))?;
+        out.set_item("q_true", self.q_true(py)?)?;
+        out.set_item("q_ref", self.q_ref(py)?)?;
+        out.set_item("omega_true", self.omega_true(py)?)?;
+        out.set_item("omega_ref", self.omega_ref(py)?)?;
+        out.set_item("torque_cmd", self.torque_cmd(py)?)?;
+        out.set_item("torque_achieved", self.torque_achieved(py)?)?;
+        out.set_item("wheel_momentum", self.wheel_momentum(py)?)?;
+        out.set_item("wheel_torque", self.wheel_torque(py)?)?;
+        out.set_item("wheel_count", self.wheel_count())?;
+        out.set_item("final_state", self.final_state())?;
+        out.set_item("t_final_s", self.t_final_s())?;
+        out.set_item("seed", self.seed())?;
+        out.set_item("nav_times_s", self.nav_times_s(py))?;
+        out.set_item("q_est", self.q_est(py)?)?;
+        out.set_item("omega_est", self.omega_est(py)?)?;
+        out.set_item("bias_est", self.bias_est(py)?)?;
+        out.set_item("cov_diag", self.cov_diag(py)?)?;
+        out.set_item("attitude_err", self.attitude_err(py)?)?;
+        out.set_item("nees", self.nees(py))?;
+        out.set_item("mode_transitions", self.mode_transitions(py)?)?;
+        out.set_item("desat_events", self.desat_events(py)?)?;
+        out.set_item("dropouts", self.dropouts(py)?)?;
+        Ok(out)
     }
 }
 

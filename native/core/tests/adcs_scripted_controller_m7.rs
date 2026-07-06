@@ -11,10 +11,10 @@
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AocsSimulationService,
-        AttitudeController, AttitudeReference, ControlInputs, ControllerConfig, ControllerOutput,
-        ControllerRegistry, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
-        NavigationState, PdGains, SCRIPTED_INPUT_DIM, ScriptedController, ScriptedControllerConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationResponse, AttitudeController,
+        AttitudeReference, ControlInputs, ControllerConfig, ControllerOutput, ControllerRegistry,
+        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, NavigationState,
+        PdGains, SCRIPTED_INPUT_DIM, ScriptedController, ScriptedControllerConfig,
         ScriptedOutputKind, SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
@@ -26,6 +26,9 @@ use native_core::{
     mission::attitude::{MagnetorquerSpec, MassProperties, ReactionWheelSpec},
     runtime::{errors::LeibnizError, rigid_body_layout::RigidBodyLayout, validation::Validatable},
 };
+
+mod simulation_component_harness;
+use simulation_component_harness::run_adcs_component;
 
 // ---------------------------------------------------------------------------
 // Shared fixtures
@@ -200,7 +203,7 @@ fn body_torque(output: &ControllerOutput) -> [f64; 3] {
 }
 
 fn simulate(request: AocsSimulationRequest) -> AocsSimulationResponse {
-    AocsSimulationService::simulate(request).expect("closed-loop simulation succeeds")
+    run_adcs_component(request).expect("closed-loop simulation succeeds")
 }
 
 /// Assert two scalar channels are bit-identical (tolerance 0).

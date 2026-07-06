@@ -18,10 +18,11 @@ import math
 
 from leibniz.api import (
     Context,
-    Propagator,
+    IntegratorConfig,
     Scenario,
     Spacecraft,
     SpacecraftState,
+    run_simulation,
 )
 
 from leibniz.api.dynamics.elements import (
@@ -29,7 +30,6 @@ from leibniz.api.dynamics.elements import (
     to_keplerian,
     to_keplerian_series,
 )
-from leibniz.api.dynamics.propagator import IntegratorConfig
 
 # ---------------------------------------------------------------------------
 # 1. Runtime context (provides body constants and ephemeris)
@@ -70,18 +70,14 @@ state = SpacecraftState.translational(
 period = 2 * math.pi * math.sqrt(r0**3 / earth.mu)
 print(f"\nOrbital period: {period:.1f} s  ({period / 60:.1f} min)")
 
-propagator = Propagator(
-    config=IntegratorConfig(method="dop853", rtol=1e-12, atol=1e-12)
-)
-
-result = propagator.propagate(
+result = run_simulation(
     scenario,
-    spacecraft,
-    state,
+    [(spacecraft, state)],
     time_span=(0, period),
     num_points=500,
     ctx=ctx,
-)
+    config=IntegratorConfig(method="dop853", rtol=1e-12, atol=1e-12),
+)["demo-sat"]
 
 traj = result.trajectory
 print(f"Trajectory: {traj.n_points} points, body={traj.central_body}")

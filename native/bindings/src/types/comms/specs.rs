@@ -13,15 +13,12 @@ use std::sync::Arc;
 
 use native_core::{
     analysis::adcs::{AttitudeSource, TelemetryAttitudeSource},
-    comms::{
-        GainPattern as CoreGainPattern, GroundTerminalSpec, LinkDirection,
-        simulation::DataGenerationProfile,
-    },
+    comms::{GainPattern as CoreGainPattern, GroundTerminalSpec, LinkDirection},
     dynamics::trajectory::Trajectory as CoreTrajectory,
     environment::rf::{RainPolarization, RfPropagationConfig},
     mission::comms::{
         AntennaSpec, CommsSubsystem as CoreCommsSubsystem, Polarization, ReceiverNoise,
-        ReceiverSpec, RecorderSpec, TransmitterSpec, TransponderSpec,
+        ReceiverSpec, TransmitterSpec, TransponderSpec,
     },
 };
 use numpy::{PyReadonlyArray1, PyReadonlyArray2};
@@ -501,83 +498,6 @@ impl AttitudeTelemetry {
     }
 }
 
-/// Onboard recorder spec (wraps
-/// `native_core::mission::comms::RecorderSpec`; volumes in bits per the
-/// frozen data-volume convention).
-#[pyclass(from_py_object)]
-#[derive(Debug, Clone)]
-pub struct Recorder {
-    pub(crate) spec: RecorderSpec,
-}
-
-#[pymethods]
-impl Recorder {
-    #[new]
-    #[pyo3(signature = (capacity_bits, initial_fill_bits = 0.0))]
-    fn new(capacity_bits: f64, initial_fill_bits: f64) -> PyResult<Self> {
-        RecorderSpec::new(capacity_bits, initial_fill_bits)
-            .map(|spec| Self { spec })
-            .map_err(to_py_err)
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "Recorder(capacity_bits={}, initial_fill_bits={})",
-            self.spec.capacity_bits(),
-            self.spec.initial_fill_bits()
-        )
-    }
-}
-
-/// Onboard data-generation profile (wraps
-/// `native_core::comms::simulation::DataGenerationProfile`; rates bit/s,
-/// times seconds since sim start).
-#[pyclass(from_py_object)]
-#[derive(Debug, Clone)]
-pub struct DataGeneration {
-    pub(crate) inner: DataGenerationProfile,
-}
-
-impl DataGeneration {
-    /// Wrap a core profile after delegating to its own validation
-    /// (single validation source, the DTO-family contract): a bad
-    /// profile fails HERE at construction, not later inside `simulate`.
-    fn validated(inner: DataGenerationProfile) -> PyResult<Self> {
-        inner.validate().map_err(to_py_err)?;
-        Ok(Self { inner })
-    }
-}
-
-#[pymethods]
-impl DataGeneration {
-    /// Constant generation rate for the whole run.
-    #[staticmethod]
-    fn constant_rate(rate_bps: f64) -> PyResult<Self> {
-        Self::validated(DataGenerationProfile::ConstantRate { rate_bps })
-    }
-
-    /// Periodic on/off duty cycle.
-    #[staticmethod]
-    fn duty_cycled(rate_bps: f64, period_s: f64, duty_fraction: f64) -> PyResult<Self> {
-        Self::validated(DataGenerationProfile::DutyCycled {
-            rate_bps,
-            period_s,
-            duty_fraction,
-        })
-    }
-
-    /// Piecewise-constant `(t_s, rate_bps)` timeline (times seconds
-    /// since simulation start).
-    #[staticmethod]
-    fn piecewise(steps: Vec<(f64, f64)>) -> PyResult<Self> {
-        Self::validated(DataGenerationProfile::PiecewiseTimeline { steps })
-    }
-
-    fn __repr__(&self) -> String {
-        format!("DataGeneration({:?})", self.inner)
-    }
-}
-
 /// One spacecraft entry of a constellation scheduling request: id,
 /// propagated trajectory, RF chain, and scheduling priority (C8 greedy
 /// priority order).
@@ -620,8 +540,8 @@ mod tests {
     use pyo3::prelude::*;
 
     use super::{
-        Antenna, DataGeneration, GainPattern, Receiver, RfPropagation, parse_direction,
-        parse_polarization, parse_rain_polarization,
+        Antenna, GainPattern, Receiver, RfPropagation, parse_direction, parse_polarization,
+        parse_rain_polarization,
     };
 
     /// Render a `PyErr` message (requires an attached interpreter).
@@ -801,55 +721,6 @@ mod tests {
 
             // The documented defaults construct cleanly.
             assert!(RfPropagation::itu_analytic(7.5, 0.0, 0.01, 4.0, "circular").is_ok());
-        });
-    }
-
-    /// MILESTONE KEY TEST (constructor delegation): every
-    /// `DataGeneration` staticmethod delegates to the core
-    /// `DataGenerationProfile::validate` — bad profiles are rejected AT
-    /// CONSTRUCTION with the core variant-naming message (never deferred
-    /// to `simulate`), per the DTO-family contract.
-    #[test]
-    fn data_generation_constructors_delegate_validation_to_core() {
-        Python::initialize();
-        Python::attach(|py| {
-            let err = DataGeneration::constant_rate(-1.0)
-                .expect_err("negative constant rate must fail at construction");
-            let msg = err_message(py, err);
-            assert!(
-                msg.contains("ConstantRate") && msg.contains("rate_bps"),
-                "core ConstantRate message expected, got: {msg}"
-            );
-
-            // duty_fraction > 1 (the finding's concrete failure case).
-            let err = DataGeneration::duty_cycled(1.0e6, -5.0, 2.0)
-                .expect_err("negative period / duty above 1 must fail at construction");
-            let msg = err_message(py, err);
-            assert!(
-                msg.contains("DutyCycled"),
-                "core DutyCycled message expected, got: {msg}"
-            );
-
-            let err = DataGeneration::piecewise(vec![])
-                .expect_err("empty piecewise timeline must fail at construction");
-            let msg = err_message(py, err);
-            assert!(
-                msg.contains("PiecewiseTimeline") && msg.contains("non-empty"),
-                "core PiecewiseTimeline message expected, got: {msg}"
-            );
-
-            let err = DataGeneration::piecewise(vec![(10.0, 1.0), (10.0, 2.0)])
-                .expect_err("non-increasing knot times must fail at construction");
-            let msg = err_message(py, err);
-            assert!(
-                msg.contains("strictly"),
-                "core strictly-increasing message expected, got: {msg}"
-            );
-
-            // Valid profiles construct cleanly.
-            assert!(DataGeneration::constant_rate(5.0e5).is_ok());
-            assert!(DataGeneration::duty_cycled(1.0e6, 60.0, 0.5).is_ok());
-            assert!(DataGeneration::piecewise(vec![(0.0, 1.0e5), (60.0, 0.0)]).is_ok());
         });
     }
 

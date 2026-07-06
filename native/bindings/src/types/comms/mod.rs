@@ -23,6 +23,5 @@
 //!   SPICE boundary).
 
 pub mod modem;
-pub mod power;
 pub mod results;
 pub mod specs;

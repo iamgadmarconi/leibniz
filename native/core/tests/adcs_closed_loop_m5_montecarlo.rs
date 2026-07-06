@@ -35,9 +35,9 @@ use std::sync::OnceLock;
 
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationService, ControllerConfig,
-        EstimatorConfig, GuidanceModeConfig, InitialAttitude, MekfConfig, ModeTimeline,
-        ModeTimelineEntry, NavTelemetry, PdGains, SensorSuiteSpec, WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
+        GuidanceModeConfig, InitialAttitude, MekfConfig, ModeTimeline, ModeTimelineEntry,
+        NavTelemetry, PdGains, SensorSuiteSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     math::numerics::{
@@ -47,6 +47,9 @@ use native_core::{
     mission::attitude::{GyroSpec, MassProperties, ReactionWheelSpec, StarTrackerSpec},
     runtime::rigid_body_layout::RigidBodyLayout,
 };
+
+mod simulation_component_harness;
+use simulation_component_harness::run_adcs_component;
 
 // ---------------------------------------------------------------------------
 // Shared fixture (identical to tests/adcs_closed_loop_m5.rs)
@@ -182,8 +185,8 @@ fn monte_carlo_navs() -> &'static [NavTelemetry] {
     NAVS.get_or_init(|| {
         (FIRST_SEED..FIRST_SEED + SEED_COUNT)
             .map(|seed| {
-                let response = AocsSimulationService::simulate(m5_request(seed))
-                    .expect("Monte Carlo run succeeds");
+                let response =
+                    run_adcs_component(m5_request(seed)).expect("Monte Carlo run succeeds");
                 let nav = response.nav;
                 assert_eq!(nav.times_s.len(), TICK_COUNT, "seed {seed}: nav rows");
                 assert_eq!(nav.nees.len(), TICK_COUNT, "seed {seed}: NEES rows");

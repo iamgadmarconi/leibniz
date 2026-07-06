@@ -104,8 +104,8 @@ fn rel_radial(range_km: f64, range_rate_km_s: f64) -> RelativeState {
 
 /// Relative state with an exact LVLH offset (position and velocity) at
 /// phase 0: the inverse frame construction `dr_I = C_LI^T dr_L`,
-/// `dv_I = C_LI^T dv_L + omega_I x dr_I` (the RpoSimulationService prepare
-/// step 3 pattern).
+/// `dv_I = C_LI^T dv_L + omega_I x dr_I` (the RPO component prepare
+/// pattern).
 fn rel_lvlh_offset(dr_lvlh_km: [f64; 3], dv_lvlh_km_s: [f64; 3]) -> RelativeState {
     let (r_t, v_t, _) = circular_state(0.0);
     let c_li = rsw_rows(r_t, v_t);

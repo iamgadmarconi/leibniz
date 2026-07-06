@@ -4,27 +4,26 @@
 //!   - Building the attitude hardware specs (inertia + 3 reaction wheels)
 //!   - Assembling an `AocsSimulationRequest` (LVLH hold, PD control,
 //!     gravity-gradient torque over an analytic Kepler reference orbit)
-//!   - Running `AocsSimulationService::simulate`
+//!   - Running it through the unified spacecraft `SimulationService`
 //!   - Assessing the pointing performance with `analysis::adcs`
 //!
 //! The scenario mirrors `examples/python/11_adcs_pointing.py` (identical
-//! numbers). It deliberately differs from the canonical `simulate-adcs`
-//! config example (`native/config/src/operations/adcs.rs`, the source of
-//! the committed golden fixture `simulate_adcs_golden.json`): that example
-//! uses identity inertial-hold guidance with `tick_count` 60, while this
-//! one demonstrates an LVLH hold over `tick_count` 600 — do NOT expect the
-//! trajectories to match the golden fixture.
+//! numbers). It deliberately differs from the canonical ADCS component
+//! fixture in `native/config/src/operations/adcs.rs`: that fixture uses
+//! identity inertial-hold guidance with `tick_count` 60, while this one
+//! demonstrates an LVLH hold over `tick_count` 600.
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; SI rotational units (rad, rad/s, N*m, N*m*s).
 //!
 //! Run with: `cargo run --example 11_adcs_pointing`
 
+use leibniz_examples::run_adcs_request;
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsSimulationRequest, AocsSimulationService, ControllerConfig,
-        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
-        SensorSuiteSpec, WheelAllocatorConfig,
+        AocsEnvironmentSpec, AocsSimulationRequest, ControllerConfig, EstimatorConfig,
+        GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec,
+        WheelAllocatorConfig,
     },
     analysis::adcs::{PointingConfig, PointingReference, assess_pointing},
     dynamics::attitude::{
@@ -108,7 +107,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // ── 4. Run the closed loop ─────────────────────────────────────────
-    let response = AocsSimulationService::simulate(request)?;
+    let response = run_adcs_request(request)?;
     println!("=== Closed-loop ADCS pointing (LEO, LVLH hold) ===\n");
     println!("Samples   : {}", response.telemetry.times_s.len());
     println!("Final time: {:.1} s", response.t_final_s);

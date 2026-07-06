@@ -1,4 +1,4 @@
-"""Constellation Downlink -- scheduling, data flow, and power gating.
+"""Constellation Downlink -- scheduling and contact analysis.
 
 Demonstrates (comms C10 surface):
   - A 4-spacecraft LEO constellation (equal altitude, RAAN spaced 90 deg)
@@ -6,16 +6,11 @@ Demonstrates (comms C10 surface):
     scheduling against per-station antenna capacity (1 antenna per
     station, 60 s setup/teardown) with visible contention: scheduled vs
     rejected opportunities and station utilization
-  - CommsAnalyzer.simulate for one spacecraft: recorder fill/drain gated
-    by its scheduled intervals, with a power subsystem (sun-tracking
-    array, battery, base + transmit loads) gating the transmitter
-  - Plot-ready numpy channels emitted as aligned text columns
+  - Per-spacecraft downlink opportunity totals from the scheduled contacts
 
 FROZEN conventions: margin_db = achieved - required (the link closes iff
 margin_db >= closure_threshold_db); downlink = space to ground; times
-are absolute TDB `et` seconds past J2000; throughput integrates
-rate * (1 - FER) over scheduled INTERSECT link-closed intervals; the
-scheduler and data-flow sim are fully deterministic.
+are absolute TDB `et` seconds past J2000; scheduling is deterministic.
 
 NOTE: examples 11 and 12 are reserved for the in-flight ADCS milestone
 surface (do NOT renumber this file).
@@ -28,24 +23,23 @@ init_spice()
 import dataclasses
 import math
 
-import numpy as np
-
-from leibniz.api import CommsAnalyzer, Context, Propagator, Scenario, Spacecraft, SpacecraftState
-from leibniz.api.dynamics.propagator import IntegratorConfig
+from leibniz.api import (
+    CommsAnalyzer,
+    Context,
+    IntegratorConfig,
+    Scenario,
+    Spacecraft,
+    SpacecraftState,
+    run_simulation,
+)
 from leibniz.api.mission.ground_stations import get_ground_station
 from leibniz.api.comms.specs import (
     Antenna,
-    Battery,
     CommsSubsystem,
-    DataGeneration,
     GainPattern,
     LinkSelection,
-    Loads,
-    PowerSubsystem,
-    Recorder,
     RfPropagation,
     ScheduleSpacecraft,
-    SolarArray,
     Transmitter,
     terminal_from_catalog,
 )
@@ -67,7 +61,6 @@ inc = math.radians(INC_DEG)
 period = 2.0 * math.pi * math.sqrt(r**3 / earth.mu)
 
 scenario = Scenario(epoch=0.0).add_body("earth", central=True).set_two_body(body="earth")
-propagator = Propagator(config=IntegratorConfig(rtol=1e-10))
 
 
 def circular_state(raan_deg: float, arg_lat_deg: float) -> list[float]:
@@ -105,10 +98,14 @@ trajectories = {}
 for sat_id, raan_deg, arg_lat_deg, _priority in SAT_GEOMETRY:
     sc = Spacecraft(sat_id, mass_kg=250, area_m2=4)
     state = SpacecraftState.translational(circular_state(raan_deg, arg_lat_deg), epoch=0.0)
-    response = propagator.propagate(
-        scenario, sc, state, time_span=(0.0, 2.0 * period), num_points=401, ctx=ctx,
-    )
-    trajectories[sat_id] = response.trajectory
+    trajectories[sat_id] = run_simulation(
+        scenario,
+        [(sc, state)],
+        time_span=(0.0, 2.0 * period),
+        num_points=401,
+        ctx=ctx,
+        config=IntegratorConfig(rtol=1e-10),
+    )[sat_id].trajectory
 print(f"  Constellation: {len(SAT_GEOMETRY)} spacecraft at {ALT_KM:.0f} km / "
       f"{INC_DEG:.1f} deg, RAAN spaced 90 deg, {2.0 * period / 3600:.2f} h horizon")
 
@@ -215,64 +212,17 @@ for u in schedule.utilization:
           f"busy={u.busy_s:>7.0f} s  utilization={u.utilization:.3f}")
 
 # ---------------------------------------------------------------------------
-# 4. Data-flow + power simulation for sat-1, gated by its schedule
+# 4. Scheduled downlink opportunity totals
 # ---------------------------------------------------------------------------
-SIM_SAT = "sat-1"
-sat_intervals = [
-    (c.start_et_s, c.end_et_s) for c in schedule.scheduled if c.spacecraft_id == SIM_SAT
-]
-print(f"\n  Simulating '{SIM_SAT}' against '{dss14.station.code}' with "
-      f"{len(sat_intervals)} scheduled interval(s) as the drain gate")
-
-power = PowerSubsystem(
-    solar_array=SolarArray.sun_tracking(4.0, 0.3),
-    battery=Battery(
-        capacity_wh=500.0,
-        depth_of_discharge_limit=0.7,
-        charge_efficiency=0.95,
-        discharge_efficiency=0.95,
-    ),
-    loads=Loads(base_load_w=150.0, transmit_loads=(("x-tx", 200.0),)),
-)
-
-sim = analyzer.simulate(
-    trajectories[SIM_SAT], dss14, comms, link,
-    Recorder(capacity_bits=2.0e9),
-    DataGeneration.constant_rate(2.0e6),
-    ctx=ctx,
-    rf_propagation=rf_propagation,
-    central_mu_km3_s2=earth.mu,
-    power=power,
-    schedule=sat_intervals,
-    sample_step_s=30.0,
-)
-
-print(f"\n  Data-flow summary ('{SIM_SAT}'):")
-print(f"    generated:    {sim.total_generated_bits / 1e9:>8.3f} Gbit")
-print(f"    downlinked:   {sim.total_downlinked_bits / 1e9:>8.3f} Gbit")
-print(f"    dropped:      {sim.total_dropped_bits / 1e9:>8.3f} Gbit")
-print(f"    peak backlog: {sim.peak_fill_bits / 1e9:>8.3f} Gbit "
-      f"(capacity {sim.capacity_bits / 1e9:.1f} Gbit)")
-print(f"    final fill:   {sim.final_fill_bits / 1e9:>8.3f} Gbit over "
-      f"{sim.sample_count} samples, {sim.pass_count} pass(es)")
-
-# ---------------------------------------------------------------------------
-# 5. Plot-ready channels as aligned text columns (no matplotlib needed)
-# ---------------------------------------------------------------------------
-# FROZEN naming: the `_et_s` suffix marks ABSOLUTE TDB epochs (a bare
-# `_s` suffix means sim-relative seconds elsewhere on this surface).
-times_et_s = sim.times_et_s
-fill_bits = sim.recorder_fill_bits
-battery_wh = sim.battery_wh  # present because a power subsystem was passed
-link_closed = sim.link_closed
-
-N_PREVIEW = 12
-print(f"\n  Plot-ready channels (first {N_PREVIEW} of {len(times_et_s)} samples):\n")
-print(f"    {'t (et s)':>10} {'fill (Mbit)':>12} {'battery (Wh)':>13} {'link_closed':>12}")
-for k in range(min(N_PREVIEW, len(times_et_s))):
-    print(f"    {times_et_s[k]:>10.1f} {fill_bits[k] / 1e6:>12.3f} "
-          f"{battery_wh[k]:>13.2f} {str(bool(link_closed[k])):>12}")
-print("    ...")
+print("\n  Scheduled downlink opportunity totals:")
+for sat_id, _raan, _arg_lat, _priority in SAT_GEOMETRY:
+    contacts = [c for c in schedule.scheduled if c.spacecraft_id == sat_id]
+    seconds = sum(c.duration_s for c in contacts)
+    volume_gbit = seconds * link.bit_rate_bps / 1.0e9
+    print(
+        f"    {sat_id:<10} contacts={len(contacts):<3} "
+        f"contact_time={seconds:>8.0f} s  ideal_volume={volume_gbit:>7.3f} Gbit"
+    )
 print(f"    {'min':>10} {np.min(fill_bits) / 1e6:>12.3f} {np.min(battery_wh):>13.2f} "
       f"{str(bool(np.min(link_closed))):>12}")
 print(f"    {'max':>10} {np.max(fill_bits) / 1e6:>12.3f} {np.max(battery_wh):>13.2f} "

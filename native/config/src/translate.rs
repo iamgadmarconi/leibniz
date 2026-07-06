@@ -20,6 +20,7 @@ use native_core::{
         },
     },
     mission::{
+        attitude::AttitudeSubsystem,
         scenario::{
             AtmosphereModelId, BodyId, DragPerturbationDecl, DynamicsSpec, GravityPerturbationDecl,
             PerturbationSpec, ScenarioSpec, SphericalHarmonicsPerturbationDecl,
@@ -27,12 +28,18 @@ use native_core::{
         },
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
-    runtime::{state_layout::StateLayout, validation::Validated},
+    runtime::{
+        rigid_body_layout::RigidBodyLayout, state_layout::StateLayout, validation::Validated,
+    },
+    simulation::{
+        ComponentKind, SimulatedObjectId, SimulatedSpacecraft, SimulationSpec,
+        SpacecraftComponentSpec,
+    },
 };
 
 use crate::{
     dto::{
-        PropagationDto,
+        adcs::{AttitudeSubsystemDto, adcs_component_config_from_dto},
         analysis::AnalysisPropagationDto,
         cr3bp::Cr3bpSystemDto,
         maneuvers::{
@@ -42,7 +49,11 @@ use crate::{
             DiagnosticsOptionsDto, EventConfigDto, IntegratorConfigDto, OutputSamplingDto,
             PropagationOptionsDto, TEvalDto,
         },
+        rpo::rpo_component_config_from_dto,
         scenario::{DynamicsSpecDto, PerturbationSpecDto, ScenarioSpecDto},
+        simulation::{
+            SimulatedSpacecraftDto, SimulationComponentDto, SimulationDto, SimulationOptionsDto,
+        },
         spacecraft::SpacecraftDto,
         state::{
             FrameSemanticsDto, SpacecraftStateDto, StateLayoutDto, StateVectorLayoutDto, TimeTagDto,
@@ -69,9 +80,8 @@ fn body_id(name: String, path: &str) -> Result<BodyId, CliError> {
 ///
 /// A present `attitude` block lowers into the mission
 /// [`native_core::mission::attitude::AttitudeSubsystem`] and attaches via
-/// `Spacecraft::with_attitude` — additive: the propagate operation accepts
-/// (and dynamically ignores) the subsystem, with no behavior change when
-/// the block is absent.
+/// `Spacecraft::with_attitude` — additive: the trajectory component accepts
+/// the subsystem, with no behavior change when the block is absent.
 pub fn spacecraft_into_core(dto: SpacecraftDto, path: &str) -> Result<Spacecraft, CliError> {
     let physical = PhysicalProperties::new(dto.mass_kg, dto.area_m2, dto.cd, dto.cr)
         .map_err(|e| CliError::from(e).at(path))?;
@@ -87,6 +97,18 @@ pub fn spacecraft_into_core(dto: SpacecraftDto, path: &str) -> Result<Spacecraft
                 .map_err(|e| CliError::from(e).at(&attitude_path))
         }
     }
+}
+
+/// Lower an attitude subsystem DTO into the validated core spacecraft subsystem.
+///
+/// This keeps non-JSON bindings on the same DTO-to-core path as config-driven
+/// simulation specs, so attitude hardware has one transport schema and one
+/// validation route.
+pub fn attitude_subsystem_dto_into_core(
+    dto: AttitudeSubsystemDto,
+    path: &str,
+) -> Result<AttitudeSubsystem, CliError> {
+    crate::dto::adcs::attitude_subsystem_into_core(&dto, path)
 }
 
 // ── SpacecraftState ─────────────────────────────────────────────────────────
@@ -130,6 +152,34 @@ pub fn state_into_core(dto: SpacecraftStateDto, path: &str) -> Result<Spacecraft
             mass_kg,
         } => SpacecraftState::translational_mass(time, frame, position_km, velocity_kms, mass_kg),
         StateLayoutDto::Hamiltonian { q, p } => SpacecraftState::hamiltonian(time, frame, q, p),
+        StateLayoutDto::RigidBody {
+            coupled,
+            has_mass,
+            wheel_count,
+            gimbal_count,
+            translational_km,
+            mass_kg,
+            attitude_q_bi,
+            angular_rate_rad_s,
+            wheel_momenta_nms,
+            gimbal_angles_rad,
+        } => {
+            let layout = RigidBodyLayout::new(coupled, has_mass, wheel_count, gimbal_count)
+                .map_err(|e| CliError::from(e).at(&format!("{path}/layout")))?;
+            let translational_km =
+                translational_km.map(|state| (state.position_km, state.velocity_kms));
+            SpacecraftState::rigid_body(
+                time,
+                frame,
+                layout,
+                translational_km,
+                mass_kg,
+                attitude_q_bi,
+                angular_rate_rad_s,
+                wheel_momenta_nms,
+                gimbal_angles_rad,
+            )
+        }
         StateLayoutDto::StateVector {
             layout,
             state_vector,
@@ -366,7 +416,7 @@ fn t_eval_into_vec(dto: TEvalDto, path: &str) -> Result<Vec<f64>, CliError> {
 }
 
 /// Lower an [`IntegratorConfigDto`] into a validated [`IntegratorConfig`]
-/// (shared by the propagate options and the `simulate-adcs` run block).
+/// (shared by unified simulation options and component run blocks).
 pub(crate) fn integrator_into_core(
     dto: IntegratorConfigDto,
     path: &str,
@@ -489,29 +539,114 @@ pub fn maneuver_plan_into_core(dto: ManeuverPlanDto, path: &str) -> Result<Maneu
         .into_inner())
 }
 
-// ── PropagationRequest ─────────────────────────────────────────────────────────
+// ── Unified SimulationSpec ────────────────────────────────────────────────────
 
-/// Build a validated [`PropagationRequest`] from a [`PropagationDto`].
-///
-/// Each component is lowered through its core validated constructor; the
-/// maneuver plan (if any) is attached with `.with_plan`. The final
-/// `PropagationRequest::new` performs the cross-field validation.
-pub fn propagation_request_from_dto(dto: PropagationDto) -> Result<PropagationRequest, CliError> {
-    let spacecraft = spacecraft_into_core(dto.spacecraft, "/spec/spacecraft")?;
-    let initial_state = state_into_core(dto.initial_state, "/spec/initial_state")?;
-    let scenario = scenario_into_core(dto.scenario, "/spec/scenario")?;
-    let options = options_into_core(dto.options, "/spec/options")?;
+fn simulation_options_into_core(
+    dto: SimulationOptionsDto,
+    path: &str,
+) -> Result<PropagationOptions, CliError> {
+    options_into_core(dto.into_propagation_options(), path)
+}
 
-    let request = PropagationRequest::new(spacecraft, initial_state, scenario, options)
-        .map_err(|e| CliError::from(e).at("/spec"))?;
-
-    match dto.maneuvers {
-        Some(plan_dto) => {
-            let plan = maneuver_plan_into_core(plan_dto, "/spec/maneuvers")?;
-            Ok(request.with_plan(plan))
-        }
-        None => Ok(request),
+fn simulated_spacecraft_into_core(
+    dto: SimulatedSpacecraftDto,
+    path: &str,
+) -> Result<SimulatedSpacecraft, CliError> {
+    let id =
+        SimulatedObjectId::new(dto.id).map_err(|e| CliError::from(e).at(&format!("{path}/id")))?;
+    let spacecraft = spacecraft_into_core(dto.spacecraft, &format!("{path}/spacecraft"))?;
+    let initial_state = state_into_core(dto.initial_state, &format!("{path}/initial_state"))?;
+    let mut components = Vec::with_capacity(dto.components.len());
+    for (i, component) in dto.components.into_iter().enumerate() {
+        components.push(simulation_component_into_core(
+            component,
+            &format!("{path}/components/{i}"),
+        )?);
     }
+    validate_component_parent_spacecraft(&spacecraft, &components, &format!("{path}/spacecraft"))?;
+
+    SimulatedSpacecraft::new(id, spacecraft, initial_state, components)
+        .map_err(|e| CliError::from(e).at(path))
+}
+
+fn validate_component_parent_spacecraft(
+    spacecraft: &Spacecraft,
+    components: &[SpacecraftComponentSpec],
+    spacecraft_path: &str,
+) -> Result<(), CliError> {
+    if components
+        .iter()
+        .any(|component| matches!(component.kind(), ComponentKind::Adcs | ComponentKind::Rpo))
+        && spacecraft.attitude().is_none()
+    {
+        return Err(CliError::validation(
+            "embedded ADCS/RPO components require parent spacecraft.attitude \
+             hardware because component specs no longer carry private spacecraft models",
+        )
+        .at(spacecraft_path));
+    }
+    Ok(())
+}
+
+fn simulation_component_into_core(
+    dto: SimulationComponentDto,
+    path: &str,
+) -> Result<SpacecraftComponentSpec, CliError> {
+    match dto {
+        SimulationComponentDto::Trajectory { id, maneuvers } => {
+            let plan = match maneuvers {
+                Some(plan_dto) => maneuver_plan_into_core(plan_dto, &format!("{path}/maneuvers"))?,
+                None => ManeuverPlan::default(),
+            };
+            SpacecraftComponentSpec::trajectory(
+                id.unwrap_or_else(|| "trajectory".to_string()),
+                plan,
+            )
+            .map_err(|e| CliError::from(e).at(path))
+        }
+        SimulationComponentDto::Adcs { id, spec } => {
+            let component_path = format!("{path}/spec");
+            let config = adcs_component_config_from_dto(spec)
+                .map_err(|e| rebase_component_error(e, component_path.as_str()))?;
+            SpacecraftComponentSpec::adcs(id.unwrap_or_else(|| "adcs".to_string()), config)
+                .map_err(|e| CliError::from(e).at(path))
+        }
+        SimulationComponentDto::Rpo { id, spec } => {
+            let component_path = format!("{path}/spec");
+            let config = rpo_component_config_from_dto(spec)
+                .map_err(|e| rebase_component_error(e, component_path.as_str()))?;
+            SpacecraftComponentSpec::rpo(id.unwrap_or_else(|| "rpo".to_string()), config)
+                .map_err(|e| CliError::from(e).at(path))
+        }
+    }
+}
+
+fn rebase_component_error(mut err: CliError, component_path: &str) -> CliError {
+    let Some(original) = err.path.clone() else {
+        return err.at(component_path);
+    };
+    if original == "/spec" {
+        err.path = Some(component_path.to_string());
+    } else if let Some(suffix) = original.strip_prefix("/spec/") {
+        err.path = Some(format!("{component_path}/{suffix}"));
+    }
+    err
+}
+
+/// Build a validated [`SimulationSpec`] from the unified [`SimulationDto`].
+pub fn simulation_spec_from_dto(dto: SimulationDto) -> Result<Validated<SimulationSpec>, CliError> {
+    let scenario = scenario_into_core(dto.scenario, "/spec/scenario")?;
+    let options = simulation_options_into_core(dto.options, "/spec/options")?;
+
+    let mut spacecraft = Vec::with_capacity(dto.spacecraft.len());
+    for (i, object) in dto.spacecraft.into_iter().enumerate() {
+        spacecraft.push(simulated_spacecraft_into_core(
+            object,
+            &format!("/spec/spacecraft/{i}"),
+        )?);
+    }
+
+    SimulationSpec::new(scenario, spacecraft, options).map_err(|e| CliError::from(e).at("/spec"))
 }
 
 // ── Analysis propagation block ──────────────────────────────────────────────
@@ -542,4 +677,91 @@ pub fn analysis_propagation_into_core(
             .map_err(|e| CliError::from(e).at(base_path))?;
 
     Ok((request, scenario))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dto::state::{FrameSpecDto, RigidBodyTranslationalDto};
+
+    fn j2000_frame() -> FrameSpecDto {
+        FrameSpecDto {
+            name: "J2000".to_string(),
+            semantics: FrameSemanticsDto::PhysicalCartesian,
+        }
+    }
+
+    #[test]
+    fn rigid_body_state_dto_lowers_to_spacecraft_state() {
+        let state = state_into_core(
+            SpacecraftStateDto {
+                time: TimeTagDto::EphemerisTime { epoch_et_s: 42.0 },
+                frame: j2000_frame(),
+                layout: StateLayoutDto::RigidBody {
+                    coupled: true,
+                    has_mass: true,
+                    wheel_count: 2,
+                    gimbal_count: 1,
+                    translational_km: Some(RigidBodyTranslationalDto {
+                        position_km: [7000.0, 1.0, 2.0],
+                        velocity_kms: [0.0, 7.5, 0.1],
+                    }),
+                    mass_kg: Some(120.0),
+                    attitude_q_bi: [1.0, 0.0, 0.0, 0.0],
+                    angular_rate_rad_s: [0.01, 0.02, 0.03],
+                    wheel_momenta_nms: vec![0.1, -0.2],
+                    gimbal_angles_rad: vec![0.0],
+                },
+            },
+            "/state",
+        )
+        .expect("rigid body state should lower");
+
+        let StateLayout::RigidBody(layout) = state.state_layout() else {
+            panic!("expected rigid body state layout");
+        };
+        assert!(layout.coupled());
+        assert!(layout.has_mass());
+        assert_eq!(layout.wheel_count(), 2);
+        assert_eq!(layout.gimbal_count(), 1);
+        assert_eq!(state.mass_kg(), Some(120.0));
+        assert_eq!(
+            state.translational_components().unwrap(),
+            ([7000.0, 1.0, 2.0], [0.0, 7.5, 0.1])
+        );
+        assert_eq!(state.attitude(), Some([1.0, 0.0, 0.0, 0.0]));
+        assert_eq!(state.angular_rate(), Some([0.01, 0.02, 0.03]));
+        assert_eq!(state.additional_state(), &[0.1, -0.2, 0.0]);
+    }
+
+    #[test]
+    fn coupled_rigid_body_state_requires_translational_block() {
+        let err = state_into_core(
+            SpacecraftStateDto {
+                time: TimeTagDto::EphemerisTime { epoch_et_s: 0.0 },
+                frame: j2000_frame(),
+                layout: StateLayoutDto::RigidBody {
+                    coupled: true,
+                    has_mass: false,
+                    wheel_count: 0,
+                    gimbal_count: 0,
+                    translational_km: None,
+                    mass_kg: None,
+                    attitude_q_bi: [1.0, 0.0, 0.0, 0.0],
+                    angular_rate_rad_s: [0.0; 3],
+                    wheel_momenta_nms: Vec::new(),
+                    gimbal_angles_rad: Vec::new(),
+                },
+            },
+            "/state",
+        )
+        .expect_err("coupled rigid body state requires translational_km");
+
+        assert_eq!(err.path.as_deref(), Some("/state"));
+        assert!(
+            err.to_string()
+                .contains("coupled RigidBody layouts require translational_km"),
+            "unexpected error: {err}"
+        );
+    }
 }

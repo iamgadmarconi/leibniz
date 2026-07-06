@@ -1,9 +1,8 @@
-"""Closed-loop ADCS simulation user facade (owned by the
-adcs-python-facade package).
+"""Closed-loop ADCS simulation spec facade.
 
 The facade emits EXACTLY the frozen JSON schema owned by
-``native/config/src/dto/adcs.rs`` (single source of truth) and wraps the
-``leibniz._native.simulate_adcs`` / ``simulate_adcs_batch`` bindings.
+``native/config/src/dto/adcs.rs`` (single source of truth) for the
+unified ``Simulation.add_component(..., "adcs", spec)`` execution path.
 
 FROZEN conventions: scalar-first Hamilton quaternion ``[qw, qx, qy, qz]``,
 body-to-inertial; SI rotational units.
@@ -48,12 +47,11 @@ from .hardware import (
     SunSensor,
 )
 from .results import AdcsResult
-from .simulation import AdcsSimulation, AdcsSweepError, run_sweep
+from .simulation import AdcsSimulation
 
 __all__ = [
     "AdcsResult",
     "AdcsSimulation",
-    "AdcsSweepError",
     "Allocator",
     "AttitudeSubsystem",
     "Bdot",
@@ -86,5 +84,4 @@ __all__ = [
     "SunSensor",
     "TimelineEntry",
     "VelocityAligned",
-    "run_sweep",
 ]

@@ -1,22 +1,40 @@
-from .adcs import AdcsResult, AdcsSimulation, AdcsSweepError, run_sweep
+from .adcs import AdcsResult, AdcsSimulation
 from .runtime.context import Context
 from .comms.analyzer import CommsAnalyzer
-from .dynamics.propagator import EventConfig, Propagator
 from .dynamics.transfers import Transfer, lambert_from_trajectories
 from .dynamics.cr3bp import CR3BP
 from .dynamics.elements import KeplerianElements
 from .environment.frames import Frames
-from .mission.simulation import Simulation
+from .mission.simulation import (
+    AccelerationDiagnosticsConfig,
+    EventConfig,
+    IntegratorConfig,
+    Simulation,
+    SimulationRun,
+    SpacecraftSimulationResult,
+    run_simulation,
+)
 from .mission.scenario import Scenario
 from .mission.spacecraft import FuelTank, PropulsionSpec, Spacecraft, SpacecraftState, ThrusterSpec
 from .mission.objectives import circularize, constraints, set_apoapsis, set_periapsis
-from .mission.planner import BurnTrigger, EventTrigger, ImpulsiveBurn, ManeuverCommand, ManeuverPlan, Planner
+from .mission.planner import (
+    BurnTrigger,
+    EventTrigger,
+    ImpulsiveBurn,
+    ManeuverCommand,
+    ManeuverPlan,
+    Planner,
+)
 from .mission.rpo import RpoResult, RpoSimulation
 
 __all__ = [
-    "Propagator",
+    "AccelerationDiagnosticsConfig",
     "EventConfig",
+    "IntegratorConfig",
     "Simulation",
+    "SimulationRun",
+    "SpacecraftSimulationResult",
+    "run_simulation",
     "Context",
     "Scenario",
     "Spacecraft",
@@ -41,8 +59,6 @@ __all__ = [
     "KeplerianElements",
     "AdcsSimulation",
     "AdcsResult",
-    "AdcsSweepError",
-    "run_sweep",
     "RpoSimulation",
     "RpoResult",
     "CommsAnalyzer",

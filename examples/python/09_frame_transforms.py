@@ -15,8 +15,15 @@ init_spice()
 
 import math
 
-from leibniz.api import Context, Propagator, Scenario, Spacecraft, SpacecraftState, Frames
-from leibniz.api.dynamics.propagator import IntegratorConfig
+from leibniz.api import (
+    Context,
+    Frames,
+    IntegratorConfig,
+    Scenario,
+    Spacecraft,
+    SpacecraftState,
+    run_simulation,
+)
 
 ctx = Context()
 earth = ctx.bodies().get("earth")
@@ -46,10 +53,14 @@ state = SpacecraftState.translational(
 )
 
 period = 2 * math.pi * math.sqrt(a**3 / earth.mu)
-result = Propagator(config=IntegratorConfig(rtol=1e-12)).propagate(
-    scenario, spacecraft, state, time_span=(0, period * 2), num_points=600, ctx=ctx,
-)
-traj = result.trajectory
+traj = run_simulation(
+    scenario,
+    [(spacecraft, state)],
+    time_span=(0, period * 2),
+    num_points=600,
+    ctx=ctx,
+    config=IntegratorConfig(rtol=1e-12),
+)["sat"].trajectory
 print(f"  Trajectory: {traj.n_points} points, period={period:.0f}s")
 
 # ---------------------------------------------------------------------------

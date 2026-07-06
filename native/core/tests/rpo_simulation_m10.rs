@@ -17,10 +17,9 @@ use native_core::{
             CaptureCriteria, ExitReason, KeepOutZoneShape, NoisyRangeBearingConfig,
             PassiveAbortConfig, RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig,
             RpoChaserConfig, RpoDockingConfig, RpoExitRule, RpoPhaseSpec, RpoRunOutcome,
-            RpoSimulationRequest, RpoSimulationResponse, RpoSimulationService,
-            RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConditionSpec, SafetyConfig,
-            SafetyEventKind, ScriptedAttitudeMode, TranslationalGuidanceConfig, ViolationPolicy,
-            glideslope_duration,
+            RpoSimulationRequest, RpoSimulationResponse, RpoTargetAttitudeConfig, RpoTargetConfig,
+            SafetyConditionSpec, SafetyConfig, SafetyEventKind, ScriptedAttitudeMode,
+            TranslationalGuidanceConfig, ViolationPolicy, glideslope_duration,
         },
     },
     math::numerics::quaternion::QUAT_IDENTITY,
@@ -30,6 +29,9 @@ use native_core::{
     },
     runtime::{errors::LeibnizError, rigid_body_layout::RigidBodyLayout, validation::Validatable},
 };
+
+mod simulation_component_harness;
+use simulation_component_harness::run_rpo_component;
 
 const MU_KM3_S2: f64 = 398600.4418;
 const R_TARGET_KM: f64 = 6778.0;
@@ -328,8 +330,7 @@ fn koz_terminate_refines_the_violation_epoch() {
     let span_end_s = tick_count as f64 * CONTROL_DT_S;
     let mut terminate_request = request(vec![approach_phase()], tick_count);
     terminate_request.safety.conditions = vec![koz_sphere(ViolationPolicy::Terminate)];
-    let response =
-        RpoSimulationService::simulate(terminate_request).expect("terminate run succeeds");
+    let response = run_rpo_component(terminate_request).expect("terminate run succeeds");
     validate_response(&response);
 
     match &response.outcome {
@@ -397,7 +398,7 @@ fn abort_policy_koz_violation_retreats_and_exits_the_zone() {
         abort_phase_index: Some(1),
     };
     abort_request.safety.conditions = vec![koz_sphere(ViolationPolicy::Abort)];
-    let response = RpoSimulationService::simulate(abort_request).expect("abort run succeeds");
+    let response = run_rpo_component(abort_request).expect("abort run succeeds");
     validate_response(&response);
 
     // The abort transition names the safety condition.
@@ -506,7 +507,7 @@ fn passive_abort_screen_prevents_the_koz_entry() {
             policy: ViolationPolicy::Abort,
         }),
     };
-    let response = RpoSimulationService::simulate(screen_request).expect("screen run succeeds");
+    let response = run_rpo_component(screen_request).expect("screen run succeeds");
     validate_response(&response);
 
     // The screen margin channel is present and goes nonpositive.
@@ -619,7 +620,7 @@ fn generous_criteria() -> CaptureCriteria {
 #[test]
 fn capture_completes_after_the_hold_time() {
     let tick_count = 20;
-    let response = RpoSimulationService::simulate(docking_request(tick_count, generous_criteria()))
+    let response = run_rpo_component(docking_request(tick_count, generous_criteria()))
         .expect("capture run succeeds");
     validate_response(&response);
 
@@ -682,8 +683,8 @@ fn unachievable_relative_rate_prevents_capture() {
     let tick_count = 20;
     let mut criteria = generous_criteria();
     criteria.max_relative_rate_rad_s = 1e-12;
-    let response = RpoSimulationService::simulate(docking_request(tick_count, criteria))
-        .expect("no-capture run succeeds");
+    let response =
+        run_rpo_component(docking_request(tick_count, criteria)).expect("no-capture run succeeds");
     validate_response(&response);
 
     assert!(
@@ -745,8 +746,8 @@ fn attitude_error_corrupts_rcs_finite_burns() {
         direction_tolerance_rad: 0.5,
     };
     let run = |omega0: [f64; 3], model: RpoBurnModelConfig| -> RpoSimulationResponse {
-        let response = RpoSimulationService::simulate(dispersion_request(omega0, model))
-            .expect("dispersion run succeeds");
+        let response =
+            run_rpo_component(dispersion_request(omega0, model)).expect("dispersion run succeeds");
         validate_response(&response);
         response
     };
@@ -830,7 +831,7 @@ fn finite_burn_budget_aborts_with_the_m9_outcome() {
         dv_budget_km_s: Some(1e-4),
         abort_phase_index: None,
     };
-    let response = RpoSimulationService::simulate(budget_request).expect("budget run succeeds");
+    let response = run_rpo_component(budget_request).expect("budget run succeeds");
     validate_response(&response);
 
     match &response.outcome {
@@ -876,7 +877,7 @@ fn rcs_finite_velocity_setpoint_defers_to_the_active_burn() {
         dv_budget_km_s: Some(6.0e-3),
         abort_phase_index: None,
     };
-    let response = RpoSimulationService::simulate(setpoint_request).expect("setpoint run succeeds");
+    let response = run_rpo_component(setpoint_request).expect("setpoint run succeeds");
     validate_response(&response);
 
     // No spurious budget abort: the retreat exits its range rule.
@@ -962,7 +963,7 @@ fn safety_abort_cancels_the_active_finite_burn() {
         shape: KeepOutZoneShape::Sphere { radius_km: 1.98 },
         policy: ViolationPolicy::Abort,
     }];
-    let response = RpoSimulationService::simulate(abort_request).expect("abort run succeeds");
+    let response = run_rpo_component(abort_request).expect("abort run succeeds");
     validate_response(&response);
 
     // The abort routed into the Coast abort phase WHILE the first finite
@@ -1041,7 +1042,7 @@ fn burn_induced_envelope_violation_detects_at_the_next_boundary() {
         knots: vec![(0.01, 2.0e-3), (10.0, 2.0e-3)],
         policy: ViolationPolicy::Terminate,
     }];
-    let response = RpoSimulationService::simulate(envelope_request).expect("envelope run succeeds");
+    let response = run_rpo_component(envelope_request).expect("envelope run succeeds");
     validate_response(&response);
 
     match &response.outcome {
@@ -1131,7 +1132,7 @@ fn terminate_screen_crossing_fires_despite_a_same_tick_boundary_abort() {
             policy: ViolationPolicy::Terminate,
         }),
     };
-    let response = RpoSimulationService::simulate(screen_request).expect("screen run succeeds");
+    let response = run_rpo_component(screen_request).expect("screen run succeeds");
     validate_response(&response);
 
     // The Terminate screen wins the tick: the run stops at the tick-1
@@ -1218,7 +1219,7 @@ fn noisy_nav_closed_loop_reaches_the_hold_box() {
         noisy_request
     };
 
-    let first = RpoSimulationService::simulate(noisy_request()).expect("noisy run succeeds");
+    let first = run_rpo_component(noisy_request()).expect("noisy run succeeds");
     validate_response(&first);
     assert_eq!(
         first.outcome,
@@ -1247,7 +1248,7 @@ fn noisy_nav_closed_loop_reaches_the_hold_box() {
     );
 
     // Bit-identical replay.
-    let second = RpoSimulationService::simulate(noisy_request()).expect("replay succeeds");
+    let second = run_rpo_component(noisy_request()).expect("replay succeeds");
     assert_eq!(first.outcome, second.outcome, "replayed outcome");
     assert_bits_eq(first.t_final_s, second.t_final_s, "replayed t_final");
     assert_eq!(
@@ -1286,8 +1287,8 @@ fn noisy_nav_closed_loop_reaches_the_hold_box() {
 
 #[test]
 fn m9_defaults_leave_every_m10_surface_empty() {
-    let response = RpoSimulationService::simulate(request(vec![approach_phase()], 25))
-        .expect("default run succeeds");
+    let response =
+        run_rpo_component(request(vec![approach_phase()], 25)).expect("default run succeeds");
     validate_response(&response);
 
     assert_eq!(response.outcome, RpoRunOutcome::SpanComplete);

@@ -8,9 +8,9 @@ import numpy as np
 
 import leibniz._native as _native
 from leibniz.api.runtime.context import Context
-from leibniz.api.dynamics.propagator import Propagator
 from leibniz.api.environment.frames import Frames, GroundTrack
 from leibniz.api.mission.scenario import Scenario
+from leibniz.api.mission.simulation import run_simulation
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 
 # ---------------------------------------------------------------------------
@@ -42,16 +42,14 @@ def _leo_scenario() -> Scenario:
 def leo_trajectory() -> _native.Trajectory:
     scenario = _leo_scenario()
     sc = Spacecraft("sat", mass_kg=500.0)
-    prop = Propagator()
-    result = prop.propagate(
+    run = run_simulation(
         scenario,
-        sc,
-        _leo_state(),
+        [(sc, _leo_state())],
         time_span=(0, ONE_ORBIT),
         num_points=200,
         ctx=_ctx(),
     )
-    return result.trajectory
+    return run["sat"].trajectory
 
 
 # ---------------------------------------------------------------------------
@@ -267,15 +265,14 @@ class TestGroundTrack:
             epoch=0.0,
         )
         scenario = _leo_scenario()
-        result = Propagator().propagate(
+        run = run_simulation(
             scenario,
-            Spacecraft("iss-like", mass_kg=500.0),
-            state,
+            [(Spacecraft("iss-like", mass_kg=500.0), state)],
             time_span=(0, 2 * np.pi * np.sqrt(radius_km**3 / earth.mu)),
             num_points=300,
             ctx=ctx,
         )
-        trajectory = result.trajectory
+        trajectory = run["iss-like"].trajectory
         frames = Frames("earth")
         ground_track = frames.ground_track(trajectory, scenario=scenario, ctx=ctx)
         body_fixed = frames.transform(trajectory, "body_fixed_rotating", ctx=ctx)

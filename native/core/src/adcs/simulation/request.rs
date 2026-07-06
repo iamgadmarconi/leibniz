@@ -189,9 +189,9 @@ impl EstimatorConfig {
     }
 }
 
-/// FROZEN M5 sensor-cadence and MEKF pairing rules shared by the
-/// `simulate-adcs` AND `simulate-rpo` request boundaries (mirrored by the
-/// FSW pipeline's `classify_cadence`, which both run paths assemble):
+/// FROZEN M5 sensor-cadence and MEKF pairing rules shared by the ADCS and RPO
+/// component request boundaries (mirrored by the FSW pipeline's
+/// `classify_cadence`, which both lane compilers assemble):
 ///
 /// - every gyro samples at an integer multiple `m` in `1..=100` of the
 ///   control rate (the truth segment's interior sub-grid multiplicity);
@@ -563,7 +563,7 @@ impl Validatable for AocsSimulationRequest {
 
         // M5 sensor cadence + MEKF TRIAD pairing (FROZEN cadence model,
         // mirrored by the FSW pipeline's classify_cadence); shared with the
-        // simulate-rpo request boundary.
+        // RPO component request boundary.
         validate_fsw_cadence_rules(
             &self.sensors,
             &self.estimator,
