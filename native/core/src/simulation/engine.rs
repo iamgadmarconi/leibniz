@@ -1473,7 +1473,10 @@ impl SimulationEngine {
                 })
                 .collect::<LeibnizResult<Vec<_>>>()?;
             let _wall_time_ms = started.elapsed().as_millis() as u64;
-            Ok(SimulationRun { spacecraft })
+            Ok(SimulationRun {
+                time_grid_s: Arc::clone(&clock.samples_s),
+                spacecraft,
+            })
         })
     }
 }

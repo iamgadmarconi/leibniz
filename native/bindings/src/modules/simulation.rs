@@ -221,6 +221,7 @@ mod tests {
             .expect("unified orbit-only simulation should run");
 
             assert_eq!(run.spacecraft.len(), 1);
+            assert_eq!(run.time_grid_s, vec![0.0, 60.0]);
             let sat = &run.spacecraft[0];
             assert_eq!(sat.id, "sat-1");
             assert_eq!(

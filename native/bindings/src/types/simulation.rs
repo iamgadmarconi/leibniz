@@ -428,11 +428,17 @@ impl SpacecraftSimulationResult {
 #[pyclass(name = "SimulationRun", frozen, skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct SimulationRun {
+    pub(crate) time_grid_s: Vec<f64>,
     pub(crate) spacecraft: Vec<SpacecraftSimulationResult>,
 }
 
 #[pymethods]
 impl SimulationRun {
+    #[getter]
+    fn time_grid_s(&self) -> Vec<f64> {
+        self.time_grid_s.clone()
+    }
+
     #[getter]
     fn spacecraft(&self) -> Vec<SpacecraftSimulationResult> {
         self.spacecraft.clone()
@@ -459,22 +465,31 @@ impl SimulationRun {
         for result in &self.spacecraft {
             spacecraft.append(result.to_dict(py)?)?;
         }
+        d.set_item("time_grid_s", self.time_grid_s.clone())?;
         d.set_item("spacecraft", spacecraft)?;
         Ok(d)
     }
 
     fn __repr__(&self) -> String {
-        format!("SimulationRun(spacecraft={})", self.spacecraft.len())
+        format!(
+            "SimulationRun(time_grid_s={}, spacecraft={})",
+            self.time_grid_s.len(),
+            self.spacecraft.len()
+        )
     }
 }
 
 impl SimulationRun {
     pub(crate) fn from_core(run: CoreSimulationRun) -> PyResult<Self> {
+        let time_grid_s = run.time_grid_s().to_vec();
         let spacecraft = run
             .spacecraft()
             .iter()
             .map(SpacecraftSimulationResult::from_core)
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(Self { spacecraft })
+        Ok(Self {
+            time_grid_s,
+            spacecraft,
+        })
     }
 }

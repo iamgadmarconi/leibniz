@@ -308,6 +308,10 @@ mod tests {
         assert_eq!(output.json["ok"], true);
         assert_eq!(output.json["operation"], "simulate");
         assert_eq!(output.json["spacecraft_count"], 2);
+        assert_eq!(
+            output.json["time_grid_s"],
+            json!([0.0, 200.0, 400.0, 600.0])
+        );
         let rows = output.rows.expect("simulate emits ndjson rows");
         assert_eq!(rows.len(), 8);
         assert_eq!(rows[0]["spacecraft_id"], "observer");
@@ -379,6 +383,7 @@ mod tests {
         assert_eq!(output.json["ok"], true);
         assert_eq!(output.json["operation"], "simulate");
         assert_eq!(output.json["spacecraft_count"], 3);
+        assert_eq!(output.json["time_grid_s"], json!([0.0, 6.0]));
         assert!(output.json["spacecraft"][0]["adcs"].is_object());
         assert!(output.json["spacecraft"][0]["rpo"].is_null());
         assert!(output.json["spacecraft"][1]["adcs"].is_null());
