@@ -460,13 +460,29 @@ class RpoResult:
     @property
     def outcome(self) -> str:
         """How the run ended: ``'sequence_complete'``,
-        ``'span_complete'``, or ``'aborted'``."""
+        ``'span_complete'``, ``'aborted'``, ``'captured'``, or
+        ``'koz_violation'``."""
         return self._native.outcome
+
+    @property
+    def outcome_reason(self) -> str | None:
+        """Abort reason or violated safety-condition id when applicable."""
+        return self._native.outcome_reason
 
     @property
     def abort_reason(self) -> str | None:
         """Human-readable abort reason; ``None`` unless aborted."""
         return self._native.abort_reason
+
+    @property
+    def t_capture_s(self) -> float | None:
+        """Capture time in seconds, present only for ``'captured'`` runs."""
+        return self._native.t_capture_s
+
+    @property
+    def t_violation_s(self) -> float | None:
+        """Safety violation time in seconds, present only for KOZ stops."""
+        return self._native.t_violation_s
 
     @property
     def total_dv_km_s(self) -> float:
@@ -483,14 +499,79 @@ class RpoResult:
         """Final simulation time, seconds."""
         return self._native.t_final_s
 
+    @property
+    def target_r_i_km(self):
+        """Target inertial position per sample, ``n x 3`` km."""
+        return np.asarray(self._native.target_r_i_km)
+
+    @property
+    def target_v_i_km_s(self):
+        """Target inertial velocity per sample, ``n x 3`` km/s."""
+        return np.asarray(self._native.target_v_i_km_s)
+
+    @property
+    def chaser_r_i_km(self):
+        """Chaser inertial position per sample, ``n x 3`` km."""
+        return np.asarray(self._native.chaser_r_i_km)
+
+    @property
+    def chaser_v_i_km_s(self):
+        """Chaser inertial velocity per sample, ``n x 3`` km/s."""
+        return np.asarray(self._native.chaser_v_i_km_s)
+
+    @property
+    def port_axial_offset_m(self):
+        """Port-to-port axial offset per sample, meters; empty when absent."""
+        return np.asarray(self._native.port_axial_offset_m)
+
+    @property
+    def port_lateral_offset_m(self):
+        """Port-to-port lateral offset per sample, meters; empty when absent."""
+        return np.asarray(self._native.port_lateral_offset_m)
+
+    @property
+    def port_closing_rate_m_s(self):
+        """Port-to-port closing rate per sample, m/s; empty when absent."""
+        return np.asarray(self._native.port_closing_rate_m_s)
+
+    @property
+    def port_misalignment_rad(self):
+        """Port boresight misalignment per sample, rad; empty when absent."""
+        return np.asarray(self._native.port_misalignment_rad)
+
+    @property
+    def port_roll_error_rad(self):
+        """Port roll error per sample, rad; empty when absent."""
+        return np.asarray(self._native.port_roll_error_rad)
+
+    @property
+    def passive_abort_margin(self):
+        """Passive-abort minimum CW-coast margin per sample, km."""
+        return np.asarray(self._native.passive_abort_margin)
+
+    @property
+    def safety_condition_ids(self) -> list[str]:
+        """Safety condition ids in the safety-margin column order."""
+        return list(self._native.safety_condition_ids)
+
+    @property
+    def safety_margins_flat(self):
+        """Sample-major positive-safe safety margins; empty when absent."""
+        return np.asarray(self._native.safety_margins_flat)
+
+    @property
+    def final_chaser_state_flat(self):
+        """Final chaser truth state in the canonical flat layout order."""
+        return np.asarray(self._native.final_chaser_state_flat)
+
     # ── Event ledgers ─────────────────────────────────────────────────────
 
     @property
     def burns(self) -> list:
         """Executed-burn ledger, chronological: dicts with keys ``t_s``,
-        ``phase_index``, ``phase_name``, ``kind`` (``'impulse'`` or
-        ``'velocity_match'``), ``dv_lvlh_km_s``, ``dv_inertial_km_s``,
-        ``dv_mag_km_s``."""
+        ``phase_index``, ``phase_name``, ``kind`` (``'impulse'``,
+        ``'velocity_match'``, or ``'rcs_finite'``), ``dv_lvlh_km_s``,
+        ``dv_inertial_km_s``, ``dv_mag_km_s``, and ``duration_s``."""
         return list(self._native.burns)
 
     @property
@@ -498,6 +579,26 @@ class RpoResult:
         """Phase transitions, chronological: dicts with keys ``t_s``,
         ``from_phase``, ``to_phase``, ``reason``."""
         return list(self._native.phase_transitions)
+
+    @property
+    def safety_events(self) -> list:
+        """Safety events, chronological, with policy and event-kind metadata."""
+        return list(self._native.safety_events)
+
+    @property
+    def capture(self) -> dict | None:
+        """Capture detector summary when docking was configured."""
+        return self._native.capture
+
+    @property
+    def attitude_telemetry(self) -> dict:
+        """Embedded chaser attitude telemetry produced by the RPO FSW."""
+        return dict(self._native.attitude_telemetry)
+
+    @property
+    def nav(self) -> dict:
+        """Embedded navigation telemetry produced by the RPO estimator."""
+        return dict(self._native.nav)
 
     def to_dict(self) -> dict:
         """The full result payload as one plain dict (native
