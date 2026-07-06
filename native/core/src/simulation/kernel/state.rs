@@ -378,6 +378,20 @@ impl ObjectStateStore {
             .collect()
     }
 
+    /// Lookup one recorded component output by component id.
+    pub fn component(&self, component_id: &str) -> Option<&ComponentOutput> {
+        self.latest.iter().find_map(|(key, record)| {
+            if key.component_id() == Some(component_id) {
+                match record.value() {
+                    StateValue::ComponentOutput(output) => Some(output),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    }
+
     /// Recorded ADCS telemetry.
     pub fn adcs(&self) -> Option<&AocsSimulationResponse> {
         self.latest
@@ -407,82 +421,5 @@ impl ObjectStateStore {
         let record = StateRecord { value, provenance };
         self.latest.insert(key.clone(), record.clone());
         self.history.entry(key).or_default().push(record);
-    }
-
-    pub(crate) fn take_trajectory(&mut self) -> Option<Trajectory> {
-        self.take_value(&StateKey::trajectory())
-            .and_then(|value| match value {
-                StateValue::Trajectory(trajectory) => Some(trajectory),
-                _ => None,
-            })
-    }
-
-    pub(crate) fn take_event(&mut self) -> Option<EventOutcome> {
-        self.take_value(&StateKey::event())
-            .and_then(|value| match value {
-                StateValue::Event(event) => Some(event),
-                _ => None,
-            })
-    }
-
-    pub(crate) fn take_maneuver_report(&mut self) -> Option<ManeuverExecutionReport> {
-        self.take_value(&StateKey::maneuver_report())
-            .and_then(|value| match value {
-                StateValue::ManeuverReport(report) => Some(report),
-                _ => None,
-            })
-    }
-
-    pub(crate) fn take_accel_diagnostics(&mut self) -> Option<AccelDiagnostics> {
-        self.take_value(&StateKey::accel_diagnostics())
-            .and_then(|value| match value {
-                StateValue::AccelDiagnostics(diagnostics) => Some(diagnostics),
-                _ => None,
-            })
-    }
-
-    pub(crate) fn take_provider_cache_stats(&mut self) -> Option<ProviderCacheStats> {
-        self.take_value(&StateKey::provider_cache_stats())
-            .and_then(|value| match value {
-                StateValue::ProviderCacheStats(stats) => Some(stats),
-                _ => None,
-            })
-    }
-
-    pub(crate) fn take_egm_cache_stats(&mut self) -> Option<CacheStats> {
-        self.take_value(&StateKey::egm_cache_stats())
-            .and_then(|value| match value {
-                StateValue::EgmCacheStats(stats) => Some(stats),
-                _ => None,
-            })
-    }
-
-    pub(crate) fn take_components(&mut self) -> BTreeMap<String, ComponentOutput> {
-        let mut components = BTreeMap::new();
-        let mut retained = BTreeMap::new();
-        for (key, record) in std::mem::take(&mut self.latest) {
-            match record.value {
-                StateValue::ComponentOutput(output) => {
-                    if let Some(component_id) = key.component_id {
-                        components.insert(component_id, output);
-                    }
-                }
-                value => {
-                    retained.insert(
-                        key,
-                        StateRecord {
-                            value,
-                            provenance: record.provenance,
-                        },
-                    );
-                }
-            }
-        }
-        self.latest = retained;
-        components
-    }
-
-    fn take_value(&mut self, key: &StateKey) -> Option<StateValue> {
-        self.latest.remove(key).map(|record| record.value)
     }
 }
