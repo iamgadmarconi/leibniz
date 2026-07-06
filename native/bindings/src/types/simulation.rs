@@ -6,14 +6,12 @@
 
 use std::collections::BTreeMap;
 
-use leibniz_config::{
-    dto::{adcs::adcs_request_from_json, rpo::rpo_request_from_json},
-    error::CliError,
+use leibniz_config::dto::{
+    adcs::adcs_component_config_from_json, rpo::rpo_component_config_from_json,
 };
 use native_core::{
     adcs::AocsSimulationResponse,
     dynamics::{maneuvers::types::ManeuverPlan, rpo::RpoSimulationResponse},
-    runtime::validation::Validatable,
     simulation::{
         SimulatedObjectId, SimulatedSpacecraft as CoreSimulatedSpacecraft,
         SimulationRun as CoreSimulationRun, SpacecraftComponentSpec,
@@ -119,26 +117,18 @@ impl SimulationComponentSpec {
                 let spec_json = self.spec_json.ok_or_else(|| {
                     PyValueError::new_err("ADCS simulation component requires spec_json")
                 })?;
-                let request = adcs_request_from_json(&spec_json)
+                let config = adcs_component_config_from_json(&spec_json)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                SpacecraftComponentSpec::adcs(
-                    self.id.unwrap_or_else(|| "adcs".to_string()),
-                    request,
-                )
-                .map_err(to_py_err)
+                SpacecraftComponentSpec::adcs(self.id.unwrap_or_else(|| "adcs".to_string()), config)
+                    .map_err(to_py_err)
             }
             "rpo" => {
                 let spec_json = self.spec_json.ok_or_else(|| {
                     PyValueError::new_err("RPO simulation component requires spec_json")
                 })?;
-                let request = rpo_request_from_json(&spec_json)
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?
-                    .validate()
-                    .map(|validated| validated.into_inner())
-                    .map_err(|err| {
-                        PyValueError::new_err(CliError::from(err).at("/rpo").to_string())
-                    })?;
-                SpacecraftComponentSpec::rpo(self.id.unwrap_or_else(|| "rpo".to_string()), request)
+                let config = rpo_component_config_from_json(&spec_json)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                SpacecraftComponentSpec::rpo(self.id.unwrap_or_else(|| "rpo".to_string()), config)
                     .map_err(to_py_err)
             }
             other => Err(PyValueError::new_err(format!(

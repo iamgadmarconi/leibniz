@@ -180,19 +180,13 @@ impl SpacecraftComponentSpec {
     }
 
     /// Build an ADCS component.
-    pub fn adcs(
-        id: impl Into<String>,
-        config: impl Into<AdcsComponentConfig>,
-    ) -> LeibnizResult<Self> {
-        Self::new(id, SpacecraftComponentConfig::Adcs(config.into()))
+    pub fn adcs(id: impl Into<String>, config: AdcsComponentConfig) -> LeibnizResult<Self> {
+        Self::new(id, SpacecraftComponentConfig::Adcs(config))
     }
 
     /// Build an RPO/guidance component.
-    pub fn rpo(
-        id: impl Into<String>,
-        config: impl Into<RpoComponentConfig>,
-    ) -> LeibnizResult<Self> {
-        Self::new(id, SpacecraftComponentConfig::Rpo(config.into()))
+    pub fn rpo(id: impl Into<String>, config: RpoComponentConfig) -> LeibnizResult<Self> {
+        Self::new(id, SpacecraftComponentConfig::Rpo(config))
     }
 
     /// Build a component from a validated config payload.
@@ -705,6 +699,42 @@ mod tests {
             tick_count,
             estimator: EstimatorConfig::PerfectNav,
             environment: AocsEnvironmentSpec::default(),
+            truth_magnetic_field: None,
+            guidance: ModeTimeline::new(vec![ModeTimelineEntry {
+                start_s: 0.0,
+                mode: GuidanceModeConfig::InertialHold {
+                    q_ri: QUAT_IDENTITY,
+                },
+            }])
+            .expect("mode timeline should validate"),
+            controller: ControllerConfig::QuaternionFeedbackPd {
+                gains: PdGains {
+                    kp_nm_per_rad: [0.0995, 0.0995, 0.0795],
+                    kd_nms_per_rad: [1.99, 1.99, 1.59],
+                },
+            },
+            allocator: WheelAllocatorConfig {
+                null_space_unload_per_s: 0.0,
+            },
+            integrator: AocsSimulationRequest::default_integrator(),
+            slew: None,
+            cmg_allocator: None,
+            momentum_manager: None,
+            seed: 42,
+        }
+    }
+
+    fn coupled_adcs_spacecraft_config(tick_count: usize) -> AdcsSpacecraftConfig {
+        AdcsSpacecraftConfig {
+            truth: AdcsTruthConfig::Coupled {
+                mu_km3_s2: 398600.4418,
+            },
+            torques: Vec::new(),
+            control_dt_s: 1.0,
+            tick_count,
+            estimator: EstimatorConfig::PerfectNav,
+            environment: AocsEnvironmentSpec::default(),
+            truth_magnetic_field: None,
             guidance: ModeTimeline::new(vec![ModeTimelineEntry {
                 start_s: 0.0,
                 mode: GuidanceModeConfig::InertialHold {
@@ -756,8 +786,53 @@ mod tests {
             spacecraft,
             state,
             vec![
-                SpacecraftComponentSpec::adcs("adcs", adcs_spacecraft_config(tick_count))
+                SpacecraftComponentSpec::adcs("adcs", adcs_spacecraft_config(tick_count).into())
                     .expect("ADCS component should validate"),
+            ],
+        )
+        .expect("simulated spacecraft should validate")
+    }
+
+    fn spacecraft_with_canonical_trajectory_and_adcs(
+        id: &str,
+        tick_count: usize,
+    ) -> SimulatedSpacecraft {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let attitude = AttitudeSubsystem::new(adcs_mass_properties())
+            .with_reaction_wheels(adcs_reaction_wheels())
+            .expect("attitude subsystem should validate");
+        let spacecraft = Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(attitude)
+            .expect("spacecraft attitude should validate");
+        let state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            RigidBodyLayout::new(true, false, 3, 0).expect("layout should validate"),
+            Some((
+                [7000.0, 0.0, 0.0],
+                [0.0, (398600.4418_f64 / 7000.0).sqrt(), 0.0],
+            )),
+            None,
+            QUAT_IDENTITY,
+            [0.0; 3],
+            vec![0.125, -0.25, 0.5],
+            Vec::new(),
+        )
+        .expect("rigid-body state should validate");
+        SimulatedSpacecraft::new(
+            SimulatedObjectId::new(id).expect("id should validate"),
+            spacecraft,
+            state,
+            vec![
+                SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
+                    .expect("trajectory component should validate"),
+                SpacecraftComponentSpec::adcs(
+                    "adcs",
+                    coupled_adcs_spacecraft_config(tick_count).into(),
+                )
+                .expect("ADCS component should validate"),
             ],
         )
         .expect("simulated spacecraft should validate")
@@ -916,15 +991,7 @@ mod tests {
     fn simulation_service_returns_propagation_and_adcs_outputs_under_one_object_id() {
         let spec = SimulationSpec::new(
             earth_two_body_scenario(),
-            vec![spacecraft_with_components(
-                "sat-1",
-                vec![
-                    SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
-                        .expect("trajectory component should validate"),
-                    SpacecraftComponentSpec::adcs("adcs", adcs_request(60))
-                        .expect("adcs component should validate"),
-                ],
-            )],
+            vec![spacecraft_with_canonical_trajectory_and_adcs("sat-1", 60)],
             options(),
         )
         .expect("simulation spec should validate");
@@ -1042,13 +1109,7 @@ mod tests {
     fn simulation_service_returns_component_outputs_without_forcing_trajectory() {
         let spec = SimulationSpec::new(
             earth_two_body_scenario(),
-            vec![spacecraft_with_components(
-                "sat-adcs-only",
-                vec![
-                    SpacecraftComponentSpec::adcs("adcs", adcs_request(60))
-                        .expect("adcs component should validate"),
-                ],
-            )],
+            vec![spacecraft_with_canonical_adcs("sat-adcs-only", 60)],
             options(),
         )
         .expect("simulation spec should validate");

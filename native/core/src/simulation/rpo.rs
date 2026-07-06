@@ -15,11 +15,11 @@ use crate::{
             RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode,
         },
     },
+    environment::magnetics::MagneticFieldConfig,
     mission::spacecraft::{Spacecraft, SpacecraftState, TimeTag},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         state_layout::StateLayout,
-        validation::Validatable,
     },
 };
 
@@ -107,6 +107,8 @@ pub struct RpoSpacecraftConfig {
     pub estimator: EstimatorConfig,
     /// FSW-side AOCS environment model.
     pub environment: AocsEnvironmentSpec,
+    /// Truth-side magnetic field physically seen by magnetorquers.
+    pub truth_magnetic_field: Option<MagneticFieldConfig>,
     /// Attitude controller configuration.
     pub controller: ControllerConfig,
     /// Wheel torque allocator configuration.
@@ -145,6 +147,9 @@ impl RpoSpacecraftConfig {
         self.burn_model.validate()?;
         self.estimator.validate()?;
         self.environment.validate()?;
+        if let Some(field) = &self.truth_magnetic_field {
+            field.validate()?;
+        }
         self.controller.validate()?;
         self.allocator.validate()?;
         if let Some(slew) = &self.slew {
@@ -306,10 +311,17 @@ impl RpoSpacecraftConfig {
             ));
         }
 
-        let magnetic_field = if attitude.magnetorquers().is_empty() {
-            None
-        } else {
-            self.environment.magnetic_field.clone()
+        let magnetic_field = match (
+            attitude.magnetorquers().is_empty(),
+            self.truth_magnetic_field,
+        ) {
+            (true, None) => None,
+            (true, Some(_)) => {
+                return Err(LeibnizError::validation(
+                    "RPO truth_magnetic_field requires chaser spacecraft.attitude.magnetorquers",
+                ));
+            }
+            (false, field) => field,
         };
         let actuators = ActuatorSuiteSpec {
             reaction_wheels: attitude.reaction_wheels().to_vec(),
@@ -355,13 +367,7 @@ impl RpoSpacecraftConfig {
 /// RPO component configuration accepted by the unified simulation API.
 #[derive(Debug, Clone)]
 pub struct RpoComponentConfig {
-    source: RpoComponentSource,
-}
-
-#[derive(Debug, Clone)]
-enum RpoComponentSource {
-    Spacecraft(Box<RpoSpacecraftConfig>),
-    FrozenRequest(Box<RpoSimulationRequest>),
+    config: Box<RpoSpacecraftConfig>,
 }
 
 impl RpoComponentConfig {
@@ -369,53 +375,28 @@ impl RpoComponentConfig {
     /// from modeled simulation spacecraft objects.
     pub fn from_spacecraft(config: RpoSpacecraftConfig) -> Self {
         Self {
-            source: RpoComponentSource::Spacecraft(Box::new(config)),
-        }
-    }
-
-    /// Bridge a frozen standalone RPO request into the unified component
-    /// config.
-    pub fn from_frozen_request(request: RpoSimulationRequest) -> Self {
-        Self {
-            source: RpoComponentSource::FrozenRequest(Box::new(request)),
+            config: Box::new(config),
         }
     }
 
     pub(crate) fn target_object_id(&self) -> Option<&SimulatedObjectId> {
-        match &self.source {
-            RpoComponentSource::Spacecraft(config) => Some(config.target.object_id()),
-            RpoComponentSource::FrozenRequest(_) => None,
-        }
+        Some(self.config.target.object_id())
     }
 
     pub(crate) fn t_start_s(&self, simulation_start_s: f64) -> f64 {
-        match &self.source {
-            RpoComponentSource::Spacecraft(_) => simulation_start_s,
-            RpoComponentSource::FrozenRequest(request) => request.t_start_s,
-        }
+        simulation_start_s
     }
 
     pub(crate) fn control_dt_s(&self) -> f64 {
-        match &self.source {
-            RpoComponentSource::Spacecraft(config) => config.control_dt_s,
-            RpoComponentSource::FrozenRequest(request) => request.control_dt_s,
-        }
+        self.config.control_dt_s
     }
 
     pub(crate) fn tick_count(&self) -> usize {
-        match &self.source {
-            RpoComponentSource::Spacecraft(config) => config.tick_count,
-            RpoComponentSource::FrozenRequest(request) => request.tick_count,
-        }
+        self.config.tick_count
     }
 
     pub(crate) fn validate(&self) -> LeibnizResult<()> {
-        match &self.source {
-            RpoComponentSource::Spacecraft(config) => config.validate(),
-            RpoComponentSource::FrozenRequest(request) => {
-                request.as_ref().clone().validate().map(|_| ())
-            }
-        }
+        self.config.validate()
     }
 
     pub(crate) fn compile_request(
@@ -425,21 +406,12 @@ impl RpoComponentConfig {
         target: Option<(&Spacecraft, &SpacecraftState)>,
         simulation_start_s: f64,
     ) -> LeibnizResult<RpoSimulationRequest> {
-        match &self.source {
-            RpoComponentSource::FrozenRequest(request) => Ok(request.as_ref().clone()),
-            RpoComponentSource::Spacecraft(config) => config.compile_request(
-                chaser_spacecraft,
-                chaser_initial_state,
-                target,
-                simulation_start_s,
-            ),
-        }
-    }
-}
-
-impl From<RpoSimulationRequest> for RpoComponentConfig {
-    fn from(request: RpoSimulationRequest) -> Self {
-        Self::from_frozen_request(request)
+        self.config.compile_request(
+            chaser_spacecraft,
+            chaser_initial_state,
+            target,
+            simulation_start_s,
+        )
     }
 }
 

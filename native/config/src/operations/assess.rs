@@ -30,13 +30,14 @@ use native_core::{
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
     },
     mission::{
+        attitude::AttitudeSubsystem,
         scenario::{BodyId, DynamicsSpec, ScenarioSpec},
         spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
     },
     runtime::{context::Context, errors::LeibnizResult, validation::Validatable},
     simulation::{
-        SimulatedObjectId, SimulatedSpacecraft, SimulationService, SimulationSpec,
-        SpacecraftComponentSpec,
+        AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig, SimulatedObjectId,
+        SimulatedSpacecraft, SimulationService, SimulationSpec, SpacecraftComponentSpec,
     },
 };
 use serde_json::{Value, json};
@@ -79,6 +80,101 @@ fn observer_orbit(lowered: &AssessLowered) -> Option<(ReferenceOrbit, f64)> {
     })
 }
 
+fn spacecraft_from_adcs_request(request: &AocsSimulationRequest) -> LeibnizResult<Spacecraft> {
+    let actuators = request.rigid_body.actuators.as_ref();
+    let mut attitude = AttitudeSubsystem::new(request.rigid_body.mass_properties.clone());
+    if let Some(actuators) = actuators {
+        attitude = attitude
+            .with_reaction_wheels(actuators.reaction_wheels.clone())?
+            .with_cmgs(actuators.cmgs.clone())?
+            .with_magnetorquers(actuators.magnetorquers.clone())?;
+    }
+    attitude = attitude
+        .with_gyros(request.sensors.gyros.clone())?
+        .with_star_trackers(request.sensors.star_trackers.clone())?
+        .with_magnetometers(request.sensors.magnetometers.clone())?
+        .with_sun_sensors(request.sensors.sun_sensors.clone())?;
+    if let Some(orbit_knowledge) = request.sensors.orbit.clone() {
+        attitude = attitude.with_orbit_knowledge(orbit_knowledge)?;
+    }
+
+    let mass_kg = request
+        .coupled
+        .as_ref()
+        .and_then(|coupled| coupled.mass0_kg)
+        .unwrap_or(1.0);
+    let mut spacecraft = Spacecraft::new(PhysicalProperties::new(mass_kg, 0.0, 0.0, 0.0)?)?
+        .with_attitude(attitude)?;
+    if let Some(propulsion) = actuators.and_then(|actuators| actuators.rcs.clone()) {
+        spacecraft = spacecraft.with_propulsion(propulsion)?;
+    }
+    Ok(spacecraft)
+}
+
+fn initial_state_from_adcs_request(
+    request: &AocsSimulationRequest,
+) -> LeibnizResult<SpacecraftState> {
+    let translational_km = request
+        .coupled
+        .as_ref()
+        .map(|coupled| (coupled.r0_km, coupled.v0_km_s));
+    let mass_kg = request
+        .coupled
+        .as_ref()
+        .and_then(|coupled| coupled.mass0_kg);
+    SpacecraftState::rigid_body(
+        TimeTag::EphemerisTime(request.t_start_s),
+        FrameSpec::physical("J2000"),
+        request.rigid_body.layout,
+        translational_km,
+        mass_kg,
+        request.q0_bi,
+        request.omega0_b_rad_s,
+        request.wheel_momenta0_nms.clone(),
+        vec![0.0; request.rigid_body.layout.gimbal_count()],
+    )
+}
+
+fn adcs_component_config_from_request(
+    request: &AocsSimulationRequest,
+) -> LeibnizResult<AdcsComponentConfig> {
+    let truth = if let Some(coupled) = &request.coupled {
+        AdcsTruthConfig::Coupled {
+            mu_km3_s2: coupled.mu_km3_s2,
+        }
+    } else {
+        AdcsTruthConfig::AttitudeOnly {
+            reference_orbit: request.rigid_body.reference_orbit.clone().ok_or_else(|| {
+                native_core::runtime::errors::LeibnizError::validation(
+                    "assess-payload ADCS adapter requires reference_orbit for attitude-only truth",
+                )
+            })?,
+        }
+    };
+    Ok(AdcsSpacecraftConfig {
+        truth,
+        torques: request.rigid_body.torques.clone(),
+        control_dt_s: request.control_dt_s,
+        tick_count: request.tick_count,
+        estimator: request.estimator.clone(),
+        environment: request.environment.clone(),
+        truth_magnetic_field: request
+            .rigid_body
+            .actuators
+            .as_ref()
+            .and_then(|actuators| actuators.magnetic_field),
+        guidance: request.guidance.clone(),
+        controller: request.controller.clone(),
+        allocator: request.allocator.clone(),
+        integrator: request.integrator,
+        slew: request.slew.clone(),
+        cmg_allocator: request.cmg_allocator.clone(),
+        momentum_manager: request.momentum_manager.clone(),
+        seed: request.seed,
+    }
+    .into())
+}
+
 fn run_embedded_adcs_component(
     request: AocsSimulationRequest,
     ctx: Context<'_>,
@@ -99,18 +195,14 @@ fn run_embedded_adcs_component(
         vec![BodyId::new("earth")?],
         Vec::new(),
     )?;
-    let spacecraft = Spacecraft::new(PhysicalProperties::new(1.0, 0.0, 0.0, 0.0)?)?;
-    let initial_state = SpacecraftState::translational(
-        TimeTag::EphemerisTime(t_start_s),
-        FrameSpec::physical("J2000"),
-        [0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0],
-    )?;
+    let spacecraft = spacecraft_from_adcs_request(&request)?;
+    let initial_state = initial_state_from_adcs_request(&request)?;
+    let component_config = adcs_component_config_from_request(&request)?;
     let object = SimulatedSpacecraft::new(
         SimulatedObjectId::new("assessed-spacecraft")?,
         spacecraft,
         initial_state,
-        vec![SpacecraftComponentSpec::adcs("adcs", request)?],
+        vec![SpacecraftComponentSpec::adcs("adcs", component_config)?],
     )?;
     let spec = SimulationSpec::new(scenario, vec![object], options)?;
     let run = SimulationService::run(spec, ctx)?;
