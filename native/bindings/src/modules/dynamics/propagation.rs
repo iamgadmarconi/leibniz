@@ -121,7 +121,7 @@ mod tests {
     };
 
     fn test_spacecraft(name: &str) -> PySpacecraftSpec {
-        PySpacecraftSpec::from_parts(name.into(), 500.0, 10.0, 2.2, 1.2, None, None)
+        PySpacecraftSpec::from_parts(name.into(), 500.0, 10.0, 2.2, 1.2, None, None, None)
             .expect("spacecraft should build")
     }
 

@@ -70,6 +70,26 @@ pub enum SimulationPhase {
     Trace,
 }
 
+impl SimulationPhase {
+    /// Stable serialized phase key.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Environment => "environment",
+            Self::Trajectory => "trajectory",
+            Self::AttitudeTruth => "attitude_truth",
+            Self::Sensor => "sensor",
+            Self::Estimation => "estimation",
+            Self::Guidance => "guidance",
+            Self::Control => "control",
+            Self::Actuation => "actuation",
+            Self::Power => "power",
+            Self::Payload => "payload",
+            Self::CommsTerminal => "comms_terminal",
+            Self::Trace => "trace",
+        }
+    }
+}
+
 /// Typed object-state channel advertised by component contracts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StateChannel {

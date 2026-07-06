@@ -99,6 +99,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<runtime::result::ObjectiveRecipeInfo>()?;
     m.add_class::<simulation::SimulationComponentSpec>()?;
     m.add_class::<simulation::SimulationSpacecraft>()?;
+    m.add_class::<simulation::SimulationStateRecord>()?;
     m.add_class::<simulation::SpacecraftSimulationResult>()?;
     m.add_class::<simulation::SimulationRun>()?;
     m.add_class::<dynamics::propagation_options::DiagnosticsConfig>()?;

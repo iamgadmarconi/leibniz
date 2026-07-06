@@ -304,6 +304,49 @@ class AdcsSimulation:
             spec["truth_magnetic_field"] = self._truth_magnetic_field
         return copy.deepcopy(spec)
 
+    def to_component_spec_dict(
+        self,
+        *,
+        time_span: tuple[float, float] | None = None,
+        tick_count: int | None = None,
+        t_start_s: float | None = None,
+        seed: int | None = None,
+        integrator: dict | None = None,
+    ) -> dict:
+        """Assemble the embedded ADCS component spec consumed by
+        ``Simulation.add_component(..., "adcs", spec)``.
+
+        The parent simulation spacecraft owns hardware and initial state, and
+        the parent simulation clock owns start time. This projection therefore
+        omits ``spacecraft``/``initial_state`` and removes ``t_start_s`` from
+        the component run block.
+        """
+        spec = self.to_spec_dict(
+            time_span=time_span,
+            tick_count=tick_count,
+            t_start_s=t_start_s,
+            seed=seed,
+            integrator=integrator,
+        )
+        truth = copy.deepcopy(spec["truth"])
+        if truth.get("type") == "coupled":
+            truth = {
+                "type": "coupled",
+                "mu_km3_s2": truth["mu_km3_s2"],
+            }
+        run = copy.deepcopy(spec["run"])
+        run.pop("t_start_s", None)
+        component_spec: dict = {
+            "truth": truth,
+            "torques": spec["torques"],
+            "environment": spec["environment"],
+            "fsw": spec["fsw"],
+            "run": run,
+        }
+        if "truth_magnetic_field" in spec:
+            component_spec["truth_magnetic_field"] = spec["truth_magnetic_field"]
+        return copy.deepcopy(component_spec)
+
     def _runtime_run_block(
         self,
         *,

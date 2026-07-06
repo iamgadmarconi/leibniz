@@ -181,12 +181,20 @@ class SpacecraftSimulationResult:
             result["rpo"] = self.rpo
         return result
 
+    @property
+    def state_records(self) -> list[object]:
+        return list(getattr(self._native_result, "state_records", []))
+
     def to_dict(self) -> dict:
         data = self._native_result.to_dict()
         data.setdefault("components", {
             key: value.to_dict() if hasattr(value, "to_dict") else value
             for key, value in self.components.items()
         })
+        data.setdefault("state_records", [
+            record.to_dict() if hasattr(record, "to_dict") else record
+            for record in self.state_records
+        ])
         return data
 
     def __repr__(self) -> str:
@@ -222,16 +230,20 @@ class SimulationRun(Mapping[str, SpacecraftSimulationResult]):
         spacecraft = data.get("spacecraft") if isinstance(data, Mapping) else None
         if isinstance(spacecraft, list):
             for item in spacecraft:
-                if not isinstance(item, dict) or "components" in item:
+                if not isinstance(item, dict):
                     continue
                 spacecraft_id = item.get("id")
                 if spacecraft_id not in self._spacecraft:
                     continue
                 result = self._spacecraft[spacecraft_id]
-                item["components"] = {
+                item.setdefault("components", {
                     key: value.to_dict() if hasattr(value, "to_dict") else value
                     for key, value in result.components.items()
-                }
+                })
+                item.setdefault("state_records", [
+                    record.to_dict() if hasattr(record, "to_dict") else record
+                    for record in result.state_records
+                ])
         return data
 
     def __getitem__(self, spacecraft_id: str) -> SpacecraftSimulationResult:
@@ -312,6 +324,9 @@ def _simulation_spec_json(
         return value
     if isinstance(value, Mapping):
         return json.dumps(value)
+    to_component_spec_dict = getattr(value, "to_component_spec_dict", None)
+    if callable(to_component_spec_dict):
+        return json.dumps(to_component_spec_dict(**dict(spec_kwargs or {})))
     to_spec_dict = getattr(value, "to_spec_dict", None)
     if callable(to_spec_dict):
         return json.dumps(to_spec_dict(**dict(spec_kwargs or {})))

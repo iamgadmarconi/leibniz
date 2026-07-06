@@ -529,6 +529,60 @@ impl StateRecord {
     }
 }
 
+/// Public metadata index entry for one generic state-store record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateRecordMetadata {
+    channel: StateChannel,
+    component_id: Option<String>,
+    quantity: String,
+    payload_type_name: String,
+    provenance: StateProvenance,
+    history_index: usize,
+}
+
+impl StateRecordMetadata {
+    fn new(key: &StateKey, record: &StateRecord, history_index: usize) -> Self {
+        Self {
+            channel: key.channel(),
+            component_id: key.component_id().map(str::to_string),
+            quantity: key.quantity().to_string(),
+            payload_type_name: record.value().payload_type_name().to_string(),
+            provenance: record.provenance().clone(),
+            history_index,
+        }
+    }
+
+    /// State channel represented by this record.
+    pub fn channel(&self) -> StateChannel {
+        self.channel
+    }
+
+    /// Optional component owner for this state key.
+    pub fn component_id(&self) -> Option<&str> {
+        self.component_id.as_deref()
+    }
+
+    /// Quantity name within the channel.
+    pub fn quantity(&self) -> &str {
+        &self.quantity
+    }
+
+    /// Concrete Rust payload type name stored in the record.
+    pub fn payload_type_name(&self) -> &str {
+        &self.payload_type_name
+    }
+
+    /// Write provenance attached to this record.
+    pub fn provenance(&self) -> &StateProvenance {
+        &self.provenance
+    }
+
+    /// Zero-based index of this record within its key history.
+    pub fn history_index(&self) -> usize {
+        self.history_index
+    }
+}
+
 /// Per-object state accumulated by simulation components.
 #[derive(Debug, Clone, Default)]
 pub struct ObjectStateStore {
@@ -557,6 +611,19 @@ impl ObjectStateStore {
     /// Borrow every record written for a state key, in commit order.
     pub fn history(&self, key: &StateKey) -> Option<&[StateRecord]> {
         self.history.get(key).map(Vec::as_slice)
+    }
+
+    /// Generic metadata for every state record in this object store.
+    pub fn record_index(&self) -> Vec<StateRecordMetadata> {
+        self.history
+            .iter()
+            .flat_map(|(key, records)| {
+                records
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, record)| StateRecordMetadata::new(key, record, index))
+            })
+            .collect()
     }
 
     /// Recorded translational trajectory, when a trajectory component exists.
@@ -917,5 +984,43 @@ mod tests {
             })
         );
         assert!(value.payload_type_name().contains("SensorState"));
+    }
+
+    #[test]
+    fn record_index_exposes_generic_key_payload_and_provenance_metadata() {
+        let mut store = ObjectStateStore::default();
+        store.set_channel(
+            StateKey::component_state(StateChannel::Diagnostics, "sensor"),
+            StateValue::new(
+                StateChannel::Diagnostics,
+                ComponentState::numeric_vector(
+                    StateChannel::Diagnostics,
+                    "sensor",
+                    0,
+                    1.0,
+                    vec![42.0],
+                ),
+            ),
+            StateProvenance {
+                component_id: "sensor".to_string(),
+                phase: SimulationPhase::Sensor,
+                tick_index: Some(7),
+                time_s: Some(1.0),
+            },
+        );
+
+        let records = store.record_index();
+
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.channel(), StateChannel::Diagnostics);
+        assert_eq!(record.component_id(), Some("sensor"));
+        assert_eq!(record.quantity(), "state");
+        assert!(record.payload_type_name().contains("ComponentState"));
+        assert_eq!(record.provenance().component_id, "sensor");
+        assert_eq!(record.provenance().phase, SimulationPhase::Sensor);
+        assert_eq!(record.provenance().tick_index, Some(7));
+        assert_eq!(record.provenance().time_s, Some(1.0));
+        assert_eq!(record.history_index(), 0);
     }
 }
