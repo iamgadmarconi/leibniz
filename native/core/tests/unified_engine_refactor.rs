@@ -383,6 +383,16 @@ fn rpo_phase() -> RpoPhaseSpec {
     }
 }
 
+fn rpo_coast_phase() -> RpoPhaseSpec {
+    RpoPhaseSpec {
+        name: "coast".to_string(),
+        translational: TranslationalGuidanceConfig::Coast,
+        attitude: GuidanceModeConfig::LvlhHold,
+        exit: vec![RpoExitRule::ElapsedInPhase { duration_s: 60.0 }],
+        max_duration_s: None,
+    }
+}
+
 fn rpo_request(tick_count: usize) -> LeibnizResult<RpoSimulationRequest> {
     Ok(RpoSimulationRequest {
         target: rpo_target(),
@@ -501,6 +511,18 @@ fn spacecraft_sourced_rpo_chaser(
     target_id: &str,
     tick_count: usize,
 ) -> LeibnizResult<SimulatedSpacecraft> {
+    spacecraft_sourced_rpo_chaser_with_config(
+        id,
+        spacecraft_sourced_rpo_config(target_id, tick_count)?,
+        false,
+    )
+}
+
+fn spacecraft_sourced_rpo_chaser_with_config(
+    id: &str,
+    config: RpoSpacecraftConfig,
+    include_trajectory: bool,
+) -> LeibnizResult<SimulatedSpacecraft> {
     let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
     let spacecraft = Spacecraft::new(physical)?.with_attitude(rpo_attitude_subsystem()?)?;
     let target_speed_km_s = (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt();
@@ -518,16 +540,13 @@ fn spacecraft_sourced_rpo_chaser(
         vec![0.0; 3],
         Vec::new(),
     )?;
+    let mut components = Vec::new();
+    if include_trajectory {
+        components.push(trajectory_component()?);
+    }
+    components.push(SpacecraftComponentSpec::rpo("rpo", config.into())?);
 
-    SimulatedSpacecraft::new(
-        SimulatedObjectId::new(id)?,
-        spacecraft,
-        state,
-        vec![SpacecraftComponentSpec::rpo(
-            "rpo",
-            spacecraft_sourced_rpo_config(target_id, tick_count)?.into(),
-        )?],
-    )
+    SimulatedSpacecraft::new(SimulatedObjectId::new(id)?, spacecraft, state, components)
 }
 
 fn mixed_orbit_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
@@ -549,6 +568,44 @@ fn mixed_orbit_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
 
 fn spacecraft_sourced_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
     spacecraft_sourced_rpo_spec_with_target_plan(ManeuverPlan::default())
+}
+
+fn mixed_chaser_trajectory_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    let mut rpo_config = spacecraft_sourced_rpo_config("target", 30)?;
+    rpo_config.phases = vec![rpo_coast_phase()];
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            simulated_spacecraft_with_components(
+                "target",
+                RPO_TARGET_RADIUS_KM,
+                (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
+                vec![trajectory_component()?],
+            )?,
+            spacecraft_sourced_rpo_chaser_with_config("sat-rpo", rpo_config, true)?,
+        ],
+        propagation_options()?,
+    )
+}
+
+fn mixed_chaser_trajectory_rpo_impulsive_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            simulated_spacecraft_with_components(
+                "target",
+                RPO_TARGET_RADIUS_KM,
+                (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
+                vec![trajectory_component()?],
+            )?,
+            spacecraft_sourced_rpo_chaser_with_config(
+                "sat-rpo",
+                spacecraft_sourced_rpo_config("target", 30)?,
+                true,
+            )?,
+        ],
+        propagation_options()?,
+    )
 }
 
 fn spacecraft_sourced_rpo_spec_with_target_plan(
@@ -1083,6 +1140,75 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
     assert_eq!(rpo_state_samples.len(), 30);
     assert_eq!(rpo_state_samples[0].sample_index, 1);
     assert_eq!(rpo_state_samples[0].time_s, RPO_CONTROL_DT_S);
+    Ok(())
+}
+
+#[test]
+fn mixed_rpo_uses_authoritative_object_state_without_private_truth_propagation() -> LeibnizResult<()>
+{
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let run =
+        SimulationService::run_with_parallelism(mixed_chaser_trajectory_rpo_spec()?, ctx, Some(1))?;
+    let rpo_run = run
+        .spacecraft_by_id("sat-rpo")
+        .expect("sat-rpo result should be addressable by id");
+    assert!(
+        rpo_run.trajectory().is_some(),
+        "mixed RPO chaser should carry the trajectory that owns truth propagation"
+    );
+    let object_state_samples = rpo_run.object_state_samples();
+    let rpo_states = rpo_run
+        .state()
+        .component_state_samples(StateChannel::RelativeMotion, "rpo");
+    assert_eq!(object_state_samples.len(), 31);
+    assert_eq!(rpo_states.len(), 30);
+
+    for &sample_index in &[0_usize, 1, 29] {
+        let rpo_state = rpo_states[sample_index];
+        let object_state = object_state_samples[sample_index];
+        assert_eq!(rpo_state.sample_index, sample_index);
+        assert_eq!(rpo_state.time_s, sample_index as f64 * RPO_CONTROL_DT_S);
+        assert_eq!(object_state.time_s, sample_index as f64 * RPO_CONTROL_DT_S);
+        let object_state_vector = object_state.state.to_state_vector();
+        assert_eq!(
+            rpo_state.numeric_vector_values(),
+            Some(object_state_vector.as_slice()),
+            "RPO component state at tick {sample_index} should be the authoritative lane object state"
+        );
+    }
+
+    let final_object_state = object_state_samples[30].state.to_state_vector();
+    let rpo = rpo_run.rpo().expect("sat-rpo should include RPO output");
+    assert_eq!(
+        rpo.final_chaser_state_flat, final_object_state,
+        "RPO final response should use the trajectory-produced terminal object state"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn mixed_rpo_rejects_private_impulsive_truth_in_trajectory_lane() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let err = match SimulationService::run_with_parallelism(
+        mixed_chaser_trajectory_rpo_impulsive_spec()?,
+        ctx,
+        Some(1),
+    ) {
+        Ok(_) => panic!("mixed trajectory/RPO with private impulsive burn realization should fail"),
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("private impulsive burn realization"),
+        "unexpected error: {msg}"
+    );
     Ok(())
 }
 
