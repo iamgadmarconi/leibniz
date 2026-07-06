@@ -125,7 +125,7 @@ impl SimulatedSpacecraft {
             )));
         }
         let mut ids = HashSet::with_capacity(self.components.len());
-        let mut trajectory_count = 0_usize;
+        let mut primary_object_state_authority_count = 0_usize;
         for component in &self.components {
             component.validate()?;
             if !ids.insert(component.id()) {
@@ -135,13 +135,13 @@ impl SimulatedSpacecraft {
                     component.id()
                 )));
             }
-            if component.kind() == ComponentKind::Trajectory {
-                trajectory_count += 1;
+            if component.object_state_role() == ComponentObjectStateRole::Primary {
+                primary_object_state_authority_count += 1;
             }
         }
-        if trajectory_count > 1 {
+        if primary_object_state_authority_count > 1 {
             return Err(LeibnizError::validation(format!(
-                "simulation spacecraft '{}' accepts at most one trajectory component, got {trajectory_count}",
+                "simulation spacecraft '{}' accepts at most one primary object-state authority component, got {primary_object_state_authority_count}",
                 self.id.as_str()
             )));
         }
@@ -218,6 +218,16 @@ impl SpacecraftComponentSpec {
         self.config.clock_requirement(simulation_start_s)
     }
 
+    /// Object-state authority role declared by this component.
+    pub fn object_state_role(&self) -> ComponentObjectStateRole {
+        self.config.object_state_role()
+    }
+
+    /// Command outputs declared by this component.
+    pub fn command_outputs(&self) -> ComponentCommandOutputs {
+        self.config.command_outputs()
+    }
+
     fn into_parts(self) -> (String, SpacecraftComponentConfig) {
         (self.id, self.config)
     }
@@ -229,6 +239,57 @@ impl SpacecraftComponentSpec {
             ));
         }
         self.config.validate()
+    }
+}
+
+/// Component role for producing authoritative object state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComponentObjectStateRole {
+    /// Component does not own object-state authority.
+    None,
+    /// Component is the primary object-state authority when present.
+    Primary,
+    /// Component can internally advance object state when no primary authority exists.
+    InternalFallback,
+}
+
+/// Command channels a component can publish for trajectory realization.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ComponentCommandOutputs {
+    actuator: bool,
+    translational: bool,
+}
+
+impl ComponentCommandOutputs {
+    /// Component publishes no trajectory-realization commands.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Component publishes actuator commands.
+    pub fn actuator_only() -> Self {
+        Self {
+            actuator: true,
+            translational: false,
+        }
+    }
+
+    /// Component publishes actuator and translational commands.
+    pub fn actuator_and_translational() -> Self {
+        Self {
+            actuator: true,
+            translational: true,
+        }
+    }
+
+    /// Whether this component publishes actuator commands.
+    pub fn publishes_actuator(self) -> bool {
+        self.actuator
+    }
+
+    /// Whether this component publishes translational commands.
+    pub fn publishes_translational(self) -> bool {
+        self.translational
     }
 }
 
@@ -298,6 +359,23 @@ impl SpacecraftComponentConfig {
             Self::Trajectory { .. } => None,
             Self::Adcs(config) => Some(config.clock_requirement(simulation_start_s)),
             Self::Rpo(config) => Some(config.clock_requirement(simulation_start_s)),
+        }
+    }
+
+    /// Object-state authority role declared by this component config.
+    pub fn object_state_role(&self) -> ComponentObjectStateRole {
+        match self {
+            Self::Trajectory { .. } => ComponentObjectStateRole::Primary,
+            Self::Adcs(_) | Self::Rpo(_) => ComponentObjectStateRole::InternalFallback,
+        }
+    }
+
+    /// Command outputs declared by this component config.
+    pub fn command_outputs(&self) -> ComponentCommandOutputs {
+        match self {
+            Self::Trajectory { .. } => ComponentCommandOutputs::none(),
+            Self::Adcs(_) => ComponentCommandOutputs::actuator_only(),
+            Self::Rpo(_) => ComponentCommandOutputs::actuator_and_translational(),
         }
     }
 
