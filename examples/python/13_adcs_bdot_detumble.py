@@ -19,7 +19,7 @@ import math
 import matplotlib.pyplot as plt
 import numpy as np
 
-from leibniz.api import AdcsComponentSpec
+from leibniz.api import AdcsComponentSpec, Spacecraft, SpacecraftState
 from leibniz.api.adcs import (
     AttitudeSubsystem,
     Bdot,
@@ -32,7 +32,7 @@ from leibniz.api.adcs import (
     TimelineEntry,
 )
 
-from _adcs_example_common import run_adcs_component
+from _adcs_example_common import adcs_result, run_adcs_component
 
 # ---------------------------------------------------------------------------
 # 1. Attitude hardware: inertia, request-required wheels, MTQs, and a magnetometer
@@ -81,25 +81,41 @@ dipole_field = {
     "gmst0_rad": GMST0_RAD,
 }
 
-sim = (
-    AdcsComponentSpec()
-    .spacecraft(mass_kg=120.0, area_m2=1.5, cd=2.2, cr=1.2, attitude=attitude)
-    .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0],
-                   omega0_b_rad_s=omega0_b_rad_s)
-    .truth_attitude_only(
-        mu_km3_s2=MU,
-        r0_km=[ORBIT_RADIUS_KM, 0.0, 0.0],
-        v0_km_s=[
+# The TRUTH the magnetorquers physically actuate against is a LANE property:
+# the attitude-only reference orbit and the truth magnetic field ride the lane
+# dynamics mapping. The FSW-side field belief stays on the AdcsComponentSpec
+# environment block.
+spacecraft = Spacecraft(
+    "sat", mass_kg=120.0, area_m2=1.5, cd=2.2, cr=1.2, attitude=attitude
+)
+state = SpacecraftState.rigid_body(
+    q_bi=[1.0, 0.0, 0.0, 0.0],
+    omega_b_rad_s=omega0_b_rad_s,
+    frame="J2000",
+    epoch=0.0,
+    wheel_momenta_nms=[0.0, 0.0, 0.0],
+)
+dynamics = {
+    "type": "reference_orbit",
+    "orbit": {
+        "type": "kepler",
+        "mu_km3_s2": MU,
+        "r0_km": [ORBIT_RADIUS_KM, 0.0, 0.0],
+        "v0_km_s": [
             0.0,
             speed_km_s * math.cos(INCLINATION_RAD),
             speed_km_s * math.sin(INCLINATION_RAD),
         ],
-    )
-    .truth_magnetic_field(
-        epoch_decimal_year=FIELD_EPOCH,
-        gmst0_rad=GMST0_RAD,
-        model="dipole",
-    )
+    },
+    "truth_magnetic_field": {
+        "type": "dipole",
+        "epoch_decimal_year": FIELD_EPOCH,
+        "gmst0_rad": GMST0_RAD,
+    },
+}
+
+sim = (
+    AdcsComponentSpec()
     .environment(magnetic_field=dipole_field)
     .fsw(
         control_dt_s=5.0,
@@ -109,7 +125,9 @@ sim = (
     )
     .run_options(tick_count=3300, seed=42)
 )
-result = run_adcs_component(sim)
+result = adcs_result(
+    run_adcs_component(sim, spacecraft=spacecraft, state=state, dynamics=dynamics)
+)
 
 # ---------------------------------------------------------------------------
 # 3. Summary metrics

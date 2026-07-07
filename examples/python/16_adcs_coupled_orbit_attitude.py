@@ -1,18 +1,20 @@
 """Coupled Orbit + Attitude ADCS - combined astrodynamics and attitude truth.
 
 Demonstrates:
-  - Running the coupled truth mode (.truth_coupled): a two-body
-    translational base wrapped by the rigid-body decorator, so position,
-    velocity, attitude, rates, and wheel momenta propagate together in
-    one native simulation
+  - Running a coupled lane: a two-body translational truth carrying the
+    rigid-body attitude decorator, so position, velocity, attitude, rates,
+    and wheel momenta all propagate together in one kernel run
   - Gravity-gradient torque driven by the live coupled orbit position
   - LVLH-hold guidance with a PD controller tracking the local orbital
     frame over a full orbit
-  - Reconstructing the truth orbit analytically for plotting (the coupled
-    base is pure two-body, so a Kepler propagation from r0/v0 reproduces
-    it exactly) and cross-checking against final_state's leading r/v block
-  - Validating the coupled path against the attitude-only truth mode
-    (both see the same two-body orbit, so pointing histories must agree)
+  - Plotting the kernel-propagated trajectory: the 3D orbit and every
+    position-based panel read straight from ``run["sat"].trajectory`` (the
+    run trace is the only source of authoritative state), and the terminal
+    r/v sample is cross-checked against the analytic circular-orbit radius
+    and speed
+  - Validating the coupled lane against the attitude-only reference-orbit
+    lane (both step through the same propagation runtime, so their pointing
+    histories must agree within integrator tolerance)
 
 No SPICE initialization is needed: the truth dynamics are analytic
 two-body + rigid-body and every model is analytic.
@@ -27,7 +29,7 @@ import math
 import matplotlib.pyplot as plt
 import numpy as np
 
-from leibniz.api import AdcsComponentSpec
+from leibniz.api import AdcsComponentSpec, Spacecraft, SpacecraftState
 from leibniz.api.adcs import (
     AttitudeSubsystem,
     LvlhHold,
@@ -38,7 +40,7 @@ from leibniz.api.adcs import (
     TimelineEntry,
 )
 
-from _adcs_example_common import run_adcs_component
+from _adcs_example_common import adcs_result, run_adcs_component
 
 # ---------------------------------------------------------------------------
 # 1. Attitude hardware: inertia tensor and a 3-wheel orthogonal cluster
@@ -80,14 +82,52 @@ TICK_COUNT = int(math.ceil(period_s / CONTROL_DT_S))  # one full orbit
 KP = [0.02, 0.02, 0.016]  # N*m per rad
 KD = [0.4, 0.4, 0.32]     # N*m*s per rad
 
+GRAVITY_GRADIENT = {"type": "gravity_gradient", "mu_km3_s2": MU}
 
-def build_sim(coupled: bool) -> AdcsComponentSpec:
-    sim = (
+# Hardware and initial attitude live on the parent object; truth is a LANE
+# property. The coupled lane carries live position/velocity and integrates a
+# two-body base with the rigid-body attitude decorator; the attitude-only lane
+# rides an analytic Kepler reference orbit. Both feed the same gravity-gradient
+# torque and PD/LVLH-hold flight software.
+spacecraft = Spacecraft(
+    "sat", mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude
+)
+coupled_state = SpacecraftState.rigid_body(
+    q_bi=[1.0, 0.0, 0.0, 0.0],
+    omega_b_rad_s=[0.01, -0.005, 0.02],
+    frame="J2000",
+    epoch=0.0,
+    position_km=R0_KM,
+    velocity_km_s=V0_KM_S,
+    wheel_momenta_nms=[0.0, 0.0, 0.0],
+)
+attitude_only_state = SpacecraftState.rigid_body(
+    q_bi=[1.0, 0.0, 0.0, 0.0],
+    omega_b_rad_s=[0.01, -0.005, 0.02],
+    frame="J2000",
+    epoch=0.0,
+    wheel_momenta_nms=[0.0, 0.0, 0.0],
+)
+coupled_dynamics = {
+    "type": "two_body",
+    "mu_km3_s2": MU,
+    "torques": [GRAVITY_GRADIENT],
+}
+attitude_only_dynamics = {
+    "type": "reference_orbit",
+    "orbit": {
+        "type": "kepler",
+        "mu_km3_s2": MU,
+        "r0_km": R0_KM,
+        "v0_km_s": V0_KM_S,
+    },
+    "torques": [GRAVITY_GRADIENT],
+}
+
+
+def build_sim() -> AdcsComponentSpec:
+    return (
         AdcsComponentSpec()
-        .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
-        .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0],
-                       omega0_b_rad_s=[0.01, -0.005, 0.02])
-        .torques([{"type": "gravity_gradient", "mu_km3_s2": MU}])
         .fsw(
             control_dt_s=CONTROL_DT_S,
             estimator=PerfectNav(),
@@ -96,53 +136,59 @@ def build_sim(coupled: bool) -> AdcsComponentSpec:
         )
         .run_options(tick_count=TICK_COUNT, seed=42)
     )
-    if coupled:
-        return sim.truth_coupled(mu_km3_s2=MU, r0_km=R0_KM, v0_km_s=V0_KM_S)
-    return sim.truth_attitude_only(mu_km3_s2=MU, r0_km=R0_KM, v0_km_s=V0_KM_S)
 
 
-result = run_adcs_component(build_sim(coupled=True), num_points=TICK_COUNT + 1)
-
-# ---------------------------------------------------------------------------
-# 3. Orbit history: analytic Kepler reconstruction + final_state cross-check
-#
-# The telemetry channels carry the attitude story only (no per-sample
-# position/velocity), but the coupled translational base is pure two-body,
-# so the orbit is reconstructed exactly from r0/v0. The orbit here is
-# circular, so the position rotates uniformly in the orbit plane at the
-# mean motion. final_state's leading [r(3), v(3)] block (km, km/s)
-# cross-checks the reconstruction.
-# ---------------------------------------------------------------------------
-r0 = np.asarray(R0_KM)
-v0 = np.asarray(V0_KM_S)
-e_r = r0 / np.linalg.norm(r0)
-e_t = v0 / np.linalg.norm(v0)
-mean_motion_rad_s = 2.0 * math.pi / period_s
-
-
-def kepler_circular(t_s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Exact two-body state history for the circular orbit (km, km/s)."""
-    angle = mean_motion_rad_s * np.atleast_1d(t_s)[:, None]
-    r = ORBIT_RADIUS_KM * (np.cos(angle) * e_r + np.sin(angle) * e_t)
-    v = speed_km_s * (-np.sin(angle) * e_r + np.cos(angle) * e_t)
-    return r, v
-
-
-positions_km, _ = kepler_circular(result.times_s)
-
-r_final_truth = result.final_state[:3]
-v_final_truth = result.final_state[3:6]
-r_final_kepler, v_final_kepler = kepler_circular(np.array([result.t_final_s]))
-r_mismatch_km = float(np.linalg.norm(r_final_truth - r_final_kepler[0]))
-v_mismatch_km_s = float(np.linalg.norm(v_final_truth - v_final_kepler[0]))
-
-# ---------------------------------------------------------------------------
-# 4. Validation: the attitude-only truth on the identical scenario must
-#    agree (its reference orbit is the same analytic two-body Kepler orbit)
-# ---------------------------------------------------------------------------
-result_attitude_only = run_adcs_component(
-    build_sim(coupled=False),
+coupled_run = run_adcs_component(
+    build_sim(),
+    spacecraft=spacecraft,
+    state=coupled_state,
+    dynamics=coupled_dynamics,
     num_points=TICK_COUNT + 1,
+)
+result = adcs_result(coupled_run)
+
+# ---------------------------------------------------------------------------
+# 3. Orbit history: sourced from the kernel-propagated trajectory
+#
+# Under the unified-kernel contract the run trace is the only source of
+# authoritative state: the coupled lane's dynamics component is the single
+# writer of the object trajectory, so positions come straight from
+# ``run["sat"].trajectory`` (states laid out r(3), v(3), ...). The orbit here
+# is circular, so the terminal trajectory sample is cross-checked against the
+# analytic circular-orbit radius (ORBIT_RADIUS_KM) and speed (speed_km_s)
+# rather than any rebuilt Kepler arc.
+# ---------------------------------------------------------------------------
+trajectory = coupled_run["sat"].trajectory
+if trajectory is None:
+    raise RuntimeError("coupled lane produced no trajectory")
+traj_states = np.array(trajectory.states)
+positions_km = traj_states[:, :3]
+
+r_terminal_km = traj_states[-1, :3]
+v_terminal_km_s = traj_states[-1, 3:6]
+terminal_radius_km = float(np.linalg.norm(r_terminal_km))
+terminal_speed_km_s = float(np.linalg.norm(v_terminal_km_s))
+radius_mismatch_km = abs(terminal_radius_km - ORBIT_RADIUS_KM)
+speed_mismatch_km_s = abs(terminal_speed_km_s - speed_km_s)
+
+# ---------------------------------------------------------------------------
+# 4. Validation: the attitude-only reference-orbit lane on the identical
+#    scenario must agree. Both lanes now step through the propagation runtime
+#    over the same circular orbit (one numerically integrated two-body base,
+#    one analytic Kepler reference), so the LVLH-hold pointing histories agree
+#    to within integrator-vs-analytic orbit drift over a single orbit — far
+#    below the POINTING_AGREEMENT_TOL_DEG bound asserted below.
+# ---------------------------------------------------------------------------
+POINTING_AGREEMENT_TOL_DEG = 1.0e-2
+
+result_attitude_only = adcs_result(
+    run_adcs_component(
+        build_sim(),
+        spacecraft=spacecraft,
+        state=attitude_only_state,
+        dynamics=attitude_only_dynamics,
+        num_points=TICK_COUNT + 1,
+    )
 )
 
 final_error_deg = math.degrees(result.pointing_error_rad[-1])
@@ -158,15 +204,20 @@ print(f"Simulated span          : {result.t_final_s:.1f} s "
       f"({TICK_COUNT} ticks @ {CONTROL_DT_S:.1f} s)")
 print(f"Final pointing error    : {final_error_deg:.6f} deg")
 print(f"Peak wheel momentum     : {peak_momentum_nms:.6f} N*m*s")
-print("--- final_state vs analytic Kepler cross-check ---")
-print(f"Position mismatch       : {r_mismatch_km:.6e} km")
-print(f"Velocity mismatch       : {v_mismatch_km_s:.6e} km/s")
+print("--- terminal trajectory vs analytic circular orbit ---")
+print(f"Radius mismatch         : {radius_mismatch_km:.6e} km")
+print(f"Speed mismatch          : {speed_mismatch_km_s:.6e} km/s")
 print("--- coupled vs attitude-only truth ---")
 print(f"Attitude-only final err : {final_error_attitude_only_deg:.6f} deg")
 print(f"Final-error difference  : {error_diff_deg:.6e} deg")
 
+assert error_diff_deg < POINTING_AGREEMENT_TOL_DEG, (
+    "coupled and attitude-only pointing histories must agree within "
+    f"{POINTING_AGREEMENT_TOL_DEG} deg (got {error_diff_deg:.6e} deg)"
+)
+
 # ---------------------------------------------------------------------------
-# 5. Plot: 3D orbit trajectory (reconstructed two-body) with Earth wireframe
+# 5. Plot: 3D orbit trajectory (kernel-propagated) with Earth wireframe
 # ---------------------------------------------------------------------------
 fig = plt.figure(figsize=(10, 8))
 ax = fig.add_subplot(111, projection="3d")

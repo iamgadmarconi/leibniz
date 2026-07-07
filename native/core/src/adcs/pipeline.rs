@@ -327,16 +327,6 @@ impl FswPipeline {
         self.estimator.initialize(t_start_s)
     }
 
-    /// Replace the assembled control law with `controller` — the
-    /// bindings-injection seam (M7): `PreparedAocsComponentRun::
-    /// with_controller_override` swaps in e.g. a Python-callback controller
-    /// AFTER the registry built the declared law. The pipeline still calls
-    /// `reset()` on the replacement at every guidance mode transition.
-    #[cfg(test)]
-    pub(crate) fn replace_controller(&mut self, controller: Box<dyn AttitudeController>) {
-        self.controller = controller;
-    }
-
     /// Set (or clear) the per-tick RPO target slot threaded into the
     /// guidance context (M9). Called ONLY by the RPO component lane before
     /// each tick; ADCS-only component runs never call it, so the slot stays

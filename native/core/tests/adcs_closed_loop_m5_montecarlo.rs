@@ -49,7 +49,7 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component;
+use simulation_component_harness::run_adcs_component_attitude_only;
 
 // ---------------------------------------------------------------------------
 // Shared fixture (identical to tests/adcs_closed_loop_m5.rs)
@@ -173,7 +173,6 @@ fn m5_request(seed: u64) -> AocsComponentRunRequest {
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed,
     }
 }
@@ -185,8 +184,8 @@ fn monte_carlo_navs() -> &'static [NavTelemetry] {
     NAVS.get_or_init(|| {
         (FIRST_SEED..FIRST_SEED + SEED_COUNT)
             .map(|seed| {
-                let response =
-                    run_adcs_component(m5_request(seed)).expect("Monte Carlo run succeeds");
+                let response = run_adcs_component_attitude_only(m5_request(seed))
+                    .expect("Monte Carlo run succeeds");
                 let nav = response.nav;
                 assert_eq!(nav.times_s.len(), TICK_COUNT, "seed {seed}: nav rows");
                 assert_eq!(nav.nees.len(), TICK_COUNT, "seed {seed}: NEES rows");

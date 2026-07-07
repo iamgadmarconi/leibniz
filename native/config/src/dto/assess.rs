@@ -14,37 +14,69 @@
 //! rotational units SI (rad, rad/s, N*m, N*m*s, kg*m^2).
 
 use native_core::{
-    adcs::AocsComponentRunRequest,
     analysis::adcs::{AgilityConfig, PointingReference, WheelBudgetConfig, WheelPowerParams},
     mission::{
         fov::FovGeometry,
-        spacecraft::{PayloadSpec, PointingRequirement, PointingStabilityRequirement},
+        spacecraft::{
+            FrameSpec, PayloadSpec, PointingRequirement, PointingStabilityRequirement, Spacecraft,
+            SpacecraftState, TimeTag,
+        },
     },
+    runtime::rigid_body_layout::RigidBodyLayout,
+    simulation::{AdcsSpacecraftConfig, LaneDynamicsModel, LaneDynamicsSpec},
 };
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    dto::adcs::{AdcsComponentDto, adcs_request_from_dto},
+    dto::{
+        adcs::{EmbeddedAdcsComponentDto, InitialStateDto, adcs_spacecraft_config_from_dto},
+        lane_dynamics::{LaneDynamicsDto, lane_dynamics_into_core},
+        spacecraft::SpacecraftDto,
+    },
     error::CliError,
+    translate::spacecraft_into_core,
 };
 
 // ── Top-level spec ───────────────────────────────────────────────────────────
 
 /// Top-level mirror DTO for the `assess-payload` operation spec (FROZEN JSON
-/// schema): an embedded closed-loop ADCS component spec, the payload under
-/// assessment, and the metric selections.
+/// schema): an embedded closed-loop ADCS run on lane dynamics, the payload
+/// under assessment, and the metric selections.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AssessPayloadDto {
-    /// Embedded ADCS component-run spec.
-    pub simulate: AdcsComponentDto,
+    /// Embedded closed-loop ADCS simulation on lane dynamics.
+    pub simulate: AssessSimulateDto,
     /// Payload under assessment.
     pub payload: PayloadDto,
     /// Metric selections; omitted sections skip the corresponding metric.
     #[serde(default)]
     pub metrics: MetricsDto,
+}
+
+/// The embedded closed-loop ADCS simulation for `assess-payload`. Truth is a
+/// LANE property carried on `dynamics`; the ADCS block is the FSW strategy.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AssessSimulateDto {
+    /// Spacecraft physical + attitude hardware definition (attitude required).
+    pub spacecraft: SpacecraftDto,
+    /// Initial rigid-body truth state (attitude/rate/wheels, optional
+    /// translational + mass).
+    pub initial_state: InitialStateDto,
+    /// Lane dynamics spec supplying truth (reference orbit / coupled two-body
+    /// base, torques, truth magnetic field).
+    pub dynamics: LaneDynamicsDto,
+    /// Simulation start time, seconds (default 0.0). The FSW/telemetry epoch
+    /// axis is `t_start_s + k * control_dt_s`.
+    #[serde(default)]
+    pub t_start_s: f64,
+    /// FSW-only embedded ADCS component spec whose run block carries
+    /// tick_count / seed / optional integrator.
+    pub adcs: EmbeddedAdcsComponentDto,
 }
 
 // ── Payload ──────────────────────────────────────────────────────────────────
@@ -248,11 +280,20 @@ pub fn assess_dto_from_value(spec: Value) -> Result<AssessPayloadDto, CliError> 
     serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))
 }
 
-/// Lowered `assess-payload` inputs: the embedded component-run request plus the
-/// core metric configs.
+/// Lowered `assess-payload` inputs: the pieces that build the embedded ADCS
+/// lane (spacecraft, initial state, lane dynamics, start time, slimmed ADCS
+/// config) plus the core metric configs.
 pub struct AssessLowered {
-    /// Embedded ADCS component-kernel request.
-    pub simulate: AocsComponentRunRequest,
+    /// Assessed spacecraft (physical + attitude hardware).
+    pub spacecraft: Spacecraft,
+    /// Initial rigid-body truth state.
+    pub initial_state: SpacecraftState,
+    /// Lane dynamics spec supplying truth.
+    pub lane_dynamics: LaneDynamicsSpec,
+    /// Simulation start time, seconds.
+    pub t_start_s: f64,
+    /// Slimmed ADCS FSW component config.
+    pub adcs: AdcsSpacecraftConfig,
     /// Payload under assessment.
     pub payload: PayloadSpec,
     /// Pointing metric selection: `Some(reference)` iff `metrics.pointing`
@@ -283,15 +324,68 @@ pub struct LoweredAccess {
     pub brent_tol_s: Option<f64>,
 }
 
-/// Re-path an error produced by the embedded ADCS component lowering under
-/// `/spec/simulate` (the embedded lowering emits `/spec/...` pointers for a
-/// top-level ADCS component spec; here that subtree lives under `simulate`).
-fn repath_under_simulate(error: CliError) -> CliError {
+/// Re-path an error produced by the embedded ADCS component lowering (which
+/// emits `/spec/...` pointers for a top-level ADCS spec) under the assess
+/// spec's `/spec/simulate/adcs` subtree.
+fn repath_adcs(error: CliError) -> CliError {
     let rebased = match error.path.as_deref().and_then(|p| p.strip_prefix("/spec")) {
-        Some(rest) => format!("/spec/simulate{rest}"),
-        None => "/spec/simulate".to_string(),
+        Some(rest) => format!("/spec/simulate/adcs{rest}"),
+        None => "/spec/simulate/adcs".to_string(),
     };
     error.at(&rebased)
+}
+
+/// Build the initial rigid-body truth [`SpacecraftState`] from the assess
+/// initial-state DTO. The layout is coupled iff the translational block is
+/// present (both `position_km` and `velocity_km_s`, mirroring the rigid-body
+/// state lowering in `translate.rs`); `mass_kg` sets `has_mass`.
+fn initial_state_into_core(
+    dto: &InitialStateDto,
+    wheel_count: usize,
+    gimbal_count: usize,
+    t_start_s: f64,
+    path: &str,
+) -> Result<SpacecraftState, CliError> {
+    let translational_km = match (dto.position_km, dto.velocity_km_s) {
+        (Some(position_km), Some(velocity_km_s)) => Some((position_km, velocity_km_s)),
+        (None, None) => None,
+        _ => {
+            return Err(CliError::validation(
+                "initial_state.position_km and initial_state.velocity_km_s must both be \
+                 present (a coupled lane) or both absent (an attitude-only lane)",
+            )
+            .at(path));
+        }
+    };
+    let (wheel_count_u8, gimbal_count_u8) = crate::dto::adcs::wheel_gimbal_u8_guard(
+        wheel_count,
+        gimbal_count,
+        "assess-payload spacecraft",
+        path,
+    )?;
+    let layout = RigidBodyLayout::new(
+        translational_km.is_some(),
+        dto.mass_kg.is_some(),
+        wheel_count_u8,
+        gimbal_count_u8,
+    )
+    .map_err(|e| CliError::from(e).at(path))?;
+    let wheel_momenta_nms = dto
+        .wheel_momenta0_nms
+        .clone()
+        .unwrap_or_else(|| vec![0.0; wheel_count]);
+    SpacecraftState::rigid_body(
+        TimeTag::EphemerisTime(t_start_s),
+        FrameSpec::physical("J2000"),
+        layout,
+        translational_km,
+        dto.mass_kg,
+        dto.q0_bi,
+        dto.omega0_b_rad_s,
+        wheel_momenta_nms,
+        vec![0.0; gimbal_count],
+    )
+    .map_err(|e| CliError::from(e).at(path))
 }
 
 /// Lower a deserialized [`AssessPayloadDto`] into core-typed inputs through
@@ -306,9 +400,40 @@ fn repath_under_simulate(error: CliError) -> CliError {
 /// axis for rectangular FOVs, a pointing accuracy strictly below the FOV
 /// half-angles, and no coupled-truth RCS desaturation).
 pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, CliError> {
-    // Embedded ADCS component spec through the shared lowering (dto/adcs.rs),
-    // sub-paths rebased under /spec/simulate.
-    let simulate = adcs_request_from_dto(dto.simulate).map_err(repath_under_simulate)?;
+    let AssessSimulateDto {
+        spacecraft: spacecraft_dto,
+        initial_state: initial_state_dto,
+        dynamics: dynamics_dto,
+        t_start_s,
+        adcs: adcs_dto,
+    } = dto.simulate;
+
+    // Spacecraft (attitude required — the ADCS component has no private
+    // hardware model).
+    let spacecraft = spacecraft_into_core(spacecraft_dto, "/spec/simulate/spacecraft")?;
+    let attitude = spacecraft.attitude().ok_or_else(|| {
+        CliError::validation(
+            "assess-payload requires simulate.spacecraft.attitude (mass properties plus \
+             actuator/sensor hardware specs)",
+        )
+        .at("/spec/simulate/spacecraft")
+    })?;
+    let wheel_count = attitude.reaction_wheels().len();
+    let gimbal_count = attitude.cmgs().len();
+
+    // Initial rigid-body truth state and lane dynamics supplying truth.
+    let initial_state = initial_state_into_core(
+        &initial_state_dto,
+        wheel_count,
+        gimbal_count,
+        t_start_s,
+        "/spec/simulate/initial_state",
+    )?;
+    let lane_dynamics = lane_dynamics_into_core(dynamics_dto, "/spec/simulate/dynamics")?;
+
+    // Slimmed FSW-only ADCS component config; sub-paths rebased under
+    // /spec/simulate/adcs.
+    let adcs = adcs_spacecraft_config_from_dto(adcs_dto).map_err(repath_adcs)?;
 
     // Payload through the core validated builders.
     let payload_path = "/spec/payload";
@@ -372,17 +497,17 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
         // Kepler arc; an RCS desaturation stage perturbs the flown orbit
         // away from that arc, silently corrupting every access tier. Reject
         // the combination (the caveat cannot be detected downstream: the
-        // telemetry view carries no truth translational channel).
-        let rcs_desat_configured = simulate
+        // telemetry view carries no truth translational channel). "Coupled
+        // truth" is the two-body lane dynamics model (the flown orbit is a
+        // two-body integration seeded at r0/v0); a reference-orbit model is
+        // analytic and never desaturates translationally.
+        let coupled_truth = matches!(lane_dynamics.model, LaneDynamicsModel::TwoBody { .. });
+        let rcs_desat_configured = adcs
             .momentum_manager
             .as_ref()
             .is_some_and(|manager| manager.rcs.is_some())
-            && simulate
-                .rigid_body
-                .actuators
-                .as_ref()
-                .is_some_and(|suite| suite.rcs.is_some());
-        if simulate.coupled.is_some() && rcs_desat_configured {
+            && spacecraft.propulsion().is_some();
+        if coupled_truth && rcs_desat_configured {
             return Err(CliError::validation(
                 "the access metric cannot be combined with a coupled truth \
                  AND an RCS desaturation stage: the access observer samples \
@@ -416,8 +541,8 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
             .at(access_path));
         }
         if let Some([start_s, end_s]) = access.time_span_s {
-            let sim_start_s = simulate.t_start_s;
-            let sim_end_s = simulate.t_start_s + simulate.tick_count as f64 * simulate.control_dt_s;
+            let sim_start_s = t_start_s;
+            let sim_end_s = t_start_s + adcs.tick_count as f64 * adcs.control_dt_s;
             if !start_s.is_finite() || !end_s.is_finite() || start_s >= end_s {
                 return Err(CliError::validation(format!(
                     "the access metric time_span_s must be finite and strictly \
@@ -482,15 +607,13 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
         settle_hold_s: metric.settle_hold_s,
     });
 
-    // Budgets: per-wheel limits from the DECLARED HARDWARE in the simulate
-    // spec (declaration order; empty vectors when no wheels are declared —
-    // the frozen empty-equals-absent convention).
+    // Budgets: per-wheel limits from the DECLARED HARDWARE on the assessed
+    // spacecraft's attitude subsystem (declaration order; empty vectors when
+    // no wheels are declared — the frozen empty-equals-absent convention).
     let budgets = dto.metrics.budgets.map(|metric| {
-        let wheels: &[_] = simulate
-            .rigid_body
-            .actuators
-            .as_ref()
-            .map(|suite| suite.reaction_wheels.as_slice())
+        let wheels = spacecraft
+            .attitude()
+            .map(|attitude| attitude.reaction_wheels())
             .unwrap_or(&[]);
         WheelBudgetConfig {
             max_momentum_nms: wheels.iter().map(|w| w.max_momentum_nms()).collect(),
@@ -511,7 +634,11 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
     });
 
     Ok(AssessLowered {
-        simulate,
+        spacecraft,
+        initial_state,
+        lane_dynamics,
+        t_start_s,
+        adcs,
         payload,
         pointing,
         agility,

@@ -23,8 +23,8 @@ use native_core::{
         rigid_body_layout::RigidBodyLayout,
     },
     simulation::{
-        AdcsSpacecraftConfig, AdcsTruthConfig, SimulatedObjectId, SimulatedSpacecraft,
-        SimulationKernel, SimulationSpec, SpacecraftComponentSpec,
+        AdcsSpacecraftConfig, SimulatedObjectId, SimulatedSpacecraft, SimulationKernel,
+        SimulationSpec, SpacecraftComponentSpec,
     },
 };
 
@@ -176,7 +176,6 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsComponentRunRequest> {
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed: 42,
     })
 }
@@ -192,16 +191,14 @@ fn adcs_attitude_subsystem() -> LeibnizResult<AttitudeSubsystem> {
 }
 
 fn adcs_spacecraft_config(tick_count: usize) -> LeibnizResult<AdcsSpacecraftConfig> {
+    // K3: the ADCS lane truth (coupled two-body base) comes from the lane's
+    // explicit `trajectory` dynamics component; the ADCS config carries FSW
+    // only (no truth/torques/truth field).
     Ok(AdcsSpacecraftConfig {
-        truth: AdcsTruthConfig::Coupled {
-            mu_km3_s2: 398600.4418,
-        },
-        torques: Vec::new(),
         control_dt_s: 1.0,
         tick_count,
         estimator: EstimatorConfig::PerfectNav,
         environment: AocsEnvironmentSpec::default(),
-        truth_magnetic_field: None,
         guidance: ModeTimeline::new(vec![ModeTimelineEntry {
             start_s: 0.0,
             mode: GuidanceModeConfig::InertialHold {

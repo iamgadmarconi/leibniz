@@ -30,9 +30,9 @@ use native_core::{
         validation::Validated,
     },
     simulation::{
-        AdcsSpacecraftConfig, AdcsTruthConfig, ComponentObjectStateRole, RpoSpacecraftConfig,
-        RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationRun,
-        SimulationSpec, SpacecraftComponentSpec, StateChannel,
+        AdcsSpacecraftConfig, ComponentObjectStateRole, RpoSpacecraftConfig, RpoTargetSource,
+        SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationRun, SimulationSpec,
+        SpacecraftComponentSpec, StateChannel,
     },
 };
 
@@ -306,7 +306,6 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsComponentRunRequest> {
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed: 42,
     })
 }
@@ -455,16 +454,14 @@ fn adcs_spacecraft_config(
     tick_count: usize,
     control_dt_s: f64,
 ) -> LeibnizResult<AdcsSpacecraftConfig> {
+    // K3: the ADCS lane truth (coupled two-body base + rigid-body decorator)
+    // comes from the lane's explicit `trajectory` dynamics component, so the
+    // ADCS component config carries FSW only (no truth/torques/truth field).
     Ok(AdcsSpacecraftConfig {
-        truth: AdcsTruthConfig::Coupled {
-            mu_km3_s2: MU_EARTH_KM3_S2,
-        },
-        torques: Vec::new(),
         control_dt_s,
         tick_count,
         estimator: EstimatorConfig::PerfectNav,
         environment: AocsEnvironmentSpec::default(),
-        truth_magnetic_field: None,
         guidance: ModeTimeline::new(vec![ModeTimelineEntry {
             start_s: 0.0,
             mode: GuidanceModeConfig::InertialHold {
@@ -792,10 +789,10 @@ fn component_specs_expose_generic_authority_and_command_capabilities() -> Leibni
         trajectory.object_state_role(),
         ComponentObjectStateRole::Primary
     );
-    assert_eq!(
-        adcs.object_state_role(),
-        ComponentObjectStateRole::InternalFallback
-    );
+    // K3: the ADCS component no longer owns any object-state authority — its
+    // truth comes from the lane dynamics (or an explicit trajectory
+    // component). RPO fallback authority survives until the K4 cutover.
+    assert_eq!(adcs.object_state_role(), ComponentObjectStateRole::None);
     assert_eq!(
         rpo.object_state_role(),
         ComponentObjectStateRole::InternalFallback
@@ -879,8 +876,14 @@ fn run_with_parallelism_rejects_components_that_do_not_share_one_control_grid() 
 }
 
 #[test]
-fn run_with_parallelism_rejects_object_sourced_rpo_target_without_trajectory_writer()
--> LeibnizResult<()> {
+fn run_rejects_adcs_only_target_lane_without_dynamics() -> LeibnizResult<()> {
+    // K3 flip: the target lane in this spec carries ONLY an ADCS component and
+    // no dynamics. Pre-K3 the ADCS fallback owned the target's truth (and the
+    // run was rejected only because that fallback did not publish the dense
+    // `trajectory` channel the object-sourced RPO chaser reads). Post-K3 the
+    // ADCS component owns no object-state authority, so the target lane itself
+    // is rejected at compile: an ADCS lane now REQUIRES lane dynamics (or an
+    // explicit trajectory component) to own its truth.
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
@@ -891,18 +894,17 @@ fn run_with_parallelism_rejects_object_sourced_rpo_target_without_trajectory_wri
         Some(1),
     );
     let Err(err) = result else {
-        panic!("object-sourced RPO should require its target trajectory dependency");
+        panic!("an ADCS-only target lane without dynamics must be rejected");
     };
 
+    let message = err.to_string();
     assert!(
-        err.to_string()
-            .contains("reads channel 'trajectory' from object 'target'"),
-        "error should name the target trajectory dependency: {err}"
+        message.contains("target"),
+        "error should name the truth-less target lane: {err}"
     );
     assert!(
-        err.to_string()
-            .contains("no component declaring a write to that channel"),
-        "error should name the missing target trajectory writer: {err}"
+        message.contains("dynamics"),
+        "error should guide the user to attach lane dynamics: {err}"
     );
     Ok(())
 }

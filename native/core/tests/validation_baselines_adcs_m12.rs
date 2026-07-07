@@ -74,7 +74,7 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component;
+use simulation_component_harness::run_adcs_component_attitude_only;
 
 // ---------------------------------------------------------------------------
 // Frozen shared constants
@@ -329,7 +329,6 @@ fn detumble_request() -> AocsComponentRunRequest {
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed: DETUMBLE_SEED,
     }
 }
@@ -373,7 +372,8 @@ fn detumble_header() -> Vec<String> {
 
 #[test]
 fn detumble_bdot_baseline_matches_stored_artifact() {
-    let response = run_adcs_component(detumble_request()).expect("closed-loop run succeeds");
+    let response =
+        run_adcs_component_attitude_only(detumble_request()).expect("closed-loop run succeeds");
     let view = &response.telemetry;
     view.validate().expect("telemetry validates");
     assert_eq!(view.len(), DETUMBLE_TICKS + 1, "tick_count + 1 samples");

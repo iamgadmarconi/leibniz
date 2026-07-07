@@ -1,6 +1,10 @@
 """M11 payload-assessment Python-facade tests (owned by the
 assess-python-surface package).
 
+K3: the embedded ``simulate`` block mirrors the unified-simulation contract --
+``{spacecraft, initial_state, dynamics, t_start_s?, adcs}`` -- where the ADCS
+component is FSW-only and truth is a lane property carried on ``dynamics``.
+
 Covers: report shapes and frozen keys, seeded determinism (exact dict
 equality), the achieved-access tier arrays, the compare_reports sweep
 helper, and validation error surfacing (JSON-pointer paths and
@@ -38,10 +42,8 @@ KD = [0.4, 0.4, 0.32]
 MU = 398600.4418
 
 
-def build_sim(kp=None) -> AdcsComponentSpec:
-    """The small canonical sim of test_adcs: 3 wheels, PerfectNav, Pd,
-    InertialHold, 20 ticks, seed 7."""
-    attitude = AttitudeSubsystem(
+def _attitude() -> AttitudeSubsystem:
+    return AttitudeSubsystem(
         mass_properties=MassProperties(
             inertia_b_kg_m2=[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
         ),
@@ -51,16 +53,27 @@ def build_sim(kp=None) -> AdcsComponentSpec:
             ReactionWheel("rw-z", [0.0, 0.0, 1.0], 0.2, 50.0, 0.05),
         ],
     )
+
+
+# Attitude-only lane truth: an analytic Kepler reference orbit under a
+# gravity-gradient torque (the assess observer orbit stays analytic).
+_DYNAMICS = {
+    "type": "reference_orbit",
+    "orbit": {
+        "type": "kepler",
+        "mu_km3_s2": MU,
+        "r0_km": [7000.0, 0.0, 0.0],
+        "v0_km_s": [0.0, 7.546053, 0.0],
+    },
+    "torques": [{"type": "gravity_gradient", "mu_km3_s2": MU}],
+}
+
+
+def build_sim(kp=None) -> AdcsComponentSpec:
+    """The small canonical FSW-only ADCS spec: PerfectNav, PD, InertialHold,
+    20 ticks, seed 7."""
     return (
         AdcsComponentSpec()
-        .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
-        .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0], omega0_b_rad_s=[0.01, -0.005, 0.02])
-        .truth_attitude_only(
-            mu_km3_s2=MU,
-            r0_km=[7000.0, 0.0, 0.0],
-            v0_km_s=[0.0, 7.546053, 0.0],
-        )
-        .torques([{"type": "gravity_gradient", "mu_km3_s2": MU}])
         .fsw(
             control_dt_s=1.0,
             estimator=PerfectNav(),
@@ -81,14 +94,20 @@ def build_payload() -> Payload:
     )
 
 
-def build_assessment(kp=None) -> PayloadAssessment:
+def base_assessment(kp=None) -> PayloadAssessment:
+    """Assessment with every simulate block set (no payload/metrics yet):
+    hardware, initial rigid-body truth state, lane dynamics, FSW component."""
     return (
         PayloadAssessment()
+        .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=_attitude())
+        .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0], omega0_b_rad_s=[0.01, -0.005, 0.02])
+        .dynamics(dict(_DYNAMICS))
         .adcs_component(build_sim(kp=kp))
-        .payload(build_payload())
-        .pointing()
-        .budgets()
     )
+
+
+def build_assessment(kp=None) -> PayloadAssessment:
+    return base_assessment(kp=kp).payload(build_payload()).pointing().budgets()
 
 
 @pytest.fixture(scope="module")
@@ -205,36 +224,41 @@ def test_compare_reports_rows_sorted_with_frozen_keys(
 
 def test_pointing_requirement_without_boresight_raises_value_error() -> None:
     payload = Payload("camera", pointing=PointingRequirement(accuracy_rad=0.05))
-    assessment = PayloadAssessment().adcs_component(build_sim()).payload(payload)
+    assessment = base_assessment().payload(payload).pointing()
     with pytest.raises(ValueError, match=r"/spec/(metrics|payload)"):
         assessment.assess()
 
 
 def test_unknown_spec_key_rejected_by_deny_unknown_fields() -> None:
-    assessment = build_assessment()
-    spec = assessment.to_spec_dict()
-    spec["payload"]["not_a_field"] = 1
-    bad = PayloadAssessment().adcs_component(spec["simulate"]).payload(spec["payload"])
+    spec = build_assessment().to_spec_dict()
+    polluted_payload = dict(spec["payload"])
+    polluted_payload["not_a_field"] = 1
+    bad = base_assessment().payload(polluted_payload).pointing().budgets()
     with pytest.raises(ValueError, match="unknown field"):
         bad.assess()
 
 
 def test_missing_blocks_raise_value_error_naming_them() -> None:
     with pytest.raises(ValueError, match="adcs_component, payload"):
-        PayloadAssessment().to_spec_dict()
+        PayloadAssessment().spacecraft(
+            mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=_attitude()
+        ).initial_state(
+            q0_bi=[1.0, 0.0, 0.0, 0.0], omega0_b_rad_s=[0.01, -0.005, 0.02]
+        ).dynamics(dict(_DYNAMICS)).to_spec_dict()
     with pytest.raises(ValueError, match="payload"):
-        PayloadAssessment().adcs_component(build_sim()).to_spec_dict()
+        base_assessment().to_spec_dict()
 
 
-def test_adcs_component_surface_preserves_frozen_transport_key() -> None:
-    spec = (
-        PayloadAssessment()
-        .adcs_component(build_sim())
-        .payload(build_payload())
-        .to_spec_dict()
-    )
+def test_simulate_block_mirrors_the_unified_simulation_contract() -> None:
+    spec = build_assessment().to_spec_dict()
     assert set(spec) == {"simulate", "payload", "metrics"}
-    assert spec["simulate"]["run"]["tick_count"] == TICK_COUNT
+    simulate = spec["simulate"]
+    assert set(simulate) >= {"spacecraft", "initial_state", "dynamics", "adcs"}
+    # Truth is a lane property on dynamics; the ADCS component is FSW-only.
+    assert set(simulate["adcs"]) == {"environment", "fsw", "run"}
+    assert simulate["adcs"]["run"]["tick_count"] == TICK_COUNT
+    assert "t_start_s" not in simulate["adcs"]["run"]
+    assert simulate["dynamics"]["model"]["type"] == "reference_orbit"
 
 
 def test_legacy_assessment_simulation_surface_is_absent() -> None:

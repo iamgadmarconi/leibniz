@@ -19,6 +19,7 @@ import math
 import matplotlib.pyplot as plt
 import numpy as np
 
+from leibniz.api import Spacecraft, SpacecraftState
 from leibniz.api.adcs import (
     AdcsComponentSpec,
     AttitudeSubsystem,
@@ -32,7 +33,7 @@ from leibniz.api.adcs import (
     TimelineEntry,
 )
 
-from _adcs_example_common import run_adcs_component
+from _adcs_example_common import adcs_result, run_adcs_component
 
 # ---------------------------------------------------------------------------
 # 1. Helpers: scalar-first Hamilton quaternion utilities for local metrics
@@ -142,16 +143,33 @@ attitude = AttitudeSubsystem(
 # 3. Closed-loop simulation: LVLH hold with MEKF-estimated navigation
 # ---------------------------------------------------------------------------
 
+# Truth is a LANE property: the spacecraft hardware and the seeded initial
+# rigid-body state (including the non-zero starting wheel momenta) live on the
+# parent object, and the attitude-only truth orbit + gravity-gradient torque
+# ride the lane dynamics mapping.
+spacecraft = Spacecraft(
+    "sat", mass_kg=520.0, area_m2=11.0, cd=2.2, cr=1.2, attitude=attitude
+)
+state = SpacecraftState.rigid_body(
+    q_bi=Q0_TRUE_BI,
+    omega_b_rad_s=[0.006, -0.004, 0.010],
+    frame="J2000",
+    epoch=0.0,
+    wheel_momenta_nms=[0.4, -0.2, 0.1],
+)
+dynamics = {
+    "type": "reference_orbit",
+    "orbit": {
+        "type": "kepler",
+        "mu_km3_s2": MU,
+        "r0_km": [7000.0, 0.0, 0.0],
+        "v0_km_s": [0.0, 7.546053, 0.0],
+    },
+    "torques": [{"type": "gravity_gradient", "mu_km3_s2": MU}],
+}
+
 sim = (
     AdcsComponentSpec()
-    .spacecraft(mass_kg=520.0, area_m2=11.0, cd=2.2, cr=1.2, attitude=attitude)
-    .initial_state(q0_bi=Q0_TRUE_BI,
-                   omega0_b_rad_s=[0.006, -0.004, 0.010],
-                   wheel_momenta0_nms=[0.4, -0.2, 0.1])
-    .truth_attitude_only(mu_km3_s2=MU,
-                         r0_km=[7000.0, 0.0, 0.0],
-                         v0_km_s=[0.0, 7.546053, 0.0])
-    .torques([{"type": "gravity_gradient", "mu_km3_s2": MU}])
     .fsw(
         control_dt_s=CONTROL_DT_S,
         estimator=Mekf(
@@ -168,7 +186,9 @@ sim = (
     .run_options(tick_count=TICK_COUNT, seed=SEED)
 )
 
-result = run_adcs_component(sim)
+result = adcs_result(
+    run_adcs_component(sim, spacecraft=spacecraft, state=state, dynamics=dynamics)
+)
 
 # ---------------------------------------------------------------------------
 # 4. Navigation and pointing summary metrics

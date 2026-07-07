@@ -205,7 +205,6 @@ fn simulation_request(
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed: 42,
     })
 }
