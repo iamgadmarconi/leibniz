@@ -3,7 +3,7 @@ use std::sync::Arc;
 use super::{
     SharedPropagationContext,
     event_dispatch::{EventAction, EventDispatcher, segment_output_grid},
-    events::EventLocator,
+    events::{EventLocator, EventOptions},
     finite_burn::{
         FiniteBurnExecutor, FiniteBurnSegment, PreparedFiniteBurnDuration, PreparedFiniteGuidance,
         PreparedFiniteRuntime,
@@ -25,7 +25,7 @@ use crate::{
             prepare_dynamics,
             providers::{BodyQuery, EnvironmentQuery, ProviderCacheStats, ProviderQuery},
         },
-        integrators::{IntegratorConfig, IntegratorMethod, validate_steps, validate_tol},
+        integrators::{EventFn, IntegratorConfig, IntegratorMethod, validate_steps, validate_tol},
         maneuvers::{
             event_conditions::{
                 PreparedEventCondition, PreparedFrameResolver, prepare_frame_resolver,
@@ -502,6 +502,30 @@ fn finalize_response_from_builder(
 /// absolute 1e-12 match at large absolute times.
 const LANE_GRID_MATCH_TOL_S: f64 = 1.0e-9;
 
+/// Caller-supplied terminal event armed on ONE live-input tick coast
+/// (K4 lane-dynamics safety arming; frozen convention 6 — events are located
+/// by dynamics).
+///
+/// The runtime arms `margin` as the integrator's `EventFn::Custom` under
+/// `options` (frozen RPO numerics: direction `-1`, terminal `true`,
+/// `SAFETY_EVENT_XTOL_S`, `SAFETY_EVENT_GTOL`). On a refined hit at
+/// `(t_e, y_e)` the coast stops there, `on_event` observes the hit, and the
+/// coast continues from the RAW event state to the same tick end — with the
+/// event re-armed when `on_event` returns `true` (the caller updated its
+/// armed set; frozen stitching rule) or event-free when it returns `false`.
+pub trait ArmedTickEventSource {
+    /// Event-detection options for this tick (frozen safety-event numerics).
+    fn options(&self) -> EventOptions;
+
+    /// Evaluate the armed switching function (positive-safe margin) at
+    /// `(t, y)`; violations are falling crossings.
+    fn margin(&mut self, t: f64, y: &[f64]) -> LeibnizResult<f64>;
+
+    /// Observe one located terminal hit at `(t_e, y_e)`; returns whether an
+    /// armed event remains for the remainder of the tick.
+    fn on_event(&mut self, t_e: f64, y_e: &[f64]) -> LeibnizResult<bool>;
+}
+
 /// Runtime adapter used by the simulation kernel to advance propagation as a
 /// lane component instead of forcing every trajectory to run as one batch.
 pub struct PropagationLaneRuntime {
@@ -651,6 +675,30 @@ impl PropagationLaneRuntime {
         &mut self,
         end_time_s: f64,
     ) -> LeibnizResult<Option<PropagationTickInterval>> {
+        self.advance_interval_to_impl(end_time_s, None)
+    }
+
+    /// [`Self::advance_interval_to`] with a caller-supplied armed terminal
+    /// event over the coast (K4 lane-dynamics safety arming; see
+    /// [`ArmedTickEventSource`]).
+    ///
+    /// The published interval still densely covers the whole coast span
+    /// (event sub-segments are merged seamlessly), and the buffered boundary
+    /// sample keeps the caller's exact `end_time_s`. Batch lanes reject armed
+    /// tick events like they reject live commands.
+    pub fn advance_interval_to_armed(
+        &mut self,
+        end_time_s: f64,
+        armed: &mut dyn ArmedTickEventSource,
+    ) -> LeibnizResult<Option<PropagationTickInterval>> {
+        self.advance_interval_to_impl(end_time_s, Some(armed))
+    }
+
+    fn advance_interval_to_impl(
+        &mut self,
+        end_time_s: f64,
+        armed: Option<&mut dyn ArmedTickEventSource>,
+    ) -> LeibnizResult<Option<PropagationTickInterval>> {
         if let Some(pending) = &self.pending_sample {
             if (end_time_s - pending.time_s).abs() <= LANE_GRID_MATCH_TOL_S {
                 return Ok(None);
@@ -667,11 +715,19 @@ impl PropagationLaneRuntime {
             return Ok(None);
         }
 
-        let state = match &mut self.mode {
-            PropagationLaneRuntimeMode::Incremental(runtime) => {
+        let state = match (&mut self.mode, armed) {
+            (PropagationLaneRuntimeMode::Incremental(runtime), Some(armed)) => runtime
+                .advance_to_armed(end_time_s, self.next_sample_index.saturating_sub(1), armed)?,
+            (PropagationLaneRuntimeMode::Incremental(runtime), None) => {
                 runtime.advance_to(end_time_s, self.next_sample_index.saturating_sub(1))?
             }
-            PropagationLaneRuntimeMode::Batch(runtime) => {
+            (PropagationLaneRuntimeMode::Batch(_), Some(_)) => {
+                return Err(crate::runtime::errors::LeibnizError::runtime(
+                    "batch propagation lanes cannot arm in-segment tick events; \
+                     event-armed simulation requires an incremental trajectory lane",
+                ));
+            }
+            (PropagationLaneRuntimeMode::Batch(runtime), None) => {
                 runtime.advance_to(end_time_s, Some(previous_time_s), self.next_sample_index)?
             }
         };
@@ -800,6 +856,207 @@ impl IncrementalPropagationLane {
         Ok(PropagationStep {
             state: self.materialize_state_at(time_s)?,
             interval,
+        })
+    }
+
+    /// [`Self::advance_to`] with a caller-supplied armed terminal event over
+    /// the coast (see [`ArmedTickEventSource`]).
+    fn advance_to_armed(
+        &mut self,
+        time_s: f64,
+        interval_index: usize,
+        armed: &mut dyn ArmedTickEventSource,
+    ) -> LeibnizResult<PropagationStep> {
+        if time_s < self.t_start_s - 1.0e-12 || time_s > self.t_end_s + 1.0e-12 {
+            return Err(crate::runtime::errors::LeibnizError::validation(format!(
+                "propagation lane sample time {time_s} s is outside [{}, {}] s",
+                self.t_start_s, self.t_end_s
+            )));
+        }
+
+        let mut interval = None;
+        if !self.stopped && time_s > self.current_time_s + 1.0e-12 {
+            let outcome = self.coast_incremental_armed_to(time_s, armed)?;
+            if let Some(result) = outcome.result.clone() {
+                interval = Some(self.interval_from_result(interval_index, result)?);
+            }
+            self.current_state = outcome.final_state;
+            self.current_time_s = outcome.arrived_time;
+            self.stopped = outcome.terminal_hit;
+        }
+
+        Ok(PropagationStep {
+            state: self.materialize_state_at(time_s)?,
+            interval,
+        })
+    }
+
+    /// One tick coast under a caller-armed terminal event.
+    ///
+    /// Frozen K4 semantics (ported from the retired RPO armed-segment
+    /// stepping path):
+    /// - the event is armed as the integrator's `EventFn::Custom` with the
+    ///   caller's options (direction `-1`, terminal `true`, safety xtol/gtol);
+    /// - on a refined hit the coast stops at the RAW `(t_e, y_e)`, the caller
+    ///   observes it, and integration continues from that state to the same
+    ///   tick end — event re-armed while the caller's armed set is nonempty
+    ///   (frozen stitching rule), event-free afterwards;
+    /// - sub-segment results are merged into ONE dense interval covering the
+    ///   full coast span with no duplicated seam rows;
+    /// - the per-tick rigid-body handoff renormalization is applied ONCE to
+    ///   the final handoff state (recorded dense rows stay raw), exactly like
+    ///   the unarmed live-input coast.
+    ///
+    /// A hit refined to the tick boundary itself (within 1e-12 s) completes
+    /// the tick at the event state (frozen degenerate rule).
+    fn coast_incremental_armed_to(
+        &mut self,
+        target_time_s: f64,
+        armed: &mut dyn ArmedTickEventSource,
+    ) -> LeibnizResult<CoastToResult> {
+        if self.attitude_commands.is_some() {
+            return Err(crate::runtime::errors::LeibnizError::runtime(
+                "armed tick events require a live-input propagation lane; \
+                 batch ZOH command schedules are not supported",
+            ));
+        }
+        if self.dispatcher.has_locators() {
+            return Err(crate::runtime::errors::LeibnizError::runtime(
+                "armed tick events cannot be combined with propagation event \
+                 locators on the same lane",
+            ));
+        }
+
+        let options = armed.options();
+        let mut segments: Vec<IntegrationSegment> = Vec::new();
+        let mut seg_start_state = self.current_state.clone();
+        let mut seg_start_time = self.current_time_s;
+        let mut armed_active = true;
+        loop {
+            if !armed_active {
+                // Armed set exhausted: finish the tick through the shared
+                // event-free coast (dense output on the segment grid; the
+                // dispatcher has no locators here).
+                let outcome = coast_to(
+                    self.dynamics.model.as_ref(),
+                    &seg_start_state,
+                    seg_start_time,
+                    target_time_s,
+                    &self.requested_t_eval,
+                    self.integrator,
+                    self.steps_per_segment,
+                    &self.dispatcher,
+                    &mut self.builder,
+                    &mut self.next_segment_index,
+                )?;
+                if let Some(result) = outcome.result.clone() {
+                    segments.push(IntegrationSegment {
+                        result,
+                        segment_index: segments.len(),
+                        is_burn_segment: false,
+                    });
+                }
+                // The tick is complete at the coast's final state
+                // (arrived_time == target: this lane has no locators).
+                seg_start_state = outcome.final_state;
+                break;
+            }
+
+            // Armed sub-segment: the integrator's built-in event detection
+            // refines the first falling crossing to the caller's xtol. With
+            // an event armed the integrator records per-step dense history;
+            // on a terminal hit the last row is exactly (t_e, y_e).
+            let segment_t_eval = segment_output_grid(
+                &self.requested_t_eval,
+                seg_start_time,
+                target_time_s,
+                self.steps_per_segment,
+            );
+            let leg = {
+                let mut margin_fn = |t: f64, y: &[f64]| armed.margin(t, y);
+                let mut event = EventFn::Custom(&mut margin_fn);
+                propagate_segment(
+                    self.dynamics.model.as_ref(),
+                    &seg_start_state,
+                    &segment_t_eval,
+                    self.integrator,
+                    Some(&mut event),
+                    &options,
+                )?
+            };
+            let event_hit = leg.event_hit;
+            let event_time = leg.event_time;
+            let event_state = leg.event_state;
+            // Safety hits are lane-dynamics located events, NOT propagation
+            // events: record the rows but scrub the event bookkeeping so the
+            // stitched response never reports a phantom terminal event.
+            let result = crate::dynamics::integrators::IntegrationResult {
+                dim: leg.final_state.len(),
+                times: leg.times,
+                states_flat: leg.states_flat,
+                derivatives_flat: leg.derivatives_flat,
+                internal_times: None,
+                internal_states_flat: None,
+                accepted_steps: leg.accepted_steps,
+                rejected_steps: leg.rejected_steps,
+                event_hit: false,
+                event_time: None,
+                event_state: None,
+                event_edge: None,
+                event_value: None,
+            };
+            self.builder.push_segment(IntegrationSegment {
+                result: result.clone(),
+                segment_index: self.next_segment_index,
+                is_burn_segment: false,
+            });
+            self.next_segment_index += 1;
+            segments.push(IntegrationSegment {
+                result,
+                segment_index: segments.len(),
+                is_burn_segment: false,
+            });
+
+            if event_hit {
+                let t_e = event_time.ok_or_else(|| {
+                    crate::runtime::errors::LeibnizError::validation(
+                        "armed tick event hit without a refined event time",
+                    )
+                })?;
+                let y_e = event_state.ok_or_else(|| {
+                    crate::runtime::errors::LeibnizError::validation(
+                        "armed tick event hit without a refined event state",
+                    )
+                })?;
+                armed_active = armed.on_event(t_e, &y_e)?;
+                seg_start_state = y_e;
+                seg_start_time = t_e;
+                if target_time_s - t_e <= 1.0e-12 {
+                    // Degenerate: the hit refined to the tick boundary itself;
+                    // the tick is already complete at the event state.
+                    break;
+                }
+            } else {
+                // No crossing: the tick is complete at the segment's final
+                // state (the integrator lands exactly on target_time_s).
+                seg_start_state = leg.final_state;
+                break;
+            }
+        }
+
+        let merged = stitch_for_interval(&segments)?;
+        let mut final_state = seg_start_state;
+        if let Some(layout) = self.rigid_body_layout {
+            // Frozen per-tick handoff hook (identical to the unarmed
+            // live-input coast): renormalize the quaternion block of the
+            // handoff state only; recorded dense rows stay raw.
+            renormalize_rigid_body_handoff(&mut final_state, layout)?;
+        }
+        Ok(CoastToResult {
+            final_state,
+            arrived_time: target_time_s,
+            terminal_hit: false,
+            result: Some(merged),
         })
     }
 
@@ -1422,6 +1679,16 @@ fn stitch_for_diagnostics(
     segments: &[super::response::IntegrationSegment],
 ) -> Option<crate::dynamics::integrators::IntegrationResult> {
     super::response::stitch_integration_segments(segments).ok()
+}
+
+/// Merge armed-coast sub-segments into ONE dense interval result covering the
+/// full tick span: times/states/derivatives concatenated with duplicated seam
+/// rows collapsed (each sub-segment starts exactly at the previous refined
+/// event row). K4 lane-dynamics safety arming.
+fn stitch_for_interval(
+    segments: &[super::response::IntegrationSegment],
+) -> LeibnizResult<crate::dynamics::integrators::IntegrationResult> {
+    super::response::stitch_integration_segments(segments)
 }
 
 // ── Coast helper ────────────────────────────────────────────────────────────
@@ -3837,6 +4104,341 @@ mod rigid_body_m3_tests {
             response.trajectory.times(),
             &[0.0, 60.0],
             "the overridden lane must land on the requested grid"
+        );
+    }
+}
+
+/// K4 armed-tick-event tests: the lane-dynamics safety-arming seam
+/// (`ArmedTickEventSource` + `advance_interval_to_armed`) — refined hit
+/// location, per-hit re-arming with seamless interval restitching, unarmed
+/// parity, and the batch-lane rejection.
+#[cfg(test)]
+mod armed_tick_event_k4_tests {
+    use super::{ArmedTickEventSource, PropagationLaneRuntime, PropagationService};
+    use crate::{
+        dynamics::{
+            integrators::{IntegratorConfig, IntegratorMethod},
+            maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
+            propagation::{
+                DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
+                PropagationRequest,
+            },
+        },
+        environment::bodies::BodyRegistry,
+        mission::{
+            scenario::{BodyId, DynamicsSpec, ScenarioSpec},
+            spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
+        },
+        runtime::{
+            context::Context,
+            errors::{LeibnizError, LeibnizResult},
+            validation::Validated,
+        },
+    };
+
+    const R0_KM: f64 = 7_000.0;
+    const TICK_END_S: f64 = 60.0;
+
+    struct StubSpice;
+
+    impl crate::environment::spice::SpiceBackend for StubSpice {
+        fn load_kernels(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+
+        fn validate_body_fixed_frame(&self, body_name: &str) -> LeibnizResult<String> {
+            Ok(format!("IAU_{}", body_name.to_ascii_uppercase()))
+        }
+
+        fn pxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 3]; 3]> {
+            Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        }
+
+        fn sxform(
+            &self,
+            _from_frame: &str,
+            _to_frame: &str,
+            _et: f64,
+        ) -> LeibnizResult<[[f64; 6]; 6]> {
+            let mut identity = [[0.0; 6]; 6];
+            for (index, row) in identity.iter_mut().enumerate() {
+                row[index] = 1.0;
+            }
+            Ok(identity)
+        }
+
+        fn spkezr(
+            &self,
+            _target: &str,
+            _et: f64,
+            _frame: &str,
+            _abcorr: &str,
+            _observer: &str,
+        ) -> LeibnizResult<[f64; 6]> {
+            Ok([0.0; 6])
+        }
+    }
+
+    fn context() -> Context<'static> {
+        let spice: &'static StubSpice = Box::leak(Box::new(StubSpice));
+        let bodies: &'static BodyRegistry =
+            Box::leak(Box::new(BodyRegistry::default_solar_system()));
+        Context::new(spice, bodies)
+    }
+
+    fn earth_mu_km3_s2() -> f64 {
+        BodyRegistry::default_solar_system()
+            .get("earth")
+            .expect("earth should exist in the default catalog")
+            .mu_km3_s2
+    }
+
+    fn earth_scenario() -> Validated<ScenarioSpec> {
+        ScenarioSpec::new(
+            DynamicsSpec::TwoBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![BodyId::new("earth").expect("body id should build")],
+            Vec::new(),
+        )
+        .expect("scenario should build")
+    }
+
+    fn dop853() -> IntegratorConfig {
+        IntegratorConfig {
+            method: IntegratorMethod::Dop853,
+            order: 4,
+            rtol: 1.0e-12,
+            atol: 1.0e-13,
+            max_step: 1.0e6,
+            min_step: 1.0e-12,
+            max_steps: 1_000_000,
+        }
+    }
+
+    fn circular_request(maneuver_plan: ManeuverPlan) -> PropagationRequest {
+        let spacecraft = Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+                .expect("physical properties should build"),
+        )
+        .expect("spacecraft should build");
+        let circular_speed = (earth_mu_km3_s2() / R0_KM).sqrt();
+        let state = SpacecraftState::translational(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            [R0_KM, 0.0, 0.0],
+            [0.0, circular_speed, 0.0],
+        )
+        .expect("translational state should build");
+        let options = PropagationOptions::new(
+            vec![0.0, TICK_END_S],
+            dop853(),
+            NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+            DiagnosticsOptions::default(),
+        )
+        .expect("options should build");
+        PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            earth_scenario(),
+            spacecraft,
+            state,
+            options,
+            maneuver_plan,
+        )
+        .expect("request should build")
+    }
+
+    fn lane_runtime(maneuver_plan: ManeuverPlan) -> PropagationLaneRuntime {
+        let prepared =
+            PropagationService::prepare_with_context(circular_request(maneuver_plan), context())
+                .expect("prepare should succeed");
+        PropagationLaneRuntime::new(prepared)
+    }
+
+    /// Armed source over min(x - threshold_i): each hit fires the currently
+    /// largest threshold (the least margin) and disarms it, mirroring the
+    /// frozen per-hit disarm rule.
+    struct XThresholdArmedSource {
+        thresholds: Vec<f64>,
+        hits: Vec<(f64, Vec<f64>)>,
+    }
+
+    impl ArmedTickEventSource for XThresholdArmedSource {
+        fn options(&self) -> EventOptions {
+            // Frozen safety-event numerics.
+            EventOptions {
+                direction: -1,
+                terminal: true,
+                xtol: 1.0e-9,
+                gtol: 1.0e-12,
+            }
+        }
+
+        fn margin(&mut self, _t: f64, y: &[f64]) -> LeibnizResult<f64> {
+            Ok(self
+                .thresholds
+                .iter()
+                .map(|threshold| y[0] - threshold)
+                .fold(f64::INFINITY, f64::min))
+        }
+
+        fn on_event(&mut self, t_e: f64, y_e: &[f64]) -> LeibnizResult<bool> {
+            self.hits.push((t_e, y_e.to_vec()));
+            let (fired, _) = self
+                .thresholds
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .ok_or_else(|| LeibnizError::validation("hit with no armed thresholds"))?;
+            self.thresholds.remove(fired);
+            Ok(!self.thresholds.is_empty())
+        }
+    }
+
+    /// Analytic falling-crossing time of `x(t) = R0 cos(n t)` through `x = c`.
+    fn analytic_crossing_s(threshold_km: f64) -> f64 {
+        let n = (earth_mu_km3_s2() / (R0_KM * R0_KM * R0_KM)).sqrt();
+        (threshold_km / R0_KM).acos() / n
+    }
+
+    #[test]
+    fn armed_tick_event_refines_hits_disarms_per_hit_and_restitches_the_interval() {
+        let mut runtime = lane_runtime(ManeuverPlan::default());
+        let seed = runtime
+            .advance_to(0.0)
+            .expect("t0 advance succeeds")
+            .expect("t0 sample emits");
+        assert_eq!(seed.time_s, 0.0);
+
+        let mut source = XThresholdArmedSource {
+            thresholds: vec![6_995.0, 6_990.0],
+            hits: Vec::new(),
+        };
+        let interval = runtime
+            .advance_interval_to_armed(TICK_END_S, &mut source)
+            .expect("armed interval advance succeeds")
+            .expect("interval is staged");
+
+        // Two hits, in falling-threshold order, refined to the analytic
+        // crossing times of the circular orbit.
+        assert_eq!(source.hits.len(), 2, "both armed thresholds must fire");
+        let (t_first, y_first) = &source.hits[0];
+        let (t_second, y_second) = &source.hits[1];
+        assert!(
+            (t_first - analytic_crossing_s(6_995.0)).abs() < 1.0e-6,
+            "first hit at {t_first} s vs analytic {} s",
+            analytic_crossing_s(6_995.0)
+        );
+        assert!(
+            (t_second - analytic_crossing_s(6_990.0)).abs() < 1.0e-6,
+            "second hit at {t_second} s vs analytic {} s",
+            analytic_crossing_s(6_990.0)
+        );
+        // Refined event states sit on the switching surface (xtol 1e-9 s at
+        // ~7.5 km/s sweeps ~1e-8 km).
+        assert!((y_first[0] - 6_995.0).abs() < 1.0e-6);
+        assert!((y_second[0] - 6_990.0).abs() < 1.0e-6);
+
+        // The merged interval densely covers the whole tick with strictly
+        // monotonic rows (no duplicated seam rows) and contains the exact
+        // refined event rows.
+        assert_eq!(interval.start_time_s, 0.0);
+        assert_eq!(interval.end_time_s, TICK_END_S);
+        let times = interval.trajectory.times();
+        assert_eq!(times.first().copied(), Some(0.0));
+        assert_eq!(times.last().copied(), Some(TICK_END_S));
+        assert!(
+            times.windows(2).all(|pair| pair[1] > pair[0]),
+            "merged interval rows must be strictly increasing"
+        );
+        for (t_hit, _) in &source.hits {
+            assert!(
+                times.iter().any(|t| (t - t_hit).abs() <= 1.0e-12),
+                "merged interval must contain the refined event row at {t_hit} s"
+            );
+        }
+
+        // The buffered boundary sample emits at exactly the caller's tick-end
+        // expression (advisory 3: anchored grid times are bit-identical).
+        let boundary = runtime
+            .advance_to(TICK_END_S)
+            .expect("boundary advance succeeds")
+            .expect("boundary sample emits");
+        assert_eq!(boundary.time_s, TICK_END_S);
+    }
+
+    #[test]
+    fn armed_tick_event_without_crossing_matches_the_unarmed_coast() {
+        let mut armed_runtime = lane_runtime(ManeuverPlan::default());
+        let mut unarmed_runtime = lane_runtime(ManeuverPlan::default());
+        armed_runtime.advance_to(0.0).expect("t0 advance succeeds");
+        unarmed_runtime
+            .advance_to(0.0)
+            .expect("t0 advance succeeds");
+
+        // x(60 s) ~ 6985.4 km stays far above 6900 km: no crossing.
+        let mut source = XThresholdArmedSource {
+            thresholds: vec![6_900.0],
+            hits: Vec::new(),
+        };
+        let armed_interval = armed_runtime
+            .advance_interval_to_armed(TICK_END_S, &mut source)
+            .expect("armed interval advance succeeds")
+            .expect("interval is staged");
+        let unarmed_interval = unarmed_runtime
+            .advance_interval_to(TICK_END_S)
+            .expect("unarmed interval advance succeeds")
+            .expect("interval is staged");
+        assert!(source.hits.is_empty(), "no crossing must be located");
+        assert_eq!(armed_interval.start_time_s, unarmed_interval.start_time_s);
+        assert_eq!(armed_interval.end_time_s, unarmed_interval.end_time_s);
+
+        let armed_boundary = armed_runtime
+            .advance_to(TICK_END_S)
+            .expect("boundary advance succeeds")
+            .expect("boundary sample emits");
+        let unarmed_boundary = unarmed_runtime
+            .advance_to(TICK_END_S)
+            .expect("boundary advance succeeds")
+            .expect("boundary sample emits");
+        let armed_state = armed_boundary.state.to_state_vector();
+        let unarmed_state = unarmed_boundary.state.to_state_vector();
+        assert_eq!(armed_state.len(), unarmed_state.len());
+        for (a, b) in armed_state.iter().zip(unarmed_state.iter()) {
+            assert!(
+                (a - b).abs() <= 1.0e-9,
+                "armed no-hit coast must match the unarmed coast ({a} vs {b})"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_lanes_reject_armed_tick_events() {
+        let plan = ManeuverPlan::new(vec![ManeuverCommand::Impulsive(ImpulsiveBurnSpec::new(
+            10.0,
+            [0.0, 0.001, 0.0],
+        ))])
+        .expect("maneuver plan should validate")
+        .into_inner();
+        let mut runtime = lane_runtime(plan);
+        runtime.advance_to(0.0).expect("t0 advance succeeds");
+
+        let mut source = XThresholdArmedSource {
+            thresholds: vec![6_995.0],
+            hits: Vec::new(),
+        };
+        let err = runtime
+            .advance_interval_to_armed(TICK_END_S, &mut source)
+            .expect_err("batch lanes must reject armed tick events");
+        assert!(
+            err.to_string()
+                .contains("batch propagation lanes cannot arm in-segment tick events"),
+            "unexpected error: {err}"
         );
     }
 }

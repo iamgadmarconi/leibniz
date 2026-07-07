@@ -23,11 +23,12 @@ pub use comms::SimulationRunCommsAdapter;
 pub use kernel::{
     ActuatorCommandSample, ClockPlan, ComponentCadence, ComponentContract, ComponentKind,
     ComponentOutput, ComponentState, ComponentStateSample, ComponentStateValue,
-    CrossObjectStateRead, ObjectStateSample, ObjectStateSnapshot, ObjectStateStore,
-    SimulationComponent, SimulationKernel, SimulationPhase, SimulationStateSnapshot,
-    SimulationTick, SimulationTickContext, SpacecraftLane, StateChannel, StateKey, StateProvenance,
-    StateReadDependency, StateReadTiming, StateRecord, StateRecordMetadata, StateUnitOfWork,
-    StateValue, TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
+    CrossObjectStateRead, EventArmingSample, LocatedEventSample, ObjectStateSample,
+    ObjectStateSnapshot, ObjectStateStore, SimulationComponent, SimulationKernel, SimulationPhase,
+    SimulationStateSnapshot, SimulationTick, SimulationTickContext, SpacecraftLane, StateChannel,
+    StateKey, StateProvenance, StateReadDependency, StateReadTiming, StateRecord,
+    StateRecordMetadata, StateUnitOfWork, StateValue, TrajectoryInterval, TrajectorySample,
+    TranslationalCommandSample,
 };
 pub use lane_dynamics::{LaneDynamicsModel, LaneDynamicsSpec};
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};

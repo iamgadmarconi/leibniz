@@ -32,6 +32,9 @@ pub enum LaneDynamicsModel {
     Scenario,
     /// Coupled truth: two-body translational base at this mu, wrapped by the
     /// rigid-body decorator when the initial state is a coupled rigid body.
+    /// K4: this is also the RPO chaser truth — a chaser lane is a normal
+    /// live-input `two_body(mu)` + rigid-body dynamics lane whose safety
+    /// events are located in-segment by the dynamics component.
     TwoBody { mu_km3_s2: f64 },
     /// Analytic translational reference orbit + integrated attitude
     /// (attitude-only rigid-body truth).

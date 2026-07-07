@@ -5,9 +5,9 @@ use std::sync::Arc;
 use super::{
     component::{ComponentContract, SimulationTick, StateChannel},
     state::{
-        ActuatorCommandSample, ComponentOutput, ComponentState, ObjectStateSample,
-        ObjectStateStore, StateKey, StateProvenance, StateValue, TrajectoryInterval,
-        TrajectorySample, TranslationalCommandSample,
+        ActuatorCommandSample, ComponentOutput, ComponentState, EventArmingSample,
+        LocatedEventSample, ObjectStateSample, ObjectStateStore, StateKey, StateProvenance,
+        StateValue, TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
     },
 };
 use crate::{
@@ -46,7 +46,165 @@ impl StateWrite {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::component::{ComponentCadence, ComponentKind, SimulationPhase},
+        *,
+    };
+
+    fn contract_with_writes(id: &str, writes: Vec<StateChannel>) -> ComponentContract {
+        ComponentContract::new(
+            id,
+            ComponentKind::Trajectory,
+            SimulationPhase::Guidance,
+            ComponentCadence::ControlTick {
+                dt_s: 1.0,
+                tick_count: 4,
+            },
+            Vec::new(),
+            writes,
+        )
+    }
+
+    #[test]
+    fn located_event_samples_commit_and_survive_the_snapshot() {
+        let contract = contract_with_writes("dynamics", vec![StateChannel::Events]);
+        let mut state = ObjectStateStore::default();
+
+        let mut writes = StateUnitOfWork::new();
+        writes.put_located_event_sample(
+            2,
+            2.375,
+            0,
+            "koz[0]".to_string(),
+            -1.5e-4,
+            vec![1.0, 2.0, 3.0],
+        );
+        writes.put_located_event_sample(
+            2,
+            2.5,
+            1,
+            "corridor[1]".to_string(),
+            0.0,
+            vec![4.0, 5.0, 6.0],
+        );
+        writes
+            .commit_from_component(
+                &mut state,
+                &contract,
+                Some(SimulationTick {
+                    index: 2,
+                    time_s: 2.0,
+                }),
+            )
+            .expect("declared Events write should commit");
+
+        let samples = state.located_event_samples();
+        assert_eq!(samples.len(), 2, "append-ordered full history");
+        assert_eq!(samples[0].tick_index, 2);
+        assert_eq!(samples[0].time_s, 2.375);
+        assert_eq!(samples[0].event_index, 0);
+        assert_eq!(samples[0].event_id, "koz[0]");
+        assert_eq!(samples[0].value, -1.5e-4);
+        assert_eq!(samples[0].state_flat, vec![1.0, 2.0, 3.0]);
+        assert_eq!(samples[1].event_id, "corridor[1]");
+
+        let snapshot = state.snapshot_latest();
+        let snapshot_samples = snapshot.located_event_samples();
+        assert_eq!(
+            snapshot_samples.len(),
+            2,
+            "full event history must survive the per-phase snapshot clone"
+        );
+        assert_eq!(snapshot_samples[0].event_id, "koz[0]");
+        assert_eq!(snapshot_samples[1].state_flat, vec![4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn located_event_commit_requires_a_declared_events_write() {
+        let contract = contract_with_writes("fsw", vec![StateChannel::Actuation]);
+        let mut state = ObjectStateStore::default();
+
+        let mut writes = StateUnitOfWork::new();
+        writes.put_located_event_sample(0, 0.5, 0, "koz[0]".to_string(), 0.0, vec![1.0]);
+        let err = writes
+            .commit_from_component(&mut state, &contract, None)
+            .expect_err("undeclared Events write must be rejected");
+
+        assert!(
+            err.to_string()
+                .contains("attempted to write undeclared state channel 'events'"),
+            "unexpected error: {err}"
+        );
+        assert!(state.located_event_samples().is_empty());
+    }
+
+    #[test]
+    fn event_arming_samples_commit_and_survive_the_snapshot() {
+        let contract = contract_with_writes("rpo", vec![StateChannel::Actuation]);
+        let mut state = ObjectStateStore::default();
+
+        let mut writes = StateUnitOfWork::new();
+        writes.put_event_arming_sample("rpo".to_string(), 0, 0.0, vec![0, 2]);
+        writes
+            .commit_from_component(
+                &mut state,
+                &contract,
+                Some(SimulationTick {
+                    index: 0,
+                    time_s: 0.0,
+                }),
+            )
+            .expect("declared Actuation write should commit");
+
+        let mut writes = StateUnitOfWork::new();
+        writes.put_event_arming_sample("rpo".to_string(), 1, 1.0, vec![2]);
+        writes
+            .commit_from_component(
+                &mut state,
+                &contract,
+                Some(SimulationTick {
+                    index: 1,
+                    time_s: 1.0,
+                }),
+            )
+            .expect("declared Actuation write should commit");
+
+        let latest = state
+            .latest_event_arming_sample("rpo")
+            .expect("latest arming sample");
+        assert_eq!(latest.source_component, "rpo");
+        assert_eq!(latest.tick_index, 1);
+        assert_eq!(latest.time_s, 1.0);
+        assert_eq!(latest.armed_indices, vec![2]);
+        assert!(state.latest_event_arming_sample("other").is_none());
+
+        let snapshot = state.snapshot_latest();
+        let snapshot_latest = snapshot
+            .latest_event_arming_sample("rpo")
+            .expect("arming sample must survive the per-phase snapshot clone");
+        assert_eq!(snapshot_latest.tick_index, 1);
+        assert_eq!(snapshot_latest.armed_indices, vec![2]);
+        assert!(snapshot.latest_event_arming_sample("other").is_none());
+    }
+
+    #[test]
+    fn event_arming_commit_requires_a_declared_actuation_write() {
+        let contract = contract_with_writes("rpo", vec![StateChannel::Events]);
+        let mut state = ObjectStateStore::default();
+
+        let mut writes = StateUnitOfWork::new();
+        writes.put_event_arming_sample("rpo".to_string(), 0, 0.0, vec![0]);
+        let err = writes
+            .commit_from_component(&mut state, &contract, None)
+            .expect_err("undeclared Actuation write must be rejected");
+
+        assert!(
+            err.to_string()
+                .contains("attempted to write undeclared state channel 'actuation'"),
+            "unexpected error: {err}"
+        );
+        assert!(state.latest_event_arming_sample("rpo").is_none());
+    }
 
     #[test]
     fn commit_rejects_mismatched_key_and_value_channels() {
@@ -223,6 +381,57 @@ impl StateUnitOfWork {
                     time_s,
                     command,
                     resolved_delta_v_inertial_km_s,
+                },
+            ),
+        );
+    }
+
+    /// Stage one sub-tick event located by the lane dynamics component
+    /// (StateChannel::Events; the committing contract must declare an Events
+    /// write).
+    pub fn put_located_event_sample(
+        &mut self,
+        tick_index: usize,
+        time_s: f64,
+        event_index: usize,
+        event_id: String,
+        value: f64,
+        state_flat: Vec<f64>,
+    ) {
+        self.put_channel(
+            StateKey::located_event(),
+            StateValue::new(
+                StateChannel::Events,
+                LocatedEventSample {
+                    tick_index,
+                    time_s,
+                    event_index,
+                    event_id,
+                    value,
+                    state_flat,
+                },
+            ),
+        );
+    }
+
+    /// Stage one per-tick event-arming declaration (StateChannel::Actuation;
+    /// the committing contract must declare an Actuation write).
+    pub fn put_event_arming_sample(
+        &mut self,
+        source_component: String,
+        tick_index: usize,
+        time_s: f64,
+        armed_indices: Vec<usize>,
+    ) {
+        self.put_channel(
+            StateKey::event_arming(source_component.clone()),
+            StateValue::new(
+                StateChannel::Actuation,
+                EventArmingSample {
+                    source_component,
+                    tick_index,
+                    time_s,
+                    armed_indices,
                 },
             ),
         );

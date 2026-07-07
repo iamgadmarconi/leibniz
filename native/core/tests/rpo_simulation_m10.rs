@@ -5,6 +5,19 @@
 //! negative), RCS finite-burn trajectory dispersion under attitude error,
 //! budget accounting with finite burns, the noisy-nav closed loop, the
 //! M9 default-compatibility guard, and the M10 request validation gates.
+//!
+//! K4 CUTOVER DELTA RECORD (vs pre-K4 baseline f1b7b3d3): after moving the
+//! RPO chaser truth onto the lane dynamics runtime and re-arming safety
+//! events on the propagation EventDispatcher, this file was left
+//! byte-untouched and every pin passed unchanged — i.e. |Δt_violation_s| = 0
+//! and |Δtotal_dv| = 0 at pin resolution for the KOZ-terminate,
+//! rate-envelope, passive-screen, Impulsive, and RcsFinite cases. The
+//! envelope/screen exit epochs are bit-pinned to the CONTROL_DT_S tick grid
+//! (tick-boundary policy dispatch is grid-exact by construction); the
+//! KOZ-terminate case pins the refined epoch via the 1e-5 km sphere-range
+//! invariant (|range - KOZ_RADIUS_KM| < 1e-5 km at t_violation_s), not an
+//! absolute epoch, and the armed-event refinement under the frozen
+//! SAFETY_EVENT_XTOL_S/GTOL options satisfies it identically.
 
 use native_core::{
     adcs::{

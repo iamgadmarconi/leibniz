@@ -23,8 +23,8 @@ use native_core::{
         AocsComponentRunRequest, AocsEnvironmentSpec, BdotConfig, CmgSteeringConfig,
         ControllerConfig, EclipseSpec, EstimatorConfig, GuidanceModeConfig, InitialAttitude,
         LqrConfig, MekfConfig, ModeTimeline, ModeTimelineEntry, MomentumManagerConfig, PdGains,
-        PidGains, RcsDesatConfig, ScriptedControllerConfig, ScriptedOutputKind, SensorSuiteSpec,
-        SlewConfig, SunModelSpec, WheelAllocatorConfig,
+        PidGains, RcsDesatConfig, ScriptedControllerConfig, ScriptedOutputKind, SlewConfig,
+        SunModelSpec, WheelAllocatorConfig,
     },
     dynamics::attitude::{ReferenceOrbit, torques::TorqueModelConfig},
     environment::{eclipse::EclipseModel, magnetics::MagneticFieldConfig},
@@ -1246,7 +1246,7 @@ pub(crate) fn controller_into_core(
 
 /// The common FSW-block lowering shared by the ADCS component
 /// ([`adcs_spacecraft_config_from_dto`]) and RPO component
-/// (`rpo::rpo_request_from_dto`): everything on the FSW surface EXCEPT the
+/// (`rpo::rpo_spacecraft_config_from_dto`): everything on the FSW surface EXCEPT the
 /// guidance timeline (which is ADCS-only — RPO drives per-phase attitude
 /// modes off the phases).
 pub(crate) type FswCommonConfig = (
@@ -1319,63 +1319,6 @@ pub(crate) fn fsw_common_into_core(
         cmg_steering,
         momentum_manager,
     ))
-}
-
-/// Enforce the magnetorquer / truth-side-field pairing rule shared by both
-/// schemas and lower the field. Magnetorquers physically actuate against a
-/// truth-side field, so the field is required exactly when magnetorquers
-/// are declared. `attitude_label` / `field_label` name the two blocks in
-/// the message (e.g. `spacecraft.attitude` / `truth_magnetic_field` for
-/// ADCS, prefixed with `chaser.` for RPO); `field_path` is the JSON pointer
-/// every failure is pinned to.
-pub(crate) fn magnetorquer_field_pairing_check(
-    has_magnetorquers: bool,
-    field: Option<&MagneticFieldDto>,
-    attitude_label: &str,
-    field_label: &str,
-    field_path: &str,
-) -> Result<Option<MagneticFieldConfig>, CliError> {
-    if has_magnetorquers && field.is_none() {
-        return Err(CliError::validation(format!(
-            "{attitude_label} declares magnetorquers but {field_label} is \
-             absent — magnetorquers actuate against a truth-side field model"
-        ))
-        .at(field_path));
-    }
-    if !has_magnetorquers && field.is_some() {
-        return Err(CliError::validation(format!(
-            "{field_label} is declared but {attitude_label} has no \
-             magnetorquers — drop the field or declare magnetorquer specs"
-        ))
-        .at(field_path));
-    }
-    match field {
-        None => Ok(None),
-        Some(field) => {
-            let config = magnetic_field_into_core(field);
-            config
-                .validate()
-                .map_err(|e| CliError::from(e).at(field_path))?;
-            Ok(Some(config))
-        }
-    }
-}
-
-/// Assemble the [`SensorSuiteSpec`] from an attitude subsystem DTO, lowering
-/// each sensor list through its core constructor at `path`. Shared by both
-/// simulation schemas (hardware specs are re-validated here; suite-level
-/// rules re-run in the core request validation).
-pub(crate) fn sensor_suite_into_core(
-    dto: &AttitudeSubsystemDto,
-    path: &str,
-) -> Result<SensorSuiteSpec, CliError> {
-    Ok(SensorSuiteSpec {
-        gyros: gyros_into_core(&dto.gyros, path)?,
-        star_trackers: star_trackers_into_core(&dto.star_trackers, path)?,
-        magnetometers: magnetometers_into_core(&dto.magnetometers, path)?,
-        sun_sensors: sun_sensors_into_core(&dto.sun_sensors, path)?,
-        orbit: dto.orbit_knowledge.as_ref().map(orbit_knowledge_into_core),
-    })
 }
 
 /// Enforce the shared reaction-wheel / CMG `u8` count ceiling

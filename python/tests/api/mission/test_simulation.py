@@ -133,37 +133,17 @@ _ATTITUDE_ONLY_ADCS_DYNAMICS = {
 }
 
 
+# The K4 RPO component spec is FSW/guidance/safety-only; chaser hardware and
+# absolute initial state live on the parent object, and chaser truth (coupled
+# two-body base, torques) is a lane property passed via
+# ``add_spacecraft(dynamics=...)``.
 def _rpo_sim() -> RpoComponentSpec:
-    attitude = AttitudeSubsystem(
-        mass_properties=MassProperties(
-            inertia_b_kg_m2=[
-                [10.0, 0.0, 0.0],
-                [0.0, 10.0, 0.0],
-                [0.0, 0.0, 8.0],
-            ],
-        ),
-        reaction_wheels=[
-            ReactionWheel("rw-x", [1.0, 0.0, 0.0], 0.2, 50.0, 0.05),
-            ReactionWheel("rw-y", [0.0, 1.0, 0.0], 0.2, 50.0, 0.05),
-            ReactionWheel("rw-z", [0.0, 0.0, 1.0], 0.2, 50.0, 0.05),
-        ],
-    )
     return (
         RpoComponentSpec()
-        .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
-        .initial_state(
-            r0_lvlh_km=[0.0, -0.5, 0.0],
-            v0_lvlh_km_s=[0.0, 0.0, 0.0],
-            q0_bi=[1.0, 0.0, 0.0, 0.0],
-            omega0_b_rad_s=[0.0, 0.0, 0.0],
-        )
         .target(
             mu_km3_s2=MU_EARTH,
-            r0_km=[7000.0, 0.0, 0.0],
-            v0_km_s=[0.0, np.sqrt(MU_EARTH / 7000.0), 0.0],
             attitude=TargetLvlhHold(),
         )
-        .torques([{"type": "gravity_gradient", "mu_km3_s2": MU_EARTH}])
         .fsw(
             control_dt_s=2.0,
             estimator=PerfectNav(),
@@ -364,6 +344,8 @@ class TestSimulationSetup:
         assert rpo_spec["target"]["object_id"] == "target"
         assert "spacecraft" not in rpo_spec["chaser"]
         assert "initial_state" not in rpo_spec["chaser"]
+        assert "torques" not in rpo_spec["chaser"]
+        assert "truth_magnetic_field" not in rpo_spec["chaser"]
         assert "t_start_s" not in rpo_run
         assert rpo_run["tick_count"] == 30
 

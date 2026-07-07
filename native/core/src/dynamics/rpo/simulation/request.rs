@@ -181,14 +181,17 @@ impl RpoTargetConfig {
     }
 }
 
-/// Chaser vehicle configuration: the coupled 6DOF truth spec plus the FSW
-/// stack (mirrors the ADCS component-run request FSW surface) and the
+/// Chaser vehicle configuration: the FSW-side rigid-body geometry plus the
+/// FSW stack (mirrors the ADCS component-run request FSW surface) and the
 /// initial state RELATIVE to the target in target LVLH.
 #[derive(Debug, Clone)]
 pub struct RpoChaserConfig {
-    /// Rigid-body truth dynamics spec: a COUPLED layout (`reference_orbit`
-    /// None); the translational base derives from the target's `mu` and
-    /// the initial relative state.
+    /// FSW-side rigid-body spec: a COUPLED layout (`reference_orbit` None)
+    /// whose mass properties, layout, and actuator suite feed the FSW
+    /// allocator geometry only. K4: truth models are lane properties —
+    /// `torques` is `Vec::new()` by convention and `actuators.magnetic_field`
+    /// is dead FSW-side (the truth field magnetorquers actuate against is a
+    /// lane dynamics property, enforced by the lane's rigid-body spec build).
     pub rigid_body: RigidBodySpec,
     /// Chaser initial position relative to the target, target LVLH, km.
     pub r0_lvlh_km: [f64; 3],
@@ -507,7 +510,10 @@ pub struct RpoComponentRunRequest {
     pub control_dt_s: f64,
     /// Number of control ticks to run.
     pub tick_count: usize,
-    /// Truth-segment integrator configuration.
+    /// Truth-segment integrator configuration (validated here; K4: the
+    /// pure-FSW runtime never integrates — this is consumed by test
+    /// harnesses / lane configuration to build the chaser lane's
+    /// propagation options, mirroring `AocsComponentRunRequest.integrator`).
     pub integrator: IntegratorConfig,
     /// Master determinism seed (all RNG substreams derive from it).
     pub seed: u64,

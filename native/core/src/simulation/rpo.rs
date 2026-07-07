@@ -1,4 +1,15 @@
 //! RPO component configuration for the unified simulation API.
+//!
+//! K4 pure-FSW cutover: the RPO component owns no truth. Chaser truth models
+//! (two-body base, rigid-body layout realization, torques, truth magnetic
+//! field) are lane properties (see [`crate::simulation::lane_dynamics`]); the
+//! RPO component reads the kernel-published `ObjectState`, the lane's dense
+//! `TrajectoryInterval` (gyro sub-tick sensing), the dynamics-located safety
+//! events, and the target lane's trajectory (cross-object), runs the RPO FSW
+//! stack, and stages actuator + translational commands (the resolved
+//! inertial delta-v is the ONLY burn realization channel) plus telemetry.
+//! The component declares [`ComponentObjectStateRole::None`] and never writes
+//! `StateChannel::ObjectState`.
 
 use std::{any::Any, num::NonZeroU32, sync::Arc};
 
@@ -8,13 +19,7 @@ use super::{
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, CrossObjectStateRead,
         ObjectStateStore, SimulationComponent, SimulationPhase, SimulationTickContext,
-        StateChannel, StateUnitOfWork,
-        clock::ClockPlan,
-        compile::ObjectSourceCatalog,
-        dynamics::{
-            ComponentTruthSource, advance_object_state_driven_runtime,
-            finish_object_state_driven_runtime, object_state_reads_for_truth_source,
-        },
+        StateChannel, StateUnitOfWork, clock::ClockPlan, compile::ObjectSourceCatalog,
     },
 };
 use crate::{
@@ -23,17 +28,16 @@ use crate::{
         MomentumManagerConfig, SensorSuiteSpec, SlewConfig, WheelAllocatorConfig,
     },
     dynamics::{
-        attitude::{ActuatorSuiteSpec, RigidBodySpec, torques::TorqueModelConfig},
+        attitude::{ActuatorSuiteSpec, RigidBodySpec},
         integrators::IntegratorConfig,
         rpo::{
             RelativeNavConfig, RelativeState, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
             RpoComponentRunRequest, RpoDockingConfig, RpoPhaseSpec, RpoTargetAttitudeConfig,
             RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode, TargetAttitudeSource,
-            TrajectoryTargetEphemeris,
-            simulation::{RpoComponentCompiler, RpoLaneRuntime},
+            TrajectoryTargetEphemeris, ViolationPolicy,
+            simulation::{RpoComponentCompiler, RpoFswRuntime},
         },
     },
-    environment::magnetics::MagneticFieldConfig,
     mission::spacecraft::{DockingPort, Spacecraft, SpacecraftState, TimeTag},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
@@ -98,12 +102,14 @@ impl RpoTargetSource {
 }
 
 /// RPO component behavior that is compiled from canonical spacecraft objects.
+///
+/// K4 frozen field set: FSW, guidance, and safety configuration only. Truth
+/// models (coupled two-body base, torques, truth magnetic field) are lane
+/// properties and no longer live here.
 #[derive(Debug, Clone)]
 pub struct RpoSpacecraftConfig {
     /// Target source resolved from the simulation object catalog.
     pub target: RpoTargetSource,
-    /// Environmental torque models applied by chaser rigid-body truth dynamics.
-    pub torques: Vec<TorqueModelConfig>,
     /// Declarative RPO phases, in order.
     pub phases: Vec<RpoPhaseSpec>,
     /// Run-level abort policy.
@@ -126,8 +132,6 @@ pub struct RpoSpacecraftConfig {
     pub estimator: EstimatorConfig,
     /// FSW-side AOCS environment model.
     pub environment: AocsEnvironmentSpec,
-    /// Truth-side magnetic field physically seen by magnetorquers.
-    pub truth_magnetic_field: Option<MagneticFieldConfig>,
     /// Attitude controller configuration.
     pub controller: ControllerConfig,
     /// Wheel torque allocator configuration.
@@ -145,9 +149,6 @@ pub struct RpoSpacecraftConfig {
 impl RpoSpacecraftConfig {
     fn validate(&self) -> LeibnizResult<()> {
         self.target.validate()?;
-        for torque in &self.torques {
-            torque.validate()?;
-        }
         if !self.control_dt_s.is_finite() || self.control_dt_s <= 0.0 {
             return Err(LeibnizError::validation(
                 "RPO component control_dt_s must be finite and positive",
@@ -166,9 +167,6 @@ impl RpoSpacecraftConfig {
         self.burn_model.validate()?;
         self.estimator.validate()?;
         self.environment.validate()?;
-        if let Some(field) = &self.truth_magnetic_field {
-            field.validate()?;
-        }
         self.controller.validate()?;
         self.allocator.validate()?;
         if let Some(slew) = &self.slew {
@@ -330,22 +328,14 @@ impl RpoSpacecraftConfig {
             ));
         }
 
-        let magnetic_field = match (
-            attitude.magnetorquers().is_empty(),
-            self.truth_magnetic_field,
-        ) {
-            (true, None) => None,
-            (true, Some(_)) => {
-                return Err(LeibnizError::validation(
-                    "RPO truth_magnetic_field requires chaser spacecraft.attitude.magnetorquers",
-                ));
-            }
-            (false, field) => field,
-        };
+        // FSW actuator suite: the RPO allocator chain reads the actuator
+        // geometry only. The truth-side magnetic field magnetorquers actuate
+        // against is a lane property (enforced by the lane dynamics
+        // rigid-body spec build), so the FSW suite carries no field.
         let actuators = ActuatorSuiteSpec {
             reaction_wheels: attitude.reaction_wheels().to_vec(),
             magnetorquers: attitude.magnetorquers().to_vec(),
-            magnetic_field,
+            magnetic_field: None,
             cmgs: attitude.cmgs().to_vec(),
             rcs: chaser_spacecraft.propulsion().cloned(),
         };
@@ -361,7 +351,9 @@ impl RpoSpacecraftConfig {
             rigid_body: RigidBodySpec {
                 mass_properties: attitude.mass_properties().clone(),
                 layout,
-                torques: self.torques.clone(),
+                // Torques are lane properties consumed by the dynamics
+                // component only; the FSW request carries none.
+                torques: Vec::new(),
                 reference_orbit: None,
                 actuators: Some(actuators),
             },
@@ -381,6 +373,14 @@ impl RpoSpacecraftConfig {
             momentum_manager: self.momentum_manager.clone(),
         })
     }
+}
+
+/// Safety-event arming contract handed from an RPO blueprint to its lane's
+/// dynamics component at compile time (K4).
+#[derive(Debug, Clone)]
+pub(crate) struct RpoDynamicsSafetyArming {
+    pub(crate) target_object_id: String,
+    pub(crate) safety: SafetyConfig,
 }
 
 /// RPO component configuration accepted by the unified simulation API.
@@ -428,6 +428,24 @@ impl RpoComponentConfig {
             simulation_start_s,
         )
     }
+
+    /// Some iff at least one safety condition has an armable policy
+    /// (Abort or Terminate; Log never arms — mirrors SafetyMonitor::armed_snapshot).
+    pub(crate) fn dynamics_safety_arming(&self) -> Option<RpoDynamicsSafetyArming> {
+        let armable = self.config.safety.conditions.iter().any(|condition| {
+            matches!(
+                condition.policy(),
+                ViolationPolicy::Abort | ViolationPolicy::Terminate
+            )
+        });
+        if !armable {
+            return None;
+        }
+        Some(RpoDynamicsSafetyArming {
+            target_object_id: self.config.target.object_id().as_str().to_string(),
+            safety: self.config.safety.clone(),
+        })
+    }
 }
 
 impl SpacecraftComponentBlueprint for RpoComponentConfig {
@@ -447,7 +465,8 @@ impl SpacecraftComponentBlueprint for RpoComponentConfig {
     }
 
     fn object_state_role(&self) -> ComponentObjectStateRole {
-        ComponentObjectStateRole::InternalFallback
+        // K4: the RPO component reads truth and never writes ObjectState.
+        ComponentObjectStateRole::None
     }
 
     fn command_outputs(&self) -> ComponentCommandOutputs {
@@ -485,12 +504,13 @@ fn validate_rpo_state_time(
 
 pub(in crate::simulation) struct RpoComponent {
     contract: ComponentContract,
-    runtime: Option<RpoLaneRuntime>,
+    runtime: Option<RpoFswRuntime>,
     target_object_id: Option<String>,
     target_attitude: Option<TargetAttitudeSource>,
     target_port: Option<DockingPort>,
-    state_template: SpacecraftState,
-    truth_source: ComponentTruthSource,
+    /// Consumed-count cursor over the lane's append-ordered dynamics-located
+    /// event history (`located_event_samples`).
+    located_events_consumed: usize,
 }
 
 impl RpoComponent {
@@ -501,7 +521,6 @@ impl RpoComponent {
         initial_state: &SpacecraftState,
         catalog: &ObjectSourceCatalog,
         clock: &ClockPlan,
-        truth_source: ComponentTruthSource,
     ) -> LeibnizResult<Self> {
         let requirement = config.clock_requirement(clock.t_start_s());
         let target = config
@@ -525,7 +544,7 @@ impl RpoComponent {
         let tick_count = requirement.tick_count();
         let validated = request.validate()?;
         let prepared = RpoComponentCompiler::prepare(validated)?;
-        let runtime = RpoLaneRuntime::new(prepared)?;
+        let runtime = RpoFswRuntime::new(prepared)?;
         // K2: the target's dynamics component runs in the Integrate phase (last),
         // so its interval is no longer same-tick-visible at Guidance. The
         // compile-time seed + one-interval lookahead guarantee the latest
@@ -535,17 +554,24 @@ impl RpoComponent {
             .iter()
             .map(|id| CrossObjectStateRead::new(id.clone(), StateChannel::Trajectory))
             .collect();
-        let mut writes = vec![
+        // K4 pure-FSW contract: reads = the authoritative boundary state, the
+        // own-lane dense interval (gyro sub-tick sensing; exempt from the
+        // same-tick gate because the lane's dynamics component writes it), and
+        // the dynamics-located safety events (passes the local gate because
+        // RPO itself also declares an Events write). Writes never include
+        // ObjectState.
+        let reads = vec![
+            StateChannel::ObjectState,
+            StateChannel::Trajectory,
+            StateChannel::Events,
+        ];
+        let writes = vec![
             StateChannel::Actuation,
             StateChannel::RelativeMotion,
             StateChannel::Maneuver,
             StateChannel::Events,
             StateChannel::Diagnostics,
         ];
-        if truth_source.publishes_object_state() {
-            writes.insert(0, StateChannel::ObjectState);
-        }
-        let reads = object_state_reads_for_truth_source(truth_source);
         let mut contract = ComponentContract::new(
             component_id,
             ComponentKind::Rpo,
@@ -575,8 +601,7 @@ impl RpoComponent {
             target_object_id,
             target_attitude,
             target_port,
-            state_template: initial_state.clone(),
-            truth_source,
+            located_events_consumed: 0,
         })
     }
 
@@ -645,12 +670,30 @@ impl SimulationComponent for RpoComponent {
         context: SimulationTickContext<'_>,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<bool> {
-        let runtime = self.runtime.as_ref().ok_or_else(|| {
-            LeibnizError::runtime("RPO component was executed after it was finalized")
-        })?;
-        if !runtime.has_pending_tick() {
-            return Ok(false);
+        let tick = context.tick();
+        let snapshot = context.local_state();
+
+        // Observe newly-appended dynamics-located safety events FIRST (they
+        // belong to the previous tick's integrated segment): a Terminate hit
+        // latches the early outcome before this tick runs, and an Abort hit
+        // sets the forced abort consumed by this tick's sequencer step. When
+        // an early outcome latches here, the target ephemeris deliberately
+        // stays at the previous tick's interval, which covers the refined
+        // event time for the terminal rows.
+        {
+            let runtime = self.runtime.as_mut().ok_or_else(|| {
+                LeibnizError::runtime("RPO component was executed after it was finalized")
+            })?;
+            let located = snapshot.located_event_samples();
+            if self.located_events_consumed < located.len() {
+                runtime.observe_located_safety_events(&located[self.located_events_consumed..])?;
+                self.located_events_consumed = located.len();
+            }
+            if !runtime.has_pending_tick() {
+                return Ok(false);
+            }
         }
+
         let target_ephemeris = self.target_ephemeris_from_context(context)?;
         let runtime = self.runtime.as_mut().ok_or_else(|| {
             LeibnizError::runtime("RPO component was executed after it was finalized")
@@ -658,51 +701,70 @@ impl SimulationComponent for RpoComponent {
         if let Some(target_ephemeris) = target_ephemeris {
             runtime.set_target_ephemeris(target_ephemeris);
         }
-        let state_sample = advance_object_state_driven_runtime(
-            runtime,
-            &self.contract,
-            "RPO",
-            self.truth_source,
-            &self.state_template,
-            context,
-            writes,
-        )?;
-        let advanced = state_sample.is_some();
-        if let Some(sample) = state_sample {
+
+        let object_sample = snapshot.latest_object_state_sample().ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "RPO component '{}' requires authoritative object state at tick {} (t={} s)",
+                self.contract.id(),
+                tick.index,
+                tick.time_s
+            ))
+        })?;
+        let object_flat = object_sample.state.to_state_vector();
+        let object_time_s = object_sample.time_s;
+        let latest_interval = snapshot.latest_trajectory_interval();
+
+        let advanced = runtime.advance_next_tick(&object_flat, object_time_s, latest_interval)?;
+        if advanced {
             let translational_command =
                 runtime.last_translational_command().ok_or_else(|| {
                     LeibnizError::runtime(format!(
                         "RPO component '{}' advanced tick {} without publishing a translational command",
                         self.contract.id(),
-                        context.tick().index
+                        tick.index
                     ))
                 })?;
             let actuator_commands = runtime.last_actuator_commands().cloned().ok_or_else(|| {
                 LeibnizError::runtime(format!(
                     "RPO component '{}' advanced tick {} without publishing actuator commands",
                     self.contract.id(),
-                    context.tick().index
+                    tick.index
                 ))
             })?;
+            // The staged resolved inertial delta-v is the ONLY burn
+            // realization channel: the lane dynamics component applies it at
+            // the anchored tick boundary (apply_inertial_delta_v).
             writes.put_translational_command_sample(
                 self.contract.id().to_string(),
-                context.tick().index,
-                context.tick().time_s,
+                tick.index,
+                tick.time_s,
                 translational_command,
                 runtime.last_resolved_delta_v_inertial_km_s(),
             );
             writes.put_actuator_command_sample(
                 self.contract.id().to_string(),
-                context.tick().index,
-                context.tick().time_s,
+                tick.index,
+                tick.time_s,
                 actuator_commands,
             );
+            // Per-tick armed-condition declaration for the lane dynamics
+            // component's in-segment safety events. Published only on
+            // advanced ticks, so a stale sample after an early outcome
+            // naturally disarms the segment integration.
+            writes.put_event_arming_sample(
+                self.contract.id().to_string(),
+                tick.index,
+                tick.time_s,
+                runtime.armed_safety_condition_indices(),
+            );
+            // Per-tick RelativeMotion echo of the authoritative object state
+            // (kept for parity with the ADCS Attitude echo; K6 removes it).
             writes.put_component_state_sample(
                 StateChannel::RelativeMotion,
                 self.contract.id().to_string(),
-                sample.sample_index,
-                sample.time_s,
-                sample.state_flat,
+                tick.index,
+                tick.time_s,
+                object_flat,
             );
         }
         Ok(advanced)
@@ -713,18 +775,26 @@ impl SimulationComponent for RpoComponent {
         state: &ObjectStateStore,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<()> {
-        let runtime = self.runtime.take().ok_or_else(|| {
+        let mut runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("RPO component was executed more than once in one lane")
         })?;
-        let response = finish_object_state_driven_runtime(
-            runtime,
-            &self.contract,
-            "RPO",
-            self.truth_source,
-            &self.state_template,
-            state,
-            writes,
-        )?;
+        // Consume any located events not yet observed by a tick (the FINAL
+        // tick's integrated segment has no successor tick), so a
+        // final-segment armed hit keeps outcome parity (Terminate ->
+        // KozViolation at the refined event time; Abort -> latched record).
+        let located = state.located_event_samples();
+        if self.located_events_consumed < located.len() {
+            runtime.observe_located_safety_events(&located[self.located_events_consumed..])?;
+            self.located_events_consumed = located.len();
+        }
+        let terminal = state.latest_object_state_sample().ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "RPO component '{}' requires terminal authoritative object state during finalization",
+                self.contract.id()
+            ))
+        })?;
+        let terminal_flat = terminal.state.to_state_vector();
+        let response = runtime.finish(&terminal_flat, terminal.time_s)?;
         writes.put_component_output(ComponentOutput::new(
             self.contract.id().to_string(),
             ComponentKind::Rpo,
@@ -732,5 +802,92 @@ impl SimulationComponent for RpoComponent {
             response,
         ));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        adcs::{AocsComponentRunRequest, PdGains},
+        dynamics::rpo::{KeepOutZoneShape, SafetyConditionSpec},
+    };
+
+    fn rpo_component_config(safety: SafetyConfig) -> RpoComponentConfig {
+        RpoComponentConfig::from_spacecraft(RpoSpacecraftConfig {
+            target: RpoTargetSource::Object {
+                object_id: SimulatedObjectId::new("rpo-target").expect("id valid"),
+                mu_km3_s2: 398_600.441_8,
+                attitude: Some(RpoTargetAttitudeConfig::Scripted(
+                    ScriptedAttitudeMode::LvlhHold,
+                )),
+                docking_port_name: None,
+            },
+            phases: Vec::new(),
+            abort: RpoAbortPolicy::default(),
+            navigation: RelativeNavConfig::Truth,
+            safety,
+            docking: None,
+            burn_model: RpoBurnModelConfig::Impulsive,
+            control_dt_s: 1.0,
+            tick_count: 4,
+            integrator: AocsComponentRunRequest::default_integrator(),
+            estimator: EstimatorConfig::PerfectNav,
+            environment: AocsEnvironmentSpec::default(),
+            controller: ControllerConfig::QuaternionFeedbackPd {
+                gains: PdGains {
+                    kp_nm_per_rad: [0.02, 0.02, 0.016],
+                    kd_nms_per_rad: [0.4, 0.4, 0.32],
+                },
+            },
+            allocator: WheelAllocatorConfig {
+                null_space_unload_per_s: 0.0,
+            },
+            slew: None,
+            cmg_allocator: None,
+            momentum_manager: None,
+            seed: 7,
+        })
+    }
+
+    fn koz_condition(policy: ViolationPolicy) -> SafetyConditionSpec {
+        SafetyConditionSpec::KeepOutZone {
+            shape: KeepOutZoneShape::Sphere { radius_km: 0.05 },
+            policy,
+        }
+    }
+
+    #[test]
+    fn dynamics_safety_arming_is_none_without_armable_conditions() {
+        let empty = rpo_component_config(SafetyConfig::default());
+        assert!(empty.dynamics_safety_arming().is_none());
+
+        let log_only = rpo_component_config(SafetyConfig {
+            conditions: vec![koz_condition(ViolationPolicy::Log)],
+            passive_abort: None,
+        });
+        assert!(
+            log_only.dynamics_safety_arming().is_none(),
+            "Log-policy conditions never arm in-segment events"
+        );
+    }
+
+    #[test]
+    fn dynamics_safety_arming_carries_target_and_full_safety_config() {
+        let safety = SafetyConfig {
+            conditions: vec![
+                koz_condition(ViolationPolicy::Log),
+                koz_condition(ViolationPolicy::Abort),
+                koz_condition(ViolationPolicy::Terminate),
+            ],
+            passive_abort: None,
+        };
+        let config = rpo_component_config(safety.clone());
+
+        let arming = config
+            .dynamics_safety_arming()
+            .expect("Abort/Terminate conditions must produce an arming contract");
+        assert_eq!(arming.target_object_id, "rpo-target");
+        assert_eq!(arming.safety, safety);
     }
 }

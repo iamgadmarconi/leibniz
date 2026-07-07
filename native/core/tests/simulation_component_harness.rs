@@ -302,6 +302,10 @@ fn target_object_from_rpo_request(
 fn rpo_component_config_from_request(
     request: &RpoComponentRunRequest,
 ) -> LeibnizResult<RpoComponentConfig> {
+    // K4: chaser truth torques and the truth magnetic field moved out of the
+    // RPO component config onto the lane dynamics spec (see
+    // `rpo_dynamics_with_truth_models`). The RPO component now carries FSW,
+    // guidance, and safety policy only.
     Ok(RpoSpacecraftConfig {
         target: RpoTargetSource::Object {
             object_id: SimulatedObjectId::new("rpo-target")?,
@@ -313,7 +317,6 @@ fn rpo_component_config_from_request(
                 .as_ref()
                 .map(|port| port.name().to_string()),
         },
-        torques: request.chaser.rigid_body.torques.clone(),
         phases: request.phases.clone(),
         abort: request.abort.clone(),
         navigation: request.navigation.clone(),
@@ -325,12 +328,6 @@ fn rpo_component_config_from_request(
         integrator: request.integrator,
         estimator: request.chaser.estimator.clone(),
         environment: request.chaser.environment.clone(),
-        truth_magnetic_field: request
-            .chaser
-            .rigid_body
-            .actuators
-            .as_ref()
-            .and_then(|actuators| actuators.magnetic_field),
         controller: request.chaser.controller.clone(),
         allocator: request.chaser.allocator.clone(),
         slew: request.chaser.slew.clone(),
@@ -410,6 +407,28 @@ pub fn run_adcs_component_attitude_only(
     )
 }
 
+/// Chaser lane dynamics for an RPO run: a coupled two-body base at the
+/// target's mu, carrying the request's truth torques and (when the actuator
+/// suite declares one) the truth magnetic field for magnetorquer torque
+/// realization (K4: the RPO component no longer owns truth).
+fn rpo_dynamics_with_truth_models(request: &RpoComponentRunRequest) -> LaneDynamicsSpec {
+    let mut dynamics = LaneDynamicsSpec::two_body(request.target.mu_km3_s2)
+        .with_torques(request.chaser.rigid_body.torques.clone());
+    if let Some(field) = request
+        .chaser
+        .rigid_body
+        .actuators
+        .as_ref()
+        .and_then(|actuators| actuators.magnetic_field)
+    {
+        dynamics = dynamics.with_truth_magnetic_field(field);
+    }
+    dynamics
+}
+
+/// Run one RPO component lane. K4: the chaser lane carries explicit two-body
+/// lane dynamics as the single truth writer (the pre-K4 internal-fallback
+/// chaser integration is gone).
 pub fn run_rpo_component(
     request: RpoComponentRunRequest,
 ) -> LeibnizResult<RpoComponentRunResponse> {
@@ -419,6 +438,7 @@ pub fn run_rpo_component(
     let target = target_object_from_rpo_request(&request)?;
     let spacecraft = spacecraft_from_rpo_chaser(&request)?;
     let initial_state = chaser_initial_state_from_rpo_request(&request)?;
+    let dynamics = rpo_dynamics_with_truth_models(&request);
     let component_config = rpo_component_config_from_request(&request)?;
     let object = lane_object(
         "rpo",
@@ -426,7 +446,8 @@ pub fn run_rpo_component(
         spacecraft,
         initial_state,
         vec![SpacecraftComponentSpec::rpo("rpo", component_config)?],
-    )?;
+    )?
+    .with_dynamics(dynamics)?;
     let spec = SimulationSpec::new(scenario(t_start_s)?, vec![target, object], options)?;
     let spice = HarnessSpice;
     let bodies = BodyRegistry::default_solar_system();

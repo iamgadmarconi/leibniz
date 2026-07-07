@@ -24,9 +24,10 @@ pub use lane::SpacecraftLane;
 pub use scheduler::SimulationKernel;
 pub use state::{
     ActuatorCommandSample, ComponentOutput, ComponentState, ComponentStateSample,
-    ComponentStateValue, ObjectStateSample, ObjectStateSnapshot, ObjectStateStore,
-    SimulationStateSnapshot, StateKey, StateProvenance, StateRecord, StateRecordMetadata,
-    StateValue, TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
+    ComponentStateValue, EventArmingSample, LocatedEventSample, ObjectStateSample,
+    ObjectStateSnapshot, ObjectStateStore, SimulationStateSnapshot, StateKey, StateProvenance,
+    StateRecord, StateRecordMetadata, StateValue, TrajectoryInterval, TrajectorySample,
+    TranslationalCommandSample,
 };
 pub use trace::{NullTraceSink, TraceSample, TraceSink};
 pub use unit_of_work::StateUnitOfWork;

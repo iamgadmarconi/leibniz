@@ -26,15 +26,14 @@ mod service;
 pub(crate) mod telemetry;
 
 pub use nav_telemetry::NavTelemetry;
-// Crate-internal seams raised for the RPO component service (M9): the
-// RPO run loop reuses the adcs truth-decode / segment-grid / telemetry
-// internals instead of re-implementing them.
+// Crate-internal seams raised for the RPO component service (M9, slimmed in
+// K4): the RPO run loop reuses the adcs FSW-assembly / truth-decode /
+// segment-grid / telemetry internals instead of re-implementing them.
 pub(crate) use nav_telemetry::NavTelemetryRecorder;
 pub use request::{AocsComponentRunRequest, EstimatorConfig};
 pub use service::AocsComponentRunResponse;
 pub(crate) use service::{
-    AocsComponentCompiler, AocsFswRuntime, HeldCommands, build_allocator_chain, build_fsw_pipeline,
+    AocsComponentCompiler, AocsFswRuntime, build_allocator_chain, build_fsw_pipeline,
     build_segment_t_eval, decode_truth, record_nav_tick, renormalize_quat_block,
-    step_event_free_segment,
 };
 pub(crate) use telemetry::AocsTelemetryRecorder;
