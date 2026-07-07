@@ -4,7 +4,7 @@
 //!   - Building the attitude hardware specs (inertia + 3 reaction wheels)
 //!   - Assembling an `AocsComponentRunRequest` (LVLH hold, PD control,
 //!     gravity-gradient torque over an analytic Kepler reference orbit)
-//!   - Running it through the unified spacecraft `SimulationService`
+//!   - Running it through the unified spacecraft `SimulationKernel`
 //!   - Assessing the pointing performance with `analysis::adcs`
 //!
 //! The scenario mirrors `examples/python/11_adcs_pointing.py` (identical

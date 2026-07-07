@@ -24,7 +24,7 @@ use native_core::{
     },
     simulation::{
         AdcsSpacecraftConfig, AdcsTruthConfig, SimulatedObjectId, SimulatedSpacecraft,
-        SimulationService, SimulationSpec, SpacecraftComponentSpec,
+        SimulationKernel, SimulationSpec, SpacecraftComponentSpec,
     },
 };
 
@@ -231,7 +231,7 @@ fn run_unified_spec(
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    SimulationService::run(spec, ctx)
+    SimulationKernel::run(spec, ctx, None)
 }
 
 #[test]

@@ -9,6 +9,6 @@
 
 ## Locked Tests
 
-- `native/core/tests/unified_simulation_migration.rs` locks the native runtime contract: one `SimulationService::run()` returns per-spacecraft outputs addressable by id.
+- `native/core/tests/unified_simulation_migration.rs` locks the native runtime contract: one `SimulationKernel::run()` returns per-spacecraft outputs addressable by id.
 - `python/tests/api/mission/test_unified_simulation_migration.py` locks the Python facade: `Simulation.run()` outputs are keyed by spacecraft id and can be passed directly into comms analysis without re-propagating.
 - `python/tests/api/dynamics/test_propagator.py` verifies the old direct propagation bindings and public `Propagator` facade stay retired.

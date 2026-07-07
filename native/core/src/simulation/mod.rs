@@ -3,7 +3,7 @@
 //! This module is the public simulation surface: callers provide one
 //! [`SimulationSpec`] containing all modeled spacecraft and receive one
 //! [`SimulationRun`] with per-object telemetry. Execution is owned by the
-//! engine module, which builds object lanes over one shared simulation clock.
+//! kernel module, which builds object lanes over one shared simulation clock.
 
 use std::{
     any::Any,
@@ -14,21 +14,22 @@ use std::{
 
 pub mod adcs;
 pub mod comms;
-pub mod engine;
 pub mod kernel;
 pub mod rpo;
+pub mod trajectory;
 pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig};
 pub use comms::SimulationRunCommsAdapter;
-pub use engine::{SimulationClock, SimulationEngine, SpacecraftLane};
 pub use kernel::{
     ActuatorCommandSample, ComponentCadence, ComponentContract, ComponentKind, ComponentOutput,
     ComponentState, ComponentStateSample, ComponentStateValue, CrossObjectStateRead,
-    ObjectStateSample, ObjectStateSnapshot, ObjectStateStore, SimulationComponent, SimulationPhase,
-    SimulationStateSnapshot, SimulationTick, SimulationTickContext, StateChannel, StateKey,
-    StateProvenance, StateReadDependency, StateReadTiming, StateRecord, StateRecordMetadata,
-    StateUnitOfWork, StateValue, TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
+    ObjectStateSample, ObjectStateSnapshot, ObjectStateStore, SimulationClock, SimulationComponent,
+    SimulationKernel, SimulationPhase, SimulationStateSnapshot, SimulationTick,
+    SimulationTickContext, SpacecraftLane, StateChannel, StateKey, StateProvenance,
+    StateReadDependency, StateReadTiming, StateRecord, StateRecordMetadata, StateUnitOfWork,
+    StateValue, TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
 };
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
+pub use trajectory::TrajectoryComponentConfig;
 
 use crate::{
     dynamics::{
@@ -41,7 +42,6 @@ use crate::{
         spacecraft::{Spacecraft, SpacecraftState},
     },
     runtime::{
-        context::Context,
         errors::{LeibnizError, LeibnizResult},
         validation::{Validatable, Validated},
     },
@@ -296,54 +296,6 @@ impl dyn SpacecraftComponentBlueprint + '_ {
         T: SpacecraftComponentBlueprint + 'static,
     {
         self.as_any().downcast_ref::<T>()
-    }
-}
-
-/// Trajectory component configuration accepted by the unified simulation API.
-#[derive(Debug, Clone)]
-pub struct TrajectoryComponentConfig {
-    maneuver_plan: ManeuverPlan,
-}
-
-impl TrajectoryComponentConfig {
-    /// Build a trajectory component config.
-    pub fn new(maneuver_plan: ManeuverPlan) -> Self {
-        Self { maneuver_plan }
-    }
-
-    /// Maneuver plan executed by the trajectory runtime.
-    pub fn maneuver_plan(&self) -> &ManeuverPlan {
-        &self.maneuver_plan
-    }
-}
-
-impl SpacecraftComponentBlueprint for TrajectoryComponentConfig {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn kind(&self) -> ComponentKind {
-        ComponentKind::Trajectory
-    }
-
-    fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
-        None
-    }
-
-    fn object_state_role(&self) -> ComponentObjectStateRole {
-        ComponentObjectStateRole::Primary
-    }
-
-    fn command_outputs(&self) -> ComponentCommandOutputs {
-        ComponentCommandOutputs::none()
-    }
-
-    fn has_planned_trajectory(&self) -> bool {
-        !self.maneuver_plan.is_empty()
-    }
-
-    fn validate(&self) -> LeibnizResult<()> {
-        self.maneuver_plan.clone().validate().map(|_| ())
     }
 }
 
@@ -658,16 +610,6 @@ impl SpacecraftRun {
     }
 }
 
-impl ObjectStateStore {
-    /// Borrow one component output payload by component id and concrete type.
-    pub fn component_payload<T>(&self, id: &str) -> Option<&T>
-    where
-        T: std::any::Any,
-    {
-        self.component(id).and_then(ComponentOutput::payload::<T>)
-    }
-}
-
 /// Unified result of one simulation execution.
 #[derive(Debug, Clone)]
 pub struct SimulationRun {
@@ -691,30 +633,6 @@ impl SimulationRun {
         self.spacecraft
             .iter()
             .find(|object| object.id.as_str() == id)
-    }
-}
-
-const DEFAULT_SPACECRAFT_LANE_PARALLELISM: Option<usize> = None;
-
-/// Unified simulation orchestration service.
-pub struct SimulationService;
-
-impl SimulationService {
-    /// Run a validated simulation spec on the default parallel spacecraft-lane scheduler.
-    pub fn run(spec: Validated<SimulationSpec>, ctx: Context<'_>) -> LeibnizResult<SimulationRun> {
-        Self::run_with_parallelism(spec, ctx, DEFAULT_SPACECRAFT_LANE_PARALLELISM)
-    }
-
-    /// Run a validated simulation spec with parallel spacecraft lanes.
-    ///
-    /// `None` uses rayon's global pool. `Some(1)` is deterministic sequential
-    /// execution. `Some(0)` is invalid.
-    pub fn run_with_parallelism(
-        spec: Validated<SimulationSpec>,
-        ctx: Context<'_>,
-        max_threads: Option<usize>,
-    ) -> LeibnizResult<SimulationRun> {
-        SimulationEngine::run_with_parallelism(spec, ctx, max_threads)
     }
 }
 
@@ -1172,7 +1090,7 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let err = SimulationService::run(spec, ctx)
+        let err = SimulationKernel::run(spec, ctx, None)
             .expect_err("unregistered component blueprints must fail loudly");
         let msg = err.to_string();
 
@@ -1298,7 +1216,8 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("canonical ADCS component should run");
+        let run =
+            SimulationKernel::run(spec, ctx, None).expect("canonical ADCS component should run");
 
         let sat = run
             .spacecraft_by_id("sat-1")
@@ -1358,7 +1277,7 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("orbit-only simulation should run");
+        let run = SimulationKernel::run(spec, ctx, None).expect("orbit-only simulation should run");
 
         assert_eq!(run.time_grid_s(), &[0.0, 60.0]);
         assert_eq!(run.spacecraft().len(), 2);
@@ -1376,10 +1295,53 @@ mod tests {
 
     #[test]
     fn simulation_service_run_uses_parallel_lane_scheduler_by_default() {
+        let spec = SimulationSpec::new(
+            earth_two_body_scenario(),
+            vec![spacecraft("sat-1"), spacecraft("sat-2")],
+            options(),
+        )
+        .expect("simulation spec should validate");
+
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let ctx = Context::new(&spice, &bodies);
+        let default_run =
+            SimulationKernel::run(spec.clone(), ctx, None).expect("default scheduler should run");
+        let sequential_run =
+            SimulationKernel::run(spec, ctx, Some(1)).expect("sequential scheduler should run");
+        let default_signature = default_run
+            .spacecraft()
+            .iter()
+            .map(|spacecraft| {
+                let trajectory = spacecraft
+                    .trajectory()
+                    .expect("orbit-only spacecraft should include trajectory output");
+                (
+                    spacecraft.id().as_str(),
+                    trajectory.times(),
+                    trajectory.states_flat(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let sequential_signature = sequential_run
+            .spacecraft()
+            .iter()
+            .map(|spacecraft| {
+                let trajectory = spacecraft
+                    .trajectory()
+                    .expect("orbit-only spacecraft should include trajectory output");
+                (
+                    spacecraft.id().as_str(),
+                    trajectory.times(),
+                    trajectory.states_flat(),
+                )
+            })
+            .collect::<Vec<_>>();
+
         assert_eq!(
-            DEFAULT_SPACECRAFT_LANE_PARALLELISM, None,
-            "SimulationService::run should use the default parallel lane scheduler; \
-             callers can still request deterministic sequential execution through run_with_parallelism(..., Some(1))"
+            default_signature, sequential_signature,
+            "SimulationKernel::run(..., None) should match the explicit sequential \
+             scheduler override SimulationKernel::run(..., Some(1)) for deterministic specs"
         );
     }
 
@@ -1395,7 +1357,7 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("simulation should run");
+        let run = SimulationKernel::run(spec, ctx, None).expect("simulation should run");
 
         assert_eq!(run.time_grid_s(), &[0.0, 60.0]);
         let sat = run
@@ -1496,7 +1458,7 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("mixed simulation should run");
+        let run = SimulationKernel::run(spec, ctx, None).expect("mixed simulation should run");
 
         assert_eq!(run.time_grid_s(), &[0.0, 60.0]);
         let sat_1 = run
@@ -1661,7 +1623,7 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("adcs-only simulation should run");
+        let run = SimulationKernel::run(spec, ctx, None).expect("adcs-only simulation should run");
 
         let sat = run
             .spacecraft_by_id("sat-adcs-only")
@@ -1690,7 +1652,7 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let err = SimulationService::run(spec, ctx)
+        let err = SimulationKernel::run(spec, ctx, None)
             .expect_err("multiple internal truth owners must be rejected");
         let msg = err.to_string();
         assert!(
@@ -1721,7 +1683,7 @@ mod tests {
         let spice = NoOpSpice;
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
-        let run = SimulationService::run(spec, ctx).expect("maneuver simulation should run");
+        let run = SimulationKernel::run(spec, ctx, None).expect("maneuver simulation should run");
 
         let sat = run
             .spacecraft_by_id("sat-burn")

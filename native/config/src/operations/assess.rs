@@ -37,7 +37,7 @@ use native_core::{
     runtime::{context::Context, errors::LeibnizResult, validation::Validatable},
     simulation::{
         AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig, SimulatedObjectId,
-        SimulatedSpacecraft, SimulationService, SimulationSpec, SpacecraftComponentSpec,
+        SimulatedSpacecraft, SimulationKernel, SimulationSpec, SpacecraftComponentSpec,
     },
 };
 use serde_json::{Value, json};
@@ -205,7 +205,7 @@ fn run_embedded_adcs_component(
         vec![SpacecraftComponentSpec::adcs("adcs", component_config)?],
     )?;
     let spec = SimulationSpec::new(scenario, vec![object], options)?;
-    let run = SimulationService::run(spec, ctx)?;
+    let run = SimulationKernel::run(spec, ctx, None)?;
     run.spacecraft_by_id("assessed-spacecraft")
         .and_then(|object| object.component_payload::<AocsComponentRunResponse>("adcs"))
         .cloned()

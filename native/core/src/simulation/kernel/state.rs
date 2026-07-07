@@ -804,6 +804,14 @@ impl ObjectStateStore {
         })
     }
 
+    /// Borrow one component output payload by component id and concrete type.
+    pub fn component_payload<T>(&self, id: &str) -> Option<&T>
+    where
+        T: Any,
+    {
+        self.component(id).and_then(ComponentOutput::payload::<T>)
+    }
+
     pub(crate) fn snapshot_latest(&self) -> ObjectStateSnapshot {
         ObjectStateSnapshot {
             latest: self.latest.clone(),

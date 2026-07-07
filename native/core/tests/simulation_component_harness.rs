@@ -19,7 +19,7 @@ use native_core::{
     simulation::{
         AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig, RpoComponentConfig,
         RpoSpacecraftConfig, RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft,
-        SimulationService, SimulationSpec, SpacecraftComponentSpec,
+        SimulationKernel, SimulationSpec, SpacecraftComponentSpec,
     },
 };
 
@@ -364,7 +364,7 @@ pub fn run_adcs_component(
     let spice = HarnessSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    let run = SimulationService::run(spec, ctx)?;
+    let run = SimulationKernel::run(spec, ctx, None)?;
     run.spacecraft_by_id("adcs")
         .and_then(|object| object.component_payload::<AocsComponentRunResponse>("adcs"))
         .cloned()
@@ -392,7 +392,7 @@ pub fn run_rpo_component(
     let spice = HarnessSpice;
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
-    let run = SimulationService::run(spec, ctx)?;
+    let run = SimulationKernel::run(spec, ctx, None)?;
     run.spacecraft_by_id("rpo")
         .and_then(|object| object.component_payload::<RpoComponentRunResponse>("rpo"))
         .cloned()

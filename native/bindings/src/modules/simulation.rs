@@ -1,6 +1,6 @@
 //! Unified simulation pyfunction backed by `native_core::simulation`.
 
-use native_core::simulation::{SimulationService, SimulationSpec};
+use native_core::simulation::{SimulationKernel, SimulationSpec};
 use pyo3::{prelude::*, types::PyModule, wrap_pyfunction};
 
 use crate::{
@@ -33,7 +33,7 @@ pub(crate) fn run_simulation(
     let ctx = ctx.inner;
 
     let run = py
-        .detach(move || SimulationService::run_with_parallelism(spec, ctx, max_threads))
+        .detach(move || SimulationKernel::run(spec, ctx, max_threads))
         .map_err(to_py_err)?;
     SimulationRun::from_core(run)
 }
@@ -251,8 +251,8 @@ mod tests {
             "run_simulation must accept max_threads as an Option<usize>",
         );
         assert!(
-            source.contains("SimulationService::run_with_parallelism(spec, ctx, max_threads)"),
-            "run_simulation must forward max_threads to the core simulation service",
+            source.contains("SimulationKernel::run(spec, ctx, max_threads)"),
+            "run_simulation must forward max_threads to the core simulation kernel",
         );
     }
 }

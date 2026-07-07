@@ -1,10 +1,21 @@
 //! RPO component configuration for the unified simulation API.
 
-use std::any::Any;
+use std::{any::Any, sync::Arc};
 
 use super::{
     ComponentClockRequirement, ComponentCommandOutputs, ComponentObjectStateRole,
-    SimulatedObjectId, SpacecraftComponentBlueprint, kernel::ComponentKind,
+    SimulatedObjectId, SpacecraftComponentBlueprint,
+    kernel::{
+        ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, CrossObjectStateRead,
+        ObjectStateStore, SimulationComponent, SimulationPhase, SimulationTickContext,
+        StateChannel, StateUnitOfWork,
+        compile::ObjectSourceCatalog,
+        dynamics::{
+            ComponentTruthSource, advance_object_state_driven_runtime,
+            finish_object_state_driven_runtime, object_state_reads_for_truth_source,
+        },
+        lane::{CLOCK_ENDPOINT_TOL_S, SimulationClock},
+    },
 };
 use crate::{
     adcs::{
@@ -17,14 +28,17 @@ use crate::{
         rpo::{
             RelativeNavConfig, RelativeState, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
             RpoComponentRunRequest, RpoDockingConfig, RpoPhaseSpec, RpoTargetAttitudeConfig,
-            RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode,
+            RpoTargetConfig, SafetyConfig, ScriptedAttitudeMode, TargetAttitudeSource,
+            TrajectoryTargetEphemeris,
+            simulation::{RpoComponentCompiler, RpoLaneRuntime},
         },
     },
     environment::magnetics::MagneticFieldConfig,
-    mission::spacecraft::{Spacecraft, SpacecraftState, TimeTag},
+    mission::spacecraft::{DockingPort, Spacecraft, SpacecraftState, TimeTag},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         state_layout::StateLayout,
+        validation::Validatable,
     },
 };
 
@@ -467,4 +481,239 @@ fn validate_rpo_state_time(
         )));
     }
     Ok(())
+}
+
+pub(in crate::simulation) struct RpoComponent {
+    contract: ComponentContract,
+    runtime: Option<RpoLaneRuntime>,
+    target_object_id: Option<String>,
+    target_attitude: Option<TargetAttitudeSource>,
+    target_port: Option<DockingPort>,
+    state_template: SpacecraftState,
+    truth_source: ComponentTruthSource,
+}
+
+impl RpoComponent {
+    pub(in crate::simulation) fn prepare(
+        component_id: String,
+        config: RpoComponentConfig,
+        spacecraft: &Spacecraft,
+        initial_state: &SpacecraftState,
+        catalog: &ObjectSourceCatalog,
+        clock: &SimulationClock,
+        truth_source: ComponentTruthSource,
+    ) -> LeibnizResult<Self> {
+        let requirement = config.clock_requirement(clock.t_start_s());
+        let target = config
+            .target_object_id()
+            .and_then(|id| catalog.get(id.as_str()))
+            .map(|target| (&target.spacecraft, &target.initial_state));
+        let request =
+            config.compile_request(spacecraft, initial_state, target, clock.t_start_s())?;
+        let target_object_id = config.target_object_id().map(|id| id.as_str().to_string());
+        let (target_attitude, target_port) = if target_object_id.is_some() {
+            let RpoTargetAttitudeConfig::Scripted(mode) = &request.target.attitude;
+            (
+                Some(TargetAttitudeSource::Scripted(mode.clone())),
+                request.target.port.clone(),
+            )
+        } else {
+            (None, None)
+        };
+        clock.require_component_grid("RPO", requirement)?;
+        let control_dt_s = requirement.dt_s();
+        let tick_count = requirement.tick_count();
+        let validated = request.validate()?;
+        let prepared = RpoComponentCompiler::prepare(validated)?;
+        let runtime = RpoLaneRuntime::new(prepared)?;
+        let cross_object_reads = target_object_id
+            .iter()
+            .map(|id| CrossObjectStateRead::new_same_tick(id.clone(), StateChannel::Trajectory))
+            .collect();
+        let mut writes = vec![
+            StateChannel::Actuation,
+            StateChannel::RelativeMotion,
+            StateChannel::Maneuver,
+            StateChannel::Events,
+            StateChannel::Diagnostics,
+        ];
+        if truth_source.publishes_object_state() {
+            writes.insert(0, StateChannel::ObjectState);
+        }
+        let reads = object_state_reads_for_truth_source(truth_source);
+        Ok(Self {
+            contract: ComponentContract::new(
+                component_id,
+                ComponentKind::Rpo,
+                SimulationPhase::Guidance,
+                ComponentCadence::ControlTick {
+                    dt_s: control_dt_s,
+                    tick_count,
+                },
+                reads,
+                writes,
+            )
+            .with_cross_object_reads(cross_object_reads),
+            runtime: Some(runtime),
+            target_object_id,
+            target_attitude,
+            target_port,
+            state_template: initial_state.clone(),
+            truth_source,
+        })
+    }
+
+    fn target_ephemeris_from_context(
+        &self,
+        context: SimulationTickContext<'_>,
+    ) -> LeibnizResult<Option<Box<dyn crate::dynamics::rpo::TargetEphemeris>>> {
+        let Some(target_object_id) = &self.target_object_id else {
+            return Ok(None);
+        };
+        let target_state = context
+            .simulation_state()
+            .object_state(target_object_id.as_str())
+            .ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "RPO component '{}' target object '{}' was absent from the simulation snapshot",
+                    self.contract.id(),
+                    target_object_id
+                ))
+            })?;
+        let interval = target_state.latest_trajectory_interval().ok_or_else(|| {
+            let tick = context.tick();
+            LeibnizError::runtime(format!(
+                "RPO component '{}' requires target object '{}' trajectory interval at tick {} (t={} s)",
+                self.contract.id(),
+                target_object_id,
+                tick.index,
+                tick.time_s
+            ))
+        })?;
+        let tick = context.tick();
+        if tick.time_s < interval.start_time_s - CLOCK_ENDPOINT_TOL_S
+            || tick.time_s > interval.end_time_s + CLOCK_ENDPOINT_TOL_S
+        {
+            return Err(LeibnizError::runtime(format!(
+                "RPO component '{}' target interval [{}, {}] s does not cover tick {} at {} s",
+                self.contract.id(),
+                interval.start_time_s,
+                interval.end_time_s,
+                tick.index,
+                tick.time_s
+            )));
+        }
+        let attitude = self.target_attitude.clone().ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "RPO component '{}' has a target object but no target attitude source",
+                self.contract.id()
+            ))
+        })?;
+        let ephemeris = TrajectoryTargetEphemeris::new(
+            Arc::clone(&interval.trajectory),
+            attitude,
+            self.target_port.clone(),
+        )?;
+        Ok(Some(Box::new(ephemeris)))
+    }
+}
+
+impl SimulationComponent for RpoComponent {
+    fn contract(&self) -> &ComponentContract {
+        &self.contract
+    }
+
+    fn tick(
+        &mut self,
+        context: SimulationTickContext<'_>,
+        writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<bool> {
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            LeibnizError::runtime("RPO component was executed after it was finalized")
+        })?;
+        if !runtime.has_pending_tick() {
+            return Ok(false);
+        }
+        let target_ephemeris = self.target_ephemeris_from_context(context)?;
+        let runtime = self.runtime.as_mut().ok_or_else(|| {
+            LeibnizError::runtime("RPO component was executed after it was finalized")
+        })?;
+        if let Some(target_ephemeris) = target_ephemeris {
+            runtime.set_target_ephemeris(target_ephemeris);
+        }
+        let state_sample = advance_object_state_driven_runtime(
+            runtime,
+            &self.contract,
+            "RPO",
+            self.truth_source,
+            &self.state_template,
+            context,
+            writes,
+        )?;
+        let advanced = state_sample.is_some();
+        if let Some(sample) = state_sample {
+            let translational_command =
+                runtime.last_translational_command().ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "RPO component '{}' advanced tick {} without publishing a translational command",
+                        self.contract.id(),
+                        context.tick().index
+                    ))
+                })?;
+            let actuator_commands = runtime.last_actuator_commands().cloned().ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "RPO component '{}' advanced tick {} without publishing actuator commands",
+                    self.contract.id(),
+                    context.tick().index
+                ))
+            })?;
+            writes.put_translational_command_sample(
+                self.contract.id().to_string(),
+                context.tick().index,
+                context.tick().time_s,
+                translational_command,
+                runtime.last_resolved_delta_v_inertial_km_s(),
+            );
+            writes.put_actuator_command_sample(
+                self.contract.id().to_string(),
+                context.tick().index,
+                context.tick().time_s,
+                actuator_commands,
+            );
+            writes.put_component_state_sample(
+                StateChannel::RelativeMotion,
+                self.contract.id().to_string(),
+                sample.sample_index,
+                sample.time_s,
+                sample.state_flat,
+            );
+        }
+        Ok(advanced)
+    }
+
+    fn finalize(
+        &mut self,
+        state: &ObjectStateStore,
+        writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<()> {
+        let runtime = self.runtime.take().ok_or_else(|| {
+            LeibnizError::runtime("RPO component was executed more than once in one lane")
+        })?;
+        let response = finish_object_state_driven_runtime(
+            runtime,
+            &self.contract,
+            "RPO",
+            self.truth_source,
+            &self.state_template,
+            state,
+            writes,
+        )?;
+        writes.put_component_output(ComponentOutput::new(
+            self.contract.id().to_string(),
+            ComponentKind::Rpo,
+            StateChannel::RelativeMotion,
+            response,
+        ));
+        Ok(())
+    }
 }

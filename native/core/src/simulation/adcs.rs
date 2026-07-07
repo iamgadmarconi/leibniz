@@ -4,13 +4,23 @@ use std::any::Any;
 
 use super::{
     ComponentClockRequirement, ComponentCommandOutputs, ComponentObjectStateRole,
-    SpacecraftComponentBlueprint, kernel::ComponentKind,
+    SpacecraftComponentBlueprint,
+    kernel::{
+        ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ObjectStateStore,
+        SimulationComponent, SimulationPhase, SimulationTickContext, StateChannel, StateUnitOfWork,
+        dynamics::{
+            ComponentTruthSource, advance_object_state_driven_runtime,
+            finish_object_state_driven_runtime, object_state_reads_for_truth_source,
+        },
+        lane::SimulationClock,
+    },
 };
 use crate::{
     adcs::{
         AocsComponentRunRequest, AocsEnvironmentSpec, CmgSteeringConfig, ControllerConfig,
         CoupledTruthConfig, EstimatorConfig, ModeTimeline, MomentumManagerConfig, SensorSuiteSpec,
         SlewConfig, WheelAllocatorConfig,
+        simulation::{AocsComponentCompiler, AocsLaneRuntime},
     },
     dynamics::{
         attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig},
@@ -21,6 +31,7 @@ use crate::{
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         state_layout::StateLayout,
+        validation::Validatable,
     },
 };
 
@@ -345,4 +356,131 @@ fn validate_adcs_state_time(time: &TimeTag, simulation_start_s: f64) -> LeibnizR
         )));
     }
     Ok(())
+}
+
+pub(in crate::simulation) struct AdcsComponent {
+    contract: ComponentContract,
+    runtime: Option<AocsLaneRuntime>,
+    state_template: SpacecraftState,
+    truth_source: ComponentTruthSource,
+}
+
+impl AdcsComponent {
+    pub(in crate::simulation) fn prepare(
+        component_id: String,
+        config: AdcsComponentConfig,
+        spacecraft: &Spacecraft,
+        initial_state: &SpacecraftState,
+        clock: &SimulationClock,
+        truth_source: ComponentTruthSource,
+    ) -> LeibnizResult<Self> {
+        let requirement = config.clock_requirement(clock.t_start_s());
+        let request = config.compile_request(spacecraft, initial_state, clock.t_start_s())?;
+        clock.require_component_grid("ADCS", requirement)?;
+        let control_dt_s = requirement.dt_s();
+        let tick_count = requirement.tick_count();
+        let validated = request.validate()?;
+        let prepared = AocsComponentCompiler::prepare(validated)?;
+        let runtime = AocsLaneRuntime::new(prepared)?;
+        let mut writes = vec![
+            StateChannel::Actuation,
+            StateChannel::Attitude,
+            StateChannel::Diagnostics,
+        ];
+        if truth_source.publishes_object_state() {
+            writes.insert(0, StateChannel::ObjectState);
+        }
+        let reads = object_state_reads_for_truth_source(truth_source);
+        Ok(Self {
+            contract: ComponentContract::new(
+                component_id,
+                ComponentKind::Adcs,
+                SimulationPhase::Control,
+                ComponentCadence::ControlTick {
+                    dt_s: control_dt_s,
+                    tick_count,
+                },
+                reads,
+                writes,
+            ),
+            runtime: Some(runtime),
+            state_template: initial_state.clone(),
+            truth_source,
+        })
+    }
+}
+
+impl SimulationComponent for AdcsComponent {
+    fn contract(&self) -> &ComponentContract {
+        &self.contract
+    }
+
+    fn tick(
+        &mut self,
+        context: SimulationTickContext<'_>,
+        writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<bool> {
+        let runtime = self.runtime.as_mut().ok_or_else(|| {
+            LeibnizError::runtime("ADCS component was executed after it was finalized")
+        })?;
+        let state_sample = advance_object_state_driven_runtime(
+            runtime,
+            &self.contract,
+            "ADCS",
+            self.truth_source,
+            &self.state_template,
+            context,
+            writes,
+        )?;
+        let advanced = state_sample.is_some();
+        if let Some(sample) = state_sample {
+            let actuator_commands = runtime.last_actuator_commands().cloned().ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "ADCS component '{}' advanced tick {} without publishing actuator commands",
+                    self.contract.id(),
+                    context.tick().index
+                ))
+            })?;
+            writes.put_actuator_command_sample(
+                self.contract.id().to_string(),
+                context.tick().index,
+                context.tick().time_s,
+                actuator_commands,
+            );
+            writes.put_component_state_sample(
+                StateChannel::Attitude,
+                self.contract.id().to_string(),
+                sample.sample_index,
+                sample.time_s,
+                sample.state_flat,
+            );
+        }
+        Ok(advanced)
+    }
+
+    fn finalize(
+        &mut self,
+        state: &ObjectStateStore,
+        writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<()> {
+        let runtime = self.runtime.take().ok_or_else(|| {
+            LeibnizError::runtime("ADCS component was executed more than once in one lane")
+        })?;
+        let response = finish_object_state_driven_runtime(
+            runtime,
+            &self.contract,
+            "ADCS",
+            self.truth_source,
+            &self.state_template,
+            state,
+            writes,
+        )?;
+        writes.put_component_output(ComponentOutput::new(
+            self.contract.id().to_string(),
+            ComponentKind::Adcs,
+            StateChannel::Attitude,
+            response,
+        ));
+        Ok(())
+    }
 }
