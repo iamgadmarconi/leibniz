@@ -1,8 +1,8 @@
 //! Shared object-state truth-source plumbing for simulation components.
 
 use super::{
+    clock::ClockPlan,
     component::{ComponentContract, SimulationTickContext, StateChannel},
-    lane::CLOCK_ENDPOINT_TOL_S,
     state::{ObjectStateSample, ObjectStateSnapshot, ObjectStateStore},
     unit_of_work::StateUnitOfWork,
 };
@@ -32,7 +32,7 @@ impl ObjectStateRead for ObjectStateSnapshot {
 pub(crate) fn should_publish_object_state(state: &impl ObjectStateRead, time_s: f64) -> bool {
     state
         .latest_object_state_sample()
-        .is_none_or(|sample| (sample.time_s - time_s).abs() > CLOCK_ENDPOINT_TOL_S)
+        .is_none_or(|sample| (sample.time_s - time_s).abs() > ClockPlan::ENDPOINT_TOL_S)
 }
 
 fn component_object_state(
@@ -186,7 +186,7 @@ where
                     tick.time_s
                 ))
             })?;
-            if (sample.time_s - tick.time_s).abs() > CLOCK_ENDPOINT_TOL_S {
+            if (sample.time_s - tick.time_s).abs() > ClockPlan::ENDPOINT_TOL_S {
                 return Err(LeibnizError::runtime(format!(
                     "{component_label} component '{}' authoritative object state is stale at tick {}: state time {} s, tick time {} s",
                     contract.id(),

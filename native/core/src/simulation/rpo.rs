@@ -1,6 +1,6 @@
 //! RPO component configuration for the unified simulation API.
 
-use std::{any::Any, sync::Arc};
+use std::{any::Any, num::NonZeroU32, sync::Arc};
 
 use super::{
     ComponentClockRequirement, ComponentCommandOutputs, ComponentObjectStateRole,
@@ -9,12 +9,12 @@ use super::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, CrossObjectStateRead,
         ObjectStateStore, SimulationComponent, SimulationPhase, SimulationTickContext,
         StateChannel, StateUnitOfWork,
+        clock::ClockPlan,
         compile::ObjectSourceCatalog,
         dynamics::{
             ComponentTruthSource, advance_object_state_driven_runtime,
             finish_object_state_driven_runtime, object_state_reads_for_truth_source,
         },
-        lane::{CLOCK_ENDPOINT_TOL_S, SimulationClock},
     },
 };
 use crate::{
@@ -500,7 +500,7 @@ impl RpoComponent {
         spacecraft: &Spacecraft,
         initial_state: &SpacecraftState,
         catalog: &ObjectSourceCatalog,
-        clock: &SimulationClock,
+        clock: &ClockPlan,
         truth_source: ComponentTruthSource,
     ) -> LeibnizResult<Self> {
         let requirement = config.clock_requirement(clock.t_start_s());
@@ -541,19 +541,30 @@ impl RpoComponent {
             writes.insert(0, StateChannel::ObjectState);
         }
         let reads = object_state_reads_for_truth_source(truth_source);
+        let mut contract = ComponentContract::new(
+            component_id,
+            ComponentKind::Rpo,
+            SimulationPhase::Guidance,
+            ComponentCadence::ControlTick {
+                dt_s: control_dt_s,
+                tick_count,
+            },
+            reads,
+            writes,
+        )
+        .with_cross_object_reads(cross_object_reads);
+        // K1: surface the runtime's interior gyro sub-grid as a declared
+        // sub-cadence (multiplicity 1 means no interior sub-grid — declare
+        // nothing). Declaration only; execution is unchanged.
+        let interior_multiplicity = runtime.interior_multiplicity();
+        if interior_multiplicity > 1 {
+            contract = contract.with_sub_cadence(
+                NonZeroU32::new(interior_multiplicity as u32)
+                    .expect("interior multiplicity > 1 is a valid NonZeroU32"),
+            );
+        }
         Ok(Self {
-            contract: ComponentContract::new(
-                component_id,
-                ComponentKind::Rpo,
-                SimulationPhase::Guidance,
-                ComponentCadence::ControlTick {
-                    dt_s: control_dt_s,
-                    tick_count,
-                },
-                reads,
-                writes,
-            )
-            .with_cross_object_reads(cross_object_reads),
+            contract,
             runtime: Some(runtime),
             target_object_id,
             target_attitude,
@@ -591,8 +602,8 @@ impl RpoComponent {
             ))
         })?;
         let tick = context.tick();
-        if tick.time_s < interval.start_time_s - CLOCK_ENDPOINT_TOL_S
-            || tick.time_s > interval.end_time_s + CLOCK_ENDPOINT_TOL_S
+        if tick.time_s < interval.start_time_s - ClockPlan::ENDPOINT_TOL_S
+            || tick.time_s > interval.end_time_s + ClockPlan::ENDPOINT_TOL_S
         {
             return Err(LeibnizError::runtime(format!(
                 "RPO component '{}' target interval [{}, {}] s does not cover tick {} at {} s",

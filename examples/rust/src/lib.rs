@@ -86,7 +86,9 @@ pub fn default_bodies() -> native_core::environment::bodies::BodyRegistry {
 /// owned by [`SimulationKernel`]: this helper converts the request into a
 /// spacecraft object with one ADCS component and extracts that component's
 /// output from the unified per-object simulation result.
-pub fn run_adcs_request(request: AocsComponentRunRequest) -> LeibnizResult<AocsComponentRunResponse> {
+pub fn run_adcs_request(
+    request: AocsComponentRunRequest,
+) -> LeibnizResult<AocsComponentRunResponse> {
     let t_start_s = request.t_start_s;
     let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
     let options = PropagationOptions::new(

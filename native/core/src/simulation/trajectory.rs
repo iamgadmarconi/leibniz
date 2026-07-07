@@ -8,8 +8,8 @@ use super::{
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ObjectStateStore, SimulationComponent,
         SimulationPhase, SimulationTickContext, StateChannel, StateUnitOfWork,
+        clock::ClockPlan,
         dynamics::{ObjectStateRead, should_publish_object_state},
-        lane::{CLOCK_ENDPOINT_TOL_S, SimulationClock},
     },
 };
 use crate::{
@@ -101,6 +101,7 @@ impl TrajectoryCommandBindings {
 }
 
 impl TrajectoryComponent {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::simulation) fn prepare(
         component_id: String,
         spacecraft: Spacecraft,
@@ -108,7 +109,7 @@ impl TrajectoryComponent {
         scenario: Arc<Validated<ScenarioSpec>>,
         options: PropagationOptions,
         maneuver_plan: ManeuverPlan,
-        clock: &SimulationClock,
+        clock: &ClockPlan,
         command_bindings: TrajectoryCommandBindings,
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
@@ -237,7 +238,7 @@ impl SimulationComponent for TrajectoryComponent {
                             tick.time_s
                         ))
                     })?;
-                if (command.time_s - tick.time_s).abs() > CLOCK_ENDPOINT_TOL_S {
+                if (command.time_s - tick.time_s).abs() > ClockPlan::ENDPOINT_TOL_S {
                     return Err(LeibnizError::runtime(format!(
                         "trajectory component '{}' actuator command from '{}' is stale at tick {}: command time {} s, tick time {} s",
                         self.contract.id(),
@@ -262,7 +263,7 @@ impl SimulationComponent for TrajectoryComponent {
                             tick.time_s
                         ))
                     })?;
-                if (command.time_s - tick.time_s).abs() > CLOCK_ENDPOINT_TOL_S {
+                if (command.time_s - tick.time_s).abs() > ClockPlan::ENDPOINT_TOL_S {
                     return Err(LeibnizError::runtime(format!(
                         "trajectory component '{}' translational command from '{}' is stale at tick {}: command time {} s, tick time {} s",
                         self.contract.id(),

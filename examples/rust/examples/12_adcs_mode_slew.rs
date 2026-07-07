@@ -24,7 +24,7 @@ use std::{error::Error, fmt::Write as _, fs, path::Path};
 use leibniz_examples::run_adcs_request;
 use native_core::{
     adcs::{
-        AocsEnvironmentSpec, AocsComponentRunRequest, ControllerConfig, EstimatorConfig,
+        AocsComponentRunRequest, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
         GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, SensorSuiteSpec, SlewConfig,
         WheelAllocatorConfig,
     },

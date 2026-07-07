@@ -398,6 +398,12 @@ impl AocsLaneRuntime {
         self.last_actuator_commands.as_ref()
     }
 
+    /// Interior sensor sub-grid multiplicity: the number of interior points the
+    /// runtime samples/integrates per control tick (1 means no sub-grid).
+    pub(crate) fn interior_multiplicity(&self) -> usize {
+        self.interior_multiplicity
+    }
+
     /// Finish after all ticks and emit the frozen ADCS response.
     pub fn finish(mut self) -> LeibnizResult<AocsComponentRunResponse> {
         if self.next_tick_index != self.tick_count {
