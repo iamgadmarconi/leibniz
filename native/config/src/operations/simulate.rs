@@ -3,10 +3,10 @@
 //! This is the spacecraft-centric config surface over
 //! [`native_core::simulation`]: deserialize one scenario plus a list of named
 //! spacecraft, lower through [`native_core::simulation::SimulationSpec`], run
-//! [`native_core::simulation::SimulationService`], and shape per-spacecraft
+//! [`native_core::simulation::SimulationKernel`], and shape per-spacecraft
 //! telemetry for JSON/NDJSON output.
 
-use native_core::{runtime::context::Context, simulation::SimulationService};
+use native_core::{runtime::context::Context, simulation::SimulationKernel};
 use serde_json::{Value, json};
 
 use crate::{
@@ -42,7 +42,7 @@ fn spec_from_value(
 /// Run a unified spacecraft-centric simulation.
 pub fn run(spec: Value, ctx: Context<'_>, backend: Backend) -> Result<OperationOutput, CliError> {
     let spec = spec_from_value(spec, backend)?;
-    let run = SimulationService::run_with_parallelism(spec, ctx, None).map_err(CliError::from)?;
+    let run = SimulationKernel::run(spec, ctx, None).map_err(CliError::from)?;
     build_simulation_output(run)
 }
 

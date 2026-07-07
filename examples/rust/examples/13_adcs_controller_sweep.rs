@@ -3,7 +3,7 @@
 //! Demonstrates:
 //!   - Building repeated `AocsComponentRunRequest` values for a gain sweep
 //!   - Comparing three quaternion-feedback PD gain scales plus one LQR design
-//!   - Running each case through the unified spacecraft `SimulationService`
+//!   - Running each case through the unified spacecraft `SimulationKernel`
 //!   - Assessing pointing with `analysis::adcs`
 //!   - Writing a pure-std SVG plot overlaying pointing error histories
 //!

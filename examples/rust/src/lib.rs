@@ -22,7 +22,7 @@ use native_core::{
     },
     simulation::{
         AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig, SimulatedObjectId,
-        SimulatedSpacecraft, SimulationService, SimulationSpec, SpacecraftComponentSpec,
+        SimulatedSpacecraft, SimulationKernel, SimulationSpec, SpacecraftComponentSpec,
     },
 };
 
@@ -83,7 +83,7 @@ pub fn default_bodies() -> native_core::environment::bodies::BodyRegistry {
 ///
 /// The examples still assemble an [`AocsComponentRunRequest`] because it is a
 /// compact way to describe the flight-software stack. Execution, however, is
-/// owned by [`SimulationService`]: this helper converts the request into a
+/// owned by [`SimulationKernel`]: this helper converts the request into a
 /// spacecraft object with one ADCS component and extracts that component's
 /// output from the unified per-object simulation result.
 pub fn run_adcs_request(request: AocsComponentRunRequest) -> LeibnizResult<AocsComponentRunResponse> {
@@ -108,7 +108,7 @@ pub fn run_adcs_request(request: AocsComponentRunRequest) -> LeibnizResult<AocsC
     let spice = NullSpice;
     let bodies = default_bodies();
     let ctx = Context::new(&spice, &bodies);
-    let run = SimulationService::run(spec, ctx)?;
+    let run = SimulationKernel::run(spec, ctx, None)?;
     run.spacecraft_by_id("adcs")
         .and_then(|object| object.component_payload::<AocsComponentRunResponse>("adcs"))
         .cloned()

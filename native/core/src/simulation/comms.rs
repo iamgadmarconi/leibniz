@@ -137,7 +137,7 @@ mod tests {
         },
         runtime::context::Context,
         simulation::{
-            SimulatedObjectId, SimulatedSpacecraft, SimulationService, SimulationSpec,
+            SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationSpec,
             SpacecraftComponentSpec,
         },
     };
@@ -274,7 +274,7 @@ mod tests {
             propagation_options(),
         )
         .expect("simulation spec should validate");
-        SimulationService::run(spec, ctx).expect("simulation should run")
+        SimulationKernel::run(spec, ctx, None).expect("simulation should run")
     }
 
     fn run_unified_simulation(ctx: Context<'_>) -> SimulationRun {

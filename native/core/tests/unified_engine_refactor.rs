@@ -31,7 +31,7 @@ use native_core::{
     },
     simulation::{
         AdcsSpacecraftConfig, AdcsTruthConfig, ComponentObjectStateRole, RpoSpacecraftConfig,
-        RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft, SimulationRun, SimulationService,
+        RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationRun,
         SimulationSpec, SpacecraftComponentSpec, StateChannel,
     },
 };
@@ -815,10 +815,8 @@ fn run_with_parallelism_keeps_ordered_ids_and_trajectories_for_independent_space
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let sequential =
-        SimulationService::run_with_parallelism(independent_spacecraft_spec()?, ctx, Some(1))?;
-    let default_parallel =
-        SimulationService::run_with_parallelism(independent_spacecraft_spec()?, ctx, None)?;
+    let sequential = SimulationKernel::run(independent_spacecraft_spec()?, ctx, Some(1))?;
+    let default_parallel = SimulationKernel::run(independent_spacecraft_spec()?, ctx, None)?;
 
     assert_ordered_ids_and_trajectories_match(&sequential, &default_parallel);
     Ok(())
@@ -830,8 +828,7 @@ fn run_with_parallelism_rejects_zero_max_threads() -> LeibnizResult<()> {
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let result =
-        SimulationService::run_with_parallelism(independent_spacecraft_spec()?, ctx, Some(0));
+    let result = SimulationKernel::run(independent_spacecraft_spec()?, ctx, Some(0));
     let Err(err) = result else {
         panic!("Some(0) max_threads should be rejected");
     };
@@ -849,8 +846,7 @@ fn run_with_parallelism_rejects_component_span_that_does_not_match_clock() -> Le
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let result =
-        SimulationService::run_with_parallelism(mismatched_adcs_span_spec()?, ctx, Some(1));
+    let result = SimulationKernel::run(mismatched_adcs_span_spec()?, ctx, Some(1));
     let Err(err) = result else {
         panic!("mismatched ADCS span should be rejected");
     };
@@ -869,11 +865,7 @@ fn run_with_parallelism_rejects_components_that_do_not_share_one_control_grid() 
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let result = SimulationService::run_with_parallelism(
-        mismatched_component_control_grid_spec()?,
-        ctx,
-        Some(1),
-    );
+    let result = SimulationKernel::run(mismatched_component_control_grid_spec()?, ctx, Some(1));
     let Err(err) = result else {
         panic!("mixed ADCS/RPO component cadences should be rejected");
     };
@@ -893,7 +885,7 @@ fn run_with_parallelism_rejects_object_sourced_rpo_target_without_trajectory_wri
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let result = SimulationService::run_with_parallelism(
+    let result = SimulationKernel::run(
         spacecraft_sourced_rpo_spec_without_target_trajectory_writer()?,
         ctx,
         Some(1),
@@ -921,7 +913,7 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_adcs() ->
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let run = SimulationService::run_with_parallelism(mixed_orbit_adcs_spec()?, ctx, Some(1))?;
+    let run = SimulationKernel::run(mixed_orbit_adcs_spec()?, ctx, Some(1))?;
 
     assert_eq!(
         run.spacecraft()
@@ -996,8 +988,7 @@ fn trajectory_consumes_adcs_actuator_commands_on_the_shared_tick_path() -> Leibn
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let run =
-        SimulationService::run_with_parallelism(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
+    let run = SimulationKernel::run(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
     let sat = run
         .spacecraft_by_id("sat-adcs")
         .expect("sat-adcs result should be addressable by id");
@@ -1041,8 +1032,7 @@ fn mixed_adcs_uses_authoritative_object_state_without_private_truth_propagation(
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let run =
-        SimulationService::run_with_parallelism(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
+    let run = SimulationKernel::run(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
     let sat = run
         .spacecraft_by_id("sat-adcs")
         .expect("sat-adcs result should be addressable by id");
@@ -1085,10 +1075,8 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let sequential =
-        SimulationService::run_with_parallelism(mixed_orbit_rpo_spec()?, ctx, Some(1))?;
-    let default_parallel =
-        SimulationService::run_with_parallelism(mixed_orbit_rpo_spec()?, ctx, None)?;
+    let sequential = SimulationKernel::run(mixed_orbit_rpo_spec()?, ctx, Some(1))?;
+    let default_parallel = SimulationKernel::run(mixed_orbit_rpo_spec()?, ctx, None)?;
 
     assert_eq!(
         sequential
@@ -1187,8 +1175,7 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let run =
-        SimulationService::run_with_parallelism(spacecraft_sourced_rpo_spec()?, ctx, Some(1))?;
+    let run = SimulationKernel::run(spacecraft_sourced_rpo_spec()?, ctx, Some(1))?;
 
     assert_eq!(
         run.spacecraft()
@@ -1251,8 +1238,7 @@ fn mixed_rpo_uses_authoritative_object_state_without_private_truth_propagation()
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let run =
-        SimulationService::run_with_parallelism(mixed_chaser_trajectory_rpo_spec()?, ctx, Some(1))?;
+    let run = SimulationKernel::run(mixed_chaser_trajectory_rpo_spec()?, ctx, Some(1))?;
     let rpo_run = run
         .spacecraft_by_id("sat-rpo")
         .expect("sat-rpo result should be addressable by id");
@@ -1297,12 +1283,12 @@ fn mixed_rpo_uses_authoritative_object_state_without_private_truth_propagation()
 fn mixed_rpo_impulsive_commands_are_realized_by_trajectory_lane() -> LeibnizResult<()> {
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
-    let impulsive = SimulationService::run_with_parallelism(
+    let impulsive = SimulationKernel::run(
         mixed_chaser_trajectory_rpo_impulsive_spec()?,
         context(&spice, &bodies),
         Some(1),
     )?;
-    let coast = SimulationService::run_with_parallelism(
+    let coast = SimulationKernel::run(
         mixed_chaser_trajectory_rpo_spec()?,
         context(&spice, &bodies),
         Some(1),
@@ -1358,7 +1344,7 @@ fn mixed_rpo_impulsive_commands_are_realized_by_trajectory_lane() -> LeibnizResu
 fn trajectory_requires_explicit_translational_command_arbitration() -> LeibnizResult<()> {
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
-    let err = match SimulationService::run_with_parallelism(
+    let err = match SimulationKernel::run(
         mixed_chaser_trajectory_two_rpo_spec()?,
         context(&spice, &bodies),
         Some(1),
@@ -1384,9 +1370,8 @@ fn spacecraft_sourced_rpo_consumes_target_trajectory_intervals_at_runtime() -> L
     let bodies = BodyRegistry::default_solar_system();
     let ctx = context(&spice, &bodies);
 
-    let nominal =
-        SimulationService::run_with_parallelism(spacecraft_sourced_rpo_spec()?, ctx, Some(1))?;
-    let maneuvered = SimulationService::run_with_parallelism(
+    let nominal = SimulationKernel::run(spacecraft_sourced_rpo_spec()?, ctx, Some(1))?;
+    let maneuvered = SimulationKernel::run(
         spacecraft_sourced_rpo_spec_with_target_plan(target_impulse_plan())?,
         ctx,
         Some(1),
