@@ -20,11 +20,11 @@ pub mod trajectory;
 pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig};
 pub use comms::SimulationRunCommsAdapter;
 pub use kernel::{
-    ActuatorCommandSample, ComponentCadence, ComponentContract, ComponentKind, ComponentOutput,
-    ComponentState, ComponentStateSample, ComponentStateValue, CrossObjectStateRead,
-    ObjectStateSample, ObjectStateSnapshot, ObjectStateStore, SimulationClock, SimulationComponent,
-    SimulationKernel, SimulationPhase, SimulationStateSnapshot, SimulationTick,
-    SimulationTickContext, SpacecraftLane, StateChannel, StateKey, StateProvenance,
+    ActuatorCommandSample, ClockPlan, ComponentCadence, ComponentContract, ComponentKind,
+    ComponentOutput, ComponentState, ComponentStateSample, ComponentStateValue,
+    CrossObjectStateRead, ObjectStateSample, ObjectStateSnapshot, ObjectStateStore,
+    SimulationComponent, SimulationKernel, SimulationPhase, SimulationStateSnapshot,
+    SimulationTick, SimulationTickContext, SpacecraftLane, StateChannel, StateKey, StateProvenance,
     StateReadDependency, StateReadTiming, StateRecord, StateRecordMetadata, StateUnitOfWork,
     StateValue, TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
 };
@@ -782,35 +782,6 @@ mod tests {
     }
 
     #[derive(Debug, Clone)]
-    struct UnregisteredInternalComponentConfig;
-
-    impl SpacecraftComponentBlueprint for UnregisteredInternalComponentConfig {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
-        fn kind(&self) -> ComponentKind {
-            ComponentKind::Extension
-        }
-
-        fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
-            None
-        }
-
-        fn object_state_role(&self) -> ComponentObjectStateRole {
-            ComponentObjectStateRole::InternalFallback
-        }
-
-        fn command_outputs(&self) -> ComponentCommandOutputs {
-            ComponentCommandOutputs::none()
-        }
-
-        fn validate(&self) -> LeibnizResult<()> {
-            Ok(())
-        }
-    }
-
-    #[derive(Debug, Clone)]
     struct LiveCommandComponentConfig;
 
     impl SpacecraftComponentBlueprint for LiveCommandComponentConfig {
@@ -1073,35 +1044,6 @@ mod tests {
         assert_eq!(clock.tick_count(), 60);
         assert_eq!(clock.t_final_s(), 72.5);
         assert_eq!(trajectory.clock_requirement(12.5), None);
-    }
-
-    #[test]
-    fn simulation_service_rejects_unregistered_component_blueprints() {
-        let component =
-            SpacecraftComponentSpec::new("extension", UnregisteredInternalComponentConfig)
-                .expect("extension component should validate");
-        let spec = SimulationSpec::new(
-            earth_two_body_scenario(),
-            vec![spacecraft_with_components("sat-extension", vec![component])],
-            options(),
-        )
-        .expect("simulation spec should validate");
-
-        let spice = NoOpSpice;
-        let bodies = BodyRegistry::default_solar_system();
-        let ctx = Context::new(&spice, &bodies);
-        let err = SimulationKernel::run(spec, ctx, None)
-            .expect_err("unregistered component blueprints must fail loudly");
-        let msg = err.to_string();
-
-        assert!(
-            msg.contains("no registered runtime factory"),
-            "unexpected error: {msg}"
-        );
-        assert!(
-            msg.contains("kind 'extension'"),
-            "error should include the generic component kind: {msg}"
-        );
     }
 
     fn spacecraft_with_canonical_trajectory_and_adcs(

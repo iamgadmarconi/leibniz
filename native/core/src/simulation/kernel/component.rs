@@ -237,6 +237,7 @@ pub struct ComponentContract {
     read_dependencies: Vec<StateReadDependency>,
     cross_object_reads: Vec<CrossObjectStateRead>,
     writes: Vec<StateChannel>,
+    sub_cadence: Option<std::num::NonZeroU32>,
 }
 
 impl ComponentContract {
@@ -263,7 +264,20 @@ impl ComponentContract {
             read_dependencies,
             cross_object_reads: Vec::new(),
             writes,
+            sub_cadence: None,
         }
+    }
+
+    /// Declare an interior sub-cadence for this component: it samples or
+    /// integrates `samples_per_tick` interior points per kernel control tick.
+    ///
+    /// In K1 this is a DECLARATION ONLY. The compiler records it on the
+    /// [`ClockPlan`](crate::simulation::kernel::clock::ClockPlan) via
+    /// `declare_sub_cadence`; execution does not yet consume it (that happens in
+    /// K2, when the sub-grid is folded into the dynamics interval `t_eval`).
+    pub fn with_sub_cadence(mut self, samples_per_tick: std::num::NonZeroU32) -> Self {
+        self.sub_cadence = Some(samples_per_tick);
+        self
     }
 
     /// Require same-tick state for the listed local channels.
@@ -330,6 +344,16 @@ impl ComponentContract {
     /// State channels written by the component.
     pub fn writes(&self) -> &[StateChannel] {
         &self.writes
+    }
+
+    /// Declared interior sub-cadence, when the component samples or integrates
+    /// more than once per kernel control tick.
+    ///
+    /// In K1 this is a declaration recorded on the
+    /// [`ClockPlan`](crate::simulation::kernel::clock::ClockPlan) and not yet
+    /// consumed by execution.
+    pub fn sub_cadence(&self) -> Option<std::num::NonZeroU32> {
+        self.sub_cadence
     }
 }
 
@@ -410,4 +434,45 @@ pub trait SimulationComponent: Send {
         state: &ObjectStateStore,
         writes: &mut StateUnitOfWork,
     ) -> LeibnizResult<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+
+    fn sample_contract() -> ComponentContract {
+        ComponentContract::new(
+            "adcs",
+            ComponentKind::Adcs,
+            SimulationPhase::Control,
+            ComponentCadence::ControlTick {
+                dt_s: 1.0,
+                tick_count: 10,
+            },
+            vec![StateChannel::ObjectState],
+            vec![StateChannel::Actuation],
+        )
+    }
+
+    #[test]
+    fn sub_cadence_defaults_to_none() {
+        assert_eq!(sample_contract().sub_cadence(), None);
+    }
+
+    #[test]
+    fn with_sub_cadence_records_declaration() {
+        let contract = sample_contract().with_sub_cadence(NonZeroU32::new(4).unwrap());
+        assert_eq!(contract.sub_cadence(), NonZeroU32::new(4));
+    }
+
+    #[test]
+    fn with_sub_cadence_does_not_disturb_other_fields() {
+        let contract = sample_contract().with_sub_cadence(NonZeroU32::new(3).unwrap());
+        assert_eq!(contract.kind(), ComponentKind::Adcs);
+        assert_eq!(contract.phase(), SimulationPhase::Control);
+        assert_eq!(contract.reads(), &[StateChannel::ObjectState]);
+        assert_eq!(contract.writes(), &[StateChannel::Actuation]);
+    }
 }

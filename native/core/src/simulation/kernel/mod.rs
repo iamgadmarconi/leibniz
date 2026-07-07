@@ -4,6 +4,7 @@
 //! result assembly. Domain packages provide algorithms and component runtimes;
 //! they do not own independent simulation entry points.
 
+pub mod clock;
 pub(crate) mod compile;
 pub mod component;
 pub(crate) mod dynamics;
@@ -13,12 +14,13 @@ pub mod state;
 pub mod trace;
 pub mod unit_of_work;
 
+pub use clock::ClockPlan;
 pub use component::{
     ComponentCadence, ComponentContract, ComponentKind, CrossObjectStateRead, SimulationComponent,
     SimulationPhase, SimulationTick, SimulationTickContext, StateChannel, StateReadDependency,
     StateReadTiming,
 };
-pub use lane::{SimulationClock, SpacecraftLane};
+pub use lane::SpacecraftLane;
 pub use scheduler::SimulationKernel;
 pub use state::{
     ActuatorCommandSample, ComponentOutput, ComponentState, ComponentStateSample,

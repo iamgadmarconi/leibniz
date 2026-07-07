@@ -1536,10 +1536,9 @@ pub fn adcs_component_config_from_dto(
                 )
                 .at("/spec/truth"));
             }
-            let truth = AdcsTruthConfig::Coupled {
+            AdcsTruthConfig::Coupled {
                 mu_km3_s2: *mu_km3_s2,
-            };
-            truth
+            }
         }
     };
 

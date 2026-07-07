@@ -5,12 +5,10 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use super::{
-    compile::{
-        ObjectSourceCatalog, validate_component_cadences, validate_component_dependencies,
-        validate_lane_clocks,
-    },
-    component::SimulationPhase,
-    lane::{LaneOutput, SimulationClock, SpacecraftLane},
+    clock::ClockPlan,
+    compile::{CompiledSimulation, KernelCompiler},
+    component::{SimulationPhase, SimulationTick},
+    lane::{LaneOutput, SpacecraftLane},
     state::SimulationStateSnapshot,
 };
 use crate::{
@@ -40,26 +38,9 @@ impl SimulationKernel {
         }
 
         run_observed("simulation.kernel", || {
-            let (scenario, spacecraft, options) = spec.into_inner().into_parts();
-            let clock = SimulationClock::from_options_and_spacecraft(&options, &spacecraft)?;
-            let catalog = ObjectSourceCatalog::new(&spacecraft);
-            let lanes = spacecraft
-                .into_iter()
-                .enumerate()
-                .map(|(index, object)| {
-                    SpacecraftLane::from_object(
-                        index,
-                        object,
-                        scenario.clone(),
-                        options.clone(),
-                        &clock,
-                        &catalog,
-                        ctx,
-                    )
-                })
-                .collect::<LeibnizResult<Vec<_>>>()?;
+            let CompiledSimulation { clock, lanes, .. } = KernelCompiler::compile(spec, ctx)?;
             let lane_count = lanes.len();
-            let completed = run_lanes(lanes, parallelism)?;
+            let completed = run_lanes(&clock, lanes, parallelism)?;
             let mut slots = (0..lane_count).map(|_| None).collect::<Vec<_>>();
             for output in completed {
                 slots[output.index] = Some(output.run);
@@ -83,35 +64,33 @@ impl SimulationKernel {
 }
 
 fn run_lanes(
+    clock: &ClockPlan,
     mut lanes: Vec<SpacecraftLane>,
     max_threads: Option<usize>,
 ) -> LeibnizResult<Vec<LaneOutput>> {
-    validate_lane_clocks(&lanes)?;
-    validate_component_cadences(&lanes)?;
-    validate_component_dependencies(&lanes)?;
     match max_threads {
-        Some(1) => run_lanes_sequential(&mut lanes)?,
+        Some(1) => run_lanes_sequential(clock, &mut lanes)?,
         Some(n) => {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(n)
                 .build()
                 .map_err(|e| LeibnizError::Runtime(format!("failed to create thread pool: {e}")))?;
-            pool.install(|| run_lanes_parallel(&mut lanes))?;
+            pool.install(|| run_lanes_parallel(clock, &mut lanes))?;
         }
-        None => run_lanes_parallel(&mut lanes)?,
+        None => run_lanes_parallel(clock, &mut lanes)?,
     };
 
     Ok(lanes.into_iter().map(SpacecraftLane::into_output).collect())
 }
 
-fn run_lanes_sequential(lanes: &mut [SpacecraftLane]) -> LeibnizResult<()> {
-    let tick_count = lanes
-        .first()
-        .map(|lane| lane.clock.execution_tick_count())
-        .unwrap_or(0);
+fn run_lanes_sequential(clock: &ClockPlan, lanes: &mut [SpacecraftLane]) -> LeibnizResult<()> {
+    let tick_count = clock.execution_tick_count();
     let phases = scheduler_phases(lanes);
     for index in 0..tick_count {
-        let tick = lanes[0].simulation_tick(index)?;
+        let tick = SimulationTick {
+            index,
+            time_s: clock.tick_time_s(index)?,
+        };
         for phase in &phases {
             let snapshot = snapshot_lanes(lanes);
             for lane in lanes.iter_mut() {
@@ -125,14 +104,14 @@ fn run_lanes_sequential(lanes: &mut [SpacecraftLane]) -> LeibnizResult<()> {
     Ok(())
 }
 
-fn run_lanes_parallel(lanes: &mut [SpacecraftLane]) -> LeibnizResult<()> {
-    let tick_count = lanes
-        .first()
-        .map(|lane| lane.clock.execution_tick_count())
-        .unwrap_or(0);
+fn run_lanes_parallel(clock: &ClockPlan, lanes: &mut [SpacecraftLane]) -> LeibnizResult<()> {
+    let tick_count = clock.execution_tick_count();
     let phases = scheduler_phases(lanes);
     for index in 0..tick_count {
-        let tick = lanes[0].simulation_tick(index)?;
+        let tick = SimulationTick {
+            index,
+            time_s: clock.tick_time_s(index)?,
+        };
         for phase in &phases {
             let snapshot = snapshot_lanes(lanes);
             let results = lanes
@@ -176,7 +155,7 @@ fn collect_lane_results(results: Vec<LeibnizResult<()>>) -> LeibnizResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::BTreeMap, sync::Arc};
 
     use super::{
         super::{
@@ -266,13 +245,6 @@ mod tests {
         fn new_at_phase(phase: SimulationPhase) -> Self {
             Self::with_cross_object_read(
                 CrossObjectStateRead::new("source", StateChannel::Diagnostics),
-                phase,
-            )
-        }
-
-        fn new_same_tick_at_phase(phase: SimulationPhase) -> Self {
-            Self::with_cross_object_read(
-                CrossObjectStateRead::new_same_tick("source", StateChannel::Diagnostics),
                 phase,
             )
         }
@@ -717,77 +689,6 @@ mod tests {
         }
     }
 
-    struct LocalDependencyProbe {
-        contract: ComponentContract,
-    }
-
-    impl LocalDependencyProbe {
-        fn new(
-            id: &str,
-            phase: SimulationPhase,
-            reads: Vec<StateChannel>,
-            writes: Vec<StateChannel>,
-        ) -> Self {
-            Self {
-                contract: ComponentContract::new(
-                    id,
-                    ComponentKind::Extension,
-                    phase,
-                    ComponentCadence::ControlTick {
-                        dt_s: 1.0,
-                        tick_count: 2,
-                    },
-                    reads,
-                    writes,
-                ),
-            }
-        }
-
-        fn new_same_tick(
-            id: &str,
-            phase: SimulationPhase,
-            reads: Vec<StateChannel>,
-            writes: Vec<StateChannel>,
-        ) -> Self {
-            Self {
-                contract: ComponentContract::new(
-                    id,
-                    ComponentKind::Extension,
-                    phase,
-                    ComponentCadence::ControlTick {
-                        dt_s: 1.0,
-                        tick_count: 2,
-                    },
-                    Vec::new(),
-                    writes,
-                )
-                .with_same_tick_reads(reads),
-            }
-        }
-    }
-
-    impl SimulationComponent for LocalDependencyProbe {
-        fn contract(&self) -> &ComponentContract {
-            &self.contract
-        }
-
-        fn tick(
-            &mut self,
-            _context: SimulationTickContext<'_>,
-            _writes: &mut StateUnitOfWork,
-        ) -> LeibnizResult<bool> {
-            Ok(false)
-        }
-
-        fn finalize(
-            &mut self,
-            _state: &ObjectStateStore,
-            _writes: &mut StateUnitOfWork,
-        ) -> LeibnizResult<()> {
-            Ok(())
-        }
-    }
-
     struct CadenceProbe {
         contract: ComponentContract,
     }
@@ -872,19 +773,21 @@ mod tests {
         )?))
     }
 
-    fn barrier_clock() -> SimulationClock {
-        SimulationClock {
+    fn barrier_clock() -> ClockPlan {
+        ClockPlan {
             samples_s: Arc::from(vec![0.0, 2.0].into_boxed_slice()),
             control_dt_s: Some(1.0),
             control_tick_count: 2,
+            sub_cadences: BTreeMap::new(),
         }
     }
 
-    fn output_sample_clock() -> SimulationClock {
-        SimulationClock {
+    fn output_sample_clock() -> ClockPlan {
+        ClockPlan {
             samples_s: Arc::from(vec![0.0, 60.0, 120.0].into_boxed_slice()),
             control_dt_s: None,
             control_tick_count: 0,
+            sub_cadences: BTreeMap::new(),
         }
     }
 
@@ -901,265 +804,21 @@ mod tests {
         id: &str,
         components: Vec<Box<dyn SimulationComponent>>,
     ) -> LeibnizResult<SpacecraftLane> {
-        test_lane_with_clock(index, id, barrier_clock(), components)
-    }
-
-    fn test_lane_with_clock(
-        index: usize,
-        id: &str,
-        clock: SimulationClock,
-        components: Vec<Box<dyn SimulationComponent>>,
-    ) -> LeibnizResult<SpacecraftLane> {
         Ok(SpacecraftLane {
             index,
             id: SimulatedObjectId::new(id)?,
-            clock,
             components,
             state: ObjectStateStore::default(),
         })
     }
 
     #[test]
-    fn run_lanes_rejects_local_read_without_declared_producer() -> LeibnizResult<()> {
-        let lane = test_lane(
-            0,
-            "source",
-            Box::new(LocalDependencyProbe::new(
-                "payload-reader",
-                SimulationPhase::Payload,
-                vec![StateChannel::Payload],
-                vec![StateChannel::Diagnostics],
-            )),
-        )?;
-
-        let err = run_lanes(vec![lane], Some(1))
-            .err()
-            .expect("missing local producer should fail validation");
-        let message = err.to_string();
-        assert!(
-            message.contains(
-                "component 'payload-reader' on object 'source' reads local channel 'payload'"
-            ),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("no component declares a write"),
-            "unexpected error: {message}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn run_lanes_rejects_local_read_when_producer_phase_is_later() -> LeibnizResult<()> {
-        let lane = test_lane_with_components(
-            0,
-            "source",
-            vec![
-                Box::new(LocalDependencyProbe::new(
-                    "guidance-reader",
-                    SimulationPhase::Guidance,
-                    vec![StateChannel::Diagnostics],
-                    vec![StateChannel::Events],
-                )),
-                Box::new(BarrierWriter::new_at_phase(SimulationPhase::Trace)),
-            ],
-        )?;
-
-        let err = run_lanes(vec![lane], Some(1))
-            .err()
-            .expect("late local producer should fail validation");
-        let message = err.to_string();
-        assert!(
-            message.contains(
-                "component 'guidance-reader' on object 'source' reads local channel 'diagnostics'"
-            ),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("producer phase Trace must not run after reader phase Guidance"),
-            "unexpected error: {message}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn run_lanes_rejects_same_tick_local_read_when_producer_phase_is_same() -> LeibnizResult<()> {
-        let lane = test_lane_with_components(
-            0,
-            "source",
-            vec![
-                Box::new(BarrierWriter::new_at_phase(SimulationPhase::Guidance)),
-                Box::new(LocalDependencyProbe::new_same_tick(
-                    "guidance-reader",
-                    SimulationPhase::Guidance,
-                    vec![StateChannel::Diagnostics],
-                    vec![StateChannel::Events],
-                )),
-            ],
-        )?;
-
-        let err = run_lanes(vec![lane], Some(1))
-            .err()
-            .expect("same-phase same-tick local dependency should fail validation");
-        let message = err.to_string();
-        assert!(
-            message.contains(
-                "component 'guidance-reader' on object 'source' requires same-tick local channel 'diagnostics'"
-            ),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("producer phase Guidance must run before reader phase Guidance"),
-            "unexpected error: {message}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn run_lanes_rejects_same_tick_cross_object_read_when_producer_phase_is_same()
-    -> LeibnizResult<()> {
-        let err = run_lanes(
-            vec![
-                test_lane(
-                    0,
-                    "source",
-                    Box::new(BarrierWriter::new_at_phase(SimulationPhase::Guidance)),
-                )?,
-                test_lane(
-                    1,
-                    "observer",
-                    Box::new(BarrierReader::new_same_tick_at_phase(
-                        SimulationPhase::Guidance,
-                    )),
-                )?,
-            ],
-            Some(2),
-        )
-        .err()
-        .expect("same-phase same-tick cross-object dependency should fail validation");
-        let message = err.to_string();
-        assert!(
-            message.contains(
-                "component 'reader' on object 'observer' requires same-tick channel 'diagnostics' from object 'source'"
-            ),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("producer phase Guidance must run before reader phase Guidance"),
-            "unexpected error: {message}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn run_lanes_rejects_spacecraft_lanes_with_different_clocks() -> LeibnizResult<()> {
-        let lane_a = test_lane(
-            0,
-            "a",
-            Box::new(CadenceProbe::new(
-                "probe-a",
-                ComponentCadence::ControlTick {
-                    dt_s: 1.0,
-                    tick_count: 2,
-                },
-            )),
-        )?;
-        let lane_b = test_lane_with_clock(
-            1,
-            "b",
-            SimulationClock {
-                samples_s: Arc::from(vec![0.0, 3.0].into_boxed_slice()),
-                control_dt_s: Some(1.0),
-                control_tick_count: 3,
-            },
-            vec![Box::new(CadenceProbe::new(
-                "probe-b",
-                ComponentCadence::ControlTick {
-                    dt_s: 1.0,
-                    tick_count: 3,
-                },
-            ))],
-        )?;
-
-        let err = run_lanes(vec![lane_a, lane_b], Some(2))
-            .err()
-            .expect("mixed lane clocks should fail validation");
-        let message = err.to_string();
-        assert!(
-            message.contains("object 'b' uses a different simulation clock than object 'a'"),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("all spacecraft lanes must share one time grid"),
-            "unexpected error: {message}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn run_lanes_rejects_control_tick_cadence_that_does_not_match_clock() -> LeibnizResult<()> {
-        let lane = test_lane(
-            0,
-            "source",
-            Box::new(CadenceProbe::new(
-                "wrong-grid",
-                ComponentCadence::ControlTick {
-                    dt_s: 0.5,
-                    tick_count: 4,
-                },
-            )),
-        )?;
-
-        let err = run_lanes(vec![lane], Some(1))
-            .err()
-            .expect("mismatched cadence should fail validation");
-        let message = err.to_string();
-        assert!(
-            message.contains("component 'wrong-grid' on object 'source' declares control grid"),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("simulation clock control grid"),
-            "unexpected error: {message}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn run_lanes_rejects_output_sample_cadence_on_control_grid() -> LeibnizResult<()> {
-        let lane = test_lane(
-            0,
-            "source",
-            Box::new(CadenceProbe::new(
-                "sample-only",
-                ComponentCadence::OutputSample,
-            )),
-        )?;
-
-        let err = run_lanes(vec![lane], Some(1))
-            .err()
-            .expect("output sample cadence on a control grid should fail validation");
-        let message = err.to_string();
-        assert!(
-            message.contains(
-                "component 'sample-only' on object 'source' declares output-sample cadence"
-            ),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("control-grid simulations require component cadence"),
-            "unexpected error: {message}"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn run_lanes_accepts_output_sample_cadence_on_output_grid() -> LeibnizResult<()> {
         let outputs = run_lanes(
-            vec![test_lane_with_clock(
+            &output_sample_clock(),
+            vec![test_lane_with_components(
                 0,
                 "source",
-                output_sample_clock(),
                 vec![Box::new(CadenceProbe::new(
                     "sample-only",
                     ComponentCadence::OutputSample,
@@ -1187,6 +846,7 @@ mod tests {
     #[test]
     fn run_lanes_uses_global_tick_barriers_between_parallel_lane_steps() -> LeibnizResult<()> {
         let outputs = run_lanes(
+            &barrier_clock(),
             vec![
                 test_lane(0, "source", Box::new(BarrierWriter::new()))?,
                 test_lane(1, "observer", Box::new(BarrierReader::new()))?,
@@ -1212,6 +872,7 @@ mod tests {
     #[test]
     fn run_lanes_uses_phase_barrier_for_same_lane_component_reads() -> LeibnizResult<()> {
         let outputs = run_lanes(
+            &barrier_clock(),
             vec![test_lane_with_components(
                 0,
                 "source",
@@ -1241,6 +902,7 @@ mod tests {
     #[test]
     fn run_lanes_exposes_same_tick_writes_after_same_lane_phase_barriers() -> LeibnizResult<()> {
         let outputs = run_lanes(
+            &barrier_clock(),
             vec![test_lane_with_components(
                 0,
                 "source",
@@ -1273,6 +935,7 @@ mod tests {
     #[test]
     fn run_lanes_exposes_same_tick_writes_after_global_phase_barriers() -> LeibnizResult<()> {
         let outputs = run_lanes(
+            &barrier_clock(),
             vec![
                 test_lane(
                     0,
@@ -1306,6 +969,7 @@ mod tests {
     fn run_lanes_exposes_same_tick_trajectory_intervals_after_global_phase_barriers()
     -> LeibnizResult<()> {
         let outputs = run_lanes(
+            &barrier_clock(),
             vec![
                 test_lane(0, "source", Box::new(IntervalWriter::new()))?,
                 test_lane(1, "observer", Box::new(IntervalReader::new()))?,

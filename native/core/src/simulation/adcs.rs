@@ -1,6 +1,6 @@
 //! ADCS component configuration for the unified simulation API.
 
-use std::any::Any;
+use std::{any::Any, num::NonZeroU32};
 
 use super::{
     ComponentClockRequirement, ComponentCommandOutputs, ComponentObjectStateRole,
@@ -8,11 +8,11 @@ use super::{
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ObjectStateStore,
         SimulationComponent, SimulationPhase, SimulationTickContext, StateChannel, StateUnitOfWork,
+        clock::ClockPlan,
         dynamics::{
             ComponentTruthSource, advance_object_state_driven_runtime,
             finish_object_state_driven_runtime, object_state_reads_for_truth_source,
         },
-        lane::SimulationClock,
     },
 };
 use crate::{
@@ -371,7 +371,7 @@ impl AdcsComponent {
         config: AdcsComponentConfig,
         spacecraft: &Spacecraft,
         initial_state: &SpacecraftState,
-        clock: &SimulationClock,
+        clock: &ClockPlan,
         truth_source: ComponentTruthSource,
     ) -> LeibnizResult<Self> {
         let requirement = config.clock_requirement(clock.t_start_s());
@@ -391,18 +391,29 @@ impl AdcsComponent {
             writes.insert(0, StateChannel::ObjectState);
         }
         let reads = object_state_reads_for_truth_source(truth_source);
+        let mut contract = ComponentContract::new(
+            component_id,
+            ComponentKind::Adcs,
+            SimulationPhase::Control,
+            ComponentCadence::ControlTick {
+                dt_s: control_dt_s,
+                tick_count,
+            },
+            reads,
+            writes,
+        );
+        // K1: surface the runtime's interior gyro sub-grid as a declared
+        // sub-cadence (multiplicity 1 means no interior sub-grid — declare
+        // nothing). Declaration only; execution is unchanged.
+        let interior_multiplicity = runtime.interior_multiplicity();
+        if interior_multiplicity > 1 {
+            contract = contract.with_sub_cadence(
+                NonZeroU32::new(interior_multiplicity as u32)
+                    .expect("interior multiplicity > 1 is a valid NonZeroU32"),
+            );
+        }
         Ok(Self {
-            contract: ComponentContract::new(
-                component_id,
-                ComponentKind::Adcs,
-                SimulationPhase::Control,
-                ComponentCadence::ControlTick {
-                    dt_s: control_dt_s,
-                    tick_count,
-                },
-                reads,
-                writes,
-            ),
+            contract,
             runtime: Some(runtime),
             state_template: initial_state.clone(),
             truth_source,
