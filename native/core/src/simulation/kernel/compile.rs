@@ -35,9 +35,8 @@ use crate::{
         validation::Validated,
     },
     simulation::{
-        AdcsComponentConfig, ComponentObjectStateRole, LaneDynamicsModel, RpoComponentConfig,
-        SimulatedObjectId, SimulatedSpacecraft, SimulationSpec, SpacecraftComponentBlueprint,
-        SpacecraftComponentSpec,
+        AdcsComponentConfig, LaneDynamicsModel, RpoComponentConfig, SimulatedObjectId,
+        SimulatedSpacecraft, SimulationSpec, SpacecraftComponentBlueprint, SpacecraftComponentSpec,
         adcs::AdcsComponent,
         lane_dynamics::LaneDynamicsSpec,
         rpo::{RpoComponent, RpoDynamicsSafetyArming},
@@ -107,39 +106,18 @@ impl KernelCompiler {
     }
 }
 
-/// Resolved object-state authority for one spacecraft lane.
-// K4: `component_truth_source` was deleted with the fallback advance path;
-// the `InternalComponent` payload is only reported in diagnostics until K5
-// deletes the whole authority machinery.
-#[derive(Debug, Clone)]
-enum ObjectTruthAuthority {
-    Trajectory,
-    #[allow(dead_code)]
-    InternalComponent {
-        component_id: String,
-    },
-}
-
-impl ObjectTruthAuthority {
-    fn has_trajectory_component(&self) -> bool {
-        matches!(self, Self::Trajectory)
-    }
-}
-
-/// Per-lane record of the declared writers the compiler arbitrates:
-/// object-state authority roles and the actuator/translational command
-/// sources.
+/// Per-lane record of the declared writers the compiler arbitrates: the
+/// actuator/translational command sources feeding the lane dynamics.
 ///
-/// Generalizes the old ad-hoc unique-command-source scan for those quantities:
-/// `object_state`/`trajectory` are lane-exclusive (enforced blueprint-side
-/// here and contract-side by `enforce_exclusive_channel_writers`), and command
-/// quantities are keyed per publishing role. Other channels (Events, Maneuver,
-/// Diagnostics, telemetry) are NOT registered here and carry no writer
-/// uniqueness enforcement; their samples are component-scoped by provenance.
+/// Command quantities are keyed per publishing role and must be unique per
+/// role (`unique_command_source`). `object_state`/`trajectory` exclusivity is
+/// enforced contract-side by `enforce_exclusive_channel_writers` and
+/// structurally by the single dynamics component per lane. Other channels
+/// (Events, Maneuver, Diagnostics, telemetry) are NOT registered here and
+/// carry no writer uniqueness enforcement; their samples are component-scoped
+/// by provenance.
 struct ChannelRegistry<'a> {
     spacecraft_id: &'a SimulatedObjectId,
-    primary_object_state_authorities: Vec<String>,
-    internal_object_state_authorities: Vec<String>,
     actuator_command_sources: Vec<String>,
     translational_command_sources: Vec<String>,
 }
@@ -153,21 +131,10 @@ impl<'a> ChannelRegistry<'a> {
     ) -> Self {
         let mut registry = Self {
             spacecraft_id,
-            primary_object_state_authorities: Vec::new(),
-            internal_object_state_authorities: Vec::new(),
             actuator_command_sources: Vec::new(),
             translational_command_sources: Vec::new(),
         };
         for component in component_specs {
-            match component.object_state_role() {
-                ComponentObjectStateRole::Primary => registry
-                    .primary_object_state_authorities
-                    .push(component.id().to_string()),
-                ComponentObjectStateRole::InternalFallback => registry
-                    .internal_object_state_authorities
-                    .push(component.id().to_string()),
-                ComponentObjectStateRole::None => {}
-            }
             let outputs = component.command_outputs();
             if outputs.publishes_actuator() {
                 registry
@@ -183,39 +150,9 @@ impl<'a> ChannelRegistry<'a> {
         registry
     }
 
-    /// Resolve the lane's authoritative object-state writer.
-    ///
-    /// A primary authority (the trajectory component) wins whenever present;
-    /// otherwise exactly one internal-fallback authority must own truth.
-    fn object_truth_authority(&self) -> LeibnizResult<ObjectTruthAuthority> {
-        if !self.primary_object_state_authorities.is_empty() {
-            return Ok(ObjectTruthAuthority::Trajectory);
-        }
-        match self.internal_object_state_authorities.as_slice() {
-            [component_id] => Ok(ObjectTruthAuthority::InternalComponent {
-                component_id: component_id.clone(),
-            }),
-            [] => Err(LeibnizError::validation(format!(
-                "simulation spacecraft '{}' has no object-state authority; attach lane dynamics (SimulatedSpacecraft::with_dynamics) or a trajectory component",
-                self.spacecraft_id.as_str()
-            ))),
-            _ => Err(LeibnizError::validation(format!(
-                "simulation spacecraft '{}' has multiple internal object-state authorities {:?}; attach a trajectory component or split truth ownership explicitly",
-                self.spacecraft_id.as_str(),
-                self.internal_object_state_authorities
-            ))),
-        }
-    }
-
     /// Derive the trajectory component's live command bindings from the
     /// registered command sources.
-    fn trajectory_command_bindings(
-        &self,
-        has_trajectory_component: bool,
-    ) -> LeibnizResult<TrajectoryCommandBindings> {
-        if !has_trajectory_component {
-            return Ok(TrajectoryCommandBindings::default());
-        }
+    fn trajectory_command_bindings(&self) -> LeibnizResult<TrajectoryCommandBindings> {
         let translational_source =
             self.unique_command_source("translational", &self.translational_command_sources)?;
         let actuator_source =
@@ -436,17 +373,21 @@ impl SpacecraftLane {
     ) -> LeibnizResult<Self> {
         let (id, spacecraft, initial_state, component_specs, dynamics) = object.into_parts();
         let registry = ChannelRegistry::from_component_specs(&id, &component_specs);
-        let truth_authority = if dynamics.is_some() {
-            // The synthesized "trajectory" dynamics component is the Primary
-            // object-state authority (SimulatedSpacecraft::validate already
-            // rejected an explicit trajectory component alongside dynamics).
-            ObjectTruthAuthority::Trajectory
-        } else {
-            registry.object_truth_authority()?
-        };
-        let has_trajectory_component = truth_authority.has_trajectory_component();
-        let mut trajectory_command_bindings =
-            registry.trajectory_command_bindings(has_trajectory_component)?;
+        // Lane truth comes from the synthesized "trajectory" dynamics component
+        // or an explicit kind-Trajectory component spec
+        // (SimulatedSpacecraft::validate already rejected an explicit trajectory
+        // component alongside dynamics).
+        let has_truth_writer = dynamics.is_some()
+            || component_specs
+                .iter()
+                .any(|component| component.kind() == ComponentKind::Trajectory);
+        if !has_truth_writer {
+            return Err(LeibnizError::validation(format!(
+                "simulation spacecraft '{}' has no object-state authority; attach lane dynamics (SimulatedSpacecraft::with_dynamics) or a trajectory component",
+                id.as_str()
+            )));
+        }
+        let mut trajectory_command_bindings = registry.trajectory_command_bindings()?;
         // K4: an RPO FSW may legitimately stop commanding mid-span after
         // latching a terminal outcome (capture, budget abort, safety
         // dispatch); the lane dynamics then coasts holding the last commands
@@ -486,49 +427,32 @@ impl SpacecraftLane {
             components.push(runtime_registry.build(&request)?);
         }
 
-        if !has_trajectory_component && explicit_trajectory_spec.is_some() {
-            // A kind-Trajectory spec whose blueprint does not declare Primary
-            // object-state authority would otherwise be silently dropped here.
-            return Err(LeibnizError::validation(format!(
-                "simulation spacecraft '{}' component '{}' has kind 'trajectory' but does not \
-                 declare primary object-state authority; it cannot be lowered into the lane \
-                 dynamics component",
-                id.as_str(),
-                explicit_trajectory_spec
-                    .as_ref()
-                    .map(|spec| spec.id())
-                    .unwrap_or_default(),
-            )));
-        }
-
-        if has_trajectory_component {
-            // Fold sibling sub-cadences with the LCM so every component's
-            // interior grid points are represented in the dynamics interval
-            // t_eval (max() would drop points of non-divisible multiplicities,
-            // e.g. m=2 alongside m=3).
-            let sub_cadence_multiplicity = fold_sub_cadence_multiplicities(
-                &id,
-                components
-                    .iter()
-                    .filter_map(|component| component.contract().sub_cadence())
-                    .map(|samples| samples.get()),
-            )?;
-            let dynamics_component = build_dynamics_component(
-                &id,
-                &spacecraft,
-                &initial_state,
-                &scenario,
-                &options,
-                clock,
-                ctx,
-                dynamics.as_ref(),
-                explicit_trajectory_spec.as_ref(),
-                trajectory_command_bindings,
-                sub_cadence_multiplicity,
-                safety_arming,
-            )?;
-            components.push(dynamics_component);
-        }
+        // Fold sibling sub-cadences with the LCM so every component's
+        // interior grid points are represented in the dynamics interval
+        // t_eval (max() would drop points of non-divisible multiplicities,
+        // e.g. m=2 alongside m=3).
+        let sub_cadence_multiplicity = fold_sub_cadence_multiplicities(
+            &id,
+            components
+                .iter()
+                .filter_map(|component| component.contract().sub_cadence())
+                .map(|samples| samples.get()),
+        )?;
+        let dynamics_component = build_dynamics_component(
+            &id,
+            &spacecraft,
+            &initial_state,
+            &scenario,
+            &options,
+            clock,
+            ctx,
+            dynamics.as_ref(),
+            explicit_trajectory_spec.as_ref(),
+            trajectory_command_bindings,
+            sub_cadence_multiplicity,
+            safety_arming,
+        )?;
+        components.push(dynamics_component);
 
         components.sort_by_key(|component| component.contract().phase());
         ChannelRegistry::enforce_exclusive_channel_writers(&id, &components)?;
@@ -644,7 +568,10 @@ fn build_dynamics_component(
         ),
         None => {
             let spec = explicit_trajectory_spec.ok_or_else(|| {
-                LeibnizError::runtime(format!(
+                // Unreachable: `from_object` only calls this after its truth-writer
+                // check, which guarantees a lane dynamics spec or a kind-Trajectory
+                // component spec exists.
+                LeibnizError::validation(format!(
                     "simulation spacecraft '{}' has a trajectory authority but neither a lane dynamics spec nor an explicit trajectory component",
                     id.as_str()
                 ))
@@ -653,8 +580,11 @@ fn build_dynamics_component(
                 .blueprint()
                 .downcast_ref::<TrajectoryComponentConfig>()
                 .ok_or_else(|| {
-                    LeibnizError::runtime(format!(
-                        "simulation spacecraft '{}' trajectory component '{}' is not a trajectory config",
+                    // User-reachable: a custom blueprint may declare kind
+                    // Trajectory; kind-Trajectory specs are rejected loudly,
+                    // never silently dropped.
+                    LeibnizError::validation(format!(
+                        "simulation spacecraft '{}' component '{}' has kind 'trajectory' but is not a trajectory component config; it cannot be lowered into the lane dynamics component",
                         id.as_str(),
                         spec.id()
                     ))
@@ -975,8 +905,8 @@ mod tests {
             validation::Validated,
         },
         simulation::{
-            ComponentClockRequirement, ComponentCommandOutputs, ComponentObjectStateRole,
-            SimulatedObjectId, SimulatedSpacecraft, SimulationSpec, SpacecraftComponentBlueprint,
+            ComponentClockRequirement, ComponentCommandOutputs, SimulatedObjectId,
+            SimulatedSpacecraft, SimulationSpec, SpacecraftComponentBlueprint,
             SpacecraftComponentSpec,
             kernel::{
                 ClockPlan, SpacecraftLane,
@@ -1103,9 +1033,9 @@ mod tests {
     // --- Test-only blueprints ---------------------------------------------------
 
     #[derive(Debug, Clone)]
-    struct UnregisteredInternalComponentConfig;
+    struct UnregisteredExtensionComponentConfig;
 
-    impl SpacecraftComponentBlueprint for UnregisteredInternalComponentConfig {
+    impl SpacecraftComponentBlueprint for UnregisteredExtensionComponentConfig {
         fn as_any(&self) -> &dyn Any {
             self
         }
@@ -1116,10 +1046,6 @@ mod tests {
 
         fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
             None
-        }
-
-        fn object_state_role(&self) -> ComponentObjectStateRole {
-            ComponentObjectStateRole::InternalFallback
         }
 
         fn command_outputs(&self) -> ComponentCommandOutputs {
@@ -1145,10 +1071,6 @@ mod tests {
 
         fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
             None
-        }
-
-        fn object_state_role(&self) -> ComponentObjectStateRole {
-            ComponentObjectStateRole::None
         }
 
         fn command_outputs(&self) -> ComponentCommandOutputs {
@@ -1237,9 +1159,9 @@ mod tests {
 
     #[test]
     fn compile_rejects_lane_with_no_object_state_authority() {
-        // LiveCommandComponentConfig declares ComponentObjectStateRole::None
-        // with translational+actuator command outputs — exactly the K4 RPO
-        // component shape — so a lane with only this component and no lane
+        // LiveCommandComponentConfig publishes commands only and owns no truth
+        // (translational+actuator command outputs — exactly the K4 RPO
+        // component shape) — so a lane with only this component and no lane
         // dynamics has no truth writer and must be rejected.
         let component = SpacecraftComponentSpec::new("cmd-only", LiveCommandComponentConfig)
             .expect("live-command component should validate");
@@ -1489,12 +1411,19 @@ mod tests {
 
     #[test]
     fn compile_rejects_unregistered_component_blueprints() {
+        // A truth writer is required so the lane reaches the runtime-registry
+        // build (post-K5 the truth-writer check runs first).
+        let trajectory = SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
+            .expect("trajectory component should validate");
         let component =
-            SpacecraftComponentSpec::new("extension", UnregisteredInternalComponentConfig)
+            SpacecraftComponentSpec::new("extension", UnregisteredExtensionComponentConfig)
                 .expect("extension component should validate");
         let spec = SimulationSpec::new(
             earth_two_body_scenario(),
-            vec![spacecraft_with_components("sat-extension", vec![component])],
+            vec![spacecraft_with_components(
+                "sat-extension",
+                vec![trajectory, component],
+            )],
             options(),
         )
         .expect("simulation spec should validate");
@@ -1514,6 +1443,65 @@ mod tests {
             msg.contains("kind 'extension'"),
             "error should include the generic component kind: {msg}"
         );
+    }
+
+    // --- Non-config kind-Trajectory blueprint rejection --------------------------
+
+    #[derive(Debug, Clone)]
+    struct FakeTrajectoryBlueprintConfig;
+
+    impl SpacecraftComponentBlueprint for FakeTrajectoryBlueprintConfig {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn kind(&self) -> ComponentKind {
+            ComponentKind::Trajectory
+        }
+
+        fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
+            None
+        }
+
+        fn command_outputs(&self) -> ComponentCommandOutputs {
+            ComponentCommandOutputs::none()
+        }
+
+        fn validate(&self) -> LeibnizResult<()> {
+            Ok(())
+        }
+    }
+
+    /// Pins the not-silently-dropped guarantee that replaced the deleted role
+    /// check: a kind-Trajectory blueprint that is not a
+    /// `TrajectoryComponentConfig` is rejected loudly at compile.
+    #[test]
+    fn compile_rejects_kind_trajectory_blueprint_that_is_not_a_trajectory_config() {
+        let component =
+            SpacecraftComponentSpec::new("fake-trajectory", FakeTrajectoryBlueprintConfig)
+                .expect("fake trajectory component should validate");
+        let spec = SimulationSpec::new(
+            earth_two_body_scenario(),
+            vec![spacecraft_with_components("sat-fake-traj", vec![component])],
+            options(),
+        )
+        .expect("simulation spec should validate");
+
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let err = KernelCompiler::compile(spec, context(&spice, &bodies))
+            .err()
+            .expect("a non-config kind-Trajectory blueprint must be rejected at compile");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("sat-fake-traj"),
+            "error should name the offending lane: {msg}"
+        );
+        assert!(
+            msg.contains("fake-trajectory"),
+            "error should name the offending component: {msg}"
+        );
+        assert!(msg.contains("cannot be lowered"), "unexpected error: {msg}");
     }
 
     // --- Duplicate-writer rejection --------------------------------------------

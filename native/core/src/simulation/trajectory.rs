@@ -10,13 +10,12 @@
 use std::{any::Any, sync::Arc};
 
 use super::{
-    ComponentClockRequirement, ComponentCommandOutputs, ComponentObjectStateRole,
-    LaneDynamicsModel, SpacecraftComponentBlueprint,
+    ComponentClockRequirement, ComponentCommandOutputs, LaneDynamicsModel,
+    SpacecraftComponentBlueprint,
     kernel::{
-        ComponentCadence, ComponentContract, ComponentKind, CrossObjectStateRead, ObjectStateStore,
-        SimulationComponent, SimulationPhase, SimulationTickContext, StateChannel, StateUnitOfWork,
-        clock::ClockPlan,
-        dynamics::{ObjectStateRead, should_publish_object_state},
+        ComponentCadence, ComponentContract, ComponentKind, CrossObjectStateRead,
+        ObjectStateSample, ObjectStateStore, SimulationComponent, SimulationPhase,
+        SimulationTickContext, StateChannel, StateUnitOfWork, clock::ClockPlan,
     },
     rpo::RpoDynamicsSafetyArming,
 };
@@ -85,10 +84,6 @@ impl SpacecraftComponentBlueprint for TrajectoryComponentConfig {
 
     fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
         None
-    }
-
-    fn object_state_role(&self) -> ComponentObjectStateRole {
-        ComponentObjectStateRole::Primary
     }
 
     fn command_outputs(&self) -> ComponentCommandOutputs {
@@ -427,14 +422,14 @@ impl TrajectoryComponent {
 
     fn stage_sample(
         &self,
-        state: &impl ObjectStateRead,
+        latest_object_state: Option<&ObjectStateSample>,
         writes: &mut StateUnitOfWork,
         sample: PropagationTickSample,
     ) -> LeibnizResult<()> {
         if let Some(interval) = sample.interval {
             self.stage_interval(writes, interval)?;
         }
-        let publish_object_state = should_publish_object_state(state, sample.time_s);
+        let publish_object_state = should_publish_object_state(latest_object_state, sample.time_s);
         let sample_state = sample.state;
         if publish_object_state {
             writes.put_object_state_sample(
@@ -455,7 +450,11 @@ impl TrajectoryComponent {
         let tick = context.tick();
         let runtime = self.runtime_mut()?;
         if let Some(sample) = runtime.advance_to(tick.time_s)? {
-            self.stage_sample(context.local_state(), writes, sample)?;
+            self.stage_sample(
+                context.local_state().latest_object_state_sample(),
+                writes,
+                sample,
+            )?;
         }
         Ok(())
     }
@@ -470,7 +469,11 @@ impl TrajectoryComponent {
         {
             let runtime = self.runtime_mut()?;
             if let Some(sample) = runtime.advance_to(tick.time_s)? {
-                self.stage_sample(context.local_state(), writes, sample)?;
+                self.stage_sample(
+                    context.local_state().latest_object_state_sample(),
+                    writes,
+                    sample,
+                )?;
             }
         }
         if let Some(source) = self.command_bindings.actuator_source.clone() {
@@ -588,7 +591,11 @@ impl TrajectoryComponent {
             self.stage_interval(writes, interval)?;
         }
         if let Some(sample) = self.runtime_mut()?.advance_to(interval_end_s)? {
-            self.stage_sample(context.local_state(), writes, sample)?;
+            self.stage_sample(
+                context.local_state().latest_object_state_sample(),
+                writes,
+                sample,
+            )?;
         }
         Ok(())
     }
@@ -694,7 +701,11 @@ impl TrajectoryComponent {
             next_tick_time_s.min(runtime.t_end_s())
         };
         if let Some(sample) = self.runtime_mut()?.advance_to(emit_time_s)? {
-            self.stage_sample(context.local_state(), writes, sample)?;
+            self.stage_sample(
+                context.local_state().latest_object_state_sample(),
+                writes,
+                sample,
+            )?;
         }
         // Stage the NEXT interval [t_{k+1}, t_{k+2}] unless this is the final
         // tick (no lookahead past t_end).
@@ -707,6 +718,13 @@ impl TrajectoryComponent {
         }
         Ok(())
     }
+}
+
+/// Returns true when no object-state sample already exists at this time;
+/// prevents re-publishing the kernel-seeded t_0 object state
+/// (`TrajectoryComponent::seed` relies on this).
+fn should_publish_object_state(latest: Option<&ObjectStateSample>, time_s: f64) -> bool {
+    latest.is_none_or(|sample| (sample.time_s - time_s).abs() > ClockPlan::ENDPOINT_TOL_S)
 }
 
 /// One sub-tick safety hit located during a tick coast; staged as a
@@ -887,7 +905,7 @@ impl SimulationComponent for TrajectoryComponent {
         let t_start_s = self.t_start_s;
         let first_sample = self.runtime_mut()?.advance_to(t_start_s)?;
         if let Some(sample) = first_sample {
-            self.stage_sample(state, writes, sample)?;
+            self.stage_sample(state.latest_object_state_sample(), writes, sample)?;
         }
         let t_end_s = self.runtime_mut()?.t_end_s();
         let interval_end_s = self.grid_time_s(1, dt_s).min(t_end_s);
@@ -927,7 +945,7 @@ impl SimulationComponent for TrajectoryComponent {
             })?
             .advance_to_end()?;
         if let Some(sample) = final_sample {
-            self.stage_sample(state, writes, sample)?;
+            self.stage_sample(state.latest_object_state_sample(), writes, sample)?;
         }
         let runtime = self.runtime.take().ok_or_else(|| {
             LeibnizError::runtime("trajectory component did not materialize a runtime")

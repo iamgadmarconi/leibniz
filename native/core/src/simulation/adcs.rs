@@ -4,14 +4,13 @@
 //! properties (see [`crate::simulation::lane_dynamics`]); the ADCS component
 //! reads the kernel-published `ObjectState` and dense `TrajectoryInterval`, runs
 //! the FSW pipeline, and stages actuator commands + telemetry. The component
-//! declares [`ComponentObjectStateRole::None`] and never writes
-//! `StateChannel::ObjectState`.
+//! never writes `StateChannel::ObjectState`; lane truth comes from the lane
+//! dynamics component.
 
 use std::{any::Any, num::NonZeroU32};
 
 use super::{
-    ComponentClockRequirement, ComponentCommandOutputs, ComponentObjectStateRole,
-    SpacecraftComponentBlueprint,
+    ComponentClockRequirement, ComponentCommandOutputs, SpacecraftComponentBlueprint,
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, ObjectStateStore,
         SimulationComponent, SimulationPhase, SimulationTickContext, StateChannel, StateUnitOfWork,
@@ -287,11 +286,6 @@ impl SpacecraftComponentBlueprint for AdcsComponentConfig {
             self,
             simulation_start_s,
         ))
-    }
-
-    fn object_state_role(&self) -> ComponentObjectStateRole {
-        // K3: the ADCS component reads truth and never writes ObjectState.
-        ComponentObjectStateRole::None
     }
 
     fn command_outputs(&self) -> ComponentCommandOutputs {

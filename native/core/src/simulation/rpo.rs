@@ -8,14 +8,14 @@
 //! events, and the target lane's trajectory (cross-object), runs the RPO FSW
 //! stack, and stages actuator + translational commands (the resolved
 //! inertial delta-v is the ONLY burn realization channel) plus telemetry.
-//! The component declares [`ComponentObjectStateRole::None`] and never writes
-//! `StateChannel::ObjectState`.
+//! The component never writes `StateChannel::ObjectState`; lane truth comes
+//! from the lane dynamics component.
 
 use std::{any::Any, num::NonZeroU32, sync::Arc};
 
 use super::{
-    ComponentClockRequirement, ComponentCommandOutputs, ComponentObjectStateRole,
-    SimulatedObjectId, SpacecraftComponentBlueprint,
+    ComponentClockRequirement, ComponentCommandOutputs, SimulatedObjectId,
+    SpacecraftComponentBlueprint,
     kernel::{
         ComponentCadence, ComponentContract, ComponentKind, ComponentOutput, CrossObjectStateRead,
         ObjectStateStore, SimulationComponent, SimulationPhase, SimulationTickContext,
@@ -462,11 +462,6 @@ impl SpacecraftComponentBlueprint for RpoComponentConfig {
             self,
             simulation_start_s,
         ))
-    }
-
-    fn object_state_role(&self) -> ComponentObjectStateRole {
-        // K4: the RPO component reads truth and never writes ObjectState.
-        ComponentObjectStateRole::None
     }
 
     fn command_outputs(&self) -> ComponentCommandOutputs {
