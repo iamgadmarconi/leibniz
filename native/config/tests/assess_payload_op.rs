@@ -323,16 +323,16 @@ fn validate_rejects_statically_checkable_access_preconditions() {
 /// the COUPLED truth actually flies (`kepler(r0, v0, t - t_start)`).
 fn coupled_access_spec(t_start_s: f64) -> Value {
     let mut spec = example_spec();
-    spec["simulate"]["truth"] = json!({
-        "type": "coupled",
-        "mu_km3_s2": 1.0,
-        "r0_km": [1.0, 0.0, 0.0],
-        "v0_km_s": [0.0, 1.0, 0.0]
+    // Coupled truth is a two-body lane dynamics model; the coupled initial
+    // translational state travels on initial_state (r0/v0), no torques.
+    spec["simulate"]["dynamics"] = json!({
+        "model": { "type": "two_body", "mu_km3_s2": 1.0 }
     });
-    spec["simulate"]["torques"] = json!([]);
-    spec["simulate"]["fsw"]["control_dt_s"] = json!(0.1);
-    spec["simulate"]["run"]["t_start_s"] = json!(t_start_s);
-    spec["simulate"]["run"]["tick_count"] = json!(63);
+    spec["simulate"]["initial_state"]["position_km"] = json!([1.0, 0.0, 0.0]);
+    spec["simulate"]["initial_state"]["velocity_km_s"] = json!([0.0, 1.0, 0.0]);
+    spec["simulate"]["t_start_s"] = json!(t_start_s);
+    spec["simulate"]["adcs"]["fsw"]["control_dt_s"] = json!(0.1);
+    spec["simulate"]["adcs"]["run"]["tick_count"] = json!(63);
     spec["payload"] = json!({
         "name": "camera",
         "boresight_b": [1.0, 0.0, 0.0],
@@ -385,13 +385,14 @@ fn coupled_truth_access_observer_is_anchored_at_t_start() {
 #[test]
 fn coupled_truth_with_rcs_desat_and_access_is_rejected() {
     let mut spec = example_spec();
-    spec["simulate"]["truth"] = json!({
-        "type": "coupled",
-        "mu_km3_s2": 398600.4418,
-        "r0_km": [7000.0, 0.0, 0.0],
-        "v0_km_s": [0.0, 7.546053, 0.0],
-        "carry_mass": true
+    // Coupled truth (two-body lane) with a live mass state, an RCS suite on the
+    // spacecraft, and an RCS desaturation stage in the momentum manager.
+    spec["simulate"]["dynamics"] = json!({
+        "model": { "type": "two_body", "mu_km3_s2": 398600.4418 }
     });
+    spec["simulate"]["initial_state"]["position_km"] = json!([7000.0, 0.0, 0.0]);
+    spec["simulate"]["initial_state"]["velocity_km_s"] = json!([0.0, 7.546053, 0.0]);
+    spec["simulate"]["initial_state"]["mass_kg"] = json!(500.0);
     spec["simulate"]["spacecraft"]["attitude"]["rcs"] = json!({
         "tanks": [ { "name": "tank", "fuel_mass_kg": 10.0 } ],
         "thrusters": [
@@ -404,7 +405,7 @@ fn coupled_truth_with_rcs_desat_and_access_is_rejected() {
         ],
         "thruster_tank_map": [0, 0, 0]
     });
-    spec["simulate"]["fsw"]["momentum_manager"] = json!({
+    spec["simulate"]["adcs"]["fsw"]["momentum_manager"] = json!({
         "h_trigger_nms": 40.0,
         "h_target_nms": 5.0,
         "k_mtq_per_s": 0.0,

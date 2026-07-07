@@ -57,10 +57,9 @@ use native_core::{
         validation::Validated,
     },
     simulation::{
-        AdcsSpacecraftConfig, AdcsTruthConfig, LaneDynamicsSpec, RpoSpacecraftConfig,
-        RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationPhase,
-        SimulationRun, SimulationSpec, SpacecraftComponentSpec, SpacecraftRun, StateChannel,
-        StateProvenance,
+        AdcsSpacecraftConfig, LaneDynamicsSpec, RpoSpacecraftConfig, RpoTargetSource,
+        SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationPhase, SimulationRun,
+        SimulationSpec, SpacecraftComponentSpec, SpacecraftRun, StateChannel, StateProvenance,
     },
 };
 
@@ -229,25 +228,23 @@ fn circular_kepler() -> ReferenceOrbit {
 }
 
 /// Build one closed-loop ADCS component config (PerfectNav, PD, inertial hold).
-#[allow(clippy::too_many_arguments)]
+///
+/// K3: truth (coupled/attitude-only), truth torques, and the truth magnetic
+/// field moved off the ADCS component config onto the lane dynamics spec, so
+/// this now carries FSW only. Each caller attaches the matching
+/// [`LaneDynamicsSpec`] to the lane.
 fn adcs_config(
-    truth: AdcsTruthConfig,
     control_dt_s: f64,
     tick_count: usize,
-    torques: Vec<TorqueModelConfig>,
     guidance: ModeTimeline,
     controller: ControllerConfig,
     environment: AocsEnvironmentSpec,
-    truth_magnetic_field: Option<MagneticFieldConfig>,
 ) -> AdcsSpacecraftConfig {
     AdcsSpacecraftConfig {
-        truth,
-        torques,
         control_dt_s,
         tick_count,
         estimator: EstimatorConfig::PerfectNav,
         environment,
-        truth_magnetic_field,
         guidance,
         controller,
         allocator: WheelAllocatorConfig {
@@ -300,16 +297,11 @@ fn m5_closed_loop_adcs_on_lane_dynamics() {
     // Lane dynamics owns truth: two-body base + gravity-gradient torque on the
     // rigid-body decorator. The ADCS component runs object-state-driven.
     let config = adcs_config(
-        AdcsTruthConfig::Coupled {
-            mu_km3_s2: MU_EARTH_KM3_S2,
-        },
         control_dt_s,
         tick_count,
-        Vec::new(),
         inertial_hold_identity(),
         ControllerConfig::QuaternionFeedbackPd { gains: pd_gains() },
         AocsEnvironmentSpec::default(),
-        None,
     );
     let object = SimulatedSpacecraft::new(
         SimulatedObjectId::new("adcs").expect("id valid"),
@@ -684,17 +676,13 @@ fn m9_rpo_on_lane_dynamics() {
 }
 
 // ===========================================================================
-// TEST 3: attitude-only reference-orbit parity (fallback vs lane dynamics)
+// TEST 3: attitude-only reference-orbit inertial-hold convergence
 // ===========================================================================
 
-/// Build one attitude-only ADCS lane. `lane_dynamics` selects the K2
-/// reference-orbit lane-dynamics wiring versus the classic ADCS-owns-truth
-/// fallback; the ADCS FSW config is identical in both cases.
-fn attitude_only_object(
-    lane_dynamics: bool,
-    control_dt_s: f64,
-    tick_count: usize,
-) -> SimulatedSpacecraft {
+/// Build one attitude-only ADCS lane whose truth is the analytic reference
+/// orbit on the lane dynamics spec (K3: the ADCS lane always owns its truth
+/// through lane dynamics; the fallback ADCS-owns-truth arm no longer exists).
+fn attitude_only_object(control_dt_s: f64, tick_count: usize) -> SimulatedSpacecraft {
     let attitude = AttitudeSubsystem::new(adcs_mass_properties())
         .with_reaction_wheels(adcs_wheels())
         .expect("attitude subsystem builds");
@@ -722,41 +710,28 @@ fn attitude_only_object(
     .expect("attitude-only state builds");
 
     let config = adcs_config(
-        AdcsTruthConfig::AttitudeOnly {
-            reference_orbit: circular_kepler(),
-        },
         control_dt_s,
         tick_count,
-        Vec::new(),
         inertial_hold_identity(),
         ControllerConfig::QuaternionFeedbackPd { gains: pd_gains() },
         AocsEnvironmentSpec::default(),
-        None,
     );
-    let base = SimulatedSpacecraft::new(
+    SimulatedSpacecraft::new(
         SimulatedObjectId::new("adcs").expect("id valid"),
         spacecraft,
         state,
         vec![SpacecraftComponentSpec::adcs("adcs", config.into()).expect("adcs component builds")],
     )
-    .expect("attitude-only base lane validates");
-    if lane_dynamics {
-        base.with_dynamics(LaneDynamicsSpec::reference_orbit(circular_kepler()))
-            .expect("reference-orbit lane dynamics attaches")
-    } else {
-        base
-    }
+    .expect("attitude-only base lane validates")
+    .with_dynamics(LaneDynamicsSpec::reference_orbit(circular_kepler()))
+    .expect("reference-orbit lane dynamics attaches")
 }
 
-fn attitude_only_response(lane_dynamics: bool) -> AocsComponentRunResponse {
+fn attitude_only_response() -> AocsComponentRunResponse {
     let control_dt_s = 1.0;
     let tick_count = 120; // > 2 min, several settling times for the M5 PD loop.
     let run = run_sim(
-        vec![attitude_only_object(
-            lane_dynamics,
-            control_dt_s,
-            tick_count,
-        )],
+        vec![attitude_only_object(control_dt_s, tick_count)],
         tick_count as f64 * control_dt_s,
     )
     .expect("attitude-only ADCS run succeeds");
@@ -767,47 +742,40 @@ fn attitude_only_response(lane_dynamics: bool) -> AocsComponentRunResponse {
 }
 
 #[test]
-fn attitude_only_reference_orbit_parity() {
-    let fallback = attitude_only_response(false);
-    let lane = attitude_only_response(true);
+fn attitude_only_reference_orbit_converges_to_inertial_hold() {
+    // Lane-dynamics-only (the fallback ADCS-owns-truth arm is gone in K3): the
+    // physics reference is the analytic inertial-hold target, not a prior run.
+    let response = attitude_only_response();
+    let last = response.telemetry.len() - 1;
 
-    let f_last = fallback.telemetry.len() - 1;
-    let l_last = lane.telemetry.len() - 1;
-
-    // (a) Guidance target is deterministic and identical: both drive to the
-    // inertial-hold identity reference (1e-9 rad = numerical identity).
-    let ref_diff = quat_angle(quat_error(
-        fallback.telemetry.q_ref_bi[f_last],
-        lane.telemetry.q_ref_bi[l_last],
-    ));
+    // (a) Guidance drives to the inertial-hold identity reference (analytic
+    // target; 1e-9 rad = numerical identity).
+    let ref_err = quat_angle(quat_error(response.telemetry.q_ref_bi[last], QUAT_IDENTITY));
     assert!(
-        ref_diff < 1.0e-9,
-        "guidance targets must be identical, differ by {ref_diff} rad",
+        ref_err < 1.0e-9,
+        "guidance reference must be the inertial-hold identity, off by {ref_err} rad",
     );
 
-    // (b) Final attitudes agree. The analytic-translational + integrated-
-    // attitude lane-dynamics variant reproduces the fallback attitude physics;
-    // the two truth integrators (propagation runtime vs legacy segment stepper)
-    // differ only within integrator tolerance, so 1e-3 rad is a loose bound on
-    // a converged small-offset hold.
-    let att_diff = quat_angle(quat_error(
-        fallback.telemetry.q_true_bi[f_last],
-        lane.telemetry.q_true_bi[l_last],
+    // (b) Pointing error converges. The M5 PD loop (tau ~ 10 s) runs for 120 s
+    // (~12 settling times); a torque-free attitude-only hold has no disturbance
+    // floor, so the 0.03 rad initial offset decays far below 1e-3 rad.
+    let pointing_err = quat_angle(quat_error(
+        response.telemetry.q_ref_bi[last],
+        response.telemetry.q_true_bi[last],
     ));
     assert!(
-        att_diff < 1.0e-3,
-        "final attitudes must agree within 1e-3 rad, differ by {att_diff} rad",
+        pointing_err < 1.0e-3,
+        "final pointing error {pointing_err} rad must converge below 1e-3 rad",
     );
 
-    // (c) Final wheel momenta agree within 1e-3 N*m*s (both converge to the
-    // near-zero steady state of the same PD loop).
-    assert_eq!(fallback.telemetry.wheel_count, lane.telemetry.wheel_count);
-    for wheel in 0..fallback.telemetry.wheel_count {
-        let hf = fallback.telemetry.wheel_momentum_at(f_last, wheel);
-        let hl = lane.telemetry.wheel_momentum_at(l_last, wheel);
+    // (c) Wheel momenta stay finite and within the 50 N*m*s wheel capacity: a
+    // 0.03 rad reorientation of a ~10 kg*m^2 body needs << 1 N*m*s, and the
+    // torque-free steady state relaxes back toward zero stored momentum.
+    for wheel in 0..response.telemetry.wheel_count {
+        let h = response.telemetry.wheel_momentum_at(last, wheel);
         assert!(
-            (hf - hl).abs() < 1.0e-3,
-            "wheel {wheel} momentum differs: fallback {hf} vs lane {hl} N*m*s",
+            h.is_finite() && h.abs() < 50.0,
+            "wheel {wheel} momentum {h} N*m*s must be finite and below capacity",
         );
     }
 }
@@ -874,12 +842,8 @@ fn detumble_object(truth_field: bool, control_dt_s: f64, tick_count: usize) -> S
     // FSW senses the field through its environment model; B-dot detumble
     // controller commands dipoles.
     let config = adcs_config(
-        AdcsTruthConfig::Coupled {
-            mu_km3_s2: MU_EARTH_KM3_S2,
-        },
         control_dt_s,
         tick_count,
-        Vec::new(),
         ModeTimeline::new(vec![ModeTimelineEntry {
             start_s: 0.0,
             mode: GuidanceModeConfig::Detumble,
@@ -891,13 +855,12 @@ fn detumble_object(truth_field: bool, control_dt_s: f64, tick_count: usize) -> S
                 filter_time_constant_s: 20.0,
             },
         },
+        // FSW senses the field through its environment model; the truth field
+        // for MTQ torque realization lives on the lane dynamics spec below.
         AocsEnvironmentSpec {
             magnetic_field: Some(dipole_field()),
             ..AocsEnvironmentSpec::default()
         },
-        // The FSW actuator suite/allocator needs the field model to realize MTQ
-        // dipole commands (the K2 lane truth field is set separately below).
-        Some(dipole_field()),
     );
 
     let base = SimulatedSpacecraft::new(
@@ -1014,16 +977,11 @@ fn sub_cadence_interior_interval_grid() {
     .expect("coupled state builds");
 
     let config = adcs_config(
-        AdcsTruthConfig::Coupled {
-            mu_km3_s2: MU_EARTH_KM3_S2,
-        },
         control_dt_s,
         tick_count,
-        Vec::new(),
         inertial_hold_identity(),
         ControllerConfig::QuaternionFeedbackPd { gains: pd_gains() },
         AocsEnvironmentSpec::default(),
-        None,
     );
     let object = SimulatedSpacecraft::new(
         SimulatedObjectId::new("gyro").expect("id valid"),

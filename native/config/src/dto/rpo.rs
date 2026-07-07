@@ -45,7 +45,7 @@ use crate::{
     dto::{
         adcs::{
             AllocatorDto, CmgSteeringDto, ComponentRunDto, ControllerDto, EnvironmentDto,
-            EstimatorDto, GuidanceModeDto, MagneticFieldDto, MomentumManagerDto, RunDto, SlewDto,
+            EstimatorDto, GuidanceModeDto, MagneticFieldDto, MomentumManagerDto, SlewDto,
             TorqueConfigDto, attitude_subsystem_into_core, environment_into_core,
             fsw_common_into_core, guidance_mode_into_core, magnetorquer_field_pairing_check,
             optional_magnetic_field_into_core, rcs_into_core, sensor_suite_into_core,
@@ -88,9 +88,30 @@ pub struct RpoComponentDto {
     /// behavior exactly).
     #[serde(default)]
     pub burn_model: Option<BurnModelDto>,
-    /// Run controls (span, integrator, seed) — reused ADCS component
-    /// shape (`dto/adcs.rs::RunDto`).
-    pub run: RunDto,
+    /// Run controls (span, integrator, seed) for the standalone RPO request.
+    pub run: RpoRunDto,
+}
+
+/// Run controls for the standalone RPO component request (start time, tick
+/// count, integrator, seed). Formerly reused `dto/adcs.rs::RunDto`, which was
+/// removed when the ADCS component lost its standalone run path (K3); the RPO
+/// standalone path keeps its own copy of this shape until the K4 cutover.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RpoRunDto {
+    /// Simulation start time, seconds.
+    #[serde(default)]
+    pub t_start_s: f64,
+    /// Number of control ticks to run.
+    pub tick_count: usize,
+    /// Truth-segment integrator configuration; defaults to
+    /// `RpoComponentRunRequest::default_integrator()` (dop853, rtol 1e-10,
+    /// atol 1e-12).
+    #[serde(default)]
+    pub integrator: Option<crate::dto::options::IntegratorConfigDto>,
+    /// Master determinism seed (all RNG substreams derive from it).
+    pub seed: u64,
 }
 
 /// RPO component block embedded under one unified `simulate.spacecraft[]`

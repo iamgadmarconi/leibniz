@@ -32,6 +32,47 @@ def _vec3(values: Sequence[float]) -> list[float]:
     return out
 
 
+def _quat(values: Sequence[float]) -> list[float]:
+    out = [float(v) for v in values]
+    if len(out) != 4:
+        raise ValueError(f"expected a 4-quaternion, got length {len(out)}")
+    return out
+
+
+def _normalize_dynamics_block(mapping: Mapping[str, object]) -> dict:
+    """Normalize a dynamics mapping into the frozen ``{"model": {...}, ...}``
+    block accepted by the ``assess-payload`` ``simulate.dynamics`` schema.
+
+    Accepts either the full frozen block (already carrying a ``"model"`` key)
+    or the ergonomic shorthand (``{"type": "two_body", "mu_km3_s2": ...}``,
+    ``{"type": "reference_orbit", "orbit": {...}}``, ``{"type": "scenario"}``
+    with optional top-level ``"torques"`` / ``"truth_magnetic_field"`` /
+    ``"maneuvers"``). Mirrors the private normalizer behind the
+    ``Simulation.add_spacecraft(dynamics=...)`` surface.
+    """
+    if "model" in mapping:
+        block = copy.deepcopy(dict(mapping))
+        model = block.get("model")
+        if not isinstance(model, Mapping) or not str(model.get("type", "")).strip():
+            raise ValueError(
+                "dynamics block 'model' must be a mapping carrying a non-empty 'type'"
+            )
+        return block
+    model_type = mapping.get("type")
+    if model_type is None:
+        raise ValueError(
+            "dynamics mapping must carry either a 'model' block or a shorthand "
+            "'type' (one of 'scenario', 'two_body', 'reference_orbit')"
+        )
+    lifted = ("torques", "truth_magnetic_field", "maneuvers")
+    model = {key: value for key, value in mapping.items() if key not in lifted}
+    block: dict = {"model": model}
+    for key in lifted:
+        if key in mapping:
+            block[key] = mapping[key]
+    return copy.deepcopy(block)
+
+
 # ── FOV / pointing / target dataclasses (optional dict stand-ins) ────────────
 
 
@@ -163,25 +204,37 @@ class Payload:
 class PayloadAssessment:
     """Builder for the ``assess-payload`` analysis operation.
 
-    The public Python surface takes an ADCS component input via
-    :meth:`adcs_component` and evaluates payload pointing/agility/budget/
-    achieved-access metrics via :meth:`assess`. Simulation execution remains
+    The embedded assessment run mirrors the K3 unified-simulation contract:
+    the assessed spacecraft's HARDWARE goes through :meth:`spacecraft`, its
+    initial rigid-body TRUTH state through :meth:`initial_state`, the truth
+    DYNAMICS (reference orbit / coupled two-body base, torques, truth magnetic
+    field) through :meth:`dynamics`, and the FSW-only ADCS component through
+    :meth:`adcs_component`. Payload pointing/agility/budget/achieved-access
+    metrics are evaluated via :meth:`assess`. Simulation execution remains
     owned by ``Simulation.run()`` / ``run_simulation()``; the frozen native
-    transport still names this component block ``simulate`` for compatibility.
+    transport names the embedded block ``simulate``.
 
-    Fluent builder mirroring :class:`leibniz.api.adcs.AdcsComponentSpec`:
-    every setter fills one block of the frozen schema
+    Every setter fills one block of the frozen schema
     (``native/config/src/dto/assess.rs``) and returns ``self``.
 
     Usage::
 
         report = (
             PayloadAssessment()
-            .adcs_component(component)           # AdcsComponentSpec or spec dict
+            .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2,
+                        attitude=attitude)          # AttitudeSubsystem
+            .initial_state(q0_bi=[1, 0, 0, 0],
+                           omega0_b_rad_s=[0.01, -0.005, 0.02])
+            .dynamics({"type": "reference_orbit",
+                       "orbit": {"type": "kepler", "mu_km3_s2": 398600.4418,
+                                 "r0_km": [7000, 0, 0], "v0_km_s": [0, 7.546053, 0]},
+                       "torques": [{"type": "gravity_gradient",
+                                    "mu_km3_s2": 398600.4418}]})
+            .adcs_component(fsw)                     # AdcsComponentSpec (FSW only)
             .payload(Payload("camera", boresight_b=[1, 0, 0],
                              fov=CircularFov(0.35),
                              pointing=PointingRequirement(0.02)))
-            .pointing()                          # commanded-attitude reference
+            .pointing()                             # commanded-attitude reference
             .budgets()
             .access(KeplerTarget(398600.4418, [6800, 0, 0],
                                  [0, 7.66, 0]), sample_step_s=10.0)
@@ -190,21 +243,109 @@ class PayloadAssessment:
     """
 
     def __init__(self) -> None:
+        self._spacecraft: dict | None = None
+        self._initial_state: dict | None = None
+        self._dynamics: dict | None = None
         self._adcs_component: dict | None = None
+        self._t_start_s: float | None = None
         self._payload: dict | None = None
         self._metrics: dict = {}
 
     # ── Builder setters ───────────────────────────────────────────────────
 
+    def spacecraft(
+        self,
+        mass_kg: float,
+        area_m2: float,
+        cd: float,
+        cr: float,
+        attitude,
+    ) -> PayloadAssessment:
+        """Set the assessed spacecraft's physical + attitude hardware block.
+
+        ``attitude`` is an ``AttitudeSubsystem`` (mass properties plus
+        actuator/sensor hardware); it is required — the ADCS component has no
+        private hardware model.
+        """
+        self._spacecraft = {
+            "mass_kg": float(mass_kg),
+            "area_m2": float(area_m2),
+            "cd": float(cd),
+            "cr": float(cr),
+            "attitude": attitude.to_dict(),
+        }
+        return self
+
+    def initial_state(
+        self,
+        q0_bi: Sequence[float],
+        omega0_b_rad_s: Sequence[float],
+        wheel_momenta0_nms: Sequence[float] | None = None,
+        position_km: Sequence[float] | None = None,
+        velocity_km_s: Sequence[float] | None = None,
+        mass_kg: float | None = None,
+    ) -> PayloadAssessment:
+        """Set the initial rigid-body truth state (scalar-first Hamilton
+        quaternion; rad/s).
+
+        The optional translational block (``position_km``/``velocity_km_s``,
+        both-or-neither) selects a COUPLED rigid-body layout (paired with a
+        two-body :meth:`dynamics` model); omitting it selects an
+        attitude-only layout (paired with a reference-orbit model).
+        ``wheel_momenta0_nms`` default to zeros; ``mass_kg`` seeds a live mass
+        state.
+        """
+        state: dict = {
+            "q0_bi": _quat(q0_bi),
+            "omega0_b_rad_s": _vec3(omega0_b_rad_s),
+        }
+        if wheel_momenta0_nms is not None:
+            state["wheel_momenta0_nms"] = [float(h) for h in wheel_momenta0_nms]
+        if position_km is not None:
+            state["position_km"] = _vec3(position_km)
+        if velocity_km_s is not None:
+            state["velocity_km_s"] = _vec3(velocity_km_s)
+        if mass_kg is not None:
+            state["mass_kg"] = float(mass_kg)
+        self._initial_state = state
+        return self
+
+    def dynamics(self, mapping: Mapping[str, object]) -> PayloadAssessment:
+        """Set the lane dynamics supplying truth for the embedded run.
+
+        ``mapping`` accepts the same shorthand/full shapes as the
+        ``Simulation.add_spacecraft(dynamics=...)`` surface and is normalized
+        into the frozen ``{"model": {...}, "torques"?, "truth_magnetic_field"?,
+        "maneuvers"?}`` block: either a full block (already carrying
+        ``"model"``) or shorthand such as
+        ``{"type": "reference_orbit", "orbit": {...}}`` /
+        ``{"type": "two_body", "mu_km3_s2": ...}`` with optional top-level
+        ``"torques"`` / ``"truth_magnetic_field"``.
+        """
+        if not isinstance(mapping, Mapping):
+            raise TypeError(
+                "dynamics() takes a mapping (shorthand or full block), got "
+                f"{type(mapping).__name__}"
+            )
+        self._dynamics = _normalize_dynamics_block(mapping)
+        return self
+
     def adcs_component(self, component) -> PayloadAssessment:
-        """Set the ADCS component input for payload assessment.
+        """Set the FSW-only ADCS component input for payload assessment.
 
         ``component`` may be a :class:`~leibniz.api.adcs.AdcsComponentSpec`
-        instance (its :meth:`to_spec_dict` result is stored) or the raw ADCS
-        component spec dict used by the unified simulation component path.
+        instance (its :meth:`~leibniz.api.adcs.AdcsComponentSpec.to_component_spec_dict`
+        result -- the slim ``{"environment", "fsw", "run"}`` block -- is
+        stored) or the raw slim ADCS component spec dict used by the unified
+        simulation component path.
         """
-        if hasattr(component, "to_spec_dict"):
-            self._adcs_component = component.to_spec_dict()
+        to_component_spec_dict = getattr(component, "to_component_spec_dict", None)
+        if callable(to_component_spec_dict):
+            self._adcs_component = to_component_spec_dict()
+            to_spec_dict = getattr(component, "to_spec_dict", None)
+            if callable(to_spec_dict):
+                run = to_spec_dict().get("run", {})
+                self._t_start_s = run.get("t_start_s")
         elif isinstance(component, dict):
             self._adcs_component = copy.deepcopy(component)
         else:
@@ -297,12 +438,16 @@ class PayloadAssessment:
         ``{simulate, payload, metrics}`` (the envelope's ``spec`` member;
         validates through ``leibniz validate``).
 
-        The Python API calls the input an ADCS component, but the serialized
-        key remains ``simulate`` because that is the frozen native/CLI schema.
+        The ``simulate`` block mirrors the K3 unified-simulation contract:
+        ``{spacecraft, initial_state, dynamics, t_start_s?, adcs}`` where
+        ``adcs`` is the slim FSW-only component spec.
         """
         missing = [
             name
             for name, value in (
+                ("spacecraft", self._spacecraft),
+                ("initial_state", self._initial_state),
+                ("dynamics", self._dynamics),
                 ("adcs_component", self._adcs_component),
                 ("payload", self._payload),
             )
@@ -312,9 +457,17 @@ class PayloadAssessment:
             raise ValueError(
                 "PayloadAssessment is missing required blocks: " + ", ".join(missing)
             )
+        simulate: dict = {
+            "spacecraft": self._spacecraft,
+            "initial_state": self._initial_state,
+            "dynamics": self._dynamics,
+            "adcs": self._adcs_component,
+        }
+        if self._t_start_s is not None:
+            simulate["t_start_s"] = float(self._t_start_s)
         return copy.deepcopy(
             {
-                "simulate": self._adcs_component,
+                "simulate": simulate,
                 "payload": self._payload,
                 "metrics": self._metrics,
             }

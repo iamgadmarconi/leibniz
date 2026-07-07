@@ -7,7 +7,6 @@ use super::{
     unit_of_work::StateUnitOfWork,
 };
 use crate::{
-    adcs::simulation::AocsLaneRuntime,
     dynamics::rpo::simulation::RpoLaneRuntime,
     mission::spacecraft::{SpacecraftState, TimeTag},
     runtime::errors::{LeibnizError, LeibnizResult},
@@ -74,46 +73,6 @@ pub(crate) trait ObjectStateDrivenRuntime {
         state: &[f64],
         time_s: f64,
     ) -> LeibnizResult<Self::Output>;
-}
-
-impl ObjectStateDrivenRuntime for AocsLaneRuntime {
-    type Output = crate::adcs::AocsComponentRunResponse;
-
-    fn advance_next_tick(&mut self) -> LeibnizResult<bool> {
-        AocsLaneRuntime::advance_next_tick(self)
-    }
-
-    fn advance_next_tick_from_authoritative_state(
-        &mut self,
-        state: &[f64],
-        time_s: f64,
-    ) -> LeibnizResult<bool> {
-        AocsLaneRuntime::advance_next_tick_from_authoritative_state(self, state, time_s)
-    }
-
-    fn current_time_s(&self) -> f64 {
-        AocsLaneRuntime::current_time_s(self)
-    }
-
-    fn current_state_flat(&self) -> &[f64] {
-        AocsLaneRuntime::current_state_flat(self)
-    }
-
-    fn next_tick_index(&self) -> usize {
-        AocsLaneRuntime::next_tick_index(self)
-    }
-
-    fn finish(self) -> LeibnizResult<Self::Output> {
-        AocsLaneRuntime::finish(self)
-    }
-
-    fn finish_from_authoritative_state(
-        self,
-        state: &[f64],
-        time_s: f64,
-    ) -> LeibnizResult<Self::Output> {
-        AocsLaneRuntime::finish_from_authoritative_state(self, state, time_s)
-    }
 }
 
 impl ObjectStateDrivenRuntime for RpoLaneRuntime {

@@ -2,13 +2,14 @@
 //! M6 with sensors/estimation, guidance/slew, controllers, momentum
 //! management, and CMG/RCS truth actuators).
 //!
-//! Architecture: a validated [`AocsComponentRunRequest`] is a component-kernel
-//! request compiled into a prepared ADCS component run (concrete
-//! `RigidBodyDynamics` truth + assembled `FswPipeline`). The unified
-//! simulation engine owns the lane runtime, drives one truth integration
-//! segment per control tick via `propagate_segment`, swaps a constant held
-//! command source between segments (the exact ZOH), and renormalizes the
-//! quaternion block at every segment handoff.
+//! Architecture (K3 pure-FSW cutover): a validated [`AocsComponentRunRequest`]
+//! is compiled into a prepared ADCS component run (an assembled `FswPipeline`
+//! plus the attitude-only decode context). The unified simulation kernel owns
+//! the `AocsFswRuntime` lane strategy, which reads kernel truth (the
+//! authoritative `ObjectState` at each tick boundary and the latest dense
+//! `TrajectoryInterval`), runs one FSW pipeline tick, and stages actuator
+//! commands + telemetry. The lane's trajectory (universal dynamics) component is
+//! the single writer of truth; the ADCS runtime owns no dynamics or integrator.
 //!
 //! FROZEN tick order (see `adcs/pipeline.rs`): sense -> estimate -> guide
 //! -> control -> allocate.
@@ -29,11 +30,11 @@ pub use nav_telemetry::NavTelemetry;
 // RPO run loop reuses the adcs truth-decode / segment-grid / telemetry
 // internals instead of re-implementing them.
 pub(crate) use nav_telemetry::NavTelemetryRecorder;
-pub use request::{AocsComponentRunRequest, CoupledTruthConfig, EstimatorConfig};
+pub use request::{AocsComponentRunRequest, EstimatorConfig};
 pub use service::AocsComponentRunResponse;
 pub(crate) use service::{
-    AocsComponentCompiler, AocsLaneRuntime, HeldCommands, build_allocator_chain,
-    build_fsw_pipeline, build_segment_t_eval, decode_truth, record_nav_tick,
-    renormalize_quat_block, step_event_free_segment,
+    AocsComponentCompiler, AocsFswRuntime, HeldCommands, build_allocator_chain, build_fsw_pipeline,
+    build_segment_t_eval, decode_truth, record_nav_tick, renormalize_quat_block,
+    step_event_free_segment,
 };
 pub(crate) use telemetry::AocsTelemetryRecorder;

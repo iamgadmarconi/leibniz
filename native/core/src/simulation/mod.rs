@@ -18,7 +18,7 @@ pub mod kernel;
 pub mod lane_dynamics;
 pub mod rpo;
 pub mod trajectory;
-pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig};
+pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig};
 pub use comms::SimulationRunCommsAdapter;
 pub use kernel::{
     ActuatorCommandSample, ClockPlan, ComponentCadence, ComponentContract, ComponentKind,
@@ -717,7 +717,7 @@ mod tests {
             PdGains, SensorSuiteSpec, WheelAllocatorConfig,
         },
         dynamics::{
-            attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
+            attitude::ReferenceOrbit,
             integrators::{IntegratorConfig, IntegratorMethod},
             maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
             propagation::{
@@ -902,76 +902,23 @@ mod tests {
             .collect()
     }
 
-    fn adcs_request(tick_count: usize) -> AocsComponentRunRequest {
-        let actuators = ActuatorSuiteSpec {
-            reaction_wheels: adcs_reaction_wheels(),
-            magnetorquers: Vec::new(),
-            magnetic_field: None,
-            rcs: None,
-            cmgs: Vec::new(),
-        };
-        AocsComponentRunRequest {
-            rigid_body: RigidBodySpec {
-                mass_properties: adcs_mass_properties(),
-                layout: RigidBodyLayout::new(false, false, 3, 0)
-                    .expect("rigid-body layout should validate"),
-                torques: Vec::new(),
-                reference_orbit: Some(ReferenceOrbit::Kepler {
-                    mu_km3_s2: 398600.4418,
-                    r0_km: [7000.0, 0.0, 0.0],
-                    v0_km_s: [0.0, (398600.4418_f64 / 7000.0).sqrt(), 0.0],
-                }),
-                actuators: Some(actuators),
-            },
-            q0_bi: QUAT_IDENTITY,
-            omega0_b_rad_s: [0.0; 3],
-            wheel_momenta0_nms: vec![0.0; 3],
-            t_start_s: 0.0,
-            control_dt_s: 1.0,
-            tick_count,
-            estimator: EstimatorConfig::PerfectNav,
-            sensors: SensorSuiteSpec::default(),
-            environment: AocsEnvironmentSpec::default(),
-            guidance: ModeTimeline::new(vec![ModeTimelineEntry {
-                start_s: 0.0,
-                mode: GuidanceModeConfig::InertialHold {
-                    q_ri: QUAT_IDENTITY,
-                },
-            }])
-            .expect("mode timeline should validate"),
-            controller: ControllerConfig::QuaternionFeedbackPd {
-                gains: PdGains {
-                    kp_nm_per_rad: [0.0995, 0.0995, 0.0795],
-                    kd_nms_per_rad: [1.99, 1.99, 1.59],
-                },
-            },
-            allocator: WheelAllocatorConfig {
-                null_space_unload_per_s: 0.0,
-            },
-            integrator: AocsComponentRunRequest::default_integrator(),
-            slew: None,
-            cmg_allocator: None,
-            momentum_manager: None,
-            coupled: None,
-            seed: 42,
+    const EARTH_MU_KM3_S2: f64 = 398600.4418;
+
+    fn circular_reference_orbit() -> ReferenceOrbit {
+        ReferenceOrbit::Kepler {
+            mu_km3_s2: EARTH_MU_KM3_S2,
+            r0_km: [7000.0, 0.0, 0.0],
+            v0_km_s: [0.0, (EARTH_MU_KM3_S2 / 7000.0).sqrt(), 0.0],
         }
     }
 
+    /// ADCS FSW config (K3: no truth fields — truth is a lane property).
     fn adcs_spacecraft_config(tick_count: usize) -> AdcsSpacecraftConfig {
         AdcsSpacecraftConfig {
-            truth: AdcsTruthConfig::AttitudeOnly {
-                reference_orbit: ReferenceOrbit::Kepler {
-                    mu_km3_s2: 398600.4418,
-                    r0_km: [7000.0, 0.0, 0.0],
-                    v0_km_s: [0.0, (398600.4418_f64 / 7000.0).sqrt(), 0.0],
-                },
-            },
-            torques: Vec::new(),
             control_dt_s: 1.0,
             tick_count,
             estimator: EstimatorConfig::PerfectNav,
             environment: AocsEnvironmentSpec::default(),
-            truth_magnetic_field: None,
             guidance: ModeTimeline::new(vec![ModeTimelineEntry {
                 start_s: 0.0,
                 mode: GuidanceModeConfig::InertialHold {
@@ -996,39 +943,11 @@ mod tests {
         }
     }
 
+    /// The ADCS FSW config is truth-agnostic in K3, so the coupled and
+    /// attitude-only lanes share one config; the lane's initial state layout and
+    /// attached dynamics select the truth model.
     fn coupled_adcs_spacecraft_config(tick_count: usize) -> AdcsSpacecraftConfig {
-        AdcsSpacecraftConfig {
-            truth: AdcsTruthConfig::Coupled {
-                mu_km3_s2: 398600.4418,
-            },
-            torques: Vec::new(),
-            control_dt_s: 1.0,
-            tick_count,
-            estimator: EstimatorConfig::PerfectNav,
-            environment: AocsEnvironmentSpec::default(),
-            truth_magnetic_field: None,
-            guidance: ModeTimeline::new(vec![ModeTimelineEntry {
-                start_s: 0.0,
-                mode: GuidanceModeConfig::InertialHold {
-                    q_ri: QUAT_IDENTITY,
-                },
-            }])
-            .expect("mode timeline should validate"),
-            controller: ControllerConfig::QuaternionFeedbackPd {
-                gains: PdGains {
-                    kp_nm_per_rad: [0.0995, 0.0995, 0.0795],
-                    kd_nms_per_rad: [1.99, 1.99, 1.59],
-                },
-            },
-            allocator: WheelAllocatorConfig {
-                null_space_unload_per_s: 0.0,
-            },
-            integrator: AocsComponentRunRequest::default_integrator(),
-            slew: None,
-            cmg_allocator: None,
-            momentum_manager: None,
-            seed: 42,
-        }
+        adcs_spacecraft_config(tick_count)
     }
 
     fn spacecraft_with_canonical_adcs(id: &str, tick_count: usize) -> SimulatedSpacecraft {
@@ -1063,9 +982,18 @@ mod tests {
             ],
         )
         .expect("simulated spacecraft should validate")
+        // K3: the attitude-only ADCS lane needs a truth writer; attach
+        // reference-orbit lane dynamics to supply position/velocity truth.
+        .with_dynamics(LaneDynamicsSpec::reference_orbit(circular_reference_orbit()))
+        .expect("reference-orbit lane dynamics should attach")
     }
 
-    fn spacecraft_with_two_internal_adcs(id: &str, tick_count: usize) -> SimulatedSpacecraft {
+    /// An attitude-only spacecraft carrying an ADCS component but NO truth writer
+    /// (no lane dynamics, no trajectory component).
+    fn spacecraft_with_adcs_and_no_truth_writer(
+        id: &str,
+        tick_count: usize,
+    ) -> SimulatedSpacecraft {
         let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
             .expect("physical properties should validate");
         let attitude = AttitudeSubsystem::new(adcs_mass_properties())
@@ -1092,10 +1020,8 @@ mod tests {
             spacecraft,
             state,
             vec![
-                SpacecraftComponentSpec::adcs("adcs-a", adcs_spacecraft_config(tick_count).into())
-                    .expect("first ADCS component should validate"),
-                SpacecraftComponentSpec::adcs("adcs-b", adcs_spacecraft_config(tick_count).into())
-                    .expect("second ADCS component should validate"),
+                SpacecraftComponentSpec::adcs("adcs", adcs_spacecraft_config(tick_count).into())
+                    .expect("ADCS component should validate"),
             ],
         )
         .expect("simulated spacecraft should validate")
@@ -1237,7 +1163,9 @@ mod tests {
         let sat = run
             .spacecraft_by_id("sat-1")
             .expect("sat-1 result should be present");
-        assert!(sat.trajectory().is_none());
+        // K3: the reference-orbit lane dynamics is the truth writer, so the lane
+        // publishes an (attitude) trajectory; the ADCS component only reads it.
+        assert!(sat.trajectory().is_some());
         let adcs = sat
             .component_payload::<AocsComponentRunResponse>("adcs")
             .expect("sat-1 should include ADCS output");
@@ -1254,10 +1182,10 @@ mod tests {
         let latest_object_record = sat
             .state()
             .latest(&StateKey::object_state())
-            .expect("latest ADCS-owned object state should be present");
+            .expect("latest lane-dynamics object state should be present");
         assert_eq!(
             latest_object_record.provenance().component_id.as_str(),
-            "adcs"
+            "trajectory"
         );
         let samples = sat
             .state()
@@ -1627,7 +1555,7 @@ mod tests {
     }
 
     #[test]
-    fn simulation_service_returns_component_outputs_without_forcing_trajectory() {
+    fn adcs_lane_with_reference_orbit_dynamics_runs_over_the_shared_grid() {
         let spec = SimulationSpec::new(
             earth_two_body_scenario(),
             vec![spacecraft_with_canonical_adcs("sat-adcs-only", 60)],
@@ -1643,7 +1571,8 @@ mod tests {
         let sat = run
             .spacecraft_by_id("sat-adcs-only")
             .expect("sat-adcs-only result should be present");
-        assert!(sat.trajectory().is_none());
+        // K3: the reference-orbit dynamics writes the (attitude) trajectory truth.
+        assert!(sat.trajectory().is_some());
         let object_state_samples = sat.object_state_samples();
         assert_eq!(object_state_samples.len(), 61);
         assert_eq!(object_state_samples[0].time_s, 0.0);
@@ -1656,10 +1585,12 @@ mod tests {
     }
 
     #[test]
-    fn simulation_service_rejects_multiple_internal_object_state_authorities() {
+    fn adcs_lane_without_a_truth_writer_is_rejected() {
+        // K3: the ADCS component never owns object-state truth, so an ADCS lane
+        // with no lane dynamics and no trajectory component has no truth writer.
         let spec = SimulationSpec::new(
             earth_two_body_scenario(),
-            vec![spacecraft_with_two_internal_adcs("sat-double-adcs", 60)],
+            vec![spacecraft_with_adcs_and_no_truth_writer("sat-no-truth", 60)],
             options(),
         )
         .expect("simulation spec should validate before lane authority resolution");
@@ -1668,15 +1599,15 @@ mod tests {
         let bodies = BodyRegistry::default_solar_system();
         let ctx = Context::new(&spice, &bodies);
         let err = SimulationKernel::run(spec, ctx, None)
-            .expect_err("multiple internal truth owners must be rejected");
+            .expect_err("an ADCS lane with no truth writer must be rejected");
         let msg = err.to_string();
         assert!(
-            msg.contains("multiple internal object-state authorities"),
+            msg.contains("no object-state authority"),
             "unexpected error: {msg}"
         );
         assert!(
-            msg.contains("adcs-a") && msg.contains("adcs-b"),
-            "error should name both internal truth owners: {msg}"
+            msg.contains("lane dynamics") && msg.contains("trajectory component"),
+            "error should point at attaching lane dynamics or a trajectory component: {msg}"
         );
     }
 
@@ -1717,8 +1648,6 @@ mod tests {
     }
 
     // ── K2 lane-dynamics synthesis + model variants ─────────────────────────
-
-    const EARTH_MU_KM3_S2: f64 = 398600.4418;
 
     fn coupled_rigid_body_spacecraft() -> Spacecraft {
         let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)

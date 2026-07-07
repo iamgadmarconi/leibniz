@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import matplotlib.pyplot as plt
 import numpy as np
 
+from leibniz.api import Spacecraft, SpacecraftState
 from leibniz.api.adcs import (
     AdcsComponentSpec,
     AttitudeSubsystem,
@@ -31,7 +32,7 @@ from leibniz.api.adcs import (
     TimelineEntry,
 )
 
-from _adcs_example_common import run_adcs_component
+from _adcs_example_common import adcs_result, run_adcs_component
 
 # ---------------------------------------------------------------------------
 # 1. Shared simulation setup
@@ -104,6 +105,23 @@ GAIN_CASES = [
 ]
 
 
+SPEED_KM_S = math.sqrt(MU / ORBIT_RADIUS_KM)
+
+# Truth is a LANE property: the attitude-only reference orbit and the
+# gravity-gradient torque ride the lane dynamics mapping; every candidate
+# controller flies against this identical lane truth.
+DYNAMICS = {
+    "type": "reference_orbit",
+    "orbit": {
+        "type": "kepler",
+        "mu_km3_s2": MU,
+        "r0_km": [ORBIT_RADIUS_KM, 0.0, 0.0],
+        "v0_km_s": [0.0, SPEED_KM_S, 0.0],
+    },
+    "torques": [{"type": "gravity_gradient", "mu_km3_s2": MU}],
+}
+
+
 def make_attitude_subsystem():
     return AttitudeSubsystem(
         mass_properties=MassProperties(inertia_b_kg_m2=INERTIA_B_KG_M2),
@@ -118,28 +136,30 @@ def make_attitude_subsystem():
     )
 
 
-def build_simulation(controller):
-    speed_km_s = math.sqrt(MU / ORBIT_RADIUS_KM)
+def build_spacecraft() -> Spacecraft:
+    return Spacecraft(
+        "sat",
+        mass_kg=180.0,
+        area_m2=2.5,
+        cd=2.2,
+        cr=1.2,
+        attitude=make_attitude_subsystem(),
+    )
+
+
+def build_state() -> SpacecraftState:
+    return SpacecraftState.rigid_body(
+        q_bi=Q0_BI,
+        omega_b_rad_s=OMEGA0_B_RAD_S,
+        frame="J2000",
+        epoch=0.0,
+        wheel_momenta_nms=WHEEL_MOMENTA0_NMS,
+    )
+
+
+def build_simulation(controller) -> AdcsComponentSpec:
     return (
         AdcsComponentSpec()
-        .spacecraft(
-            mass_kg=180.0,
-            area_m2=2.5,
-            cd=2.2,
-            cr=1.2,
-            attitude=make_attitude_subsystem(),
-        )
-        .initial_state(
-            q0_bi=Q0_BI,
-            omega0_b_rad_s=OMEGA0_B_RAD_S,
-            wheel_momenta0_nms=WHEEL_MOMENTA0_NMS,
-        )
-        .truth_attitude_only(
-            mu_km3_s2=MU,
-            r0_km=[ORBIT_RADIUS_KM, 0.0, 0.0],
-            v0_km_s=[0.0, speed_km_s, 0.0],
-        )
-        .torques([{"type": "gravity_gradient", "mu_km3_s2": MU}])
         .fsw(
             control_dt_s=CONTROL_DT_S,
             estimator=PerfectNav(),
@@ -233,7 +253,15 @@ for gain_case in GAIN_CASES:
         kp_nm_per_rad=gain_case.kp_nm_per_rad,
         kd_nms_per_rad=gain_case.kd_nms_per_rad,
     )
-    sim_result = run_adcs_component(build_simulation(controller))
+    # Fresh spacecraft/state per candidate so no lane state leaks between runs.
+    sim_result = adcs_result(
+        run_adcs_component(
+            build_simulation(controller),
+            spacecraft=build_spacecraft(),
+            state=build_state(),
+            dynamics=DYNAMICS,
+        )
+    )
     case_results.append(summarize_case(gain_case, sim_result))
 
 print("=== ADCS detumble gain sweep: native PD controller ===\n")

@@ -441,15 +441,17 @@ mod tests {
             .validate()
             .expect("matching layout/suite CMG counts should validate");
 
-        // Invalid actuator suite specs propagate (MTQs without a field).
+        // Invalid actuator suite specs propagate (a field without magnetorquers
+        // is dead configuration — K3 allows magnetorquers WITHOUT a field, since
+        // the truth field is a lane property).
         let mut bad_suite = spec(layout(false, 0, 0), Some(kepler()));
         bad_suite.actuators = Some(ActuatorSuiteSpec {
             reaction_wheels: Vec::new(),
-            magnetorquers: vec![
-                crate::mission::attitude::MagnetorquerSpec::new("mtq-x", [1.0, 0.0, 0.0], 20.0)
-                    .expect("mtq spec should build"),
-            ],
-            magnetic_field: None,
+            magnetorquers: Vec::new(),
+            magnetic_field: Some(crate::environment::magnetics::MagneticFieldConfig::Dipole {
+                epoch_decimal_year: 2020.0,
+                gmst0_rad: 0.0,
+            }),
             rcs: None,
             cmgs: Vec::new(),
         });

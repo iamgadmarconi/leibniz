@@ -23,9 +23,8 @@
 use native_core::{
     adcs::{
         AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, BdotConfig,
-        ControllerConfig, CoupledTruthConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline,
-        ModeTimelineEntry, MomentumManagerConfig, PdGains, SensorSuiteSpec, SlewConfig,
-        WheelAllocatorConfig,
+        ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
+        MomentumManagerConfig, PdGains, SensorSuiteSpec, SlewConfig, WheelAllocatorConfig,
     },
     dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     environment::magnetics::MagneticFieldConfig,
@@ -38,10 +37,13 @@ use native_core::{
         spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
     },
     runtime::rigid_body_layout::RigidBodyLayout,
+    simulation::LaneDynamicsSpec,
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component;
+use simulation_component_harness::{
+    AdcsHarnessTruth, run_adcs_component, run_adcs_component_attitude_only,
+};
 
 // ---------------------------------------------------------------------------
 // Shared fixtures (plan-frozen M6 scenarios)
@@ -199,13 +201,15 @@ fn base_request() -> AocsComponentRunRequest {
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed: 42,
     }
 }
 
+/// Attitude-only closed-loop run: the lane truth is the request's reference
+/// orbit (K3 lane dynamics), carrying the request torques and (for the MTQ
+/// scenarios) the truth magnetic field.
 fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
-    run_adcs_component(request).expect("closed-loop run succeeds")
+    run_adcs_component_attitude_only(request).expect("closed-loop run succeeds")
 }
 
 // ---------------------------------------------------------------------------
@@ -353,13 +357,9 @@ const COUPLED_TICKS: usize = 200;
 fn coupled_request() -> AocsComponentRunRequest {
     let mut request = base_request();
     request.rigid_body.layout = RigidBodyLayout::new(true, true, 3, 0).expect("layout builds");
+    // K3: the coupled two-body base initial state moves onto the lane dynamics
+    // spec (see `simulate_coupled`); the request no longer carries it.
     request.rigid_body.reference_orbit = None;
-    request.coupled = Some(CoupledTruthConfig {
-        mu_km3_s2: MU_EARTH_KM3_S2,
-        r0_km: [ORBIT_RADIUS_KM, 0.0, 0.0],
-        v0_km_s: [0.0, circular_speed_km_s(), 0.0],
-        mass0_kg: Some(COUPLED_MASS0_KG),
-    });
     request.guidance = timeline(vec![ModeTimelineEntry {
         start_s: 0.0,
         mode: GuidanceModeConfig::LvlhHold,
@@ -368,10 +368,26 @@ fn coupled_request() -> AocsComponentRunRequest {
     request
 }
 
+/// Coupled closed-loop run: the lane truth is a two-body base at the M6
+/// reference geometry (`r0`/`v0`/`mass0`), carrying the request torques (K3
+/// lane dynamics). Mirrors the deleted coupled-truth request config.
+fn simulate_coupled(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
+    let truth = AdcsHarnessTruth {
+        dynamics: LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2)
+            .with_torques(request.rigid_body.torques.clone()),
+        translational: Some((
+            [ORBIT_RADIUS_KM, 0.0, 0.0],
+            [0.0, circular_speed_km_s(), 0.0],
+        )),
+        mass0_kg: Some(COUPLED_MASS0_KG),
+    };
+    run_adcs_component(request, truth).expect("coupled closed-loop run succeeds")
+}
+
 #[test]
 fn coupled_truth_base_is_unperturbed_by_the_attitude_stack() {
     let dt_s = 1.0;
-    let response = simulate(coupled_request());
+    let response = simulate_coupled(coupled_request());
     let view = &response.telemetry;
     view.validate().expect("telemetry validates");
 

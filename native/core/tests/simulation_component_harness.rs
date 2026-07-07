@@ -17,7 +17,7 @@ use native_core::{
         errors::{LeibnizError, LeibnizResult},
     },
     simulation::{
-        AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig, RpoComponentConfig,
+        AdcsComponentConfig, AdcsSpacecraftConfig, LaneDynamicsSpec, RpoComponentConfig,
         RpoSpacecraftConfig, RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft,
         SimulationKernel, SimulationSpec, SpacecraftComponentSpec,
     },
@@ -93,7 +93,10 @@ fn lane_object(
     )
 }
 
-fn spacecraft_from_adcs_request(request: &AocsComponentRunRequest) -> LeibnizResult<Spacecraft> {
+fn spacecraft_from_adcs_request(
+    request: &AocsComponentRunRequest,
+    mass0_kg: Option<f64>,
+) -> LeibnizResult<Spacecraft> {
     let actuators = request.rigid_body.actuators.as_ref();
     let mut attitude = AttitudeSubsystem::new(request.rigid_body.mass_properties.clone());
     if let Some(actuators) = actuators {
@@ -111,11 +114,7 @@ fn spacecraft_from_adcs_request(request: &AocsComponentRunRequest) -> LeibnizRes
         attitude = attitude.with_orbit_knowledge(orbit_knowledge)?;
     }
 
-    let mass_kg = request
-        .coupled
-        .as_ref()
-        .and_then(|coupled| coupled.mass0_kg)
-        .unwrap_or(1.0);
+    let mass_kg = mass0_kg.unwrap_or(1.0);
     let mut spacecraft = Spacecraft::new(PhysicalProperties::new(mass_kg, 0.0, 0.0, 0.0)?)?
         .with_attitude(attitude)?;
     if let Some(propulsion) = actuators.and_then(|actuators| actuators.rcs.clone()) {
@@ -126,21 +125,15 @@ fn spacecraft_from_adcs_request(request: &AocsComponentRunRequest) -> LeibnizRes
 
 fn initial_state_from_adcs_request(
     request: &AocsComponentRunRequest,
+    translational_km: Option<([f64; 3], [f64; 3])>,
+    mass0_kg: Option<f64>,
 ) -> LeibnizResult<SpacecraftState> {
-    let translational_km = request
-        .coupled
-        .as_ref()
-        .map(|coupled| (coupled.r0_km, coupled.v0_km_s));
-    let mass_kg = request
-        .coupled
-        .as_ref()
-        .and_then(|coupled| coupled.mass0_kg);
     SpacecraftState::rigid_body(
         TimeTag::EphemerisTime(request.t_start_s),
         FrameSpec::physical("J2000"),
         request.rigid_body.layout,
         translational_km,
-        mass_kg,
+        mass0_kg,
         request.q0_bi,
         request.omega0_b_rad_s,
         request.wheel_momenta0_nms.clone(),
@@ -151,31 +144,14 @@ fn initial_state_from_adcs_request(
 fn adcs_component_config_from_request(
     request: &AocsComponentRunRequest,
 ) -> LeibnizResult<AdcsComponentConfig> {
-    let truth = if let Some(coupled) = &request.coupled {
-        AdcsTruthConfig::Coupled {
-            mu_km3_s2: coupled.mu_km3_s2,
-        }
-    } else {
-        AdcsTruthConfig::AttitudeOnly {
-            reference_orbit: request.rigid_body.reference_orbit.clone().ok_or_else(|| {
-                LeibnizError::validation(
-                    "ADCS component harness requires reference_orbit for attitude-only truth",
-                )
-            })?,
-        }
-    };
+    // K3: truth (coupled/attitude-only), torques, and the truth magnetic field
+    // moved out of the ADCS component config onto the lane dynamics spec. The
+    // ADCS component now carries FSW only.
     Ok(AdcsSpacecraftConfig {
-        truth,
-        torques: request.rigid_body.torques.clone(),
         control_dt_s: request.control_dt_s,
         tick_count: request.tick_count,
         estimator: request.estimator.clone(),
         environment: request.environment.clone(),
-        truth_magnetic_field: request
-            .rigid_body
-            .actuators
-            .as_ref()
-            .and_then(|actuators| actuators.magnetic_field),
         guidance: request.guidance.clone(),
         controller: request.controller.clone(),
         allocator: request.allocator.clone(),
@@ -186,6 +162,40 @@ fn adcs_component_config_from_request(
         seed: request.seed,
     }
     .into())
+}
+
+/// Truth models attached to an ADCS lane through the lane dynamics spec.
+///
+/// K3 moved truth out of the ADCS component config: every ADCS lane now
+/// REQUIRES a [`LaneDynamicsSpec`] to own its truth. `translational`/`mass0_kg`
+/// carry the coupled two-body base initial state that used to live in
+/// `AocsComponentRunRequest.coupled`; both are `None` for attitude-only lanes.
+pub struct AdcsHarnessTruth {
+    /// Lane dynamics owning the ADCS truth (torques + optional truth field
+    /// should already be attached by the caller).
+    pub dynamics: LaneDynamicsSpec,
+    /// Coupled two-body base initial `(r0_km, v0_km_s)`; `None` = attitude only.
+    pub translational: Option<([f64; 3], [f64; 3])>,
+    /// Coupled base initial mass, kg; `None` selects a massless base.
+    pub mass0_kg: Option<f64>,
+}
+
+/// Attach the request's truth torques and (when the actuator suite carries a
+/// magnetic field) the truth magnetic field to a lane dynamics base.
+fn adcs_dynamics_with_truth_models(
+    request: &AocsComponentRunRequest,
+    base: LaneDynamicsSpec,
+) -> LaneDynamicsSpec {
+    let mut dynamics = base.with_torques(request.rigid_body.torques.clone());
+    if let Some(field) = request
+        .rigid_body
+        .actuators
+        .as_ref()
+        .and_then(|actuators| actuators.magnetic_field)
+    {
+        dynamics = dynamics.with_truth_magnetic_field(field);
+    }
+    dynamics
 }
 
 fn spacecraft_from_rpo_chaser(request: &RpoComponentRunRequest) -> LeibnizResult<Spacecraft> {
@@ -344,14 +354,18 @@ fn options(
     )
 }
 
+/// Run one ADCS component lane, attaching the caller-supplied lane dynamics as
+/// the lane truth (K3: the ADCS component no longer owns truth).
 pub fn run_adcs_component(
     request: AocsComponentRunRequest,
+    truth: AdcsHarnessTruth,
 ) -> LeibnizResult<AocsComponentRunResponse> {
     let t_start_s = request.t_start_s;
     let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
-    let options = options(t_start_s, t_end_s, request.integrator.clone())?;
-    let spacecraft = spacecraft_from_adcs_request(&request)?;
-    let initial_state = initial_state_from_adcs_request(&request)?;
+    let options = options(t_start_s, t_end_s, request.integrator)?;
+    let spacecraft = spacecraft_from_adcs_request(&request, truth.mass0_kg)?;
+    let initial_state =
+        initial_state_from_adcs_request(&request, truth.translational, truth.mass0_kg)?;
     let component_config = adcs_component_config_from_request(&request)?;
     let object = lane_object(
         "adcs",
@@ -359,7 +373,8 @@ pub fn run_adcs_component(
         spacecraft,
         initial_state,
         vec![SpacecraftComponentSpec::adcs("adcs", component_config)?],
-    )?;
+    )?
+    .with_dynamics(truth.dynamics)?;
     let spec = SimulationSpec::new(scenario(t_start_s)?, vec![object], options)?;
     let spice = HarnessSpice;
     let bodies = BodyRegistry::default_solar_system();
@@ -369,6 +384,30 @@ pub fn run_adcs_component(
         .and_then(|object| object.component_payload::<AocsComponentRunResponse>("adcs"))
         .cloned()
         .ok_or_else(|| LeibnizError::runtime("ADCS component produced no output"))
+}
+
+/// Run one attitude-only ADCS component lane: the lane truth is an analytic
+/// reference orbit (from `request.rigid_body.reference_orbit`) carrying the
+/// request torques and, when the actuator suite declares one, the truth
+/// magnetic field for magnetorquer torque realization.
+pub fn run_adcs_component_attitude_only(
+    request: AocsComponentRunRequest,
+) -> LeibnizResult<AocsComponentRunResponse> {
+    let orbit = request.rigid_body.reference_orbit.clone().ok_or_else(|| {
+        LeibnizError::validation(
+            "ADCS attitude-only harness requires reference_orbit for the lane truth",
+        )
+    })?;
+    let dynamics =
+        adcs_dynamics_with_truth_models(&request, LaneDynamicsSpec::reference_orbit(orbit));
+    run_adcs_component(
+        request,
+        AdcsHarnessTruth {
+            dynamics,
+            translational: None,
+            mass0_kg: None,
+        },
+    )
 }
 
 pub fn run_rpo_component(

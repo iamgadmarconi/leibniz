@@ -21,7 +21,7 @@ use native_core::{
         errors::{LeibnizError, LeibnizResult},
     },
     simulation::{
-        AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig, SimulatedObjectId,
+        AdcsComponentConfig, AdcsSpacecraftConfig, LaneDynamicsSpec, SimulatedObjectId,
         SimulatedSpacecraft, SimulationKernel, SimulationSpec, SpacecraftComponentSpec,
     },
 };
@@ -84,8 +84,11 @@ pub fn default_bodies() -> native_core::environment::bodies::BodyRegistry {
 /// The examples still assemble an [`AocsComponentRunRequest`] because it is a
 /// compact way to describe the flight-software stack. Execution, however, is
 /// owned by [`SimulationKernel`]: this helper converts the request into a
-/// spacecraft object with one ADCS component and extracts that component's
-/// output from the unified per-object simulation result.
+/// spacecraft object with one ADCS component plus an attitude-only lane
+/// dynamics spec (K3: the ADCS component owns FSW only; truth is a lane
+/// property), and extracts that component's output from the unified per-object
+/// simulation result. The lane truth is the analytic reference orbit declared
+/// on `request.rigid_body.reference_orbit`.
 pub fn run_adcs_request(
     request: AocsComponentRunRequest,
 ) -> LeibnizResult<AocsComponentRunResponse> {
@@ -100,12 +103,14 @@ pub fn run_adcs_request(
     let spacecraft = spacecraft_from_adcs_request(&request)?;
     let initial_state = initial_state_from_adcs_request(&request)?;
     let component_config = adcs_component_config_from_request(&request)?;
+    let dynamics = adcs_attitude_only_dynamics(&request)?;
     let object = SimulatedSpacecraft::new(
         SimulatedObjectId::new("adcs")?,
         spacecraft,
         initial_state,
         vec![SpacecraftComponentSpec::adcs("adcs", component_config)?],
-    )?;
+    )?
+    .with_dynamics(dynamics)?;
     let spec = SimulationSpec::new(earth_two_body_scenario(t_start_s)?, vec![object], options)?;
     let spice = NullSpice;
     let bodies = default_bodies();
@@ -148,13 +153,10 @@ fn spacecraft_from_adcs_request(request: &AocsComponentRunRequest) -> LeibnizRes
         attitude = attitude.with_orbit_knowledge(orbit_knowledge)?;
     }
 
-    let mass_kg = request
-        .coupled
-        .as_ref()
-        .and_then(|coupled| coupled.mass0_kg)
-        .unwrap_or(1.0);
-    let mut spacecraft = Spacecraft::new(PhysicalProperties::new(mass_kg, 0.0, 0.0, 0.0)?)?
-        .with_attitude(attitude)?;
+    // Attitude-only helper: the lane truth is a massless reference-orbit base,
+    // so the spacecraft mass is the neutral 1.0 kg default.
+    let mut spacecraft =
+        Spacecraft::new(PhysicalProperties::new(1.0, 0.0, 0.0, 0.0)?)?.with_attitude(attitude)?;
     if let Some(propulsion) = actuators.and_then(|actuators| actuators.rcs.clone()) {
         spacecraft = spacecraft.with_propulsion(propulsion)?;
     }
@@ -164,20 +166,13 @@ fn spacecraft_from_adcs_request(request: &AocsComponentRunRequest) -> LeibnizRes
 fn initial_state_from_adcs_request(
     request: &AocsComponentRunRequest,
 ) -> LeibnizResult<SpacecraftState> {
-    let translational_km = request
-        .coupled
-        .as_ref()
-        .map(|coupled| (coupled.r0_km, coupled.v0_km_s));
-    let mass_kg = request
-        .coupled
-        .as_ref()
-        .and_then(|coupled| coupled.mass0_kg);
+    // Attitude-only rigid body: no translational block, no mass state.
     SpacecraftState::rigid_body(
         TimeTag::EphemerisTime(request.t_start_s),
         FrameSpec::physical("J2000"),
         request.rigid_body.layout,
-        translational_km,
-        mass_kg,
+        None,
+        None,
         request.q0_bi,
         request.omega0_b_rad_s,
         request.wheel_momenta0_nms.clone(),
@@ -185,34 +180,40 @@ fn initial_state_from_adcs_request(
     )
 }
 
+/// Build the attitude-only lane dynamics for an ADCS example request: the
+/// analytic reference orbit carrying the request torques and (when the actuator
+/// suite declares one) the truth magnetic field for magnetorquer realization.
+fn adcs_attitude_only_dynamics(
+    request: &AocsComponentRunRequest,
+) -> LeibnizResult<LaneDynamicsSpec> {
+    let orbit = request.rigid_body.reference_orbit.clone().ok_or_else(|| {
+        LeibnizError::validation(
+            "ADCS example helper requires reference_orbit for attitude-only truth",
+        )
+    })?;
+    let mut dynamics =
+        LaneDynamicsSpec::reference_orbit(orbit).with_torques(request.rigid_body.torques.clone());
+    if let Some(field) = request
+        .rigid_body
+        .actuators
+        .as_ref()
+        .and_then(|actuators| actuators.magnetic_field)
+    {
+        dynamics = dynamics.with_truth_magnetic_field(field);
+    }
+    Ok(dynamics)
+}
+
 fn adcs_component_config_from_request(
     request: &AocsComponentRunRequest,
 ) -> LeibnizResult<AdcsComponentConfig> {
-    let truth = if let Some(coupled) = &request.coupled {
-        AdcsTruthConfig::Coupled {
-            mu_km3_s2: coupled.mu_km3_s2,
-        }
-    } else {
-        AdcsTruthConfig::AttitudeOnly {
-            reference_orbit: request.rigid_body.reference_orbit.clone().ok_or_else(|| {
-                LeibnizError::validation(
-                    "ADCS example helper requires reference_orbit for attitude-only truth",
-                )
-            })?,
-        }
-    };
+    // K3: truth (coupled/attitude-only), torques, and the truth magnetic field
+    // moved onto the lane dynamics spec; the ADCS component carries FSW only.
     Ok(AdcsSpacecraftConfig {
-        truth,
-        torques: request.rigid_body.torques.clone(),
         control_dt_s: request.control_dt_s,
         tick_count: request.tick_count,
         estimator: request.estimator.clone(),
         environment: request.environment.clone(),
-        truth_magnetic_field: request
-            .rigid_body
-            .actuators
-            .as_ref()
-            .and_then(|actuators| actuators.magnetic_field),
         guidance: request.guidance.clone(),
         controller: request.controller.clone(),
         allocator: request.allocator.clone(),

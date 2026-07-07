@@ -93,18 +93,11 @@ def _ctx() -> Context:
     return Context()
 
 
+# The K3 ADCS component spec is FSW-only; truth (coupled two-body / reference
+# orbit, torques) is a lane property passed via ``add_spacecraft(dynamics=...)``.
 def _adcs_sim() -> AdcsComponentSpec:
-    attitude = _adcs_attitude()
     return (
         AdcsComponentSpec()
-        .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
-        .initial_state(q0_bi=[1.0, 0.0, 0.0, 0.0], omega0_b_rad_s=[0.01, -0.005, 0.02])
-        .truth_coupled(
-            mu_km3_s2=398600.4418,
-            r0_km=[7000.0, 0.0, 0.0],
-            v0_km_s=[0.0, 7.546053, 0.0],
-        )
-        .torques([{"type": "gravity_gradient", "mu_km3_s2": 398600.4418}])
         .fsw(
             control_dt_s=1.0,
             estimator=PerfectNav(),
@@ -115,29 +108,29 @@ def _adcs_sim() -> AdcsComponentSpec:
     )
 
 
-def _adcs_attitude_only_sim() -> AdcsComponentSpec:
-    attitude = _adcs_attitude()
-    return (
-        AdcsComponentSpec()
-        .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
-        .initial_state(
-            q0_bi=[1.0, 0.0, 0.0, 0.0],
-            omega0_b_rad_s=[0.01, -0.005, 0.02],
-        )
-        .truth_attitude_only(
-            mu_km3_s2=398600.4418,
-            r0_km=[7000.0, 0.0, 0.0],
-            v0_km_s=[0.0, 7.546053, 0.0],
-        )
-        .torques([{"type": "gravity_gradient", "mu_km3_s2": 398600.4418}])
-        .fsw(
-            control_dt_s=1.0,
-            estimator=PerfectNav(),
-            guidance=[TimelineEntry(0.0, InertialHold([1.0, 0.0, 0.0, 0.0]))],
-            controller=Pd([0.02, 0.02, 0.016], [0.4, 0.4, 0.32]),
-        )
-        .run_options(tick_count=2, seed=11)
-    )
+# Attitude-only and coupled ADCS lanes now share the same FSW-only spec; the
+# lane dynamics (reference orbit vs coupled two-body) differentiate them.
+_adcs_attitude_only_sim = _adcs_sim
+
+
+# Coupled two-body lane truth (paired with a coupled rigid-body SpacecraftState).
+_COUPLED_ADCS_DYNAMICS = {
+    "type": "two_body",
+    "mu_km3_s2": 398600.4418,
+    "torques": [{"type": "gravity_gradient", "mu_km3_s2": 398600.4418}],
+}
+
+# Attitude-only lane truth (paired with an attitude-only rigid-body state).
+_ATTITUDE_ONLY_ADCS_DYNAMICS = {
+    "type": "reference_orbit",
+    "orbit": {
+        "type": "kepler",
+        "mu_km3_s2": 398600.4418,
+        "r0_km": [7000.0, 0.0, 0.0],
+        "v0_km_s": [0.0, 7.546053, 0.0],
+    },
+    "torques": [{"type": "gravity_gradient", "mu_km3_s2": 398600.4418}],
+}
 
 
 def _rpo_sim() -> RpoComponentSpec:
@@ -508,6 +501,7 @@ class TestSimulationRun:
             _leo_adcs_spacecraft(),
             _leo_rigid_body_state(),
             components=[{"type": "adcs", "id": "body-loop", "spec": _adcs_sim()}],
+            dynamics=dict(_COUPLED_ADCS_DYNAMICS),
         )
 
         run = simulation.run(time_span=(0, 60), num_points=2)
@@ -529,7 +523,9 @@ class TestSimulationRun:
         assert serialized["components"]["body-loop"]["kind"] == "adcs"
         assert serialized["components"]["body-loop"]["payload"]["seed"] == 11
 
-    def test_attitude_only_adcs_runs_without_trajectory_component(self):
+    def test_attitude_only_adcs_runs_on_reference_orbit_dynamics(self):
+        # Attitude-only ADCS lanes now take an analytic reference-orbit lane
+        # dynamics as their truth (no explicit trajectory component).
         simulation = Simulation(_leo_scenario(), ctx=Context.analytic())
         simulation.add_spacecraft(
             _leo_adcs_spacecraft(),
@@ -547,16 +543,39 @@ class TestSimulationRun:
                     "spec": _adcs_attitude_only_sim(),
                 }
             ],
+            dynamics=dict(_ATTITUDE_ONLY_ADCS_DYNAMICS),
         )
 
         run = simulation.run(time_span=(0.0, 2.0), num_points=3)
 
         sat = run["sat"]
-        assert sat.trajectory is None
         component = sat.component("attitude-only")
         assert component is not None
         assert component.kind == "adcs"
         assert component.payload.times_s.shape == (3,)
+
+    def test_component_only_adcs_lane_is_rejected(self):
+        # K3: the ADCS component never owns object-state truth, so an ADCS lane
+        # with no lane dynamics (dynamics=None) has no truth writer and the
+        # native compiler rejects it.
+        simulation = Simulation(_leo_scenario(), ctx=Context.analytic())
+        simulation.add_spacecraft(
+            _leo_adcs_spacecraft(),
+            SpacecraftState.rigid_body(
+                q_bi=[1.0, 0.0, 0.0, 0.0],
+                omega_b_rad_s=[0.01, -0.005, 0.02],
+                frame="J2000",
+                epoch=0.0,
+                wheel_momenta_nms=[0.0, 0.0, 0.0],
+            ),
+            components=[
+                {"type": "adcs", "id": "attitude-only", "spec": _adcs_attitude_only_sim()}
+            ],
+            dynamics=None,
+        )
+
+        with pytest.raises(ValueError, match="object-state authority"):
+            simulation.run(time_span=(0.0, 2.0), num_points=3)
 
     def test_run_exposes_generic_state_record_index(self):
         simulation = Simulation(_leo_scenario(), ctx=_ctx())

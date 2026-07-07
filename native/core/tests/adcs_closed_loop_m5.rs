@@ -30,7 +30,7 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component;
+use simulation_component_harness::run_adcs_component_attitude_only;
 
 // ---------------------------------------------------------------------------
 // Shared fixture (plan-frozen M5 closed-loop scenario)
@@ -169,7 +169,6 @@ fn m5_request(
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed,
     }
 }
@@ -185,7 +184,7 @@ fn perfect_nav_request(seed: u64, tick_count: usize) -> AocsComponentRunRequest 
 }
 
 fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
-    run_adcs_component(request).expect("closed-loop simulation succeeds")
+    run_adcs_component_attitude_only(request).expect("closed-loop simulation succeeds")
 }
 
 // ---------------------------------------------------------------------------
@@ -450,7 +449,7 @@ fn perf_smoke_segment_overhead() {
     request.sensors.star_trackers = vec![star_tracker_spec(1.0, 0.0)];
 
     let start = Instant::now();
-    let response = run_adcs_component(request).expect("perf smoke run succeeds");
+    let response = run_adcs_component_attitude_only(request).expect("perf smoke run succeeds");
     let elapsed = start.elapsed();
 
     assert_eq!(response.nav.times_s.len(), tick_count);

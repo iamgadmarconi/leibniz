@@ -127,7 +127,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         }),
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed: 12012,
     };
 

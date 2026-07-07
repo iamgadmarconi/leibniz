@@ -66,10 +66,10 @@ requires_native_dynamics = pytest.mark.skipif(
 
 
 class TestDynamicsSurface:
-    def test_dynamics_none_disables_trajectory_but_keeps_components(self):
-        # Mirrors the propagate=False pattern in test_simulation.py without
-        # touching it: a component-only lane has no truth trajectory, yet its
-        # component outputs are present.
+    def test_dynamics_none_adcs_lane_is_rejected(self):
+        # K3: the ADCS component never owns object-state truth. A component-only
+        # ADCS lane (dynamics=None) therefore has no truth writer and the native
+        # compiler rejects it -- attach lane dynamics instead.
         sim = Simulation(_leo_scenario(), ctx=_ctx())
         sim.add_spacecraft(
             _leo_adcs_spacecraft("host"),
@@ -78,13 +78,8 @@ class TestDynamicsSurface:
             dynamics=None,
         )
 
-        run = sim.run(time_span=(0.0, 60.0), num_points=2)
-
-        sat = run["host"]
-        assert sat.trajectory is None
-        component = sat.component("loop")
-        assert component is not None
-        assert component.kind == "adcs"
+        with pytest.raises(ValueError, match="object-state authority"):
+            sim.run(time_span=(0.0, 60.0), num_points=2)
 
     def test_dynamics_and_propagate_together_raises(self):
         sim = Simulation(_leo_scenario(), ctx=_ctx())
@@ -106,7 +101,10 @@ class TestDynamicsSurface:
         assert run["s"].trajectory is not None
         assert run["s"].trajectory.n_points == 2
 
-    def test_propagate_false_still_warns_and_is_component_only(self):
+    def test_propagate_false_still_warns_and_component_only_adcs_is_rejected(self):
+        # The deprecated propagate=False alias still warns and still builds a
+        # component-only lane, but under K3 a component-only ADCS lane has no
+        # truth writer and the native compiler rejects it at run.
         sim = Simulation(_leo_scenario(), ctx=_ctx())
         with pytest.warns(DeprecationWarning, match="dynamics="):
             sim.add_spacecraft(
@@ -116,10 +114,8 @@ class TestDynamicsSurface:
                 propagate=False,
             )
 
-        run = sim.run(time_span=(0.0, 60.0), num_points=2)
-
-        assert run["s"].trajectory is None
-        assert run["s"].component("loop") is not None
+        with pytest.raises(ValueError, match="object-state authority"):
+            sim.run(time_span=(0.0, 60.0), num_points=2)
 
     def test_unknown_dynamics_string_preset_raises(self):
         sim = Simulation(_leo_scenario(), ctx=_ctx())

@@ -208,7 +208,7 @@ impl<'a> ChannelRegistry<'a> {
                 component_id: component_id.clone(),
             }),
             [] => Err(LeibnizError::validation(format!(
-                "simulation spacecraft '{}' has no object-state authority; attach a primary or internal-fallback object-state component",
+                "simulation spacecraft '{}' has no object-state authority; attach lane dynamics (SimulatedSpacecraft::with_dynamics) or a trajectory component",
                 self.spacecraft_id.as_str()
             ))),
             _ => Err(LeibnizError::validation(format!(
@@ -326,6 +326,9 @@ struct ComponentBuildRequest<'a, 'ctx> {
     clock: &'a ClockPlan,
     ctx: Context<'ctx>,
     truth_source: ComponentTruthSource,
+    /// Lane dynamics spec attached to this object, when present; the ADCS factory
+    /// extracts the attitude-only reference-orbit decode context from it.
+    dynamics: Option<&'a LaneDynamicsSpec>,
 }
 
 type ComponentRuntimeFactory = for<'a, 'ctx> fn(
@@ -389,13 +392,20 @@ fn build_adcs_component_runtime(
     request: &ComponentBuildRequest<'_, '_>,
 ) -> LeibnizResult<Box<dyn SimulationComponent>> {
     let config = downcast_blueprint::<AdcsComponentConfig>(request)?;
+    // Attitude-only ADCS lanes decode position/velocity from the lane's
+    // reference-orbit dynamics model; coupled lanes read r, v from the state
+    // block and pass no reference orbit.
+    let reference_orbit = match request.dynamics.map(|dynamics| &dynamics.model) {
+        Some(LaneDynamicsModel::ReferenceOrbit { orbit }) => Some(orbit.clone()),
+        _ => None,
+    };
     AdcsComponent::prepare(
         request.component_id.to_string(),
         config.clone(),
         request.spacecraft,
         request.initial_state,
         request.clock,
-        request.truth_source,
+        reference_orbit,
     )
     .map(|component| Box::new(component) as Box<dyn SimulationComponent>)
 }
@@ -478,6 +488,7 @@ impl SpacecraftLane {
                 clock,
                 ctx,
                 truth_source,
+                dynamics: dynamics.as_ref(),
             };
             components.push(runtime_registry.build(&request)?);
         }

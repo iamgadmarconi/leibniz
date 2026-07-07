@@ -28,7 +28,7 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component;
+use simulation_component_harness::run_adcs_component_attitude_only;
 
 // ---------------------------------------------------------------------------
 // Shared fixtures
@@ -133,7 +133,6 @@ fn closed_loop_request(controller: ControllerConfig) -> AocsComponentRunRequest 
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed: 42,
     }
 }
@@ -203,7 +202,7 @@ fn body_torque(output: &ControllerOutput) -> [f64; 3] {
 }
 
 fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
-    run_adcs_component(request).expect("closed-loop simulation succeeds")
+    run_adcs_component_attitude_only(request).expect("closed-loop simulation succeeds")
 }
 
 /// Assert two scalar channels are bit-identical (tolerance 0).

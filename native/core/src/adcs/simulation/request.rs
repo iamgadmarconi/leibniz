@@ -18,10 +18,7 @@ use super::super::{
 };
 use crate::{
     dynamics::{
-        attitude::{
-            ReferenceOrbit, RigidBodySpec, commands::MAX_ZOH_COMMAND_TICKS,
-            torques::TorqueModelConfig,
-        },
+        attitude::{RigidBodySpec, commands::MAX_ZOH_COMMAND_TICKS, torques::TorqueModelConfig},
         integrators::{IntegratorConfig, IntegratorMethod, validate_steps, validate_tol},
     },
     math::numerics::{math::is_finite_vec3, quaternion::quat_norm},
@@ -96,64 +93,8 @@ pub struct AocsComponentRunRequest {
     /// authority (MTQs plus an FSW environment field, or an RCS stage plus
     /// an RCS suite).
     pub momentum_manager: Option<MomentumManagerConfig>,
-    /// Coupled orbit+attitude truth configuration (M6): `Some` exactly when
-    /// `rigid_body.layout` is coupled (the two-body translational base the
-    /// rigid-body decorator wraps); `None` keeps the attitude-only truth
-    /// sampling the reference orbit.
-    pub coupled: Option<CoupledTruthConfig>,
     /// Master determinism seed (all RNG substreams derive from it).
     pub seed: u64,
-}
-
-/// Coupled orbit+attitude truth configuration (M6): the two-body
-/// translational base the rigid-body decorator wraps.
-///
-/// Units: mu km^3/s^2, position km, velocity km/s, mass kg (frozen
-/// translational-km convention).
-#[derive(Debug, Clone, PartialEq)]
-pub struct CoupledTruthConfig {
-    /// Central-body gravitational parameter, km^3/s^2.
-    pub mu_km3_s2: f64,
-    /// Initial inertial position, km.
-    pub r0_km: [f64; 3],
-    /// Initial inertial velocity, km/s.
-    pub v0_km_s: [f64; 3],
-    /// Initial spacecraft mass, kg; `Some` selects a mass-carrying layout
-    /// (RCS mass flow coupling), `None` a massless 6-state base.
-    pub mass0_kg: Option<f64>,
-}
-
-impl CoupledTruthConfig {
-    /// Structural validation: finite mu/state, positive-finite mass when
-    /// present, plus the orbit-geometry guards REUSED from
-    /// [`ReferenceOrbit::Kepler`] validation — the single home for the
-    /// rectilinear / exactly-parabolic / degenerate-state rejections (the
-    /// coupled two-body base would silently propagate NaN otherwise).
-    pub fn validate(&self) -> LeibnizResult<()> {
-        require_positive_finite(self.mu_km3_s2, "coupled truth config mu_km3_s2")?;
-        if !is_finite_vec3(self.r0_km) {
-            return Err(LeibnizError::validation(
-                "coupled truth config: r0_km components must be finite",
-            ));
-        }
-        if !is_finite_vec3(self.v0_km_s) {
-            return Err(LeibnizError::validation(
-                "coupled truth config: v0_km_s components must be finite",
-            ));
-        }
-        // Single home for the orbit-geometry guards (rectilinear, exactly
-        // parabolic, zero-radius): the Kepler reference-orbit validation.
-        ReferenceOrbit::Kepler {
-            mu_km3_s2: self.mu_km3_s2,
-            r0_km: self.r0_km,
-            v0_km_s: self.v0_km_s,
-        }
-        .validate()?;
-        if let Some(mass0_kg) = self.mass0_kg {
-            require_positive_finite(mass0_kg, "coupled truth config mass0_kg")?;
-        }
-        Ok(())
-    }
 }
 
 impl AocsComponentRunRequest {
@@ -338,39 +279,6 @@ impl Validatable for AocsComponentRunRequest {
         // CMG-count agreement and the coupled-xor-reference-orbit rule are
         // enforced there.
         self.rigid_body.validate()?;
-
-        // Coupled-truth pairing: `coupled` is Some exactly when the layout
-        // is coupled (RigidBodySpec::validate already pairs the layout with
-        // reference_orbit None), and the mass slot pairs with has_mass.
-        match (&self.coupled, self.rigid_body.layout.coupled()) {
-            (None, true) => {
-                return Err(LeibnizError::validation(
-                    "aocs component-run request: a coupled rigid_body.layout \
-                     requires a coupled truth config (request.coupled) — the \
-                     translational base needs mu and an initial r0/v0 state",
-                ));
-            }
-            (Some(_), false) => {
-                return Err(LeibnizError::validation(
-                    "aocs component-run request: request.coupled requires a \
-                     coupled rigid_body.layout — attitude-only truth samples \
-                     the reference orbit instead",
-                ));
-            }
-            _ => {}
-        }
-        if let Some(coupled) = &self.coupled {
-            coupled.validate()?;
-            if coupled.mass0_kg.is_some() != self.rigid_body.layout.has_mass() {
-                return Err(LeibnizError::validation(format!(
-                    "aocs component-run request: coupled.mass0_kg must be Some \
-                     exactly when the layout carries a mass state (layout \
-                     has_mass = {}, mass0_kg = {:?})",
-                    self.rigid_body.layout.has_mass(),
-                    coupled.mass0_kg,
-                )));
-            }
-        }
 
         let Some(actuators) = self.rigid_body.actuators.as_ref() else {
             return Err(LeibnizError::validation(
@@ -796,7 +704,7 @@ mod tests {
             control::{BdotConfig, PdGains, RcsDesatConfig, ScriptedControllerConfig},
             guidance::ModeTimelineEntry,
         },
-        dynamics::attitude::ActuatorSuiteSpec,
+        dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit},
         environment::{eclipse::EclipseModel, magnetics::MagneticFieldConfig},
         math::numerics::quaternion::QUAT_IDENTITY,
         mission::{
@@ -895,7 +803,6 @@ mod tests {
             slew: None,
             cmg_allocator: None,
             momentum_manager: None,
-            coupled: None,
             seed: 42,
         }
     }
@@ -923,100 +830,6 @@ mod tests {
     #[test]
     fn well_formed_request_validates() {
         base_request().validate().expect("baseline validates");
-    }
-
-    /// Coupled config for the base 7000-km circular orbit.
-    fn coupled_config(mass0_kg: Option<f64>) -> CoupledTruthConfig {
-        CoupledTruthConfig {
-            mu_km3_s2: MU_EARTH_KM3_S2,
-            r0_km: [7000.0, 0.0, 0.0],
-            v0_km_s: [0.0, (MU_EARTH_KM3_S2 / 7000.0).sqrt(), 0.0],
-            mass0_kg,
-        }
-    }
-
-    /// Base request reshaped onto a coupled layout (no reference orbit).
-    fn coupled_request(has_mass: bool, mass0_kg: Option<f64>) -> AocsComponentRunRequest {
-        let mut request = base_request();
-        request.rigid_body.layout =
-            RigidBodyLayout::new(true, has_mass, 3, 0).expect("coupled layout builds");
-        request.rigid_body.reference_orbit = None;
-        request.coupled = Some(coupled_config(mass0_kg));
-        request
-    }
-
-    #[test]
-    fn coupled_layout_and_coupled_config_must_pair() {
-        // Happy path: coupled layout plus a coupled config validates.
-        coupled_request(false, None)
-            .validate()
-            .expect("coupled request validates");
-        coupled_request(true, Some(500.0))
-            .validate()
-            .expect("coupled mass-carrying request validates");
-
-        // Coupled layout WITHOUT a coupled config.
-        let mut missing = coupled_request(false, None);
-        missing.coupled = None;
-        expect_validation_containing(missing, &["coupled", "request.coupled"]);
-
-        // Coupled config on an attitude-only layout.
-        let mut extra = base_request();
-        extra.coupled = Some(coupled_config(None));
-        expect_validation_containing(extra, &["request.coupled", "attitude-only"]);
-    }
-
-    #[test]
-    fn coupled_mass_slot_must_pair_with_has_mass() {
-        // mass0 present without a mass state.
-        expect_validation_containing(
-            coupled_request(false, Some(500.0)),
-            &["mass0_kg", "has_mass"],
-        );
-        // mass state without mass0.
-        expect_validation_containing(coupled_request(true, None), &["mass0_kg", "has_mass"]);
-    }
-
-    #[test]
-    fn coupled_config_reuses_the_kepler_orbit_geometry_guards() {
-        // Rectilinear (v0 parallel to r0): the Kepler single home rejects.
-        let mut rectilinear = coupled_request(false, None);
-        rectilinear.coupled = Some(CoupledTruthConfig {
-            mu_km3_s2: MU_EARTH_KM3_S2,
-            r0_km: [7000.0, 0.0, 0.0],
-            v0_km_s: [1.0, 0.0, 0.0],
-            mass0_kg: None,
-        });
-        expect_validation_containing(rectilinear, &["rectilinear"]);
-
-        // Non-finite state components are named.
-        let mut non_finite = coupled_request(false, None);
-        non_finite.coupled = Some(CoupledTruthConfig {
-            mu_km3_s2: MU_EARTH_KM3_S2,
-            r0_km: [f64::NAN, 0.0, 0.0],
-            v0_km_s: [0.0, 7.5, 0.0],
-            mass0_kg: None,
-        });
-        expect_validation_containing(non_finite, &["r0_km", "finite"]);
-    }
-
-    #[test]
-    fn coupled_rcs_without_mass_state_rejected_naming_has_mass() {
-        let mut request = coupled_request(false, None);
-        let mut actuators = suite(3);
-        actuators.rcs = Some(
-            PropulsionSystem::new(
-                vec![FuelTank::new("tank", 10.0).expect("tank builds")],
-                vec![
-                    ThrusterSpec::new("thr", [0.5, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0, 220.0)
-                        .expect("thruster builds"),
-                ],
-                vec![0],
-            )
-            .expect("propulsion system builds"),
-        );
-        request.rigid_body.actuators = Some(actuators);
-        expect_validation_containing(request, &["RCS", "has_mass"]);
     }
 
     #[test]

@@ -41,7 +41,7 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component;
+use simulation_component_harness::run_adcs_component_attitude_only;
 
 // ---------------------------------------------------------------------------
 // Mock SPICE backend + context (established integration-test idiom)
@@ -211,13 +211,12 @@ fn closed_loop_request() -> AocsComponentRunRequest {
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
-        coupled: None,
         seed: 42,
     }
 }
 
 fn simulate() -> AocsComponentRunResponse {
-    run_adcs_component(closed_loop_request()).expect("closed-loop sim succeeds")
+    run_adcs_component_attitude_only(closed_loop_request()).expect("closed-loop sim succeeds")
 }
 
 /// Payload with boresight [1,0,0], circular FOV 0.35 rad, pointing accuracy

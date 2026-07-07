@@ -21,102 +21,46 @@ use std::collections::BTreeMap;
 use native_core::{
     adcs::{
         AocsComponentRunRequest, AocsEnvironmentSpec, BdotConfig, CmgSteeringConfig,
-        ControllerConfig, CoupledTruthConfig, EclipseSpec, EstimatorConfig, GuidanceModeConfig,
-        InitialAttitude, LqrConfig, MekfConfig, ModeTimeline, ModeTimelineEntry,
-        MomentumManagerConfig, PdGains, PidGains, RcsDesatConfig, ScriptedControllerConfig,
-        ScriptedOutputKind, SensorSuiteSpec, SlewConfig, SunModelSpec, WheelAllocatorConfig,
+        ControllerConfig, EclipseSpec, EstimatorConfig, GuidanceModeConfig, InitialAttitude,
+        LqrConfig, MekfConfig, ModeTimeline, ModeTimelineEntry, MomentumManagerConfig, PdGains,
+        PidGains, RcsDesatConfig, ScriptedControllerConfig, ScriptedOutputKind, SensorSuiteSpec,
+        SlewConfig, SunModelSpec, WheelAllocatorConfig,
     },
-    dynamics::attitude::{
-        ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec, torques::TorqueModelConfig,
-    },
+    dynamics::attitude::{ReferenceOrbit, torques::TorqueModelConfig},
     environment::{eclipse::EclipseModel, magnetics::MagneticFieldConfig},
     mission::{
         attitude::{
             AttitudeSubsystem, CmgSpec, GyroSpec, MagnetometerSpec, MagnetorquerSpec,
             MassProperties, OrbitKnowledgeSpec, ReactionWheelSpec, StarTrackerSpec, SunSensorSpec,
         },
-        spacecraft::{FuelTank, PhysicalProperties, PropulsionSystem, ThrusterSpec},
+        spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
     },
-    runtime::rigid_body_layout::RigidBodyLayout,
-    simulation::{AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig},
+    simulation::{AdcsComponentConfig, AdcsSpacecraftConfig},
 };
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{
-    dto::{options::IntegratorConfigDto, spacecraft::SpacecraftDto},
-    error::CliError,
-};
+use crate::{dto::options::IntegratorConfigDto, error::CliError};
 
 // ── Top-level spec ───────────────────────────────────────────────────────────
 
-/// Full ADCS mirror DTO used by the ADCS component builder.
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct AdcsComponentDto {
-    /// Spacecraft description; the ADCS component requires the `attitude`
-    /// subsystem block to be present.
-    pub spacecraft: SpacecraftDto,
-    /// Initial truth attitude state.
-    pub initial_state: InitialStateDto,
-    /// Truth-dynamics mode (attitude-only reference orbit or coupled
-    /// orbit+attitude).
-    pub truth: TruthDto,
-    /// Environmental disturbance torque configurations.
-    pub torques: Vec<TorqueConfigDto>,
-    /// TRUTH-side magnetic field the magnetorquers physically actuate
-    /// against; required exactly when magnetorquers are declared.
-    #[serde(default)]
-    pub truth_magnetic_field: Option<MagneticFieldDto>,
-    /// FSW-side AOCS environment (what the flight software believes).
-    pub environment: EnvironmentDto,
-    /// Flight-software configuration.
-    pub fsw: FswConfigDto,
-    /// Run controls (span, integrator, seed).
-    pub run: RunDto,
-}
-
 /// ADCS component block embedded under one unified `simulate.spacecraft[]`
-/// object. The spacecraft hardware model comes from the parent object.
+/// object. FSW-only: the spacecraft hardware model comes from the parent
+/// object, and truth (reference orbit / coupled two-body base, torques,
+/// truth-side magnetic field) is a LANE property carried on the parent's
+/// `dynamics` block. The removed `truth`, `torques`, and
+/// `truth_magnetic_field` keys are rejected loudly by `deny_unknown_fields`.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddedAdcsComponentDto {
-    /// Truth-dynamics mode (attitude-only reference orbit or coupled
-    /// orbit+attitude).
-    pub truth: AdcsComponentTruthDto,
-    /// Environmental disturbance torque configurations.
-    pub torques: Vec<TorqueConfigDto>,
-    /// TRUTH-side magnetic field the magnetorquers physically actuate
-    /// against; required exactly when magnetorquers are declared.
-    #[serde(default)]
-    pub truth_magnetic_field: Option<MagneticFieldDto>,
     /// FSW-side AOCS environment.
     pub environment: EnvironmentDto,
     /// Flight-software configuration.
     pub fsw: FswConfigDto,
-    /// Run controls. Start time comes from the parent simulation clock.
+    /// Run controls (tick count, seed, optional integrator). Start time comes
+    /// from the parent simulation clock.
     pub run: ComponentRunDto,
-}
-
-/// ADCS truth mode for embedded unified-simulation components. Object-owned
-/// state supplies attitude, wheel/gimbal states, optional mass, and coupled
-/// translational state.
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum AdcsComponentTruthDto {
-    /// Attitude-only truth samples translational context from a reference orbit.
-    AttitudeOnly {
-        /// Reference orbit sampled by environmental torque models and sensors.
-        reference_orbit: ReferenceOrbitDto,
-    },
-    /// Coupled 6DOF truth gets r/v/mass from the parent object initial state.
-    Coupled {
-        /// Central-body gravitational parameter, km^3/s^2.
-        mu_km3_s2: f64,
-    },
 }
 
 /// Run controls for embedded ADCS/RPO components. The parent simulation object
@@ -135,7 +79,14 @@ pub struct ComponentRunDto {
     pub seed: u64,
 }
 
-/// Initial truth attitude state.
+/// Initial rigid-body truth state for the `assess-payload` embedded run.
+///
+/// Attitude, body rate, and wheel momenta are always present. The optional
+/// translational block (`position_km`/`velocity_km_s`, both-or-neither) selects
+/// a COUPLED rigid-body layout (paired with a two-body lane dynamics model);
+/// omitting it selects an attitude-only layout (paired with a reference-orbit
+/// lane dynamics model). The optional `mass_kg` seeds a live mass state
+/// (required for a coupled RCS suite).
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -149,34 +100,17 @@ pub struct InitialStateDto {
     /// zeros sized to the declared wheel count.
     #[serde(default)]
     pub wheel_momenta0_nms: Option<Vec<f64>>,
-}
-
-/// Truth-dynamics mode.
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum TruthDto {
-    /// Attitude-only truth: position/velocity sampled from a reference
-    /// orbit.
-    AttitudeOnly {
-        /// Reference orbit sampled for torque models and guidance.
-        reference_orbit: ReferenceOrbitDto,
-    },
-    /// Coupled orbit+attitude truth: a two-body translational base wrapped
-    /// by the rigid-body decorator.
-    Coupled {
-        /// Central-body gravitational parameter, km^3/s^2.
-        mu_km3_s2: f64,
-        /// Initial inertial position, km.
-        r0_km: [f64; 3],
-        /// Initial inertial velocity, km/s.
-        v0_km_s: [f64; 3],
-        /// Carry a live mass state: sets the layout's `has_mass` and seeds
-        /// `mass0_kg = spacecraft.mass_kg` (the ONLY mass source in this
-        /// schema); required for a coupled RCS suite (mass flow coupling).
-        #[serde(default)]
-        carry_mass: bool,
-    },
+    /// Initial inertial position, km. Present iff the lane is coupled
+    /// (paired with `velocity_km_s`).
+    #[serde(default)]
+    pub position_km: Option<[f64; 3]>,
+    /// Initial inertial velocity, km/s. Present iff the lane is coupled
+    /// (paired with `position_km`).
+    #[serde(default)]
+    pub velocity_km_s: Option<[f64; 3]>,
+    /// Optional live mass state, kg (sets the layout's `has_mass`).
+    #[serde(default)]
+    pub mass_kg: Option<f64>,
 }
 
 /// Reference orbit for attitude-only truth.
@@ -577,25 +511,6 @@ pub struct MomentumManagerDto {
 pub struct RcsDesatDto {
     /// Momentum-to-torque staging gain routed to the RCS allocator, 1/s.
     pub k_per_s: f64,
-}
-
-/// Run controls.
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct RunDto {
-    /// Simulation start time, seconds.
-    #[serde(default)]
-    pub t_start_s: f64,
-    /// Number of control ticks to run.
-    pub tick_count: usize,
-    /// Truth-segment integrator configuration; defaults to
-    /// `AocsComponentRunRequest::default_integrator()` (dop853, rtol 1e-10,
-    /// atol 1e-12).
-    #[serde(default)]
-    pub integrator: Option<IntegratorConfigDto>,
-    /// Master determinism seed (all RNG substreams derive from it).
-    pub seed: u64,
 }
 
 // ── Attitude subsystem (shared with `SpacecraftDto.attitude`) ────────────────
@@ -1330,7 +1245,7 @@ pub(crate) fn controller_into_core(
 }
 
 /// The common FSW-block lowering shared by the ADCS component
-/// ([`adcs_request_from_dto`]) and RPO component
+/// ([`adcs_spacecraft_config_from_dto`]) and RPO component
 /// (`rpo::rpo_request_from_dto`): everything on the FSW surface EXCEPT the
 /// guidance timeline (which is ADCS-only — RPO drives per-phase attitude
 /// modes off the phases).
@@ -1515,196 +1430,20 @@ pub(crate) fn optional_magnetic_field_into_core(
     .transpose()
 }
 
-/// Lower an embedded ADCS component into the spacecraft-derived core
-/// component config. The parent simulation object's spacecraft and
-/// initial_state are the only hardware/state source.
-pub fn adcs_component_config_from_dto(
-    dto: EmbeddedAdcsComponentDto,
-) -> Result<AdcsComponentConfig, CliError> {
-    let truth = match &dto.truth {
-        AdcsComponentTruthDto::AttitudeOnly { reference_orbit } => {
-            let reference_orbit = reference_orbit_into_core(reference_orbit);
-            reference_orbit
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/truth"))?;
-            AdcsTruthConfig::AttitudeOnly { reference_orbit }
-        }
-        AdcsComponentTruthDto::Coupled { mu_km3_s2 } => {
-            if !mu_km3_s2.is_finite() || *mu_km3_s2 <= 0.0 {
-                return Err(CliError::validation(
-                    "ADCS coupled truth mu_km3_s2 must be finite and positive",
-                )
-                .at("/spec/truth"));
-            }
-            AdcsTruthConfig::Coupled {
-                mu_km3_s2: *mu_km3_s2,
-            }
-        }
-    };
-
-    let mut torques = Vec::with_capacity(dto.torques.len());
-    for (index, torque) in dto.torques.iter().enumerate() {
-        torques.push(torque_into_core(torque, &format!("/spec/torques/{index}"))?);
-    }
-
-    let environment = environment_into_core(&dto.environment, "/spec/environment")?;
-    let truth_magnetic_field = optional_magnetic_field_into_core(
-        dto.truth_magnetic_field.as_ref(),
-        "/spec/truth_magnetic_field",
-    )?;
-    let guidance = guidance_into_core(&dto.fsw.guidance, "/spec/fsw/guidance")?;
-    let (estimator, controller, allocator, slew, cmg_allocator, momentum_manager) =
-        fsw_common_into_core(
-            &dto.fsw.estimator,
-            &dto.fsw.controller,
-            dto.fsw.allocator.as_ref(),
-            dto.fsw.slew.as_ref(),
-            dto.fsw.cmg_steering.as_ref(),
-            dto.fsw.momentum_manager.as_ref(),
-            "/spec/fsw",
-        )?;
-    let integrator = match dto.run.integrator {
-        Some(integrator) => {
-            crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
-        }
-        None => AocsComponentRunRequest::default_integrator(),
-    };
-
-    Ok(AdcsComponentConfig::from_spacecraft(AdcsSpacecraftConfig {
-        truth,
-        torques,
-        control_dt_s: dto.fsw.control_dt_s,
-        tick_count: dto.run.tick_count,
-        estimator,
-        environment,
-        truth_magnetic_field,
-        guidance,
-        controller,
-        allocator,
-        integrator,
-        slew,
-        cmg_allocator,
-        momentum_manager,
-        seed: dto.run.seed,
-    }))
-}
-
-/// Build a validated [`AocsComponentRunRequest`] from an
-/// [`AdcsComponentDto`].
+/// Lower the FSW-only fields of an embedded ADCS component into the slimmed
+/// core [`AdcsSpacecraftConfig`].
 ///
-/// Lowering only: the request's own `Validatable::validate` runs in the
-/// operation's validate/run paths; the unified simulation engine revalidates
-/// the ADCS component request while preparing its lane.
-pub fn adcs_request_from_dto(dto: AdcsComponentDto) -> Result<AocsComponentRunRequest, CliError> {
-    // The spacecraft's physical properties lower through the core validated
-    // constructor exactly as the unified simulation spacecraft lowering does:
-    // the DTO house rule delegates ALL structural validation to core
-    // constructors. The constructed value is discarded — attitude-only truth
-    // reads none of these fields, and coupled carry_mass reads mass_kg through
-    // `CoupledTruthConfig` below — but the validation GATE must be consistent
-    // across every component sharing the one `SpacecraftDto`.
-    PhysicalProperties::new(
-        dto.spacecraft.mass_kg,
-        dto.spacecraft.area_m2,
-        dto.spacecraft.cd,
-        dto.spacecraft.cr,
-    )
-    .map_err(|e| CliError::from(e).at("/spec/spacecraft"))?;
-    let attitude = dto.spacecraft.attitude.as_ref().ok_or_else(|| {
-        CliError::validation(
-            "ADCS component requires spacecraft.attitude (mass properties plus \
-             actuator/sensor hardware specs)",
-        )
-        .at("/spec/spacecraft")
-    })?;
-    let attitude_path = "/spec/spacecraft/attitude";
-
-    // Attitude hardware through the core validated constructors.
-    let mass_properties = mass_properties_into_core(&attitude.mass_properties, attitude_path)?;
-    let reaction_wheels = reaction_wheels_into_core(&attitude.reaction_wheels, attitude_path)?;
-    let cmgs = cmgs_into_core(&attitude.cmgs, attitude_path)?;
-    let magnetorquers = magnetorquers_into_core(&attitude.magnetorquers, attitude_path)?;
-    let rcs = attitude
-        .rcs
-        .as_ref()
-        .map(|rcs| rcs_into_core(rcs, attitude_path))
-        .transpose()?;
-
-    let wheel_count = reaction_wheels.len();
-    let gimbal_count = cmgs.len();
-    let (wheel_count_u8, gimbal_count_u8) =
-        wheel_gimbal_u8_guard(wheel_count, gimbal_count, "ADCS component", attitude_path)?;
-
-    // Truth mode: attitude-only (reference orbit) or coupled two-body base.
-    // Under coupled truth with carry_mass, `spacecraft.mass_kg` is the ONLY
-    // mass source for the live mass state (required for a coupled RCS
-    // suite: the mass state divides the RCS force and integrates the mass
-    // flow).
-    let (coupled_flag, has_mass, reference_orbit, coupled) = match &dto.truth {
-        TruthDto::AttitudeOnly { reference_orbit } => {
-            let orbit = match reference_orbit {
-                ReferenceOrbitDto::Kepler {
-                    mu_km3_s2,
-                    r0_km,
-                    v0_km_s,
-                } => ReferenceOrbit::Kepler {
-                    mu_km3_s2: *mu_km3_s2,
-                    r0_km: *r0_km,
-                    v0_km_s: *v0_km_s,
-                },
-            };
-            orbit
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/truth"))?;
-            (false, false, Some(orbit), None)
-        }
-        TruthDto::Coupled {
-            mu_km3_s2,
-            r0_km,
-            v0_km_s,
-            carry_mass,
-        } => {
-            let config = CoupledTruthConfig {
-                mu_km3_s2: *mu_km3_s2,
-                r0_km: *r0_km,
-                v0_km_s: *v0_km_s,
-                mass0_kg: carry_mass.then_some(dto.spacecraft.mass_kg),
-            };
-            config
-                .validate()
-                .map_err(|e| CliError::from(e).at("/spec/truth"))?;
-            (true, *carry_mass, None, Some(config))
-        }
-    };
-
-    let layout = RigidBodyLayout::new(coupled_flag, has_mass, wheel_count_u8, gimbal_count_u8)
-        .map_err(|e| CliError::from(e).at("/spec/truth"))?;
-
-    // Truth-side magnetic field pairing surfaced at the field's own path
-    // (the actuator-suite validation enforces the same rule with a
-    // suite-relative message).
-    let truth_magnetic_field = magnetorquer_field_pairing_check(
-        !magnetorquers.is_empty(),
-        dto.truth_magnetic_field.as_ref(),
-        "spacecraft.attitude",
-        "truth_magnetic_field",
-        "/spec/truth_magnetic_field",
-    )?;
-
-    let mut torques = Vec::with_capacity(dto.torques.len());
-    for (index, torque) in dto.torques.iter().enumerate() {
-        torques.push(torque_into_core(torque, &format!("/spec/torques/{index}"))?);
-    }
-
+/// Truth is a LANE property, so it is NOT part of the component config: the
+/// reference orbit / coupled two-body base, environmental torques, and the
+/// truth-side magnetic field travel on the parent spacecraft's `dynamics`
+/// block. This lowering carries FSW config (environment belief, estimator,
+/// guidance, controller, allocators, slew, momentum manager), the control
+/// cadence/tick count, the truth-segment integrator, and the seed. Failures
+/// pin under `/spec/...`; embedded callers rebase to the component's pointer.
+pub fn adcs_spacecraft_config_from_dto(
+    dto: EmbeddedAdcsComponentDto,
+) -> Result<AdcsSpacecraftConfig, CliError> {
     let environment = environment_into_core(&dto.environment, "/spec/environment")?;
-
-    // Sensor suite (hardware specs already validated by their `new`
-    // constructors above; suite-level rules re-run in the core request
-    // validation). Shared with the RPO component.
-    let sensors = sensor_suite_into_core(attitude, attitude_path)?;
-
-    // FSW stack. Guidance is ADCS-only; the rest of the FSW surface lowers
-    // through the shared helper (the RPO component takes the SAME path).
     let guidance = guidance_into_core(&dto.fsw.guidance, "/spec/fsw/guidance")?;
     let (estimator, controller, allocator, slew, cmg_allocator, momentum_manager) =
         fsw_common_into_core(
@@ -1716,7 +1455,6 @@ pub fn adcs_request_from_dto(dto: AdcsComponentDto) -> Result<AocsComponentRunRe
             dto.fsw.momentum_manager.as_ref(),
             "/spec/fsw",
         )?;
-
     // Run controls: reuse the shared integrator DTO, defaulting to the
     // plan-frozen DOP853 configuration.
     let integrator = match dto.run.integrator {
@@ -1726,36 +1464,10 @@ pub fn adcs_request_from_dto(dto: AdcsComponentDto) -> Result<AocsComponentRunRe
         None => AocsComponentRunRequest::default_integrator(),
     };
 
-    let wheel_momenta0_nms = dto
-        .initial_state
-        .wheel_momenta0_nms
-        .clone()
-        .unwrap_or_else(|| vec![0.0; wheel_count]);
-
-    let rigid_body = RigidBodySpec {
-        mass_properties,
-        layout,
-        torques,
-        reference_orbit,
-        actuators: Some(ActuatorSuiteSpec {
-            reaction_wheels,
-            magnetorquers,
-            magnetic_field: truth_magnetic_field,
-            cmgs,
-            rcs,
-        }),
-    };
-
-    Ok(AocsComponentRunRequest {
-        rigid_body,
-        q0_bi: dto.initial_state.q0_bi,
-        omega0_b_rad_s: dto.initial_state.omega0_b_rad_s,
-        wheel_momenta0_nms,
-        t_start_s: dto.run.t_start_s,
+    Ok(AdcsSpacecraftConfig {
         control_dt_s: dto.fsw.control_dt_s,
         tick_count: dto.run.tick_count,
         estimator,
-        sensors,
         environment,
         guidance,
         controller,
@@ -1764,30 +1476,19 @@ pub fn adcs_request_from_dto(dto: AdcsComponentDto) -> Result<AocsComponentRunRe
         slew,
         cmg_allocator,
         momentum_manager,
-        coupled,
         seed: dto.run.seed,
     })
 }
 
-/// Lower a raw JSON ADCS component spec into a core component-kernel request.
-///
-/// FROZEN signature — `native-python` compiles against it.
-pub fn adcs_request_from_value(
-    spec: Value,
-) -> Result<native_core::adcs::AocsComponentRunRequest, CliError> {
-    let dto: AdcsComponentDto =
-        serde_json::from_value(spec).map_err(|e| CliError::from(e).at("/spec"))?;
-    adcs_request_from_dto(dto)
-}
-
-/// Lower a JSON string ADCS component spec into a core component-kernel request.
-///
-/// FROZEN signature — `native-python` compiles against it.
-pub fn adcs_request_from_json(
-    spec: &str,
-) -> Result<native_core::adcs::AocsComponentRunRequest, CliError> {
-    let value: Value = serde_json::from_str(spec)?;
-    adcs_request_from_value(value)
+/// Lower an embedded ADCS component into the spacecraft-derived core component
+/// config. The parent simulation object supplies hardware and initial state;
+/// the parent lane's `dynamics` block supplies truth.
+pub fn adcs_component_config_from_dto(
+    dto: EmbeddedAdcsComponentDto,
+) -> Result<AdcsComponentConfig, CliError> {
+    Ok(AdcsComponentConfig::from_spacecraft(
+        adcs_spacecraft_config_from_dto(dto)?,
+    ))
 }
 
 /// Lower a JSON value ADCS component spec into a spacecraft-derived core
@@ -1807,41 +1508,30 @@ pub fn adcs_component_config_from_json(spec: &str) -> Result<AdcsComponentConfig
 
 #[cfg(test)]
 mod tests {
-    use native_core::{dynamics::integrators::IntegratorMethod, runtime::validation::Validatable};
+    use native_core::dynamics::integrators::IntegratorMethod;
     use serde_json::json;
 
     use super::*;
     use crate::error::ErrorKind;
 
-    /// The canonical example spec (the envelope's `spec` member).
+    /// The canonical embedded ADCS component spec (the assess `simulate.adcs`
+    /// block and the unified-simulation component fixture): FSW-only, no truth.
     fn example_spec() -> Value {
         crate::operations::adcs::example()
     }
 
-    fn validate_adcs_request_spec(spec: Value) -> Result<(), crate::error::CliError> {
-        let request = adcs_request_from_value(spec)?;
-        request
-            .validate()
-            .map(|_| ())
-            .map_err(|e| crate::error::CliError::from(e).at("/spec"))
-    }
-
     #[test]
     fn example_spec_deserializes_and_lowers_with_frozen_defaults() {
-        let dto: AdcsComponentDto =
+        let dto: EmbeddedAdcsComponentDto =
             serde_json::from_value(example_spec()).expect("example spec deserializes");
-        let request = adcs_request_from_dto(dto).expect("example spec lowers");
+        let config = adcs_spacecraft_config_from_dto(dto).expect("example spec lowers");
 
-        // Wheel count 3, attitude-only non-coupled layout.
-        assert_eq!(request.rigid_body.layout.wheel_count(), 3);
-        assert!(!request.rigid_body.layout.coupled());
-        assert!(!request.rigid_body.layout.has_mass());
-        assert!(request.rigid_body.reference_orbit.is_some());
-        assert!(request.coupled.is_none());
-        assert_eq!(request.wheel_momenta0_nms, vec![0.0; 3]);
+        assert_eq!(config.tick_count, 60);
+        assert_eq!(config.seed, 42);
+        assert_eq!(config.control_dt_s, 1.0);
 
         // Controller is QuaternionFeedbackPd with the exact example gains.
-        match &request.controller {
+        match &config.controller {
             ControllerConfig::QuaternionFeedbackPd { gains } => {
                 assert_eq!(gains.kp_nm_per_rad, [0.02, 0.02, 0.016]);
                 assert_eq!(gains.kd_nms_per_rad, [0.4, 0.4, 0.32]);
@@ -1849,24 +1539,35 @@ mod tests {
             other => panic!("expected the PD controller, got {other:?}"),
         }
 
-        assert_eq!(request.tick_count, 60);
-        assert_eq!(request.seed, 42);
-        assert_eq!(request.t_start_s, 0.0);
-        assert_eq!(request.control_dt_s, 1.0);
-
         // Integrator defaults equal AocsComponentRunRequest::default_integrator.
         let defaults = AocsComponentRunRequest::default_integrator();
-        assert_eq!(request.integrator.method, IntegratorMethod::Dop853);
-        assert_eq!(request.integrator.rtol, 1.0e-10);
-        assert_eq!(request.integrator.atol, 1.0e-12);
-        assert_eq!(request.integrator.rtol, defaults.rtol);
-        assert_eq!(request.integrator.atol, defaults.atol);
-        assert_eq!(request.integrator.max_step, defaults.max_step);
-        assert_eq!(request.integrator.min_step, defaults.min_step);
-        assert_eq!(request.integrator.max_steps, defaults.max_steps);
+        assert_eq!(config.integrator.method, IntegratorMethod::Dop853);
+        assert_eq!(config.integrator.rtol, defaults.rtol);
+        assert_eq!(config.integrator.atol, defaults.atol);
+        assert_eq!(config.integrator.max_step, defaults.max_step);
+        assert_eq!(config.integrator.min_step, defaults.min_step);
+        assert_eq!(config.integrator.max_steps, defaults.max_steps);
+    }
 
-        // The lowered request passes the core validation gate.
-        request.validate().expect("example request validates");
+    /// Truth is a LANE property: the removed `truth`, `torques`,
+    /// `truth_magnetic_field`, `spacecraft`, and `initial_state` keys must be
+    /// rejected loudly by `deny_unknown_fields` (old specs fail at parse).
+    #[test]
+    fn legacy_truth_and_hardware_keys_are_rejected() {
+        for key in [
+            "truth",
+            "torques",
+            "truth_magnetic_field",
+            "spacecraft",
+            "initial_state",
+        ] {
+            let mut spec = example_spec();
+            spec[key] = json!({ "type": "attitude_only" });
+            assert!(
+                serde_json::from_value::<EmbeddedAdcsComponentDto>(spec).is_err(),
+                "legacy embedded ADCS key '{key}' must be rejected",
+            );
+        }
     }
 
     #[test]
@@ -1875,63 +1576,24 @@ mod tests {
         let mut spec = example_spec();
         spec["unexpected_key"] = json!(1.0);
         assert!(
-            serde_json::from_value::<AdcsComponentDto>(spec).is_err(),
+            serde_json::from_value::<EmbeddedAdcsComponentDto>(spec).is_err(),
             "unknown top-level key must be rejected",
         );
 
-        // Unknown nested key inside initial_state.
+        // Unknown nested key inside the run block.
         let mut spec = example_spec();
-        spec["initial_state"]["bogus"] = json!(true);
+        spec["run"]["bogus"] = json!(true);
         assert!(
-            serde_json::from_value::<AdcsComponentDto>(spec).is_err(),
-            "unknown nested initial_state key must be rejected",
+            serde_json::from_value::<EmbeddedAdcsComponentDto>(spec).is_err(),
+            "unknown nested run key must be rejected",
         );
 
-        // Unknown nested key inside the attitude subsystem block.
+        // Unknown nested key inside the fsw block.
         let mut spec = example_spec();
-        spec["spacecraft"]["attitude"]["surprise"] = json!([]);
+        spec["fsw"]["surprise"] = json!([]);
         assert!(
-            serde_json::from_value::<AdcsComponentDto>(spec).is_err(),
-            "unknown nested attitude key must be rejected",
-        );
-    }
-
-    #[test]
-    fn missing_attitude_rejected_at_spacecraft_path_naming_attitude() {
-        let mut spec = example_spec();
-        spec["spacecraft"]
-            .as_object_mut()
-            .expect("spacecraft object")
-            .remove("attitude");
-        let dto: AdcsComponentDto =
-            serde_json::from_value(spec).expect("spec without attitude still deserializes");
-        let err = adcs_request_from_dto(dto).expect_err("missing attitude must be rejected");
-        assert_eq!(err.kind, ErrorKind::Validation);
-        assert_eq!(err.path.as_deref(), Some("/spec/spacecraft"));
-        assert!(
-            err.message.contains("attitude"),
-            "message must name the attitude field: {}",
-            err.message,
-        );
-    }
-
-    #[test]
-    fn bad_initial_quaternion_surfaces_core_unit_norm_validation() {
-        let mut spec = example_spec();
-        spec["initial_state"]["q0_bi"] = json!([2.0, 0.0, 0.0, 0.0]);
-        let dto: AdcsComponentDto = serde_json::from_value(spec).expect("deserializes");
-        // Lowering succeeds (shape-only); the core request validation gate
-        // rejects the non-unit quaternion.
-        let request = adcs_request_from_dto(dto).expect("lowering is shape-only");
-        let err = request
-            .validate()
-            .expect_err("non-unit q0_bi must be rejected");
-        let err = crate::error::CliError::from(err).at("/spec");
-        assert_eq!(err.kind, ErrorKind::Validation);
-        assert!(
-            err.message.contains("q0_bi"),
-            "message must name q0_bi: {}",
-            err.message,
+            serde_json::from_value::<EmbeddedAdcsComponentDto>(spec).is_err(),
+            "unknown nested fsw key must be rejected",
         );
     }
 
@@ -1945,8 +1607,9 @@ mod tests {
             "tau_z": "0.0",
             "output": "body_torque"
         });
-        let dto: AdcsComponentDto = serde_json::from_value(spec).expect("deserializes");
-        let err = adcs_request_from_dto(dto).expect_err("unparsable expression must be rejected");
+        let dto: EmbeddedAdcsComponentDto = serde_json::from_value(spec).expect("deserializes");
+        let err = adcs_spacecraft_config_from_dto(dto)
+            .expect_err("unparsable expression must be rejected");
         assert_eq!(err.kind, ErrorKind::Validation);
         assert_eq!(err.path.as_deref(), Some("/spec/fsw/controller"));
         assert!(
@@ -1954,89 +1617,6 @@ mod tests {
             "message must name the failing axis: {}",
             err.message,
         );
-    }
-
-    #[test]
-    fn magnetorquers_without_truth_field_rejected_naming_the_field() {
-        let mut spec = example_spec();
-        spec["spacecraft"]["attitude"]["magnetorquers"] = json!([
-            { "name": "mtq-x", "axis_b": [1.0, 0.0, 0.0], "max_dipole_a_m2": 20.0 },
-            { "name": "mtq-y", "axis_b": [0.0, 1.0, 0.0], "max_dipole_a_m2": 20.0 },
-            { "name": "mtq-z", "axis_b": [0.0, 0.0, 1.0], "max_dipole_a_m2": 20.0 }
-        ]);
-        let dto: AdcsComponentDto = serde_json::from_value(spec).expect("deserializes");
-        let err = adcs_request_from_dto(dto).expect_err("mtqs without truth field rejected");
-        assert_eq!(err.kind, ErrorKind::Validation);
-        assert_eq!(err.path.as_deref(), Some("/spec/truth_magnetic_field"));
-        assert!(
-            err.message.contains("truth_magnetic_field"),
-            "message must name the field: {}",
-            err.message,
-        );
-    }
-
-    #[test]
-    fn coupled_rcs_without_carry_mass_surfaces_the_core_has_mass_rule() {
-        let mut spec = example_spec();
-        spec["truth"] = json!({
-            "type": "coupled",
-            "mu_km3_s2": 398600.4418,
-            "r0_km": [7000.0, 0.0, 0.0],
-            "v0_km_s": [0.0, 7.546053, 0.0],
-            "carry_mass": false
-        });
-        spec["spacecraft"]["attitude"]["rcs"] = json!({
-            "tanks": [ { "name": "tank", "fuel_mass_kg": 10.0 } ],
-            "thrusters": [
-                { "name": "t1", "position_b_m": [1.0, 0.0, 0.0], "direction_b": [0.0, 1.0, 0.0],
-                  "max_thrust_n": 10.0, "isp_s": 220.0 },
-                { "name": "t2", "position_b_m": [0.0, 1.0, 0.0], "direction_b": [0.0, 0.0, 1.0],
-                  "max_thrust_n": 10.0, "isp_s": 220.0 },
-                { "name": "t3", "position_b_m": [0.0, 0.0, 1.0], "direction_b": [1.0, 0.0, 0.0],
-                  "max_thrust_n": 10.0, "isp_s": 220.0 }
-            ],
-            "thruster_tank_map": [0, 0, 0]
-        });
-        let dto: AdcsComponentDto = serde_json::from_value(spec).expect("deserializes");
-        let request = adcs_request_from_dto(dto).expect("lowering is shape-only");
-        let err = request
-            .validate()
-            .expect_err("coupled RCS without a mass state must be rejected");
-        let message = err.to_string();
-        assert!(
-            message.contains("has_mass"),
-            "message must surface the core has_mass rule: {message}",
-        );
-    }
-
-    /// The required spacecraft physical fields (mass_kg/area_m2/cd/cr)
-    /// must pass the SAME core gate (`PhysicalProperties::new`) as unified
-    /// simulation spacecraft lowering.
-    #[test]
-    fn spacecraft_physical_properties_are_gated_by_the_core_constructor() {
-        let cases = [
-            ("mass_kg", json!(-5.0), "mass_kg"),
-            ("area_m2", json!(-1.0), "area_m2"),
-            ("cd", json!(-2.2), "cd"),
-            ("cr", json!(-1.2), "cr"),
-        ];
-        for (field, value, needle) in cases {
-            let mut spec = example_spec();
-            spec["spacecraft"][field] = value;
-            let dto: AdcsComponentDto = serde_json::from_value(spec).expect("deserializes");
-            let err = adcs_request_from_dto(dto)
-                .expect_err("an invalid spacecraft physical field must be rejected");
-            assert_eq!(
-                err.path.as_deref(),
-                Some("/spec/spacecraft"),
-                "{field}: error must locate the spacecraft block",
-            );
-            assert!(
-                err.message.contains(needle),
-                "{field}: message must name the field: {}",
-                err.message,
-            );
-        }
     }
 
     #[test]
@@ -2104,76 +1684,6 @@ mod tests {
                 epoch_decimal_year: 2025.0,
                 gmst0_rad: 0.5,
             },
-        );
-    }
-
-    /// The example spec with a magnetorquer suite added and the dipole
-    /// truth field swapped for igrf (mirrors
-    /// `magnetorquers_without_truth_field_rejected_naming_the_field`).
-    fn example_spec_with_igrf_truth_field(n_max: Option<u8>) -> Value {
-        let mut spec = example_spec();
-        spec["spacecraft"]["attitude"]["magnetorquers"] = json!([
-            { "name": "mtq-x", "axis_b": [1.0, 0.0, 0.0], "max_dipole_a_m2": 20.0 },
-            { "name": "mtq-y", "axis_b": [0.0, 1.0, 0.0], "max_dipole_a_m2": 20.0 },
-            { "name": "mtq-z", "axis_b": [0.0, 0.0, 1.0], "max_dipole_a_m2": 20.0 }
-        ]);
-        let mut field = json!({
-            "type": "igrf",
-            "epoch_decimal_year": 2026.0,
-            "gmst0_rad": 0.25
-        });
-        if let Some(n_max) = n_max {
-            field["n_max"] = json!(n_max);
-        }
-        spec["truth_magnetic_field"] = field;
-        spec
-    }
-
-    #[test]
-    fn igrf_truth_field_spec_passes_request_validation() {
-        validate_adcs_request_spec(example_spec_with_igrf_truth_field(Some(8)))
-            .expect("a full spec with an igrf truth field and a magnetorquer suite validates");
-    }
-
-    #[test]
-    fn igrf_truth_field_with_n_max_zero_fails_naming_n_max() {
-        let err = validate_adcs_request_spec(example_spec_with_igrf_truth_field(Some(0)))
-            .expect_err("n_max 0 must be rejected by the core validate arm");
-        assert_eq!(err.kind, ErrorKind::Validation);
-        assert!(
-            err.message.contains("n_max"),
-            "message must name n_max: {}",
-            err.message,
-        );
-    }
-
-    #[test]
-    fn igrf_truth_field_epoch_outside_the_sanctioned_window_is_rejected() {
-        for epoch in [1899.0, 2031.0] {
-            let mut spec = example_spec_with_igrf_truth_field(None);
-            spec["truth_magnetic_field"]["epoch_decimal_year"] = json!(epoch);
-            let err = validate_adcs_request_spec(spec)
-                .expect_err("an epoch outside [1900, 2030] must be rejected by core");
-            assert_eq!(err.kind, ErrorKind::Validation);
-            assert!(
-                err.message.contains("epoch_decimal_year"),
-                "epoch {epoch}: message must name epoch_decimal_year: {}",
-                err.message,
-            );
-        }
-    }
-
-    #[test]
-    fn spacecraft_dto_regression_attitude_block_is_additive() {
-        let mut spec = example_spec();
-        spec["spacecraft"]["attitude"] = example_spec()["spacecraft"]["attitude"].clone();
-        let spacecraft_dto: crate::dto::spacecraft::SpacecraftDto =
-            serde_json::from_value(spec["spacecraft"].clone()).expect("spacecraft deserializes");
-        let spacecraft = crate::translate::spacecraft_into_core(spacecraft_dto, "/spec/spacecraft")
-            .expect("spacecraft with attitude lowers");
-        assert!(
-            spacecraft.attitude().is_some(),
-            "Spacecraft::attitude() must be Some after lowering an attitude block",
         );
     }
 }

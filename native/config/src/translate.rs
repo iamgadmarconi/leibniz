@@ -91,11 +91,26 @@ pub fn spacecraft_into_core(dto: SpacecraftDto, path: &str) -> Result<Spacecraft
         None => Ok(spacecraft),
         Some(attitude_dto) => {
             let attitude_path = format!("{path}/attitude");
+            // RCS propulsion is declared on the attitude subsystem DTO but lives
+            // on the core `Spacecraft` (the ADCS component reads it via
+            // `spacecraft.propulsion()` for its RCS actuator suite and momentum
+            // desaturation), so lower it onto the parent spacecraft here.
+            let propulsion = attitude_dto
+                .rcs
+                .as_ref()
+                .map(|rcs| crate::dto::adcs::rcs_into_core(rcs, &attitude_path))
+                .transpose()?;
             let attitude =
                 crate::dto::adcs::attitude_subsystem_into_core(&attitude_dto, &attitude_path)?;
-            spacecraft
+            let spacecraft = spacecraft
                 .with_attitude(attitude)
-                .map_err(|e| CliError::from(e).at(&attitude_path))
+                .map_err(|e| CliError::from(e).at(&attitude_path))?;
+            match propulsion {
+                None => Ok(spacecraft),
+                Some(propulsion) => spacecraft
+                    .with_propulsion(propulsion)
+                    .map_err(|e| CliError::from(e).at(&attitude_path)),
+            }
         }
     }
 }
