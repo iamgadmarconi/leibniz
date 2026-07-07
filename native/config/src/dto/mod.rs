@@ -13,6 +13,7 @@ pub mod assess;
 pub mod comms;
 pub mod cr3bp;
 pub mod dynamics;
+pub mod lane_dynamics;
 pub mod maneuvers;
 pub mod options;
 pub mod planning;

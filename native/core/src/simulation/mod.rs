@@ -15,6 +15,7 @@ use std::{
 pub mod adcs;
 pub mod comms;
 pub mod kernel;
+pub mod lane_dynamics;
 pub mod rpo;
 pub mod trajectory;
 pub use adcs::{AdcsComponentConfig, AdcsSpacecraftConfig, AdcsTruthConfig};
@@ -28,6 +29,7 @@ pub use kernel::{
     StateReadDependency, StateReadTiming, StateRecord, StateRecordMetadata, StateUnitOfWork,
     StateValue, TrajectoryInterval, TrajectorySample, TranslationalCommandSample,
 };
+pub use lane_dynamics::{LaneDynamicsModel, LaneDynamicsSpec};
 pub use rpo::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource};
 pub use trajectory::TrajectoryComponentConfig;
 
@@ -77,6 +79,7 @@ pub struct SimulatedSpacecraft {
     spacecraft: Spacecraft,
     initial_state: SpacecraftState,
     components: Vec<SpacecraftComponentSpec>,
+    dynamics: Option<LaneDynamicsSpec>,
 }
 
 impl SimulatedSpacecraft {
@@ -92,6 +95,41 @@ impl SimulatedSpacecraft {
             spacecraft,
             initial_state,
             components,
+            dynamics: None,
+        };
+        object.validate()?;
+        Ok(object)
+    }
+
+    /// Attach a lane dynamics spec to this spacecraft.
+    ///
+    /// Validates the dynamics spec, then re-runs the spacecraft-level
+    /// validation so the object always upholds its invariants.
+    pub fn with_dynamics(mut self, dynamics: LaneDynamicsSpec) -> LeibnizResult<Self> {
+        dynamics.validate()?;
+        self.dynamics = Some(dynamics);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Build a dynamics-only spacecraft lane (no FSW components).
+    ///
+    /// The compiler synthesizes the single `trajectory` dynamics component from
+    /// `dynamics`; this is the K2 replacement for attaching an explicit
+    /// trajectory component to a truth-only lane.
+    pub fn from_dynamics(
+        id: SimulatedObjectId,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        dynamics: LaneDynamicsSpec,
+    ) -> LeibnizResult<Self> {
+        dynamics.validate()?;
+        let object = Self {
+            id,
+            spacecraft,
+            initial_state,
+            components: Vec::new(),
+            dynamics: Some(dynamics),
         };
         object.validate()?;
         Ok(object)
@@ -100,6 +138,11 @@ impl SimulatedSpacecraft {
     /// Stable object id.
     pub fn id(&self) -> &SimulatedObjectId {
         &self.id
+    }
+
+    /// Lane dynamics spec attached to this spacecraft, when present.
+    pub fn dynamics(&self) -> Option<&LaneDynamicsSpec> {
+        self.dynamics.as_ref()
     }
 
     /// Canonical spacecraft model.
@@ -120,9 +163,12 @@ impl SimulatedSpacecraft {
     fn validate(&self) -> LeibnizResult<()> {
         self.spacecraft.validate()?;
         self.initial_state.validate()?;
-        if self.components.is_empty() {
+        if let Some(dynamics) = &self.dynamics {
+            dynamics.validate()?;
+        }
+        if self.components.is_empty() && self.dynamics.is_none() {
             return Err(LeibnizError::validation(format!(
-                "simulation spacecraft '{}' requires at least one component",
+                "simulation spacecraft '{}' requires at least one component or a lane dynamics spec",
                 self.id.as_str()
             )));
         }
@@ -147,7 +193,28 @@ impl SimulatedSpacecraft {
                 self.id.as_str()
             )));
         }
-        validate_planned_trajectory_has_no_live_command_sources(&self.id, &self.components)?;
+        if self.dynamics.is_some()
+            && self
+                .components
+                .iter()
+                .any(|component| component.kind() == ComponentKind::Trajectory)
+        {
+            return Err(LeibnizError::validation(format!(
+                "simulation spacecraft '{}' declares both an explicit lane dynamics block and a \
+                 trajectory component; lane truth comes from exactly one source (the dynamics \
+                 block synthesizes its own trajectory)",
+                self.id.as_str()
+            )));
+        }
+        let dynamics_has_plan = self
+            .dynamics
+            .as_ref()
+            .is_some_and(|dynamics| !dynamics.maneuver_plan.is_empty());
+        validate_planned_trajectory_has_no_live_command_sources(
+            &self.id,
+            &self.components,
+            dynamics_has_plan,
+        )?;
         Ok(())
     }
 
@@ -158,12 +225,14 @@ impl SimulatedSpacecraft {
         Spacecraft,
         SpacecraftState,
         Vec<SpacecraftComponentSpec>,
+        Option<LaneDynamicsSpec>,
     ) {
         (
             self.id,
             self.spacecraft,
             self.initial_state,
             self.components,
+            self.dynamics,
         )
     }
 }
@@ -386,12 +455,14 @@ impl SpacecraftComponentSpec {
 fn validate_planned_trajectory_has_no_live_command_sources(
     spacecraft_id: &SimulatedObjectId,
     components: &[SpacecraftComponentSpec],
+    dynamics_has_plan: bool,
 ) -> LeibnizResult<()> {
-    let Some(trajectory_id) = components
+    let trajectory_id = components
         .iter()
         .find(|component| component.has_planned_trajectory())
-        .map(|component| component.id())
-    else {
+        .map(|component| component.id().to_string())
+        .or_else(|| dynamics_has_plan.then(|| "trajectory".to_string()));
+    let Some(trajectory_id) = trajectory_id else {
         return Ok(());
     };
 
@@ -653,10 +724,12 @@ mod tests {
                 DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
             },
         },
-        environment::{bodies::BodyRegistry, spice::SpiceBackend},
+        environment::{bodies::BodyRegistry, magnetics::MagneticFieldConfig, spice::SpiceBackend},
         math::numerics::quaternion::QUAT_IDENTITY,
         mission::{
-            attitude::{AttitudeSubsystem, MassProperties, ReactionWheelSpec},
+            attitude::{
+                AttitudeSubsystem, GyroSpec, MagnetorquerSpec, MassProperties, ReactionWheelSpec,
+            },
             scenario::{BodyId, DynamicsSpec, ScenarioSpec},
             spacecraft::{FrameSpec, PhysicalProperties, Spacecraft, SpacecraftState, TimeTag},
         },
@@ -1353,7 +1426,7 @@ mod tests {
         assert_eq!(first.sample_index, 0);
         assert_eq!(first.time_s, 0.0);
         assert_eq!(records[0].provenance().component_id.as_str(), "trajectory");
-        assert_eq!(records[0].provenance().phase, SimulationPhase::Trajectory);
+        assert_eq!(records[0].provenance().phase, SimulationPhase::Integrate);
         assert_eq!(records[0].provenance().tick_index, Some(0));
         assert_eq!(records[0].provenance().time_s, Some(0.0));
 
@@ -1381,7 +1454,7 @@ mod tests {
         );
         assert_eq!(
             interval_records[0].provenance().phase,
-            SimulationPhase::Trajectory
+            SimulationPhase::Integrate
         );
         assert_eq!(interval_records[0].provenance().tick_index, None);
         assert!(sat.state().trajectory().is_some());
@@ -1641,5 +1714,306 @@ mod tests {
         );
         assert_eq!(report.outcomes.len(), 1);
         assert!(report.executed_delta_v_mps > 0.0);
+    }
+
+    // ── K2 lane-dynamics synthesis + model variants ─────────────────────────
+
+    const EARTH_MU_KM3_S2: f64 = 398600.4418;
+
+    fn coupled_rigid_body_spacecraft() -> Spacecraft {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let attitude = AttitudeSubsystem::new(adcs_mass_properties())
+            .with_reaction_wheels(adcs_reaction_wheels())
+            .expect("attitude subsystem should validate");
+        Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(attitude)
+            .expect("spacecraft attitude should validate")
+    }
+
+    fn coupled_rigid_body_state() -> SpacecraftState {
+        SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            RigidBodyLayout::new(true, false, 3, 0).expect("layout should validate"),
+            Some((
+                [7000.0, 0.0, 0.0],
+                [0.0, (EARTH_MU_KM3_S2 / 7000.0).sqrt(), 0.0],
+            )),
+            None,
+            QUAT_IDENTITY,
+            [0.0; 3],
+            vec![0.0, 0.0, 0.0],
+            Vec::new(),
+        )
+        .expect("coupled rigid-body state should validate")
+    }
+
+    fn run_single(object: SimulatedSpacecraft) -> LeibnizResult<SimulationRun> {
+        let spec = SimulationSpec::new(earth_two_body_scenario(), vec![object], options())?;
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        SimulationKernel::run(spec, Context::new(&spice, &bodies), Some(1))
+    }
+
+    #[test]
+    fn lane_dynamics_synthesizes_single_trajectory_component_with_empty_components() {
+        let object = SimulatedSpacecraft::from_dynamics(
+            SimulatedObjectId::new("dyn").expect("id should validate"),
+            coupled_rigid_body_spacecraft(),
+            coupled_rigid_body_state(),
+            LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2),
+        )
+        .expect("dynamics-only spacecraft should validate");
+        let run = run_single(object).expect("two-body coupled dynamics lane should run");
+        let sat = run
+            .spacecraft_by_id("dyn")
+            .expect("dyn result should be present");
+        assert!(
+            sat.trajectory().is_some(),
+            "dynamics lane should publish a trajectory"
+        );
+        let latest = sat
+            .state()
+            .latest(&StateKey::object_state())
+            .expect("dynamics lane should publish object state");
+        assert_eq!(
+            latest.provenance().component_id.as_str(),
+            "trajectory",
+            "the synthesized dynamics component id is frozen to 'trajectory'"
+        );
+    }
+
+    #[test]
+    fn lane_dynamics_with_explicit_trajectory_component_is_rejected() {
+        let err = SimulatedSpacecraft::new(
+            SimulatedObjectId::new("dyn").expect("id should validate"),
+            coupled_rigid_body_spacecraft(),
+            coupled_rigid_body_state(),
+            vec![
+                SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
+                    .expect("trajectory component should validate"),
+            ],
+        )
+        .expect("base spacecraft should validate")
+        .with_dynamics(LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2))
+        .expect_err("dynamics plus an explicit trajectory component must be rejected");
+        assert!(
+            err.to_string().contains("trajectory") && err.to_string().contains("dynamics"),
+            "error should name both truth sources: {err}"
+        );
+    }
+
+    #[test]
+    fn reference_orbit_lane_dynamics_compiles_and_runs() {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let attitude = AttitudeSubsystem::new(adcs_mass_properties())
+            .with_reaction_wheels(adcs_reaction_wheels())
+            .expect("attitude subsystem should validate");
+        let spacecraft = Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(attitude)
+            .expect("spacecraft attitude should validate");
+        let state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            RigidBodyLayout::new(false, false, 3, 0).expect("layout should validate"),
+            None,
+            None,
+            QUAT_IDENTITY,
+            [0.0; 3],
+            vec![0.0, 0.0, 0.0],
+            Vec::new(),
+        )
+        .expect("attitude-only state should validate");
+        let orbit = ReferenceOrbit::Kepler {
+            mu_km3_s2: EARTH_MU_KM3_S2,
+            r0_km: [7000.0, 0.0, 0.0],
+            v0_km_s: [0.0, (EARTH_MU_KM3_S2 / 7000.0).sqrt(), 0.0],
+        };
+        let object = SimulatedSpacecraft::from_dynamics(
+            SimulatedObjectId::new("ref").expect("id should validate"),
+            spacecraft,
+            state,
+            LaneDynamicsSpec::reference_orbit(orbit),
+        )
+        .expect("reference-orbit dynamics-only spacecraft should validate");
+        let run = run_single(object).expect("reference-orbit dynamics lane should run");
+        let sat = run
+            .spacecraft_by_id("ref")
+            .expect("ref result should be present");
+        assert!(
+            !sat.object_state_samples().is_empty(),
+            "reference-orbit lane should publish attitude object-state samples"
+        );
+    }
+
+    fn magnetorquer_attitude() -> AttitudeSubsystem {
+        AttitudeSubsystem::new(adcs_mass_properties())
+            .with_reaction_wheels(adcs_reaction_wheels())
+            .expect("attitude subsystem should validate")
+            .with_magnetorquers(vec![
+                MagnetorquerSpec::new("mtq-x", [1.0, 0.0, 0.0], 10.0)
+                    .expect("magnetorquer should validate"),
+                MagnetorquerSpec::new("mtq-y", [0.0, 1.0, 0.0], 10.0)
+                    .expect("magnetorquer should validate"),
+                MagnetorquerSpec::new("mtq-z", [0.0, 0.0, 1.0], 10.0)
+                    .expect("magnetorquer should validate"),
+            ])
+            .expect("magnetorquer suite should validate")
+    }
+
+    #[test]
+    fn magnetorquer_dynamics_without_truth_field_is_rejected() {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let spacecraft = Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(magnetorquer_attitude())
+            .expect("spacecraft attitude should validate");
+        let object = SimulatedSpacecraft::from_dynamics(
+            SimulatedObjectId::new("mtq").expect("id should validate"),
+            spacecraft,
+            coupled_rigid_body_state(),
+            LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2),
+        )
+        .expect("dynamics-only spacecraft should validate");
+        let err = run_single(object)
+            .expect_err("magnetorquers without a truth magnetic field must be rejected");
+        assert!(
+            err.to_string().contains("truth_magnetic_field")
+                || err.to_string().contains("magnetic field"),
+            "error should point at the missing truth magnetic field: {err}"
+        );
+    }
+
+    #[test]
+    fn magnetorquer_dynamics_with_truth_field_propagates() {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let spacecraft = Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(magnetorquer_attitude())
+            .expect("spacecraft attitude should validate");
+        let field = MagneticFieldConfig::Dipole {
+            epoch_decimal_year: 2020.0,
+            gmst0_rad: 0.0,
+        };
+        let object = SimulatedSpacecraft::from_dynamics(
+            SimulatedObjectId::new("mtq").expect("id should validate"),
+            spacecraft,
+            coupled_rigid_body_state(),
+            LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2).with_truth_magnetic_field(field),
+        )
+        .expect("dynamics-only spacecraft should validate");
+        let run =
+            run_single(object).expect("magnetorquers with a truth magnetic field should propagate");
+        assert!(
+            run.spacecraft_by_id("mtq")
+                .and_then(|sat| sat.trajectory())
+                .is_some(),
+            "magnetorquer lane should publish a trajectory"
+        );
+    }
+
+    #[test]
+    fn command_free_lane_dynamics_seeds_tick_zero_interval() {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let spacecraft = Spacecraft::new(physical).expect("spacecraft should validate");
+        let state = SpacecraftState::translational(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            [7000.0, 0.0, 0.0],
+            [0.0, (EARTH_MU_KM3_S2 / 7000.0).sqrt(), 0.0],
+        )
+        .expect("translational state should validate");
+        let dynamics_lane = SimulatedSpacecraft::from_dynamics(
+            SimulatedObjectId::new("dyn").expect("id should validate"),
+            spacecraft,
+            state,
+            LaneDynamicsSpec::scenario(),
+        )
+        .expect("dynamics-only lane should validate");
+        // A sibling ADCS lane forces the shared control grid, so the dynamics
+        // lane runs command-free on a control grid (the seeded path).
+        let grid_lane = spacecraft_with_canonical_adcs("grid", 60);
+        let spec = SimulationSpec::new(
+            earth_two_body_scenario(),
+            vec![dynamics_lane, grid_lane],
+            options(),
+        )
+        .expect("simulation spec should validate");
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let run = SimulationKernel::run(spec, Context::new(&spice, &bodies), Some(1))
+            .expect("command-free control-grid lane should run");
+        let sat = run
+            .spacecraft_by_id("dyn")
+            .expect("dyn result should be present");
+        let intervals = sat.state().trajectory_intervals();
+        assert_eq!(
+            intervals.len(),
+            60,
+            "command-free control-grid lane emits one interval per tick"
+        );
+        // The tick-0 interval [t_0, t_1] is the compile-time seed product,
+        // present before any tick and observable to a latest-available reader.
+        assert_eq!(intervals[0].start_time_s, 0.0);
+        assert_eq!(intervals[0].end_time_s, 1.0);
+    }
+
+    #[test]
+    fn sub_cadence_interior_grid_present_in_intervals() {
+        let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)
+            .expect("physical properties should validate");
+        let attitude = AttitudeSubsystem::new(adcs_mass_properties())
+            .with_reaction_wheels(adcs_reaction_wheels())
+            .expect("attitude subsystem should validate")
+            .with_gyros(vec![
+                GyroSpec::new("gyro", 4.0, 0.0, 0.0, 0.0, None).expect("gyro should validate"),
+            ])
+            .expect("gyro suite should validate");
+        let spacecraft = Spacecraft::new(physical)
+            .expect("spacecraft should validate")
+            .with_attitude(attitude)
+            .expect("spacecraft attitude should validate");
+        let object = SimulatedSpacecraft::new(
+            SimulatedObjectId::new("dyn-gyro").expect("id should validate"),
+            spacecraft,
+            coupled_rigid_body_state(),
+            vec![
+                SpacecraftComponentSpec::adcs("adcs", coupled_adcs_spacecraft_config(60).into())
+                    .expect("ADCS component should validate"),
+            ],
+        )
+        .expect("base spacecraft should validate")
+        .with_dynamics(LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2))
+        .expect("two-body dynamics should attach");
+        let spec = SimulationSpec::new(earth_two_body_scenario(), vec![object], options())
+            .expect("simulation spec should validate");
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let run = SimulationKernel::run(spec, Context::new(&spice, &bodies), Some(1))
+            .expect("sub-cadence dynamics lane should run");
+        let sat = run
+            .spacecraft_by_id("dyn-gyro")
+            .expect("dyn-gyro result should be present");
+        let intervals = sat.state().trajectory_intervals();
+        assert!(
+            !intervals.is_empty(),
+            "lane should publish trajectory intervals"
+        );
+        // The gyro's 4 Hz sample rate declares interior multiplicity 4, so each
+        // [t_k, t_{k+1}] interval must contain the interior grid t_k + j*dt/4.
+        let times = intervals[0].trajectory.times();
+        for target in [0.25_f64, 0.5, 0.75] {
+            assert!(
+                times.iter().any(|t| (t - target).abs() <= 1.0e-9),
+                "interval times {times:?} must contain interior grid point {target}"
+            );
+        }
     }
 }

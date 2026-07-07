@@ -1868,10 +1868,21 @@ impl PropagationContext {
     ) -> LeibnizResult<Self> {
         let request = validated.into_inner();
         let origin = PreparedFrameOrigin::resolve(&request)?;
+        let base_model_override = request.base_model_override().cloned();
+        // A base-model override (e.g. `two_body(mu)` coupled truth) replaces the
+        // scenario force model wholesale, so it defines a PURE base: the
+        // scenario-derived orbital perturbations (drag/SRP/J2/third-body) must
+        // NOT be layered on top. This matches the coupled ADCS/RPO fallback truth
+        // it replaces, which builds a pure two-body base with `environment=None`
+        // (see adcs/simulation/service.rs coupled prepare). Scenario dynamics
+        // (no override) keep the full perturbation set as before.
+        let has_base_model_override = base_model_override.is_some();
         let parts = PreparedPropagation::split_request(request, origin)?;
-        let model_spec = shared_context.model_spec().clone();
+        let model_spec = base_model_override.unwrap_or_else(|| shared_context.model_spec().clone());
         let environment = shared_context.environment_arc();
-        let perturbations = if let Some(environment) = environment.as_ref() {
+        let perturbations = if has_base_model_override {
+            Vec::new()
+        } else if let Some(environment) = environment.as_ref() {
             environment.perturbation_configs(
                 parts
                     .spacecraft
@@ -3345,26 +3356,30 @@ mod rigid_body_m3_tests {
             "a spec/state layout mismatch",
         );
 
-        // (3) Attitude-only specs propagate at the dynamics layer.
+        // (3) Attitude-only specs WITHOUT a reference orbit are rejected (they
+        // propagate at the dynamics layer); K2 accepts them WITH a reference
+        // orbit, which supplies the analytic translational context.
         let attitude_only_layout =
             RigidBodyLayout::new(false, false, 0, 0).expect("layout should build");
         let mu = earth_mu_km3_s2();
-        let attitude_only_state = SpacecraftState::rigid_body(
-            TimeTag::EphemerisTime(0.0),
-            FrameSpec::physical("J2000"),
-            attitude_only_layout,
-            None,
-            None,
-            initial_quaternion(),
-            OMEGA0_RAD_S,
-            Vec::new(),
-            Vec::new(),
-        )
-        .expect("attitude-only state should build");
-        let attitude_only = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+        let attitude_only_state = || {
+            SpacecraftState::rigid_body(
+                TimeTag::EphemerisTime(0.0),
+                FrameSpec::physical("J2000"),
+                attitude_only_layout,
+                None,
+                None,
+                initial_quaternion(),
+                OMEGA0_RAD_S,
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("attitude-only state should build")
+        };
+        let attitude_only_no_orbit = PropagationRequest::from_scenario_spec_with_spacecraft_state(
             earth_scenario(),
             spacecraft(),
-            attitude_only_state,
+            attitude_only_state(),
             options(grid(100.0, 10.0)),
             ManeuverPlan::default(),
         )
@@ -3373,18 +3388,37 @@ mod rigid_body_m3_tests {
             mass_properties: mass_properties(),
             layout: attitude_only_layout,
             torques: Vec::new(),
-            reference_orbit: Some(ReferenceOrbit::Kepler {
-                mu_km3_s2: mu,
-                r0_km: [7000.0, 0.0, 0.0],
-                v0_km_s: [0.0, (mu / 7000.0).sqrt(), 0.0],
-            }),
+            reference_orbit: None,
             actuators: None,
         });
         expect_validation(
-            &attitude_only,
-            "dynamics layer",
-            "an attitude-only rigid-body spec",
+            &attitude_only_no_orbit,
+            "reference orbit",
+            "an attitude-only rigid-body spec without a reference orbit",
         );
+
+        let attitude_only_with_orbit =
+            PropagationRequest::from_scenario_spec_with_spacecraft_state(
+                earth_scenario(),
+                spacecraft(),
+                attitude_only_state(),
+                options(grid(100.0, 10.0)),
+                ManeuverPlan::default(),
+            )
+            .expect("rigid-body construction defers request validation to the service boundary")
+            .with_rigid_body(RigidBodySpec {
+                mass_properties: mass_properties(),
+                layout: attitude_only_layout,
+                torques: Vec::new(),
+                reference_orbit: Some(ReferenceOrbit::Kepler {
+                    mu_km3_s2: mu,
+                    r0_km: [7000.0, 0.0, 0.0],
+                    v0_km_s: [0.0, (mu / 7000.0).sqrt(), 0.0],
+                }),
+                actuators: None,
+            });
+        PropagationRequest::validate(&attitude_only_with_orbit)
+            .expect("attitude-only rigid body with a reference orbit should validate under K2");
 
         // (4) Non-empty maneuver plans stay translational-only; the message
         // names the offending layout.

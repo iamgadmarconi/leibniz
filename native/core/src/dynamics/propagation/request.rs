@@ -7,7 +7,7 @@ use super::{
 use crate::{
     dynamics::{
         attitude::{RigidBodySpec, ZohCommandSchedule},
-        dynamics::providers::EnvironmentResolutionRequirements,
+        dynamics::{ModelSpec, providers::EnvironmentResolutionRequirements},
         integrators::{EventFn, IntegratorConfig, IntegratorMethod},
         maneuvers::types::ManeuverPlan,
     },
@@ -96,6 +96,11 @@ pub struct PropagationRequest {
     /// M3: right-continuous ZOH actuator command schedule (shared with the
     /// prepared dynamics via `Arc`).
     attitude_commands: Option<Arc<ZohCommandSchedule>>,
+    /// K2: explicit translational base-model override. When present it replaces
+    /// the scenario-derived base model (e.g. a lane dynamics `two_body(mu)`
+    /// coupled truth builds its base at `mu` instead of the scenario central
+    /// body). Ignored for attitude-only rigid bodies (no translational base).
+    base_model_override: Option<ModelSpec>,
 }
 
 impl PropagationRequest {
@@ -152,6 +157,22 @@ impl PropagationRequest {
     pub fn with_rigid_body(mut self, spec: RigidBodySpec) -> Self {
         self.rigid_body = Some(spec);
         self
+    }
+
+    /// K2: attach an explicit translational base-model override.
+    ///
+    /// Replaces the scenario-derived base model when the prepared propagation
+    /// is assembled (see `PropagationService::prepare_with_context`). Used by
+    /// the lane dynamics `two_body(mu)` coupled-truth build so the two-body
+    /// base is realized at the requested `mu`.
+    pub(crate) fn with_base_model_override(mut self, model_spec: ModelSpec) -> Self {
+        self.base_model_override = Some(model_spec);
+        self
+    }
+
+    /// K2: the explicit translational base-model override, if any.
+    pub(crate) fn base_model_override(&self) -> Option<&ModelSpec> {
+        self.base_model_override.as_ref()
     }
 
     /// M3: attach a right-continuous ZOH actuator command schedule.
@@ -352,6 +373,7 @@ impl PropagationRequest {
             options,
             rigid_body: None,
             attitude_commands: None,
+            base_model_override: None,
         }
     }
 
@@ -389,6 +411,7 @@ impl PropagationRequest {
             maneuver_plan,
             rigid_body: None,
             attitude_commands: None,
+            base_model_override: None,
         };
         // M3: rigid-body requests attach their composition spec via the
         // `with_rigid_body` / `with_attitude_commands` builders AFTER
@@ -593,10 +616,11 @@ impl PropagationRequest {
                 spec.layout,
             )));
         }
-        if !spec.layout.coupled() {
+        if !spec.layout.coupled() && spec.reference_orbit.is_none() {
             return Err(LeibnizError::validation(
                 "attitude-only rigid-body layouts are not supported by \
-                 PropagationService; propagate them at the dynamics layer",
+                 PropagationService unless the rigid-body spec carries a \
+                 reference orbit for the analytic translational context",
             ));
         }
         match self.scenario_spec().dynamics() {

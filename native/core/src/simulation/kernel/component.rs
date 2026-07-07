@@ -46,10 +46,6 @@ impl ComponentKind {
 pub enum SimulationPhase {
     /// Environment and shared ephemeris updates.
     Environment,
-    /// Translational dynamics and maneuver propagation.
-    Trajectory,
-    /// Attitude truth dynamics.
-    AttitudeTruth,
     /// Sensor measurement generation.
     Sensor,
     /// Navigation or attitude estimation.
@@ -66,6 +62,8 @@ pub enum SimulationPhase {
     Payload,
     /// Communication terminal state updates.
     CommsTerminal,
+    /// Authoritative truth integration; ALWAYS the last executable phase before Trace.
+    Integrate,
     /// Trace capture.
     Trace,
 }
@@ -75,8 +73,6 @@ impl SimulationPhase {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Environment => "environment",
-            Self::Trajectory => "trajectory",
-            Self::AttitudeTruth => "attitude_truth",
             Self::Sensor => "sensor",
             Self::Estimation => "estimation",
             Self::Guidance => "guidance",
@@ -85,6 +81,7 @@ impl SimulationPhase {
             Self::Power => "power",
             Self::Payload => "payload",
             Self::CommsTerminal => "comms_terminal",
+            Self::Integrate => "integrate",
             Self::Trace => "trace",
         }
     }
@@ -418,6 +415,25 @@ impl<'a> SimulationTickContext<'a> {
 pub trait SimulationComponent: Send {
     /// Static scheduler contract for this component.
     fn contract(&self) -> &ComponentContract;
+
+    /// Stage compile-time seed products before the first kernel tick.
+    ///
+    /// Invoked once by the compiler right after the kernel seeds the lane's
+    /// initial object state. A command-free dynamics component uses this to
+    /// stage its tick-0 products (`sample(t_0)`, the dense interval
+    /// `[t_0, t_1]`, and a buffered `t_1` sample) so a one-interval lookahead
+    /// keeps the latest committed interval equal to `[t_k, t_{k+1}]` at every
+    /// phase of tick k. The default is a no-op.
+    ///
+    /// `state` is the lane store after the kernel's initial object-state seed,
+    /// so a dynamics component can avoid re-publishing `t_0` object state.
+    fn seed(
+        &mut self,
+        _state: &ObjectStateStore,
+        _writes: &mut StateUnitOfWork,
+    ) -> LeibnizResult<()> {
+        Ok(())
+    }
 
     /// Advance one kernel control tick and stage any state updates.
     fn tick(

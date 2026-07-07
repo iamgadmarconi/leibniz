@@ -7,7 +7,8 @@
 use std::collections::BTreeMap;
 
 use leibniz_config::dto::{
-    adcs::adcs_component_config_from_json, rpo::rpo_component_config_from_json,
+    adcs::adcs_component_config_from_json, lane_dynamics::lane_dynamics_from_json,
+    rpo::rpo_component_config_from_json,
 };
 use native_core::{
     adcs::AocsComponentRunResponse,
@@ -145,23 +146,33 @@ pub struct SimulationSpacecraft {
     pub(crate) spacecraft: PySpacecraftSpec,
     pub(crate) state: PySpacecraftState,
     pub(crate) components: Vec<SimulationComponentSpec>,
+    /// JSON string of the frozen lane-dynamics DTO block, when this lane
+    /// carries truth dynamics. `None` yields a component-only lane.
+    pub(crate) dynamics: Option<String>,
+    /// Maneuver plan folded into the lane dynamics spec (only valid on a
+    /// scenario-derived dynamics model).
+    pub(crate) dynamics_maneuver_plan: Option<PyManeuverPlan>,
 }
 
 #[pymethods]
 impl SimulationSpacecraft {
     #[new]
-    #[pyo3(signature = (id, spacecraft, state, components))]
+    #[pyo3(signature = (id, spacecraft, state, components, dynamics = None, dynamics_maneuver_plan = None))]
     fn new(
         id: String,
         spacecraft: PySpacecraftSpec,
         state: PySpacecraftState,
         components: Vec<SimulationComponentSpec>,
+        dynamics: Option<String>,
+        dynamics_maneuver_plan: Option<PyManeuverPlan>,
     ) -> Self {
         Self {
             id,
             spacecraft,
             state,
             components,
+            dynamics,
+            dynamics_maneuver_plan,
         }
     }
 
@@ -185,8 +196,22 @@ impl SimulationSpacecraft {
         self.components.clone()
     }
 
+    #[getter]
+    fn dynamics(&self) -> Option<String> {
+        self.dynamics.clone()
+    }
+
+    #[getter]
+    fn dynamics_maneuver_plan(&self) -> Option<PyManeuverPlan> {
+        self.dynamics_maneuver_plan.clone()
+    }
+
     fn __repr__(&self) -> String {
-        format!("SimulationSpacecraft(id={})", self.id)
+        format!(
+            "SimulationSpacecraft(id={}, dynamics={})",
+            self.id,
+            self.dynamics.is_some()
+        )
     }
 }
 
@@ -198,13 +223,30 @@ impl SimulationSpacecraft {
             .map(SimulationComponentSpec::into_core)
             .collect::<PyResult<Vec<_>>>()?;
 
-        CoreSimulatedSpacecraft::new(
+        let object = CoreSimulatedSpacecraft::new(
             SimulatedObjectId::new(self.id).map_err(to_py_err)?,
             self.spacecraft.to_core()?,
             self.state.to_core()?,
             components,
         )
-        .map_err(to_py_err)
+        .map_err(to_py_err)?;
+
+        let Some(dynamics_json) = self.dynamics else {
+            return Ok(object);
+        };
+
+        let mut spec = lane_dynamics_from_json(&dynamics_json)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        if let Some(plan) = self.dynamics_maneuver_plan {
+            if !spec.maneuver_plan.is_empty() {
+                return Err(PyValueError::new_err(
+                    "lane dynamics maneuver plan supplied both in the dynamics JSON block \
+                     ('maneuvers') and via dynamics_maneuver_plan; provide it in exactly one place",
+                ));
+            }
+            spec.maneuver_plan = plan.core_plan().clone();
+        }
+        object.with_dynamics(spec).map_err(to_py_err)
     }
 }
 

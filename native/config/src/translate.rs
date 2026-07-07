@@ -42,6 +42,7 @@ use crate::{
         adcs::{AttitudeSubsystemDto, adcs_component_config_from_dto},
         analysis::AnalysisPropagationDto,
         cr3bp::Cr3bpSystemDto,
+        lane_dynamics::lane_dynamics_into_core,
         maneuvers::{
             BurnFrameDto, FiniteBurnDto, ImpulsiveBurnDto, ManeuverCommandDto, ManeuverPlanDto,
         },
@@ -565,8 +566,19 @@ fn simulated_spacecraft_into_core(
     }
     validate_component_parent_spacecraft(&spacecraft, &components, &format!("{path}/spacecraft"))?;
 
-    SimulatedSpacecraft::new(id, spacecraft, initial_state, components)
-        .map_err(|e| CliError::from(e).at(path))
+    let object = SimulatedSpacecraft::new(id, spacecraft, initial_state, components)
+        .map_err(|e| CliError::from(e).at(path))?;
+
+    match dto.dynamics {
+        None => Ok(object),
+        Some(dynamics_dto) => {
+            let dynamics_path = format!("{path}/dynamics");
+            let dynamics = lane_dynamics_into_core(dynamics_dto, &dynamics_path)?;
+            object
+                .with_dynamics(dynamics)
+                .map_err(|e| CliError::from(e).at(&dynamics_path))
+        }
+    }
 }
 
 fn validate_component_parent_spacecraft(
@@ -763,5 +775,31 @@ mod tests {
                 .contains("coupled RigidBody layouts require translational_km"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A lane may carry EITHER an explicit trajectory component OR a lane
+    /// dynamics block, never both: the K2 dynamics block synthesizes its own
+    /// trajectory, so pairing it with an explicit trajectory component is two
+    /// truth sources. The rejection is surfaced by the core validator and
+    /// path-annotated at the lane's `dynamics` block.
+    #[test]
+    fn dynamics_block_and_trajectory_component_conflict_is_rejected() {
+        // The `observer` spacecraft in the canonical simulate example already
+        // carries a trajectory component and a purely translational state, so no
+        // attitude hardware is needed to construct the conflict.
+        let mut spec = crate::operations::simulate::example()["spec"].clone();
+        spec["spacecraft"][0]["dynamics"] = serde_json::json!({
+            "model": { "type": "two_body", "mu_km3_s2": 398600.4418 }
+        });
+
+        let dto: SimulationDto = serde_json::from_value(spec).expect("spec deserializes");
+        let err = simulation_spec_from_dto(dto)
+            .expect_err("a dynamics block plus a trajectory component must be rejected");
+        assert!(
+            err.message.contains("dynamics") && err.message.contains("trajectory"),
+            "the conflict error must mention both truth sources: {}",
+            err.message
+        );
+        assert_eq!(err.path.as_deref(), Some("/spec/spacecraft/0/dynamics"));
     }
 }

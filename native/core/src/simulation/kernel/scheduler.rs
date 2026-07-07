@@ -570,7 +570,7 @@ mod tests {
                 contract: ComponentContract::new(
                     "interval-writer",
                     ComponentKind::Trajectory,
-                    SimulationPhase::Trajectory,
+                    SimulationPhase::Environment,
                     ComponentCadence::ControlTick {
                         dt_s: 1.0,
                         tick_count: 2,
@@ -907,7 +907,7 @@ mod tests {
                 0,
                 "source",
                 vec![
-                    Box::new(BarrierWriter::new_at_phase(SimulationPhase::Trajectory)),
+                    Box::new(BarrierWriter::new_at_phase(SimulationPhase::Environment)),
                     Box::new(LocalPhaseReader::new()),
                 ],
             )?],
@@ -940,7 +940,7 @@ mod tests {
                 test_lane(
                     0,
                     "source",
-                    Box::new(BarrierWriter::new_at_phase(SimulationPhase::Trajectory)),
+                    Box::new(BarrierWriter::new_at_phase(SimulationPhase::Environment)),
                 )?,
                 test_lane(1, "observer", Box::new(PhaseReader::new()))?,
             ],

@@ -1489,7 +1489,7 @@ pub(crate) fn wheel_gimbal_u8_guard(
     Ok((wheel_count as u8, gimbal_count as u8))
 }
 
-fn reference_orbit_into_core(dto: &ReferenceOrbitDto) -> ReferenceOrbit {
+pub(crate) fn reference_orbit_into_core(dto: &ReferenceOrbitDto) -> ReferenceOrbit {
     match dto {
         ReferenceOrbitDto::Kepler {
             mu_km3_s2,
