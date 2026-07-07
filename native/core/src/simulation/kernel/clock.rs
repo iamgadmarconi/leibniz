@@ -16,10 +16,11 @@ pub struct ClockPlan {
     pub(in crate::simulation::kernel) control_tick_count: usize,
     /// Declared interior sub-cadences keyed by (object id, component id).
     ///
-    /// In K1 these are recorded from each lane contract's
-    /// [`ComponentContract::sub_cadence`](crate::simulation::kernel::ComponentContract::sub_cadence)
-    /// but not yet consumed by execution; K2 folds them into the dynamics
-    /// interval `t_eval`.
+    /// Recorded from each lane contract's
+    /// [`ComponentContract::sub_cadence`](crate::simulation::kernel::ComponentContract::sub_cadence);
+    /// the compiler folds the declarations (LCM across a lane's components)
+    /// into the lane dynamics interval `t_eval` so dense trajectory intervals
+    /// carry every declared interior sample point.
     pub(in crate::simulation::kernel) sub_cadences: BTreeMap<(String, String), NonZeroU32>,
 }
 
@@ -157,8 +158,8 @@ impl ClockPlan {
     /// [`ComponentContract::sub_cadence`](crate::simulation::kernel::ComponentContract::sub_cadence)
     /// is `Some`. A sub-cadence subdivides a control tick, so declaring on a
     /// plan with no control grid is a validation error, as is a duplicate
-    /// declaration for the same `(object_id, component_id)`. In K1 this only
-    /// records the declaration; execution does not yet consume it.
+    /// declaration for the same `(object_id, component_id)`. Execution
+    /// consumes the declarations through the lane dynamics interval `t_eval`.
     pub(in crate::simulation::kernel) fn declare_sub_cadence(
         &mut self,
         object_id: &str,

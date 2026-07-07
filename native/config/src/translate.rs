@@ -581,17 +581,35 @@ fn simulated_spacecraft_into_core(
     }
     validate_component_parent_spacecraft(&spacecraft, &components, &format!("{path}/spacecraft"))?;
 
-    let object = SimulatedSpacecraft::new(id, spacecraft, initial_state, components)
-        .map_err(|e| CliError::from(e).at(path))?;
-
     match dto.dynamics {
-        None => Ok(object),
+        None => SimulatedSpacecraft::new(id, spacecraft, initial_state, components)
+            .map_err(|e| CliError::from(e).at(path)),
         Some(dynamics_dto) => {
             let dynamics_path = format!("{path}/dynamics");
             let dynamics = lane_dynamics_into_core(dynamics_dto, &dynamics_path)?;
-            object
-                .with_dynamics(dynamics)
-                .map_err(|e| CliError::from(e).at(&dynamics_path))
+            if components.is_empty() {
+                // A component-free lane is only valid once its dynamics is
+                // attached, so it must go through the single-validation
+                // constructor (`new(...)` would reject the empty lane before
+                // `with_dynamics` could run).
+                SimulatedSpacecraft::new_with_dynamics(
+                    id,
+                    spacecraft,
+                    initial_state,
+                    components,
+                    Some(dynamics),
+                )
+                .map_err(|e| CliError::from(e).at(path))
+            } else {
+                // Two-stage construction keeps error attribution precise:
+                // base-lane rejections annotate at the lane path, and
+                // dynamics-dependent rejections (e.g. the two-truth conflict)
+                // annotate at the dynamics block.
+                SimulatedSpacecraft::new(id, spacecraft, initial_state, components)
+                    .map_err(|e| CliError::from(e).at(path))?
+                    .with_dynamics(dynamics)
+                    .map_err(|e| CliError::from(e).at(&dynamics_path))
+            }
         }
     }
 }
@@ -816,5 +834,24 @@ mod tests {
             err.message
         );
         assert_eq!(err.path.as_deref(), Some("/spec/spacecraft/0/dynamics"));
+    }
+
+    /// A component-free lane with a dynamics block is a valid dynamics-only
+    /// lane: the dynamics must be attached BEFORE spacecraft-level validation
+    /// runs (`new(...).with_dynamics(...)` would reject the empty lane first).
+    #[test]
+    fn dynamics_only_lane_with_empty_components_lowers() {
+        let mut spec = crate::operations::simulate::example()["spec"].clone();
+        spec["spacecraft"][0]["components"] = serde_json::json!([]);
+        spec["spacecraft"][0]["dynamics"] = serde_json::json!({
+            "model": { "type": "two_body", "mu_km3_s2": 398600.4418 }
+        });
+
+        let dto: SimulationDto = serde_json::from_value(spec).expect("spec deserializes");
+        let translated = simulation_spec_from_dto(dto)
+            .expect("a component-free lane with a dynamics block must lower successfully");
+        let object = &translated.as_ref().spacecraft()[0];
+        assert!(object.components().is_empty());
+        assert!(object.dynamics().is_some());
     }
 }

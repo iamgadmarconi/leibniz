@@ -90,12 +90,29 @@ impl SimulatedSpacecraft {
         initial_state: SpacecraftState,
         components: Vec<SpacecraftComponentSpec>,
     ) -> LeibnizResult<Self> {
+        Self::new_with_dynamics(id, spacecraft, initial_state, components, None)
+    }
+
+    /// Create a spacecraft entry with an optional lane dynamics spec attached
+    /// BEFORE validation runs.
+    ///
+    /// This is the single-validation entry point for lowering layers
+    /// (bindings, config): a component-free lane with a dynamics block is
+    /// valid, but `Self::new(...).with_dynamics(...)` would reject it because
+    /// `new` validates before the dynamics is attached.
+    pub fn new_with_dynamics(
+        id: SimulatedObjectId,
+        spacecraft: Spacecraft,
+        initial_state: SpacecraftState,
+        components: Vec<SpacecraftComponentSpec>,
+        dynamics: Option<LaneDynamicsSpec>,
+    ) -> LeibnizResult<Self> {
         let object = Self {
             id,
             spacecraft,
             initial_state,
             components,
-            dynamics: None,
+            dynamics,
         };
         object.validate()?;
         Ok(object)
@@ -123,16 +140,7 @@ impl SimulatedSpacecraft {
         initial_state: SpacecraftState,
         dynamics: LaneDynamicsSpec,
     ) -> LeibnizResult<Self> {
-        dynamics.validate()?;
-        let object = Self {
-            id,
-            spacecraft,
-            initial_state,
-            components: Vec::new(),
-            dynamics: Some(dynamics),
-        };
-        object.validate()?;
-        Ok(object)
+        Self::new_with_dynamics(id, spacecraft, initial_state, Vec::new(), Some(dynamics))
     }
 
     /// Stable object id.
@@ -204,6 +212,19 @@ impl SimulatedSpacecraft {
                  trajectory component; lane truth comes from exactly one source (the dynamics \
                  block synthesizes its own trajectory)",
                 self.id.as_str()
+            )));
+        }
+        if self.dynamics.is_some()
+            && self
+                .components
+                .iter()
+                .any(|component| component.id() == trajectory::SYNTHESIZED_DYNAMICS_COMPONENT_ID)
+        {
+            return Err(LeibnizError::validation(format!(
+                "simulation spacecraft '{}' component id '{}' is reserved for the dynamics \
+                 component synthesized from the lane dynamics block; rename the component",
+                self.id.as_str(),
+                trajectory::SYNTHESIZED_DYNAMICS_COMPONENT_ID
             )));
         }
         let dynamics_has_plan = self
@@ -461,7 +482,9 @@ fn validate_planned_trajectory_has_no_live_command_sources(
         .iter()
         .find(|component| component.has_planned_trajectory())
         .map(|component| component.id().to_string())
-        .or_else(|| dynamics_has_plan.then(|| "trajectory".to_string()));
+        .or_else(|| {
+            dynamics_has_plan.then(|| trajectory::SYNTHESIZED_DYNAMICS_COMPONENT_ID.to_string())
+        });
     let Some(trajectory_id) = trajectory_id else {
         return Ok(());
     };
@@ -1731,6 +1754,59 @@ mod tests {
         assert!(
             err.to_string().contains("trajectory") && err.to_string().contains("dynamics"),
             "error should name both truth sources: {err}"
+        );
+    }
+
+    #[test]
+    fn new_with_dynamics_accepts_component_free_lane() {
+        // The single-validation constructor used by bindings/config lowering:
+        // a component-free lane is valid because the dynamics is attached
+        // BEFORE validation runs (new(...).with_dynamics(...) would reject it).
+        let object = SimulatedSpacecraft::new_with_dynamics(
+            SimulatedObjectId::new("dyn").expect("id should validate"),
+            coupled_rigid_body_spacecraft(),
+            coupled_rigid_body_state(),
+            Vec::new(),
+            Some(LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2)),
+        )
+        .expect("component-free lane with dynamics should validate");
+        assert!(object.components().is_empty());
+        assert!(object.dynamics().is_some());
+    }
+
+    #[test]
+    fn new_with_dynamics_without_dynamics_still_rejects_empty_lane() {
+        let err = SimulatedSpacecraft::new_with_dynamics(
+            SimulatedObjectId::new("empty").expect("id should validate"),
+            coupled_rigid_body_spacecraft(),
+            coupled_rigid_body_state(),
+            Vec::new(),
+            None,
+        )
+        .expect_err("a lane with neither components nor dynamics must be rejected");
+        assert!(
+            err.to_string().contains("at least one component"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn dynamics_reserves_synthesized_trajectory_component_id() {
+        let component = SpacecraftComponentSpec::new("trajectory", LiveCommandComponentConfig)
+            .expect("live-command component should validate");
+        let err = SimulatedSpacecraft::new_with_dynamics(
+            SimulatedObjectId::new("dyn").expect("id should validate"),
+            coupled_rigid_body_spacecraft(),
+            coupled_rigid_body_state(),
+            vec![component],
+            Some(LaneDynamicsSpec::two_body(EARTH_MU_KM3_S2)),
+        )
+        .expect_err(
+            "a user component id colliding with the synthesized dynamics id must be rejected",
+        );
+        assert!(
+            err.to_string().contains("reserved"),
+            "unexpected error: {err}"
         );
     }
 

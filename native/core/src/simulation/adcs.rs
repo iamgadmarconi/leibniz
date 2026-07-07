@@ -315,7 +315,7 @@ fn validate_adcs_state_time(time: &TimeTag, simulation_start_s: f64) -> LeibnizR
         | TimeTag::RelativeSeconds(value)
         | TimeTag::Nondimensional(value) => *value,
     };
-    if (state_time_s - simulation_start_s).abs() > 1.0e-9 {
+    if (state_time_s - simulation_start_s).abs() > ClockPlan::ENDPOINT_TOL_S {
         return Err(LeibnizError::validation(format!(
             "spacecraft-derived ADCS initial_state time {state_time_s} must match simulation start {simulation_start_s}",
         )));

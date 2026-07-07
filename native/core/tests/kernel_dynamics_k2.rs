@@ -1157,6 +1157,148 @@ fn perturbation_probe_terminal_r(
     r
 }
 
+// ===========================================================================
+// TEST: inexact control dt (0.1 s) at a large absolute-time anchor
+// ===========================================================================
+
+/// Propagation options over an arbitrary [t_start, t_end] span.
+fn options_spanning(t_start_s: f64, t_end_s: f64) -> PropagationOptions {
+    PropagationOptions::new(
+        vec![t_start_s, t_end_s],
+        IntegratorConfig {
+            method: IntegratorMethod::Dop853,
+            order: 8,
+            rtol: 1.0e-9,
+            atol: 1.0e-9,
+            max_step: 60.0,
+            min_step: 1.0e-6,
+            max_steps: 1_000_000,
+        },
+        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        DiagnosticsOptions::default(),
+    )
+    .expect("options validate")
+}
+
+/// dt = 0.1 s is inexact in binary: the accumulated expression
+/// `fl(fl(t_start + k*dt) + dt)` drifts 1-2 ULP from the anchored grid
+/// `fl(t_start + (k+1)*dt)` — ~1.5e-11 s at t = 1e5 s, far beyond an absolute
+/// 1e-12 match. A 10 Hz lane therefore died mid-run once absolute time grew
+/// past ~1.5 h (the command-free pending-sample handshake and the live-input
+/// tick handoff both hard-errored). The 1e5 s anchor reproduces that float
+/// regime cheaply: pre-fix this run fails on the FIRST pending emission.
+#[test]
+fn dt_0_1_lanes_survive_large_absolute_time_anchor() {
+    let t_start_s = 100_000.0;
+    let control_dt_s = 0.1;
+    let tick_count = 120_usize;
+    let t_end_s = 100_012.0; // t_start + 120 * 0.1, exactly representable
+
+    // Live-input lane: closed-loop ADCS at 10 Hz.
+    let attitude = AttitudeSubsystem::new(adcs_mass_properties())
+        .with_reaction_wheels(adcs_wheels())
+        .expect("attitude subsystem builds");
+    let spacecraft = Spacecraft::new(
+        PhysicalProperties::new(500.0, 10.0, 2.2, 1.2).expect("physical properties build"),
+    )
+    .expect("spacecraft builds")
+    .with_attitude(attitude)
+    .expect("attitude attaches");
+    let q0 = quat_from_axis_angle([0.0, 0.0, 1.0], 0.05).expect("q0 builds");
+    let adcs_state = SpacecraftState::rigid_body(
+        TimeTag::EphemerisTime(t_start_s),
+        FrameSpec::physical("J2000"),
+        RigidBodyLayout::new(true, false, 3, 0).expect("coupled layout builds"),
+        Some(([ORBIT_RADIUS_KM, 0.0, 0.0], circular_v0())),
+        None,
+        q0,
+        [0.0; 3],
+        vec![0.0; 3],
+        Vec::new(),
+    )
+    .expect("coupled rigid-body state builds");
+    let config = adcs_config(
+        control_dt_s,
+        tick_count,
+        inertial_hold_identity(),
+        ControllerConfig::QuaternionFeedbackPd { gains: pd_gains() },
+        AocsEnvironmentSpec::default(),
+    );
+    let adcs_lane = SimulatedSpacecraft::new(
+        SimulatedObjectId::new("adcs").expect("id valid"),
+        spacecraft,
+        adcs_state,
+        vec![SpacecraftComponentSpec::adcs("adcs", config.into()).expect("adcs component builds")],
+    )
+    .expect("base spacecraft validates")
+    .with_dynamics(LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2))
+    .expect("two-body lane dynamics attaches");
+
+    // Command-free lane: dynamics only, driven on the same 10 Hz control grid
+    // (one-interval lookahead + buffered pending sample per tick).
+    let free_flyer = SimulatedSpacecraft::from_dynamics(
+        SimulatedObjectId::new("free").expect("id valid"),
+        Spacecraft::new(
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2).expect("physical properties build"),
+        )
+        .expect("spacecraft builds"),
+        SpacecraftState::translational(
+            TimeTag::EphemerisTime(t_start_s),
+            FrameSpec::physical("J2000"),
+            [ORBIT_RADIUS_KM, 0.0, 0.0],
+            circular_v0(),
+        )
+        .expect("translational state builds"),
+        LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2),
+    )
+    .expect("free-flyer dynamics lane validates");
+
+    let anchored_scenario = ScenarioSpec::new(
+        DynamicsSpec::TwoBody,
+        "J2000",
+        Some(t_start_s),
+        Some(BodyId::new("earth").expect("earth id is valid")),
+        vec![BodyId::new("earth").expect("earth id is valid")],
+        Vec::new(),
+    )
+    .expect("anchored scenario validates");
+    let spec = SimulationSpec::new(
+        anchored_scenario,
+        vec![adcs_lane, free_flyer],
+        options_spanning(t_start_s, t_end_s),
+    )
+    .expect("simulation spec validates");
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let run = SimulationKernel::run(spec, Context::new(&spice, &bodies), Some(1))
+        .expect("10 Hz lanes at a large time anchor must run to completion");
+
+    for lane_id in ["adcs", "free"] {
+        let sat = run.spacecraft_by_id(lane_id).expect("lane result present");
+        let samples = sat.object_state_samples();
+        assert!(
+            samples.len() >= tick_count,
+            "{lane_id}: expected at least {tick_count} object-state samples, got {}",
+            samples.len()
+        );
+        for window in samples.windows(2) {
+            assert!(
+                window[1].time_s > window[0].time_s + 0.5 * control_dt_s,
+                "{lane_id}: object-state times must advance by ~dt per tick (no ULP \
+                 duplicates): {} s then {} s",
+                window[0].time_s,
+                window[1].time_s
+            );
+        }
+        let terminal = samples.last().expect("samples non-empty");
+        assert!(
+            (terminal.time_s - t_end_s).abs() <= 1.0e-6,
+            "{lane_id}: terminal object-state time {} s must land on t_end {t_end_s} s",
+            terminal.time_s
+        );
+    }
+}
+
 #[test]
 fn two_body_lane_ignores_scenario_perturbations() {
     // Roughly half an orbit (period ~5800 s): long enough that a live J2 term
