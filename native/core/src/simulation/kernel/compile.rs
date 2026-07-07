@@ -16,7 +16,8 @@ use std::{
 use super::{
     clock::ClockPlan,
     component::{
-        ComponentCadence, ComponentContract, SimulationComponent, StateChannel, StateReadTiming,
+        ComponentCadence, ComponentContract, ComponentKind, SimulationComponent, StateChannel,
+        StateReadTiming,
     },
     dynamics::ComponentTruthSource,
     lane::SpacecraftLane,
@@ -35,11 +36,16 @@ use crate::{
         validation::Validated,
     },
     simulation::{
-        AdcsComponentConfig, ComponentObjectStateRole, RpoComponentConfig, SimulatedObjectId,
-        SimulatedSpacecraft, SimulationSpec, SpacecraftComponentBlueprint, SpacecraftComponentSpec,
+        AdcsComponentConfig, ComponentObjectStateRole, LaneDynamicsModel, RpoComponentConfig,
+        SimulatedObjectId, SimulatedSpacecraft, SimulationSpec, SpacecraftComponentBlueprint,
+        SpacecraftComponentSpec,
         adcs::AdcsComponent,
+        lane_dynamics::LaneDynamicsSpec,
         rpo::RpoComponent,
-        trajectory::{TrajectoryCommandBindings, TrajectoryComponent, TrajectoryComponentConfig},
+        trajectory::{
+            TrajectoryCommandBindings, TrajectoryComponent, TrajectoryComponentConfig,
+            TrajectoryPrepareParams,
+        },
     },
 };
 
@@ -320,7 +326,6 @@ struct ComponentBuildRequest<'a, 'ctx> {
     clock: &'a ClockPlan,
     ctx: Context<'ctx>,
     truth_source: ComponentTruthSource,
-    trajectory_command_bindings: &'a TrajectoryCommandBindings,
 }
 
 type ComponentRuntimeFactory = for<'a, 'ctx> fn(
@@ -351,10 +356,13 @@ impl ComponentRuntimeRegistry {
         self.factories.insert(TypeId::of::<C>(), factory);
     }
 
-    /// Registry with the three built-in component runtimes registered.
+    /// Registry with the built-in FSW component runtimes registered.
+    ///
+    /// The trajectory (universal dynamics) component is NOT registered here: it
+    /// is synthesized once per lane by [`build_dynamics_component`] so it can
+    /// observe sibling contracts before construction.
     fn default_registry() -> Self {
         let mut registry = Self::new();
-        registry.register::<TrajectoryComponentConfig>(build_trajectory_component_runtime);
         registry.register::<AdcsComponentConfig>(build_adcs_component_runtime);
         registry.register::<RpoComponentConfig>(build_rpo_component_runtime);
         registry
@@ -375,24 +383,6 @@ impl ComponentRuntimeRegistry {
             ))),
         }
     }
-}
-
-fn build_trajectory_component_runtime(
-    request: &ComponentBuildRequest<'_, '_>,
-) -> LeibnizResult<Box<dyn SimulationComponent>> {
-    let config = downcast_blueprint::<TrajectoryComponentConfig>(request)?;
-    TrajectoryComponent::prepare(
-        request.component_id.to_string(),
-        request.spacecraft.clone(),
-        request.initial_state.clone(),
-        Arc::clone(request.scenario),
-        request.options.clone(),
-        config.maneuver_plan().clone(),
-        request.clock,
-        request.trajectory_command_bindings.clone(),
-        request.ctx,
-    )
-    .map(|component| Box::new(component) as Box<dyn SimulationComponent>)
 }
 
 fn build_adcs_component_runtime(
@@ -451,14 +441,30 @@ impl SpacecraftLane {
         runtime_registry: &ComponentRuntimeRegistry,
         ctx: Context<'_>,
     ) -> LeibnizResult<Self> {
-        let (id, spacecraft, initial_state, component_specs) = object.into_parts();
+        let (id, spacecraft, initial_state, component_specs, dynamics) = object.into_parts();
         let registry = ChannelRegistry::from_component_specs(&id, &component_specs);
-        let truth_authority = registry.object_truth_authority()?;
+        let truth_authority = if dynamics.is_some() {
+            // The synthesized "trajectory" dynamics component is the Primary
+            // object-state authority (SimulatedSpacecraft::validate already
+            // rejected an explicit trajectory component alongside dynamics).
+            ObjectTruthAuthority::Trajectory
+        } else {
+            registry.object_truth_authority()?
+        };
         let has_trajectory_component = truth_authority.has_trajectory_component();
         let trajectory_command_bindings =
             registry.trajectory_command_bindings(has_trajectory_component)?;
+
+        // Build every non-dynamics component first so the synthesized dynamics
+        // component can observe sibling contracts (declared interior
+        // sub-cadences) before it is constructed.
         let mut components: Vec<Box<dyn SimulationComponent>> = Vec::new();
+        let mut explicit_trajectory_spec: Option<SpacecraftComponentSpec> = None;
         for component_spec in component_specs {
+            if component_spec.kind() == ComponentKind::Trajectory {
+                explicit_trajectory_spec = Some(component_spec);
+                continue;
+            }
             let (component_id, blueprint) = component_spec.into_parts();
             let truth_source = truth_authority.component_truth_source(component_id.as_str());
             let request = ComponentBuildRequest {
@@ -472,16 +478,48 @@ impl SpacecraftLane {
                 clock,
                 ctx,
                 truth_source,
-                trajectory_command_bindings: &trajectory_command_bindings,
             };
             components.push(runtime_registry.build(&request)?);
         }
+
+        if has_trajectory_component {
+            let sub_cadence_multiplicity = components
+                .iter()
+                .filter_map(|component| component.contract().sub_cadence())
+                .map(|samples| samples.get())
+                .max()
+                .unwrap_or(1);
+            let dynamics_component = build_dynamics_component(
+                &id,
+                &spacecraft,
+                &initial_state,
+                &scenario,
+                &options,
+                clock,
+                ctx,
+                dynamics.as_ref(),
+                explicit_trajectory_spec.as_ref(),
+                trajectory_command_bindings,
+                sub_cadence_multiplicity,
+            )?;
+            components.push(dynamics_component);
+        }
+
         components.sort_by_key(|component| component.contract().phase());
         ChannelRegistry::enforce_exclusive_channel_writers(&id, &components)?;
+
         let mut state = ObjectStateStore::default();
         let mut source_writes = StateUnitOfWork::new();
         source_writes.put_object_state_sample(0, clock.t_start_s(), initial_state.clone());
         source_writes.commit(&mut state)?;
+
+        // Run each component's compile-time seed hook right after the kernel's
+        // initial object-state seed, committed with the component's provenance.
+        for component in &mut components {
+            let mut seed_writes = StateUnitOfWork::new();
+            component.seed(&state, &mut seed_writes)?;
+            seed_writes.commit_from_component(&mut state, component.contract(), None)?;
+        }
 
         Ok(Self {
             index,
@@ -490,6 +528,78 @@ impl SpacecraftLane {
             state,
         })
     }
+}
+
+/// Build the single dynamics ("trajectory") component for a lane, from either an
+/// explicit trajectory component spec or a synthesized [`LaneDynamicsSpec`].
+#[allow(clippy::too_many_arguments)]
+fn build_dynamics_component(
+    id: &SimulatedObjectId,
+    spacecraft: &Spacecraft,
+    initial_state: &SpacecraftState,
+    scenario: &Arc<Validated<ScenarioSpec>>,
+    options: &PropagationOptions,
+    clock: &ClockPlan,
+    ctx: Context<'_>,
+    dynamics: Option<&LaneDynamicsSpec>,
+    explicit_trajectory_spec: Option<&SpacecraftComponentSpec>,
+    command_bindings: TrajectoryCommandBindings,
+    sub_cadence_multiplicity: u32,
+) -> LeibnizResult<Box<dyn SimulationComponent>> {
+    let (component_id, model, maneuver_plan, torques, truth_magnetic_field) = match dynamics {
+        Some(spec) => (
+            // Frozen K2 id so record provenance and command-binding behavior
+            // match the explicit-component path.
+            "trajectory".to_string(),
+            spec.model.clone(),
+            spec.maneuver_plan.clone(),
+            spec.torques.clone(),
+            spec.truth_magnetic_field,
+        ),
+        None => {
+            let spec = explicit_trajectory_spec.ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "simulation spacecraft '{}' has a trajectory authority but neither a lane dynamics spec nor an explicit trajectory component",
+                    id.as_str()
+                ))
+            })?;
+            let config = spec
+                .blueprint()
+                .downcast_ref::<TrajectoryComponentConfig>()
+                .ok_or_else(|| {
+                    LeibnizError::runtime(format!(
+                        "simulation spacecraft '{}' trajectory component '{}' is not a trajectory config",
+                        id.as_str(),
+                        spec.id()
+                    ))
+                })?;
+            (
+                spec.id().to_string(),
+                LaneDynamicsModel::Scenario,
+                config.maneuver_plan().clone(),
+                Vec::new(),
+                None,
+            )
+        }
+    };
+    let component = TrajectoryComponent::prepare(
+        TrajectoryPrepareParams {
+            component_id,
+            spacecraft: spacecraft.clone(),
+            initial_state: initial_state.clone(),
+            scenario: Arc::clone(scenario),
+            options: options.clone(),
+            model,
+            maneuver_plan,
+            torques,
+            truth_magnetic_field,
+            sub_cadence_multiplicity,
+            command_bindings,
+        },
+        clock,
+        ctx,
+    )?;
+    Ok(Box::new(component))
 }
 
 pub(in crate::simulation::kernel) fn validate_component_cadences(
@@ -556,6 +666,7 @@ pub(in crate::simulation::kernel) fn validate_component_dependencies(
 
 fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult<()> {
     for lane in lanes {
+        let lane_has_trajectory = lane_has_trajectory_writer(lane);
         let earliest_writer_phases =
             lane.component_contracts()
                 .fold(BTreeMap::new(), |mut phases, contract| {
@@ -575,8 +686,8 @@ fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizRes
         for contract in lane.component_contracts() {
             for dependency in contract.read_dependencies() {
                 let channel = dependency.channel();
-                if is_kernel_seeded_channel(channel)
-                    && dependency.timing() == StateReadTiming::LatestAvailable
+                if dependency.timing() == StateReadTiming::LatestAvailable
+                    && is_dynamics_seeded_read(channel, lane_has_trajectory)
                 {
                     continue;
                 }
@@ -617,8 +728,25 @@ fn validate_local_component_dependencies(lanes: &[SpacecraftLane]) -> LeibnizRes
     Ok(())
 }
 
-fn is_kernel_seeded_channel(channel: StateChannel) -> bool {
-    matches!(channel, StateChannel::ObjectState)
+/// Whether a lane declares the single dynamics ("trajectory") writer.
+fn lane_has_trajectory_writer(lane: &SpacecraftLane) -> bool {
+    lane.component_contracts()
+        .any(|contract| contract.kind() == ComponentKind::Trajectory)
+}
+
+/// Whether a `LatestAvailable` read is exempt from producer-phase ordering
+/// because tick-0 availability is guaranteed by the compile-time seed.
+///
+/// `ObjectState` is always kernel-seeded; `Trajectory` is seeded at compile time
+/// by the producer lane's dynamics component (its tick-0 `[t_0, t_1]` interval),
+/// so a latest-available read observes the same content it saw when the writer
+/// ran in an earlier phase.
+fn is_dynamics_seeded_read(channel: StateChannel, producer_has_trajectory: bool) -> bool {
+    match channel {
+        StateChannel::ObjectState => true,
+        StateChannel::Trajectory => producer_has_trajectory,
+        _ => false,
+    }
 }
 
 fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult<()> {
@@ -637,6 +765,14 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                             dependency.object_id()
                         ))
                     })?;
+                if dependency.timing() == StateReadTiming::LatestAvailable
+                    && is_dynamics_seeded_read(
+                        dependency.channel(),
+                        lane_has_trajectory_writer(producer_lane),
+                    )
+                {
+                    continue;
+                }
                 let earliest_writer_phase = producer_lane
                     .component_contracts()
                     .filter(|producer| producer.writes().contains(&dependency.channel()))
@@ -1040,14 +1176,14 @@ mod tests {
         let components = vec![
             ProbeComponent::boxed(probe_contract(
                 "dyn-a",
-                SimulationPhase::Trajectory,
+                SimulationPhase::Integrate,
                 control_tick(2),
                 Vec::new(),
                 vec![StateChannel::ObjectState],
             )),
             ProbeComponent::boxed(probe_contract(
                 "dyn-b",
-                SimulationPhase::Trajectory,
+                SimulationPhase::Integrate,
                 control_tick(2),
                 Vec::new(),
                 vec![StateChannel::ObjectState],

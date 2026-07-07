@@ -422,6 +422,37 @@ mod tests {
     }
 
     #[test]
+    fn dynamics_bearing_spacecraft_lowers_with_dynamics_attached() {
+        use crate::{dto::SimulationDto, translate::simulation_spec_from_dto};
+
+        // Rebuild the ADCS lane so its truth comes from a lane dynamics block
+        // instead of an explicit trajectory component: the ADCS component is the
+        // FSW strategy, the dynamics block owns truth.
+        let mut spec = mixed_component_spec();
+        let adcs_spec = spec["spacecraft"][0]["components"][1]["spec"].clone();
+        spec["spacecraft"][0]["components"] = json!([{ "type": "adcs", "spec": adcs_spec }]);
+        spec["spacecraft"][0]["dynamics"] = json!({
+            "model": { "type": "two_body", "mu_km3_s2": 398600.4418 },
+            "torques": [ { "type": "gravity_gradient", "mu_km3_s2": 398600.4418 } ]
+        });
+
+        let dto: SimulationDto = serde_json::from_value(spec).expect("spec deserializes");
+        let validated =
+            simulation_spec_from_dto(dto).expect("dynamics-bearing spec should lower and validate");
+
+        let sat = &validated.spacecraft()[0];
+        assert_eq!(sat.id().as_str(), "adcs-sat");
+        let dynamics = sat.dynamics().expect("lane dynamics should be attached");
+        assert!(matches!(
+            dynamics.model,
+            native_core::simulation::LaneDynamicsModel::TwoBody { .. }
+        ));
+        assert_eq!(dynamics.torques.len(), 1);
+        // Sibling lanes without a dynamics block keep None.
+        assert!(validated.spacecraft()[2].dynamics().is_none());
+    }
+
+    #[test]
     fn run_preserves_component_identity_as_generic_output_key() {
         let spice = NullSpice;
         let bodies = BodyRegistry::default_solar_system();

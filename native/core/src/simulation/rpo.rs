@@ -526,9 +526,14 @@ impl RpoComponent {
         let validated = request.validate()?;
         let prepared = RpoComponentCompiler::prepare(validated)?;
         let runtime = RpoLaneRuntime::new(prepared)?;
+        // K2: the target's dynamics component runs in the Integrate phase (last),
+        // so its interval is no longer same-tick-visible at Guidance. The
+        // compile-time seed + one-interval lookahead guarantee the latest
+        // committed interval is [t_k, t_{k+1}] at every phase of tick k, so a
+        // latest-available read observes byte-identical interval content.
         let cross_object_reads = target_object_id
             .iter()
-            .map(|id| CrossObjectStateRead::new_same_tick(id.clone(), StateChannel::Trajectory))
+            .map(|id| CrossObjectStateRead::new(id.clone(), StateChannel::Trajectory))
             .collect();
         let mut writes = vec![
             StateChannel::Actuation,
