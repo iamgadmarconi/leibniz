@@ -155,6 +155,44 @@ impl AocsTelemetryRecorder {
         Ok(())
     }
 
+    /// Record the terminal truth sample when NO control tick ever ran (a
+    /// terminal outcome latched at the start epoch — e.g. an RPO
+    /// Terminate-policy safety condition or capture criterion already
+    /// satisfied at `t_0` — before the first FSW tick).
+    ///
+    /// Unlike [`AocsTelemetryRecorder::record_terminal`] there is no held
+    /// ZOH command to repeat: the FSW never commanded, so the command
+    /// channels are zero. Rejected once any tick has been recorded — a
+    /// ticked run must repeat its live hold via `record_terminal`.
+    pub(crate) fn record_terminal_without_ticks(
+        &mut self,
+        t_s: f64,
+        q_true: Quat,
+        omega_true: [f64; 3],
+        wheel_momenta: &[f64],
+        reference: &AttitudeReference,
+    ) -> LeibnizResult<()> {
+        if !self.times_s.is_empty() {
+            return Err(LeibnizError::validation(
+                "aocs telemetry recorder: record_terminal_without_ticks is \
+                 only for a run whose FSW never ticked; use record_terminal \
+                 to repeat the held command channels",
+            ));
+        }
+        self.require_wheel_len("wheel_momenta", wheel_momenta.len())?;
+
+        self.times_s.push(t_s);
+        self.q_true_bi.push(q_true);
+        self.q_ref_bi.push(reference.q_ri);
+        self.omega_true_b_rad_s.push(omega_true);
+        self.omega_ref_b_rad_s.push(reference.omega_ref_b_rad_s);
+        self.torque_cmd_b_nm.push([0.0; 3]);
+        self.torque_achieved_b_nm.push([0.0; 3]);
+        self.wheel_momentum_nms.extend_from_slice(wheel_momenta);
+        self.wheel_torque_nm.resize(self.wheel_count, 0.0);
+        Ok(())
+    }
+
     /// Finish recording and produce the validated telemetry view.
     pub(crate) fn finish(self) -> LeibnizResult<AdcsTelemetryView> {
         let view = AdcsTelemetryView {
@@ -413,6 +451,52 @@ mod tests {
                 .record_tick(0.0, QUAT_IDENTITY, [0.0; 3], &momenta(0), &bad_tick)
                 .is_err(),
             "short command vector must be rejected",
+        );
+    }
+
+    #[test]
+    fn zero_tick_terminal_records_zero_command_channels() {
+        // A terminal outcome latched at the start epoch (K4): the FSW never
+        // ticked, so the single terminal row carries zero command channels
+        // and the supplied reference.
+        let mut recorder = AocsTelemetryRecorder::new(WHEEL_COUNT, 1);
+        let reference = terminal_reference(0);
+        recorder
+            .record_terminal_without_ticks(0.0, QUAT_IDENTITY, [0.0; 3], &momenta(0), &reference)
+            .expect("zero-tick terminal records");
+        let view = recorder.finish().expect("finish validates the view");
+        assert_eq!(view.len(), 1);
+        assert_eq!(view.q_ref_bi[0], reference.q_ri);
+        assert_eq!(view.omega_ref_b_rad_s[0], reference.omega_ref_b_rad_s);
+        assert_eq!(view.torque_cmd_b_nm[0], [0.0; 3]);
+        assert_eq!(view.torque_achieved_b_nm[0], [0.0; 3]);
+        for w in 0..WHEEL_COUNT {
+            assert_eq!(view.wheel_torque_at(0, w), 0.0, "no command was issued");
+            assert_eq!(
+                view.wheel_momentum_at(0, w).to_bits(),
+                momenta(0)[w].to_bits(),
+                "the terminal momentum is the fresh truth sample",
+            );
+        }
+    }
+
+    #[test]
+    fn zero_tick_terminal_is_rejected_once_a_tick_was_recorded() {
+        let mut recorder = AocsTelemetryRecorder::new(WHEEL_COUNT, 2);
+        recorder
+            .record_tick(0.0, QUAT_IDENTITY, [0.0; 3], &momenta(0), &tick_output(0))
+            .expect("tick records");
+        assert!(
+            recorder
+                .record_terminal_without_ticks(
+                    1.0,
+                    QUAT_IDENTITY,
+                    [0.0; 3],
+                    &momenta(1),
+                    &terminal_reference(1),
+                )
+                .is_err(),
+            "a ticked run must repeat its live hold via record_terminal",
         );
     }
 }

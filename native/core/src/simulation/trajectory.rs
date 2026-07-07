@@ -13,11 +13,12 @@ use super::{
     ComponentClockRequirement, ComponentCommandOutputs, ComponentObjectStateRole,
     LaneDynamicsModel, SpacecraftComponentBlueprint,
     kernel::{
-        ComponentCadence, ComponentContract, ComponentKind, ObjectStateStore, SimulationComponent,
-        SimulationPhase, SimulationTickContext, StateChannel, StateUnitOfWork,
+        ComponentCadence, ComponentContract, ComponentKind, CrossObjectStateRead, ObjectStateStore,
+        SimulationComponent, SimulationPhase, SimulationTickContext, StateChannel, StateUnitOfWork,
         clock::ClockPlan,
         dynamics::{ObjectStateRead, should_publish_object_state},
     },
+    rpo::RpoDynamicsSafetyArming,
 };
 use crate::{
     dynamics::{
@@ -25,8 +26,13 @@ use crate::{
         dynamics::ModelSpec,
         maneuvers::types::ManeuverPlan,
         propagation::{
-            PropagationLaneRuntime, PropagationOptions, PropagationRequest, PropagationService,
-            PropagationTickInterval, PropagationTickSample,
+            ArmedTickEventSource, EventOptions, PropagationLaneRuntime, PropagationOptions,
+            PropagationRequest, PropagationService, PropagationTickInterval, PropagationTickSample,
+        },
+        rpo::{
+            PreparedSafetyCondition, RelativeState, SafetyMonitor, ScriptedAttitudeMode,
+            TargetAttitudeSource, TargetEphemeris, TrajectoryTargetEphemeris,
+            events::{SAFETY_EVENT_GTOL, SAFETY_EVENT_XTOL_S, build_safety_event_fn},
         },
     },
     environment::magnetics::MagneticFieldConfig,
@@ -37,6 +43,7 @@ use crate::{
     runtime::{
         context::Context,
         errors::{LeibnizError, LeibnizResult},
+        rigid_body_layout::RigidBodyLayout,
         state_layout::StateLayout,
         units::GravParam,
         validation::{Validatable, Validated},
@@ -102,6 +109,18 @@ impl SpacecraftComponentBlueprint for TrajectoryComponentConfig {
 pub(in crate::simulation) struct TrajectoryCommandBindings {
     pub(in crate::simulation) actuator_source: Option<String>,
     pub(in crate::simulation) translational_source: Option<String>,
+    /// K4: whether the lane's command source may legitimately STOP publishing
+    /// mid-span (an RPO FSW latching a terminal outcome — capture, budget
+    /// abort, safety Terminate/Abort routing — advances no further ticks).
+    /// When set, a STALE command sample means "the FSW has stopped": the
+    /// dynamics coasts the remainder of the span holding the last actuator
+    /// commands and applies no further impulses, instead of hard-erroring.
+    /// A MISSING sample means the FSW latched its terminal outcome AT tick 0
+    /// (e.g. a Terminate-policy safety condition or a capture criterion
+    /// already satisfied at the start epoch) and never published any command:
+    /// the whole span coasts command-free. Only on lanes whose source cannot
+    /// stop is a MISSING sample a wiring bug.
+    pub(in crate::simulation) command_source_may_stop: bool,
 }
 
 impl TrajectoryCommandBindings {
@@ -126,6 +145,9 @@ pub(in crate::simulation) struct TrajectoryPrepareParams {
     pub(in crate::simulation) truth_magnetic_field: Option<MagneticFieldConfig>,
     pub(in crate::simulation) sub_cadence_multiplicity: u32,
     pub(in crate::simulation) command_bindings: TrajectoryCommandBindings,
+    /// Safety-event arming contract handed down by the lane's RPO component
+    /// (K4): `(arming source component id, arming)`. Live-input mode only.
+    pub(in crate::simulation) safety_arming: Option<(String, RpoDynamicsSafetyArming)>,
 }
 
 /// Per-tick execution mode selected at prepare time.
@@ -141,6 +163,26 @@ enum TrajectoryRunMode {
     CommandFree { dt_s: f64 },
 }
 
+/// Prepared safety-event arming state for one live-input dynamics lane (K4).
+///
+/// Built once at prepare time from the RPO blueprint's
+/// [`RpoDynamicsSafetyArming`]; per tick the FSW's `EventArmingSample` selects
+/// the armed subset of `armable`.
+#[derive(Debug)]
+struct TrajectorySafetyArming {
+    /// Component id of the FSW component publishing per-tick arming samples.
+    arming_source: String,
+    /// Target lane whose Trajectory channel supplies the ephemeris.
+    target_object_id: String,
+    /// Prepared armable conditions `(condition index, prepared)` —
+    /// Abort/Terminate policies only (mirrors `SafetyMonitor::armed_snapshot`).
+    armable: Vec<(usize, PreparedSafetyCondition)>,
+    /// Frozen condition ids by condition index.
+    condition_ids: Vec<String>,
+    /// Coupled rigid-body layout of this lane's flat truth state.
+    layout: RigidBodyLayout,
+}
+
 pub(in crate::simulation) struct TrajectoryComponent {
     contract: ComponentContract,
     runtime: Option<PropagationLaneRuntime>,
@@ -148,6 +190,50 @@ pub(in crate::simulation) struct TrajectoryComponent {
     t_start_s: f64,
     sub_cadence_multiplicity: u32,
     command_bindings: TrajectoryCommandBindings,
+    safety_arming: Option<TrajectorySafetyArming>,
+}
+
+/// Prepare the lane's safety-event arming state (K4), rejecting arming on
+/// lanes that cannot host it (no live command inputs, or a truth state
+/// without a coupled rigid-body layout carrying the chaser `r`, `v` blocks).
+fn prepare_safety_arming(
+    request: Option<(String, RpoDynamicsSafetyArming)>,
+    has_live_inputs: bool,
+    initial_state: &SpacecraftState,
+) -> LeibnizResult<Option<TrajectorySafetyArming>> {
+    let Some((arming_source, arming)) = request else {
+        return Ok(None);
+    };
+    if !has_live_inputs {
+        return Err(LeibnizError::validation(
+            "dynamics safety arming requires a live-input dynamics lane driven by an FSW \
+             component publishing per-tick commands",
+        ));
+    }
+    let StateLayout::RigidBody(layout) = initial_state.state_layout() else {
+        return Err(LeibnizError::validation(
+            "dynamics safety arming requires a coupled RigidBody initial state carrying the \
+             chaser translational blocks",
+        ));
+    };
+    if !layout.coupled() {
+        return Err(LeibnizError::validation(
+            "dynamics safety arming requires a coupled RigidBody initial state; attitude-only \
+             layouts carry no translational safety margins",
+        ));
+    }
+    let monitor = SafetyMonitor::new(&arming.safety)?;
+    let armable = monitor.armed_snapshot();
+    let condition_ids = (0..arming.safety.conditions.len())
+        .map(|index| monitor.condition_id(index))
+        .collect();
+    Ok(Some(TrajectorySafetyArming {
+        arming_source,
+        target_object_id: arming.target_object_id,
+        armable,
+        condition_ids,
+        layout,
+    }))
 }
 
 impl TrajectoryComponent {
@@ -168,9 +254,11 @@ impl TrajectoryComponent {
             truth_magnetic_field,
             sub_cadence_multiplicity,
             command_bindings,
+            safety_arming,
         } = params;
 
         let has_live_inputs = command_bindings.has_live_inputs();
+        let safety_arming = prepare_safety_arming(safety_arming, has_live_inputs, &initial_state)?;
         let rigid_body = build_rigid_body_spec(
             &model,
             &spacecraft,
@@ -252,6 +340,16 @@ impl TrajectoryComponent {
             // whether a latest-available Trajectory read is tick-0 safe.
             contract = contract.with_tick_zero_trajectory_seed();
         }
+        if let Some(arming) = &safety_arming {
+            // The armed-margin event samples the target lane's latest dense
+            // interval; the target is command-free/tick-0-seeded
+            // (compile-enforced, see the interval-visibility fork), so its
+            // latest interval covers [t_k, t_{k+1}] at every phase of tick k.
+            contract = contract.with_cross_object_reads(vec![CrossObjectStateRead::new(
+                arming.target_object_id.clone(),
+                StateChannel::Trajectory,
+            )]);
+        }
         Ok(Self {
             contract,
             runtime: Some(runtime),
@@ -259,6 +357,7 @@ impl TrajectoryComponent {
             t_start_s: clock.t_start_s(),
             sub_cadence_multiplicity,
             command_bindings,
+            safety_arming,
         })
     }
 
@@ -375,51 +474,85 @@ impl TrajectoryComponent {
             }
         }
         if let Some(source) = self.command_bindings.actuator_source.clone() {
-            let command = context
+            match context
                 .local_state()
                 .latest_actuator_command_sample(&source)
-                .ok_or_else(|| {
-                    LeibnizError::runtime(format!(
-                        "trajectory component '{}' requires actuator command sample from '{}' at tick {} (t={} s)",
-                        self.contract.id(), source, tick.index, tick.time_s
-                    ))
-                })?;
-            if (command.time_s - tick.time_s).abs() > ClockPlan::ENDPOINT_TOL_S {
-                return Err(LeibnizError::runtime(format!(
-                    "trajectory component '{}' actuator command from '{}' is stale at tick {}: command time {} s, tick time {} s",
-                    self.contract.id(),
-                    source,
-                    tick.index,
-                    command.time_s,
-                    tick.time_s
-                )));
+            {
+                None => {
+                    if !self.command_bindings.command_source_may_stop {
+                        return Err(LeibnizError::runtime(format!(
+                            "trajectory component '{}' requires actuator command sample from '{}' at tick {} (t={} s)",
+                            self.contract.id(),
+                            source,
+                            tick.index,
+                            tick.time_s
+                        )));
+                    }
+                    // The FSW latched its terminal outcome AT tick 0 (before
+                    // ever publishing a command) and stopped: the span coasts
+                    // command-free (see TrajectoryCommandBindings).
+                }
+                Some(command)
+                    if (command.time_s - tick.time_s).abs() > ClockPlan::ENDPOINT_TOL_S =>
+                {
+                    if !self.command_bindings.command_source_may_stop {
+                        return Err(LeibnizError::runtime(format!(
+                            "trajectory component '{}' actuator command from '{}' is stale at tick {}: command time {} s, tick time {} s",
+                            self.contract.id(),
+                            source,
+                            tick.index,
+                            command.time_s,
+                            tick.time_s
+                        )));
+                    }
+                    // The FSW latched a terminal outcome and stopped
+                    // commanding: hold the previous tick's actuator commands
+                    // for the rest of the span (see TrajectoryCommandBindings).
+                }
+                Some(command) => {
+                    let commands = command.commands.clone();
+                    self.runtime_mut()?.set_held_attitude_commands(commands)?;
+                }
             }
-            let commands = command.commands.clone();
-            self.runtime_mut()?.set_held_attitude_commands(commands)?;
         }
         if let Some(source) = self.command_bindings.translational_source.clone() {
-            let command = context
+            match context
                 .local_state()
                 .latest_translational_command_sample(&source)
-                .ok_or_else(|| {
-                    LeibnizError::runtime(format!(
-                        "trajectory component '{}' requires translational command sample from '{}' at tick {} (t={} s)",
-                        self.contract.id(), source, tick.index, tick.time_s
-                    ))
-                })?;
-            if (command.time_s - tick.time_s).abs() > ClockPlan::ENDPOINT_TOL_S {
-                return Err(LeibnizError::runtime(format!(
-                    "trajectory component '{}' translational command from '{}' is stale at tick {}: command time {} s, tick time {} s",
-                    self.contract.id(),
-                    source,
-                    tick.index,
-                    command.time_s,
-                    tick.time_s
-                )));
-            }
-            if let Some(delta_v_km_s) = command.resolved_delta_v_inertial_km_s {
-                self.runtime_mut()?
-                    .apply_inertial_delta_v(tick.time_s, delta_v_km_s)?;
+            {
+                None => {
+                    if !self.command_bindings.command_source_may_stop {
+                        return Err(LeibnizError::runtime(format!(
+                            "trajectory component '{}' requires translational command sample from '{}' at tick {} (t={} s)",
+                            self.contract.id(),
+                            source,
+                            tick.index,
+                            tick.time_s
+                        )));
+                    }
+                    // Stopped-at-tick-0 FSW: no impulse was ever staged.
+                }
+                Some(command)
+                    if (command.time_s - tick.time_s).abs() > ClockPlan::ENDPOINT_TOL_S =>
+                {
+                    if !self.command_bindings.command_source_may_stop {
+                        return Err(LeibnizError::runtime(format!(
+                            "trajectory component '{}' translational command from '{}' is stale at tick {}: command time {} s, tick time {} s",
+                            self.contract.id(),
+                            source,
+                            tick.index,
+                            command.time_s,
+                            tick.time_s
+                        )));
+                    }
+                    // Stopped FSW: a stale impulse must NOT be re-applied.
+                }
+                Some(command) => {
+                    if let Some(delta_v_km_s) = command.resolved_delta_v_inertial_km_s {
+                        self.runtime_mut()?
+                            .apply_inertial_delta_v(tick.time_s, delta_v_km_s)?;
+                    }
+                }
             }
         }
         let interval_end_s = {
@@ -427,13 +560,122 @@ impl TrajectoryComponent {
             let runtime = self.runtime_mut()?;
             next_tick_time_s.min(runtime.t_end_s())
         };
-        if let Some(interval) = self.runtime_mut()?.advance_interval_to(interval_end_s)? {
+        let staged_interval = match self.armed_tick_handler(context, interval_end_s)? {
+            Some(mut handler) => {
+                let interval = self
+                    .runtime_mut()?
+                    .advance_interval_to_armed(interval_end_s, &mut handler)?;
+                // The dynamics NEVER terminates the run and never applies
+                // policies — it only locates and records; the FSW observes
+                // the LocatedEventSamples at the next tick boundary (or at
+                // finalize for final-tick events) and dispatches
+                // Terminate/Abort.
+                for hit in handler.into_hits() {
+                    writes.put_located_event_sample(
+                        tick.index,
+                        hit.time_s,
+                        hit.condition_index,
+                        hit.condition_id,
+                        hit.margin,
+                        hit.state_flat,
+                    );
+                }
+                interval
+            }
+            None => self.runtime_mut()?.advance_interval_to(interval_end_s)?,
+        };
+        if let Some(interval) = staged_interval {
             self.stage_interval(writes, interval)?;
         }
         if let Some(sample) = self.runtime_mut()?.advance_to(interval_end_s)? {
             self.stage_sample(context.local_state(), writes, sample)?;
         }
         Ok(())
+    }
+
+    /// Build the per-tick armed-event handler when this live-input tick has a
+    /// live armed safety set (K4).
+    ///
+    /// Returns `None` (integrate event-free) when the lane has no safety
+    /// arming, when the FSW's `EventArmingSample` is MISSING or STALE (the FSW
+    /// has stopped — a latched terminal outcome no longer publishes arming
+    /// samples), or when the armed index set is empty.
+    fn armed_tick_handler(
+        &self,
+        context: SimulationTickContext<'_>,
+        interval_end_s: f64,
+    ) -> LeibnizResult<Option<ArmedSafetyTickHandler>> {
+        let Some(arming) = &self.safety_arming else {
+            return Ok(None);
+        };
+        let tick = context.tick();
+        let Some(sample) = context
+            .local_state()
+            .latest_event_arming_sample(&arming.arming_source)
+        else {
+            return Ok(None);
+        };
+        if (sample.time_s - tick.time_s).abs() > ClockPlan::ENDPOINT_TOL_S {
+            return Ok(None);
+        }
+        let armed: Vec<(usize, PreparedSafetyCondition)> = arming
+            .armable
+            .iter()
+            .filter(|(index, _)| sample.armed_indices.contains(index))
+            .cloned()
+            .collect();
+        if armed.is_empty() {
+            return Ok(None);
+        }
+        let target_state = context
+            .simulation_state()
+            .object_state(&arming.target_object_id)
+            .ok_or_else(|| {
+                LeibnizError::runtime(format!(
+                    "trajectory component '{}' safety-arming target object '{}' was absent from the simulation snapshot",
+                    self.contract.id(),
+                    arming.target_object_id
+                ))
+            })?;
+        let interval = target_state.latest_trajectory_interval().ok_or_else(|| {
+            LeibnizError::runtime(format!(
+                "trajectory component '{}' requires target object '{}' trajectory interval at tick {} (t={} s)",
+                self.contract.id(),
+                arming.target_object_id,
+                tick.index,
+                tick.time_s
+            ))
+        })?;
+        // The target lane is command-free/tick-0-seeded (compile-enforced),
+        // so its latest interval covers [t_k, t_{k+1}] at every phase of
+        // tick k.
+        if tick.time_s < interval.start_time_s - ClockPlan::ENDPOINT_TOL_S
+            || interval_end_s > interval.end_time_s + ClockPlan::ENDPOINT_TOL_S
+        {
+            return Err(LeibnizError::runtime(format!(
+                "trajectory component '{}' safety-arming target interval [{}, {}] s does not cover tick {} segment [{}, {}] s",
+                self.contract.id(),
+                interval.start_time_s,
+                interval.end_time_s,
+                tick.index,
+                tick.time_s,
+                interval_end_s
+            )));
+        }
+        // Any scripted attitude source works here: only `state_at` is
+        // consumed by the translational safety margins.
+        let ephemeris = TrajectoryTargetEphemeris::new(
+            Arc::clone(&interval.trajectory),
+            TargetAttitudeSource::Scripted(ScriptedAttitudeMode::LvlhHold),
+            None,
+        )?;
+        Ok(Some(ArmedSafetyTickHandler {
+            armed,
+            condition_ids: arming.condition_ids.clone(),
+            ephemeris,
+            layout: arming.layout,
+            hits: Vec::new(),
+        }))
     }
 
     fn tick_command_free(
@@ -464,6 +706,96 @@ impl TrajectoryComponent {
             self.stage_interval(writes, interval)?;
         }
         Ok(())
+    }
+}
+
+/// One sub-tick safety hit located during a tick coast; staged as a
+/// `LocatedEventSample` after the coast completes.
+struct LocatedTickHit {
+    time_s: f64,
+    condition_index: usize,
+    condition_id: String,
+    margin: f64,
+    state_flat: Vec<f64>,
+}
+
+/// Per-tick armed-event source implementing the frozen RPO safety-event
+/// semantics over the lane coast (ported from the retired RPO armed-segment
+/// stepping path): the min armed positive-safe margin is the
+/// terminal falling event; each refined hit is identified by argmin margin,
+/// recorded, and disarmed for the remainder of the tick (frozen stitching
+/// rule).
+struct ArmedSafetyTickHandler {
+    armed: Vec<(usize, PreparedSafetyCondition)>,
+    condition_ids: Vec<String>,
+    ephemeris: TrajectoryTargetEphemeris,
+    layout: RigidBodyLayout,
+    hits: Vec<LocatedTickHit>,
+}
+
+impl ArmedSafetyTickHandler {
+    fn into_hits(self) -> Vec<LocatedTickHit> {
+        self.hits
+    }
+}
+
+impl ArmedTickEventSource for ArmedSafetyTickHandler {
+    fn options(&self) -> EventOptions {
+        // Frozen safety-event numerics (M10, re-frozen for K4): terminal
+        // falling crossing refined to SAFETY_EVENT_XTOL_S / SAFETY_EVENT_GTOL.
+        EventOptions {
+            direction: -1,
+            terminal: true,
+            xtol: SAFETY_EVENT_XTOL_S,
+            gtol: SAFETY_EVENT_GTOL,
+        }
+    }
+
+    fn margin(&mut self, t: f64, y: &[f64]) -> LeibnizResult<f64> {
+        // Frozen evaluator: the min positive-safe margin over the armed
+        // subset on the truth relative state (`build_safety_event_fn`).
+        (build_safety_event_fn(self.armed.clone(), &self.ephemeris, self.layout))(t, y)
+    }
+
+    fn on_event(&mut self, t_e: f64, y_e: &[f64]) -> LeibnizResult<bool> {
+        // Frozen argmin block: identify the fired condition as the argmin
+        // margin over the armed subset at (t_e, y_e).
+        let (target_r_e, target_v_e) = self.ephemeris.state_at(t_e)?;
+        let rel_e = RelativeState::compute_translational(
+            target_r_e,
+            target_v_e,
+            [y_e[0], y_e[1], y_e[2]],
+            [y_e[3], y_e[4], y_e[5]],
+        )?;
+        let (fired_index, fired_margin) = self
+            .armed
+            .iter()
+            .map(|(index, prepared)| (*index, prepared.margin(&rel_e)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .ok_or_else(|| {
+                // Unreachable: a hit implies a nonempty armed set.
+                LeibnizError::validation("armed safety event hit with an empty armed set")
+            })?;
+        let condition_id = self
+            .condition_ids
+            .get(fired_index)
+            .cloned()
+            .ok_or_else(|| {
+                LeibnizError::validation(format!(
+                    "armed safety event fired unknown condition index {fired_index}"
+                ))
+            })?;
+        self.hits.push(LocatedTickHit {
+            time_s: t_e,
+            condition_index: fired_index,
+            condition_id,
+            margin: fired_margin,
+            state_flat: y_e.to_vec(),
+        });
+        // Frozen stitching rule: the fired condition is disarmed for the
+        // remainder of this tick; the FSW re-arms (or latches) at k+1.
+        self.armed.retain(|(index, _)| *index != fired_index);
+        Ok(!self.armed.is_empty())
     }
 }
 
@@ -608,5 +940,271 @@ impl SimulationComponent for TrajectoryComponent {
         writes.put_provider_cache_stats(response.provider_cache_stats);
         writes.put_egm_cache_stats(response.egm_cache_stats);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        dynamics::{
+            dynamics::context::UnitSystem,
+            rpo::{KeepOutZoneShape, SafetyConditionSpec, SafetyConfig, ViolationPolicy},
+            trajectory::{Trajectory, TrajectoryMetadata},
+        },
+        environment::frames::Frame,
+        mission::spacecraft::{FrameSpec, TimeTag},
+    };
+
+    const MU_EARTH_KM3_S2: f64 = 398600.4418;
+    const R_KM: f64 = 7000.0;
+
+    /// Analytic circular orbit in the inertial x-y plane.
+    fn circular_state(t: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        let n = (MU_EARTH_KM3_S2 / (R_KM * R_KM * R_KM)).sqrt();
+        let v_c = (MU_EARTH_KM3_S2 / R_KM).sqrt();
+        let (s, c) = (n * t).sin_cos();
+        let r = [R_KM * c, R_KM * s, 0.0];
+        let v = [-v_c * s, v_c * c, 0.0];
+        let a = [
+            -MU_EARTH_KM3_S2 / (R_KM * R_KM * R_KM) * r[0],
+            -MU_EARTH_KM3_S2 / (R_KM * R_KM * R_KM) * r[1],
+            0.0,
+        ];
+        (r, v, a)
+    }
+
+    fn circular_target_ephemeris() -> TrajectoryTargetEphemeris {
+        let step_s = 10.0;
+        let duration_s = 120.0;
+        let n_points = (duration_s / step_s) as usize + 1;
+        let times: Vec<f64> = (0..n_points).map(|i| i as f64 * step_s).collect();
+        let mut states = Vec::with_capacity(6 * n_points);
+        let mut derivs = Vec::with_capacity(6 * n_points);
+        for &t in &times {
+            let (r, v, a) = circular_state(t);
+            states.extend_from_slice(&r);
+            states.extend_from_slice(&v);
+            derivs.extend_from_slice(&v);
+            derivs.extend_from_slice(&a);
+        }
+        let trajectory = Trajectory::new(
+            times,
+            states,
+            6,
+            Frame::body_j2000("earth"),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: None,
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 0,
+                rejected_steps: 0,
+            },
+            Some(derivs),
+        )
+        .expect("circular test trajectory builds");
+        TrajectoryTargetEphemeris::new(
+            Arc::new(trajectory),
+            TargetAttitudeSource::Scripted(ScriptedAttitudeMode::LvlhHold),
+            None,
+        )
+        .expect("target ephemeris builds")
+    }
+
+    fn koz_safety() -> SafetyConfig {
+        SafetyConfig {
+            conditions: vec![
+                SafetyConditionSpec::KeepOutZone {
+                    shape: KeepOutZoneShape::Sphere { radius_km: 0.05 },
+                    policy: ViolationPolicy::Abort,
+                },
+                SafetyConditionSpec::KeepOutZone {
+                    shape: KeepOutZoneShape::Sphere { radius_km: 0.10 },
+                    policy: ViolationPolicy::Terminate,
+                },
+                SafetyConditionSpec::KeepOutZone {
+                    shape: KeepOutZoneShape::Sphere { radius_km: 0.02 },
+                    policy: ViolationPolicy::Log,
+                },
+            ],
+            passive_abort: None,
+        }
+    }
+
+    fn coupled_layout() -> RigidBodyLayout {
+        RigidBodyLayout::new(true, false, 0, 0).expect("coupled layout builds")
+    }
+
+    /// Chaser flat state offset from the target by `offset_km` along +z at `t`.
+    fn chaser_state_at(t: f64, offset_km: f64, layout: RigidBodyLayout) -> Vec<f64> {
+        let (r, v, _) = circular_state(t);
+        let mut y = vec![0.0; layout.dim()];
+        y[0..3].copy_from_slice(&[r[0], r[1], r[2] + offset_km]);
+        y[3..6].copy_from_slice(&v);
+        // Identity quaternion, zero rates.
+        y[layout.quat_offset()] = 1.0;
+        y
+    }
+
+    fn armed_handler() -> ArmedSafetyTickHandler {
+        let safety = koz_safety();
+        let monitor = SafetyMonitor::new(&safety).expect("monitor builds");
+        let armable = monitor.armed_snapshot();
+        assert_eq!(
+            armable.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            vec![0, 1],
+            "only Abort/Terminate conditions arm"
+        );
+        let condition_ids = (0..safety.conditions.len())
+            .map(|index| monitor.condition_id(index))
+            .collect();
+        ArmedSafetyTickHandler {
+            armed: armable,
+            condition_ids,
+            ephemeris: circular_target_ephemeris(),
+            layout: coupled_layout(),
+            hits: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn armed_handler_uses_frozen_safety_event_options() {
+        let handler = armed_handler();
+        let options = handler.options();
+        assert_eq!(options.direction, -1, "violations are falling crossings");
+        assert!(options.terminal, "armed safety events are terminal");
+        assert_eq!(options.xtol, SAFETY_EVENT_XTOL_S);
+        assert_eq!(options.gtol, SAFETY_EVENT_GTOL);
+    }
+
+    #[test]
+    fn armed_handler_margin_is_min_armed_positive_safe_margin() {
+        let mut handler = armed_handler();
+        let layout = coupled_layout();
+        // 60 m from the target: koz[0] (50 m) margin +10 m, koz[1] (100 m)
+        // margin -40 m; the Log-policy koz[2] is NOT armed.
+        let y = chaser_state_at(30.0, 0.06, layout);
+        let margin = handler.margin(30.0, &y).expect("margin evaluates");
+        assert!(
+            (margin - (0.06 - 0.10)).abs() < 1.0e-9,
+            "min armed margin should be koz[1]'s -0.04 km, got {margin}"
+        );
+        // Far away: both margins positive, min is the larger-radius KOZ.
+        let y_far = chaser_state_at(30.0, 1.0, layout);
+        let margin_far = handler.margin(30.0, &y_far).expect("margin evaluates");
+        assert!(
+            (margin_far - (1.0 - 0.10)).abs() < 1.0e-9,
+            "unexpected far margin {margin_far}"
+        );
+    }
+
+    #[test]
+    fn armed_handler_on_event_argmins_records_and_disarms_per_hit() {
+        let mut handler = armed_handler();
+        let layout = coupled_layout();
+
+        // First hit at 60 m: argmin over {koz[0]: +0.01, koz[1]: -0.04} fires
+        // koz[1]; the armed set keeps koz[0], so the tick stays armed.
+        let y_first = chaser_state_at(20.0, 0.06, layout);
+        let rearmed = handler
+            .on_event(20.0, &y_first)
+            .expect("first hit dispatches");
+        assert!(rearmed, "koz[0] must stay armed after koz[1] fires");
+
+        // Second hit at 30 m: only koz[0] remains armed (margin -0.02); after
+        // it fires the armed set is exhausted (frozen stitching rule).
+        let y_second = chaser_state_at(40.0, 0.03, layout);
+        let rearmed = handler
+            .on_event(40.0, &y_second)
+            .expect("second hit dispatches");
+        assert!(!rearmed, "armed set must be exhausted after both hits");
+
+        let hits = handler.into_hits();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].condition_index, 1);
+        assert_eq!(hits[0].condition_id, "koz[1]");
+        assert!((hits[0].time_s - 20.0).abs() < 1.0e-12);
+        assert!((hits[0].margin - (0.06 - 0.10)).abs() < 1.0e-9);
+        assert_eq!(hits[0].state_flat, y_first);
+        assert_eq!(hits[1].condition_index, 0);
+        assert_eq!(hits[1].condition_id, "koz[0]");
+        assert!((hits[1].margin - (0.03 - 0.05)).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn prepare_safety_arming_gates_lane_shape() {
+        let arming = || {
+            (
+                "rpo".to_string(),
+                RpoDynamicsSafetyArming {
+                    target_object_id: "target".to_string(),
+                    safety: koz_safety(),
+                },
+            )
+        };
+        let coupled_state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            coupled_layout(),
+            Some(([R_KM, 0.0, 0.0], [0.0, 7.5, 0.0])),
+            None,
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("coupled state builds");
+
+        // No arming request: transparent no-op.
+        assert!(
+            prepare_safety_arming(None, true, &coupled_state)
+                .expect("no-op")
+                .is_none()
+        );
+
+        // Arming without live command inputs is rejected.
+        let err = prepare_safety_arming(Some(arming()), false, &coupled_state)
+            .expect_err("command-free lanes cannot arm safety events");
+        assert!(
+            err.to_string().contains("live-input"),
+            "unexpected error: {err}"
+        );
+
+        // Arming on a translational-only state is rejected.
+        let translational = SpacecraftState::translational(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            [R_KM, 0.0, 0.0],
+            [0.0, 7.5, 0.0],
+        )
+        .expect("translational state builds");
+        let err = prepare_safety_arming(Some(arming()), true, &translational)
+            .expect_err("translational states carry no rigid-body layout");
+        assert!(
+            err.to_string().contains("coupled RigidBody"),
+            "unexpected error: {err}"
+        );
+
+        // Coupled rigid-body live-input lane: arming is prepared with the
+        // armable subset and frozen condition ids.
+        let prepared = prepare_safety_arming(Some(arming()), true, &coupled_state)
+            .expect("arming prepares")
+            .expect("arming present");
+        assert_eq!(prepared.arming_source, "rpo");
+        assert_eq!(prepared.target_object_id, "target");
+        assert_eq!(
+            prepared
+                .armable
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert_eq!(
+            prepared.condition_ids,
+            vec!["koz[0]", "koz[1]", "koz[2]"],
+            "condition ids are indexed over the FULL condition list"
+        );
+        assert!(prepared.layout.coupled());
     }
 }

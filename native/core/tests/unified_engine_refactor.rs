@@ -10,10 +10,11 @@ use native_core::{
         maneuvers::types::{ImpulsiveBurnSpec, ManeuverCommand, ManeuverPlan},
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
         rpo::{
-            RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
-            RpoComponentRunRequest, RpoComponentRunResponse, RpoExitRule, RpoPhaseSpec,
-            RpoRunOutcome, RpoTargetAttitudeConfig, RpoTargetConfig, SafetyConfig,
-            ScriptedAttitudeMode, TranslationalCommand, TranslationalGuidanceConfig,
+            KeepOutZoneShape, RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig,
+            RpoChaserConfig, RpoComponentRunRequest, RpoComponentRunResponse, RpoExitRule,
+            RpoPhaseSpec, RpoRunOutcome, RpoTargetAttitudeConfig, RpoTargetConfig,
+            SafetyConditionSpec, SafetyConfig, ScriptedAttitudeMode, TranslationalCommand,
+            TranslationalGuidanceConfig, ViolationPolicy,
         },
     },
     environment::{bodies::BodyRegistry, spice::SpiceBackend},
@@ -30,9 +31,9 @@ use native_core::{
         validation::Validated,
     },
     simulation::{
-        AdcsSpacecraftConfig, ComponentObjectStateRole, RpoSpacecraftConfig, RpoTargetSource,
-        SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationRun, SimulationSpec,
-        SpacecraftComponentSpec, StateChannel,
+        AdcsSpacecraftConfig, ComponentObjectStateRole, LaneDynamicsSpec, RpoSpacecraftConfig,
+        RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationRun,
+        SimulationSpec, SpacecraftComponentSpec, StateChannel,
     },
 };
 
@@ -485,10 +486,23 @@ fn adcs_spacecraft_config(
     })
 }
 
+/// Chaser lane dynamics for the RPO fixtures (K4): the coupled two-body base
+/// plus the gravity-gradient truth torque that used to live on the (now
+/// deleted) `RpoSpacecraftConfig.torques` field.
+fn rpo_chaser_dynamics() -> LaneDynamicsSpec {
+    LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2).with_torques(vec![
+        TorqueModelConfig::GravityGradient {
+            mu_km3_s2: MU_EARTH_KM3_S2,
+        },
+    ])
+}
+
 fn spacecraft_sourced_rpo_config(
     target_id: &str,
     tick_count: usize,
 ) -> LeibnizResult<RpoSpacecraftConfig> {
+    // K4: chaser truth torques and the truth magnetic field moved off the RPO
+    // component config onto the lane dynamics spec (`rpo_chaser_dynamics`).
     Ok(RpoSpacecraftConfig {
         target: RpoTargetSource::Object {
             object_id: SimulatedObjectId::new(target_id)?,
@@ -498,9 +512,6 @@ fn spacecraft_sourced_rpo_config(
             )),
             docking_port_name: None,
         },
-        torques: vec![TorqueModelConfig::GravityGradient {
-            mu_km3_s2: MU_EARTH_KM3_S2,
-        }],
         phases: vec![rpo_phase()],
         abort: RpoAbortPolicy::default(),
         navigation: RelativeNavConfig::Truth,
@@ -512,7 +523,6 @@ fn spacecraft_sourced_rpo_config(
         integrator: RpoComponentRunRequest::default_integrator(),
         estimator: EstimatorConfig::PerfectNav,
         environment: AocsEnvironmentSpec::default(),
-        truth_magnetic_field: None,
         controller: ControllerConfig::QuaternionFeedbackPd {
             gains: PdGains {
                 kp_nm_per_rad: [0.02, 0.02, 0.016],
@@ -546,6 +556,28 @@ fn spacecraft_sourced_rpo_chaser_with_config(
     config: RpoSpacecraftConfig,
     include_trajectory: bool,
 ) -> LeibnizResult<SimulatedSpacecraft> {
+    let mut components = Vec::new();
+    if include_trajectory {
+        components.push(trajectory_component()?);
+    }
+    components.push(SpacecraftComponentSpec::rpo("rpo", config.into())?);
+    let chaser = rpo_chaser_lane(id, components)?;
+    if include_trajectory {
+        // The explicit trajectory component owns the lane truth.
+        Ok(chaser)
+    } else {
+        // K4: the RPO component owns no object-state authority, so a chaser
+        // lane without a trajectory component REQUIRES explicit lane dynamics.
+        chaser.with_dynamics(rpo_chaser_dynamics())
+    }
+}
+
+/// Bare chaser lane builder (no dynamics attached): shared by the standard
+/// fixtures above and the K4 no-truth-writer rejection test.
+fn rpo_chaser_lane(
+    id: &str,
+    components: Vec<SpacecraftComponentSpec>,
+) -> LeibnizResult<SimulatedSpacecraft> {
     let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
     let spacecraft = Spacecraft::new(physical)?.with_attitude(rpo_attitude_subsystem()?)?;
     let target_speed_km_s = (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt();
@@ -563,11 +595,6 @@ fn spacecraft_sourced_rpo_chaser_with_config(
         vec![0.0; 3],
         Vec::new(),
     )?;
-    let mut components = Vec::new();
-    if include_trajectory {
-        components.push(trajectory_component()?);
-    }
-    components.push(SpacecraftComponentSpec::rpo("rpo", config.into())?);
 
     SimulatedSpacecraft::new(SimulatedObjectId::new(id)?, spacecraft, state, components)
 }
@@ -630,36 +657,17 @@ fn mixed_chaser_trajectory_rpo_impulsive_spec() -> LeibnizResult<Validated<Simul
 }
 
 fn mixed_chaser_trajectory_two_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
-    let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
-    let spacecraft = Spacecraft::new(physical)?.with_attitude(rpo_attitude_subsystem()?)?;
-    let target_speed_km_s = (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt();
-    let mean_motion_rad_s = target_speed_km_s / RPO_TARGET_RADIUS_KM;
-    let chaser_position_km = [RPO_TARGET_RADIUS_KM, -0.5, 0.0];
-    let chaser_velocity_km_s = [0.5 * mean_motion_rad_s, target_speed_km_s, 0.0];
-    let state = SpacecraftState::rigid_body(
-        TimeTag::EphemerisTime(0.0),
-        FrameSpec::physical("J2000"),
-        RigidBodyLayout::new(true, false, 3, 0)?,
-        Some((chaser_position_km, chaser_velocity_km_s)),
-        None,
-        QUAT_IDENTITY,
-        [0.0; 3],
-        vec![0.0; 3],
-        Vec::new(),
-    )?;
     SimulationSpec::new(
         earth_two_body_scenario()?,
         vec![
             simulated_spacecraft_with_components(
                 "target",
                 RPO_TARGET_RADIUS_KM,
-                target_speed_km_s,
+                (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
                 vec![trajectory_component()?],
             )?,
-            SimulatedSpacecraft::new(
-                SimulatedObjectId::new("sat-rpo")?,
-                spacecraft,
-                state,
+            rpo_chaser_lane(
+                "sat-rpo",
                 vec![
                     trajectory_component()?,
                     SpacecraftComponentSpec::rpo(
@@ -671,6 +679,31 @@ fn mixed_chaser_trajectory_two_rpo_spec() -> LeibnizResult<Validated<SimulationS
                         spacecraft_sourced_rpo_config("target", 30)?.into(),
                     )?,
                 ],
+            )?,
+        ],
+        propagation_options()?,
+    )
+}
+
+fn rpo_chaser_without_any_truth_writer_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    // K4: an RPO chaser lane with NEITHER lane dynamics NOR a trajectory
+    // component has no object-state authority (the pre-K4 InternalFallback,
+    // where the RPO component privately integrated the chaser, is deleted).
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            simulated_spacecraft_with_components(
+                "target",
+                RPO_TARGET_RADIUS_KM,
+                (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
+                vec![trajectory_component()?],
+            )?,
+            rpo_chaser_lane(
+                "sat-rpo",
+                vec![SpacecraftComponentSpec::rpo(
+                    "rpo",
+                    spacecraft_sourced_rpo_config("target", 30)?.into(),
+                )?],
             )?,
         ],
         propagation_options()?,
@@ -789,14 +822,12 @@ fn component_specs_expose_generic_authority_and_command_capabilities() -> Leibni
         trajectory.object_state_role(),
         ComponentObjectStateRole::Primary
     );
-    // K3: the ADCS component no longer owns any object-state authority — its
-    // truth comes from the lane dynamics (or an explicit trajectory
-    // component). RPO fallback authority survives until the K4 cutover.
+    // K3/K4: neither the ADCS nor the RPO component owns any object-state
+    // authority — lane truth comes from the lane dynamics (or an explicit
+    // trajectory component). InternalFallback no longer exists on any
+    // blueprint.
     assert_eq!(adcs.object_state_role(), ComponentObjectStateRole::None);
-    assert_eq!(
-        rpo.object_state_role(),
-        ComponentObjectStateRole::InternalFallback
-    );
+    assert_eq!(rpo.object_state_role(), ComponentObjectStateRole::None);
     assert!(!trajectory.command_outputs().publishes_actuator());
     assert!(adcs.command_outputs().publishes_actuator());
     assert!(!adcs.command_outputs().publishes_translational());
@@ -1092,12 +1123,35 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
     let rpo_run = sequential
         .spacecraft_by_id("sat-rpo")
         .expect("sat-rpo result should be addressable by id");
+    // K4: the chaser lane carries explicit two-body lane dynamics — the single
+    // truth writer — so the lane publishes a trajectory like any dynamics lane
+    // (pre-K4 the RPO InternalFallback owned truth and no trajectory existed).
     assert!(
-        rpo_run.trajectory().is_none(),
-        "object-sourced RPO chaser should not need a duplicate trajectory component"
+        rpo_run.trajectory().is_some(),
+        "the chaser lane dynamics must publish the lane trajectory"
     );
     assert_eq!(rpo_run.object_state_samples().len(), 31);
     assert_eq!(rpo_run.object_state_samples()[0].time_s, 0.0);
+    // Every tick-produced object-state record is provenanced to the
+    // synthesized dynamics component; the RPO component never writes
+    // ObjectState (K4 single-truth). The t0 record is the compile-time
+    // kernel seed (provenance "kernel", no tick index) on every lane.
+    for meta in rpo_run
+        .state_record_index()
+        .into_iter()
+        .filter(|meta| meta.channel() == StateChannel::ObjectState)
+    {
+        let expected = if meta.provenance().tick_index.is_some() {
+            "trajectory"
+        } else {
+            "kernel"
+        };
+        assert_eq!(
+            meta.provenance().component_id.as_str(),
+            expected,
+            "chaser object-state truth must come from the dynamics component"
+        );
+    }
     assert_eq!(
         rpo_run
             .latest_object_state()
@@ -1116,9 +1170,12 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
     let rpo_state_samples = rpo_run
         .state()
         .component_state_samples(StateChannel::RelativeMotion, "rpo");
+    // K4: the pure-FSW RPO runtime stages its RelativeMotion state at the tick
+    // it READS (t_k), matching the previously object-state-driven form (the
+    // fallback used to publish post-integration states at t_k+1).
     assert_eq!(rpo_state_samples.len(), 30);
-    assert_eq!(rpo_state_samples[0].sample_index, 1);
-    assert_eq!(rpo_state_samples[0].time_s, RPO_CONTROL_DT_S);
+    assert_eq!(rpo_state_samples[0].sample_index, 0);
+    assert_eq!(rpo_state_samples[0].time_s, 0.0);
     let rpo_translational_commands = rpo_run.translational_command_samples("rpo");
     assert_eq!(rpo_translational_commands.len(), 30);
     assert_eq!(rpo_translational_commands[0].component_id.as_str(), "rpo");
@@ -1203,9 +1260,11 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
     let rpo_run = run
         .spacecraft_by_id("sat-rpo")
         .expect("sat-rpo result should be addressable by id");
+    // K4: the canonical chaser lane owns truth through explicit lane dynamics
+    // and therefore publishes a trajectory (no separate trajectory COMPONENT).
     assert!(
-        rpo_run.trajectory().is_none(),
-        "canonical RPO chaser does not need a separate trajectory component"
+        rpo_run.trajectory().is_some(),
+        "the chaser lane dynamics must publish the lane trajectory"
     );
     assert_eq!(rpo_run.object_state_samples().len(), 31);
     let rpo = rpo_run
@@ -1227,9 +1286,43 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
     let rpo_state_samples = rpo_run
         .state()
         .component_state_samples(StateChannel::RelativeMotion, "rpo");
+    // K4: RelativeMotion states are staged at the read tick t_k (see the
+    // mixed-orbit test above for the rationale).
     assert_eq!(rpo_state_samples.len(), 30);
-    assert_eq!(rpo_state_samples[0].sample_index, 1);
-    assert_eq!(rpo_state_samples[0].time_s, RPO_CONTROL_DT_S);
+    assert_eq!(rpo_state_samples[0].sample_index, 0);
+    assert_eq!(rpo_state_samples[0].time_s, 0.0);
+    Ok(())
+}
+
+#[test]
+fn run_rejects_rpo_chaser_lane_without_dynamics_or_trajectory() -> LeibnizResult<()> {
+    // K4 flip: pre-K4 an RPO chaser without a trajectory component fell back
+    // to the RPO component's private truth integration (InternalFallback).
+    // Post-K4 the RPO component owns no object-state authority, so a chaser
+    // lane with neither lane dynamics nor a trajectory component is rejected
+    // at compile.
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let result = SimulationKernel::run(rpo_chaser_without_any_truth_writer_spec()?, ctx, Some(1));
+    let Err(err) = result else {
+        panic!("an RPO chaser lane without any truth writer must be rejected");
+    };
+
+    let message = err.to_string();
+    assert!(
+        message.contains("no object-state authority"),
+        "error should name the missing object-state authority: {err}"
+    );
+    assert!(
+        message.contains("sat-rpo"),
+        "error should name the truth-less chaser lane: {err}"
+    );
+    assert!(
+        message.contains("dynamics"),
+        "error should guide the user to attach lane dynamics: {err}"
+    );
     Ok(())
 }
 
@@ -1422,6 +1515,85 @@ fn spacecraft_sourced_rpo_consumes_target_trajectory_intervals_at_runtime() -> L
     assert!(
         position_delta > 1.0e-4 || velocity_delta > 1.0e-4,
         "RPO telemetry must reflect the maneuvered target lane; position_delta={position_delta}, velocity_delta={velocity_delta}",
+    );
+    Ok(())
+}
+
+/// A Terminate-policy keep-out zone LARGER than the chaser's start range
+/// (0.5 km): the safety boundary step at `t_0` already violates, so the RPO
+/// FSW latches its terminal outcome AT tick 0 and never publishes a command
+/// sample.
+fn tick_zero_terminate_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    let mut rpo_config = spacecraft_sourced_rpo_config("target", 30)?;
+    rpo_config.safety = SafetyConfig {
+        conditions: vec![SafetyConditionSpec::KeepOutZone {
+            shape: KeepOutZoneShape::Sphere { radius_km: 1.0 },
+            policy: ViolationPolicy::Terminate,
+        }],
+        passive_abort: None,
+    };
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            simulated_spacecraft_with_components(
+                "target",
+                RPO_TARGET_RADIUS_KM,
+                (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
+                vec![trajectory_component()?],
+            )?,
+            spacecraft_sourced_rpo_chaser_with_config("sat-rpo", rpo_config, false)?,
+        ],
+        propagation_options()?,
+    )
+}
+
+#[test]
+fn terminal_outcome_latched_at_tick_zero_completes_with_a_command_free_coast() -> LeibnizResult<()>
+{
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    // K4 review finding 1: a MISSING command sample on a lane whose source
+    // may stop is a legitimate "FSW stopped at the start epoch", not a
+    // wiring bug — the run must complete instead of hard-erroring from the
+    // dynamics lane.
+    let run = SimulationKernel::run(tick_zero_terminate_rpo_spec()?, ctx, Some(1))?;
+    let rpo_run = run
+        .spacecraft_by_id("sat-rpo")
+        .expect("sat-rpo result should be addressable by id");
+
+    // The FSW never staged a command; the lane dynamics coasted the whole
+    // span command-free and still published full-span truth.
+    assert!(rpo_run.actuator_command_samples("rpo").is_empty());
+    assert!(rpo_run.translational_command_samples("rpo").is_empty());
+    assert_eq!(rpo_run.object_state_samples().len(), 31);
+
+    let rpo = rpo_run
+        .component_payload::<RpoComponentRunResponse>("rpo")
+        .expect("sat-rpo should carry RPO output");
+    assert_eq!(
+        rpo.outcome,
+        RpoRunOutcome::KozViolation {
+            condition_id: "koz[0]".to_string(),
+            t_violation_s: 0.0,
+        }
+    );
+    assert_eq!(rpo.t_final_s, 0.0);
+    assert_eq!(rpo.total_dv_km_s, 0.0);
+    assert!(rpo.burns.is_empty());
+    // Exactly one telemetry row: the terminal sample at the start epoch,
+    // with zero command channels (the FSW never commanded).
+    assert_eq!(rpo.telemetry.times_s, vec![0.0]);
+    assert_eq!(rpo.adcs.times_s, vec![0.0]);
+    assert_eq!(rpo.adcs.torque_cmd_b_nm[0], [0.0; 3]);
+    // The boundary crossing at t_0 is on the safety-event record.
+    assert!(
+        rpo.safety_events
+            .iter()
+            .any(|event| event.condition_id == "koz[0]" && event.t_s == 0.0),
+        "expected a koz[0] safety event at t=0, got {:?}",
+        rpo.safety_events
     );
     Ok(())
 }

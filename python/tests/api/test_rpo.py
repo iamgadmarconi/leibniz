@@ -1,19 +1,14 @@
-"""RPO Python facade tests after unifying execution under Simulation."""
+"""RPO Python facade tests for the K4 FSW-only component spec."""
 
 from __future__ import annotations
-
-import math
 
 import pytest
 
 from leibniz.api import RpoResult, RpoComponentSpec
 from leibniz.api.adcs import (
-    AttitudeSubsystem,
     LvlhHold,
-    MassProperties,
     Pd,
     PerfectNav,
-    ReactionWheel,
 )
 from leibniz.api.mission.rpo import (
     ElapsedInPhase,
@@ -23,7 +18,6 @@ from leibniz.api.mission.rpo import (
 )
 
 MU_KM3_S2 = 398600.4418
-R_TARGET_KM = 7000.0
 CONTROL_DT_S = 2.0
 TICK_COUNT = 40
 SEED = 7
@@ -32,42 +26,10 @@ KP = [0.02, 0.02, 0.016]
 KD = [0.4, 0.4, 0.32]
 
 
-def build_attitude() -> AttitudeSubsystem:
-    return AttitudeSubsystem(
-        mass_properties=MassProperties(
-            inertia_b_kg_m2=[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
-        ),
-        reaction_wheels=[
-            ReactionWheel("rw-x", [1.0, 0.0, 0.0], 0.2, 50.0, 0.05),
-            ReactionWheel("rw-y", [0.0, 1.0, 0.0], 0.2, 50.0, 0.05),
-            ReactionWheel("rw-z", [0.0, 0.0, 1.0], 0.2, 50.0, 0.05),
-        ],
-    )
-
-
 def build_sim() -> RpoComponentSpec:
     return (
         RpoComponentSpec()
-        .spacecraft(
-            mass_kg=500.0,
-            area_m2=10.0,
-            cd=2.2,
-            cr=1.2,
-            attitude=build_attitude(),
-        )
-        .initial_state(
-            r0_lvlh_km=HOLD_LVLH_KM,
-            v0_lvlh_km_s=[0.0, 0.0, 0.0],
-            q0_bi=[1.0, 0.0, 0.0, 0.0],
-            omega0_b_rad_s=[0.0, 0.0, 0.0],
-        )
-        .target(
-            mu_km3_s2=MU_KM3_S2,
-            r0_km=[R_TARGET_KM, 0.0, 0.0],
-            v0_km_s=[0.0, math.sqrt(MU_KM3_S2 / R_TARGET_KM), 0.0],
-            attitude=TargetLvlhHold(),
-        )
-        .torques([{"type": "gravity_gradient", "mu_km3_s2": MU_KM3_S2}])
+        .target(mu_km3_s2=MU_KM3_S2, attitude=TargetLvlhHold())
         .fsw(
             control_dt_s=CONTROL_DT_S,
             estimator=PerfectNav(),
@@ -86,50 +48,85 @@ def build_sim() -> RpoComponentSpec:
     )
 
 
-def test_spec_builder_emits_frozen_rpo_blocks() -> None:
-    spec = build_sim().to_spec_dict(tick_count=TICK_COUNT, seed=SEED)
+def test_spec_builder_emits_frozen_rpo_component_blocks() -> None:
+    spec = build_sim().to_component_spec_dict(tick_count=TICK_COUNT, seed=SEED)
 
     assert set(spec) == {"target", "chaser", "phases", "run"}
-    assert spec["run"] == {"t_start_s": 0.0, "tick_count": TICK_COUNT, "seed": SEED}
+    assert spec["target"] == {
+        "object_id": "target",
+        "mu_km3_s2": MU_KM3_S2,
+        "attitude": {"type": "lvlh_hold"},
+    }
+    # K4: the chaser block is FSW-only — truth (spacecraft hardware, initial
+    # state, torques, truth magnetic field, mass carriage) is a lane property.
+    assert set(spec["chaser"]) == {"environment", "fsw"}
+    assert "spacecraft" not in spec["chaser"]
+    assert "initial_state" not in spec["chaser"]
+    assert "torques" not in spec["chaser"]
+    assert "truth_magnetic_field" not in spec["chaser"]
     assert spec["chaser"]["fsw"]["controller"]["type"] == "pd"
     assert spec["phases"][0]["name"] == "vbar-hold"
     assert spec["phases"][0]["attitude"]["type"] == "lvlh_hold"
+    assert spec["run"] == {"tick_count": TICK_COUNT, "seed": SEED}
 
 
 def test_time_span_materializes_run_block_for_unified_simulation() -> None:
-    spec = build_sim().to_spec_dict(time_span=(10.0, 70.0), seed=12)
+    spec = build_sim().to_component_spec_dict(time_span=(10.0, 70.0), seed=12)
 
-    assert spec["run"]["t_start_s"] == 10.0
+    assert "t_start_s" not in spec["run"]
     assert spec["run"]["tick_count"] == 30
     assert spec["run"]["seed"] == 12
 
 
-def test_component_spec_uses_object_target_and_parent_chaser_state() -> None:
+def test_component_spec_uses_object_target() -> None:
     spec = build_sim().to_component_spec_dict(
         time_span=(10.0, 70.0),
         seed=12,
         target_object_id="target-sat",
     )
 
-    assert set(spec) == {"target", "chaser", "phases", "run"}
     assert spec["target"]["object_id"] == "target-sat"
     assert "r0_km" not in spec["target"]
     assert "v0_km_s" not in spec["target"]
-    assert "spacecraft" not in spec["chaser"]
-    assert "initial_state" not in spec["chaser"]
-    assert "t_start_s" not in spec["run"]
-    assert spec["run"]["tick_count"] == 30
-    assert spec["run"]["seed"] == 12
+    assert "port" not in spec["target"]
 
 
-def test_to_spec_dict_requires_tick_count_or_time_span() -> None:
+def test_target_docking_port_is_a_name_resolved_on_the_target_object() -> None:
+    spec = (
+        build_sim()
+        .target(
+            mu_km3_s2=MU_KM3_S2,
+            attitude=TargetLvlhHold(),
+            docking_port_name="port-a",
+        )
+        .to_component_spec_dict(tick_count=TICK_COUNT, seed=SEED)
+    )
+
+    assert spec["target"]["docking_port_name"] == "port-a"
+
+
+def test_to_component_spec_dict_requires_tick_count_or_time_span() -> None:
     with pytest.raises(ValueError, match="tick_count or time_span"):
-        build_sim().to_spec_dict()
+        build_sim().to_component_spec_dict()
 
 
 def test_missing_blocks_raise_value_error() -> None:
     with pytest.raises(ValueError, match="missing required blocks"):
-        RpoComponentSpec().to_spec_dict(tick_count=1)
+        RpoComponentSpec().to_component_spec_dict(tick_count=1)
+
+
+def test_removed_chaser_truth_builder_surface_is_absent() -> None:
+    # K4: chaser truth (hardware, initial state, torques, truth magnetic
+    # field, mass carriage) moved to the parent Spacecraft / SpacecraftState /
+    # lane dynamics; the builder surface no longer exists.
+    for removed in (
+        "spacecraft",
+        "initial_state",
+        "torques",
+        "truth_magnetic_field",
+        "to_spec_dict",
+    ):
+        assert not hasattr(RpoComponentSpec, removed), removed
 
 
 def test_direct_rpo_runner_python_export_is_absent() -> None:

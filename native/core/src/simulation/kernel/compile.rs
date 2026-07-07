@@ -19,7 +19,6 @@ use super::{
         ComponentCadence, ComponentContract, ComponentKind, SimulationComponent, StateChannel,
         StateReadTiming,
     },
-    dynamics::ComponentTruthSource,
     lane::SpacecraftLane,
     state::ObjectStateStore,
     unit_of_work::StateUnitOfWork,
@@ -41,7 +40,7 @@ use crate::{
         SpacecraftComponentSpec,
         adcs::AdcsComponent,
         lane_dynamics::LaneDynamicsSpec,
-        rpo::RpoComponent,
+        rpo::{RpoComponent, RpoDynamicsSafetyArming},
         trajectory::{
             TrajectoryCommandBindings, TrajectoryComponent, TrajectoryComponentConfig,
             TrajectoryPrepareParams,
@@ -109,25 +108,21 @@ impl KernelCompiler {
 }
 
 /// Resolved object-state authority for one spacecraft lane.
+// K4: `component_truth_source` was deleted with the fallback advance path;
+// the `InternalComponent` payload is only reported in diagnostics until K5
+// deletes the whole authority machinery.
 #[derive(Debug, Clone)]
 enum ObjectTruthAuthority {
     Trajectory,
-    InternalComponent { component_id: String },
+    #[allow(dead_code)]
+    InternalComponent {
+        component_id: String,
+    },
 }
 
 impl ObjectTruthAuthority {
     fn has_trajectory_component(&self) -> bool {
         matches!(self, Self::Trajectory)
-    }
-
-    fn component_truth_source(&self, component_id: &str) -> ComponentTruthSource {
-        match self {
-            Self::Trajectory => ComponentTruthSource::ObjectState,
-            Self::InternalComponent {
-                component_id: authority,
-            } if authority == component_id => ComponentTruthSource::InternalPropagation,
-            Self::InternalComponent { .. } => ComponentTruthSource::ObjectState,
-        }
     }
 }
 
@@ -228,6 +223,7 @@ impl<'a> ChannelRegistry<'a> {
         Ok(TrajectoryCommandBindings {
             actuator_source,
             translational_source,
+            command_source_may_stop: false,
         })
     }
 
@@ -315,7 +311,6 @@ struct ComponentBuildRequest<'a> {
     initial_state: &'a SpacecraftState,
     catalog: &'a ObjectSourceCatalog,
     clock: &'a ClockPlan,
-    truth_source: ComponentTruthSource,
     /// Lane dynamics spec attached to this object, when present; the ADCS factory
     /// extracts the attitude-only reference-orbit decode context from it.
     dynamics: Option<&'a LaneDynamicsSpec>,
@@ -410,7 +405,6 @@ fn build_rpo_component_runtime(
         request.initial_state,
         request.catalog,
         request.clock,
-        request.truth_source,
     )
     .map(|component| Box::new(component) as Box<dyn SimulationComponent>)
 }
@@ -451,8 +445,23 @@ impl SpacecraftLane {
             registry.object_truth_authority()?
         };
         let has_trajectory_component = truth_authority.has_trajectory_component();
-        let trajectory_command_bindings =
+        let mut trajectory_command_bindings =
             registry.trajectory_command_bindings(has_trajectory_component)?;
+        // K4: an RPO FSW may legitimately stop commanding mid-span after
+        // latching a terminal outcome (capture, budget abort, safety
+        // dispatch); the lane dynamics then coasts holding the last commands
+        // instead of hard-erroring on the stale sample.
+        trajectory_command_bindings.command_source_may_stop =
+            component_specs.iter().any(|component| {
+                component
+                    .blueprint()
+                    .downcast_ref::<RpoComponentConfig>()
+                    .is_some()
+            });
+        // K4: at most one RPO component hands its armed safety conditions to
+        // the lane dynamics; collected before any component build so the
+        // duplication rejection is deterministic and early.
+        let safety_arming = collect_rpo_safety_arming(&id, &component_specs)?;
 
         // Build every non-dynamics component first so the synthesized dynamics
         // component can observe sibling contracts (declared interior
@@ -465,7 +474,6 @@ impl SpacecraftLane {
                 continue;
             }
             let (component_id, blueprint) = component_spec.into_parts();
-            let truth_source = truth_authority.component_truth_source(component_id.as_str());
             let request = ComponentBuildRequest {
                 component_id: component_id.as_str(),
                 blueprint: blueprint.as_ref(),
@@ -473,7 +481,6 @@ impl SpacecraftLane {
                 initial_state: &initial_state,
                 catalog,
                 clock,
-                truth_source,
                 dynamics: dynamics.as_ref(),
             };
             components.push(runtime_registry.build(&request)?);
@@ -518,6 +525,7 @@ impl SpacecraftLane {
                 explicit_trajectory_spec.as_ref(),
                 trajectory_command_bindings,
                 sub_cadence_multiplicity,
+                safety_arming,
             )?;
             components.push(dynamics_component);
         }
@@ -545,6 +553,37 @@ impl SpacecraftLane {
             state,
         })
     }
+}
+
+/// Collect the lane's single RPO safety-arming contract (K4).
+///
+/// At most one RPO component per lane may hand its armed safety conditions to
+/// the lane dynamics; two arming requests are rejected naming the lane. Runs
+/// over the raw component specs BEFORE any component runtime is built so the
+/// rejection is deterministic and early.
+fn collect_rpo_safety_arming(
+    id: &SimulatedObjectId,
+    component_specs: &[SpacecraftComponentSpec],
+) -> LeibnizResult<Option<(String, RpoDynamicsSafetyArming)>> {
+    let mut collected: Option<(String, RpoDynamicsSafetyArming)> = None;
+    for component in component_specs {
+        let Some(config) = component.blueprint().downcast_ref::<RpoComponentConfig>() else {
+            continue;
+        };
+        let Some(arming) = config.dynamics_safety_arming() else {
+            continue;
+        };
+        if let Some((existing, _)) = &collected {
+            return Err(LeibnizError::validation(format!(
+                "simulation spacecraft '{}' has multiple RPO components ('{}', '{}') requesting dynamics safety arming; a lane's dynamics accepts a single arming source",
+                id.as_str(),
+                existing,
+                component.id()
+            )));
+        }
+        collected = Some((component.id().to_string(), arming));
+    }
+    Ok(collected)
 }
 
 /// Fold declared sibling sub-cadences into one interval multiplicity via the
@@ -591,6 +630,7 @@ fn build_dynamics_component(
     explicit_trajectory_spec: Option<&SpacecraftComponentSpec>,
     command_bindings: TrajectoryCommandBindings,
     sub_cadence_multiplicity: u32,
+    safety_arming: Option<(String, RpoDynamicsSafetyArming)>,
 ) -> LeibnizResult<Box<dyn SimulationComponent>> {
     let (component_id, model, maneuver_plan, torques, truth_magnetic_field) = match dynamics {
         Some(spec) => (
@@ -641,6 +681,7 @@ fn build_dynamics_component(
             truth_magnetic_field,
             sub_cadence_multiplicity,
             command_bindings,
+            safety_arming,
         },
         clock,
         ctx,
@@ -1196,8 +1237,10 @@ mod tests {
 
     #[test]
     fn compile_rejects_lane_with_no_object_state_authority() {
-        // LiveCommandComponentConfig declares ComponentObjectStateRole::None,
-        // so a lane with only this component and no dynamics has no truth writer.
+        // LiveCommandComponentConfig declares ComponentObjectStateRole::None
+        // with translational+actuator command outputs — exactly the K4 RPO
+        // component shape — so a lane with only this component and no lane
+        // dynamics has no truth writer and must be rejected.
         let component = SpacecraftComponentSpec::new("cmd-only", LiveCommandComponentConfig)
             .expect("live-command component should validate");
         let spec = SimulationSpec::new(
@@ -1221,6 +1264,98 @@ mod tests {
             msg.contains("sat-no-truth"),
             "error should name the offending lane: {msg}"
         );
+    }
+
+    // --- K4 RPO safety-arming collection -----------------------------------------
+
+    fn armed_rpo_component_config(target_id: &str) -> crate::simulation::RpoComponentConfig {
+        use crate::{
+            adcs::{
+                AocsComponentRunRequest, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
+                PdGains, WheelAllocatorConfig,
+            },
+            dynamics::rpo::{
+                KeepOutZoneShape, RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig,
+                RpoTargetAttitudeConfig, SafetyConditionSpec, SafetyConfig, ScriptedAttitudeMode,
+                ViolationPolicy,
+            },
+            simulation::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource},
+        };
+        RpoComponentConfig::from_spacecraft(RpoSpacecraftConfig {
+            target: RpoTargetSource::Object {
+                object_id: SimulatedObjectId::new(target_id).expect("target id should validate"),
+                mu_km3_s2: 398_600.441_8,
+                attitude: Some(RpoTargetAttitudeConfig::Scripted(
+                    ScriptedAttitudeMode::LvlhHold,
+                )),
+                docking_port_name: None,
+            },
+            phases: Vec::new(),
+            abort: RpoAbortPolicy::default(),
+            navigation: RelativeNavConfig::Truth,
+            safety: SafetyConfig {
+                conditions: vec![SafetyConditionSpec::KeepOutZone {
+                    shape: KeepOutZoneShape::Sphere { radius_km: 0.05 },
+                    policy: ViolationPolicy::Terminate,
+                }],
+                passive_abort: None,
+            },
+            docking: None,
+            burn_model: RpoBurnModelConfig::Impulsive,
+            control_dt_s: 1.0,
+            tick_count: 4,
+            integrator: AocsComponentRunRequest::default_integrator(),
+            estimator: EstimatorConfig::PerfectNav,
+            environment: AocsEnvironmentSpec::default(),
+            controller: ControllerConfig::QuaternionFeedbackPd {
+                gains: PdGains {
+                    kp_nm_per_rad: [0.02, 0.02, 0.016],
+                    kd_nms_per_rad: [0.4, 0.4, 0.32],
+                },
+            },
+            allocator: WheelAllocatorConfig {
+                null_space_unload_per_s: 0.0,
+            },
+            slew: None,
+            cmg_allocator: None,
+            momentum_manager: None,
+            seed: 7,
+        })
+    }
+
+    #[test]
+    fn collect_rpo_safety_arming_collects_the_single_arming_source() -> LeibnizResult<()> {
+        let id = SimulatedObjectId::new("chaser")?;
+        let specs = vec![
+            SpacecraftComponentSpec::new("cmd-only", LiveCommandComponentConfig)?,
+            SpacecraftComponentSpec::new("rpo", armed_rpo_component_config("rpo-target"))?,
+        ];
+        let (source, arming) = super::collect_rpo_safety_arming(&id, &specs)?
+            .expect("an armable RPO component must hand arming to the lane dynamics");
+        assert_eq!(source, "rpo");
+        assert_eq!(arming.target_object_id, "rpo-target");
+        Ok(())
+    }
+
+    #[test]
+    fn collect_rpo_safety_arming_rejects_two_arming_rpo_components() -> LeibnizResult<()> {
+        let id = SimulatedObjectId::new("chaser")?;
+        let specs = vec![
+            SpacecraftComponentSpec::new("rpo-a", armed_rpo_component_config("rpo-target"))?,
+            SpacecraftComponentSpec::new("rpo-b", armed_rpo_component_config("rpo-target"))?,
+        ];
+        let err = super::collect_rpo_safety_arming(&id, &specs)
+            .expect_err("two RPO arming sources on one lane must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("multiple RPO components") && msg.contains("chaser"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("rpo-a") && msg.contains("rpo-b"),
+            "error should name both arming sources: {msg}"
+        );
+        Ok(())
     }
 
     // --- Sub-cadence folding -------------------------------------------------

@@ -216,26 +216,12 @@ mod tests {
         adcs["run"]["tick_count"] = json!(3);
         let adcs_spacecraft = crate::operations::adcs::example_spacecraft();
 
+        // The embedded RPO component is FSW/guidance/safety-only; the chaser
+        // object carries hardware + coupled rigid-body initial state directly
+        // (the translational block realizes the example's 0.5 km v-bar LVLH
+        // offset from the `rpo-target` orbit in inertial axes) and its truth
+        // (two-body base + torques) rides on the lane `dynamics` block.
         let mut rpo = crate::operations::rpo::example();
-        rpo["target"] = json!({
-            "object_id": "rpo-target",
-            "mu_km3_s2": 398600.4418,
-            "attitude": { "type": "lvlh_hold" }
-        });
-        let rpo_spacecraft = rpo["chaser"]
-            .as_object_mut()
-            .expect("rpo chaser is object")
-            .remove("spacecraft")
-            .expect("rpo example chaser has spacecraft");
-        rpo["chaser"]
-            .as_object_mut()
-            .expect("rpo chaser is object")
-            .remove("initial_state")
-            .expect("rpo example chaser has initial_state");
-        rpo["run"]
-            .as_object_mut()
-            .expect("rpo run is object")
-            .remove("t_start_s");
         rpo["run"]["tick_count"] = json!(3);
 
         spec["spacecraft"] = json!([
@@ -257,20 +243,23 @@ mod tests {
             },
             {
                 "id": "rpo-chaser",
-                "spacecraft": rpo_spacecraft,
+                "spacecraft": adcs_spacecraft,
                 "initial_state": rigid_body_initial_state(
                     [7000.0, -0.5, 0.0],
                     [0.0, 7.546053, 0.0],
                     [0.0, 0.0, 0.0]
                 ),
                 "components": [
-                    { "type": "trajectory" },
                     { "type": "rpo", "spec": rpo }
-                ]
+                ],
+                "dynamics": {
+                    "model": { "type": "two_body", "mu_km3_s2": 398600.4418 },
+                    "torques": [ { "type": "gravity_gradient", "mu_km3_s2": 398600.4418 } ]
+                }
             },
             {
                 "id": "rpo-target",
-                "spacecraft": adcs_spacecraft.clone(),
+                "spacecraft": adcs_spacecraft,
                 "initial_state": translational_initial_state,
                 "components": [
                     { "type": "trajectory" }

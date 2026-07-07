@@ -30,11 +30,12 @@
 //! error. The truth field is a lane property (see `simulation/trajectory.rs`);
 //! the ADCS actuator suite carries no truth field.
 //!
-//! The event-free segment / integrator helpers ([`step_event_free_segment`],
-//! [`build_segment_t_eval`], [`decode_truth`], [`renormalize_quat_block`]) and
-//! the FSW-assembly helpers ([`build_allocator_chain`], [`build_fsw_pipeline`],
-//! [`record_nav_tick`], [`HeldCommands`]) remain crate-internal seams reused by
-//! the RPO component runtime.
+//! The segment-grid / truth-decode helpers ([`build_segment_t_eval`],
+//! [`decode_truth`], [`renormalize_quat_block`]) and the FSW-assembly helpers
+//! ([`build_allocator_chain`], [`build_fsw_pipeline`], [`record_nav_tick`])
+//! remain crate-internal seams reused by the RPO component runtime. (The K3
+//! private-truth stepping seams — `HeldCommands`, `step_event_free_segment` —
+//! were deleted in K4: no FSW runtime integrates truth anymore.)
 
 use nalgebra::{Cholesky, SMatrix, SVector};
 
@@ -62,17 +63,8 @@ use crate::{
         },
     },
     analysis::adcs::AdcsTelemetryView,
-    dynamics::{
-        attitude::{
-            ActuatorSuiteSpec,
-            commands::{ActuatorCommandSource, ActuatorCommands},
-            reference_orbit::ReferenceOrbit,
-            rigid_body::RigidBodyDynamics,
-            state,
-        },
-        integrators::IntegratorConfig,
-        maneuvers::segment::propagate_segment,
-        propagation::EventOptions,
+    dynamics::attitude::{
+        ActuatorSuiteSpec, commands::ActuatorCommands, reference_orbit::ReferenceOrbit, state,
     },
     math::numerics::{
         math::sub3,
@@ -112,28 +104,6 @@ pub struct AocsComponentRunResponse {
     /// row; covariance-family channels empty for estimators without a
     /// covariance (`PerfectNav`).
     pub nav: NavTelemetry,
-}
-
-/// Constant per-segment command source: one command set for ALL `t`, no
-/// discontinuities.
-///
-/// A constant source per segment IS the exact ZOH. The M3 endpoint-leakage
-/// hazard (see the `ZohCommandSchedule` module docs in
-/// `dynamics/attitude/commands.rs`: a raw right-continuous lookup hands the
-/// NEXT command to integrator stages evaluated exactly at a segment's
-/// closed right endpoint) cannot occur here, because the source never
-/// changes inside a segment — the RPO truth runtime swaps it only BETWEEN
-/// segments via `RigidBodyDynamics::set_command_source`.
-pub(crate) struct HeldCommands(pub(crate) ActuatorCommands);
-
-impl ActuatorCommandSource for HeldCommands {
-    fn commands_at(&self, _t: f64) -> Option<&ActuatorCommands> {
-        Some(&self.0)
-    }
-
-    fn discontinuity_times(&self) -> &[f64] {
-        &[]
-    }
 }
 
 /// Prepared (compiled) closed-loop ADCS component run. Internal representation
@@ -810,54 +780,6 @@ pub(crate) fn build_fsw_pipeline(
     )
 }
 
-/// One event-free truth segment step shared by both RPO event-free paths
-/// (Finding 3): propagate `state` over `t_eval`, guard the row count against
-/// the full sub-sample grid, decode every row AFTER the first into the next
-/// pending truths, and renormalize the quaternion block of the handoff (final)
-/// state in place — the frozen renormalize-between-segments hook. Returns the
-/// decoded pending truths and the renormalized handoff state.
-///
-/// Row-indexing contract (identical at every call site): an event-free
-/// segment must evaluate EXACTLY `t_eval.len()` rows, and the pending
-/// truths are rows `1..t_eval.len()` (the boundary at index 0 is the tick's
-/// own start, already consumed). The renormalization touches only the
-/// quaternion block, so translational-margin evaluators reading the handoff
-/// state see the same value whether or not the block was renormalized.
-pub(crate) fn step_event_free_segment(
-    dynamics: &RigidBodyDynamics,
-    state: &[f64],
-    t_eval: &[f64],
-    integrator: IntegratorConfig,
-    event_options: &EventOptions,
-    layout: RigidBodyLayout,
-    reference_orbit: Option<&ReferenceOrbit>,
-) -> LeibnizResult<(Vec<AttitudeTruth>, Vec<f64>)> {
-    let dim = layout.dim();
-    let segment = propagate_segment(dynamics, state, t_eval, integrator, None, event_options)?;
-    if segment.times.len() != t_eval.len() || segment.states_flat.len() != t_eval.len() * dim {
-        return Err(LeibnizError::validation(format!(
-            "closed-loop simulation: an event-free truth segment returned {} \
-             sample rows, expected {} (the full sub-sample grid must be \
-             evaluated)",
-            segment.times.len(),
-            t_eval.len(),
-        )));
-    }
-    let mut pending_truths = Vec::with_capacity(t_eval.len().saturating_sub(1));
-    for j in 1..t_eval.len() {
-        let row = &segment.states_flat[j * dim..(j + 1) * dim];
-        pending_truths.push(decode_truth(
-            layout,
-            row,
-            segment.times[j],
-            reference_orbit,
-        )?);
-    }
-    let mut final_state = segment.final_state;
-    renormalize_quat_block(&mut final_state, layout)?;
-    Ok((pending_truths, final_state))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,28 +869,6 @@ mod tests {
     /// momenta (10 entries).
     fn attitude_only_state0() -> Vec<f64> {
         vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    }
-
-    #[test]
-    fn held_commands_source_is_constant_for_all_times() {
-        let commands = ActuatorCommands {
-            wheel_torques_nm: vec![0.1, -0.2, 0.3],
-            mtq_dipoles_a_m2: Vec::new(),
-            rcs_throttles: Vec::new(),
-            cmg_gimbal_rates_rad_s: Vec::new(),
-        };
-        let source = HeldCommands(commands.clone());
-        for t in [-1.0e9, -1.0, 0.0, 1.0e-9, 42.0, 1.0e9] {
-            assert_eq!(
-                source.commands_at(t),
-                Some(&commands),
-                "held command must be active at t = {t}",
-            );
-        }
-        assert!(
-            source.discontinuity_times().is_empty(),
-            "a constant source has no discontinuities",
-        );
     }
 
     #[test]

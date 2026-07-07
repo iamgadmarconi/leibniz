@@ -25,6 +25,8 @@ const EVENT_QUANTITY: &str = "event";
 const MANEUVER_REPORT_QUANTITY: &str = "maneuver_report";
 const ACTUATOR_COMMAND_QUANTITY: &str = "actuator_command";
 const TRANSLATIONAL_COMMAND_QUANTITY: &str = "translational_command";
+const LOCATED_EVENT_QUANTITY: &str = "located_event";
+const EVENT_ARMING_QUANTITY: &str = "event_arming";
 const ACCEL_DIAGNOSTICS_QUANTITY: &str = "accel_diagnostics";
 const PROVIDER_CACHE_STATS_QUANTITY: &str = "provider_cache_stats";
 const EGM_CACHE_STATS_QUANTITY: &str = "egm_cache_stats";
@@ -204,6 +206,14 @@ impl StateKey {
         )
     }
 
+    pub(crate) fn located_event() -> Self {
+        Self::new(StateChannel::Events, LOCATED_EVENT_QUANTITY)
+    }
+
+    pub(crate) fn event_arming(component_id: impl Into<String>) -> Self {
+        Self::for_component(StateChannel::Actuation, component_id, EVENT_ARMING_QUANTITY)
+    }
+
     pub(crate) fn accel_diagnostics() -> Self {
         Self::new(StateChannel::Diagnostics, ACCEL_DIAGNOSTICS_QUANTITY)
     }
@@ -288,6 +298,37 @@ pub struct TranslationalCommandSample {
     /// when this command is intended to mutate the authoritative translational
     /// state at the command boundary.
     pub resolved_delta_v_inertial_km_s: Option<[f64; 3]>,
+}
+
+/// Sub-tick event located by a lane's dynamics component while integrating one
+/// control-tick interval; staged on StateChannel::Events. K4: RPO armed-safety
+/// crossings (frozen convention 6 — events are located by dynamics, FSW reacts
+/// at the next tick boundary).
+#[derive(Debug, Clone)]
+pub struct LocatedEventSample {
+    /// Tick k whose [t_k, t_{k+1}] segment located the event.
+    pub tick_index: usize,
+    /// Refined event time t_e, seconds.
+    pub time_s: f64,
+    /// Domain condition index (RPO safety-condition index).
+    pub event_index: usize,
+    /// Domain condition id (e.g. "koz[0]").
+    pub event_id: String,
+    /// Switching-function value (margin) at t_e.
+    pub value: f64,
+    /// Full lane state vector at t_e (raw, un-renormalized).
+    pub state_flat: Vec<f64>,
+}
+
+/// Per-tick event-arming declaration published by an FSW component on the
+/// Actuation channel: the set of safety-condition indices the lane dynamics
+/// must arm as in-segment events for this tick's integration.
+#[derive(Debug, Clone)]
+pub struct EventArmingSample {
+    pub source_component: String,
+    pub tick_index: usize,
+    pub time_s: f64,
+    pub armed_indices: Vec<usize>,
 }
 
 /// Component-owned state payload published during kernel execution.
@@ -588,12 +629,17 @@ impl StateRecordMetadata {
 pub struct ObjectStateStore {
     latest: BTreeMap<StateKey, StateRecord>,
     history: BTreeMap<StateKey, Vec<StateRecord>>,
+    /// Append-ordered dynamics-located event history, mirrored out of the
+    /// generic record history so consumers can keep a plain slice cursor and
+    /// so the full history survives the per-phase latest-value snapshot.
+    located_events: Vec<LocatedEventSample>,
 }
 
 /// Read-only latest-value snapshot for one object at a scheduler barrier.
 #[derive(Debug, Clone, Default)]
 pub struct ObjectStateSnapshot {
     latest: BTreeMap<StateKey, StateRecord>,
+    located_events: Vec<LocatedEventSample>,
 }
 
 /// Read-only latest-value snapshot for every object at one scheduler barrier.
@@ -744,6 +790,18 @@ impl ObjectStateStore {
             .collect()
     }
 
+    /// Append-ordered history of sub-tick events located by the lane
+    /// dynamics component (consumers keep their own cursor).
+    pub fn located_event_samples(&self) -> &[LocatedEventSample] {
+        &self.located_events
+    }
+
+    /// Latest per-tick event-arming declaration published by one component.
+    pub fn latest_event_arming_sample(&self, source_component: &str) -> Option<&EventArmingSample> {
+        self.latest(&StateKey::event_arming(source_component))
+            .and_then(StateRecord::payload::<EventArmingSample>)
+    }
+
     /// Recorded maneuver execution report.
     pub fn maneuver_report(&self) -> Option<&ManeuverExecutionReport> {
         self.latest(&StateKey::maneuver_report())
@@ -815,6 +873,7 @@ impl ObjectStateStore {
     pub(crate) fn snapshot_latest(&self) -> ObjectStateSnapshot {
         ObjectStateSnapshot {
             latest: self.latest.clone(),
+            located_events: self.located_events.clone(),
         }
     }
 
@@ -825,6 +884,11 @@ impl ObjectStateStore {
         provenance: StateProvenance,
     ) {
         let record = StateRecord { value, provenance };
+        if key == StateKey::located_event()
+            && let Some(sample) = record.payload::<LocatedEventSample>()
+        {
+            self.located_events.push(sample.clone());
+        }
         self.latest.insert(key.clone(), record.clone());
         self.history.entry(key).or_default().push(record);
     }
@@ -895,6 +959,18 @@ impl ObjectStateSnapshot {
     ) -> Option<&TranslationalCommandSample> {
         self.latest(&StateKey::translational_command(component_id))
             .and_then(StateRecord::payload::<TranslationalCommandSample>)
+    }
+
+    /// Append-ordered history of dynamics-located sub-tick events in this
+    /// barrier snapshot (consumers keep their own cursor).
+    pub fn located_event_samples(&self) -> &[LocatedEventSample] {
+        &self.located_events
+    }
+
+    /// Latest per-tick event-arming declaration in this barrier snapshot.
+    pub fn latest_event_arming_sample(&self, source_component: &str) -> Option<&EventArmingSample> {
+        self.latest(&StateKey::event_arming(source_component))
+            .and_then(StateRecord::payload::<EventArmingSample>)
     }
 
     /// Latest full trajectory in this barrier snapshot, when already finalized.

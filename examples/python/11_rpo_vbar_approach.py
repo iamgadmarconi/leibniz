@@ -110,22 +110,16 @@ phases = [
     ),
 ]
 
+# The K4 RPO component spec is FSW/guidance/safety-only: chaser hardware and
+# the absolute initial state live on the chaser Spacecraft/SpacecraftState
+# below, and the chaser truth (two-body base + torques) is a lane property
+# passed via add_spacecraft(dynamics=...).
 sim = (
     RpoComponentSpec()
-    .spacecraft(mass_kg=500.0, area_m2=10.0, cd=2.2, cr=1.2, attitude=attitude)
-    .initial_state(
-        r0_lvlh_km=[0.0, -2.0, 0.0],   # 2 km behind on the v-bar
-        v0_lvlh_km_s=[0.0, 0.0, 0.0],
-        q0_bi=[1.0, 0.0, 0.0, 0.0],
-        omega0_b_rad_s=[0.0, 0.0, 0.0],
-    )
     .target(
         mu_km3_s2=MU,
-        r0_km=[R_TARGET, 0.0, 0.0],
-        v0_km_s=[0.0, math.sqrt(MU / R_TARGET), 0.0],
         attitude=TargetLvlhHold(),
     )
-    .torques([{"type": "gravity_gradient", "mu_km3_s2": MU}])
     .fsw(
         control_dt_s=CONTROL_DT_S,
         estimator=PerfectNav(),
@@ -183,7 +177,13 @@ simulation.add_spacecraft(
             "spec_kwargs": {"seed": SEED, "target_object_id": "target"},
         }
     ],
-    propagate=False,
+    # Chaser truth is a lane property: a coupled two-body base at the frozen
+    # single mu plus the gravity-gradient disturbance torque.
+    dynamics={
+        "type": "two_body",
+        "mu_km3_s2": MU,
+        "torques": [{"type": "gravity_gradient", "mu_km3_s2": MU}],
+    },
 )
 run = simulation.run(
     time_span=(0.0, TICK_COUNT * CONTROL_DT_S),
