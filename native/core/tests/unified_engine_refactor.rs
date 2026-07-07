@@ -31,7 +31,7 @@ use native_core::{
         validation::Validated,
     },
     simulation::{
-        AdcsSpacecraftConfig, ComponentObjectStateRole, LaneDynamicsSpec, RpoSpacecraftConfig,
+        AdcsSpacecraftConfig, ComponentKind, LaneDynamicsSpec, RpoSpacecraftConfig,
         RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationRun,
         SimulationSpec, SpacecraftComponentSpec, StateChannel,
     },
@@ -687,8 +687,9 @@ fn mixed_chaser_trajectory_two_rpo_spec() -> LeibnizResult<Validated<SimulationS
 
 fn rpo_chaser_without_any_truth_writer_spec() -> LeibnizResult<Validated<SimulationSpec>> {
     // K4: an RPO chaser lane with NEITHER lane dynamics NOR a trajectory
-    // component has no object-state authority (the pre-K4 InternalFallback,
-    // where the RPO component privately integrated the chaser, is deleted).
+    // component has no object-state authority (the deleted pre-K4 fallback
+    // authority, where the RPO component privately integrated the chaser,
+    // no longer exists).
     SimulationSpec::new(
         earth_two_body_scenario()?,
         vec![
@@ -818,16 +819,12 @@ fn component_specs_expose_generic_authority_and_command_capabilities() -> Leibni
     let rpo =
         SpacecraftComponentSpec::rpo("rpo", spacecraft_sourced_rpo_config("target", 2)?.into())?;
 
-    assert_eq!(
-        trajectory.object_state_role(),
-        ComponentObjectStateRole::Primary
-    );
-    // K3/K4: neither the ADCS nor the RPO component owns any object-state
-    // authority — lane truth comes from the lane dynamics (or an explicit
-    // trajectory component). InternalFallback no longer exists on any
-    // blueprint.
-    assert_eq!(adcs.object_state_role(), ComponentObjectStateRole::None);
-    assert_eq!(rpo.object_state_role(), ComponentObjectStateRole::None);
+    assert_eq!(trajectory.kind(), ComponentKind::Trajectory);
+    // K5: kind Trajectory is the only truth-writer marker; ADCS and RPO are
+    // pure FSW strategies that never write ObjectState. The role enum and the
+    // fallback authority machinery are deleted.
+    assert_eq!(adcs.kind(), ComponentKind::Adcs);
+    assert_eq!(rpo.kind(), ComponentKind::Rpo);
     assert!(!trajectory.command_outputs().publishes_actuator());
     assert!(adcs.command_outputs().publishes_actuator());
     assert!(!adcs.command_outputs().publishes_translational());
@@ -1125,7 +1122,8 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
         .expect("sat-rpo result should be addressable by id");
     // K4: the chaser lane carries explicit two-body lane dynamics — the single
     // truth writer — so the lane publishes a trajectory like any dynamics lane
-    // (pre-K4 the RPO InternalFallback owned truth and no trajectory existed).
+    // (pre-K4 the RPO component privately owned chaser truth and no lane
+    // trajectory existed).
     assert!(
         rpo_run.trajectory().is_some(),
         "the chaser lane dynamics must publish the lane trajectory"
@@ -1297,7 +1295,8 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
 #[test]
 fn run_rejects_rpo_chaser_lane_without_dynamics_or_trajectory() -> LeibnizResult<()> {
     // K4 flip: pre-K4 an RPO chaser without a trajectory component fell back
-    // to the RPO component's private truth integration (InternalFallback).
+    // to the deleted pre-K4 fallback authority, where the RPO component
+    // privately integrated the chaser.
     // Post-K4 the RPO component owns no object-state authority, so a chaser
     // lane with neither lane dynamics nor a trajectory component is rejected
     // at compile.

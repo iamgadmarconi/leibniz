@@ -7,7 +7,6 @@
 pub mod clock;
 pub(crate) mod compile;
 pub mod component;
-pub(crate) mod dynamics;
 pub(crate) mod lane;
 pub(crate) mod scheduler;
 pub mod state;

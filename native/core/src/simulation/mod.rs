@@ -182,7 +182,7 @@ impl SimulatedSpacecraft {
             )));
         }
         let mut ids = HashSet::with_capacity(self.components.len());
-        let mut primary_object_state_authority_count = 0_usize;
+        let mut trajectory_component_count = 0_usize;
         for component in &self.components {
             component.validate()?;
             if !ids.insert(component.id()) {
@@ -192,13 +192,13 @@ impl SimulatedSpacecraft {
                     component.id()
                 )));
             }
-            if component.object_state_role() == ComponentObjectStateRole::Primary {
-                primary_object_state_authority_count += 1;
+            if component.kind() == ComponentKind::Trajectory {
+                trajectory_component_count += 1;
             }
         }
-        if primary_object_state_authority_count > 1 {
+        if trajectory_component_count > 1 {
             return Err(LeibnizError::validation(format!(
-                "simulation spacecraft '{}' accepts at most one primary object-state authority component, got {primary_object_state_authority_count}",
+                "simulation spacecraft '{}' accepts at most one trajectory (truth-writer) component, got {trajectory_component_count}",
                 self.id.as_str()
             )));
         }
@@ -257,17 +257,6 @@ impl SimulatedSpacecraft {
             self.dynamics,
         )
     }
-}
-
-/// Component role for producing authoritative object state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ComponentObjectStateRole {
-    /// Component does not own object-state authority.
-    None,
-    /// Component is the primary object-state authority when present.
-    Primary,
-    /// Component can internally advance object state when no primary authority exists.
-    InternalFallback,
 }
 
 /// Command channels a component can publish for trajectory realization.
@@ -365,9 +354,6 @@ pub trait SpacecraftComponentBlueprint: fmt::Debug + Send + Sync {
     /// Shared-clock requirement declared by this component config, when it is tick-driven.
     fn clock_requirement(&self, simulation_start_s: f64) -> Option<ComponentClockRequirement>;
 
-    /// Object-state authority role declared by this component config.
-    fn object_state_role(&self) -> ComponentObjectStateRole;
-
     /// Command outputs declared by this component config.
     fn command_outputs(&self) -> ComponentCommandOutputs;
 
@@ -444,11 +430,6 @@ impl SpacecraftComponentSpec {
     /// Shared-clock requirement declared by this component, when it is tick-driven.
     pub fn clock_requirement(&self, simulation_start_s: f64) -> Option<ComponentClockRequirement> {
         self.blueprint.clock_requirement(simulation_start_s)
-    }
-
-    /// Object-state authority role declared by this component.
-    pub fn object_state_role(&self) -> ComponentObjectStateRole {
-        self.blueprint.object_state_role()
     }
 
     /// Command outputs declared by this component.
@@ -892,10 +873,6 @@ mod tests {
 
         fn clock_requirement(&self, _simulation_start_s: f64) -> Option<ComponentClockRequirement> {
             None
-        }
-
-        fn object_state_role(&self) -> ComponentObjectStateRole {
-            ComponentObjectStateRole::None
         }
 
         fn command_outputs(&self) -> ComponentCommandOutputs {
