@@ -223,30 +223,35 @@ impl SimulationSpacecraft {
             .map(SimulationComponentSpec::into_core)
             .collect::<PyResult<Vec<_>>>()?;
 
-        let object = CoreSimulatedSpacecraft::new(
+        // Lower the dynamics block BEFORE constructing the core object:
+        // `CoreSimulatedSpacecraft` validates on construction, and a
+        // component-free lane is only valid once its dynamics is attached.
+        let dynamics = match self.dynamics {
+            None => None,
+            Some(dynamics_json) => {
+                let mut spec = lane_dynamics_from_json(&dynamics_json)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                if let Some(plan) = self.dynamics_maneuver_plan {
+                    if !spec.maneuver_plan.is_empty() {
+                        return Err(PyValueError::new_err(
+                            "lane dynamics maneuver plan supplied both in the dynamics JSON block \
+                             ('maneuvers') and via dynamics_maneuver_plan; provide it in exactly one place",
+                        ));
+                    }
+                    spec.maneuver_plan = plan.core_plan().clone();
+                }
+                Some(spec)
+            }
+        };
+
+        CoreSimulatedSpacecraft::new_with_dynamics(
             SimulatedObjectId::new(self.id).map_err(to_py_err)?,
             self.spacecraft.to_core()?,
             self.state.to_core()?,
             components,
+            dynamics,
         )
-        .map_err(to_py_err)?;
-
-        let Some(dynamics_json) = self.dynamics else {
-            return Ok(object);
-        };
-
-        let mut spec = lane_dynamics_from_json(&dynamics_json)
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        if let Some(plan) = self.dynamics_maneuver_plan {
-            if !spec.maneuver_plan.is_empty() {
-                return Err(PyValueError::new_err(
-                    "lane dynamics maneuver plan supplied both in the dynamics JSON block \
-                     ('maneuvers') and via dynamics_maneuver_plan; provide it in exactly one place",
-                ));
-            }
-            spec.maneuver_plan = plan.core_plan().clone();
-        }
-        object.with_dynamics(spec).map_err(to_py_err)
+        .map_err(to_py_err)
     }
 }
 

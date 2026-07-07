@@ -494,6 +494,14 @@ fn finalize_response_from_builder(
     Ok(response)
 }
 
+/// Tolerance for matching lane-runtime sample/interval times against the
+/// caller's tick grid (single-sourced with the simulation clock's
+/// `ClockPlan::ENDPOINT_TOL_S`). Grid times are anchored expressions
+/// (`t_start + n * dt`), but a caller-supplied `t_end` (e.g. the last output
+/// sample) may differ from the anchored grid by a few ULP, which exceeds an
+/// absolute 1e-12 match at large absolute times.
+const LANE_GRID_MATCH_TOL_S: f64 = 1.0e-9;
+
 /// Runtime adapter used by the simulation kernel to advance propagation as a
 /// lane component instead of forcing every trajectory to run as one batch.
 pub struct PropagationLaneRuntime {
@@ -585,7 +593,7 @@ impl PropagationLaneRuntime {
         if self
             .pending_sample
             .as_ref()
-            .is_some_and(|pending| (time_s - pending.time_s).abs() <= 1.0e-12)
+            .is_some_and(|pending| (time_s - pending.time_s).abs() <= LANE_GRID_MATCH_TOL_S)
         {
             let sample = self.pending_sample.take().ok_or_else(|| {
                 crate::runtime::errors::LeibnizError::runtime(
@@ -597,7 +605,7 @@ impl PropagationLaneRuntime {
             return Ok(Some(sample));
         }
         if let Some(pending) = &self.pending_sample
-            && time_s > pending.time_s + 1.0e-12
+            && time_s > pending.time_s + LANE_GRID_MATCH_TOL_S
         {
             return Err(crate::runtime::errors::LeibnizError::runtime(format!(
                 "propagation lane cannot advance to {time_s} s before emitting pending sample at {} s",
@@ -606,7 +614,7 @@ impl PropagationLaneRuntime {
         }
         if self
             .last_sample_time_s
-            .is_some_and(|previous| (time_s - previous).abs() <= 1.0e-12)
+            .is_some_and(|previous| (time_s - previous).abs() <= LANE_GRID_MATCH_TOL_S)
         {
             return Ok(None);
         }
@@ -644,7 +652,7 @@ impl PropagationLaneRuntime {
         end_time_s: f64,
     ) -> LeibnizResult<Option<PropagationTickInterval>> {
         if let Some(pending) = &self.pending_sample {
-            if (end_time_s - pending.time_s).abs() <= 1.0e-12 {
+            if (end_time_s - pending.time_s).abs() <= LANE_GRID_MATCH_TOL_S {
                 return Ok(None);
             }
             return Err(crate::runtime::errors::LeibnizError::runtime(format!(
@@ -655,7 +663,7 @@ impl PropagationLaneRuntime {
         let Some(previous_time_s) = self.last_sample_time_s else {
             return Ok(None);
         };
-        if end_time_s <= previous_time_s + 1.0e-12 {
+        if end_time_s <= previous_time_s + LANE_GRID_MATCH_TOL_S {
             return Ok(None);
         }
 
@@ -884,7 +892,7 @@ impl IncrementalPropagationLane {
         {
             self.coast_rigid_body_incremental_to(target_time_s, layout, &schedule)
         } else {
-            coast_to(
+            let mut outcome = coast_to(
                 self.dynamics.model.as_ref(),
                 &self.current_state,
                 self.current_time_s,
@@ -895,7 +903,19 @@ impl IncrementalPropagationLane {
                 &self.dispatcher,
                 &mut self.builder,
                 &mut self.next_segment_index,
-            )
+            )?;
+            if let Some(layout) = self.rigid_body_layout {
+                // Live-held-command rigid-body lanes (no batch ZOH schedule)
+                // advance one control tick per coast: every coast boundary is a
+                // command-hold handoff, so apply the frozen
+                // renormalize-between-segments hook here. Without it the
+                // quaternion norm drifts unboundedly across ticks and the
+                // strict norm gate in `materialize_state_at` eventually
+                // hard-errors on long runs. Recorded dense rows stay
+                // un-renormalized, matching the batch ZOH path.
+                renormalize_rigid_body_handoff(&mut outcome.final_state, layout)?;
+            }
+            Ok(outcome)
         }
     }
 
@@ -1775,6 +1795,12 @@ struct PropagationContext {
     model_spec: ModelSpec,
     environment: Option<Arc<dyn EnvironmentQuery>>,
     perturbations: Vec<PerturbationConfig>,
+    /// Whether `model_spec` came from a base-model override (a PURE base such
+    /// as `two_body(mu)` lane truth): the scenario-resolved environment then
+    /// stays out of the compiled dynamics (no perturbation layering and no
+    /// model/environment family coupling), matching the fallback truth this
+    /// path replaced, while remaining available for command compilation.
+    pure_base_model: bool,
 }
 
 impl PropagationContext {
@@ -1844,6 +1870,7 @@ impl PropagationContext {
             model_spec,
             environment: shared_context.environment_arc(),
             perturbations: Vec::new(),
+            pure_base_model: false,
         })
     }
 
@@ -1897,6 +1924,7 @@ impl PropagationContext {
             model_spec,
             environment,
             perturbations,
+            pure_base_model: has_base_model_override,
         })
     }
 
@@ -1906,11 +1934,22 @@ impl PropagationContext {
             model_spec,
             environment,
             perturbations,
+            pure_base_model,
         } = self;
         let parts = PreparedPropagation::promote_runtime_mass_state(parts, &perturbations)?;
+        // A pure base-model override compiles without the scenario-resolved
+        // environment: an overridden `two_body(mu)` lane inside e.g. an n-body
+        // scenario is deliberate (the override replaces the scenario force
+        // model wholesale), so the model/environment family validation must
+        // not reject it.
+        let dynamics_environment = if pure_base_model {
+            None
+        } else {
+            environment.clone()
+        };
         let prepared = PreparedPropagation::prepare_compiled_dynamics(
             model_spec.clone(),
-            environment.clone(),
+            dynamics_environment,
             perturbations.clone(),
             Vec::new(),
             parts.state_layout,
@@ -3653,6 +3692,151 @@ mod rigid_body_m3_tests {
         assert_eq!(
             untouched.state_layout,
             StateLayout::RigidBody(no_mass_layout)
+        );
+    }
+
+    // ── Live-held-command lane renormalization (the sole ADCS/RPO truth path) ─
+
+    /// The live-command lane path (held commands, NO batch ZOH schedule)
+    /// coasts one control tick per `advance_to`. Every tick boundary is a
+    /// command-hold handoff and must renormalize the rigid-body quaternion in
+    /// `current_state`, exactly like the batch path renormalizes between ZOH
+    /// segments. Without the per-tick handoff renormalization the norm error
+    /// random-walks across ticks (a loose integrator makes it visible within a
+    /// few hundred ticks) until the strict 1e-9 state gate hard-errors.
+    #[test]
+    fn lane_runtime_live_held_commands_renormalize_quaternion_each_tick() {
+        let layout = coupled_wheel_layout();
+        let spec = wheel_spec(50.0);
+        let tick_count = 50_usize;
+        let dt_s = 1.0;
+        let t_end_s = tick_count as f64 * dt_s;
+
+        // Fixed-step RK4 (one 1 s step per tick) against a fast tumble
+        // (|omega| ~ 0.7 rad/s): every un-renormalized tick leaves a
+        // deterministic quaternion norm error far above the 1e-12 assertion,
+        // so disabling the handoff renormalization fails this test within the
+        // first ticks.
+        let coarse = IntegratorConfig {
+            method: IntegratorMethod::Rk4,
+            order: 4,
+            rtol: 1.0e-6,
+            atol: 1.0e-6,
+            max_step: 1.0,
+            min_step: 1.0e-12,
+            max_steps: 1_000_000,
+        };
+        let circular_speed = (earth_mu_km3_s2() / LEO_RADIUS_KM).sqrt();
+        let tumbling_state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            layout,
+            Some(([LEO_RADIUS_KM, 0.0, 0.0], [0.0, circular_speed, 0.0])),
+            None,
+            initial_quaternion(),
+            [0.4, -0.3, 0.5],
+            vec![0.0; layout.wheel_count()],
+            Vec::new(),
+        )
+        .expect("tumbling rigid-body state should build");
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            earth_scenario(),
+            spacecraft(),
+            tumbling_state,
+            PropagationOptions::new(
+                vec![0.0, t_end_s],
+                coarse,
+                NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+                DiagnosticsOptions::default(),
+            )
+            .expect("coarse options should build"),
+            ManeuverPlan::default(),
+        )
+        .expect("live rigid-body request should build")
+        .with_rigid_body(spec);
+
+        let prepared = super::PropagationService::prepare_with_context(request, context())
+            .expect("live rigid-body lane should prepare");
+        let mut runtime = super::PropagationLaneRuntime::new(prepared);
+
+        let mut max_norm_error: f64 = 0.0;
+        let first = runtime
+            .advance_to(0.0)
+            .expect("tick-0 sample should emit")
+            .expect("tick-0 sample should be present");
+        assert_eq!(first.time_s, 0.0);
+        for tick in 0..tick_count {
+            // Live ZOH: hold an alternating wheel torque over [t_k, t_{k+1}].
+            let torque_nm = if tick % 2 == 0 { 0.05 } else { -0.05 };
+            runtime
+                .set_held_attitude_commands(wheel_command(torque_nm))
+                .expect("held commands should apply to the live rigid-body lane");
+            let boundary_s = (tick + 1) as f64 * dt_s;
+            runtime
+                .advance_interval_to(boundary_s)
+                .expect("interval advance should succeed");
+            let sample = runtime
+                .advance_to(boundary_s)
+                .unwrap_or_else(|err| panic!("tick {tick}: live lane advance must not fail: {err}"))
+                .expect("pending boundary sample should emit");
+            let row = sample.state.to_state_vector();
+            max_norm_error = max_norm_error.max((quat_row_norm(&row, layout) - 1.0).abs());
+        }
+
+        assert!(
+            max_norm_error <= 1.0e-12,
+            "held-command lane must renormalize the quaternion at every tick handoff; \
+             max |norm - 1| across {tick_count} ticks was {max_norm_error:.3e} (expected <= 1e-12)"
+        );
+    }
+
+    // ── Base-model override inside a non-two-body scenario ──────────────────
+
+    /// A base-model override is a PURE base that replaces the scenario force
+    /// model wholesale, so it must compile even when the scenario resolves a
+    /// different dynamics family (`two_body(mu)` lane truth inside an n-body
+    /// scenario). The model/environment family validation applies only to
+    /// scenario-derived models.
+    #[test]
+    fn base_model_override_bypasses_environment_family_check() {
+        let scenario = ScenarioSpec::new(
+            DynamicsSpec::NBody,
+            "J2000",
+            Some(0.0),
+            Some(BodyId::new("earth").expect("body id should build")),
+            vec![
+                BodyId::new("earth").expect("body id should build"),
+                BodyId::new("moon").expect("body id should build"),
+            ],
+            Vec::new(),
+        )
+        .expect("n-body scenario should build");
+        let circular_speed = (earth_mu_km3_s2() / LEO_RADIUS_KM).sqrt();
+        let state = SpacecraftState::translational(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            [LEO_RADIUS_KM, 0.0, 0.0],
+            [0.0, circular_speed, 0.0],
+        )
+        .expect("translational state should build");
+        let request = PropagationRequest::from_scenario_spec_with_spacecraft_state(
+            scenario,
+            spacecraft(),
+            state,
+            options(vec![0.0, 60.0]),
+            ManeuverPlan::default(),
+        )
+        .expect("request should build")
+        .with_base_model_override(ModelSpec::TwoBody {
+            mu: GravParam::new(earth_mu_km3_s2()),
+        });
+
+        let response = super::PropagationService::propagate(request, context())
+            .expect("two-body override inside an n-body scenario must compile and run");
+        assert_eq!(
+            response.trajectory.times(),
+            &[0.0, 60.0],
+            "the overridden lane must land on the requested grid"
         );
     }
 }

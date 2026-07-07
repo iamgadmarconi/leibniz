@@ -235,6 +235,7 @@ pub struct ComponentContract {
     cross_object_reads: Vec<CrossObjectStateRead>,
     writes: Vec<StateChannel>,
     sub_cadence: Option<std::num::NonZeroU32>,
+    seeds_tick_zero_trajectory: bool,
 }
 
 impl ComponentContract {
@@ -262,16 +263,31 @@ impl ComponentContract {
             cross_object_reads: Vec::new(),
             writes,
             sub_cadence: None,
+            seeds_tick_zero_trajectory: false,
         }
+    }
+
+    /// Declare that this component's compile-time seed hook stages a tick-0
+    /// `Trajectory` interval (`[t_0, t_1]`) plus one-interval lookahead, so a
+    /// latest-available `Trajectory` read is satisfiable at every tick even
+    /// when this producer's phase runs after the reader's.
+    ///
+    /// Only a command-free dynamics component can make this guarantee;
+    /// live-input dynamics lanes commit `[t_k, t_{k+1}]` during tick k, so at
+    /// tick 0 no interval exists yet.
+    pub fn with_tick_zero_trajectory_seed(mut self) -> Self {
+        self.seeds_tick_zero_trajectory = true;
+        self
     }
 
     /// Declare an interior sub-cadence for this component: it samples or
     /// integrates `samples_per_tick` interior points per kernel control tick.
     ///
-    /// In K1 this is a DECLARATION ONLY. The compiler records it on the
+    /// The compiler records it on the
     /// [`ClockPlan`](crate::simulation::kernel::clock::ClockPlan) via
-    /// `declare_sub_cadence`; execution does not yet consume it (that happens in
-    /// K2, when the sub-grid is folded into the dynamics interval `t_eval`).
+    /// `declare_sub_cadence` and folds the lane's declarations into the
+    /// dynamics interval `t_eval`, so published dense trajectory intervals
+    /// contain the declared interior sample grid.
     pub fn with_sub_cadence(mut self, samples_per_tick: std::num::NonZeroU32) -> Self {
         self.sub_cadence = Some(samples_per_tick);
         self
@@ -346,11 +362,18 @@ impl ComponentContract {
     /// Declared interior sub-cadence, when the component samples or integrates
     /// more than once per kernel control tick.
     ///
-    /// In K1 this is a declaration recorded on the
-    /// [`ClockPlan`](crate::simulation::kernel::clock::ClockPlan) and not yet
-    /// consumed by execution.
+    /// Recorded on the
+    /// [`ClockPlan`](crate::simulation::kernel::clock::ClockPlan) and folded
+    /// into the lane dynamics interval `t_eval` by the compiler.
     pub fn sub_cadence(&self) -> Option<std::num::NonZeroU32> {
         self.sub_cadence
+    }
+
+    /// Whether this component stages a tick-0 `Trajectory` interval (plus
+    /// one-interval lookahead) at compile time. See
+    /// [`Self::with_tick_zero_trajectory_seed`].
+    pub fn seeds_tick_zero_trajectory(&self) -> bool {
+        self.seeds_tick_zero_trajectory
     }
 }
 

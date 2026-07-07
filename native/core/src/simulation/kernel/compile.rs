@@ -55,10 +55,6 @@ use crate::{
 /// rejection paths have already run by the time this value exists.
 pub(crate) struct CompiledSimulation {
     pub(in crate::simulation::kernel) clock: ClockPlan,
-    // Retained on the compiled plan for the scheduler seam; the lane dynamics
-    // work (K2+) consumes it, so K1 execution does not read it yet.
-    #[allow(dead_code)]
-    pub(in crate::simulation::kernel) catalog: ObjectSourceCatalog,
     pub(in crate::simulation::kernel) lanes: Vec<SpacecraftLane>,
 }
 
@@ -108,11 +104,7 @@ impl KernelCompiler {
             }
         }
 
-        Ok(CompiledSimulation {
-            clock,
-            catalog,
-            lanes,
-        })
+        Ok(CompiledSimulation { clock, lanes })
     }
 }
 
@@ -139,15 +131,16 @@ impl ObjectTruthAuthority {
     }
 }
 
-/// Per-lane record of declared state-channel writers.
+/// Per-lane record of the declared writers the compiler arbitrates:
+/// object-state authority roles and the actuator/translational command
+/// sources.
 ///
-/// Generalizes the old ad-hoc unique-command-source scan: every
-/// declared writer is registered keyed by (channel, quantity), with
-/// channel-level quantities (`object_state`, `trajectory`) treated as
-/// lane-exclusive and component-scoped command quantities (`actuator_command`,
-/// `translational_command`) keyed per publishing role. Object-state authority
-/// resolution and trajectory command binding derivation both flow through this
-/// registry rather than repeated inline scans over the component specs.
+/// Generalizes the old ad-hoc unique-command-source scan for those quantities:
+/// `object_state`/`trajectory` are lane-exclusive (enforced blueprint-side
+/// here and contract-side by `enforce_exclusive_channel_writers`), and command
+/// quantities are keyed per publishing role. Other channels (Events, Maneuver,
+/// Diagnostics, telemetry) are NOT registered here and carry no writer
+/// uniqueness enforcement; their samples are component-scoped by provenance.
 struct ChannelRegistry<'a> {
     spacecraft_id: &'a SimulatedObjectId,
     primary_object_state_authorities: Vec<String>,
@@ -315,25 +308,21 @@ impl ObjectSourceCatalog {
     }
 }
 
-struct ComponentBuildRequest<'a, 'ctx> {
+struct ComponentBuildRequest<'a> {
     component_id: &'a str,
     blueprint: &'a dyn SpacecraftComponentBlueprint,
     spacecraft: &'a Spacecraft,
     initial_state: &'a SpacecraftState,
-    scenario: &'a Arc<Validated<ScenarioSpec>>,
-    options: &'a PropagationOptions,
     catalog: &'a ObjectSourceCatalog,
     clock: &'a ClockPlan,
-    ctx: Context<'ctx>,
     truth_source: ComponentTruthSource,
     /// Lane dynamics spec attached to this object, when present; the ADCS factory
     /// extracts the attitude-only reference-orbit decode context from it.
     dynamics: Option<&'a LaneDynamicsSpec>,
 }
 
-type ComponentRuntimeFactory = for<'a, 'ctx> fn(
-    &ComponentBuildRequest<'a, 'ctx>,
-) -> LeibnizResult<Box<dyn SimulationComponent>>;
+type ComponentRuntimeFactory =
+    for<'a> fn(&ComponentBuildRequest<'a>) -> LeibnizResult<Box<dyn SimulationComponent>>;
 
 /// Open registry mapping a blueprint's concrete type to its runtime factory.
 ///
@@ -373,7 +362,7 @@ impl ComponentRuntimeRegistry {
 
     fn build(
         &self,
-        request: &ComponentBuildRequest<'_, '_>,
+        request: &ComponentBuildRequest<'_>,
     ) -> LeibnizResult<Box<dyn SimulationComponent>> {
         let type_id = request.blueprint.as_any().type_id();
         match self.factories.get(&type_id) {
@@ -389,7 +378,7 @@ impl ComponentRuntimeRegistry {
 }
 
 fn build_adcs_component_runtime(
-    request: &ComponentBuildRequest<'_, '_>,
+    request: &ComponentBuildRequest<'_>,
 ) -> LeibnizResult<Box<dyn SimulationComponent>> {
     let config = downcast_blueprint::<AdcsComponentConfig>(request)?;
     // Attitude-only ADCS lanes decode position/velocity from the lane's
@@ -411,7 +400,7 @@ fn build_adcs_component_runtime(
 }
 
 fn build_rpo_component_runtime(
-    request: &ComponentBuildRequest<'_, '_>,
+    request: &ComponentBuildRequest<'_>,
 ) -> LeibnizResult<Box<dyn SimulationComponent>> {
     let config = downcast_blueprint::<RpoComponentConfig>(request)?;
     RpoComponent::prepare(
@@ -426,7 +415,7 @@ fn build_rpo_component_runtime(
     .map(|component| Box::new(component) as Box<dyn SimulationComponent>)
 }
 
-fn downcast_blueprint<'a, C>(request: &ComponentBuildRequest<'a, '_>) -> LeibnizResult<&'a C>
+fn downcast_blueprint<'a, C>(request: &ComponentBuildRequest<'a>) -> LeibnizResult<&'a C>
 where
     C: SpacecraftComponentBlueprint + 'static,
 {
@@ -482,24 +471,41 @@ impl SpacecraftLane {
                 blueprint: blueprint.as_ref(),
                 spacecraft: &spacecraft,
                 initial_state: &initial_state,
-                scenario: &scenario,
-                options: &options,
                 catalog,
                 clock,
-                ctx,
                 truth_source,
                 dynamics: dynamics.as_ref(),
             };
             components.push(runtime_registry.build(&request)?);
         }
 
+        if !has_trajectory_component && explicit_trajectory_spec.is_some() {
+            // A kind-Trajectory spec whose blueprint does not declare Primary
+            // object-state authority would otherwise be silently dropped here.
+            return Err(LeibnizError::validation(format!(
+                "simulation spacecraft '{}' component '{}' has kind 'trajectory' but does not \
+                 declare primary object-state authority; it cannot be lowered into the lane \
+                 dynamics component",
+                id.as_str(),
+                explicit_trajectory_spec
+                    .as_ref()
+                    .map(|spec| spec.id())
+                    .unwrap_or_default(),
+            )));
+        }
+
         if has_trajectory_component {
-            let sub_cadence_multiplicity = components
-                .iter()
-                .filter_map(|component| component.contract().sub_cadence())
-                .map(|samples| samples.get())
-                .max()
-                .unwrap_or(1);
+            // Fold sibling sub-cadences with the LCM so every component's
+            // interior grid points are represented in the dynamics interval
+            // t_eval (max() would drop points of non-divisible multiplicities,
+            // e.g. m=2 alongside m=3).
+            let sub_cadence_multiplicity = fold_sub_cadence_multiplicities(
+                &id,
+                components
+                    .iter()
+                    .filter_map(|component| component.contract().sub_cadence())
+                    .map(|samples| samples.get()),
+            )?;
             let dynamics_component = build_dynamics_component(
                 &id,
                 &spacecraft,
@@ -541,6 +547,35 @@ impl SpacecraftLane {
     }
 }
 
+/// Fold declared sibling sub-cadences into one interval multiplicity via the
+/// least common multiple, so the enriched interval grid contains every
+/// component's exact interior sample points.
+fn fold_sub_cadence_multiplicities(
+    id: &SimulatedObjectId,
+    multiplicities: impl Iterator<Item = u32>,
+) -> LeibnizResult<u32> {
+    let mut folded: u64 = 1;
+    for multiplicity in multiplicities {
+        let multiplicity = u64::from(multiplicity.max(1));
+        folded = folded / gcd(folded, multiplicity) * multiplicity;
+    }
+    u32::try_from(folded).map_err(|_| {
+        LeibnizError::validation(format!(
+            "simulation spacecraft '{}' declared sub-cadences whose least common multiple {} \
+             exceeds the supported interior grid density",
+            id.as_str(),
+            folded
+        ))
+    })
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
 /// Build the single dynamics ("trajectory") component for a lane, from either an
 /// explicit trajectory component spec or a synthesized [`LaneDynamicsSpec`].
 #[allow(clippy::too_many_arguments)]
@@ -561,7 +596,7 @@ fn build_dynamics_component(
         Some(spec) => (
             // Frozen K2 id so record provenance and command-binding behavior
             // match the explicit-component path.
-            "trajectory".to_string(),
+            crate::simulation::trajectory::SYNTHESIZED_DYNAMICS_COMPONENT_ID.to_string(),
             spec.model.clone(),
             spec.maneuver_plan.clone(),
             spec.torques.clone(),
@@ -745,17 +780,51 @@ fn lane_has_trajectory_writer(lane: &SpacecraftLane) -> bool {
         .any(|contract| contract.kind() == ComponentKind::Trajectory)
 }
 
-/// Whether a `LatestAvailable` read is exempt from producer-phase ordering
-/// because tick-0 availability is guaranteed by the compile-time seed.
+/// Whether a lane's dynamics component seeds the tick-0 `Trajectory` interval
+/// at compile time (command-free run mode with one-interval lookahead).
 ///
-/// `ObjectState` is always kernel-seeded; `Trajectory` is seeded at compile time
-/// by the producer lane's dynamics component (its tick-0 `[t_0, t_1]` interval),
-/// so a latest-available read observes the same content it saw when the writer
-/// ran in an earlier phase.
+/// Live-input dynamics lanes do NOT seed: their interval for tick k is
+/// committed during tick k's Integrate phase, so at tick 0 no interval exists
+/// until after the Integrate phase has run.
+fn lane_seeds_tick_zero_trajectory(lane: &SpacecraftLane) -> bool {
+    lane.component_contracts().any(|contract| {
+        contract.kind() == ComponentKind::Trajectory && contract.seeds_tick_zero_trajectory()
+    })
+}
+
+/// Whether a LOCAL `LatestAvailable` read is exempt from producer-phase
+/// ordering.
+///
+/// `ObjectState` is always kernel-seeded. A local `Trajectory` read against
+/// the lane's own dynamics writer is exempt regardless of run mode: frozen
+/// convention 3 defines the visible bracket per mode (command-free readers at
+/// tick k see the seeded/lookahead `[t_k, t_{k+1}]`; live-input readers see
+/// `[t_{k-1}, t_k]`, vacuously absent at tick 0, where FSW senses the
+/// kernel-seeded initial object state instead).
 fn is_dynamics_seeded_read(channel: StateChannel, producer_has_trajectory: bool) -> bool {
     match channel {
         StateChannel::ObjectState => true,
         StateChannel::Trajectory => producer_has_trajectory,
+        _ => false,
+    }
+}
+
+/// Whether a CROSS-OBJECT `LatestAvailable` read is exempt from producer-phase
+/// ordering.
+///
+/// Unlike local FSW reads, cross-object trajectory consumers (e.g. an RPO
+/// chaser sampling a target ephemeris) require an interval covering `t_k` at
+/// EVERY tick including tick 0, which only a tick-0-seeded (command-free)
+/// producer guarantees. Reads against an unseeded producer whose Integrate
+/// phase runs after the reader are rejected at compile time instead of
+/// hard-failing at tick 0.
+fn is_cross_object_dynamics_seeded_read(
+    channel: StateChannel,
+    producer_lane: &SpacecraftLane,
+) -> bool {
+    match channel {
+        StateChannel::ObjectState => true,
+        StateChannel::Trajectory => lane_seeds_tick_zero_trajectory(producer_lane),
         _ => false,
     }
 }
@@ -777,10 +846,7 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                         ))
                     })?;
                 if dependency.timing() == StateReadTiming::LatestAvailable
-                    && is_dynamics_seeded_read(
-                        dependency.channel(),
-                        lane_has_trajectory_writer(producer_lane),
-                    )
+                    && is_cross_object_dynamics_seeded_read(dependency.channel(), producer_lane)
                 {
                     continue;
                 }
@@ -798,6 +864,19 @@ fn validate_cross_object_dependencies(lanes: &[SpacecraftLane]) -> LeibnizResult
                         dependency.object_id()
                     )));
                 };
+                if dependency.timing() == StateReadTiming::LatestAvailable
+                    && dependency.channel() == StateChannel::Trajectory
+                    && earliest_writer_phase > contract.phase()
+                {
+                    return Err(LeibnizError::validation(format!(
+                        "simulation engine: component '{}' on object '{}' reads the trajectory interval of object '{}' at phase {:?}, but that object's dynamics consumes live commands: its tick-k interval is committed in the later {:?} phase and no tick-0 interval is seeded, so the read would fail at tick 0; target a command-free dynamics lane instead",
+                        contract.id(),
+                        lane.id.as_str(),
+                        dependency.object_id(),
+                        contract.phase(),
+                        earliest_writer_phase
+                    )));
+                }
                 if earliest_writer_phase > contract.phase() {
                     return Err(LeibnizError::validation(format!(
                         "simulation engine: component '{}' on object '{}' reads channel '{}' from object '{}', but producer phase {:?} must not run after reader phase {:?}",
@@ -1111,6 +1190,164 @@ mod tests {
             components,
             state: ObjectStateStore::default(),
         })
+    }
+
+    // --- Zero-authority rejection ------------------------------------------------
+
+    #[test]
+    fn compile_rejects_lane_with_no_object_state_authority() {
+        // LiveCommandComponentConfig declares ComponentObjectStateRole::None,
+        // so a lane with only this component and no dynamics has no truth writer.
+        let component = SpacecraftComponentSpec::new("cmd-only", LiveCommandComponentConfig)
+            .expect("live-command component should validate");
+        let spec = SimulationSpec::new(
+            earth_two_body_scenario(),
+            vec![spacecraft_with_components("sat-no-truth", vec![component])],
+            options(),
+        )
+        .expect("simulation spec should validate");
+
+        let spice = NoOpSpice;
+        let bodies = BodyRegistry::default_solar_system();
+        let err = KernelCompiler::compile(spec, context(&spice, &bodies))
+            .err()
+            .expect("a lane without an object-state authority must be rejected at compile");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no object-state authority"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("sat-no-truth"),
+            "error should name the offending lane: {msg}"
+        );
+    }
+
+    // --- Sub-cadence folding -------------------------------------------------
+
+    #[test]
+    fn sub_cadence_fold_uses_lcm_not_max() -> LeibnizResult<()> {
+        let id = SimulatedObjectId::new("sat-lcm")?;
+        assert_eq!(
+            super::fold_sub_cadence_multiplicities(&id, [2_u32, 3_u32].into_iter())?,
+            6,
+            "non-divisible multiplicities must fold to their LCM so both grids survive"
+        );
+        assert_eq!(
+            super::fold_sub_cadence_multiplicities(&id, [4_u32, 2_u32].into_iter())?,
+            4
+        );
+        assert_eq!(
+            super::fold_sub_cadence_multiplicities(&id, std::iter::empty())?,
+            1
+        );
+        Ok(())
+    }
+
+    // --- Cross-object trajectory reads vs producer run mode ---------------------
+
+    fn trajectory_writer_contract(seeded: bool) -> ComponentContract {
+        let contract = ComponentContract::new(
+            "trajectory",
+            ComponentKind::Trajectory,
+            SimulationPhase::Integrate,
+            control_tick(2),
+            Vec::new(),
+            vec![StateChannel::ObjectState, StateChannel::Trajectory],
+        );
+        if seeded {
+            contract.with_tick_zero_trajectory_seed()
+        } else {
+            contract
+        }
+    }
+
+    fn cross_trajectory_reader_contract(phase: SimulationPhase) -> ComponentContract {
+        ComponentContract::new(
+            "chaser-fsw",
+            ComponentKind::Extension,
+            phase,
+            control_tick(2),
+            Vec::new(),
+            vec![StateChannel::Diagnostics],
+        )
+        .with_cross_object_reads(vec![CrossObjectStateRead::new(
+            "target",
+            StateChannel::Trajectory,
+        )])
+    }
+
+    #[test]
+    fn cross_object_trajectory_read_against_unseeded_producer_is_rejected() -> LeibnizResult<()> {
+        // A live-input (unseeded) dynamics producer commits tick k's interval in
+        // the Integrate phase; a pre-Integrate reader would find nothing at
+        // tick 0, so the compile gate must reject it up front.
+        let producer = probe_lane(
+            0,
+            "target",
+            vec![ProbeComponent::boxed(trajectory_writer_contract(false))],
+        )?;
+        let reader = probe_lane(
+            1,
+            "chaser",
+            vec![ProbeComponent::boxed(cross_trajectory_reader_contract(
+                SimulationPhase::Guidance,
+            ))],
+        )?;
+
+        let err = validate_component_dependencies(&[producer, reader]).expect_err(
+            "latest-available trajectory read against an unseeded live-input producer must be \
+             rejected at compile time",
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no tick-0 interval is seeded") && msg.contains("target"),
+            "unexpected error: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cross_object_trajectory_read_against_seeded_producer_is_exempt() -> LeibnizResult<()> {
+        let producer = probe_lane(
+            0,
+            "target",
+            vec![ProbeComponent::boxed(trajectory_writer_contract(true))],
+        )?;
+        let reader = probe_lane(
+            1,
+            "chaser",
+            vec![ProbeComponent::boxed(cross_trajectory_reader_contract(
+                SimulationPhase::Guidance,
+            ))],
+        )?;
+
+        validate_component_dependencies(&[producer, reader])
+            .expect("tick-0-seeded (command-free) producers satisfy latest-available reads");
+        Ok(())
+    }
+
+    #[test]
+    fn cross_object_trajectory_read_after_integrate_is_allowed_for_unseeded_producer()
+    -> LeibnizResult<()> {
+        // A reader at/after the Integrate phase sees the same-tick interval, so
+        // an unseeded producer is fine.
+        let producer = probe_lane(
+            0,
+            "target",
+            vec![ProbeComponent::boxed(trajectory_writer_contract(false))],
+        )?;
+        let reader = probe_lane(
+            1,
+            "chaser",
+            vec![ProbeComponent::boxed(cross_trajectory_reader_contract(
+                SimulationPhase::Trace,
+            ))],
+        )?;
+
+        validate_component_dependencies(&[producer, reader])
+            .expect("post-Integrate readers observe the same-tick interval");
+        Ok(())
     }
 
     // --- Unknown-blueprint rejection (ported from mod.rs) -----------------------

@@ -43,6 +43,12 @@ use crate::{
     },
 };
 
+/// Frozen K2 component id for the dynamics component synthesized from a lane
+/// dynamics spec, so record provenance and command-binding behavior match the
+/// explicit-component path. Single-sourced: the compiler synthesizes it and
+/// `SimulatedSpacecraft::validate` reserves it against user component ids.
+pub(in crate::simulation) const SYNTHESIZED_DYNAMICS_COMPONENT_ID: &str = "trajectory";
+
 /// Trajectory component configuration accepted by the unified simulation API.
 #[derive(Debug, Clone)]
 pub struct TrajectoryComponentConfig {
@@ -240,6 +246,12 @@ impl TrajectoryComponent {
         if has_live_inputs {
             contract = contract.with_same_tick_reads(vec![StateChannel::Actuation]);
         }
+        if matches!(run_mode, TrajectoryRunMode::CommandFree { .. }) {
+            // Only command-free lanes seed the tick-0 interval and hold the
+            // one-interval lookahead; the dependency gates use this to decide
+            // whether a latest-available Trajectory read is tick-0 safe.
+            contract = contract.with_tick_zero_trajectory_seed();
+        }
         Ok(Self {
             contract,
             runtime: Some(runtime),
@@ -254,6 +266,19 @@ impl TrajectoryComponent {
         self.runtime.as_mut().ok_or_else(|| {
             LeibnizError::runtime("trajectory component was executed after it was finalized")
         })
+    }
+
+    /// Anchored control-grid time `t_start + n * dt`.
+    ///
+    /// FROZEN grid expression (shared with `ClockPlan::tick_time_s` and
+    /// `build_segment_t_eval`): always multiplicative from the grid anchor,
+    /// never accumulated, so tick boundaries, staged pending-sample times, and
+    /// emitted sample times are bit-identical for every `n`. Accumulating
+    /// (`tick.time_s + dt`) drifts 1-2 ULP from the anchored expression for
+    /// inexact `dt` (e.g. 0.1 s), which exceeds the runtime's pending-sample
+    /// match tolerance at large absolute times.
+    fn grid_time_s(&self, index: usize, dt_s: f64) -> f64 {
+        self.t_start_s + index as f64 * dt_s
     }
 
     /// Stage a dense interval, folding in the declared interior sub-cadence grid
@@ -290,7 +315,7 @@ impl TrajectoryComponent {
         for j in 1..m {
             times.push(interval.start_time_s + span * (j as f64) / (m as f64));
         }
-        times.sort_by(|a, b| a.partial_cmp(b).expect("interval times are finite"));
+        times.sort_by(f64::total_cmp);
         times.dedup_by(|a, b| (*a - *b).abs() <= ClockPlan::ENDPOINT_TOL_S);
         let resampled = interval.trajectory.sample_at(&times)?;
         Ok(PropagationTickInterval {
@@ -398,8 +423,9 @@ impl TrajectoryComponent {
             }
         }
         let interval_end_s = {
+            let next_tick_time_s = self.grid_time_s(tick.index + 1, dt_s);
             let runtime = self.runtime_mut()?;
-            (tick.time_s + dt_s).min(runtime.t_end_s())
+            next_tick_time_s.min(runtime.t_end_s())
         };
         if let Some(interval) = self.runtime_mut()?.advance_interval_to(interval_end_s)? {
             self.stage_interval(writes, interval)?;
@@ -418,10 +444,12 @@ impl TrajectoryComponent {
     ) -> LeibnizResult<()> {
         let tick = context.tick();
         // Emit the buffered t_{k+1} sample staged by the previous tick (or the
-        // compile-time seed for tick 0).
+        // compile-time seed for tick 0). Anchored grid expression: must be
+        // bit-identical to the lookahead end staged by the previous tick.
         let emit_time_s = {
+            let next_tick_time_s = self.grid_time_s(tick.index + 1, dt_s);
             let runtime = self.runtime_mut()?;
-            (tick.time_s + dt_s).min(runtime.t_end_s())
+            next_tick_time_s.min(runtime.t_end_s())
         };
         if let Some(sample) = self.runtime_mut()?.advance_to(emit_time_s)? {
             self.stage_sample(context.local_state(), writes, sample)?;
@@ -429,7 +457,7 @@ impl TrajectoryComponent {
         // Stage the NEXT interval [t_{k+1}, t_{k+2}] unless this is the final
         // tick (no lookahead past t_end).
         let t_end_s = self.runtime_mut()?.t_end_s();
-        let lookahead_end_s = (tick.time_s + 2.0 * dt_s).min(t_end_s);
+        let lookahead_end_s = self.grid_time_s(tick.index + 2, dt_s).min(t_end_s);
         if lookahead_end_s > emit_time_s + ClockPlan::ENDPOINT_TOL_S
             && let Some(interval) = self.runtime_mut()?.advance_interval_to(lookahead_end_s)?
         {
@@ -530,7 +558,7 @@ impl SimulationComponent for TrajectoryComponent {
             self.stage_sample(state, writes, sample)?;
         }
         let t_end_s = self.runtime_mut()?.t_end_s();
-        let interval_end_s = (t_start_s + dt_s).min(t_end_s);
+        let interval_end_s = self.grid_time_s(1, dt_s).min(t_end_s);
         if interval_end_s > t_start_s + ClockPlan::ENDPOINT_TOL_S
             && let Some(interval) = self.runtime_mut()?.advance_interval_to(interval_end_s)?
         {

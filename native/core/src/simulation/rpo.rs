@@ -475,7 +475,7 @@ fn validate_rpo_state_time(
         | TimeTag::RelativeSeconds(value)
         | TimeTag::Nondimensional(value) => *value,
     };
-    if (state_time_s - simulation_start_s).abs() > 1.0e-9 {
+    if (state_time_s - simulation_start_s).abs() > ClockPlan::ENDPOINT_TOL_S {
         return Err(LeibnizError::validation(format!(
             "spacecraft-derived RPO {role} initial_state time {state_time_s} must match simulation start {simulation_start_s}",
         )));
@@ -558,9 +558,10 @@ impl RpoComponent {
             writes,
         )
         .with_cross_object_reads(cross_object_reads);
-        // K1: surface the runtime's interior gyro sub-grid as a declared
+        // Surface the runtime's interior gyro sub-grid as a declared
         // sub-cadence (multiplicity 1 means no interior sub-grid — declare
-        // nothing). Declaration only; execution is unchanged.
+        // nothing) so the lane dynamics component folds the matching interior
+        // grid into its dense trajectory intervals.
         let interior_multiplicity = runtime.interior_multiplicity();
         if interior_multiplicity > 1 {
             contract = contract.with_sub_cadence(

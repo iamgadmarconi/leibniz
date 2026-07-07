@@ -19,10 +19,41 @@ during tick k are ZOH over `[t_k, t_{k+1}]`. A new `Integrate` phase is ALWAYS L
 `Trace`); it advances truth exactly once and publishes `ObjectStateSample(t_{k+1})` plus a dense
 `TrajectoryInterval([t_k, t_{k+1}])`. The `Trajectory` and `AttitudeTruth` phases are deleted.
 
+### 2a. Interval visibility per dynamics run mode (the lookahead fork)
+The dense-interval COMMIT schedule differs by run mode, so the interval a latest-available reader
+sees at tick k is mode-dependent:
+
+- LIVE-INPUT lanes (the dynamics consumes same-tick actuator/translational commands — every lane
+  hosting an ADCS or RPO component): tick k's Integrate phase commits `[t_k, t_{k+1}]`. A reader in
+  a pre-Integrate phase of tick k therefore sees `[t_{k-1}, t_k]`; at tick 0 NO interval exists yet
+  (nothing is seeded).
+- COMMAND-FREE lanes (dynamics-only, no live command bindings): the compile-time seed hook stages
+  the `[t_0, t_1]` interval plus a buffered `t_1` sample, and tick k's Integrate commits the
+  LOOKAHEAD interval `[t_{k+1}, t_{k+2}]`. A reader at any phase of tick k therefore sees
+  `[t_k, t_{k+1}]` — the interval covering the current tick — at every tick including tick 0.
+
+Consequences (enforced in code):
+- Same-lane FSW sensing (ADCS gyro sub-grid) runs on live-input lanes and MUST use the
+  `[t_{k-1}, t_k]` bracket for tick k > 0; tick 0 senses the kernel-seeded initial object state
+  only. The runtime staleness gate pins `interval.end_time_s == t_k`.
+- Cross-object trajectory consumers that need coverage of `t_k` at every tick (the RPO target
+  ephemeris read) may only target tick-0-seeded (command-free) producer lanes, or must run in a
+  phase at/after `Integrate`. The compiler rejects a latest-available Trajectory read against an
+  unseeded producer whose Integrate phase runs after the reader
+  (`ComponentContract::seeds_tick_zero_trajectory`).
+- Grid times are ALWAYS the anchored expression `t_start + n * dt` (never accumulated `t + dt`):
+  the command-free pending-sample handshake and the live-input tick handoff rely on bit-identical
+  boundary times.
+- Provenance skew: on a command-free lane the interval `[t_{k+1}, t_{k+2}]` carries the committing
+  tick's provenance `tick_index = k`, and the compile-time-seeded `[t_0, t_1]` interval carries
+  `tick_index = None`. Consumers must key off interval times, not tick provenance.
+
 ## 3. Sub-tick sensing
-Sensors sample the latest-available dense interval (tick k reads the `[t_{k-1}, t_k]` interval) on a
-declared interior sub-cadence — the existing `interior_multiplicity` gyro sub-grid becomes a
-ClockPlan declaration folded into the dynamics interval `t_eval`.
+Sensors sample the latest-available dense interval on a declared interior sub-cadence — the
+existing `interior_multiplicity` gyro sub-grid becomes a ClockPlan declaration folded into the
+dynamics interval `t_eval` (sibling declarations fold via LCM). The bracket per lane mode follows
+§2a: live-input FSW at tick k senses the interior of `[t_{k-1}, t_k]`; a command-free lane's
+readers see `[t_k, t_{k+1}]`.
 
 ## 4. Commands are the only upward channel
 ADCS writes `ActuatorCommandSample`; RPO writes `TranslationalCommandSample` (+ resolved inertial

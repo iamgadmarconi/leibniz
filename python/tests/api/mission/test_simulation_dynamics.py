@@ -36,35 +36,6 @@ TWO_BODY_SHORTHAND = {"type": "two_body", "mu_km3_s2": MU_EARTH}
 TWO_BODY_BLOCK = {"model": {"type": "two_body", "mu_km3_s2": MU_EARTH}}
 
 
-def _dynamics_native_supported() -> bool:
-    """Whether the native lane-dynamics lowering path is integrated yet.
-
-    K2 lands across sibling packages: the config-crate lowering
-    (``lane_dynamics_from_json``) and the kernel's synthesis of a single
-    ``trajectory`` dynamics component from the lane spec. Until both are
-    integrated, an explicit ``two_body`` dynamics lane cannot run end to end.
-    The real-run cases guard on this probe so the file is green in isolation and
-    exercises the full path automatically once the siblings land.
-    """
-    try:
-        sim = Simulation(_leo_scenario(), ctx=Context.analytic())
-        sim.add_spacecraft(
-            _leo_spacecraft("dyn-probe"),
-            _leo_state(),
-            dynamics=dict(TWO_BODY_SHORTHAND),
-        )
-        run = sim.run(time_span=(0.0, 60.0), num_points=2)
-        return run["dyn-probe"].trajectory is not None
-    except Exception:
-        return False
-
-
-requires_native_dynamics = pytest.mark.skipif(
-    not _dynamics_native_supported(),
-    reason="native lane-dynamics lowering not yet integrated (K2 sibling packages)",
-)
-
-
 class TestDynamicsSurface:
     def test_dynamics_none_adcs_lane_is_rejected(self):
         # K3: the ADCS component never owns object-state truth. A component-only
@@ -235,7 +206,6 @@ class TestDynamicsBlockLowering:
 
 
 class TestDynamicsNativeRun:
-    @requires_native_dynamics
     def test_two_body_dynamics_produces_trajectory_and_records(self):
         sim = Simulation(_leo_scenario(), ctx=Context.analytic())
         sim.add_spacecraft(
@@ -259,7 +229,6 @@ class TestDynamicsNativeRun:
             record.producer_component_id == "trajectory" for record in object_state_records
         )
 
-    @requires_native_dynamics
     def test_full_block_matches_shorthand_run(self):
         sim = Simulation(_leo_scenario(), ctx=Context.analytic())
         sim.add_spacecraft(
@@ -281,7 +250,6 @@ class TestDynamicsNativeRun:
         for a, b in zip(short_states, full_states):
             assert list(a) == pytest.approx(list(b))
 
-    @requires_native_dynamics
     def test_coupled_two_body_with_adcs_component(self):
         sim = Simulation(_leo_scenario(), ctx=_ctx())
         sim.add_spacecraft(
