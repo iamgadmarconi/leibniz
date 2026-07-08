@@ -9,6 +9,7 @@ pub(crate) mod compile;
 pub mod component;
 pub(crate) mod lane;
 pub(crate) mod scheduler;
+pub(crate) mod snapshot;
 pub mod state;
 pub mod trace;
 pub mod unit_of_work;
