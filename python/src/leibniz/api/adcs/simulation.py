@@ -164,18 +164,19 @@ class AdcsComponentSpec:
         tick_count: int,
         seed: int,
         t_start_s: float = 0.0,
-        integrator: dict | None = None,
     ) -> AdcsComponentSpec:
-        """Set the run controls. ``integrator`` is an optional raw
-        integrator-config dict (method/rtol/atol/...); the default is the
-        plan-frozen DOP853 configuration."""
+        """Set the run controls. The run block carries ``t_start_s``,
+        ``tick_count`` and ``seed`` only.
+
+        Truth integration is a lane property — configure the
+        simulation-level propagation options (or ``/spec/simulate/integrator``
+        for the assess payload); the FSW run block carries no integrator.
+        """
         run: dict = {
             "t_start_s": float(t_start_s),
             "tick_count": int(tick_count),
             "seed": int(seed),
         }
-        if integrator is not None:
-            run["integrator"] = dict(integrator)
         self._run = run
         return self
 
@@ -188,17 +189,21 @@ class AdcsComponentSpec:
         tick_count: int | None = None,
         t_start_s: float | None = None,
         seed: int | None = None,
-        integrator: dict | None = None,
     ) -> dict:
         """Assemble the frozen FSW-only ADCS spec dict
         ``{"environment", "fsw", "run"}`` (the ``run`` block keeps
-        ``t_start_s``)."""
+        ``t_start_s``).
+
+        The ``run`` block carries exactly ``t_start_s``, ``tick_count`` and
+        ``seed``. Truth integration is a lane property — configure the
+        simulation-level propagation options (or ``/spec/simulate/integrator``
+        for the assess payload); the FSW run block carries no integrator.
+        """
         run = self._runtime_run_block(
             time_span=time_span,
             tick_count=tick_count,
             t_start_s=t_start_s,
             seed=seed,
-            integrator=integrator,
         )
         missing = [
             name
@@ -226,7 +231,6 @@ class AdcsComponentSpec:
         tick_count: int | None = None,
         t_start_s: float | None = None,
         seed: int | None = None,
-        integrator: dict | None = None,
     ) -> dict:
         """Assemble the embedded ADCS component spec consumed by
         ``Simulation.add_component(..., "adcs", spec)``.
@@ -239,7 +243,6 @@ class AdcsComponentSpec:
             tick_count=tick_count,
             t_start_s=t_start_s,
             seed=seed,
-            integrator=integrator,
         )
         run = copy.deepcopy(spec["run"])
         run.pop("t_start_s", None)
@@ -257,8 +260,11 @@ class AdcsComponentSpec:
         tick_count: int | None,
         t_start_s: float | None,
         seed: int | None,
-        integrator: dict | None,
     ) -> dict | None:
+        """Resolve the effective run block (``t_start_s``/``tick_count``/
+        ``seed`` only). Truth integration is a lane property — configure the
+        simulation-level propagation options (or ``/spec/simulate/integrator``
+        for the assess payload); this block never carries an integrator."""
         run = copy.deepcopy(self._run)
         if time_span is None and tick_count is None:
             return run
@@ -291,7 +297,4 @@ class AdcsComponentSpec:
         run["t_start_s"] = float(0.0 if t_start_s is None else t_start_s)
         run["tick_count"] = int(tick_count)
         run["seed"] = int(run.get("seed", 0) if seed is None else seed)
-        selected_integrator = run.get("integrator") if integrator is None else integrator
-        if selected_integrator is not None:
-            run["integrator"] = dict(selected_integrator)
         return run

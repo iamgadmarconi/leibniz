@@ -677,7 +677,6 @@ class RpoComponentSpec:
         *,
         time_span: tuple[float, float] | None = None,
         seed: int = 0,
-        integrator: dict | None = None,
         target_object_id: str = "target",
     ) -> dict:
         """Assemble the frozen embedded RPO component spec consumed by
@@ -689,6 +688,11 @@ class RpoComponentSpec:
         models; the parent simulation clock owns the start time. The target
         is another object in the same simulation, referenced by
         ``target_object_id``.
+
+        The ``run`` block carries exactly ``tick_count`` and ``seed``. Truth
+        integration is a lane property — configure the simulation-level
+        propagation options (or ``/spec/simulate/integrator`` for the assess
+        payload); the FSW run block carries no integrator.
         """
         missing = [
             name
@@ -721,8 +725,6 @@ class RpoComponentSpec:
             "tick_count": int(tick_count),
             "seed": int(seed),
         }
-        if integrator is not None:
-            run["integrator"] = dict(integrator)
         spec: dict = {
             "target": target,
             "chaser": {

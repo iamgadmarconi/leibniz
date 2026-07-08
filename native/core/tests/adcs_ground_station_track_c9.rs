@@ -30,6 +30,13 @@
 //! 600 s pass — a frozen-direction regression (an `AntennaAlign`-style mode
 //! latching the t = 0 direction) accumulates that full error and fails the
 //! settle bound by more than an order of magnitude.
+//!
+//! K5 delta: the FSW-request truth seeds (`q0_bi`, `omega0_b_rad_s`,
+//! `wheel_momenta0_nms`) and the truth-segment integrator were removed from
+//! `AocsComponentRunRequest`; the lane truth initial state and integrator
+//! now enter through the harness truth struct (`AdcsHarnessTruth`). The
+//! migration is value-preserving: every pinned number is byte-for-byte
+//! unchanged.
 
 use native_core::{
     adcs::{
@@ -48,7 +55,9 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component_attitude_only;
+use simulation_component_harness::{
+    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+};
 
 // ---------------------------------------------------------------------------
 // Shared fixture (the plan-frozen M4 spacecraft, MEO tracking geometry)
@@ -230,17 +239,14 @@ fn reference_q_at_t0() -> Quat {
 /// Key-test request: perfectly pointed reference at t = 0 composed with a
 /// 10-degree body-frame offset (the M4 envelope), at rest, dt 1 s,
 /// 600 ticks, seed 42, single GroundTargetTrack mode from t = 0.
-fn ground_target_request() -> AocsComponentRunRequest {
+fn ground_target_request() -> (AocsComponentRunRequest, AdcsHarnessTruth) {
     // 10-degree offset about body x (perpendicular to the +z boresight,
     // so the initial boresight error is exactly 10 degrees regardless of
     // the reference roll).
     let q_offset = quat_from_axis_angle([1.0, 0.0, 0.0], THETA0_RAD).expect("offset quat");
     let q0_bi = quat_mul(reference_q_at_t0(), q_offset);
-    AocsComponentRunRequest {
+    let request = AocsComponentRunRequest {
         rigid_body: rigid_body(),
-        q0_bi,
-        omega0_b_rad_s: [0.0; 3],
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s: 1.0,
         tick_count: 600,
@@ -252,16 +258,29 @@ fn ground_target_request() -> AocsComponentRunRequest {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
         seed: 42,
-    }
+    };
+    // K5: the lane-truth initial-state seeds and truth-segment integrator
+    // moved from the FSW request onto the harness truth.
+    let truth = AdcsHarnessTruth {
+        q0_bi,
+        omega0_b_rad_s: [0.0; 3],
+        wheel_momenta0_nms: vec![0.0; 3],
+        integrator: default_truth_integrator(),
+        dynamics: None,
+        translational: None,
+        mass0_kg: None,
+    };
+    (request, truth)
 }
 
-fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
-    run_adcs_component_attitude_only(request).expect("closed-loop simulation succeeds")
+fn simulate(
+    (request, truth): (AocsComponentRunRequest, AdcsHarnessTruth),
+) -> AocsComponentRunResponse {
+    run_adcs_component_attitude_only(request, truth).expect("closed-loop simulation succeeds")
 }
 
 /// Angle (rad) between the truth-attitude boresight direction in inertial

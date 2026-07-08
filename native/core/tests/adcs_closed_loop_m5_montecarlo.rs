@@ -30,6 +30,13 @@
 //! frozen block 76..=100 sits closest to the theoretical expectation
 //! (grand mean 6.03, 99/100 in band); every acceptance criterion below
 //! is exactly the plan-frozen one.
+//!
+//! K5 delta: the FSW-request truth seeds (`q0_bi`, `omega0_b_rad_s`,
+//! `wheel_momenta0_nms`) and the truth-segment integrator were removed from
+//! `AocsComponentRunRequest`; the lane truth initial state and integrator
+//! now enter through the harness truth struct (`AdcsHarnessTruth`). The
+//! migration is value-preserving: the seed block (76..=100) and every
+//! statistic/criterion above are byte-for-byte unchanged.
 
 use std::sync::OnceLock;
 
@@ -49,7 +56,9 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component_attitude_only;
+use simulation_component_harness::{
+    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+};
 
 // ---------------------------------------------------------------------------
 // Shared fixture (identical to tests/adcs_closed_loop_m5.rs)
@@ -118,9 +127,6 @@ fn q0_bi() -> Quat {
 fn m5_request(seed: u64) -> AocsComponentRunRequest {
     AocsComponentRunRequest {
         rigid_body: rigid_body(),
-        q0_bi: q0_bi(),
-        omega0_b_rad_s: [0.0; 3],
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s: CONTROL_DT_S,
         tick_count: TICK_COUNT,
@@ -169,11 +175,24 @@ fn m5_request(seed: u64) -> AocsComponentRunRequest {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
         seed,
+    }
+}
+
+/// The shared Monte Carlo lane truth: the K5-relocated initial-state seeds
+/// and truth-segment integrator (identical for every seed).
+fn m5_truth() -> AdcsHarnessTruth {
+    AdcsHarnessTruth {
+        q0_bi: q0_bi(),
+        omega0_b_rad_s: [0.0; 3],
+        wheel_momenta0_nms: vec![0.0; 3],
+        integrator: default_truth_integrator(),
+        dynamics: None,
+        translational: None,
+        mass0_kg: None,
     }
 }
 
@@ -184,7 +203,7 @@ fn monte_carlo_navs() -> &'static [NavTelemetry] {
     NAVS.get_or_init(|| {
         (FIRST_SEED..FIRST_SEED + SEED_COUNT)
             .map(|seed| {
-                let response = run_adcs_component_attitude_only(m5_request(seed))
+                let response = run_adcs_component_attitude_only(m5_request(seed), m5_truth())
                     .expect("Monte Carlo run succeeds");
                 let nav = response.nav;
                 assert_eq!(nav.times_s.len(), TICK_COUNT, "seed {seed}: nav rows");

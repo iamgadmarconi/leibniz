@@ -20,12 +20,17 @@
 //! reachable, so `StateKey::object_state()` / `trajectory_interval()`
 //! (crate-private) are reached indirectly through the public
 //! `record_index()` / `trajectory_intervals()` surfaces.
+//!
+//! K5 fixture change only: `AdcsSpacecraftConfig`/`RpoSpacecraftConfig` lost
+//! their `integrator` field (truth integration is a lane property carried by
+//! the run's `PropagationOptions`), so the fixture literals simply dropped
+//! it. Every pinned number is byte-for-byte unchanged.
 
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, BdotConfig,
-        ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
-        PdGains, WheelAllocatorConfig,
+        AocsComponentRunResponse, AocsEnvironmentSpec, BdotConfig, ControllerConfig,
+        EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains,
+        WheelAllocatorConfig,
     },
     dynamics::{
         attitude::{ReferenceOrbit, torques::TorqueModelConfig},
@@ -249,7 +254,6 @@ fn adcs_config(
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -513,7 +517,6 @@ fn rpo_chaser_config(tick_count: usize) -> RpoSpacecraftConfig {
         burn_model: RpoBurnModelConfig::Impulsive,
         control_dt_s: RPO_CONTROL_DT_S,
         tick_count,
-        integrator: AocsComponentRunRequest::default_integrator(),
         estimator: EstimatorConfig::PerfectNav,
         environment: AocsEnvironmentSpec::default(),
         controller: ControllerConfig::QuaternionFeedbackPd {

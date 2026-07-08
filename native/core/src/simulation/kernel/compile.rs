@@ -1193,8 +1193,8 @@ mod tests {
     fn armed_rpo_component_config(target_id: &str) -> crate::simulation::RpoComponentConfig {
         use crate::{
             adcs::{
-                AocsComponentRunRequest, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
-                PdGains, WheelAllocatorConfig,
+                AocsEnvironmentSpec, ControllerConfig, EstimatorConfig, PdGains,
+                WheelAllocatorConfig,
             },
             dynamics::rpo::{
                 KeepOutZoneShape, RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig,
@@ -1226,7 +1226,6 @@ mod tests {
             burn_model: RpoBurnModelConfig::Impulsive,
             control_dt_s: 1.0,
             tick_count: 4,
-            integrator: AocsComponentRunRequest::default_integrator(),
             estimator: EstimatorConfig::PerfectNav,
             environment: AocsEnvironmentSpec::default(),
             controller: ControllerConfig::QuaternionFeedbackPd {
@@ -1412,7 +1411,7 @@ mod tests {
     #[test]
     fn compile_rejects_unregistered_component_blueprints() {
         // A truth writer is required so the lane reaches the runtime-registry
-        // build (post-K5 the truth-writer check runs first).
+        // build (the truth-writer check runs first).
         let trajectory = SpacecraftComponentSpec::trajectory("trajectory", ManeuverPlan::default())
             .expect("trajectory component should validate");
         let component =

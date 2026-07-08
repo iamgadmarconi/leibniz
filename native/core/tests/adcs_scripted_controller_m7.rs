@@ -8,6 +8,13 @@
 //! N*m*s, A*m^2, tesla); the frozen 22-slot scripted input vector
 //! (`adcs/control/scripted.rs` module table); determinism (no RNG in the
 //! scripted controller, bit-identical replay).
+//!
+//! K5 delta: the FSW-request truth seeds (`q0_bi`, `omega0_b_rad_s`,
+//! `wheel_momenta0_nms`) and the truth-segment integrator were removed from
+//! `AocsComponentRunRequest`; the lane truth initial state and integrator
+//! now enter through the harness truth struct (`AdcsHarnessTruth`). The
+//! migration is value-preserving: every pinned number is byte-for-byte
+//! unchanged.
 
 use native_core::{
     adcs::{
@@ -28,7 +35,9 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component_attitude_only;
+use simulation_component_harness::{
+    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+};
 
 // ---------------------------------------------------------------------------
 // Shared fixtures
@@ -115,9 +124,6 @@ fn inertial_hold_timeline() -> ModeTimeline {
 fn closed_loop_request(controller: ControllerConfig) -> AocsComponentRunRequest {
     AocsComponentRunRequest {
         rigid_body: rigid_body(),
-        q0_bi: QUAT_IDENTITY,
-        omega0_b_rad_s: [0.01, -0.005, 0.02],
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s: 1.0,
         tick_count: 50,
@@ -129,11 +135,24 @@ fn closed_loop_request(controller: ControllerConfig) -> AocsComponentRunRequest 
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
         seed: 42,
+    }
+}
+
+/// The shared M7 lane truth: the K5-relocated initial-state seeds and
+/// truth-segment integrator (identical for the PD and scripted runs).
+fn m7_truth() -> AdcsHarnessTruth {
+    AdcsHarnessTruth {
+        q0_bi: QUAT_IDENTITY,
+        omega0_b_rad_s: [0.01, -0.005, 0.02],
+        wheel_momenta0_nms: vec![0.0; 3],
+        integrator: default_truth_integrator(),
+        dynamics: None,
+        translational: None,
+        mass0_kg: None,
     }
 }
 
@@ -202,7 +221,7 @@ fn body_torque(output: &ControllerOutput) -> [f64; 3] {
 }
 
 fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
-    run_adcs_component_attitude_only(request).expect("closed-loop simulation succeeds")
+    run_adcs_component_attitude_only(request, m7_truth()).expect("closed-loop simulation succeeds")
 }
 
 /// Assert two scalar channels are bit-identical (tolerance 0).

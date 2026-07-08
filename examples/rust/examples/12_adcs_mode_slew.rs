@@ -18,10 +18,13 @@
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; translational km and km/s; SI rotational units (rad,
 //! rad/s, N*m, N*m*s).
+//!
+//! K5: the truth initial-state seeds and truth-segment integrator moved from
+//! the FSW request onto the example-side [`AdcsExampleTruth`] lane bundle.
 
 use std::{error::Error, fmt::Write as _, fs, path::Path};
 
-use leibniz_examples::run_adcs_request;
+use leibniz_examples::{AdcsExampleTruth, example_truth_integrator, run_adcs_request};
 use native_core::{
     adcs::{
         AocsComponentRunRequest, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
@@ -106,9 +109,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let request = AocsComponentRunRequest {
         rigid_body,
-        q0_bi: [1.0, 0.0, 0.0, 0.0],
-        omega0_b_rad_s: [0.002, -0.001, 0.0015],
-        wheel_momenta0_nms: vec![0.02, -0.015, 0.01],
         t_start_s: 0.0,
         control_dt_s: 1.0,
         tick_count: 720,
@@ -120,7 +120,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: Some(SlewConfig {
             max_rate_rad_s: 0.025,
             max_accel_rad_s2: 0.0015,
@@ -129,9 +128,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         momentum_manager: None,
         seed: 12012,
     };
+    // K5: the lane-truth initial-state seeds and truth-segment integrator
+    // moved from the FSW request onto the example truth.
+    let truth = AdcsExampleTruth {
+        q0_bi: [1.0, 0.0, 0.0, 0.0],
+        omega0_b_rad_s: [0.002, -0.001, 0.0015],
+        wheel_momenta0_nms: vec![0.02, -0.015, 0.01],
+        integrator: example_truth_integrator(),
+    };
 
     // 4. Run and assess the closed-loop timeline.
-    let response = run_adcs_request(request)?;
+    let response = run_adcs_request(request, truth)?;
     let telemetry = &response.telemetry;
     let pointing_config = PointingConfig {
         boresight_b: [0.0, 0.0, 1.0],

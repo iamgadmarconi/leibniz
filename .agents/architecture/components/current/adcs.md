@@ -358,18 +358,18 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   (consumed by CONTROL, MOMENTUM, and ALLOCATE), and `sun_direction_i` from
   `AocsEnvironment::sun_direction_i` populates `GuidanceContext`
   (`native/core/src/adcs/pipeline.rs:426`-`:443`).
-- **Coupled truth (M6)**: `request.coupled` is `Some(CoupledTruthConfig)`
-  exactly when `rigid_body.layout` is coupled; `coupled.mass0_kg` is `Some`
-  exactly when the layout carries a mass state; an RCS suite under coupled
-  truth requires `has_mass` (the truth constructor enforces the same rule).
-  The service wraps a two-body `ModelFactory` base — promoted through the
-  single `align_state_layout` seam for mass-carrying layouts — with
-  `build_coupled_rigid_body`, and `decode_truth` reads r, v from the
-  leading translational block instead of a reference orbit. FROZEN: initial
-  CMG gimbal angles are ZEROS — the request deliberately carries no
-  initial-gimbal field
-  (`native/core/src/adcs/simulation/service.rs:195`-`:208`, `:318`-`:336`,
-  `:570`).
+- **Coupled truth (M6; request surface DELETED by K5)**: pre-K5 the request
+  carried `coupled: Some(CoupledTruthConfig)` exactly when
+  `rigid_body.layout` was coupled (`coupled.mass0_kg` `Some` exactly when
+  the layout carried a mass state). K5 deleted `CoupledTruthConfig` with
+  the truth seeds — coupled truth initial state lives on the lane's
+  `SpacecraftState` and truth integration on the lane dynamics component;
+  `decode_truth` reads r, v from the leading translational block instead
+  of a reference orbit. Still current: an RCS suite under coupled truth
+  requires `has_mass` (the truth constructor enforces the same rule), and
+  FROZEN: initial CMG gimbal angles are ZEROS — the spacecraft-derived
+  compile gates reject non-zero initial gimbal angles
+  (`native/core/src/simulation/adcs.rs`).
 
 ## Native Core
 
@@ -377,11 +377,15 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 
 - `native/core/src/adcs/mod.rs` — module home, frozen-convention doc header,
   explicit `pub use` re-export lists
-- `native/core/src/adcs/simulation/request.rs` — `AocsSimulationRequest` +
-  `EstimatorConfig` + M6 `CoupledTruthConfig` (validated executable input)
-- `native/core/src/adcs/simulation/service.rs` — `AocsSimulationService`
-  prepare/run split, coupled/attitude-only truth builds, allocator-chain
-  assembly, `HeldCommands` source, interior gyro sub-grid `t_eval`,
+- `native/core/src/adcs/simulation/request.rs` — `AocsComponentRunRequest`
+  (K3 rename of `AocsSimulationRequest`) + `EstimatorConfig` — validated
+  FSW-ONLY input. K5 deleted the truth seeds (`q0_bi`, `omega0_b_rad_s`,
+  `wheel_momenta0_nms`), the M6 `CoupledTruthConfig`, and the
+  truth-segment integrator (`default_integrator` is GONE): truth initial
+  state and truth integration are lane properties
+- `native/core/src/adcs/simulation/service.rs` — `AocsComponentCompiler`
+  prepare + `AocsFswRuntime` (pure FSW strategy reading kernel truth),
+  allocator-chain assembly, interior gyro sub-grid `t_eval`,
   per-tick navigation recording, segment-handoff renormalization
 - `native/core/src/adcs/simulation/telemetry.rs` — crate-private
   `AocsTelemetryRecorder` emitting the frozen `AdcsTelemetryView` (M6 folds
@@ -421,9 +425,8 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 
 | Type | Location | Description |
 |------|----------|-------------|
-| `AocsSimulationRequest` | `native/core/src/adcs/simulation/request.rs:50` | Validated executable input: `RigidBodySpec`, initial q/ω/wheel momenta, tick grid, estimator/sensor/environment/guidance/controller/allocator configs, integrator, master seed; M6 adds `slew` (`:84`), `cmg_allocator` (`:89`), `momentum_manager` (`:94`), `coupled` (`:99`) |
-| `CoupledTruthConfig` | `native/core/src/adcs/simulation/request.rs:110` | M6 coupled truth: two-body `mu_km3_s2`, initial `r0_km`/`v0_km_s`, optional `mass0_kg` (Some exactly when the layout carries a mass state) |
-| `EstimatorConfig` | `native/core/src/adcs/simulation/request.rs:175` | Estimator selection enum (`PerfectNav`, `Mekf(MekfConfig)`) — deliberately NOT a `Default` (explicit-never-default) |
+| `AocsComponentRunRequest` | `native/core/src/adcs/simulation/request.rs:54` | Validated FSW-ONLY executable input (K3 rename of `AocsSimulationRequest`): `RigidBodySpec` plant knowledge, tick grid (`t_start_s`, `control_dt_s`, `tick_count`), estimator/sensor/environment/guidance/controller/allocator configs, `slew`, `cmg_allocator`, `momentum_manager`, master seed. K5 deleted the truth seeds (`q0_bi`, `omega0_b_rad_s`, `wheel_momenta0_nms`), the M6 `CoupledTruthConfig`, and the truth-segment integrator — truth initial state lives on `SpacecraftState` and truth integration on the lane (`LaneDynamicsSpec` + simulation-level `PropagationOptions`; assess-payload exposes it at `/spec/simulate/integrator`) |
+| `EstimatorConfig` | `native/core/src/adcs/simulation/request.rs:101` | Estimator selection enum (`PerfectNav`, `Mekf(MekfConfig)`) — deliberately NOT a `Default` (explicit-never-default) |
 | `AocsSimulationResponse` | `native/core/src/adcs/simulation/service.rs:90` | Recorded `AdcsTelemetryView` + final flat truth state + final time + seed + `NavTelemetry` (`nav` field, `:103`) |
 | `PreparedAocsSimulation` | `native/core/src/adcs/simulation/service.rs:130` | Compiled simulation: concrete `RigidBodyDynamics` truth (attitude-only or coupled) + assembled `FswPipeline` + interior gyro multiplicity (fields crate-internal) |
 | `AocsSimulationService` | `native/core/src/adcs/simulation/service.rs:163` | Orchestration boundary (unit struct, `run_observed("adcs.simulate", ...)`) |
@@ -503,10 +506,8 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 | `AocsSimulationService::simulate` | `native/core/src/adcs/simulation/service.rs:167` | Validate + prepare + run in `run_observed("adcs.simulate", ...)` |
 | `AocsSimulationService::prepare` | `native/core/src/adcs/simulation/service.rs:176` | Compile a `Validated` request: attitude-only truth (`build_attitude_only_rigid_body`) or M6 coupled truth (two-body `ModelFactory` base, `align_state_layout` mass promotion, `build_coupled_rigid_body`), assembled pipeline + M6 allocator chain (primary/MTQ/RCS + composite) + momentum manager, encoded initial flat state (gimbal angles ZEROS) |
 | `AocsSimulationService::run` | `native/core/src/adcs/simulation/service.rs:369` | Run loop: per tick decode truth sub-samples → `FswPipeline::tick` → record main + nav telemetry → swap held command source → `propagate_segment` over the interior sub-grid → renormalize quaternion; terminal sample re-evaluates the still-active reference |
-| `AocsSimulationRequest::default_integrator` | `native/core/src/adcs/simulation/request.rs:158` | Plan-frozen DOP853 defaults (rtol 1e-10, atol 1e-12) mirrored from the M3 tests |
-| `AocsSimulationRequest::validate` (`Validatable`) | `native/core/src/adcs/simulation/request.rs:193` | Full request validation (see Validation Rules) |
-| `CoupledTruthConfig::validate` | `native/core/src/adcs/simulation/request.rs:128` | Finite mu/state, positive-finite mass when present, plus the orbit-geometry guards REUSED from `ReferenceOrbit::Kepler` validation (single home for rectilinear/parabolic/degenerate rejections) |
-| `EstimatorConfig::validate` | `native/core/src/adcs/simulation/request.rs:184` | Structural estimator-config validation (delegates to `MekfConfig::validate` for the `Mekf` variant) |
+| `AocsComponentRunRequest::validate` (`Validatable`) | `native/core/src/adcs/simulation/request.rs:257` | Full request validation (see Validation Rules). K5 deleted `default_integrator` along with the request's truth-segment integrator field — the plan-frozen DOP853 defaults (rtol 1e-10, atol 1e-12) now live with the assess operation's `/spec/simulate/integrator` lowering (`native/config/src/dto/assess.rs`) |
+| `EstimatorConfig::validate` | `native/core/src/adcs/simulation/request.rs:110` | Structural estimator-config validation (delegates to `MekfConfig::validate` for the `Mekf` variant). K5 deleted `CoupledTruthConfig` (and its `validate`) with the request truth seeds — the request carries no coupled-truth block |
 | `FswPipeline::new` | `native/core/src/adcs/pipeline.rs:233` | Assemble the stages + optional momentum manager + environment + control_dt + master seed; derives one named noise substream and one cadence per sensor; rejects duplicate names, non-integer rate ratios, and more than one distinct interior multiplicity |
 | `FswPipeline::initialize` | `native/core/src/adcs/pipeline.rs:313` | Reset stateful stages at `t_start` (mode manager incl. any in-progress slew, momentum-manager window — no event emitted, controller, estimator, tick index) |
 | `FswPipeline::tick` | `native/core/src/adcs/pipeline.rs:354` | One tick in the FROZEN order over the truth sub-samples: interleaved sense/estimate, guide (slew-aware resolve; controller reset on transitions), control, M6 momentum stage (`:469`-`:487`), allocate (with `AllocationFeedback`) |
@@ -581,17 +582,16 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 
 ## Validation Rules
 
-`AocsSimulationRequest::validate`
-(`native/core/src/adcs/simulation/request.rs:193`):
+`AocsComponentRunRequest::validate`
+(`native/core/src/adcs/simulation/request.rs:257`):
 
 - `rigid_body.validate()` runs first (layout/suite wheel- and CMG-count
   agreement, coupled-xor-reference-orbit pairing — see
   [attitude.md](attitude.md))
-- **M6 coupled-truth pairing**: `coupled` must be `Some` exactly when
-  `rigid_body.layout` is coupled, and `coupled.mass0_kg` must be `Some`
-  exactly when the layout carries a mass state (both directions named)
-  (`native/core/src/adcs/simulation/request.rs:202`-`:230`); the M4/M5
-  attitude-only-layouts-only gate is GONE
+- **K5**: the request is FSW-only — the M6 coupled-truth pairing rules
+  (`coupled`/`mass0_kg`) are GONE with `CoupledTruthConfig`; truth initial
+  state is validated where it lives, on `SpacecraftState` and the lane
+  dynamics compile gates (`kernel/compile.rs`)
 - an actuator suite is required; **primary-allocator rule**: a
   `cmg_allocator` config selects the CMG cluster as the PRIMARY torque
   actuator and requires at least 3 gimbal states (backed by a matching CMG
@@ -608,13 +608,22 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   environment; that plumbing is deferred to a later environment-resolution
   milestone — M7 shipped without it)
   (`native/core/src/adcs/simulation/request.rs`)
-- `q0_bi` finite and unit-norm within `1e-9` (`UNIT_QUAT_TOL`,
-  `native/core/src/adcs/simulation/request.rs:33`, `:291`-`:302`);
-  `omega0_b_rad_s` finite (`:303`)
-- `wheel_momenta0_nms` length equals the layout wheel count; entries finite;
-  each entry within its wheel's `max_momentum_nms`
-  (`native/core/src/adcs/simulation/request.rs:309`-`:345`)
-- `t_start_s` finite; `control_dt_s` positive finite (`:347`, `:348`);
+- **K5**: the truth-seed rules (`q0_bi` unit norm, `omega0_b_rad_s`
+  finite, `wheel_momenta0_nms` suite-shaped) are GONE with the deleted
+  request fields — the initial rigid-body truth state is validated on
+  `SpacecraftState` at lane construction (unit-norm quaternion, finite
+  rates, wheel/gimbal `additional_state` length agreement).
+  `SpacecraftState` has no actuator-suite knowledge, so the
+  within-momentum-limits rule (an initial wheel momentum must not exceed
+  that wheel's `max_momentum_nms`; the truth dynamics zeroes motor torque
+  into a saturated wheel while telemetry records the commanded torque)
+  RELOCATED to the spacecraft-derived compile gates where the initial
+  state meets the actuator suite:
+  `AdcsSpacecraftConfig::compile_request`
+  (`native/core/src/simulation/adcs.rs`) and
+  `RpoSpacecraftConfig::compile_chaser`
+  (`native/core/src/simulation/rpo.rs`)
+- `t_start_s` finite; `control_dt_s` positive finite;
   `tick_count` in `[1, MAX_ZOH_COMMAND_TICKS = 250_000]` (`:350`-`:362`);
   `control_dt_s` must stay above the f64 time-grid resolution across the
   whole run (4-ulp margin) (`:364`-`:393`)
@@ -650,8 +659,10 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   (`native/core/src/adcs/simulation/request.rs:608`-`:620`)
 - controller/allocator configs validate; the null-space unload gain must
   satisfy `k · control_dt_s < 2` (discrete stability of the per-tick
-  `(1 − k·dt) h` update); integrator tolerances/steps validate
-  (`native/core/src/adcs/simulation/request.rs:622`-`:649`)
+  `(1 − k·dt) h` update); the K5-deleted truth-segment integrator took its
+  tolerance/step checks with it — integrator validation happens where the
+  integrator now lives (simulation `PropagationOptions` /
+  `/spec/simulate/integrator`)
 
 Component-level rules:
 
@@ -754,6 +765,20 @@ Component-level rules:
   (`native/core/src/adcs/simulation/telemetry.rs:58`, `:130`, `:159`)
 
 ## M7 — ADCS User Surface
+
+> **Historical note (K3–K5 kernel unification).** Much of the M7 direct-run
+> surface described in this section was deleted by the kernel-unification
+> milestones: the `AdcsSimulation` Python builder, the `simulate-adcs`
+> operation/CLI subcommand, and the `simulate_adcs` / `simulate_adcs_batch`
+> bindings are GONE — ADCS execution is embedded in the unified `simulate`
+> operation as an FSW-only component (`{environment, fsw, run}`), truth
+> (initial state, torques, truth magnetic field) travels on the parent
+> spacecraft's lane `dynamics` block, and K5 removed the last truth
+> remnants from the FSW surface (request truth seeds and the truth-segment
+> integrator — see the K5 notes below). The scripted controller,
+> batch machinery internals, controller-override seam, and the DTO
+> building blocks survive as documented; treat operation/binding/facade
+> entry points in this section as milestone history.
 
 ### Overview
 
@@ -949,8 +974,11 @@ simulation list `:60`-`:63`) and
   `eclipse`), `fsw` (`control_dt_s`, `estimator`, `guidance`, optional
   `slew`, `controller`, optional `allocator` / `cmg_steering` /
   `momentum_manager`), `run` (`t_start_s` default 0, `tick_count`,
-  optional `integrator` defaulting to
-  `AocsSimulationRequest::default_integrator()`, `seed`). Tagged-enum
+  `seed` — K5 deleted the optional `run.integrator` key and its
+  `default_integrator()` fallback; `deny_unknown_fields` now rejects a
+  `run.integrator` key loudly, and the truth integrator lives at
+  `/spec/simulate/integrator` on the assess operation or on the
+  simulation-level propagation options). Tagged-enum
   variant tags (all `tag = "type"`, `snake_case`):
   - `TruthDto` (`:100`): `attitude_only`, `coupled` (coupled `carry_mass`
     sets the layout's `has_mass` and seeds `mass0_kg =
@@ -1083,17 +1111,22 @@ simulation list `:60`-`:63`) and
     `Pid` `:181`, `Lqr` `:204`, `Bdot` `:227`, `Scripted` `:244`),
     estimators (`PerfectNav` `:317`, `Mekf` `:325`), `Allocator` (`:365`),
     `CmgSteering` (`:376`), `MomentumManager` (`:393`)
-  - `simulation.py` — the `AdcsSimulation` builder (`:22`: `spacecraft`,
-    `initial_state`, `truth_attitude_only` / `truth_coupled`, `torques`,
-    `truth_magnetic_field`, `environment`, `fsw`, `run_options`),
-    `run(controller=None)` (`:262`, optional Python control law), and
-    `run_sweep(sims, max_threads=None, seeds=None)` (list of
-    sims/spec-dicts or a single template broadcast over `seeds`; input
-    order preserved; callbacks disallowed; a raw spec dict without a
-    `run` block used with `seeds` is a clear `ValueError`; per-item
-    failures raise `AdcsSweepError` — a `ValueError` subclass carrying
-    `.results` with every completed `AdcsResult` (`None` at failed
-    indices) and `.errors` as `(index, error)` pairs)
+  - `simulation.py` — the `AdcsComponentSpec` builder (K3 replaced the
+    deleted `AdcsSimulation` builder and its truth/hardware setters
+    `spacecraft`, `initial_state`, `truth_attitude_only`, the coupled
+    truth kwarg, `torques`, `truth_magnetic_field` — absence pinned by
+    `python/tests/api/test_adcs.py`): FSW-only setters `environment`,
+    `fsw`, `run_options(tick_count, seed, t_start_s)` plus the assemblers
+    `to_spec_dict()` / `to_component_spec_dict()`. K5: `run_options` and
+    the assemblers no longer accept an `integrator` kwarg (a `TypeError`,
+    test-pinned) and the emitted `run` block carries exactly
+    `t_start_s`/`tick_count`/`seed` (`tick_count`/`seed` in the embedded
+    component form) — truth integration is a lane property, configured on
+    the simulation-level propagation options (or
+    `/spec/simulate/integrator` for the assess payload). Direct `run` /
+    `run_sweep` entry points are GONE; execution flows through
+    `Simulation.add_spacecraft(..., components=[...], dynamics=...)` and
+    `Simulation.run()`
   - `results.py` — `AdcsResult` (`:15`) wrapping `PyAdcsResult` and adding
     derived series such as `pointing_error_rad` (`:160`)
 - Examples (paired, identical numbers): `examples/python/11_adcs_pointing.py`
@@ -1271,11 +1304,12 @@ the DTO layer does no numeric validation of its own beyond the serde shape
 `validation/baselines/leibniz_adcs/detumble_bdot.csv` freezes the
 closed-loop B-dot magnetic detumble baseline (the M6 milestone scenario
 plus a gravity-gradient truth torque), driven through the public
-`AocsSimulationService::simulate` API with master seed 42; its sibling
+unified simulation surface (an ADCS FSW component on a lane whose
+dynamics supply truth) with master seed 42; its sibling
 `validation/baselines/leibniz_adcs/gg_capture_libration.csv` freezes the
 open-loop gravity-gradient capture/libration scenario. The exact frozen
 reproduction configuration (inertia, wheels, magnetorquers, dipole field,
-controller gains, integrator, sampling) lives in
+controller gains, lane truth-integration options, sampling) lives in
 `validation/baselines/leibniz_adcs/README.md`; regeneration is
 `LEIBNIZ_WRITE_BASELINES=1 cargo test -p native-core --test
 validation_baselines_adcs_m12`. The external Basilisk / NASA-42 halves of
@@ -1306,9 +1340,11 @@ section "High-Fidelity Field and External-Comparison Baselines (M12)".
   (`native/core/src/environment/magnetics/`) and the shared eclipse shadow
   functions (`native/core/src/environment/eclipse/`):
   [environment.md](environment.md)
-- Truth segments run through `propagate_segment` and the integrator stack;
-  the coupled truth base builds through `ModelFactory` +
-  `align_state_layout` (`native/core/src/dynamics/dynamics/service.rs:214`):
+- Truth integration is a lane property (K5): the lane `TrajectoryComponent`
+  drives `PropagationLaneRuntime` and the integrator stack — the ADCS FSW
+  strategy only reads kernel truth; the coupled truth base builds through
+  `ModelFactory` + `align_state_layout`
+  (`native/core/src/dynamics/dynamics/service.rs:214`):
   [dynamics.md](dynamics.md), [propagation.md](propagation.md)
 - M7 user surface homes: the single frozen `simulate-adcs` transport
   schema (`native/config/src/dto/adcs.rs`) + response shaping

@@ -129,6 +129,23 @@ def test_removed_chaser_truth_builder_surface_is_absent() -> None:
         assert not hasattr(RpoComponentSpec, removed), removed
 
 
+def test_component_spec_rejects_integrator_keyword() -> None:
+    # K5: truth integration is a lane property (simulation-level propagation
+    # options, or /spec/simulate/integrator for the assess payload); the FSW
+    # run block carries no integrator, so the old keyword fails loudly.
+    with pytest.raises(TypeError):
+        build_sim().to_component_spec_dict(
+            tick_count=TICK_COUNT, seed=SEED, integrator={}
+        )
+
+
+def test_run_block_carries_exactly_tick_count_seed() -> None:
+    # K5: the assembled run block is exactly tick_count/seed — no truth
+    # seeds, no integrator.
+    spec = build_sim().to_component_spec_dict(tick_count=TICK_COUNT, seed=SEED)
+    assert set(spec["run"]) == {"tick_count", "seed"}
+
+
 def test_direct_rpo_runner_python_export_is_absent() -> None:
     import leibniz.api as api
     import leibniz.api.mission.rpo as rpo_api

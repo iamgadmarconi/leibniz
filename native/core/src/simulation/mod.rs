@@ -717,9 +717,8 @@ mod tests {
     use super::*;
     use crate::{
         adcs::{
-            AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec,
-            ControllerConfig, EstimatorConfig, GuidanceModeConfig, ModeTimeline, ModeTimelineEntry,
-            PdGains, SensorSuiteSpec, WheelAllocatorConfig,
+            AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
+            GuidanceModeConfig, ModeTimeline, ModeTimelineEntry, PdGains, WheelAllocatorConfig,
         },
         dynamics::{
             attitude::ReferenceOrbit,
@@ -936,7 +935,6 @@ mod tests {
             allocator: WheelAllocatorConfig {
                 null_space_unload_per_s: 0.0,
             },
-            integrator: AocsComponentRunRequest::default_integrator(),
             slew: None,
             cmg_allocator: None,
             momentum_manager: None,

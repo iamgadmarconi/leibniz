@@ -106,6 +106,10 @@ fn build_assessed_object(
     object.with_dynamics(lane_dynamics)
 }
 
+/// Run the embedded closed-loop ADCS simulation. `integrator` is the
+/// truth-segment integrator lowered from `/spec/simulate/integrator` (K5: the
+/// truth integrator is a lane/simulation property, not an FSW run control —
+/// omitted specs get the frozen DOP853 default from `dto/assess.rs`).
 fn run_embedded_adcs_component(
     object: SimulatedSpacecraft,
     t_start_s: f64,
@@ -151,7 +155,6 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
     let t_start_s = lowered.t_start_s;
     let control_dt_s = lowered.adcs.control_dt_s;
     let tick_count = lowered.adcs.tick_count;
-    let integrator = lowered.adcs.integrator;
     let t_end_s = t_start_s + tick_count as f64 * control_dt_s;
     let truth_orbit =
         observer_orbit(&lowered).map_err(|e| CliError::from(e).at("/spec/simulate"))?;
@@ -161,6 +164,7 @@ pub fn run(spec: Value, ctx: Context<'_>, _backend: Backend) -> Result<Operation
         initial_state,
         lane_dynamics,
         t_start_s: _,
+        integrator,
         adcs,
         payload,
         pointing,

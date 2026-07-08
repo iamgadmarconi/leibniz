@@ -1,6 +1,7 @@
 use native_core::{
     adcs::{AocsComponentRunRequest, AocsComponentRunResponse},
     dynamics::{
+        integrators::{IntegratorConfig, IntegratorMethod},
         maneuvers::types::ManeuverPlan,
         propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
         rpo::{RpoComponentRunRequest, RpoComponentRunResponse},
@@ -125,18 +126,20 @@ fn spacecraft_from_adcs_request(
 
 fn initial_state_from_adcs_request(
     request: &AocsComponentRunRequest,
-    translational_km: Option<([f64; 3], [f64; 3])>,
-    mass0_kg: Option<f64>,
+    truth: &AdcsHarnessTruth,
 ) -> LeibnizResult<SpacecraftState> {
+    // K5: the FSW request carries no truth seeds — the lane initial state
+    // (scalar-first Hamilton body-to-inertial quaternion, body rates in
+    // rad/s, wheel momenta in N*m*s) comes from the harness truth.
     SpacecraftState::rigid_body(
         TimeTag::EphemerisTime(request.t_start_s),
         FrameSpec::physical("J2000"),
         request.rigid_body.layout,
-        translational_km,
-        mass0_kg,
-        request.q0_bi,
-        request.omega0_b_rad_s,
-        request.wheel_momenta0_nms.clone(),
+        truth.translational,
+        truth.mass0_kg,
+        truth.q0_bi,
+        truth.omega0_b_rad_s,
+        truth.wheel_momenta0_nms.clone(),
         vec![0.0; request.rigid_body.layout.gimbal_count()],
     )
 }
@@ -155,7 +158,6 @@ fn adcs_component_config_from_request(
         guidance: request.guidance.clone(),
         controller: request.controller.clone(),
         allocator: request.allocator.clone(),
-        integrator: request.integrator,
         slew: request.slew.clone(),
         cmg_allocator: request.cmg_allocator.clone(),
         momentum_manager: request.momentum_manager.clone(),
@@ -170,14 +172,66 @@ fn adcs_component_config_from_request(
 /// REQUIRES a [`LaneDynamicsSpec`] to own its truth. `translational`/`mass0_kg`
 /// carry the coupled two-body base initial state that used to live in
 /// `AocsComponentRunRequest.coupled`; both are `None` for attitude-only lanes.
+///
+/// K5 moved the lane-truth initial-state seeds and the truth-segment
+/// integrator out of the FSW request (the pure FSW runtime never read them):
+/// the harness truth now owns them.
 pub struct AdcsHarnessTruth {
+    /// Initial body-to-inertial quaternion, scalar-first Hamilton
+    /// `[qw, qx, qy, qz]`.
+    pub q0_bi: [f64; 4],
+    /// Initial body angular rate, rad/s.
+    pub omega0_b_rad_s: [f64; 3],
+    /// Initial stored wheel momenta, N*m*s, one per wheel.
+    pub wheel_momenta0_nms: Vec<f64>,
+    /// Truth-segment integrator used to build the lane propagation options.
+    pub integrator: IntegratorConfig,
     /// Lane dynamics owning the ADCS truth (torques + optional truth field
-    /// should already be attached by the caller).
-    pub dynamics: LaneDynamicsSpec,
+    /// should already be attached by the caller). `None` selects the
+    /// attitude-only lane truth derived from the request's reference orbit
+    /// (see [`run_adcs_component_attitude_only`]).
+    pub dynamics: Option<LaneDynamicsSpec>,
     /// Coupled two-body base initial `(r0_km, v0_km_s)`; `None` = attitude only.
     pub translational: Option<([f64; 3], [f64; 3])>,
     /// Coupled base initial mass, kg; `None` selects a massless base.
     pub mass0_kg: Option<f64>,
+}
+
+/// Truth-state seeds and truth-segment integrator for an RPO chaser lane.
+///
+/// K5 moved these out of `RpoChaserConfig`/`RpoComponentRunRequest` (the pure
+/// FSW runtime never read them): the harness truth now owns them. The chaser
+/// inertial `r`/`v` are still derived from the surviving
+/// `request.chaser.r0_lvlh_km`/`v0_lvlh_km_s` and the target `r0`/`v0`.
+pub struct RpoHarnessTruth {
+    /// Initial body-to-inertial quaternion, scalar-first Hamilton
+    /// `[qw, qx, qy, qz]`.
+    pub q0_bi: [f64; 4],
+    /// Initial body angular rate, rad/s.
+    pub omega0_b_rad_s: [f64; 3],
+    /// Initial stored wheel momenta, N*m*s, one per wheel.
+    pub wheel_momenta0_nms: Vec<f64>,
+    /// Initial chaser mass, kg; `Some` exactly when the layout carries a
+    /// mass state.
+    pub mass0_kg: Option<f64>,
+    /// Truth-segment integrator used to build the lane propagation options.
+    pub integrator: IntegratorConfig,
+}
+
+/// The plan-frozen DOP853 truth-segment integrator defaults (K5: relocated
+/// from the deleted FSW-request integrator-default associated fn; values
+/// mirrored from `tests/attitude_actuators_m3.rs` — FROZEN: DOP853
+/// rtol 1e-10 atol 1e-12).
+pub fn default_truth_integrator() -> IntegratorConfig {
+    IntegratorConfig {
+        method: IntegratorMethod::Dop853,
+        order: 4,
+        rtol: 1.0e-10,
+        atol: 1.0e-12,
+        max_step: 1.0e6,
+        min_step: 1.0e-12,
+        max_steps: 1_000_000,
+    }
 }
 
 /// Attach the request's truth torques and (when the actuator suite carries a
@@ -198,7 +252,10 @@ fn adcs_dynamics_with_truth_models(
     dynamics
 }
 
-fn spacecraft_from_rpo_chaser(request: &RpoComponentRunRequest) -> LeibnizResult<Spacecraft> {
+fn spacecraft_from_rpo_chaser(
+    request: &RpoComponentRunRequest,
+    mass0_kg: Option<f64>,
+) -> LeibnizResult<Spacecraft> {
     let actuators = request.chaser.rigid_body.actuators.as_ref();
     let mut attitude = AttitudeSubsystem::new(request.chaser.rigid_body.mass_properties.clone());
     if let Some(actuators) = actuators {
@@ -216,7 +273,7 @@ fn spacecraft_from_rpo_chaser(request: &RpoComponentRunRequest) -> LeibnizResult
         attitude = attitude.with_orbit_knowledge(orbit_knowledge)?;
     }
 
-    let mass_kg = request.chaser.mass0_kg.unwrap_or(1.0);
+    let mass_kg = mass0_kg.unwrap_or(1.0);
     let mut spacecraft = Spacecraft::new(PhysicalProperties::new(mass_kg, 0.0, 0.0, 0.0)?)?
         .with_attitude(attitude)?;
     if let Some(propulsion) = actuators.and_then(|actuators| actuators.rcs.clone()) {
@@ -260,17 +317,22 @@ fn chaser_inertial_state_from_rpo_request(
 
 fn chaser_initial_state_from_rpo_request(
     request: &RpoComponentRunRequest,
+    truth: &RpoHarnessTruth,
 ) -> LeibnizResult<SpacecraftState> {
+    // K5: the chaser inertial r/v are still derived from the surviving FSW
+    // activation anchor (request.chaser.r0_lvlh_km/v0_lvlh_km_s + target
+    // r0/v0); the attitude/rate/wheel/mass truth seeds come from the
+    // harness truth.
     let (position, velocity) = chaser_inertial_state_from_rpo_request(request)?;
     SpacecraftState::rigid_body(
         TimeTag::EphemerisTime(request.t_start_s),
         FrameSpec::physical("J2000"),
         request.chaser.rigid_body.layout,
         Some((position, velocity)),
-        request.chaser.mass0_kg,
-        request.chaser.q0_bi,
-        request.chaser.omega0_b_rad_s,
-        request.chaser.wheel_momenta0_nms.clone(),
+        truth.mass0_kg,
+        truth.q0_bi,
+        truth.omega0_b_rad_s,
+        truth.wheel_momenta0_nms.clone(),
         vec![0.0; request.chaser.rigid_body.layout.gimbal_count()],
     )
 }
@@ -325,7 +387,6 @@ fn rpo_component_config_from_request(
         burn_model: request.burn_model.clone(),
         control_dt_s: request.control_dt_s,
         tick_count: request.tick_count,
-        integrator: request.integrator,
         estimator: request.chaser.estimator.clone(),
         environment: request.chaser.environment.clone(),
         controller: request.chaser.controller.clone(),
@@ -341,7 +402,7 @@ fn rpo_component_config_from_request(
 fn options(
     t_start_s: f64,
     t_end_s: f64,
-    integrator: native_core::dynamics::integrators::IntegratorConfig,
+    integrator: IntegratorConfig,
 ) -> LeibnizResult<PropagationOptions> {
     PropagationOptions::new(
         vec![t_start_s, t_end_s],
@@ -359,10 +420,23 @@ pub fn run_adcs_component(
 ) -> LeibnizResult<AocsComponentRunResponse> {
     let t_start_s = request.t_start_s;
     let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
-    let options = options(t_start_s, t_end_s, request.integrator)?;
+    let options = options(t_start_s, t_end_s, truth.integrator)?;
     let spacecraft = spacecraft_from_adcs_request(&request, truth.mass0_kg)?;
-    let initial_state =
-        initial_state_from_adcs_request(&request, truth.translational, truth.mass0_kg)?;
+    let initial_state = initial_state_from_adcs_request(&request, &truth)?;
+    let dynamics = match truth.dynamics {
+        Some(dynamics) => dynamics,
+        None => {
+            // Attitude-only lane truth: an analytic reference orbit from the
+            // request, carrying the request torques and (when declared) the
+            // truth magnetic field.
+            let orbit = request.rigid_body.reference_orbit.clone().ok_or_else(|| {
+                LeibnizError::validation(
+                    "ADCS attitude-only harness requires reference_orbit for the lane truth",
+                )
+            })?;
+            adcs_dynamics_with_truth_models(&request, LaneDynamicsSpec::reference_orbit(orbit))
+        }
+    };
     let component_config = adcs_component_config_from_request(&request)?;
     let object = lane_object(
         "adcs",
@@ -371,7 +445,7 @@ pub fn run_adcs_component(
         initial_state,
         vec![SpacecraftComponentSpec::adcs("adcs", component_config)?],
     )?
-    .with_dynamics(truth.dynamics)?;
+    .with_dynamics(dynamics)?;
     let spec = SimulationSpec::new(scenario(t_start_s)?, vec![object], options)?;
     let spice = HarnessSpice;
     let bodies = BodyRegistry::default_solar_system();
@@ -386,25 +460,20 @@ pub fn run_adcs_component(
 /// Run one attitude-only ADCS component lane: the lane truth is an analytic
 /// reference orbit (from `request.rigid_body.reference_orbit`) carrying the
 /// request torques and, when the actuator suite declares one, the truth
-/// magnetic field for magnetorquer torque realization.
+/// magnetic field for magnetorquer torque realization. The `truth` carries
+/// the K5-relocated initial-state seeds and truth-segment integrator; its
+/// `dynamics`/`translational`/`mass0_kg` must be `None` (attitude only).
 pub fn run_adcs_component_attitude_only(
     request: AocsComponentRunRequest,
+    truth: AdcsHarnessTruth,
 ) -> LeibnizResult<AocsComponentRunResponse> {
-    let orbit = request.rigid_body.reference_orbit.clone().ok_or_else(|| {
-        LeibnizError::validation(
-            "ADCS attitude-only harness requires reference_orbit for the lane truth",
-        )
-    })?;
-    let dynamics =
-        adcs_dynamics_with_truth_models(&request, LaneDynamicsSpec::reference_orbit(orbit));
-    run_adcs_component(
-        request,
-        AdcsHarnessTruth {
-            dynamics,
-            translational: None,
-            mass0_kg: None,
-        },
-    )
+    if truth.dynamics.is_some() || truth.translational.is_some() || truth.mass0_kg.is_some() {
+        return Err(LeibnizError::validation(
+            "ADCS attitude-only harness truth must not carry coupled lane \
+             dynamics, a translational base, or a base mass",
+        ));
+    }
+    run_adcs_component(request, truth)
 }
 
 /// Chaser lane dynamics for an RPO run: a coupled two-body base at the
@@ -431,13 +500,14 @@ fn rpo_dynamics_with_truth_models(request: &RpoComponentRunRequest) -> LaneDynam
 /// chaser integration is gone).
 pub fn run_rpo_component(
     request: RpoComponentRunRequest,
+    truth: RpoHarnessTruth,
 ) -> LeibnizResult<RpoComponentRunResponse> {
     let t_start_s = request.t_start_s;
     let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
-    let options = options(t_start_s, t_end_s, request.integrator.clone())?;
+    let options = options(t_start_s, t_end_s, truth.integrator)?;
     let target = target_object_from_rpo_request(&request)?;
-    let spacecraft = spacecraft_from_rpo_chaser(&request)?;
-    let initial_state = chaser_initial_state_from_rpo_request(&request)?;
+    let spacecraft = spacecraft_from_rpo_chaser(&request, truth.mass0_kg)?;
+    let initial_state = chaser_initial_state_from_rpo_request(&request, &truth)?;
     let dynamics = rpo_dynamics_with_truth_models(&request);
     let component_config = rpo_component_config_from_request(&request)?;
     let object = lane_object(
