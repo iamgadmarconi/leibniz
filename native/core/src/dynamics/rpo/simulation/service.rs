@@ -16,6 +16,10 @@
 //! a hard runtime error — there is no prepare-time whole-span target
 //! propagation anymore.
 //!
+//! K5: FSW requests carry no truth seeds and no truth-segment integration
+//! configuration; the lane dynamics component is the single writer of truth
+//! and performs all truth integration.
+//!
 //! # FROZEN per-tick order (violations are defects)
 //!
 //! For tick `k` at `t_k = t_start + k as f64 * dt` (multiplicative, never
@@ -132,8 +136,10 @@
 //! near-circular target; truth is always full nonlinear propagation, and
 //! closed-loop re-targeting (each burn re-plans from the current
 //! navigation estimate) absorbs the CW model error. ONE central-body `mu`
-//! (`target.mu_km3_s2`) drives the target truth, the chaser truth base,
-//! and the CW mean motion (the frozen single-mu decision).
+//! (`target.mu_km3_s2`) drives the CW guidance model's mean motion and the
+//! passive safety screening only (the frozen single-mu decision); post-K4
+//! target and chaser truth propagation are lane dynamics properties, not
+//! request knowledge.
 
 use super::{
     super::{
@@ -322,8 +328,9 @@ impl RpoComponentCompiler {
     ///
     /// K4: no truth is built here. The target ephemeris is a per-tick
     /// cross-object read; the chaser initial state is the kernel-seeded
-    /// lane `ObjectState`; the request's `integrator` is validated at the
-    /// request boundary and consumed by lane-dynamics configuration only.
+    /// lane `ObjectState`. K5: the request carries no truth-segment
+    /// integration configuration at all — truth integration is a lane
+    /// dynamics property.
     pub fn prepare(
         validated: Validated<RpoComponentRunRequest>,
     ) -> LeibnizResult<PreparedRpoComponentRun> {

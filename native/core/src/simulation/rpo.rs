@@ -10,6 +10,10 @@
 //! inertial delta-v is the ONLY burn realization channel) plus telemetry.
 //! The component never writes `StateChannel::ObjectState`; lane truth comes
 //! from the lane dynamics component.
+//!
+//! K5: FSW requests carry no truth seeds and no truth-segment integration
+//! configuration; the lane dynamics component is the single writer of truth
+//! and performs all truth integration.
 
 use std::{any::Any, num::NonZeroU32, sync::Arc};
 
@@ -29,7 +33,6 @@ use crate::{
     },
     dynamics::{
         attitude::{ActuatorSuiteSpec, RigidBodySpec},
-        integrators::IntegratorConfig,
         rpo::{
             RelativeNavConfig, RelativeState, RpoAbortPolicy, RpoBurnModelConfig, RpoChaserConfig,
             RpoComponentRunRequest, RpoDockingConfig, RpoPhaseSpec, RpoTargetAttitudeConfig,
@@ -103,9 +106,10 @@ impl RpoTargetSource {
 
 /// RPO component behavior that is compiled from canonical spacecraft objects.
 ///
-/// K4 frozen field set: FSW, guidance, and safety configuration only. Truth
-/// models (coupled two-body base, torques, truth magnetic field) are lane
-/// properties and no longer live here.
+/// K5 frozen field set: FSW, guidance, and safety configuration only. Truth
+/// models (coupled two-body base, torques, truth magnetic field, and the
+/// truth-segment integration configuration) are lane properties and no
+/// longer live here.
 #[derive(Debug, Clone)]
 pub struct RpoSpacecraftConfig {
     /// Target source resolved from the simulation object catalog.
@@ -126,8 +130,6 @@ pub struct RpoSpacecraftConfig {
     pub control_dt_s: f64,
     /// Number of control ticks to run.
     pub tick_count: usize,
-    /// Truth-segment integrator configuration.
-    pub integrator: IntegratorConfig,
     /// Attitude estimator configuration.
     pub estimator: EstimatorConfig,
     /// FSW-side AOCS environment model.
@@ -213,7 +215,6 @@ impl RpoSpacecraftConfig {
             t_start_s: simulation_start_s,
             control_dt_s: self.control_dt_s,
             tick_count: self.tick_count,
-            integrator: self.integrator,
             seed: self.seed,
         })
     }
@@ -290,12 +291,15 @@ impl RpoSpacecraftConfig {
                 )));
             }
         };
-        let q0_bi = chaser_initial_state.attitude().ok_or_else(|| {
+        // K5: the FSW request carries no truth seeds — these gates validate the
+        // lane's initial object state shape and are kept as discard-value
+        // statements (the lane dynamics component owns the truth state).
+        chaser_initial_state.attitude().ok_or_else(|| {
             LeibnizError::validation(
                 "spacecraft-derived RPO components require chaser initial_state.attitude",
             )
         })?;
-        let omega0_b_rad_s = chaser_initial_state.angular_rate().ok_or_else(|| {
+        chaser_initial_state.angular_rate().ok_or_else(|| {
             LeibnizError::validation(
                 "spacecraft-derived RPO components require chaser initial_state.angular_rate",
             )
@@ -318,7 +322,6 @@ impl RpoSpacecraftConfig {
                 additional.len()
             )));
         }
-        let wheel_momenta0_nms = additional[..wheel_count].to_vec();
         if additional[wheel_count..]
             .iter()
             .any(|gimbal_angle| gimbal_angle.abs() > 1.0e-12)
@@ -326,6 +329,33 @@ impl RpoSpacecraftConfig {
             return Err(LeibnizError::validation(
                 "spacecraft-derived RPO components do not yet support non-zero initial CMG gimbal angles",
             ));
+        }
+        // Initial wheel momenta must respect each wheel's momentum limit
+        // (same telemetry-divergence rationale as the ADCS compile gate:
+        // the truth dynamics zeroes motor torque commanded into a saturated
+        // wheel while telemetry records the commanded torque, so an
+        // over-limit seed silently corrupts results from tick 0). Pre-K5
+        // this gate lived on the chaser request's deleted
+        // `wheel_momenta0_nms` field; the lane's initial object state now
+        // carries the truth momenta. Suite/layout wheel-count agreement is
+        // enforced downstream by `RigidBodySpec::validate`, so the zip is
+        // over the common prefix.
+        for (index, (momentum, wheel)) in additional[..wheel_count]
+            .iter()
+            .zip(attitude.reaction_wheels())
+            .enumerate()
+        {
+            if momentum.abs() > wheel.max_momentum_nms() {
+                return Err(LeibnizError::validation(format!(
+                    "spacecraft-derived RPO chaser initial state: wheel momentum \
+                     [{index}] = {momentum} N*m*s exceeds the max_momentum_nms {} of \
+                     wheel '{}' — the wheel would be saturated from tick 0 (truth \
+                     applies zero motor torque while telemetry records the commanded \
+                     torque)",
+                    wheel.max_momentum_nms(),
+                    wheel.name(),
+                )));
+            }
         }
 
         // FSW actuator suite: the RPO allocator chain reads the actuator
@@ -359,10 +389,6 @@ impl RpoSpacecraftConfig {
             },
             r0_lvlh_km: relative.position_lvlh_km,
             v0_lvlh_km_s: relative.velocity_lvlh_km_s,
-            q0_bi,
-            omega0_b_rad_s,
-            wheel_momenta0_nms,
-            mass0_kg: chaser_initial_state.mass_kg(),
             estimator: self.estimator.clone(),
             sensors,
             environment: self.environment.clone(),
@@ -804,12 +830,22 @@ impl SimulationComponent for RpoComponent {
 mod tests {
     use super::*;
     use crate::{
-        adcs::{AocsComponentRunRequest, PdGains},
+        adcs::PdGains,
         dynamics::rpo::{KeepOutZoneShape, SafetyConditionSpec},
+        math::numerics::quaternion::QUAT_IDENTITY,
+        mission::{
+            attitude::{AttitudeSubsystem, MassProperties, ReactionWheelSpec},
+            spacecraft::{FrameSpec, PhysicalProperties},
+        },
+        runtime::rigid_body_layout::RigidBodyLayout,
     };
 
     fn rpo_component_config(safety: SafetyConfig) -> RpoComponentConfig {
-        RpoComponentConfig::from_spacecraft(RpoSpacecraftConfig {
+        RpoComponentConfig::from_spacecraft(rpo_spacecraft_config(safety))
+    }
+
+    fn rpo_spacecraft_config(safety: SafetyConfig) -> RpoSpacecraftConfig {
+        RpoSpacecraftConfig {
             target: RpoTargetSource::Object {
                 object_id: SimulatedObjectId::new("rpo-target").expect("id valid"),
                 mu_km3_s2: 398_600.441_8,
@@ -826,7 +862,6 @@ mod tests {
             burn_model: RpoBurnModelConfig::Impulsive,
             control_dt_s: 1.0,
             tick_count: 4,
-            integrator: AocsComponentRunRequest::default_integrator(),
             estimator: EstimatorConfig::PerfectNav,
             environment: AocsEnvironmentSpec::default(),
             controller: ControllerConfig::QuaternionFeedbackPd {
@@ -842,7 +877,7 @@ mod tests {
             cmg_allocator: None,
             momentum_manager: None,
             seed: 7,
-        })
+        }
     }
 
     fn koz_condition(policy: ViolationPolicy) -> SafetyConditionSpec {
@@ -884,5 +919,262 @@ mod tests {
             .expect("Abort/Terminate conditions must produce an arming contract");
         assert_eq!(arming.target_object_id, "rpo-target");
         assert_eq!(arming.safety, safety);
+    }
+
+    const MU_EARTH_KM3_S2: f64 = 398_600.441_8;
+    const TARGET_R0_KM: [f64; 3] = [7000.0, 0.0, 0.0];
+
+    fn target_v0_km_s() -> [f64; 3] {
+        [0.0, (MU_EARTH_KM3_S2 / 7000.0).sqrt(), 0.0]
+    }
+
+    fn mass_properties() -> MassProperties {
+        MassProperties::new(
+            [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
+            [0.0; 3],
+        )
+        .expect("SPD inertia builds")
+    }
+
+    fn bare_spacecraft() -> Spacecraft {
+        let physical =
+            PhysicalProperties::new(500.0, 10.0, 2.2, 1.2).expect("physical properties build");
+        Spacecraft::new(physical).expect("spacecraft builds")
+    }
+
+    fn chaser_spacecraft() -> Spacecraft {
+        let wheels: Vec<ReactionWheelSpec> = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            .iter()
+            .enumerate()
+            .map(|(index, &axis)| {
+                ReactionWheelSpec::new(format!("rw-{index}"), axis, 0.2, 50.0, 0.05)
+                    .expect("wheel spec builds")
+            })
+            .collect();
+        let attitude = AttitudeSubsystem::new(mass_properties())
+            .with_reaction_wheels(wheels)
+            .expect("attitude subsystem builds");
+        bare_spacecraft()
+            .with_attitude(attitude)
+            .expect("spacecraft attitude builds")
+    }
+
+    fn target_state() -> SpacecraftState {
+        SpacecraftState::translational(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            TARGET_R0_KM,
+            target_v0_km_s(),
+        )
+        .expect("target state builds")
+    }
+
+    fn coupled_chaser_state(gimbal_count: u8, gimbal_angles: Vec<f64>) -> SpacecraftState {
+        coupled_chaser_state_with_momenta(vec![0.0, 0.0, 0.0], gimbal_count, gimbal_angles)
+    }
+
+    fn coupled_chaser_state_with_momenta(
+        wheel_momenta_nms: Vec<f64>,
+        gimbal_count: u8,
+        gimbal_angles: Vec<f64>,
+    ) -> SpacecraftState {
+        SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            RigidBodyLayout::new(true, false, 3, gimbal_count).expect("coupled layout builds"),
+            Some(([7000.1, 0.0, 0.0], target_v0_km_s())),
+            None,
+            QUAT_IDENTITY,
+            [0.0; 3],
+            wheel_momenta_nms,
+            gimbal_angles,
+        )
+        .expect("coupled chaser state builds")
+    }
+
+    /// K5 surviving-behavior pin: `compile_request` still derives the FSW
+    /// a-priori LVLH anchor (`r0_lvlh_km`/`v0_lvlh_km_s`) from the chaser
+    /// and target initial states via `RelativeState::compute_translational`
+    /// (the anchor is FSW guidance knowledge, not authoritative truth).
+    #[test]
+    fn compile_request_derives_the_lvlh_guidance_anchor() {
+        let config = rpo_spacecraft_config(SafetyConfig::default());
+        let chaser = chaser_spacecraft();
+        let chaser_state = coupled_chaser_state(0, Vec::new());
+        let target = bare_spacecraft();
+        let request = config
+            .compile_request(
+                &chaser,
+                &chaser_state,
+                Some((&target, &target_state())),
+                0.0,
+            )
+            .expect("spacecraft-derived RPO request compiles");
+        let expected = RelativeState::compute_translational(
+            TARGET_R0_KM,
+            target_v0_km_s(),
+            [7000.1, 0.0, 0.0],
+            target_v0_km_s(),
+        )
+        .expect("relative state computes");
+        assert_eq!(request.chaser.r0_lvlh_km, expected.position_lvlh_km);
+        assert_eq!(request.chaser.v0_lvlh_km_s, expected.velocity_lvlh_km_s);
+    }
+
+    /// K5 surviving-behavior pin: the chaser attitude-subsystem gate in
+    /// `compile_chaser` outlives the truth-seed deletion, message unchanged.
+    #[test]
+    fn chaser_without_attitude_subsystem_rejected() {
+        let config = rpo_spacecraft_config(SafetyConfig::default());
+        let chaser = bare_spacecraft();
+        let chaser_state = coupled_chaser_state(0, Vec::new());
+        let target = bare_spacecraft();
+        let err = config
+            .compile_request(
+                &chaser,
+                &chaser_state,
+                Some((&target, &target_state())),
+                0.0,
+            )
+            .expect_err("chaser without an attitude subsystem must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("require chaser spacecraft.attitude"),
+            "error should name the missing attitude subsystem: {msg}"
+        );
+    }
+
+    /// K5 surviving-behavior pin: the coupled-layout gate in
+    /// `compile_chaser` outlives the truth-seed deletion, message unchanged.
+    #[test]
+    fn attitude_only_chaser_layout_rejected() {
+        let config = rpo_spacecraft_config(SafetyConfig::default());
+        let chaser = chaser_spacecraft();
+        let chaser_state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            RigidBodyLayout::new(false, false, 3, 0).expect("attitude-only layout builds"),
+            None,
+            None,
+            QUAT_IDENTITY,
+            [0.0; 3],
+            vec![0.0, 0.0, 0.0],
+            Vec::new(),
+        )
+        .expect("attitude-only state builds");
+        let target = bare_spacecraft();
+        let err = config
+            .compile_request(
+                &chaser,
+                &chaser_state,
+                Some((&target, &target_state())),
+                0.0,
+            )
+            .expect_err("attitude-only chaser layout must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("require a coupled RigidBody initial_state layout"),
+            "error should name the coupled-layout requirement: {msg}"
+        );
+    }
+
+    /// K5 surviving-behavior pin: the non-zero-gimbal gate in
+    /// `compile_chaser` outlives the truth-seed deletion, message unchanged.
+    #[test]
+    fn non_zero_initial_gimbal_angles_rejected() {
+        let config = rpo_spacecraft_config(SafetyConfig::default());
+        let chaser = chaser_spacecraft();
+        let chaser_state = coupled_chaser_state(1, vec![0.5]);
+        let target = bare_spacecraft();
+        let err = config
+            .compile_request(
+                &chaser,
+                &chaser_state,
+                Some((&target, &target_state())),
+                0.0,
+            )
+            .expect_err("non-zero initial gimbal angles must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("non-zero initial CMG gimbal angles"),
+            "error should name the non-zero gimbal rejection: {msg}"
+        );
+    }
+
+    /// K5 relocated gate (resurrects the pre-K5 request-level
+    /// `wheel_momenta_beyond_spec_limit_rejected` for the chaser): an
+    /// initial wheel momentum whose magnitude exceeds that wheel's
+    /// `max_momentum_nms` is rejected at compile — the truth dynamics
+    /// zeroes motor torque commanded into a saturated wheel while telemetry
+    /// records the commanded torque, so an over-limit seed silently
+    /// corrupts closed-loop results from tick 0.
+    #[test]
+    fn initial_wheel_momentum_beyond_spec_limit_rejected() {
+        let config = rpo_spacecraft_config(SafetyConfig::default());
+        let chaser = chaser_spacecraft();
+        let target = bare_spacecraft();
+        // The fixture wheels carry max_momentum_nms = 50.
+        let over = coupled_chaser_state_with_momenta(vec![0.0, 60.0, 0.0], 0, Vec::new());
+        let err = config
+            .compile_request(&chaser, &over, Some((&target, &target_state())), 0.0)
+            .expect_err("over-limit initial wheel momentum must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("wheel momentum")
+                && msg.contains("[1]")
+                && msg.contains("max_momentum_nms")
+                && msg.contains("rw-1"),
+            "error should name the over-limit wheel and its momentum limit: {msg}"
+        );
+
+        // Saturation is symmetric: a negative over-limit momentum is rejected too.
+        let negative_over =
+            coupled_chaser_state_with_momenta(vec![-50.001, 0.0, 0.0], 0, Vec::new());
+        let err = config
+            .compile_request(
+                &chaser,
+                &negative_over,
+                Some((&target, &target_state())),
+                0.0,
+            )
+            .expect_err("negative over-limit initial wheel momentum must be rejected");
+        assert!(
+            err.to_string().contains("[0]"),
+            "error should name the over-limit wheel: {err}"
+        );
+
+        // Exactly at the limit is allowed (the gate is strict-greater).
+        let at_limit = coupled_chaser_state_with_momenta(vec![50.0, -50.0, 0.0], 0, Vec::new());
+        config
+            .compile_request(&chaser, &at_limit, Some((&target, &target_state())), 0.0)
+            .expect("at-limit initial wheel momenta compile");
+    }
+
+    /// K5 surviving-behavior pin: the initial-object-state shape gates in
+    /// `compile_chaser` (attitude present, angular rate present,
+    /// wheel/gimbal additional-length agreement) survive the truth-seed
+    /// deletion as discard-value validations with unchanged messages.
+    /// `SpacecraftState`'s constructors make the malformed states
+    /// unbuildable from a unit test, so the defense-in-depth gates are
+    /// pinned on the production source text (the repo's guardrail idiom).
+    #[test]
+    fn compile_chaser_state_shape_gate_messages_are_pinned() {
+        let source = include_str!("rpo.rs");
+        for needle in [
+            format!(
+                "spacecraft-derived RPO components require chaser initial_state.{}",
+                "attitude"
+            ),
+            format!(
+                "spacecraft-derived RPO components require chaser initial_state.{}",
+                "angular_rate"
+            ),
+            format!("wheel/gimbal {} values", "additional"),
+        ] {
+            assert!(
+                source.contains(&needle),
+                "compile_chaser must keep the state-shape gate message: {needle}"
+            );
+        }
     }
 }

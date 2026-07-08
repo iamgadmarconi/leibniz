@@ -7,8 +7,9 @@
 
 use native_core::{
     adcs::{AocsComponentRunRequest, AocsComponentRunResponse},
-    dynamics::propagation::{
-        DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions,
+    dynamics::{
+        integrators::{IntegratorConfig, IntegratorMethod},
+        propagation::{DiagnosticsOptions, EventOptions, NativeEventConfig, PropagationOptions},
     },
     environment::spice::SpiceBackend,
     mission::{
@@ -79,6 +80,38 @@ pub fn default_bodies() -> native_core::environment::bodies::BodyRegistry {
     native_core::environment::bodies::BodyRegistry::default_solar_system()
 }
 
+/// Lane-truth initial-state seeds and truth-segment integrator for an ADCS
+/// example lane.
+///
+/// K5 moved these out of the FSW request (the pure FSW runtime never read
+/// them): the example truth now owns them. Conventions: scalar-first
+/// Hamilton body-to-inertial quaternion `[qw, qx, qy, qz]`; body rates in
+/// rad/s; wheel momenta in N*m*s.
+pub struct AdcsExampleTruth {
+    /// Initial body-to-inertial quaternion, scalar-first Hamilton.
+    pub q0_bi: [f64; 4],
+    /// Initial body angular rate, rad/s.
+    pub omega0_b_rad_s: [f64; 3],
+    /// Initial stored wheel momenta, N*m*s, one per wheel.
+    pub wheel_momenta0_nms: Vec<f64>,
+    /// Truth-segment integrator used to build the lane propagation options.
+    pub integrator: IntegratorConfig,
+}
+
+/// The plan-frozen DOP853 truth-segment integrator defaults (K5: relocated
+/// from the deleted FSW-request integrator default).
+pub fn example_truth_integrator() -> IntegratorConfig {
+    IntegratorConfig {
+        method: IntegratorMethod::Dop853,
+        order: 4,
+        rtol: 1.0e-10,
+        atol: 1.0e-12,
+        max_step: 1.0e6,
+        min_step: 1.0e-12,
+        max_steps: 1_000_000,
+    }
+}
+
 /// Run an ADCS request through the unified spacecraft simulation API.
 ///
 /// The examples still assemble an [`AocsComponentRunRequest`] because it is a
@@ -88,20 +121,22 @@ pub fn default_bodies() -> native_core::environment::bodies::BodyRegistry {
 /// dynamics spec (K3: the ADCS component owns FSW only; truth is a lane
 /// property), and extracts that component's output from the unified per-object
 /// simulation result. The lane truth is the analytic reference orbit declared
-/// on `request.rigid_body.reference_orbit`.
+/// on `request.rigid_body.reference_orbit`; the lane initial state and the
+/// truth-segment integrator come from `truth` (K5).
 pub fn run_adcs_request(
     request: AocsComponentRunRequest,
+    truth: AdcsExampleTruth,
 ) -> LeibnizResult<AocsComponentRunResponse> {
     let t_start_s = request.t_start_s;
     let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
     let options = PropagationOptions::new(
         vec![t_start_s, t_end_s],
-        request.integrator,
+        truth.integrator,
         NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
         DiagnosticsOptions::default(),
     )?;
     let spacecraft = spacecraft_from_adcs_request(&request)?;
-    let initial_state = initial_state_from_adcs_request(&request)?;
+    let initial_state = initial_state_from_adcs_request(&request, &truth)?;
     let component_config = adcs_component_config_from_request(&request)?;
     let dynamics = adcs_attitude_only_dynamics(&request)?;
     let object = SimulatedSpacecraft::new(
@@ -165,17 +200,19 @@ fn spacecraft_from_adcs_request(request: &AocsComponentRunRequest) -> LeibnizRes
 
 fn initial_state_from_adcs_request(
     request: &AocsComponentRunRequest,
+    truth: &AdcsExampleTruth,
 ) -> LeibnizResult<SpacecraftState> {
     // Attitude-only rigid body: no translational block, no mass state.
+    // K5: the truth seeds come from the example truth, not the FSW request.
     SpacecraftState::rigid_body(
         TimeTag::EphemerisTime(request.t_start_s),
         FrameSpec::physical("J2000"),
         request.rigid_body.layout,
         None,
         None,
-        request.q0_bi,
-        request.omega0_b_rad_s,
-        request.wheel_momenta0_nms.clone(),
+        truth.q0_bi,
+        truth.omega0_b_rad_s,
+        truth.wheel_momenta0_nms.clone(),
         vec![0.0; request.rigid_body.layout.gimbal_count()],
     )
 }
@@ -217,7 +254,6 @@ fn adcs_component_config_from_request(
         guidance: request.guidance.clone(),
         controller: request.controller.clone(),
         allocator: request.allocator.clone(),
-        integrator: request.integrator,
         slew: request.slew.clone(),
         cmg_allocator: request.cmg_allocator.clone(),
         momentum_manager: request.momentum_manager.clone(),

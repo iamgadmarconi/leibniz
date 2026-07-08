@@ -27,9 +27,9 @@ use native_core::{
     adcs::AocsEnvironmentSpec,
     dynamics::rpo::{
         CaptureCriteria, KeepOutZoneShape, NoisyRangeBearingConfig, PassiveAbortConfig,
-        RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoComponentRunRequest,
-        RpoDockingConfig, RpoExitRule, RpoPhaseSpec, RpoTargetAttitudeConfig, SafetyConditionSpec,
-        SafetyConfig, ScriptedAttitudeMode, TranslationalGuidanceConfig, ViolationPolicy,
+        RelativeNavConfig, RpoAbortPolicy, RpoBurnModelConfig, RpoDockingConfig, RpoExitRule,
+        RpoPhaseSpec, RpoTargetAttitudeConfig, SafetyConditionSpec, SafetyConfig,
+        ScriptedAttitudeMode, TranslationalGuidanceConfig, ViolationPolicy,
     },
     mission::spacecraft::DockingPort,
     simulation::{RpoComponentConfig, RpoSpacecraftConfig, RpoTargetSource, SimulatedObjectId},
@@ -907,13 +907,6 @@ pub fn rpo_spacecraft_config_from_dto(
             config
         }
     };
-    let integrator = match dto.run.integrator {
-        Some(integrator) => {
-            crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
-        }
-        None => RpoComponentRunRequest::default_integrator(),
-    };
-
     Ok(RpoSpacecraftConfig {
         target: RpoTargetSource::Object {
             object_id,
@@ -929,7 +922,6 @@ pub fn rpo_spacecraft_config_from_dto(
         burn_model,
         control_dt_s: fsw.control_dt_s,
         tick_count: dto.run.tick_count,
-        integrator,
         estimator,
         environment,
         controller,
@@ -1040,11 +1032,6 @@ mod tests {
         assert_eq!(config.abort, RpoAbortPolicy::default());
         assert!(config.docking.is_none());
         assert_eq!(config.burn_model, RpoBurnModelConfig::Impulsive);
-
-        // Integrator defaults equal RpoComponentRunRequest::default_integrator.
-        let defaults = RpoComponentRunRequest::default_integrator();
-        assert_eq!(config.integrator.rtol, defaults.rtol);
-        assert_eq!(config.integrator.atol, defaults.atol);
     }
 
     /// Chaser truth is a LANE property (the parent object's `dynamics`
@@ -1084,6 +1071,30 @@ mod tests {
         assert!(
             serde_json::from_value::<EmbeddedRpoComponentDto>(spec).is_err(),
             "unknown nested run keys must be rejected",
+        );
+    }
+
+    /// K5 destructive-migration pin: the truth integrator is a LANE/simulation
+    /// property, so an embedded RPO run block carrying the removed
+    /// `integrator` key must fail deserialization with an unknown-field error
+    /// that names `integrator`.
+    #[test]
+    fn run_integrator_key_is_rejected_as_an_unknown_field() {
+        let mut spec = example_spec();
+        spec["run"]["integrator"] = json!({
+            "method": "dop853",
+            "rtol": 1.0e-10,
+            "atol": 1.0e-12,
+            "max_step": 1.0e6,
+            "min_step": 1.0e-12,
+            "max_steps": 1000000
+        });
+        let err = serde_json::from_value::<EmbeddedRpoComponentDto>(spec)
+            .expect_err("the removed run.integrator key must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("unknown field") && message.contains("integrator"),
+            "the error must be an unknown-field rejection naming `integrator`: {message}",
         );
     }
 

@@ -423,8 +423,8 @@ section "M9 — RPO Seams".
 | `BurnExecutor` | `native/core/src/dynamics/rpo/burns.rs:75` | Applies impulses to the chaser flat truth state and keeps the cumulative delta-v ledger; `execute` is THE LVLH-to-inertial conversion point (see FROZEN conventions) |
 | `RpoTargetAttitudeConfig` | `native/core/src/dynamics/rpo/simulation/request.rs:69` | Target attitude config (M9: `Scripted(ScriptedAttitudeMode)` only; recorded sources wire in at the transport layer in a later milestone) |
 | `RpoTargetConfig` | `native/core/src/dynamics/rpo/simulation/request.rs:149` | Target vehicle: the single-mu `mu_km3_s2`, initial `r0_km`/`v0_km_s` (two-body Kepler truth), attitude source, optional `DockingPort` |
-| `RpoChaserConfig` | `native/core/src/dynamics/rpo/simulation/request.rs:206` | Chaser vehicle: coupled `RigidBodySpec`, initial state RELATIVE to the target in target LVLH (`r0_lvlh_km`, `v0_lvlh_km_s`), initial q/omega/wheel momenta/mass, and the full ADCS FSW surface (estimator, sensors, environment, controller, allocator, slew, CMG allocator, momentum manager) |
-| `RpoSimulationRequest` | `native/core/src/dynamics/rpo/simulation/request.rs:497` | Validated executable input: target + chaser + phases + abort policy + navigation config + tick grid + integrator + master seed |
+| `RpoChaserConfig` | `native/core/src/dynamics/rpo/simulation/request.rs:195` | Chaser vehicle, FSW-ONLY: coupled `RigidBodySpec` plant knowledge (allocator/estimator geometry), the FSW's A-PRIORI relative-state anchor in target LVLH (`r0_lvlh_km`, `v0_lvlh_km_s` — consumed by the compiler's phase activation, NOT authoritative truth; truth is the kernel-seeded lane `ObjectState`), and the full ADCS FSW surface (estimator, sensors, environment, controller, allocator, slew, CMG allocator, momentum manager). K5 deleted the truth seeds `q0_bi`/`omega0_b_rad_s`/`wheel_momenta0_nms`/`mass0_kg` — the initial rigid-body truth state lives on the parent `SpacecraftState` |
+| `RpoComponentRunRequest` | `native/core/src/dynamics/rpo/simulation/request.rs:433` | Validated FSW-only executable input (K4 rename of `RpoSimulationRequest`): target + chaser + phases + abort policy + navigation config + safety + docking + burn model + tick grid + master seed. K5 deleted the truth-segment integrator (and `default_integrator`) — truth integration is a lane property (simulation-level `PropagationOptions`) |
 | `PreparedRpoSimulation` | `native/core/src/dynamics/rpo/simulation/service.rs:121` | Compiled simulation: target ephemeris, concrete chaser `RigidBodyDynamics`, assembled `FswPipeline`, sequencer, burn executor, navigation, CW model, initial-phase guidance, encoded initial state (fields crate-internal) |
 | `RpoSimulationService` | `native/core/src/dynamics/rpo/simulation/service.rs:164` | Orchestration boundary (unit struct, `run_observed("rpo.simulate", ...)`) |
 | `RpoTelemetry` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:46` | RPO SoA telemetry (one row per executed tick plus the terminal sample): times, LVLH relative position/velocity, range, range rate, active phase index, target/chaser inertial truth |
@@ -459,8 +459,7 @@ All are re-exported from `native/core/src/dynamics/rpo/mod.rs:35`-`:59`
 | `BurnExecutor::new` / `total_dv_km_s` / `records` / `into_records` | `native/core/src/dynamics/rpo/burns.rs:85` / `:95` / `:100` / `:105` | Empty-ledger constructor; cumulative delta-v (polled by the sequencer — one tick late, frozen); chronological ledger accessors |
 | `BurnExecutor::execute` | `native/core/src/dynamics/rpo/burns.rs:129` | THE frozen LVLH-to-inertial conversion + right-continuous velocity-block mutation + ledger append (see FROZEN conventions and Validation Rules) |
 | `RpoTargetAttitudeConfig::validate` / `RpoTargetConfig::validate` / `RpoChaserConfig::validate` | `native/core/src/dynamics/rpo/simulation/request.rs:84` / `:170` / `:252` | Request-boundary validation (see Validation Rules added by M9) |
-| `RpoSimulationRequest::default_integrator` | `native/core/src/dynamics/rpo/simulation/request.rs:523` | Plan-frozen DOP853 defaults (rtol 1e-10, atol 1e-12) mirrored from `AocsSimulationRequest::default_integrator` |
-| `RpoSimulationRequest::validate` (`Validatable`) | `native/core/src/dynamics/rpo/simulation/request.rs:562` | Full request validation (see Validation Rules added by M9) |
+| `RpoComponentRunRequest::validate` (`Validatable`) | `native/core/src/dynamics/rpo/simulation/request.rs:464` | Full request validation (see Validation Rules added by M9). K5 deleted `default_integrator` along with the request's truth-segment integrator field — the frozen DOP853 defaults live with the assess/simulation truth-integration options, not on FSW requests |
 | `RpoSimulationService::simulate` | `native/core/src/dynamics/rpo/simulation/service.rs:168` | Validate + prepare + run in `run_observed("rpo.simulate", ...)` |
 | `RpoSimulationService::prepare` | `native/core/src/dynamics/rpo/simulation/service.rs:180` | Compile a `Validated` request in the frozen target-first order: CW mean motion (vis-viva about the single mu), target ephemeris (tick-grid two-body trajectory with analytic derivative rows), chaser truth (the LVLH offset inverted exactly through `C_LIᵀ` plus the transport-rate term into an inertial state; then exactly the coupled arm of `AocsSimulationService::prepare`), FSW pipeline, sequencer/executor/navigation, initial-phase guidance, encoded initial flat state (CMG gimbal angles ZEROS — frozen as in M6) |
 | `RpoSimulationService::run` | `native/core/src/dynamics/rpo/simulation/service.rs:464` | The FROZEN per-tick run loop (a)-(h) plus the terminal sample (target re-sample, guidance-target refresh, terminal reference, terminal rows) |
@@ -562,23 +561,31 @@ Sequencer, navigation, burns:
   quaternions/axes and finite scalars per scripted variant at the request
   boundary (defense in depth — `TrajectoryTargetEphemeris::new` re-runs
   the authoritative full rule set at prepare)
-- `RpoChaserConfig::validate` (`request.rs:252`), mirroring the
-  `AocsSimulationRequest` coupled-arm pairing rules: the chaser layout
+- `RpoChaserConfig::validate` (`request.rs:217`), mirroring the
+  `AocsComponentRunRequest` FSW pairing rules: the chaser layout
   must be COUPLED (attitude-only rejected — burns need the translational
-  block); `mass0_kg` is `Some` exactly when the layout carries a mass
-  state (positive finite); finite LVLH initial state; unit `q0_bi` within
-  `1e-9`; finite `omega0_b_rad_s`; an actuator suite is required with the
-  primary-actuator minimums (CMG allocator needs at least 3 gimbal
+  block); finite LVLH a-priori anchor (`r0_lvlh_km`/`v0_lvlh_km_s` — the
+  FSW activation anchor, not truth); an actuator suite is required with
+  the primary-actuator minimums (CMG allocator needs at least 3 gimbal
   states, else at least 3 reaction wheels); magnetorquer suites need at
   least 3 devices; an RCS suite requires `has_mass`; `Srp` torque
   rejected (environment plumbing deferred — same rule as adcs);
-  wheel-momenta length equals the layout wheel count, finite, each within
-  its wheel's momentum limit; estimator/sensors/environment/controller/
+  estimator/sensors/environment/controller/
   allocator/slew configs validate; MEKF requires a gyro; magnetometers
   require `environment.magnetic_field`; sun sensors require
   `environment.sun`; B-dot requires the field AND a magnetorquer; the
   momentum manager needs wheels plus at least one desaturation authority
-  (MTQ path or RCS path with at least 3 thrusters)
+  (MTQ path or RCS path with at least 3 thrusters). K5: the truth-seed
+  rules (`mass0_kg` pairing, unit `q0_bi`, finite `omega0_b_rad_s`,
+  suite-shaped `wheel_momenta0_nms`) are GONE with the deleted fields —
+  the initial rigid-body truth state is validated on the parent
+  `SpacecraftState` at lane construction. `SpacecraftState` has no
+  actuator-suite knowledge, so the within-momentum-limits rule (an
+  initial wheel momentum must not exceed that wheel's
+  `max_momentum_nms`) RELOCATED to
+  `RpoSpacecraftConfig::compile_chaser`
+  (`native/core/src/simulation/rpo.rs`), mirroring
+  `AdcsSpacecraftConfig::compile_request`
 - Phase + abort validation is a `RpoSequencer::new` probe (single home;
   the probe is dropped and prepare rebuilds the real one); the
   navigation config validates; `SunPointing` anywhere in the phase list
@@ -589,7 +596,9 @@ Sequencer, navigation, burns:
   adcs); the null-space unload gain must satisfy `k·dt` below 2 (discrete
   stability); the target orbit must be elliptical (vis-viva
   `2/r − v²/mu` positive finite — the CW mean motion must be
-  well-defined); integrator tolerances/steps validate
+  well-defined); the K5-deleted truth-segment integrator took its
+  tolerance/step checks with it (truth integration validates where it
+  lives, on the simulation-level propagation options)
 - `RpoSimulationService::prepare` re-derives the vis-viva guard and
   additionally rejects a target-ephemeris propagation that does not
   return the full tick grid

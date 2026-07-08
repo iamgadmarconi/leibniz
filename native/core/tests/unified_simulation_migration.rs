@@ -1,3 +1,11 @@
+//! K5 fixture change only: `AocsComponentRunRequest` lost its truth seeds
+//! (`q0_bi`, `omega0_b_rad_s`, `wheel_momenta0_nms`) and
+//! `AocsComponentRunRequest`/`AdcsSpacecraftConfig` lost `integrator` (the
+//! lane truth initial state comes from the `SpacecraftState::rigid_body`
+//! constructions below, truth integration from the run's
+//! `PropagationOptions`), so the fixture literals simply dropped them.
+//! Every pinned number is byte-for-byte unchanged.
+
 use native_core::{
     adcs::{
         AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig,
@@ -148,9 +156,6 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsComponentRunRequest> {
                 cmgs: Vec::new(),
             }),
         },
-        q0_bi: QUAT_IDENTITY,
-        omega0_b_rad_s: [0.0; 3],
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s: 1.0,
         tick_count,
@@ -172,7 +177,6 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsComponentRunRequest> {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -214,7 +218,6 @@ fn adcs_spacecraft_config(tick_count: usize) -> LeibnizResult<AdcsSpacecraftConf
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,

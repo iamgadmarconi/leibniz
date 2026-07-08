@@ -233,6 +233,27 @@ def test_truth_and_hardware_setters_are_deleted() -> None:
     assert not hasattr(AdcsComponentSpec, "torques")
 
 
+def test_run_options_rejects_integrator_keyword() -> None:
+    # K5: truth integration is a lane property (simulation-level propagation
+    # options, or /spec/simulate/integrator for the assess payload); the FSW
+    # run block carries no integrator, so the old keyword fails loudly.
+    with pytest.raises(TypeError):
+        AdcsComponentSpec().run_options(tick_count=2, seed=1, integrator={})
+    with pytest.raises(TypeError):
+        build_sim().to_spec_dict(integrator={})
+    with pytest.raises(TypeError):
+        build_sim().to_component_spec_dict(integrator={})
+
+
+def test_run_block_carries_exactly_t_start_tick_count_seed() -> None:
+    # K5: the assembled run block is exactly t_start_s/tick_count/seed — no
+    # truth seeds, no integrator.
+    spec = build_sim().to_spec_dict()
+    assert set(spec["run"]) == {"t_start_s", "tick_count", "seed"}
+    component_spec = build_sim().to_component_spec_dict()
+    assert set(component_spec["run"]) == {"tick_count", "seed"}
+
+
 def test_direct_adcs_runner_python_exports_are_absent() -> None:
     import leibniz.api as api
 

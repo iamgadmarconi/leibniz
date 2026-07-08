@@ -7,10 +7,22 @@ The goal is a single unified simulation kernel: one authoritative object-state e
 domain components (ADCS, RPO) demoted to strategies over shared state channels, and all legacy
 fallback-authority machinery deleted by the end of the sequence.
 
+K5 COMPLETE: the authority-machinery deletion has landed. The single remaining truth story is the
+lane dynamics component (kind `Trajectory`) writing `ObjectState`/`Trajectory` in the `Integrate`
+phase; everyone else reads. FSW requests carry no truth seeds (the ADCS `q0_bi` /
+`omega0_b_rad_s` / `wheel_momenta0_nms` and the RPO chaser `q0_bi` / `omega0_b_rad_s` /
+`wheel_momenta0_nms` / `mass0_kg` fields were deleted) and no truth-segment integrator (the
+embedded component DTO `run` blocks are `tick_count` + `seed` only, with a stale `run.integrator`
+key rejected loudly by `deny_unknown_fields`; the assess operation's truth-integrator knob moved
+to `/spec/simulate/integrator` with the frozen DOP853 default). The RPO chaser's
+`r0_lvlh_km`/`v0_lvlh_km_s` survive purely as the FSW's a-priori activation anchor, never truth.
+
 ## 1. Single writer of truth
 Every lane has exactly one DynamicsComponent (kind `Trajectory`), synthesized by the compiler when
 not explicit. It is the ONLY writer of `StateChannel::ObjectState` and `StateChannel::Trajectory`.
-Zero or ambiguous truth writers is a compile error. `InternalFallback` ceases to exist.
+Zero or ambiguous truth writers is a compile error. `InternalFallback` ceased to exist at K5
+(deleted along with `ComponentObjectStateRole`, `ComponentTruthSource`, and the
+`ObjectStateDrivenRuntime` drivers — grep-gated, nothing survives in `native/` or `python/`).
 
 ## 2. Tick semantics
 Tick k covers `[t_k, t_{k+1}]`. FSW phases at tick k read the authoritative state at `t_k`

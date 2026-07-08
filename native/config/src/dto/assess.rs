@@ -15,6 +15,7 @@
 
 use native_core::{
     analysis::adcs::{AgilityConfig, PointingReference, WheelBudgetConfig, WheelPowerParams},
+    dynamics::integrators::{IntegratorConfig, IntegratorMethod},
     mission::{
         fov::FovGeometry,
         spacecraft::{
@@ -32,10 +33,11 @@ use crate::{
     dto::{
         adcs::{EmbeddedAdcsComponentDto, InitialStateDto, adcs_spacecraft_config_from_dto},
         lane_dynamics::{LaneDynamicsDto, lane_dynamics_into_core},
+        options::IntegratorConfigDto,
         spacecraft::SpacecraftDto,
     },
     error::CliError,
-    translate::spacecraft_into_core,
+    translate::{integrator_into_core, spacecraft_into_core},
 };
 
 // ── Top-level spec ───────────────────────────────────────────────────────────
@@ -74,9 +76,35 @@ pub struct AssessSimulateDto {
     /// axis is `t_start_s + k * control_dt_s`.
     #[serde(default)]
     pub t_start_s: f64,
+    /// Truth-segment integrator for the embedded lane-dynamics run (K5: the
+    /// truth integrator is a LANE/simulation property, so it lives on the
+    /// truth side of the schema next to `dynamics`/`t_start_s`, never on the
+    /// FSW component's run block). Omitted uses the frozen DOP853 default
+    /// ([`default_truth_integrator`]).
+    #[serde(default)]
+    pub integrator: Option<IntegratorConfigDto>,
     /// FSW-only embedded ADCS component spec whose run block carries
-    /// tick_count / seed / optional integrator.
+    /// tick_count / seed only (the removed `run.integrator` key is rejected
+    /// loudly; the truth integrator is `/spec/simulate/integrator`).
     pub adcs: EmbeddedAdcsComponentDto,
+}
+
+/// The plan-frozen DOP853 truth-segment integrator default for the embedded
+/// `assess-payload` run, applied when `/spec/simulate/integrator` is omitted.
+///
+/// Values are mirrored verbatim from the K5-deleted AOCS component-run
+/// request's default-integrator helper, so a default-config assess run is
+/// numerically identical to the pre-K5 embedded run.
+pub(crate) fn default_truth_integrator() -> IntegratorConfig {
+    IntegratorConfig {
+        method: IntegratorMethod::Dop853,
+        order: 4,
+        rtol: 1.0e-10,
+        atol: 1.0e-12,
+        max_step: 1.0e6,
+        min_step: 1.0e-12,
+        max_steps: 1_000_000,
+    }
 }
 
 // ── Payload ──────────────────────────────────────────────────────────────────
@@ -292,6 +320,9 @@ pub struct AssessLowered {
     pub lane_dynamics: LaneDynamicsSpec,
     /// Simulation start time, seconds.
     pub t_start_s: f64,
+    /// Truth-segment integrator for the embedded lane-dynamics run
+    /// (`/spec/simulate/integrator`, defaulting to the frozen DOP853 config).
+    pub integrator: IntegratorConfig,
     /// Slimmed ADCS FSW component config.
     pub adcs: AdcsSpacecraftConfig,
     /// Payload under assessment.
@@ -405,6 +436,7 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
         initial_state: initial_state_dto,
         dynamics: dynamics_dto,
         t_start_s,
+        integrator: integrator_dto,
         adcs: adcs_dto,
     } = dto.simulate;
 
@@ -430,6 +462,34 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
         "/spec/simulate/initial_state",
     )?;
     let lane_dynamics = lane_dynamics_into_core(dynamics_dto, "/spec/simulate/dynamics")?;
+
+    // Truth-segment integrator (truth side of the schema, like `dynamics`);
+    // omitted falls back to the frozen DOP853 default. The tolerance gate is
+    // a JSON-pointer twin of the core integrator gate (`validate_tol`), which
+    // otherwise only fires mid-run at integration time.
+    let integrator = match integrator_dto {
+        Some(dto) => {
+            let integrator = integrator_into_core(dto, "/spec/simulate/integrator")?;
+            if !integrator.rtol.is_finite() || integrator.rtol <= 0.0 {
+                return Err(CliError::validation(format!(
+                    "the truth-segment integrator rtol must be finite and strictly \
+                     positive, got {}",
+                    integrator.rtol,
+                ))
+                .at("/spec/simulate/integrator"));
+            }
+            if !integrator.atol.is_finite() || integrator.atol <= 0.0 {
+                return Err(CliError::validation(format!(
+                    "the truth-segment integrator atol must be finite and strictly \
+                     positive, got {}",
+                    integrator.atol,
+                ))
+                .at("/spec/simulate/integrator"));
+            }
+            integrator
+        }
+        None => default_truth_integrator(),
+    };
 
     // Slimmed FSW-only ADCS component config; sub-paths rebased under
     // /spec/simulate/adcs.
@@ -638,6 +698,7 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
         initial_state,
         lane_dynamics,
         t_start_s,
+        integrator,
         adcs,
         payload,
         pointing,
@@ -645,4 +706,109 @@ pub fn assess_lowered_from_dto(dto: AssessPayloadDto) -> Result<AssessLowered, C
         budgets,
         access,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::error::ErrorKind;
+
+    /// The canonical `assess-payload` spec (no `/spec/simulate/integrator`
+    /// key — the frozen DOP853 default path).
+    fn example_spec() -> Value {
+        crate::operations::assess::example()["spec"].clone()
+    }
+
+    /// K5 re-freeze pin: an assess spec WITHOUT `/spec/simulate/integrator`
+    /// lowers to the frozen DOP853 truth-segment default — the exact values
+    /// mirrored from the K5-deleted AOCS component-run request's
+    /// default-integrator helper (frozen constants, so exact equality).
+    #[test]
+    fn omitted_simulate_integrator_lowers_to_the_frozen_dop853_default() {
+        let spec = example_spec();
+        assert!(
+            spec["simulate"].get("integrator").is_none(),
+            "the canonical example must exercise the default path",
+        );
+        let dto = assess_dto_from_value(spec).expect("example spec deserializes");
+        let lowered = assess_lowered_from_dto(dto).expect("example spec lowers");
+
+        assert_eq!(lowered.integrator.method, IntegratorMethod::Dop853);
+        assert_eq!(lowered.integrator.order, 4);
+        assert_eq!(lowered.integrator.rtol, 1.0e-10);
+        assert_eq!(lowered.integrator.atol, 1.0e-12);
+        assert_eq!(lowered.integrator.max_step, 1.0e6);
+        assert_eq!(lowered.integrator.min_step, 1.0e-12);
+        assert_eq!(lowered.integrator.max_steps, 1_000_000);
+    }
+
+    /// An explicit `/spec/simulate/integrator` block lowers verbatim into
+    /// `AssessLowered.integrator`.
+    #[test]
+    fn explicit_simulate_integrator_lowers_verbatim() {
+        let mut spec = example_spec();
+        spec["simulate"]["integrator"] = json!({
+            "method": "rk45",
+            "rtol": 1.0e-9,
+            "atol": 1.0e-11,
+            "max_step": 500.0,
+            "min_step": 1.0e-10,
+            "max_steps": 250000
+        });
+        let dto = assess_dto_from_value(spec).expect("spec deserializes");
+        let lowered = assess_lowered_from_dto(dto).expect("spec lowers");
+
+        assert_eq!(lowered.integrator.method, IntegratorMethod::Rk45);
+        assert_eq!(lowered.integrator.rtol, 1.0e-9);
+        assert_eq!(lowered.integrator.atol, 1.0e-11);
+        assert_eq!(lowered.integrator.max_step, 500.0);
+        assert_eq!(lowered.integrator.min_step, 1.0e-10);
+        assert_eq!(lowered.integrator.max_steps, 250_000);
+    }
+
+    /// An invalid tolerance pair is rejected at lowering with the
+    /// `/spec/simulate/integrator` pointer (the JSON-pointer twin of the core
+    /// integration-time tolerance gate).
+    #[test]
+    fn invalid_simulate_integrator_tolerances_are_rejected_at_the_integrator_pointer() {
+        let mut spec = example_spec();
+        spec["simulate"]["integrator"] = json!({
+            "method": "rk45",
+            "rtol": -1.0e-9,
+            "atol": 0.0,
+            "max_step": 500.0,
+            "min_step": 1.0e-10,
+            "max_steps": 250000
+        });
+        let dto = assess_dto_from_value(spec).expect("spec deserializes (shape is fine)");
+        let err = match assess_lowered_from_dto(dto) {
+            Ok(_) => panic!("a non-positive tolerance pair must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert_eq!(err.path.as_deref(), Some("/spec/simulate/integrator"));
+    }
+
+    /// An unknown integrator method is rejected with the
+    /// `/spec/simulate/integrator` pointer.
+    #[test]
+    fn unknown_simulate_integrator_method_is_rejected_at_the_integrator_pointer() {
+        let mut spec = example_spec();
+        spec["simulate"]["integrator"] = json!({
+            "method": "not-an-integrator",
+            "rtol": 1.0e-9,
+            "atol": 1.0e-11,
+            "max_step": 500.0,
+            "min_step": 1.0e-10,
+            "max_steps": 250000
+        });
+        let dto = assess_dto_from_value(spec).expect("spec deserializes (shape is fine)");
+        let err = match assess_lowered_from_dto(dto) {
+            Ok(_) => panic!("an unknown method must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.path.as_deref(), Some("/spec/simulate/integrator"));
+    }
 }

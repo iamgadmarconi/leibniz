@@ -36,6 +36,10 @@
 //! remain crate-internal seams reused by the RPO component runtime. (The K3
 //! private-truth stepping seams — `HeldCommands`, `step_event_free_segment` —
 //! were deleted in K4: no FSW runtime integrates truth anymore.)
+//!
+//! K5: FSW requests carry no truth seeds and no truth-segment integration
+//! configuration; the lane dynamics component is the single writer of truth
+//! and performs all truth integration.
 
 use nalgebra::{Cholesky, SMatrix, SVector};
 
@@ -831,9 +835,6 @@ mod tests {
                 }),
                 actuators: Some(actuators),
             },
-            q0_bi: QUAT_IDENTITY,
-            omega0_b_rad_s: [0.0; 3],
-            wheel_momenta0_nms: vec![0.0; 3],
             t_start_s: 0.0,
             control_dt_s: 1.0,
             tick_count,
@@ -856,7 +857,6 @@ mod tests {
             allocator: WheelAllocatorConfig {
                 null_space_unload_per_s: 0.0,
             },
-            integrator: AocsComponentRunRequest::default_integrator(),
             slew: None,
             cmg_allocator: None,
             momentum_manager: None,

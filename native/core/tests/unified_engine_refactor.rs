@@ -279,9 +279,6 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsComponentRunRequest> {
                 cmgs: Vec::new(),
             }),
         },
-        q0_bi: QUAT_IDENTITY,
-        omega0_b_rad_s: [0.0; 3],
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s: 1.0,
         tick_count,
@@ -303,7 +300,6 @@ fn adcs_request(tick_count: usize) -> LeibnizResult<AocsComponentRunRequest> {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -361,10 +357,6 @@ fn rpo_chaser() -> LeibnizResult<RpoChaserConfig> {
         },
         r0_lvlh_km: [0.0, -0.5, 0.0],
         v0_lvlh_km_s: [0.0; 3],
-        q0_bi: QUAT_IDENTITY,
-        omega0_b_rad_s: [0.0; 3],
-        wheel_momenta0_nms: vec![0.0; 3],
-        mass0_kg: None,
         estimator: EstimatorConfig::PerfectNav,
         sensors: SensorSuiteSpec::default(),
         environment: AocsEnvironmentSpec::default(),
@@ -432,7 +424,6 @@ fn rpo_request(tick_count: usize) -> LeibnizResult<RpoComponentRunRequest> {
         t_start_s: 0.0,
         control_dt_s: RPO_CONTROL_DT_S,
         tick_count,
-        integrator: RpoComponentRunRequest::default_integrator(),
         seed: RPO_SEED,
     })
 }
@@ -478,7 +469,6 @@ fn adcs_spacecraft_config(
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -520,7 +510,6 @@ fn spacecraft_sourced_rpo_config(
         burn_model: RpoBurnModelConfig::Impulsive,
         control_dt_s: RPO_CONTROL_DT_S,
         tick_count,
-        integrator: RpoComponentRunRequest::default_integrator(),
         estimator: EstimatorConfig::PerfectNav,
         environment: AocsEnvironmentSpec::default(),
         controller: ControllerConfig::QuaternionFeedbackPd {
@@ -822,7 +811,7 @@ fn component_specs_expose_generic_authority_and_command_capabilities() -> Leibni
     assert_eq!(trajectory.kind(), ComponentKind::Trajectory);
     // K5: kind Trajectory is the only truth-writer marker; ADCS and RPO are
     // pure FSW strategies that never write ObjectState. The role enum and the
-    // fallback authority machinery are deleted.
+    // fallback authority machinery no longer exist (deleted by K3-K5).
     assert_eq!(adcs.kind(), ComponentKind::Adcs);
     assert_eq!(rpo.kind(), ComponentKind::Rpo);
     assert!(!trajectory.command_outputs().publishes_actuator());

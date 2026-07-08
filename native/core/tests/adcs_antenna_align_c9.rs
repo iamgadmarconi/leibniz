@@ -19,6 +19,13 @@
 //! `adcs_ground_station_track_c9.rs`, which drives the M6
 //! `GroundTargetTrack` mode (the C9 `GroundStationTrack` was folded into
 //! it) through the same closed loop.
+//!
+//! K5 delta: the FSW-request truth seeds (`q0_bi`, `omega0_b_rad_s`,
+//! `wheel_momenta0_nms`) and the truth-segment integrator were removed from
+//! `AocsComponentRunRequest`; the lane truth initial state and integrator
+//! now enter through the harness truth struct (`AdcsHarnessTruth`). The
+//! migration is value-preserving: every pinned number is byte-for-byte
+//! unchanged.
 
 use native_core::{
     adcs::{
@@ -36,7 +43,9 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component_attitude_only;
+use simulation_component_harness::{
+    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+};
 
 // ---------------------------------------------------------------------------
 // Shared fixture (plan-frozen M4 closed-loop scenario, reused verbatim)
@@ -139,12 +148,9 @@ fn request(
     omega0_b_rad_s: [f64; 3],
     control_dt_s: f64,
     tick_count: usize,
-) -> AocsComponentRunRequest {
-    AocsComponentRunRequest {
+) -> (AocsComponentRunRequest, AdcsHarnessTruth) {
+    let request = AocsComponentRunRequest {
         rigid_body: rigid_body(),
-        q0_bi,
-        omega0_b_rad_s,
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s,
         tick_count,
@@ -156,12 +162,23 @@ fn request(
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
         seed: 42,
-    }
+    };
+    // K5: the lane-truth initial-state seeds and truth-segment integrator
+    // moved from the FSW request onto the harness truth.
+    let truth = AdcsHarnessTruth {
+        q0_bi,
+        omega0_b_rad_s,
+        wheel_momenta0_nms: vec![0.0; 3],
+        integrator: default_truth_integrator(),
+        dynamics: None,
+        translational: None,
+        mass0_kg: None,
+    };
+    (request, truth)
 }
 
 // ---------------------------------------------------------------------------
@@ -193,12 +210,14 @@ fn antenna_align_timeline() -> ModeTimeline {
 /// Key-test request: identity initial attitude, at rest, zero wheel
 /// momenta, dt 1 s, 300 ticks, seed 42, single AntennaAlign mode from
 /// t = 0.
-fn antenna_align_request() -> AocsComponentRunRequest {
+fn antenna_align_request() -> (AocsComponentRunRequest, AdcsHarnessTruth) {
     request(antenna_align_timeline(), QUAT_IDENTITY, [0.0; 3], 1.0, 300)
 }
 
-fn simulate(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
-    run_adcs_component_attitude_only(request).expect("closed-loop simulation succeeds")
+fn simulate(
+    (request, truth): (AocsComponentRunRequest, AdcsHarnessTruth),
+) -> AocsComponentRunResponse {
+    run_adcs_component_attitude_only(request, truth).expect("closed-loop simulation succeeds")
 }
 
 /// Angle (rad) between the truth-attitude boresight direction in inertial

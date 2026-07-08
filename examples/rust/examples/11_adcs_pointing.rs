@@ -16,9 +16,12 @@
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; SI rotational units (rad, rad/s, N*m, N*m*s).
 //!
+//! K5: the truth initial-state seeds and truth-segment integrator moved from
+//! the FSW request onto the example-side [`AdcsExampleTruth`] lane bundle.
+//!
 //! Run with: `cargo run --example 11_adcs_pointing`
 
-use leibniz_examples::run_adcs_request;
+use leibniz_examples::{AdcsExampleTruth, example_truth_integrator, run_adcs_request};
 use native_core::{
     adcs::{
         AocsComponentRunRequest, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
@@ -84,9 +87,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let request = AocsComponentRunRequest {
         rigid_body,
-        q0_bi: [1.0, 0.0, 0.0, 0.0],
-        omega0_b_rad_s: [0.01, -0.005, 0.02],
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s: 1.0,
         tick_count: 600,
@@ -98,15 +98,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
         seed: 42,
     };
+    // K5: the lane-truth initial-state seeds and truth-segment integrator
+    // moved from the FSW request onto the example truth.
+    let truth = AdcsExampleTruth {
+        q0_bi: [1.0, 0.0, 0.0, 0.0],
+        omega0_b_rad_s: [0.01, -0.005, 0.02],
+        wheel_momenta0_nms: vec![0.0; 3],
+        integrator: example_truth_integrator(),
+    };
 
     // ── 4. Run the closed loop ─────────────────────────────────────────
-    let response = run_adcs_request(request)?;
+    let response = run_adcs_request(request, truth)?;
     println!("=== Closed-loop ADCS pointing (LEO, LVLH hold) ===\n");
     println!("Samples   : {}", response.telemetry.times_s.len());
     println!("Final time: {:.1} s", response.t_final_s);

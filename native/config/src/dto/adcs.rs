@@ -20,11 +20,11 @@ use std::collections::BTreeMap;
 
 use native_core::{
     adcs::{
-        AocsComponentRunRequest, AocsEnvironmentSpec, BdotConfig, CmgSteeringConfig,
-        ControllerConfig, EclipseSpec, EstimatorConfig, GuidanceModeConfig, InitialAttitude,
-        LqrConfig, MekfConfig, ModeTimeline, ModeTimelineEntry, MomentumManagerConfig, PdGains,
-        PidGains, RcsDesatConfig, ScriptedControllerConfig, ScriptedOutputKind, SlewConfig,
-        SunModelSpec, WheelAllocatorConfig,
+        AocsEnvironmentSpec, BdotConfig, CmgSteeringConfig, ControllerConfig, EclipseSpec,
+        EstimatorConfig, GuidanceModeConfig, InitialAttitude, LqrConfig, MekfConfig, ModeTimeline,
+        ModeTimelineEntry, MomentumManagerConfig, PdGains, PidGains, RcsDesatConfig,
+        ScriptedControllerConfig, ScriptedOutputKind, SlewConfig, SunModelSpec,
+        WheelAllocatorConfig,
     },
     dynamics::attitude::{ReferenceOrbit, torques::TorqueModelConfig},
     environment::{eclipse::EclipseModel, magnetics::MagneticFieldConfig},
@@ -40,7 +40,7 @@ use native_core::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{dto::options::IntegratorConfigDto, error::CliError};
+use crate::error::CliError;
 
 // ── Top-level spec ───────────────────────────────────────────────────────────
 
@@ -58,8 +58,8 @@ pub struct EmbeddedAdcsComponentDto {
     pub environment: EnvironmentDto,
     /// Flight-software configuration.
     pub fsw: FswConfigDto,
-    /// Run controls (tick count, seed, optional integrator). Start time comes
-    /// from the parent simulation clock.
+    /// Run controls (tick count, seed). Start time comes from the parent
+    /// simulation clock.
     pub run: ComponentRunDto,
 }
 
@@ -71,10 +71,6 @@ pub struct EmbeddedAdcsComponentDto {
 pub struct ComponentRunDto {
     /// Number of control ticks to run.
     pub tick_count: usize,
-    /// Truth-segment integrator configuration; defaults to the domain
-    /// component's request default.
-    #[serde(default)]
-    pub integrator: Option<IntegratorConfigDto>,
     /// Master determinism seed (all RNG substreams derive from it).
     pub seed: u64,
 }
@@ -1381,7 +1377,7 @@ pub(crate) fn optional_magnetic_field_into_core(
 /// truth-side magnetic field travel on the parent spacecraft's `dynamics`
 /// block. This lowering carries FSW config (environment belief, estimator,
 /// guidance, controller, allocators, slew, momentum manager), the control
-/// cadence/tick count, the truth-segment integrator, and the seed. Failures
+/// cadence/tick count, and the seed. Failures
 /// pin under `/spec/...`; embedded callers rebase to the component's pointer.
 pub fn adcs_spacecraft_config_from_dto(
     dto: EmbeddedAdcsComponentDto,
@@ -1398,15 +1394,6 @@ pub fn adcs_spacecraft_config_from_dto(
             dto.fsw.momentum_manager.as_ref(),
             "/spec/fsw",
         )?;
-    // Run controls: reuse the shared integrator DTO, defaulting to the
-    // plan-frozen DOP853 configuration.
-    let integrator = match dto.run.integrator {
-        Some(integrator) => {
-            crate::translate::integrator_into_core(integrator, "/spec/run/integrator")?
-        }
-        None => AocsComponentRunRequest::default_integrator(),
-    };
-
     Ok(AdcsSpacecraftConfig {
         control_dt_s: dto.fsw.control_dt_s,
         tick_count: dto.run.tick_count,
@@ -1415,7 +1402,6 @@ pub fn adcs_spacecraft_config_from_dto(
         guidance,
         controller,
         allocator,
-        integrator,
         slew,
         cmg_allocator,
         momentum_manager,
@@ -1451,7 +1437,6 @@ pub fn adcs_component_config_from_json(spec: &str) -> Result<AdcsComponentConfig
 
 #[cfg(test)]
 mod tests {
-    use native_core::dynamics::integrators::IntegratorMethod;
     use serde_json::json;
 
     use super::*;
@@ -1481,15 +1466,6 @@ mod tests {
             }
             other => panic!("expected the PD controller, got {other:?}"),
         }
-
-        // Integrator defaults equal AocsComponentRunRequest::default_integrator.
-        let defaults = AocsComponentRunRequest::default_integrator();
-        assert_eq!(config.integrator.method, IntegratorMethod::Dop853);
-        assert_eq!(config.integrator.rtol, defaults.rtol);
-        assert_eq!(config.integrator.atol, defaults.atol);
-        assert_eq!(config.integrator.max_step, defaults.max_step);
-        assert_eq!(config.integrator.min_step, defaults.min_step);
-        assert_eq!(config.integrator.max_steps, defaults.max_steps);
     }
 
     /// Truth is a LANE property: the removed `truth`, `torques`,
@@ -1511,6 +1487,30 @@ mod tests {
                 "legacy embedded ADCS key '{key}' must be rejected",
             );
         }
+    }
+
+    /// K5 destructive-migration pin: the truth integrator is a LANE/simulation
+    /// property (the assess knob lives at `/spec/simulate/integrator`), so an
+    /// embedded ADCS run block carrying the removed `integrator` key must fail
+    /// deserialization with an unknown-field error that names `integrator`.
+    #[test]
+    fn run_integrator_key_is_rejected_as_an_unknown_field() {
+        let mut spec = example_spec();
+        spec["run"]["integrator"] = json!({
+            "method": "dop853",
+            "rtol": 1.0e-10,
+            "atol": 1.0e-12,
+            "max_step": 1.0e6,
+            "min_step": 1.0e-12,
+            "max_steps": 1000000
+        });
+        let err = serde_json::from_value::<EmbeddedAdcsComponentDto>(spec)
+            .expect_err("the removed run.integrator key must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("unknown field") && message.contains("integrator"),
+            "the error must be an unknown-field rejection naming `integrator`: {message}",
+        );
     }
 
     #[test]

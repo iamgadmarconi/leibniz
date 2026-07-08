@@ -10,6 +10,9 @@
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
 //! body-to-inertial; SI rotational units (rad, rad/s, N*m, N*m*s).
 //!
+//! K5: the truth initial-state seeds and truth-segment integrator moved from
+//! the FSW request onto the example-side [`AdcsExampleTruth`] lane bundle.
+//!
 //! Run from `examples/rust` with:
 //! `cargo run --example 13_adcs_controller_sweep`
 //!
@@ -18,7 +21,7 @@
 
 use std::{error::Error, fmt::Write as _, fs};
 
-use leibniz_examples::run_adcs_request;
+use leibniz_examples::{AdcsExampleTruth, example_truth_integrator, run_adcs_request};
 use native_core::{
     adcs::{
         AocsComponentRunRequest, AocsEnvironmentSpec, ControllerConfig, EstimatorConfig,
@@ -74,7 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             controller,
         } = case;
         let request = simulation_request(controller)?;
-        let response = run_adcs_request(request)?;
+        let response = run_adcs_request(request, simulation_truth())?;
         let pointing = assess_pointing(&response.telemetry, &pointing_config)?;
         let samples = pointing_error_series(&response.telemetry, &pointing_config)?;
         let final_error_rad = samples
@@ -187,9 +190,6 @@ fn simulation_request(
 
     Ok(AocsComponentRunRequest {
         rigid_body,
-        q0_bi: [1.0, 0.0, 0.0, 0.0],
-        omega0_b_rad_s: [0.01, -0.005, 0.02],
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s: 1.0,
         tick_count: 600,
@@ -201,12 +201,23 @@ fn simulation_request(
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
         seed: 42,
     })
+}
+
+/// K5: the lane-truth initial-state seeds and truth-segment integrator
+/// moved from the FSW request onto the example truth (identical for every
+/// controller case).
+fn simulation_truth() -> AdcsExampleTruth {
+    AdcsExampleTruth {
+        q0_bi: [1.0, 0.0, 0.0, 0.0],
+        omega0_b_rad_s: [0.01, -0.005, 0.02],
+        wheel_momenta0_nms: vec![0.0; 3],
+        integrator: example_truth_integrator(),
+    }
 }
 
 fn print_table(results: &[CaseResult]) {

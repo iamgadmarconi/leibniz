@@ -29,7 +29,7 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_rpo_component;
+use simulation_component_harness::{RpoHarnessTruth, default_truth_integrator, run_rpo_component};
 
 const MU_KM3_S2: f64 = 398600.4418;
 const R_TARGET_KM: f64 = 7000.0;
@@ -105,10 +105,6 @@ fn chaser() -> RpoChaserConfig {
         },
         r0_lvlh_km: START_LVLH_KM,
         v0_lvlh_km_s: [0.0; 3],
-        q0_bi: QUAT_IDENTITY,
-        omega0_b_rad_s: [0.0; 3],
-        wheel_momenta0_nms: vec![0.0; 3],
-        mass0_kg: None,
         estimator: EstimatorConfig::PerfectNav,
         sensors: SensorSuiteSpec::default(),
         environment: AocsEnvironmentSpec::default(),
@@ -193,8 +189,20 @@ fn request(phases: Vec<RpoPhaseSpec>, tick_count: usize) -> RpoComponentRunReque
         t_start_s: 0.0,
         control_dt_s: CONTROL_DT_S,
         tick_count,
-        integrator: RpoComponentRunRequest::default_integrator(),
         seed: SEED,
+    }
+}
+
+/// The shared M9 chaser lane truth: the K5-relocated initial-state seeds
+/// and truth-segment integrator (values moved verbatim from the chaser
+/// config / request).
+fn rpo_truth() -> RpoHarnessTruth {
+    RpoHarnessTruth {
+        q0_bi: QUAT_IDENTITY,
+        omega0_b_rad_s: [0.0; 3],
+        wheel_momenta0_nms: vec![0.0; 3],
+        mass0_kg: None,
+        integrator: default_truth_integrator(),
     }
 }
 
@@ -219,7 +227,8 @@ fn validate_response(response: &RpoComponentRunResponse) {
 fn vbar_approach_reaches_hold_box() {
     let tick_count = ticks_for(600.0);
     let span_end_s = tick_count as f64 * CONTROL_DT_S;
-    let response = run_rpo_component(vbar_request(tick_count)).expect("v-bar run succeeds");
+    let response =
+        run_rpo_component(vbar_request(tick_count), rpo_truth()).expect("v-bar run succeeds");
     validate_response(&response);
 
     // The sequence completes BEFORE the span end.
@@ -345,8 +354,10 @@ fn replay_is_bit_identical() {
     // A shortened v-bar span (several glideslope burns, nav rows, and the
     // full telemetry surface) run twice from the identical request.
     let tick_count = 250;
-    let first = run_rpo_component(vbar_request(tick_count)).expect("first run succeeds");
-    let second = run_rpo_component(vbar_request(tick_count)).expect("second run succeeds");
+    let first =
+        run_rpo_component(vbar_request(tick_count), rpo_truth()).expect("first run succeeds");
+    let second =
+        run_rpo_component(vbar_request(tick_count), rpo_truth()).expect("second run succeeds");
     validate_response(&first);
 
     // RPO telemetry, every f64 channel bit-for-bit.
@@ -460,8 +471,10 @@ fn replay_is_bit_identical() {
 #[test]
 fn unified_component_replay_matches_bitwise() {
     let tick_count = 250;
-    let first = run_rpo_component(vbar_request(tick_count)).expect("first simulate succeeds");
-    let second = run_rpo_component(vbar_request(tick_count)).expect("second simulate succeeds");
+    let first =
+        run_rpo_component(vbar_request(tick_count), rpo_truth()).expect("first simulate succeeds");
+    let second =
+        run_rpo_component(vbar_request(tick_count), rpo_truth()).expect("second simulate succeeds");
     validate_response(&first);
     validate_response(&second);
 
@@ -518,7 +531,7 @@ fn truth_nonlinearity_is_bounded() {
     let arrival_s = (leg_s / CONTROL_DT_S).ceil() * CONTROL_DT_S;
     let tick_count = (arrival_s / CONTROL_DT_S) as usize + 10;
 
-    let response = run_rpo_component(request(vec![approach_phase()], tick_count))
+    let response = run_rpo_component(request(vec![approach_phase()], tick_count), rpo_truth())
         .expect("approach-only run succeeds");
     validate_response(&response);
     assert_eq!(response.outcome, RpoRunOutcome::SpanComplete);
@@ -570,7 +583,7 @@ fn abort_on_budget() {
         dv_budget_km_s: Some(1e-4),
         abort_phase_index: None,
     };
-    let response = run_rpo_component(aborted_request).expect("aborted run succeeds");
+    let response = run_rpo_component(aborted_request, rpo_truth()).expect("aborted run succeeds");
     validate_response(&response);
 
     match &response.outcome {
@@ -622,14 +635,6 @@ fn validation_gates() {
     let empty_phases = request(Vec::new(), 10);
     assert!(matches!(
         empty_phases.validate(),
-        Err(LeibnizError::Validation(_))
-    ));
-
-    // Non-unit initial chaser quaternion rejected.
-    let mut bad_quat = vbar_request(10);
-    bad_quat.chaser.q0_bi = [0.9, 0.0, 0.0, 0.0];
-    assert!(matches!(
-        bad_quat.validate(),
         Err(LeibnizError::Validation(_))
     ));
 
@@ -760,7 +765,7 @@ fn zero_delta_v_transfer_coasts_instead_of_erroring() {
         exit: Vec::new(),
         max_duration_s: None,
     };
-    let response = run_rpo_component(request(vec![null_transfer], 10))
+    let response = run_rpo_component(request(vec![null_transfer], 10), rpo_truth())
         .expect("a zero-delta-v transfer must coast, not error");
     validate_response(&response);
     assert_eq!(response.outcome, RpoRunOutcome::SpanComplete);
@@ -795,8 +800,8 @@ fn target_slot_reaches_guidance() {
         exit: Vec::new(),
         max_duration_s: None,
     };
-    let response =
-        run_rpo_component(request(vec![phase], 5)).expect("target-pointing run succeeds");
+    let response = run_rpo_component(request(vec![phase], 5), rpo_truth())
+        .expect("target-pointing run succeeds");
     validate_response(&response);
     assert_eq!(response.outcome, RpoRunOutcome::SpanComplete);
 

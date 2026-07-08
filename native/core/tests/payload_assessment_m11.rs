@@ -10,6 +10,13 @@
 //! relative to `epoch0_et`; determinism (identical requests give
 //! bit-identical assessments); the FSW-to-analysis seam is
 //! `AocsComponentRunResponse.telemetry`, consumed directly with no adapter.
+//!
+//! K5 delta: the FSW-request truth seeds (`q0_bi`, `omega0_b_rad_s`,
+//! `wheel_momenta0_nms`) and the truth-segment integrator were removed from
+//! `AocsComponentRunRequest`; the lane truth initial state and integrator
+//! now enter through the harness truth struct (`AdcsHarnessTruth`). The
+//! migration is value-preserving: every pinned number is byte-for-byte
+//! unchanged.
 
 use std::f64::consts::PI;
 
@@ -41,7 +48,9 @@ use native_core::{
 };
 
 mod simulation_component_harness;
-use simulation_component_harness::run_adcs_component_attitude_only;
+use simulation_component_harness::{
+    AdcsHarnessTruth, default_truth_integrator, run_adcs_component_attitude_only,
+};
 
 // ---------------------------------------------------------------------------
 // Mock SPICE backend + context (established integration-test idiom)
@@ -193,9 +202,6 @@ fn two_hold_timeline() -> ModeTimeline {
 fn closed_loop_request() -> AocsComponentRunRequest {
     AocsComponentRunRequest {
         rigid_body: rigid_body(),
-        q0_bi: QUAT_IDENTITY,
-        omega0_b_rad_s: [0.0; 3],
-        wheel_momenta0_nms: vec![0.0; 3],
         t_start_s: 0.0,
         control_dt_s: 1.0,
         tick_count: 120,
@@ -207,7 +213,6 @@ fn closed_loop_request() -> AocsComponentRunRequest {
         allocator: WheelAllocatorConfig {
             null_space_unload_per_s: 0.0,
         },
-        integrator: AocsComponentRunRequest::default_integrator(),
         slew: None,
         cmg_allocator: None,
         momentum_manager: None,
@@ -215,8 +220,23 @@ fn closed_loop_request() -> AocsComponentRunRequest {
     }
 }
 
+/// The M11 lane truth: the K5-relocated initial-state seeds and
+/// truth-segment integrator.
+fn m11_truth() -> AdcsHarnessTruth {
+    AdcsHarnessTruth {
+        q0_bi: QUAT_IDENTITY,
+        omega0_b_rad_s: [0.0; 3],
+        wheel_momenta0_nms: vec![0.0; 3],
+        integrator: default_truth_integrator(),
+        dynamics: None,
+        translational: None,
+        mass0_kg: None,
+    }
+}
+
 fn simulate() -> AocsComponentRunResponse {
-    run_adcs_component_attitude_only(closed_loop_request()).expect("closed-loop sim succeeds")
+    run_adcs_component_attitude_only(closed_loop_request(), m11_truth())
+        .expect("closed-loop sim succeeds")
 }
 
 /// Payload with boresight [1,0,0], circular FOV 0.35 rad, pointing accuracy

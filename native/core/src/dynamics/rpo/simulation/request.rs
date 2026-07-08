@@ -7,11 +7,17 @@
 //! `[x, y, z, vx, vy, vz]`; seeded RNG substreams derive from `seed` via
 //! `math/rng.rs` only.
 //!
+//! K5: FSW requests carry no truth seeds and no truth-segment integration
+//! configuration; the lane dynamics component is the single writer of
+//! truth and performs all truth integration. The chaser
+//! `r0_lvlh_km`/`v0_lvlh_km_s` survive as the FSW's a-priori guidance
+//! anchor (phase-activation reference), never as authoritative truth.
+//!
 //! SINGLE-MU DECISION (frozen): the request carries ONE central-body
-//! gravitational parameter, `target.mu_km3_s2`. It drives the target truth
-//! propagation, the chaser truth two-body base, AND the CW guidance model's
-//! mean motion — target and chaser orbit one body, and CW linearizes about
-//! the target's orbit.
+//! gravitational parameter, `target.mu_km3_s2`. It is a-priori FSW
+//! knowledge driving the CW guidance model's mean motion and the passive
+//! safety screening — CW linearizes about the target's orbit. Truth
+//! propagation (target and chaser) is a lane dynamics property.
 //!
 //! # FROZEN M10 additions
 //!
@@ -39,20 +45,16 @@ use crate::{
         GuidanceModeConfig, MomentumManagerConfig, SensorSuiteSpec, SlewConfig,
         WheelAllocatorConfig,
     },
-    dynamics::{
-        attitude::{
-            ReferenceOrbit, RigidBodySpec, commands::MAX_ZOH_COMMAND_TICKS,
-            torques::TorqueModelConfig,
-        },
-        integrators::{IntegratorConfig, IntegratorMethod, validate_steps, validate_tol},
+    dynamics::attitude::{
+        ReferenceOrbit, RigidBodySpec, commands::MAX_ZOH_COMMAND_TICKS, torques::TorqueModelConfig,
     },
     math::numerics::math::{cross3, dot3, is_finite_vec3, norm3},
     mission::spacecraft::DockingPort,
     runtime::{
         errors::{LeibnizError, LeibnizResult},
         validation::{
-            Validatable, Validated, require_all_finite, require_finite, require_positive_finite,
-            require_unit_quat, require_unit_vec3,
+            Validatable, Validated, require_finite, require_positive_finite, require_unit_quat,
+            require_unit_vec3,
         },
     },
 };
@@ -130,12 +132,15 @@ impl RpoTargetAttitudeConfig {
 #[derive(Debug, Clone)]
 pub struct RpoTargetConfig {
     /// Central-body gravitational parameter, km^3/s^2 (the frozen
-    /// single-mu decision: this ONE value drives the target truth, the
-    /// chaser truth base, and the CW guidance model).
+    /// single-mu decision: this ONE value is a-priori FSW knowledge driving
+    /// the CW guidance model's mean motion and the passive safety
+    /// screening; truth propagation is a lane dynamics property).
     pub mu_km3_s2: f64,
-    /// Target initial inertial position, km.
+    /// Target initial inertial position, km (a-priori FSW knowledge for
+    /// the CW mean-motion derivation, not authoritative truth).
     pub r0_km: [f64; 3],
-    /// Target initial inertial velocity, km/s.
+    /// Target initial inertial velocity, km/s (a-priori FSW knowledge for
+    /// the CW mean-motion derivation, not authoritative truth).
     pub v0_km_s: [f64; 3],
     /// Target attitude source.
     pub attitude: RpoTargetAttitudeConfig,
@@ -183,7 +188,8 @@ impl RpoTargetConfig {
 
 /// Chaser vehicle configuration: the FSW-side rigid-body geometry plus the
 /// FSW stack (mirrors the ADCS component-run request FSW surface) and the
-/// initial state RELATIVE to the target in target LVLH.
+/// FSW's a-priori relative-state anchor in target LVLH (K5: not
+/// authoritative truth — the kernel-seeded lane `ObjectState` is).
 #[derive(Debug, Clone)]
 pub struct RpoChaserConfig {
     /// FSW-side rigid-body spec: a COUPLED layout (`reference_orbit` None)
@@ -193,19 +199,16 @@ pub struct RpoChaserConfig {
     /// is dead FSW-side (the truth field magnetorquers actuate against is a
     /// lane dynamics property, enforced by the lane's rigid-body spec build).
     pub rigid_body: RigidBodySpec,
-    /// Chaser initial position relative to the target, target LVLH, km.
+    /// Chaser a-priori position relative to the target, target LVLH, km.
+    /// FSW guidance anchor (K5): consumed by the compiler's phase
+    /// activation (`PhaseActivation.state_lvlh_at_activation`), NOT
+    /// authoritative truth — truth lives on the kernel-seeded lane
+    /// `ObjectState`.
     pub r0_lvlh_km: [f64; 3],
-    /// Chaser initial velocity relative to the target, target LVLH, km/s.
+    /// Chaser a-priori velocity relative to the target, target LVLH, km/s.
+    /// FSW guidance anchor (K5), NOT authoritative truth (see
+    /// `r0_lvlh_km`).
     pub v0_lvlh_km_s: [f64; 3],
-    /// Initial body-to-inertial quaternion, scalar-first Hamilton.
-    pub q0_bi: [f64; 4],
-    /// Initial body angular rate, rad/s.
-    pub omega0_b_rad_s: [f64; 3],
-    /// Initial stored wheel momenta, N*m*s, one per wheel.
-    pub wheel_momenta0_nms: Vec<f64>,
-    /// Initial chaser mass, kg; `Some` exactly when the layout carries a
-    /// mass state.
-    pub mass0_kg: Option<f64>,
     /// Attitude estimator configuration.
     pub estimator: EstimatorConfig,
     /// Sensor suite specification.
@@ -227,10 +230,8 @@ pub struct RpoChaserConfig {
 impl RpoChaserConfig {
     /// Structural validation of the chaser configuration, mirroring the
     /// `AocsComponentRunRequest` pairing rules for the coupled truth arm:
-    /// coupled layout required (attitude-only rejected), the mass slot
-    /// pairs with `has_mass`, an actuator suite with the primary-actuator
-    /// minimums, unit initial quaternion, suite-shaped finite wheel
-    /// momenta within each wheel's momentum limit, and the FSW sub-config
+    /// coupled layout required (attitude-only rejected), an actuator suite
+    /// with the primary-actuator minimums, and the FSW sub-config
     /// validations. Cadence integrality and the null-space-unload
     /// stability bound need `control_dt_s` and are enforced by the
     /// request-level [`Validatable`] impl.
@@ -247,18 +248,6 @@ impl RpoChaserConfig {
                  no translational block for the impulsive burns to act on",
             ));
         }
-        if self.mass0_kg.is_some() != self.rigid_body.layout.has_mass() {
-            return Err(LeibnizError::validation(format!(
-                "rpo component-run request: chaser.mass0_kg must be Some exactly \
-                 when the layout carries a mass state (layout has_mass = {}, \
-                 mass0_kg = {:?})",
-                self.rigid_body.layout.has_mass(),
-                self.mass0_kg,
-            )));
-        }
-        if let Some(mass0_kg) = self.mass0_kg {
-            require_positive_finite(mass0_kg, "rpo component-run request chaser.mass0_kg")?;
-        }
 
         if !is_finite_vec3(self.r0_lvlh_km) {
             return Err(LeibnizError::validation(
@@ -268,18 +257,6 @@ impl RpoChaserConfig {
         if !is_finite_vec3(self.v0_lvlh_km_s) {
             return Err(LeibnizError::validation(
                 "rpo component-run request: chaser.v0_lvlh_km_s components must be finite",
-            ));
-        }
-
-        if !self.q0_bi.iter().all(|component| component.is_finite()) {
-            return Err(LeibnizError::validation(
-                "rpo component-run request: chaser.q0_bi components must be finite",
-            ));
-        }
-        require_unit_quat(self.q0_bi, "rpo component-run request chaser.q0_bi")?;
-        if !is_finite_vec3(self.omega0_b_rad_s) {
-            return Err(LeibnizError::validation(
-                "rpo component-run request: chaser.omega0_b_rad_s components must be finite",
             ));
         }
 
@@ -343,37 +320,6 @@ impl RpoChaserConfig {
                      environment, and that plumbing is deferred to a later \
                      environment-resolution milestone",
                 ));
-            }
-        }
-
-        let layout_wheel_count = self.rigid_body.layout.wheel_count();
-        if self.wheel_momenta0_nms.len() != layout_wheel_count {
-            return Err(LeibnizError::validation(format!(
-                "rpo component-run request: chaser.wheel_momenta0_nms length {} \
-                 does not match the layout wheel count {layout_wheel_count}",
-                self.wheel_momenta0_nms.len(),
-            )));
-        }
-        require_all_finite(
-            &self.wheel_momenta0_nms,
-            "rpo component-run request chaser.wheel_momenta0_nms",
-        )?;
-        // Initial wheel momenta must respect each wheel's momentum limit
-        // (same telemetry-divergence rationale as the adcs request).
-        for (index, (momentum, wheel)) in self
-            .wheel_momenta0_nms
-            .iter()
-            .zip(&actuators.reaction_wheels)
-            .enumerate()
-        {
-            if momentum.abs() > wheel.max_momentum_nms() {
-                return Err(LeibnizError::validation(format!(
-                    "rpo component-run request: chaser.wheel_momenta0_nms[{index}] \
-                     = {momentum} N*m*s exceeds the max_momentum_nms {} of \
-                     wheel '{}'",
-                    wheel.max_momentum_nms(),
-                    wheel.name(),
-                )));
             }
         }
 
@@ -510,29 +456,8 @@ pub struct RpoComponentRunRequest {
     pub control_dt_s: f64,
     /// Number of control ticks to run.
     pub tick_count: usize,
-    /// Truth-segment integrator configuration (validated here; K4: the
-    /// pure-FSW runtime never integrates — this is consumed by test
-    /// harnesses / lane configuration to build the chaser lane's
-    /// propagation options, mirroring `AocsComponentRunRequest.integrator`).
-    pub integrator: IntegratorConfig,
     /// Master determinism seed (all RNG substreams derive from it).
     pub seed: u64,
-}
-
-impl RpoComponentRunRequest {
-    /// Default truth-segment integrator configuration: the plan-frozen
-    /// DOP853 values mirrored from the ADCS component-run request defaults.
-    pub fn default_integrator() -> IntegratorConfig {
-        IntegratorConfig {
-            method: IntegratorMethod::Dop853,
-            order: 4,
-            rtol: 1.0e-10,
-            atol: 1.0e-12,
-            max_step: 1.0e6,
-            min_step: 1.0e-12,
-            max_steps: 1_000_000,
-        }
-    }
 }
 
 impl Validatable for RpoComponentRunRequest {
@@ -753,13 +678,6 @@ impl Validatable for RpoComponentRunRequest {
                  motion",
             )));
         }
-
-        validate_tol(self.integrator.rtol, self.integrator.atol)?;
-        validate_steps(
-            self.integrator.max_step,
-            self.integrator.min_step,
-            self.integrator.max_steps,
-        )?;
 
         Ok(Validated::new(self))
     }

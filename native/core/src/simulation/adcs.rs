@@ -6,6 +6,10 @@
 //! the FSW pipeline, and stages actuator commands + telemetry. The component
 //! never writes `StateChannel::ObjectState`; lane truth comes from the lane
 //! dynamics component.
+//!
+//! K5: FSW requests carry no truth seeds and no truth-segment integration
+//! configuration; the lane dynamics component is the single writer of truth
+//! and performs all truth integration.
 
 use std::{any::Any, num::NonZeroU32};
 
@@ -24,10 +28,7 @@ use crate::{
         WheelAllocatorConfig,
         simulation::{AocsComponentCompiler, AocsFswRuntime},
     },
-    dynamics::{
-        attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
-        integrators::IntegratorConfig,
-    },
+    dynamics::attitude::{ActuatorSuiteSpec, ReferenceOrbit, RigidBodySpec},
     mission::spacecraft::{Spacecraft, SpacecraftState, TimeTag},
     runtime::{
         errors::{LeibnizError, LeibnizResult},
@@ -39,11 +40,12 @@ use crate::{
 /// ADCS component configuration compiled from canonical spacecraft hardware and
 /// the lane's initial object state.
 ///
-/// K3 frozen field set (in order): the FSW control cadence, tick count,
-/// estimator, environment, guidance, controller, allocator, integrator, slew,
+/// K5 frozen field set (in order): the FSW control cadence, tick count,
+/// estimator, environment, guidance, controller, allocator, slew,
 /// CMG allocator, momentum manager, and determinism seed. Truth models
-/// (reference orbit, coupled base, truth magnetic field, torques) are lane
-/// properties and no longer live here.
+/// (reference orbit, coupled base, truth magnetic field, torques, and the
+/// truth-segment integration configuration) are lane properties and no
+/// longer live here.
 #[derive(Debug, Clone)]
 pub struct AdcsSpacecraftConfig {
     /// Simulation control tick length, seconds.
@@ -60,9 +62,6 @@ pub struct AdcsSpacecraftConfig {
     pub controller: ControllerConfig,
     /// Torque allocator configuration.
     pub allocator: WheelAllocatorConfig,
-    /// Truth-segment integrator configuration (validated here; consumed by test
-    /// harnesses to build lane propagation options).
-    pub integrator: IntegratorConfig,
     /// Optional slew shaping for guidance transitions.
     pub slew: Option<SlewConfig>,
     /// Optional CMG steering allocator.
@@ -152,12 +151,15 @@ impl AdcsSpacecraftConfig {
             )
         };
 
-        let q0_bi = initial_state.attitude().ok_or_else(|| {
+        // K5: the FSW request carries no truth seeds — these gates validate the
+        // lane's initial object state shape and are kept as discard-value
+        // statements (the lane dynamics component owns the truth state).
+        initial_state.attitude().ok_or_else(|| {
             LeibnizError::validation(
                 "spacecraft-derived ADCS components require initial_state.attitude",
             )
         })?;
-        let omega0_b_rad_s = initial_state.angular_rate().ok_or_else(|| {
+        initial_state.angular_rate().ok_or_else(|| {
             LeibnizError::validation(
                 "spacecraft-derived ADCS components require initial_state.angular_rate",
             )
@@ -172,7 +174,6 @@ impl AdcsSpacecraftConfig {
                 additional.len()
             )));
         }
-        let wheel_momenta0_nms = additional[..wheel_count].to_vec();
         if additional[wheel_count..]
             .iter()
             .any(|gimbal_angle| gimbal_angle.abs() > 1.0e-12)
@@ -180,6 +181,33 @@ impl AdcsSpacecraftConfig {
             return Err(LeibnizError::validation(
                 "spacecraft-derived ADCS components do not yet support non-zero initial CMG gimbal angles",
             ));
+        }
+        // Initial wheel momenta must respect each wheel's momentum limit:
+        // the truth dynamics zeroes motor torque commanded into a saturated
+        // wheel while the FSW allocator knows only the torque limit, so a
+        // wheel starting beyond its limit would make telemetry silently
+        // diverge from truth (commanded/achieved torque recorded, zero
+        // torque applied) from tick 0. Pre-K5 this gate lived on the
+        // request's deleted `wheel_momenta0_nms` field; the lane's initial
+        // object state now carries the truth momenta, so the gate lives at
+        // the compile seam where the state meets the actuator suite.
+        // Suite/layout wheel-count agreement is enforced downstream by
+        // `RigidBodySpec::validate`, so the zip is over the common prefix.
+        for (index, (momentum, wheel)) in additional[..wheel_count]
+            .iter()
+            .zip(attitude.reaction_wheels())
+            .enumerate()
+        {
+            if momentum.abs() > wheel.max_momentum_nms() {
+                return Err(LeibnizError::validation(format!(
+                    "spacecraft-derived ADCS initial state: wheel momentum [{index}] = \
+                     {momentum} N*m*s exceeds the max_momentum_nms {} of wheel '{}' — \
+                     the wheel would be saturated from tick 0 (truth applies zero \
+                     motor torque while telemetry records the commanded torque)",
+                    wheel.max_momentum_nms(),
+                    wheel.name(),
+                )));
+            }
         }
 
         // FSW actuator suite: the ADCS allocator chain reads the actuator
@@ -210,9 +238,6 @@ impl AdcsSpacecraftConfig {
                 reference_orbit,
                 actuators: Some(actuators),
             },
-            q0_bi,
-            omega0_b_rad_s,
-            wheel_momenta0_nms,
             t_start_s: simulation_start_s,
             control_dt_s: self.control_dt_s,
             tick_count: self.tick_count,
@@ -222,7 +247,6 @@ impl AdcsSpacecraftConfig {
             guidance: self.guidance.clone(),
             controller: self.controller.clone(),
             allocator: self.allocator.clone(),
-            integrator: self.integrator,
             slew: self.slew.clone(),
             cmg_allocator: self.cmg_allocator.clone(),
             momentum_manager: self.momentum_manager.clone(),
@@ -506,6 +530,10 @@ mod tests {
     }
 
     fn attitude_only_state() -> SpacecraftState {
+        attitude_only_state_with_momenta(vec![0.0, 0.0, 0.0])
+    }
+
+    fn attitude_only_state_with_momenta(wheel_momenta_nms: Vec<f64>) -> SpacecraftState {
         SpacecraftState::rigid_body(
             TimeTag::EphemerisTime(0.0),
             FrameSpec::physical("J2000"),
@@ -514,7 +542,7 @@ mod tests {
             None,
             QUAT_IDENTITY,
             [0.0; 3],
-            vec![0.0, 0.0, 0.0],
+            wheel_momenta_nms,
             Vec::new(),
         )
         .expect("attitude-only state builds")
@@ -542,7 +570,6 @@ mod tests {
             allocator: WheelAllocatorConfig {
                 null_space_unload_per_s: 0.0,
             },
-            integrator: AocsComponentRunRequest::default_integrator(),
             slew: None,
             cmg_allocator: None,
             momentum_manager: None,
@@ -583,5 +610,103 @@ mod tests {
         request
             .validate()
             .expect("the compiled attitude-only request validates");
+    }
+
+    /// K5 surviving-behavior pin: the non-zero-gimbal early gate in
+    /// `compile_request` outlives the truth-seed deletion, with its message
+    /// unchanged.
+    #[test]
+    fn non_zero_initial_gimbal_angles_rejected() {
+        let spacecraft = attitude_only_spacecraft();
+        let state = SpacecraftState::rigid_body(
+            TimeTag::EphemerisTime(0.0),
+            FrameSpec::physical("J2000"),
+            RigidBodyLayout::new(false, false, 3, 1).expect("gimbal layout builds"),
+            None,
+            None,
+            QUAT_IDENTITY,
+            [0.0; 3],
+            vec![0.0, 0.0, 0.0],
+            vec![0.5],
+        )
+        .expect("gimbal state builds");
+        let orbit = reference_orbit();
+        let err = config()
+            .compile_request(&spacecraft, &state, 0.0, Some(&orbit))
+            .expect_err("non-zero initial gimbal angles must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("non-zero initial CMG gimbal angles"),
+            "error should name the non-zero gimbal rejection: {msg}"
+        );
+    }
+
+    /// K5 relocated gate (resurrects the pre-K5 request-level
+    /// `wheel_momenta_beyond_spec_limit_rejected`): an initial wheel
+    /// momentum whose magnitude exceeds that wheel's `max_momentum_nms` is
+    /// rejected at compile — the truth dynamics zeroes motor torque
+    /// commanded into a saturated wheel while telemetry records the
+    /// commanded torque, so an over-limit seed silently corrupts
+    /// closed-loop results from tick 0.
+    #[test]
+    fn initial_wheel_momentum_beyond_spec_limit_rejected() {
+        let spacecraft = attitude_only_spacecraft();
+        let orbit = reference_orbit();
+        // The fixture wheels carry max_momentum_nms = 50.
+        let over = attitude_only_state_with_momenta(vec![0.0, 60.0, 0.0]);
+        let err = config()
+            .compile_request(&spacecraft, &over, 0.0, Some(&orbit))
+            .expect_err("over-limit initial wheel momentum must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("wheel momentum [1]")
+                && msg.contains("max_momentum_nms")
+                && msg.contains("rw-1"),
+            "error should name the over-limit wheel and its momentum limit: {msg}"
+        );
+
+        // Saturation is symmetric: a negative over-limit momentum is rejected too.
+        let negative_over = attitude_only_state_with_momenta(vec![-50.001, 0.0, 0.0]);
+        let err = config()
+            .compile_request(&spacecraft, &negative_over, 0.0, Some(&orbit))
+            .expect_err("negative over-limit initial wheel momentum must be rejected");
+        assert!(
+            err.to_string().contains("wheel momentum [0]"),
+            "error should name the over-limit wheel: {err}"
+        );
+
+        // Exactly at the limit is allowed (the gate is strict-greater).
+        let at_limit = attitude_only_state_with_momenta(vec![50.0, -50.0, 0.0]);
+        config()
+            .compile_request(&spacecraft, &at_limit, 0.0, Some(&orbit))
+            .expect("at-limit initial wheel momenta compile");
+    }
+
+    /// K5 surviving-behavior pin: the initial-object-state shape gates in
+    /// `compile_request` (attitude present, angular rate present,
+    /// wheel/gimbal additional-length agreement) survive the truth-seed
+    /// deletion as discard-value validations with unchanged messages.
+    /// `SpacecraftState`'s constructors make the malformed states
+    /// unbuildable from a unit test, so the defense-in-depth gates are
+    /// pinned on the production source text (the repo's guardrail idiom).
+    #[test]
+    fn compile_request_state_shape_gate_messages_are_pinned() {
+        let source = include_str!("adcs.rs");
+        for needle in [
+            format!(
+                "spacecraft-derived ADCS components require initial_state.{}",
+                "attitude"
+            ),
+            format!(
+                "spacecraft-derived ADCS components require initial_state.{}",
+                "angular_rate"
+            ),
+            format!("wheel/gimbal {} values", "additional"),
+        ] {
+            assert!(
+                source.contains(&needle),
+                "compile_request must keep the state-shape gate message: {needle}"
+            );
+        }
     }
 }
