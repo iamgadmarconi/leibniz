@@ -32,6 +32,53 @@ naming block offsets) plus the typed `state_records`. Enforced by
 `native/core/tests/unified_engine_refactor.rs` (trace-only contract pins) and the Python
 `test_visualization_contract.py`.
 
+K7 COMPLETE: barrier snapshots are now read-scoped copy-on-write. The `ObjectStateStore` keeps
+per-channel `Arc`-shared latest maps with per-channel version counters plus a store-wide version
+(`kernel/state.rs`); committed writes bump the versions and clone-on-write only the touched
+channel's map. A per-run `SnapshotBuilder` (`kernel/snapshot.rs`) derives each object's read scope
+once per run — `StateChannel::ObjectState` (the dynamics component's undeclared self-read) plus
+every channel in the lane's own contract-declared local reads (`reads()`, which folds same-tick
+reads) plus every cross-object read TARGETING that object — and at each (tick x phase) barrier
+reuses the previous per-lane snapshot `Arc` whenever the lane's store version is unchanged
+(store-version-keyed reuse between write-free barriers; sound because snapshots are immutable and
+an unchanged version proves no write landed). Phase-barrier semantics are UNCHANGED: a reader
+never observes a same-phase write — proven by `barrier_visibility_no_same_phase_reads`
+(`kernel/scheduler.rs` unit tests) identically under sequential and parallel scheduling. NEW
+LOAD-BEARING RULE for future components — visibility is enforced per OBJECT, never per reader:
+each target object gets ONE barrier read scope, the union of `StateChannel::ObjectState` (the
+dynamics self-read), every channel in any co-resident component's declared local reads (`reads`,
+which folds same-tick reads), and every `cross_object_reads` entry targeting that object; all
+readers at all phases share it. A channel NO contract declares for that object is INVISIBLE at
+the phase barrier — snapshot readers get nothing — while remaining fully present in the lane's
+own `ObjectStateStore`, its history, and the final trace (pinned by
+`undeclared_channel_invisible_at_barrier_but_kept_in_store`). CAUTION (the leaky half, pinned by
+`undeclared_read_visible_while_co_resident_contract_declares_channel`): because the scope is a
+per-object union, an UNDECLARED read still succeeds while any other contract declares that
+channel for the object, and silently flips to returning nothing — indistinguishable from data not
+yet written, with no error or log anywhere — the moment the lane is reconfigured without the
+declarer. There is no per-reader runtime enforcement or rejection path (`compile.rs` validates
+declared reads only), so components MUST declare every channel they read even when a co-resident
+component already declares it. Benchmarked by
+`native/core/tests/kernel_snapshot_perf_k7.rs` (frozen 10-lane constellation: 8 command-free
+two-body ring lanes + 2 live-input closed-loop ADCS lanes, 900 ticks at dt 2 s, dev profile;
+matched lineage comparison 2026-07-08 — this exact harness run against the PRE-K7 kernel at
+commit `4a7e30c1` via a `git archive` export with identical Cargo.lock/toolchain, alternating
+processes on the 6P+12E benchmark machine). GATED modes, BOTH enforced by the env-opt-in
+`LEIBNIZ_BENCH_STRICT=1` parity asserts (1.10x headroom): sequential (`Some(1)`) median
+381.7/383.4 ms PRE-K7 vs 387.7/389.7 ms POST-K7 (parity, ~+1.6%); PINNED parallel (`Some(4)` —
+the only lineage-comparable parallel configuration on this asymmetric machine) 197.4/198.1 ms
+PRE-K7 vs 201.0/203.8 ms POST-K7 (parity, ~+1.8%; ~1.9x over sequential in BOTH lineages). The
+strict run PASSED 2026-07-08 (389.3 ms vs the 419.9 ms bound; 201.3 ms vs the 217.1 ms bound).
+No absolute win materializes: the workload is integrator-dominated, so the COW saving is bounded
+by the small per-barrier latest maps. DEFAULT-POOL (`None`, 18 threads) is reported but never
+gated: inside the multi-mode benchmark process its medians look regressed (253.3–280.0 ms PRE vs
+358.8–369.4 ms POST across 5 processes each, 2026-07-08), but ISOLATED matched probes
+(`isolated_default_pool_probe`, fresh process, 100 consecutive `None` runs under
+`/usr/bin/time -l`) measured 35.66 s PRE vs 35.63 s POST wall at the default width (356 ms/run,
+instruction counts equal to 0.4%) and 25.4 s vs 25.7 s (+1.3%) at `RAYON_NUM_THREADS=10` — no K7
+parallel-path regression exists at any matched isolated configuration; the in-benchmark spread
+is a scheduler placement/mode-ordering artifact at pool widths far above the 10-lane job count.
+
 ## 1. Single writer of truth
 Every lane has exactly one DynamicsComponent (kind `Trajectory`), synthesized by the compiler when
 not explicit. It is the ONLY writer of `StateChannel::ObjectState` and `StateChannel::Trajectory`.

@@ -1211,7 +1211,11 @@ fn mixed_adcs_uses_authoritative_object_state_without_private_truth_propagation(
     // entry (f64 to_bits, tolerance 0). Length pins 7 + wheel_count(3) +
     // gimbal_count(0) = 10 for this fixture; the translational r/v (and mass)
     // prefix is deleted from the payload.
-    assert_eq!(adcs.final_attitude_flat.len(), 7 + 3 + 0);
+    // The `+ 0` term keeps the wheel/gimbal fixture breakdown explicit.
+    #[allow(clippy::identity_op)]
+    {
+        assert_eq!(adcs.final_attitude_flat.len(), 7 + 3 + 0);
+    }
     let attitude_suffix =
         &final_object_state[final_object_state.len() - adcs.final_attitude_flat.len()..];
     for (index, (payload, truth)) in adcs
