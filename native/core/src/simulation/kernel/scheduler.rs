@@ -33,7 +33,7 @@ impl SimulationKernel {
     ) -> LeibnizResult<SimulationRun> {
         if parallelism == Some(0) {
             return Err(LeibnizError::validation(
-                "simulation engine: max_threads must be at least 1 (Some(0) is invalid; use None for the global pool)",
+                "simulation kernel: max_threads must be at least 1 (Some(0) is invalid; use None for the global pool)",
             ));
         }
 
@@ -50,7 +50,7 @@ impl SimulationKernel {
                 .map(|slot| {
                     slot.ok_or_else(|| {
                         LeibnizError::runtime(
-                            "simulation engine: every lane must produce exactly one result",
+                            "simulation kernel: every lane must produce exactly one result",
                         )
                     })
                 })

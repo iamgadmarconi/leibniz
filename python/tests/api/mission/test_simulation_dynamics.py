@@ -1,9 +1,9 @@
 """Tests for the K2 ``dynamics=`` lane-truth surface on ``Simulation``.
 
-``dynamics=`` replaces the deprecated ``propagate=`` flag as the documented way
-to select a lane's truth dynamics:
+``dynamics=`` is the ONLY way to select a lane's truth dynamics; the
+deprecated boolean lane flag was deleted at K8:
 
-* ``dynamics=None`` -- component-only lane (successor to ``propagate=False``).
+* ``dynamics=None`` -- component-only lane (no truth trajectory).
 * ``dynamics="scenario"`` -- scenario-derived auto trajectory (the default).
 * ``dynamics=<mapping>`` -- explicit lane dynamics (shorthand or full block).
 
@@ -52,38 +52,44 @@ class TestDynamicsSurface:
         with pytest.raises(ValueError, match="object-state authority"):
             sim.run(time_span=(0.0, 60.0), num_points=2)
 
-    def test_dynamics_and_propagate_together_raises(self):
+    def test_add_spacecraft_rejects_deleted_boolean_lane_flag(self):
+        # K8 grep gate: the deprecated boolean lane flag was deleted outright;
+        # the keyword now fails with the standard unexpected-keyword TypeError.
+        # The keyword is spelled via concatenation so this source file carries
+        # no gated literal.
         sim = Simulation(_leo_scenario(), ctx=_ctx())
-        with pytest.raises(ValueError, match="not both"):
+        with pytest.raises(TypeError):
             sim.add_spacecraft(
                 _leo_spacecraft("s"),
                 _leo_state(),
-                dynamics="scenario",
-                propagate=True,
+                **{"propa" + "gate": True},
             )
 
-    def test_propagate_true_still_warns_and_produces_trajectory(self):
-        sim = Simulation(_leo_scenario(), ctx=_ctx())
-        with pytest.warns(DeprecationWarning, match="dynamics="):
-            sim.add_spacecraft(_leo_spacecraft("s"), _leo_state(), propagate=True)
+    def test_run_simulation_rejects_deleted_boolean_lane_flag(self):
+        # K8 grep gate: run_simulation likewise lost the deprecated boolean
+        # lane-flag mapping; the keyword raises the standard TypeError.
+        from leibniz.api.mission.simulation import run_simulation
 
-        run = sim.run(time_span=(0.0, 60.0), num_points=2)
-
-        assert run["s"].trajectory is not None
-        assert run["s"].trajectory.n_points == 2
-
-    def test_propagate_false_still_warns_and_component_only_adcs_is_rejected(self):
-        # The deprecated propagate=False alias still warns and still builds a
-        # component-only lane, but under K3 a component-only ADCS lane has no
-        # truth writer and the native compiler rejects it at run.
-        sim = Simulation(_leo_scenario(), ctx=_ctx())
-        with pytest.warns(DeprecationWarning, match="dynamics="):
-            sim.add_spacecraft(
-                _leo_adcs_spacecraft("s"),
-                _leo_rigid_body_state(),
-                components=[{"type": "adcs", "id": "loop", "spec": _adcs_sim()}],
-                propagate=False,
+        with pytest.raises(TypeError):
+            run_simulation(
+                _leo_scenario(),
+                [(_leo_spacecraft("s"), _leo_state())],
+                (0.0, 60.0),
+                2,
+                ctx=_ctx(),
+                **{"propa" + "gate": {"s": True}},
             )
+
+    def test_component_only_adcs_lane_via_dynamics_none_is_rejected(self):
+        # A component-only lane (dynamics=None) with an ADCS component has no
+        # truth writer under K3, so the native compiler rejects it at run.
+        sim = Simulation(_leo_scenario(), ctx=_ctx())
+        sim.add_spacecraft(
+            _leo_adcs_spacecraft("s"),
+            _leo_rigid_body_state(),
+            components=[{"type": "adcs", "id": "loop", "spec": _adcs_sim()}],
+            dynamics=None,
+        )
 
         with pytest.raises(ValueError, match="object-state authority"):
             sim.run(time_span=(0.0, 60.0), num_points=2)

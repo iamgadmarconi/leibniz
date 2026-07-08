@@ -20,7 +20,9 @@ use crate::{
         },
     },
     math::numerics::{
-        interpolation::{hermite_resample_matrix, resample_matrix},
+        interpolation::{
+            hermite_resample_matrix, hermite_resample_matrix_with_derivatives, resample_matrix,
+        },
         math::{add3, mul_mat3_vec3},
         quaternion::quat_normalize,
     },
@@ -988,7 +990,9 @@ impl Trajectory {
     /// - [`StateLayout::Arbitrary`]: interpolate all components without
     ///   semantic guarantees beyond numeric continuity.
     ///
-    /// The returned trajectory does **not** carry derivatives.
+    /// The returned trajectory does **not** carry derivatives; use
+    /// [`Trajectory::sample_at_carrying_derivatives`] when downstream
+    /// consumers must be able to re-sample the result at Hermite accuracy.
     ///
     /// # Out-of-bounds behavior
     ///
@@ -1028,6 +1032,63 @@ impl Trajectory {
             self.units,
             self.metadata.clone(),
             None,
+        )
+    }
+
+    /// Interpolate the trajectory at arbitrary target times, carrying the
+    /// interpolant's first time derivative on the result when this trajectory
+    /// has derivative data.
+    ///
+    /// Identical to [`Trajectory::sample_at`] in interpolation math, layout
+    /// policy, clamping, and the state block of the result (bit-for-bit),
+    /// with ONE addition: for non-rigid-body layouts with derivative data the
+    /// result keeps derivative columns (the cubic Hermite interpolant's exact
+    /// time derivative — at source knot times this reproduces the stored
+    /// derivative rows exactly), so downstream consumers that re-sample the
+    /// result stay at Hermite accuracy instead of silently degrading to
+    /// linear interpolation. This is the run-surface output-grid contract:
+    /// the pre-unification batch path always returned derivative-bearing
+    /// trajectories, and the comms link-budget evaluation depends on it
+    /// (linear re-sampling of a ~30 s LEO grid is a ~0.7 km position error).
+    ///
+    /// Rigid-body layouts fall back to the exact [`Trajectory::sample_at`]
+    /// behavior (no derivatives): the post-interpolation quaternion
+    /// renormalization invalidates the raw interpolant derivative for the
+    /// quaternion block, and no consumer Hermite-resamples rigid-body truth.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeibnizError`] if `target_times` is empty.
+    pub fn sample_at_carrying_derivatives(
+        &self,
+        target_times: &[f64],
+    ) -> LeibnizResult<Trajectory> {
+        if matches!(self.metadata.state_layout, StateLayout::RigidBody(_)) {
+            return self.sample_at(target_times);
+        }
+        let Some(ref derivs) = self.derivatives_flat else {
+            return self.sample_at(target_times);
+        };
+        if target_times.is_empty() {
+            return Err(LeibnizError::validation("target_times must be non-empty"));
+        }
+
+        let (new_flat, new_derivs) = hermite_resample_matrix_with_derivatives(
+            &self.times,
+            &self.states_flat,
+            derivs,
+            self.dim,
+            target_times,
+        );
+
+        Trajectory::new_internal(
+            target_times.to_vec(),
+            new_flat,
+            self.dim,
+            self.frame.clone(),
+            self.units,
+            self.metadata.clone(),
+            Some(new_derivs),
         )
     }
 }

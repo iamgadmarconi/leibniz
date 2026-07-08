@@ -98,7 +98,11 @@ const MU_KM3_S2: f64 = 398600.4418;
 const ORBIT_RADIUS_KM: f64 = 7000.0;
 /// Frozen generation stamp written into the CSV headers (fixed so
 /// regeneration of unchanged physics produces a byte-identical artifact).
-const GENERATED: &str = "2026-07-03";
+/// Bumped 2026-07-03 -> 2026-07-08 at K8 (kernel unification): the detumble
+/// artifact was re-frozen through the unified lane dynamics writer with a
+/// ULP-level oracle-verified delta (max 3.0e-12 per quaternion column,
+/// 2.9e-14 rad/s per omega column); gg_capture data rows are unchanged.
+const GENERATED: &str = "2026-07-08";
 /// Body wheel/MTQ axes: x, y, z.
 const TRIAD_AXES: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 

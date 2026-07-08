@@ -1334,3 +1334,117 @@ fn two_body_lane_ignores_scenario_perturbations() {
          only {scenario_drift} km (expected > 1 km, proving J2 resolves)",
     );
 }
+
+// ===========================================================================
+// TEST: surface trajectories keep derivative columns through the kernel
+// ===========================================================================
+
+/// K8 regression (comms-golden root cause): the run-surface `Trajectory`
+/// published on a translational lane MUST carry derivative columns, so
+/// downstream consumers that re-sample it (the comms link-budget evaluation,
+/// coverage/access analyses) interpolate with cubic Hermite accuracy instead
+/// of silently degrading to linear (a ~0.7 km position error at a 28 s output
+/// grid on a LEO orbit — the exact drift that invalidated the committed C10
+/// comms golden). The unified lane runtime resamples its stitched dense
+/// response onto the requested output grid; that resample must preserve the
+/// interpolant's derivatives, matching the pre-unification batch behavior.
+#[test]
+fn surface_trajectory_carries_derivatives_on_requested_grid() {
+    let spacecraft =
+        Spacecraft::new(PhysicalProperties::new(500.0, 10.0, 0.0, 0.0).expect("props build"))
+            .expect("spacecraft builds");
+    let state = SpacecraftState::translational(
+        TimeTag::EphemerisTime(0.0),
+        FrameSpec::physical("J2000"),
+        [ORBIT_RADIUS_KM, 0.0, 0.0],
+        [0.0, (MU_EARTH_KM3_S2 / ORBIT_RADIUS_KM).sqrt(), 0.0],
+    )
+    .expect("translational state builds");
+    let object = SimulatedSpacecraft::from_dynamics(
+        SimulatedObjectId::new("deriv-probe").expect("id valid"),
+        spacecraft,
+        state,
+        LaneDynamicsSpec::two_body(MU_EARTH_KM3_S2),
+    )
+    .expect("dynamics lane validates");
+
+    // Multi-point requested output grid (the golden-case shape: many samples,
+    // so the lane's stitched dense rows differ from the requested grid and the
+    // finalization resample actually runs).
+    let n_points = 41usize;
+    let t_end_s = 1200.0;
+    let t_eval: Vec<f64> = (0..n_points)
+        .map(|i| t_end_s * (i as f64) / ((n_points - 1) as f64))
+        .collect();
+    let options = PropagationOptions::new(
+        t_eval.clone(),
+        IntegratorConfig {
+            method: IntegratorMethod::Dop853,
+            order: 8,
+            rtol: 1.0e-10,
+            atol: 1.0e-12,
+            max_step: 60.0,
+            min_step: 1.0e-6,
+            max_steps: 1_000_000,
+        },
+        NativeEventConfig::from_parts(None, 0, 0.0, EventOptions::default()),
+        DiagnosticsOptions::default(),
+    )
+    .expect("options validate");
+    let spec = SimulationSpec::new(earth_two_body_scenario(), vec![object], options)
+        .expect("spec builds");
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let run = SimulationKernel::run(spec, Context::new(&spice, &bodies), Some(1))
+        .expect("trajectory run succeeds");
+
+    let sat = run.spacecraft_by_id("deriv-probe").expect("lane result present");
+    let trajectory = sat.trajectory().expect("trajectory channel published");
+    assert_eq!(
+        trajectory.times().len(),
+        n_points,
+        "surface trajectory must land on the requested output grid",
+    );
+    assert!(
+        trajectory.has_derivatives(),
+        "surface trajectory lost its derivative columns: downstream re-sampling \
+         degrades from cubic Hermite to linear interpolation",
+    );
+
+    // Teeth beyond the flag: the carried derivatives must be PHYSICAL — on a
+    // circular two-body orbit the derivative rows are (v, a) with
+    // a = -mu r / |r|^3. Check every grid row against the dynamics identity.
+    let derivs = trajectory
+        .derivatives_flat()
+        .expect("derivative rows present");
+    let states = trajectory.states_flat();
+    let dim = trajectory.dim();
+    assert_eq!(dim, 6, "translational lane state layout");
+    for (row, _t) in trajectory.times().iter().enumerate() {
+        let y = &states[row * dim..(row + 1) * dim];
+        let dy = &derivs[row * dim..(row + 1) * dim];
+        let r = norm3([y[0], y[1], y[2]]);
+        // dr/dt = v: exact column copy.
+        for j in 0..3 {
+            assert!(
+                (dy[j] - y[3 + j]).abs() <= 1.0e-9,
+                "row {row}: derivative position column {j} must equal velocity \
+                 ({} vs {})",
+                dy[j],
+                y[3 + j],
+            );
+        }
+        // dv/dt = -mu r / |r|^3: two-body acceleration to interpolant accuracy
+        // (cubic Hermite derivative error at a 30 s grid is far below 1e-9).
+        let scale = -MU_EARTH_KM3_S2 / (r * r * r);
+        for j in 0..3 {
+            assert!(
+                (dy[3 + j] - scale * y[j]).abs() <= 1.0e-9,
+                "row {row}: derivative velocity column {j} must equal two-body \
+                 acceleration ({} vs {})",
+                dy[3 + j],
+                scale * y[j],
+            );
+        }
+    }
+}

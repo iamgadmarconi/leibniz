@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Iterator, Optional, Sequence
@@ -30,7 +29,7 @@ _MAX_DIAGNOSTIC_POINTS = _native.MAX_ACCEL_DIAGNOSTIC_POINTS
 
 # Sentinel distinguishing "argument not supplied" from an explicit ``None``
 # (which is a meaningful dynamics value: a component-only lane with no truth
-# dynamics, the surface that replaces the deprecated ``propagate=False``).
+# dynamics; the deprecated boolean lane flag was deleted at K8).
 _UNSET = object()
 
 
@@ -438,7 +437,7 @@ def _native_components_for_spacecraft(
     time_span: tuple[float, float],
     maneuver_plan: object | None,
     components: Sequence[object] | None,
-    propagate: bool,
+    integrate_trajectory: bool,
 ) -> list[object]:
     native_components = [
         _native_simulation_component(
@@ -448,7 +447,7 @@ def _native_components_for_spacecraft(
         )
         for component in _normalize_component_inputs(components)
     ]
-    if not propagate or not _state_supports_trajectory(state):
+    if not integrate_trajectory or not _state_supports_trajectory(state):
         if maneuver_plan is not None:
             raise ValueError(
                 f"spacecraft '{spacecraft_id}' does not have an active trajectory lane; "
@@ -531,21 +530,13 @@ def _normalize_dynamics(value: object) -> object:
     )
 
 
-def _resolve_dynamics_choice(*, dynamics: object = _UNSET, propagate: object = _UNSET) -> object:
-    """Resolve the ``dynamics=``/``propagate=`` inputs into a lane-truth choice.
+def _resolve_dynamics_choice(*, dynamics: object = _UNSET) -> object:
+    """Resolve the ``dynamics=`` input into a lane-truth choice.
 
     Returns ``None`` (component-only lane), ``"scenario"``, or a normalized
-    frozen dynamics block. Passing both ``dynamics`` and ``propagate`` is an
-    error. This function never emits the deprecation warning; callers that
-    accept ``propagate`` from the user emit it at their boundary.
+    frozen dynamics block. An absent ``dynamics`` (the ``_UNSET`` sentinel)
+    means ``"scenario"`` (auto trajectory).
     """
-    if dynamics is not _UNSET and propagate is not _UNSET:
-        raise ValueError(
-            "pass either dynamics= or propagate= for a spacecraft, not both; "
-            "propagate= is deprecated in favor of dynamics="
-        )
-    if propagate is not _UNSET:
-        return "scenario" if propagate else None
     if dynamics is _UNSET:
         return "scenario"
     return _normalize_dynamics(dynamics)
@@ -587,16 +578,17 @@ def _native_spacecraft_object(
             json.dumps(dynamics),
             _native_maneuver_plan(maneuver_plan),
         )
-    # Legacy path: dynamics is "scenario" (auto trajectory) or None (component
-    # only). Preserved byte-for-byte from the historical propagate= behavior.
-    propagate = dynamics == "scenario"
+    # dynamics is "scenario" (auto trajectory) or None (component only).
+    # Behavior preserved byte-for-byte from the deprecated boolean lane flag
+    # deleted at K8.
+    integrate_trajectory = dynamics == "scenario"
     native_components = _native_components_for_spacecraft(
         spacecraft_id=spacecraft_id,
         state=state,
         time_span=time_span,
         maneuver_plan=maneuver_plan,
         components=components,
-        propagate=propagate,
+        integrate_trajectory=integrate_trajectory,
     )
     return _native.SimulationSpacecraft(
         spacecraft_id,
@@ -621,23 +613,21 @@ def run_simulation(
     maneuver_plans: Mapping[str, object] | None = None,
     components: Mapping[str, Sequence[object]] | None = None,
     dynamics: Mapping[str, object] | None = None,
-    propagate: Mapping[str, bool] | None = None,
     max_threads: int | None = None,
 ) -> SimulationRun:
     """Run the unified spacecraft-centric simulation API.
 
-    ``dynamics`` is the lane-truth surface, keyed by spacecraft id: a value of
-    ``None`` (component-only lane), ``"scenario"`` (auto trajectory), or a
-    dynamics mapping (``{"type": "two_body", "mu_km3_s2": ...}`` shorthand or a
-    full ``{"model": {...}}`` block). ``propagate`` is the deprecated boolean
-    alias (``True`` == ``"scenario"``, ``False`` == ``None``); passing both for
-    the same spacecraft is an error.
+    ``dynamics`` is the ONLY lane-truth surface, keyed by spacecraft id: a
+    value of ``None`` (component-only lane), ``"scenario"`` (auto trajectory,
+    the default for spacecraft without an entry), or a dynamics mapping
+    (``{"type": "two_body", "mu_km3_s2": ...}`` shorthand or a full
+    ``{"model": {...}}`` block). The deprecated boolean lane flag was deleted
+    at K8.
     """
     normalized = _normalize_spacecraft_inputs(spacecraft)
     maneuver_plans = maneuver_plans or {}
     components = components or {}
     dynamics = dynamics or {}
-    propagate = propagate or {}
     objects = [
         _native_spacecraft_object(
             spacecraft_id=spacecraft_id,
@@ -648,7 +638,6 @@ def run_simulation(
             components=components.get(spacecraft_id),
             dynamics=_resolve_dynamics_choice(
                 dynamics=dynamics.get(spacecraft_id, _UNSET),
-                propagate=propagate.get(spacecraft_id, _UNSET),
             ),
         )
         for spacecraft_id, sc, state in normalized
@@ -742,15 +731,15 @@ class Simulation:
         *,
         components: Sequence[Mapping[str, object]] | None = None,
         dynamics: object = _UNSET,
-        propagate: object = _UNSET,
     ) -> "Simulation":
         """Add a spacecraft object to the run.
 
-        ``dynamics`` selects this lane's truth dynamics and is the primary
-        surface:
+        ``dynamics`` selects this lane's truth dynamics and is the ONLY
+        lane-truth surface (the deprecated boolean lane flag was deleted at
+        K8):
 
         * ``None`` -- component-only lane: the state feeds the components but no
-          truth trajectory is integrated (the successor to ``propagate=False``).
+          truth trajectory is integrated.
         * ``"scenario"`` (the default) -- scenario-derived auto trajectory.
         * a mapping -- explicit lane dynamics, either the ergonomic shorthand
           (``{"type": "two_body", "mu_km3_s2": ...}``,
@@ -758,27 +747,10 @@ class Simulation:
           with optional top-level ``"torques"`` / ``"truth_magnetic_field"``) or
           a full frozen ``{"model": {...}, ...}`` block. Objects exposing
           ``to_spec_dict()`` are also accepted.
-
-        ``propagate`` is a deprecated boolean alias (``True`` == ``"scenario"``,
-        ``False`` == ``None``); passing both ``dynamics`` and ``propagate`` is an
-        error.
         """
         if sc.name in self._spacecraft:
             raise ValueError(f"Spacecraft '{sc.name}' already in simulation.")
-        if dynamics is not _UNSET and propagate is not _UNSET:
-            raise ValueError(
-                "pass either dynamics= or propagate=, not both; propagate= is "
-                "deprecated in favor of dynamics="
-            )
-        if propagate is not _UNSET:
-            warnings.warn(
-                "Simulation.add_spacecraft(propagate=...) is deprecated; pass "
-                "dynamics=None for a component-only lane or dynamics='scenario' "
-                "for an auto trajectory instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-        choice = _resolve_dynamics_choice(dynamics=dynamics, propagate=propagate)
+        choice = _resolve_dynamics_choice(dynamics=dynamics)
         self._spacecraft[sc.name] = sc
         self._states[sc.name] = state
         if planner is not None:
@@ -843,21 +815,12 @@ class Simulation:
             raise ValueError("No spacecraft in simulation. Call add_spacecraft() first.")
 
         names = list(self._spacecraft.keys())
-        # Scenario/component-only lanes travel on the legacy boolean transport;
-        # explicit dynamics blocks travel on the dynamics= surface. The dynamics
-        # kwarg is only supplied when a block exists so callers that predate it
-        # keep working.
-        propagate_map: dict[str, bool] = {}
-        dynamics_map: dict[str, object] = {}
-        for name in names:
-            choice = self._dynamics.get(name, "scenario")
-            if choice == "scenario":
-                propagate_map[name] = True
-            elif choice is None:
-                propagate_map[name] = False
-            else:
-                dynamics_map[name] = choice
-        dynamics_kwargs = {"dynamics": dynamics_map} if dynamics_map else {}
+        # Every lane's truth choice travels on the dynamics= surface: None
+        # (component-only lane), "scenario" (auto trajectory), or a normalized
+        # frozen dynamics block.
+        dynamics_map: dict[str, object] = {
+            name: self._dynamics.get(name, "scenario") for name in names
+        }
         try:
             return run_simulation(
                 self._scenario,
@@ -874,8 +837,7 @@ class Simulation:
                     if planner.has_burns
                 },
                 components=self._components,
-                propagate=propagate_map,
-                **dynamics_kwargs,
+                dynamics=dynamics_map,
                 max_threads=max_threads,
             )
         except Exception as exc:

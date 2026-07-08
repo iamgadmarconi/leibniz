@@ -484,7 +484,15 @@ fn finalize_response_from_builder(
         crate::dynamics::propagation::options::OutputSampling::RequestedGrid
     ) && super::response::should_resample_maneuver_output_to_grid(&response.trajectory, t_eval)
     {
-        response.trajectory = response.trajectory.sample_at(t_eval)?;
+        // Derivative-carrying resample: the run-surface trajectory contract is
+        // that translational outputs keep their derivative columns (state rows
+        // at grid times are bit-identical to a plain `sample_at`), so
+        // downstream re-sampling — the comms link-budget evaluation, coverage
+        // and access analyses — stays at cubic Hermite accuracy. Dropping the
+        // derivatives here silently degraded those consumers to linear
+        // interpolation of the output grid (~0.7 km at a 30 s LEO grid), which
+        // invalidated the committed C10 comms golden.
+        response.trajectory = response.trajectory.sample_at_carrying_derivatives(t_eval)?;
     }
     response.provider_cache_stats = dynamics
         .environment

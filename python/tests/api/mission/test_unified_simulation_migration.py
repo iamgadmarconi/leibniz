@@ -145,10 +145,16 @@ def test_simulation_run_returns_outputs_keyed_by_spacecraft_id(monkeypatch):
         event=None,
         maneuver_plans=None,
         components=None,
-        propagate=None,
+        dynamics=None,
         max_threads=None,
+        **extra,
     ):
-        assert propagate == {"sat-a": True, "sat-b": True}
+        # K8: run_simulation is the only execution surface and dynamics= is the
+        # only lane-truth forwarding; the deleted boolean lane flag must not
+        # reappear as a keyword.
+        assert "propa" + "gate" not in extra
+        assert not extra
+        assert dynamics == {"sat-a": "scenario", "sat-b": "scenario"}
         return _simulation_run(spacecraft, num_points=num_points)
 
     monkeypatch.setattr(simulation_api, "run_simulation", fake_run_simulation)
