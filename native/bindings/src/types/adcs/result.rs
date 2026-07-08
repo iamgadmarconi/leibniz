@@ -173,12 +173,16 @@ impl PyAdcsResult {
         self.inner.telemetry.wheel_count
     }
 
-    /// Final truth state in the canonical flat layout order
-    /// `[r(3), v(3)] [m] [q(4), omega(3)] [h_wheels(N)] [delta_gimbals(M)]`
-    /// (attitude-only layouts drop the translational and mass blocks).
+    /// Attitude-only terminal convenience block, the suffix of the canonical
+    /// flat layout: `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]`
+    /// (scalar-first Hamilton, body-to-inertial; rad/s; N*m*s; rad).
+    ///
+    /// K6 (frozen convention 7): the translational r/v (and mass) prefix was
+    /// deleted; authoritative absolute state lives on
+    /// `SpacecraftSimulationResult.object_state_samples`.
     #[getter]
     fn final_state(&self) -> Vec<f64> {
-        self.inner.final_state_flat.clone()
+        self.inner.final_attitude_flat.clone()
     }
 
     /// Final simulation time, seconds.

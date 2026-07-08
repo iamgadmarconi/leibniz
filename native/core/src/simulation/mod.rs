@@ -1186,10 +1186,17 @@ mod tests {
             latest_object_record.provenance().component_id.as_str(),
             "trajectory"
         );
+        // K6 (frozen convention 7): the ADCS component no longer echoes the
+        // authoritative object state on `StateChannel::Attitude` per tick —
+        // the run trace (`object_state_samples` above) is the only carrier of
+        // absolute state, so no per-tick component-state samples exist.
         let samples = sat
             .state()
             .component_state_samples(StateChannel::Attitude, "adcs");
-        assert_eq!(samples.len(), 60);
+        assert!(
+            samples.is_empty(),
+            "K6: no per-tick Attitude component-state samples may exist"
+        );
     }
 
     #[test]
@@ -1456,40 +1463,29 @@ mod tests {
         );
         assert_eq!(adcs_via_generic.telemetry.len(), 61);
         assert_eq!(adcs_via_generic.nav.times_s.len(), 60);
+        // K6 (frozen convention 7): the per-tick Attitude echo of the
+        // authoritative object state is deleted — `StateChannel::Attitude`
+        // carries only the finalize-staged `ComponentOutput` pinned above; the
+        // run trace (`object_state_samples` below) is the only carrier of
+        // absolute state.
         let adcs_samples = sat_1
             .state()
             .component_state_samples(StateChannel::Attitude, "adcs");
-        assert_eq!(adcs_samples.len(), 60);
-        assert_eq!(adcs_samples[0].component_id.as_str(), "adcs");
-        assert_eq!(adcs_samples[0].sample_index, 0);
-        assert_eq!(adcs_samples[0].time_s, 0.0);
-        assert_eq!(adcs_samples[0].channel, StateChannel::Attitude);
         assert!(
-            adcs_samples[0].numeric_vector_values().is_some(),
-            "ADCS component state should expose a numeric vector payload"
+            adcs_samples.is_empty(),
+            "K6: no per-tick Attitude component-state samples may exist"
         );
-        let adcs_state_records = sat_1
-            .state()
-            .history(&StateKey::for_component(
-                StateChannel::Attitude,
-                "adcs",
-                "state",
-            ))
-            .expect(
-                "ADCS state samples should be published through the generic component state store",
-            );
-        assert_eq!(adcs_state_records.len(), 60);
-        let first_adcs_state = adcs_state_records[0]
-            .payload::<ComponentState>()
-            .expect("ADCS state record should carry a ComponentState payload");
-        assert_eq!(first_adcs_state.component_id.as_str(), "adcs");
-        assert_eq!(first_adcs_state.sample_index, 0);
-        assert_eq!(first_adcs_state.time_s, 0.0);
-        assert_eq!(
-            adcs_state_records[0].provenance().component_id.as_str(),
-            "adcs"
+        assert!(
+            sat_1
+                .state()
+                .history(&StateKey::for_component(
+                    StateChannel::Attitude,
+                    "adcs",
+                    "state",
+                ))
+                .is_none(),
+            "K6: the for_component(Attitude, adcs, state) history key must be absent",
         );
-        assert_eq!(adcs_state_records[0].provenance().tick_index, Some(0));
 
         let trajectory_records = sat_1
             .state()

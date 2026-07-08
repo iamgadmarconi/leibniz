@@ -610,6 +610,28 @@ impl PropagationLaneRuntime {
         }
     }
 
+    /// Typed truth state at `t_start` in the runtime's TRUTH layout, before
+    /// the lane has advanced.
+    ///
+    /// K6: the kernel compiler seeds the tick-0 authoritative `ObjectState`
+    /// with this state so the trace keeps ONE flat layout end-to-end. The
+    /// runtime may promote the requested layout at prepare time (the single
+    /// promotion seam is `Translational6` to `TranslationalMass7` for
+    /// mass-sensitive dynamics — drag/SRP/finite burns), in which case the
+    /// caller-supplied initial state and the emitted samples would otherwise
+    /// disagree in dimension. Errors after the lane has advanced or run.
+    pub fn initial_truth_state(&self) -> LeibnizResult<SpacecraftState> {
+        if self.last_sample_time_s.is_some() || self.pending_sample.is_some() {
+            return Err(crate::runtime::errors::LeibnizError::runtime(
+                "initial truth state requested after the propagation lane advanced",
+            ));
+        }
+        match &self.mode {
+            PropagationLaneRuntimeMode::Incremental(runtime) => runtime.initial_truth_state(),
+            PropagationLaneRuntimeMode::Batch(runtime) => runtime.initial_truth_state(),
+        }
+    }
+
     /// Advance propagation state to `time_s` and return a newly emitted sample.
     ///
     /// Repeated calls for the same time are idempotent and return `Ok(None)`.
@@ -1079,6 +1101,18 @@ impl IncrementalPropagationLane {
         )
     }
 
+    /// Typed truth state at `t_start` in the lane's truth layout (K6 tick-0
+    /// seed source; see [`PropagationLaneRuntime::initial_truth_state`]).
+    /// Valid only before the lane has coasted.
+    fn initial_truth_state(&self) -> LeibnizResult<SpacecraftState> {
+        if (self.current_time_s - self.t_start_s).abs() > 1.0e-12 {
+            return Err(crate::runtime::errors::LeibnizError::runtime(
+                "initial truth state requested after the propagation lane advanced",
+            ));
+        }
+        self.materialize_state_at(self.t_start_s)
+    }
+
     fn materialize_state_at(&self, time_s: f64) -> LeibnizResult<SpacecraftState> {
         let ctx = self.dynamics.model.context();
         let metadata = TrajectoryMetadata {
@@ -1304,6 +1338,37 @@ impl BatchPropagationLane {
             self.response = Some(PropagationService::run(prepared)?);
         }
         Ok(())
+    }
+
+    /// Typed truth state at `t_start` in the lane's truth layout (K6 tick-0
+    /// seed source; see [`PropagationLaneRuntime::initial_truth_state`]).
+    /// Valid only before the batch propagation ran. `prepared.y0` already
+    /// carries any prepare-time layout promotion, so this state is
+    /// bit-identical to the first sample the lane will emit at `t_start`.
+    fn initial_truth_state(&self) -> LeibnizResult<SpacecraftState> {
+        let prepared = self.prepared.as_ref().ok_or_else(|| {
+            crate::runtime::errors::LeibnizError::runtime(
+                "initial truth state requested after the batch propagation lane ran",
+            )
+        })?;
+        let ctx = prepared.dynamics.model.context();
+        let metadata = TrajectoryMetadata {
+            epoch_et: prepared.epoch_et,
+            state_layout: ctx.state_layout,
+            accepted_steps: 0,
+            rejected_steps: 0,
+        };
+        let frame = super::response::build_frame_from_context(&ctx, prepared.origin.clone());
+        let trajectory = Trajectory::new_internal(
+            vec![prepared.t_eval[0]],
+            prepared.y0.clone(),
+            prepared.y0.len(),
+            frame,
+            ctx.units,
+            metadata,
+            None,
+        )?;
+        trajectory.typed_state_at_index(0)
     }
 
     fn advance_to(

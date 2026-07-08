@@ -339,6 +339,69 @@ fn assert_bits_eq(a: f64, b: f64, label: &str) {
     assert_eq!(a.to_bits(), b.to_bits(), "{label}: {a} vs {b}");
 }
 
+fn assert_scalar_series_bits(a: &[f64], b: &[f64], label: &str) {
+    assert_eq!(a.len(), b.len(), "{label} length");
+    for (index, (x, y)) in a.iter().zip(b).enumerate() {
+        assert_bits_eq(*x, *y, &format!("{label}[{index}]"));
+    }
+}
+
+fn assert_vec3_series_bits(a: &[[f64; 3]], b: &[[f64; 3]], label: &str) {
+    assert_eq!(a.len(), b.len(), "{label} length");
+    for (index, (x, y)) in a.iter().zip(b).enumerate() {
+        for axis in 0..3 {
+            assert_bits_eq(x[axis], y[axis], &format!("{label}[{index}][{axis}]"));
+        }
+    }
+}
+
+/// K6: the authoritative terminal state (`final_chaser_state_flat`) was
+/// removed from the component payload (frozen convention 7 — no component
+/// payload carries authoritative absolute state). Replay determinism is
+/// pinned bit-identically (`f64::to_bits`, tolerance 0) on the full derived
+/// LVLH + inertial nav telemetry series instead; the authoritative terminal
+/// state itself is pinned at the kernel-trace level by
+/// `unified_engine_refactor.rs` (owned by another package).
+fn assert_derived_telemetry_series_bits(
+    first: &RpoComponentRunResponse,
+    second: &RpoComponentRunResponse,
+    label: &str,
+) {
+    let (a, b) = (&first.telemetry, &second.telemetry);
+    assert_scalar_series_bits(&a.times_s, &b.times_s, &format!("{label} times_s"));
+    assert_vec3_series_bits(
+        &a.rel_position_lvlh_km,
+        &b.rel_position_lvlh_km,
+        &format!("{label} rel_position_lvlh_km"),
+    );
+    assert_vec3_series_bits(
+        &a.rel_velocity_lvlh_km_s,
+        &b.rel_velocity_lvlh_km_s,
+        &format!("{label} rel_velocity_lvlh_km_s"),
+    );
+    assert_vec3_series_bits(
+        &a.chaser_r_i_km,
+        &b.chaser_r_i_km,
+        &format!("{label} chaser_r_i_km"),
+    );
+    assert_vec3_series_bits(
+        &a.chaser_v_i_km_s,
+        &b.chaser_v_i_km_s,
+        &format!("{label} chaser_v_i_km_s"),
+    );
+    assert_vec3_series_bits(
+        &a.target_r_i_km,
+        &b.target_r_i_km,
+        &format!("{label} target_r_i_km"),
+    );
+    assert_vec3_series_bits(
+        &a.target_v_i_km_s,
+        &b.target_v_i_km_s,
+        &format!("{label} target_v_i_km_s"),
+    );
+    assert_bits_eq(first.t_final_s, second.t_final_s, &format!("{label} t_final_s"));
+}
+
 /// Truth relative LVLH position from the recorded inertial channels
 /// (rows of the RSW basis: R radial, S along-track, W cross-track).
 fn truth_rel_lvlh(target_r: [f64; 3], target_v: [f64; 3], chaser_r: [f64; 3]) -> [f64; 3] {
@@ -801,21 +864,13 @@ fn attitude_error_corrupts_rcs_finite_burns() {
     let base_rcs = run([0.0; 3], rcs_model.clone());
     let tumble_rcs = run(tumble, rcs_model.clone());
 
-    // Bit-identical replay of each RcsFinite run individually.
+    // Bit-identical replay of each RcsFinite run individually. K6 removed
+    // the authoritative terminal state from the payload; the replay pin
+    // moved onto the full derived LVLH + inertial telemetry series (see
+    // `assert_derived_telemetry_series_bits`).
     for (omega0, reference) in [([0.0; 3], &base_rcs), (tumble, &tumble_rcs)] {
         let replay = run(omega0, rcs_model.clone());
-        assert_eq!(
-            replay.final_chaser_state_flat.len(),
-            reference.final_chaser_state_flat.len(),
-        );
-        for (index, (a, b)) in replay
-            .final_chaser_state_flat
-            .iter()
-            .zip(&reference.final_chaser_state_flat)
-            .enumerate()
-        {
-            assert_bits_eq(*a, *b, &format!("replay final state [{index}]"));
-        }
+        assert_derived_telemetry_series_bits(&replay, reference, "replay");
     }
 
     // The RcsFinite ledger holds finite-kind entries with positive
@@ -1300,18 +1355,10 @@ fn noisy_nav_closed_loop_reaches_the_hold_box() {
     let second = run_rpo_component(noisy_request(), rpo_truth()).expect("replay succeeds");
     assert_eq!(first.outcome, second.outcome, "replayed outcome");
     assert_bits_eq(first.t_final_s, second.t_final_s, "replayed t_final");
-    assert_eq!(
-        first.final_chaser_state_flat.len(),
-        second.final_chaser_state_flat.len(),
-    );
-    for (index, (a, b)) in first
-        .final_chaser_state_flat
-        .iter()
-        .zip(&second.final_chaser_state_flat)
-        .enumerate()
-    {
-        assert_bits_eq(*a, *b, &format!("replayed final state [{index}]"));
-    }
+    // K6 removed the authoritative terminal state from the payload; the
+    // replay pin moved onto the full derived LVLH + inertial telemetry
+    // series (see `assert_derived_telemetry_series_bits`).
+    assert_derived_telemetry_series_bits(&first, &second, "replayed");
     for (index, (a, b)) in first
         .telemetry
         .rel_position_lvlh_km

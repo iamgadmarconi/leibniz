@@ -264,7 +264,13 @@ fn assert_telemetry_bit_identical(a: &AocsComponentRunResponse, b: &AocsComponen
         &tb.wheel_momentum_nms,
     );
     assert_bits_eq_scalar("wheel_torque_nm", &ta.wheel_torque_nm, &tb.wheel_torque_nm);
-    assert_bits_eq_scalar("final_state_flat", &a.final_state_flat, &b.final_state_flat);
+    // K6: the attitude-only terminal block `[q, omega, h_wheels,
+    // delta_gimbals]` (bit-identical, tolerance 0).
+    assert_bits_eq_scalar(
+        "final_attitude_flat",
+        &a.final_attitude_flat,
+        &b.final_attitude_flat,
+    );
 }
 
 /// Assert every navigation telemetry channel of two responses is

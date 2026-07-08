@@ -77,6 +77,23 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 - **Target time base**: `TargetEphemeris` times are trajectory-relative
   propagation seconds (the same axis as `Trajectory::times`); epoch
   bookkeeping stays in the trajectory metadata.
+- **Authoritative-state echoes (response surface DELETED by K6)**: pre-K6
+  the response's `final_chaser_state_flat` repeated the full terminal
+  chaser object state, and `RpoComponent::tick` re-published the per-tick
+  authoritative object state as a component-state sample on
+  `StateChannel::RelativeMotion`. K6 deleted both (frozen convention 7 —
+  the trace is the only consumer surface): `RpoComponentRunResponse`
+  carries no authoritative absolute state, and
+  `StateChannel::RelativeMotion` carries FSW-derived relative-nav
+  telemetry only. The `RpoTelemetry` LVLH and target/chaser inertial
+  series are KEPT (DECIDED) as DERIVED NAV TELEMETRY — reconstructed from
+  truth for analysis, never an authoritative channel. Authoritative
+  absolute state is read from the kernel trace instead:
+  `SpacecraftRun::object_state_samples()` (Python
+  `SpacecraftSimulationResult.object_state_samples` plus the
+  `object_state_array` / `object_state_layout` views). Pinned by
+  `native/core/tests/unified_engine_refactor.rs` (terminal kernel-trace
+  pins + `RelativeMotion` emptiness + the trace-only contract test).
 
 ### FROZEN Conventions added by M9
 
@@ -379,8 +396,10 @@ section "M9 — RPO Seams".
   `PreparedRpoSimulation`, `RpoSimulationService` (prepare/run split,
   `run_observed("rpo.simulate", ...)`)
 - `native/core/src/dynamics/rpo/simulation/telemetry.rs` — `RpoTelemetry`
-  SoA, crate-private `RpoTelemetryRecorder`, `RpoRunOutcome`,
-  `RpoSimulationResponse`
+  SoA (derived nav telemetry since K6), crate-private
+  `RpoTelemetryRecorder`, `RpoRunOutcome`, `RpoComponentRunResponse`
+  (K4 rename of `RpoSimulationResponse`; K6 deleted its
+  `final_chaser_state_flat` field)
 - `native/core/tests/rpo_guidance_m9.rs`,
   `native/core/tests/rpo_attitude_modes_m9.rs`,
   `native/core/tests/rpo_sequencer_m9.rs`,
@@ -427,9 +446,9 @@ section "M9 — RPO Seams".
 | `RpoComponentRunRequest` | `native/core/src/dynamics/rpo/simulation/request.rs:433` | Validated FSW-only executable input (K4 rename of `RpoSimulationRequest`): target + chaser + phases + abort policy + navigation config + safety + docking + burn model + tick grid + master seed. K5 deleted the truth-segment integrator (and `default_integrator`) — truth integration is a lane property (simulation-level `PropagationOptions`) |
 | `PreparedRpoSimulation` | `native/core/src/dynamics/rpo/simulation/service.rs:121` | Compiled simulation: target ephemeris, concrete chaser `RigidBodyDynamics`, assembled `FswPipeline`, sequencer, burn executor, navigation, CW model, initial-phase guidance, encoded initial state (fields crate-internal) |
 | `RpoSimulationService` | `native/core/src/dynamics/rpo/simulation/service.rs:164` | Orchestration boundary (unit struct, `run_observed("rpo.simulate", ...)`) |
-| `RpoTelemetry` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:46` | RPO SoA telemetry (one row per executed tick plus the terminal sample): times, LVLH relative position/velocity, range, range rate, active phase index, target/chaser inertial truth |
-| `RpoRunOutcome` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:184` | How the run ended: `SequenceComplete`, `SpanComplete`, `Aborted { reason }` |
-| `RpoSimulationResponse` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:198` | Response: RPO telemetry + chaser `AdcsTelemetryView` + `NavTelemetry` + burn ledger + phase transitions + outcome + `total_dv_km_s` + final flat chaser state + `t_final_s` + seed |
+| `RpoTelemetry` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:52` | RPO SoA telemetry (one row per executed tick plus the terminal sample): times, LVLH relative position/velocity, range, range rate, active phase index, target/chaser inertial series — ALL relative/inertial series are DERIVED NAV TELEMETRY (K6, DECIDED: kept, reconstructed from truth for analysis; never an authoritative state channel) |
+| `RpoRunOutcome` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:366` | How the run ended: `SequenceComplete`, `SpanComplete`, `Aborted { reason }` |
+| `RpoComponentRunResponse` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:408` | Response: RPO derived nav telemetry + chaser `AdcsTelemetryView` + `NavTelemetry` + burn ledger + phase transitions + safety events + optional capture summary + outcome + `total_dv_km_s` + `t_final_s` + seed. K6 deleted `final_chaser_state_flat` — the response carries NO authoritative absolute state (frozen convention 7); terminal truth is read from the run's `object_state_samples` trace |
 
 All are re-exported from `native/core/src/dynamics/rpo/mod.rs:35`-`:59`
 (the simulation types via
@@ -855,7 +874,7 @@ byte-identically (guarded by `m9_defaults_leave_every_m10_surface_empty`).
 | `RpoRunOutcome::KozViolation` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:379` | New outcome: a Terminate-policy safety stop (`condition_id`, `t_violation_s`) — emitted for ANY Terminate-policy condition kind (frozen); budget exhaustion KEEPS the M9 `Aborted` outcome |
 | `RpoSimulationRequest.safety` / `.docking` / `.burn_model` | `native/core/src/dynamics/rpo/simulation/request.rs:526` / `:529` / `:532` | New request fields; each defaults to the M9 behavior (empty / `None` / `Impulsive`) |
 | `RpoTelemetry` M10 channels | `native/core/src/dynamics/rpo/simulation/telemetry.rs:69`-`:90` | Optional channels (empty-Vec-equals-absent, the `analysis/adcs` idiom): five port channels `port_axial_offset_m` / `port_lateral_offset_m` / `port_closing_rate_m_s` / `port_misalignment_rad` / `port_roll_error_rad` (present iff docking configured, recorded together), `passive_abort_margin` (iff the screen is configured), `safety_condition_ids` + sample-major `safety_margins_flat` (iff conditions are declared; `+inf` allowed — fail-soft always-safe — NaN rejected) |
-| `RpoSimulationResponse.safety_events` / `.capture` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:403` / `:405` | New response fields: chronological `SafetyEventRecord` list (empty when nothing fired) and the `CaptureSummary` (present iff docking was configured) |
+| `RpoComponentRunResponse.safety_events` / `.capture` | `native/core/src/dynamics/rpo/simulation/telemetry.rs:421` / `:423` | New response fields: chronological `SafetyEventRecord` list (empty when nothing fired) and the `CaptureSummary` (present iff docking was configured) |
 
 New public types re-export from `native/core/src/dynamics/rpo/mod.rs:42`
 (docking), `:43` (events), `:49` (navigation), `:54` (rcs_burns), and `:56`

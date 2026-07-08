@@ -14,6 +14,13 @@
 //! K5: FSW requests carry no truth seeds and no truth-segment integration
 //! configuration; the lane dynamics component is the single writer of truth
 //! and performs all truth integration.
+//!
+//! K6 (frozen convention 7): no component payload carries authoritative
+//! absolute state. The per-tick `RelativeMotion` echo of the authoritative
+//! object state was deleted; `StateChannel::RelativeMotion` carries
+//! FSW-derived telemetry only (the finalize-staged
+//! `RpoComponentRunResponse`), and the kernel `ObjectState`/`Trajectory`
+//! trace is the only authoritative surface.
 
 use std::{any::Any, num::NonZeroU32, sync::Arc};
 
@@ -580,7 +587,9 @@ impl RpoComponent {
         // same-tick gate because the lane's dynamics component writes it), and
         // the dynamics-located safety events (passes the local gate because
         // RPO itself also declares an Events write). Writes never include
-        // ObjectState.
+        // ObjectState. K6 (frozen convention 7): the RelativeMotion channel
+        // carries FSW-derived telemetry only — the finalize-staged component
+        // response — never a per-tick echo of the authoritative object state.
         let reads = vec![
             StateChannel::ObjectState,
             StateChannel::Trajectory,
@@ -778,15 +787,10 @@ impl SimulationComponent for RpoComponent {
                 tick.time_s,
                 runtime.armed_safety_condition_indices(),
             );
-            // Per-tick RelativeMotion echo of the authoritative object state
-            // (kept for parity with the ADCS Attitude echo; K6 removes it).
-            writes.put_component_state_sample(
-                StateChannel::RelativeMotion,
-                self.contract.id().to_string(),
-                tick.index,
-                tick.time_s,
-                object_flat,
-            );
+            // K6: the per-tick RelativeMotion echo of the authoritative
+            // object state was deleted (frozen convention 7 — no component
+            // payload carries authoritative absolute state); the kernel
+            // ObjectState/Trajectory trace is the only authoritative surface.
         }
         Ok(advanced)
     }
@@ -816,6 +820,8 @@ impl SimulationComponent for RpoComponent {
         })?;
         let terminal_flat = terminal.state.to_state_vector();
         let response = runtime.finish(&terminal_flat, terminal.time_s)?;
+        // K6: the staged response carries FSW-derived telemetry, the burn
+        // ledger, and the outcome only — never authoritative absolute state.
         writes.put_component_output(ComponentOutput::new(
             self.contract.id().to_string(),
             ComponentKind::Rpo,

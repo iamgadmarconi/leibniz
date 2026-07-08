@@ -11,6 +11,7 @@ runner entry points remain intentionally absent so callers cannot bypass
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from leibniz.api import AdcsResult, AdcsComponentSpec
@@ -300,6 +301,27 @@ def test_inertial_hold_run_emits_adcs_telemetry() -> None:
     pointing_error = result.pointing_error_rad
     assert pointing_error.shape == (TICK_COUNT + 1,)
     assert (pointing_error >= 0.0).all()
+
+
+def test_adcs_result_final_state_is_attitude_only() -> None:
+    # K6: AdcsResult.final_state is the attitude-only terminal convenience
+    # block [q(4), omega(3), h_wheels(N), delta_gimbals(M)] — the r/v/mass
+    # prefix was deleted; authoritative truth lives on the run trace.
+    result = _run_adcs(
+        build_sim(),
+        _attitude(),
+        _reference_orbit_dynamics(),
+        _attitude_only_state([0.01, -0.005, 0.02]),
+        time_span=(0.0, float(TICK_COUNT)),
+    )
+
+    wheel_count = len(_wheels())
+    gimbal_count = 0  # the fixture has no CMGs
+    final_state = result.final_state
+    assert final_state.shape[0] == 7 + wheel_count + gimbal_count
+    # The leading 4 entries form the renormalized terminal truth quaternion.
+    quat_norm = float(np.linalg.norm(final_state[:4]))
+    assert abs(quat_norm - 1.0) <= 1e-9
 
 
 def test_bdot_detumble_run_uses_lane_truth_magnetic_field() -> None:

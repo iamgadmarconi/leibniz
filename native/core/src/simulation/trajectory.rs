@@ -362,6 +362,22 @@ impl TrajectoryComponent {
         })
     }
 
+    /// Typed truth state at `t_start` in the lane's TRUTH layout (K6).
+    ///
+    /// The kernel compiler seeds the tick-0 authoritative `ObjectState` with
+    /// this state so the trace keeps one flat layout end-to-end even when the
+    /// propagation runtime promotes the requested layout at prepare time
+    /// (`Translational6` to `TranslationalMass7` for mass-sensitive
+    /// dynamics). Valid only before the lane has advanced.
+    pub(in crate::simulation) fn initial_truth_state(&self) -> LeibnizResult<SpacecraftState> {
+        self.runtime
+            .as_ref()
+            .ok_or_else(|| {
+                LeibnizError::runtime("trajectory component was executed after it was finalized")
+            })?
+            .initial_truth_state()
+    }
+
     /// Anchored control-grid time `t_start + n * dt`.
     ///
     /// FROZEN grid expression (shared with `ClockPlan::tick_time_s` and

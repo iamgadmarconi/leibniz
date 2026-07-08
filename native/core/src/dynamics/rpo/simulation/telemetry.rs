@@ -42,27 +42,39 @@ use crate::{
 
 /// Recorded RPO telemetry (SoA; one sample per control tick plus the
 /// terminal sample).
+///
+/// K6 (DECIDED, frozen): the LVLH relative series and the target/chaser
+/// inertial series are kept as derived relative-navigation telemetry,
+/// reconstructed from truth for analysis; not an authoritative state
+/// channel. The lane dynamics component is the single writer of the
+/// authoritative `ObjectState`/`Trajectory` channels.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RpoTelemetry {
     /// Sample times, seconds.
     pub times_s: Vec<f64>,
-    /// Chaser position relative to the target, target LVLH, km.
+    /// Chaser position relative to the target, target LVLH, km (derived
+    /// nav telemetry).
     pub rel_position_lvlh_km: Vec<[f64; 3]>,
-    /// Chaser velocity relative to the target, target LVLH, km/s.
+    /// Chaser velocity relative to the target, target LVLH, km/s (derived
+    /// nav telemetry).
     pub rel_velocity_lvlh_km_s: Vec<[f64; 3]>,
-    /// Chaser-to-target range, km.
+    /// Chaser-to-target range, km (derived nav telemetry).
     pub range_km: Vec<f64>,
-    /// Range rate, km/s (positive opening).
+    /// Range rate, km/s (positive opening; derived nav telemetry).
     pub range_rate_km_s: Vec<f64>,
     /// Index of the RPO phase active at each sample.
     pub active_phase: Vec<usize>,
-    /// Target inertial position per sample, km.
+    /// Target inertial position per sample, km (derived nav telemetry,
+    /// reconstructed from truth for analysis; not an authoritative state
+    /// channel).
     pub target_r_i_km: Vec<[f64; 3]>,
-    /// Target inertial velocity per sample, km/s.
+    /// Target inertial velocity per sample, km/s (derived nav telemetry).
     pub target_v_i_km_s: Vec<[f64; 3]>,
-    /// Chaser inertial position per sample, km.
+    /// Chaser inertial position per sample, km (derived nav telemetry,
+    /// reconstructed from truth for analysis; not an authoritative state
+    /// channel).
     pub chaser_r_i_km: Vec<[f64; 3]>,
-    /// Chaser inertial velocity per sample, km/s.
+    /// Chaser inertial velocity per sample, km/s (derived nav telemetry).
     pub chaser_v_i_km_s: Vec<[f64; 3]>,
     /// Port-to-port axial offset per sample, meters SI (M10; empty =
     /// absent — recorded only when a docking config is present).
@@ -382,9 +394,19 @@ pub enum RpoRunOutcome {
 }
 
 /// Closed-loop RPO component-run response.
+///
+/// K6 (frozen convention 7): the response carries FSW-derived telemetry,
+/// the burn ledger, and the run outcome — never authoritative absolute
+/// state. The former `final_chaser_state_flat` terminal truth-state field
+/// was deleted at K6; its absence is a compile-time guarantee that no
+/// consumer reads an authoritative terminal state from this payload. The
+/// terminal truth lives only in the kernel `ObjectState` trace; the
+/// [`RpoTelemetry`] LVLH/inertial series are kept as derived
+/// relative-navigation telemetry, reconstructed from truth for analysis —
+/// not an authoritative state channel.
 #[derive(Debug, Clone)]
 pub struct RpoComponentRunResponse {
-    /// Recorded RPO relative-motion telemetry.
+    /// Recorded RPO relative-motion telemetry (derived nav telemetry, K6).
     pub telemetry: RpoTelemetry,
     /// Chaser FSW telemetry (frozen SoA contract, `analysis/adcs`).
     pub adcs: AdcsTelemetryView,
@@ -403,8 +425,6 @@ pub struct RpoComponentRunResponse {
     pub outcome: RpoRunOutcome,
     /// Total commanded delta-v magnitude, km/s.
     pub total_dv_km_s: f64,
-    /// Final chaser truth state in the canonical flat layout order.
-    pub final_chaser_state_flat: Vec<f64>,
     /// Final simulation time, seconds.
     pub t_final_s: f64,
     /// Master determinism seed the run used.

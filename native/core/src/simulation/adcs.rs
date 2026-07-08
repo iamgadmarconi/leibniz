@@ -10,6 +10,12 @@
 //! K5: FSW requests carry no truth seeds and no truth-segment integration
 //! configuration; the lane dynamics component is the single writer of truth
 //! and performs all truth integration.
+//!
+//! K6 (frozen convention 7): `StateChannel::Attitude` carries FSW-derived
+//! telemetry only — the per-tick echo of the authoritative object state is
+//! deleted; the finalize-staged `ComponentOutput` response is the sole
+//! `Attitude` payload, and authoritative absolute state lives only on the run
+//! trace.
 
 use std::{any::Any, num::NonZeroU32};
 
@@ -445,13 +451,11 @@ impl SimulationComponent for AdcsComponent {
                 tick.time_s,
                 actuator_commands,
             );
-            writes.put_component_state_sample(
-                StateChannel::Attitude,
-                self.contract.id().to_string(),
-                tick.index,
-                tick.time_s,
-                object_flat,
-            );
+            // K6 (frozen convention 7): the per-tick echo of the authoritative
+            // object state on `StateChannel::Attitude` is deleted — the run
+            // trace (`object_state_samples` / `trajectory`) is the only
+            // carrier of absolute state. `Attitude` now carries only the
+            // FSW-derived `ComponentOutput` response staged at finalize.
         }
         Ok(advanced)
     }

@@ -439,10 +439,12 @@ fn two_identical_runs_are_bit_identical() {
         &b.wheel_momentum_nms,
     );
     assert_bits_eq_scalar("wheel_torque_nm", &a.wheel_torque_nm, &b.wheel_torque_nm);
+    // K6: the attitude-only terminal block `[q, omega, h_wheels,
+    // delta_gimbals]` (bit-identical, tolerance 0).
     assert_bits_eq_scalar(
-        "final_state_flat",
-        &first.final_state_flat,
-        &second.final_state_flat,
+        "final_attitude_flat",
+        &first.final_attitude_flat,
+        &second.final_attitude_flat,
     );
 }
 

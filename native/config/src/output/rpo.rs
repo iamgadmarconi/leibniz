@@ -508,7 +508,6 @@ mod tests {
             }),
             outcome: RpoRunOutcome::Captured { t_capture_s: 2.0 },
             total_dv_km_s: 0.001,
-            final_chaser_state_flat: vec![],
             t_final_s: 2.0,
             seed: 7,
         };
@@ -616,7 +615,6 @@ mod tests {
             capture: None,
             outcome: RpoRunOutcome::SpanComplete,
             total_dv_km_s: 0.0,
-            final_chaser_state_flat: vec![],
             t_final_s: 0.0,
             seed: 1,
         };
