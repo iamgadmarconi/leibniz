@@ -474,8 +474,7 @@ mod tests {
         let times = vec![0.0, 1.5, 4.0];
         let states = vec![10.0, -2.0, 20.0, 3.5, 30.0, 0.25]; // dim=2
         let derivs = vec![5.0, 1.0, -4.0, 2.0, 7.0, -0.5];
-        let (s, d) =
-            hermite_resample_matrix_with_derivatives(&times, &states, &derivs, 2, &times);
+        let (s, d) = hermite_resample_matrix_with_derivatives(&times, &states, &derivs, 2, &times);
         assert_eq!(s.len(), 6);
         assert_eq!(d.len(), 6);
         for i in 0..6 {

@@ -1391,14 +1391,16 @@ fn surface_trajectory_carries_derivatives_on_requested_grid() {
         DiagnosticsOptions::default(),
     )
     .expect("options validate");
-    let spec = SimulationSpec::new(earth_two_body_scenario(), vec![object], options)
-        .expect("spec builds");
+    let spec =
+        SimulationSpec::new(earth_two_body_scenario(), vec![object], options).expect("spec builds");
     let spice = NoOpSpice;
     let bodies = BodyRegistry::default_solar_system();
     let run = SimulationKernel::run(spec, Context::new(&spice, &bodies), Some(1))
         .expect("trajectory run succeeds");
 
-    let sat = run.spacecraft_by_id("deriv-probe").expect("lane result present");
+    let sat = run
+        .spacecraft_by_id("deriv-probe")
+        .expect("lane result present");
     let trajectory = sat.trajectory().expect("trajectory channel published");
     assert_eq!(
         trajectory.times().len(),

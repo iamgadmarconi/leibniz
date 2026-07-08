@@ -341,11 +341,22 @@ pub struct TrajectoryTargetEphemeris {
 impl TrajectoryTargetEphemeris {
     /// Build a trajectory-backed target ephemeris.
     ///
-    /// The trajectory must be `Translational6` or `TranslationalMass7`, in
-    /// dimensional km/km/s, expressed in J2000-equivalent inertial axes
-    /// (mirrors the `ReferenceOrbit::Sampled` requirements). The attitude
-    /// source and docking port are validated; a `Recorded` attitude span
-    /// must cover the trajectory span.
+    /// The trajectory must carry a translational block: `Translational6`,
+    /// `TranslationalMass7`, or a COUPLED `RigidBody` layout (a rigid-body
+    /// target lane's truth trajectory), in dimensional km/km/s, expressed in
+    /// J2000-equivalent inertial axes (mirrors the `ReferenceOrbit::Sampled`
+    /// requirements). Translational components are always read through
+    /// `Trajectory::state_at` + `SpacecraftState::translational_components`,
+    /// which decode via the layout's block offsets (never hardcoded
+    /// positions). Interpolation fidelity follows the trajectory's derivative
+    /// rows: full-layout derivative rows (when present) Hermite-interpolate
+    /// the translational block exactly as a `Translational6` trajectory
+    /// would; derivative-free trajectories (the staged rigid-body lane
+    /// intervals, whose quaternion renormalization invalidates carried
+    /// derivatives — see `Trajectory::sample_at_carrying_derivatives`) fall
+    /// back to linear interpolation between knots. The attitude source and
+    /// docking port are validated; a `Recorded` attitude span must cover the
+    /// trajectory span.
     pub fn new(
         trajectory: Arc<Trajectory>,
         attitude: TargetAttitudeSource,
@@ -353,10 +364,19 @@ impl TrajectoryTargetEphemeris {
     ) -> LeibnizResult<Self> {
         match trajectory.metadata().state_layout {
             StateLayout::Translational6 | StateLayout::TranslationalMass7 => {}
+            StateLayout::RigidBody(layout) if layout.coupled() => {}
+            StateLayout::RigidBody(_) => {
+                return Err(LeibnizError::validation(
+                    "target ephemeris trajectories require a translational block; \
+                     an attitude-only RigidBody trajectory layout carries no \
+                     position/velocity",
+                ));
+            }
             other => {
                 return Err(LeibnizError::validation(format!(
-                    "target ephemeris trajectories require a Translational6 or \
-                     TranslationalMass7 trajectory state layout (got {other:?})",
+                    "target ephemeris trajectories require a Translational6, \
+                     TranslationalMass7, or coupled RigidBody trajectory state \
+                     layout (got {other:?})",
                 )));
             }
         }
@@ -748,6 +768,140 @@ mod tests {
             None,
         )
         .expect("LVLH ephemeris builds")
+    }
+
+    /// Coupled rigid-body trajectory (layout `[r, v, q, omega]`, dim 13)
+    /// carrying the SAME circular translational data (and derivative rows) as
+    /// [`circular_trajectory`], with identity attitude and zero rates.
+    fn circular_rigid_body_trajectory(step_s: f64, duration_s: f64) -> Arc<Trajectory> {
+        let layout = crate::runtime::rigid_body_layout::RigidBodyLayout::new(true, false, 0, 0)
+            .expect("coupled layout builds");
+        let dim = layout.dim();
+        let n_points = (duration_s / step_s).round() as usize + 1;
+        let times: Vec<f64> = (0..n_points).map(|i| i as f64 * step_s).collect();
+        let mut states = Vec::with_capacity(dim * n_points);
+        let mut derivs = Vec::with_capacity(dim * n_points);
+        for &t in &times {
+            let (r, v, a) = circular_state(t);
+            states.extend_from_slice(&r);
+            states.extend_from_slice(&v);
+            states.extend_from_slice(&QUAT_IDENTITY);
+            states.extend_from_slice(&[0.0; 3]);
+            derivs.extend_from_slice(&v);
+            derivs.extend_from_slice(&a);
+            derivs.extend_from_slice(&[0.0; 7]);
+        }
+        Arc::new(
+            Trajectory::new(
+                times,
+                states,
+                dim,
+                Frame::body_j2000("earth"),
+                UnitSystem::DimensionalKm,
+                TrajectoryMetadata {
+                    epoch_et: None,
+                    state_layout: StateLayout::RigidBody(layout),
+                    accepted_steps: 0,
+                    rejected_steps: 0,
+                },
+                Some(derivs),
+            )
+            .expect("coupled rigid-body test trajectory builds"),
+        )
+    }
+
+    #[test]
+    fn coupled_rigid_body_layout_matches_translational6_interpolation() {
+        // A rigid-body target lane's truth trajectory must back an ephemeris
+        // directly; the translational block is read through the layout's
+        // offsets, so interpolated states must match the SAME data expressed
+        // as a Translational6 trajectory bit-for-bit at every query time.
+        let rigid = TrajectoryTargetEphemeris::new(
+            circular_rigid_body_trajectory(60.0, 600.0),
+            TargetAttitudeSource::Scripted(ScriptedAttitudeMode::LvlhHold),
+            None,
+        )
+        .expect("coupled rigid-body target ephemeris builds");
+        let translational = TrajectoryTargetEphemeris::new(
+            circular_trajectory(60.0, 600.0),
+            TargetAttitudeSource::Scripted(ScriptedAttitudeMode::LvlhHold),
+            None,
+        )
+        .expect("translational target ephemeris builds");
+
+        // On-knot, off-knot, and endpoint queries; both trajectories carry
+        // derivative rows so both sides are cubic Hermite.
+        for t in [0.0, 60.0, 75.5, 123.4, 599.0, 600.0] {
+            let (r_rigid, v_rigid) = rigid.state_at(t).expect("rigid-body state evaluates");
+            let (r_t6, v_t6) = translational.state_at(t).expect("t6 state evaluates");
+            assert_eq!(
+                r_rigid, r_t6,
+                "position at t = {t} s must match the Translational6 read"
+            );
+            assert_eq!(
+                v_rigid, v_t6,
+                "velocity at t = {t} s must match the Translational6 read"
+            );
+        }
+        // Sanity: the off-knot Hermite read tracks the analytic orbit.
+        let (r_true, v_true, _) = circular_state(123.4);
+        let (r, v) = rigid.state_at(123.4).unwrap();
+        for k in 0..3 {
+            assert!(
+                (r[k] - r_true[k]).abs() < 1.0e-3,
+                "position component {k} drifts from the analytic orbit"
+            );
+            assert!(
+                (v[k] - v_true[k]).abs() < 1.0e-6,
+                "velocity component {k} drifts from the analytic orbit"
+            );
+        }
+        // The LVLH attitude source consumes the same translational reads.
+        let q_rigid = rigid.attitude_at(123.4).expect("rigid attitude evaluates");
+        let q_t6 = translational.attitude_at(123.4).expect("t6 attitude");
+        assert_eq!(q_rigid, q_t6);
+    }
+
+    #[test]
+    fn attitude_only_rigid_body_layout_is_rejected_at_construction() {
+        let layout = crate::runtime::rigid_body_layout::RigidBodyLayout::new(false, false, 0, 0)
+            .expect("attitude-only layout builds");
+        let dim = layout.dim();
+        let times = vec![0.0, 60.0];
+        let mut states = Vec::with_capacity(dim * times.len());
+        for _ in &times {
+            states.extend_from_slice(&QUAT_IDENTITY);
+            states.extend_from_slice(&[0.0; 3]);
+        }
+        let trajectory = Arc::new(
+            Trajectory::new(
+                times,
+                states,
+                dim,
+                Frame::body_j2000("earth"),
+                UnitSystem::DimensionalKm,
+                TrajectoryMetadata {
+                    epoch_et: None,
+                    state_layout: StateLayout::RigidBody(layout),
+                    accepted_steps: 0,
+                    rejected_steps: 0,
+                },
+                None,
+            )
+            .expect("attitude-only trajectory builds"),
+        );
+        let err = TrajectoryTargetEphemeris::new(
+            trajectory,
+            TargetAttitudeSource::Scripted(ScriptedAttitudeMode::InertialHold {
+                q_bi: QUAT_IDENTITY,
+            }),
+            None,
+        )
+        .expect_err("attitude-only layouts carry no translational block");
+        assert!(
+            err.to_string().contains("attitude-only"),
+            "error must name the attitude-only constraint: {err}"
+        );
     }
 
     #[test]

@@ -25,7 +25,6 @@ def run_adcs_component(
     spacecraft: Spacecraft,
     state: SpacecraftState,
     dynamics,
-    name: str = "sat",
     component_id: str = "adcs",
     time_span: tuple[float, float] | None = None,
     num_points: int = 2,
@@ -34,7 +33,9 @@ def run_adcs_component(
     """Run one ADCS lane through ``Simulation.run()`` and return the full run.
 
     ``adcs`` carries the FSW/environment/run blocks only; ``spacecraft`` and
-    ``state`` carry the hardware and initial rigid-body state, and ``dynamics``
+    ``state`` carry the hardware and initial rigid-body state (the lane id in
+    the returned run is ``spacecraft.name`` — pass the same name to
+    :func:`adcs_result`), and ``dynamics``
     is the lane-truth mapping (e.g.
     ``{"type": "two_body", "mu_km3_s2": MU, "torques": [...]}`` for a coupled
     lane or ``{"type": "reference_orbit", "orbit": {...}}`` for an

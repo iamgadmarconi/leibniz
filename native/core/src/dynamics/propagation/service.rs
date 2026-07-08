@@ -3909,6 +3909,128 @@ mod rigid_body_m3_tests {
         .expect("the coupled 1-wheel ZOH fixture must validate");
     }
 
+    // ── MTQ/truth-field pairing at the request boundary ─────────────────────
+
+    /// Coupled layout with no wheel/gimbal blocks (dim 13) for MTQ fixtures.
+    fn mtq_layout() -> RigidBodyLayout {
+        RigidBodyLayout::new(true, false, 0, 0).expect("layout should build")
+    }
+
+    fn mtq_spec(
+        magnetic_field: Option<crate::environment::magnetics::MagneticFieldConfig>,
+    ) -> RigidBodySpec {
+        RigidBodySpec {
+            mass_properties: mass_properties(),
+            layout: mtq_layout(),
+            torques: Vec::new(),
+            reference_orbit: None,
+            actuators: Some(ActuatorSuiteSpec {
+                reaction_wheels: Vec::new(),
+                magnetorquers: vec![
+                    crate::mission::attitude::MagnetorquerSpec::new(
+                        "mtq-x",
+                        [1.0, 0.0, 0.0],
+                        400.0,
+                    )
+                    .expect("magnetorquer spec should build"),
+                ],
+                magnetic_field,
+                rcs: None,
+                cmgs: Vec::new(),
+            }),
+        }
+    }
+
+    fn dipole_schedule(dipole_a_m2: f64) -> ZohCommandSchedule {
+        ZohCommandSchedule::new(
+            vec![0.0],
+            vec![ActuatorCommands {
+                wheel_torques_nm: Vec::new(),
+                mtq_dipoles_a_m2: vec![dipole_a_m2],
+                rcs_throttles: Vec::new(),
+                cmg_gimbal_rates_rad_s: Vec::new(),
+            }],
+        )
+        .expect("dipole schedule should build")
+    }
+
+    /// A direct rigid-body request with magnetorquers and a dipole schedule
+    /// but NO magnetic field must fail validation naming the constraint —
+    /// `ActuatorSuite::evaluate` silently skips the MTQ contribution without
+    /// a field, so this configuration would otherwise propagate with zero
+    /// magnetic torque (a B-dot detumble that never detumbles).
+    #[test]
+    fn rigid_body_mtq_without_field_is_rejected_at_the_request_boundary() {
+        let request = rigid_body_request(
+            mtq_spec(None),
+            Some(dipole_schedule(50.0)),
+            grid(100.0, 10.0),
+        );
+        let err = match PropagationRequest::validate(&request) {
+            Ok(()) => panic!("an MTQ suite without a magnetic field must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, LeibnizError::Validation(_)),
+            "expected LeibnizError::Validation, got {err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("magnetorquers") && message.contains("magnetic_field"),
+            "the error must name the MTQ/field pairing constraint: {message}"
+        );
+
+        // The pairing gate also rejects a field-less MTQ suite WITHOUT a
+        // dipole schedule (pre-unification suite-validation semantics: the
+        // suite feeds the torque-evaluation path either way).
+        let uncommanded = rigid_body_request(mtq_spec(None), None, grid(100.0, 10.0));
+        assert!(
+            PropagationRequest::validate(&uncommanded).is_err(),
+            "a field-less MTQ suite must be rejected even without commands"
+        );
+    }
+
+    /// The same request WITH a field validates and realizes nonzero
+    /// magnetorquer torque: the commanded-dipole run diverges from the
+    /// zero-dipole run (whose only rotational dynamics is torque-free Euler
+    /// evolution).
+    #[test]
+    fn rigid_body_mtq_with_field_realizes_magnetic_torque() {
+        let field = crate::environment::magnetics::MagneticFieldConfig::Dipole {
+            epoch_decimal_year: 2025.0,
+            gmst0_rad: 0.3,
+        };
+        let layout = mtq_layout();
+        let t_eval = grid(100.0, 10.0);
+        let run = |dipole_a_m2: f64| -> Vec<f64> {
+            let response = PropagationService::propagate(
+                rigid_body_request(
+                    mtq_spec(Some(field.clone())),
+                    Some(dipole_schedule(dipole_a_m2)),
+                    t_eval.clone(),
+                ),
+                context(),
+            )
+            .expect("MTQ propagation with a truth field should succeed");
+            let trajectory = &response.trajectory;
+            let dim = layout.dim();
+            let last = trajectory.times().len() - 1;
+            trajectory.states_flat()[last * dim..(last + 1) * dim].to_vec()
+        };
+
+        let with_dipole = run(200.0);
+        let zero_dipole = run(0.0);
+        let oo = layout.omega_offset();
+        let omega_delta = (0..3)
+            .map(|k| (with_dipole[oo + k] - zero_dipole[oo + k]).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            omega_delta > 1.0e-5,
+            "a 200 A*m^2 dipole in a LEO dipole field must realize nonzero \
+             magnetic torque (max angular-rate delta {omega_delta} rad/s)"
+        );
+    }
+
     // ── Segment-boundary quaternion renormalization hook ────────────────────
 
     #[test]

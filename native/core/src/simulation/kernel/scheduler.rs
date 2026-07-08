@@ -149,7 +149,7 @@ fn collect_lane_results(results: Vec<LeibnizResult<()>>) -> LeibnizResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::sync::Arc;
 
     use super::{
         super::{
@@ -687,7 +687,10 @@ mod tests {
     /// tick and cross-object-reads the mirror peer's Diagnostics in the SAME
     /// phase. Asserts (in-tick, tolerance 0) that it never observes a
     /// same-phase write: nothing at tick 0, exactly the peer's tick k-1
-    /// sample at tick k. Records observations under "peer-observed".
+    /// sample at tick k. The per-tick sample carries `[tick]` at tick 0 and
+    /// `[tick, observed_index, observed_time]` afterwards, staged under the
+    /// component's OWN id (commit-time key ownership forbids writing under
+    /// any other id).
     struct MutualPhasePeer {
         contract: ComponentContract,
         peer: String,
@@ -734,6 +737,7 @@ mod tests {
                     state.latest_component_state_sample(StateChannel::Diagnostics, "peer")
                 });
 
+            let mut values = vec![tick.index as f64];
             if tick.index == 0 {
                 if observed.is_some() {
                     return Err(LeibnizError::runtime(
@@ -749,9 +753,9 @@ mod tests {
                     ))
                 })?;
                 // Anchored grid, dt = 1.0, t_start = 0.0: t_{k-1} == (k-1) as
-                // f64 exactly (tolerance 0).
-                if sample.sample_index != tick.index - 1
-                    || sample.time_s != (tick.index - 1) as f64
+                // f64 exactly (tolerance 0). The peer's latest sample carries
+                // its tick index in values[0].
+                if sample.sample_index != tick.index - 1 || sample.time_s != (tick.index - 1) as f64
                 {
                     return Err(LeibnizError::runtime(format!(
                         "expected peer tick-{} sample, got index={} time={}",
@@ -760,13 +764,7 @@ mod tests {
                         sample.time_s
                     )));
                 }
-                writes.put_component_state_sample(
-                    StateChannel::Diagnostics,
-                    "peer-observed".to_string(),
-                    tick.index,
-                    tick.time_s,
-                    vec![sample.sample_index as f64, sample.time_s],
-                );
+                values.extend([sample.sample_index as f64, sample.time_s]);
             }
 
             writes.put_component_state_sample(
@@ -774,7 +772,7 @@ mod tests {
                 self.contract.id().to_string(),
                 tick.index,
                 tick.time_s,
-                vec![tick.index as f64],
+                values,
             );
             Ok(true)
         }
@@ -1108,7 +1106,6 @@ mod tests {
             samples_s: Arc::from(vec![0.0, 2.0].into_boxed_slice()),
             control_dt_s: Some(1.0),
             control_tick_count: 2,
-            sub_cadences: BTreeMap::new(),
         }
     }
 
@@ -1117,7 +1114,6 @@ mod tests {
             samples_s: Arc::from(vec![0.0, 3.0].into_boxed_slice()),
             control_dt_s: Some(1.0),
             control_tick_count: 3,
-            sub_cadences: BTreeMap::new(),
         }
     }
 
@@ -1126,7 +1122,6 @@ mod tests {
             samples_s: Arc::from(vec![0.0, 60.0, 120.0].into_boxed_slice()),
             control_dt_s: None,
             control_tick_count: 0,
-            sub_cadences: BTreeMap::new(),
         }
     }
 
@@ -1174,25 +1169,36 @@ mod tests {
             for lane in [sequential_lane, parallel_lane] {
                 let observed = lane
                     .state
-                    .component_state_samples(StateChannel::Diagnostics, "peer-observed");
-                // Tick 0 observes nothing; ticks 1 and 2 observe the peer's
-                // previous-tick sample exactly (asserted in-tick, tolerance 0).
-                assert_eq!(observed.len(), 2);
-                assert_eq!(observed[0].sample_index, 1);
-                assert_eq!(observed[0].time_s, 1.0);
-                assert_eq!(observed[0].numeric_vector_values(), Some(&[0.0, 0.0][..]));
-                assert_eq!(observed[1].sample_index, 2);
-                assert_eq!(observed[1].time_s, 2.0);
-                assert_eq!(observed[1].numeric_vector_values(), Some(&[1.0, 1.0][..]));
+                    .component_state_samples(StateChannel::Diagnostics, "peer");
+                // Tick 0 observes nothing (`[tick]` only); ticks 1 and 2
+                // observe the peer's previous-tick sample exactly
+                // (`[tick, observed_index, observed_time]`, asserted in-tick,
+                // tolerance 0).
+                assert_eq!(observed.len(), 3);
+                assert_eq!(observed[0].sample_index, 0);
+                assert_eq!(observed[0].time_s, 0.0);
+                assert_eq!(observed[0].numeric_vector_values(), Some(&[0.0][..]));
+                assert_eq!(observed[1].sample_index, 1);
+                assert_eq!(observed[1].time_s, 1.0);
+                assert_eq!(
+                    observed[1].numeric_vector_values(),
+                    Some(&[1.0, 0.0, 0.0][..])
+                );
+                assert_eq!(observed[2].sample_index, 2);
+                assert_eq!(observed[2].time_s, 2.0);
+                assert_eq!(
+                    observed[2].numeric_vector_values(),
+                    Some(&[2.0, 1.0, 1.0][..])
+                );
             }
 
             // Sequential and parallel runs observe bit-identical behavior.
             let sequential_observed = sequential_lane
                 .state
-                .component_state_samples(StateChannel::Diagnostics, "peer-observed");
+                .component_state_samples(StateChannel::Diagnostics, "peer");
             let parallel_observed = parallel_lane
                 .state
-                .component_state_samples(StateChannel::Diagnostics, "peer-observed");
+                .component_state_samples(StateChannel::Diagnostics, "peer");
             assert_eq!(sequential_observed.len(), parallel_observed.len());
             for (sequential_sample, parallel_sample) in
                 sequential_observed.iter().zip(&parallel_observed)

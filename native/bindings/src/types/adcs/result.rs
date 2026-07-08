@@ -177,11 +177,13 @@ impl PyAdcsResult {
     /// flat layout: `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]`
     /// (scalar-first Hamilton, body-to-inertial; rad/s; N*m*s; rad).
     ///
-    /// K6 (frozen convention 7): the translational r/v (and mass) prefix was
-    /// deleted; authoritative absolute state lives on
-    /// `SpacecraftSimulationResult.object_state_samples`.
+    /// K6 (frozen convention 7): renamed from `final_state` when the
+    /// translational r/v (and mass) prefix was deleted, so stale
+    /// `final_state[:3]`-as-position readers break loudly instead of
+    /// silently reading quaternion components; authoritative absolute state
+    /// lives on `SpacecraftSimulationResult.object_state_samples`.
     #[getter]
-    fn final_state(&self) -> Vec<f64> {
+    fn final_attitude(&self) -> Vec<f64> {
         self.inner.final_attitude_flat.clone()
     }
 
@@ -309,7 +311,7 @@ impl PyAdcsResult {
         out.set_item("wheel_momentum", self.wheel_momentum(py)?)?;
         out.set_item("wheel_torque", self.wheel_torque(py)?)?;
         out.set_item("wheel_count", self.wheel_count())?;
-        out.set_item("final_state", self.final_state())?;
+        out.set_item("final_attitude", self.final_attitude())?;
         out.set_item("t_final_s", self.t_final_s())?;
         out.set_item("seed", self.seed())?;
         out.set_item("nav_times_s", self.nav_times_s(py))?;

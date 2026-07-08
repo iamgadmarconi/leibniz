@@ -399,7 +399,11 @@ fn assert_derived_telemetry_series_bits(
         &b.target_v_i_km_s,
         &format!("{label} target_v_i_km_s"),
     );
-    assert_bits_eq(first.t_final_s, second.t_final_s, &format!("{label} t_final_s"));
+    assert_bits_eq(
+        first.t_final_s,
+        second.t_final_s,
+        &format!("{label} t_final_s"),
+    );
 }
 
 /// Truth relative LVLH position from the recorded inertial channels

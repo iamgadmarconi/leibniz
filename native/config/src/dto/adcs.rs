@@ -926,6 +926,25 @@ pub(crate) fn rcs_into_core(dto: &RcsSystemDto, path: &str) -> Result<Propulsion
         .map_err(|e| CliError::from(e).at(path))
 }
 
+/// The shared rcs→propulsion lift for spacecraft lowerings (JSON/CLI
+/// `translate::spacecraft_into_core` and the PyO3 bindings spacecraft path).
+///
+/// RCS propulsion is declared on the attitude subsystem DTO but lives on the
+/// core `Spacecraft` (the ADCS component reads it via
+/// `spacecraft.propulsion()` for its RCS actuator suite and momentum
+/// desaturation), so the optional `rcs` block lowers to the spacecraft-level
+/// [`PropulsionSystem`] here and must be attached to the parent spacecraft
+/// via `with_propulsion` by every lowering that accepts an attitude DTO.
+pub fn attitude_rcs_propulsion_into_core(
+    dto: &AttitudeSubsystemDto,
+    path: &str,
+) -> Result<Option<PropulsionSystem>, CliError> {
+    dto.rcs
+        .as_ref()
+        .map(|rcs| rcs_into_core(rcs, path))
+        .transpose()
+}
+
 /// Lower an [`AttitudeSubsystemDto`] into a validated mission
 /// [`AttitudeSubsystem`] (the `Spacecraft::with_attitude` payload used by
 /// the propagate lowering in `translate.rs`).

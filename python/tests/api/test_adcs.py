@@ -20,11 +20,15 @@ from leibniz.api.adcs import (
     AttitudeSubsystem,
     Bdot,
     Detumble,
+    FuelTank,
     InertialHold,
     Magnetorquer,
     MassProperties,
+    MomentumManager,
     Pd,
     PerfectNav,
+    Rcs,
+    RcsThruster,
     ReactionWheel,
     TimelineEntry,
 )
@@ -304,10 +308,12 @@ def test_inertial_hold_run_emits_adcs_telemetry() -> None:
     assert (pointing_error >= 0.0).all()
 
 
-def test_adcs_result_final_state_is_attitude_only() -> None:
-    # K6: AdcsResult.final_state is the attitude-only terminal convenience
+def test_adcs_result_final_attitude_is_attitude_only() -> None:
+    # K6: AdcsResult.final_attitude is the attitude-only terminal convenience
     # block [q(4), omega(3), h_wheels(N), delta_gimbals(M)] — the r/v/mass
-    # prefix was deleted; authoritative truth lives on the run trace.
+    # prefix was deleted (and the accessor renamed from final_state so the
+    # layout change breaks loudly); authoritative truth lives on the run
+    # trace.
     result = _run_adcs(
         build_sim(),
         _attitude(),
@@ -318,11 +324,85 @@ def test_adcs_result_final_state_is_attitude_only() -> None:
 
     wheel_count = len(_wheels())
     gimbal_count = 0  # the fixture has no CMGs
-    final_state = result.final_state
-    assert final_state.shape[0] == 7 + wheel_count + gimbal_count
+    final_attitude = result.final_attitude
+    assert final_attitude.shape[0] == 7 + wheel_count + gimbal_count
     # The leading 4 entries form the renormalized terminal truth quaternion.
-    quat_norm = float(np.linalg.norm(final_state[:4]))
+    quat_norm = float(np.linalg.norm(final_attitude[:4]))
     assert abs(quat_norm - 1.0) <= 1e-9
+    # The old name was retired with the layout change — no back-compat alias:
+    # stale final_state readers must fail loudly, not read q as position.
+    with pytest.raises(AttributeError):
+        result.final_state
+
+
+def _rcs() -> Rcs:
+    # Thruster pairs giving +/- torque authority about each body axis
+    # (torque = r x F; 1 m arms, 5 N thrusters).
+    return Rcs(
+        tanks=[FuelTank("rcs-tank", 5.0)],
+        thrusters=[
+            RcsThruster("rcs-a", [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 5.0, 220.0),
+            RcsThruster("rcs-b", [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], 5.0, 220.0),
+            RcsThruster("rcs-c", [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], 5.0, 220.0),
+            RcsThruster("rcs-d", [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], 5.0, 220.0),
+            RcsThruster("rcs-e", [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 5.0, 220.0),
+            RcsThruster("rcs-f", [0.0, 0.0, 1.0], [0.0, -1.0, 0.0], 5.0, 220.0),
+        ],
+        thruster_tank_map=[0, 0, 0, 0, 0, 0],
+    )
+
+
+def test_python_declared_rcs_reaches_kernel_and_desaturates_wheels() -> None:
+    # Review fix pin (MAJOR): an AttitudeSubsystem(rcs=...) declared through
+    # the Python API must lower onto the core spacecraft's propulsion (the
+    # kernel sources RCS exclusively from spacecraft.propulsion()), so a
+    # MomentumManager with rcs_k_per_s builds a real RCS desat stage. Before
+    # the fix the rcs block was silently dropped by the PyO3 lowering and
+    # this run produced no desat activity at all.
+    attitude = AttitudeSubsystem(
+        mass_properties=MassProperties(
+            inertia_b_kg_m2=[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 8.0]],
+        ),
+        reaction_wheels=_wheels(),
+        rcs=_rcs(),
+    )
+    spec = (
+        AdcsComponentSpec()
+        .fsw(
+            control_dt_s=1.0,
+            estimator=PerfectNav(),
+            guidance=[TimelineEntry(0.0, InertialHold([1.0, 0.0, 0.0, 0.0]))],
+            controller=Pd(KP, KD),
+            momentum_manager=MomentumManager(
+                h_trigger_nms=0.5, h_target_nms=0.2, rcs_k_per_s=0.5
+            ),
+        )
+        .run_options(tick_count=TICK_COUNT, seed=SEED)
+    )
+    state = SpacecraftState.rigid_body(
+        q_bi=[1.0, 0.0, 0.0, 0.0],
+        omega_b_rad_s=[0.0, 0.0, 0.0],
+        frame="J2000",
+        epoch=0.0,
+        wheel_momenta_nms=[1.0, 0.0, 0.0],  # above the desat trigger
+    )
+
+    result = _run_adcs(
+        spec,
+        attitude,
+        _reference_orbit_dynamics(),
+        state,
+        time_span=(0.0, float(TICK_COUNT)),
+    )
+
+    # The desat stage engaged and shed the stored wheel momentum toward the
+    # target; without the rcs->propulsion lift no desat stage exists and the
+    # initial momentum survives the run unchanged.
+    final_h_nms = float(np.linalg.norm(result.wheel_momentum[-1]))
+    assert final_h_nms < 0.5
+    assert result.desat_events, (
+        "the RCS desat stage should close at least one desaturation window"
+    )
 
 
 def test_bdot_detumble_run_uses_lane_truth_magnetic_field() -> None:

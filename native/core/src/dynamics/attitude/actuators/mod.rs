@@ -82,10 +82,13 @@ impl ActuatorSuiteSpec {
     /// - every wheel and magnetorquer spec re-validates,
     /// - `magnetic_field` is OPTIONAL alongside magnetorquers: the truth field
     ///   magnetorquers actuate against is now a lane property (see
-    ///   `simulation/trajectory.rs`; the MTQ/truth-field pairing is enforced on
-    ///   the lane dynamics spec), so an FSW-side actuator suite may carry
-    ///   magnetorquers with no field. A field WITHOUT magnetorquers is still
-    ///   dead configuration and rejected,
+    ///   `simulation/trajectory.rs`), so an FSW-side actuator suite — which
+    ///   only allocates dipole commands and never evaluates torque — may carry
+    ///   magnetorquers with no field. The MTQ/truth-field pairing is enforced
+    ///   at every torque-evaluation seam instead: the lane dynamics spec build
+    ///   (`simulation/trajectory.rs`) and the direct propagation request
+    ///   boundary (`PropagationRequest::validate_rigid_body`). A field WITHOUT
+    ///   magnetorquers is still dead configuration and rejected,
     /// - a present magnetic-field config validates,
     /// - a present RCS propulsion system re-validates.
     pub fn validate(&self) -> LeibnizResult<()> {

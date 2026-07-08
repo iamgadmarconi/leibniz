@@ -207,6 +207,46 @@ mod tests {
     }
 
     #[test]
+    fn commit_rejects_component_scoped_key_owned_by_another_component() {
+        // "impostor" declares an Actuation write, but stages its actuator
+        // command under ANOTHER component's id; the commit-time ownership
+        // gate must reject it naming both ids.
+        let contract = contract_with_writes("impostor", vec![StateChannel::Actuation]);
+        let mut state = ObjectStateStore::default();
+
+        let mut writes = StateUnitOfWork::new();
+        writes.put_actuator_command_sample(
+            "victim".to_string(),
+            0,
+            0.0,
+            ActuatorCommands::default(),
+        );
+        let err = writes
+            .commit_from_component(&mut state, &contract, None)
+            .expect_err("a component-scoped key under another component's id must be rejected");
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("component 'impostor'") && msg.contains("owned by component 'victim'"),
+            "error should name both the committer and the key owner: {msg}"
+        );
+        assert!(state.actuator_command_samples("victim").is_empty());
+    }
+
+    #[test]
+    fn commit_accepts_component_scoped_key_owned_by_the_committer() {
+        let contract = contract_with_writes("fsw", vec![StateChannel::Actuation]);
+        let mut state = ObjectStateStore::default();
+
+        let mut writes = StateUnitOfWork::new();
+        writes.put_actuator_command_sample("fsw".to_string(), 0, 0.0, ActuatorCommands::default());
+        writes
+            .commit_from_component(&mut state, &contract, None)
+            .expect("a component's own scoped key must commit");
+        assert_eq!(state.actuator_command_samples("fsw").len(), 1);
+    }
+
+    #[test]
     fn commit_rejects_mismatched_key_and_value_channels() {
         let mut writes = StateUnitOfWork::new();
         writes.put_channel(
@@ -517,6 +557,21 @@ impl StateUnitOfWork {
                     contract.id(),
                     write.key.channel().as_str()
                 )));
+            }
+            // Component-scoped keys (actuator/translational commands, event
+            // arming, component state/output) are owned by the component id
+            // embedded in the key: a committing component may only write keys
+            // scoped to its own id, never another component's.
+            if let Some(owner) = write.key.component_id() {
+                if owner != contract.id() {
+                    return Err(LeibnizError::runtime(format!(
+                        "component '{}' attempted to write component-scoped state key '{}' on channel '{}' owned by component '{}'",
+                        contract.id(),
+                        write.key.quantity(),
+                        write.key.channel().as_str(),
+                        owner
+                    )));
+                }
             }
         }
         let provenance = StateProvenance {

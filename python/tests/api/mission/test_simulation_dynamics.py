@@ -94,6 +94,51 @@ class TestDynamicsSurface:
         with pytest.raises(ValueError, match="object-state authority"):
             sim.run(time_span=(0.0, 60.0), num_points=2)
 
+    def test_run_simulation_rejects_unknown_dynamics_spacecraft_id(self):
+        # A typo'd spacecraft id in dynamics= must fail loudly instead of
+        # silently falling back to scenario truth (wrong physics, no error).
+        from leibniz.api.mission.simulation import run_simulation
+
+        with pytest.raises(ValueError) as excinfo:
+            run_simulation(
+                _leo_scenario(),
+                [("sat", _leo_spacecraft("sat"), _leo_state())],
+                (0.0, 60.0),
+                2,
+                ctx=_ctx(),
+                dynamics={"tat": dict(TWO_BODY_SHORTHAND)},
+            )
+
+        message = str(excinfo.value)
+        assert "unknown spacecraft id" in message
+        assert "'tat'" in message  # the offending key is named
+        assert "'sat'" in message  # the available ids are listed
+
+    def test_run_simulation_rejects_mixed_known_and_unknown_dynamics_ids(self):
+        from leibniz.api.mission.simulation import run_simulation
+
+        with pytest.raises(ValueError) as excinfo:
+            run_simulation(
+                _leo_scenario(),
+                [
+                    ("a", _leo_spacecraft("a"), _leo_state()),
+                    ("b", _leo_spacecraft("b"), _leo_state()),
+                ],
+                (0.0, 60.0),
+                2,
+                ctx=_ctx(),
+                dynamics={
+                    "a": dict(TWO_BODY_SHORTHAND),
+                    "ghost-1": None,
+                    "ghost-2": "scenario",
+                },
+            )
+
+        message = str(excinfo.value)
+        assert "'ghost-1'" in message
+        assert "'ghost-2'" in message
+        assert "'a'" in message and "'b'" in message
+
     def test_unknown_dynamics_string_preset_raises(self):
         sim = Simulation(_leo_scenario(), ctx=_ctx())
         with pytest.raises(ValueError, match="scenario"):

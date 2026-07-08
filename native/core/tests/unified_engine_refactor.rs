@@ -1036,12 +1036,16 @@ fn run_rejects_adcs_only_target_lane_without_dynamics() -> LeibnizResult<()> {
 
     let message = err.to_string();
     assert!(
-        message.contains("target"),
-        "error should name the truth-less target lane: {err}"
+        message.contains("spacecraft 'target' has no object-state authority"),
+        "error should attribute the missing object-state authority to the \
+         truth-less target lane: {err}"
     );
     assert!(
-        message.contains("dynamics"),
-        "error should guide the user to attach lane dynamics: {err}"
+        message.contains(
+            "attach lane dynamics (SimulatedSpacecraft::with_dynamics) or a trajectory component"
+        ),
+        "error should guide the user to attach lane dynamics or a trajectory \
+         component: {err}"
     );
     Ok(())
 }
@@ -1182,8 +1186,7 @@ fn mixed_adcs_uses_authoritative_object_state_without_private_truth_propagation(
     // accumulated time — checked for all n, not spot-checked.
     for (sample_index, sample) in object_state_samples.iter().enumerate() {
         assert_eq!(
-            sample.time_s,
-            sample_index as f64,
+            sample.time_s, sample_index as f64,
             "sample {sample_index} must sit exactly on the anchored grid"
         );
     }
@@ -1232,6 +1235,64 @@ fn mixed_adcs_uses_authoritative_object_state_without_private_truth_propagation(
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn mixed_adcs_interior_tick_truth_telemetry_matches_object_state_trace() -> LeibnizResult<()> {
+    // Interior-tick FSW-vs-truth cross-check (restores the coverage the K6
+    // echo removal deleted, expressed against the surviving surfaces): the
+    // ADCS telemetry's true-attitude channels (`q_true_bi` /
+    // `omega_true_b_rad_s` — genuine kernel truth telemetry, NOT an FSW
+    // estimate) must agree with the authoritative object-state trace at the
+    // SAME interior tick times, not just at the terminal row.
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let run = SimulationKernel::run(commanded_adcs_trajectory_spec()?, ctx, Some(1))?;
+    let sat = run
+        .spacecraft_by_id("sat-adcs")
+        .expect("sat-adcs result should be addressable by id");
+    let object_state_samples = sat.object_state_samples();
+    let adcs = sat
+        .component_payload::<AocsComponentRunResponse>("adcs")
+        .expect("sat-adcs should include ADCS output");
+
+    // Both surfaces sample the same anchored 1 s grid: one telemetry row per
+    // control tick plus the terminal row, one trace sample per tick boundary.
+    assert_eq!(object_state_samples.len(), 61);
+    assert_eq!(adcs.telemetry.times_s.len(), 61);
+
+    // The rigid-body layout here is coupled with 3 wheels:
+    // [r(3), v(3), q(4), omega(3), h_wheels(3)] — quaternion at 6, omega at 10.
+    let quat_offset = 6;
+    let omega_offset = 10;
+    for &tick in &[1_usize, 7, 15, 30, 42, 53, 59] {
+        let sample = &object_state_samples[tick];
+        assert_eq!(
+            adcs.telemetry.times_s[tick].to_bits(),
+            sample.time_s.to_bits(),
+            "tick {tick}: telemetry time must sit exactly on the trace grid"
+        );
+        let truth = sample.state.to_state_vector();
+        for axis in 0..4 {
+            assert_eq!(
+                adcs.telemetry.q_true_bi[tick][axis].to_bits(),
+                truth[quat_offset + axis].to_bits(),
+                "tick {tick}: telemetry q_true_bi[{axis}] must be bit-identical \
+                 to the object-state trace quaternion"
+            );
+        }
+        for axis in 0..3 {
+            assert_eq!(
+                adcs.telemetry.omega_true_b_rad_s[tick][axis].to_bits(),
+                truth[omega_offset + axis].to_bits(),
+                "tick {tick}: telemetry omega_true[{axis}] must be bit-identical \
+                 to the object-state trace body rate"
+            );
+        }
+    }
     Ok(())
 }
 

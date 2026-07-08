@@ -399,7 +399,7 @@ impl TrajectoryComponent {
         writes: &mut StateUnitOfWork,
         interval: PropagationTickInterval,
     ) -> LeibnizResult<()> {
-        let interval = self.enrich_interval(interval)?;
+        let interval = enrich_interval(interval, self.sub_cadence_multiplicity)?;
         writes.put_trajectory_interval(
             interval.interval_index,
             interval.start_time_s,
@@ -407,33 +407,6 @@ impl TrajectoryComponent {
             interval.trajectory,
         );
         Ok(())
-    }
-
-    fn enrich_interval(
-        &self,
-        interval: PropagationTickInterval,
-    ) -> LeibnizResult<PropagationTickInterval> {
-        let m = self.sub_cadence_multiplicity;
-        if m <= 1 {
-            return Ok(interval);
-        }
-        let span = interval.end_time_s - interval.start_time_s;
-        if span <= 0.0 {
-            return Ok(interval);
-        }
-        let mut times: Vec<f64> = interval.trajectory.times().to_vec();
-        for j in 1..m {
-            times.push(interval.start_time_s + span * (j as f64) / (m as f64));
-        }
-        times.sort_by(f64::total_cmp);
-        times.dedup_by(|a, b| (*a - *b).abs() <= ClockPlan::ENDPOINT_TOL_S);
-        let resampled = interval.trajectory.sample_at(&times)?;
-        Ok(PropagationTickInterval {
-            interval_index: interval.interval_index,
-            start_time_s: interval.start_time_s,
-            end_time_s: interval.end_time_s,
-            trajectory: Arc::new(resampled),
-        })
     }
 
     fn stage_sample(
@@ -579,8 +552,16 @@ impl TrajectoryComponent {
             let runtime = self.runtime_mut()?;
             next_tick_time_s.min(runtime.t_end_s())
         };
-        let staged_interval = match self.armed_tick_handler(context, interval_end_s)? {
-            Some(mut handler) => {
+        let staged_interval = match self.armed_tick_preparation(context, interval_end_s)? {
+            Some(prepared) => {
+                let ArmedTickPreparation {
+                    armed,
+                    condition_ids,
+                    ephemeris,
+                    layout,
+                } = prepared;
+                let mut handler =
+                    ArmedSafetyTickHandler::new(armed, condition_ids, &ephemeris, layout);
                 let interval = self
                     .runtime_mut()?
                     .advance_interval_to_armed(interval_end_s, &mut handler)?;
@@ -616,18 +597,19 @@ impl TrajectoryComponent {
         Ok(())
     }
 
-    /// Build the per-tick armed-event handler when this live-input tick has a
-    /// live armed safety set (K4).
+    /// Build the per-tick armed-event handler inputs when this live-input
+    /// tick has a live armed safety set (K4). The caller owns the returned
+    /// ephemeris and lends it to the [`ArmedSafetyTickHandler`] for the tick.
     ///
     /// Returns `None` (integrate event-free) when the lane has no safety
     /// arming, when the FSW's `EventArmingSample` is MISSING or STALE (the FSW
     /// has stopped — a latched terminal outcome no longer publishes arming
     /// samples), or when the armed index set is empty.
-    fn armed_tick_handler(
+    fn armed_tick_preparation(
         &self,
         context: SimulationTickContext<'_>,
         interval_end_s: f64,
-    ) -> LeibnizResult<Option<ArmedSafetyTickHandler>> {
+    ) -> LeibnizResult<Option<ArmedTickPreparation>> {
         let Some(arming) = &self.safety_arming else {
             return Ok(None);
         };
@@ -692,12 +674,11 @@ impl TrajectoryComponent {
             TargetAttitudeSource::Scripted(ScriptedAttitudeMode::LvlhHold),
             None,
         )?;
-        Ok(Some(ArmedSafetyTickHandler {
+        Ok(Some(ArmedTickPreparation {
             armed,
             condition_ids: arming.condition_ids.clone(),
             ephemeris,
             layout: arming.layout,
-            hits: Vec::new(),
         }))
     }
 
@@ -736,6 +717,44 @@ impl TrajectoryComponent {
     }
 }
 
+/// Fold the declared interior sub-cadence grid into a dense interval (a
+/// no-op when the multiplicity is 1, keeping interval content bit-identical
+/// for single-cadence lanes).
+///
+/// The resample carries the interval's derivative rows
+/// (`Trajectory::sample_at_carrying_derivatives`, state rows bit-identical to
+/// a plain `sample_at`): sub-cadence readers re-sample the staged interval
+/// off-knot, and a derivative-free resample would silently degrade them from
+/// cubic Hermite to linear interpolation. Rigid-body intervals stay
+/// derivative-free (the internal rigid-body fallback: quaternion
+/// renormalization invalidates the carried derivative).
+fn enrich_interval(
+    interval: PropagationTickInterval,
+    sub_cadence_multiplicity: u32,
+) -> LeibnizResult<PropagationTickInterval> {
+    let m = sub_cadence_multiplicity;
+    if m <= 1 {
+        return Ok(interval);
+    }
+    let span = interval.end_time_s - interval.start_time_s;
+    if span <= 0.0 {
+        return Ok(interval);
+    }
+    let mut times: Vec<f64> = interval.trajectory.times().to_vec();
+    for j in 1..m {
+        times.push(interval.start_time_s + span * (j as f64) / (m as f64));
+    }
+    times.sort_by(f64::total_cmp);
+    times.dedup_by(|a, b| (*a - *b).abs() <= ClockPlan::ENDPOINT_TOL_S);
+    let resampled = interval.trajectory.sample_at_carrying_derivatives(&times)?;
+    Ok(PropagationTickInterval {
+        interval_index: interval.interval_index,
+        start_time_s: interval.start_time_s,
+        end_time_s: interval.end_time_s,
+        trajectory: Arc::new(resampled),
+    })
+}
+
 /// Returns true when no object-state sample already exists at this time;
 /// prevents re-publishing the kernel-seeded t_0 object state
 /// (`TrajectoryComponent::seed` relies on this).
@@ -753,27 +772,76 @@ struct LocatedTickHit {
     state_flat: Vec<f64>,
 }
 
+/// Owned per-tick armed-event inputs built by
+/// `TrajectoryComponent::armed_tick_preparation`: the tick body owns the
+/// target ephemeris and lends it to the [`ArmedSafetyTickHandler`] so the
+/// handler can cache the built event function (which borrows the ephemeris).
+struct ArmedTickPreparation {
+    armed: Vec<(usize, PreparedSafetyCondition)>,
+    condition_ids: Vec<String>,
+    ephemeris: TrajectoryTargetEphemeris,
+    layout: RigidBodyLayout,
+}
+
+/// Boxed frozen safety-margin evaluator (`build_safety_event_fn`) borrowing
+/// the tick's target ephemeris.
+type SafetyEventFn<'a> = Box<dyn Fn(f64, &[f64]) -> LeibnizResult<f64> + 'a>;
+
 /// Per-tick armed-event source implementing the frozen RPO safety-event
 /// semantics over the lane coast (ported from the retired RPO armed-segment
 /// stepping path): the min armed positive-safe margin is the
 /// terminal falling event; each refined hit is identified by argmin margin,
 /// recorded, and disarmed for the remainder of the tick (frozen stitching
 /// rule).
-struct ArmedSafetyTickHandler {
+struct ArmedSafetyTickHandler<'a> {
     armed: Vec<(usize, PreparedSafetyCondition)>,
     condition_ids: Vec<String>,
-    ephemeris: TrajectoryTargetEphemeris,
+    ephemeris: &'a TrajectoryTargetEphemeris,
     layout: RigidBodyLayout,
+    /// Cached event function for the CURRENT armed set (frozen evaluator:
+    /// `build_safety_event_fn`). `margin` is called once per accepted
+    /// integrator step plus per refinement iteration, so rebuilding the
+    /// function (and cloning the armed set) per evaluation is pure overhead;
+    /// it is rebuilt only when a hit disarms a condition.
+    event_fn: SafetyEventFn<'a>,
     hits: Vec<LocatedTickHit>,
 }
 
-impl ArmedSafetyTickHandler {
+impl<'a> ArmedSafetyTickHandler<'a> {
+    fn new(
+        armed: Vec<(usize, PreparedSafetyCondition)>,
+        condition_ids: Vec<String>,
+        ephemeris: &'a TrajectoryTargetEphemeris,
+        layout: RigidBodyLayout,
+    ) -> Self {
+        let event_fn = Self::build_event_fn(&armed, ephemeris, layout);
+        Self {
+            armed,
+            condition_ids,
+            ephemeris,
+            layout,
+            event_fn,
+            hits: Vec::new(),
+        }
+    }
+
+    /// Build the frozen min-armed-margin evaluator for the given armed set
+    /// (`build_safety_event_fn` takes the set by value, hence the one clone
+    /// per armed-set lifetime).
+    fn build_event_fn(
+        armed: &[(usize, PreparedSafetyCondition)],
+        ephemeris: &'a TrajectoryTargetEphemeris,
+        layout: RigidBodyLayout,
+    ) -> SafetyEventFn<'a> {
+        Box::new(build_safety_event_fn(armed.to_vec(), ephemeris, layout))
+    }
+
     fn into_hits(self) -> Vec<LocatedTickHit> {
         self.hits
     }
 }
 
-impl ArmedTickEventSource for ArmedSafetyTickHandler {
+impl ArmedTickEventSource for ArmedSafetyTickHandler<'_> {
     fn options(&self) -> EventOptions {
         // Frozen safety-event numerics (M10, re-frozen for K4): terminal
         // falling crossing refined to SAFETY_EVENT_XTOL_S / SAFETY_EVENT_GTOL.
@@ -787,8 +855,9 @@ impl ArmedTickEventSource for ArmedSafetyTickHandler {
 
     fn margin(&mut self, t: f64, y: &[f64]) -> LeibnizResult<f64> {
         // Frozen evaluator: the min positive-safe margin over the armed
-        // subset on the truth relative state (`build_safety_event_fn`).
-        (build_safety_event_fn(self.armed.clone(), &self.ephemeris, self.layout))(t, y)
+        // subset on the truth relative state (`build_safety_event_fn`),
+        // cached for the armed set's lifetime.
+        (self.event_fn)(t, y)
     }
 
     fn on_event(&mut self, t_e: f64, y_e: &[f64]) -> LeibnizResult<bool> {
@@ -827,8 +896,10 @@ impl ArmedTickEventSource for ArmedSafetyTickHandler {
             state_flat: y_e.to_vec(),
         });
         // Frozen stitching rule: the fired condition is disarmed for the
-        // remainder of this tick; the FSW re-arms (or latches) at k+1.
+        // remainder of this tick; the FSW re-arms (or latches) at k+1. The
+        // armed set changed, so the cached event function is rebuilt.
         self.armed.retain(|(index, _)| *index != fired_index);
+        self.event_fn = Self::build_event_fn(&self.armed, self.ephemeris, self.layout);
         Ok(!self.armed.is_empty())
     }
 }
@@ -1080,7 +1151,7 @@ mod tests {
         y
     }
 
-    fn armed_handler() -> ArmedSafetyTickHandler {
+    fn armed_handler(ephemeris: &TrajectoryTargetEphemeris) -> ArmedSafetyTickHandler<'_> {
         let safety = koz_safety();
         let monitor = SafetyMonitor::new(&safety).expect("monitor builds");
         let armable = monitor.armed_snapshot();
@@ -1092,18 +1163,13 @@ mod tests {
         let condition_ids = (0..safety.conditions.len())
             .map(|index| monitor.condition_id(index))
             .collect();
-        ArmedSafetyTickHandler {
-            armed: armable,
-            condition_ids,
-            ephemeris: circular_target_ephemeris(),
-            layout: coupled_layout(),
-            hits: Vec::new(),
-        }
+        ArmedSafetyTickHandler::new(armable, condition_ids, ephemeris, coupled_layout())
     }
 
     #[test]
     fn armed_handler_uses_frozen_safety_event_options() {
-        let handler = armed_handler();
+        let ephemeris = circular_target_ephemeris();
+        let handler = armed_handler(&ephemeris);
         let options = handler.options();
         assert_eq!(options.direction, -1, "violations are falling crossings");
         assert!(options.terminal, "armed safety events are terminal");
@@ -1113,7 +1179,8 @@ mod tests {
 
     #[test]
     fn armed_handler_margin_is_min_armed_positive_safe_margin() {
-        let mut handler = armed_handler();
+        let ephemeris = circular_target_ephemeris();
+        let mut handler = armed_handler(&ephemeris);
         let layout = coupled_layout();
         // 60 m from the target: koz[0] (50 m) margin +10 m, koz[1] (100 m)
         // margin -40 m; the Log-policy koz[2] is NOT armed.
@@ -1134,7 +1201,8 @@ mod tests {
 
     #[test]
     fn armed_handler_on_event_argmins_records_and_disarms_per_hit() {
-        let mut handler = armed_handler();
+        let ephemeris = circular_target_ephemeris();
+        let mut handler = armed_handler(&ephemeris);
         let layout = coupled_layout();
 
         // First hit at 60 m: argmin over {koz[0]: +0.01, koz[1]: -0.04} fires
@@ -1144,6 +1212,17 @@ mod tests {
             .on_event(20.0, &y_first)
             .expect("first hit dispatches");
         assert!(rearmed, "koz[0] must stay armed after koz[1] fires");
+
+        // The cached event function must have been rebuilt for the reduced
+        // armed set: at 60 m only koz[0] (50 m) remains, margin +0.01 —
+        // a stale cache would still report koz[1]'s -0.04.
+        let margin_after_disarm = handler
+            .margin(20.0, &y_first)
+            .expect("margin evaluates after disarm");
+        assert!(
+            (margin_after_disarm - (0.06 - 0.05)).abs() < 1.0e-9,
+            "cached event fn must track the disarmed set, got {margin_after_disarm}"
+        );
 
         // Second hit at 30 m: only koz[0] remains armed (margin -0.02); after
         // it fires the armed set is exhausted (frozen stitching rule).
@@ -1163,6 +1242,116 @@ mod tests {
         assert_eq!(hits[1].condition_index, 0);
         assert_eq!(hits[1].condition_id, "koz[0]");
         assert!((hits[1].margin - (0.03 - 0.05)).abs() < 1.0e-9);
+    }
+
+    /// Circular-orbit trajectory over `[0, duration_s]` with `step_s` knots,
+    /// carrying exact derivative rows (v, a).
+    fn circular_trajectory_with_derivatives(step_s: f64, duration_s: f64) -> Trajectory {
+        let n_points = (duration_s / step_s).round() as usize + 1;
+        let times: Vec<f64> = (0..n_points).map(|i| i as f64 * step_s).collect();
+        let mut states = Vec::with_capacity(6 * n_points);
+        let mut derivs = Vec::with_capacity(6 * n_points);
+        for &t in &times {
+            let (r, v, a) = circular_state(t);
+            states.extend_from_slice(&r);
+            states.extend_from_slice(&v);
+            derivs.extend_from_slice(&v);
+            derivs.extend_from_slice(&a);
+        }
+        Trajectory::new(
+            times,
+            states,
+            6,
+            Frame::body_j2000("earth"),
+            UnitSystem::DimensionalKm,
+            TrajectoryMetadata {
+                epoch_et: None,
+                state_layout: StateLayout::Translational6,
+                accepted_steps: 0,
+                rejected_steps: 0,
+            },
+            Some(derivs),
+        )
+        .expect("circular derivative-carrying trajectory builds")
+    }
+
+    #[test]
+    fn enrich_interval_carries_derivatives_at_hermite_accuracy() {
+        // One 60 s control-tick interval with knots only at the endpoints and
+        // exact derivative rows; multiplicity 2 folds in the interior 30 s
+        // sub-cadence knot.
+        let interval = PropagationTickInterval {
+            interval_index: 0,
+            start_time_s: 0.0,
+            end_time_s: 60.0,
+            trajectory: Arc::new(circular_trajectory_with_derivatives(60.0, 60.0)),
+        };
+        let enriched = enrich_interval(interval, 2).expect("interval enriches");
+        assert_eq!(
+            enriched.trajectory.times(),
+            &[0.0, 30.0, 60.0],
+            "the interior sub-cadence knot is folded in"
+        );
+        assert!(
+            enriched.trajectory.derivatives_flat().is_some(),
+            "the staged sub-cadence interval must carry derivative rows so \
+             off-knot readers stay at cubic Hermite accuracy"
+        );
+
+        // Off-knot read inside the second sub-segment: cubic Hermite tracks
+        // the analytic circular orbit to sub-meter over this span, while
+        // linear interpolation of the 30 s knots is off by ~0.9 km.
+        let (r_true, _v_true, _) = circular_state(45.0);
+        let state = enriched
+            .trajectory
+            .state_at(45.0)
+            .expect("off-knot state evaluates");
+        let (r_interp, _v_interp) = state
+            .translational_components()
+            .expect("translational components");
+        let hermite_err_km = norm3_diff(r_interp, r_true);
+        assert!(
+            hermite_err_km < 5.0e-3,
+            "off-knot read must stay at cubic Hermite accuracy \
+             (error {hermite_err_km} km)"
+        );
+
+        // Reference linear interpolation between the enriched 30 s knots
+        // (what a derivative-free staging degrades to).
+        let (r_30, _, _) = circular_state(30.0);
+        let (r_60, _, _) = circular_state(60.0);
+        let r_linear = [
+            0.5 * (r_30[0] + r_60[0]),
+            0.5 * (r_30[1] + r_60[1]),
+            0.5 * (r_30[2] + r_60[2]),
+        ];
+        let linear_err_km = norm3_diff(r_linear, r_true);
+        assert!(
+            linear_err_km > 0.1,
+            "test geometry must discriminate Hermite from linear \
+             (linear error {linear_err_km} km)"
+        );
+    }
+
+    #[test]
+    fn enrich_interval_multiplicity_one_is_a_no_op() {
+        let trajectory = Arc::new(circular_trajectory_with_derivatives(60.0, 60.0));
+        let interval = PropagationTickInterval {
+            interval_index: 3,
+            start_time_s: 0.0,
+            end_time_s: 60.0,
+            trajectory: Arc::clone(&trajectory),
+        };
+        let enriched = enrich_interval(interval, 1).expect("no-op enrich");
+        assert!(
+            Arc::ptr_eq(&enriched.trajectory, &trajectory),
+            "multiplicity 1 must stage the interval bit-identically"
+        );
+        assert_eq!(enriched.interval_index, 3);
+    }
+
+    fn norm3_diff(a: [f64; 3], b: [f64; 3]) -> f64 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
     }
 
     #[test]

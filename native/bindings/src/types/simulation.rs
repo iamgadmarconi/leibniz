@@ -239,7 +239,15 @@ impl SimulationSpacecraft {
         // `CoreSimulatedSpacecraft` validates on construction, and a
         // component-free lane is only valid once its dynamics is attached.
         let dynamics = match self.dynamics {
-            None => None,
+            None => {
+                if self.dynamics_maneuver_plan.is_some() {
+                    return Err(PyValueError::new_err(
+                        "dynamics_maneuver_plan requires dynamics=...; a lane without a \
+                         dynamics block has no truth propagation to execute the plan",
+                    ));
+                }
+                None
+            }
             Some(dynamics_json) => {
                 let mut spec = lane_dynamics_from_json(&dynamics_json)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?;
@@ -776,7 +784,12 @@ impl SpacecraftSimulationResult {
             .len()
             .checked_div(self.object_state_dim)
             .unwrap_or(0);
-        flat_to_pyarray2(py, self.object_state_flat.clone(), rows, self.object_state_dim)
+        flat_to_pyarray2(
+            py,
+            self.object_state_flat.clone(),
+            rows,
+            self.object_state_dim,
+        )
     }
 
     /// Layout descriptor naming the flat-state block offsets (keys `name`,
@@ -1012,5 +1025,50 @@ impl SimulationRun {
             time_grid_s,
             spacecraft,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use native_core::dynamics::maneuvers::types::ManeuverPlan as CoreManeuverPlan;
+
+    use super::*;
+
+    #[test]
+    fn simulation_spacecraft_into_core_rejects_maneuver_plan_without_dynamics() {
+        Python::initialize();
+        let spacecraft =
+            PySpacecraftSpec::from_parts("sat".into(), 500.0, 10.0, 2.2, 1.2, None, None, None)
+                .expect("spacecraft spec should build");
+        let state = PySpacecraftState::from_parts(
+            vec![6678.0, 0.0, 0.0, 0.0, 7.72585, 0.0],
+            "J2000".into(),
+            Some(0.0),
+            "translational6",
+            "physical_cartesian",
+            "ephemeris_time",
+        )
+        .expect("state should build");
+        let plan = CoreManeuverPlan::new(Vec::new())
+            .map(|validated| validated.into_inner())
+            .expect("empty plan should build");
+        let lane = SimulationSpacecraft {
+            id: "sat".into(),
+            spacecraft,
+            state,
+            components: Vec::new(),
+            dynamics: None,
+            dynamics_maneuver_plan: Some(PyManeuverPlan::from_core(&plan)),
+        };
+
+        let err = lane
+            .into_core()
+            .expect_err("dynamics_maneuver_plan without dynamics must be rejected, not dropped");
+
+        assert!(
+            err.to_string()
+                .contains("dynamics_maneuver_plan requires dynamics"),
+            "unexpected error: {err}"
+        );
     }
 }
