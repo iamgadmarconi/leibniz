@@ -452,14 +452,28 @@ impl SpacecraftLane {
             sub_cadence_multiplicity,
             safety_arming,
         )?;
-        components.push(dynamics_component);
+        // K6 (frozen convention: single truth writer, one flat layout per
+        // trace): seed tick 0 with the state the LANE RUNTIME will emit when
+        // its prepare-time layout promotion changed the flat dimension
+        // (`Translational6` to `TranslationalMass7` for mass-sensitive
+        // dynamics — drag/SRP/finite burns). When the dimensions agree the
+        // caller-supplied initial state is kept bit-identical.
+        let truth_seed_state = {
+            let truth_state = dynamics_component.initial_truth_state()?;
+            if truth_state.to_state_vector().len() == initial_state.to_state_vector().len() {
+                initial_state.clone()
+            } else {
+                truth_state
+            }
+        };
+        components.push(Box::new(dynamics_component));
 
         components.sort_by_key(|component| component.contract().phase());
         ChannelRegistry::enforce_exclusive_channel_writers(&id, &components)?;
 
         let mut state = ObjectStateStore::default();
         let mut source_writes = StateUnitOfWork::new();
-        source_writes.put_object_state_sample(0, clock.t_start_s(), initial_state.clone());
+        source_writes.put_object_state_sample(0, clock.t_start_s(), truth_seed_state);
         source_writes.commit(&mut state)?;
 
         // Run each component's compile-time seed hook right after the kernel's
@@ -555,7 +569,7 @@ fn build_dynamics_component(
     command_bindings: TrajectoryCommandBindings,
     sub_cadence_multiplicity: u32,
     safety_arming: Option<(String, RpoDynamicsSafetyArming)>,
-) -> LeibnizResult<Box<dyn SimulationComponent>> {
+) -> LeibnizResult<TrajectoryComponent> {
     let (component_id, model, maneuver_plan, torques, truth_magnetic_field) = match dynamics {
         Some(spec) => (
             // Frozen K2 id so record provenance and command-binding behavior
@@ -616,7 +630,7 @@ fn build_dynamics_component(
         clock,
         ctx,
     )?;
-    Ok(Box::new(component))
+    Ok(component)
 }
 
 pub(in crate::simulation::kernel) fn validate_component_cadences(

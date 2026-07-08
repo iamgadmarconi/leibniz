@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use native_core::{
     adcs::{
         AocsComponentRunRequest, AocsComponentRunResponse, AocsEnvironmentSpec, ControllerConfig,
@@ -33,7 +35,7 @@ use native_core::{
     simulation::{
         AdcsSpacecraftConfig, ComponentKind, LaneDynamicsSpec, RpoSpacecraftConfig,
         RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft, SimulationKernel, SimulationRun,
-        SimulationSpec, SpacecraftComponentSpec, StateChannel,
+        SimulationSpec, SpacecraftComponentSpec, SpacecraftRun, StateChannel,
     },
 };
 
@@ -189,6 +191,17 @@ fn adcs_spacecraft_with_omega(
     tick_count: usize,
     omega0_b_rad_s: [f64; 3],
 ) -> LeibnizResult<SimulatedSpacecraft> {
+    adcs_spacecraft_on_grid(id, radius_km, speed_km_s, tick_count, 1.0, omega0_b_rad_s)
+}
+
+fn adcs_spacecraft_on_grid(
+    id: &str,
+    radius_km: f64,
+    speed_km_s: f64,
+    tick_count: usize,
+    control_dt_s: f64,
+    omega0_b_rad_s: [f64; 3],
+) -> LeibnizResult<SimulatedSpacecraft> {
     let physical = PhysicalProperties::new(500.0, 10.0, 2.2, 1.2)?;
     let spacecraft = Spacecraft::new(physical)?.with_attitude(rpo_attitude_subsystem()?)?;
     let state = SpacecraftState::rigid_body(
@@ -209,7 +222,10 @@ fn adcs_spacecraft_with_omega(
         state,
         vec![
             trajectory_component()?,
-            SpacecraftComponentSpec::adcs("adcs", adcs_spacecraft_config(tick_count, 1.0)?.into())?,
+            SpacecraftComponentSpec::adcs(
+                "adcs",
+                adcs_spacecraft_config(tick_count, control_dt_s)?.into(),
+            )?,
         ],
     )
 }
@@ -588,6 +604,35 @@ fn rpo_chaser_lane(
     SimulatedSpacecraft::new(SimulatedObjectId::new(id)?, spacecraft, state, components)
 }
 
+/// Mixed orbit + ADCS + RPO spec on ONE shared control grid (dt = 2 s,
+/// 30 ticks over the 60 s span): a command-free orbit lane, a live-input
+/// ADCS lane, a command-free target lane, and a live-input RPO chaser lane —
+/// the K6 trace-only contract fixture covering every lane mode at once.
+fn mixed_orbit_adcs_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
+    SimulationSpec::new(
+        earth_two_body_scenario()?,
+        vec![
+            simulated_spacecraft("sat-orbit", 6678.0, 7.72585)?,
+            adcs_spacecraft_on_grid(
+                "sat-adcs",
+                6878.0,
+                7.61263,
+                30,
+                RPO_CONTROL_DT_S,
+                [0.01, -0.02, 0.03],
+            )?,
+            simulated_spacecraft_with_components(
+                "target",
+                RPO_TARGET_RADIUS_KM,
+                (MU_EARTH_KM3_S2 / RPO_TARGET_RADIUS_KM).sqrt(),
+                vec![trajectory_component()?],
+            )?,
+            rpo_spacecraft("sat-rpo", 6878.0, 7.61263, 30)?,
+        ],
+        propagation_options()?,
+    )
+}
+
 fn mixed_orbit_rpo_spec() -> LeibnizResult<Validated<SimulationSpec>> {
     SimulationSpec::new(
         earth_two_body_scenario()?,
@@ -798,6 +843,81 @@ fn assert_ordered_ids_and_trajectories_match(left: &SimulationRun, right: &Simul
             right_trajectory.states_flat()
         );
         assert_eq!(left_trajectory.dim(), right_trajectory.dim());
+    }
+}
+
+/// K6 kernel-trace terminal pins (frozen convention 7), shared by the mixed
+/// chaser-trajectory RPO tests: the RPO payload can no longer carry chaser
+/// truth (the `final_chaser_state_flat` field is deleted — compile-enforced),
+/// so the terminal truth is pinned on the kernel object-state trace instead,
+/// and the response's DERIVED nav telemetry terminal row is checked against
+/// that authoritative terminal state.
+fn assert_rpo_terminal_truth_on_kernel_trace(rpo_run: &SpacecraftRun, tick_count: usize) {
+    let object_state_samples = rpo_run.object_state_samples();
+    let terminal_sample = object_state_samples
+        .last()
+        .expect("RPO chaser lane must publish object-state samples");
+    // The terminal sample sits EXACTLY at the anchored grid expression
+    // t_final = t_start + tick_count * dt (t_start = 0 here; f64 to_bits,
+    // tolerance 0) — grid times are never accumulated.
+    let t_final_s = 0.0 + tick_count as f64 * RPO_CONTROL_DT_S;
+    assert_eq!(
+        terminal_sample.time_s.to_bits(),
+        t_final_s.to_bits(),
+        "terminal object-state sample must sit exactly at the anchored t_final"
+    );
+
+    // The latest object-state record is provenanced to the lane dynamics
+    // component "trajectory" (exact string equality) — the single writer of
+    // truth on every lane.
+    let latest_object_state_meta = rpo_run
+        .state_record_index()
+        .into_iter()
+        .filter(|meta| {
+            meta.channel() == StateChannel::ObjectState && meta.quantity() == "object_state"
+        })
+        .max_by_key(|meta| meta.history_index())
+        .expect("object-state records must exist on the chaser lane");
+    assert_eq!(
+        latest_object_state_meta.provenance().component_id.as_str(),
+        "trajectory",
+        "the latest object-state record must come from the lane dynamics component"
+    );
+
+    // DERIVED nav telemetry terminal row (DECIDED: the LVLH/inertial series
+    // are KEPT as derived nav telemetry) against the authoritative terminal
+    // object state. The plan tolerance is 1e-9 km / 1e-12 km/s; the terminal
+    // row is reconstructed from the SAME terminal truth sample the kernel
+    // trace carries (a verbatim copy of the translational block), so the pin
+    // is tightened to bit-identity (f64 to_bits, tolerance 0), which holds
+    // empirically and is strictly within the documented bound.
+    let rpo = rpo_run
+        .component_payload::<RpoComponentRunResponse>("rpo")
+        .expect("chaser lane should include RPO output");
+    let terminal_vector = terminal_sample.state.to_state_vector();
+    let terminal_r = rpo
+        .telemetry
+        .chaser_r_i_km
+        .last()
+        .expect("RPO telemetry must carry a terminal chaser position row");
+    let terminal_v = rpo
+        .telemetry
+        .chaser_v_i_km_s
+        .last()
+        .expect("RPO telemetry must carry a terminal chaser velocity row");
+    for axis in 0..3 {
+        assert_eq!(
+            terminal_r[axis].to_bits(),
+            terminal_vector[axis].to_bits(),
+            "derived terminal chaser position axis {axis} must match the \
+             authoritative terminal object state"
+        );
+        assert_eq!(
+            terminal_v[axis].to_bits(),
+            terminal_vector[3 + axis].to_bits(),
+            "derived terminal chaser velocity axis {axis} must match the \
+             authoritative terminal object state"
+        );
     }
 }
 
@@ -1056,34 +1176,57 @@ fn mixed_adcs_uses_authoritative_object_state_without_private_truth_propagation(
         .spacecraft_by_id("sat-adcs")
         .expect("sat-adcs result should be addressable by id");
     let object_state_samples = sat.object_state_samples();
-    let adcs_states = sat
-        .state()
-        .component_state_samples(StateChannel::Attitude, "adcs");
     assert_eq!(object_state_samples.len(), 61);
-    assert_eq!(adcs_states.len(), 60);
-
-    for &sample_index in &[0_usize, 1, 59] {
-        let adcs_state = adcs_states[sample_index];
-        let object_state = object_state_samples[sample_index];
-        assert_eq!(adcs_state.sample_index, sample_index);
-        assert_eq!(adcs_state.time_s, sample_index as f64);
-        assert_eq!(object_state.time_s, sample_index as f64);
-        let object_state_vector = object_state.state.to_state_vector();
+    // Anchored-grid pins: EVERY sample n sits exactly at the FROZEN grid
+    // expression t_start + n * dt (dt = 1 s, t_start = 0), never an
+    // accumulated time — checked for all n, not spot-checked.
+    for (sample_index, sample) in object_state_samples.iter().enumerate() {
         assert_eq!(
-            adcs_state.numeric_vector_values(),
-            Some(object_state_vector.as_slice()),
-            "ADCS component state at tick {sample_index} should be the authoritative lane object state"
+            sample.time_s,
+            sample_index as f64,
+            "sample {sample_index} must sit exactly on the anchored grid"
         );
     }
+
+    // K6 (frozen convention 7 — the trace is the only consumer surface): the
+    // per-tick authoritative-truth echo the ADCS component used to stage on
+    // `StateChannel::Attitude` is DELETED. The per-tick equality loop that
+    // compared that echo against the object-state trace is gone with it; the
+    // channel now carries FSW-derived telemetry only and the ADCS component
+    // stages no component-state samples at all.
+    assert!(
+        sat.state()
+            .component_state_samples(StateChannel::Attitude, "adcs")
+            .is_empty(),
+        "K6: the ADCS per-tick truth echo on StateChannel::Attitude must be deleted"
+    );
 
     let final_object_state = object_state_samples[60].state.to_state_vector();
     let adcs = sat
         .component_payload::<AocsComponentRunResponse>("adcs")
         .expect("sat-adcs should include ADCS output");
-    assert_eq!(
-        adcs.final_state_flat, final_object_state,
-        "ADCS final response should use the trajectory-produced terminal object state"
-    );
+    // K6 (DECIDED): `final_attitude_flat` is the attitude-only terminal
+    // convenience block — the TRAILING `[q(4), omega(3), h_wheels(3)]` slice
+    // of the terminal authoritative object state, bit-identical entry for
+    // entry (f64 to_bits, tolerance 0). Length pins 7 + wheel_count(3) +
+    // gimbal_count(0) = 10 for this fixture; the translational r/v (and mass)
+    // prefix is deleted from the payload.
+    assert_eq!(adcs.final_attitude_flat.len(), 7 + 3 + 0);
+    let attitude_suffix =
+        &final_object_state[final_object_state.len() - adcs.final_attitude_flat.len()..];
+    for (index, (payload, truth)) in adcs
+        .final_attitude_flat
+        .iter()
+        .zip(attitude_suffix)
+        .enumerate()
+    {
+        assert_eq!(
+            payload.to_bits(),
+            truth.to_bits(),
+            "final_attitude_flat[{index}] must be bit-identical to the terminal \
+             object-state attitude suffix"
+        );
+    }
 
     Ok(())
 }
@@ -1154,15 +1297,17 @@ fn run_with_parallelism_returns_one_unified_result_for_mixed_orbit_and_rpo() -> 
     assert_eq!(rpo.telemetry.len(), 31);
     assert_eq!(rpo.telemetry.times_s.first().copied(), Some(0.0));
     assert_eq!(rpo.telemetry.times_s.last().copied(), Some(60.0));
-    let rpo_state_samples = rpo_run
-        .state()
-        .component_state_samples(StateChannel::RelativeMotion, "rpo");
-    // K4: the pure-FSW RPO runtime stages its RelativeMotion state at the tick
-    // it READS (t_k), matching the previously object-state-driven form (the
-    // fallback used to publish post-integration states at t_k+1).
-    assert_eq!(rpo_state_samples.len(), 30);
-    assert_eq!(rpo_state_samples[0].sample_index, 0);
-    assert_eq!(rpo_state_samples[0].time_s, 0.0);
+    // K6 (frozen convention 7): the per-tick truth echo the RPO component
+    // used to stage on `StateChannel::RelativeMotion` is DELETED — the channel
+    // carries FSW-derived relative-nav telemetry only, and the RPO component
+    // stages no component-state samples at all.
+    assert!(
+        rpo_run
+            .state()
+            .component_state_samples(StateChannel::RelativeMotion, "rpo")
+            .is_empty(),
+        "K6: the RPO per-tick truth echo on StateChannel::RelativeMotion must be deleted"
+    );
     let rpo_translational_commands = rpo_run.translational_command_samples("rpo");
     assert_eq!(rpo_translational_commands.len(), 30);
     assert_eq!(rpo_translational_commands[0].component_id.as_str(), "rpo");
@@ -1270,14 +1415,15 @@ fn run_with_parallelism_compiles_rpo_from_simulation_object_state() -> LeibnizRe
         );
     }
 
-    let rpo_state_samples = rpo_run
-        .state()
-        .component_state_samples(StateChannel::RelativeMotion, "rpo");
-    // K4: RelativeMotion states are staged at the read tick t_k (see the
-    // mixed-orbit test above for the rationale).
-    assert_eq!(rpo_state_samples.len(), 30);
-    assert_eq!(rpo_state_samples[0].sample_index, 0);
-    assert_eq!(rpo_state_samples[0].time_s, 0.0);
+    // K6 (frozen convention 7): the per-tick RelativeMotion truth echo is
+    // deleted (see the mixed-orbit test above) — emptiness is the pin.
+    assert!(
+        rpo_run
+            .state()
+            .component_state_samples(StateChannel::RelativeMotion, "rpo")
+            .is_empty(),
+        "K6: the RPO per-tick truth echo on StateChannel::RelativeMotion must be deleted"
+    );
     Ok(())
 }
 
@@ -1330,34 +1476,33 @@ fn mixed_rpo_uses_authoritative_object_state_without_private_truth_propagation()
         "mixed RPO chaser should carry the trajectory that owns truth propagation"
     );
     let object_state_samples = rpo_run.object_state_samples();
-    let rpo_states = rpo_run
-        .state()
-        .component_state_samples(StateChannel::RelativeMotion, "rpo");
     assert_eq!(object_state_samples.len(), 31);
-    assert_eq!(rpo_states.len(), 30);
-
-    for &sample_index in &[0_usize, 1, 29] {
-        let rpo_state = rpo_states[sample_index];
-        let object_state = object_state_samples[sample_index];
-        assert_eq!(rpo_state.sample_index, sample_index);
-        assert_eq!(rpo_state.time_s, sample_index as f64 * RPO_CONTROL_DT_S);
-        assert_eq!(object_state.time_s, sample_index as f64 * RPO_CONTROL_DT_S);
-        let object_state_vector = object_state.state.to_state_vector();
+    // Anchored-grid pins: EVERY sample n sits exactly at the FROZEN grid
+    // expression t_start + n * dt, never an accumulated time — checked for
+    // all n, not spot-checked.
+    for (sample_index, sample) in object_state_samples.iter().enumerate() {
         assert_eq!(
-            rpo_state.numeric_vector_values(),
-            Some(object_state_vector.as_slice()),
-            "RPO component state at tick {sample_index} should be the authoritative lane object state"
+            sample.time_s,
+            sample_index as f64 * RPO_CONTROL_DT_S,
+            "sample {sample_index} must sit exactly on the anchored grid"
         );
     }
 
-    let final_object_state = object_state_samples[30].state.to_state_vector();
-    let rpo = rpo_run
-        .component_payload::<RpoComponentRunResponse>("rpo")
-        .expect("sat-rpo should include RPO output");
-    assert_eq!(
-        rpo.final_chaser_state_flat, final_object_state,
-        "RPO final response should use the trajectory-produced terminal object state"
+    // K6 (frozen convention 7 — the trace is the only consumer surface): the
+    // per-tick authoritative-truth echo the RPO component used to stage on
+    // `StateChannel::RelativeMotion` is DELETED. The per-tick equality loop
+    // that compared that echo against the object-state trace is gone with it.
+    assert!(
+        rpo_run
+            .state()
+            .component_state_samples(StateChannel::RelativeMotion, "rpo")
+            .is_empty(),
+        "K6: the RPO per-tick truth echo on StateChannel::RelativeMotion must be deleted"
     );
+
+    // K6: the final chaser truth-state payload field was deleted; the
+    // terminal truth is pinned on the kernel object-state trace instead.
+    assert_rpo_terminal_truth_on_kernel_trace(rpo_run, 30);
 
     Ok(())
 }
@@ -1399,16 +1544,11 @@ fn mixed_rpo_impulsive_commands_are_realized_by_trajectory_lane() -> LeibnizResu
             .any(|burn| burn.dv_inertial_km_s == resolved_delta_v),
         "RPO burn ledger should match the resolved trajectory command"
     );
-    let terminal_object_state = impulsive_run
-        .object_state_samples()
-        .last()
-        .expect("impulsive run should publish terminal object state")
-        .state
-        .to_state_vector();
-    assert_eq!(
-        rpo.final_chaser_state_flat, terminal_object_state,
-        "RPO final response should still use the trajectory-produced terminal truth state"
-    );
+    // K6: the final chaser truth-state payload field was deleted
+    // (compile-enforced); the terminal truth — including the realized live
+    // impulse — is pinned on the kernel object-state trace instead, and the
+    // derived terminal telemetry row must match it.
+    assert_rpo_terminal_truth_on_kernel_trace(impulsive_run, 30);
 
     let coast_run = coast
         .spacecraft_by_id("sat-rpo")
@@ -1583,5 +1723,86 @@ fn terminal_outcome_latched_at_tick_zero_completes_with_a_command_free_coast() -
         "expected a koz[0] safety event at t=0, got {:?}",
         rpo.safety_events
     );
+    Ok(())
+}
+
+/// K6 MILESTONE KEY TEST (frozen convention 7 — the trace is the ONLY
+/// consumer surface): across a mixed orbit + ADCS + RPO run, NO component on
+/// ANY lane echoes authoritative absolute state onto the
+/// `Attitude`/`RelativeMotion` component-state channels, and every
+/// authoritative object-state record is produced by the kernel seed
+/// (`"kernel"`, the compile-time t0 commit) or the lane dynamics component
+/// (`"trajectory"`) — exact string equality.
+#[test]
+fn trace_only_consumer_surface_carries_no_component_truth_echoes() -> LeibnizResult<()> {
+    let spice = NoOpSpice;
+    let bodies = BodyRegistry::default_solar_system();
+    let ctx = context(&spice, &bodies);
+
+    let run = SimulationKernel::run(mixed_orbit_adcs_rpo_spec()?, ctx, Some(1))?;
+    assert_eq!(
+        run.spacecraft()
+            .iter()
+            .map(|spacecraft| spacecraft.id().as_str())
+            .collect::<Vec<_>>(),
+        vec!["sat-orbit", "sat-adcs", "target", "sat-rpo"]
+    );
+    // Sanity: the FSW lanes really ran to completion — the emptiness pins
+    // below must not pass vacuously on lanes whose components never ticked.
+    assert!(
+        run.spacecraft_by_id("sat-adcs")
+            .and_then(|sat| sat.component_payload::<AocsComponentRunResponse>("adcs"))
+            .is_some(),
+        "the mixed fixture must produce ADCS output"
+    );
+    assert!(
+        run.spacecraft_by_id("sat-rpo")
+            .and_then(|sat| sat.component_payload::<RpoComponentRunResponse>("rpo"))
+            .is_some(),
+        "the mixed fixture must produce RPO output"
+    );
+
+    for lane in run.spacecraft() {
+        // Every component id observable on the lane: finalize outputs, plus
+        // every state-record key owner and every write provenance.
+        let mut component_ids: BTreeSet<String> =
+            lane.state().components().keys().cloned().collect();
+        for meta in lane.state_record_index() {
+            if let Some(component_id) = meta.component_id() {
+                component_ids.insert(component_id.to_string());
+            }
+            component_ids.insert(meta.provenance().component_id.clone());
+        }
+        assert!(
+            !component_ids.is_empty(),
+            "lane {} should expose at least one component id",
+            lane.id().as_str()
+        );
+        for component_id in &component_ids {
+            for channel in [StateChannel::Attitude, StateChannel::RelativeMotion] {
+                assert!(
+                    lane.state()
+                        .component_state_samples(channel, component_id)
+                        .is_empty(),
+                    "K6: lane {} component {component_id} must not echo authoritative \
+                     truth as component state on {channel:?}",
+                    lane.id().as_str()
+                );
+            }
+        }
+        // Single writer of truth on the trace: every object-state record's
+        // producer is the kernel seed or the lane dynamics component.
+        for meta in lane.state_record_index() {
+            if meta.channel() == StateChannel::ObjectState && meta.quantity() == "object_state" {
+                let producer = meta.provenance().component_id.as_str();
+                assert!(
+                    producer == "kernel" || producer == "trajectory",
+                    "lane {} object-state record produced by {producer:?}; only the \
+                     kernel seed or the lane dynamics component may write truth",
+                    lane.id().as_str()
+                );
+            }
+        }
+    }
     Ok(())
 }

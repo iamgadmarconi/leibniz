@@ -20,6 +20,19 @@
 //! configuration; the lane dynamics component is the single writer of truth
 //! and performs all truth integration.
 //!
+//! K6 (frozen convention 7): the component response
+//! ([`RpoComponentRunResponse`]) carries FSW-derived telemetry, the burn
+//! ledger, and the run outcome — never authoritative absolute state. The
+//! terminal authoritative chaser state handed to [`RpoFswRuntime::finish`]
+//! feeds only the derived terminal telemetry rows; it is not echoed back in
+//! the response (the deleted `final_chaser_state_flat` field is a
+//! compile-time guarantee), and the kernel `ObjectState`/`Trajectory` trace
+//! is the only authoritative consumer surface. The
+//! [`super::telemetry::RpoTelemetry`]
+//! LVLH/inertial series are kept as derived relative-navigation telemetry,
+//! reconstructed from truth for analysis — not an authoritative state
+//! channel (DECIDED, frozen).
+//!
 //! # FROZEN per-tick order (violations are defects)
 //!
 //! For tick `k` at `t_k = t_start + k as f64 * dt` (multiplicative, never
@@ -1122,6 +1135,10 @@ impl RpoFswRuntime {
     /// `(t_k, last boundary state)` terminal truth. Any final-segment located
     /// events must be observed (`observe_located_safety_events`) BEFORE
     /// calling finish so a final-tick armed hit keeps outcome parity.
+    ///
+    /// K6 (frozen convention 7): the terminal truth is consumed here only to
+    /// derive the terminal telemetry rows (RPO/ADCS/nav recorders); the
+    /// response never carries the authoritative absolute state itself.
     pub fn finish(
         mut self,
         terminal_state_flat: &[f64],
@@ -1279,7 +1296,6 @@ impl RpoFswRuntime {
             capture: self.capture.map(|context| context.detector.summary()),
             outcome,
             total_dv_km_s,
-            final_chaser_state_flat: terminal_state,
             t_final_s,
             seed: self.seed,
         })

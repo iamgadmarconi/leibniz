@@ -90,8 +90,11 @@ struct AdcsResponseDto {
     seed: u64,
     /// Final simulation time, seconds.
     t_final_s: f64,
-    /// Final truth state in the canonical flat layout order.
-    final_state_flat: Vec<f64>,
+    /// Terminal attitude-block convenience state, the suffix of the canonical
+    /// flat layout: `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]`.
+    /// K6 (frozen convention 7): the translational r/v (and mass) prefix was
+    /// deleted; authoritative absolute state lives only on the run trace.
+    final_attitude_flat: Vec<f64>,
     /// Number of control ticks run (the nav telemetry row count).
     tick_count: usize,
     /// Telemetry channels.
@@ -152,7 +155,7 @@ pub fn build_adcs_output(response: AocsComponentRunResponse) -> Result<Operation
     let dto = AdcsResponseDto {
         seed: response.seed,
         t_final_s: response.t_final_s,
-        final_state_flat: response.final_state_flat.clone(),
+        final_attitude_flat: response.final_attitude_flat.clone(),
         tick_count: response.nav.times_s.len(),
         telemetry: TelemetryDto {
             times_s: telemetry.times_s.clone(),

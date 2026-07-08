@@ -413,6 +413,11 @@ class RpoResult:
 
     Float channels are NumPy arrays allocated on access; ``burns`` and
     ``phase_transitions`` are lists of plain dicts.
+
+    K6 (frozen DECIDED): the LVLH relative-state series is kept as DERIVED
+    NAV TELEMETRY — it is the FSW view of the encounter, not authoritative
+    truth. Authoritative absolute state lives only on the run trace
+    (``SpacecraftSimulationResult.object_state_samples`` / ``trajectory``).
     """
 
     def __init__(self, native) -> None:
@@ -433,13 +438,15 @@ class RpoResult:
     @property
     def position_lvlh_km(self):
         """Chaser position relative to the target, target LVLH,
-        ``n x 3`` km."""
+        ``n x 3`` km. DERIVED NAV TELEMETRY (frozen DECIDED): kept as the
+        FSW-derived relative-navigation view, not authoritative truth."""
         return np.asarray(self._native.position_lvlh_km)
 
     @property
     def velocity_lvlh_km_s(self):
         """Chaser velocity relative to the target, target LVLH,
-        ``n x 3`` km/s."""
+        ``n x 3`` km/s. DERIVED NAV TELEMETRY (frozen DECIDED): kept as the
+        FSW-derived relative-navigation view, not authoritative truth."""
         return np.asarray(self._native.velocity_lvlh_km_s)
 
     @property

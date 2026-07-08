@@ -349,6 +349,47 @@ fn assert_quat_channel_bits(a: &[[f64; 4]], b: &[[f64; 4]], label: &str) {
     }
 }
 
+/// K6: the authoritative terminal state (`final_chaser_state_flat`) was
+/// removed from the component payload (frozen convention 7 — no component
+/// payload carries authoritative absolute state). Determinism of the
+/// terminal truth is pinned here via the derived nav telemetry terminal
+/// row (bit-identical, `f64::to_bits`, tolerance 0) plus `t_final_s`; the
+/// authoritative terminal state itself is pinned at the kernel-trace level
+/// by `unified_engine_refactor.rs` (owned by another package).
+fn assert_terminal_derived_telemetry_bits(
+    first: &RpoComponentRunResponse,
+    second: &RpoComponentRunResponse,
+) {
+    let (a, b) = (&first.telemetry, &second.telemetry);
+    assert_eq!(a.times_s.len(), b.times_s.len(), "terminal-row times_s length");
+    assert!(!a.times_s.is_empty(), "telemetry must carry a terminal row");
+    let last = a.times_s.len() - 1;
+    assert_bits_eq(a.times_s[last], b.times_s[last], "terminal times_s row");
+    for axis in 0..3 {
+        assert_bits_eq(
+            a.chaser_r_i_km[last][axis],
+            b.chaser_r_i_km[last][axis],
+            &format!("terminal chaser_r_i_km[{axis}]"),
+        );
+        assert_bits_eq(
+            a.chaser_v_i_km_s[last][axis],
+            b.chaser_v_i_km_s[last][axis],
+            &format!("terminal chaser_v_i_km_s[{axis}]"),
+        );
+        assert_bits_eq(
+            a.rel_position_lvlh_km[last][axis],
+            b.rel_position_lvlh_km[last][axis],
+            &format!("terminal rel_position_lvlh_km[{axis}]"),
+        );
+        assert_bits_eq(
+            a.rel_velocity_lvlh_km_s[last][axis],
+            b.rel_velocity_lvlh_km_s[last][axis],
+            &format!("terminal rel_velocity_lvlh_km_s[{axis}]"),
+        );
+    }
+    assert_bits_eq(first.t_final_s, second.t_final_s, "terminal t_final_s");
+}
+
 #[test]
 fn replay_is_bit_identical() {
     // A shortened v-bar span (several glideslope burns, nav rows, and the
@@ -440,12 +481,11 @@ fn replay_is_bit_identical() {
     );
     assert_scalar_channel_bits(&a.nees, &b.nees, "nav.nees");
 
-    // Final state, total delta-v, outcome, transitions, burns.
-    assert_scalar_channel_bits(
-        &first.final_chaser_state_flat,
-        &second.final_chaser_state_flat,
-        "final_chaser_state_flat",
-    );
+    // Terminal state, total delta-v, outcome, transitions, burns. K6
+    // removed the authoritative terminal state from the payload; the
+    // terminal truth determinism pin lives on the derived nav telemetry
+    // terminal row (see `assert_terminal_derived_telemetry_bits`).
+    assert_terminal_derived_telemetry_bits(&first, &second);
     assert_bits_eq(first.total_dv_km_s, second.total_dv_km_s, "total_dv_km_s");
     assert_bits_eq(first.t_final_s, second.t_final_s, "t_final_s");
     assert_eq!(first.outcome, second.outcome, "outcome");
@@ -485,11 +525,10 @@ fn unified_component_replay_matches_bitwise() {
         first.total_dv_km_s,
         "component.total_dv_km_s",
     );
-    assert_scalar_channel_bits(
-        &second.final_chaser_state_flat,
-        &first.final_chaser_state_flat,
-        "component.final_chaser_state_flat",
-    );
+    // K6 removed the authoritative terminal state from the payload; the
+    // terminal truth determinism pin lives on the derived nav telemetry
+    // terminal row (see `assert_terminal_derived_telemetry_bits`).
+    assert_terminal_derived_telemetry_bits(&second, &first);
     assert_scalar_channel_bits(
         &second.telemetry.times_s,
         &first.telemetry.times_s,

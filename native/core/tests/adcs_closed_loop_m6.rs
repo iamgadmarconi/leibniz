@@ -10,7 +10,7 @@
 //!   configured rate limit (plus 10% feedback margin) and settles,
 //! - (d) MTQ momentum desaturation end-to-end with desat telemetry,
 //! - (e) bit-identical determinism of the detumble run (all telemetry
-//!   channels, desat events, nav channels, final state),
+//!   channels, desat events, nav channels, attitude-only terminal block),
 //! - regression: an M4-shaped request replays bit-identically.
 //!
 //! FROZEN conventions: scalar-first Hamilton quaternion `[qw, qx, qy, qz]`,
@@ -44,13 +44,13 @@ use native_core::{
         spacecraft::{FuelTank, PropulsionSystem, ThrusterSpec},
     },
     runtime::rigid_body_layout::RigidBodyLayout,
-    simulation::LaneDynamicsSpec,
+    simulation::{LaneDynamicsSpec, SimulationRun},
 };
 
 mod simulation_component_harness;
 use simulation_component_harness::{
     AdcsHarnessTruth, default_truth_integrator, run_adcs_component,
-    run_adcs_component_attitude_only,
+    run_adcs_component_attitude_only, run_adcs_component_with_run,
 };
 
 // ---------------------------------------------------------------------------
@@ -388,8 +388,10 @@ fn coupled_request() -> AocsComponentRunRequest {
 
 /// Coupled closed-loop run: the lane truth is a two-body base at the M6
 /// reference geometry (`r0`/`v0`/`mass0`), carrying the request torques (K3
-/// lane dynamics). Mirrors the deleted coupled-truth request config.
-fn simulate_coupled(request: AocsComponentRunRequest) -> AocsComponentRunResponse {
+/// lane dynamics). Mirrors the deleted coupled-truth request config. K6: also
+/// returns the whole kernel run — the terminal authoritative state lives only
+/// on the run trace, not the component payload.
+fn simulate_coupled(request: AocsComponentRunRequest) -> (SimulationRun, AocsComponentRunResponse) {
     let truth = AdcsHarnessTruth {
         q0_bi: QUAT_IDENTITY,
         omega0_b_rad_s: [0.0; 3],
@@ -405,42 +407,50 @@ fn simulate_coupled(request: AocsComponentRunRequest) -> AocsComponentRunRespons
         )),
         mass0_kg: Some(COUPLED_MASS0_KG),
     };
-    run_adcs_component(request, truth).expect("coupled closed-loop run succeeds")
+    run_adcs_component_with_run(request, truth).expect("coupled closed-loop run succeeds")
 }
 
 #[test]
 fn coupled_truth_base_is_unperturbed_by_the_attitude_stack() {
     let dt_s = 1.0;
-    let response = simulate_coupled(coupled_request());
+    let (run, response) = simulate_coupled(coupled_request());
     let view = &response.telemetry;
     view.validate().expect("telemetry validates");
 
     let t_final = COUPLED_TICKS as f64 * dt_s;
     assert_eq!(response.t_final_s.to_bits(), t_final.to_bits());
 
-    // Layout [r(3), v(3), m, q(4), omega(3), h(3)]: dim 17.
-    let state = &response.final_state_flat;
-    assert_eq!(state.len(), 17);
+    // K6 (frozen convention 7): the terminal authoritative state lives ONLY
+    // on the run trace; the payload keeps just the attitude-block suffix.
+    let terminal = run
+        .spacecraft_by_id("adcs")
+        .expect("adcs lane result is present")
+        .latest_object_state()
+        .expect("terminal authoritative object state is present");
+    let (r_final, v_final) = terminal
+        .translational_components()
+        .expect("coupled terminal state carries translational components");
 
     // The translational block must match the analytic Kepler oracle: with
     // no RCS the attitude stack (wheels torquing the platform) exerts no
-    // force on the two-body base.
+    // force on the two-body base. Physical tolerances unchanged from the
+    // pre-K6 payload-sourced assertions.
     let (r_oracle, v_oracle) = equatorial_kepler()
         .state_at(t_final)
         .expect("Kepler oracle evaluates");
     for axis in 0..3 {
         assert!(
-            (state[axis] - r_oracle[axis]).abs() <= 1.0e-6,
+            (r_final[axis] - r_oracle[axis]).abs() <= 1.0e-6,
             "position[{axis}] = {} km must match the Kepler oracle {} km \
              within 1e-6",
-            state[axis],
+            r_final[axis],
             r_oracle[axis],
         );
         assert!(
-            (state[3 + axis] - v_oracle[axis]).abs() <= 1.0e-9,
+            (v_final[axis] - v_oracle[axis]).abs() <= 1.0e-9,
             "velocity[{axis}] = {} km/s must match the Kepler oracle {} km/s \
              within 1e-9",
-            state[3 + axis],
+            v_final[axis],
             v_oracle[axis],
         );
     }
@@ -448,10 +458,34 @@ fn coupled_truth_base_is_unperturbed_by_the_attitude_stack() {
     // No RCS: the mass state stays EXACTLY mass0 (zero derivative
     // integrates to a bit-identical constant).
     assert_eq!(
-        state[6].to_bits(),
+        terminal
+            .mass_kg()
+            .expect("coupled terminal state carries a mass block")
+            .to_bits(),
         COUPLED_MASS0_KG.to_bits(),
         "mass must stay exactly mass0 with no RCS commands",
     );
+
+    // K6 MILESTONE KEY TEST: `final_attitude_flat` is the attitude-block
+    // suffix `[q(4), omega(3), h_wheels(3)]` of the terminal authoritative
+    // object state — length 7 + wheel_count(3) + gimbal_count(0) = 10,
+    // bit-identical entry for entry (f64 to_bits, tolerance 0).
+    let terminal_flat = terminal.to_state_vector();
+    assert_eq!(response.final_attitude_flat.len(), 10);
+    let attitude_suffix = &terminal_flat[terminal_flat.len() - 10..];
+    for (index, (payload, truth)) in response
+        .final_attitude_flat
+        .iter()
+        .zip(attitude_suffix)
+        .enumerate()
+    {
+        assert_eq!(
+            payload.to_bits(),
+            truth.to_bits(),
+            "final_attitude_flat[{index}] must be bit-identical to the \
+             terminal object-state attitude suffix",
+        );
+    }
 
     // H bookkeeping (the M4 invariant carried into coupled truth): per
     // wheel, the momentum change over the run equals the sum of the
@@ -754,10 +788,12 @@ fn assert_responses_bit_identical(
     }
     assert_scalar_channel_bits("nav.nees", &na.nees, &nb.nees);
 
+    // K6: the attitude-only terminal block `[q, omega, h_wheels,
+    // delta_gimbals]` (bit-identical, tolerance 0).
     assert_scalar_channel_bits(
-        "final_state_flat",
-        &first.final_state_flat,
-        &second.final_state_flat,
+        "final_attitude_flat",
+        &first.final_attitude_flat,
+        &second.final_attitude_flat,
     );
     assert_eq!(first.t_final_s.to_bits(), second.t_final_s.to_bits());
     assert_eq!(first.seed, second.seed);

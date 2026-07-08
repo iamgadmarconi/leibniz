@@ -370,6 +370,24 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
   FROZEN: initial CMG gimbal angles are ZEROS — the spacecraft-derived
   compile gates reject non-zero initial gimbal angles
   (`native/core/src/simulation/adcs.rs`).
+- **Authoritative-state echoes (response surface DELETED by K6)**: pre-K6
+  the response's `final_state_flat` repeated the FULL terminal object state
+  (translational r/v, optional mass, then the attitude block) and
+  `AdcsComponent::tick` re-published the per-tick authoritative object
+  state as a component-state sample on `StateChannel::Attitude`. K6 deleted
+  both (frozen convention 7 — the trace is the only consumer surface): the
+  per-tick echo is GONE (`StateChannel::Attitude` carries FSW-derived
+  telemetry only), and the terminal convenience is renamed
+  `final_attitude_flat` — the attitude-only trailing
+  `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]` slice of the terminal
+  authoritative object state (bit-identical suffix; length
+  `7 + wheel_count + gimbal_count`; DECIDED). Authoritative absolute state
+  is read from the kernel trace instead:
+  `SpacecraftRun::object_state_samples()` (Python
+  `SpacecraftSimulationResult.object_state_samples` plus the
+  `object_state_array` / `object_state_times_s` / `object_state_layout`
+  views). Pinned by `native/core/tests/unified_engine_refactor.rs` and
+  `native/core/tests/adcs_closed_loop_m6.rs`.
 
 ## Native Core
 
@@ -427,7 +445,7 @@ These conventions are frozen for the ADCS/RPO program; violations are defects.
 |------|----------|-------------|
 | `AocsComponentRunRequest` | `native/core/src/adcs/simulation/request.rs:54` | Validated FSW-ONLY executable input (K3 rename of `AocsSimulationRequest`): `RigidBodySpec` plant knowledge, tick grid (`t_start_s`, `control_dt_s`, `tick_count`), estimator/sensor/environment/guidance/controller/allocator configs, `slew`, `cmg_allocator`, `momentum_manager`, master seed. K5 deleted the truth seeds (`q0_bi`, `omega0_b_rad_s`, `wheel_momenta0_nms`), the M6 `CoupledTruthConfig`, and the truth-segment integrator — truth initial state lives on `SpacecraftState` and truth integration on the lane (`LaneDynamicsSpec` + simulation-level `PropagationOptions`; assess-payload exposes it at `/spec/simulate/integrator`) |
 | `EstimatorConfig` | `native/core/src/adcs/simulation/request.rs:101` | Estimator selection enum (`PerfectNav`, `Mekf(MekfConfig)`) — deliberately NOT a `Default` (explicit-never-default) |
-| `AocsSimulationResponse` | `native/core/src/adcs/simulation/service.rs:90` | Recorded `AdcsTelemetryView` + final flat truth state + final time + seed + `NavTelemetry` (`nav` field, `:103`) |
+| `AocsComponentRunResponse` | `native/core/src/adcs/simulation/service.rs:97` | Recorded `AdcsTelemetryView` + `final_attitude_flat` (K6: attitude-only terminal convenience block — the trailing `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]` slice of the terminal authoritative object state; the former `final_state_flat` full-truth field is deleted) + final time + seed + `NavTelemetry` (`nav` field). Carries NO authoritative absolute state (frozen convention 7) |
 | `PreparedAocsSimulation` | `native/core/src/adcs/simulation/service.rs:130` | Compiled simulation: concrete `RigidBodyDynamics` truth (attitude-only or coupled) + assembled `FswPipeline` + interior gyro multiplicity (fields crate-internal) |
 | `AocsSimulationService` | `native/core/src/adcs/simulation/service.rs:163` | Orchestration boundary (unit struct, `run_observed("adcs.simulate", ...)`) |
 | `FswPipeline` | `native/core/src/adcs/pipeline.rs:187` | The one FSW pipeline: sensor channels (each with its named noise substream + derived cadence), estimator, mode manager, controller, optional momentum manager (`:202`), allocator, environment, tick index |
@@ -1021,8 +1039,10 @@ simulation list `:60`-`:63`) and
 - **Response shaping** (`build_adcs_output`,
   `native/config/src/output/adcs.rs:122`): the JSON body
   (`AdcsResponseDto`, `:91`) carries `ok`, `operation`, `seed`,
-  `t_final_s`, `final_state_flat`, `tick_count`, the full telemetry SoA,
-  `mode_transitions`, `desat_events`, and `nav`. The ndjson rows carry one
+  `t_final_s`, `final_attitude_flat` (K6: the attitude-only
+  `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]` terminal block — the
+  former `final_state_flat` full-truth key is deleted), `tick_count`, the
+  full telemetry SoA, `mode_transitions`, `desat_events`, and `nav`. The ndjson rows carry one
   object per telemetry sample: `i`, `t`, `q_true`, `omega_true`, `q_ref`
   ALWAYS, plus `omega_ref` / `torque_cmd` / `torque_achieved` /
   `wheel_momentum` / `wheel_torque` ONLY when the channel is present — the
@@ -1082,7 +1102,11 @@ simulation list `:60`-`:63`) and
 - `PyAdcsResult` (`native/bindings/src/types/adcs/result.rs:85`): NumPy
   getters `times_s`, `q_true`, `q_ref`, `omega_true`, `omega_ref`,
   `torque_cmd`, `torque_achieved`, `wheel_momentum`, `wheel_torque`,
-  `wheel_count`, `final_state`, `t_final_s`, `seed`, `nav_times_s`,
+  `wheel_count`, `final_state` (K6: attitude-only —
+  `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]` from
+  `final_attitude_flat`; the translational r/v prefix is deleted, read
+  positions from the run's `object_state_samples` trace), `t_final_s`,
+  `seed`, `nav_times_s`,
   `q_est`, `omega_est`, `bias_est`, `cov_diag`, `attitude_err`, `nees`,
   plus dict-list getters `mode_transitions`, `desat_events`, `dropouts`.
   Optional channels follow empty-equals-absent: an empty underlying `Vec`

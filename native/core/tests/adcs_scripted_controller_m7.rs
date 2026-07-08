@@ -305,10 +305,12 @@ fn scripted_pd_parity_every_channel_bit_identical() {
         &b.wheel_momentum_nms,
     );
     assert_bits_eq_scalar("wheel_torque_nm", &a.wheel_torque_nm, &b.wheel_torque_nm);
+    // K6: the attitude-only terminal block `[q, omega, h_wheels,
+    // delta_gimbals]` (bit-identical, tolerance 0).
     assert_bits_eq_scalar(
-        "final_state_flat",
-        &pd.final_state_flat,
-        &scripted.final_state_flat,
+        "final_attitude_flat",
+        &pd.final_attitude_flat,
+        &scripted.final_attitude_flat,
     );
 }
 

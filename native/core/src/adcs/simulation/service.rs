@@ -98,8 +98,17 @@ pub struct AocsComponentRunResponse {
     /// Recorded telemetry (frozen SoA contract, `analysis/adcs` — the
     /// frozen FSW-analysis seam).
     pub telemetry: AdcsTelemetryView,
-    /// Final truth state in the canonical flat layout order.
-    pub final_state_flat: Vec<f64>,
+    /// Terminal attitude-block convenience state: the SUFFIX of the canonical
+    /// flat layout, `[q(4), omega(3), h_wheels(N), delta_gimbals(M)]`
+    /// (scalar-first Hamilton, body-to-inertial; rad/s; N*m*s; rad). Length is
+    /// `layout.dim() - layout.translational_dim()`, i.e.
+    /// `7 + wheel_count + gimbal_count`; attitude-only layouts have
+    /// `translational_dim() == 0`, so their block is unchanged bit-for-bit.
+    ///
+    /// K6 FROZEN CONTRACT (convention 7): authoritative absolute state lives
+    /// ONLY on the run trace (`object_state_samples` / `trajectory`); the
+    /// translational r/v (and mass) prefix was deleted here at K6.
+    pub final_attitude_flat: Vec<f64>,
     /// Final simulation time, seconds.
     pub t_final_s: f64,
     /// Master determinism seed the run used.
@@ -316,7 +325,10 @@ impl AocsFswRuntime {
     /// Finish after all ticks and emit the frozen ADCS response.
     ///
     /// `terminal_state_flat` / `terminal_time_s` are the terminal authoritative
-    /// `ObjectState` from the kernel store (at `t_final`).
+    /// `ObjectState` from the kernel store (at `t_final`). K6 (frozen
+    /// convention 7): the response's `final_attitude_flat` carries only the
+    /// attitude-block suffix of that state; the full state stays on the run
+    /// trace.
     pub fn finish(
         mut self,
         terminal_state_flat: &[f64],
@@ -352,9 +364,15 @@ impl AocsFswRuntime {
         let telemetry = self.recorder.finish()?;
         let nav = self.nav_recorder.finish()?;
 
+        // K6 (frozen convention 7): the response carries only the attitude
+        // block of the terminal authoritative state — the suffix of the
+        // canonical flat layout starting at `quat_offset()` (equal to
+        // `translational_dim()`, 0 for attitude-only layouts, whose block is
+        // therefore unchanged bit-for-bit). Authoritative absolute state lives
+        // only on the run trace.
         Ok(AocsComponentRunResponse {
             telemetry,
-            final_state_flat: terminal_state_flat.to_vec(),
+            final_attitude_flat: terminal_state_flat[self.layout.quat_offset()..].to_vec(),
             t_final_s,
             seed: self.seed,
             nav,
@@ -926,11 +944,15 @@ mod tests {
             response.nav.bias_est_rad_s.is_empty(),
             "PerfectNav has no covariance",
         );
+        // K6: `final_attitude_flat` is the attitude-block suffix of the
+        // terminal state, length `dim() - translational_dim()` =
+        // 7 + wheel_count + gimbal_count. The attitude-only layout has
+        // `translational_dim() == 0`, so the length equals `dim()` and the
+        // block is bit-for-bit the full attitude-only state.
+        let layout = RigidBodyLayout::new(false, false, 3, 0).expect("layout builds");
         assert_eq!(
-            response.final_state_flat.len(),
-            RigidBodyLayout::new(false, false, 3, 0)
-                .expect("layout builds")
-                .dim(),
+            response.final_attitude_flat.len(),
+            layout.dim() - layout.translational_dim(),
         );
     }
 

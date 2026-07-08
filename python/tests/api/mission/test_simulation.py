@@ -30,7 +30,12 @@ from leibniz.api.mission.rpo import (
     TargetLvlhHold,
 )
 from leibniz.api.mission.scenario import Scenario
-from leibniz.api.mission.simulation import Simulation, SimulationRun, run_simulation
+from leibniz.api.mission.simulation import (
+    Simulation,
+    SimulationRun,
+    SpacecraftSimulationResult,
+    run_simulation,
+)
 from leibniz.api.mission.spacecraft import Spacecraft, SpacecraftState
 from leibniz.core.errors import NativeError
 
@@ -580,6 +585,232 @@ class TestSimulationRun:
         assert object_state_records[0].history_index == 0
         assert trajectory_records
         assert run["sat"].to_dict()["state_records"][0]["channel"]
+
+    def test_object_state_samples_layout_exact_against_state_records(self):
+        # K6 kernel trace surface: the object-state trace is the authoritative
+        # absolute-state consumer surface. Pins are exact (tolerance 0): the
+        # trace shares the trajectory's integration source and the grid is
+        # the frozen anchored expression t_start + k * dt.
+        t_start, t_end, num_points = 0.0, 60.0, 4
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
+
+        run = simulation.run(time_span=(t_start, t_end), num_points=num_points)
+        sat = run["sat"]
+
+        samples = sat.object_state_samples
+        layout = sat.object_state_layout
+        array = np.asarray(sat.object_state_array)
+        times = np.asarray(sat.object_state_times_s)
+
+        # Exact layout descriptor for a translational6 lane.
+        assert layout == {
+            "name": "translational6",
+            "dim": 6,
+            "position_offset": 0,
+            "velocity_offset": 3,
+            "mass_index": None,
+            "quat_offset": None,
+            "omega_offset": None,
+            "wheel_offset": None,
+            "gimbal_offset": None,
+            "wheel_count": 0,
+            "gimbal_count": 0,
+        }
+        assert array.shape == (len(samples), layout["dim"])
+
+        # One typed sample per committed object_state history record, exposed
+        # in history order (record k IS history index k).
+        object_state_records = [
+            record
+            for record in sat.state_records
+            if record.channel == "object_state" and record.quantity == "object_state"
+        ]
+        assert len(samples) == len(object_state_records)
+
+        # Anchored grid times, exact float equality (frozen: t_start + k * dt,
+        # never accumulated) — every k, no spot checks.
+        dt = (t_end - t_start) / (num_points - 1)
+        assert times.shape == (len(samples),)
+        for k in range(len(samples)):
+            assert times[k] == t_start + k * dt
+
+        # Per-sample bit-identity pins (tolerance 0) between the typed
+        # samples, the times vector, and the (N, dim) array: sample k carries
+        # sample_index k, its time is bit-identical to times[k], and its flat
+        # state vector is bit-identical to array row k AND to the typed
+        # state's own flat vector.
+        for k, sample in enumerate(samples):
+            assert sample.sample_index == k
+            assert np.float64(sample.time_s).tobytes() == times[k:k + 1].tobytes()
+            state_vector = np.asarray(sample.state_vector, dtype=np.float64)
+            assert state_vector.shape == (layout["dim"],)
+            assert state_vector.tobytes() == array[k].tobytes()
+            typed_vector = np.asarray(sample.state.state_vector, dtype=np.float64)
+            assert typed_vector.tobytes() == state_vector.tobytes()
+
+        # Record-vs-sample alignment on the shared values: object_state
+        # record k is history index k; record 0 is the kernel-committed t0
+        # seed (provenance "kernel", no commit time), the terminal record is
+        # the finalize commit (no commit time), and every tick-committed
+        # record's provenance time is bit-identical to the sample time on
+        # this output-sample lane.
+        assert object_state_records[0].producer_component_id == "kernel"
+        assert object_state_records[0].time_s is None
+        assert object_state_records[-1].producer_component_id == "trajectory"
+        assert object_state_records[-1].time_s is None
+        for k, record in enumerate(object_state_records):
+            assert record.history_index == k
+            if record.time_s is not None:
+                assert (
+                    np.float64(record.time_s).tobytes()
+                    == np.float64(samples[k].time_s).tobytes()
+                )
+
+        # Sample positions equal the trajectory state rows exactly
+        # (tolerance 0 — same integration source).
+        trajectory_states = np.asarray(sat.trajectory.states)
+        position_offset = layout["position_offset"]
+        assert trajectory_states.shape[0] == len(samples)
+        assert np.array_equal(
+            array[:, position_offset:position_offset + 3],
+            trajectory_states[:, :3],
+        )
+
+    def test_object_state_samples_rigid_body_quaternions_and_record_alignment(self):
+        # K6 trace surface, rigid-body (coupled ADCS) lane: the quaternion
+        # block of EVERY sample is unit-norm within 1e-9, the anchored grid
+        # holds for every k, the (N, dim) array rows are bit-identical to the
+        # typed sample vectors, and the object_state records align with the
+        # samples (record k IS history index k; live-input lanes commit tick
+        # k's integrated state at the tick-start time t_start + (k - 1) * dt).
+        t_start, t_end, num_points = 0.0, 60.0, 61
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(
+            _leo_adcs_spacecraft(),
+            _leo_rigid_body_state(),
+            components=[{"type": "adcs", "id": "body-loop", "spec": _adcs_sim()}],
+            dynamics=dict(_COUPLED_ADCS_DYNAMICS),
+        )
+
+        run = simulation.run(time_span=(t_start, t_end), num_points=num_points)
+        sat = run["sat"]
+
+        samples = sat.object_state_samples
+        layout = sat.object_state_layout
+        array = np.asarray(sat.object_state_array)
+        times = np.asarray(sat.object_state_times_s)
+
+        assert layout["name"] == "rigid_body"
+        assert layout["quat_offset"] is not None
+        assert array.shape == (num_points, layout["dim"])
+        assert len(samples) == num_points
+
+        # Anchored grid (frozen: t_start + k * dt) for every k, plus
+        # per-sample bit-identity between the array rows and the typed
+        # sample state vectors.
+        dt = (t_end - t_start) / (num_points - 1)
+        for k, sample in enumerate(samples):
+            assert sample.sample_index == k
+            assert times[k] == t_start + k * dt
+            assert np.float64(sample.time_s).tobytes() == times[k:k + 1].tobytes()
+            state_vector = np.asarray(sample.state_vector, dtype=np.float64)
+            assert state_vector.tobytes() == array[k].tobytes()
+
+        # Every quaternion block is unit-norm within 1e-9 (scalar-first
+        # Hamilton [qw, qx, qy, qz], renormalized truth handoff).
+        quat_offset = layout["quat_offset"]
+        quaternions = array[:, quat_offset:quat_offset + 4]
+        norms = np.linalg.norm(quaternions, axis=1)
+        assert np.abs(norms - 1.0).max() <= 1e-9
+
+        # Record alignment: record k is history index k; record 0 is the
+        # kernel t0 seed (no commit time), and every tick-committed record on
+        # this live-input lane carries the tick-start commit time
+        # t_start + (k - 1) * dt (exact — the sample itself is the state at
+        # the interval end t_start + k * dt).
+        object_state_records = [
+            record
+            for record in sat.state_records
+            if record.channel == "object_state" and record.quantity == "object_state"
+        ]
+        assert len(object_state_records) == len(samples)
+        assert object_state_records[0].producer_component_id == "kernel"
+        assert object_state_records[0].time_s is None
+        for k, record in enumerate(object_state_records):
+            assert record.history_index == k
+            if k > 0:
+                assert record.producer_component_id == "trajectory"
+                assert record.time_s == t_start + (k - 1) * dt
+
+    def test_object_state_times_are_simulation_relative_not_epoch_absolute(self):
+        # K6 time-base pin: the object-state trace times are
+        # simulation-relative anchored grid seconds on the SAME axis as
+        # trajectory.times — the scenario epoch is NEVER folded in. The
+        # absolute-epoch bookkeeping lives in the trajectory metadata epoch
+        # (epoch_et); resolving the trace against SPICE/calendar epochs goes
+        # through that named conversion point only.
+        epoch = 700000000.0
+        scenario = (
+            Scenario(epoch=epoch)
+            .add_body("earth", central=True)
+            .set_two_body(body="earth")
+        )
+        simulation = Simulation(scenario, ctx=_ctx())
+        simulation.add_spacecraft(
+            _leo_spacecraft(),
+            SpacecraftState.translational(LEO_STATE, frame="J2000", epoch=epoch),
+        )
+
+        run = simulation.run(time_span=(0.0, 60.0), num_points=4)
+        sat = run["sat"]
+
+        times = np.asarray(sat.object_state_times_s)
+        assert np.array_equal(times, np.asarray([0.0, 20.0, 40.0, 60.0]))
+        assert np.array_equal(times, np.asarray(sat.trajectory.times))
+        for k, sample in enumerate(sat.object_state_samples):
+            assert sample.time_s == times[k]
+        # The epoch is bookkept once, in the trajectory metadata.
+        assert sat.trajectory.epoch_et == epoch
+
+    def test_to_dict_pins_object_state_samples_schema(self):
+        simulation = Simulation(_leo_scenario(), ctx=_ctx())
+        simulation.add_spacecraft(_leo_spacecraft(), _leo_state())
+
+        run = simulation.run(time_span=(0, 60), num_points=2)
+        data = run["sat"].to_dict()
+
+        # All previously pinned keys survive.
+        for key in (
+            "id",
+            "trajectory",
+            "event",
+            "maneuver_report",
+            "accel_diagnostics",
+            "provider_cache_stats",
+            "egm_cache_stats",
+            "components",
+            "state_records",
+        ):
+            assert key in data
+        # K6 trace keys, exact per-entry key set.
+        assert "object_state_samples" in data
+        assert data["object_state_samples"]
+        assert set(data["object_state_samples"][0]) == {
+            "sample_index",
+            "time_s",
+            "state_vector",
+        }
+        assert "object_state_layout" in data
+
+        # A fake native result without the K6 attrs still serializes via the
+        # wrapper setdefault idiom (empty list / None).
+        fake = SpacecraftSimulationResult(
+            _DummyNativeSpacecraftResult("fake", None)
+        )
+        fake_data = fake.to_dict()
+        assert fake_data["object_state_samples"] == []
+        assert fake_data["object_state_layout"] is None
 
 
 class TestSimulationWithBurns:

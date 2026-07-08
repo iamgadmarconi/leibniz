@@ -20,7 +20,7 @@ use native_core::{
     simulation::{
         AdcsComponentConfig, AdcsSpacecraftConfig, LaneDynamicsSpec, RpoComponentConfig,
         RpoSpacecraftConfig, RpoTargetSource, SimulatedObjectId, SimulatedSpacecraft,
-        SimulationKernel, SimulationSpec, SpacecraftComponentSpec,
+        SimulationKernel, SimulationRun, SimulationSpec, SpacecraftComponentSpec,
     },
 };
 
@@ -413,11 +413,17 @@ fn options(
 }
 
 /// Run one ADCS component lane, attaching the caller-supplied lane dynamics as
-/// the lane truth (K3: the ADCS component no longer owns truth).
-pub fn run_adcs_component(
+/// the lane truth (K3: the ADCS component no longer owns truth), returning the
+/// whole kernel run alongside the cloned ADCS payload.
+///
+/// K6 (frozen convention 7): the component payload no longer carries
+/// authoritative absolute state — oracle tests read the terminal state from
+/// the run trace (`object_state_samples` / `latest_object_state`), which this
+/// entry point exposes.
+pub fn run_adcs_component_with_run(
     request: AocsComponentRunRequest,
     truth: AdcsHarnessTruth,
-) -> LeibnizResult<AocsComponentRunResponse> {
+) -> LeibnizResult<(SimulationRun, AocsComponentRunResponse)> {
     let t_start_s = request.t_start_s;
     let t_end_s = request.t_start_s + request.tick_count as f64 * request.control_dt_s;
     let options = options(t_start_s, t_end_s, truth.integrator)?;
@@ -451,10 +457,21 @@ pub fn run_adcs_component(
     let bodies = BodyRegistry::default_solar_system();
     let ctx = Context::new(&spice, &bodies);
     let run = SimulationKernel::run(spec, ctx, None)?;
-    run.spacecraft_by_id("adcs")
+    let response = run
+        .spacecraft_by_id("adcs")
         .and_then(|object| object.component_payload::<AocsComponentRunResponse>("adcs"))
         .cloned()
-        .ok_or_else(|| LeibnizError::runtime("ADCS component produced no output"))
+        .ok_or_else(|| LeibnizError::runtime("ADCS component produced no output"))?;
+    Ok((run, response))
+}
+
+/// Run one ADCS component lane and return only the cloned ADCS payload (see
+/// [`run_adcs_component_with_run`] for the trace-carrying variant).
+pub fn run_adcs_component(
+    request: AocsComponentRunRequest,
+    truth: AdcsHarnessTruth,
+) -> LeibnizResult<AocsComponentRunResponse> {
+    run_adcs_component_with_run(request, truth).map(|(_, response)| response)
 }
 
 /// Run one attitude-only ADCS component lane: the lane truth is an analytic

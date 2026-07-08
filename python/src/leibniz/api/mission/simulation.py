@@ -195,6 +195,38 @@ class SpacecraftSimulationResult:
     def state_records(self) -> list[object]:
         return list(getattr(self._native_result, "state_records", []))
 
+    # ── K6 kernel trace surface (authoritative absolute state) ──────────────
+    # The SimulationRun trace is the ONLY consumer surface for authoritative
+    # absolute state; component payloads carry FSW-derived telemetry only.
+
+    @property
+    def object_state_samples(self) -> list[object]:
+        """Typed kernel object-state samples (sample_index, time_s, state,
+        state_vector), one per lane trace sample."""
+        return list(getattr(self._native_result, "object_state_samples", []))
+
+    @property
+    def object_state_times_s(self):
+        """Anchored grid times of the object-state trace (numpy ``(N,)``),
+        or ``None`` when the native result predates the K6 surface.
+
+        Simulation-relative seconds (``t_start + n * dt``, the same axis as
+        ``trajectory.times``); convert to absolute epochs via the trajectory
+        metadata epoch (``trajectory.epoch_et``)."""
+        return getattr(self._native_result, "object_state_times_s", None)
+
+    @property
+    def object_state_array(self):
+        """Row-major flat object-state matrix (numpy ``(N, dim)``), or
+        ``None`` when the native result predates the K6 surface."""
+        return getattr(self._native_result, "object_state_array", None)
+
+    @property
+    def object_state_layout(self):
+        """Layout descriptor dict naming the frozen block offsets of the
+        flat state vector, or ``None`` when absent."""
+        return getattr(self._native_result, "object_state_layout", None)
+
     def to_dict(self) -> dict:
         data = self._native_result.to_dict()
         data.setdefault("components", {
@@ -205,6 +237,11 @@ class SpacecraftSimulationResult:
             record.to_dict() if hasattr(record, "to_dict") else record
             for record in self.state_records
         ])
+        data.setdefault("object_state_samples", [
+            record.to_dict() if hasattr(record, "to_dict") else record
+            for record in self.object_state_samples
+        ])
+        data.setdefault("object_state_layout", self.object_state_layout)
         return data
 
     def __repr__(self) -> str:
@@ -254,6 +291,11 @@ class SimulationRun(Mapping[str, SpacecraftSimulationResult]):
                     record.to_dict() if hasattr(record, "to_dict") else record
                     for record in result.state_records
                 ])
+                item.setdefault("object_state_samples", [
+                    record.to_dict() if hasattr(record, "to_dict") else record
+                    for record in result.object_state_samples
+                ])
+                item.setdefault("object_state_layout", result.object_state_layout)
         return data
 
     def __getitem__(self, spacecraft_id: str) -> SpacecraftSimulationResult:

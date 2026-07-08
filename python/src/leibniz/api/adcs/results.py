@@ -79,9 +79,15 @@ class AdcsResult:
 
     @property
     def final_state(self) -> np.ndarray:
-        """Final truth state in the canonical flat layout order
-        ``[r(3), v(3)] [m] [q(4), omega(3)] [h_wheels(N)] [gimbals(M)]``
-        (attitude-only layouts drop the translational and mass blocks)."""
+        """Attitude-only terminal convenience block in the frozen layout
+        ``[q(4), omega(3), h_wheels(N), delta_gimbals(M)]`` (scalar-first
+        Hamilton quaternion, body-to-inertial; rad/s; N*m*s; rad).
+
+        K6: the translational ``r/v`` (and mass) prefix was deleted —
+        component payloads never carry authoritative absolute state.
+        Authoritative truth lives on the run trace:
+        ``SpacecraftSimulationResult.object_state_samples`` /
+        ``trajectory``."""
         return np.asarray(self._native.final_state)
 
     @property

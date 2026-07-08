@@ -17,6 +17,21 @@ key rejected loudly by `deny_unknown_fields`; the assess operation's truth-integ
 to `/spec/simulate/integrator` with the frozen DOP853 default). The RPO chaser's
 `r0_lvlh_km`/`v0_lvlh_km_s` survive purely as the FSW's a-priori activation anchor, never truth.
 
+K6 COMPLETE: result envelopes are de-duplicated — no component payload carries authoritative
+absolute state. `AocsComponentRunResponse.final_attitude_flat` is the attitude-only terminal
+convenience block (DECIDED; the trailing `[q(4), omega, h_wheels, delta_gimbals]` slice of the
+terminal object state — the former `final_state_flat` translational r/v (and mass) prefix is
+deleted). `RpoComponentRunResponse.final_chaser_state_flat` is deleted. The per-tick
+authoritative-truth echoes the ADCS/RPO components staged on `StateChannel::Attitude` /
+`StateChannel::RelativeMotion` are deleted — those channels carry FSW-derived telemetry only. The
+`RpoTelemetry` LVLH (and target/chaser inertial) series are KEPT as derived nav telemetry
+(DECIDED), reconstructed from truth for analysis. The Python trace surface is
+`SpacecraftSimulationResult.object_state_samples` (per-sample times + the `(N, dim)`
+`object_state_array` / `object_state_times_s` NumPy views + the `object_state_layout` descriptor
+naming block offsets) plus the typed `state_records`. Enforced by
+`native/core/tests/unified_engine_refactor.rs` (trace-only contract pins) and the Python
+`test_visualization_contract.py`.
+
 ## 1. Single writer of truth
 Every lane has exactly one DynamicsComponent (kind `Trajectory`), synthesized by the compiler when
 not explicit. It is the ONLY writer of `StateChannel::ObjectState` and `StateChannel::Trajectory`.
@@ -85,6 +100,19 @@ observe located events and react at the next tick boundary.
 Visualization and analysis consume `SimulationRun` (`time_grid_s`, `trajectory`,
 `object_state_samples`, `state_records`, component telemetry). No component payload may carry
 authoritative absolute state. Enforced by a contract test.
+
+Delivered surface (K6): native `SpacecraftRun::object_state_samples()` (typed
+`ObjectStateSample` records: `sample_index`, anchored `time_s` — simulation-relative seconds on
+the same axis as `trajectory.times`, never epoch-absolute; the scenario epoch is bookkept once in
+the trajectory metadata `epoch_et` — typed `state`) and
+`state_record_index()` provenance metadata; Python
+`SpacecraftSimulationResult.object_state_samples` typed records plus the
+`object_state_times_s` / `object_state_array` (`(N, dim)` NumPy) / `object_state_layout`
+(block-offset descriptor) views, all pinned in `to_dict()`. Terminal conveniences on component
+payloads are non-authoritative: `final_attitude_flat` (attitude-only, bit-identical suffix of the
+terminal object state) and the derived RPO nav-telemetry series. Contract tests:
+`unified_engine_refactor.rs::trace_only_consumer_surface_carries_no_component_truth_echoes`
+(native) and `test_visualization_contract.py` (Python render-input constructibility).
 
 ## 8. Re-baselining policy
 ADCS/RPO truth now steps through the propagation runtime instead of `step_event_free_segment` —
