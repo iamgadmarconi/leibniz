@@ -78,6 +78,15 @@ For iterative development on the Python bindings, rebuild in place with:
 .venv/bin/maturin develop
 ```
 
+**Rebuild after pulling any change under `native/`.** The compiled extension
+(`python/src/leibniz/_native.cpython-*.so`) is a gitignored local artifact —
+`git pull` updates the Rust and Python sources but not the binary, and a stale
+binary surfaces as confusing `TypeError`/`ValueError`s at call time rather than
+a clear import error. The artifact is also ABI-tagged per interpreter
+(`cpython-313` vs `cpython-314`), so switching Python versions requires its own
+`maturin develop`; stale artifacts for other interpreter versions are safe to
+delete.
+
 ### Python
 
 ```python
